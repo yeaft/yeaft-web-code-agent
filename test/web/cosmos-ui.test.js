@@ -984,6 +984,48 @@ describe('Cosmos Component & WebGL Review Regressions', () => {
     expect(fallbackNoHud.mode).toBe('2d');
     expect(loseContext).toHaveBeenCalledTimes(1);
     fallbackNoHud.destroy();
+
+    // Solar gesture mapping: left-drag orbits camera (does NOT pan), Shift+left-drag and right-drag pan canvas (including when started on a planet)
+    wrapper.vm.quickAgentId = null;
+    wrapper.vm.unfocusPlanet();
+    wrapper.vm.resetCanvasPan({ withView: true, silent: true });
+    await flushPromises();
+    expect(wrapper.vm.canvasPanned).toBe(false);
+
+    // 1) Plain left-drag -> orbits camera, does NOT pan canvas
+    wrapper.vm.onCanvasPointerDown({ pointerType: 'mouse', pointerId: 11, button: 0, shiftKey: false, clientX: 200, clientY: 200 });
+    window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', pointerId: 11, clientX: 380, clientY: 320 }));
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', pointerId: 11, clientX: 380, clientY: 320 }));
+    await flushPromises();
+    expect(wrapper.vm.canvasPanned).toBe(false);
+
+    // 2) Shift + left-drag -> pans celestial canvas
+    wrapper.vm.onCanvasPointerDown({ pointerType: 'mouse', pointerId: 12, button: 0, shiftKey: true, clientX: 200, clientY: 200 });
+    window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', pointerId: 12, clientX: 360, clientY: 300 }));
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', pointerId: 12, clientX: 360, clientY: 300 }));
+    await flushPromises();
+    expect(wrapper.vm.canvasPanned).toBe(true);
+
+    // 3) Reset, then right-drag -> pans celestial canvas
+    wrapper.vm.resetCanvasPan({ withView: true, silent: true });
+    await flushPromises();
+    expect(wrapper.vm.canvasPanned).toBe(false);
+    wrapper.vm.onCanvasPointerDown({ pointerType: 'mouse', pointerId: 13, button: 2, shiftKey: false, clientX: 200, clientY: 200 });
+    window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', pointerId: 13, clientX: 360, clientY: 300 }));
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', pointerId: 13, clientX: 360, clientY: 300 }));
+    await flushPromises();
+    expect(wrapper.vm.canvasPanned).toBe(true);
+
+    // 4) Reset, then Shift + left-drag started directly on a planet -> delegates to canvas pan instead of planet drag
+    wrapper.vm.resetCanvasPan({ withView: true, silent: true });
+    await flushPromises();
+    wrapper.vm.onPlanetPointerDown('earth', { pointerType: 'mouse', pointerId: 14, button: 0, shiftKey: true, clientX: 200, clientY: 200 });
+    window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', pointerId: 14, clientX: 360, clientY: 300 }));
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'mouse', pointerId: 14, clientX: 360, clientY: 300 }));
+    await flushPromises();
+    expect(wrapper.vm.dragActive).toBe(false);
+    expect(wrapper.vm.quickAgentId).toBeNull();
+    expect(wrapper.vm.canvasPanned).toBe(true);
   });
 
   it('copies every web source directory in Dockerfile Stage 1 and ships all 18 Cosmos WebP assets', () => {

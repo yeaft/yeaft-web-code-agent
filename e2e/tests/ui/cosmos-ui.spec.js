@@ -1256,7 +1256,7 @@ test.describe('Yeaft Cosmos UI', () => {
     expect(errors).toEqual([]);
   });
 
-  test('supports left-drag canvas panning, right-drag 3D orbiting, floating recenter button, and auto-recenter on planet focus', async ({ page, serverUrl }) => {
+  test('supports left-drag 3D orbiting, Shift+left-drag and right-drag canvas panning, floating recenter button, and auto-recenter on planet focus', async ({ page, serverUrl }) => {
     test.setTimeout(60000);
     const errors = [];
     page.on('pageerror', (err) => errors.push(err.message));
@@ -1286,17 +1286,29 @@ test.describe('Yeaft Cosmos UI', () => {
       return m ? { x: Number(m[1]), y: Number(m[2]) } : null;
     });
 
+    const recenterBtn = page.locator('.cosmos-pan-reset-btn');
+    await expect(recenterBtn).toHaveCount(0);
+
+    // 1. Plain left-button drag adjusts 3D orbit angle WITHOUT panning the canvas or showing recenter pill
+    await page.mouse.move(640, 180);
+    await page.mouse.down({ button: 'left' });
+    await page.mouse.move(760, 120, { steps: 8 });
+    await page.mouse.up({ button: 'left' });
+    await expect(recenterBtn).toHaveCount(0);
+    await page.mouse.dblclick(640, 180);
+    await page.waitForTimeout(250);
+
     const beforePan = await getEarthTranslate();
     expect(beforePan).not.toBeNull();
-    await expect(page.locator('.cosmos-pan-reset-btn')).toHaveCount(0);
 
-    // 1. Left-button drag on open space pans the entire Solar System canvas right & down
+    // 2. Shift + left-button drag on open space pans the entire Solar System canvas right & down
+    await page.keyboard.down('Shift');
     await page.mouse.move(640, 180);
     await page.mouse.down({ button: 'left' });
     await page.mouse.move(860, 320, { steps: 10 });
     await page.mouse.up({ button: 'left' });
+    await page.keyboard.up('Shift');
 
-    const recenterBtn = page.locator('.cosmos-pan-reset-btn');
     await expect(recenterBtn).toBeVisible({ timeout: 3000 });
 
     await expect.poll(async () => {
@@ -1309,13 +1321,6 @@ test.describe('Yeaft Cosmos UI', () => {
       return pos ? pos.y - beforePan.y : 0;
     }, { timeout: 3000 }).toBeGreaterThan(70);
 
-    // 2. Right-button drag adjusts 3D orbit angle without opening context menu or clearing recenter pill
-    await page.mouse.move(640, 180);
-    await page.mouse.down({ button: 'right' });
-    await page.mouse.move(760, 120, { steps: 8 });
-    await page.mouse.up({ button: 'right' });
-    await expect(recenterBtn).toBeVisible();
-
     // 3. Clicking floating Recenter pill smoothly restores Solar System to center and hides the pill
     await recenterBtn.click();
     await expect(recenterBtn).toHaveCount(0);
@@ -1324,20 +1329,22 @@ test.describe('Yeaft Cosmos UI', () => {
       return pos ? Math.hypot(pos.x - beforePan.x, pos.y - beforePan.y) : 999;
     }, { timeout: 4000 }).toBeLessThan(40);
 
-    // 4. Pan again, then double-click open canvas to recenter
+    // 4. Right-button drag also pans canvas without opening context menu, then double-click open canvas to recenter
     await page.mouse.move(640, 180);
-    await page.mouse.down({ button: 'left' });
+    await page.mouse.down({ button: 'right' });
     await page.mouse.move(800, 260, { steps: 8 });
-    await page.mouse.up({ button: 'left' });
+    await page.mouse.up({ button: 'right' });
     await expect(recenterBtn).toBeVisible();
     await page.mouse.dblclick(640, 180);
     await expect(recenterBtn).toHaveCount(0);
 
-    // 5. Pan again, then click Earth -> auto-recenters pan and opens Planet Focus dock
+    // 5. Shift + left-drag pan again, then click Earth -> auto-recenters pan and opens Planet Focus dock
+    await page.keyboard.down('Shift');
     await page.mouse.move(640, 180);
     await page.mouse.down({ button: 'left' });
     await page.mouse.move(800, 260, { steps: 8 });
     await page.mouse.up({ button: 'left' });
+    await page.keyboard.up('Shift');
     await expect(recenterBtn).toBeVisible();
     await page.waitForTimeout(350);
     const pannedEarth = await getEarthTranslate();
