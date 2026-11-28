@@ -196,6 +196,7 @@ export default {
             :ref="(el) => setMapRef(domRefs.hits, p.id, el)"
             class="cosmos-planet-hit"
             @pointerdown.stop="onPlanetPointerDown(p.id, $event)"
+            @contextmenu="onCanvasContextMenu"
           ></div>
 
           <button
@@ -204,6 +205,7 @@ export default {
             class="cosmos-planet-tag"
             :class="planetTagClass(p.id)"
             @pointerdown.stop="onPlanetPointerDown(p.id, $event)"
+            @contextmenu="onCanvasContextMenu"
           >
             <template v-if="agentsByPlanet[p.id]">
               <span class="cosmos-status-pip" :class="planetPipClass(agentsByPlanet[p.id])"></span>
@@ -1536,16 +1538,16 @@ export default {
           return;
         }
       }
-      const isRightOrShiftOrbit = e.pointerType !== 'touch' && (e.button === 2 || (e.button === 0 && e.shiftKey));
+      const isRightOrShift = e.pointerType !== 'touch' && (e.button === 2 || (e.button === 0 && e.shiftKey));
       const mode = eventSim.active?.observing
         ? 'event'
         : (voyage.soaring
           ? 'soar'
           : (anim.planetFocus.planetId
             ? 'planet'
-            : (currentBand.value === 'web' && !isRightOrShiftOrbit
+            : (currentBand.value === 'web' && !isRightOrShift
               ? 'web-pan'
-              : (currentBand.value === 'solar' && !isRightOrShiftOrbit ? 'solar-pan' : 'solar-orbit'))));
+              : (currentBand.value === 'solar' && isRightOrShift ? 'solar-pan' : 'solar-orbit'))));
       anim.camDrag = {
         pointerId: e.pointerId ?? null,
         pointerType: e.pointerType || 'mouse',
@@ -2114,6 +2116,10 @@ export default {
 
     function onPlanetPointerDown(planetId, ev) {
       if (voyage.systemId !== 'sol' || voyage.soaring || voyage.warp) return;
+      if (ev.pointerType !== 'touch' && (ev.button === 2 || (ev.button === 0 && ev.shiftKey))) {
+        onCanvasPointerDown(ev);
+        return;
+      }
       if (ev.pointerType !== 'touch' && ev.button !== 0) return;
       if (ev.pointerType === 'touch') {
         activeTouchPointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });

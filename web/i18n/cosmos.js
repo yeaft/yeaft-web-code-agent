@@ -21,7 +21,7 @@ export const zhCN = {
   'cosmos.scale.resetView': '观测视角已复位',
   'cosmos.scale.recenter': '☉ 归中',
   'cosmos.scale.recenterShort': '归中',
-  'cosmos.scale.recenterTitle': '画布归中并复位视角（左键拖动画布 · 右键或 Shift+左键转视角 · 双击画布复位）',
+  'cosmos.scale.recenterTitle': '画布归中并复位视角（左键拖拽调视角 · Shift+左键或右键移动天体 · 双击画布复位）',
 
   'cosmos.planets.mercury.name': '水星',
   'cosmos.planets.mercury.theme': '灼日金属舱',
@@ -552,7 +552,7 @@ export const en = {
   'cosmos.scale.resetView': 'Camera view reset',
   'cosmos.scale.recenter': '☉ Recenter',
   'cosmos.scale.recenterShort': 'Recenter',
-  'cosmos.scale.recenterTitle': 'Recenter canvas & reset camera (Left-drag to pan · Right-drag or Shift+drag to orbit · Double-click to reset)',
+  'cosmos.scale.recenterTitle': 'Recenter canvas & reset camera (Left-drag to orbit · Shift+drag or Right-drag to pan · Double-click to reset)',
 
   'cosmos.planets.mercury.name': 'Mercury',
   'cosmos.planets.mercury.theme': 'Solar Chrome Bay',
