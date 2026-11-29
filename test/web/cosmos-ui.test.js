@@ -4982,6 +4982,43 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     ];
     const uncachedNewerWithTranscript = projectSignals(94700).items.find((x) => x.sessionId === 's-1');
     expect(uncachedNewerWithTranscript?.preview).toBe('Offline B actual answer.');
+
+    // Agent publishes the aborted session_turns snapshot before vp_turn_end.
+    // A stopped attempt is not a new reply; it must not replace an older unread reply.
+    resetRuntime();
+    const emit = (frame) => chatStore.handleYeaftOutput({
+      agentId: 'ag-1', conversationId: 'yeaft_ag-1', sessionId: 's-1', ...frame,
+    });
+    const turnA = { userTurnId: 'ut-stop-A', userMessageId: 'u-stop-A', startedAt: 95000,
+      endedAt: 95100, state: 'completed', executions: [{ vpId: 'vp-1', turnId: 't-stop-A', state: 'completed' }] };
+    const turnB = { userTurnId: 'ut-stop-B', userMessageId: 'u-stop-B', startedAt: 96000,
+      executions: [{ vpId: 'vp-1', turnId: 't-stop-B', state: 'running' }], state: 'running' };
+    emit({ event: { type: 'vp_turn_start', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-A', userTurnId: 'ut-stop-A' } });
+    emit({ vpId: 'vp-1', turnId: 't-stop-A', userTurnId: 'ut-stop-A', data: {
+      type: 'assistant', ts: 95050, message: { id: 'm-stop-A', content: [{ type: 'text', text: 'Unread A survives Stop.' }] },
+    } });
+    emit({ event: { type: 'session_turns', sessionId: 's-1', turns: [turnA] } });
+    emit({ event: { type: 'vp_turn_end', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-A', userTurnId: 'ut-stop-A', reason: 'end_turn' } });
+    expect(projectSignals(95110).items.find((x) => x.sessionId === 's-1')?.preview).toBe('Unread A survives Stop.');
+
+    emit({ userTurnId: 'ut-stop-B', data: { type: 'user', ts: 96000, message: { id: 'u-stop-B', content: 'New attempt' } } });
+    emit({ event: { type: 'session_turns', sessionId: 's-1', turns: [turnA, turnB] } });
+    emit({ event: { type: 'vp_turn_start', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-B', userTurnId: 'ut-stop-B' } });
+    expect(projectSignals(96100).items.find((x) => x.sessionId === 's-1')?.kind).toBe('running');
+    expect(projectSignals(96100).items.find((x) => x.sessionId === 's-1')?.preview).not.toContain('Unread A');
+
+    const abortedB = { ...turnB, state: 'aborted', endedAt: 96200,
+      executions: turnB.executions.map(ex => ({ ...ex, state: 'aborted' })) };
+    emit({ event: { type: 'session_turns', sessionId: 's-1', turns: [turnA, abortedB] } });
+    emit({ event: { type: 'vp_turn_end', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-B', userTurnId: 'ut-stop-B', reason: 'aborted' } });
+    emit({ event: { type: 'vp_status_changed', sessionId: 's-1', vpId: 'vp-1', state: 'idle' } });
+    const afterStop = projectSignals(96210).items.find((x) => x.sessionId === 's-1');
+    expect(afterStop?.kind).toBe('unread');
+    expect(afterStop?.preview).toBe('Unread A survives Stop.');
+
+    chatStore.markYeaftSessionRead('s-1', 'ag-1');
+    chatStore.markYeaftSessionUnread('s-1', 'ag-1'); // e.g. a later scheduled-task notification
+    expect(projectSignals(96220).items.find((x) => x.sessionId === 's-1')?.preview).toBe('Response ready');
   });
 
   it('computes and renders sculpted 3D-occluded artificial satellites for running and waiting sessions', () => {

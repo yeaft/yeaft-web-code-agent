@@ -6840,7 +6840,9 @@ export const useChatStore = defineStore('chat', {
                 ? this.yeaftSessionReplyPreviewByKey?.[yeaftCatalogKey(resolvedAgentId, terminalSessionId)]
                 : null;
               const rootKey = terminalRootId || (event.turnId ? `turn:${event.turnId}` : null);
-              const rootEntry = rootKey ? finalizedEntry?.roots?.[rootKey] : null;
+              const roots = finalizedEntry?.roots || {};
+              const rootEntry = roots[rootKey]
+                || Object.values(roots).find(root => Object.hasOwn(root.executions, event.turnId));
               const rootHasText = Boolean(
                 replyPreview.text
                 || rootEntry?.finalizedText
@@ -6860,7 +6862,8 @@ export const useChatStore = defineStore('chat', {
                 const unreadAgentId = terminalAgentId || msg.agentId || null;
                 if (rootHasText && rootKey && this.isYeaftSessionUnread(endedSessionId, unreadAgentId)) {
                   this.recordYeaftSessionPreview(endedSessionId, unreadAgentId, {
-                    markUnreadReplyRoot: rootKey,
+                    markUnreadReplyRoot: rootEntry?.rootId || rootKey,
+                    turnId: event.turnId,
                   });
                 }
               }
@@ -7532,7 +7535,8 @@ export const useChatStore = defineStore('chat', {
       const ownerAgentId = resolveAgentIdForSession(this, sessionId, agentId);
       if (!ownerAgentId) return false;
       const catalogKey = yeaftCatalogKey(ownerAgentId, sessionId);
-      if (this.yeaftSessionReplyPreviewByKey?.[catalogKey]?.unreadReplyRootId) {
+      const roots = this.yeaftSessionReplyPreviewByKey?.[catalogKey]?.roots;
+      if (roots && Object.values(roots).some(root => root.unreadReply)) {
         this.recordYeaftSessionPreview(sessionId, ownerAgentId, { clearUnreadReply: true });
       }
       if (!this.yeaftUnreadSessionKeys?.[catalogKey]) return false;

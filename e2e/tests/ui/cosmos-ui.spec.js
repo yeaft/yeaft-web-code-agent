@@ -405,6 +405,38 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect(signalCards.nth(0)).toContainText('WebGL shader frame time reduced to 2.1ms.');
     await expect(signalCards.nth(0)).not.toContainText('Procedural textures and ray-traced lighting');
 
+    // Stop a third turn before it replies. The unread answer from Turn 2 must return,
+    // even though the Agent's session_turns snapshot now lists the aborted turn last.
+    const t3Now = t2Now + 300;
+    const finishedTurn = {
+      userTurnId: 'ut-earth-2', userMessageId: 'm4', startedAt: t2Now, endedAt: t2Now + 70,
+      state: 'completed', executions: [{ vpId: 'vp-1', turnId: 'turn-earth-2', state: 'completed' }],
+    };
+    const thirdTurn = {
+      userTurnId: 'ut-earth-3', userMessageId: 'm6', startedAt: t3Now,
+      state: 'running', executions: [{ vpId: 'vp-1', turnId: 'turn-earth-3', state: 'running' }],
+    };
+    const emitEarth = (frame) => mockAgent.send({
+      type: 'yeaft_output', conversationId: relayConvId, sessionId: 'sess-earth-1', ...frame,
+    });
+    emitEarth({ userTurnId: 'ut-earth-3', data: {
+      type: 'user', ts: t3Now, message: { id: 'm6', content: 'Start another profile' },
+    } });
+    emitEarth({ event: { type: 'session_turns', turns: [finishedTurn, thirdTurn] } });
+    emitEarth({ event: { type: 'vp_turn_start', sessionId: 'sess-earth-1',
+      turnId: 'turn-earth-3', userTurnId: 'ut-earth-3', vpId: 'vp-1', ts: t3Now } });
+    await expect(signalCards.nth(0)).toHaveClass(/is-running/);
+    await expect(signalCards.nth(0)).not.toContainText('WebGL shader frame time reduced to 2.1ms.');
+    emitEarth({ event: { type: 'session_turns', turns: [finishedTurn, {
+      ...thirdTurn, state: 'aborted', endedAt: t3Now + 10,
+      executions: [{ ...thirdTurn.executions[0], state: 'aborted' }],
+    }] } });
+    emitEarth({ event: { type: 'vp_turn_end', sessionId: 'sess-earth-1',
+      turnId: 'turn-earth-3', userTurnId: 'ut-earth-3', vpId: 'vp-1', reason: 'aborted' } });
+    emitEarth({ event: { type: 'vp_status_changed', sessionId: 'sess-earth-1', vpId: 'vp-1', state: 'idle' } });
+    await expect(signalCards.nth(0)).toHaveClass(/is-unread/);
+    await expect(signalCards.nth(0)).toContainText('WebGL shader frame time reduced to 2.1ms.');
+
     // Dismissing a waiting (AskUser) card hides it until a new AskUser / state change arrives
     await page.evaluate((agentId) => {
       const chat = window.Pinia.useChatStore();

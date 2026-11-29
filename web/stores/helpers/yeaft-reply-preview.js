@@ -201,6 +201,7 @@ function mergeRootInto(roots, sourceRootId, targetRootId) {
     rootId: targetRootId,
     seq: Math.max(dst.seq || 0, src.seq || 0),
     startedAt: Math.min(dst.startedAt || Infinity, src.startedAt || Infinity),
+    unreadReply: Boolean(dst.unreadReply || src.unreadReply),
     executions: mergedExecs,
   });
   delete roots[sourceRootId];
@@ -350,7 +351,6 @@ function entriesStructurallyEqual(prev, next) {
     || (prev.turnId || null) !== (next.turnId || null)
     || (prev.rootId || null) !== (next.rootId || null)
     || (prev.latestRootId || null) !== (next.latestRootId || null)
-    || (prev.unreadReplyRootId || null) !== (next.unreadReplyRootId || null)
     || prev.kind !== next.kind
     || (prev.liveText || '') !== (next.liveText || '')
     || (prev.liveTurnId || null) !== (next.liveTurnId || null)
@@ -373,7 +373,8 @@ function entriesStructurallyEqual(prev, next) {
       || (pr.liveTurnId || null) !== (nr.liveTurnId || null)
       || pr.finalizedText !== nr.finalizedText
       || (pr.finalizedTurnId || null) !== (nr.finalizedTurnId || null)
-      || pr.finalizedEmpty !== nr.finalizedEmpty) {
+      || pr.finalizedEmpty !== nr.finalizedEmpty
+      || Boolean(pr.unreadReply) !== Boolean(nr.unreadReply)) {
       return false;
     }
     const pExecKeys = Object.keys(pr.executions || {});
@@ -435,7 +436,6 @@ export function recordYeaftSessionReplyPreview(store, {
   const nextSeq = () => { seq += 1; return seq; };
   const roots = cloneRoots(prev?.roots);
 
-  let nextUnreadReplyRootId = prev?.unreadReplyRootId || null;
   let nextAskQuestion = prev?.askQuestion || '';
   let nextAskRequestId = prev?.askRequestId || null;
   let nextAskTurnId = prev?.askTurnId || null;
@@ -447,13 +447,19 @@ export function recordYeaftSessionReplyPreview(store, {
   let nextKind = prev?.kind || kind;
   let hasAction = false;
 
-  if (clearUnreadReply && nextUnreadReplyRootId) {
-    nextUnreadReplyRootId = null;
-    hasAction = true;
+  if (clearUnreadReply) {
+    for (const root of Object.values(roots)) {
+      if (!root.unreadReply) continue;
+      root.unreadReply = false;
+      hasAction = true;
+    }
   }
-  if (normUnreadReplyRoot && nextUnreadReplyRootId !== normUnreadReplyRoot) {
-    nextUnreadReplyRootId = normUnreadReplyRoot;
-    hasAction = true;
+  if (normUnreadReplyRoot) {
+    const root = roots[normUnreadReplyRoot] || roots[findRootOwningTurn(roots, normTurnId)];
+    if (root?.finalizedText && !root.unreadReply) {
+      root.unreadReply = true;
+      hasAction = true;
+    }
   }
 
   // Migrate any legacy flat entry into a completed root before new root operations run.
@@ -871,7 +877,6 @@ export function recordYeaftSessionReplyPreview(store, {
   const nextEntry = {
     seq,
     latestRootId: derived.latestRootId,
-    unreadReplyRootId: nextUnreadReplyRootId,
     roots,
     text: derived.text,
     turnId: derived.turnId,

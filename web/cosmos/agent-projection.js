@@ -268,6 +268,16 @@ function selectActiveYeaftRoot(chatStore, agentId, sessionId, convId, cachedPrev
   };
 }
 
+const NON_REPLY_END_STATES = new Set(['aborted', 'stopped', 'interrupted', 'error', 'errored', 'cancelled', 'route_forward']);
+
+function isNonReplySnapshot(turn, cached) {
+  // The Agent's root state is the last execution's state. A sibling may have completed normally.
+  return !cached?.finalizedText && !cached?.finalizedEmpty
+    && NON_REPLY_END_STATES.has(turn.state)
+    && !(turn.executions || []).some(ex => ex.state === 'completed'
+      || LIVE_SESSION_TURN_STATES.has(ex.state));
+}
+
 /**
  * Select the most recent settled user-turn root from authoritative `session_turns`
  * or the root-indexed preview cache, preserving lifecycle order across reopened roots.
@@ -277,7 +287,7 @@ function selectActiveYeaftRoot(chatStore, agentId, sessionId, convId, cachedPrev
  *     settled turn in `session_turns` beat cached roots (prevents falling through to older cache),
  *   - `null` when neither `session_turns` nor `roots` has a settled root.
  */
-function selectSettledYeaftRoot(chatStore, agentId, sessionId, convId, cachedPreview) {
+function selectSettledYeaftRoot(chatStore, agentId, sessionId, convId, cachedPreview, { skipNonReplies = false } = {}) {
   const rootsMap = cachedPreview?.roots || {};
   const sessionKey = yeaftSessionIdentityKey(agentId, sessionId);
   const turnSnap = sessionKey ? chatStore?.yeaftSessionTurnsBySession?.[sessionKey] : null;
@@ -291,6 +301,7 @@ function selectSettledYeaftRoot(chatStore, agentId, sessionId, convId, cachedPre
   for (const turn of currentTurns) {
     if (!turn?.userTurnId) continue;
     const cached = rootsMap[turn.userTurnId];
+    if (skipNonReplies && isNonReplySnapshot(turn, cached)) continue;
     const cachedSeq = cached && (cached.finalizedText || cached.finalizedEmpty) ? (cached.seq || 0) : -1;
     // Use monotonic cache seq when both candidates are cached (handles reopened roots cleanly);
     // otherwise use authoritative settlement timestamp (`endedAt`, then `activeSince`/`startedAt`).
@@ -323,6 +334,7 @@ function selectSettledYeaftRoot(chatStore, agentId, sessionId, convId, cachedPre
       rootId: latestTurn.userTurnId,
       turnIds,
       endedAt: latestTurnOrder,
+      nonReply: isNonReplySnapshot(latestTurn, matched),
     };
   }
 
@@ -1069,7 +1081,20 @@ export function projectAgentsForCosmos({ chatStore, sessionsStore, nowMs = Date.
         liveReplyAt = useCachedLive ? cachedLiveAt : msgLiveAt;
       }
 
-      // Finished/unread reply preview (strictly for the newest settled root, never a pre-user older turn).
+      // A stop/failure does not create a reply. Only restore an explicitly unread,
+      // completed reply, and never jump over a newer potentially successful settlement.
+      const latestCachedRoot = cachedPreview?.roots?.[cachedPreview.latestRootId];
+      const latestExecutions = Object.values(latestCachedRoot?.executions || {});
+      const stoppedAfterCachedReply = settledRoot && latestCachedRoot?.rootId !== settledRoot.rootId
+        && latestCachedRoot?.seq > settledRoot.seq && latestExecutions.length > 0
+        && latestExecutions.every(ex => NON_REPLY_END_STATES.has(ex.state));
+      const priorSelection = settledSelection?.nonReply
+        ? selectSettledYeaftRoot(chatStore, agentId, item.id, convId, cachedPreview, { skipNonReplies: true })
+        : (stoppedAfterCachedReply ? settledSelection : null);
+      const priorUnreadReply = isSessionUnread && priorSelection?.kind === 'cached'
+        && priorSelection.root.unreadReply ? priorSelection.root : null;
+
+      // Otherwise, the reply must belong to the newest settled root (even a successful empty turn).
       const msgTranscriptEligible = Boolean(
         msgInfo.currentTurnAssistantSnippet
         && (!msgInfo.currentTurnAssistantTurnId || !nonReplyTurnIds.has(msgInfo.currentTurnAssistantTurnId))
@@ -1082,6 +1107,12 @@ export function projectAgentsForCosmos({ chatStore, sessionsStore, nowMs = Date.
       if (isVpProcessing) {
         replyPreview = liveReplyPreview;
         replyAt = liveReplyAt;
+      } else if (priorUnreadReply) {
+        replyPreview = priorUnreadReply.finalizedText;
+        replyAt = parseMs(priorUnreadReply.finalizedAt);
+      } else if (stoppedAfterCachedReply) {
+        // A later unread flag (e.g. scheduled task notice) does not make the old reply unread again.
+        replyAt = parseMs(settledRoot.finalizedAt);
       } else if (isYeaft && settledSelection?.kind === 'uncached_snapshot') {
         // Newer uncached settled root beat cached roots: NEVER fall back to older `cachedPreview.text`.
         // Scope transcript lookup strictly to this root's completed execution IDs.
@@ -1165,7 +1196,7 @@ export function projectAgentsForCosmos({ chatStore, sessionsStore, nowMs = Date.
         && replyPreview
         && (!settledRoot || !settledRoot.finalizedEmpty)
         && (hasCachedRoots
-          ? Boolean(settledRoot && cachedPreview.unreadReplyRootId === settledRoot.rootId)
+          ? Boolean((priorUnreadReply || settledRoot)?.unreadReply)
           : !scheduledNotice),
       );
       const runningTaskOwnsWaitingState = Boolean(
