@@ -12,6 +12,7 @@ import { supportsIdleRemoteUpgrade } from '../../agent/upgrade-command.js';
 import { reserveUpgradeAdmission, dispatchUpgradeGuardedWork, isUpgradeAdmissionClosed } from '../../agent/connection/upgrade-admission.js';
 import { handleMessage } from '../../agent/connection/message-router.js';
 import { __testHooks, handleYeaftScheduledTask } from '../../agent/yeaft/web-bridge.js';
+import * as legacyWorkCenter from '../../agent/yeaft/work-center/bridge.js';
 
 const { createUnixUpgradeRun, launchUnixUpgrade } = unixUpgrade;
 
@@ -202,7 +203,7 @@ it.skipIf(process.platform !== 'linux')('reopens admission when the guarded Agen
 });
 
 
-it.skipIf(process.platform !== 'linux')('preserves idle CLI settings and the open socket if the runner dies before exit', async () => {
+it.skipIf(process.platform !== 'linux').each(['lost runner', 'live runner'])('guards the final Agent exit without yielding to legacy cleanup (%s)', async mode => {
   vi.useFakeTimers();
   const dir = mkdtempSync(join(tmpdir(), 'yeaft-agent-late-abort-'));
   const savedEntrypoint = process.argv[1];
@@ -213,6 +214,11 @@ it.skipIf(process.platform !== 'linux')('preserves idle CLI settings and the ope
   const state = { turnActive: false, disallowedTools: ['Bash'], inputStream: { done: vi.fn() } };
   const cancel = vi.fn(async () => {});
   let runnerAlive = true;
+  // The retired async cleanup was the window in which the accepted runner
+  // could disappear after CLI state had already been removed.
+  const legacyShutdown = vi.spyOn(legacyWorkCenter, 'shutdownWorkCenter').mockImplementation(async () => {
+    runnerAlive = false;
+  });
   const launcher = vi.spyOn(unixUpgrade, 'launchUnixUpgrade').mockImplementation(async ({ beforeAuthorize, sendUpgradeAck }) => {
     beforeAuthorize();
     await sendUpgradeAck({ success: true, pendingRestart: true, version: '1.2.4' });
@@ -229,8 +235,18 @@ it.skipIf(process.platform !== 'linux')('preserves idle CLI settings and the ope
     await handleUpgradeAgent({ ...correlation, socket });
     expect(isUpgradeAdmissionClosed()).toBe(true);
     expect(sendToServer).toHaveBeenLastCalledWith(expect.objectContaining({ success: true }), expect.anything());
-    runnerAlive = false;
+    if (mode === 'lost runner') runnerAlive = false;
     await vi.advanceTimersByTimeAsync(500);
+    await vi.dynamicImportSettled();
+    expect(legacyShutdown).not.toHaveBeenCalled();
+    if (mode === 'live runner') {
+      expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+      expect(close).toHaveBeenCalledOnce();
+      expect(cancel).not.toHaveBeenCalled();
+      expect(state.inputStream.done).toHaveBeenCalledOnce();
+      expect(ctx.conversations.has('idle')).toBe(false);
+      return;
+    }
     expect(cancel).toHaveBeenCalledOnce();
     expect(isUpgradeAdmissionClosed()).toBe(false);
     expect(exit).not.toHaveBeenCalled();
@@ -243,6 +259,7 @@ it.skipIf(process.platform !== 'linux')('preserves idle CLI settings and the ope
     vi.clearAllTimers();
     vi.useRealTimers();
     exit.mockRestore();
+    legacyShutdown.mockRestore();
     launcher.mockRestore();
     configDir.mockRestore();
     process.argv[1] = savedEntrypoint;
