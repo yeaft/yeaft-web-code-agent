@@ -1068,22 +1068,26 @@ export const useCreationsStore = defineStore('creations', {
 
         checkpointResume();
 
-        // Re-read Agent-scoped Session metadata AFTER Step 1 (Project creation) so a Session deleted
-        // while Project RPCs were pending is verified before any workspace is created.
+        // Verify the selected existing Session against live Agent inventory AFTER Step 1 (Project creation)
+        // so a Session deleted via CLI or another client during Project RPCs never creates a workspace.
         if (sessionMode === 'existing') {
           if (!existingSessionId) {
             throw new Error('Selected session does not exist on this Agent');
           }
           existingSessionObj = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
-          if (!existingSessionObj && typeof chatStore?.sessionCrudRequest === 'function') {
+          if ((!existingSessionObj || didAttemptProject) && typeof chatStore?.sessionCrudRequest === 'function') {
             const listRes = await refreshNativeInventory();
             ensureSameStore();
-            const rows = Array.isArray(listRes?.sessions) ? listRes.sessions : [];
-            existingSessionObj = sessionsStore?.sessionById?.(existingSessionId, targetId)
-              || rows.find((s) => s?.id === existingSessionId)
-              || null;
-            if (!existingSessionObj) {
-              throw new Error('Selected session does not exist on this Agent');
+            if (Array.isArray(listRes?.sessions)) {
+              existingSessionObj = listRes.sessions.find((s) => s?.id === existingSessionId) || null;
+              if (!existingSessionObj) {
+                throw new Error('Selected session does not exist on this Agent');
+              }
+            } else if (!existingSessionObj) {
+              existingSessionObj = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
+              if (!existingSessionObj) {
+                throw new Error('Selected session does not exist on this Agent');
+              }
             }
           } else if (!existingSessionObj && !chatStore?.hasKnownYeaftSession?.(existingSessionId, targetId)) {
             throw new Error('Selected session does not exist on this Agent');
@@ -1256,11 +1260,13 @@ export const useCreationsStore = defineStore('creations', {
           : String(prompt || '');
 
         // Step 3: Resolve or create the linked Yeaft Session with strict ack validation.
+        let reusedSession = Boolean(sessionMode === 'existing' || targetSessionId);
         if (!Array.isArray(baselineSessionIds) || (!sessionAttempted && !baselineSessionIds.length)) {
           capturedBaselineSessions = idsOf(sessionRows());
         }
         if (!targetSessionId && sessionMode === 'new') {
           targetSessionId = created.sessionId || null;
+          if (targetSessionId) reusedSession = true;
           if (!targetSessionId && sessionAttempted) {
             const snapshot = typeof chatStore?.loadYeaftSessions === 'function'
               ? await chatStore.loadYeaftSessions(targetId) : await refreshNativeInventory();
@@ -1275,7 +1281,10 @@ export const useCreationsStore = defineStore('creations', {
               && (workspace ? normalizeWorkspacePath(s.workDir) === workspace
                 : sessionTitle && (s.displayName || s.name || s.title) === sessionTitle));
             if (matches.length > 1) throw new Error('Multiple Sessions match the previous creation attempt');
-            if (matches.length === 1) targetSessionId = matches[0].id;
+            if (matches.length === 1) {
+              targetSessionId = matches[0].id;
+              reusedSession = true;
+            }
           }
         }
         if (sessionMode === 'existing' && (!targetSessionId || targetSessionId === existingSessionId)) {
@@ -1346,16 +1355,17 @@ export const useCreationsStore = defineStore('creations', {
           }
         }
 
-        // Guard against linking a resumed Session created for an older workspace root after a concurrent rebind.
+        // Guard against linking a reused/recovered Session that was deleted or belongs to an older workspace root.
         if (targetSessionId && created?.rootDir) {
           let linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId) || null;
-          if (!linkedSessionObj && (sessionMode === 'existing' || resumeSessionId) && typeof chatStore?.sessionCrudRequest === 'function') {
+          if (!linkedSessionObj && reusedSession && typeof chatStore?.sessionCrudRequest === 'function') {
             const listRes = await refreshNativeInventory();
             ensureSameStore();
-            const rows = Array.isArray(listRes?.sessions) ? listRes.sessions : [];
-            linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId)
-              || rows.find((s) => s?.id === targetSessionId)
-              || null;
+            if (Array.isArray(listRes?.sessions)) {
+              linkedSessionObj = listRes.sessions.find((s) => s?.id === targetSessionId) || null;
+            } else {
+              linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId) || null;
+            }
             if (!linkedSessionObj) {
               throw new Error('Selected session metadata could not be verified on this Agent');
             }
