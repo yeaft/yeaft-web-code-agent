@@ -1303,10 +1303,10 @@ export default {
       const sourceDirsToSend = Array.isArray(liveDraft.pendingSourceDirs) ? liveDraft.pendingSourceDirs.slice() : [];
       const manualRootDirVal = String(liveDraft.rootDir || '').trim();
       const rootDirVal = igniteInheritedWorkDir.value || manualRootDirVal || '';
-      const buildIgniteEffectivePrompt = (confirmedFolders = null) => {
-        const sourceFolders = Array.isArray(confirmedFolders) && confirmedFolders.length > 0
+      const buildIgniteEffectivePrompt = (confirmedFolders = []) => {
+        const sourceFolders = Array.isArray(confirmedFolders)
           ? confirmedFolders.map((f) => f?.destRelPath || f?.folderName).filter(Boolean)
-          : sourceDirsToSend.map(igniteFolderBaseName);
+          : [];
         if (categoryVal === 'study') {
           return buildStudyCreationPrompt({
             title: titleText,
@@ -1320,9 +1320,7 @@ export default {
         return appendImportedSourcesToPrompt(promptText, { sourceFolders, locale: getLocale() });
       };
       const effectivePrompt = buildIgniteEffectivePrompt(
-        Array.isArray(liveDraft.resume?.importedFolders) && liveDraft.resume.importedFolders.length
-          ? liveDraft.resume.importedFolders
-          : null,
+        Array.isArray(liveDraft.resume?.importedFolders) ? liveDraft.resume.importedFolders : [],
       );
       const projectIdVal = (igniteProjectSelection.value && igniteProjectSelection.value !== '__new__')
         ? igniteProjectSelection.value

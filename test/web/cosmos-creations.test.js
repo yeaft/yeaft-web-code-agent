@@ -6660,6 +6660,8 @@ describe('Creation launchers in Classic and Cosmos', () => {
     const arg = submit.mock.calls[0][0];
     expect(arg.rootDir).toBe('/workspace/ignite-dir');
     expect(arg.sourceDirs).toEqual(['/data/papers']);
-    expect(arg.prompt).toContain('sources/papers/');
+    expect(arg.prompt).toBe('Build a distributed systems guide');
+    expect(typeof arg.promptBuilder).toBe('function');
+    expect(arg.promptBuilder([{ destRelPath: 'sources/papers-2' }])).toContain('sources/papers-2/');
   });
 });

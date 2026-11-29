@@ -267,19 +267,43 @@ function defaultIgniteDraft() {
   };
 }
 
+function collapsePathSegments(segments, allowRootPop = false) {
+  const out = [];
+  for (const seg of segments) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0) out.pop();
+      else if (allowRootPop) out.push('..');
+      continue;
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
 export function normalizeWorkspacePath(raw) {
   const path = String(raw ?? '').trim();
   if (!path) return '';
   const unc = /^\\\\[^\\/]/.test(path) || /^\/\/[^\\/]/.test(path);
   const drive = /^[A-Za-z]:[\\/]/.test(path);
   const normalized = (unc || drive ? path.replace(/\\/g, '/') : path).replace(/\/+/g, '/');
-  if (unc) return `/${normalized.replace(/\/+$/, '')}`;
-  if (drive) {
-    const withLowerDrive = normalized[0].toLowerCase() + normalized.slice(1);
-    // Keep a bare drive root absolute (c:/, not c:).
-    return withLowerDrive.length === 3 ? withLowerDrive : withLowerDrive.replace(/\/+$/, '');
+  if (unc) {
+    const parts = normalized.replace(/^\/+/, '').split('/');
+    const host = parts.shift() || '';
+    const share = parts.shift() || '';
+    const tail = collapsePathSegments(parts);
+    return `//${[host, share, ...tail].filter(Boolean).join('/')}`;
   }
-  return normalized.replace(/\/+$/, '') || '/';
+  if (drive) {
+    const prefix = `${normalized[0].toLowerCase()}:/`;
+    const tail = collapsePathSegments(normalized.slice(3).split('/'));
+    return tail.length ? `${prefix}${tail.join('/')}` : prefix;
+  }
+  if (normalized.startsWith('/')) {
+    const tail = collapsePathSegments(normalized.slice(1).split('/'));
+    return tail.length ? `/${tail.join('/')}` : '/';
+  }
+  return collapsePathSegments(normalized.split('/'), true).join('/') || '.';
 }
 
 function folderImportKey(folderIdentity) {
@@ -1139,36 +1163,51 @@ export const useCreationsStore = defineStore('creations', {
 
         checkpointResume();
 
-        // Validate existing Session and workspace root compatibility BEFORE copying folders or linking.
-        if (sessionMode === 'existing') {
-          const liveExistingSession = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
+        const currentBindingRev = created?.workspaceBindingRevision || created?.incarnation || created?.createdAt || '';
+        const verifyExistingSessionMatch = async () => {
+          if (sessionMode !== 'existing') return null;
+          let liveExistingSession = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
           const hasKnownSession = Boolean(
             liveExistingSession || chatStore?.hasKnownYeaftSession?.(existingSessionId, targetId),
           );
           if (!existingSessionId || !hasKnownSession) {
             throw new Error('Selected session does not exist on this Agent');
           }
+          if (!liveExistingSession && typeof chatStore?.loadYeaftSessions === 'function') {
+            await chatStore.loadYeaftSessions(targetId).catch(() => {});
+            ensureSameStore();
+            liveExistingSession = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
+          }
           const liveWorkDir = String(liveExistingSession?.workDir || '').trim();
           if (liveWorkDir && created?.rootDir
             && normalizeWorkspacePath(liveWorkDir) !== normalizeWorkspacePath(created.rootDir)) {
             throw new Error('Selected Session working directory does not match the committed Creation workspace');
           }
-        }
+          return liveExistingSession;
+        };
+
+        // Validate existing Session and workspace root compatibility BEFORE copying folders.
+        await verifyExistingSessionMatch();
 
         // Step 2.5: Copy any selected local reference folders into <rootDir>/sources/<folderName>/
         if (normalizedSourceDirs.length > 0 && created?.id) {
           for (const sourceDir of normalizedSourceDirs) {
-            if (completedSourceDirs.includes(sourceDir)) continue;
+            const cachedRec = completedFolderMap.get(sourceDir);
+            const bindingMatches = !currentBindingRev || !cachedRec?.bindingRev || cachedRec.bindingRev === currentBindingRev;
+            if (cachedRec && bindingMatches && completedSourceDirs.includes(sourceDir)) continue;
             const dirImportKey = stableSourceDirKey(attemptKey, sourceDir);
             const impRes = await this.importSourceFolder(targetId, created.id, sourceDir, { importKey: dirImportKey });
             ensureSameStore();
             if (!completedSourceDirs.includes(sourceDir)) completedSourceDirs.push(sourceDir);
             if (impRes?.imported) {
-              completedFolderMap.set(sourceDir, { ...impRes.imported, sourceDir });
+              completedFolderMap.set(sourceDir, { ...impRes.imported, sourceDir, bindingRev: currentBindingRev });
             }
             checkpointResume();
           }
         }
+
+        // Re-verify existing Session compatibility right before linking (in case workDir changed during copy).
+        await verifyExistingSessionMatch();
 
         const resolvedImportedFolders = confirmedImportedFolders();
         const finalPrompt = typeof promptBuilder === 'function'
@@ -1266,11 +1305,12 @@ export const useCreationsStore = defineStore('creations', {
           }
         }
 
-        // Step 5: Persist confirmed sessionId & appliedProjectId on the Creation.
+        // Step 5: Persist confirmed sessionId, appliedProjectId, and confirmed mission on the Creation.
         const isResumedOrDeduplicated = Boolean(trimmedResumeId || created?.deduplicated || createRes?.deduplicated);
         const updated = await this.updateCreation(targetId, created.id, {
           sessionId: targetSessionId,
           projectId: appliedProjectId,
+          ...(finalPrompt && finalPrompt !== String(prompt || '') ? { mission: finalPrompt } : {}),
           ...(isResumedOrDeduplicated && trimmedTitle && trimmedTitle !== created.title ? { title: trimmedTitle } : {}),
           ...(isResumedOrDeduplicated && kind && kind !== created.kind ? { kind } : {}),
           ...(isResumedOrDeduplicated && category && category !== created.category ? { category } : {}),

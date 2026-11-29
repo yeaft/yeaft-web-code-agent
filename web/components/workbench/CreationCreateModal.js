@@ -989,8 +989,11 @@ export default {
       unassignedResult.value = null;
     }, { flush: 'sync' });
 
-    Vue.watch(() => form.agentId, () => {
+    Vue.watch(() => form.agentId, (nextId, prevId) => {
       closeFolderPicker();
+      if (prevId && nextId !== prevId) {
+        form.rootDir = '';
+      }
       form.sourceDirs = [];
       submitting.value = false;
       resetResumeState();
@@ -1092,11 +1095,11 @@ export default {
       window.removeEventListener('workbench-message', handleFolderPickerMessage);
     });
 
-    const buildEffectivePrompt = (confirmedFolders = null) => {
+    const buildEffectivePrompt = (confirmedFolders = []) => {
       const trimmed = form.prompt.trim();
-      const sourceFolders = Array.isArray(confirmedFolders) && confirmedFolders.length > 0
+      const sourceFolders = Array.isArray(confirmedFolders)
         ? confirmedFolders.map((f) => f?.destRelPath || f?.folderName).filter(Boolean)
-        : form.sourceDirs.map(folderBaseName);
+        : [];
       if (form.category !== 'study') {
         return appendImportedSourcesToPrompt(trimmed, { sourceFolders, locale: getLocale() });
       }
@@ -1175,7 +1178,7 @@ export default {
       submitting.value = true;
       errorMessage.value = '';
       try {
-        const effectivePrompt = buildEffectivePrompt(state.importedFolders.length ? state.importedFolders : null);
+        const initialPrompt = buildEffectivePrompt(state.importedFolders);
         const result = await creationsStore.createWorkspaceCreation({
           agentId: state.agentId,
           title: form.title.trim(),
@@ -1186,7 +1189,7 @@ export default {
           sessionMode: form.sessionMode,
           existingSessionId: form.sessionMode === 'existing' ? form.existingSessionId : '',
           rootDir: effectiveRootDir.value,
-          prompt: effectivePrompt,
+          prompt: initialPrompt,
           promptBuilder: (confirmedFolders) => buildEffectivePrompt(confirmedFolders),
           rawFiles: form.files.slice(),
           sourceDirs: form.sourceDirs.slice(),
