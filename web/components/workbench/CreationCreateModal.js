@@ -15,10 +15,15 @@ import {
 } from '../../stores/creations.js';
 import {
   CREATION_CATEGORIES,
+  DEFAULT_STUDY_OPTIONS,
+  buildStudyCreationPrompt,
   defaultKindForCategory,
   inferCategoryFromKind,
 } from '../../utils/creation-categories.js';
+import { getLocale } from '../../utils/i18n.js';
 import NavigationIcon from '../NavigationIcon.js';
+import ModernSelect from '../ModernSelect.js';
+import FolderPickerDialog from '../FolderPickerDialog.js';
 
 export const CREATION_KINDS = Object.freeze([
   { id: 'book', labelKey: 'creation.kind.book', fallback: 'Book', swatchClass: 'is-book' },
@@ -47,7 +52,7 @@ function formatFileSize(bytes) {
 
 export default {
   name: 'CreationCreateModal',
-  components: { NavigationIcon },
+  components: { NavigationIcon, ModernSelect, FolderPickerDialog },
   props: {
     visible: { type: Boolean, default: true },
     initialAgentId: { type: String, default: '' },
@@ -112,11 +117,13 @@ export default {
                   maxlength="120"
                   autocomplete="off"
                   :disabled="submitting"
-                  :placeholder="tr('creation.create.titlePlaceholder', 'e.g. Q4 Product Launch Deck')"
+                  :placeholder="form.category === 'study'
+                    ? tr('creation.study.titlePlaceholder', 'e.g. Distributed Consensus Deep-Dive')
+                    : tr('creation.create.titlePlaceholder', 'e.g. Q4 Product Launch Deck')"
                 />
               </div>
 
-              <!-- Category (6-category registry) -->
+              <!-- Category (8-category registry) -->
               <div class="creation-create-field">
                 <span class="creation-create-label">{{ tr('creation.create.categoryLabel', 'Category') }}</span>
                 <div class="creation-create-category-grid" role="radiogroup" :aria-label="tr('creation.create.categoryLabel', 'Category')">
@@ -140,6 +147,26 @@ export default {
                 </div>
               </div>
 
+              <!-- Study Mode Capabilities -->
+              <div v-if="form.category === 'study'" class="creation-create-field creation-study-options-box">
+                <span class="creation-create-label">{{ tr('creation.study.optionsLabel', 'AI Study Material Capabilities') }}</span>
+                <div class="creation-study-chips" role="group" :aria-label="tr('creation.study.optionsLabel', 'AI Study Material Capabilities')">
+                  <button
+                    v-for="opt in studyOptionDefs"
+                    :key="opt.key"
+                    type="button"
+                    class="creation-study-chip"
+                    :class="{ active: form.studyOptions[opt.key] }"
+                    :aria-pressed="form.studyOptions[opt.key] ? 'true' : 'false'"
+                    :disabled="submitting"
+                    @click="form.studyOptions[opt.key] = !form.studyOptions[opt.key]"
+                  >
+                    <span class="creation-study-chip-check" aria-hidden="true">{{ form.studyOptions[opt.key] ? '✓' : '+' }}</span>
+                    <span>{{ tr(opt.labelKey, opt.fallback) }}</span>
+                  </button>
+                </div>
+              </div>
+
               <!-- Optional Initial Prompt & Source Files -->
               <div class="creation-create-field">
                 <label class="creation-create-label" for="creation-create-prompt">
@@ -151,7 +178,9 @@ export default {
                   class="creation-create-textarea creation-create-textarea-compact"
                   rows="2"
                   :disabled="submitting"
-                  :placeholder="tr('creation.create.promptPlaceholder', 'Describe what to draft, illustrate, or assemble...')"
+                  :placeholder="form.category === 'study'
+                    ? tr('creation.study.promptPlaceholder', 'Describe the topic, your background, or goals...')
+                    : tr('creation.create.promptPlaceholder', 'Describe what to draft, illustrate, or assemble...')"
                 ></textarea>
 
                 <div
@@ -228,27 +257,19 @@ export default {
                   <!-- Agent & Project Row -->
                   <div class="creation-create-row-2">
                     <div class="creation-create-field">
-                      <label class="creation-create-label" for="creation-create-agent">
+                      <label class="creation-create-label">
                         {{ tr('creation.create.agent', 'Agent') }}
                       </label>
-                      <select
+                      <ModernSelect
                         id="creation-create-agent"
                         v-model="form.agentId"
-                        class="creation-create-select"
+                        :options="agentSelectOptions"
                         :disabled="submitting || agentOptions.length === 0"
-                      >
-                        <option v-if="agentOptions.length === 0" value="">
-                          {{ tr('creation.create.noAgents', 'No agents available') }}
-                        </option>
-                        <option
-                          v-for="ag in agentOptions"
-                          :key="ag.id"
-                          :value="ag.id"
-                          :disabled="!ag.eligible"
-                        >
-                          {{ ag.label }}{{ !ag.online ? ' (' + tr('common.offline', 'offline') + ')' : (!ag.hasCreationCap ? ' (' + tr('creation.create.noCreationsCap', 'unsupported') + ')' : '') }}
-                        </option>
-                      </select>
+                        :placeholder="tr('creation.create.noAgents', 'No agents available')"
+                        :empty-text="tr('creation.create.noAgents', 'No agents available')"
+                        :aria-label="tr('creation.create.agent', 'Agent')"
+                        menu-class="creation-create-select-menu"
+                      />
                       <p v-if="!hasEligibleAgent" class="creation-create-hint is-warning" role="status">
                         {{ tr('creation.create.noEligibleAgent', 'No online Agent with Creations support is available.') }}
                       </p>
@@ -256,7 +277,7 @@ export default {
 
                     <div class="creation-create-field">
                       <div class="creation-create-label-row">
-                        <label class="creation-create-label" for="creation-create-project">
+                        <label class="creation-create-label" :for="form.creatingProject ? 'creation-create-project' : undefined">
                           {{ tr('creation.create.project', 'Project') }}
                         </label>
                         <button
@@ -280,22 +301,18 @@ export default {
                         :disabled="submitting"
                         :placeholder="tr('creation.create.newProjectPlaceholder', 'New project name')"
                       />
-                      <select
+                      <ModernSelect
                         v-else
                         id="creation-create-project"
                         v-model="form.projectId"
-                        class="creation-create-select"
+                        :options="projectSelectOptions"
+                        :searchable="projectSelectOptions.length > 6"
                         :disabled="submitting"
-                      >
-                        <option value="">{{ tr('creation.create.noProject', 'No Project') }}</option>
-                        <option
-                          v-for="proj in projectOptions"
-                          :key="proj.id"
-                          :value="proj.id"
-                        >
-                          {{ proj.name }}
-                        </option>
-                      </select>
+                        :placeholder="tr('creation.create.noProject', 'No Project')"
+                        :empty-text="tr('creation.create.noProject', 'No Project')"
+                        :aria-label="tr('creation.create.project', 'Project')"
+                        menu-class="creation-create-select-menu"
+                      />
                     </div>
                   </div>
 
@@ -332,23 +349,17 @@ export default {
                     </p>
 
                     <div v-if="form.sessionMode === 'existing'" class="creation-existing-session-wrap">
-                      <select
+                      <ModernSelect
+                        id="creation-create-session"
                         v-model="form.existingSessionId"
-                        class="creation-create-select"
-                        :aria-label="tr('creation.create.selectSession', 'Select existing Session')"
+                        :options="existingSessionSelectOptions"
+                        :searchable="existingSessionSelectOptions.length > 6"
                         :disabled="submitting || existingSessionOptions.length === 0"
-                      >
-                        <option v-if="existingSessionOptions.length === 0" value="">
-                          {{ tr('creation.create.noExistingSessions', 'No sessions on this Agent') }}
-                        </option>
-                        <option
-                          v-for="sess in existingSessionOptions"
-                          :key="sess.id"
-                          :value="sess.id"
-                        >
-                          {{ sess.label }}
-                        </option>
-                      </select>
+                        :placeholder="tr('creation.create.selectSession', 'Select existing Session')"
+                        :empty-text="tr('creation.create.noExistingSessions', 'No sessions on this Agent')"
+                        :aria-label="tr('creation.create.selectSession', 'Select existing Session')"
+                        menu-class="creation-create-select-menu"
+                      />
                     </div>
                   </div>
 
@@ -357,15 +368,29 @@ export default {
                     <label class="creation-create-label" for="creation-create-folder">
                       {{ tr('creation.create.folderLabel', 'Folder Path (optional)') }}
                     </label>
-                    <input
-                      id="creation-create-folder"
-                      v-model.trim="form.rootDir"
-                      type="text"
-                      class="creation-create-input creation-create-mono"
-                      autocomplete="off"
-                      :disabled="submitting || workspaceLockedForRetry"
-                      :placeholder="tr('creation.create.folderPlaceholder', 'Leave blank to auto-create inside Agent workspace')"
-                    />
+                    <div class="workdir-input-group creation-folder-input-group">
+                      <input
+                        id="creation-create-folder"
+                        v-model.trim="form.rootDir"
+                        type="text"
+                        class="creation-create-input creation-create-mono"
+                        autocomplete="off"
+                        :disabled="submitting || workspaceLockedForRetry"
+                        :placeholder="tr('creation.create.folderPlaceholder', 'Leave blank to auto-create inside Agent workspace')"
+                      />
+                      <button
+                        type="button"
+                        class="workdir-browse-btn creation-folder-browse-btn"
+                        :disabled="submitting || workspaceLockedForRetry || !canBrowseFolder"
+                        :title="tr('modal.newConv.browse', 'Browse folder')"
+                        :aria-label="tr('modal.newConv.browse', 'Browse folder')"
+                        @click="openFolderPicker"
+                      >
+                        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                          <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                        </svg>
+                      </button>
+                    </div>
                     <p v-if="workspaceCommitted" class="creation-create-hint">
                       {{ tr('creation.create.workspaceCommittedHint', 'Workspace folder and initial files are already saved; retry will finish linking Session and Project.') }}
                     </p>
@@ -406,6 +431,15 @@ export default {
             </footer>
           </form>
         </div>
+
+        <FolderPickerDialog
+          v-if="folderPickerOpen"
+          :state="folderPickerState"
+          @navigate="loadFolderPickerDir"
+          @edit-path="folderPickerEditPath"
+          @confirm="confirmFolderPicker"
+          @close="closeFolderPicker"
+        />
       </div>
     </Teleport>
   `,
@@ -446,6 +480,13 @@ export default {
 
     const initialCat = resolveInitialCategory();
 
+    const studyOptionDefs = [
+      { key: 'deepResearch', labelKey: 'creation.study.option.deepResearch', fallback: 'Deep research' },
+      { key: 'framework', labelKey: 'creation.study.option.framework', fallback: 'Framework & chapters' },
+      { key: 'examples', labelKey: 'creation.study.option.examples', fallback: 'Worked examples' },
+      { key: 'qa', labelKey: 'creation.study.option.qa', fallback: 'Practice Q&A' },
+    ];
+
     const form = Vue.reactive({
       agentId: props.initialAgentId || '',
       projectId: props.initialProjectId || '',
@@ -459,6 +500,7 @@ export default {
       rootDir: props.initialRootDir || '',
       prompt: props.initialPrompt || '',
       files: Array.isArray(props.initialFiles) ? [...props.initialFiles] : [],
+      studyOptions: { ...DEFAULT_STUDY_OPTIONS },
     });
 
     const selectCategory = (categoryId) => {
@@ -518,6 +560,180 @@ export default {
       creationSessionsForAgent(sessionsStore, form.agentId)
         .map(s => ({ id: s.id, label: s.name || s.title || s.id }))
     ));
+
+    const agentSelectOptions = Vue.computed(() => agentOptions.value.map((ag) => ({
+      value: ag.id,
+      label: ag.label,
+      disabled: !ag.eligible,
+      badge: !ag.online
+        ? tr('common.offline', 'offline')
+        : (!ag.hasCreationCap ? tr('creation.create.noCreationsCap', 'unsupported') : ''),
+    })));
+
+    const projectSelectOptions = Vue.computed(() => [
+      { value: '', label: tr('creation.create.noProject', 'No Project') },
+      ...projectOptions.value.map((proj) => ({ value: proj.id, label: proj.name })),
+    ]);
+
+    const existingSessionSelectOptions = Vue.computed(() => (
+      existingSessionOptions.value.map((sess) => ({ value: sess.id, label: sess.label }))
+    ));
+
+    // Shared Agent work-directory picker (same list_directory protocol as SessionCreateModal)
+    const folderPickerOpen = Vue.ref(false);
+    const folderPickerPath = Vue.ref('');
+    const folderPickerDraft = Vue.ref('');
+    const folderPickerEntries = Vue.ref([]);
+    const folderPickerLoading = Vue.ref(false);
+    const folderPickerLoaded = Vue.ref(false);
+    const folderPickerLoadedAgentId = Vue.ref(null);
+    const folderPickerError = Vue.ref('');
+    const folderPickerErrorDetail = Vue.ref('');
+    let folderPickerTimer = null;
+    let folderPickerRequestId = null;
+    let folderPickerRequestAgentId = null;
+    let folderPickerRequestSeq = 0;
+
+    const canBrowseFolder = Vue.computed(() => (
+      Boolean(form.agentId && selectedAgentOption.value?.online && typeof chatStore?.sendWsMessage === 'function')
+    ));
+
+    const canConfirmFolderPicker = () => Boolean(
+      folderPickerOpen.value
+      && folderPickerPath.value
+      && folderPickerLoaded.value
+      && !folderPickerLoading.value
+      && !folderPickerError.value
+      && folderPickerDraft.value === folderPickerPath.value
+      && folderPickerLoadedAgentId.value === form.agentId
+    );
+
+    const folderPickerState = Vue.computed(() => ({
+      path: folderPickerPath.value,
+      draft: folderPickerDraft.value,
+      entries: folderPickerEntries.value,
+      loading: folderPickerLoading.value,
+      error: folderPickerError.value,
+      errorDetail: folderPickerErrorDetail.value,
+      canConfirm: canConfirmFolderPicker(),
+    }));
+
+    const invalidateFolderPickerRequest = () => {
+      folderPickerRequestId = null;
+      folderPickerRequestAgentId = null;
+      if (folderPickerTimer) clearTimeout(folderPickerTimer);
+      folderPickerTimer = null;
+    };
+
+    const closeFolderPicker = () => {
+      folderPickerOpen.value = false;
+      invalidateFolderPickerRequest();
+    };
+
+    const failFolderPicker = (error, detail = '') => {
+      invalidateFolderPickerRequest();
+      folderPickerLoading.value = false;
+      folderPickerLoaded.value = false;
+      folderPickerError.value = error;
+      folderPickerErrorDetail.value = detail;
+    };
+
+    const requestFolderPickerDir = (dirPath, retry = false) => {
+      const agentId = form.agentId;
+      invalidateFolderPickerRequest();
+      if (!agentId || typeof chatStore?.sendWsMessage !== 'function') {
+        failFolderPicker('unavailable');
+        return;
+      }
+      const reqId = `creation-folder-picker-${Date.now()}-${++folderPickerRequestSeq}`;
+      folderPickerRequestId = reqId;
+      folderPickerRequestAgentId = agentId;
+      try {
+        const sent = chatStore.sendWsMessage({
+          type: 'list_directory',
+          conversationId: '_workdir_picker',
+          directoryPickerScope: 'agent',
+          requestId: reqId,
+          agentId,
+          dirPath,
+        });
+        if (sent === false) {
+          failFolderPicker('unavailable');
+          return;
+        }
+      } catch {
+        failFolderPicker('unavailable');
+        return;
+      }
+      folderPickerTimer = setTimeout(() => {
+        if (!folderPickerOpen.value || folderPickerRequestId !== reqId) return;
+        if (form.agentId !== agentId) {
+          failFolderPicker('unavailable');
+        } else if (retry) {
+          failFolderPicker('timeout');
+        } else {
+          requestFolderPickerDir(dirPath, true);
+        }
+      }, 5000);
+    };
+
+    const loadFolderPickerDir = (dirPath) => {
+      const normalized = /^[a-z]:$/i.test(String(dirPath || '')) ? `${dirPath}\\` : String(dirPath || '');
+      folderPickerPath.value = normalized;
+      folderPickerDraft.value = normalized;
+      folderPickerLoading.value = true;
+      folderPickerLoaded.value = false;
+      folderPickerLoadedAgentId.value = null;
+      folderPickerError.value = '';
+      folderPickerErrorDetail.value = '';
+      folderPickerEntries.value = [];
+      requestFolderPickerDir(normalized);
+    };
+
+    const openFolderPicker = () => {
+      if (!canBrowseFolder.value || submitting.value || workspaceLockedForRetry.value) return;
+      folderPickerOpen.value = true;
+      const agentRecord = (Array.isArray(chatStore.agents) ? chatStore.agents : []).find((a) => a.id === form.agentId);
+      const initialDir = form.rootDir.trim() || agentRecord?.workDir || '';
+      loadFolderPickerDir(initialDir);
+    };
+
+    const folderPickerEditPath = (path) => {
+      folderPickerDraft.value = path;
+    };
+
+    const confirmFolderPicker = () => {
+      if (!canConfirmFolderPicker()) return;
+      form.rootDir = folderPickerPath.value;
+      closeFolderPicker();
+    };
+
+    const handleFolderPickerMessage = (event) => {
+      const msg = event?.detail;
+      if (!msg || msg.type !== 'directory_listing' || msg.conversationId !== '_workdir_picker') return;
+      if (
+        !folderPickerOpen.value
+        || !folderPickerRequestId
+        || msg.requestId !== folderPickerRequestId
+        || form.agentId !== folderPickerRequestAgentId
+        || (msg.agentId != null && msg.agentId !== folderPickerRequestAgentId)
+      ) return;
+      if (msg.error || !Array.isArray(msg.entries) || typeof msg.dirPath !== 'string') {
+        failFolderPicker('loadFailed', typeof msg.error === 'string' ? msg.error : '');
+        return;
+      }
+      invalidateFolderPickerRequest();
+      folderPickerLoading.value = false;
+      folderPickerLoaded.value = true;
+      folderPickerLoadedAgentId.value = form.agentId;
+      folderPickerEntries.value = msg.entries
+        .filter((e) => e?.type === 'directory' && typeof e.name === 'string')
+        .sort((a, b) => a.name.localeCompare(b.name));
+      if (folderPickerDraft.value === folderPickerPath.value) {
+        folderPickerDraft.value = msg.dirPath;
+      }
+      folderPickerPath.value = msg.dirPath;
+    };
 
     const projectSelection = Vue.computed(() => form.creatingProject ? '__new__' : form.projectId);
     const newProjectName = Vue.computed(() => form.creatingProject ? form.newProjectName.trim() : '');
@@ -587,6 +803,8 @@ export default {
       form.rootDir = props.initialRootDir || '';
       form.prompt = props.initialPrompt || '';
       form.files = Array.isArray(props.initialFiles) ? [...props.initialFiles] : [];
+      form.studyOptions = { ...DEFAULT_STUDY_OPTIONS };
+      closeFolderPicker();
       folderExpanded.value = Boolean(props.initialRootDir);
       settingsExpanded.value = shouldAutoExpandSettings();
       errorMessage.value = '';
@@ -656,6 +874,7 @@ export default {
     }, { flush: 'sync' });
 
     Vue.watch(() => form.agentId, () => {
+      closeFolderPicker();
       submitting.value = false;
       resetResumeState();
       errorMessage.value = '';
@@ -722,6 +941,10 @@ export default {
 
     const requestClose = () => {
       if (submitting.value) return;
+      if (folderPickerOpen.value) {
+        closeFolderPicker();
+        return;
+      }
       resetResumeState();
       emit('close');
     };
@@ -732,6 +955,7 @@ export default {
 
     const handleKeydown = (event) => {
       if (!props.visible || event.defaultPrevented) return;
+      if (folderPickerOpen.value) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         requestClose();
@@ -740,18 +964,34 @@ export default {
 
     Vue.onMounted(() => {
       document.addEventListener('keydown', handleKeydown);
+      window.addEventListener('workbench-message', handleFolderPickerMessage);
     });
 
     Vue.onUnmounted(() => {
+      closeFolderPicker();
       resetResumeState();
       restoreFocus();
       document.removeEventListener('keydown', handleKeydown);
+      window.removeEventListener('workbench-message', handleFolderPickerMessage);
     });
+
+    const buildEffectivePrompt = () => {
+      const trimmed = form.prompt.trim();
+      if (form.category !== 'study') return trimmed;
+      return buildStudyCreationPrompt({
+        title: form.title.trim(),
+        userPrompt: trimmed,
+        fileNames: form.files.map((f) => f?.name).filter(Boolean),
+        options: form.studyOptions,
+        locale: getLocale(),
+      });
+    };
 
     const completeCreation = result => {
       submitting.value = false;
       resetResumeState();
       const creation = result?.creation || result || null;
+      const finalPrompt = typeof result?.prompt === 'string' ? result.prompt : buildEffectivePrompt();
       emit('created', {
         agentId: result?.agentId || form.agentId,
         creation,
@@ -759,7 +999,7 @@ export default {
         sessionId: result?.sessionId || creation?.sessionId || (form.sessionMode === 'existing' ? form.existingSessionId : ''),
         projectId: result?.projectId ?? creation?.projectId ?? null,
         rootDir: result?.rootDir || creation?.rootDir || form.rootDir.trim(),
-        prompt: form.prompt.trim(),
+        prompt: finalPrompt,
       });
       emit('close');
     };
@@ -810,6 +1050,7 @@ export default {
       submitting.value = true;
       errorMessage.value = '';
       try {
+        const effectivePrompt = buildEffectivePrompt();
         const result = await creationsStore.createWorkspaceCreation({
           agentId: state.agentId,
           title: form.title.trim(),
@@ -820,7 +1061,7 @@ export default {
           sessionMode: form.sessionMode,
           existingSessionId: form.sessionMode === 'existing' ? form.existingSessionId : '',
           rootDir: form.rootDir.trim(),
-          prompt: form.prompt.trim(),
+          prompt: effectivePrompt,
           rawFiles: form.files.slice(),
           celestial: props.celestial || null,
           attemptKey: state.attemptKey,
@@ -904,6 +1145,18 @@ export default {
       hasEligibleAgent,
       projectOptions,
       existingSessionOptions,
+      agentSelectOptions,
+      projectSelectOptions,
+      existingSessionSelectOptions,
+      studyOptionDefs,
+      canBrowseFolder,
+      folderPickerOpen,
+      folderPickerState,
+      openFolderPicker,
+      closeFolderPicker,
+      loadFolderPickerDir,
+      folderPickerEditPath,
+      confirmFolderPicker,
       canSubmit,
       tr,
       formatFileSize,

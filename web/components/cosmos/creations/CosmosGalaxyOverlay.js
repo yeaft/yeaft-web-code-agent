@@ -8,6 +8,12 @@ import { useChatStore } from '../../../stores/chat.js';
 import { useSessionsStore } from '../../../stores/sessions.js';
 import { getLocale, t } from '../../../utils/i18n.js';
 import { COSMOS_BOOKS_KEY } from '../../../cosmos/constants.js';
+import {
+  DEFAULT_STUDY_OPTIONS,
+  buildStudyCreationPrompt,
+  defaultKindForCategory,
+} from '../../../utils/creation-categories.js';
+import ModernSelect from '../../ModernSelect.js';
 
 const { creationSessionsForAgent, newCreationAttemptKey, useCreationsStore } = creationsStoreModule;
 
@@ -94,20 +100,24 @@ const KIND_FILTERS = [
 ];
 
 const IGNITE_KINDS = [
-  { id: 'book', labelKey: 'creation.kind.book', swatch: 'is-book' },
-  { id: 'deck', labelKey: 'creation.kind.deck', swatch: 'is-deck' },
-  { id: 'gallery', labelKey: 'creation.kind.gallery', swatch: 'is-gallery' },
-  { id: 'video', labelKey: 'creation.kind.video', swatch: 'is-video' },
+  { id: 'book', kind: 'book', category: 'book', labelKey: 'creation.kind.book', swatch: 'is-book' },
+  { id: 'deck', kind: 'deck', category: 'deck', labelKey: 'creation.kind.deck', swatch: 'is-deck' },
+  { id: 'gallery', kind: 'gallery', category: 'media', labelKey: 'creation.kind.gallery', swatch: 'is-gallery' },
+  { id: 'video', kind: 'video', category: 'media', labelKey: 'creation.kind.video', swatch: 'is-video' },
+  { id: 'design', kind: 'book', category: 'design', labelKey: 'creation.category.design', swatch: 'is-design' },
+  { id: 'study', kind: 'book', category: 'study', labelKey: 'creation.category.study', swatch: 'is-study' },
 ];
 
 const STARTER_EXAMPLES = [
-  { id: 'book', kind: 'book', labelKey: 'creation.galaxy.exampleBook', swatch: 'is-book' },
-  { id: 'deck', kind: 'deck', labelKey: 'creation.galaxy.exampleDeck', swatch: 'is-deck' },
-  { id: 'video', kind: 'video', labelKey: 'creation.galaxy.exampleVideo', swatch: 'is-video' },
+  { id: 'book', kind: 'book', category: 'book', labelKey: 'creation.galaxy.exampleBook', swatch: 'is-book' },
+  { id: 'deck', kind: 'deck', category: 'deck', labelKey: 'creation.galaxy.exampleDeck', swatch: 'is-deck' },
+  { id: 'video', kind: 'video', category: 'media', labelKey: 'creation.galaxy.exampleVideo', swatch: 'is-video' },
+  { id: 'study', kind: 'book', category: 'study', labelKey: 'creation.category.study', swatch: 'is-study' },
 ];
 
 export default {
   name: 'CosmosGalaxyOverlay',
+  components: { ModernSelect },
   props: {
     agents: {
       type: Array,
@@ -545,43 +555,34 @@ export default {
 
           <div class="creation-ignite-selectors">
             <!-- Agent Selector -->
-            <label v-if="agents.length" class="creation-ignite-selector-field">
+            <div v-if="agents.length" class="creation-ignite-selector-field">
               <span class="creation-ignite-selector-label">{{ $t('creation.galaxy.agentLabel') }}</span>
-              <select
-                class="creation-glass-select"
-                :value="creationsStore.selectedAgentId"
+              <ModernSelect
+                class="creation-glass-modern-select"
+                :model-value="creationsStore.selectedAgentId"
+                :options="igniteAgentOptions"
                 :disabled="creationsStore.igniteDraft.submitting"
-                @change="selectAgent($event.target.value)"
-              >
-                <option
-                  v-for="ag in agents"
-                  :key="ag.id"
-                  :value="ag.id"
-                >
-                  {{ formatAgentDisplayName(ag) }}{{ ag.online ? '' : ' (' + tOr('common.offline', 'Offline') + ')' }}
-                </option>
-              </select>
-            </label>
+                :aria-label="$t('creation.galaxy.agentLabel')"
+                :menu-min-width="170"
+                menu-class="creation-glass-select-menu"
+                @update:model-value="selectAgent"
+              />
+            </div>
 
             <!-- Project Selector -->
-            <label class="creation-ignite-selector-field">
+            <div class="creation-ignite-selector-field">
               <span class="creation-ignite-selector-label">{{ $t('creation.create.project') }}</span>
-              <select
+              <ModernSelect
+                class="creation-glass-modern-select"
                 v-model="igniteProjectSelection"
-                class="creation-glass-select"
+                :options="igniteProjectOptions"
+                :searchable="igniteProjectOptions.length > 6"
                 :disabled="!canMutateSelectedAgent || creationsStore.igniteDraft.submitting"
-              >
-                <option value="">{{ $t('creation.create.noProject') }}</option>
-                <option
-                  v-for="proj in availableProjects"
-                  :key="proj.id"
-                  :value="proj.id"
-                >
-                  {{ proj.name || proj.id }}
-                </option>
-                <option value="__new__">+ {{ $t('creation.create.newProject') }}</option>
-              </select>
-            </label>
+                :aria-label="$t('creation.create.project')"
+                :menu-min-width="180"
+                menu-class="creation-glass-select-menu"
+              />
+            </div>
 
             <input
               v-if="igniteProjectSelection === '__new__'"
@@ -593,35 +594,30 @@ export default {
             />
 
             <!-- Session Mode Selector -->
-            <label class="creation-ignite-selector-field">
+            <div class="creation-ignite-selector-field">
               <span class="creation-ignite-selector-label">{{ $t('creation.create.session') }}</span>
-              <select
+              <ModernSelect
+                class="creation-glass-modern-select"
                 v-model="igniteSessionMode"
-                class="creation-glass-select"
+                :options="igniteSessionModeOptions"
                 :disabled="!canMutateSelectedAgent || creationsStore.igniteDraft.submitting"
-              >
-                <option value="new">{{ $t('creation.create.sessionNew') }}</option>
-                <option value="existing" :disabled="agentSessions.length === 0">
-                  {{ $t('creation.create.sessionExisting') }}
-                </option>
-              </select>
-            </label>
+                :aria-label="$t('creation.create.session')"
+                :menu-min-width="150"
+                menu-class="creation-glass-select-menu"
+              />
+            </div>
 
-            <select
+            <ModernSelect
               v-if="igniteSessionMode === 'existing'"
+              class="creation-glass-modern-select is-session-picker"
               v-model="igniteExistingSessionId"
-              class="creation-glass-select is-session-picker"
+              :options="igniteExistingSessionOptions"
+              :searchable="igniteExistingSessionOptions.length > 6"
               :disabled="!canMutateSelectedAgent || creationsStore.igniteDraft.submitting || agentSessions.length === 0"
               :aria-label="$t('creation.create.selectSession')"
-            >
-              <option
-                v-for="sess in agentSessions"
-                :key="sess.id"
-                :value="sess.id"
-              >
-                {{ sess.title || sess.name || sess.id }}
-              </option>
-            </select>
+              :menu-min-width="200"
+              menu-class="creation-glass-select-menu"
+            />
           </div>
         </div>
 
@@ -632,8 +628,8 @@ export default {
               :key="k.id"
               type="button"
               class="creation-ignite-kind-btn"
-              :class="{ 'is-active': creationsStore.igniteDraft.kind === k.id }"
-              @click="creationsStore.igniteDraft.kind = k.id"
+              :class="{ 'is-active': activeIgniteKindId === k.id }"
+              @click="selectIgniteKind(k)"
             >
               <span class="creation-kind-swatch" :class="k.swatch"></span>
               <span>{{ $t(k.labelKey) }}</span>
@@ -900,8 +896,46 @@ export default {
       return String(num);
     }
 
+    const igniteAgentOptions = Vue.computed(() => (props.agents || []).map((ag) => ({
+      value: ag.id,
+      label: formatAgentDisplayName(ag),
+      badge: ag.online ? '' : tOr('common.offline', 'Offline'),
+    })));
+
+    const igniteProjectOptions = Vue.computed(() => [
+      { value: '', label: tOr('creation.create.noProject', 'No Project') },
+      ...availableProjects.value.map((proj) => ({ value: proj.id, label: proj.name || proj.id })),
+      { value: '__new__', label: `+ ${tOr('creation.create.newProject', 'New Project')}` },
+    ]);
+
+    const igniteSessionModeOptions = Vue.computed(() => [
+      { value: 'new', label: tOr('creation.create.sessionNew', 'New Session') },
+      {
+        value: 'existing',
+        label: tOr('creation.create.sessionExisting', 'Existing Session'),
+        disabled: agentSessions.value.length === 0,
+      },
+    ]);
+
+    const igniteExistingSessionOptions = Vue.computed(() => (
+      agentSessions.value.map((sess) => ({ value: sess.id, label: sess.title || sess.name || sess.id }))
+    ));
+
+    const activeIgniteKindId = Vue.computed(() => {
+      const cat = String(creationsStore.igniteDraft.category || '').trim();
+      if (cat === 'design' || cat === 'study') return cat;
+      return creationsStore.igniteDraft.kind || 'book';
+    });
+
+    function selectIgniteKind(entry) {
+      if (!entry) return;
+      creationsStore.igniteDraft.kind = entry.kind || defaultKindForCategory(entry.category);
+      creationsStore.igniteDraft.category = entry.category || '';
+    }
+
     function applyStarterExample(ex) {
       creationsStore.igniteDraft.kind = ex.kind;
+      creationsStore.igniteDraft.category = ex.category || '';
       creationsStore.igniteDraft.open = true;
       Vue.nextTick(() => {
         igniteInputRef.value?.focus?.();
@@ -969,8 +1003,18 @@ export default {
       const submittedCelestial = liveDraft.celestial;
       const titleText = submittedTitle.trim();
       const promptText = submittedPrompt.trim();
-      const kindVal = liveDraft.kind || 'book';
+      const categoryVal = String(liveDraft.category || '').trim() || undefined;
+      const kindVal = liveDraft.kind || (categoryVal ? defaultKindForCategory(categoryVal) : 'book');
       const celestialVal = submittedCelestial || undefined;
+      const effectivePrompt = categoryVal === 'study'
+        ? buildStudyCreationPrompt({
+            title: titleText,
+            userPrompt: promptText,
+            fileNames: filesToSend.map((f) => f?.name).filter(Boolean),
+            options: DEFAULT_STUDY_OPTIONS,
+            locale: getLocale(),
+          })
+        : promptText;
       const projectIdVal = (igniteProjectSelection.value && igniteProjectSelection.value !== '__new__')
         ? igniteProjectSelection.value
         : undefined;
@@ -1000,11 +1044,12 @@ export default {
               agentId: submitAgentId,
               title: resolvedTitle,
               kind: kindVal,
+              ...(categoryVal ? { category: categoryVal } : {}),
               projectId: projectIdVal,
               newProjectName: newProjectNameVal,
               sessionMode: sessionModeVal,
               existingSessionId: existingSessionIdVal,
-              prompt: promptText || undefined,
+              prompt: effectivePrompt || undefined,
               rawFiles: filesToSend,
               celestial: celestialVal,
               attemptKey: resumeState.attemptKey,
@@ -1019,7 +1064,8 @@ export default {
           : await creationsStore.createCreation(submitAgentId, {
               title: resolvedTitle,
               kind: kindVal,
-              prompt: promptText || undefined,
+              ...(categoryVal ? { category: categoryVal } : {}),
+              prompt: effectivePrompt || undefined,
               rawFiles: filesToSend,
               celestial: celestialVal,
               importKey: resumeState.attemptKey,
@@ -1058,7 +1104,9 @@ export default {
           || (snapshot && persistedTitle === created?.title)) {
           currentDraft.title = '';
         }
-        if ((snapshot ? currentDraft.prompt.trim() : currentDraft.prompt) === (snapshot?.prompt ?? submittedPrompt)) {
+        const currentPromptVal = snapshot ? currentDraft.prompt.trim() : currentDraft.prompt;
+        if (currentPromptVal === (snapshot?.prompt ?? submittedPrompt)
+          || (categoryVal === 'study' && currentPromptVal === promptText && snapshot?.prompt === effectivePrompt)) {
           currentDraft.prompt = '';
         }
         if (currentDraft.celestial === (snapshot ? snapshot.celestial : submittedCelestial)) {
@@ -1200,6 +1248,12 @@ export default {
       igniteNewProjectName,
       igniteSessionMode,
       igniteExistingSessionId,
+      igniteAgentOptions,
+      igniteProjectOptions,
+      igniteSessionModeOptions,
+      igniteExistingSessionOptions,
+      activeIgniteKindId,
+      selectIgniteKind,
       selectedAgent,
       availableProjects,
       agentSessions,
