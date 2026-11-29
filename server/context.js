@@ -69,7 +69,7 @@ function pruneAgentSettingsRequests(now = Date.now()) {
 }
 
 /** Register an owner-checked settings request before it is sent to the Agent. */
-export function registerAgentSettingsRequest({ agentId, operation, requestId, clientId, allowLegacyReply = false }) {
+export function registerAgentSettingsRequest({ agentId, operation, requestId, clientId, allowLegacyReply = false, details }) {
   if (!agentId || !operation || !requestId || !clientId) return false;
   const now = Date.now();
   pruneAgentSettingsRequests(now);
@@ -88,26 +88,33 @@ export function registerAgentSettingsRequest({ agentId, operation, requestId, cl
     requestId,
     clientId,
     allowLegacyReply,
+    details,
     expiresAt: now + AGENT_SETTINGS_REQUEST_TTL_MS,
   });
   return true;
 }
 
-/** Consume an exact response, or the sole explicitly legacy-compatible request. */
-export function consumeAgentSettingsRequest({ agentId, operation, requestId }) {
+/** Consume an exact response, or the sole explicitly legacy-compatible request.
+ * An upgrade handoff is progress, leaving one correlated terminal failure possible. */
+export function consumeAgentSettingsRequest({ agentId, operation, requestId, matches, upgradeHandoff = false }) {
   if (!agentId || !operation) return null;
   pruneAgentSettingsRequests();
   if (requestId) {
     const key = agentSettingsRequestKey(agentId, requestId);
     const pending = pendingAgentSettingsRequests.get(key);
-    if (!pending || pending.operation !== operation) return null;
-    pendingAgentSettingsRequests.delete(key);
+    if (!pending || pending.operation !== operation || (matches && !matches(pending))) return null;
+    if (upgradeHandoff && pending.details?.upgradeSocket) {
+      if (pending.handoffAcknowledged) return null;
+      pending.handoffAcknowledged = true;
+    } else {
+      pendingAgentSettingsRequests.delete(key);
+    }
     return pending;
   }
   let matchKey = null;
   let match = null;
   for (const [key, pending] of pendingAgentSettingsRequests) {
-    if (pending?.agentId !== agentId || pending?.operation !== operation || !pending.allowLegacyReply) continue;
+    if (pending?.agentId !== agentId || pending?.operation !== operation || !pending.allowLegacyReply || (matches && !matches(pending))) continue;
     if (match) return null;
     matchKey = key;
     match = pending;
@@ -131,11 +138,11 @@ export function clearAgentSettingsRequestsForClient(clientId) {
   }
 }
 
-export function takeAgentSettingsRequestsForAgent(agentId) {
+export function takeAgentSettingsRequestsForAgent(agentId, matches = () => true) {
   const removed = [];
   if (!agentId) return removed;
   for (const [key, pending] of pendingAgentSettingsRequests) {
-    if (pending?.agentId !== agentId) continue;
+    if (pending?.agentId !== agentId || !matches(pending)) continue;
     pendingAgentSettingsRequests.delete(key);
     removed.push(pending);
   }

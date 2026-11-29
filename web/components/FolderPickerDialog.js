@@ -6,6 +6,7 @@ import { childDirectory, directoryBreadcrumbs, parentDirectory } from '../utils/
 export default {
   name: 'FolderPickerDialog',
   props: { state: { type: Object, required: true } },
+  setup() { return { planetTheme: Vue.inject('cosmosSettingsPlanet', null) }; },
   emits: ['navigate', 'edit-path', 'confirm', 'close'],
   computed: {
     breadcrumbs() { return directoryBreadcrumbs(this.state.path); },
@@ -67,7 +68,7 @@ export default {
   },
   template: `
     <Teleport to="body">
-      <div class="folder-picker-overlay workdir-picker" @click.self="$emit('close')" @keydown="onKeydown">
+      <div class="folder-picker-overlay workdir-picker" :class="{ 'cosmos-settings-surface': planetTheme }" :data-planet-theme="planetTheme" @click.self="$emit('close')" @keydown="onKeydown">
         <div class="folder-picker-dialog" ref="dialog" role="dialog" aria-modal="true" :aria-label="$t('modal.folderPicker.title')">
           <header class="folder-picker-header">
             <h3>{{ $t('modal.folderPicker.title') }}</h3>

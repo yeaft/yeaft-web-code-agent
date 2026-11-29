@@ -1,7 +1,7 @@
 // Conversation lifecycle helpers
 
 import { startProcessingWatchdog, stopProcessingWatchdog } from './watchdog.js';
-import { setSessionLoading, saveOpenSessions } from './session.js';
+import { sendCliConversationStart, setSessionLoading, saveOpenSessions } from './session.js';
 import { markAllToolsCompleted } from './handlers/conversationHandler.js';
 import { t } from '../../utils/i18n.js';
 import { EXPERT_ROLES, buildClientExpertMessage } from '../../utils/expert-roles.js';
@@ -68,7 +68,6 @@ export function createConversation(store, workDir, agentId = null, disallowedToo
     });
     return;
   }
-  setSessionLoading(store, true, t('chat.session.creating'));
   const msg = {
     type: 'create_conversation',
     agentId: targetAgent,
@@ -83,7 +82,7 @@ export function createConversation(store, workDir, agentId = null, disallowedToo
   if (options && options.providerOptions && typeof options.providerOptions === 'object') {
     msg.providerOptions = options.providerOptions;
   }
-  store.sendWsMessage(msg);
+  sendCliConversationStart(store, msg, t('chat.session.creating'));
 }
 
 export function resumeConversation(store, claudeSessionId, workDir, agentId = null, disallowedToolsOrOptions = null, maybeOptions = null) {
@@ -122,7 +121,6 @@ export function resumeConversation(store, claudeSessionId, workDir, agentId = nu
   ));
   if (hiddenRow && store.restoreCatalogSession(hiddenRow) !== true) return;
 
-  setSessionLoading(store, true, t('chat.session.loadingHistory'));
   const msg = {
     type: 'resume_conversation',
     agentId: targetAgent,
@@ -139,7 +137,7 @@ export function resumeConversation(store, claudeSessionId, workDir, agentId = nu
   if (options.providerOptions && typeof options.providerOptions === 'object') {
     msg.providerOptions = options.providerOptions;
   }
-  store.sendWsMessage(msg);
+  sendCliConversationStart(store, msg, t('chat.session.loadingHistory'));
 }
 
 export function selectConversation(store, conversationId, agentId, { refresh = false } = {}) {

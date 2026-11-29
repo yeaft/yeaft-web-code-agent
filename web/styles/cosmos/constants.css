@@ -281,8 +281,7 @@
 }
 
 /* Ensure real Yeaft Settings/Create modals render above the Cosmos stage */
-.cosmos-page .settings-overlay,
-.cosmos-page .agent-settings-overlay,
+.cosmos-page .settings-overlay:not(.sp-qr-overlay),
 .cosmos-page .modal-overlay {
   z-index: 80;
 }

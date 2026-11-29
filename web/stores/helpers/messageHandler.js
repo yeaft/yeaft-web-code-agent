@@ -14,7 +14,7 @@ import { useCosmicWebStore } from '../cosmicWeb.js';
 import { decodeKey } from '../../utils/encryption.js';
 import { t } from '../../utils/i18n.js';
 import { stopProcessingWatchdog, startLegacyWatchdog } from './watchdog.js';
-import { clearSessionLoading } from './session.js';
+import { clearSessionLoading, handleCliConversationStartRejection } from './session.js';
 import { syncConnectionNotice } from './websocket.js';
 import { applyDebugRawRequestDelta } from '../../components/yeaft-debug-helpers.js';
 import { readLastViewedYeaftSession } from './yeaft-session-identity.js';
@@ -411,6 +411,7 @@ export function handleMessage(store, msg) {
       break;
 
     case 'auth_result':
+      store.idleAgentUpgradeSupported = msg.success === true && msg.idleAgentUpgradeProtocol === 1;
       store.yeaftSessionDeleteTurnSupported = msg.success === true && msg.yeaftSessionDeleteTurn === true;
       if (msg.success) {
         store.authenticated = true;
@@ -549,6 +550,10 @@ export function handleMessage(store, msg) {
       if (LEGACY_PRODUCT_SURFACES_ENABLED && store.workCenterOpen && store.workCenterAgentId) {
         store.listWorkItems(store.workCenterAgentId).catch(() => {});
       }
+      break;
+
+    case 'conversation_start_rejected':
+      handleCliConversationStartRejection(store, msg);
       break;
 
     case 'conversation_created':
@@ -1268,7 +1273,7 @@ export function handleMessage(store, msg) {
             store.recordAgentUpgradeBatchResult?.(msg.agentId, { status: 'failed', error: msg.error || null, reason: msg.reason || null, version: msg.version || null }, current.batchId);
           }
           store.finishAgentOperation?.(msg.agentId, 'upgrade', msg.error || null);
-        } else store.agentOperations = { ...store.agentOperations, [msg.agentId]: { ...(store.agentOperations[msg.agentId] || {}), upgrade: { ...current, acknowledged: true } } };
+        } else store.agentOperations = { ...store.agentOperations, [msg.agentId]: { ...(store.agentOperations[msg.agentId] || {}), upgrade: { ...current, acknowledged: true, targetVersion: msg.version || null } } };
       }
       window.dispatchEvent(new CustomEvent('agent-upgrade-ack', { detail: { agentId: msg.agentId, requestId: msg.requestId, batchId: current.batchId || null, success: msg.success, error: msg.error, alreadyLatest: msg.alreadyLatest, version: msg.version, reason: msg.reason, currentNode: msg.currentNode, requiredNode: msg.requiredNode, requiredCapability: msg.requiredCapability } }));
       break;

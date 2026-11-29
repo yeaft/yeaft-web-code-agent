@@ -21,7 +21,7 @@ import { loadNodePty } from './terminal.js';
 import { connect } from './connection.js';
 import { loadMcpServers } from './mcp.js';
 import {
-  getAgentUpgradeCapability,
+  getAgentUpgradeCapability, IDLE_REMOTE_UPGRADE_CAPABILITY, supportsIdleRemoteUpgrade,
 } from './upgrade-command.js';
 import { loadConfig as loadYeaftConfig } from './yeaft/config.js';
 import { initYeaftDir } from './yeaft/init.js';
@@ -178,7 +178,8 @@ async function detectCapabilities() {
   // flip `agent.encryptOutbound = false`, stopping outbound encryption
   // to this peer. Old servers ignore the unknown capability token.
   const capabilities = ['scheduled_tasks', 'scheduled_task_month_days', 'background_tasks', 'file_editor', 'ping_session', 'plaintext-ok', 'workbench_session_routes', 'workbench_request_correlation', 'workbench_terminal_cleanup_fence', 'workbench_file_content_chunks', 'workbench_video_stream', 'session_history_search', 'session_discovery', 'session_shared_knowledge', 'session_auto_route', 'session_history_outline', 'session_history_window_prefetch', 'session_fork_from_turn', 'session_fork_while_running', 'session_merge', 'session_delete_turn', 'session_turn_retry', 'session_scenes', 'file_reference_resolution', 'response_image_preview', 'yeaft_plugins', 'yeaft_managed_skills', 'settings_request_correlation', 'cosmic_web_briefing', 'cosmic_web_research', 'cosmic_web_follow_up', 'cosmic_web_radar', 'cosmic_web_cancel'];
-  capabilities.push('creations', 'session_attachment_refs', getAgentUpgradeCapability());
+  capabilities.push('creations', 'session_attachment_refs', 'conversation_start_correlation', getAgentUpgradeCapability());
+  if (supportsIdleRemoteUpgrade()) capabilities.push(IDLE_REMOTE_UPGRADE_CAPABILITY);
   if (supportsCreationWorkbenchFiles()) capabilities.push('creation_workbench_files', 'creation_import_source_folder');
   // Scenes added after 'session_scenes' shipped are advertised one by one.
   capabilities.push(...Object.values(SESSION_SCENE_CAPABILITIES));

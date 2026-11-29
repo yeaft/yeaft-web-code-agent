@@ -12,6 +12,8 @@ import {
   CONTAINER_AGENT_CAPABILITY,
   CONTAINER_IMAGE_UPGRADE_REASON,
   isContainerAgentRuntime,
+  supportsIdleRemoteUpgrade,
+  IDLE_REMOTE_UPGRADE_CAPABILITY,
   createWindowsUpgradeRun,
   launchWindowsUpgradeScript,
   prepareWindowsUpgradeRunner,
@@ -19,7 +21,9 @@ import {
   resolveWindowsNpmCliPath,
   resolveWindowsPm2CliPath,
 } from '../upgrade-command.js';
+import { hasActiveNativeWork } from '../yeaft/web-bridge.js';
 import { sendToServer } from './buffer.js';
+import { reserveUpgradeAdmission, isUpgradeAdmissionClosed } from './upgrade-admission.js';
 import { stopAgentHeartbeat } from './heartbeat.js';
 import { createUnixUpgradeRun, getUnixUpgradeLockPath, launchUnixUpgrade, shellQuote } from '../unix-upgrade.js';
 
@@ -63,36 +67,57 @@ export function isUpgradeAvailable(currentVersion, latestVersion) {
   return cmpTuple(latest, current) > 0;
 }
 
-// Shared cleanup logic for restart/upgrade
+function closeAgentRuntime() {
+  for (const [, term] of ctx.terminals) {
+    if (term.pty) { try { term.pty.kill(); } catch {} }
+    if (term.timer) clearTimeout(term.timer);
+  }
+  ctx.terminals.clear();
+  for (const [, state] of ctx.conversations) {
+    if (state.abortController) state.abortController.abort();
+    if (state.inputStream) state.inputStream.done();
+  }
+  ctx.conversations.clear();
+}
+
+function exitAgentProcess(exitCode) {
+  stopAgentHeartbeat();
+  if (ctx.ws) {
+    ctx.ws.removeAllListeners('close');
+    ctx.ws.close();
+  }
+  clearTimeout(ctx.reconnectTimer);
+  console.log(`[Agent] Cleanup done, exiting with code ${exitCode}...`);
+  process.exit(exitCode);
+}
+
+// Classic restart/upgrade retains bounded cleanup of the legacy Work Center.
 function cleanupAndExit(exitCode, { maxCleanupMs = null } = {}) {
   setTimeout(async () => {
-    // The updater waits for this process. Do not let an unbounded async cleanup
-    // outlive the handoff and strand an on-failure service after exit(0).
-    if (maxCleanupMs) setTimeout(() => process.exit(exitCode), maxCleanupMs).unref();
-    for (const [, term] of ctx.terminals) {
-      if (term.pty) { try { term.pty.kill(); } catch {} }
-      if (term.timer) clearTimeout(term.timer);
-    }
-    ctx.terminals.clear();
-    for (const [, state] of ctx.conversations) {
-      if (state.abortController) state.abortController.abort();
-      if (state.inputStream) state.inputStream.done();
-    }
-    ctx.conversations.clear();
+    const watchdog = maxCleanupMs ? setTimeout(() => process.exit(exitCode), maxCleanupMs) : null;
+    watchdog?.unref();
+    closeAgentRuntime();
     try {
       const { shutdownWorkCenter } = await import('../yeaft/work-center/bridge.js');
       await shutdownWorkCenter();
     } catch (err) {
       console.warn(`[Agent] Work Center shutdown failed: ${err?.message || err}`);
+    } finally {
+      clearTimeout(watchdog);
     }
-    stopAgentHeartbeat();
-    if (ctx.ws) {
-      ctx.ws.removeAllListeners('close');
-      ctx.ws.close();
-    }
-    clearTimeout(ctx.reconnectTimer);
-    console.log(`[Agent] Cleanup done, exiting with code ${exitCode}...`);
-    process.exit(exitCode);
+    exitAgentProcess(exitCode);
+  }, 500);
+}
+
+// Guarded upgrade admits no new work and the Work Center is retired in this
+// path. Nothing may tear down session state while the handoff can still abort.
+function completeGuardedUpgrade(handoff, onAborted) {
+  setTimeout(() => {
+    try { handoff.assertReady(); }
+    catch (error) { void onAborted(error); return; }
+    // Once the last check passes, tear down and exit without an async gap.
+    closeAgentRuntime();
+    exitAgentProcess(0);
   }, 500);
 }
 
@@ -182,13 +207,34 @@ function compareCmp(cur, cmp) {
   }
 }
 
+class AgentBusyError extends Error {}
+
+function hasActiveWork() {
+  if (ctx.terminals.size || ctx.browserRuntime?.sessions?.size || ctx.creationBridge?.hasActiveWork?.()) return true;
+  for (const state of ctx.conversations.values()) {
+    if (state.turnActive) return true;
+  }
+  return hasActiveNativeWork();
+}
+
+const activeWorkError = () => new AgentBusyError('Agent has active work. Try again when it is idle.');
+
+let upgradesInFlight = 0;
+
 export async function handleUpgradeAgent(correlation = {}) {
-  const sendUpgradeAck = (payload) => sendToServer({
-    type: 'upgrade_agent_ack',
-    ...payload,
-    requestId: correlation.requestId,
-    clientId: correlation.clientId,
-  });
+  const guarded = correlation.requireIdle === true;
+  const origin = correlation.socket || ctx.ws;
+  const isOriginCurrent = () => ctx.ws === origin && origin?.readyState === 1;
+  const sendUpgradeAck = (payload, options) => {
+    if (guarded && !isOriginCurrent()) return 'dropped';
+    return sendToServer({
+      type: 'upgrade_agent_ack',
+      ...payload,
+      requestId: correlation.requestId,
+      clientId: correlation.clientId,
+    }, guarded ? { isCurrent: () => isOriginCurrent() && (options?.isCurrent?.() ?? true) } : options);
+  };
+  if (guarded && !isOriginCurrent()) return;
   if (isContainerAgentRuntime() || ctx.agentCapabilities?.includes(CONTAINER_AGENT_CAPABILITY)) {
     const version = ctx.agentVersion || null;
     const error = buildContainerImageUpgradeMessage(version);
@@ -202,8 +248,28 @@ export async function handleUpgradeAgent(correlation = {}) {
     return;
   }
 
-  console.log('[Agent] Upgrade requested, checking for updates...');
+  if (guarded && !supportsIdleRemoteUpgrade(platform())) {
+    await sendUpgradeAck({ success: false, reason: 'idle_upgrade_unsupported',
+      requiredCapability: IDLE_REMOTE_UPGRADE_CAPABILITY,
+      error: 'Guarded remote upgrade requires a Linux systemd Agent.' });
+    return;
+  }
+  if ((guarded && upgradesInFlight) || isUpgradeAdmissionClosed()) {
+    await sendUpgradeAck({ success: false, reason: 'agent_busy', error: 'Agent is already checking for or applying an upgrade.' });
+    return;
+  }
+  let releaseAdmission;
+  const beforeAuthorize = guarded ? () => {
+    // The runner already owns the installation lock. Keep admission closed
+    // through ACK, authorization and shutdown (or until handoff fails).
+    releaseAdmission = reserveUpgradeAdmission(() => upgradesInFlight !== 1 || hasActiveWork());
+    if (!releaseAdmission) throw activeWorkError();
+  } : undefined;
+  upgradesInFlight += 1;
+  let shuttingDown = false;
   try {
+    if (guarded && hasActiveWork()) throw activeWorkError();
+    console.log('[Agent] Upgrade requested, checking for updates...');
     const pkgName = ctx.pkgName || '@yeaft/webchat-agent';
     // Force an online refresh from the company-approved Yeaft registry instead
     // of inheriting a blocked or stale registry from the user's npm config.
@@ -264,19 +330,22 @@ export async function handleUpgradeAgent(correlation = {}) {
       });
     });
 
+    if (guarded && !isOriginCurrent()) return;
     const isWindows = platform() === 'win32';
     const instanceId = resolveInstanceId();
 
+    let handoff;
     if (isWindows) {
       await spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck);
     } else {
-      await spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck);
+      handoff = await spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck,
+        beforeAuthorize, guarded ? isOriginCurrent : null);
     }
 
     // On Windows the detached runner removes the PM2 app only after this
     // process exits. Unix keeps the existing pre-exit service-manager behavior.
     const isPm2 = !!process.env.pm_id;
-    if (!isWindows && isPm2) {
+    if (!guarded && !isWindows && isPm2) {
       try {
         execFileSync(pm2Path, ['delete', getPm2AppName(instanceId)], { stdio: 'pipe', env: safeEnv, ...shellOpt });
         console.log('[Agent] PM2 app deleted to prevent auto-restart during upgrade');
@@ -285,15 +354,35 @@ export async function handleUpgradeAgent(correlation = {}) {
       }
     }
 
-    // 清理并退出，让升级脚本接管
-    cleanupAndExit(0, { maxCleanupMs: 20_000 });
+    if (guarded) {
+      completeGuardedUpgrade(handoff, async error => {
+        try { await handoff.cancel(); }
+        catch (cancelError) { console.warn('[Agent] Failed to cancel upgrade runner:', cancelError.message); }
+        finally { releaseAdmission?.(); upgradesInFlight -= 1; }
+        try { await sendUpgradeAck({ success: false, error: error.message }); }
+        catch (ackError) { console.warn('[Agent] Failed to report cancelled upgrade:', ackError.message); }
+      });
+    } else {
+      cleanupAndExit(0, { maxCleanupMs: 20_000 });
+    }
+    shuttingDown = true;
   } catch (e) {
-    console.error('[Agent] Upgrade failed:', e.message);
-    await sendUpgradeAck({ success: false, error: e.message });
+    releaseAdmission?.();
+    if (e instanceof AgentBusyError) {
+      await sendUpgradeAck({ success: false, reason: 'agent_busy', error: e.message });
+    } else {
+      console.error('[Agent] Upgrade failed:', e.message);
+      await sendUpgradeAck({ success: false, error: e.message });
+    }
+  } finally {
+    if (!shuttingDown) {
+      releaseAdmission?.();
+      upgradesInFlight -= 1;
+    }
   }
 }
 
-async function spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId = DEFAULT_INSTANCE_ID, sendUpgradeAck = (payload) => sendToServer({ type: 'upgrade_agent_ack', ...payload })) {
+async function spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck) {
   const configDir = getConfigDir(instanceId);
   const upgradeDir = join(configDir, 'upgrade-runtime');
   const logDir = join(configDir, 'logs');
@@ -582,7 +671,20 @@ export function buildUnixUpgradeScript({
   return shLines.join('\n');
 }
 
-async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId = DEFAULT_INSTANCE_ID, sendUpgradeAck = (payload) => sendToServer({ type: 'upgrade_agent_ack', ...payload })) {
+async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize, isOriginCurrent) {
+  if (isOriginCurrent) {
+    // A user shell can inherit INVOCATION_ID. Only stop a service that owns this process.
+    const managerEnv = {
+      ...safeEnv,
+      XDG_RUNTIME_DIR: safeEnv.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`,
+      DBUS_SESSION_BUS_ADDRESS: safeEnv.DBUS_SESSION_BUS_ADDRESS || `unix:path=/run/user/${process.getuid()}/bus`,
+    };
+    const mainPid = await new Promise(resolve => {
+      execFile('systemctl', ['--user', 'show', getServiceName(instanceId), '--property=MainPID', '--value'],
+        { env: managerEnv, timeout: 5000 }, (error, stdout) => resolve(error ? 0 : Number(stdout.trim())));
+    });
+    if (mainPid !== process.pid) throw new Error('Current Agent is not the selected systemd user service; use its original installation method.');
+  }
   const configDir = getConfigDir(instanceId);
   // Create logs/ too: the generated script's `exec > "$LOGFILE" 2>&1` aborts
   // the whole upgrade silently if that directory is missing.
@@ -614,14 +716,17 @@ async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, late
   });
 
   writeFileSync(run.scriptPath, script, { mode: 0o700 });
-  await launchUnixUpgrade({
+  const handoff = await launchUnixUpgrade({
     run,
     instanceId,
     isSystemd,
     env: safeEnv,
     serviceRunnerPath: fileURLToPath(new URL('../yeaft/systemd-service-runner.js', import.meta.url)),
     sendUpgradeAck,
+    beforeAuthorize,
+    isOriginCurrent,
     version: latestVersion,
   });
   console.log(`[Agent] Upgrade runner ready outside service cgroup: ${run.scriptPath}`);
+  return handoff;
 }

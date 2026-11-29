@@ -945,6 +945,9 @@ export default {
 
   // Chat - Session lifecycle
   'chat.session.creating': 'Creating conversation...',
+  'chat.session.upgradeBusy': 'The Agent is handing off an upgrade. Try again after it reconnects.',
+  'chat.session.agentUnavailable': 'The Agent is unavailable. Try again after it reconnects.',
+  'chat.session.startRejected': 'Could not open the conversation. Please try again.',
   'chat.session.loadingHistory': 'Loading conversation history...',
   'yeaft.historyLoad.error': 'Conversation history could not be loaded. Your messages are still stored on the Agent.',
   'yeaft.historyLoad.tooLarge': 'This part of the conversation is too large to load. It is still stored on the Agent.',

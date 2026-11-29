@@ -25,6 +25,7 @@ import {
 import { sendToServer, flushMessageBuffer } from './buffer.js';
 import { sendAgentMetricsSnapshot } from '../metrics.js';
 import { handleRestartAgent, handleUpgradeAgent } from './upgrade.js';
+import { dispatchUpgradeGuardedWork, UPGRADE_ADMISSION_CODE, UPGRADE_ADMISSION_ERROR } from './upgrade-admission.js';
 import { loadMcpServers, updateMcpConfig } from '../mcp.js';
 import { getLlmConfig, updateLlmConfig, getYeaftSettings, updateYeaftSettings, getPluginConfig, updatePluginConfig, getTelemetrySettings, updateTelemetrySettings, getSearchSettings, updateSearchSettings, fetchTavilyUsage } from '../yeaft/config-api.js';
 import { loadConfig } from '../yeaft/config.js';
@@ -99,7 +100,23 @@ export function applyRegisteredTransport(msg) {
   }
 }
 
-export async function handleMessage(msg) {
+function rejectCliWork({ conversationId }, { completeTurn = false } = {}) {
+  sendToServer({ type: 'error', conversationId, message: UPGRADE_ADMISSION_ERROR });
+  if (completeTurn) sendToServer({ type: 'turn_completed', conversationId, admissionRejected: true });
+}
+
+function rejectCliConversationStart(msg, socket) {
+  if (!msg.requestId) return rejectCliWork(msg);
+  return sendToServer({
+    type: 'conversation_start_rejected',
+    operation: msg.type,
+    conversationId: msg.conversationId,
+    requestId: msg.requestId,
+    code: UPGRADE_ADMISSION_CODE,
+  }, { isCurrent: () => ctx.ws === socket });
+}
+
+export async function handleMessage(msg, { socket = ctx.ws } = {}) {
   // Old Servers can still send WorkItem-scoped Workbench commands. Allow
   // terminal_close to release a previously owned PTY; it cannot start work.
   if (msg.type !== 'terminal_close' && (msg.workbenchRoute?.runtimeProvider === 'work-center'
@@ -180,7 +197,7 @@ export async function handleMessage(msg) {
       break;
 
     case 'create_conversation':
-      await createConversation(msg);
+      await dispatchUpgradeGuardedWork(() => createConversation(msg), () => rejectCliConversationStart(msg, socket));
       break;
 
     case 'request_slash_commands':
@@ -188,7 +205,7 @@ export async function handleMessage(msg) {
       break;
 
     case 'resume_conversation':
-      await resumeConversation(msg);
+      await dispatchUpgradeGuardedWork(() => resumeConversation(msg), () => rejectCliConversationStart(msg, socket));
       break;
 
     case 'delete_conversation':
@@ -216,15 +233,17 @@ export async function handleMessage(msg) {
       break;
 
     case 'transfer_files':
-      await handleTransferFiles(msg);
+      await dispatchUpgradeGuardedWork(() => handleTransferFiles(msg), () => rejectCliWork(msg, { completeTurn: true }));
       break;
 
     case 'execute':
-      await handleUserInput(msg);
+      await dispatchUpgradeGuardedWork(() => handleUserInput(msg), () => rejectCliWork(msg, { completeTurn: true }));
       break;
 
     case 'btw_question':
-      await handleBtwQuestion(msg);
+      await dispatchUpgradeGuardedWork(() => handleBtwQuestion(msg), () => sendToServer({
+        type: 'btw_error', conversationId: msg.conversationId, error: UPGRADE_ADMISSION_ERROR,
+      }));
       break;
 
     case 'cancel_execution':
@@ -382,6 +401,10 @@ export async function handleMessage(msg) {
       });
       break;
     }
+
+    case 'upgrade_agent_idle':
+      await handleUpgradeAgent({ requestId: msg.requestId, clientId: msg.clientId, requireIdle: true, socket });
+      break;
 
     case 'upgrade_agent':
       await handleUpgradeAgent({ requestId: msg.requestId, clientId: msg.clientId });
@@ -855,10 +878,11 @@ export async function handleMessage(msg) {
       const originWs = ctx.ws;
       const isCurrent = () => !!originWs && ctx.ws === originWs && originWs.readyState === 1;
       if (!isCurrent()) break;
-      void handleCosmicWebAiRequest(msg, {
+      await dispatchUpgradeGuardedWork(() => handleCosmicWebAiRequest(msg, {
         yeaftDir: ctx.CONFIG?.yeaftDir,
         sendToServer: reply => isCurrent() && sendToServer(reply, { isCurrent }),
-      });
+      }), () => sendToServer({ type: 'cosmic_web_ai_response', requestId: msg.requestId,
+        ok: false, error: UPGRADE_ADMISSION_ERROR, result: null, meta: null }, { isCurrent }));
       break;
     }
 

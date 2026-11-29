@@ -16,6 +16,7 @@ function getState() {
       confirmLabel: '',
       cancelLabel: '',
       destructive: false,
+      planetTheme: null,
     });
   }
   return state;
@@ -34,6 +35,7 @@ function showNext() {
     confirmLabel: activeRequest.options.confirmLabel || '',
     cancelLabel: activeRequest.options.cancelLabel || '',
     destructive: activeRequest.options.destructive === true,
+    planetTheme: activeRequest.options.planetTheme || null,
   });
 }
 
@@ -42,7 +44,13 @@ function request(type, message, options = {}) {
     queue.push({
       id: ++requestId,
       type,
-      options: { ...options, message: String(message || '') },
+      options: {
+        ...options,
+        // Capture at invocation: queued dialogs may appear after focus changes.
+        planetTheme: options.planetTheme
+          || globalThis.document?.activeElement?.closest?.('.cosmos-settings-surface')?.dataset?.planetTheme,
+        message: String(message || ''),
+      },
       resolve,
     });
     showNext();

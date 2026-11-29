@@ -257,7 +257,7 @@ export async function sendConversationList(clientId, agentId) {
 }
 
 // 通知会话更新给相关客户端
-export async function notifyConversationUpdate(agentId, msg) {
+export async function notifyConversationUpdate(agentId, msg, pendingStart = null) {
   // 对于 folders_list、history_sessions_list，优先定向发送给请求者
   if (msg.type === 'folders_list' || msg.type === 'history_sessions_list' || msg.type === 'models_list') {
     const targetClientId = msg._requestClientId;
@@ -283,12 +283,14 @@ export async function notifyConversationUpdate(agentId, msg) {
   // 对于 conversation_created 和 conversation_resumed，只发送给拥有该会话的用户的客户端
   // 避免其他用户收到后误触发 select_conversation 导致 Permission denied
   if (msg.type === 'conversation_created' || msg.type === 'conversation_resumed') {
-    const msgWithAgent = { ...msg, agentId };
+    const msgWithAgent = { ...msg, agentId, ...(pendingStart ? { requestCorrelated: true } : {}) };
     const ownerId = msg.userId;
-    for (const [, client] of webClients) {
+    for (const [clientId, client] of webClients) {
       // 只发送给已认证且属于同一用户的客户端（或开发模式下所有客户端）
       if (client.authenticated && (!ownerId || CONFIG.skipAuth || client.userId === ownerId)) {
-        await sendToWebClient(client, msgWithAgent);
+        const requestId = pendingStart?.clientId === clientId && pendingStart.details.userId === client.userId
+          ? pendingStart.details.browserRequestId : null;
+        await sendToWebClient(client, requestId ? { ...msgWithAgent, requestId } : msgWithAgent);
       }
     }
     return;

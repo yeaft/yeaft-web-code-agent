@@ -1,7 +1,8 @@
 /* ============================================================================
  *  Yeaft Cosmos — Base Stage, Scale Gauge, Corner Micro-Actions & Deep Docks
  * ============================================================================ */
-.cosmos-page {
+.cosmos-page,
+.cosmos-settings-surface {
   --c-bg: #02040a;
   --c-ink: rgba(242, 247, 255, 0.94);
   --c-muted: rgba(182, 198, 224, 0.72);
@@ -15,7 +16,9 @@
   --c-danger: #ff7e88;
   --c-panel-w: clamp(388px, 31vw, 488px);
   --c-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
 
+.cosmos-page {
   position: fixed;
   inset: 0;
   width: 100%;

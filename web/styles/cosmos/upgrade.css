@@ -1,0 +1,60 @@
+.cosmos-upgrade-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 14px;
+}
+
+.cosmos-drawer > .cosmos-upgrade-row {
+  flex-shrink: 0;
+  padding-inline-start: var(--c-drawer-gutter);
+}
+
+.cosmos-upgrade-bulk {
+  display: grid;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.cosmos-upgrade-button {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--p-border-strong, var(--c-line-strong));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--p-accent, var(--c-cyan)) 10%, transparent);
+  color: var(--p-accent, var(--c-cyan));
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cosmos-upgrade-bulk > .cosmos-upgrade-button {
+  display: flex;
+  justify-content: space-between;
+  min-height: 36px;
+  text-align: start;
+  background: color-mix(in srgb, var(--p-accent, var(--c-cyan)) 16%, transparent);
+}
+
+.cosmos-upgrade-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--p-accent, var(--c-cyan)) 22%, transparent);
+}
+
+.cosmos-upgrade-button:focus-visible {
+  outline: 2px solid var(--p-accent, var(--c-cyan));
+  outline-offset: 2px;
+}
+
+.cosmos-upgrade-button:disabled {
+  border-color: var(--c-line);
+  background: transparent;
+  color: var(--p-muted, var(--c-muted));
+  cursor: default;
+}
+
+.cosmos-upgrade-status {
+  color: var(--p-muted, var(--c-muted));
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}

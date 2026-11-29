@@ -1360,6 +1360,12 @@
   gap: 28px;
 }
 
+.llm-form-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+}
+
 .llm-tab .sp-input {
   max-width: 100%;
 }

@@ -1,3 +1,4 @@
+import { dispatchUpgradeGuardedWork } from '../../connection/upgrade-admission.js';
 import { Worker } from 'node:worker_threads';
 import { loadConfig } from '../config.js';
 import { createLLMAdapter } from '../llm/adapter.js';
@@ -76,7 +77,7 @@ export function startDailySharedKnowledge(root) {
       retries += 1;
       retryAt = Date.now() + Math.min(60 * 60_000, CHECK_MS * 2 ** Math.min(retries - 1, 4)) + Math.random() * 30_000;
     };
-    running = (async () => {
+    running = dispatchUpgradeGuardedWork(async () => {
       const config = loadConfig({ dir: root });
       if (config.sharedKnowledge?.enabled !== true) return;
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(RUN_TIMEOUT_MS)]);
@@ -87,7 +88,7 @@ export function startDailySharedKnowledge(root) {
       if (['ok', 'empty', 'done'].includes(result.status)) finishedSlot = slot;
       else backoff();
       if (!['done', 'busy'].includes(result.status)) console.log('[SharedKnowledge]', result);
-    })().catch(error => {
+    }, () => {}).catch(error => {
       backoff();
       if (!controller.signal.aborted) console.warn('[SharedKnowledge] retry pending:', error.code || error.name);
     }).finally(() => { running = null; });

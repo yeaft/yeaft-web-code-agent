@@ -1,5 +1,6 @@
 import ctx from '../context.js';
 import { BrowserRuntimeError } from './errors.js';
+import { dispatchUpgradeGuardedWork, UPGRADE_ADMISSION_CODE, UPGRADE_ADMISSION_ERROR } from '../connection/upgrade-admission.js';
 
 const BROWSER_MESSAGE_TYPES = new Set([
   'browser_runtime_status',
@@ -13,6 +14,10 @@ const BROWSER_MESSAGE_TYPES = new Set([
   'browser_peer_answer',
   'browser_peer_ice_candidate',
   'browser_peer_detach',
+]);
+
+const BROWSER_WORK_STARTS = new Set([
+  'browser_runtime_install', 'browser_runtime_enable', 'browser_session_create',
 ]);
 
 function errorMessage(msg, error) {
@@ -46,6 +51,15 @@ export async function handleBrowserRuntimeMessage(msg, dependencies = {}) {
   if (!BROWSER_MESSAGE_TYPES.has(msg?.type)) return false;
   const runtime = dependencies.runtime || ctx.browserRuntime;
   const send = dependencies.send || ctx.sendToServer;
+  if (BROWSER_WORK_STARTS.has(msg.type)) {
+    await dispatchUpgradeGuardedWork(() => dispatchBrowserRuntimeMessage(msg, runtime, send),
+      () => send?.(errorMessage(msg, new BrowserRuntimeError(UPGRADE_ADMISSION_CODE, UPGRADE_ADMISSION_ERROR))));
+    return true;
+  }
+  return dispatchBrowserRuntimeMessage(msg, runtime, send);
+}
+
+async function dispatchBrowserRuntimeMessage(msg, runtime, send) {
   if (!runtime) {
     await send?.(errorMessage(msg, new Error('browser_runtime_unavailable')));
     return true;

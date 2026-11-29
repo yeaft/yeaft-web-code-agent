@@ -28,15 +28,22 @@ export default {
     initialAgentId: { type: String, default: null },
     initialCategory: { type: String, default: 'operations' },
     initialSection: { type: String, default: '' },
+    agentToPlanet: { type: Object, default: null },
+    upgradeReasons: { type: Object, default: null },
   },
-  emits: ['close', 'saved'],
+  emits: ['close', 'saved', 'upgrade-agent'],
+  provide() { return { cosmosSettingsPlanet: Vue.computed(() => this.planetTheme) }; },
   template: `
-    <div class="settings-overlay" @click.self="closePanel">
+    <div class="settings-overlay" :class="{ 'cosmos-settings-surface': planetTheme }" :data-planet-theme="planetTheme" @click.self="closePanel">
       <section ref="dialog" class="agent-settings-dialog" role="dialog" aria-modal="true" tabindex="-1" :aria-label="$t('agentSettings.title')">
-        <button class="settings-close agent-settings-close" type="button" :aria-label="$t('common.close')" @click="$emit('close')">&times;</button>
+        <button class="settings-close agent-settings-close" type="button" :aria-label="$t('common.close')" @click="closePanel">&times;</button>
 
         <div class="agent-settings-body">
           <aside class="agent-settings-nav">
+            <div v-if="planetTheme" class="cosmos-settings-location">
+              <span class="cosmos-planet-emblem" aria-hidden="true"></span>
+              <span>{{ $t(planetTheme === 'system' ? 'cosmos.scale.solar' : 'cosmos.planets.' + planetTheme + '.name') }}</span>
+            </div>
             <div class="agent-settings-agent-picker">
               <span class="agent-settings-picker-label">{{ $t('agentSettings.agentList') }}</span>
               <ModernSelect
@@ -70,7 +77,7 @@ export default {
             </nav>
           </aside>
 
-          <main v-if="selectedAgent" class="agent-settings-content">
+          <main v-if="selectedAgent" class="agent-settings-content" :class="{ 'cosmos-settings-llm-pane': planetTheme && activeCategory === 'llm' }">
             <div v-if="activeCategory !== 'llm'" class="agent-settings-identity">
               <div>
                 <h3>{{ selectedAgent.name || selectedAgent.id }}</h3>
@@ -158,13 +165,14 @@ export default {
                 <div class="agent-settings-maintenance">
                   <p>{{ $t('agentSettings.maintenance.description') }}</p>
                   <div class="agent-settings-actions">
-                    <button class="btn-secondary" type="button" :disabled="busy || !selectedAgent.online" @click="upgradeAgent">
+                    <button class="btn-secondary" type="button" :disabled="busy || !selectedAgent.online || !!upgradeReason" @click="upgradeAgent">
                       {{ upgrading ? $t('chat.agent.upgrading') : $t('chat.agent.upgrade') }}
                     </button>
                     <button class="agent-settings-danger-button" type="button" :disabled="busy || !selectedAgent.online" @click="restartAgent">
                       {{ restarting ? $t('chat.agent.restarting') : $t('chat.agent.restart') }}
                     </button>
                   </div>
+                  <p v-if="upgradeReason && !upgrading" class="agent-settings-upgrade-note">{{ $t('cosmos.upgrade.' + upgradeReason) }}</p>
                 </div>
               </section>
             </template>
@@ -246,6 +254,8 @@ export default {
       }));
     },
     selectedAgent() { return this.agents.find(agent => agent.id === this.selectedAgentId) || null; },
+    planetTheme() { return this.agentToPlanet ? this.agentToPlanet[this.selectedAgentId] || 'system' : null; },
+    upgradeReason() { return this.upgradeReasons?.[this.selectedAgentId] || ''; },
     operations() { return this.store.agentOperations?.[this.selectedAgentId] || {}; },
     restarting() { return this.operations.restart?.pending === true; },
     upgrading() { return this.operations.upgrade?.pending === true; },
@@ -469,7 +479,8 @@ export default {
         return;
       }
       if (event.key !== 'Tab') return;
-      const controls = Array.from(this.$refs.dialog?.querySelectorAll(FOCUSABLE_SELECTOR) || []);
+      const controls = Array.from(this.$refs.dialog?.querySelectorAll(FOCUSABLE_SELECTOR) || [])
+        .filter(control => control.getClientRects().length && control.tabIndex >= 0);
       if (controls.length === 0) {
         event.preventDefault();
         this.$refs.dialog?.focus?.();
@@ -487,11 +498,15 @@ export default {
     },
     async restartAgent() {
       const agent = this.selectedAgent;
-      if (!agent || !await confirmDialog(this.$t('chat.agent.restartConfirm', { name: agent.name || agent.id }))) return;
+      if (!agent || !await confirmDialog(this.$t('chat.agent.restartConfirm', { name: agent.name || agent.id }), { planetTheme: this.planetTheme || undefined })) return;
       this.store.restartAgent(agent.id);
     },
     async upgradeAgent() {
       const agent = this.selectedAgent;
+      if (this.upgradeReasons) {
+        if (agent && !this.upgradeReason) this.$emit('upgrade-agent', agent.id);
+        return;
+      }
       if (!agent || !await confirmDialog(this.$t('chat.agent.upgradeConfirm', { name: agent.name || agent.id }))) return;
       this.store.upgradeAgent(agent.id);
     },

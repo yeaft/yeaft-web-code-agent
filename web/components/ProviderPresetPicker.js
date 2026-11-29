@@ -57,7 +57,7 @@ export default {
       @pointercancel="clearOverlayPointerGesture"
       @click="onOverlayClick"
     >
-      <div class="llm-preset-modal">
+      <div ref="dialog" class="llm-preset-modal" role="dialog" aria-modal="true" :aria-label="$t('settings.llm.preset.title')" @keydown.tab="trapFocus">
         <div class="llm-preset-header">
           <strong>{{ $t('settings.llm.preset.title') }}</strong>
           <div class="llm-preset-header-actions">
@@ -65,7 +65,7 @@ export default {
               @click="refresh" :disabled="loading">
               <svg viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
             </button>
-            <button class="sp-icon-btn" @click="$emit('close')">
+            <button ref="close" class="sp-icon-btn" :aria-label="$t('common.close')" @click="$emit('close')">
               <NavigationIcon name="close" :size="14" />
             </button>
           </div>
@@ -173,9 +173,19 @@ export default {
     },
   },
   async mounted() {
+    this.$refs.close?.focus();
     await this.load(false);
   },
   methods: {
+    trapFocus(event) {
+      const controls = [...this.$refs.dialog.querySelectorAll('button:not(:disabled), input:not(:disabled)')];
+      const first = controls[0];
+      const last = controls.at(-1);
+      if (event.shiftKey ? event.target === first : event.target === last) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+    },
     trackOverlayPointerDown,
     trackOverlayPointerUp,
     clearOverlayPointerGesture,

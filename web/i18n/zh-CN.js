@@ -911,6 +911,9 @@ export default {
 
   // Chat - Session lifecycle
   'chat.session.creating': '正在创建会话...',
+  'chat.session.upgradeBusy': 'Agent 正在交接升级，请在重新连接后重试。',
+  'chat.session.agentUnavailable': 'Agent 暂不可用，请在重新连接后重试。',
+  'chat.session.startRejected': '无法打开会话，请重试。',
   'chat.session.loadingHistory': '正在加载会话历史...',
   'yeaft.historyLoad.error': '会话历史暂时无法加载，消息仍安全保存在 Agent 中。',
   'yeaft.historyLoad.tooLarge': '这部分会话历史过大，无法加载，但仍保存在 Agent 中。',

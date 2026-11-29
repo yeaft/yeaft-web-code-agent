@@ -22,6 +22,7 @@ import {
   broadcastAgentList, broadcastSessionCatalog, buildSessionCatalog, buildHiddenSessionCatalog,
   verifyConversationOwnership, verifyAgentOwnership, resolveAgentAccessError
 } from '../ws-utils.js';
+import { forwardCliConversationStart } from './cli-conversation-start.js';
 import { ownedAgentSessionIds } from './session-discovery.js';
 import { routeSessionPin } from './session-pin-router.js';
 import { handleClientSessionTurnDelete } from './session-turn-delete.js';
@@ -572,7 +573,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         return;
       }
       client.currentAgent = createAgentId;
-      await forwardToAgent(createAgentId, {
+      await forwardCliConversationStart(clientId, client, createAgentId, msg.requestId, {
         type: 'create_conversation',
         conversationId: msg.conversationId || randomUUID(),
         workDir: msg.workDir,
@@ -633,7 +634,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         return;
       }
       client.currentAgent = resumeAgentId;
-      await forwardToAgent(resumeAgentId, {
+      await forwardCliConversationStart(clientId, client, resumeAgentId, msg.requestId, {
         type: 'resume_conversation',
         conversationId: msg.conversationId || randomUUID(),
         claudeSessionId: msg.claudeSessionId,

@@ -260,6 +260,7 @@ export function connect(store) {
   store._hasHandledYeaftSessionHydrate = false;
   store.yeaftSessionInventoryCompleteSupported = null;
   store.yeaftSessionDeleteTurnSupported = false;
+  store.idleAgentUpgradeSupported = false;
   store.workbenchRouteProtocolSupported = null;
   store.sessionDiscoverySupported = false;
   store.workCenterWorkbenchProtocolSupported = null;
@@ -443,6 +444,7 @@ export function connect(store) {
     store.interruptYeaftTurnRetries?.();
     store.authenticated = false;
     store.yeaftSessionDeleteTurnSupported = false;
+    store.idleAgentUpgradeSupported = false;
     if (store.sessionCatalogProtocolSupported === false) {
       store.sidebarLegacySessionCatalog = sidebarSessionCatalogRows(
         store,

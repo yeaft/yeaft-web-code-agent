@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 export const DEFAULT_UPGRADE_REGISTRY = 'https://pkg.yeaft.com/';
 export const SAFE_REMOTE_UPGRADE_CAPABILITY = 'remote_upgrade_safe';
+export const IDLE_REMOTE_UPGRADE_CAPABILITY = 'remote_upgrade_idle';
 export const CONTAINER_AGENT_CAPABILITY = 'container_agent';
 export const CONTAINER_IMAGE_UPGRADE_REASON = 'container_image_upgrade_required';
 
@@ -14,6 +15,10 @@ export function isContainerAgentRuntime(env = process.env) {
 
 export function getAgentUpgradeCapability(env = process.env) {
   return isContainerAgentRuntime(env) ? CONTAINER_AGENT_CAPABILITY : SAFE_REMOTE_UPGRADE_CAPABILITY;
+}
+
+export function supportsIdleRemoteUpgrade(platform = process.platform, env = process.env) {
+  return platform === 'linux' && Boolean(env?.INVOCATION_ID) && !env?.pm_id && !isContainerAgentRuntime(env);
 }
 
 export function buildContainerImageUpgradeMessage(version = null) {
@@ -311,6 +316,7 @@ export async function launchWindowsUpgradeScript({
   cancelPath,
   lockPath,
   spawnProcess,
+  beforeAuthorize,
   fileExists = existsSync,
   removeFile = path => rmSync(path, { force: true }),
   writeCancel = (path, id) => writeFileSync(path, JSON.stringify({ runId: id, cancelledAt: Date.now() })),
@@ -362,6 +368,7 @@ export async function launchWindowsUpgradeScript({
     if (!processRunning(handoff.runnerPid)) {
       throw new Error('Windows upgrade runner did not survive bootstrap exit');
     }
+    beforeAuthorize?.();
     writeAuthorize(authorizePath, runId);
   } catch (err) {
     try { writeCancel(cancelPath, runId); } catch {}
