@@ -1523,10 +1523,30 @@ test.describe('Yeaft Cosmos UI', () => {
     const errors = [];
     page.on('pageerror', (err) => errors.push(err.message));
 
-    // Stub Cosmic Web endpoints deterministically so the news feed & drawer render immediately without network dependency
+    const recordedGraphUrls = [];
+    // Stub Cosmic Web endpoints deterministically with real domain + multi-term search filtering
     await page.route('**/api/cosmic-web/**', async (route) => {
       const url = route.request().url();
+      const parsed = new URL(url);
+      const q = (parsed.searchParams.get('q') || '').trim().toLowerCase();
+      const domainParam = parsed.searchParams.get('domain') || '';
       const now = Date.now();
+      const allItems = [
+        { id: 'cw-1', domainId: 'ai', headline: 'Open-weights reasoning model ships with 2x throughput', summaryExcerpt: 'Benchmarks show sustained latency drops across multi-turn coding workloads.', colorToken: 'cyan', heatScore: 96, itemCount: 5, sourceNames: ['Hacker News', 'ArXiv'], publishedAt: now - 120000, unread: true, watchHit: true },
+        { id: 'cw-2', domainId: 'finance', headline: 'Global silicon capex rises sharply on datacenter expansion', summaryExcerpt: 'Major foundries raise annual guidance across advanced packaging lines.', colorToken: 'gold', heatScore: 84, itemCount: 3, sourceNames: ['Reuters'], publishedAt: now - 300000, unread: true, watchHit: false },
+      ];
+      const matchesQuery = (it) => {
+        if (domainParam && it.domainId !== domainParam) return false;
+        if (!q) return true;
+        const hay = `${it.headline} ${it.summaryExcerpt} ${(it.sourceNames || []).join(' ')}`.toLowerCase();
+        return q.split(/\s+/).filter(Boolean).every((term) => hay.includes(term));
+      };
+      const filteredItems = allItems.filter(matchesQuery);
+      const allNodes = [
+        { id: 'cluster:cw-1', clusterId: 'cw-1', domainId: 'ai', headline: 'Open-weights reasoning model ships with 2x throughput', colorToken: 'cyan', heatScore: 96, itemCount: 5, unread: true, watchHit: true },
+        { id: 'cluster:cw-2', clusterId: 'cw-2', domainId: 'finance', headline: 'Global silicon capex rises sharply on datacenter expansion', colorToken: 'gold', heatScore: 84, itemCount: 3, unread: true, watchHit: false },
+      ];
+      const filteredNodeIds = new Set(filteredItems.map((it) => it.id));
       const payload = {
         prefs: { onboarded: true, enabledDomains: ['ai', 'finance', 'engineering'], defaultPerspective: 'balanced' },
         domains: [
@@ -1535,27 +1555,23 @@ test.describe('Yeaft Cosmos UI', () => {
           { id: 'engineering', labelZh: '软件工程', labelEn: 'Engineering', colorToken: 'mint', enabled: true, defaultEnabled: true, unreadCount: 5 },
         ],
         stats: { totalClusters: 25, unreadCount: 25, watchHitCount: 2, bookmarkedCount: 1 },
-        items: [
-          { id: 'cw-1', domainId: 'ai', headline: 'Open-weights reasoning model ships with 2x throughput', summaryExcerpt: 'Benchmarks show sustained latency drops across multi-turn coding workloads.', colorToken: 'cyan', heatScore: 96, itemCount: 5, sourceNames: ['Hacker News', 'ArXiv'], publishedAt: now - 120000, unread: true, watchHit: true },
-          { id: 'cw-2', domainId: 'finance', headline: 'Global silicon capex rises sharply on datacenter expansion', summaryExcerpt: 'Major foundries raise annual guidance across advanced packaging lines.', colorToken: 'gold', heatScore: 84, itemCount: 3, sourceNames: ['Reuters'], publishedAt: now - 300000, unread: true, watchHit: false },
-        ],
-        total: 25,
+        items: filteredItems,
+        clusters: filteredItems,
+        total: q || domainParam ? filteredItems.length : 25,
         hasMore: false,
         graph: {
           hubs: [
             { id: 'hub:ai', domainId: 'ai', labelZh: 'AI 与大模型', labelEn: 'AI & Models', colorToken: 'cyan', count: 12 },
             { id: 'hub:finance', domainId: 'finance', labelZh: '财经与市场', labelEn: 'Finance', colorToken: 'gold', count: 8 },
           ],
-          nodes: [
-            { id: 'cluster:cw-1', clusterId: 'cw-1', domainId: 'ai', headline: 'Open-weights reasoning model ships with 2x throughput', colorToken: 'cyan', heatScore: 96, itemCount: 5, unread: true, watchHit: true },
-            { id: 'cluster:cw-2', clusterId: 'cw-2', domainId: 'finance', headline: 'Global silicon capex rises sharply on datacenter expansion', colorToken: 'gold', heatScore: 84, itemCount: 3, unread: true, watchHit: false },
-          ],
+          nodes: allNodes.filter((n) => filteredNodeIds.has(n.clusterId)),
           edges: [
             { from: 'hub:ai', to: 'cluster:cw-1', kind: 'domain', weight: 0.9 },
             { from: 'hub:finance', to: 'cluster:cw-2', kind: 'domain', weight: 0.8 },
           ],
         },
       };
+      if (url.includes('/graph')) recordedGraphUrls.push(url);
       if (url.includes('/bootstrap') || url.includes('/feed') || url.includes('/graph')) {
         await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(payload) });
         return;
@@ -1654,11 +1670,71 @@ test.describe('Yeaft Cosmos UI', () => {
       page.locator('.cw-hud-bar').boundingBox(),
       page.locator('.cosmos-voyage-bar').boundingBox(),
     ]);
+    // Verify single-row top header alignment on 1440x900: HUD bar sits cleanly on the EXACT same horizontal band as Voyage Bar & Corner Actions
+    expect(Math.abs((hudBox.y + hudBox.height / 2) - (voyageBox.y + voyageBox.height / 2))).toBeLessThanOrEqual(4);
+    expect(hudBox.x).toBeGreaterThanOrEqual(voyageBox.x + voyageBox.width + 6);
+    expect(hudBox.x + hudBox.width).toBeLessThanOrEqual(cornerBox.x - 6);
     expect(overlaps(cornerBox, drawerBox)).toBe(false);
     expect(overlaps(cornerBox, hudBox)).toBe(false);
     expect(overlaps(cornerBox, voyageBox)).toBe(false);
     expect(overlaps(hudBox, drawerBox)).toBe(false);
     expect(await assertHudControlsContained()).toBe(true);
+
+    // 1b. Subscription dropdown displays ALL subscribed channels + 4 quick views cleanly (zero horizontal pill strip)
+    await expect(page.locator('.cw-hud-pills')).toHaveCount(0);
+    await page.locator('.cw-domain-trigger').click();
+    const domainMenu = page.locator('.cw-domain-menu');
+    await expect(domainMenu).toBeVisible();
+    await expect(domainMenu.locator('.cw-domain-quick-item')).toHaveCount(4);
+    await expect(domainMenu.locator('.cw-domain-menu-item')).toHaveCount(3);
+    await page.keyboard.press('Escape');
+    await expect(domainMenu).toHaveCount(0);
+
+    // 1c. Right drawer retract button slides panel into sleek right-edge expand tab;
+    // leaving drawer immediately gets DOM inert=true while STILL attached & immediate click on expand tab reopens cleanly
+    await page.evaluate(() => {
+      window.__cwLeavingInertObserved = null;
+      const drawer = document.querySelector('.cw-drawer');
+      if (!drawer) return;
+      const mo = new MutationObserver(() => {
+        if (drawer.inert === true && drawer.isConnected) {
+          window.__cwLeavingInertObserved = { attached: true, inert: true };
+          mo.disconnect();
+        }
+      });
+      mo.observe(drawer, { attributes: true, attributeFilter: ['inert'] });
+    });
+    await page.locator('.cw-drawer-collapse-btn').click();
+    const observedLeavingInert = await page.evaluate(() => window.__cwLeavingInertObserved);
+    expect(observedLeavingInert).toEqual({ attached: true, inert: true });
+    const expandTab = page.locator('.cw-drawer-expand-tab');
+    await expect(expandTab).toBeVisible();
+    // Immediate click while drawer may still be leaving MUST hit expand tab cleanly
+    await expandTab.click();
+    await expect(page.locator('.cw-drawer')).toBeVisible({ timeout: 4000 });
+    // Collapse again and verify retracted geometry & clear of top-right corner actions
+    await page.locator('.cw-drawer-collapse-btn').click();
+    await expect(page.locator('.cw-drawer')).toHaveCount(0);
+    await expect(page.locator('.cosmos-page')).not.toHaveClass(/is-web-drawer-open/);
+    await expect(expandTab).toBeVisible();
+    const [tabBox, retractedCornerBox] = await Promise.all([
+      expandTab.boundingBox(),
+      page.locator('.cosmos-corner-actions').boundingBox(),
+    ]);
+    expect(overlaps(tabBox, retractedCornerBox)).toBe(false);
+
+    // 1d. Cosmic Web search works even while drawer is retracted: auto-expands drawer, filters feed & 3D graph, highlights matches
+    const searchInput = page.locator('.cw-search-input');
+    await searchInput.fill('silicon capex');
+    await searchInput.press('Enter');
+    await expect(page.locator('.cw-drawer')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('.cw-search-context')).toBeVisible();
+    await expect(page.locator('.cw-feed-card')).toHaveCount(1);
+    await expect(page.locator('.cw-feed-card .cw-search-hl').first()).toBeVisible();
+    expect(recordedGraphUrls.some((u) => u.includes('q=silicon+capex'))).toBe(true);
+    await page.locator('.cw-search-clear').click();
+    await expect(page.locator('.cw-search-context')).toHaveCount(0);
+    await expect(page.locator('.cw-feed-card')).toHaveCount(2);
 
     // 2. Clicking Signal Stream trigger with active unread notification opens docked popover with real card left of News drawer
     await page.locator('.cosmos-signal-trigger').click();
@@ -1704,17 +1780,17 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect.poll(assertHudControlsContained, { timeout: 3000 }).toBe(true);
     await page.evaluate(() => { window.Pinia.useCosmicWebStore().setDrawerWidth(480, { persist: false }); });
 
-    // 4. Mobile portrait (390x844) keeps corner actions, voyage bar, HUD bar, pills height, HUD controls & bottom-sheet news drawer collision-free
+    // 4. Mobile portrait (390x844) keeps corner actions, voyage bar, HUD bar, dropdown trigger, HUD controls & bottom-sheet news drawer collision-free
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator('.cosmos-page')).not.toHaveClass(/is-web-drawer-open/);
     await expect(page.locator('.cosmos-page')).toHaveClass(/is-web-sheet-open/);
     await expect.poll(async () => {
-      const [cBox, hBox, vBox, dBox, pillsBox, mobileControlsOk] = await Promise.all([
+      const [cBox, hBox, vBox, dBox, triggerBox, mobileControlsOk] = await Promise.all([
         page.locator('.cosmos-corner-actions').boundingBox(),
         page.locator('.cw-hud-bar').boundingBox(),
         page.locator('.cosmos-voyage-bar').boundingBox(),
         page.locator('.cw-drawer').boundingBox(),
-        page.locator('.cw-hud-pills').boundingBox(),
+        page.locator('.cw-domain-trigger').boundingBox(),
         page.evaluate(() => {
           const hud = document.querySelector('.cw-hud-bar');
           const controls = document.querySelector('.cw-hud-controls');
@@ -1731,14 +1807,58 @@ test.describe('Yeaft Cosmos UI', () => {
         }),
       ]);
       return Boolean(
-        cBox && hBox && vBox && dBox && pillsBox && mobileControlsOk
-        && pillsBox.height < 60
+        cBox && hBox && vBox && dBox && triggerBox && mobileControlsOk
+        && triggerBox.height < 48
         && !overlaps(cBox, hBox)
         && !overlaps(cBox, vBox)
         && !overlaps(cBox, dBox)
         && !overlaps(hBox, dBox),
       );
     }, { timeout: 3000 }).toBe(true);
+
+    // 4b. On mobile 390x844, 320x568 & short-landscape 800x300 with drawer OPEN, channel menu elevates cleanly & caps height so last channel & Manage channels are clickable
+    for (const compactVp of [{ width: 390, height: 844 }, { width: 320, height: 568 }, { width: 800, height: 300 }]) {
+      await page.setViewportSize(compactVp);
+      await page.locator('.cw-domain-trigger').click();
+      const mobileMenu = page.locator('.cw-domain-menu');
+      await expect(mobileMenu).toBeVisible();
+      await expect(page.locator('.cw-hud-slot')).toHaveClass(/is-menu-open/);
+      const lastDomainItem = mobileMenu.locator('.cw-domain-menu-item').last();
+      await lastDomainItem.scrollIntoViewIfNeeded();
+      await lastDomainItem.click();
+      await expect(mobileMenu).toHaveCount(0);
+
+      // Reopen and click Manage channels at the bottom of the dropdown -> opens Preferences modal cleanly
+      await page.locator('.cw-domain-trigger').click();
+      await expect(mobileMenu).toBeVisible();
+      const manageBtn = mobileMenu.locator('.cw-domain-manage-btn');
+      await manageBtn.scrollIntoViewIfNeeded();
+      await manageBtn.click();
+      await expect(page.locator('.cw-prefs-modal')).toBeVisible({ timeout: 4000 });
+      await page.keyboard.press('Escape');
+      await expect(page.locator('.cw-prefs-modal')).toHaveCount(0);
+    }
+    // Reset active domain to All before zoom check
+    await page.locator('.cw-domain-trigger').click();
+    await page.locator('.cw-domain-quick-item').first().click();
+
+    // 4c. On short-landscape phone (667x375) with bottom sheet & inline reader OPEN, graph sync retry stays visible & clickable inside drawer
+    await page.setViewportSize({ width: 667, height: 375 });
+    await page.evaluate(() => {
+      const cw = window.Pinia.useCosmicWebStore();
+      cw.drawerCollapsed = false;
+      cw.readerOpen = true;
+      cw.readerExpanded = false;
+      cw.readerClusterId = 'cw-1';
+      cw.activeClusterDetail = { id: 'cw-1', domainId: 'ai', headline: 'Open-weights reasoning model', items: [] };
+      cw.graphError = 'Short-landscape graph sync failed';
+      cw.graphLoading = false;
+    });
+    const inlineGraphRetry = page.locator('.cw-drawer .cw-graph-retry-btn');
+    await expect(inlineGraphRetry).toBeVisible();
+    await inlineGraphRetry.click();
+    await expect(inlineGraphRetry).toHaveCount(0, { timeout: 4000 });
+    await page.evaluate(() => { window.Pinia.useCosmicWebStore().closeClusterReader(); });
 
     // 5. Restore 1440x900 & verify real wheel zoom IN through 4.5x automatically switches to Milky Way (10^21)
     await page.setViewportSize({ width: 1440, height: 900 });

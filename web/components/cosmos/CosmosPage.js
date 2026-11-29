@@ -542,7 +542,7 @@ export default {
       </button>
 
       <!-- Top-Right Immersive Controls: Signal Stream Capsule + Cosmic Constants (Λ) + Abandon Cosmos -->
-      <div class="cosmos-corner-actions" @pointerdown.stop>
+      <div ref="cornerActionsRef" class="cosmos-corner-actions" @pointerdown.stop>
         <button
           ref="signalTriggerRef"
           type="button"
@@ -697,9 +697,12 @@ export default {
         :web-lod-tier="webLodTierRef"
         :corner-popover-open="Boolean(signalPopoverOpen || constantsOpen || voyageOverlayRef?.isAtlasOpen?.())"
         :global-modal-open="Boolean(settingsModal.open || agentSettingsModal.open || sessionSettingsModal.open)"
+        :voyage-bar-width="voyageBarWidth"
+        :corner-actions-width="cornerActionsWidth"
         @toast="showToast"
         @dispatch-to-planet="onDispatchCosmicWebToPlanet"
         @escape-solar="jumpToScale(13.0)"
+        @hud-menu-open="onWebHudMenuOpen"
         @drawer-resize-start="onWebDrawerResizeStart"
         @drawer-resize="onWebDrawerResize"
         @drawer-resize-end="onWebDrawerResizeEnd"
@@ -779,7 +782,34 @@ export default {
     const galaxyOverlayRef = Vue.ref(null);
     const webOverlayRef = Vue.ref(null);
     const signalTriggerRef = Vue.ref(null);
+    const cornerActionsRef = Vue.ref(null);
     const voyageOverlayRef = Vue.ref(null);
+    const voyageBarWidth = Vue.ref(214);
+    const cornerActionsWidth = Vue.ref(120);
+    let topChromeResizeObserver = null;
+    let observedVoyageEl = null;
+    function measureTopChromeWidths() {
+      const cornerEl = cornerActionsRef.value;
+      if (cornerEl && typeof cornerEl.getBoundingClientRect === 'function') {
+        const w = Math.ceil(cornerEl.getBoundingClientRect().width);
+        if (w > 0) cornerActionsWidth.value = w;
+      }
+      const pageEl = glCanvasRef.value?.closest?.('.cosmos-page');
+      const voyageEl = pageEl?.querySelector?.('.cosmos-voyage-bar') || null;
+      if (voyageEl) {
+        if (topChromeResizeObserver && voyageEl !== observedVoyageEl) {
+          if (observedVoyageEl) {
+            try { topChromeResizeObserver.unobserve(observedVoyageEl); } catch { /* ignore */ }
+          }
+          topChromeResizeObserver.observe(voyageEl);
+          observedVoyageEl = voyageEl;
+        }
+        if (typeof voyageEl.getBoundingClientRect === 'function') {
+          const w = Math.ceil(voyageEl.getBoundingClientRect().width);
+          if (w > 0) voyageBarWidth.value = w;
+        }
+      }
+    }
 
     const domRefs = {
       planets: {},
@@ -1714,8 +1744,15 @@ export default {
         constantsOpen.value = false;
         signalPopoverOpen.value = false;
         voyageOverlayRef.value?.closeAtlas?.();
+        webOverlayRef.value?.closeDomainMenu?.();
       }
     });
+
+    function onWebHudMenuOpen() {
+      constantsOpen.value = false;
+      signalPopoverOpen.value = false;
+      voyageOverlayRef.value?.closeAtlas?.();
+    }
 
     function clampWebPan(px, py) {
       const lim = 1.25;
@@ -1763,7 +1800,7 @@ export default {
     // Surface all Domain Hubs + up to 180 Cluster Stars to the zero-VDOM spatial layer;
     // `stage-loop.js` + `computeWebLodLayout` strictly cull, apply 3-tier LOD & prevent label collisions.
     const activeWebDomNodes = Vue.computed(() => {
-      const g = cosmicWebStore.graph;
+      const g = cosmicWebStore.visibleGraph ?? cosmicWebStore.graph;
       if (!g || (!Array.isArray(g.hubs) && !Array.isArray(g.nodes))) return [];
       const hubs = (g.hubs || []).map((h) => ({
         id: h.id || `hub:${h.domainId}`,
@@ -1933,7 +1970,7 @@ export default {
       }
     }
 
-    Vue.watch(() => cosmicWebStore.graph, (nextGraph) => {
+    Vue.watch(() => cosmicWebStore.visibleGraph ?? cosmicWebStore.graph, (nextGraph) => {
       webGraph = buildSemanticCosmicWebGraph(nextGraph, webGraph);
     }, { deep: false });
 
@@ -2527,7 +2564,7 @@ export default {
 
     function onStageWheel(e) {
       if (settingsModal.open || agentSettingsModal.open || sessionSettingsModal.open || isWebModalBlocking.value) return;
-      if (e.target.closest('.cosmos-drawer, .cosmos-quick-composer, .cosmos-constants-popover, .cosmos-hover-card, .cosmos-event-almanac, .cosmos-book-popover, .cosmos-signal-stream, .cosmos-signal-popover, .cosmos-signal-mobile-banner, .cosmos-voyage-atlas, .cosmos-voyage-dock, .creation-galaxy-hud, .creation-catalog-panel, .creation-inspector-card, .creation-ignite-dock, .cw-hud-bar, .cw-drawer, .cw-onboarding-card, .cw-modal-backdrop, .cw-hover-preview, .cw-zoom-dock, .cw-lightbox-backdrop, .cosmos-web-sat-card')) return;
+      if (e.target.closest('.cosmos-drawer, .cosmos-quick-composer, .cosmos-constants-popover, .cosmos-hover-card, .cosmos-event-almanac, .cosmos-book-popover, .cosmos-signal-stream, .cosmos-signal-popover, .cosmos-signal-mobile-banner, .cosmos-voyage-atlas, .cosmos-voyage-dock, .creation-galaxy-hud, .creation-catalog-panel, .creation-inspector-card, .creation-ignite-dock, .cw-hud-bar, .cw-domain-menu, .cw-drawer, .cw-drawer-expand-tab, .cw-onboarding-card, .cw-modal-backdrop, .cw-hover-preview, .cw-zoom-dock, .cw-lightbox-backdrop, .cosmos-web-sat-card')) return;
       e.preventDefault();
       const deltaY = normalizeWheelDeltaY(e);
       if (!deltaY) return;
@@ -2678,11 +2715,15 @@ export default {
 
     function onToggleConstants() {
       constantsOpen.value = !constantsOpen.value;
-      if (constantsOpen.value) signalPopoverOpen.value = false;
+      if (constantsOpen.value) {
+        signalPopoverOpen.value = false;
+        webOverlayRef.value?.closeDomainMenu?.();
+      }
     }
 
     function onToggleSignalTrigger() {
       constantsOpen.value = false;
+      webOverlayRef.value?.closeDomainMenu?.();
       if (signalPopoverOpen.value) {
         signalPopoverOpen.value = false;
         return;
@@ -3498,9 +3539,31 @@ export default {
       signalPopoverOpen.value = false;
     });
 
+    Vue.watch(
+      [
+        currentBand,
+        voyageSystemId,
+        voyageSoaring,
+        viewportWidth,
+        () => signalStream.value.badgeCount,
+        () => signalStream.value.runningCount,
+      ],
+      () => {
+        Vue.nextTick(measureTopChromeWidths);
+      },
+    );
+
     Vue.onMounted(() => {
       unmounted = false;
       viewportWidth.value = window.innerWidth || 1280;
+      Vue.nextTick(() => {
+        if (unmounted) return;
+        if (typeof ResizeObserver !== 'undefined') {
+          topChromeResizeObserver = new ResizeObserver(() => measureTopChromeWidths());
+          if (cornerActionsRef.value) topChromeResizeObserver.observe(cornerActionsRef.value);
+        }
+        measureTopChromeWidths();
+      });
       // Yield 1 animation frame so the shell UI paints and WebSocket handshake begins
       // immediately before initializing WebGL shaders and context buffers.
       mountRafId = requestAnimationFrame(() => {
@@ -3541,6 +3604,9 @@ export default {
         waitJumpTimer = null;
       }
       clearInterval(nowInterval);
+      topChromeResizeObserver?.disconnect?.();
+      topChromeResizeObserver = null;
+      observedVoyageEl = null;
       window.removeEventListener('cosmos-open-creation-workspace', onCosmosOpenCreationWorkspace);
       window.removeEventListener('resize', onWindowResize);
       window.removeEventListener('blur', onWindowBlur);
@@ -3558,7 +3624,8 @@ export default {
     });
 
     return {
-      glCanvasRef, hudCanvasRef, hoverCardRef, drawerRef, galaxyOverlayRef, webOverlayRef, signalTriggerRef, constantsTriggerRef, voyageOverlayRef, domRefs, setMapRef, canvasEpoch, rendererMode,
+      glCanvasRef, hudCanvasRef, hoverCardRef, drawerRef, galaxyOverlayRef, webOverlayRef, signalTriggerRef, cornerActionsRef, constantsTriggerRef, voyageOverlayRef, domRefs, setMapRef, canvasEpoch, rendererMode,
+      voyageBarWidth, cornerActionsWidth, onWebHudMenuOpen,
       creationsStore, activeGalaxyStars, cosmicWebStore, agentsLiveForCosmos, isWebModalBlocking, activeWebDomNodes, activeWebSatellites, failedSatMediaUrls, onSatMediaError,
       webCameraZoomRef, webLodTierRef, webDrawerWidth, webDrawerMaxWidth, webDrawerDocked, webDrawerResizing,
       onWebDrawerResizeStart, onWebDrawerResize, onWebDrawerResizeEnd, onWebDrawerResizeReset, onWebZoomDelta, onWebZoomReset,

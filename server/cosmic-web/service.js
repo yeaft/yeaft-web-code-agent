@@ -53,7 +53,7 @@ const builtinSourceIds = new Set(BUILTIN_SOURCES.map(s => s.id));
 const colors = new Set(BUILTIN_DOMAINS.map(d => d.colorToken));
 const error = (status, message) => Object.assign(new Error(message), { status });
 const fail = message => { throw error(400, message); };
-const lower = value => value.normalize('NFKC').toLowerCase();
+const lower = value => String(value ?? '').normalize('NFKC').toLowerCase();
 const hash = (...args) => createHash('sha256').update(JSON.stringify(args)).digest('hex');
 const object = value => value && Object.getPrototypeOf(value) === Object.prototype;
 const trim = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
@@ -130,7 +130,92 @@ const itemSourceId = row => row.source_kind === 'radar' ? radarId(row.domain_id)
 const sourceFromRow = row => ({ id: publicSourceId(row), ownerUserId: row.owner_user_id, domainId: row.domain_id, name: row.name,
   url: row.url, kind: row.kind, lastAttemptAt: row.last_attempt_at });
 
+const SEARCH_MAX_LENGTH = 200;
+const SEARCH_MAX_TERMS = 12;
+
 function matches(words, fields) { return words.some(word => fields.some(text => lower(text).includes(lower(word)))); }
+function parseSearchQuery(raw) {
+  if (raw === undefined || raw === null) return { active: false, terms: [], fullLower: '' };
+  if (typeof raw !== 'string') fail('Invalid search query');
+  const clean = raw.trim();
+  if (!clean) return { active: false, terms: [], fullLower: '' };
+  if (clean.length > SEARCH_MAX_LENGTH) fail(`Search query exceeds ${SEARCH_MAX_LENGTH} characters`);
+
+  const terms = [];
+  const seen = new Set();
+  let i = 0;
+  const n = clean.length;
+  while (i < n) {
+    while (i < n && /\s/.test(clean[i])) i += 1;
+    if (i >= n) break;
+    if (clean[i] === '"') {
+      const end = clean.indexOf('"', i + 1);
+      if (end < 0) fail('Invalid search query: unclosed quote');
+      const phrase = lower(clean.slice(i + 1, end).trim());
+      if (!phrase) fail('Invalid search query: empty quoted phrase');
+      if (!seen.has(phrase)) {
+        seen.add(phrase);
+        terms.push(phrase);
+        if (terms.length > SEARCH_MAX_TERMS) fail(`Search query cannot exceed ${SEARCH_MAX_TERMS} terms`);
+      }
+      i = end + 1;
+    } else {
+      let end = i;
+      while (end < n && !/\s/.test(clean[end]) && clean[end] !== '"') end += 1;
+      const word = lower(clean.slice(i, end).trim());
+      if (word && !seen.has(word)) {
+        seen.add(word);
+        terms.push(word);
+        if (terms.length > SEARCH_MAX_TERMS) fail(`Search query cannot exceed ${SEARCH_MAX_TERMS} terms`);
+      }
+      i = end;
+    }
+  }
+  if (!terms.length) fail('Invalid search query');
+  return { active: true, terms, fullLower: lower(clean.replace(/"/g, '').trim()) };
+}
+function scoreClusterSearch(cluster, terms, fullLower, domainMap) {
+  if (!terms.length) return 1;
+  const headline = lower(cluster.headline);
+  const itemTitles = cluster.items.map(i => lower(i.title));
+  const excerpts = [lower(cluster.summaryExcerpt), ...cluster.items.map(i => lower(i.summaryExcerpt))];
+  const domainLabels = [];
+  for (const id of [cluster.domainId, ...(cluster.relatedDomains ?? [])]) {
+    const d = domainMap.get(id);
+    if (d) {
+      if (d.nameZh) domainLabels.push(lower(d.nameZh));
+      if (d.nameEn) domainLabels.push(lower(d.nameEn));
+      if (d.name) domainLabels.push(lower(d.name));
+    }
+  }
+  const meta = [
+    ...(cluster.sourceNames ?? []).map(lower),
+    ...cluster.items.map(i => lower(i.sourceName)),
+    ...(cluster.keywords ?? []).map(lower),
+    ...domainLabels,
+  ];
+  let score = 0;
+  let headlineHits = 0;
+  for (const term of terms) {
+    let best = 0;
+    if (headline.includes(term)) {
+      best = 20;
+      headlineHits += 1;
+    } else if (itemTitles.some(t => t.includes(term))) {
+      best = 12;
+    } else if (excerpts.some(t => t.includes(term))) {
+      best = 6;
+    } else if (meta.some(t => t.includes(term))) {
+      best = 4;
+    } else {
+      return 0;
+    }
+    score += best;
+  }
+  if (fullLower && headline.includes(fullLower)) score += 120;
+  if (headlineHits === terms.length) score += 50;
+  return score;
+}
 function enabledIds(prefs) {
   return new Set([...prefs.enabledDomainIds, ...prefs.customDomains.filter(d => d.enabled).map(d => d.id)]);
 }
@@ -194,15 +279,50 @@ function listClusters(userId, prefs, now, id) {
   for (const row of db.listVisibleItems(userId, [...grouped.keys()])) grouped.get(row.cluster_id).push(row);
   const enabled = enabledIds(prefs);
   return rows.flatMap(row => {
-    const articles = grouped.get(row.id).filter(item => !prefs.disabledSources.includes(itemSourceId(item)));
+    const rawArticles = grouped.get(row.id);
+    const articles = rawArticles.filter(
+      item => item.source_enabled !== 0 && !prefs.disabledSources.includes(itemSourceId(item)),
+    );
     if (!articles.length) return [];
     const isPrivateSource = articles.some(a => a.owner_user_id !== null);
     // Strip untrusted private RSS media URLs from item projections and downstream Agent payloads.
     const items = articles.map(articleRow => (isPrivateSource || articleRow.owner_user_id !== null)
       ? { ...toItem(articleRow), media: [] }
       : toItem(articleRow));
-    const keywords = JSON.parse(row.keywords_json);
-    const fields = [row.headline, row.summary_excerpt, ...items.map(i => i.title), ...keywords];
+    const filteredOut = articles.length < rawArticles.length;
+    const headlineProven = !filteredOut && items.some(i => i.title === row.headline);
+    const headline = headlineProven ? row.headline : (items[0]?.title || '');
+    const provenExcerptItem = (!filteredOut && row.summary_excerpt)
+      ? items.reduce((best, it) => {
+        if (it.summaryExcerpt !== row.summary_excerpt) return best;
+        if (!best) return it;
+        return (it.excerptVersion ?? 0) > (best.excerptVersion ?? 0) ? it : best;
+      }, null)
+      : null;
+    const preferredExcerptItem = items.reduce((best, it) => {
+      if (!it.summaryExcerpt) return best;
+      if (!best) return it;
+      return (it.excerptVersion ?? 0) > (best.excerptVersion ?? 0) ? it : best;
+    }, null);
+    let summaryExcerpt;
+    let excerptVersion;
+    if (provenExcerptItem) {
+      summaryExcerpt = provenExcerptItem.summaryExcerpt;
+      excerptVersion = provenExcerptItem.excerptVersion ?? 0;
+    } else if (!row.summary_excerpt && !filteredOut) {
+      summaryExcerpt = '';
+      excerptVersion = items[0]?.excerptVersion ?? 0;
+    } else if (preferredExcerptItem) {
+      summaryExcerpt = preferredExcerptItem.summaryExcerpt;
+      excerptVersion = preferredExcerptItem.excerptVersion ?? 0;
+    } else {
+      summaryExcerpt = '';
+      excerptVersion = 0;
+    }
+    const keywords = headlineProven
+      ? JSON.parse(row.keywords_json)
+      : [...new Set(items.flatMap(i => extractTokens(i.title)))];
+    const fields = [headline, summaryExcerpt, ...items.map(i => i.title), ...keywords];
     // Owner-private rows belong only to custom domains; never project them into built-in domains.
     const actual = [...new Set(items
       .filter((i, idx) => articles[idx].owner_user_id === null || !domainIds.has(i.domainId))
@@ -214,8 +334,8 @@ function listClusters(userId, prefs, now, id) {
     const sourceNames = [...new Set(items.map(i => i.sourceName))];
     const state = states.get(row.id) ?? { unread: true, bookmarked: false };
     const domain = [...BUILTIN_DOMAINS, ...prefs.customDomains].find(d => d.id === domainId);
-    return [{ id: row.id, clusterId: row.id, headline: row.headline, summaryExcerpt: row.summary_excerpt,
-      excerptVersion: row.excerpt_version ?? 0,
+    return [{ id: row.id, clusterId: row.id, headline, summaryExcerpt,
+      excerptVersion,
       primaryUrl: items[0]?.url || '', isPrivateSource,
       keywords, publishedAt: row.published_at, domainId, domainIds: allDomains, relatedDomains: allDomains.filter(d => d !== domainId),
       colorToken: domain?.colorToken ?? 'cyan', itemCount: items.length, items, sourceNames, ...state,
@@ -435,22 +555,40 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
 
   function filtered(userId, query = {}, background = true) {
     query ??= {};
+    const parsedSearch = parseSearchQuery(query.q);
+    const searchTerms = parsedSearch.terms;
+    const fullLower = parsedSearch.fullLower;
     const prefs = preferred(userId);
     if (background) swr(userId, prefs);
     const enabled = enabledIds(prefs);
-    const text = trim(query.q, 200);
+    const domainMap = searchTerms.length
+      ? new Map([...BUILTIN_DOMAINS, ...prefs.customDomains].map(d => [d.id, d]))
+      : null;
     const domain = trim(query.domainId ?? query.domain, 80);
     const truthy = v => v === true || v === 'true' || v === '1';
     const bookmarked = truthy(query.bookmarked) || query.filter === 'bookmarked';
     const unread = truthy(query.unread) || query.filter === 'unread';
     const watching = truthy(query.watch) || query.filter === 'watch';
-    return listClusters(userId, prefs, now()).filter(c => {
+    const scores = searchTerms.length ? new Map() : null;
+    const matched = listClusters(userId, prefs, now()).filter(c => {
       const ids = [c.domainId, ...c.relatedDomains];
-      return (bookmarked || (ids.some(d => enabled.has(d)) && !c.muted)) &&
-        (!domain || (ids.includes(domain) && enabled.has(domain))) && (!bookmarked || c.bookmarked) &&
-        (!unread || c.unread) && (!watching || c.watchHit) && (!text || matches([text], [c.headline, c.summaryExcerpt,
-          JSON.stringify(c.keywords), ...c.items.map(i => i.title)]));
-    }).sort((a, b) => (query.sort === 'latest' ? 0 : b.heatScore - a.heatScore) || b.publishedAt - a.publishedAt || a.id.localeCompare(b.id));
+      if (!(bookmarked || (ids.some(d => enabled.has(d)) && !c.muted))) return false;
+      if (domain && !(ids.includes(domain) && enabled.has(domain))) return false;
+      if (bookmarked && !c.bookmarked) return false;
+      if (unread && !c.unread) return false;
+      if (watching && !c.watchHit) return false;
+      if (searchTerms.length) {
+        const s = scoreClusterSearch(c, searchTerms, fullLower, domainMap);
+        if (!s) return false;
+        scores.set(c.id, s);
+      }
+      return true;
+    });
+    return matched.sort((a, b) => (
+      query.sort === 'latest'
+        ? 0
+        : ((scores ? (scores.get(b.id) - scores.get(a.id)) : 0) || (b.heatScore - a.heatScore))
+    ) || b.publishedAt - a.publishedAt || a.id.localeCompare(b.id));
   }
   const summary = ({ items, excerptVersion: _ev, ...rest }) => rest;
 

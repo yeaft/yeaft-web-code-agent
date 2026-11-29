@@ -2265,4 +2265,1334 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
 
     wrapper.unmount();
   });
+
+  it('supports single-row HUD with subscription dropdown menu, right-drawer retract & expand tab, and synced Cosmic Web search', async () => {
+    const feedCalls = [];
+    const graphCalls = [];
+    mockApi([
+      {
+        match: (u) => u.startsWith('/api/cosmic-web/feed'),
+        body: (u) => {
+          feedCalls.push(u);
+          const sp = new URL(u, 'http://localhost').searchParams;
+          const q = (sp.get('q') || '').trim().toLowerCase();
+          const domain = sp.get('domain') || '';
+          const allItems = [
+            { id: 's-ai', domainId: 'ai', headline: 'NVIDIA Blackwell inference breakthrough', summaryExcerpt: 'Fast coding throughput on local GPUs', colorToken: 'cyan', heatScore: 95, itemCount: 4, sourceNames: ['Hacker News'], publishedAt: Date.now() - 60000, unread: true },
+            { id: 's-fin', domainId: 'finance', headline: 'Global semiconductor capex surges', summaryExcerpt: 'Foundries report record AI chip orders', colorToken: 'gold', heatScore: 88, itemCount: 2, sourceNames: ['Reuters'], publishedAt: Date.now() - 120000, unread: true },
+          ];
+          const filtered = allItems.filter((it) => {
+            if (domain && it.domainId !== domain) return false;
+            if (!q) return true;
+            const hay = `${it.headline} ${it.summaryExcerpt} ${it.sourceNames.join(' ')}`.toLowerCase();
+            return q.split(/\s+/).every((term) => hay.includes(term));
+          });
+          return { clusters: filtered, total: filtered.length, hasMore: false };
+        },
+      },
+      {
+        match: (u) => u.startsWith('/api/cosmic-web/graph'),
+        body: (u) => {
+          graphCalls.push(u);
+          const sp = new URL(u, 'http://localhost').searchParams;
+          const q = (sp.get('q') || '').trim().toLowerCase();
+          const domain = sp.get('domain') || '';
+          const filter = sp.get('filter') || '';
+          const allNodes = [
+            { id: 'cluster:s-ai', clusterId: 's-ai', domainId: 'ai', headline: 'NVIDIA Blackwell inference breakthrough', summaryExcerpt: 'Fast coding throughput on local GPUs', sourceNames: ['Hacker News'], colorToken: 'cyan', heatScore: 95, unread: true, bookmarked: false },
+            { id: 'cluster:s-fin', clusterId: 's-fin', domainId: 'finance', headline: 'Global semiconductor capex surges', summaryExcerpt: 'Foundries report record AI chip orders', sourceNames: ['Reuters'], colorToken: 'gold', heatScore: 88, unread: true, bookmarked: true },
+          ];
+          const nodes = allNodes.filter((n) => {
+            if (domain && n.domainId !== domain) return false;
+            if (filter === 'unread' && !n.unread) return false;
+            if (filter === 'bookmarked' && !n.bookmarked) return false;
+            if (!q) return true;
+            const hay = `${n.headline} ${n.summaryExcerpt} ${n.sourceNames.join(' ')}`.toLowerCase();
+            return q.split(/\s+/).every((term) => hay.includes(term));
+          });
+          return {
+            hubs: [
+              { id: 'hub:ai', domainId: 'ai', labelZh: 'AI 与大模型', labelEn: 'AI & Models', colorToken: 'cyan', count: 1 },
+              { id: 'hub:finance', domainId: 'finance', labelZh: '财经与市场', labelEn: 'Finance', colorToken: 'gold', count: 1 },
+            ],
+            nodes,
+            edges: [],
+          };
+        },
+      },
+    ]);
+
+    const webStore = useCosmicWebStore();
+    webStore.bootstrapped = true;
+    webStore.prefs.onboarded = true;
+    webStore.prefs.enabledDomains = ['ai', 'finance'];
+    webStore.prefs.customDomains = [{ id: 'custom-radar', name: '具身智能雷达', colorToken: 'mint', enabled: true }];
+    webStore.domains = [
+      { id: 'ai', labelZh: 'AI 与大模型', labelEn: 'AI & Models', colorToken: 'cyan', unreadCount: 12, itemCount: 12, sources: [] },
+      { id: 'finance', labelZh: '财经与市场', labelEn: 'Finance', colorToken: 'gold', unreadCount: 8, itemCount: 8, sources: [] },
+      { id: 'custom-radar', labelZh: '具身智能雷达', labelEn: 'Robotics Radar', colorToken: 'mint', isCustom: true, unreadCount: 3, itemCount: 3, sources: [] },
+    ];
+    webStore.stats = { totalClusters: 23, unreadCount: 23, bookmarkedCount: 2, watchHitCount: 4 };
+    webStore.feedItems = [
+      { id: 's-ai', domainId: 'ai', headline: 'NVIDIA Blackwell inference breakthrough', summaryExcerpt: 'Fast coding throughput on local GPUs', colorToken: 'cyan', heatScore: 95, itemCount: 4, sourceNames: ['Hacker News'], publishedAt: Date.now() - 60000, unread: true },
+    ];
+    webStore.feedTotal = 1;
+
+    const wrapper = mount(CosmosWebOverlay, {
+      attachTo: document.body,
+      props: {
+        visible: true,
+        agents: [],
+        agentsLive: true,
+        agentToPlanet: {},
+        isCompact: false,
+        viewportWidth: 1440,
+        drawerWidth: 480,
+        voyageBarWidth: 200,
+        cornerActionsWidth: 120,
+      },
+      global: { mocks: { $t: (k, p) => (cosmosZh[k] || k).replace(/\{(\w+)\}/g, (_, key) => String(p?.[key] ?? '')) } },
+    });
+    await flushPromises();
+
+    // 1. Single-row top HUD bar fits cleanly on Row 1 at 1440px and drops to stacked only when narrow
+    expect(wrapper.find('.cw-overlay').classes()).not.toContain('is-hud-stacked');
+    expect(wrapper.find('.cw-hud-pills').exists()).toBe(false);
+    expect(wrapper.find('.cw-domain-trigger').text()).toContain('全部');
+
+    await wrapper.setProps({ viewportWidth: 900 });
+    await flushPromises();
+    expect(wrapper.find('.cw-overlay').classes()).toContain('is-hud-stacked');
+    await wrapper.setProps({ viewportWidth: 1440 });
+    await flushPromises();
+    expect(wrapper.find('.cw-overlay').classes()).not.toContain('is-hud-stacked');
+
+    // 2. Subscription dropdown lists ALL subscribed channels (including custom) + 4 quick views & selects cleanly
+    await wrapper.find('.cw-domain-trigger').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.cw-domain-menu').exists()).toBe(true);
+    expect(wrapper.findAll('.cw-domain-quick-item')).toHaveLength(4);
+    expect(wrapper.findAll('.cw-domain-menu-item')).toHaveLength(3);
+    expect(wrapper.find('.cw-domain-menu').text()).toContain('具身智能雷达');
+
+    // Escape closes domain dropdown & restores focus to trigger
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(wrapper.find('.cw-domain-menu').exists()).toBe(false);
+    expect(document.activeElement).toBe(wrapper.vm.$refs.domainTriggerRef);
+
+    // Reopen and pick Finance channel
+    await wrapper.find('.cw-domain-trigger').trigger('click');
+    await flushPromises();
+    await wrapper.findAll('.cw-domain-menu-item')[1].trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.cw-domain-menu').exists()).toBe(false);
+    expect(webStore.activeDomain).toBe('finance');
+    expect(wrapper.find('.cw-domain-trigger').text()).toContain('财经与市场');
+
+    // 3. Right drawer collapse button retracts panel & reveals right-edge expand tab; clicking tab reopens drawer
+    expect(wrapper.find('.cw-drawer-collapse-btn').exists()).toBe(true);
+    expect(wrapper.find('.cw-drawer-expand-tab').exists()).toBe(false);
+    await wrapper.find('.cw-drawer-collapse-btn').trigger('click');
+    await flushPromises();
+    expect(webStore.drawerCollapsed).toBe(true);
+    expect(wrapper.find('.cw-drawer-expand-tab').exists()).toBe(true);
+    expect(wrapper.find('.cw-drawer-expand-tab .cw-expand-badge').text()).toBe('23');
+    await wrapper.find('.cw-drawer-expand-tab').trigger('click');
+    await flushPromises();
+    expect(webStore.drawerCollapsed).toBe(false);
+    expect(wrapper.find('.cw-drawer-expand-tab').exists()).toBe(false);
+
+    // 4. Search works even when drawer is collapsed OR inline reader is open: auto-reveals feed, syncs /graph?q=..., highlights hits & supports "Search all"
+    webStore.drawerCollapsed = true;
+    webStore.readerOpen = true;
+    webStore.readerClusterId = 's-ai';
+    await flushPromises();
+    const searchInput = wrapper.find('.cw-search-input');
+    await searchInput.setValue('NVIDIA Blackwell');
+    await searchInput.trigger('keydown.enter');
+    await flushPromises();
+
+    // Auto-expanded drawer & exited inline reader to show search results immediately!
+    expect(webStore.drawerCollapsed).toBe(false);
+    expect(webStore.readerOpen).toBe(false);
+    expect(feedCalls.some((u) => u.includes('q=NVIDIA+Blackwell') && u.includes('domain=finance'))).toBe(true);
+    expect(graphCalls.some((u) => u.includes('q=NVIDIA+Blackwell') && u.includes('domain=finance'))).toBe(true);
+    expect(webStore.graph.nodes).toEqual([]);
+    // Scoped to 'finance' returned 0 -> context strip & empty state offer 1-click "搜全部星域"
+    expect(wrapper.find('.cw-search-context').text()).toContain('NVIDIA Blackwell');
+    expect(wrapper.find('.cw-search-scope-btn').exists()).toBe(true);
+
+    // Clicking "搜全部星域" keeps query and surfaces matching AI story in BOTH feed and 3D graph with safe <mark> highlighting
+    const pulseSeqBeforeAll = webStore.lastPulseEvent?.seq || 0;
+    await wrapper.find('.cw-search-scope-btn').trigger('click');
+    await flushPromises();
+    expect(webStore.activeDomain).toBe('all');
+    expect(webStore.feedItems.map((i) => i.id)).toEqual(['s-ai']);
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['s-ai']);
+    expect(graphCalls.at(-1)).toBe('/api/cosmic-web/graph?q=NVIDIA+Blackwell');
+    const marks = wrapper.findAll('.cw-card-headline mark.cw-search-hl');
+    expect(marks.map((m) => m.text())).toEqual(['NVIDIA', 'Blackwell']);
+
+    // Re-running a successful search with results emits a search pulse (Major #5 regression)
+    await searchInput.setValue('Blackwell');
+    await searchInput.trigger('keydown.enter');
+    await flushPromises();
+    expect(webStore.lastPulseEvent?.seq).toBeGreaterThan(pulseSeqBeforeAll);
+    expect(webStore.lastPulseEvent?.clusterId).toBe('s-ai');
+
+    // NFKC + whole-string case-folding highlight parity (full-width ASCII, combining accent, Greek final sigma,
+    // mixed composed/decomposed + compatibility Hangul `가\u11A8 ﬃ ㄱㅏ`, multi-syllable Jamo `\u1100\u1161\u1102\u1161`,
+    // and standalone V+T `\u1161\u11a8` where `\u1161` must NOT swallow `\u11a8`)
+    webStore.feedItems = [
+      { id: 's-nfkc', domainId: 'ai', headline: '新一代 ＡＩ 與 cafe\u0301 ΛΟΓΟΣ 가\u11a8 ﬃ ㄱㅏ \u1100\u1161\u1102\u1161 \u1161\u11a8', summaryExcerpt: 'ＡＩ 模型评测', colorToken: 'cyan', heatScore: 90, unread: true },
+    ];
+    webStore.searchQuery = 'ai café ος 각 가 \u1161';
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    await flushPromises();
+    expect(wrapper.findAll('.cw-card-headline mark.cw-search-hl').map((m) => m.text())).toEqual(['ＡＩ', 'cafe\u0301', 'ΟΣ', '가\u11a8', 'ㄱㅏ', '\u1100\u1161', '\u1161']);
+
+    // Invalid syntax query (empty quotes) shows inline validation error & disables Mark all read (Major #1/#4)
+    await searchInput.setValue('"   "');
+    await searchInput.trigger('keydown.enter');
+    await flushPromises();
+    expect(wrapper.find('.cw-search-context.is-error').exists()).toBe(true);
+    expect(wrapper.find('.cw-state-error').exists()).toBe(true);
+    const markAllBtn = wrapper.find('.cw-drawer-header-right .cw-text-btn');
+    expect(markAllBtn.attributes('disabled')).toBeDefined();
+
+    // R2 Minor #3: Leaving & re-entering Web band clears stale searchInputError and restores applied draft
+    await wrapper.setProps({ visible: false });
+    await flushPromises();
+    await wrapper.setProps({ visible: true });
+    await flushPromises();
+    expect(wrapper.vm.searchInputError).toBe('');
+    expect(wrapper.find('.cw-search-context.is-error').exists()).toBe(false);
+    expect(wrapper.find('.cw-drawer-header-right .cw-text-btn').attributes('disabled')).toBeUndefined();
+
+    // Clearing search restores unfiltered feed & unfiltered 3D graph (both nodes)
+    const graphCallsBeforeClear = graphCalls.length;
+    await wrapper.find('.cw-search-clear').trigger('click');
+    await flushPromises();
+    expect(webStore.searchQuery).toBe('');
+    expect(wrapper.find('.cw-search-context').exists()).toBe(false);
+    expect(graphCalls.length).toBeGreaterThan(graphCallsBeforeClear);
+    expect(graphCalls.at(-1)).toBe('/api/cosmic-web/graph');
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['s-ai', 's-fin']);
+
+    // ARIA menu keyboard focus lifecycle, Manage channels focus restore, Escape priority & picker mutual exclusion (Minors #3/#4)
+    const triggerEl = wrapper.find('.cw-domain-trigger');
+    triggerEl.element.focus();
+    await triggerEl.trigger('keydown', { key: 'ArrowDown' });
+    await flushPromises();
+    expect(wrapper.find('.cw-domain-menu').exists()).toBe(true);
+    expect(wrapper.find('.cw-hud-slot').classes()).toContain('is-menu-open');
+    expect(document.activeElement?.getAttribute('role')).toBe('menuitemradio');
+    // Tab out dismisses menu
+    await wrapper.find('.cw-domain-menu').trigger('keydown', { key: 'Tab' });
+    await flushPromises();
+    expect(wrapper.find('.cw-domain-menu').exists()).toBe(false);
+
+    // Manage channels focuses trigger BEFORE opening Preferences so modal closes back to trigger
+    await triggerEl.trigger('click');
+    await flushPromises();
+    await wrapper.find('.cw-domain-manage-btn').trigger('click');
+    await flushPromises();
+    expect(webStore.prefsModalOpen).toBe(true);
+    webStore.prefsModalOpen = false;
+    await flushPromises();
+    expect(document.activeElement).toBe(triggerEl.element);
+
+    // Search input yields Escape when cornerPopoverOpen is true (does NOT clear draft)
+    await wrapper.setProps({ cornerPopoverOpen: true });
+    await searchInput.setValue('keep-me');
+    const escEv = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    searchInput.element.dispatchEvent(escEv);
+    await flushPromises();
+    expect(wrapper.vm.searchDraft).toBe('keep-me');
+    await wrapper.setProps({ cornerPopoverOpen: false });
+
+    // Opening channel menu closes inline Agent Picker (mutual exclusion)
+    wrapper.vm.agentPickerOpen = true;
+    await triggerEl.trigger('click');
+    await flushPromises();
+    expect(wrapper.vm.agentPickerOpen).toBe(false);
+    expect(wrapper.vm.domainMenuOpen).toBe(true);
+    await triggerEl.trigger('click');
+    await flushPromises();
+
+    // Drawer leave transition marks drawer inert & allows immediate collapse -> expand reversal (Minor #5)
+    wrapper.vm.isDrawerLeaving = true;
+    await flushPromises();
+    expect(wrapper.find('.cw-drawer').classes()).toContain('is-leaving');
+    expect(wrapper.find('.cw-drawer').attributes('inert')).toBeDefined();
+    await wrapper.find('.cw-drawer-collapse-btn').trigger('click');
+    await flushPromises();
+    await wrapper.find('.cw-drawer-expand-tab').trigger('click');
+    await flushPromises();
+    expect(webStore.drawerCollapsed).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it('fences search graph sync across leave/re-entry, ordering races, failed scope error display, pulse suppression, and per-story graph membership (PR #2038 Review R1)', async () => {
+    let resolveGraphDeferred = null;
+    let resolveClearGraph = null;
+    let feedShouldFail = false;
+    const graphUrls = [];
+
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.startsWith('/api/cosmic-web/bootstrap')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            preferences: { onboarded: true, enabledDomains: ['ai'] },
+            domains: [{ id: 'ai', labelZh: 'AI', labelEn: 'AI', colorToken: 'cyan', unreadCount: 1 }],
+            graph: { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:unfiltered', clusterId: 'unfiltered', domainId: 'ai' }], edges: [] },
+            stats: { totalClusters: 2, unreadCount: 1, bookmarkedCount: 1, watchHitCount: 0 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) {
+        if (feedShouldFail) {
+          return Promise.resolve({
+            ok: false,
+            status: 500,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ error: 'Search backend unavailable' }),
+          });
+        }
+        const sp = new URL(u, 'http://localhost').searchParams;
+        const q = sp.get('q') || '';
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            clusters: q === 'slow'
+              ? [{ id: 'slow-1', domainId: 'ai', headline: 'Slow result', unread: true, bookmarked: true }]
+              : [{ id: 'base-1', domainId: 'ai', headline: 'Base story', unread: true, bookmarked: true }],
+            total: 1,
+            hasMore: false,
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        graphUrls.push(u);
+        if (u.includes('q=slow') && !resolveGraphDeferred) {
+          return new Promise((resolve, reject) => {
+            resolveGraphDeferred = resolve;
+            opts.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+        }
+        if (u === '/api/cosmic-web/graph' && !resolveClearGraph) {
+          return new Promise((resolve, reject) => {
+            resolveClearGraph = () => resolve({
+              ok: true,
+              status: 200,
+              headers: { get: () => 'application/json' },
+              json: async () => ({
+                hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+                nodes: [{ id: 'cluster:stale-unfiltered', clusterId: 'stale-unfiltered', domainId: 'ai' }],
+                edges: [],
+              }),
+            });
+            opts.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true, bookmarked: true }],
+            edges: [{ id: 'e1', source: 'cluster:slow-1', target: 'hub:ai', kind: 'domain' }],
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            prefs: { onboarded: true, enabledDomains: ['ai'], disabledSources: ['src-x'] },
+            graph: { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:fresh-prefs', clusterId: 'fresh-prefs', domainId: 'ai' }], edges: [] },
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 },
+          }),
+        });
+      }
+      if (u.includes('/state') && method === 'PATCH') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ ok: true }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({}) });
+    });
+
+    const webStore = useCosmicWebStore();
+    await webStore.enterWebBand();
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['unfiltered']);
+
+    // Major #2 + #5: Leave Web band AFTER feed resolves while graph is still pending -> no pulse, graphStaleOnReentry set, re-entry reconciles graph
+    const pulseBeforeLeave = webStore.lastPulseEvent?.seq || 0;
+    const searchP = webStore.setSearchQuery('slow');
+    await flushPromises();
+    expect(webStore.feedLoading).toBe(false);
+    expect(webStore.graphLoading).toBe(true);
+    webStore.leaveWebBand();
+    await searchP;
+    expect(webStore.lastPulseEvent?.seq || 0).toBe(pulseBeforeLeave);
+    expect(webStore.graphStaleOnReentry).toBe(true);
+
+    // Re-enter Web band -> reconciles scoped graph (slow-1) and does NOT leave old unfiltered graph installed
+    await webStore.enterWebBand();
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['slow-1']);
+
+    // Major #3a: Forced bootstrap during active search skips unfiltered embedded graph & keeps scoped graph
+    await webStore.bootstrap({ force: true });
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['slow-1']);
+
+    // Minor #1: markRead inside unread search reconciles scoped graph membership while keeping reader open
+    webStore.activeDomain = 'unread';
+    webStore.appliedGraphScopeKey = webStore.currentGraphScopeKey;
+    webStore.readerOpen = true;
+    webStore.readerClusterId = 'slow-1';
+    await webStore.markRead('slow-1', true);
+    expect(webStore.graph.nodes).toEqual([]);
+    expect(webStore.readerOpen).toBe(true);
+
+    // Major #3b: Delayed unfiltered GET after clearing search CANNOT overwrite newer savePreferences embedded graph
+    webStore.activeDomain = 'all';
+    const clearP = webStore.setSearchQuery('');
+    await flushPromises();
+    expect(resolveClearGraph).toBeTypeOf('function');
+    await webStore.savePreferences({ enabledDomains: ['ai'], disabledSources: ['src-x'] });
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['fresh-prefs']);
+    resolveClearGraph();
+    await clearP;
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['fresh-prefs']);
+
+    // Major #4: Failed search marks scope stale so old cards/totals are NOT treated as current results,
+    // and Refresh/loadMore/keyboard j/k cannot expose or append to stale cards
+    feedShouldFail = true;
+    webStore.feedHasMore = true;
+    await webStore.setSearchQuery('broken-query');
+    expect(webStore.error).toContain('Search backend unavailable');
+    expect(webStore.isFeedScopeStale).toBe(true);
+    const prevFeedCount = webStore.feedItems.length;
+    await webStore.loadMoreFeed(); // MUST be rejected while scope is stale
+    expect(webStore.feedItems.length).toBe(prevFeedCount);
+
+    // Mount overlay while stale + refresh clears error -> cards MUST stay hidden & Mark all read disabled!
+    const staleWrapper = mount(CosmosWebOverlay, {
+      attachTo: document.body,
+      props: { visible: true, agents: [], agentsLive: true, agentToPlanet: {}, isCompact: false },
+      global: { mocks: { $t: (k, p) => (cosmosZh[k] || k).replace(/\{(\w+)\}/g, (_, key) => String(p?.[key] ?? '')) } },
+    });
+    await flushPromises();
+    webStore.error = null;
+    webStore.refreshing = true;
+    await flushPromises();
+    expect(staleWrapper.findAll('.cw-feed-card')).toHaveLength(0);
+    expect(staleWrapper.find('.cw-drawer-header-right .cw-text-btn').attributes('disabled')).toBeDefined();
+    webStore.cursorClusterId = null;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+    expect(webStore.cursorClusterId).toBeNull();
+    webStore.refreshing = false;
+
+    // R2 Major #2: Feed succeeds while Graph fails -> visibleGraph hides mismatched cluster nodes (retaining hubs),
+    // Retry button retries graph and restores current-scope nodes
+    feedShouldFail = false;
+    let failGraphOnce = true;
+    let deferPreMutationGraph = null;
+    let postMutationGraphCalls = 0;
+    const origMockFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        if (failGraphOnce) {
+          failGraphOnce = false;
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ error: 'Graph busy' }),
+          });
+        }
+        if (u.includes('filter=unread') && !deferPreMutationGraph) {
+          return new Promise((resolve, reject) => {
+            deferPreMutationGraph = () => resolve({
+              ok: true,
+              status: 200,
+              headers: { get: () => 'application/json' },
+              json: async () => ({
+                hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+                nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true }],
+                edges: [],
+              }),
+            });
+            opts.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+        }
+        if (u.includes('filter=unread')) {
+          postMutationGraphCalls += 1;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+              nodes: [],
+              edges: [],
+            }),
+          });
+        }
+      }
+      return origMockFetch(url, opts);
+    });
+
+    await webStore.setSearchQuery('slow');
+    await flushPromises();
+    expect(webStore.feedItems.map((i) => i.id)).toEqual(['slow-1']);
+    expect(webStore.graphError).toContain('Graph busy');
+    expect(webStore.visibleGraph.hubs).toHaveLength(1);
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+    expect(staleWrapper.find('.cw-graph-retry-btn').exists()).toBe(true);
+    await staleWrapper.find('.cw-graph-retry-btn').trigger('click');
+    await flushPromises();
+    expect(webStore.graphError).toBeNull();
+    expect(webStore.visibleGraph.nodes.map((n) => n.clusterId)).toEqual(['slow-1']);
+
+    // R2 Major #3: Deferred pre-mutation GET /graph cannot undo a markRead PATCH in an Unread search
+    const unreadSearchP = webStore.selectDomain('unread');
+    await flushPromises();
+    expect(deferPreMutationGraph).toBeTypeOf('function');
+    expect(webStore.graphLoading).toBe(true);
+    await webStore.markRead('slow-1', true);
+    deferPreMutationGraph();
+    await unreadSearchP;
+    await flushPromises();
+    expect(postMutationGraphCalls).toBe(1);
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+
+    // R3 Major #1 + Minor #1: Preexisting cursor/selected/hovered from search A MUST NOT let Enter reopen A,
+    // S toggle bookmark on A, or hover tooltip display A when search B is stale OR when B succeeds with different items!
+    let patchStateCalls = 0;
+    let resolveDeferredPatch = null;
+    let clearGraphShouldFail = true;
+    const prevFetchR3 = globalThis.fetch;
+    const r3FetchWrapper = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        patchStateCalls += 1;
+        return new Promise((resolve) => {
+          resolveDeferredPatch = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ ok: true }),
+          });
+        });
+      }
+      if (u === '/api/cosmic-web/graph') {
+        if (clearGraphShouldFail) {
+          clearGraphShouldFail = false;
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ error: 'Unfiltered graph failed' }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:base-1', clusterId: 'base-1', domainId: 'ai', unread: true }],
+            edges: [],
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    globalThis.fetch = r3FetchWrapper;
+
+    webStore.activeDomain = 'all';
+    webStore.searchQuery = 'queryA';
+    webStore.feedItems = [{ id: 'story-a', domainId: 'ai', headline: 'Story A', unread: true, bookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.cursorClusterId = 'story-a';
+    webStore.selectedClusterId = 'story-a';
+    webStore.hoveredClusterId = 'story-a';
+    await flushPromises();
+    expect(webStore.hoveredNodeMeta?.id).toBe('story-a');
+
+    // Switch to pending/stale search B -> hover tooltip, Enter, and S must ALL be blocked!
+    webStore.searchQuery = 'queryB';
+    await flushPromises();
+    expect(webStore.isFeedScopeStale).toBe(true);
+    expect(webStore.hoveredNodeMeta).toBeNull();
+    const patchesBeforeKey = patchStateCalls;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(webStore.readerOpen).toBe(false);
+    expect(patchStateCalls).toBe(patchesBeforeKey);
+
+    // Even after search B applies with different item 'story-b', retained 'story-a' IDs cannot win Enter/S!
+    webStore.feedItems = [{ id: 'story-b', domainId: 'ai', headline: 'Story B', unread: true, bookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    await flushPromises();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(webStore.readerOpen).toBe(false);
+    expect(patchStateCalls).toBe(patchesBeforeKey);
+
+    // R3 Major #2: Deferred PATCH while an external fetchGraph runs mid-PATCH -> pending-mutation overlay
+    // prevents node resurrection during PATCH AND reconciles cleanly once PATCH resolves!
+    webStore.activeDomain = 'unread';
+    webStore.searchQuery = 'slow';
+    webStore.feedItems = [{ id: 'slow-1', domainId: 'ai', headline: 'Slow result', unread: true, isRead: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true }], edges: [] };
+    webStore.appliedGraphScopeKey = webStore.currentGraphScopeKey;
+    webStore.graphError = null;
+    await flushPromises();
+
+    // Start deferred markRead PATCH
+    const markP = webStore.markRead('slow-1', true);
+    await flushPromises();
+    expect(resolveDeferredPatch).toBeTypeOf('function');
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+
+    // Simulate an external update fetching graph BEFORE PATCH commits on server (server still returns slow-1 as unread)
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      if (String(url).startsWith('/api/cosmic-web/graph')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: resolveDeferredPatch
+              ? [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true }]
+              : [],
+            edges: [],
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    await webStore.fetchGraph();
+    // Overlay keeps slow-1 stripped even though server snapshot still contained it!
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+    // Commit PATCH -> reconciles with post-PATCH server graph (empty)
+    const finishPatch = resolveDeferredPatch;
+    resolveDeferredPatch = null;
+    finishPatch();
+    await markP;
+    await flushPromises();
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+
+    // R3 Major #3: Failed unfiltered /graph after clearing search still shows retry control even with empty activeSearchQuery
+    globalThis.fetch = r3FetchWrapper;
+    webStore.activeDomain = 'all';
+    await webStore.setSearchQuery('');
+    await flushPromises();
+    expect(webStore.searchQuery).toBe('');
+    expect(webStore.graphError).toContain('Unfiltered graph failed');
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+    expect(staleWrapper.find('.cw-graph-retry-btn').exists()).toBe(true);
+    expect(staleWrapper.find('.cw-zoom-graph-retry').exists()).toBe(true);
+    await staleWrapper.find('.cw-graph-retry-btn').trigger('click');
+    await flushPromises();
+    expect(webStore.graphError).toBeNull();
+    expect(webStore.visibleGraph.nodes.map((n) => n.clusterId)).toEqual(['base-1']);
+
+    // R3 Minor #4: onDrawerBeforeEnter preserves lightboxMedia inertness
+    webStore.lightboxMedia = { proxyUrl: '/api/cosmic-web/media-proxy?url=x&exp=9999999999&sig=ok', kind: 'image' };
+    const fakeDrawerEl = { inert: false, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; } };
+    staleWrapper.vm.onDrawerBeforeEnter(fakeDrawerEl);
+    expect(fakeDrawerEl.inert).toBe(true);
+    expect(fakeDrawerEl.attrs.inert).toBe('');
+    webStore.lightboxMedia = null;
+
+    // R4 Major #1: Clearing search during a deferred markRead PATCH fences the pre-PATCH unfiltered GET
+    // (preventing stale unread=true and stale stats.unreadCount from overwriting) and reconciles cleanly!
+    let finishR4Patch = null;
+    let finishPrePatchUnfilteredGet = null;
+    let postPatchUnfilteredCalls = 0;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        return new Promise((resolve) => {
+          finishR4Patch = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ ok: true }),
+          });
+        });
+      }
+      if (u === '/api/cosmic-web/graph') {
+        if (!finishPrePatchUnfilteredGet) {
+          return new Promise((resolve, reject) => {
+            finishPrePatchUnfilteredGet = () => resolve({
+              ok: true,
+              status: 200,
+              headers: { get: () => 'application/json' },
+              json: async () => ({
+                hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+                nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true }],
+                edges: [],
+                stats: { totalClusters: 5, unreadCount: 5, bookmarkedCount: 0, watchHitCount: 0 },
+              }),
+            });
+            opts.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+        }
+        postPatchUnfilteredCalls += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: false }],
+            edges: [],
+            stats: { totalClusters: 5, unreadCount: 4, bookmarkedCount: 0, watchHitCount: 0 },
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+
+    webStore.activeDomain = 'unread';
+    webStore.searchQuery = 'slow';
+    webStore.stats.unreadCount = 5;
+    webStore.feedItems = [{ id: 'slow-1', domainId: 'ai', headline: 'Slow result', unread: true, isRead: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true }], edges: [] };
+    webStore.appliedGraphScopeKey = webStore.currentGraphScopeKey;
+    await flushPromises();
+
+    // 1) Start deferred markRead PATCH
+    const r4MarkP = webStore.markRead('slow-1', true);
+    await flushPromises();
+    expect(finishR4Patch).toBeTypeOf('function');
+    expect(webStore.stats.unreadCount).toBe(4);
+    // 2) Clear search -> starts deferred pre-PATCH unfiltered GET (with stale unread:true & unreadCount:5)
+    webStore.activeDomain = 'all';
+    const r4ClearP = webStore.setSearchQuery('');
+    await flushPromises();
+    expect(finishPrePatchUnfilteredGet).toBeTypeOf('function');
+    // 3) Resolve PATCH first -> advances epoch & reconciles with fresh post-PATCH unfiltered GET
+    finishR4Patch();
+    await r4MarkP;
+    // 4) Delayed pre-PATCH unfiltered GET arrives late -> MUST be discarded!
+    finishPrePatchUnfilteredGet();
+    await r4ClearP;
+    await flushPromises();
+    expect(postPatchUnfilteredCalls).toBe(1);
+    expect(webStore.stats.unreadCount).toBe(4);
+    expect(webStore.visibleGraph.nodes[0]).toMatchObject({ clusterId: 'slow-1', unread: false });
+
+    // R4 Minor #1: Mobile compact viewport with retracted drawer still surfaces persistent graph error retry banner
+    await staleWrapper.setProps({ isCompact: true });
+    webStore.drawerCollapsed = true;
+    webStore.graphError = 'Mobile graph sync failed';
+    webStore.graphLoading = false;
+    await flushPromises();
+    expect(staleWrapper.find('.cw-graph-error-banner').exists()).toBe(true);
+    expect(staleWrapper.find('.cw-graph-error-banner .cw-graph-retry-btn').exists()).toBe(true);
+    webStore.graphError = null;
+    webStore.drawerCollapsed = false;
+    await staleWrapper.setProps({ isCompact: false });
+
+    // R4 Minor #2: Same-scope background refresh preserves J/K cursor continuity without jumping back to index 0
+    webStore.activeDomain = 'all';
+    webStore.searchQuery = '';
+    const sameScopeItems = [
+      { id: 'c-0', domainId: 'ai', headline: 'Story 0', unread: true },
+      { id: 'c-1', domainId: 'ai', headline: 'Story 1', unread: true },
+      { id: 'c-2', domainId: 'ai', headline: 'Story 2', unread: true },
+    ];
+    webStore.feedItems = sameScopeItems.slice();
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.cursorClusterId = null;
+    staleWrapper.vm.focusedFeedIdx = -1;
+    await flushPromises();
+    // Press J twice -> lands on c-1 (index 1)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+    expect(webStore.cursorClusterId).toBe('c-1');
+    // Simulate same-scope background refresh (increments feedQueryRev, replaces feedItems array with same items)
+    webStore.feedQueryRev += 1;
+    webStore.feedItems = sameScopeItems.map((it) => ({ ...it }));
+    await flushPromises();
+    // Next J MUST advance cleanly to c-2 (index 2), NOT reset to c-0!
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+    expect(webStore.cursorClusterId).toBe('c-2');
+
+    // R5 Major #1 + Minor #1:
+    // (a) Reverse-order deferred bookmark PATCHes (true -> false, resolving false first then late true)
+    //     MUST NOT overwrite the newer bookmarked=false state on feed or graph.
+    // (b) savePreferences embedded stats during a pending bookmark PATCH preserves unrelated stats (watchHitCount)
+    //     immediately while holding only bookmarkedCount and reconciling after the final PATCH settles.
+    // R5/R6/R7 Major #1 + Minor #1:
+    // (a) Serialized write pump per (clusterId, field): bookmark ON then immediately OFF sends PATCH #1 (true) first,
+    //     waits for it to commit on the stateful server, then sends PATCH #2 (false) — guaranteeing server stores OFF
+    //     and a fresh post-settlement GET returns bookmarked=false & bookmarkedCount=0.
+    // (b) savePreferences embedded stats during a pending bookmark PATCH preserves unrelated stats (watchHitCount)
+    //     immediately while holding only bookmarkedCount and reconciling after the pump settles.
+    let serverBookmarked = false;
+    const patchWriteOrder = [];
+    const bookmarkResolvers = [];
+    let reconciledGraphCalls = 0;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        const body = JSON.parse(opts.body || '{}');
+        return new Promise((resolve) => {
+          bookmarkResolvers.push(() => {
+            if (typeof body.bookmarked === 'boolean') {
+              serverBookmarked = body.bookmarked;
+              patchWriteOrder.push(body.bookmarked);
+            }
+            resolve({
+              ok: true,
+              status: 200,
+              headers: { get: () => 'application/json' },
+              json: async () => ({ ok: true }),
+            });
+          });
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            prefs: { onboarded: true, enabledDomains: ['ai'], watchKeywords: ['blackwell'] },
+            graph: {
+              hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+              nodes: [{ id: 'cluster:bm-1', clusterId: 'bm-1', domainId: 'ai', unread: true, bookmarked: serverBookmarked }],
+              edges: [],
+            },
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 99, watchHitCount: 7 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            clusters: [{ id: 'bm-1', domainId: 'ai', headline: 'Bookmark Race Story', unread: true, bookmarked: serverBookmarked, isBookmarked: serverBookmarked }],
+            total: 1,
+            hasMore: false,
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        reconciledGraphCalls += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:bm-1', clusterId: 'bm-1', domainId: 'ai', unread: true, bookmarked: serverBookmarked }],
+            edges: [],
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: serverBookmarked ? 1 : 0, watchHitCount: 7 },
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+
+    webStore.activeDomain = 'all';
+    webStore.searchQuery = '';
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'bm-1', domainId: 'ai', headline: 'Bookmark Race Story', unread: true, bookmarked: false, isBookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:bm-1', clusterId: 'bm-1', domainId: 'ai', unread: true, bookmarked: false }], edges: [] };
+    webStore.appliedGraphScopeKey = '';
+    await flushPromises();
+
+    // Bookmark ON then immediately OFF -> serialized pump sends ONLY PATCH #1 (true) while coalescing OFF!
+    const bmOnP = webStore.toggleBookmark('bm-1');
+    const bmOffP = webStore.toggleBookmark('bm-1');
+    await flushPromises();
+    expect(bookmarkResolvers).toHaveLength(1);
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
+    expect(webStore.stats.bookmarkedCount).toBe(0);
+
+    // savePreferences runs while PATCH #1 is pending -> watchHitCount=7 commits immediately, bookmarkedCount=99 is held!
+    await webStore.savePreferences({ enabledDomains: ['ai'], watchKeywords: ['blackwell'] });
+    expect(webStore.stats.watchHitCount).toBe(7);
+    expect(webStore.stats.bookmarkedCount).toBe(0);
+
+    // Complete PATCH #1 (server stores true) -> pump automatically dispatches serialized PATCH #2 (false);
+    // a mid-window feed refresh sees serverBookmarked=true, yet overlay preserves desired OFF (false)!
+    bookmarkResolvers[0]();
+    await flushPromises();
+    expect(patchWriteOrder).toEqual([true]);
+    expect(bookmarkResolvers).toHaveLength(2);
+    await webStore.fetchFeed({ reset: true });
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
+
+    // Complete PATCH #2 (server stores false in exact causal order!) -> fresh GET after settlement confirms OFF!
+    bookmarkResolvers[1]();
+    await Promise.all([bmOnP, bmOffP]);
+    await flushPromises();
+    expect(patchWriteOrder).toEqual([true, false]);
+    expect(serverBookmarked).toBe(false);
+    await webStore.fetchFeed({ reset: true });
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
+    expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(false);
+    expect(webStore.stats.bookmarkedCount).toBe(0);
+    expect(webStore.stats.watchHitCount).toBe(7);
+    expect(reconciledGraphCalls).toBeGreaterThanOrEqual(1);
+
+    // R6/R7 Major #2: Failure rollback & graph-only double-open (NO phantom unread count!)
+    const rejQueue = [];
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      if (String(url).includes('/state') && String(opts.method || '').toUpperCase() === 'PATCH') {
+        return new Promise((_, reject) => {
+          rejQueue.push(() => reject(new Error('Network down')));
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 7 };
+    webStore.feedItems = [{ id: 'bm-2', domainId: 'ai', headline: 'Double Reject Story', unread: true, isRead: false, bookmarked: false, isBookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:bm-2', clusterId: 'bm-2', domainId: 'ai', unread: true, bookmarked: false }], edges: [] };
+    webStore.appliedGraphScopeKey = '';
+    const r6BmOn = webStore.toggleBookmark('bm-2');
+    const r6BmOff = webStore.toggleBookmark('bm-2');
+    await flushPromises();
+    expect(rejQueue).toHaveLength(1);
+    // Reject PATCH #1 -> pump retries newer queued OFF intent (PATCH #2) -> reject PATCH #2 too
+    rejQueue[0]();
+    await flushPromises();
+    expect(rejQueue).toHaveLength(2);
+    rejQueue[1]();
+    await Promise.all([r6BmOn, r6BmOff]);
+    await flushPromises();
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
+    expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(false);
+    expect(webStore.stats.bookmarkedCount).toBe(0);
+
+    // Same rollback for markRead when PATCH #1 and queued PATCH #2 both fail
+    rejQueue.length = 0;
+    const r6ReadOn = webStore.markRead('bm-2', true);
+    const r6ReadOff = webStore.markRead('bm-2', false);
+    await flushPromises();
+    expect(rejQueue).toHaveLength(1);
+    rejQueue[0]();
+    await flushPromises();
+    expect(rejQueue).toHaveLength(2);
+    rejQueue[1]();
+    await Promise.all([r6ReadOn, r6ReadOff]);
+    await flushPromises();
+    expect(webStore.feedItems[0].unread).toBe(true);
+    expect(webStore.stats.unreadCount).toBe(1);
+
+    // R8 Finding #1: Ambiguous failure where server COMMITS PATCH #1 (ON) before dropping the response,
+    // while newer OFF intent is queued -> pump MUST still dispatch PATCH #2 (OFF) so server persists OFF!
+    let ambigServerBookmarked = false;
+    let ambigPatchIdx = 0;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        const body = JSON.parse(opts.body || '{}');
+        ambigPatchIdx += 1;
+        // Server commits the write BEFORE responding
+        ambigServerBookmarked = Boolean(body.bookmarked);
+        if (ambigPatchIdx === 1) {
+          return Promise.reject(new Error('Connection dropped after commit'));
+        }
+        return Promise.resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            clusters: [{ id: 'bm-ambig', domainId: 'ai', headline: 'Ambiguous Drop Story', unread: true, bookmarked: ambigServerBookmarked, isBookmarked: ambigServerBookmarked }],
+            total: 1,
+            hasMore: false,
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'bm-ambig', domainId: 'ai', headline: 'Ambiguous Drop Story', unread: true, bookmarked: false, isBookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    const ambOn = webStore.toggleBookmark('bm-ambig');
+    const ambOff = webStore.toggleBookmark('bm-ambig');
+    await Promise.all([ambOn, ambOff]);
+    await flushPromises();
+    expect(ambigPatchIdx).toBe(2);
+    expect(ambigServerBookmarked).toBe(false);
+    await webStore.fetchFeed({ reset: true });
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
+
+    // R8 Finding #2: Failed read PATCH settles BEFORE a deferred savePreferences PUT returns
+    // (disabling a domain with unread stories) -> rollback bumps graphMutationEpoch so PUT reconciles authoritative unreadCount=2!
+    let rejectR8Read = null;
+    let finishR8Put = null;
+    let r8GraphReconciles = 0;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        return new Promise((_, reject) => {
+          rejectR8Read = () => reject(new Error('Read PATCH failed'));
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
+        return new Promise((resolve) => {
+          finishR8Put = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              prefs: { onboarded: true, enabledDomains: ['ai'] },
+              graph: { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:r8-s', clusterId: 'r8-s', domainId: 'ai', unread: true }], edges: [] },
+              stats: { totalClusters: 2, unreadCount: 2, bookmarkedCount: 0, watchHitCount: 0 },
+            }),
+          });
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        r8GraphReconciles += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:r8-s', clusterId: 'r8-s', domainId: 'ai', unread: true }],
+            edges: [],
+            stats: { totalClusters: 2, unreadCount: 2, bookmarkedCount: 0, watchHitCount: 0 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            clusters: [{ id: 'r8-s', domainId: 'ai', headline: 'R8 Read Rollback Story', unread: true }],
+            total: 2,
+            hasMore: false,
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.activeDomain = 'all';
+    webStore.searchQuery = '';
+    webStore.stats = { totalClusters: 5, unreadCount: 5, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'r8-s', domainId: 'ai', headline: 'R8 Read Rollback Story', unread: true, isRead: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:r8-s', clusterId: 'r8-s', domainId: 'ai', unread: true }], edges: [] };
+    webStore.appliedGraphScopeKey = '';
+    const r8ReadP = webStore.markRead('r8-s', true);
+    const r8PutP = webStore.savePreferences({ enabledDomains: ['ai'] });
+    await flushPromises();
+    expect(rejectR8Read).toBeTypeOf('function');
+    expect(finishR8Put).toBeTypeOf('function');
+    // Read PATCH fails BEFORE PUT resolves -> rolls back to unreadCount=5 & bumps graphMutationEpoch
+    rejectR8Read();
+    await r8ReadP;
+    expect(webStore.stats.unreadCount).toBe(5);
+    // PUT resolves -> reconciles with fresh graph GET so authoritative unreadCount=2 commits!
+    finishR8Put();
+    await r8PutP;
+    await flushPromises();
+    expect(r8GraphReconciles).toBeGreaterThanOrEqual(1);
+    expect(webStore.stats.unreadCount).toBe(2);
+
+    // R7 Major #2: Graph-only unread story (absent from feedItems & activeClusterDetail) opened TWICE before first PATCH returns
+    // MUST send only ONE PATCH and keep unreadCount === 0 after settlement (never +1 phantom unread!)
+    let graphOnlyPatchCount = 0;
+    let resolveGraphOnlyPatch = null;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      if (String(url).includes('/state') && String(opts.method || '').toUpperCase() === 'PATCH') {
+        graphOnlyPatchCount += 1;
+        return new Promise((resolve) => {
+          resolveGraphOnlyPatch = () => resolve({
+            ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }),
+          });
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [];
+    webStore.activeClusterDetail = null;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:map-only-1', clusterId: 'map-only-1', domainId: 'ai', unread: true }], edges: [] };
+    webStore.appliedGraphScopeKey = '';
+    const go1 = webStore.markRead('map-only-1', true);
+    const go2 = webStore.markRead('map-only-1', true);
+    await flushPromises();
+    expect(graphOnlyPatchCount).toBe(1);
+    expect(webStore.stats.unreadCount).toBe(0);
+    resolveGraphOnlyPatch();
+    await Promise.all([go1, go2]);
+    await flushPromises();
+    expect(webStore.stats.unreadCount).toBe(0);
+
+    // R7 Major #3: Delayed unfiltered savePreferences PUT resolving AFTER a bookmark PATCH settles
+    // MUST NOT overwrite the settled bookmark or bookmarkedCount and MUST reconcile with fresh graph!
+    let finishDelayedPut = null;
+    let postPutGraphFetches = 0;
+    let r7ServerBookmarked = false;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
+        return new Promise((resolve) => {
+          finishDelayedPut = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              prefs: { onboarded: true, enabledDomains: ['ai'], watchKeywords: ['cuda'] },
+              graph: {
+                hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+                nodes: [{ id: 'cluster:bm-r7', clusterId: 'bm-r7', domainId: 'ai', unread: true, bookmarked: false }],
+                edges: [],
+              },
+              stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 4 },
+            }),
+          });
+        });
+      }
+      if (u.includes('/state') && method === 'PATCH') {
+        r7ServerBookmarked = JSON.parse(opts.body || '{}').bookmarked;
+        return Promise.resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        postPutGraphFetches += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:bm-r7', clusterId: 'bm-r7', domainId: 'ai', unread: true, bookmarked: r7ServerBookmarked }],
+            edges: [],
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: r7ServerBookmarked ? 1 : 0, watchHitCount: 4 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            clusters: [{ id: 'bm-r7', domainId: 'ai', headline: 'R7 Story', unread: true, bookmarked: r7ServerBookmarked }],
+            total: 1,
+            hasMore: false,
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.activeDomain = 'all';
+    webStore.searchQuery = '';
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'bm-r7', domainId: 'ai', headline: 'R7 Story', unread: true, bookmarked: false, isBookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:bm-r7', clusterId: 'bm-r7', domainId: 'ai', unread: true, bookmarked: false }], edges: [] };
+    webStore.appliedGraphScopeKey = '';
+    const delayedPutP = webStore.savePreferences({ enabledDomains: ['ai'], watchKeywords: ['cuda'] });
+    await flushPromises();
+    expect(finishDelayedPut).toBeTypeOf('function');
+    // Bookmark ON and settle BEFORE PUT returns
+    await webStore.toggleBookmark('bm-r7');
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+    expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(true);
+    // Release stale pre-bookmark PUT -> settled bookmark & count MUST survive and reconcile fresh graph!
+    finishDelayedPut();
+    await delayedPutP;
+    await flushPromises();
+    expect(postPutGraphFetches).toBeGreaterThanOrEqual(1);
+    expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(true);
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+    expect(webStore.stats.watchHitCount).toBe(4);
+
+    // R7 Minor #1: Delayed forced bootstrap during an in-flight bookmark PATCH preserves optimistic bookmarkedCount & merges unrelated stats
+    let finishBootBmPatch = null;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        return new Promise((resolve) => {
+          finishBootBmPatch = () => resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) });
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/bootstrap')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            prefs: { onboarded: true, enabledDomains: ['ai'] },
+            domains: [{ id: 'ai', labelZh: 'AI', labelEn: 'AI', colorToken: 'cyan', unreadCount: 1 }],
+            graph: { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:bm-boot', clusterId: 'bm-boot', domainId: 'ai', unread: true, bookmarked: false }], edges: [] },
+            feedItems: [{ id: 'bm-boot', domainId: 'ai', headline: 'Boot Story', unread: true, bookmarked: false }],
+            feedTotal: 1,
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 11 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:bm-boot', clusterId: 'bm-boot', domainId: 'ai', unread: true, bookmarked: true }],
+            edges: [],
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 1, watchHitCount: 11 },
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'bm-boot', domainId: 'ai', headline: 'Boot Story', unread: true, bookmarked: false, isBookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    const bootBmP = webStore.toggleBookmark('bm-boot');
+    await flushPromises();
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+    await webStore.bootstrap({ force: true });
+    expect(webStore.stats.watchHitCount).toBe(11);
+    expect(webStore.stats.bookmarkedCount).toBe(1); // held! NOT overwritten to 0 by bootstrap!
+    expect(webStore.feedItems[0].bookmarked).toBe(true);
+    finishBootBmPatch();
+    await bootBmP;
+    await flushPromises();
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+
+    // R6 Minor #1: savePreferences during active NON-EMPTY search + deferred bookmark PATCH still preserves optimistic bookmarkedCount while merging unrelated watchHitCount!
+    let finishSearchBmPatch = null;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        return new Promise((resolve) => {
+          finishSearchBmPatch = () => resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) });
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            prefs: { onboarded: true, enabledDomains: ['ai'], watchKeywords: ['chip'] },
+            graph: { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [], edges: [] },
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 77, watchHitCount: 9 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:bm-2', clusterId: 'bm-2', domainId: 'ai', unread: true, bookmarked: true }],
+            edges: [],
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 1, watchHitCount: 9 },
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'bm-2', domainId: 'ai', headline: 'Search Bookmark Story', unread: true, isRead: false, bookmarked: false, isBookmarked: false }];
+    webStore.searchQuery = 'ai';
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.appliedGraphScopeKey = webStore.currentGraphScopeKey;
+    const searchBmP = webStore.toggleBookmark('bm-2');
+    await flushPromises();
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+    await webStore.savePreferences({ enabledDomains: ['ai'], watchKeywords: ['chip'] });
+    expect(webStore.stats.watchHitCount).toBe(9);
+    expect(webStore.stats.bookmarkedCount).toBe(1); // held! NOT overwritten by stale 77!
+    finishSearchBmPatch();
+    await searchBmP;
+    await flushPromises();
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+
+    // R6 Minor #2: Compact mobile viewport with open drawer + BOTH searchInputError AND graphError
+    // keeps .cw-graph-retry-btn visible & retries last applied graph scope WITHOUT submitting invalid draft
+    let mobileRetryGraphCalls = 0;
+    let mobileRetryFeedCalls = 0;
+    globalThis.fetch = vi.fn((url) => {
+      const u = String(url);
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        mobileRetryGraphCalls += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [], edges: [] }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) mobileRetryFeedCalls += 1;
+      return prevFetchR3(url);
+    });
+    await staleWrapper.setProps({ isCompact: true });
+    webStore.drawerCollapsed = false;
+    webStore.readerOpen = false;
+    webStore.graphError = 'Mobile combined error';
+    webStore.graphLoading = false;
+    staleWrapper.vm.searchDraft = '"   "';
+    staleWrapper.vm.submitSearchNow();
+    await flushPromises();
+    expect(staleWrapper.vm.searchInputError).toBeTruthy();
+    const combinedRetryBtn = staleWrapper.find('.cw-search-context .cw-graph-retry-btn');
+    expect(combinedRetryBtn.exists()).toBe(true);
+    await combinedRetryBtn.trigger('click');
+    await flushPromises();
+    expect(mobileRetryGraphCalls).toBe(1);
+    expect(mobileRetryFeedCalls).toBe(0);
+    expect(webStore.graphError).toBeNull();
+    expect(staleWrapper.vm.searchInputError).toBeTruthy();
+
+    staleWrapper.unmount();
+  });
 });

@@ -6224,7 +6224,24 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       expect(wrapper.vm.voyageOverlayRef?.isAtlasOpen?.()).toBe(false);
       expect(wrapper.vm.cosmicWebStore.readerOpen).toBe(true);
 
-      // Opening full-screen News modal elevates .cw-overlay (.is-modal-open) & auto-closes corner popovers + Star Atlas
+      // Opening domain dropdown closes corner popovers & Star Atlas, and Escape closes domain dropdown before touching inline news reader
+      await wrapper.find('.cosmos-signal-trigger').trigger('click');
+      await wrapper.find('.cosmos-voyage-sys-btn').trigger('click');
+      await flushPromises();
+      expect(wrapper.vm.signalPopoverOpen).toBe(true);
+      expect(wrapper.vm.voyageOverlayRef?.isAtlasOpen?.()).toBe(true);
+      await wrapper.find('.cw-domain-trigger').trigger('click');
+      await flushPromises();
+      expect(wrapper.vm.webOverlayRef?.isDomainMenuOpen?.()).toBe(true);
+      expect(wrapper.vm.signalPopoverOpen).toBe(false);
+      expect(wrapper.vm.voyageOverlayRef?.isAtlasOpen?.()).toBe(false);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await flushPromises();
+      expect(wrapper.vm.webOverlayRef?.isDomainMenuOpen?.()).toBe(false);
+      expect(wrapper.vm.cosmicWebStore.readerOpen).toBe(true);
+
+      // Opening full-screen News modal elevates .cw-overlay (.is-modal-open) & auto-closes corner popovers + Star Atlas + domain menu
+      await wrapper.find('.cw-domain-trigger').trigger('click');
       await wrapper.find('.cosmos-signal-trigger').trigger('click');
       await wrapper.find('.cosmos-voyage-sys-btn').trigger('click');
       await flushPromises();
@@ -6234,6 +6251,7 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       await flushPromises();
       expect(wrapper.vm.signalPopoverOpen).toBe(false);
       expect(wrapper.vm.voyageOverlayRef?.isAtlasOpen?.()).toBe(false);
+      expect(wrapper.vm.webOverlayRef?.isDomainMenuOpen?.()).toBe(false);
       expect(wrapper.find('.cw-overlay').classes()).toContain('is-modal-open');
       wrapper.vm.cosmicWebStore.prefsModalOpen = false;
       wrapper.vm.cosmicWebStore.readerOpen = false;

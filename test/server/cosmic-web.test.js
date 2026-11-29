@@ -3200,4 +3200,237 @@ describe('2.0 graph and AI contracts', () => {
       vi.useRealTimers();
     }
   });
+
+  it('supports multi-term AND search, quoted phrases, source/domain/excerpt matching, relevance ranking, and graph search filtering', async () => {
+    const svc = makeService();
+    await svc.savePreferences('alice', { enabledDomains: ['ai', 'finance', 'tech'] });
+
+    const seedCluster = (id, domainId, sourceName, headline, summaryExcerpt, publishedAt, hasHotMetric = false) => {
+      const srcId = `src-${id}`;
+      db.upsertSource({ id: srcId, ownerUserId: null, domainId, name: sourceName, url: `https://example.com/${srcId}`, kind: 'rss' });
+      db.upsertCluster({ id, headline, summaryExcerpt, keywords: extractTokens(headline), publishedAt });
+      db.insertItem({
+        id: `it-${id}`,
+        ownerUserId: null,
+        clusterId: id,
+        domainId,
+        sourceId: srcId,
+        url: `https://example.com/${id}`,
+        title: headline,
+        summaryExcerpt,
+        publishedAt,
+        hasHotMetric,
+      });
+    };
+
+    // High-heat excerpt-only match (should rank BELOW direct headline match in heat sort)
+    seedCluster('c-excerpt', 'finance', 'Reuters', 'Quarterly datacenter buildout guidance raised', 'Analysts mention NVIDIA Blackwell chip demand across hyperscalers', NOW - 10 * 60_000, true);
+    // Direct headline multi-term match (older, lower heat, should rank FIRST in heat sort)
+    seedCluster('c-headline', 'ai', 'Hacker News', 'NVIDIA announces next-gen Blackwell inference chip', 'Detailed architecture benchmarks', NOW - 3 * HOUR, false);
+    // Chinese multi-word + source match
+    seedCluster('c-zh', 'tech', '36氪快讯', '开源代码模型发布性能大幅跃升', '支持本地部署与端侧加速', NOW - 30 * 60_000, false);
+
+    // 1. Multi-term AND query matches non-contiguous tokens across Chinese/English
+    expect(svc.feed('alice', { q: 'NVIDIA chip' }).clusters.map((c) => c.id)).toEqual(['c-headline', 'c-excerpt']);
+    // 2. Latest sort keeps chronological order even during search
+    expect(svc.feed('alice', { q: 'NVIDIA chip', sort: 'latest' }).clusters.map((c) => c.id)).toEqual(['c-excerpt', 'c-headline']);
+    // 3. Exact quoted phrase distinguishes contiguous match from non-contiguous terms
+    expect(svc.feed('alice', { q: '"inference chip"' }).clusters.map((c) => c.id)).toEqual(['c-headline']);
+    expect(svc.feed('alice', { q: '"NVIDIA chip"' }).total).toBe(0);
+    // 4. Source name & domain label search work seamlessly
+    expect(svc.feed('alice', { q: '36氪' }).clusters.map((c) => c.id)).toEqual(['c-zh']);
+    expect(svc.feed('alice', { q: 'Hacker News Blackwell' }).clusters.map((c) => c.id)).toEqual(['c-headline']);
+    expect(svc.feed('alice', { q: '财经与市场 Blackwell' }).clusters.map((c) => c.id)).toEqual(['c-excerpt']);
+    // 5. /graph?q=... filters cluster nodes to search matches while keeping enabled domain hubs intact
+    const filteredGraph = svc.graph('alice', { q: '开源 端侧' });
+    expect(filteredGraph.hubs.map((h) => h.domainId)).toEqual(['ai', 'tech', 'finance']);
+    expect(filteredGraph.nodes.map((n) => n.clusterId)).toEqual(['c-zh']);
+
+    // 6. Invalid / empty-quoted / over-limit queries reject with 400 and NEVER mutate unread state in markAllRead
+    for (const badQ of ['""', '"   "', '"unclosed', 'a'.repeat(201), 't1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13']) {
+      expect(() => svc.feed('alice', { q: badQ })).toThrow();
+      expect(() => svc.graph('alice', { q: badQ })).toThrow();
+      expect(() => svc.markAllRead('alice', { q: badQ })).toThrow();
+    }
+    expect(svc.feed('alice', { unread: true }).total).toBe(3);
+
+    // 7. Disabled sources & retired private RSS sources do NOT leak representative headline/excerpt/keywords into search or display
+    db.upsertSource({ id: 'src-dis-a', ownerUserId: null, domainId: 'ai', name: 'DisabledWire', url: 'https://example.com/dis-a', kind: 'rss' });
+    db.upsertSource({ id: 'src-en-b', ownerUserId: null, domainId: 'ai', name: 'ActiveWire', url: 'https://example.com/en-b', kind: 'rss' });
+    db.upsertCluster({
+      id: 'c-mixed',
+      headline: 'SecretDisabledHeadlineToken alpha',
+      summaryExcerpt: 'SecretDisabledExcerptToken',
+      keywords: ['secretdisabledheadline', 'alpha'],
+      publishedAt: NOW - 5 * 60_000,
+    });
+    db.insertItem({
+      id: 'it-dis-a', ownerUserId: null, clusterId: 'c-mixed', domainId: 'ai', sourceId: 'src-dis-a',
+      url: 'https://example.com/dis-a/1', title: 'SecretDisabledHeadlineToken alpha', summaryExcerpt: 'SecretDisabledExcerptToken',
+      publishedAt: NOW - 5 * 60_000, hasHotMetric: false,
+    });
+    db.insertItem({
+      id: 'it-en-b', ownerUserId: null, clusterId: 'c-mixed', domainId: 'ai', sourceId: 'src-en-b',
+      url: 'https://example.com/en-b/1', title: 'SurvivingActiveHeadline alpha', summaryExcerpt: 'SurvivingActiveExcerpt',
+      publishedAt: NOW - 6 * 60_000, hasHotMetric: false,
+    });
+    await svc.savePreferences('alice', { enabledDomains: ['ai', 'finance', 'tech'], disabledSources: ['src-dis-a'] });
+    expect(svc.feed('alice', { q: 'SecretDisabledHeadlineToken' }).total).toBe(0);
+    expect(svc.feed('alice', { q: 'SecretDisabledExcerptToken' }).total).toBe(0);
+    const surviving = svc.feed('alice', { q: 'SurvivingActiveHeadline' }).clusters;
+    expect(surviving).toHaveLength(1);
+    expect(surviving[0].headline).toBe('SurvivingActiveHeadline alpha');
+    expect(surviving[0].summaryExcerpt).toBe('SurvivingActiveExcerpt');
+    // Another user (bob) who did NOT disable src-dis-a still sees it independently
+    await svc.savePreferences('bob', { enabledDomains: ['ai'] });
+    expect(svc.feed('bob', { q: 'SecretDisabledHeadlineToken' }).total).toBe(1);
+
+    // Retired private RSS URL inside a still-enabled custom channel must not remain searchable after removal
+    const retiredUrl = 'https://private.example/retired.xml';
+    const keptUrl = 'https://private.example/kept.xml';
+    await svc.savePreferences('alice', {
+      enabledDomains: ['ai'],
+      customDomains: [{ id: 'my-priv', name: 'My Priv', colorToken: 'cyan', enabled: true, keywords: [], rssUrls: [retiredUrl, keptUrl] }],
+    });
+    const alicePrivSources = db.listSources('alice');
+    const retiredSrc = alicePrivSources.find((s) => s.url === retiredUrl);
+    const keptSrc = alicePrivSources.find((s) => s.url === keptUrl);
+    expect(retiredSrc && keptSrc).toBeTruthy();
+    ingestCosmicWebItems(
+      { id: retiredSrc.id, ownerUserId: 'alice', domainId: 'my-priv', name: retiredSrc.name, url: retiredUrl, kind: 'rss' },
+      [{ title: 'RetiredFeedHeadline', summaryExcerpt: 'RetiredPrivateUniqueExcerpt', url: 'https://private.example/retired-1', publishedAt: NOW - 2 * 60_000, hasHotMetric: false, media: [] }],
+      NOW,
+    );
+    ingestCosmicWebItems(
+      { id: keptSrc.id, ownerUserId: 'alice', domainId: 'my-priv', name: keptSrc.name, url: keptUrl, kind: 'rss' },
+      [{ title: 'KeptFeedHeadline', summaryExcerpt: 'KeptPrivateUniqueExcerpt', url: 'https://private.example/kept-1', publishedAt: NOW - 60_000, hasHotMetric: false, media: [] }],
+      NOW,
+    );
+    expect(svc.feed('alice', { domain: 'my-priv', q: 'RetiredPrivateUniqueExcerpt' }).total).toBe(1);
+    // Remove retiredUrl while keeping my-priv enabled with keptUrl
+    await svc.savePreferences('alice', {
+      enabledDomains: ['ai'],
+      customDomains: [{ id: 'my-priv', name: 'My Priv', colorToken: 'cyan', enabled: true, keywords: [], rssUrls: [keptUrl] }],
+    });
+    expect(svc.feed('alice', { domain: 'my-priv', q: 'RetiredPrivateUniqueExcerpt' }).total).toBe(0);
+    expect(svc.feed('alice', { domain: 'my-priv', q: 'KeptPrivateUniqueExcerpt' }).total).toBe(1);
+    // Owner isolation: bob cannot see alice's private items
+    expect(svc.feed('bob', { q: 'KeptPrivateUniqueExcerpt' }).total).toBe(0);
+
+    // R2 Blocker: mixed-version, mixed-source private cluster MUST carry the selected surviving item's OWN excerptVersion (0),
+    // never inheriting the retired certified source's excerptVersion (7), so Daily Briefing omits legacy uncertified text!
+    const certUrl = 'https://private.example/cert-r2.xml';
+    const legacyUrl = 'https://private.example/legacy-r2.xml';
+    const dailyCaptured = [];
+    const dailySvc = makeService({
+      requestAi: vi.fn(async (req) => {
+        dailyCaptured.push(req);
+        return {
+          headline: 'Daily',
+          overview: 'Overview',
+          sections: [{ domain: 'MixedPriv', bullets: ['Summary'] }],
+          signalsToWatch: ['Signal'],
+          followUps: ['Follow up?'],
+          fullMarkdown: 'Daily',
+        };
+      }),
+    });
+    agents.clear();
+    agent('v2-r2-daily', 'alice', ['cosmic_web_briefing', 'cosmic_web_research', 'cosmic_web_follow_up', 'cosmic_web_radar', 'cosmic_web_cancel']);
+    await dailySvc.savePreferences('alice', {
+      enabledDomains: [],
+      customDomains: [{ id: 'mix-priv', name: 'MixedPriv', colorToken: 'cyan', enabled: true, keywords: [], rssUrls: [certUrl, legacyUrl] }],
+    });
+    const mixSources = db.listSources('alice').filter((s) => s.domain_id === 'mix-priv');
+    const certSrc = mixSources.find((s) => s.url === certUrl);
+    const legacySrc = mixSources.find((s) => s.url === legacyUrl);
+    db.upsertCluster({
+      id: 'c-mix-priv',
+      ownerUserId: 'alice',
+      headline: 'Shared Private Incident Report',
+      summaryExcerpt: 'Certified clean excerpt from retired source',
+      keywords: extractTokens('Shared Private Incident Report'),
+      publishedAt: NOW - 60_000,
+      excerptVersion: db.PRIVATE_EXCERPT_VERSION,
+    });
+    db.insertItem({
+      id: 'it-mix-cert', ownerUserId: 'alice', clusterId: 'c-mix-priv', domainId: 'mix-priv', sourceId: certSrc.id,
+      url: 'https://private.example/mix/cert', title: 'Shared Private Incident Report',
+      summaryExcerpt: 'Certified clean excerpt from retired source', publishedAt: NOW - 60_000,
+      hasHotMetric: false, excerptVersion: db.PRIVATE_EXCERPT_VERSION,
+    });
+    db.insertItem({
+      id: 'it-mix-legacy', ownerUserId: 'alice', clusterId: 'c-mix-priv', domainId: 'mix-priv', sourceId: legacySrc.id,
+      url: 'https://private.example/mix/legacy', title: 'Surviving Legacy Private Note',
+      summaryExcerpt: 'Legacy uncertified fragment //secret-cred-leak', publishedAt: NOW - 30_000,
+      hasHotMetric: false, excerptVersion: 0,
+    });
+    // Retire certUrl while keeping legacyUrl active
+    await dailySvc.savePreferences('alice', {
+      enabledDomains: [],
+      customDomains: [{ id: 'mix-priv', name: 'MixedPriv', colorToken: 'cyan', enabled: true, keywords: [], rssUrls: [legacyUrl] }],
+    });
+    await dailySvc.dailyBriefing('alice', 'user', {});
+    const dailyPayloadStr = JSON.stringify(dailyCaptured.at(-1)?.payload || {});
+    expect(dailyPayloadStr).toContain('Surviving Legacy Private Note');
+    expect(dailyPayloadStr).not.toContain('Legacy uncertified fragment');
+    expect(dailyPayloadStr).not.toContain('secret-cred-leak');
+
+    // R2 Major 1: disabled representative item pruned by retention MUST NOT let its stored cluster headline/excerpt/keywords reappear
+    db.upsertSource({ id: 'src-prune-dis', ownerUserId: null, domainId: 'ai', name: 'PrunedDisabled', url: 'https://example.com/prune-dis', kind: 'rss' });
+    db.upsertSource({ id: 'src-prune-live', ownerUserId: null, domainId: 'ai', name: 'PrunedActive', url: 'https://example.com/prune-live', kind: 'rss' });
+    db.upsertCluster({
+      id: 'c-prune-mix',
+      headline: 'OldDisabledPrunedHeadlineZebra',
+      summaryExcerpt: 'OldDisabledPrunedExcerptZebra',
+      keywords: ['olddisabledprunedzebra'],
+      publishedAt: NOW - 60_000,
+    });
+    db.insertItem({
+      id: 'it-prune-old', ownerUserId: null, clusterId: 'c-prune-mix', domainId: 'ai', sourceId: 'src-prune-dis',
+      url: 'https://example.com/prune/old', title: 'OldDisabledPrunedHeadlineZebra',
+      summaryExcerpt: 'OldDisabledPrunedExcerptZebra', publishedAt: NOW - db.RETENTION_MS - 3600_000, hasHotMetric: false,
+    });
+    db.insertItem({
+      id: 'it-prune-new', ownerUserId: null, clusterId: 'c-prune-mix', domainId: 'ai', sourceId: 'src-prune-live',
+      url: 'https://example.com/prune/new', title: 'FreshActiveHeadlineOrion',
+      summaryExcerpt: 'FreshActiveExcerptOrion', publishedAt: NOW - 60_000, hasHotMetric: false,
+    });
+    db.pruneCosmicWebDb(NOW);
+    await svc.savePreferences('alice', { enabledDomains: ['ai'], disabledSources: ['src-prune-dis'] });
+    expect(svc.feed('alice', { q: 'OldDisabledPrunedHeadlineZebra' }).total).toBe(0);
+    expect(svc.feed('alice', { q: 'OldDisabledPrunedExcerptZebra' }).total).toBe(0);
+    expect(svc.feed('alice', { q: 'olddisabledprunedzebra' }).total).toBe(0);
+    const postPrune = svc.feed('alice', { q: 'FreshActiveHeadlineOrion' }).clusters;
+    expect(postPrune).toHaveLength(1);
+    expect(postPrune[0].headline).toBe('FreshActiveHeadlineOrion');
+    expect(postPrune[0].summaryExcerpt).toBe('FreshActiveExcerptOrion');
+
+    // R3 Minor 2: when a newer legacy item shares identical excerpt text with an older surviving certified item,
+    // listClusters picks the highest verified excerptVersion (7) so Daily Briefing retains the safe excerpt.
+    const sameExcerpt = 'Identical clean excerpt across two sources';
+    db.upsertSource({ id: 'src-same-v7', ownerUserId: 'alice', domainId: 'mix-priv', name: 'CertSrc', url: 'https://private.example/same-v7.xml', kind: 'rss' });
+    db.upsertSource({ id: 'src-same-v0', ownerUserId: 'alice', domainId: 'mix-priv', name: 'LegacySrc', url: 'https://private.example/same-v0.xml', kind: 'rss' });
+    db.upsertCluster({
+      id: 'c-same-excerpt',
+      ownerUserId: 'alice',
+      headline: 'Identical Excerpt Story',
+      summaryExcerpt: sameExcerpt,
+      keywords: extractTokens('Identical Excerpt Story'),
+      publishedAt: NOW - 10_000,
+      excerptVersion: db.PRIVATE_EXCERPT_VERSION,
+    });
+    db.insertItem({
+      id: 'it-same-v7', ownerUserId: 'alice', clusterId: 'c-same-excerpt', domainId: 'mix-priv', sourceId: 'src-same-v7',
+      url: 'https://private.example/same/v7', title: 'Identical Excerpt Story',
+      summaryExcerpt: sameExcerpt, publishedAt: NOW - 20_000, hasHotMetric: false, excerptVersion: db.PRIVATE_EXCERPT_VERSION,
+    });
+    db.insertItem({
+      id: 'it-same-v0', ownerUserId: 'alice', clusterId: 'c-same-excerpt', domainId: 'mix-priv', sourceId: 'src-same-v0',
+      url: 'https://private.example/same/v0', title: 'Identical Excerpt Story',
+      summaryExcerpt: sameExcerpt, publishedAt: NOW - 10_000, hasHotMetric: false, excerptVersion: 0,
+    });
+    await dailySvc.dailyBriefing('alice', 'user', { force: true });
+    expect(JSON.stringify(dailyCaptured.at(-1)?.payload || {})).toContain(sameExcerpt);
+  });
 });
