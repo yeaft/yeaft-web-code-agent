@@ -3245,5 +3245,76 @@ describe('2.0 graph and AI contracts', () => {
     const filteredGraph = svc.graph('alice', { q: '开源 端侧' });
     expect(filteredGraph.hubs.map((h) => h.domainId)).toEqual(['ai', 'tech', 'finance']);
     expect(filteredGraph.nodes.map((n) => n.clusterId)).toEqual(['c-zh']);
+
+    // 6. Invalid / empty-quoted / over-limit queries reject with 400 and NEVER mutate unread state in markAllRead
+    for (const badQ of ['""', '"   "', '"unclosed', 'a'.repeat(201), 't1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13']) {
+      expect(() => svc.feed('alice', { q: badQ })).toThrow();
+      expect(() => svc.graph('alice', { q: badQ })).toThrow();
+      expect(() => svc.markAllRead('alice', { q: badQ })).toThrow();
+    }
+    expect(svc.feed('alice', { unread: true }).total).toBe(3);
+
+    // 7. Disabled sources & retired private RSS sources do NOT leak representative headline/excerpt/keywords into search or display
+    db.upsertSource({ id: 'src-dis-a', ownerUserId: null, domainId: 'ai', name: 'DisabledWire', url: 'https://example.com/dis-a', kind: 'rss' });
+    db.upsertSource({ id: 'src-en-b', ownerUserId: null, domainId: 'ai', name: 'ActiveWire', url: 'https://example.com/en-b', kind: 'rss' });
+    db.upsertCluster({
+      id: 'c-mixed',
+      headline: 'SecretDisabledHeadlineToken alpha',
+      summaryExcerpt: 'SecretDisabledExcerptToken',
+      keywords: ['secretdisabledheadline', 'alpha'],
+      publishedAt: NOW - 5 * 60_000,
+    });
+    db.insertItem({
+      id: 'it-dis-a', ownerUserId: null, clusterId: 'c-mixed', domainId: 'ai', sourceId: 'src-dis-a',
+      url: 'https://example.com/dis-a/1', title: 'SecretDisabledHeadlineToken alpha', summaryExcerpt: 'SecretDisabledExcerptToken',
+      publishedAt: NOW - 5 * 60_000, hasHotMetric: false,
+    });
+    db.insertItem({
+      id: 'it-en-b', ownerUserId: null, clusterId: 'c-mixed', domainId: 'ai', sourceId: 'src-en-b',
+      url: 'https://example.com/en-b/1', title: 'SurvivingActiveHeadline alpha', summaryExcerpt: 'SurvivingActiveExcerpt',
+      publishedAt: NOW - 6 * 60_000, hasHotMetric: false,
+    });
+    await svc.savePreferences('alice', { enabledDomains: ['ai', 'finance', 'tech'], disabledSources: ['src-dis-a'] });
+    expect(svc.feed('alice', { q: 'SecretDisabledHeadlineToken' }).total).toBe(0);
+    expect(svc.feed('alice', { q: 'SecretDisabledExcerptToken' }).total).toBe(0);
+    const surviving = svc.feed('alice', { q: 'SurvivingActiveHeadline' }).clusters;
+    expect(surviving).toHaveLength(1);
+    expect(surviving[0].headline).toBe('SurvivingActiveHeadline alpha');
+    expect(surviving[0].summaryExcerpt).toBe('SurvivingActiveExcerpt');
+    // Another user (bob) who did NOT disable src-dis-a still sees it independently
+    await svc.savePreferences('bob', { enabledDomains: ['ai'] });
+    expect(svc.feed('bob', { q: 'SecretDisabledHeadlineToken' }).total).toBe(1);
+
+    // Retired private RSS URL inside a still-enabled custom channel must not remain searchable after removal
+    const retiredUrl = 'https://private.example/retired.xml';
+    const keptUrl = 'https://private.example/kept.xml';
+    await svc.savePreferences('alice', {
+      enabledDomains: ['ai'],
+      customDomains: [{ id: 'my-priv', name: 'My Priv', colorToken: 'cyan', enabled: true, keywords: [], rssUrls: [retiredUrl, keptUrl] }],
+    });
+    const alicePrivSources = db.listSources('alice');
+    const retiredSrc = alicePrivSources.find((s) => s.url === retiredUrl);
+    const keptSrc = alicePrivSources.find((s) => s.url === keptUrl);
+    expect(retiredSrc && keptSrc).toBeTruthy();
+    ingestCosmicWebItems(
+      { id: retiredSrc.id, ownerUserId: 'alice', domainId: 'my-priv', name: retiredSrc.name, url: retiredUrl, kind: 'rss' },
+      [{ title: 'RetiredFeedHeadline', summaryExcerpt: 'RetiredPrivateUniqueExcerpt', url: 'https://private.example/retired-1', publishedAt: NOW - 2 * 60_000, hasHotMetric: false, media: [] }],
+      NOW,
+    );
+    ingestCosmicWebItems(
+      { id: keptSrc.id, ownerUserId: 'alice', domainId: 'my-priv', name: keptSrc.name, url: keptUrl, kind: 'rss' },
+      [{ title: 'KeptFeedHeadline', summaryExcerpt: 'KeptPrivateUniqueExcerpt', url: 'https://private.example/kept-1', publishedAt: NOW - 60_000, hasHotMetric: false, media: [] }],
+      NOW,
+    );
+    expect(svc.feed('alice', { domain: 'my-priv', q: 'RetiredPrivateUniqueExcerpt' }).total).toBe(1);
+    // Remove retiredUrl while keeping my-priv enabled with keptUrl
+    await svc.savePreferences('alice', {
+      enabledDomains: ['ai'],
+      customDomains: [{ id: 'my-priv', name: 'My Priv', colorToken: 'cyan', enabled: true, keywords: [], rssUrls: [keptUrl] }],
+    });
+    expect(svc.feed('alice', { domain: 'my-priv', q: 'RetiredPrivateUniqueExcerpt' }).total).toBe(0);
+    expect(svc.feed('alice', { domain: 'my-priv', q: 'KeptPrivateUniqueExcerpt' }).total).toBe(1);
+    // Owner isolation: bob cannot see alice's private items
+    expect(svc.feed('bob', { q: 'KeptPrivateUniqueExcerpt' }).total).toBe(0);
   });
 });

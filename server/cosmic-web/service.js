@@ -130,22 +130,49 @@ const itemSourceId = row => row.source_kind === 'radar' ? radarId(row.domain_id)
 const sourceFromRow = row => ({ id: publicSourceId(row), ownerUserId: row.owner_user_id, domainId: row.domain_id, name: row.name,
   url: row.url, kind: row.kind, lastAttemptAt: row.last_attempt_at });
 
+const SEARCH_MAX_LENGTH = 200;
+const SEARCH_MAX_TERMS = 12;
+
 function matches(words, fields) { return words.some(word => fields.some(text => lower(text).includes(lower(word)))); }
-function parseSearchTerms(raw) {
-  const clean = trim(raw, 200);
-  if (!clean) return [];
+function parseSearchQuery(raw) {
+  if (raw === undefined || raw === null) return { active: false, terms: [], fullLower: '' };
+  if (typeof raw !== 'string') fail('Invalid search query');
+  const clean = raw.trim();
+  if (!clean) return { active: false, terms: [], fullLower: '' };
+  if (clean.length > SEARCH_MAX_LENGTH) fail(`Search query exceeds ${SEARCH_MAX_LENGTH} characters`);
+
   const terms = [];
   const seen = new Set();
-  const re = /"([^"]+)"|(\S+)/g;
-  let m;
-  while ((m = re.exec(clean)) !== null) {
-    const token = lower((m[1] ?? m[2] ?? '').trim());
-    if (!token || seen.has(token)) continue;
-    seen.add(token);
-    terms.push(token);
-    if (terms.length >= 12) break;
+  let i = 0;
+  const n = clean.length;
+  while (i < n) {
+    while (i < n && /\s/.test(clean[i])) i += 1;
+    if (i >= n) break;
+    if (clean[i] === '"') {
+      const end = clean.indexOf('"', i + 1);
+      if (end < 0) fail('Invalid search query: unclosed quote');
+      const phrase = lower(clean.slice(i + 1, end).trim());
+      if (!phrase) fail('Invalid search query: empty quoted phrase');
+      if (!seen.has(phrase)) {
+        seen.add(phrase);
+        terms.push(phrase);
+        if (terms.length > SEARCH_MAX_TERMS) fail(`Search query cannot exceed ${SEARCH_MAX_TERMS} terms`);
+      }
+      i = end + 1;
+    } else {
+      let end = i;
+      while (end < n && !/\s/.test(clean[end]) && clean[end] !== '"') end += 1;
+      const word = lower(clean.slice(i, end).trim());
+      if (word && !seen.has(word)) {
+        seen.add(word);
+        terms.push(word);
+        if (terms.length > SEARCH_MAX_TERMS) fail(`Search query cannot exceed ${SEARCH_MAX_TERMS} terms`);
+      }
+      i = end;
+    }
   }
-  return terms;
+  if (!terms.length) fail('Invalid search query');
+  return { active: true, terms, fullLower: lower(clean.replace(/"/g, '').trim()) };
 }
 function scoreClusterSearch(cluster, terms, fullLower, domainMap) {
   if (!terms.length) return 1;
@@ -252,15 +279,25 @@ function listClusters(userId, prefs, now, id) {
   for (const row of db.listVisibleItems(userId, [...grouped.keys()])) grouped.get(row.cluster_id).push(row);
   const enabled = enabledIds(prefs);
   return rows.flatMap(row => {
-    const articles = grouped.get(row.id).filter(item => !prefs.disabledSources.includes(itemSourceId(item)));
+    const rawArticles = grouped.get(row.id);
+    const articles = rawArticles.filter(
+      item => item.source_enabled !== 0 && !prefs.disabledSources.includes(itemSourceId(item)),
+    );
     if (!articles.length) return [];
     const isPrivateSource = articles.some(a => a.owner_user_id !== null);
     // Strip untrusted private RSS media URLs from item projections and downstream Agent payloads.
     const items = articles.map(articleRow => (isPrivateSource || articleRow.owner_user_id !== null)
       ? { ...toItem(articleRow), media: [] }
       : toItem(articleRow));
-    const keywords = JSON.parse(row.keywords_json);
-    const fields = [row.headline, row.summary_excerpt, ...items.map(i => i.title), ...keywords];
+    const filteredOut = articles.length < rawArticles.length;
+    const headline = filteredOut ? (items[0]?.title || '') : row.headline;
+    const summaryExcerpt = filteredOut
+      ? (items.find(i => i.summaryExcerpt)?.summaryExcerpt || '')
+      : row.summary_excerpt;
+    const keywords = filteredOut
+      ? [...new Set(items.flatMap(i => extractTokens(i.title)))]
+      : JSON.parse(row.keywords_json);
+    const fields = [headline, summaryExcerpt, ...items.map(i => i.title), ...keywords];
     // Owner-private rows belong only to custom domains; never project them into built-in domains.
     const actual = [...new Set(items
       .filter((i, idx) => articles[idx].owner_user_id === null || !domainIds.has(i.domainId))
@@ -272,7 +309,7 @@ function listClusters(userId, prefs, now, id) {
     const sourceNames = [...new Set(items.map(i => i.sourceName))];
     const state = states.get(row.id) ?? { unread: true, bookmarked: false };
     const domain = [...BUILTIN_DOMAINS, ...prefs.customDomains].find(d => d.id === domainId);
-    return [{ id: row.id, clusterId: row.id, headline: row.headline, summaryExcerpt: row.summary_excerpt,
+    return [{ id: row.id, clusterId: row.id, headline, summaryExcerpt,
       excerptVersion: row.excerpt_version ?? 0,
       primaryUrl: items[0]?.url || '', isPrivateSource,
       keywords, publishedAt: row.published_at, domainId, domainIds: allDomains, relatedDomains: allDomains.filter(d => d !== domainId),
@@ -493,12 +530,12 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
 
   function filtered(userId, query = {}, background = true) {
     query ??= {};
+    const parsedSearch = parseSearchQuery(query.q);
+    const searchTerms = parsedSearch.terms;
+    const fullLower = parsedSearch.fullLower;
     const prefs = preferred(userId);
     if (background) swr(userId, prefs);
     const enabled = enabledIds(prefs);
-    const text = trim(query.q, 200);
-    const searchTerms = parseSearchTerms(text);
-    const fullLower = searchTerms.length ? lower(text) : '';
     const domainMap = searchTerms.length
       ? new Map([...BUILTIN_DOMAINS, ...prefs.customDomains].map(d => [d.id, d]))
       : null;

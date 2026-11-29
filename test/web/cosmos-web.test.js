@@ -2296,17 +2296,26 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
           graphCalls.push(u);
           const sp = new URL(u, 'http://localhost').searchParams;
           const q = (sp.get('q') || '').trim().toLowerCase();
+          const domain = sp.get('domain') || '';
+          const filter = sp.get('filter') || '';
+          const allNodes = [
+            { id: 'cluster:s-ai', clusterId: 's-ai', domainId: 'ai', headline: 'NVIDIA Blackwell inference breakthrough', summaryExcerpt: 'Fast coding throughput on local GPUs', sourceNames: ['Hacker News'], colorToken: 'cyan', heatScore: 95, unread: true, bookmarked: false },
+            { id: 'cluster:s-fin', clusterId: 's-fin', domainId: 'finance', headline: 'Global semiconductor capex surges', summaryExcerpt: 'Foundries report record AI chip orders', sourceNames: ['Reuters'], colorToken: 'gold', heatScore: 88, unread: true, bookmarked: true },
+          ];
+          const nodes = allNodes.filter((n) => {
+            if (domain && n.domainId !== domain) return false;
+            if (filter === 'unread' && !n.unread) return false;
+            if (filter === 'bookmarked' && !n.bookmarked) return false;
+            if (!q) return true;
+            const hay = `${n.headline} ${n.summaryExcerpt} ${n.sourceNames.join(' ')}`.toLowerCase();
+            return q.split(/\s+/).every((term) => hay.includes(term));
+          });
           return {
             hubs: [
               { id: 'hub:ai', domainId: 'ai', labelZh: 'AI 与大模型', labelEn: 'AI & Models', colorToken: 'cyan', count: 1 },
               { id: 'hub:finance', domainId: 'finance', labelZh: '财经与市场', labelEn: 'Finance', colorToken: 'gold', count: 1 },
             ],
-            nodes: q
-              ? [{ id: 'cluster:s-ai', clusterId: 's-ai', domainId: 'ai', headline: 'NVIDIA Blackwell inference breakthrough', colorToken: 'cyan', heatScore: 95 }]
-              : [
-                  { id: 'cluster:s-ai', clusterId: 's-ai', domainId: 'ai', headline: 'NVIDIA Blackwell inference breakthrough', colorToken: 'cyan', heatScore: 95 },
-                  { id: 'cluster:s-fin', clusterId: 's-fin', domainId: 'finance', headline: 'Global semiconductor capex surges', colorToken: 'gold', heatScore: 88 },
-                ],
+            nodes,
             edges: [],
           };
         },
@@ -2408,20 +2417,49 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(webStore.drawerCollapsed).toBe(false);
     expect(webStore.readerOpen).toBe(false);
     expect(feedCalls.some((u) => u.includes('q=NVIDIA+Blackwell') && u.includes('domain=finance'))).toBe(true);
-    expect(graphCalls.some((u) => u.includes('q=NVIDIA+Blackwell'))).toBe(true);
+    expect(graphCalls.some((u) => u.includes('q=NVIDIA+Blackwell') && u.includes('domain=finance'))).toBe(true);
+    expect(webStore.graph.nodes).toEqual([]);
     // Scoped to 'finance' returned 0 -> context strip & empty state offer 1-click "搜全部星域"
     expect(wrapper.find('.cw-search-context').text()).toContain('NVIDIA Blackwell');
     expect(wrapper.find('.cw-search-scope-btn').exists()).toBe(true);
 
-    // Clicking "搜全部星域" keeps query and surfaces matching AI story with safe <mark> highlighting
+    // Clicking "搜全部星域" keeps query and surfaces matching AI story in BOTH feed and 3D graph with safe <mark> highlighting
+    const pulseSeqBeforeAll = webStore.lastPulseEvent?.seq || 0;
     await wrapper.find('.cw-search-scope-btn').trigger('click');
     await flushPromises();
     expect(webStore.activeDomain).toBe('all');
     expect(webStore.feedItems.map((i) => i.id)).toEqual(['s-ai']);
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['s-ai']);
+    expect(graphCalls.at(-1)).toBe('/api/cosmic-web/graph?q=NVIDIA+Blackwell');
     const marks = wrapper.findAll('.cw-card-headline mark.cw-search-hl');
     expect(marks.map((m) => m.text())).toEqual(['NVIDIA', 'Blackwell']);
 
-    // Clearing search restores unfiltered feed & unfiltered 3D graph
+    // Re-running a successful search with results emits a search pulse (Major #5 regression)
+    await searchInput.setValue('Blackwell');
+    await searchInput.trigger('keydown.enter');
+    await flushPromises();
+    expect(webStore.lastPulseEvent?.seq).toBeGreaterThan(pulseSeqBeforeAll);
+    expect(webStore.lastPulseEvent?.clusterId).toBe('s-ai');
+
+    // NFKC + case-insensitive highlight parity (full-width ASCII & combining accent)
+    webStore.feedItems = [
+      { id: 's-nfkc', domainId: 'ai', headline: '新一代 ＡＩ 與 cafe\u0301 推理引擎', summaryExcerpt: 'ＡＩ 模型评测', colorToken: 'cyan', heatScore: 90, unread: true },
+    ];
+    webStore.searchQuery = 'ai café';
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    await flushPromises();
+    expect(wrapper.findAll('.cw-card-headline mark.cw-search-hl').map((m) => m.text())).toEqual(['ＡＩ', 'cafe\u0301']);
+
+    // Invalid syntax query (empty quotes) shows inline validation error & disables Mark all read (Major #1/#4)
+    await searchInput.setValue('"   "');
+    await searchInput.trigger('keydown.enter');
+    await flushPromises();
+    expect(wrapper.find('.cw-search-context.is-error').exists()).toBe(true);
+    expect(wrapper.find('.cw-state-error').exists()).toBe(true);
+    const markAllBtn = wrapper.find('.cw-drawer-header-right .cw-text-btn');
+    expect(markAllBtn.attributes('disabled')).toBeDefined();
+
+    // Clearing search restores unfiltered feed & unfiltered 3D graph (both nodes)
     const graphCallsBeforeClear = graphCalls.length;
     await wrapper.find('.cw-search-clear').trigger('click');
     await flushPromises();
@@ -2429,7 +2467,213 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(wrapper.find('.cw-search-context').exists()).toBe(false);
     expect(graphCalls.length).toBeGreaterThan(graphCallsBeforeClear);
     expect(graphCalls.at(-1)).toBe('/api/cosmic-web/graph');
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['s-ai', 's-fin']);
+
+    // ARIA menu keyboard focus lifecycle, Manage channels focus restore, Escape priority & picker mutual exclusion (Minors #3/#4)
+    const triggerEl = wrapper.find('.cw-domain-trigger');
+    triggerEl.element.focus();
+    await triggerEl.trigger('keydown', { key: 'ArrowDown' });
+    await flushPromises();
+    expect(wrapper.find('.cw-domain-menu').exists()).toBe(true);
+    expect(wrapper.find('.cw-hud-slot').classes()).toContain('is-menu-open');
+    expect(document.activeElement?.getAttribute('role')).toBe('menuitemradio');
+    // Tab out dismisses menu
+    await wrapper.find('.cw-domain-menu').trigger('keydown', { key: 'Tab' });
+    await flushPromises();
+    expect(wrapper.find('.cw-domain-menu').exists()).toBe(false);
+
+    // Manage channels focuses trigger BEFORE opening Preferences so modal closes back to trigger
+    await triggerEl.trigger('click');
+    await flushPromises();
+    await wrapper.find('.cw-domain-manage-btn').trigger('click');
+    await flushPromises();
+    expect(webStore.prefsModalOpen).toBe(true);
+    webStore.prefsModalOpen = false;
+    await flushPromises();
+    expect(document.activeElement).toBe(triggerEl.element);
+
+    // Search input yields Escape when cornerPopoverOpen is true (does NOT clear draft)
+    await wrapper.setProps({ cornerPopoverOpen: true });
+    await searchInput.setValue('keep-me');
+    const escEv = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    searchInput.element.dispatchEvent(escEv);
+    await flushPromises();
+    expect(wrapper.vm.searchDraft).toBe('keep-me');
+    await wrapper.setProps({ cornerPopoverOpen: false });
+
+    // Opening channel menu closes inline Agent Picker (mutual exclusion)
+    wrapper.vm.agentPickerOpen = true;
+    await triggerEl.trigger('click');
+    await flushPromises();
+    expect(wrapper.vm.agentPickerOpen).toBe(false);
+    expect(wrapper.vm.domainMenuOpen).toBe(true);
+    await triggerEl.trigger('click');
+    await flushPromises();
+
+    // Drawer leave transition marks drawer inert & allows immediate collapse -> expand reversal (Minor #5)
+    wrapper.vm.isDrawerLeaving = true;
+    await flushPromises();
+    expect(wrapper.find('.cw-drawer').classes()).toContain('is-leaving');
+    expect(wrapper.find('.cw-drawer').attributes('inert')).toBeDefined();
+    await wrapper.find('.cw-drawer-collapse-btn').trigger('click');
+    await flushPromises();
+    await wrapper.find('.cw-drawer-expand-tab').trigger('click');
+    await flushPromises();
+    expect(webStore.drawerCollapsed).toBe(false);
 
     wrapper.unmount();
+  });
+
+  it('fences search graph sync across leave/re-entry, ordering races, failed scope error display, pulse suppression, and per-story graph membership (PR #2038 Review R1)', async () => {
+    let resolveGraphDeferred = null;
+    let resolveClearGraph = null;
+    let feedShouldFail = false;
+    const graphUrls = [];
+
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.startsWith('/api/cosmic-web/bootstrap')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            preferences: { onboarded: true, enabledDomains: ['ai'] },
+            domains: [{ id: 'ai', labelZh: 'AI', labelEn: 'AI', colorToken: 'cyan', unreadCount: 1 }],
+            graph: { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:unfiltered', clusterId: 'unfiltered', domainId: 'ai' }], edges: [] },
+            stats: { totalClusters: 2, unreadCount: 1, bookmarkedCount: 1, watchHitCount: 0 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) {
+        if (feedShouldFail) {
+          return Promise.resolve({
+            ok: false,
+            status: 500,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ error: 'Search backend unavailable' }),
+          });
+        }
+        const sp = new URL(u, 'http://localhost').searchParams;
+        const q = sp.get('q') || '';
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            clusters: q === 'slow'
+              ? [{ id: 'slow-1', domainId: 'ai', headline: 'Slow result', unread: true, bookmarked: true }]
+              : [{ id: 'base-1', domainId: 'ai', headline: 'Base story', unread: true, bookmarked: true }],
+            total: 1,
+            hasMore: false,
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        graphUrls.push(u);
+        if (u.includes('q=slow') && !resolveGraphDeferred) {
+          return new Promise((resolve, reject) => {
+            resolveGraphDeferred = resolve;
+            opts.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+        }
+        if (u === '/api/cosmic-web/graph' && !resolveClearGraph) {
+          return new Promise((resolve, reject) => {
+            resolveClearGraph = () => resolve({
+              ok: true,
+              status: 200,
+              headers: { get: () => 'application/json' },
+              json: async () => ({
+                hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+                nodes: [{ id: 'cluster:stale-unfiltered', clusterId: 'stale-unfiltered', domainId: 'ai' }],
+                edges: [],
+              }),
+            });
+            opts.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true, bookmarked: true }],
+            edges: [{ id: 'e1', source: 'cluster:slow-1', target: 'hub:ai', kind: 'domain' }],
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            prefs: { onboarded: true, enabledDomains: ['ai'], disabledSources: ['src-x'] },
+            graph: { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:fresh-prefs', clusterId: 'fresh-prefs', domainId: 'ai' }], edges: [] },
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 },
+          }),
+        });
+      }
+      if (u.includes('/state') && method === 'PATCH') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ ok: true }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({}) });
+    });
+
+    const webStore = useCosmicWebStore();
+    await webStore.enterWebBand();
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['unfiltered']);
+
+    // Major #2 + #5: Leave Web band AFTER feed resolves while graph is still pending -> no pulse, graphStaleOnReentry set, re-entry reconciles graph
+    const pulseBeforeLeave = webStore.lastPulseEvent?.seq || 0;
+    const searchP = webStore.setSearchQuery('slow');
+    await flushPromises();
+    expect(webStore.feedLoading).toBe(false);
+    expect(webStore.graphLoading).toBe(true);
+    webStore.leaveWebBand();
+    await searchP;
+    expect(webStore.lastPulseEvent?.seq || 0).toBe(pulseBeforeLeave);
+    expect(webStore.graphStaleOnReentry).toBe(true);
+
+    // Re-enter Web band -> reconciles scoped graph (slow-1) and does NOT leave old unfiltered graph installed
+    await webStore.enterWebBand();
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['slow-1']);
+
+    // Major #3a: Forced bootstrap during active search skips unfiltered embedded graph & keeps scoped graph
+    await webStore.bootstrap({ force: true });
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['slow-1']);
+
+    // Minor #1: markRead inside unread search reconciles scoped graph membership while keeping reader open
+    webStore.activeDomain = 'unread';
+    webStore.appliedGraphScopeKey = webStore.currentGraphScopeKey;
+    webStore.readerOpen = true;
+    webStore.readerClusterId = 'slow-1';
+    await webStore.markRead('slow-1', true);
+    expect(webStore.graph.nodes).toEqual([]);
+    expect(webStore.readerOpen).toBe(true);
+
+    // Major #3b: Delayed unfiltered GET after clearing search CANNOT overwrite newer savePreferences embedded graph
+    webStore.activeDomain = 'all';
+    const clearP = webStore.setSearchQuery('');
+    await flushPromises();
+    expect(resolveClearGraph).toBeTypeOf('function');
+    await webStore.savePreferences({ enabledDomains: ['ai'], disabledSources: ['src-x'] });
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['fresh-prefs']);
+    resolveClearGraph();
+    await clearP;
+    expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['fresh-prefs']);
+
+    // Major #4: Failed search marks scope stale so old cards/totals are NOT treated as current results
+    feedShouldFail = true;
+    await webStore.setSearchQuery('broken-query');
+    expect(webStore.error).toContain('Search backend unavailable');
+    expect(webStore.isFeedScopeStale).toBe(true);
   });
 });

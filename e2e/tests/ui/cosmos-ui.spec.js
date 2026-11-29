@@ -1690,11 +1690,17 @@ test.describe('Yeaft Cosmos UI', () => {
     await page.keyboard.press('Escape');
     await expect(domainMenu).toHaveCount(0);
 
-    // 1c. Right drawer retract button slides panel into sleek right-edge expand tab, and clicking tab expands drawer back
+    // 1c. Right drawer retract button slides panel into sleek right-edge expand tab, and immediate collapse -> reopen works cleanly
+    await page.locator('.cw-drawer-collapse-btn').click();
+    const expandTab = page.locator('.cw-drawer-expand-tab');
+    await expect(expandTab).toBeVisible();
+    // Immediate click while drawer may still be leaving MUST hit expand tab cleanly
+    await expandTab.click();
+    await expect(page.locator('.cw-drawer')).toBeVisible({ timeout: 4000 });
+    // Collapse again and verify retracted geometry & clear of top-right corner actions
     await page.locator('.cw-drawer-collapse-btn').click();
     await expect(page.locator('.cw-drawer')).toHaveCount(0);
     await expect(page.locator('.cosmos-page')).not.toHaveClass(/is-web-drawer-open/);
-    const expandTab = page.locator('.cw-drawer-expand-tab');
     await expect(expandTab).toBeVisible();
     const [tabBox, retractedCornerBox] = await Promise.all([
       expandTab.boundingBox(),
@@ -1794,6 +1800,32 @@ test.describe('Yeaft Cosmos UI', () => {
         && !overlaps(hBox, dBox),
       );
     }, { timeout: 3000 }).toBe(true);
+
+    // 4b. On mobile 390x844 & 320x568 with bottom-sheet drawer OPEN, opening channel menu elevates above drawer so last channel & Manage channels are genuinely clickable
+    for (const mobileVp of [{ width: 390, height: 844 }, { width: 320, height: 568 }]) {
+      await page.setViewportSize(mobileVp);
+      await page.locator('.cw-domain-trigger').click();
+      const mobileMenu = page.locator('.cw-domain-menu');
+      await expect(mobileMenu).toBeVisible();
+      await expect(page.locator('.cw-hud-slot')).toHaveClass(/is-menu-open/);
+      const lastDomainItem = mobileMenu.locator('.cw-domain-menu-item').last();
+      await lastDomainItem.scrollIntoViewIfNeeded();
+      await lastDomainItem.click();
+      await expect(mobileMenu).toHaveCount(0);
+
+      // Reopen and click Manage channels at the bottom of the dropdown -> opens Preferences modal cleanly
+      await page.locator('.cw-domain-trigger').click();
+      await expect(mobileMenu).toBeVisible();
+      const manageBtn = mobileMenu.locator('.cw-domain-manage-btn');
+      await manageBtn.scrollIntoViewIfNeeded();
+      await manageBtn.click();
+      await expect(page.locator('.cw-prefs-modal')).toBeVisible({ timeout: 4000 });
+      await page.keyboard.press('Escape');
+      await expect(page.locator('.cw-prefs-modal')).toHaveCount(0);
+    }
+    // Reset active domain to All before zoom check
+    await page.locator('.cw-domain-trigger').click();
+    await page.locator('.cw-domain-quick-item').first().click();
 
     // 5. Restore 1440x900 & verify real wheel zoom IN through 4.5x automatically switches to Milky Way (10^21)
     await page.setViewportSize({ width: 1440, height: 900 });

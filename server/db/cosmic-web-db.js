@@ -239,7 +239,7 @@ export function listVisibleClusters(userId, clusterId) {
 }
 export function listVisibleItems(userId, clusterIds) {
   if (!clusterIds.length) return [];
-  return sql(`SELECT i.*, coalesce(i.source_name_override, s.name) AS source_name, s.kind AS source_kind FROM cw_items i JOIN cw_sources s ON s.id=i.source_id
+  return sql(`SELECT i.*, coalesce(i.source_name_override, s.name) AS source_name, s.kind AS source_kind, s.enabled AS source_enabled FROM cw_items i JOIN cw_sources s ON s.id=i.source_id
     WHERE (i.owner_user_id IS NULL OR i.owner_user_id=?) AND i.cluster_id IN (SELECT value FROM json_each(?))
     ORDER BY i.published_at DESC, i.id`).all(userId, JSON.stringify(clusterIds));
 }
