@@ -12,6 +12,7 @@ export default {
     rendererMode: { type: String, default: 'webgl2' },
     upgradeCount: { type: Number, default: 0 },
     upgradeProgress: { type: String, default: '' },
+    upgradeUnavailable: { type: String, default: 'noneEligible' },
   },
   emits: ['update-constant', 'reset-constants', 'assign-planet', 'open-settings', 'open-agent-settings', 'upgrade-agents'],
   template: `
@@ -40,7 +41,7 @@ export default {
           {{ $t('cosmos.upgrade.bulk') }} <span v-if="upgradeCount">{{ upgradeCount }}</span>
         </button>
         <span v-if="upgradeProgress || !upgradeCount" class="cosmos-upgrade-status" role="status">
-          {{ $t('cosmos.upgrade.' + (upgradeProgress || 'noneEligible')) }}
+          {{ $t('cosmos.upgrade.' + (upgradeProgress || upgradeUnavailable)) }}
         </span>
       </div>
 

@@ -144,6 +144,23 @@ describe('Agent connection replacement fence', () => {
     expect(handleAgentOutput.mock.calls[0][1].ws).toBe(newSocket);
   });
 
+  it('dispatches only the dedicated CLI start rejection for an unregistered conversation', async () => {
+    const { handleAgentConversation } = await import('../../server/handlers/agent-conversation.js');
+    const socket = new MockWebSocket(WS_OPEN);
+    handleAgentConnection(socket, agentUrl());
+    authenticate(socket);
+    await settleMessages();
+    handleAgentConversation.mockClear();
+    const rejection = {
+      type: 'conversation_start_rejected', operation: 'create_conversation',
+      conversationId: 'unregistered', requestId: 'relay', code: 'agent_busy',
+    };
+    socket.simulateMessage({ ...rejection, type: 'error' });
+    socket.simulateMessage(rejection);
+    await settleMessages();
+    expect(handleAgentConversation).toHaveBeenCalledExactlyOnceWith('agent-1', agents.get('agent-1'), rejection);
+  });
+
   it('does not let another owner claim an authenticated connection generation', async () => {
     CONFIG.skipAuth = false;
     const ownerOneSocket = new MockWebSocket(WS_OPEN);

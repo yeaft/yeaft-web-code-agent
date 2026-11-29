@@ -378,6 +378,7 @@ export async function createConversation(msg) {
 
   ctx.sendToServer({
     type: 'conversation_created',
+    ...(msg.requestId ? { requestId: msg.requestId } : {}),
     conversationId,
     workDir: effectiveWorkDir,
     userId,
@@ -509,6 +510,7 @@ export async function resumeConversation(msg) {
 
   ctx.sendToServer({
     type: 'conversation_resumed',
+    ...(msg.requestId ? { requestId: msg.requestId } : {}),
     conversationId,
     claudeSessionId,
     workDir: effectiveWorkDir,

@@ -52,6 +52,7 @@ export async function launchUnixUpgrade({
   serviceRunnerPath,
   sendUpgradeAck,
   beforeAuthorize,
+  isOriginCurrent = null,
   version,
   timeoutMs = 10_000,
 }, dependencies = {}) {
@@ -66,7 +67,30 @@ export async function launchUnixUpgrade({
     DBUS_SESSION_BUS_ADDRESS: env.DBUS_SESSION_BUS_ADDRESS || `unix:path=/run/user/${uid}/bus`,
   };
   let child;
+  let runnerRequested = false;
+  function assertOrigin() {
+    if (isOriginCurrent && !isOriginCurrent()) throw new Error('Upgrade connection changed; Agent remains online');
+  }
+  async function sendHandoffAck() {
+    let ackPending = true;
+    let ackTimer;
+    try {
+      const outcome = await Promise.race([
+        sendUpgradeAck({ success: true, version, pendingRestart: true }, {
+          isCurrent: () => ackPending && (!isOriginCurrent || isOriginCurrent()),
+        }),
+        new Promise((_, reject) => {
+          ackTimer = setTimeout(() => reject(new Error('Upgrade acknowledgement timed out; Agent remains online')), timeoutMs);
+        }),
+      ]);
+      if (outcome !== 'sent') throw new Error('Upgrade acknowledgement was not sent; Agent remains online');
+    } finally {
+      ackPending = false;
+      clearTimeout(ackTimer);
+    }
+  }
   try {
+    assertOrigin();
     if (isSystemd) {
       // Pass the inherited environment privately, not as --setenv command-line
       // arguments. The runner consumes/removes this payload before npm runs.
@@ -76,6 +100,7 @@ export async function launchUnixUpgrade({
       writeFileSync(payloadPath, JSON.stringify({
         command: '/bin/bash', args: [run.scriptPath], cwd: run.dir, env: managerEnv,
       }), { mode: 0o600 });
+      runnerRequested = true;
       await exec('systemd-run', [
         '--user', '--quiet', '--collect', '--service-type=exec',
         `--unit=${unit}`, '--', nodePath, serviceRunnerPath, payloadPath,
@@ -94,6 +119,7 @@ export async function launchUnixUpgrade({
     const deadline = Date.now() + timeoutMs;
     let ownerPid;
     while (Date.now() < deadline) {
+      assertOrigin();
       if (existsSync(run.errorPath)) throw new Error(readFileSync(run.errorPath, 'utf8').trim());
       try {
         const pid = Number(readFileSync(run.readyPath, 'utf8'));
@@ -103,36 +129,30 @@ export async function launchUnixUpgrade({
       await delay(50);
     }
     if (!ownerPid) throw new Error('Unix upgrade runner did not become ready; Agent remains online');
-    // Reserve admission once, before the queued success ACK. If the ACK
-    // times out, a later outbound drain must not send stale success.
+    // The runner cannot install until this process exits. Guarded upgrades
+    // can therefore report one terminal handoff ACK after it accepts, while
+    // still cancelling safely if that ACK cannot be sent on the origin socket.
+    assertOrigin();
     beforeAuthorize?.();
-    let ackPending = true;
-    let ackTimer;
-    try {
-      const outcome = await Promise.race([
-        sendUpgradeAck({ success: true, version, pendingRestart: true }, { isCurrent: () => ackPending }),
-        new Promise((_, reject) => {
-          ackTimer = setTimeout(() => reject(new Error('Upgrade acknowledgement timed out; Agent remains online')), timeoutMs);
-        }),
-      ]);
-      if (outcome !== 'sent') throw new Error('Upgrade acknowledgement was not sent; Agent remains online');
-    } finally {
-      ackPending = false;
-      clearTimeout(ackTimer);
-    }
-    if (!running(ownerPid)) throw new Error('Unix upgrade runner exited during acknowledgement; Agent remains online');
+    if (!isOriginCurrent) await sendHandoffAck(); // Classic handshake remains unchanged.
+    assertOrigin();
+    if (!running(ownerPid)) throw new Error('Unix upgrade runner exited before authorization; Agent remains online');
     writeFileSync(run.authorizePath, 'authorized');
     const acceptDeadline = Date.now() + timeoutMs;
     while (Date.now() < acceptDeadline) {
+      assertOrigin();
       if (!running(ownerPid)) throw new Error('Unix upgrade runner exited before accepting handoff; Agent remains online');
-      if (existsSync(run.acceptedPath)) return { unit: isSystemd ? unit : null };
+      if (existsSync(run.acceptedPath)) {
+        if (isOriginCurrent) await sendHandoffAck();
+        return { unit: isSystemd ? unit : null };
+      }
       await delay(50);
     }
     throw new Error('Unix upgrade runner did not accept handoff; Agent remains online');
   } catch (error) {
     // Revoke authorization even if the manager is slow or start timed out.
     writeFileSync(run.cancelPath, 'cancelled');
-    if (isSystemd) {
+    if (isSystemd && runnerRequested) {
       try { await exec('systemctl', ['--user', 'stop', unit], { env: managerEnv, timeout: 5000 }); } catch {}
     } else if (child?.pid) {
       try { process.kill(-child.pid, 'SIGTERM'); } catch {}

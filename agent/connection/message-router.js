@@ -25,7 +25,7 @@ import {
 import { sendToServer, flushMessageBuffer } from './buffer.js';
 import { sendAgentMetricsSnapshot } from '../metrics.js';
 import { handleRestartAgent, handleUpgradeAgent } from './upgrade.js';
-import { dispatchUpgradeGuardedWork, UPGRADE_ADMISSION_ERROR } from './upgrade-admission.js';
+import { dispatchUpgradeGuardedWork, UPGRADE_ADMISSION_CODE, UPGRADE_ADMISSION_ERROR } from './upgrade-admission.js';
 import { loadMcpServers, updateMcpConfig } from '../mcp.js';
 import { getLlmConfig, updateLlmConfig, getYeaftSettings, updateYeaftSettings, getPluginConfig, updatePluginConfig, getTelemetrySettings, updateTelemetrySettings, getSearchSettings, updateSearchSettings, fetchTavilyUsage } from '../yeaft/config-api.js';
 import { loadConfig } from '../yeaft/config.js';
@@ -105,7 +105,18 @@ function rejectCliWork({ conversationId }, { completeTurn = false } = {}) {
   if (completeTurn) sendToServer({ type: 'turn_completed', conversationId, admissionRejected: true });
 }
 
-export async function handleMessage(msg) {
+function rejectCliConversationStart(msg, socket) {
+  if (!msg.requestId) return rejectCliWork(msg);
+  return sendToServer({
+    type: 'conversation_start_rejected',
+    operation: msg.type,
+    conversationId: msg.conversationId,
+    requestId: msg.requestId,
+    code: UPGRADE_ADMISSION_CODE,
+  }, { isCurrent: () => ctx.ws === socket });
+}
+
+export async function handleMessage(msg, { socket = ctx.ws } = {}) {
   // Old Servers can still send WorkItem-scoped Workbench commands. Allow
   // terminal_close to release a previously owned PTY; it cannot start work.
   if (msg.type !== 'terminal_close' && (msg.workbenchRoute?.runtimeProvider === 'work-center'
@@ -186,7 +197,7 @@ export async function handleMessage(msg) {
       break;
 
     case 'create_conversation':
-      await dispatchUpgradeGuardedWork(() => createConversation(msg), () => rejectCliWork(msg));
+      await dispatchUpgradeGuardedWork(() => createConversation(msg), () => rejectCliConversationStart(msg, socket));
       break;
 
     case 'request_slash_commands':
@@ -194,7 +205,7 @@ export async function handleMessage(msg) {
       break;
 
     case 'resume_conversation':
-      await dispatchUpgradeGuardedWork(() => resumeConversation(msg), () => rejectCliWork(msg));
+      await dispatchUpgradeGuardedWork(() => resumeConversation(msg), () => rejectCliConversationStart(msg, socket));
       break;
 
     case 'delete_conversation':
@@ -391,8 +402,12 @@ export async function handleMessage(msg) {
       break;
     }
 
+    case 'upgrade_agent_idle':
+      await handleUpgradeAgent({ requestId: msg.requestId, clientId: msg.clientId, requireIdle: true, socket });
+      break;
+
     case 'upgrade_agent':
-      await handleUpgradeAgent({ requestId: msg.requestId, clientId: msg.clientId, requireIdle: msg.requireIdle });
+      await handleUpgradeAgent({ requestId: msg.requestId, clientId: msg.clientId });
       break;
 
     // MCP configuration

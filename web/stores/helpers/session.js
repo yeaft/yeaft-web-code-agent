@@ -2,33 +2,73 @@
 
 import { useAuthStore } from '../auth.js';
 import { t } from '../../utils/i18n.js';
+import { alertDialog } from '../../utils/dialog.js';
 import { chatCatalogKey, normalizeChatRuntimeProvider } from './session-catalog.js';
 
 // ★ sessionLoading 超时保护：防止 loading 状态永远卡住
 const SESSION_LOADING_TIMEOUT = 30000; // 30 秒
-let _sessionLoadingTimer = null;
+const loadingStates = new WeakMap();
+const pendingConversationStarts = new WeakMap();
 
-export function setSessionLoading(store, loading, text = '') {
-  if (_sessionLoadingTimer) {
-    clearTimeout(_sessionLoadingTimer);
-    _sessionLoadingTimer = null;
-  }
+export function setSessionLoading(store, loading, text = '', request = null) {
+  clearTimeout(loadingStates.get(store)?.timer);
+  loadingStates.delete(store);
   store.sessionLoading = loading;
   store.sessionLoadingText = text;
   if (loading) {
-    _sessionLoadingTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
       if (store.sessionLoading) {
         console.warn('[SessionLoading] Timeout, clearing loading state');
         store.sessionLoading = false;
         store.sessionLoadingText = '';
       }
-      _sessionLoadingTimer = null;
+      loadingStates.delete(store);
     }, SESSION_LOADING_TIMEOUT);
+    loadingStates.set(store, { timer, request });
   }
 }
 
 export function clearSessionLoading(store) {
   setSessionLoading(store, false);
+}
+
+export function sendCliConversationStart(store, message, loadingText) {
+  const request = {
+    requestId: crypto.randomUUID(),
+    agentId: message.agentId,
+    conversationId: message.conversationId || crypto.randomUUID(),
+    operation: message.type,
+  };
+  pendingConversationStarts.set(store, request);
+  setSessionLoading(store, true, loadingText, request);
+  if (store.sendWsMessage({ ...message, conversationId: request.conversationId, requestId: request.requestId }) === false) {
+    handleCliConversationStartRejection(store, { ...request, code: 'agent_unavailable' });
+  }
+}
+
+function finishCliConversationStart(store, msg, operation, allowLegacy = false) {
+  const pending = pendingConversationStarts.get(store);
+  if (!pending || pending.agentId !== msg.agentId || pending.operation !== operation
+    || pending.conversationId !== msg.conversationId
+    || (pending.requestId !== msg.requestId && !(allowLegacy && !msg.requestCorrelated && !msg.requestId))) return false;
+  pendingConversationStarts.delete(store);
+  if (loadingStates.get(store)?.request === pending) clearSessionLoading(store);
+  return true;
+}
+
+export function finishCliConversationStartSuccess(store, msg, operation) {
+  if (!finishCliConversationStart(store, msg, operation, true) && !pendingConversationStarts.has(store) && !msg.requestId) {
+    clearSessionLoading(store);
+  }
+}
+
+export function handleCliConversationStartRejection(store, msg) {
+  if (!finishCliConversationStart(store, msg, msg.operation)) return;
+  store._pendingPaneId = null;
+  if (msg.operation === 'resume_conversation') store._pendingSessionTitle = null;
+  const key = msg.code === 'agent_busy' ? 'chat.session.upgradeBusy'
+    : msg.code === 'agent_unavailable' ? 'chat.session.agentUnavailable' : 'chat.session.startRejected';
+  void alertDialog(t(key));
 }
 
 export function checkPendingRecovery(store) {
@@ -90,15 +130,14 @@ export function autoRestoreConversation(store, conversationId) {
     console.log('[AutoRestore] Restored from messagesMap:', store.messagesMap[conversationId].length, 'messages');
   } else if (conv.claudeSessionId) {
     store.messagesMap[conversationId] = [];
-    setSessionLoading(store, true, t('chat.session.loadingHistory'));
     console.log('[AutoRestore] Loading history for session:', conv.claudeSessionId);
-    store.sendWsMessage({
+    sendCliConversationStart(store, {
       type: 'resume_conversation',
       agentId: conv.agentId || store.currentAgent,
       claudeSessionId: conv.claudeSessionId,
       workDir: conv.workDir,
       conversationId: conversationId
-    });
+    }, t('chat.session.loadingHistory'));
   } else {
     store.messagesMap[conversationId] = [];
     // ★ Phase 6.1: 使用 turns 加载最近 5 个 turn

@@ -9,6 +9,7 @@ import { agentInventoryDb, userDb } from './database.js';
 import {
   parseMessage, broadcastAgentList, clearAgentDirCache, sendToWebClient
 } from './ws-utils.js';
+import { sendCliConversationStartRejection } from './handlers/cli-conversation-start.js';
 import { handleAgentConversation } from './handlers/agent-conversation.js';
 import { handleAgentOutput } from './handlers/agent-output.js';
 import { handleAgentSessionTurnDelete } from './handlers/session-turn-delete.js';
@@ -322,6 +323,12 @@ function handleAgentDisconnect(agentId, agentName, ws) {
   for (const pending of takeAgentSettingsRequestsForAgent(agentId)) {
     const client = webClients.get(pending.clientId);
     if (!client?.authenticated) continue;
+    if (pending.operation === 'create_conversation' || pending.operation === 'resume_conversation') {
+      if (client.userId === pending.details.userId) {
+        void sendCliConversationStartRejection(client, agentId, pending.operation, pending.details, 'agent_unavailable');
+      }
+      continue;
+    }
     const responseTypes = {
       restart: 'restart_agent_ack', dream: 'dream_enabled_changed', upgrade: 'upgrade_agent_ack',
       'plugins:load': 'yeaft_plugins', 'plugins:update': 'yeaft_plugins_updated',
@@ -413,6 +420,12 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
   persistAgentInventory(agentId, agents.get(agentId));
 
   if (existingAgent?.ws && existingAgent.ws !== ws) {
+    for (const pending of takeAgentSettingsRequestsForAgent(agentId, request => request.details?.upgradeSocket === existingAgent.ws)) {
+      const client = webClients.get(pending.clientId);
+      if (!client?.authenticated) continue;
+      void sendToWebClient(client, { type: 'upgrade_agent_ack', agentId, requestId: pending.requestId,
+        success: false, error: 'Agent connection changed before completing the upgrade handoff.' });
+    }
     closeSessionAttachmentReads(agentId, existingAgent);
     closeCreationMediaReads(agentId, existingAgent);
     clearCreationRequestsForAgent(agentId, existingAgent);
@@ -455,6 +468,8 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
 async function handleAgentMessage(agentId, msg, ws) {
   const agent = agents.get(agentId);
   if (!agent || agent.ws !== ws) return;
+  // Consume the terminal handoff ACK on this socket before any other asynchronous dispatch.
+  if (msg.type === 'upgrade_agent_ack') { await handleAgentSync(agentId, agent, msg); return; }
   if (handleSessionAttachmentChunk(agentId, agent, msg)) return;
   if (await handleAgentCreation(agentId, agent, msg)) return;
   if (await handleAgentSessionTurnDelete(agentId, agent, msg)) return;
@@ -470,7 +485,7 @@ async function handleAgentMessage(agentId, msg, ws) {
   // events use `_requestUserId` for ownership (enforced in
   // `forwardToClients`), so they bypass this gate. See PR #772.
   const CONV_EXEMPT_TYPES = new Set([
-    'conversation_list', 'conversation_created', 'conversation_resumed',
+    'conversation_list', 'conversation_created', 'conversation_resumed', 'conversation_start_rejected',
     'agent_sync_complete', 'sync_sessions', 'proxy_response', 'proxy_response_chunk',
     'proxy_response_end', 'proxy_ports_update', 'proxy_ws_opened', 'proxy_ws_message',
     'proxy_ws_closed', 'proxy_ws_error', 'restart_agent_ack', 'upgrade_agent_ack',

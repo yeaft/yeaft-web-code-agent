@@ -160,6 +160,7 @@ export function handleWebConnection(ws, url, req = {}) {
     webHeartbeatProbeProtocol: 1,
     yeaftSessionInventoryComplete: true,
     yeaftSessionDeleteTurn: true,
+    idleAgentUpgradeProtocol: 1,
     sessionCatalogProtocol: 1,
     scheduledTaskProtocol: 1,
     scheduledTaskReceiptProtocol: 1,

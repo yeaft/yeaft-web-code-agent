@@ -31,6 +31,7 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
     if (store.agentOperations?.[agent.id]?.upgrade?.pending) return 'upgrading';
     if (!connectionReady()) return 'disconnected';
     if (!agent.online) return 'offline';
+    if (!store.idleAgentUpgradeSupported) return 'serverUnsupported';
     if (agent.raw?.status === 'syncing') return 'syncing';
     if (agent.capabilities.includes('container_agent')) return 'container';
     if (!agent.capabilities.includes('remote_upgrade_safe') || !agent.capabilities.includes('remote_upgrade_idle')) return 'unsupported';
@@ -157,8 +158,9 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
   }
 
   const upgrading = Vue.computed(() => batchPending.value ? 'batchPending' : singleRequests.size ? 'anotherPending' : '');
+  const bulkUnavailable = Vue.computed(() => connectionReady() && !store.idleAgentUpgradeSupported ? 'serverUnsupported' : 'noneEligible');
   const buttonReasons = Vue.computed(() => upgrading.value
     ? Object.fromEntries(Object.entries(reasons.value).map(([id, value]) => [id, value || upgrading.value]))
     : reasons.value);
-  return { reasons: buttonReasons, count: Vue.computed(() => candidates.value.length), upgrading, upgradeOne, upgradeBulk };
+  return { reasons: buttonReasons, count: Vue.computed(() => candidates.value.length), bulkUnavailable, upgrading, upgradeOne, upgradeBulk };
 }

@@ -14,7 +14,7 @@ import { useCosmicWebStore } from '../cosmicWeb.js';
 import { decodeKey } from '../../utils/encryption.js';
 import { t } from '../../utils/i18n.js';
 import { stopProcessingWatchdog, startLegacyWatchdog } from './watchdog.js';
-import { clearSessionLoading } from './session.js';
+import { clearSessionLoading, handleCliConversationStartRejection } from './session.js';
 import { syncConnectionNotice } from './websocket.js';
 import { applyDebugRawRequestDelta } from '../../components/yeaft-debug-helpers.js';
 import { readLastViewedYeaftSession } from './yeaft-session-identity.js';
@@ -411,6 +411,7 @@ export function handleMessage(store, msg) {
       break;
 
     case 'auth_result':
+      store.idleAgentUpgradeSupported = msg.success === true && msg.idleAgentUpgradeProtocol === 1;
       store.yeaftSessionDeleteTurnSupported = msg.success === true && msg.yeaftSessionDeleteTurn === true;
       if (msg.success) {
         store.authenticated = true;
@@ -549,6 +550,10 @@ export function handleMessage(store, msg) {
       if (LEGACY_PRODUCT_SURFACES_ENABLED && store.workCenterOpen && store.workCenterAgentId) {
         store.listWorkItems(store.workCenterAgentId).catch(() => {});
       }
+      break;
+
+    case 'conversation_start_rejected':
+      handleCliConversationStartRejection(store, msg);
       break;
 
     case 'conversation_created':

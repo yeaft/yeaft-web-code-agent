@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { execFile } from 'child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,8 +24,11 @@ vi.mock('../../agent/connection/buffer.js', async (importOriginal) => ({
   sendToServer: vi.fn(async () => 'sent'),
 }));
 
-const original = { agentVersion: ctx.agentVersion, conversations: ctx.conversations, serverCapabilities: ctx.serverCapabilities };
-const correlation = { clientId: 'owner-client', requestId: 'cosmos-upgrade', requireIdle: true };
+const original = { agentVersion: ctx.agentVersion, conversations: ctx.conversations, serverCapabilities: ctx.serverCapabilities, ws: ctx.ws };
+const originSocket = { readyState: 1 };
+const correlation = { socket: originSocket, clientId: 'owner-client', requestId: 'cosmos-upgrade', requireIdle: true };
+
+beforeEach(() => { ctx.ws = originSocket; });
 
 afterEach(() => {
   Object.assign(ctx, original);
@@ -48,7 +51,7 @@ it.skipIf(process.platform !== 'linux').each(['hidden native turn', 'CLI turn'])
   expect(sendToServer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     type: 'upgrade_agent_ack', clientId: correlation.clientId, requestId: correlation.requestId,
     success: false, reason: 'agent_busy',
-  }), undefined);
+  }), expect.objectContaining({ isCurrent: expect.any(Function) }));
 });
 
 it.skipIf(process.platform !== 'linux')('rejects a second guarded upgrade during lookup, without applying the guard to Classic', async () => {
@@ -62,7 +65,7 @@ it.skipIf(process.platform !== 'linux')('rejects a second guarded upgrade during
     expect(execFile).toHaveBeenCalledTimes(1);
     expect(sendToServer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       type: 'upgrade_agent_ack', requestId: correlation.requestId, success: false, reason: 'agent_busy',
-    }), undefined);
+    }), expect.objectContaining({ isCurrent: expect.any(Function) }));
   } finally {
     execFile.mock.calls[0]?.at(-1)(null, ctx.agentVersion);
     await classic;
@@ -118,6 +121,19 @@ it('rejects native/CLI work before persistence and returns a correlated draft er
   } finally { release(); }
 });
 
+it.each(['create_conversation', 'resume_conversation'])('rejects a correlated CLI %s without creating a conversation', async operation => {
+  ctx.conversations = new Map();
+  const release = reserveUpgradeAdmission(() => false);
+  expect(release).not.toBeNull();
+  try {
+    await handleMessage({ type: operation, conversationId: 'fresh', requestId: 'relay' });
+    expect(sendToServer).toHaveBeenCalledExactlyOnceWith({
+      type: 'conversation_start_rejected', operation, conversationId: 'fresh', requestId: 'relay', code: 'agent_busy',
+    }, { isCurrent: expect.any(Function) });
+    expect(ctx.conversations.size).toBe(0);
+  } finally { release(); }
+});
+
 it('holds the fence while the Unix success ACK is queued and revokes ACK and handoff on send failure', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'yeaft-idle-handoff-'));
   let release;
@@ -168,11 +184,46 @@ it.skipIf(process.platform !== 'linux')('reopens admission when the guarded Agen
     expect(launcher).toHaveBeenCalledOnce();
     expect(isUpgradeAdmissionClosed()).toBe(false);
     expect(sendToServer).toHaveBeenLastCalledWith(expect.objectContaining({ success: false,
-      requestId: correlation.requestId, error: 'test handoff failed' }), undefined);
+      requestId: correlation.requestId, error: 'test handoff failed' }), expect.objectContaining({ isCurrent: expect.any(Function) }));
   } finally {
     launcher.mockRestore();
     configDir.mockRestore();
     process.argv[1] = savedEntrypoint;
     rmSync(dir, { force: true, recursive: true });
   }
+});
+
+
+it.each(['replacement', 'runner-exit', 'accepted'])('only acknowledges a live accepted handoff on the original connection (%s)', async mode => {
+  const dir = mkdtempSync(join(tmpdir(), 'yeaft-guarded-handoff-'));
+  try {
+    const run = createUnixUpgradeRun(dir);
+    writeFileSync(run.readyPath, String(process.pid));
+    let connected = true;
+    const sendUpgradeAck = vi.fn(async (_payload, options) => {
+      expect(options.isCurrent()).toBe(true);
+      expect(existsSync(run.acceptedPath)).toBe(true);
+      return 'sent';
+    });
+    const handoff = launchUnixUpgrade({
+      run, instanceId: 'test', isSystemd: true, serviceRunnerPath: 'unused', sendUpgradeAck,
+      isOriginCurrent: () => connected,
+      beforeAuthorize: () => {
+        if (mode === 'replacement') connected = false;
+        if (mode === 'accepted') setTimeout(() => writeFileSync(run.acceptedPath, ''), 0);
+      },
+    }, {
+      execFileAsync: vi.fn(async () => {}),
+      processRunning: () => mode !== 'runner-exit' || !existsSync(run.authorizePath),
+    });
+    if (mode === 'accepted') {
+      await expect(handoff).resolves.toHaveProperty('unit');
+      expect(sendUpgradeAck).toHaveBeenCalledOnce();
+    } else {
+      await expect(handoff).rejects.toThrow(mode === 'replacement' ? /connection changed/ : /before accepting handoff/);
+      expect(sendUpgradeAck).not.toHaveBeenCalled();
+      expect(existsSync(run.cancelPath)).toBe(true);
+      if (mode === 'replacement') expect(existsSync(run.authorizePath)).toBe(false);
+    }
+  } finally { rmSync(dir, { force: true, recursive: true }); }
 });

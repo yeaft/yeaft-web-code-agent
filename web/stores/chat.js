@@ -769,6 +769,7 @@ export const useChatStore = defineStore('chat', {
     _hasHandledYeaftSessionHydrate: false,
     yeaftSessionInventoryCompleteSupported: null,
     yeaftSessionDeleteTurnSupported: false,
+    idleAgentUpgradeSupported: false,
     workbenchRouteProtocolSupported: null,
     sessionDiscoverySupported: false,
     workCenterWorkbenchProtocolSupported: null,
@@ -7941,7 +7942,8 @@ export const useChatStore = defineStore('chat', {
         || (requireIdle && (this.agentOperations?.[agentId]?.restart?.pending || this.agentUpgradeBatch?.pending && batchId !== this.agentUpgradeBatch.id))) return false;
       const agent = this.agents.find(item => item.id === agentId);
       const requestId = `upgrade-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      if (!this.sendWsMessage({ type: 'upgrade_agent', agentId, requestId, ...(requireIdle ? { requireIdle: true } : {}) })) return false;
+      if (requireIdle && !this.idleAgentUpgradeSupported) return false;
+      if (!this.sendWsMessage({ type: requireIdle ? 'upgrade_agent_idle' : 'upgrade_agent', agentId, requestId })) return false;
       const timer = setTimeout(() => this.finishAgentOperation(agentId, 'upgrade', 'timeout'), 120000);
       this.agentOperations = { ...this.agentOperations, [agentId]: { ...(this.agentOperations[agentId] || {}), upgrade: { pending: true, acknowledged: false, startedAt: Date.now(), requestId, oldVersion: agent?.version || null, batchId, requireIdle, timer, error: null } } };
       return true;

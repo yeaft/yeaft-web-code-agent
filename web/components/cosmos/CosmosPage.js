@@ -619,6 +619,7 @@ export default {
         :renderer-mode="rendererMode"
         :upgrade-count="upgradeCount"
         :upgrade-progress="upgradeProgress"
+        :upgrade-unavailable="upgradeUnavailable"
         @upgrade-agents="upgradeBulk"
         @update-constant="onUpdateConstant"
         @reset-constants="onResetConstants"
@@ -1720,7 +1721,7 @@ export default {
       && store.connectionState === 'connected',
     ));
 
-    const { reasons: upgradeReasons, count: upgradeCount, upgrading: upgradeProgress, upgradeOne, upgradeBulk } =
+    const { reasons: upgradeReasons, count: upgradeCount, bulkUnavailable: upgradeUnavailable, upgrading: upgradeProgress, upgradeOne, upgradeBulk } =
       useAgentUpgrades(store, projectedAgentList, agentsLiveForCosmos, $t, agentId => assignments.value.agentToPlanet[agentId]);
 
     const isWebModalBlocking = Vue.computed(() => Boolean(
@@ -3675,7 +3676,7 @@ export default {
         { band: 'horizon', exp: '10⁷', labelKey: 'cosmos.scale.horizon', target: 7.0 },
       ],
       constants, constantsOpen, signalPopoverOpen, signalStreamHidden, galaxyBooks,
-      upgradeReasons, upgradeCount, upgradeProgress, upgradeOne, upgradeBulk,
+      upgradeReasons, upgradeCount, upgradeUnavailable, upgradeProgress, upgradeOne, upgradeBulk,
       quickAgentId, quickAgent, drawerOpen, drawerAgent, drawerOpenedFromGalaxy, workbenchWidened, workbenchMaximized,
       viewportWidth, isCompactViewport, drawerResizing, drawerMinWidth, drawerMaxWidth, effectiveDrawerWidth, cosmosPageStyle,
       hoverPlanetId, hoverCardAgent, hoverPreviewSessions, hoverCardStyle, emptyPlanetMenu,

@@ -201,12 +201,19 @@ const activeWorkError = () => new AgentBusyError('Agent has active work. Try aga
 let upgradesInFlight = 0;
 
 export async function handleUpgradeAgent(correlation = {}) {
-  const sendUpgradeAck = (payload, options) => sendToServer({
-    type: 'upgrade_agent_ack',
-    ...payload,
-    requestId: correlation.requestId,
-    clientId: correlation.clientId,
-  }, options);
+  const guarded = correlation.requireIdle === true;
+  const origin = correlation.socket || ctx.ws;
+  const isOriginCurrent = () => ctx.ws === origin && origin?.readyState === 1;
+  const sendUpgradeAck = (payload, options) => {
+    if (guarded && !isOriginCurrent()) return 'dropped';
+    return sendToServer({
+      type: 'upgrade_agent_ack',
+      ...payload,
+      requestId: correlation.requestId,
+      clientId: correlation.clientId,
+    }, guarded ? { isCurrent: () => isOriginCurrent() && (options?.isCurrent?.() ?? true) } : options);
+  };
+  if (guarded && !isOriginCurrent()) return;
   if (isContainerAgentRuntime() || ctx.agentCapabilities?.includes(CONTAINER_AGENT_CAPABILITY)) {
     const version = ctx.agentVersion || null;
     const error = buildContainerImageUpgradeMessage(version);
@@ -220,7 +227,6 @@ export async function handleUpgradeAgent(correlation = {}) {
     return;
   }
 
-  const guarded = correlation.requireIdle === true;
   if (guarded && !supportsIdleRemoteUpgrade(platform())) {
     await sendUpgradeAck({ success: false, reason: 'idle_upgrade_unsupported',
       requiredCapability: IDLE_REMOTE_UPGRADE_CAPABILITY,
@@ -303,13 +309,15 @@ export async function handleUpgradeAgent(correlation = {}) {
       });
     });
 
+    if (guarded && !isOriginCurrent()) return;
     const isWindows = platform() === 'win32';
     const instanceId = resolveInstanceId();
 
     if (isWindows) {
       await spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck);
     } else {
-      await spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize);
+      await spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck,
+        beforeAuthorize, guarded ? isOriginCurrent : null);
     }
 
     // On Windows the detached runner removes the PM2 app only after this
@@ -632,7 +640,7 @@ export function buildUnixUpgradeScript({
   return shLines.join('\n');
 }
 
-async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize) {
+async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize, isOriginCurrent) {
   const configDir = getConfigDir(instanceId);
   // Create logs/ too: the generated script's `exec > "$LOGFILE" 2>&1` aborts
   // the whole upgrade silently if that directory is missing.
@@ -672,6 +680,7 @@ async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, late
     serviceRunnerPath: fileURLToPath(new URL('../yeaft/systemd-service-runner.js', import.meta.url)),
     sendUpgradeAck,
     beforeAuthorize,
+    isOriginCurrent,
     version: latestVersion,
   });
   console.log(`[Agent] Upgrade runner ready outside service cgroup: ${run.scriptPath}`);

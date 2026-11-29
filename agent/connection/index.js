@@ -103,7 +103,7 @@ export function connect(WebSocketImpl = WebSocket) {
     // before a stale command can mutate Agent-local config or runtime state.
     if (socket !== ctx.ws) return;
     if (msg && socket.readyState === WebSocket.OPEN) {
-      handleMessage(msg).catch(err => {
+      handleMessage(msg, { socket }).catch(err => {
         console.error('[WS] handleMessage error:', err.message || err);
       });
     }

@@ -9,7 +9,7 @@ const agent = (id, name, overrides = {}) => ({
   id, name, online: true, status: 'ready', version: '1.0.0', capabilities: [safe, idle], conversations: [], ...overrides,
 });
 
-async function openCosmos(page, serverUrl, initialAgents) {
+async function openCosmos(page, serverUrl, initialAgents, { legacyServer = false } = {}) {
   const serverOrigin = new URL(serverUrl).origin;
   const socketHost = new URL(serverUrl).host;
   await page.route(/.*/, route => new URL(route.request().url()).origin === serverOrigin ? route.continue() : route.abort());
@@ -23,13 +23,16 @@ async function openCosmos(page, serverUrl, initialAgents) {
     send = data => route.send(JSON.stringify(data));
     server.onMessage(raw => {
       const msg = JSON.parse(String(raw));
-      if (msg.type === 'agent_list') send({ ...msg, agents });
+      if (msg.type === 'auth_result' && legacyServer) {
+        delete msg.idleAgentUpgradeProtocol;
+        send(msg);
+      } else if (msg.type === 'agent_list') send({ ...msg, agents });
       else route.send(raw);
     });
     route.onMessage(raw => {
       const msg = JSON.parse(String(raw));
       // Never forward an upgrade to the local fixture server or any Agent.
-      if (msg.type === 'upgrade_agent') requests.push(msg);
+      if (msg.type === 'upgrade_agent' || msg.type === 'upgrade_agent_idle') requests.push(msg);
       else server.send(raw);
     });
   });
@@ -121,7 +124,7 @@ test('Planet composer and drawer confirm once, show pending, and report real sin
   await dismissResult(page);
   await expect(drawerUpgrade).toBeDisabled();
   await expect(drawer.getByText('Agent has a running session or is waiting for input.')).toBeVisible();
-  expect(wire.requests.map(req => [req.agentId, req.requireIdle])).toEqual(Array(4).fill(['alpha', true]));
+  expect(wire.requests.map(req => [req.agentId, req.type === 'upgrade_agent_idle'])).toEqual(Array(4).fill(['alpha', true]));
 });
 
 test('Bulk includes unbound Agents, revalidates the confirmed snapshot, and summarizes mixed outcomes', async ({ page, serverUrl }) => {
@@ -176,9 +179,24 @@ test('Bulk includes unbound Agents, revalidates the confirmed snapshot, and summ
   await expect(result(page)).toContainText('1 upgraded, 6 already current, 1 failed, 5 skipped');
   await expect(result(page)).toContainText('upgrade to 2.0.0 could not be confirmed');
   expect(wire.requests.map(req => req.agentId)).toEqual(eligible.slice(1).map(item => item.id));
-  expect(wire.requests.every(req => req.requireIdle === true)).toBe(true);
+  expect(wire.requests.every(req => req.type === 'upgrade_agent_idle' === true)).toBe(true);
   await expect(page.locator('.app-dialog-overlay')).toHaveAttribute('data-planet-theme', 'system');
   await dismissResult(page);
   await expect(bulk).toBeEnabled();
   expect(wire.requests).toHaveLength(8);
+});
+
+
+test('Never falls back to Classic against an older Server even if the Agent advertises support', async ({ page, serverUrl }) => {
+  const wire = await openCosmos(page, serverUrl, [agent('alpha', 'Alpha')], { legacyServer: true });
+  await page.getByRole('button', { name: 'Cosmic Constants' }).click();
+  const controls = page.locator('.cosmos-constants-popover');
+  await expect(controls.getByRole('button', { name: /Upgrade Agents/ })).toBeDisabled();
+  await expect(controls.getByText('This Server does not support Cosmos upgrades yet.')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.locator('.cosmos-planet-tag').filter({ hasText: 'Alpha' }).click();
+  const composer = page.locator('.cosmos-quick-composer');
+  await expect(composer.getByRole('button', { name: 'Upgrade Agent', exact: true })).toBeDisabled();
+  await expect(composer.getByText('This Server does not support Cosmos upgrades yet.')).toBeVisible();
+  expect(wire.requests).toHaveLength(0);
 });

@@ -17,7 +17,10 @@ const numberMetric = (value) => {
 };
 
 async function sendAgentSettingsReply(agentId, agent, operation, msg, payload) {
-  const pending = consumeAgentSettingsRequest({ agentId, operation, requestId: msg.requestId });
+  const pending = consumeAgentSettingsRequest({
+    agentId, operation, requestId: msg.requestId,
+    matches: request => !request.details?.upgradeSocket || request.details.upgradeSocket === agent.ws,
+  });
   if (!pending) return false;
   if (!msg.requestId) payload.requestId = pending.requestId;
   const client = webClients.get(pending.clientId);

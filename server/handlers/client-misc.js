@@ -5,7 +5,7 @@ import {
   userFileTabs,
 } from '../context.js';
 import {
-  sendToWebClient, forwardToAgent, broadcastAgentList
+  sendToWebClient, sendToAgent, forwardToAgent, broadcastAgentList
 } from '../ws-utils.js';
 import { resolveWorkbenchRequest } from '../workbench-route.js';
 import {
@@ -33,23 +33,29 @@ async function rejectUnsupportedYeaftPlugins(client, msg, agentId) {
   });
 }
 
-async function forwardRegisteredAgentRequest({ client, clientId, agentId, operation, requestId, message, responseType }) {
+async function forwardRegisteredAgentRequest({ client, clientId, agentId, operation, requestId, message, responseType, guardedAgent = null }) {
   const agent = agents.get(agentId);
-  const allowLegacyReply = !Array.isArray(agent?.capabilities)
-    || !agent.capabilities.includes('settings_request_correlation');
-  if (!registerAgentSettingsRequest({ agentId, operation, requestId, clientId, allowLegacyReply })) {
+  const allowLegacyReply = !guardedAgent && (!Array.isArray(agent?.capabilities)
+    || !agent.capabilities.includes('settings_request_correlation'));
+  const details = guardedAgent ? { upgradeSocket: guardedAgent.ws } : undefined;
+  if (!registerAgentSettingsRequest({ agentId, operation, requestId, clientId, allowLegacyReply, details })) {
     await sendToWebClient(client, { type: responseType, agentId, requestId, error: 'Request rejected: too many pending requests or duplicate requestId.' });
     return false;
   }
   try {
-    if (await forwardToAgent(agentId, message)) return true;
+    const sent = guardedAgent
+      ? await sendToAgent(guardedAgent, message, { shouldSend: () => agents.get(agentId) === guardedAgent })
+      : await forwardToAgent(agentId, message);
+    if (sent) return true;
   } catch (error) {
-    deleteAgentSettingsRequest({ agentId, requestId, clientId });
-    await sendToWebClient(client, { type: responseType, agentId, requestId, error: `Failed to send request to Agent: ${error.message}` });
+    if (deleteAgentSettingsRequest({ agentId, requestId, clientId }) || !guardedAgent) {
+      await sendToWebClient(client, { type: responseType, agentId, requestId, error: `Failed to send request to Agent: ${error.message}` });
+    }
     return false;
   }
-  deleteAgentSettingsRequest({ agentId, requestId, clientId });
-  await sendToWebClient(client, { type: responseType, agentId, requestId, error: 'Agent is unavailable.' });
+  if (deleteAgentSettingsRequest({ agentId, requestId, clientId }) || !guardedAgent) {
+    await sendToWebClient(client, { type: responseType, agentId, requestId, error: 'Agent is unavailable.' });
+  }
   return false;
 }
 
@@ -66,7 +72,7 @@ export function requiresManualUpgradeBridge(capabilities, platform = null) {
 
 /**
  * Handle miscellaneous messages from web client.
- * Types: ping, restart_agent, upgrade_agent,
+ * Types: ping, restart_agent, upgrade_agent, upgrade_agent_idle,
  *        proxy_update_ports, update_file_tabs, restore_file_tabs
  */
 export async function handleClientMisc(clientId, client, msg, checkAgentAccess) {
@@ -102,10 +108,19 @@ export async function handleClientMisc(clientId, client, msg, checkAgentAccess) 
       break;
     }
 
-    case 'upgrade_agent': {
+    case 'upgrade_agent':
+    case 'upgrade_agent_idle': {
       const upgradeAgentId = msg.agentId;
       if (!upgradeAgentId) break;
-      if (!await checkAgentAccess(upgradeAgentId)) break;
+      const requireIdle = msg.type === 'upgrade_agent_idle';
+      if (requireIdle && (typeof msg.requestId !== 'string' || !msg.requestId || msg.requestId.length > 128)) break;
+      if (!await checkAgentAccess(upgradeAgentId)) {
+        if (requireIdle) await sendToWebClient(client, {
+          type: 'upgrade_agent_ack', agentId: upgradeAgentId, requestId: msg.requestId,
+          success: false, error: 'Agent is unavailable or access was denied.',
+        });
+        break;
+      }
       const upgradeAgent = agents.get(upgradeAgentId);
       if (Array.isArray(upgradeAgent?.capabilities)
           && upgradeAgent.capabilities.includes(CONTAINER_AGENT_CAPABILITY)) {
@@ -121,7 +136,6 @@ export async function handleClientMisc(clientId, client, msg, checkAgentAccess) 
         });
         break;
       }
-      const requireIdle = msg.requireIdle === true;
       if (requireIdle && (upgradeAgent?.platform !== 'linux'
           || !Array.isArray(upgradeAgent.capabilities)
           || !upgradeAgent.capabilities.includes(SAFE_REMOTE_UPGRADE_CAPABILITY)
@@ -161,10 +175,11 @@ export async function handleClientMisc(clientId, client, msg, checkAgentAccess) 
         });
         break;
       }
-      const upgradeMessage = { type: 'upgrade_agent', ...(requireIdle ? { requireIdle } : {}) };
+      const upgradeMessage = { type: msg.type };
       if (msg.requestId) {
         await forwardRegisteredAgentRequest({ client, clientId, agentId: upgradeAgentId, operation: 'upgrade', requestId: msg.requestId,
-          message: { ...upgradeMessage, requestId: msg.requestId, clientId }, responseType: 'upgrade_agent_ack' });
+          message: { ...upgradeMessage, requestId: msg.requestId, clientId }, responseType: 'upgrade_agent_ack',
+          guardedAgent: requireIdle ? upgradeAgent : null });
       } else {
         await forwardToAgent(upgradeAgentId, upgradeMessage);
       }

@@ -41,7 +41,7 @@ async function openCosmos(page, serverUrl, theme = 'light') {
         reply({ type: 'models_dev_registry', registry: {} });
       } else if (request.type === 'list_directory') {
         reply({ ...request, type: 'directory_listing', dirPath: '/fixture', entries: [] });
-      } else if (request.type === 'upgrade_agent') {
+      } else if (request.type === 'upgrade_agent_idle') {
         requests.push(request);
         finishUpgrade = () => reply({ type: 'upgrade_agent_ack', agentId: request.agentId, requestId: request.requestId, success: true, alreadyLatest: true, version: '1.0.0' });
       } else upstream.send(raw);
@@ -138,7 +138,7 @@ test('System settings, Agent operations and teleported Session settings retain t
   const activeTheme = await page.locator('.settings-overlay').getAttribute('data-planet-theme');
   await expect(confirm).toHaveAttribute('data-planet-theme', activeTheme);
   await confirm.getByRole('button', { name: 'Upgrade', exact: true }).click();
-  await expect.poll(() => requests.filter(r => r.type === 'upgrade_agent').map(r => r.agentId)).toEqual(['alpha']);
+  await expect.poll(() => requests.filter(r => r.type === 'upgrade_agent_idle').map(r => r.agentId)).toEqual(['alpha']);
   await operation.getByRole('button', { name: 'Close' }).click();
 
   await page.evaluate(() => {

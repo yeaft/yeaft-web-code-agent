@@ -10,7 +10,7 @@ import {
   retargetYeaftConversationPromotion,
 } from '../yeaft-conversation-state.js';
 import { isRetiredYeaftConversation } from '../yeaft-conversation-generation.js';
-import { clearSessionLoading } from '../session.js';
+import { clearSessionLoading, finishCliConversationStartSuccess } from '../session.js';
 import { sameUserMessage } from '../dedup.js';
 import { ensureMessageUiKeys, maxDbMessageId } from '../messages.js';
 import { t } from '../../../utils/i18n.js';
@@ -251,7 +251,7 @@ export function markAllToolsCompleted(store, convId, scope = null) {
 }
 
 export function handleConversationCreated(store, msg) {
-  clearSessionLoading(store);
+  finishCliConversationStartSuccess(store, msg, 'create_conversation');
   const createdAgent = store.agents.find(a => a.id === msg.agentId);
   store.conversations = store.conversations.filter(c => c.id !== msg.conversationId);
   // Non-Claude providers (e.g. Copilot) boot their backend session in the
@@ -307,7 +307,7 @@ export function handleConversationCreated(store, msg) {
 }
 
 export function handleConversationResumed(store, msg) {
-  clearSessionLoading(store);
+  finishCliConversationStartSuccess(store, msg, 'resume_conversation');
   const resumedAgent = store.agents.find(a => a.id === msg.agentId);
   store.conversations = store.conversations.filter(c =>
     c.id !== msg.conversationId &&
