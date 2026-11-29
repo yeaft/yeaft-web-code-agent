@@ -3053,19 +3053,34 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     //     MUST NOT overwrite the newer bookmarked=false state on feed or graph.
     // (b) savePreferences embedded stats during a pending bookmark PATCH preserves unrelated stats (watchHitCount)
     //     immediately while holding only bookmarkedCount and reconciling after the final PATCH settles.
+    // R5/R6/R7 Major #1 + Minor #1:
+    // (a) Serialized write pump per (clusterId, field): bookmark ON then immediately OFF sends PATCH #1 (true) first,
+    //     waits for it to commit on the stateful server, then sends PATCH #2 (false) — guaranteeing server stores OFF
+    //     and a fresh post-settlement GET returns bookmarked=false & bookmarkedCount=0.
+    // (b) savePreferences embedded stats during a pending bookmark PATCH preserves unrelated stats (watchHitCount)
+    //     immediately while holding only bookmarkedCount and reconciling after the pump settles.
+    let serverBookmarked = false;
+    const patchWriteOrder = [];
     const bookmarkResolvers = [];
     let reconciledGraphCalls = 0;
     globalThis.fetch = vi.fn((url, opts = {}) => {
       const u = String(url);
       const method = String(opts.method || 'GET').toUpperCase();
       if (u.includes('/state') && method === 'PATCH') {
+        const body = JSON.parse(opts.body || '{}');
         return new Promise((resolve) => {
-          bookmarkResolvers.push(() => resolve({
-            ok: true,
-            status: 200,
-            headers: { get: () => 'application/json' },
-            json: async () => ({ ok: true }),
-          }));
+          bookmarkResolvers.push(() => {
+            if (typeof body.bookmarked === 'boolean') {
+              serverBookmarked = body.bookmarked;
+              patchWriteOrder.push(body.bookmarked);
+            }
+            resolve({
+              ok: true,
+              status: 200,
+              headers: { get: () => 'application/json' },
+              json: async () => ({ ok: true }),
+            });
+          });
         });
       }
       if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
@@ -3077,7 +3092,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
             prefs: { onboarded: true, enabledDomains: ['ai'], watchKeywords: ['blackwell'] },
             graph: {
               hubs: [{ id: 'hub:ai', domainId: 'ai' }],
-              nodes: [{ id: 'cluster:bm-1', clusterId: 'bm-1', domainId: 'ai', unread: true, bookmarked: false }],
+              nodes: [{ id: 'cluster:bm-1', clusterId: 'bm-1', domainId: 'ai', unread: true, bookmarked: serverBookmarked }],
               edges: [],
             },
             stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 99, watchHitCount: 7 },
@@ -3090,7 +3105,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
           status: 200,
           headers: { get: () => 'application/json' },
           json: async () => ({
-            clusters: [{ id: 'bm-1', domainId: 'ai', headline: 'Bookmark Race Story', unread: true, bookmarked: false, isBookmarked: false }],
+            clusters: [{ id: 'bm-1', domainId: 'ai', headline: 'Bookmark Race Story', unread: true, bookmarked: serverBookmarked, isBookmarked: serverBookmarked }],
             total: 1,
             hasMore: false,
           }),
@@ -3104,9 +3119,9 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
           headers: { get: () => 'application/json' },
           json: async () => ({
             hubs: [{ id: 'hub:ai', domainId: 'ai' }],
-            nodes: [{ id: 'cluster:bm-1', clusterId: 'bm-1', domainId: 'ai', unread: true, bookmarked: false }],
+            nodes: [{ id: 'cluster:bm-1', clusterId: 'bm-1', domainId: 'ai', unread: true, bookmarked: serverBookmarked }],
             edges: [],
-            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 7 },
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: serverBookmarked ? 1 : 0, watchHitCount: 7 },
           }),
         });
       }
@@ -3122,37 +3137,42 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     webStore.appliedGraphScopeKey = '';
     await flushPromises();
 
-    // Bookmark ON then immediately OFF (2 concurrent deferred PATCHes)
+    // Bookmark ON then immediately OFF -> serialized pump sends ONLY PATCH #1 (true) while coalescing OFF!
     const bmOnP = webStore.toggleBookmark('bm-1');
     const bmOffP = webStore.toggleBookmark('bm-1');
     await flushPromises();
-    expect(bookmarkResolvers).toHaveLength(2);
+    expect(bookmarkResolvers).toHaveLength(1);
     expect(webStore.feedItems[0].bookmarked).toBe(false);
     expect(webStore.stats.bookmarkedCount).toBe(0);
 
-    // savePreferences runs while bookmark PATCHes are pending -> watchHitCount=7 commits immediately, bookmarkedCount=99 is held!
+    // savePreferences runs while PATCH #1 is pending -> watchHitCount=7 commits immediately, bookmarkedCount=99 is held!
     await webStore.savePreferences({ enabledDomains: ['ai'], watchKeywords: ['blackwell'] });
     expect(webStore.stats.watchHitCount).toBe(7);
     expect(webStore.stats.bookmarkedCount).toBe(0);
 
-    // Resolve in REVERSE order: OFF (#2) first -> run a mid-window feed refresh BEFORE late ON (#1) drains!
-    bookmarkResolvers[1]();
-    await bmOffP;
-    await webStore.fetchFeed({ reset: true });
-    // Even while superseded ON (#1) is still draining, feed refresh MUST overlay effective OFF (false), NOT superseded ON!
-    expect(webStore.feedItems[0].bookmarked).toBe(false);
+    // Complete PATCH #1 (server stores true) -> pump automatically dispatches serialized PATCH #2 (false);
+    // a mid-window feed refresh sees serverBookmarked=true, yet overlay preserves desired OFF (false)!
     bookmarkResolvers[0]();
-    await bmOnP;
     await flushPromises();
+    expect(patchWriteOrder).toEqual([true]);
+    expect(bookmarkResolvers).toHaveLength(2);
+    await webStore.fetchFeed({ reset: true });
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
 
+    // Complete PATCH #2 (server stores false in exact causal order!) -> fresh GET after settlement confirms OFF!
+    bookmarkResolvers[1]();
+    await Promise.all([bmOnP, bmOffP]);
+    await flushPromises();
+    expect(patchWriteOrder).toEqual([true, false]);
+    expect(serverBookmarked).toBe(false);
+    await webStore.fetchFeed({ reset: true });
     expect(webStore.feedItems[0].bookmarked).toBe(false);
     expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(false);
     expect(webStore.stats.bookmarkedCount).toBe(0);
     expect(webStore.stats.watchHitCount).toBe(7);
     expect(reconciledGraphCalls).toBeGreaterThanOrEqual(1);
 
-    // R6 Major #2: Reverse-order DOUBLE rejection (ON then OFF -> reject OFF first, then reject ON)
-    // settles cleanly back to confirmedValue=false with bookmarkedCount=0 (and same for markRead)!
+    // R6/R7 Major #2: Failure rollback & graph-only double-open (NO phantom unread count!)
     const rejQueue = [];
     globalThis.fetch = vi.fn((url, opts = {}) => {
       if (String(url).includes('/state') && String(opts.method || '').toUpperCase() === 'PATCH') {
@@ -3170,30 +3190,191 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     const r6BmOn = webStore.toggleBookmark('bm-2');
     const r6BmOff = webStore.toggleBookmark('bm-2');
     await flushPromises();
-    expect(rejQueue).toHaveLength(2);
-    // Reject OFF (#2) first, then reject ON (#1)
-    rejQueue[1]();
-    await r6BmOff;
+    expect(rejQueue).toHaveLength(1);
     rejQueue[0]();
-    await r6BmOn;
+    await Promise.all([r6BmOn, r6BmOff]);
     await flushPromises();
     expect(webStore.feedItems[0].bookmarked).toBe(false);
     expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(false);
     expect(webStore.stats.bookmarkedCount).toBe(0);
 
-    // Same reverse-order double rejection for markRead (read=true then read=false -> reject false first, then reject true)
+    // Same rollback for markRead when PATCH #1 fails while toggled back
     rejQueue.length = 0;
     const r6ReadOn = webStore.markRead('bm-2', true);
     const r6ReadOff = webStore.markRead('bm-2', false);
     await flushPromises();
-    expect(rejQueue).toHaveLength(2);
-    rejQueue[1]();
-    await r6ReadOff;
+    expect(rejQueue).toHaveLength(1);
     rejQueue[0]();
-    await r6ReadOn;
+    await Promise.all([r6ReadOn, r6ReadOff]);
     await flushPromises();
     expect(webStore.feedItems[0].unread).toBe(true);
     expect(webStore.stats.unreadCount).toBe(1);
+
+    // R7 Major #2: Graph-only unread story (absent from feedItems & activeClusterDetail) opened TWICE before first PATCH returns
+    // MUST send only ONE PATCH and keep unreadCount === 0 after settlement (never +1 phantom unread!)
+    let graphOnlyPatchCount = 0;
+    let resolveGraphOnlyPatch = null;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      if (String(url).includes('/state') && String(opts.method || '').toUpperCase() === 'PATCH') {
+        graphOnlyPatchCount += 1;
+        return new Promise((resolve) => {
+          resolveGraphOnlyPatch = () => resolve({
+            ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }),
+          });
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [];
+    webStore.activeClusterDetail = null;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:map-only-1', clusterId: 'map-only-1', domainId: 'ai', unread: true }], edges: [] };
+    webStore.appliedGraphScopeKey = '';
+    const go1 = webStore.markRead('map-only-1', true);
+    const go2 = webStore.markRead('map-only-1', true);
+    await flushPromises();
+    expect(graphOnlyPatchCount).toBe(1);
+    expect(webStore.stats.unreadCount).toBe(0);
+    resolveGraphOnlyPatch();
+    await Promise.all([go1, go2]);
+    await flushPromises();
+    expect(webStore.stats.unreadCount).toBe(0);
+
+    // R7 Major #3: Delayed unfiltered savePreferences PUT resolving AFTER a bookmark PATCH settles
+    // MUST NOT overwrite the settled bookmark or bookmarkedCount and MUST reconcile with fresh graph!
+    let finishDelayedPut = null;
+    let postPutGraphFetches = 0;
+    let r7ServerBookmarked = false;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
+        return new Promise((resolve) => {
+          finishDelayedPut = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              prefs: { onboarded: true, enabledDomains: ['ai'], watchKeywords: ['cuda'] },
+              graph: {
+                hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+                nodes: [{ id: 'cluster:bm-r7', clusterId: 'bm-r7', domainId: 'ai', unread: true, bookmarked: false }],
+                edges: [],
+              },
+              stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 4 },
+            }),
+          });
+        });
+      }
+      if (u.includes('/state') && method === 'PATCH') {
+        r7ServerBookmarked = JSON.parse(opts.body || '{}').bookmarked;
+        return Promise.resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        postPutGraphFetches += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:bm-r7', clusterId: 'bm-r7', domainId: 'ai', unread: true, bookmarked: r7ServerBookmarked }],
+            edges: [],
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: r7ServerBookmarked ? 1 : 0, watchHitCount: 4 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            clusters: [{ id: 'bm-r7', domainId: 'ai', headline: 'R7 Story', unread: true, bookmarked: r7ServerBookmarked }],
+            total: 1,
+            hasMore: false,
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.activeDomain = 'all';
+    webStore.searchQuery = '';
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'bm-r7', domainId: 'ai', headline: 'R7 Story', unread: true, bookmarked: false, isBookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:bm-r7', clusterId: 'bm-r7', domainId: 'ai', unread: true, bookmarked: false }], edges: [] };
+    webStore.appliedGraphScopeKey = '';
+    const delayedPutP = webStore.savePreferences({ enabledDomains: ['ai'], watchKeywords: ['cuda'] });
+    await flushPromises();
+    expect(finishDelayedPut).toBeTypeOf('function');
+    // Bookmark ON and settle BEFORE PUT returns
+    await webStore.toggleBookmark('bm-r7');
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+    expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(true);
+    // Release stale pre-bookmark PUT -> settled bookmark & count MUST survive and reconcile fresh graph!
+    finishDelayedPut();
+    await delayedPutP;
+    await flushPromises();
+    expect(postPutGraphFetches).toBeGreaterThanOrEqual(1);
+    expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(true);
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+    expect(webStore.stats.watchHitCount).toBe(4);
+
+    // R7 Minor #1: Delayed forced bootstrap during an in-flight bookmark PATCH preserves optimistic bookmarkedCount & merges unrelated stats
+    let finishBootBmPatch = null;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        return new Promise((resolve) => {
+          finishBootBmPatch = () => resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) });
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/bootstrap')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            prefs: { onboarded: true, enabledDomains: ['ai'] },
+            domains: [{ id: 'ai', labelZh: 'AI', labelEn: 'AI', colorToken: 'cyan', unreadCount: 1 }],
+            graph: { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:bm-boot', clusterId: 'bm-boot', domainId: 'ai', unread: true, bookmarked: false }], edges: [] },
+            feedItems: [{ id: 'bm-boot', domainId: 'ai', headline: 'Boot Story', unread: true, bookmarked: false }],
+            feedTotal: 1,
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 11 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:bm-boot', clusterId: 'bm-boot', domainId: 'ai', unread: true, bookmarked: true }],
+            edges: [],
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 1, watchHitCount: 11 },
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'bm-boot', domainId: 'ai', headline: 'Boot Story', unread: true, bookmarked: false, isBookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    const bootBmP = webStore.toggleBookmark('bm-boot');
+    await flushPromises();
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+    await webStore.bootstrap({ force: true });
+    expect(webStore.stats.watchHitCount).toBe(11);
+    expect(webStore.stats.bookmarkedCount).toBe(1); // held! NOT overwritten to 0 by bootstrap!
+    expect(webStore.feedItems[0].bookmarked).toBe(true);
+    finishBootBmPatch();
+    await bootBmP;
+    await flushPromises();
+    expect(webStore.stats.bookmarkedCount).toBe(1);
 
     // R6 Minor #1: savePreferences during active NON-EMPTY search + deferred bookmark PATCH still preserves optimistic bookmarkedCount while merging unrelated watchHitCount!
     let finishSearchBmPatch = null;
@@ -3232,6 +3413,8 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
       }
       return prevFetchR3(url, opts);
     });
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'bm-2', domainId: 'ai', headline: 'Search Bookmark Story', unread: true, isRead: false, bookmarked: false, isBookmarked: false }];
     webStore.searchQuery = 'ai';
     webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
     webStore.appliedGraphScopeKey = webStore.currentGraphScopeKey;

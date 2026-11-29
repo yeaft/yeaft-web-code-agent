@@ -107,11 +107,8 @@ function collectEffectiveFieldOverlays(reqStartEpoch = clusterMutationEpoch) {
   return mergedByCluster.size ? mergedByCluster : null;
 }
 
-function mergeGraphStatsPreservingPending(currentStats, incomingStats) {
+function mergeGraphStatsPreservingPending(currentStats, incomingStats, reqStartEpoch = clusterMutationEpoch) {
   if (!incomingStats) return { stats: currentStats, suppressed: false };
-  if (!clusterFieldStates.size) {
-    return { stats: { ...currentStats, ...incomingStats }, suppressed: false };
-  }
   let holdUnread = false;
   let holdBookmarked = false;
   let holdMuteRelated = false;
@@ -119,6 +116,15 @@ function mergeGraphStatsPreservingPending(currentStats, incomingStats) {
     if (st.field === 'unread') holdUnread = true;
     if (st.field === 'bookmarked') holdBookmarked = true;
     if (st.field === 'muted') holdMuteRelated = true;
+  }
+  for (const settled of settledFieldEpochs.values()) {
+    if (settled.epoch <= reqStartEpoch) continue;
+    if (settled.field === 'unread') holdUnread = true;
+    if (settled.field === 'bookmarked') holdBookmarked = true;
+    if (settled.field === 'muted') holdMuteRelated = true;
+  }
+  if (!holdUnread && !holdBookmarked && !holdMuteRelated) {
+    return { stats: { ...currentStats, ...incomingStats }, suppressed: false };
   }
   const merged = { ...currentStats };
   let suppressed = false;
@@ -535,12 +541,17 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.lightboxMedia = null;
     },
 
-    _mergeStats(incomingStats) {
-      if (!incomingStats) return;
-      const { stats: mergedStats, suppressed } = mergeGraphStatsPreservingPending(this.stats, incomingStats);
+    _mergeStats(incomingStats, { reqStartEpoch = clusterMutationEpoch } = {}) {
+      if (!incomingStats) return false;
+      const { stats: mergedStats, suppressed } = mergeGraphStatsPreservingPending(
+        this.stats,
+        incomingStats,
+        reqStartEpoch,
+      );
       this.stats = mergedStats;
       if (suppressed) graphStatsNeedsReconcile = true;
       else if (!hasActiveClusterFieldMutations()) graphStatsNeedsReconcile = false;
+      return suppressed;
     },
 
     _commitGraph(graph, { scopeKey = '', domains = null, stats = null, invalidateFetch = false, reqStartEpoch = clusterMutationEpoch } = {}) {
@@ -555,7 +566,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.appliedGraphScopeKey = scopeKey;
       this.graphStaleOnReentry = false;
       if (Array.isArray(domains)) this.domains = domains;
-      if (stats) this._mergeStats(stats);
+      if (stats) this._mergeStats(stats, { reqStartEpoch });
       return true;
     },
 
@@ -582,6 +593,8 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       }
 
       const { controller, seq, gen } = nextChannelRequest('bootstrap');
+      const reqStartEpoch = clusterMutationEpoch;
+      const startGraphEpoch = graphMutationEpoch;
       this.loading = true;
       this.error = null;
 
@@ -594,21 +607,25 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
             this.prefs = normalizePrefs(data.prefs || data.preferences);
           }
           if (Array.isArray(data.domains)) this.domains = data.domains;
-          if (data.stats) this.stats = { ...defaultStats(), ...data.stats };
+          if (data.stats) {
+            this._mergeStats({ ...defaultStats(), ...data.stats }, { reqStartEpoch });
+          }
           if (Array.isArray(data.capableAgents)) this.capableAgents = data.capableAgents;
           const committedEmbeddedGraph = this._commitGraph(data.graph, {
             scopeKey: '',
             invalidateFetch: true,
+            reqStartEpoch,
           });
 
           this.bootstrapped = true;
           this.loading = false;
 
-          // If bootstrap didn't embed initial feed or search/filter is active, fetch matching feed & graph immediately
+          // If bootstrap didn't embed initial feed or search/filter/mutation overlap occurred, fetch fresh feed & graph
           const hasSearch = Boolean(this.currentGraphScopeKey);
-          const needGraphFetch = hasSearch || (!committedEmbeddedGraph && this.graphStaleOnReentry);
+          const overlappedMutation = startGraphEpoch !== graphMutationEpoch;
+          const needGraphFetch = hasSearch || overlappedMutation || (!committedEmbeddedGraph && this.graphStaleOnReentry);
           if (Array.isArray(data.feedItems) && !hasSearch && (this.activeDomain || 'all') === 'all' && (this.sortMode || 'heat') === 'heat') {
-            this.feedItems = data.feedItems;
+            this.feedItems = applyPendingMutationsToFeedItems(data.feedItems, reqStartEpoch);
             this.feedTotal = Number(data.feedTotal ?? data.feedItems.length);
             this.feedHasMore = Boolean(data.feedHasMore ?? (this.feedItems.length < this.feedTotal));
             this.feedLoaded = true;
@@ -697,7 +714,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         this.feedHasMore = Boolean(data.hasMore ?? (this.feedItems.length < this.feedTotal));
         this.feedLoaded = true;
         this.appliedFeedScopeKey = expectedScopeKey;
-        if (data.stats) this._mergeStats(data.stats);
+        if (data.stats) this._mergeStats(data.stats, { reqStartEpoch: feedReqStartEpoch });
         return { ok: true, stale: false, items: this.feedItems, total: this.feedTotal, bandSeq: capturedBandSeq };
       } catch (err) {
         if (isAbortError(err) || isStaleRequest('feed', seq, gen)) {
@@ -781,6 +798,8 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
     async refreshNow({ domainId = null, force = true } = {}) {
       if (this.refreshing) return;
       const { controller, seq, gen } = nextChannelRequest('refresh');
+      const reqStartEpoch = clusterMutationEpoch;
+      const startGraphEpoch = graphMutationEpoch;
       this.refreshing = true;
       this.error = null;
       try {
@@ -799,14 +818,16 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           domains: data.domains,
           stats: data.stats,
           invalidateFetch: true,
+          reqStartEpoch,
         });
         if (!committedGraph) {
           if (Array.isArray(data.domains)) this.domains = data.domains;
-          if (data.stats) this._mergeStats(data.stats);
+          if (data.stats) this._mergeStats(data.stats, { reqStartEpoch });
         }
         this.emitPulse({ domainId: body.domainId || null, count: 14 });
+        const needGraphFetch = !committedGraph || startGraphEpoch !== graphMutationEpoch;
         await Promise.all([
-          committedGraph ? Promise.resolve() : this.fetchGraph(),
+          needGraphFetch ? this.fetchGraph() : Promise.resolve(),
           this.fetchFeed({ reset: true }),
         ]);
       } catch (err) {
@@ -1496,6 +1517,8 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
     async scanTopicRadar(domainId, { agentId = null } = {}) {
       if (!domainId) return null;
       const { controller, seq, gen } = nextChannelRequest('radarScan');
+      const reqStartEpoch = clusterMutationEpoch;
+      const startGraphEpoch = graphMutationEpoch;
       this.radarScanningDomainId = domainId;
       try {
         const body = { language: currentUiLanguage() };
@@ -1513,14 +1536,16 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           domains: data.domains,
           stats: data.stats,
           invalidateFetch: true,
+          reqStartEpoch,
         });
         if (!committedGraph) {
           if (Array.isArray(data.domains)) this.domains = data.domains;
-          if (data.stats) this._mergeStats(data.stats);
+          if (data.stats) this._mergeStats(data.stats, { reqStartEpoch });
         }
         this.emitPulse({ domainId, count: 16 });
+        const needGraphFetch = !committedGraph || startGraphEpoch !== graphMutationEpoch;
         await Promise.all([
-          committedGraph ? Promise.resolve() : this.fetchGraph(),
+          needGraphFetch ? this.fetchGraph() : Promise.resolve(),
           this.fetchFeed({ reset: true }),
         ]);
         if (isStaleRequest('radarScan', seq, gen)) return null;
@@ -1597,15 +1622,18 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
 
     async toggleBookmark(clusterId) {
       if (!clusterId) return;
-      const { controller, gen, release } = createMutationRequest();
-      const mutId = ++pendingMutationSeq;
       const key = `${clusterId}:bookmarked`;
-      const graphSeqAtStart = graphRequestStartedSeq;
-      const existing = this.feedItems.find((it) => it && it.id === clusterId)
-        || (this.activeClusterDetail?.id === clusterId ? this.activeClusterDetail : null);
-      const prev = Boolean(existing?.isBookmarked ?? existing?.bookmarked);
+      const existingState = clusterFieldStates.get(key);
+      const existingItem = this.feedItems.find((it) => it && it.id === clusterId)
+        || (this.activeClusterDetail?.id === clusterId ? this.activeClusterDetail : null)
+        || (this.graph?.nodes?.find((n) => n && (n.clusterId === clusterId || n.id === clusterId)) || null);
+      const prev = existingState
+        ? existingState.desiredValue
+        : Boolean(existingItem?.isBookmarked ?? existingItem?.bookmarked);
       const nextVal = !prev;
-      let fieldState = clusterFieldStates.get(key);
+      const mutId = ++pendingMutationSeq;
+
+      let fieldState = existingState;
       if (!fieldState) {
         fieldState = {
           clusterId,
@@ -1614,124 +1642,123 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           confirmedValue: prev,
           desiredValue: nextVal,
           latestIntentSeq: mutId,
-          inFlight: 0,
           appliedCountDelta: 0,
-          hasSuccess: false,
-          lastAckSeq: 0,
-          lastSuccessValue: prev,
-          hadFailure: false,
+          graphSeqAtStart: graphRequestStartedSeq,
+          supersededPendingGraph: false,
+          removedFromScopedGraph: false,
+          pumping: false,
+          pumpPromise: null,
         };
         clusterFieldStates.set(key, fieldState);
       } else {
         fieldState.desiredValue = nextVal;
         fieldState.latestIntentSeq = mutId;
       }
-      fieldState.inFlight += 1;
+
       graphMutationEpoch += 1;
-      const supersededPendingGraph = this.graphLoading;
-      if (supersededPendingGraph) {
+      if (this.graphLoading) {
+        fieldState.supersededPendingGraph = true;
         invalidateChannel('graph');
         this.graphLoading = false;
       }
       const affectsScopedGraphAtStart = this.activeDomain === 'bookmarked' && Boolean(this.currentGraphScopeKey);
-      const removedFromScopedGraph = affectsScopedGraphAtStart && !nextVal
-        ? this._removeClusterFromGraph(clusterId)
-        : false;
+      if (affectsScopedGraphAtStart && !nextVal && this._removeClusterFromGraph(clusterId)) {
+        fieldState.removedFromScopedGraph = true;
+      }
       this._patchClusterLocal(clusterId, { isBookmarked: nextVal, bookmarked: nextVal });
-      const stepDelta = nextVal ? 1 : -1;
-      fieldState.appliedCountDelta += stepDelta;
-      this.stats.bookmarkedCount = Math.max(0, Number(this.stats.bookmarkedCount || 0) + stepDelta);
-      try {
-        await apiJson(`/api/cosmic-web/clusters/${encodeURIComponent(clusterId)}/state`, {
-          method: 'PATCH',
-          body: JSON.stringify({ bookmarked: nextVal }),
-          signal: controller.signal,
-        });
-        if (gen !== storeGeneration) return;
-        fieldState.inFlight = Math.max(0, fieldState.inFlight - 1);
-        if (mutId >= fieldState.lastAckSeq) {
-          fieldState.hasSuccess = true;
-          fieldState.lastAckSeq = mutId;
-          fieldState.lastSuccessValue = nextVal;
-          fieldState.confirmedValue = nextVal;
-        }
-        graphMutationEpoch += 1;
-        const burstFinished = fieldState.inFlight === 0;
-        const isLatestIntent = fieldState.latestIntentSeq === mutId;
-        const affectsNow = this.activeDomain === 'bookmarked' && Boolean(this.currentGraphScopeKey);
-        if (burstFinished) {
-          clusterFieldStates.delete(key);
-          const finalVal = fieldState.hadFailure
-            ? (fieldState.hasSuccess ? fieldState.lastSuccessValue : fieldState.confirmedValue)
-            : fieldState.desiredValue;
+      const beforeCount = Number(this.stats.bookmarkedCount || 0);
+      const afterCount = Math.max(0, beforeCount + (nextVal ? 1 : -1));
+      this.stats.bookmarkedCount = afterCount;
+      fieldState.appliedCountDelta += (afterCount - beforeCount);
+
+      // Serialize & coalesce writes per (clusterId, field) so server always persists causal order.
+      if (fieldState.pumping && fieldState.pumpPromise) {
+        return fieldState.pumpPromise;
+      }
+
+      fieldState.pumping = true;
+      const pumpPromise = (async () => {
+        const { controller, gen, release } = createMutationRequest();
+        let failed = false;
+        let sentCount = 0;
+        try {
+          while (gen === storeGeneration && (sentCount === 0 || fieldState.desiredValue !== fieldState.confirmedValue)) {
+            const targetVal = fieldState.desiredValue;
+            sentCount += 1;
+            try {
+              await apiJson(`/api/cosmic-web/clusters/${encodeURIComponent(clusterId)}/state`, {
+                method: 'PATCH',
+                body: JSON.stringify({ bookmarked: targetVal }),
+                signal: controller.signal,
+              });
+              if (gen !== storeGeneration) return;
+              fieldState.confirmedValue = targetVal;
+              graphMutationEpoch += 1;
+            } catch {
+              if (gen !== storeGeneration) return;
+              failed = true;
+              break;
+            }
+          }
+          if (gen !== storeGeneration) return;
+          if (clusterFieldStates.get(key) === fieldState) {
+            clusterFieldStates.delete(key);
+          }
+          const finalVal = fieldState.confirmedValue;
           this._patchClusterLocal(clusterId, { isBookmarked: finalVal, bookmarked: finalVal });
           const desiredDelta = (finalVal ? 1 : 0) - (fieldState.initialConfirmedValue ? 1 : 0);
           const countAdjust = desiredDelta - fieldState.appliedCountDelta;
           if (countAdjust !== 0) {
             this.stats.bookmarkedCount = Math.max(0, Number(this.stats.bookmarkedCount || 0) + countAdjust);
           }
+          const affectsNow = this.activeDomain === 'bookmarked' && Boolean(this.currentGraphScopeKey);
           if (affectsNow && !finalVal) this._removeClusterFromGraph(clusterId);
           recordSettledFieldOverride(clusterId, 'bookmarked', finalVal);
-        } else if (isLatestIntent) {
-          this._patchClusterLocal(clusterId, { isBookmarked: nextVal, bookmarked: nextVal });
-          if (affectsNow && !nextVal) this._removeClusterFromGraph(clusterId);
-        }
-        const concurrentGraphStarted = graphRequestStartedSeq !== graphSeqAtStart;
-        const shouldReconcileSuppressed = !hasActiveClusterFieldMutations() && graphStatsNeedsReconcile;
-        if (
-          shouldReconcileSuppressed
-          || supersededPendingGraph
-          || concurrentGraphStarted
-          || this.isGraphScopeStale
-          || (burstFinished && affectsNow && fieldState.lastSuccessValue)
-        ) {
-          await this.fetchGraph();
-        }
-      } catch {
-        if (gen !== storeGeneration) return;
-        fieldState.inFlight = Math.max(0, fieldState.inFlight - 1);
-        fieldState.hadFailure = true;
-        const burstFinished = fieldState.inFlight === 0;
-        if (burstFinished) {
-          clusterFieldStates.delete(key);
-          const fallbackVal = fieldState.hasSuccess ? fieldState.lastSuccessValue : fieldState.confirmedValue;
-          this._patchClusterLocal(clusterId, { isBookmarked: fallbackVal, bookmarked: fallbackVal });
-          const desiredDelta = (fallbackVal ? 1 : 0) - (fieldState.initialConfirmedValue ? 1 : 0);
-          const countAdjust = desiredDelta - fieldState.appliedCountDelta;
-          if (countAdjust !== 0) {
-            this.stats.bookmarkedCount = Math.max(0, Number(this.stats.bookmarkedCount || 0) + countAdjust);
+
+          const concurrentGraphStarted = graphRequestStartedSeq !== fieldState.graphSeqAtStart;
+          const shouldReconcileSuppressed = !hasActiveClusterFieldMutations() && graphStatsNeedsReconcile;
+          if (
+            shouldReconcileSuppressed
+            || fieldState.supersededPendingGraph
+            || concurrentGraphStarted
+            || this.isGraphScopeStale
+            || (failed && fieldState.removedFromScopedGraph)
+            || (!failed && affectsNow && finalVal)
+          ) {
+            if (failed) void this.fetchGraph();
+            else await this.fetchGraph();
           }
-          recordSettledFieldOverride(clusterId, 'bookmarked', fallbackVal);
+        } finally {
+          fieldState.pumping = false;
+          if (gen === storeGeneration && clusterFieldStates.get(key) === fieldState) {
+            clusterFieldStates.delete(key);
+          }
+          release();
         }
-        if (
-          removedFromScopedGraph
-          || supersededPendingGraph
-          || graphRequestStartedSeq !== graphSeqAtStart
-          || (!hasActiveClusterFieldMutations() && graphStatsNeedsReconcile)
-        ) {
-          void this.fetchGraph();
-        }
-      } finally {
-        if (gen === storeGeneration && clusterFieldStates.get(key) === fieldState && fieldState.inFlight <= 0) {
-          clusterFieldStates.delete(key);
-        }
-        release();
-      }
+      })();
+      fieldState.pumpPromise = pumpPromise;
+      return pumpPromise;
     },
 
     async markRead(clusterId, read = true) {
       if (!clusterId) return;
-      const existing = this.feedItems.find((it) => it && it.id === clusterId)
-        || (this.activeClusterDetail?.id === clusterId ? this.activeClusterDetail : null);
-      const wasRead = Boolean(existing?.isRead ?? (existing?.unread === false));
-      if (wasRead === Boolean(read)) return;
-      const { controller, gen, release } = createMutationRequest();
-      const mutId = ++pendingMutationSeq;
       const key = `${clusterId}:unread`;
-      const graphSeqAtStart = graphRequestStartedSeq;
+      const existingState = clusterFieldStates.get(key);
+      const existingItem = this.feedItems.find((it) => it && it.id === clusterId)
+        || (this.activeClusterDetail?.id === clusterId ? this.activeClusterDetail : null)
+        || (this.graph?.nodes?.find((n) => n && (n.clusterId === clusterId || n.id === clusterId)) || null);
+      const wasRead = existingState
+        ? !existingState.desiredValue
+        : Boolean(existingItem?.isRead ?? (existingItem?.unread === false));
+      const targetRead = Boolean(read);
+      if (wasRead === targetRead) {
+        return existingState?.pumpPromise || undefined;
+      }
+
       const prevUnread = !wasRead;
-      const nextUnread = !Boolean(read);
-      let fieldState = clusterFieldStates.get(key);
+      const nextUnread = !targetRead;
+      const mutId = ++pendingMutationSeq;
+      let fieldState = existingState;
       if (!fieldState) {
         fieldState = {
           clusterId,
@@ -1740,109 +1767,101 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           confirmedValue: prevUnread,
           desiredValue: nextUnread,
           latestIntentSeq: mutId,
-          inFlight: 0,
           appliedCountDelta: 0,
-          hasSuccess: false,
-          lastAckSeq: 0,
-          lastSuccessValue: prevUnread,
-          hadFailure: false,
+          graphSeqAtStart: graphRequestStartedSeq,
+          supersededPendingGraph: false,
+          removedFromScopedGraph: false,
+          pumping: false,
+          pumpPromise: null,
         };
         clusterFieldStates.set(key, fieldState);
       } else {
         fieldState.desiredValue = nextUnread;
         fieldState.latestIntentSeq = mutId;
       }
-      fieldState.inFlight += 1;
+
       graphMutationEpoch += 1;
-      const supersededPendingGraph = this.graphLoading;
-      if (supersededPendingGraph) {
+      if (this.graphLoading) {
+        fieldState.supersededPendingGraph = true;
         invalidateChannel('graph');
         this.graphLoading = false;
       }
       const affectsScopedGraphAtStart = this.activeDomain === 'unread' && Boolean(this.currentGraphScopeKey);
-      const removedFromScopedGraph = affectsScopedGraphAtStart && !nextUnread
-        ? this._removeClusterFromGraph(clusterId)
-        : false;
+      if (affectsScopedGraphAtStart && !nextUnread && this._removeClusterFromGraph(clusterId)) {
+        fieldState.removedFromScopedGraph = true;
+      }
       this._patchClusterLocal(clusterId, { isRead: !nextUnread, unread: nextUnread });
-      const stepDelta = nextUnread ? 1 : -1;
-      fieldState.appliedCountDelta += stepDelta;
-      this.stats.unreadCount = Math.max(0, Number(this.stats.unreadCount || 0) + stepDelta);
-      try {
-        await apiJson(`/api/cosmic-web/clusters/${encodeURIComponent(clusterId)}/state`, {
-          method: 'PATCH',
-          body: JSON.stringify({ read: Boolean(read) }),
-          signal: controller.signal,
-        });
-        if (gen !== storeGeneration) return;
-        fieldState.inFlight = Math.max(0, fieldState.inFlight - 1);
-        if (mutId >= fieldState.lastAckSeq) {
-          fieldState.hasSuccess = true;
-          fieldState.lastAckSeq = mutId;
-          fieldState.lastSuccessValue = nextUnread;
-          fieldState.confirmedValue = nextUnread;
-        }
-        graphMutationEpoch += 1;
-        const burstFinished = fieldState.inFlight === 0;
-        const isLatestIntent = fieldState.latestIntentSeq === mutId;
-        const affectsNow = this.activeDomain === 'unread' && Boolean(this.currentGraphScopeKey);
-        if (burstFinished) {
-          clusterFieldStates.delete(key);
-          const finalUnread = fieldState.hadFailure
-            ? (fieldState.hasSuccess ? fieldState.lastSuccessValue : fieldState.confirmedValue)
-            : fieldState.desiredValue;
+      const beforeCount = Number(this.stats.unreadCount || 0);
+      const afterCount = Math.max(0, beforeCount + (nextUnread ? 1 : -1));
+      this.stats.unreadCount = afterCount;
+      fieldState.appliedCountDelta += (afterCount - beforeCount);
+
+      if (fieldState.pumping && fieldState.pumpPromise) {
+        return fieldState.pumpPromise;
+      }
+
+      fieldState.pumping = true;
+      const pumpPromise = (async () => {
+        const { controller, gen, release } = createMutationRequest();
+        let failed = false;
+        let sentCount = 0;
+        try {
+          while (gen === storeGeneration && (sentCount === 0 || fieldState.desiredValue !== fieldState.confirmedValue)) {
+            const targetUnread = fieldState.desiredValue;
+            sentCount += 1;
+            try {
+              await apiJson(`/api/cosmic-web/clusters/${encodeURIComponent(clusterId)}/state`, {
+                method: 'PATCH',
+                body: JSON.stringify({ read: !targetUnread }),
+                signal: controller.signal,
+              });
+              if (gen !== storeGeneration) return;
+              fieldState.confirmedValue = targetUnread;
+              graphMutationEpoch += 1;
+            } catch {
+              if (gen !== storeGeneration) return;
+              failed = true;
+              break;
+            }
+          }
+          if (gen !== storeGeneration) return;
+          if (clusterFieldStates.get(key) === fieldState) {
+            clusterFieldStates.delete(key);
+          }
+          const finalUnread = fieldState.confirmedValue;
           this._patchClusterLocal(clusterId, { isRead: !finalUnread, unread: finalUnread });
           const desiredDelta = (finalUnread ? 1 : 0) - (fieldState.initialConfirmedValue ? 1 : 0);
           const countAdjust = desiredDelta - fieldState.appliedCountDelta;
           if (countAdjust !== 0) {
             this.stats.unreadCount = Math.max(0, Number(this.stats.unreadCount || 0) + countAdjust);
           }
+          const affectsNow = this.activeDomain === 'unread' && Boolean(this.currentGraphScopeKey);
           if (affectsNow && !finalUnread) this._removeClusterFromGraph(clusterId);
           recordSettledFieldOverride(clusterId, 'unread', finalUnread);
-        } else if (isLatestIntent) {
-          this._patchClusterLocal(clusterId, { isRead: !nextUnread, unread: nextUnread });
-          if (affectsNow && !nextUnread) this._removeClusterFromGraph(clusterId);
-        }
-        const concurrentGraphStarted = graphRequestStartedSeq !== graphSeqAtStart;
-        const shouldReconcileSuppressed = !hasActiveClusterFieldMutations() && graphStatsNeedsReconcile;
-        if (
-          shouldReconcileSuppressed
-          || supersededPendingGraph
-          || concurrentGraphStarted
-          || this.isGraphScopeStale
-          || (burstFinished && affectsNow && fieldState.lastSuccessValue)
-        ) {
-          await this.fetchGraph();
-        }
-      } catch {
-        if (gen !== storeGeneration) return;
-        fieldState.inFlight = Math.max(0, fieldState.inFlight - 1);
-        fieldState.hadFailure = true;
-        const burstFinished = fieldState.inFlight === 0;
-        if (burstFinished) {
-          clusterFieldStates.delete(key);
-          const fallbackUnread = fieldState.hasSuccess ? fieldState.lastSuccessValue : fieldState.confirmedValue;
-          this._patchClusterLocal(clusterId, { isRead: !fallbackUnread, unread: fallbackUnread });
-          const desiredDelta = (fallbackUnread ? 1 : 0) - (fieldState.initialConfirmedValue ? 1 : 0);
-          const countAdjust = desiredDelta - fieldState.appliedCountDelta;
-          if (countAdjust !== 0) {
-            this.stats.unreadCount = Math.max(0, Number(this.stats.unreadCount || 0) + countAdjust);
+
+          const concurrentGraphStarted = graphRequestStartedSeq !== fieldState.graphSeqAtStart;
+          const shouldReconcileSuppressed = !hasActiveClusterFieldMutations() && graphStatsNeedsReconcile;
+          if (
+            shouldReconcileSuppressed
+            || fieldState.supersededPendingGraph
+            || concurrentGraphStarted
+            || this.isGraphScopeStale
+            || (failed && fieldState.removedFromScopedGraph)
+            || (!failed && affectsNow && finalUnread)
+          ) {
+            if (failed) void this.fetchGraph();
+            else await this.fetchGraph();
           }
-          recordSettledFieldOverride(clusterId, 'unread', fallbackUnread);
+        } finally {
+          fieldState.pumping = false;
+          if (gen === storeGeneration && clusterFieldStates.get(key) === fieldState) {
+            clusterFieldStates.delete(key);
+          }
+          release();
         }
-        if (
-          removedFromScopedGraph
-          || supersededPendingGraph
-          || graphRequestStartedSeq !== graphSeqAtStart
-          || (!hasActiveClusterFieldMutations() && graphStatsNeedsReconcile)
-        ) {
-          void this.fetchGraph();
-        }
-      } finally {
-        if (gen === storeGeneration && clusterFieldStates.get(key) === fieldState && fieldState.inFlight <= 0) {
-          clusterFieldStates.delete(key);
-        }
-        release();
-      }
+      })();
+      fieldState.pumpPromise = pumpPromise;
+      return pumpPromise;
     },
 
     async muteCluster(clusterId) {
@@ -1925,6 +1944,8 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       const { controller, gen, release } = createMutationRequest();
       const capturedFeedRev = this.feedQueryRev;
       const capturedBandSeq = bandSessionSeq;
+      const reqStartEpoch = clusterMutationEpoch;
+      const startGraphEpoch = graphMutationEpoch;
       const wasActiveInBand = this.activeInWebBand;
       const active = domainIdArg || this.activeDomain || 'all';
       const isSpecial = ['all', 'watch', 'bookmarked', 'unread'].includes(active);
@@ -1966,14 +1987,17 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           this.staleOnReentry = true;
           return;
         }
-        if (data.stats) this._mergeStats(data.stats);
+        if (data.stats) this._mergeStats(data.stats, { reqStartEpoch });
         else if (!targetDomain && !targetFilter && !targetQ) this.stats.unreadCount = 0;
         if (Array.isArray(data.domains)) this.domains = data.domains;
         const committedGraph = this._commitGraph(data.graph, {
           scopeKey: '',
           invalidateFetch: true,
+          reqStartEpoch,
         });
-        const needGraphFetch = Boolean(this.currentGraphScopeKey) || (!committedGraph && Boolean(data.graph));
+        const needGraphFetch = Boolean(this.currentGraphScopeKey)
+          || startGraphEpoch !== graphMutationEpoch
+          || (!committedGraph && Boolean(data.graph));
         await Promise.all([
           this.fetchFeed({ reset: true }),
           needGraphFetch ? this.fetchGraph() : Promise.resolve(),
@@ -1994,6 +2018,8 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
 
     async savePreferences(nextPrefs) {
       const { controller, seq, gen } = nextChannelRequest('savePreferences');
+      const reqStartEpoch = clusterMutationEpoch;
+      const startGraphEpoch = graphMutationEpoch;
       const merged = normalizePrefs({ ...this.prefs, ...nextPrefs });
       const data = await apiJson('/api/cosmic-web/preferences', {
         method: 'PUT',
@@ -2007,15 +2033,17 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         domains: data.domains,
         stats: data.stats,
         invalidateFetch: true,
+        reqStartEpoch,
       });
       if (!committedGraph) {
         if (Array.isArray(data.domains)) this.domains = data.domains;
-        if (data.stats) this._mergeStats(data.stats);
+        if (data.stats) this._mergeStats(data.stats, { reqStartEpoch });
       }
       this.emitPulse({ count: 16 });
       if (isStaleRequest('savePreferences', seq, gen)) return null;
+      const needGraphFetch = !committedGraph || startGraphEpoch !== graphMutationEpoch;
       await Promise.all([
-        committedGraph ? Promise.resolve() : this.fetchGraph(),
+        needGraphFetch ? this.fetchGraph() : Promise.resolve(),
         this.fetchFeed({ reset: true }),
       ]);
       if (isStaleRequest('savePreferences', seq, gen)) return null;
