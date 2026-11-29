@@ -1690,8 +1690,14 @@ test.describe('Yeaft Cosmos UI', () => {
     await page.keyboard.press('Escape');
     await expect(domainMenu).toHaveCount(0);
 
-    // 1c. Right drawer retract button slides panel into sleek right-edge expand tab, and immediate collapse -> reopen works cleanly
+    // 1c. Right drawer retract button slides panel into sleek right-edge expand tab;
+    // leaving drawer immediately gets DOM inert=true & immediate click on expand tab reopens cleanly
     await page.locator('.cw-drawer-collapse-btn').click();
+    const leavingInertCheck = await page.evaluate(() => {
+      const leaving = document.querySelector('.cw-drawer');
+      return !leaving || leaving.inert === true;
+    });
+    expect(leavingInertCheck).toBe(true);
     const expandTab = page.locator('.cw-drawer-expand-tab');
     await expect(expandTab).toBeVisible();
     // Immediate click while drawer may still be leaving MUST hit expand tab cleanly
@@ -1801,9 +1807,9 @@ test.describe('Yeaft Cosmos UI', () => {
       );
     }, { timeout: 3000 }).toBe(true);
 
-    // 4b. On mobile 390x844 & 320x568 with bottom-sheet drawer OPEN, opening channel menu elevates above drawer so last channel & Manage channels are genuinely clickable
-    for (const mobileVp of [{ width: 390, height: 844 }, { width: 320, height: 568 }]) {
-      await page.setViewportSize(mobileVp);
+    // 4b. On mobile 390x844, 320x568 & short-landscape 800x300 with drawer OPEN, channel menu elevates cleanly & caps height so last channel & Manage channels are clickable
+    for (const compactVp of [{ width: 390, height: 844 }, { width: 320, height: 568 }, { width: 800, height: 300 }]) {
+      await page.setViewportSize(compactVp);
       await page.locator('.cw-domain-trigger').click();
       const mobileMenu = page.locator('.cw-domain-menu');
       await expect(mobileMenu).toBeVisible();

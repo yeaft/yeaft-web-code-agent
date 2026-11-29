@@ -82,11 +82,22 @@ export function parseCosmicWebSearchQuery(raw) {
   };
 }
 
+function isHangulJamo(cp) {
+  return (cp >= 0x1100 && cp <= 0x11ff)
+    || (cp >= 0xa960 && cp <= 0xa97f)
+    || (cp >= 0xd7b0 && cp <= 0xd7ff);
+}
+
+function isCombiningMark(cp) {
+  return /^\p{M}$/u.test(String.fromCodePoint(cp));
+}
+
 /**
- * Splits `text` into `{ text, hit }` segments using NFKC + lowercase equivalence
- * so full-width ASCII (`ＡＩ`), composed/decomposed accents (`e\u0301` vs `é`),
- * and ligatures highlight identically to server search matches while preserving
- * the exact original escaped characters.
+ * Splits `text` into `{ text, hit }` segments using whole-string NFKC + lowercase
+ * equivalence (matching server `lower()`), so full-width ASCII (`ＡＩ`),
+ * Greek final sigma (`ΛΟΓΟΣ` -> `λογος`), composed/decomposed Hangul Jamo,
+ * accents (`e\u0301` vs `é`), and ligatures highlight identically to server matches
+ * while preserving the exact original escaped characters.
  */
 export function splitNfkcHighlightSegments(text, normalizedTerms) {
   const str = String(text ?? '');
@@ -94,33 +105,64 @@ export function splitNfkcHighlightSegments(text, normalizedTerms) {
     return [{ text: str, hit: false }];
   }
 
-  // Group base code points with trailing combining marks so NFKC decomposition/composition
-  // maps cleanly back to original UTF-16 slices.
-  const normChars = [];
-  const origStarts = [];
-  const origEnds = [];
+  // Step 1: Group NFKC-interacting sequences (base + combining marks, or contiguous
+  // Hangul Jamo syllables) so per-cluster NFKC concatenation matches whole-string NFKC.
+  const nfkcParts = [];
+  const nfkcOrigStarts = [];
+  const nfkcOrigEnds = [];
   let idx = 0;
   while (idx < str.length) {
     const start = idx;
     const cp = str.codePointAt(idx);
     idx += cp > 0xffff ? 2 : 1;
-    while (idx < str.length) {
-      const nextCp = str.codePointAt(idx);
-      const nextChar = String.fromCodePoint(nextCp);
-      if (!/^\p{M}$/u.test(nextChar)) break;
-      idx += nextCp > 0xffff ? 2 : 1;
+    if (isHangulJamo(cp)) {
+      while (idx < str.length) {
+        const nextCp = str.codePointAt(idx);
+        if (!isHangulJamo(nextCp) && !isCombiningMark(nextCp)) break;
+        idx += nextCp > 0xffff ? 2 : 1;
+      }
+    } else {
+      while (idx < str.length) {
+        const nextCp = str.codePointAt(idx);
+        if (!isCombiningMark(nextCp)) break;
+        idx += nextCp > 0xffff ? 2 : 1;
+      }
     }
     const cluster = str.slice(start, idx);
-    const folded = cluster.normalize('NFKC').toLowerCase();
-    for (let k = 0; k < folded.length; k += 1) {
-      normChars.push(folded[k]);
-      origStarts.push(start);
-      origEnds.push(idx);
+    const nfkc = cluster.normalize('NFKC');
+    for (let k = 0; k < nfkc.length; k += 1) {
+      nfkcParts.push(nfkc[k]);
+      nfkcOrigStarts.push(start);
+      nfkcOrigEnds.push(idx);
     }
   }
 
-  const foldedStr = normChars.join('');
-  if (!foldedStr) return [{ text: str, hit: false }];
+  const nfkcStr = nfkcParts.join('');
+  // Step 2: Fold the ENTIRE normalized string at once so context-sensitive rules
+  // like Greek final sigma (`ΟΣ` -> `ος`) match server `lower()` exactly.
+  const fullFolded = str.normalize('NFKC').toLowerCase();
+  if (!fullFolded) return [{ text: str, hit: false }];
+
+  // Step 3: Map each UTF-16 code unit of `fullFolded` back to original `[start, end)`.
+  const origStarts = [];
+  const origEnds = [];
+  if (nfkcStr === str.normalize('NFKC')) {
+    let nIdx = 0;
+    while (nIdx < nfkcStr.length) {
+      const cp = nfkcStr.codePointAt(nIdx);
+      const width = cp > 0xffff ? 2 : 1;
+      const ch = nfkcStr.slice(nIdx, nIdx + width);
+      const foldedLen = ch === '\u03a3' ? 1 : ch.toLowerCase().length;
+      const oStart = nfkcOrigStarts[nIdx];
+      const oEnd = nfkcOrigEnds[nIdx + width - 1];
+      for (let k = 0; k < foldedLen; k += 1) {
+        origStarts.push(oStart);
+        origEnds.push(oEnd);
+      }
+      nIdx += width;
+    }
+  }
+  const hasExactMap = origStarts.length === fullFolded.length;
 
   const sortedTerms = normalizedTerms
     .map((t) => normalizeFold(t))
@@ -131,11 +173,17 @@ export function splitNfkcHighlightSegments(text, normalizedTerms) {
   const intervals = [];
   for (const term of sortedTerms) {
     let from = 0;
-    while (from <= foldedStr.length - term.length) {
-      const hitIdx = foldedStr.indexOf(term, from);
+    while (from <= fullFolded.length - term.length) {
+      const hitIdx = fullFolded.indexOf(term, from);
       if (hitIdx < 0) break;
-      const endNormIdx = hitIdx + term.length - 1;
-      intervals.push([origStarts[hitIdx], origEnds[endNormIdx]]);
+      const endFoldIdx = hitIdx + term.length - 1;
+      if (hasExactMap) {
+        intervals.push([origStarts[hitIdx], origEnds[endFoldIdx]]);
+      } else {
+        const s = Math.max(0, Math.min(str.length - 1, Math.floor((hitIdx / fullFolded.length) * str.length)));
+        const e = Math.max(s + 1, Math.min(str.length, Math.ceil(((endFoldIdx + 1) / fullFolded.length) * str.length)));
+        intervals.push([s, e]);
+      }
       from = hitIdx + term.length;
     }
   }

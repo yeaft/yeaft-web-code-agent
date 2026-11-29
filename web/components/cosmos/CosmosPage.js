@@ -1800,7 +1800,7 @@ export default {
     // Surface all Domain Hubs + up to 180 Cluster Stars to the zero-VDOM spatial layer;
     // `stage-loop.js` + `computeWebLodLayout` strictly cull, apply 3-tier LOD & prevent label collisions.
     const activeWebDomNodes = Vue.computed(() => {
-      const g = cosmicWebStore.graph;
+      const g = cosmicWebStore.visibleGraph ?? cosmicWebStore.graph;
       if (!g || (!Array.isArray(g.hubs) && !Array.isArray(g.nodes))) return [];
       const hubs = (g.hubs || []).map((h) => ({
         id: h.id || `hub:${h.domainId}`,
@@ -1970,7 +1970,7 @@ export default {
       }
     }
 
-    Vue.watch(() => cosmicWebStore.graph, (nextGraph) => {
+    Vue.watch(() => cosmicWebStore.visibleGraph ?? cosmicWebStore.graph, (nextGraph) => {
       webGraph = buildSemanticCosmicWebGraph(nextGraph, webGraph);
     }, { deep: false });
 

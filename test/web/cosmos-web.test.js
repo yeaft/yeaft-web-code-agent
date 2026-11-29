@@ -2441,14 +2441,14 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(webStore.lastPulseEvent?.seq).toBeGreaterThan(pulseSeqBeforeAll);
     expect(webStore.lastPulseEvent?.clusterId).toBe('s-ai');
 
-    // NFKC + case-insensitive highlight parity (full-width ASCII & combining accent)
+    // NFKC + whole-string case-folding highlight parity (full-width ASCII, combining accent, Greek final sigma, Hangul Jamo)
     webStore.feedItems = [
-      { id: 's-nfkc', domainId: 'ai', headline: '新一代 ＡＩ 與 cafe\u0301 推理引擎', summaryExcerpt: 'ＡＩ 模型评测', colorToken: 'cyan', heatScore: 90, unread: true },
+      { id: 's-nfkc', domainId: 'ai', headline: '新一代 ＡＩ 與 cafe\u0301 ΛΟΓΟΣ \u1100\u1161나다', summaryExcerpt: 'ＡＩ 模型评测', colorToken: 'cyan', heatScore: 90, unread: true },
     ];
-    webStore.searchQuery = 'ai café';
+    webStore.searchQuery = 'ai café ος 가나';
     webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
     await flushPromises();
-    expect(wrapper.findAll('.cw-card-headline mark.cw-search-hl').map((m) => m.text())).toEqual(['ＡＩ', 'cafe\u0301']);
+    expect(wrapper.findAll('.cw-card-headline mark.cw-search-hl').map((m) => m.text())).toEqual(['ＡＩ', 'cafe\u0301', 'ΟΣ', '\u1100\u1161나']);
 
     // Invalid syntax query (empty quotes) shows inline validation error & disables Mark all read (Major #1/#4)
     await searchInput.setValue('"   "');
@@ -2458,6 +2458,15 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(wrapper.find('.cw-state-error').exists()).toBe(true);
     const markAllBtn = wrapper.find('.cw-drawer-header-right .cw-text-btn');
     expect(markAllBtn.attributes('disabled')).toBeDefined();
+
+    // R2 Minor #3: Leaving & re-entering Web band clears stale searchInputError and restores applied draft
+    await wrapper.setProps({ visible: false });
+    await flushPromises();
+    await wrapper.setProps({ visible: true });
+    await flushPromises();
+    expect(wrapper.vm.searchInputError).toBe('');
+    expect(wrapper.find('.cw-search-context.is-error').exists()).toBe(false);
+    expect(wrapper.find('.cw-drawer-header-right .cw-text-btn').attributes('disabled')).toBeUndefined();
 
     // Clearing search restores unfiltered feed & unfiltered 3D graph (both nodes)
     const graphCallsBeforeClear = graphCalls.length;
@@ -2670,10 +2679,109 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     await clearP;
     expect(webStore.graph.nodes.map((n) => n.clusterId)).toEqual(['fresh-prefs']);
 
-    // Major #4: Failed search marks scope stale so old cards/totals are NOT treated as current results
+    // Major #4: Failed search marks scope stale so old cards/totals are NOT treated as current results,
+    // and Refresh/loadMore/keyboard j/k cannot expose or append to stale cards
     feedShouldFail = true;
+    webStore.feedHasMore = true;
     await webStore.setSearchQuery('broken-query');
     expect(webStore.error).toContain('Search backend unavailable');
     expect(webStore.isFeedScopeStale).toBe(true);
+    const prevFeedCount = webStore.feedItems.length;
+    await webStore.loadMoreFeed(); // MUST be rejected while scope is stale
+    expect(webStore.feedItems.length).toBe(prevFeedCount);
+
+    // Mount overlay while stale + refresh clears error -> cards MUST stay hidden & Mark all read disabled!
+    const staleWrapper = mount(CosmosWebOverlay, {
+      attachTo: document.body,
+      props: { visible: true, agents: [], agentsLive: true, agentToPlanet: {}, isCompact: false },
+      global: { mocks: { $t: (k, p) => (cosmosZh[k] || k).replace(/\{(\w+)\}/g, (_, key) => String(p?.[key] ?? '')) } },
+    });
+    await flushPromises();
+    webStore.error = null;
+    webStore.refreshing = true;
+    await flushPromises();
+    expect(staleWrapper.findAll('.cw-feed-card')).toHaveLength(0);
+    expect(staleWrapper.find('.cw-drawer-header-right .cw-text-btn').attributes('disabled')).toBeDefined();
+    webStore.cursorClusterId = null;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+    expect(webStore.cursorClusterId).toBeNull();
+    webStore.refreshing = false;
+
+    // R2 Major #2: Feed succeeds while Graph fails -> visibleGraph hides mismatched cluster nodes (retaining hubs),
+    // Retry button retries graph and restores current-scope nodes
+    feedShouldFail = false;
+    let failGraphOnce = true;
+    let deferPreMutationGraph = null;
+    let postMutationGraphCalls = 0;
+    const origMockFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        if (failGraphOnce) {
+          failGraphOnce = false;
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ error: 'Graph busy' }),
+          });
+        }
+        if (u.includes('filter=unread') && !deferPreMutationGraph) {
+          return new Promise((resolve, reject) => {
+            deferPreMutationGraph = () => resolve({
+              ok: true,
+              status: 200,
+              headers: { get: () => 'application/json' },
+              json: async () => ({
+                hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+                nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true }],
+                edges: [],
+              }),
+            });
+            opts.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+        }
+        if (u.includes('filter=unread')) {
+          postMutationGraphCalls += 1;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+              nodes: [],
+              edges: [],
+            }),
+          });
+        }
+      }
+      return origMockFetch(url, opts);
+    });
+
+    await webStore.setSearchQuery('slow');
+    await flushPromises();
+    expect(webStore.feedItems.map((i) => i.id)).toEqual(['slow-1']);
+    expect(webStore.graphError).toContain('Graph busy');
+    expect(webStore.visibleGraph.hubs).toHaveLength(1);
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+    expect(staleWrapper.find('.cw-graph-retry-btn').exists()).toBe(true);
+    await staleWrapper.find('.cw-graph-retry-btn').trigger('click');
+    await flushPromises();
+    expect(webStore.graphError).toBeNull();
+    expect(webStore.visibleGraph.nodes.map((n) => n.clusterId)).toEqual(['slow-1']);
+
+    // R2 Major #3: Deferred pre-mutation GET /graph cannot undo a markRead PATCH in an Unread search
+    const unreadSearchP = webStore.selectDomain('unread');
+    await flushPromises();
+    expect(deferPreMutationGraph).toBeTypeOf('function');
+    expect(webStore.graphLoading).toBe(true);
+    await webStore.markRead('slow-1', true);
+    deferPreMutationGraph();
+    await unreadSearchP;
+    await flushPromises();
+    expect(postMutationGraphCalls).toBe(1);
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+
+    staleWrapper.unmount();
   });
 });

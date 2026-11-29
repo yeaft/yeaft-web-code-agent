@@ -3316,5 +3316,94 @@ describe('2.0 graph and AI contracts', () => {
     expect(svc.feed('alice', { domain: 'my-priv', q: 'KeptPrivateUniqueExcerpt' }).total).toBe(1);
     // Owner isolation: bob cannot see alice's private items
     expect(svc.feed('bob', { q: 'KeptPrivateUniqueExcerpt' }).total).toBe(0);
+
+    // R2 Blocker: mixed-version, mixed-source private cluster MUST carry the selected surviving item's OWN excerptVersion (0),
+    // never inheriting the retired certified source's excerptVersion (7), so Daily Briefing omits legacy uncertified text!
+    const certUrl = 'https://private.example/cert-r2.xml';
+    const legacyUrl = 'https://private.example/legacy-r2.xml';
+    const dailyCaptured = [];
+    const dailySvc = makeService({
+      requestAi: vi.fn(async (req) => {
+        dailyCaptured.push(req);
+        return {
+          headline: 'Daily',
+          overview: 'Overview',
+          sections: [{ domain: 'MixedPriv', bullets: ['Summary'] }],
+          signalsToWatch: ['Signal'],
+          followUps: ['Follow up?'],
+          fullMarkdown: 'Daily',
+        };
+      }),
+    });
+    agents.clear();
+    agent('v2-r2-daily', 'alice', ['cosmic_web_briefing', 'cosmic_web_research', 'cosmic_web_follow_up', 'cosmic_web_radar', 'cosmic_web_cancel']);
+    await dailySvc.savePreferences('alice', {
+      enabledDomains: [],
+      customDomains: [{ id: 'mix-priv', name: 'MixedPriv', colorToken: 'cyan', enabled: true, keywords: [], rssUrls: [certUrl, legacyUrl] }],
+    });
+    const mixSources = db.listSources('alice').filter((s) => s.domain_id === 'mix-priv');
+    const certSrc = mixSources.find((s) => s.url === certUrl);
+    const legacySrc = mixSources.find((s) => s.url === legacyUrl);
+    db.upsertCluster({
+      id: 'c-mix-priv',
+      ownerUserId: 'alice',
+      headline: 'Shared Private Incident Report',
+      summaryExcerpt: 'Certified clean excerpt from retired source',
+      keywords: extractTokens('Shared Private Incident Report'),
+      publishedAt: NOW - 60_000,
+      excerptVersion: db.PRIVATE_EXCERPT_VERSION,
+    });
+    db.insertItem({
+      id: 'it-mix-cert', ownerUserId: 'alice', clusterId: 'c-mix-priv', domainId: 'mix-priv', sourceId: certSrc.id,
+      url: 'https://private.example/mix/cert', title: 'Shared Private Incident Report',
+      summaryExcerpt: 'Certified clean excerpt from retired source', publishedAt: NOW - 60_000,
+      hasHotMetric: false, excerptVersion: db.PRIVATE_EXCERPT_VERSION,
+    });
+    db.insertItem({
+      id: 'it-mix-legacy', ownerUserId: 'alice', clusterId: 'c-mix-priv', domainId: 'mix-priv', sourceId: legacySrc.id,
+      url: 'https://private.example/mix/legacy', title: 'Surviving Legacy Private Note',
+      summaryExcerpt: 'Legacy uncertified fragment //secret-cred-leak', publishedAt: NOW - 30_000,
+      hasHotMetric: false, excerptVersion: 0,
+    });
+    // Retire certUrl while keeping legacyUrl active
+    await dailySvc.savePreferences('alice', {
+      enabledDomains: [],
+      customDomains: [{ id: 'mix-priv', name: 'MixedPriv', colorToken: 'cyan', enabled: true, keywords: [], rssUrls: [legacyUrl] }],
+    });
+    await dailySvc.dailyBriefing('alice', 'user', {});
+    const dailyPayloadStr = JSON.stringify(dailyCaptured.at(-1)?.payload || {});
+    expect(dailyPayloadStr).toContain('Surviving Legacy Private Note');
+    expect(dailyPayloadStr).not.toContain('Legacy uncertified fragment');
+    expect(dailyPayloadStr).not.toContain('secret-cred-leak');
+
+    // R2 Major 1: disabled representative item pruned by retention MUST NOT let its stored cluster headline/excerpt/keywords reappear
+    db.upsertSource({ id: 'src-prune-dis', ownerUserId: null, domainId: 'ai', name: 'PrunedDisabled', url: 'https://example.com/prune-dis', kind: 'rss' });
+    db.upsertSource({ id: 'src-prune-live', ownerUserId: null, domainId: 'ai', name: 'PrunedActive', url: 'https://example.com/prune-live', kind: 'rss' });
+    db.upsertCluster({
+      id: 'c-prune-mix',
+      headline: 'OldDisabledPrunedHeadlineZebra',
+      summaryExcerpt: 'OldDisabledPrunedExcerptZebra',
+      keywords: ['olddisabledprunedzebra'],
+      publishedAt: NOW - 60_000,
+    });
+    db.insertItem({
+      id: 'it-prune-old', ownerUserId: null, clusterId: 'c-prune-mix', domainId: 'ai', sourceId: 'src-prune-dis',
+      url: 'https://example.com/prune/old', title: 'OldDisabledPrunedHeadlineZebra',
+      summaryExcerpt: 'OldDisabledPrunedExcerptZebra', publishedAt: NOW - db.RETENTION_MS - 3600_000, hasHotMetric: false,
+    });
+    db.insertItem({
+      id: 'it-prune-new', ownerUserId: null, clusterId: 'c-prune-mix', domainId: 'ai', sourceId: 'src-prune-live',
+      url: 'https://example.com/prune/new', title: 'FreshActiveHeadlineOrion',
+      summaryExcerpt: 'FreshActiveExcerptOrion', publishedAt: NOW - 60_000, hasHotMetric: false,
+    });
+    db.pruneCosmicWebDb(NOW);
+    await svc.savePreferences('alice', { enabledDomains: ['ai'], disabledSources: ['src-prune-dis'] });
+    expect(svc.feed('alice', { q: 'OldDisabledPrunedHeadlineZebra' }).total).toBe(0);
+    expect(svc.feed('alice', { q: 'OldDisabledPrunedExcerptZebra' }).total).toBe(0);
+    expect(svc.feed('alice', { q: 'olddisabledprunedzebra' }).total).toBe(0);
+    const postPrune = svc.feed('alice', { q: 'FreshActiveHeadlineOrion' }).clusters;
+    expect(postPrune).toHaveLength(1);
+    expect(postPrune[0].headline).toBe('FreshActiveHeadlineOrion');
+    expect(postPrune[0].summaryExcerpt).toBe('FreshActiveExcerptOrion');
   });
 });

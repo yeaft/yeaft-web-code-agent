@@ -46,6 +46,7 @@ function savePersistedDrawerWidth(val) {
 let storeGeneration = 0;
 let pulseSeq = 0;
 let bandSessionSeq = 0;
+let graphMutationEpoch = 0;
 let readerSessionToken = 0;
 let deferredBriefSeq = 0;
 let deferredFollowUpSeq = 0;
@@ -215,6 +216,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
     domains: [],
     graph: null,
     graphLoading: false,
+    graphError: null,
     appliedGraphScopeKey: null,
     graphStaleOnReentry: false,
     stats: defaultStats(),
@@ -301,6 +303,29 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       return Boolean(state.feedLoading || state.error);
     },
 
+    isGraphScopeStale(state) {
+      const current = buildGraphScopeKey(state.activeDomain, state.searchQuery);
+      if (state.graphError) return true;
+      return state.appliedGraphScopeKey !== null && state.appliedGraphScopeKey !== current;
+    },
+
+    visibleGraph(state) {
+      if (!state.graph) return null;
+      const current = buildGraphScopeKey(state.activeDomain, state.searchQuery);
+      const stale = Boolean(
+        state.graphError
+        || (state.appliedGraphScopeKey !== null && state.appliedGraphScopeKey !== current),
+      );
+      if (!stale) return state.graph;
+      // Retain domain constellation hubs while hiding mismatched cluster stars so
+      // previous-search nodes can never stay visible or clickable after scope change/error.
+      return {
+        ...state.graph,
+        nodes: [],
+        edges: [],
+      };
+    },
+
     enabledDomainList(state) {
       const enabledSet = new Set(Array.isArray(state.prefs?.enabledDomains) ? state.prefs.enabledDomains : []);
       const builtIn = (state.domains || []).filter((d) => d && !d.isCustom && enabledSet.has(d.id));
@@ -380,6 +405,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         this.graphLoading = false;
       }
       this.graph = graph;
+      this.graphError = null;
       this.appliedGraphScopeKey = scopeKey;
       this.graphStaleOnReentry = false;
       if (Array.isArray(domains)) this.domains = domains;
@@ -490,7 +516,11 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         const data = await apiJson(`/api/cosmic-web/feed?${params.toString()}`, {
           signal: controller.signal,
         });
-        if (isStaleRequest('feed', seq, gen) || (reset && expectedScopeKey !== this.currentFeedScopeKey)) {
+        if (
+          isStaleRequest('feed', seq, gen)
+          || expectedScopeKey !== this.currentFeedScopeKey
+          || (!reset && this.appliedFeedScopeKey !== null && this.appliedFeedScopeKey !== expectedScopeKey)
+        ) {
           return { ok: false, stale: true };
         }
 
@@ -528,15 +558,26 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
     },
 
     async loadMoreFeed() {
-      if (this.feedLoading || !this.feedHasMore) return;
+      if (this.feedLoading || !this.feedHasMore || this.isFeedScopeStale) return;
       await this.fetchFeed({ reset: false });
+    },
+
+    async retryCurrentScope() {
+      const needFeed = Boolean(this.error || this.isFeedScopeStale || !this.feedLoaded);
+      const needGraph = Boolean(this.graphError || this.isGraphScopeStale || !this.graph);
+      await Promise.all([
+        needFeed ? this.fetchFeed({ reset: true }) : Promise.resolve(),
+        needGraph ? this.fetchGraph() : Promise.resolve(),
+      ]);
     },
 
     async fetchGraph() {
       const { controller, seq, gen } = nextChannelRequest('graph');
       const expectedScopeKey = this.currentGraphScopeKey;
       const capturedBandSeq = bandSessionSeq;
+      const startEpoch = graphMutationEpoch;
       this.graphLoading = true;
+      this.graphError = null;
       const params = new URLSearchParams();
       const q = String(this.searchQuery || '').trim();
       if (q) {
@@ -553,7 +594,11 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         const data = await apiJson(qs ? `/api/cosmic-web/graph?${qs}` : '/api/cosmic-web/graph', {
           signal: controller.signal,
         });
-        if (isStaleRequest('graph', seq, gen) || expectedScopeKey !== this.currentGraphScopeKey) {
+        if (
+          isStaleRequest('graph', seq, gen)
+          || expectedScopeKey !== this.currentGraphScopeKey
+          || startEpoch !== graphMutationEpoch
+        ) {
           return { ok: false, stale: true };
         }
         const committed = this._commitGraph(data.graph || data, {
@@ -566,6 +611,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         if (isAbortError(err) || isStaleRequest('graph', seq, gen)) {
           return { ok: false, stale: true };
         }
+        this.graphError = err.message || 'Failed to sync Cosmic Web graph';
         return { ok: false, stale: false, error: err };
       } finally {
         if (!isStaleRequest('graph', seq, gen)) {
@@ -1398,10 +1444,20 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         || (this.activeClusterDetail?.id === clusterId ? this.activeClusterDetail : null);
       const prev = Boolean(existing?.isBookmarked ?? existing?.bookmarked);
       const nextVal = !prev;
-      const removedFromScopedGraph = !nextVal
-        && this.activeDomain === 'bookmarked'
-        && Boolean(this.currentGraphScopeKey)
-        && this._removeClusterFromGraph(clusterId);
+      const affectsScopedGraph = this.activeDomain === 'bookmarked' && Boolean(this.currentGraphScopeKey);
+      let supersededPendingGraph = false;
+      let removedFromScopedGraph = false;
+      if (affectsScopedGraph) {
+        graphMutationEpoch += 1;
+        supersededPendingGraph = this.graphLoading;
+        if (supersededPendingGraph) {
+          invalidateChannel('graph');
+          this.graphLoading = false;
+        }
+        if (!nextVal) {
+          removedFromScopedGraph = this._removeClusterFromGraph(clusterId);
+        }
+      }
       this._patchClusterLocal(clusterId, { isBookmarked: nextVal, bookmarked: nextVal });
       this.stats.bookmarkedCount = Math.max(0, Number(this.stats.bookmarkedCount || 0) + (nextVal ? 1 : -1));
       try {
@@ -1411,12 +1467,15 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           signal: controller.signal,
         });
         if (gen !== storeGeneration) return;
+        if (affectsScopedGraph && (supersededPendingGraph || nextVal || this.isGraphScopeStale)) {
+          await this.fetchGraph();
+        }
       } catch {
         if (gen !== storeGeneration) return;
         // Revert on failure
         this._patchClusterLocal(clusterId, { isBookmarked: prev, bookmarked: prev });
         this.stats.bookmarkedCount = Math.max(0, Number(this.stats.bookmarkedCount || 0) + (prev ? 1 : -1));
-        if (removedFromScopedGraph) {
+        if (removedFromScopedGraph || supersededPendingGraph) {
           void this.fetchGraph();
         }
       } finally {
@@ -1431,10 +1490,20 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       const wasRead = Boolean(existing?.isRead ?? (existing?.unread === false));
       if (wasRead === Boolean(read)) return;
       const { controller, gen, release } = createMutationRequest();
-      const removedFromScopedGraph = Boolean(read)
-        && this.activeDomain === 'unread'
-        && Boolean(this.currentGraphScopeKey)
-        && this._removeClusterFromGraph(clusterId);
+      const affectsScopedGraph = this.activeDomain === 'unread' && Boolean(this.currentGraphScopeKey);
+      let supersededPendingGraph = false;
+      let removedFromScopedGraph = false;
+      if (affectsScopedGraph) {
+        graphMutationEpoch += 1;
+        supersededPendingGraph = this.graphLoading;
+        if (supersededPendingGraph) {
+          invalidateChannel('graph');
+          this.graphLoading = false;
+        }
+        if (read) {
+          removedFromScopedGraph = this._removeClusterFromGraph(clusterId);
+        }
+      }
       this._patchClusterLocal(clusterId, { isRead: Boolean(read), unread: !read });
       this.stats.unreadCount = Math.max(0, Number(this.stats.unreadCount || 0) + (read ? -1 : 1));
       try {
@@ -1444,12 +1513,15 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           signal: controller.signal,
         });
         if (gen !== storeGeneration) return;
+        if (affectsScopedGraph && (supersededPendingGraph || !read || this.isGraphScopeStale)) {
+          await this.fetchGraph();
+        }
       } catch {
         if (gen !== storeGeneration) return;
         // Revert on failure
         this._patchClusterLocal(clusterId, { isRead: wasRead, unread: !wasRead });
         this.stats.unreadCount = Math.max(0, Number(this.stats.unreadCount || 0) + (wasRead ? -1 : 1));
-        if (removedFromScopedGraph) {
+        if (removedFromScopedGraph || supersededPendingGraph) {
           void this.fetchGraph();
         }
       } finally {
@@ -1461,6 +1533,12 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       if (!clusterId) return;
       const { controller, gen, release } = createMutationRequest();
       const prevItems = this.feedItems.slice();
+      graphMutationEpoch += 1;
+      const supersededPendingGraph = this.graphLoading;
+      if (supersededPendingGraph) {
+        invalidateChannel('graph');
+        this.graphLoading = false;
+      }
       const removedFromGraph = this._removeClusterFromGraph(clusterId);
       this.feedItems = this.feedItems.filter((it) => it && it.id !== clusterId);
       if (this.readerClusterId === clusterId || this.selectedClusterId === clusterId) {
@@ -1477,10 +1555,13 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           signal: controller.signal,
         });
         if (gen !== storeGeneration) return;
+        if (supersededPendingGraph || this.isGraphScopeStale) {
+          await this.fetchGraph();
+        }
       } catch {
         if (gen !== storeGeneration) return;
         this.feedItems = prevItems;
-        if (removedFromGraph) {
+        if (removedFromGraph || supersededPendingGraph) {
           void this.fetchGraph();
         }
       } finally {
@@ -1627,6 +1708,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       }
       const needFeed = !this.feedLoaded || (this.appliedFeedScopeKey !== null && this.appliedFeedScopeKey !== this.currentFeedScopeKey);
       const needGraph = this.graphStaleOnReentry
+        || Boolean(this.graphError)
         || (this.appliedGraphScopeKey !== null && this.appliedGraphScopeKey !== this.currentGraphScopeKey);
       if (!this.bootstrapped || this.staleOnReentry) {
         this.staleOnReentry = false;
@@ -1705,6 +1787,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       clearAutoBriefTimer();
       storeGeneration += 1;
       bandSessionSeq += 1;
+      graphMutationEpoch += 1;
       readerSessionToken += 1;
       bootstrapInflight = null;
       feedRetryInflight = null;

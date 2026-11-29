@@ -451,6 +451,9 @@
   left: 0;
   z-index: 42;
   width: min(304px, calc(100vw - 24px));
+  max-height: calc(100dvh - 72px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px;
   border-radius: var(--radius-xl, 16px);
   background: var(--cw-composer-popover-bg);
@@ -461,6 +464,10 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.cw-overlay.is-hud-stacked .cw-domain-menu {
+  max-height: calc(100dvh - 118px);
 }
 
 .cw-domain-quick-grid {
@@ -518,7 +525,8 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: min(44vh, 280px);
+  min-height: 0;
+  max-height: min(44dvh, 280px);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;

@@ -290,13 +290,34 @@ function listClusters(userId, prefs, now, id) {
       ? { ...toItem(articleRow), media: [] }
       : toItem(articleRow));
     const filteredOut = articles.length < rawArticles.length;
-    const headline = filteredOut ? (items[0]?.title || '') : row.headline;
-    const summaryExcerpt = filteredOut
-      ? (items.find(i => i.summaryExcerpt)?.summaryExcerpt || '')
-      : row.summary_excerpt;
-    const keywords = filteredOut
-      ? [...new Set(items.flatMap(i => extractTokens(i.title)))]
-      : JSON.parse(row.keywords_json);
+    const headlineProven = !filteredOut && items.some(i => i.title === row.headline);
+    const headline = headlineProven ? row.headline : (items[0]?.title || '');
+    const provenExcerptItem = (!filteredOut && row.summary_excerpt)
+      ? items.find(i => i.summaryExcerpt === row.summary_excerpt)
+      : null;
+    const preferredExcerptItem = items.reduce((best, it) => {
+      if (!it.summaryExcerpt) return best;
+      if (!best) return it;
+      return (it.excerptVersion ?? 0) > (best.excerptVersion ?? 0) ? it : best;
+    }, null);
+    let summaryExcerpt;
+    let excerptVersion;
+    if (provenExcerptItem) {
+      summaryExcerpt = provenExcerptItem.summaryExcerpt;
+      excerptVersion = provenExcerptItem.excerptVersion ?? 0;
+    } else if (!row.summary_excerpt && !filteredOut) {
+      summaryExcerpt = '';
+      excerptVersion = items[0]?.excerptVersion ?? 0;
+    } else if (preferredExcerptItem) {
+      summaryExcerpt = preferredExcerptItem.summaryExcerpt;
+      excerptVersion = preferredExcerptItem.excerptVersion ?? 0;
+    } else {
+      summaryExcerpt = '';
+      excerptVersion = 0;
+    }
+    const keywords = headlineProven
+      ? JSON.parse(row.keywords_json)
+      : [...new Set(items.flatMap(i => extractTokens(i.title)))];
     const fields = [headline, summaryExcerpt, ...items.map(i => i.title), ...keywords];
     // Owner-private rows belong only to custom domains; never project them into built-in domains.
     const actual = [...new Set(items
@@ -310,7 +331,7 @@ function listClusters(userId, prefs, now, id) {
     const state = states.get(row.id) ?? { unread: true, bookmarked: false };
     const domain = [...BUILTIN_DOMAINS, ...prefs.customDomains].find(d => d.id === domainId);
     return [{ id: row.id, clusterId: row.id, headline, summaryExcerpt,
-      excerptVersion: row.excerpt_version ?? 0,
+      excerptVersion,
       primaryUrl: items[0]?.url || '', isPrivateSource,
       keywords, publishedAt: row.published_at, domainId, domainIds: allDomains, relatedDomains: allDomains.filter(d => d !== domainId),
       colorToken: domain?.colorToken ?? 'cyan', itemCount: items.length, items, sourceNames, ...state,

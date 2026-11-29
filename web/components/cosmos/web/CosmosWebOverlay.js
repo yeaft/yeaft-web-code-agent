@@ -265,6 +265,9 @@ export default {
     feedScopeStale() {
       return Boolean(this.webStore.isFeedScopeStale || this.searchInputError);
     },
+    displayFeedItems() {
+      return this.feedScopeStale ? [] : (this.webStore.feedItems || []);
+    },
     effectiveFeedError() {
       return this.searchInputError || this.webStore.error || '';
     },
@@ -272,8 +275,9 @@ export default {
       return Boolean(
         this.feedScopeStale
         || this.webStore.feedLoading
+        || this.webStore.refreshing
         || this.effectiveFeedError
-        || !this.webStore.feedItems.length,
+        || !this.displayFeedItems.length,
       );
     },
     activeFilterMeta() {
@@ -531,10 +535,12 @@ export default {
       handler(val, prev) {
         if (val) {
           this.searchDraft = this.webStore?.searchQuery || '';
+          this.searchInputError = '';
           this.activePerspective = this.webStore?.prefs?.defaultPerspective || 'balanced';
         } else if (prev === true) {
           this.endDrawerResize();
           this.clearSearchDebounce();
+          this.searchInputError = '';
           this.agentPickerOpen = false;
           this.domainMenuOpen = false;
         }
@@ -553,6 +559,7 @@ export default {
       const next = String(val || '');
       if (next !== this.searchDraft && !this.searchTimer) {
         this.searchDraft = next;
+        this.searchInputError = '';
       }
     },
     'webStore.feedQueryRev'() {
@@ -921,6 +928,23 @@ export default {
       if (restoreFocus) {
         this.$nextTick(() => this.$refs.drawerExpandTabRef?.focus?.());
       }
+    },
+    onDrawerBeforeEnter(el) {
+      this.isDrawerLeaving = false;
+      if (el) {
+        el.inert = false;
+        el.removeAttribute?.('inert');
+      }
+    },
+    onDrawerBeforeLeave(el) {
+      this.isDrawerLeaving = true;
+      if (el) {
+        el.inert = true;
+        el.setAttribute?.('inert', '');
+      }
+    },
+    onDrawerAfterLeave() {
+      this.isDrawerLeaving = false;
     },
     expandDrawer({ restoreFocus = false } = {}) {
       this.webStore.drawerCollapsed = false;
@@ -1291,7 +1315,7 @@ export default {
         || this.webStore.lightboxMedia
       ) return;
 
-      const items = this.webStore.feedItems || [];
+      const items = this.displayFeedItems;
       if (key === 'j' || key === 'J') {
         if (!items.length) return;
         e.preventDefault();
@@ -1723,10 +1747,10 @@ export default {
       <!-- Feathered Full-Height Right Intelligence Drawer (Solar-System Aesthetic) -->
       <transition
         name="cw-drawer-slide"
-        @before-enter="isDrawerLeaving = false"
-        @before-leave="isDrawerLeaving = true"
-        @after-leave="isDrawerLeaving = false"
-        @leave-cancelled="isDrawerLeaving = false"
+        @before-enter="onDrawerBeforeEnter"
+        @before-leave="onDrawerBeforeLeave"
+        @after-leave="onDrawerAfterLeave"
+        @leave-cancelled="onDrawerAfterLeave"
       >
         <aside
           v-if="!webStore.drawerCollapsed"
@@ -2237,16 +2261,24 @@ export default {
           <!-- Active Search Context Strip -->
           <div v-if="activeSearchQuery || searchInputError" class="cw-search-context" :class="{ 'is-error': Boolean(effectiveFeedError && feedScopeStale) }" role="status" aria-live="polite">
             <span class="cw-search-context-text">
-              <span v-if="!searchInputError && webStore.feedLoading" class="cw-spinner cw-spinner-xs" aria-hidden="true"></span>
+              <span v-if="!searchInputError && (webStore.feedLoading || webStore.refreshing || (feedScopeStale && !effectiveFeedError))" class="cw-spinner cw-spinner-xs" aria-hidden="true"></span>
               {{ searchInputError
                 ? searchInputError
-                : (webStore.feedLoading
+                : ((webStore.feedLoading || webStore.refreshing)
                   ? $t('cosmos.web.search.searching', { query: activeSearchQuery })
                   : (effectiveFeedError && feedScopeStale
                     ? effectiveFeedError
-                    : $t('cosmos.web.search.resultsSummary', { query: activeSearchQuery, count: webStore.feedTotal }))) }}
+                    : (feedScopeStale
+                      ? $t('cosmos.web.search.searching', { query: activeSearchQuery })
+                      : $t('cosmos.web.search.resultsSummary', { query: activeSearchQuery, count: webStore.feedTotal })))) }}
             </span>
             <div class="cw-search-context-actions">
+              <button
+                v-if="!searchInputError && webStore.graphError && !webStore.graphLoading"
+                type="button"
+                class="cw-text-btn cw-search-scope-btn cw-graph-retry-btn"
+                @click="webStore.retryCurrentScope()"
+              >{{ $t('cosmos.web.search.retryGraph') }}</button>
               <button
                 v-if="!searchInputError && webStore.activeDomain !== 'all'"
                 type="button"
@@ -2263,26 +2295,26 @@ export default {
 
           <div ref="feedScrollRef" class="cw-drawer-scroll cw-feed-list" role="list">
             <!-- Loading skeleton -->
-            <div v-if="!searchInputError && (webStore.loading || webStore.feedLoading) && (!webStore.feedItems.length || feedScopeStale)" class="cw-state-box">
+            <div v-if="!searchInputError && (webStore.loading || webStore.feedLoading || webStore.refreshing || (feedScopeStale && !effectiveFeedError)) && (!displayFeedItems.length || feedScopeStale)" class="cw-state-box">
               <div class="cw-spinner" aria-hidden="true"></div>
               <p>{{ activeSearchQuery ? $t('cosmos.web.search.searching', { query: activeSearchQuery }) : $t('cosmos.web.feed.loading') }}</p>
             </div>
 
             <!-- Error state -->
-            <div v-else-if="effectiveFeedError && (!webStore.feedItems.length || feedScopeStale)" class="cw-state-box cw-state-error">
+            <div v-else-if="effectiveFeedError && (!displayFeedItems.length || feedScopeStale)" class="cw-state-box cw-state-error">
               <p>{{ effectiveFeedError }}</p>
               <div class="cw-state-actions">
                 <button v-if="searchInputError" type="button" class="cw-btn cw-btn-subtle" @click="clearSearch">
                   {{ $t('cosmos.web.action.clear') }}
                 </button>
-                <button v-else type="button" class="cw-btn cw-btn-primary" @click="webStore.fetchFeed({ reset: true })">
+                <button v-else type="button" class="cw-btn cw-btn-primary" @click="webStore.retryCurrentScope()">
                   {{ $t('cosmos.web.action.retry') }}
                 </button>
               </div>
             </div>
 
             <!-- Empty state -->
-            <div v-else-if="!webStore.feedItems.length" class="cw-state-box">
+            <div v-else-if="!displayFeedItems.length" class="cw-state-box">
               <p>{{ activeSearchQuery ? $t('cosmos.web.search.empty', { query: activeSearchQuery }) : $t('cosmos.web.feed.empty') }}</p>
               <div class="cw-state-actions">
                 <button
@@ -2306,7 +2338,7 @@ export default {
             <!-- Editorial Feed Rows -->
             <template v-else>
               <article
-                v-for="(item, idx) in webStore.feedItems"
+                v-for="(item, idx) in displayFeedItems"
                 :key="item.id"
                 role="listitem"
                 tabindex="0"
@@ -2381,7 +2413,7 @@ export default {
               </article>
 
               <!-- Load More -->
-              <div v-if="webStore.feedHasMore" class="cw-load-more">
+              <div v-if="webStore.feedHasMore && !feedScopeStale" class="cw-load-more">
                 <button
                   type="button"
                   class="cw-btn cw-btn-subtle"
