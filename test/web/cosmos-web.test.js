@@ -2442,14 +2442,14 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(webStore.lastPulseEvent?.clusterId).toBe('s-ai');
 
     // NFKC + whole-string case-folding highlight parity (full-width ASCII, combining accent, Greek final sigma,
-    // mixed composed/decomposed Hangul `가\u11A8 ﬃ Z` and single syllable inside multi-syllable Jamo `\u1100\u1161\u1102\u1161`)
+    // mixed composed/decomposed + compatibility Hangul `가\u11A8 ﬃ ㄱㅏ` and single syllable inside multi-syllable Jamo `\u1100\u1161\u1102\u1161`)
     webStore.feedItems = [
-      { id: 's-nfkc', domainId: 'ai', headline: '新一代 ＡＩ 與 cafe\u0301 ΛΟΓΟΣ 가\u11a8 ﬃ \u1100\u1161\u1102\u1161', summaryExcerpt: 'ＡＩ 模型评测', colorToken: 'cyan', heatScore: 90, unread: true },
+      { id: 's-nfkc', domainId: 'ai', headline: '新一代 ＡＩ 與 cafe\u0301 ΛΟΓΟΣ 가\u11a8 ﬃ ㄱㅏ \u1100\u1161\u1102\u1161', summaryExcerpt: 'ＡＩ 模型评测', colorToken: 'cyan', heatScore: 90, unread: true },
     ];
     webStore.searchQuery = 'ai café ος 각 가';
     webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
     await flushPromises();
-    expect(wrapper.findAll('.cw-card-headline mark.cw-search-hl').map((m) => m.text())).toEqual(['ＡＩ', 'cafe\u0301', 'ΟΣ', '가\u11a8', '\u1100\u1161']);
+    expect(wrapper.findAll('.cw-card-headline mark.cw-search-hl').map((m) => m.text())).toEqual(['ＡＩ', 'cafe\u0301', 'ΟΣ', '가\u11a8', 'ㄱㅏ', '\u1100\u1161']);
 
     // Invalid syntax query (empty quotes) shows inline validation error & disables Mark all read (Major #1/#4)
     await searchInput.setValue('"   "');
@@ -2928,6 +2928,124 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(fakeDrawerEl.inert).toBe(true);
     expect(fakeDrawerEl.attrs.inert).toBe('');
     webStore.lightboxMedia = null;
+
+    // R4 Major #1: Clearing search during a deferred markRead PATCH fences the pre-PATCH unfiltered GET
+    // (preventing stale unread=true and stale stats.unreadCount from overwriting) and reconciles cleanly!
+    let finishR4Patch = null;
+    let finishPrePatchUnfilteredGet = null;
+    let postPatchUnfilteredCalls = 0;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        return new Promise((resolve) => {
+          finishR4Patch = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ ok: true }),
+          });
+        });
+      }
+      if (u === '/api/cosmic-web/graph') {
+        if (!finishPrePatchUnfilteredGet) {
+          return new Promise((resolve, reject) => {
+            finishPrePatchUnfilteredGet = () => resolve({
+              ok: true,
+              status: 200,
+              headers: { get: () => 'application/json' },
+              json: async () => ({
+                hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+                nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true }],
+                edges: [],
+                stats: { totalClusters: 5, unreadCount: 5, bookmarkedCount: 0, watchHitCount: 0 },
+              }),
+            });
+            opts.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+        }
+        postPatchUnfilteredCalls += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: false }],
+            edges: [],
+            stats: { totalClusters: 5, unreadCount: 4, bookmarkedCount: 0, watchHitCount: 0 },
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+
+    webStore.activeDomain = 'unread';
+    webStore.searchQuery = 'slow';
+    webStore.stats.unreadCount = 5;
+    webStore.feedItems = [{ id: 'slow-1', domainId: 'ai', headline: 'Slow result', unread: true, isRead: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true }], edges: [] };
+    webStore.appliedGraphScopeKey = webStore.currentGraphScopeKey;
+    await flushPromises();
+
+    // 1) Start deferred markRead PATCH
+    const r4MarkP = webStore.markRead('slow-1', true);
+    await flushPromises();
+    expect(finishR4Patch).toBeTypeOf('function');
+    expect(webStore.stats.unreadCount).toBe(4);
+    // 2) Clear search -> starts deferred pre-PATCH unfiltered GET (with stale unread:true & unreadCount:5)
+    webStore.activeDomain = 'all';
+    const r4ClearP = webStore.setSearchQuery('');
+    await flushPromises();
+    expect(finishPrePatchUnfilteredGet).toBeTypeOf('function');
+    // 3) Resolve PATCH first -> advances epoch & reconciles with fresh post-PATCH unfiltered GET
+    finishR4Patch();
+    await r4MarkP;
+    // 4) Delayed pre-PATCH unfiltered GET arrives late -> MUST be discarded!
+    finishPrePatchUnfilteredGet();
+    await r4ClearP;
+    await flushPromises();
+    expect(postPatchUnfilteredCalls).toBe(1);
+    expect(webStore.stats.unreadCount).toBe(4);
+    expect(webStore.visibleGraph.nodes[0]).toMatchObject({ clusterId: 'slow-1', unread: false });
+
+    // R4 Minor #1: Mobile compact viewport with retracted drawer still surfaces persistent graph error retry banner
+    await staleWrapper.setProps({ isCompact: true });
+    webStore.drawerCollapsed = true;
+    webStore.graphError = 'Mobile graph sync failed';
+    webStore.graphLoading = false;
+    await flushPromises();
+    expect(staleWrapper.find('.cw-graph-error-banner').exists()).toBe(true);
+    expect(staleWrapper.find('.cw-graph-error-banner .cw-graph-retry-btn').exists()).toBe(true);
+    webStore.graphError = null;
+    webStore.drawerCollapsed = false;
+    await staleWrapper.setProps({ isCompact: false });
+
+    // R4 Minor #2: Same-scope background refresh preserves J/K cursor continuity without jumping back to index 0
+    webStore.activeDomain = 'all';
+    webStore.searchQuery = '';
+    const sameScopeItems = [
+      { id: 'c-0', domainId: 'ai', headline: 'Story 0', unread: true },
+      { id: 'c-1', domainId: 'ai', headline: 'Story 1', unread: true },
+      { id: 'c-2', domainId: 'ai', headline: 'Story 2', unread: true },
+    ];
+    webStore.feedItems = sameScopeItems.slice();
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.cursorClusterId = null;
+    staleWrapper.vm.focusedFeedIdx = -1;
+    await flushPromises();
+    // Press J twice -> lands on c-1 (index 1)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+    expect(webStore.cursorClusterId).toBe('c-1');
+    // Simulate same-scope background refresh (increments feedQueryRev, replaces feedItems array with same items)
+    webStore.feedQueryRev += 1;
+    webStore.feedItems = sameScopeItems.map((it) => ({ ...it }));
+    await flushPromises();
+    // Next J MUST advance cleanly to c-2 (index 2), NOT reset to c-0!
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+    expect(webStore.cursorClusterId).toBe('c-2');
 
     staleWrapper.unmount();
   });

@@ -455,7 +455,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.appliedGraphScopeKey = scopeKey;
       this.graphStaleOnReentry = false;
       if (Array.isArray(domains)) this.domains = domains;
-      if (stats) this.stats = { ...this.stats, ...stats };
+      if (stats && !pendingClusterMutations.size) this.stats = { ...this.stats, ...stats };
       return true;
     },
 
@@ -1501,20 +1501,16 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       const prev = Boolean(existing?.isBookmarked ?? existing?.bookmarked);
       const nextVal = !prev;
       pendingClusterMutations.set(mutId, { clusterId, bookmarked: nextVal });
-      const affectsScopedGraphAtStart = this.activeDomain === 'bookmarked' && Boolean(this.currentGraphScopeKey);
-      let supersededPendingGraph = false;
-      let removedFromScopedGraph = false;
-      if (affectsScopedGraphAtStart) {
-        graphMutationEpoch += 1;
-        supersededPendingGraph = this.graphLoading;
-        if (supersededPendingGraph) {
-          invalidateChannel('graph');
-          this.graphLoading = false;
-        }
-        if (!nextVal) {
-          removedFromScopedGraph = this._removeClusterFromGraph(clusterId);
-        }
+      graphMutationEpoch += 1;
+      const supersededPendingGraph = this.graphLoading;
+      if (supersededPendingGraph) {
+        invalidateChannel('graph');
+        this.graphLoading = false;
       }
+      const affectsScopedGraphAtStart = this.activeDomain === 'bookmarked' && Boolean(this.currentGraphScopeKey);
+      const removedFromScopedGraph = affectsScopedGraphAtStart && !nextVal
+        ? this._removeClusterFromGraph(clusterId)
+        : false;
       this._patchClusterLocal(clusterId, { isBookmarked: nextVal, bookmarked: nextVal });
       this.stats.bookmarkedCount = Math.max(0, Number(this.stats.bookmarkedCount || 0) + (nextVal ? 1 : -1));
       try {
@@ -1525,15 +1521,14 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         });
         if (gen !== storeGeneration) return;
         pendingClusterMutations.delete(mutId);
+        // Always advance graph epoch on acknowledgment so any pre-PATCH GET cannot overwrite
+        // post-PATCH node flags or stats regardless of scope switches while PATCH was pending.
+        graphMutationEpoch += 1;
+        this._patchClusterLocal(clusterId, { isBookmarked: nextVal, bookmarked: nextVal });
         const affectsNow = this.activeDomain === 'bookmarked' && Boolean(this.currentGraphScopeKey);
+        if (affectsNow && !nextVal) this._removeClusterFromGraph(clusterId);
         const concurrentGraphStarted = graphRequestStartedSeq !== graphSeqAtStart;
-        if (affectsNow) {
-          graphMutationEpoch += 1;
-          if (!nextVal) this._removeClusterFromGraph(clusterId);
-          if (supersededPendingGraph || concurrentGraphStarted || nextVal || this.isGraphScopeStale) {
-            await this.fetchGraph();
-          }
-        } else if (supersededPendingGraph) {
+        if (supersededPendingGraph || concurrentGraphStarted || this.isGraphScopeStale || (affectsNow && nextVal)) {
           await this.fetchGraph();
         }
       } catch {
@@ -1561,20 +1556,16 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       const mutId = ++pendingMutationSeq;
       const graphSeqAtStart = graphRequestStartedSeq;
       pendingClusterMutations.set(mutId, { clusterId, unread: !read });
-      const affectsScopedGraphAtStart = this.activeDomain === 'unread' && Boolean(this.currentGraphScopeKey);
-      let supersededPendingGraph = false;
-      let removedFromScopedGraph = false;
-      if (affectsScopedGraphAtStart) {
-        graphMutationEpoch += 1;
-        supersededPendingGraph = this.graphLoading;
-        if (supersededPendingGraph) {
-          invalidateChannel('graph');
-          this.graphLoading = false;
-        }
-        if (read) {
-          removedFromScopedGraph = this._removeClusterFromGraph(clusterId);
-        }
+      graphMutationEpoch += 1;
+      const supersededPendingGraph = this.graphLoading;
+      if (supersededPendingGraph) {
+        invalidateChannel('graph');
+        this.graphLoading = false;
       }
+      const affectsScopedGraphAtStart = this.activeDomain === 'unread' && Boolean(this.currentGraphScopeKey);
+      const removedFromScopedGraph = affectsScopedGraphAtStart && Boolean(read)
+        ? this._removeClusterFromGraph(clusterId)
+        : false;
       this._patchClusterLocal(clusterId, { isRead: Boolean(read), unread: !read });
       this.stats.unreadCount = Math.max(0, Number(this.stats.unreadCount || 0) + (read ? -1 : 1));
       try {
@@ -1585,15 +1576,14 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         });
         if (gen !== storeGeneration) return;
         pendingClusterMutations.delete(mutId);
+        // Always advance graph epoch on acknowledgment so any pre-PATCH GET (even after clearing search)
+        // cannot resurrect pre-PATCH unread flags or counts.
+        graphMutationEpoch += 1;
+        this._patchClusterLocal(clusterId, { isRead: Boolean(read), unread: !read });
         const affectsNow = this.activeDomain === 'unread' && Boolean(this.currentGraphScopeKey);
+        if (affectsNow && read) this._removeClusterFromGraph(clusterId);
         const concurrentGraphStarted = graphRequestStartedSeq !== graphSeqAtStart;
-        if (affectsNow) {
-          graphMutationEpoch += 1;
-          if (read) this._removeClusterFromGraph(clusterId);
-          if (supersededPendingGraph || concurrentGraphStarted || !read || this.isGraphScopeStale) {
-            await this.fetchGraph();
-          }
-        } else if (supersededPendingGraph) {
+        if (supersededPendingGraph || concurrentGraphStarted || this.isGraphScopeStale || (affectsNow && !read)) {
           await this.fetchGraph();
         }
       } catch {

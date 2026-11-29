@@ -102,11 +102,28 @@ function isCombiningMark(cp) {
   return /^\p{M}$/u.test(String.fromCodePoint(cp));
 }
 
+function firstCodePoint(s) {
+  return s ? s.codePointAt(0) : -1;
+}
+
+function lastCodePoint(s) {
+  if (!s) return -1;
+  const len = s.length;
+  if (len >= 2) {
+    const lo = s.charCodeAt(len - 1);
+    const hi = s.charCodeAt(len - 2);
+    if (lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff) {
+      return s.codePointAt(len - 2);
+    }
+  }
+  return s.charCodeAt(len - 1);
+}
+
 /**
  * Splits `text` into `{ text, hit }` segments using whole-string NFKC + lowercase
  * equivalence (matching server `lower()`), so full-width ASCII (`ＡＩ`),
- * Greek final sigma (`ΛΟΓΟΣ` -> `λογος`), composed/decomposed Hangul syllables
- * (`가\u11A8`, `\u1100\u1161\u1102\u1161`), accents (`e\u0301` vs `é`), and ligatures
+ * Greek final sigma (`ΛΟΓΟΣ` -> `λογος`), composed/decomposed & compatibility Hangul
+ * (`가\u11A8 ﬃ ㄱㅏ`, `\u1100\u1161\u1102\u1161`), accents (`e\u0301` vs `é`), and ligatures
  * highlight identically to server matches while preserving exact original characters.
  */
 export function splitNfkcHighlightSegments(text, normalizedTerms) {
@@ -115,41 +132,58 @@ export function splitNfkcHighlightSegments(text, normalizedTerms) {
     return [{ text: str, hit: false }];
   }
 
-  // Step 1: Group exact canonical-composition syllables (UAX #15 Hangul L+V(+T),
-  // precomposed LV+T, and base + trailing combining marks) so each syllable has its
-  // own exact UTF-16 span and per-cluster NFKC concatenation equals whole-string NFKC.
+  // Step 1: Decompose each code point via NFKD first so both canonical Jamo and
+  // Hangul Compatibility Jamo (`ㄱㅏ` -> `\u1100` + `\u1161`) as well as `가\u11A8`
+  // (`\u1100\u1161` + `\u11A8`) group into exact UAX #15 canonical-composition spans.
+  const units = [];
+  for (let i = 0; i < str.length;) {
+    const cp = str.codePointAt(i);
+    const width = cp > 0xffff ? 2 : 1;
+    const raw = str.slice(i, i + width);
+    units.push({ start: i, end: i + width, nfkd: raw.normalize('NFKD') });
+    i += width;
+  }
+
   const nfkcParts = [];
   const nfkcOrigStarts = [];
   const nfkcOrigEnds = [];
-  let idx = 0;
-  while (idx < str.length) {
-    const start = idx;
-    const cp = str.codePointAt(idx);
-    idx += cp > 0xffff ? 2 : 1;
-    if (isHangulL(cp) && idx < str.length) {
-      const nextCp = str.codePointAt(idx);
-      if (isHangulV(nextCp)) {
-        idx += 1;
-        if (idx < str.length && isHangulT(str.codePointAt(idx))) {
-          idx += 1;
-        }
+  let uIdx = 0;
+  while (uIdx < units.length) {
+    const start = units[uIdx].start;
+    let end = units[uIdx].end;
+    let tailCp = lastCodePoint(units[uIdx].nfkd);
+    uIdx += 1;
+
+    // Group L + V (+ optional T) across both canonical and NFKD-decomposed compatibility Jamo.
+    if (isHangulL(tailCp) && uIdx < units.length && isHangulV(firstCodePoint(units[uIdx].nfkd))) {
+      end = units[uIdx].end;
+      tailCp = lastCodePoint(units[uIdx].nfkd);
+      uIdx += 1;
+      if (isHangulV(tailCp) && uIdx < units.length && isHangulT(firstCodePoint(units[uIdx].nfkd))) {
+        end = units[uIdx].end;
+        tailCp = lastCodePoint(units[uIdx].nfkd);
+        uIdx += 1;
       }
-    } else if (isHangulLV(cp) && idx < str.length) {
-      if (isHangulT(str.codePointAt(idx))) {
-        idx += 1;
-      }
+    } else if (isHangulV(tailCp) && uIdx < units.length && isHangulT(firstCodePoint(units[uIdx].nfkd))) {
+      // Precomposed LV (`가` -> NFKD `L + V`) followed by canonical or compatibility T (`\u11A8` / `ㄱ`).
+      end = units[uIdx].end;
+      uIdx += 1;
     }
-    while (idx < str.length) {
-      const nextCp = str.codePointAt(idx);
-      if (!isCombiningMark(nextCp)) break;
-      idx += nextCp > 0xffff ? 2 : 1;
+
+    // Attach any trailing combining marks (raw or compatibility-decomposed).
+    while (uIdx < units.length) {
+      const nextFirst = firstCodePoint(units[uIdx].nfkd);
+      if (nextFirst < 0 || !isCombiningMark(nextFirst)) break;
+      end = units[uIdx].end;
+      uIdx += 1;
     }
-    const cluster = str.slice(start, idx);
+
+    const cluster = str.slice(start, end);
     const nfkc = cluster.normalize('NFKC');
     for (let k = 0; k < nfkc.length; k += 1) {
       nfkcParts.push(nfkc[k]);
       nfkcOrigStarts.push(start);
-      nfkcOrigEnds.push(idx);
+      nfkcOrigEnds.push(end);
     }
   }
 

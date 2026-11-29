@@ -562,13 +562,28 @@ export default {
         this.searchInputError = '';
       }
     },
-    'webStore.feedQueryRev'() {
+    'webStore.currentFeedScopeKey'() {
       this.focusedFeedIdx = -1;
       this.$nextTick(() => {
         if (this.$refs.feedScrollRef) {
           this.$refs.feedScrollRef.scrollTop = 0;
         }
       });
+    },
+    'webStore.feedItems'(items) {
+      if (!this.webStore.cursorClusterId) {
+        this.focusedFeedIdx = -1;
+        return;
+      }
+      const idx = Array.isArray(items)
+        ? items.findIndex((it) => it && it.id === this.webStore.cursorClusterId)
+        : -1;
+      if (idx >= 0) {
+        this.focusedFeedIdx = idx;
+      } else {
+        this.focusedFeedIdx = -1;
+        this.webStore.cursorClusterId = null;
+      }
     },
     isCompact(val) {
       if (val) this.endDrawerResize();
@@ -1330,7 +1345,11 @@ export default {
       if (key === 'j' || key === 'J') {
         if (!items.length) return;
         e.preventDefault();
-        this.focusedFeedIdx = Math.min(items.length - 1, this.focusedFeedIdx + 1);
+        const cursorIdx = this.webStore.cursorClusterId
+          ? items.findIndex((it) => it && it.id === this.webStore.cursorClusterId)
+          : -1;
+        const baseIdx = cursorIdx >= 0 ? cursorIdx : this.focusedFeedIdx;
+        this.focusedFeedIdx = Math.min(items.length - 1, baseIdx + 1);
         const item = items[this.focusedFeedIdx];
         if (item) {
           this.webStore.cursorClusterId = item.id;
@@ -1341,7 +1360,11 @@ export default {
       } else if (key === 'k' || key === 'K') {
         if (!items.length) return;
         e.preventDefault();
-        this.focusedFeedIdx = Math.max(0, this.focusedFeedIdx <= 0 ? 0 : this.focusedFeedIdx - 1);
+        const cursorIdx = this.webStore.cursorClusterId
+          ? items.findIndex((it) => it && it.id === this.webStore.cursorClusterId)
+          : -1;
+        const baseIdx = cursorIdx >= 0 ? cursorIdx : this.focusedFeedIdx;
+        this.focusedFeedIdx = Math.max(0, baseIdx <= 0 ? 0 : baseIdx - 1);
         const item = items[this.focusedFeedIdx];
         if (item) {
           this.webStore.cursorClusterId = item.id;
@@ -1626,6 +1649,22 @@ export default {
       <!-- Offline / Stale Banner -->
       <div v-if="isOffline" class="cw-status-banner" role="status" aria-live="polite" @pointerdown.stop>
         <span>{{ $t('cosmos.web.status.offlineHint') }}</span>
+      </div>
+
+      <!-- Persistent Graph Sync Error Banner (ensures retry is reachable on mobile & when drawer is retracted) -->
+      <div
+        v-else-if="webStore.graphError && !webStore.graphLoading && (webStore.drawerCollapsed || isCompact)"
+        class="cw-status-banner cw-graph-error-banner"
+        role="status"
+        aria-live="polite"
+        @pointerdown.stop
+      >
+        <span>{{ $t('cosmos.web.search.graphSyncFailed') }}</span>
+        <button
+          type="button"
+          class="cw-text-btn cw-search-scope-btn cw-graph-retry-btn"
+          @click="webStore.retryCurrentScope()"
+        >{{ $t('cosmos.web.search.retryGraph') }}</button>
       </div>
 
       <!-- First-Time Interactive Interest Onboarding Card (Supports all 9 Built-in Domains) -->

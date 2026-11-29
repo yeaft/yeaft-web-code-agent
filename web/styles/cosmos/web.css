@@ -816,6 +816,15 @@
   top: calc(104px + env(safe-area-inset-top, 0px));
 }
 
+.cw-graph-error-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 24px);
+  background: color-mix(in srgb, var(--cw-danger) 18%, var(--cw-glass-strong));
+  border-color: color-mix(in srgb, var(--cw-danger) 48%, transparent);
+}
+
 /* ============================================================================
  *  3D Semantic Zoom & LOD Micro-Control Dock (Bottom-Left)
  * ============================================================================ */
@@ -3126,6 +3135,11 @@
 
   .cw-zoom-dock {
     display: none;
+  }
+
+  .cw-status-banner,
+  .cw-overlay.is-hud-stacked .cw-status-banner {
+    top: calc(140px + env(safe-area-inset-top, 0px));
   }
 
   .cw-onboarding-card {
