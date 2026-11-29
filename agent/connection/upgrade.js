@@ -67,48 +67,57 @@ export function isUpgradeAvailable(currentVersion, latestVersion) {
   return cmpTuple(latest, current) > 0;
 }
 
-// Shared cleanup logic for restart/upgrade
-function cleanupAndExit(exitCode, { maxCleanupMs = null, beforeExit, onExitAborted } = {}) {
+function closeAgentRuntime() {
+  for (const [, term] of ctx.terminals) {
+    if (term.pty) { try { term.pty.kill(); } catch {} }
+    if (term.timer) clearTimeout(term.timer);
+  }
+  ctx.terminals.clear();
+  for (const [, state] of ctx.conversations) {
+    if (state.abortController) state.abortController.abort();
+    if (state.inputStream) state.inputStream.done();
+  }
+  ctx.conversations.clear();
+}
+
+function exitAgentProcess(exitCode) {
+  stopAgentHeartbeat();
+  if (ctx.ws) {
+    ctx.ws.removeAllListeners('close');
+    ctx.ws.close();
+  }
+  clearTimeout(ctx.reconnectTimer);
+  console.log(`[Agent] Cleanup done, exiting with code ${exitCode}...`);
+  process.exit(exitCode);
+}
+
+// Classic restart/upgrade retains bounded cleanup of the legacy Work Center.
+function cleanupAndExit(exitCode, { maxCleanupMs = null } = {}) {
   setTimeout(async () => {
-    // Both the normal path and watchdog pass the handoff's last liveness check.
-    let completed = false;
-    function finish() {
-      if (completed) return;
-      completed = true;
-      clearTimeout(watchdog);
-      try { beforeExit?.(); }
-      catch (error) { void onExitAborted?.(error); return; }
-      stopAgentHeartbeat();
-      if (ctx.ws) {
-        ctx.ws.removeAllListeners('close');
-        ctx.ws.close();
-      }
-      clearTimeout(ctx.reconnectTimer);
-      console.log(`[Agent] Cleanup done, exiting with code ${exitCode}...`);
-      process.exit(exitCode);
-    }
-    const watchdog = maxCleanupMs ? setTimeout(finish, maxCleanupMs) : null;
+    const watchdog = maxCleanupMs ? setTimeout(() => process.exit(exitCode), maxCleanupMs) : null;
     watchdog?.unref();
-    // Avoid tearing down local state if the runner has already disappeared.
-    try { beforeExit?.(); }
-    catch { finish(); return; }
-    for (const [, term] of ctx.terminals) {
-      if (term.pty) { try { term.pty.kill(); } catch {} }
-      if (term.timer) clearTimeout(term.timer);
-    }
-    ctx.terminals.clear();
-    for (const [, state] of ctx.conversations) {
-      if (state.abortController) state.abortController.abort();
-      if (state.inputStream) state.inputStream.done();
-    }
-    ctx.conversations.clear();
+    closeAgentRuntime();
     try {
       const { shutdownWorkCenter } = await import('../yeaft/work-center/bridge.js');
       await shutdownWorkCenter();
     } catch (err) {
       console.warn(`[Agent] Work Center shutdown failed: ${err?.message || err}`);
+    } finally {
+      clearTimeout(watchdog);
     }
-    finish();
+    exitAgentProcess(exitCode);
+  }, 500);
+}
+
+// Guarded upgrade admits no new work and the Work Center is retired in this
+// path. Nothing may tear down session state while the handoff can still abort.
+function completeGuardedUpgrade(handoff, onAborted) {
+  setTimeout(() => {
+    try { handoff.assertReady(); }
+    catch (error) { void onAborted(error); return; }
+    // Once the last check passes, tear down and exit without an async gap.
+    closeAgentRuntime();
+    exitAgentProcess(0);
   }, 500);
 }
 
@@ -345,19 +354,17 @@ export async function handleUpgradeAgent(correlation = {}) {
       }
     }
 
-    // 清理并退出，让升级脚本接管
-    const finalHandoff = guarded ? handoff : null;
-    cleanupAndExit(0, {
-      maxCleanupMs: 20_000,
-      beforeExit: finalHandoff?.assertReady,
-      onExitAborted: async error => {
-        try { await finalHandoff?.cancel(); }
+    if (guarded) {
+      completeGuardedUpgrade(handoff, async error => {
+        try { await handoff.cancel(); }
         catch (cancelError) { console.warn('[Agent] Failed to cancel upgrade runner:', cancelError.message); }
         finally { releaseAdmission?.(); upgradesInFlight -= 1; }
         try { await sendUpgradeAck({ success: false, error: error.message }); }
         catch (ackError) { console.warn('[Agent] Failed to report cancelled upgrade:', ackError.message); }
-      },
-    });
+      });
+    } else {
+      cleanupAndExit(0, { maxCleanupMs: 20_000 });
+    }
     shuttingDown = true;
   } catch (e) {
     releaseAdmission?.();

@@ -202,6 +202,55 @@ it.skipIf(process.platform !== 'linux')('reopens admission when the guarded Agen
 });
 
 
+it.skipIf(process.platform !== 'linux')('preserves idle CLI settings and the open socket if the runner dies before exit', async () => {
+  vi.useFakeTimers();
+  const dir = mkdtempSync(join(tmpdir(), 'yeaft-agent-late-abort-'));
+  const savedEntrypoint = process.argv[1];
+  const configDir = vi.spyOn(service, 'getConfigDir').mockReturnValue(dir);
+  const exit = vi.spyOn(process, 'exit').mockImplementation(() => {});
+  const close = vi.fn();
+  const socket = { readyState: 1, close, removeAllListeners: vi.fn() };
+  const state = { turnActive: false, disallowedTools: ['Bash'], inputStream: { done: vi.fn() } };
+  const cancel = vi.fn(async () => {});
+  let runnerAlive = true;
+  const launcher = vi.spyOn(unixUpgrade, 'launchUnixUpgrade').mockImplementation(async ({ beforeAuthorize, sendUpgradeAck }) => {
+    beforeAuthorize();
+    await sendUpgradeAck({ success: true, pendingRestart: true, version: '1.2.4' });
+    return { assertReady: () => { if (!runnerAlive) throw new Error('Runner died after ACK'); }, cancel };
+  });
+  try {
+    ctx.ws = socket;
+    process.argv[1] = join(dir, 'node_modules', 'agent', 'cli.js');
+    ctx.agentVersion = '1.2.3';
+    ctx.conversations = new Map([['idle', state]]);
+    execFile.mockImplementation((file, args, _options, callback) => {
+      callback(null, file === 'systemctl' ? String(process.pid) : args[0] === 'prefix' ? dir : args.includes('engines.node') ? '>=22' : '1.2.4');
+    });
+    await handleUpgradeAgent({ ...correlation, socket });
+    expect(isUpgradeAdmissionClosed()).toBe(true);
+    expect(sendToServer).toHaveBeenLastCalledWith(expect.objectContaining({ success: true }), expect.anything());
+    runnerAlive = false;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(isUpgradeAdmissionClosed()).toBe(false);
+    expect(exit).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    expect(state.inputStream.done).not.toHaveBeenCalled();
+    expect(ctx.conversations.get('idle')).toBe(state);
+    expect(state.disallowedTools).toEqual(['Bash']);
+    expect(sendToServer).toHaveBeenLastCalledWith(expect.objectContaining({ success: false, error: 'Runner died after ACK' }), expect.anything());
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    exit.mockRestore();
+    launcher.mockRestore();
+    configDir.mockRestore();
+    process.argv[1] = savedEntrypoint;
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+
 it.each(['replacement', 'runner-exit', 'dies-in-queue', 'dies-after-ack', 'accepted'])('only acknowledges a live accepted handoff on the original connection (%s)', async mode => {
   const dir = mkdtempSync(join(tmpdir(), 'yeaft-guarded-handoff-'));
   try {
