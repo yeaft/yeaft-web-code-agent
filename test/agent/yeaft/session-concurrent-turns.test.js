@@ -384,10 +384,16 @@ it('serializes simultaneous routing decisions and fences a stopped classificatio
     entered.resolve(); await classify.promise;
     return { decision: 'related', targetThreadId: runningThreads.find(thread => thread.userTurnId === 'simultaneous-a').threadId };
   });
-  const pending = send('classification-after-stop', 'third request');
+  ctx.serverCapabilities.add('session_send_error_relay');
+  const pending = bridge.handleYeaftSessionSend({ sessionId, id: 'classification-after-stop',
+    text: 'third request', _requestClientId: 'stopping-tab' });
   await entered.promise;
   bridge.handleYeaftAbortTurn({ sessionId, userTurnId: first.userTurnId });
-  classify.resolve(); await pending;
+  classify.resolve();
+  expect(await pending).toMatchObject({ ok: false, code: 'delivery_cancelled' });
+  expect(frames().filter(frame => frame._requestClientId === 'stopping-tab')).toEqual([expect.objectContaining({
+    data: expect.objectContaining({ type: 'error', clientMessageId: 'classification-after-stop', code: 'delivery_cancelled' }),
+  })]);
   expect(calls).toBe(2);
   expect(events('user_message_routed').some(frame => frame.event.messageId === 'classification-after-stop')).toBe(false);
   expect(events('session_turns').some(frame => frame.event.turns.some(turn => turn.userTurnId === first.userTurnId && turn.state === 'cancelling'))).toBe(true);
@@ -825,4 +831,45 @@ it('takes fresh reads after retry when a detached writer can still change state'
   expect(writes).toBe(1);
   expect(reads).toBe(2);
   expect(events('vp_turn_end').at(-1).event.reason).toBe('end_turn');
+});
+
+it('reports a removed quick-send model as a correlated rejection, never as a turn result', async () => {
+  const { sessionId, store } = setup({ async *stream() { throw new Error('must not start an execution'); } });
+  ctx.serverCapabilities.add('session_send_error_relay');
+  const response = await bridge.handleYeaftSessionSend({ type: 'yeaft_session_send', sessionId, id: 'stale-quick',
+    text: 'quick send', quickSend: { model: 'removed-provider/removed-model' }, _requestClientId: 'sender-tab' });
+  expect(response).toMatchObject({ ok: false, code: 'invalid_quick_send' });
+  expect(frames().filter(frame => frame.sessionId === sessionId && frame.data)).toEqual([
+    expect.objectContaining({ _requestClientId: 'sender-tab', data: expect.objectContaining({
+      type: 'error', code: 'invalid_quick_send', clientMessageId: 'stale-quick',
+    }) }),
+  ]);
+  expect(events('vp_turn_start')).toEqual([]);
+  expect(store.loadAllBySession(sessionId)).toEqual([]);
+});
+
+it('scopes pre-execution rejection notices even when the Server predates the error relay', async () => {
+  const { sessionId } = setup({ async *stream() { throw new Error('must not start an execution'); } });
+  const response = await bridge.handleYeaftSessionSend({ type: 'yeaft_session_send', sessionId, id: 'legacy-send',
+    text: 'quick send', quickSend: { model: 'removed-provider/removed-model' }, _requestClientId: 'untrusted-on-legacy' });
+  expect(response).toMatchObject({ ok: false, code: 'invalid_quick_send' });
+  const output = frames().filter(frame => frame.sessionId === sessionId && frame.data);
+  expect(output).toEqual([
+    expect.objectContaining({ data: expect.objectContaining({ type: 'error', clientMessageId: 'legacy-send' }) }),
+    expect.objectContaining({ turnId: 'send-rejected:legacy-send', data: expect.objectContaining({
+      type: 'result', is_error: true, clientMessageId: 'legacy-send', result_text: `⚠️ ${response.error}`,
+    }) }),
+  ]);
+  expect(output.every(frame => !frame._requestClientId)).toBe(true);
+  expect(events('vp_turn_start')).toEqual([]);
+});
+
+it('scopes a warm history VP snapshot to the tab that requested it', async () => {
+  const { sessionId } = setup({});
+  await bridge.handleYeaftLoadHistory({ sessionId, limit: 0, requestId: 'history-tab-b', _requestClientId: 'tab-b' });
+  await until(() => events('vp_status_snapshot').length > 0);
+  expect(events('vp_status_snapshot')).toEqual([expect.objectContaining({
+    requestId: 'history-tab-b', _requestClientId: 'tab-b',
+    event: expect.objectContaining({ type: 'vp_status_snapshot', sessionId: null, statuses: expect.any(Array) }),
+  })]);
 });

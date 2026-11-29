@@ -46,6 +46,32 @@ it('holds a run across routing and active work, rejects reentry, and preserves e
   scheduler.stop();
 });
 
+it.each([
+  ['delivery_cancelled', 'interrupted'],
+  ['session_dispatch_failed', 'failed'],
+])('records an explicit pre-execution outcome %s as %s without a Web error frame', async (code, status) => {
+  setup(); seed();
+  const { ScheduledTaskScheduler } = await schedulerModule();
+  let finishDispatch;
+  const dispatch = new Promise(resolve => { finishDispatch = resolve; });
+  const notifications = [];
+  const scheduler = new ScheduledTaskScheduler({ yeaftDir: root, dispatch: () => dispatch,
+    isActive: () => false, notify: event => notifications.push(event) });
+  try {
+    scheduler.run('session_task');
+    if (status === 'interrupted') scheduler.observe('session_task', { type: 'yeaft_aborted', all: true });
+    await scheduler.tick();
+    expect(read().task.lastRun.status).toBe('running');
+    finishDispatch({ ok: false, code, error: 'Ingress did not run' });
+    await Promise.resolve();
+    await scheduler.tick();
+    expect(read().task.lastRun.status).toBe(status);
+    expect(notifications).toEqual([expect.objectContaining({ status })]);
+    if (status === 'interrupted') expect(read().task.lastRun).not.toHaveProperty('error');
+    else expect(read().task.lastRun.error).toBe('Ingress did not run');
+  } finally { scheduler.stop(); }
+});
+
 it('uses fresh config revisions so stale tabs cannot undo pauses or overwrite trigger edits', async () => {
   setup(); seed();
   const { ScheduledTaskScheduler } = await schedulerModule();

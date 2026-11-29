@@ -227,7 +227,7 @@ export function createVpStatusBroker({ send, now = Date.now } = {}) {
     return true;
   }
 
-  function broadcastSnapshot({ sessionId } = {}) {
+  function broadcastSnapshot({ sessionId, requestId, requestClientId } = {}) {
     const queryProgress = [...threads.values()]
       .filter(row => row.queryProgress && (sessionId == null || row.sessionId === sessionId))
       .map(row => row.queryProgress);
@@ -236,7 +236,7 @@ export function createVpStatusBroker({ send, now = Date.now } = {}) {
       sessionId: sessionId === undefined ? null : sessionId,
       statuses: snapshot(sessionId),
       ...(queryProgress.length ? { queryProgress } : {}),
-    });
+    }, requestClientId || requestId ? { requestClientId, requestId } : undefined);
   }
 
   function forget({ sessionId, vpId, threadId } = {}) {

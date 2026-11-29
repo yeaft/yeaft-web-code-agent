@@ -359,7 +359,7 @@ export function __testSetThreadClassifier(fn) {
   threadClassifier = typeof fn === 'function' ? fn : defaultClassifyThread;
 }
 
-function scheduleYeaftLoadHistoryMetadataReplay(sessionId) {
+function scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestClientId }) {
   const replaySession = session;
   const replayConversationId = yeaftConversationId;
   setTimeout(async () => {
@@ -408,10 +408,10 @@ function scheduleYeaftLoadHistoryMetadataReplay(sessionId) {
         yeaftDir: ctx.CONFIG?.yeaftDir || null,
         tasks: replaySession.taskManager ? replaySession.taskManager.listActiveTasks() : [],
       }, { sessionId });
-      if (sessionId) { replayPendingUserPrompts(sessionId); publishSessionTurns(sessionId); }
+      if (sessionId) { replayPendingUserPrompts(sessionId); publishSessionTurns(sessionId, { requestId, requestClientId }); }
       sendSessionSnapshotBroadcast();
       try {
-        getVpStatusBroker().broadcastSnapshot();
+        getVpStatusBroker().broadcastSnapshot({ requestId, requestClientId });
       } catch (err) {
         console.warn('[Yeaft] vp-status snapshot broadcast (replay) failed:', err?.message || err);
       }
@@ -555,7 +555,7 @@ let vpStatusBroker = null;
 function getVpStatusBroker() {
   if (!vpStatusBroker) {
     vpStatusBroker = createVpStatusBroker({
-      send: (event) => {
+      send: (event, request) => {
         // The broker emits both `vp_status_changed` and
         // `vp_status_snapshot`. Both ride the standard sendSessionEvent
         // envelope so the frontend's existing yeaft_output dispatcher
@@ -574,7 +574,7 @@ function getVpStatusBroker() {
           event = { ...event, threads: event.threads.map(thread => ({ ...thread,
             userTurnId: executionUserTurnId(event.sessionId, thread.turnId, event.vpId, thread.threadId) || undefined })) };
         }
-        sendSessionEvent(event, env);
+        sendSessionEvent(event, { ...env, ...request });
       },
     });
   }
@@ -3268,7 +3268,7 @@ function resolveGroupDefaultVpId(sessionId) {
   }
 }
 
-function sendSessionOutputFrame(data, { sessionId, chatId, vpId, turnId, threadId, perfTraceId, userTurnId } = {}) {
+function sendSessionOutputFrame(data, { sessionId, chatId, vpId, turnId, threadId, perfTraceId, userTurnId, requestClientId } = {}) {
   userTurnId ||= executionUserTurnId(sessionId, turnId, vpId, threadId);
   if (turnId && data?.type === 'assistant' && Array.isArray(data.message?.content)) {
     const text = data.message.content.filter(block => block?.type === 'text' && typeof block.text === 'string')
@@ -3286,6 +3286,7 @@ function sendSessionOutputFrame(data, { sessionId, chatId, vpId, turnId, threadI
   sendToServer({
     type: 'yeaft_output',
     conversationId: yeaftConversationId,
+    ...(requestClientId ? { _requestClientId: requestClientId } : {}),
     ...(perfTraceId ? { perfTraceId } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(chatId ? { chatId } : {}),
@@ -5881,14 +5882,28 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
   const sessionId = (typeof msg.sessionId === 'string' && msg.sessionId.trim())
     ? msg.sessionId.trim()
     : 'grp_default';
-  // Auto-route failures go to its submitting composer, not the target's active
-  // turn. Keep legacy session output for ordinary sends and scheduled tasks.
+  // Auto Route owns its receipt; internal scheduler dispatch is not a Web send.
   const reject = (code, error, { inlineError = false, clientMessageId = msg.id || null } = {}) => {
-    if (reportToSession) {
-      sendSessionOutputFrame(inlineError
-        ? { type: 'error', code, message: error, clientMessageId }
-        : { type: 'assistant', message: { content: [{ type: 'text', text: `⚠️ ${error}` }] } }, { sessionId });
-      sendSessionOutputFrame({ type: 'result', result_text: '', ...(inlineError ? { is_error: true } : {}) }, { sessionId });
+    if (reportToSession && !msg[SCHEDULED_TASK_DISPATCH_GUARD]) {
+      if (clientMessageId) {
+        const requestClientId = ctx.serverCapabilities?.has('session_send_error_relay') ? msg._requestClientId : null;
+        // Bypass execution accounting: rejecting an input must not fail the
+        // scheduler's current run or produce a terminal frame for a VP turn.
+        sendToServer({ type: 'yeaft_output', conversationId: yeaftConversationId, sessionId,
+          ...(requestClientId ? { _requestClientId: requestClientId } : {}),
+          data: { type: 'error', code, message: error, clientMessageId } });
+        if (!requestClientId) {
+          // Older Web ignores the nested rejection. Its result cleanup must
+          // be scoped to the optimistic message, never another live execution.
+          sendToServer({ type: 'yeaft_output', conversationId: yeaftConversationId, sessionId,
+            turnId: `send-rejected:${clientMessageId}`, data: { type: 'result', result_text: `⚠️ ${error}`, is_error: true, clientMessageId } });
+        }
+      } else {
+        sendSessionOutputFrame(inlineError
+          ? { type: 'error', code, message: error }
+          : { type: 'assistant', message: { content: [{ type: 'text', text: `⚠️ ${error}` }] } }, { sessionId });
+        sendSessionOutputFrame({ type: 'result', result_text: '', ...(inlineError ? { is_error: true } : {}) }, { sessionId });
+      }
     }
     return { ok: false, code, error };
   };
@@ -6011,8 +6026,8 @@ async function dispatchAcceptedSessionSend({
 }) {
   const ensureSessionStart = perfNowMs();
   await ensureSessionLoaded({ sessionMeta: sessionMetaForRuntime, perfTraceId });
-  const cancelled = { ok: false, code: 'delivery_cancelled', error: 'Session message was cancelled before delivery.' };
-  if (ingress.cancelled) return cancelled;
+  const rejectCancelled = () => reject('delivery_cancelled', 'Session message was cancelled before delivery.');
+  if (ingress.cancelled) return rejectCancelled();
   // Runtime boot may await I/O. Re-read the claim immediately before ingress
   // so edits, disable, archive or deletion during boot cannot execute stale work.
   msg[SCHEDULED_TASK_DISPATCH_GUARD]?.();
@@ -6132,7 +6147,7 @@ async function dispatchAcceptedSessionSend({
   try {
     return await withSessionRouting(sessionId, async () => {
       const messageId = ingress.messageId;
-      if (ingress.cancelled) return cancelled;
+      if (ingress.cancelled) return rejectCancelled();
       const ownerRoot = findExistingSessionYeaftDir(yeaftDir, sessionId);
       const { operations } = readSessionTurnDeletions(ownerRoot, sessionId);
       // A stale tab must not resurrect the same request by retransmitting its ID.
@@ -6142,7 +6157,7 @@ async function dispatchAcceptedSessionSend({
       if (quote?.id && sessionDeletionProjection(operations).references.has(quote.id)) quote = null;
       const routing = await classifySessionUserInput(sessionId, messageId, text, ingress, turnConfig,
         sceneId ? [] : (mentions.length ? mentions : coord.parseMentions(text)), sceneId);
-      if (!routing) return cancelled;
+      if (!routing) return rejectCancelled();
       const routeOutcomes = [];
       const report = coord.ingest({
         id: messageId,
@@ -6189,7 +6204,7 @@ async function dispatchAcceptedSessionSend({
       });
       const delivery = outcomes.includes('appended') ? 'appended' : outcomes.includes('queued') ? 'queued' : null;
       if (!delivery) {
-        if (ingress.cancelled) return cancelled;
+        if (ingress.cancelled) return rejectCancelled();
         return report.dispatched?.length || report.fallback
           ? reject('session_dispatch_failed', 'No running or queued turn accepted this message.')
           : reject('no_session_responder', 'No VP available to respond — check the group roster.');
@@ -6441,8 +6456,7 @@ export async function ensureSessionLoaded(opts = {}) {
     sendSessionSnapshotBroadcast();
     // vp-status: rebuild frontend status table from authoritative agent
     // memory. Sent unconditionally so reconnect/refresh paths get the same
-    // bootstrap as first-load (the broker dedup logic makes a redundant
-    // snapshot harmless).
+    // bootstrap as first-load.
     try {
       getVpStatusBroker().broadcastSnapshot();
     } catch (err) {
@@ -8735,7 +8749,7 @@ export async function handleYeaftLoadHistory(msg) {
   // never make the history response wait for bulky metadata snapshots. The
   // first visible chunk has already been sent above; defer metadata to the next
   // tick so the browser can paint messages before VP/session snapshots.
-  if (session) scheduleYeaftLoadHistoryMetadataReplay(sessionId);
+  if (session) scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestClientId });
 
   if (historyAlreadyReplayed) {
     traceDuration('history.handler_total', perfStart, { ok: true });
