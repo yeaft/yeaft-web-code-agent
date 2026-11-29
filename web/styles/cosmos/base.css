@@ -183,6 +183,10 @@
   right: calc(var(--c-panel-w) + 14px);
 }
 
+.cosmos-page.is-web-drawer-open .cosmos-corner-actions {
+  right: calc(var(--c-web-panel-w, 480px) + 18px);
+}
+
 .cosmos-page.is-drawer-resizing .cosmos-corner-actions {
   transition: none !important;
 }
@@ -250,6 +254,11 @@
 .cosmos-gravity-alert:hover {
   transform: translateY(-1px);
   border-color: rgba(255, 214, 134, 0.78);
+}
+
+/* Clear the Cosmic Web top HUD bar so gravity alerts never overlap domain filters */
+.cosmos-page.is-web-band .cosmos-gravity-alert {
+  top: calc(108px + env(safe-area-inset-top, 0px));
 }
 
 /* ── Deferred Galaxy & Horizon Minimal Corner Docks ── */
@@ -367,7 +376,7 @@
   left: 50%;
   bottom: 78px;
   transform: translateX(-50%);
-  z-index: 64;
+  z-index: 74;
   display: inline-flex;
   align-items: center;
   gap: 10px;
@@ -534,6 +543,9 @@
   .cosmos-page.is-drawer-open .cosmos-corner-actions {
     opacity: 0;
     pointer-events: none;
+  }
+  .cosmos-page.is-web-band .cosmos-gravity-alert {
+    top: calc(144px + env(safe-area-inset-top, 0px));
   }
   .cosmos-scale-gauge {
     left: calc(10px + env(safe-area-inset-left, 0px));

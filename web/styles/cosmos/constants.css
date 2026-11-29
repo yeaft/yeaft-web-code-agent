@@ -24,6 +24,15 @@
   right: calc(var(--c-panel-w) + 14px);
 }
 
+.cosmos-page.is-web-drawer-open .cosmos-constants-popover {
+  right: calc(var(--c-web-panel-w, 480px) + 18px);
+  max-width: min(326px, calc(100vw - var(--c-web-panel-w, 480px) - 34px));
+}
+
+.cosmos-page.is-drawer-resizing .cosmos-constants-popover {
+  transition: none !important;
+}
+
 .cosmos-const-head {
   display: flex;
   align-items: center;

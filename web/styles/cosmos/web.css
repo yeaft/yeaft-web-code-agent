@@ -237,6 +237,12 @@
   color: var(--cw-ink);
 }
 
+/* Elevate overlay stacking context when full-screen modals/lightbox are active so
+   corner actions & popovers stay behind modals while global toasts remain visible above. */
+.cw-overlay.is-modal-open {
+  z-index: 68;
+}
+
 /* ── Focus Rings (Keyboard Accessibility) ── */
 .cosmos-web-scope :is(button, a, input, select, [tabindex]):focus-visible {
   outline: 2px solid var(--cw-accent);
@@ -331,6 +337,10 @@
 .cw-overlay.is-drawer-collapsed .cw-hud-bar,
 .cw-overlay.is-compact .cw-hud-bar {
   right: 16px;
+}
+
+.cw-overlay.is-resizing .cw-hud-bar {
+  transition: none !important;
 }
 
 .cw-hud-pills {
@@ -2473,15 +2483,22 @@
 /* ============================================================================
  *  Mobile & 320px Narrow Responsive Layout
  * ============================================================================ */
-@media (max-width: 900px) {
+@media (max-width: 1120px) and (min-width: 769px) {
   .cw-hud-bar {
-    right: 16px;
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .cw-search-input {
+    width: 108px;
+  }
+  .cw-search-input:focus {
+    width: 148px;
   }
 }
 
 @media (max-width: 768px) {
   .cw-hud-bar {
-    top: calc(48px + env(safe-area-inset-top, 0px));
+    top: calc(52px + env(safe-area-inset-top, 0px));
     left: 8px;
     right: 8px;
     flex-direction: column;

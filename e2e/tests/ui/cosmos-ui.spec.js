@@ -1361,4 +1361,195 @@ test.describe('Yeaft Cosmos UI', () => {
 
     expect(errors).toEqual([]);
   });
+
+  test('keeps Cosmic Web news drawer clear of corner notification controls and transitions seamlessly to Milky Way via wheel zoom', async ({ page, serverUrl, mockAgent }) => {
+    test.setTimeout(90000);
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+
+    // Stub Cosmic Web endpoints deterministically so the news feed & drawer render immediately without network dependency
+    await page.route('**/api/cosmic-web/**', async (route) => {
+      const url = route.request().url();
+      const now = Date.now();
+      const payload = {
+        prefs: { onboarded: true, enabledDomains: ['ai', 'finance', 'engineering'], defaultPerspective: 'balanced' },
+        domains: [
+          { id: 'ai', labelZh: 'AI 与大模型', labelEn: 'AI & Models', colorToken: 'cyan', enabled: true, defaultEnabled: true, unreadCount: 12 },
+          { id: 'finance', labelZh: '财经与市场', labelEn: 'Finance', colorToken: 'gold', enabled: true, defaultEnabled: true, unreadCount: 8 },
+          { id: 'engineering', labelZh: '软件工程', labelEn: 'Engineering', colorToken: 'mint', enabled: true, defaultEnabled: true, unreadCount: 5 },
+        ],
+        stats: { totalClusters: 25, unreadCount: 25, watchHitCount: 2, bookmarkedCount: 1 },
+        items: [
+          { id: 'cw-1', domainId: 'ai', headline: 'Open-weights reasoning model ships with 2x throughput', summaryExcerpt: 'Benchmarks show sustained latency drops across multi-turn coding workloads.', colorToken: 'cyan', heatScore: 96, itemCount: 5, sourceNames: ['Hacker News', 'ArXiv'], publishedAt: now - 120000, unread: true, watchHit: true },
+          { id: 'cw-2', domainId: 'finance', headline: 'Global silicon capex rises sharply on datacenter expansion', summaryExcerpt: 'Major foundries raise annual guidance across advanced packaging lines.', colorToken: 'gold', heatScore: 84, itemCount: 3, sourceNames: ['Reuters'], publishedAt: now - 300000, unread: true, watchHit: false },
+        ],
+        total: 25,
+        hasMore: false,
+        graph: {
+          hubs: [
+            { id: 'hub:ai', domainId: 'ai', labelZh: 'AI 与大模型', labelEn: 'AI & Models', colorToken: 'cyan', count: 12 },
+            { id: 'hub:finance', domainId: 'finance', labelZh: '财经与市场', labelEn: 'Finance', colorToken: 'gold', count: 8 },
+          ],
+          nodes: [
+            { id: 'cluster:cw-1', clusterId: 'cw-1', domainId: 'ai', headline: 'Open-weights reasoning model ships with 2x throughput', colorToken: 'cyan', heatScore: 96, itemCount: 5, unread: true, watchHit: true },
+            { id: 'cluster:cw-2', clusterId: 'cw-2', domainId: 'finance', headline: 'Global silicon capex rises sharply on datacenter expansion', colorToken: 'gold', heatScore: 84, itemCount: 3, unread: true, watchHit: false },
+          ],
+          edges: [
+            { from: 'hub:ai', to: 'cluster:cw-1', kind: 'domain', weight: 0.9 },
+            { from: 'hub:finance', to: 'cluster:cw-2', kind: 'domain', weight: 0.8 },
+          ],
+        },
+      };
+      if (url.includes('/bootstrap') || url.includes('/feed') || url.includes('/graph')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(payload) });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+    });
+
+    const overlaps = (a, b, tol = 1) => (
+      a.x < b.x + b.width - tol
+      && a.x + a.width > b.x + tol
+      && a.y < b.y + b.height - tol
+      && a.y + a.height > b.y + tol
+    );
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(serverUrl);
+    await expect(page.locator('.cosmos-page')).toBeVisible({ timeout: 15000 });
+    await page.waitForFunction((agentId) => {
+      const chat = window.Pinia?.useChatStore?.();
+      return Boolean(chat && (chat.agents || []).some((a) => a.id === agentId && a.online === true));
+    }, mockAgent.agentId, { timeout: 15000 });
+
+    // Seed an unread signal so the top-right notification capsule has an active count badge
+    await page.evaluate((agentId) => {
+      const chat = window.Pinia.useChatStore();
+      const now = Date.now();
+      chat.sessionCatalog = [
+        { id: 'sess-cw-sig', agentId, title: 'Release check', runtimeProvider: 'yeaft', updatedAt: now },
+      ];
+      chat.yeaftUnreadSessionKeys = { [`${agentId}\u001fsess-cw-sig`]: true };
+      chat.yeaftSessionReplyPreviewByKey = {
+        [`yeaft:${agentId}:sess-cw-sig`]: { text: 'All integration suites are green and ready for tag.', at: now },
+      };
+    }, mockAgent.agentId);
+
+    // 1. Switch to Cosmic Web (10^24) via scale gauge and verify ZERO UI collisions
+    await page.locator('.cosmos-scale-tick').nth(0).click();
+    await expect(page.locator('.cw-overlay')).toBeVisible({ timeout: 6000 });
+    await expect(page.locator('.cw-drawer')).toBeVisible({ timeout: 6000 });
+    await expect(page.locator('.cosmos-page')).toHaveClass(/is-web-drawer-open/);
+    // Wait for corner-actions transition to settle cleanly beside the News drawer
+    await expect.poll(async () => {
+      const [cornerBox, drawerBox] = await Promise.all([
+        page.locator('.cosmos-corner-actions').boundingBox(),
+        page.locator('.cw-drawer').boundingBox(),
+      ]);
+      return cornerBox && drawerBox ? drawerBox.x - (cornerBox.x + cornerBox.width) : -999;
+    }, { timeout: 3000 }).toBeGreaterThanOrEqual(12);
+
+    const [cornerBox, drawerBox, hudBox, voyageBox] = await Promise.all([
+      page.locator('.cosmos-corner-actions').boundingBox(),
+      page.locator('.cw-drawer').boundingBox(),
+      page.locator('.cw-hud-bar').boundingBox(),
+      page.locator('.cosmos-voyage-bar').boundingBox(),
+    ]);
+    expect(overlaps(cornerBox, drawerBox)).toBe(false);
+    expect(overlaps(cornerBox, hudBox)).toBe(false);
+    expect(overlaps(cornerBox, voyageBox)).toBe(false);
+    expect(overlaps(hudBox, drawerBox)).toBe(false);
+
+    // 2. Opening Signal Stream popover docks cleanly left of the News drawer (zero overlap with drawer)
+    await page.locator('.cosmos-signal-trigger').click();
+    const signalPopover = page.locator('.cosmos-signal-popover.is-drawer-docked');
+    await expect(signalPopover).toBeVisible();
+    await expect.poll(async () => {
+      const [popBox, dwBox] = await Promise.all([
+        signalPopover.boundingBox(),
+        page.locator('.cw-drawer').boundingBox(),
+      ]);
+      return popBox && dwBox ? dwBox.x - (popBox.x + popBox.width) : -999;
+    }, { timeout: 3000 }).toBeGreaterThanOrEqual(12);
+    await page.keyboard.press('Escape');
+    await expect(signalPopover).toHaveCount(0);
+
+    // 3. Narrow desktop (900x768) keeps HUD bar, corner actions, voyage pill & news drawer completely collision-free
+    await page.setViewportSize({ width: 900, height: 768 });
+    await expect.poll(async () => {
+      const [cBox, dBox, hBox, vBox] = await Promise.all([
+        page.locator('.cosmos-corner-actions').boundingBox(),
+        page.locator('.cw-drawer').boundingBox(),
+        page.locator('.cw-hud-bar').boundingBox(),
+        page.locator('.cosmos-voyage-bar').boundingBox(),
+      ]);
+      return Boolean(
+        cBox && dBox && hBox && vBox
+        && !overlaps(cBox, dBox)
+        && !overlaps(cBox, hBox)
+        && !overlaps(cBox, vBox)
+        && !overlaps(hBox, dBox),
+      );
+    }, { timeout: 3000 }).toBe(true);
+
+    // 4. Mobile portrait (390x844) keeps corner actions, voyage bar, HUD bar & bottom-sheet news drawer collision-free
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('.cosmos-page')).not.toHaveClass(/is-web-drawer-open/);
+    await expect.poll(async () => {
+      const [cBox, hBox, vBox] = await Promise.all([
+        page.locator('.cosmos-corner-actions').boundingBox(),
+        page.locator('.cw-hud-bar').boundingBox(),
+        page.locator('.cosmos-voyage-bar').boundingBox(),
+      ]);
+      return Boolean(cBox && hBox && vBox && !overlaps(cBox, hBox) && !overlaps(cBox, vBox));
+    }, { timeout: 3000 }).toBe(true);
+
+    // 5. Restore 1440x900 & verify real wheel zoom IN through 4.5x automatically switches to Milky Way (10^21)
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(page.locator('.cosmos-page')).toHaveClass(/is-web-drawer-open/);
+    await page.mouse.move(420, 460);
+    let reachedGalaxyFromWeb = false;
+    for (let i = 0; i < 12; i++) {
+      await page.mouse.wheel(0, -120);
+      await page.waitForTimeout(35);
+      if (await page.locator('.creation-galaxy-overlay').isVisible()) {
+        reachedGalaxyFromWeb = true;
+        break;
+      }
+    }
+    expect(reachedGalaxyFromWeb).toBe(true);
+    await expect(page.locator('.creation-galaxy-overlay')).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('.cw-overlay')).toHaveCount(0);
+
+    // 6. Return to Solar System, focus Earth, then wheel zoom OUT past 0.8x -> unfocuses Earth & enters Milky Way (10^21)
+    await page.locator('.cosmos-scale-tick').nth(2).click();
+    const earthTag = page.locator('.cosmos-planet-node[data-planet-id="earth"] .cosmos-planet-tag');
+    await expect(earthTag).toBeVisible({ timeout: 8000 });
+    await page.waitForTimeout(350);
+    await earthTag.click();
+    await expect(page.locator('.cosmos-planet-focus-dock')).toBeVisible({ timeout: 4000 });
+
+    await page.mouse.move(320, 220);
+    for (let i = 0; i < 10; i++) {
+      await page.mouse.wheel(0, 120);
+      await page.waitForTimeout(35);
+      if (await page.locator('.cosmos-planet-focus-dock').count() === 0) break;
+    }
+    await expect(page.locator('.cosmos-planet-focus-dock')).toHaveCount(0, { timeout: 4000 });
+    // After brief exit cooldown, continuing to scroll OUT smoothly enters Milky Way Galaxy (10^21)
+    await page.waitForTimeout(360);
+    let reachedGalaxyFromSolar = false;
+    for (let i = 0; i < 10; i++) {
+      await page.mouse.wheel(0, 120);
+      await page.waitForTimeout(35);
+      if (await page.locator('.creation-galaxy-overlay').isVisible()) {
+        reachedGalaxyFromSolar = true;
+        break;
+      }
+    }
+    expect(reachedGalaxyFromSolar).toBe(true);
+    await expect(page.locator('.creation-galaxy-overlay')).toBeVisible({ timeout: 5000 });
+
+    expect(errors).toEqual([]);
+  });
 });

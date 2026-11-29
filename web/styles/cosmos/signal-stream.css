@@ -664,6 +664,16 @@
 .cosmos-signal-popover.is-drawer-docked {
   right: calc(var(--c-panel-w) + 14px);
   max-width: min(332px, calc(100vw - var(--c-panel-w) - 28px));
+  transition: right 260ms var(--c-ease);
+}
+
+.cosmos-page.is-web-drawer-open .cosmos-signal-popover.is-drawer-docked {
+  right: calc(var(--c-web-panel-w, 480px) + 18px);
+  max-width: min(332px, calc(100vw - var(--c-web-panel-w, 480px) - 34px));
+}
+
+.cosmos-page.is-drawer-resizing .cosmos-signal-popover.is-drawer-docked {
+  transition: none !important;
 }
 
 .cosmos-signal-pop-head {
