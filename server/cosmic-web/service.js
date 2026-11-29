@@ -293,7 +293,11 @@ function listClusters(userId, prefs, now, id) {
     const headlineProven = !filteredOut && items.some(i => i.title === row.headline);
     const headline = headlineProven ? row.headline : (items[0]?.title || '');
     const provenExcerptItem = (!filteredOut && row.summary_excerpt)
-      ? items.find(i => i.summaryExcerpt === row.summary_excerpt)
+      ? items.reduce((best, it) => {
+        if (it.summaryExcerpt !== row.summary_excerpt) return best;
+        if (!best) return it;
+        return (it.excerptVersion ?? 0) > (best.excerptVersion ?? 0) ? it : best;
+      }, null)
       : null;
     const preferredExcerptItem = items.reduce((best, it) => {
       if (!it.summaryExcerpt) return best;

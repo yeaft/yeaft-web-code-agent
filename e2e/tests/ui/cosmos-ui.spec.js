@@ -1691,13 +1691,22 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect(domainMenu).toHaveCount(0);
 
     // 1c. Right drawer retract button slides panel into sleek right-edge expand tab;
-    // leaving drawer immediately gets DOM inert=true & immediate click on expand tab reopens cleanly
-    await page.locator('.cw-drawer-collapse-btn').click();
-    const leavingInertCheck = await page.evaluate(() => {
-      const leaving = document.querySelector('.cw-drawer');
-      return !leaving || leaving.inert === true;
+    // leaving drawer immediately gets DOM inert=true while STILL attached & immediate click on expand tab reopens cleanly
+    await page.evaluate(() => {
+      window.__cwLeavingInertObserved = null;
+      const drawer = document.querySelector('.cw-drawer');
+      if (!drawer) return;
+      const mo = new MutationObserver(() => {
+        if (drawer.inert === true && drawer.isConnected) {
+          window.__cwLeavingInertObserved = { attached: true, inert: true };
+          mo.disconnect();
+        }
+      });
+      mo.observe(drawer, { attributes: true, attributeFilter: ['inert'] });
     });
-    expect(leavingInertCheck).toBe(true);
+    await page.locator('.cw-drawer-collapse-btn').click();
+    const observedLeavingInert = await page.evaluate(() => window.__cwLeavingInertObserved);
+    expect(observedLeavingInert).toEqual({ attached: true, inert: true });
     const expandTab = page.locator('.cw-drawer-expand-tab');
     await expect(expandTab).toBeVisible();
     // Immediate click while drawer may still be leaving MUST hit expand tab cleanly

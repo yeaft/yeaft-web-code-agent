@@ -82,10 +82,20 @@ export function parseCosmicWebSearchQuery(raw) {
   };
 }
 
-function isHangulJamo(cp) {
-  return (cp >= 0x1100 && cp <= 0x11ff)
-    || (cp >= 0xa960 && cp <= 0xa97f)
-    || (cp >= 0xd7b0 && cp <= 0xd7ff);
+function isHangulL(cp) {
+  return cp >= 0x1100 && cp <= 0x1112;
+}
+
+function isHangulV(cp) {
+  return cp >= 0x1161 && cp <= 0x1175;
+}
+
+function isHangulT(cp) {
+  return cp >= 0x11a8 && cp <= 0x11c2;
+}
+
+function isHangulLV(cp) {
+  return cp >= 0xac00 && cp <= 0xd7a3 && ((cp - 0xac00) % 28 === 0);
 }
 
 function isCombiningMark(cp) {
@@ -95,9 +105,9 @@ function isCombiningMark(cp) {
 /**
  * Splits `text` into `{ text, hit }` segments using whole-string NFKC + lowercase
  * equivalence (matching server `lower()`), so full-width ASCII (`ＡＩ`),
- * Greek final sigma (`ΛΟΓΟΣ` -> `λογος`), composed/decomposed Hangul Jamo,
- * accents (`e\u0301` vs `é`), and ligatures highlight identically to server matches
- * while preserving the exact original escaped characters.
+ * Greek final sigma (`ΛΟΓΟΣ` -> `λογος`), composed/decomposed Hangul syllables
+ * (`가\u11A8`, `\u1100\u1161\u1102\u1161`), accents (`e\u0301` vs `é`), and ligatures
+ * highlight identically to server matches while preserving exact original characters.
  */
 export function splitNfkcHighlightSegments(text, normalizedTerms) {
   const str = String(text ?? '');
@@ -105,8 +115,9 @@ export function splitNfkcHighlightSegments(text, normalizedTerms) {
     return [{ text: str, hit: false }];
   }
 
-  // Step 1: Group NFKC-interacting sequences (base + combining marks, or contiguous
-  // Hangul Jamo syllables) so per-cluster NFKC concatenation matches whole-string NFKC.
+  // Step 1: Group exact canonical-composition syllables (UAX #15 Hangul L+V(+T),
+  // precomposed LV+T, and base + trailing combining marks) so each syllable has its
+  // own exact UTF-16 span and per-cluster NFKC concatenation equals whole-string NFKC.
   const nfkcParts = [];
   const nfkcOrigStarts = [];
   const nfkcOrigEnds = [];
@@ -115,18 +126,23 @@ export function splitNfkcHighlightSegments(text, normalizedTerms) {
     const start = idx;
     const cp = str.codePointAt(idx);
     idx += cp > 0xffff ? 2 : 1;
-    if (isHangulJamo(cp)) {
-      while (idx < str.length) {
-        const nextCp = str.codePointAt(idx);
-        if (!isHangulJamo(nextCp) && !isCombiningMark(nextCp)) break;
-        idx += nextCp > 0xffff ? 2 : 1;
+    if (isHangulL(cp) && idx < str.length) {
+      const nextCp = str.codePointAt(idx);
+      if (isHangulV(nextCp)) {
+        idx += 1;
+        if (idx < str.length && isHangulT(str.codePointAt(idx))) {
+          idx += 1;
+        }
       }
-    } else {
-      while (idx < str.length) {
-        const nextCp = str.codePointAt(idx);
-        if (!isCombiningMark(nextCp)) break;
-        idx += nextCp > 0xffff ? 2 : 1;
+    } else if (isHangulLV(cp) && idx < str.length) {
+      if (isHangulT(str.codePointAt(idx))) {
+        idx += 1;
       }
+    }
+    while (idx < str.length) {
+      const nextCp = str.codePointAt(idx);
+      if (!isCombiningMark(nextCp)) break;
+      idx += nextCp > 0xffff ? 2 : 1;
     }
     const cluster = str.slice(start, idx);
     const nfkc = cluster.normalize('NFKC');

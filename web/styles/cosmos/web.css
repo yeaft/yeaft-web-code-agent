@@ -883,6 +883,10 @@
   color: var(--cw-ink);
   background: var(--cw-hover);
 }
+.cw-zoom-graph-retry {
+  color: var(--cw-danger);
+  font-weight: 500;
+}
 
 /* ============================================================================
  *  Right-Edge Re-Expand Tab (Shown when News Drawer is Retracted)

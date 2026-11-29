@@ -3405,5 +3405,32 @@ describe('2.0 graph and AI contracts', () => {
     expect(postPrune).toHaveLength(1);
     expect(postPrune[0].headline).toBe('FreshActiveHeadlineOrion');
     expect(postPrune[0].summaryExcerpt).toBe('FreshActiveExcerptOrion');
+
+    // R3 Minor 2: when a newer legacy item shares identical excerpt text with an older surviving certified item,
+    // listClusters picks the highest verified excerptVersion (7) so Daily Briefing retains the safe excerpt.
+    const sameExcerpt = 'Identical clean excerpt across two sources';
+    db.upsertSource({ id: 'src-same-v7', ownerUserId: 'alice', domainId: 'mix-priv', name: 'CertSrc', url: 'https://private.example/same-v7.xml', kind: 'rss' });
+    db.upsertSource({ id: 'src-same-v0', ownerUserId: 'alice', domainId: 'mix-priv', name: 'LegacySrc', url: 'https://private.example/same-v0.xml', kind: 'rss' });
+    db.upsertCluster({
+      id: 'c-same-excerpt',
+      ownerUserId: 'alice',
+      headline: 'Identical Excerpt Story',
+      summaryExcerpt: sameExcerpt,
+      keywords: extractTokens('Identical Excerpt Story'),
+      publishedAt: NOW - 10_000,
+      excerptVersion: db.PRIVATE_EXCERPT_VERSION,
+    });
+    db.insertItem({
+      id: 'it-same-v7', ownerUserId: 'alice', clusterId: 'c-same-excerpt', domainId: 'mix-priv', sourceId: 'src-same-v7',
+      url: 'https://private.example/same/v7', title: 'Identical Excerpt Story',
+      summaryExcerpt: sameExcerpt, publishedAt: NOW - 20_000, hasHotMetric: false, excerptVersion: db.PRIVATE_EXCERPT_VERSION,
+    });
+    db.insertItem({
+      id: 'it-same-v0', ownerUserId: 'alice', clusterId: 'c-same-excerpt', domainId: 'mix-priv', sourceId: 'src-same-v0',
+      url: 'https://private.example/same/v0', title: 'Identical Excerpt Story',
+      summaryExcerpt: sameExcerpt, publishedAt: NOW - 10_000, hasHotMetric: false, excerptVersion: 0,
+    });
+    await dailySvc.dailyBriefing('alice', 'user', { force: true });
+    expect(JSON.stringify(dailyCaptured.at(-1)?.payload || {})).toContain(sameExcerpt);
   });
 });

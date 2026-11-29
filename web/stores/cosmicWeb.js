@@ -47,6 +47,8 @@ let storeGeneration = 0;
 let pulseSeq = 0;
 let bandSessionSeq = 0;
 let graphMutationEpoch = 0;
+let graphRequestStartedSeq = 0;
+let pendingMutationSeq = 0;
 let readerSessionToken = 0;
 let deferredBriefSeq = 0;
 let deferredFollowUpSeq = 0;
@@ -58,6 +60,47 @@ let autoBriefTimer = null;
 const channelControllers = new Map();
 const channelSeq = new Map();
 const mutationControllers = new Set();
+const pendingClusterMutations = new Map();
+
+function applyPendingMutationsToGraph(graph, scopeKey) {
+  if (!graph || !Array.isArray(graph.nodes) || !pendingClusterMutations.size) return graph;
+  const mergedByCluster = new Map();
+  for (const entry of pendingClusterMutations.values()) {
+    const prev = mergedByCluster.get(entry.clusterId) || {};
+    mergedByCluster.set(entry.clusterId, { ...prev, ...entry });
+  }
+  const isUnreadScope = typeof scopeKey === 'string' && scopeKey.startsWith('unread::');
+  const isBookmarkedScope = typeof scopeKey === 'string' && scopeKey.startsWith('bookmarked::');
+  const removedNodeIds = new Set();
+  const nextNodes = [];
+  for (const n of graph.nodes) {
+    if (!n) continue;
+    const cid = n.clusterId || (typeof n.id === 'string' && n.id.startsWith('cluster:') ? n.id.slice(8) : n.id);
+    const mut = mergedByCluster.get(cid);
+    if (!mut) {
+      nextNodes.push(n);
+      continue;
+    }
+    if (mut.muted === true || (isUnreadScope && mut.unread === false) || (isBookmarkedScope && mut.bookmarked === false)) {
+      removedNodeIds.add(n.id || `cluster:${cid}`);
+      continue;
+    }
+    nextNodes.push({
+      ...n,
+      ...(mut.unread !== undefined ? { unread: mut.unread } : {}),
+      ...(mut.bookmarked !== undefined ? { bookmarked: mut.bookmarked } : {}),
+    });
+  }
+  if (!removedNodeIds.size) {
+    return { ...graph, nodes: nextNodes };
+  }
+  const nextEdges = Array.isArray(graph.edges)
+    ? graph.edges.filter(
+      (e) => e && !removedNodeIds.has(e.source) && !removedNodeIds.has(e.target) && !removedNodeIds.has(e.from) && !removedNodeIds.has(e.to),
+    )
+    : [];
+  return { ...graph, nodes: nextNodes, edges: nextEdges };
+}
 
 function clearAutoBriefTimer() {
   if (autoBriefTimer !== null) {
@@ -363,9 +406,12 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
 
     hoveredNodeMeta(state) {
       if (!state.hoveredClusterId) return null;
-      const fromFeed = state.feedItems.find((i) => i && i.id === state.hoveredClusterId);
-      if (fromFeed) return fromFeed;
-      const fromGraph = state.graph?.nodes?.find(
+      if (!this.isFeedScopeStale) {
+        const fromFeed = state.feedItems.find((i) => i && i.id === state.hoveredClusterId);
+        if (fromFeed) return fromFeed;
+      }
+      const vis = this.visibleGraph;
+      const fromGraph = vis?.nodes?.find(
         (n) => n && (n.clusterId === state.hoveredClusterId || n.id === state.hoveredClusterId),
       );
       return fromGraph || null;
@@ -404,7 +450,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         invalidateChannel('graph');
         this.graphLoading = false;
       }
-      this.graph = graph;
+      this.graph = applyPendingMutationsToGraph(graph, scopeKey);
       this.graphError = null;
       this.appliedGraphScopeKey = scopeKey;
       this.graphStaleOnReentry = false;
@@ -495,7 +541,14 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       const expectedScopeKey = this.currentFeedScopeKey;
       const capturedBandSeq = bandSessionSeq;
       this.feedLoading = true;
-      if (reset) this.error = null;
+      if (reset) {
+        this.error = null;
+        if (this.appliedFeedScopeKey !== null && this.appliedFeedScopeKey !== expectedScopeKey) {
+          this.hoveredClusterId = null;
+          this.cursorClusterId = null;
+          if (!this.readerOpen) this.selectedClusterId = null;
+        }
+      }
 
       const offset = reset ? 0 : this.feedItems.length;
       const params = new URLSearchParams();
@@ -573,6 +626,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
 
     async fetchGraph() {
       const { controller, seq, gen } = nextChannelRequest('graph');
+      graphRequestStartedSeq += 1;
       const expectedScopeKey = this.currentGraphScopeKey;
       const capturedBandSeq = bandSessionSeq;
       const startEpoch = graphMutationEpoch;
@@ -1440,14 +1494,17 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
     async toggleBookmark(clusterId) {
       if (!clusterId) return;
       const { controller, gen, release } = createMutationRequest();
+      const mutId = ++pendingMutationSeq;
+      const graphSeqAtStart = graphRequestStartedSeq;
       const existing = this.feedItems.find((it) => it && it.id === clusterId)
         || (this.activeClusterDetail?.id === clusterId ? this.activeClusterDetail : null);
       const prev = Boolean(existing?.isBookmarked ?? existing?.bookmarked);
       const nextVal = !prev;
-      const affectsScopedGraph = this.activeDomain === 'bookmarked' && Boolean(this.currentGraphScopeKey);
+      pendingClusterMutations.set(mutId, { clusterId, bookmarked: nextVal });
+      const affectsScopedGraphAtStart = this.activeDomain === 'bookmarked' && Boolean(this.currentGraphScopeKey);
       let supersededPendingGraph = false;
       let removedFromScopedGraph = false;
-      if (affectsScopedGraph) {
+      if (affectsScopedGraphAtStart) {
         graphMutationEpoch += 1;
         supersededPendingGraph = this.graphLoading;
         if (supersededPendingGraph) {
@@ -1467,18 +1524,29 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           signal: controller.signal,
         });
         if (gen !== storeGeneration) return;
-        if (affectsScopedGraph && (supersededPendingGraph || nextVal || this.isGraphScopeStale)) {
+        pendingClusterMutations.delete(mutId);
+        const affectsNow = this.activeDomain === 'bookmarked' && Boolean(this.currentGraphScopeKey);
+        const concurrentGraphStarted = graphRequestStartedSeq !== graphSeqAtStart;
+        if (affectsNow) {
+          graphMutationEpoch += 1;
+          if (!nextVal) this._removeClusterFromGraph(clusterId);
+          if (supersededPendingGraph || concurrentGraphStarted || nextVal || this.isGraphScopeStale) {
+            await this.fetchGraph();
+          }
+        } else if (supersededPendingGraph) {
           await this.fetchGraph();
         }
       } catch {
         if (gen !== storeGeneration) return;
+        pendingClusterMutations.delete(mutId);
         // Revert on failure
         this._patchClusterLocal(clusterId, { isBookmarked: prev, bookmarked: prev });
         this.stats.bookmarkedCount = Math.max(0, Number(this.stats.bookmarkedCount || 0) + (prev ? 1 : -1));
-        if (removedFromScopedGraph || supersededPendingGraph) {
+        if (removedFromScopedGraph || supersededPendingGraph || graphRequestStartedSeq !== graphSeqAtStart) {
           void this.fetchGraph();
         }
       } finally {
+        pendingClusterMutations.delete(mutId);
         release();
       }
     },
@@ -1490,10 +1558,13 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       const wasRead = Boolean(existing?.isRead ?? (existing?.unread === false));
       if (wasRead === Boolean(read)) return;
       const { controller, gen, release } = createMutationRequest();
-      const affectsScopedGraph = this.activeDomain === 'unread' && Boolean(this.currentGraphScopeKey);
+      const mutId = ++pendingMutationSeq;
+      const graphSeqAtStart = graphRequestStartedSeq;
+      pendingClusterMutations.set(mutId, { clusterId, unread: !read });
+      const affectsScopedGraphAtStart = this.activeDomain === 'unread' && Boolean(this.currentGraphScopeKey);
       let supersededPendingGraph = false;
       let removedFromScopedGraph = false;
-      if (affectsScopedGraph) {
+      if (affectsScopedGraphAtStart) {
         graphMutationEpoch += 1;
         supersededPendingGraph = this.graphLoading;
         if (supersededPendingGraph) {
@@ -1513,18 +1584,29 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           signal: controller.signal,
         });
         if (gen !== storeGeneration) return;
-        if (affectsScopedGraph && (supersededPendingGraph || !read || this.isGraphScopeStale)) {
+        pendingClusterMutations.delete(mutId);
+        const affectsNow = this.activeDomain === 'unread' && Boolean(this.currentGraphScopeKey);
+        const concurrentGraphStarted = graphRequestStartedSeq !== graphSeqAtStart;
+        if (affectsNow) {
+          graphMutationEpoch += 1;
+          if (read) this._removeClusterFromGraph(clusterId);
+          if (supersededPendingGraph || concurrentGraphStarted || !read || this.isGraphScopeStale) {
+            await this.fetchGraph();
+          }
+        } else if (supersededPendingGraph) {
           await this.fetchGraph();
         }
       } catch {
         if (gen !== storeGeneration) return;
+        pendingClusterMutations.delete(mutId);
         // Revert on failure
         this._patchClusterLocal(clusterId, { isRead: wasRead, unread: !wasRead });
         this.stats.unreadCount = Math.max(0, Number(this.stats.unreadCount || 0) + (wasRead ? -1 : 1));
-        if (removedFromScopedGraph || supersededPendingGraph) {
+        if (removedFromScopedGraph || supersededPendingGraph || graphRequestStartedSeq !== graphSeqAtStart) {
           void this.fetchGraph();
         }
       } finally {
+        pendingClusterMutations.delete(mutId);
         release();
       }
     },
@@ -1532,7 +1614,10 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
     async muteCluster(clusterId) {
       if (!clusterId) return;
       const { controller, gen, release } = createMutationRequest();
+      const mutId = ++pendingMutationSeq;
+      const graphSeqAtStart = graphRequestStartedSeq;
       const prevItems = this.feedItems.slice();
+      pendingClusterMutations.set(mutId, { clusterId, muted: true });
       graphMutationEpoch += 1;
       const supersededPendingGraph = this.graphLoading;
       if (supersededPendingGraph) {
@@ -1555,16 +1640,21 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           signal: controller.signal,
         });
         if (gen !== storeGeneration) return;
-        if (supersededPendingGraph || this.isGraphScopeStale) {
+        pendingClusterMutations.delete(mutId);
+        graphMutationEpoch += 1;
+        this._removeClusterFromGraph(clusterId);
+        if (supersededPendingGraph || graphRequestStartedSeq !== graphSeqAtStart || this.isGraphScopeStale) {
           await this.fetchGraph();
         }
       } catch {
         if (gen !== storeGeneration) return;
+        pendingClusterMutations.delete(mutId);
         this.feedItems = prevItems;
-        if (removedFromGraph || supersededPendingGraph) {
+        if (removedFromGraph || supersededPendingGraph || graphRequestStartedSeq !== graphSeqAtStart) {
           void this.fetchGraph();
         }
       } finally {
+        pendingClusterMutations.delete(mutId);
         release();
       }
     },
@@ -1794,6 +1884,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       activeReaderReconcile = null;
       abortAllChannels();
       channelSeq.clear();
+      pendingClusterMutations.clear();
       this.$reset();
     },
   },

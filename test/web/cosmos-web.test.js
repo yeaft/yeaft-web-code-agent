@@ -2441,14 +2441,15 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(webStore.lastPulseEvent?.seq).toBeGreaterThan(pulseSeqBeforeAll);
     expect(webStore.lastPulseEvent?.clusterId).toBe('s-ai');
 
-    // NFKC + whole-string case-folding highlight parity (full-width ASCII, combining accent, Greek final sigma, Hangul Jamo)
+    // NFKC + whole-string case-folding highlight parity (full-width ASCII, combining accent, Greek final sigma,
+    // mixed composed/decomposed Hangul `가\u11A8 ﬃ Z` and single syllable inside multi-syllable Jamo `\u1100\u1161\u1102\u1161`)
     webStore.feedItems = [
-      { id: 's-nfkc', domainId: 'ai', headline: '新一代 ＡＩ 與 cafe\u0301 ΛΟΓΟΣ \u1100\u1161나다', summaryExcerpt: 'ＡＩ 模型评测', colorToken: 'cyan', heatScore: 90, unread: true },
+      { id: 's-nfkc', domainId: 'ai', headline: '新一代 ＡＩ 與 cafe\u0301 ΛΟΓΟΣ 가\u11a8 ﬃ \u1100\u1161\u1102\u1161', summaryExcerpt: 'ＡＩ 模型评测', colorToken: 'cyan', heatScore: 90, unread: true },
     ];
-    webStore.searchQuery = 'ai café ος 가나';
+    webStore.searchQuery = 'ai café ος 각 가';
     webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
     await flushPromises();
-    expect(wrapper.findAll('.cw-card-headline mark.cw-search-hl').map((m) => m.text())).toEqual(['ＡＩ', 'cafe\u0301', 'ΟΣ', '\u1100\u1161나']);
+    expect(wrapper.findAll('.cw-card-headline mark.cw-search-hl').map((m) => m.text())).toEqual(['ＡＩ', 'cafe\u0301', 'ΟΣ', '가\u11a8', '\u1100\u1161']);
 
     // Invalid syntax query (empty quotes) shows inline validation error & disables Mark all read (Major #1/#4)
     await searchInput.setValue('"   "');
@@ -2781,6 +2782,152 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     await flushPromises();
     expect(postMutationGraphCalls).toBe(1);
     expect(webStore.visibleGraph.nodes).toEqual([]);
+
+    // R3 Major #1 + Minor #1: Preexisting cursor/selected/hovered from search A MUST NOT let Enter reopen A,
+    // S toggle bookmark on A, or hover tooltip display A when search B is stale OR when B succeeds with different items!
+    let patchStateCalls = 0;
+    let resolveDeferredPatch = null;
+    let clearGraphShouldFail = true;
+    const prevFetchR3 = globalThis.fetch;
+    const r3FetchWrapper = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        patchStateCalls += 1;
+        return new Promise((resolve) => {
+          resolveDeferredPatch = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ ok: true }),
+          });
+        });
+      }
+      if (u === '/api/cosmic-web/graph') {
+        if (clearGraphShouldFail) {
+          clearGraphShouldFail = false;
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ error: 'Unfiltered graph failed' }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:base-1', clusterId: 'base-1', domainId: 'ai', unread: true }],
+            edges: [],
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    globalThis.fetch = r3FetchWrapper;
+
+    webStore.activeDomain = 'all';
+    webStore.searchQuery = 'queryA';
+    webStore.feedItems = [{ id: 'story-a', domainId: 'ai', headline: 'Story A', unread: true, bookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.cursorClusterId = 'story-a';
+    webStore.selectedClusterId = 'story-a';
+    webStore.hoveredClusterId = 'story-a';
+    await flushPromises();
+    expect(webStore.hoveredNodeMeta?.id).toBe('story-a');
+
+    // Switch to pending/stale search B -> hover tooltip, Enter, and S must ALL be blocked!
+    webStore.searchQuery = 'queryB';
+    await flushPromises();
+    expect(webStore.isFeedScopeStale).toBe(true);
+    expect(webStore.hoveredNodeMeta).toBeNull();
+    const patchesBeforeKey = patchStateCalls;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(webStore.readerOpen).toBe(false);
+    expect(patchStateCalls).toBe(patchesBeforeKey);
+
+    // Even after search B applies with different item 'story-b', retained 'story-a' IDs cannot win Enter/S!
+    webStore.feedItems = [{ id: 'story-b', domainId: 'ai', headline: 'Story B', unread: true, bookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    await flushPromises();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(webStore.readerOpen).toBe(false);
+    expect(patchStateCalls).toBe(patchesBeforeKey);
+
+    // R3 Major #2: Deferred PATCH while an external fetchGraph runs mid-PATCH -> pending-mutation overlay
+    // prevents node resurrection during PATCH AND reconciles cleanly once PATCH resolves!
+    webStore.activeDomain = 'unread';
+    webStore.searchQuery = 'slow';
+    webStore.feedItems = [{ id: 'slow-1', domainId: 'ai', headline: 'Slow result', unread: true, isRead: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true }], edges: [] };
+    webStore.appliedGraphScopeKey = webStore.currentGraphScopeKey;
+    webStore.graphError = null;
+    await flushPromises();
+
+    // Start deferred markRead PATCH
+    const markP = webStore.markRead('slow-1', true);
+    await flushPromises();
+    expect(resolveDeferredPatch).toBeTypeOf('function');
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+
+    // Simulate an external update fetching graph BEFORE PATCH commits on server (server still returns slow-1 as unread)
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      if (String(url).startsWith('/api/cosmic-web/graph')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: resolveDeferredPatch
+              ? [{ id: 'cluster:slow-1', clusterId: 'slow-1', domainId: 'ai', unread: true }]
+              : [],
+            edges: [],
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    await webStore.fetchGraph();
+    // Overlay keeps slow-1 stripped even though server snapshot still contained it!
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+    // Commit PATCH -> reconciles with post-PATCH server graph (empty)
+    const finishPatch = resolveDeferredPatch;
+    resolveDeferredPatch = null;
+    finishPatch();
+    await markP;
+    await flushPromises();
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+
+    // R3 Major #3: Failed unfiltered /graph after clearing search still shows retry control even with empty activeSearchQuery
+    globalThis.fetch = r3FetchWrapper;
+    webStore.activeDomain = 'all';
+    await webStore.setSearchQuery('');
+    await flushPromises();
+    expect(webStore.searchQuery).toBe('');
+    expect(webStore.graphError).toContain('Unfiltered graph failed');
+    expect(webStore.visibleGraph.nodes).toEqual([]);
+    expect(staleWrapper.find('.cw-graph-retry-btn').exists()).toBe(true);
+    expect(staleWrapper.find('.cw-zoom-graph-retry').exists()).toBe(true);
+    await staleWrapper.find('.cw-graph-retry-btn').trigger('click');
+    await flushPromises();
+    expect(webStore.graphError).toBeNull();
+    expect(webStore.visibleGraph.nodes.map((n) => n.clusterId)).toEqual(['base-1']);
+
+    // R3 Minor #4: onDrawerBeforeEnter preserves lightboxMedia inertness
+    webStore.lightboxMedia = { proxyUrl: '/api/cosmic-web/media-proxy?url=x&exp=9999999999&sig=ok', kind: 'image' };
+    const fakeDrawerEl = { inert: false, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; } };
+    staleWrapper.vm.onDrawerBeforeEnter(fakeDrawerEl);
+    expect(fakeDrawerEl.inert).toBe(true);
+    expect(fakeDrawerEl.attrs.inert).toBe('');
+    webStore.lightboxMedia = null;
 
     staleWrapper.unmount();
   });

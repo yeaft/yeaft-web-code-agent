@@ -563,6 +563,7 @@ export default {
       }
     },
     'webStore.feedQueryRev'() {
+      this.focusedFeedIdx = -1;
       this.$nextTick(() => {
         if (this.$refs.feedScrollRef) {
           this.$refs.feedScrollRef.scrollTop = 0;
@@ -932,8 +933,10 @@ export default {
     onDrawerBeforeEnter(el) {
       this.isDrawerLeaving = false;
       if (el) {
-        el.inert = false;
-        el.removeAttribute?.('inert');
+        const shouldBeInert = Boolean(this.webStore.lightboxMedia);
+        el.inert = shouldBeInert;
+        if (shouldBeInert) el.setAttribute?.('inert', '');
+        else el.removeAttribute?.('inert');
       }
     },
     onDrawerBeforeLeave(el) {
@@ -1316,6 +1319,14 @@ export default {
       ) return;
 
       const items = this.displayFeedItems;
+      const resolveFeedTargetId = () => {
+        if (this.feedScopeStale || !items.length) return null;
+        const allowedIds = new Set(items.map((it) => it && it.id).filter(Boolean));
+        for (const cand of [this.webStore.cursorClusterId, this.webStore.selectedClusterId, items[this.focusedFeedIdx]?.id]) {
+          if (cand && allowedIds.has(cand)) return cand;
+        }
+        return null;
+      };
       if (key === 'j' || key === 'J') {
         if (!items.length) return;
         e.preventDefault();
@@ -1340,16 +1351,15 @@ export default {
         }
       } else if (key === 'Enter') {
         if (e.target?.closest?.('button, a, input, select, textarea, [role="button"]')) return;
-        const targetId = this.webStore.cursorClusterId || this.webStore.selectedClusterId || items[this.focusedFeedIdx]?.id;
+        const targetId = resolveFeedTargetId();
         if (targetId && !this.webStore.readerOpen) {
           e.preventDefault();
           this.webStore.openClusterReader(targetId, { expanded: false });
         }
       } else if (key === 's' || key === 'S') {
-        const targetId = (this.webStore.readerOpen ? this.webStore.readerClusterId : null)
-          || this.webStore.cursorClusterId
-          || this.webStore.selectedClusterId
-          || items[this.focusedFeedIdx]?.id;
+        const targetId = (this.webStore.readerOpen && this.webStore.readerClusterId)
+          ? this.webStore.readerClusterId
+          : resolveFeedTargetId();
         if (targetId) {
           e.preventDefault();
           this.webStore.toggleBookmark(targetId);
@@ -1722,6 +1732,14 @@ export default {
           class="cw-zoom-reset"
           @click="$emit('web-zoom-reset')"
         >{{ $t('cosmos.web.zoom.reset') }}</button>
+        <template v-if="webStore.graphError && !webStore.graphLoading">
+          <span class="cw-zoom-sep" aria-hidden="true"></span>
+          <button
+            type="button"
+            class="cw-zoom-reset cw-zoom-graph-retry"
+            @click="webStore.retryCurrentScope()"
+          >{{ $t('cosmos.web.search.retryGraph') }}</button>
+        </template>
       </div>
 
       <!-- Right-Edge Re-Expand Tab when Drawer is Retracted -->
@@ -2290,6 +2308,18 @@ export default {
                 class="cw-text-btn"
                 @click="clearSearch"
               >{{ $t('cosmos.web.action.clear') }}</button>
+            </div>
+          </div>
+
+          <!-- Standalone Graph Sync Error Strip (when not searching, e.g. after clearing search) -->
+          <div v-else-if="webStore.graphError && !webStore.graphLoading" class="cw-search-context is-error" role="status" aria-live="polite">
+            <span class="cw-search-context-text">{{ $t('cosmos.web.search.graphSyncFailed') }}</span>
+            <div class="cw-search-context-actions">
+              <button
+                type="button"
+                class="cw-text-btn cw-search-scope-btn cw-graph-retry-btn"
+                @click="webStore.retryCurrentScope()"
+              >{{ $t('cosmos.web.search.retryGraph') }}</button>
             </div>
           </div>
 
