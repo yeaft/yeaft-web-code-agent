@@ -3,12 +3,14 @@
  * ============================================================================ */
 .cosmos-constants-popover {
   position: fixed;
-  top: 52px;
-  right: 16px;
+  top: calc(52px + env(safe-area-inset-top));
+  right: max(16px, env(safe-area-inset-right));
   z-index: 42;
   width: min(326px, calc(100vw - 28px));
-  max-height: calc(100vh - 76px);
+  max-height: calc(100vh - 76px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  max-height: calc(100dvh - 76px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 12px 13px 13px;
   border-radius: 15px;
   background: rgba(5, 10, 22, 0.90);
@@ -231,6 +233,12 @@
   text-align: left;
   cursor: pointer;
   transition: background 140ms ease, border-color 140ms ease;
+}
+
+.cosmos-cfg-settings {
+  min-height: 44px;
+  margin-bottom: 12px;
+  font-weight: 500;
 }
 
 .cosmos-cfg-item:hover {
