@@ -2674,4 +2674,152 @@ describe('Creation categories and document review workflow', () => {
       expect(await editDone).toMatchObject({ status: 'cancelled' });
     } finally { await bridge.close(); }
   });
+
+  it('safely copies a local reference folder into workspace sources/, enforces idempotency/limits, and rolls back cleanly', async () => {
+    const yeaftRoot = join(dir, 'yeaft-private');
+    const externalWorkspace = join(dir, 'external-workspace');
+    const externalRoot = join(dir, 'study-materials');
+    mkdirSync(yeaftRoot, { recursive: true });
+    mkdirSync(externalWorkspace, { recursive: true });
+    mkdirSync(join(externalRoot, 'chapters'), { recursive: true });
+    mkdirSync(join(externalRoot, '.git'), { recursive: true });
+    mkdirSync(join(externalRoot, 'node_modules', 'pkg'), { recursive: true });
+    writeFileSync(join(externalRoot, 'overview.md'), '# Overview\nCore notes');
+    writeFileSync(join(externalRoot, 'chapters', 'ch1.md'), '# Chapter 1');
+    writeFileSync(join(externalRoot, '.git', 'HEAD'), 'ref: refs/heads/main');
+    writeFileSync(join(externalRoot, 'node_modules', 'pkg', 'index.js'), 'export default 1;');
+    writeFileSync(join(externalRoot, '.DS_Store'), 'junk');
+    symlinkSync(join(externalRoot, 'overview.md'), join(externalRoot, 'linked.md'));
+
+    const service = createCreationService({ yeaftDir: yeaftRoot });
+    try {
+      const { creation } = service.request({
+        op: 'create_creation',
+        payload: { title: 'Study Workspace', rootDir: externalWorkspace, initializeFolder: true, autoPlan: false },
+      });
+
+      const res1 = service.request({
+        op: 'import_source_folder',
+        payload: { creationId: creation.id, sourceDir: externalRoot, importKey: 'attempt-1:dir:a' },
+      });
+      expect(res1.imported).toMatchObject({
+        folderName: 'study-materials',
+        destRelPath: 'sources/study-materials',
+        copiedFiles: 2,
+      });
+      expect(res1.imported.skippedFiles).toBeGreaterThanOrEqual(4);
+      expect(readFileSync(join(creation.rootDir, 'sources', 'study-materials', 'overview.md'), 'utf8')).toBe('# Overview\nCore notes');
+      expect(readFileSync(join(creation.rootDir, 'sources', 'study-materials', 'chapters', 'ch1.md'), 'utf8')).toBe('# Chapter 1');
+      expect(existsSync(join(creation.rootDir, 'sources', 'study-materials', '.git'))).toBe(false);
+      expect(existsSync(join(creation.rootDir, 'sources', 'study-materials', 'node_modules'))).toBe(false);
+      expect(existsSync(join(creation.rootDir, 'sources', 'study-materials', '.DS_Store'))).toBe(false);
+      expect(existsSync(join(creation.rootDir, 'sources', 'study-materials', 'linked.md'))).toBe(false);
+      // Original folder remains intact
+      expect(readFileSync(join(externalRoot, 'overview.md'), 'utf8')).toBe('# Overview\nCore notes');
+
+      // Replaying with the same importKey returns the cached result without duplicating
+      const replay = service.request({
+        op: 'import_source_folder',
+        payload: { creationId: creation.id, sourceDir: externalRoot, importKey: 'attempt-1:dir:a' },
+      });
+      expect(replay.imported).toEqual(res1.imported);
+      expect(existsSync(join(creation.rootDir, 'sources', 'study-materials-2'))).toBe(false);
+
+      // Second import with a different importKey auto-deduplicates to study-materials-2
+      const res2 = service.request({
+        op: 'import_source_folder',
+        payload: { creationId: creation.id, sourceDir: externalRoot, importKey: 'attempt-2:dir:a' },
+      });
+      expect(res2.imported).toMatchObject({
+        folderName: 'study-materials-2',
+        destRelPath: 'sources/study-materials-2',
+        copiedFiles: 2,
+      });
+
+      // Oversized folder (> 500 files) with importKey fails with LIMIT_EXCEEDED, rolls back cleanly, and retires pending receipt
+      const tooManyDir = join(dir, 'too-many-files');
+      mkdirSync(tooManyDir, { recursive: true });
+      for (let i = 0; i <= 500; i += 1) writeFileSync(join(tooManyDir, `f-${i}.txt`), 'x');
+      expect(() => service.request({
+        op: 'import_source_folder',
+        payload: { creationId: creation.id, sourceDir: tooManyDir, importKey: 'attempt-fail:dir:big' },
+      })).toThrow(/exceeds maximum file count/i);
+      const sourcesEntries = readdirSync(join(creation.rootDir, 'sources'));
+      expect(sourcesEntries.filter((n) => n.startsWith('.import-staging-') || n.startsWith('too-many-files'))).toEqual([]);
+      expect(service.store.one('SELECT data FROM creation_source_folder_imports WHERE creation_id=? AND import_key=?', creation.id, 'attempt-fail:dir:big')).toBeUndefined();
+
+      // Rejects stale expectedBindingRevision before touching the filesystem
+      expect(() => service.request({
+        op: 'import_source_folder',
+        payload: { creationId: creation.id, sourceDir: externalRoot, expectedBindingRevision: 'stale-rev' },
+      })).toThrow(/workspace binding changed/i);
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { mission: 'new', expectedBindingRevision: 'stale-rev' } },
+      })).toThrow(/workspace binding changed/i);
+
+      // When native sessions storage exists on disk, verifySessionExists uses native loadSessionMeta semantics:
+      // valid session.json and legacy group.json with matching workDir succeed; deleted, missing-roster,
+      // invalid-canonical-over-legacy, empty workDir, or mismatched workDir fail.
+      mkdirSync(join(yeaftRoot, 'sessions', 'live-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'live-session', 'session.json'), JSON.stringify({ id: 'live-session', roster: [], workDir: creation.rootDir }));
+      mkdirSync(join(yeaftRoot, 'sessions', 'legacy-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'legacy-session', 'group.json'), JSON.stringify({ id: 'legacy-session', roster: [], workDir: creation.rootDir }));
+      mkdirSync(join(yeaftRoot, 'sessions', 'empty-workdir-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'empty-workdir-session', 'session.json'), JSON.stringify({ id: 'empty-workdir-session', roster: [] }));
+      mkdirSync(join(yeaftRoot, 'sessions', 'wrong-workdir-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'wrong-workdir-session', 'session.json'), JSON.stringify({ id: 'wrong-workdir-session', roster: [], workDir: externalRoot }));
+      mkdirSync(join(yeaftRoot, 'sessions', 'corrupt-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'corrupt-session', 'session.json'), JSON.stringify({ id: 'corrupt-session' }));
+      mkdirSync(join(yeaftRoot, 'sessions', 'bad-canonical-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'bad-canonical-session', 'session.json'), '{broken');
+      writeFileSync(join(yeaftRoot, 'sessions', 'bad-canonical-session', 'group.json'), JSON.stringify({ id: 'bad-canonical-session', roster: [], workDir: creation.rootDir }));
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'deleted-session', verifySessionExists: true } },
+      })).toThrow(/no longer exists/i);
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'corrupt-session', verifySessionExists: true } },
+      })).toThrow(/no longer exists/i);
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'bad-canonical-session', verifySessionExists: true } },
+      })).toThrow(/no longer exists/i);
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'empty-workdir-session', verifySessionExists: true } },
+      })).toThrow(/working directory does not match/i);
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'wrong-workdir-session', verifySessionExists: true } },
+      })).toThrow(/working directory does not match/i);
+      const linked = service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'live-session', verifySessionExists: true } },
+      });
+      expect(linked.creation.sessionId).toBe('live-session');
+      const linkedLegacy = service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'legacy-session', verifySessionExists: true } },
+      });
+      expect(linkedLegacy.creation.sessionId).toBe('legacy-session');
+
+      // Reject private Agent storage, self, ancestor, already-inside-sources, non-existent, and file paths
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: yeaftRoot } }))
+        .toThrow(/private storage/i);
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: creation.rootDir } }))
+        .toThrow(/cannot be the workspace itself|ancestor/i);
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: dirname(creation.rootDir) } }))
+        .toThrow(/ancestor|private storage/i);
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: join(creation.rootDir, 'sources', 'study-materials') } }))
+        .toThrow(/already inside workspace sources/i);
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: join(dir, 'does-not-exist') } }))
+        .toThrow(/does not exist/i);
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: join(externalRoot, 'overview.md') } }))
+        .toThrow(/must be a directory/i);
+    } finally {
+      await service.close();
+    }
+  });
 });

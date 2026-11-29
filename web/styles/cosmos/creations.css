@@ -994,6 +994,37 @@
   color: var(--creation-glass-muted);
 }
 
+.creation-ignite-workdir-field {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+
+.creation-ignite-workdir-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.creation-ignite-workdir-input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  font-family: var(--font-mono, monospace);
+}
+
+.creation-ignite-workdir-input.is-inherited {
+  opacity: 0.78;
+}
+
+.creation-ignite-browse-btn {
+  padding: 0 8px;
+  height: 28px;
+  min-width: 28px;
+  flex-shrink: 0;
+}
+
 /* ── ModernSelect Glass Styling inside Galaxy Ignite Dock ── */
 .creation-glass-modern-select {
   min-width: 112px;

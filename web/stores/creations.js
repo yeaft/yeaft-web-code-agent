@@ -230,8 +230,24 @@ function defaultIgniteResume() {
   return {
     agentId: '', attemptKey: '', projectId: '', creationId: '', sessionId: '',
     projectSelection: '', newProjectName: '', sessionMode: 'new', existingSessionId: '',
-    baselineProjectIds: [], baselineSessionIds: [], projectAttempted: false, sessionAttempted: false,
+    baselineProjectIds: [], baselineSessionIds: [], importedSourceDirs: [], importedFolders: [],
+    rejectedSessionIds: [],
+    projectAttempted: false, sessionAttempted: false,
   };
+}
+
+function stableSourceDirKey(attemptKey, sourceDir) {
+  if (!attemptKey) return undefined;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  const str = String(sourceDir || '');
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+  const base = String(attemptKey).slice(0, 96);
+  return `${base}:dir:${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
 }
 
 function defaultIgniteDraft() {
@@ -240,8 +256,10 @@ function defaultIgniteDraft() {
     title: '',
     kind: 'book',
     category: '',
+    rootDir: '',
     prompt: '',
     pendingFiles: [],
+    pendingSourceDirs: [],
     celestial: null,
     submitting: false,
     attemptId: 0,
@@ -250,19 +268,43 @@ function defaultIgniteDraft() {
   };
 }
 
+function collapsePathSegments(segments, allowRootPop = false) {
+  const out = [];
+  for (const seg of segments) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+      else if (allowRootPop) out.push('..');
+      continue;
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
 export function normalizeWorkspacePath(raw) {
   const path = String(raw ?? '').trim();
   if (!path) return '';
   const unc = /^\\\\[^\\/]/.test(path) || /^\/\/[^\\/]/.test(path);
   const drive = /^[A-Za-z]:[\\/]/.test(path);
   const normalized = (unc || drive ? path.replace(/\\/g, '/') : path).replace(/\/+/g, '/');
-  if (unc) return `/${normalized.replace(/\/+$/, '')}`;
-  if (drive) {
-    const withLowerDrive = normalized[0].toLowerCase() + normalized.slice(1);
-    // Keep a bare drive root absolute (c:/, not c:).
-    return withLowerDrive.length === 3 ? withLowerDrive : withLowerDrive.replace(/\/+$/, '');
+  if (unc) {
+    const parts = normalized.replace(/^\/+/, '').split('/');
+    const host = parts.shift() || '';
+    const share = parts.shift() || '';
+    const tail = collapsePathSegments(parts);
+    return `//${[host, share, ...tail].filter(Boolean).join('/')}`;
   }
-  return normalized.replace(/\/+$/, '') || '/';
+  if (drive) {
+    const prefix = `${normalized[0].toLowerCase()}:/`;
+    const tail = collapsePathSegments(normalized.slice(3).split('/'));
+    return tail.length ? `${prefix}${tail.join('/')}` : prefix;
+  }
+  if (normalized.startsWith('/')) {
+    const tail = collapsePathSegments(normalized.slice(1).split('/'));
+    return tail.length ? `/${tail.join('/')}` : '/';
+  }
+  return collapsePathSegments(normalized.split('/'), true).join('/') || '.';
 }
 
 function folderImportKey(folderIdentity) {
@@ -902,7 +944,11 @@ export const useCreationsStore = defineStore('creations', {
       existingSessionId = null,
       rootDir = '',
       prompt = '',
+      promptBuilder = null,
       rawFiles = [],
+      sourceDirs = [],
+      importedSourceDirs = [],
+      importedFolders: initialImportedFolders = [],
       celestial = null,
       resumeProjectId = null,
       resumeCreationId = null,
@@ -910,6 +956,7 @@ export const useCreationsStore = defineStore('creations', {
       attemptKey = null,
       baselineProjectIds,
       baselineSessionIds,
+      rejectedSessionIds = [],
       createAttempted = false,
       projectAttempted = false,
       sessionAttempted = false,
@@ -921,7 +968,29 @@ export const useCreationsStore = defineStore('creations', {
       let targetSessionId = String(resumeSessionId || '').trim() || null;
       const trimmedProjectName = String(newProjectName || '').trim();
       const trimmedTitle = String(title || '').trim();
-      const trimmedRootDir = String(rootDir || '').trim();
+      let existingSessionObj = sessionMode === 'existing' && existingSessionId
+        ? (sessionsStore?.sessionById?.(existingSessionId, targetId) || null)
+        : null;
+      // When linking an existing Session that already has a workDir, inherit it as the single source of truth.
+      let inheritedSessionWorkDir = String(existingSessionObj?.workDir || '').trim();
+      let trimmedRootDir = inheritedSessionWorkDir || String(rootDir || '').trim();
+      const normalizedSourceDirs = Array.from(new Set(
+        (Array.isArray(sourceDirs) ? sourceDirs : [])
+          .map((d) => String(d || '').trim())
+          .filter(Boolean),
+      ));
+      const completedFolderMap = new Map();
+      if (Array.isArray(initialImportedFolders)) {
+        for (const rec of initialImportedFolders) {
+          if (rec?.sourceDir) completedFolderMap.set(rec.sourceDir, rec);
+        }
+      }
+      const completedSourceDirs = Array.from(new Set([
+        ...(Array.isArray(importedSourceDirs) ? importedSourceDirs : []),
+        ...completedFolderMap.keys(),
+      ]));
+      const confirmedImportedFolders = (bindingRev = null) => Array.from(completedFolderMap.values())
+        .filter((rec) => !bindingRev || (rec?.bindingRev && rec.bindingRev === bindingRev));
       const trimmedResumeId = String(resumeCreationId || '').trim();
       let created = null;
       let createRes = null;
@@ -949,19 +1018,29 @@ export const useCreationsStore = defineStore('creations', {
         if (gen !== storeGeneration) throw new Error('Creations store cleared');
       };
 
+      const excludedSessionIds = new Set(
+        Array.isArray(rejectedSessionIds) ? rejectedSessionIds.map(s => String(s || '').trim()).filter(Boolean) : [],
+      );
+      if (targetSessionId && excludedSessionIds.has(targetSessionId)) {
+        targetSessionId = null;
+      }
+      let clearSessionCheckpoint = false;
       const checkpointResume = () => {
         const resume = this.igniteDraft?.resume;
         if (gen !== storeGeneration || !attemptKey || resume?.attemptKey !== attemptKey || resume.agentId !== targetId) return;
         Object.assign(resume, {
           projectId: targetProjectId || resume.projectId,
           creationId: created?.id || trimmedResumeId || resume.creationId,
-          sessionId: targetSessionId || resume.sessionId,
+          sessionId: clearSessionCheckpoint ? '' : (targetSessionId || resume.sessionId),
           workspaceCreateOutcome,
           createAttempted: workspaceCreateOutcome === 'ambiguous' || workspaceCreateOutcome === 'committed',
           projectAttempted: didAttemptProject,
-          sessionAttempted: didAttemptSession,
+          sessionAttempted: clearSessionCheckpoint ? false : didAttemptSession,
           baselineProjectIds: capturedBaselineProjects,
           baselineSessionIds: capturedBaselineSessions,
+          importedSourceDirs: [...completedSourceDirs],
+          importedFolders: confirmedImportedFolders(),
+          rejectedSessionIds: Array.from(excludedSessionIds),
         });
       };
 
@@ -999,13 +1078,44 @@ export const useCreationsStore = defineStore('creations', {
 
         checkpointResume();
 
+        // Verify the selected existing Session against live Agent inventory AFTER Step 1 (Project creation)
+        // so a Session deleted via CLI or another client during Project RPCs never creates a workspace.
+        if (sessionMode === 'existing') {
+          if (!existingSessionId) {
+            throw new Error('Selected session does not exist on this Agent');
+          }
+          existingSessionObj = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
+          if ((!existingSessionObj || didAttemptProject) && typeof chatStore?.sessionCrudRequest === 'function') {
+            const listRes = await refreshNativeInventory();
+            ensureSameStore();
+            if (Array.isArray(listRes?.sessions) && (listRes.sessions.length > 0 || !existingSessionObj)) {
+              existingSessionObj = listRes.sessions.find((s) => s?.id === existingSessionId) || null;
+              if (!existingSessionObj) {
+                throw new Error('Selected session does not exist on this Agent');
+              }
+            } else if (!existingSessionObj) {
+              existingSessionObj = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
+              if (!existingSessionObj) {
+                throw new Error('Selected session does not exist on this Agent');
+              }
+            }
+          } else if (!existingSessionObj && !chatStore?.hasKnownYeaftSession?.(existingSessionId, targetId)) {
+            throw new Error('Selected session does not exist on this Agent');
+          }
+          inheritedSessionWorkDir = String(existingSessionObj?.workDir || '').trim();
+          trimmedRootDir = inheritedSessionWorkDir || String(rootDir || '').trim();
+        }
+
         // Step 2: Create or resume the folder-backed Creation.
         // Do NOT persist targetProjectId before move_session succeeds.
         if (trimmedResumeId) {
           const dKey = creationDetailKey(targetId, trimmedResumeId);
-          created = this.detailsByKey[dKey]?.creation
-            || (this.byAgent[targetId]?.list || []).find((c) => c && c.id === trimmedResumeId)
-            || null;
+          // When resuming with source folders, always fetch authoritative Creation metadata so workspaceBindingRevision is fresh.
+          created = normalizedSourceDirs.length === 0
+            ? (this.detailsByKey[dKey]?.creation
+              || (this.byAgent[targetId]?.list || []).find((c) => c && c.id === trimmedResumeId)
+              || null)
+            : null;
           if (!created) {
             const getRes = await this.request(targetId, 'get_creation', { creationId: trimmedResumeId });
             created = getRes?.creation || (getRes?.id ? getRes : null);
@@ -1095,12 +1205,78 @@ export const useCreationsStore = defineStore('creations', {
 
         checkpointResume();
 
+        const currentBindingRev = created?.workspaceBindingRevision || created?.incarnation || created?.createdAt || '';
+        const verifyExistingSessionMatch = async () => {
+          if (sessionMode !== 'existing') return null;
+          let liveExistingSession = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
+          const hasKnownSession = Boolean(
+            liveExistingSession || chatStore?.hasKnownYeaftSession?.(existingSessionId, targetId),
+          );
+          if (!existingSessionId || !hasKnownSession) {
+            throw new Error('Selected session does not exist on this Agent');
+          }
+          if (!liveExistingSession && typeof chatStore?.sessionCrudRequest === 'function') {
+            const listRes = await refreshNativeInventory();
+            ensureSameStore();
+            const rows = Array.isArray(listRes?.sessions) ? listRes.sessions : [];
+            liveExistingSession = sessionsStore?.sessionById?.(existingSessionId, targetId)
+              || rows.find((s) => s?.id === existingSessionId)
+              || null;
+          }
+          if (!liveExistingSession && created?.rootDir && typeof chatStore?.sessionCrudRequest === 'function') {
+            throw new Error('Selected session metadata could not be verified on this Agent');
+          }
+          const liveWorkDir = String(liveExistingSession?.workDir || '').trim();
+          if (liveWorkDir && created?.rootDir
+            && normalizeWorkspacePath(liveWorkDir) !== normalizeWorkspacePath(created.rootDir)) {
+            throw new Error('Selected Session working directory does not match the committed Creation workspace');
+          }
+          return liveExistingSession;
+        };
+
+        // Validate existing Session and workspace root compatibility BEFORE copying folders.
+        await verifyExistingSessionMatch();
+
+        // Step 2.5: Copy any selected local reference folders into <rootDir>/sources/<folderName>/
+        if (normalizedSourceDirs.length > 0 && created?.id) {
+          for (const sourceDir of normalizedSourceDirs) {
+            const cachedRec = completedFolderMap.get(sourceDir);
+            const bindingMatches = Boolean(currentBindingRev && cachedRec?.bindingRev && cachedRec.bindingRev === currentBindingRev);
+            if (cachedRec && bindingMatches && completedSourceDirs.includes(sourceDir)) continue;
+            const dirImportKey = stableSourceDirKey(attemptKey, sourceDir);
+            const impRes = await this.importSourceFolder(targetId, created.id, sourceDir, {
+              importKey: dirImportKey,
+              expectedBindingRevision: currentBindingRev || undefined,
+            });
+            ensureSameStore();
+            const postBindingRev = impRes?.creation?.workspaceBindingRevision || currentBindingRev;
+            if (currentBindingRev && postBindingRev && postBindingRev !== currentBindingRev) {
+              throw new Error('Creation workspace changed during source folder import');
+            }
+            if (!completedSourceDirs.includes(sourceDir)) completedSourceDirs.push(sourceDir);
+            if (impRes?.imported) {
+              completedFolderMap.set(sourceDir, { ...impRes.imported, sourceDir, bindingRev: postBindingRev });
+            }
+            checkpointResume();
+          }
+        }
+
+        // Re-verify existing Session compatibility right before linking (in case workDir changed during copy).
+        await verifyExistingSessionMatch();
+
+        const resolvedImportedFolders = confirmedImportedFolders(currentBindingRev || null);
+        const finalPrompt = typeof promptBuilder === 'function'
+          ? String(promptBuilder(resolvedImportedFolders) || '')
+          : String(prompt || '');
+
         // Step 3: Resolve or create the linked Yeaft Session with strict ack validation.
+        let reusedSession = Boolean(sessionMode === 'existing' || targetSessionId);
         if (!Array.isArray(baselineSessionIds) || (!sessionAttempted && !baselineSessionIds.length)) {
           capturedBaselineSessions = idsOf(sessionRows());
         }
         if (!targetSessionId && sessionMode === 'new') {
-          targetSessionId = created.sessionId || null;
+          targetSessionId = (created.sessionId && !excludedSessionIds.has(created.sessionId)) ? created.sessionId : null;
+          if (targetSessionId) reusedSession = true;
           if (!targetSessionId && sessionAttempted) {
             const snapshot = typeof chatStore?.loadYeaftSessions === 'function'
               ? await chatStore.loadYeaftSessions(targetId) : await refreshNativeInventory();
@@ -1112,10 +1288,14 @@ export const useCreationsStore = defineStore('creations', {
               && (s.agentId === targetId || (scopedRows && !s.agentId))
               && (!s.runtimeProvider || s.runtimeProvider === 'yeaft')
               && !capturedBaselineSessions.includes(s.id)
+              && !excludedSessionIds.has(s.id)
               && (workspace ? normalizeWorkspacePath(s.workDir) === workspace
                 : sessionTitle && (s.displayName || s.name || s.title) === sessionTitle));
             if (matches.length > 1) throw new Error('Multiple Sessions match the previous creation attempt');
-            if (matches.length === 1) targetSessionId = matches[0].id;
+            if (matches.length === 1) {
+              targetSessionId = matches[0].id;
+              reusedSession = true;
+            }
           }
         }
         if (sessionMode === 'existing' && (!targetSessionId || targetSessionId === existingSessionId)) {
@@ -1186,11 +1366,36 @@ export const useCreationsStore = defineStore('creations', {
           }
         }
 
-        // Step 5: Persist confirmed sessionId & appliedProjectId on the Creation.
+        // Guard against linking a reused/recovered Session that belongs to an older workspace root.
+        // Authoritative Session existence is enforced on the Agent via `verifySessionExists: true` in Step 5
+        // (using `loadSessionMeta` directly, independent of `sessions-manifest.json`).
+        if (targetSessionId && created?.rootDir) {
+          let linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId) || null;
+          if (!linkedSessionObj && reusedSession && typeof chatStore?.sessionCrudRequest === 'function') {
+            const listRes = await refreshNativeInventory();
+            ensureSameStore();
+            if (Array.isArray(listRes?.sessions)) {
+              linkedSessionObj = listRes.sessions.find((s) => s?.id === targetSessionId) || null;
+            } else {
+              linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId) || null;
+            }
+          }
+          const linkedWorkDir = String(linkedSessionObj?.workDir || '').trim();
+          if (linkedWorkDir && normalizeWorkspacePath(linkedWorkDir) !== normalizeWorkspacePath(created.rootDir)) {
+            throw new Error('Selected Session working directory does not match the committed Creation workspace');
+          }
+        }
+
+        // Step 5: Persist confirmed sessionId, appliedProjectId, and confirmed mission on the Creation.
         const isResumedOrDeduplicated = Boolean(trimmedResumeId || created?.deduplicated || createRes?.deduplicated);
+        const shouldPersistMission = (typeof promptBuilder === 'function' || isResumedOrDeduplicated)
+          && finalPrompt !== String(created?.mission || '');
         const updated = await this.updateCreation(targetId, created.id, {
           sessionId: targetSessionId,
           projectId: appliedProjectId,
+          ...(targetSessionId ? { verifySessionExists: true } : {}),
+          ...(currentBindingRev && created?.rootDir ? { expectedBindingRevision: currentBindingRev } : {}),
+          ...(shouldPersistMission ? { mission: finalPrompt } : {}),
           ...(isResumedOrDeduplicated && trimmedTitle && trimmedTitle !== created.title ? { title: trimmedTitle } : {}),
           ...(isResumedOrDeduplicated && kind && kind !== created.kind ? { kind } : {}),
           ...(isResumedOrDeduplicated && category && category !== created.category ? { category } : {}),
@@ -1207,17 +1412,31 @@ export const useCreationsStore = defineStore('creations', {
           projectId: appliedProjectId,
           ...(projectWarning ? { projectWarning, requestedProjectId: targetProjectId } : {}),
           ...(unconfirmedFiles.length ? { unconfirmedFiles } : {}),
+          ...(resolvedImportedFolders.length ? { importedFolders: resolvedImportedFolders } : {}),
+          ...(completedSourceDirs.length ? { importedSourceDirs: [...completedSourceDirs] } : {}),
           rootDir: updated?.rootDir || created.rootDir || trimmedRootDir || '',
-          prompt,
+          prompt: finalPrompt,
           _submittedSnapshot: {
-            files: uploadedFilesThisCall, title: trimmedTitle, prompt: String(prompt || ''), kind, category: category || '', celestial: celestial || null,
+            files: uploadedFilesThisCall, title: trimmedTitle, prompt: finalPrompt, rawPrompt: String(prompt || ''), kind, category: category || '', celestial: celestial || null,
           },
         };
       } catch (err) {
         const wrapped = err instanceof Error ? err : new Error(String(err || 'Failed to create Creation'));
+        const isDefinitiveMissingSession = (err?.errorCode === 'not_found' || err?.code === 'NOT_FOUND')
+          && /Linked Session no longer exists/i.test(String(err?.message || ''));
+        if (isDefinitiveMissingSession && sessionMode === 'new') {
+          if (targetSessionId) excludedSessionIds.add(targetSessionId);
+          targetSessionId = null;
+          didAttemptSession = false;
+          clearSessionCheckpoint = true;
+          wrapped.clearSessionCheckpoint = true;
+          wrapped.rejectedSessionIds = Array.from(excludedSessionIds);
+        }
         wrapped.partialProjectId = targetProjectId || null;
         wrapped.partialCreation = created || (trimmedResumeId ? { id: trimmedResumeId } : null);
         wrapped.partialSessionId = targetSessionId;
+        wrapped.partialImportedSourceDirs = [...completedSourceDirs];
+        wrapped.partialImportedFolders = confirmedImportedFolders();
         wrapped.workspaceCreateOutcome = workspaceCreateOutcome;
         wrapped.createAttempted = workspaceCreateOutcome === 'ambiguous' || workspaceCreateOutcome === 'committed';
         wrapped.projectAttempted = didAttemptProject;
@@ -1553,7 +1772,13 @@ export const useCreationsStore = defineStore('creations', {
     async selectGalaxyAgent(agentId, { force = false } = {}) {
       this.openActivationSeq += 1;
       const nextId = String(agentId || '').trim();
-      if (this.selectedAgentId !== nextId) this.cancelPendingWorkspaceOpen();
+      if (this.selectedAgentId !== nextId) {
+        this.cancelPendingWorkspaceOpen();
+        if (this.igniteDraft) {
+          this.igniteDraft.rootDir = '';
+          this.igniteDraft.pendingSourceDirs = [];
+        }
+      }
       this.selectedAgentId = nextId;
 
       if (this.inspectorTarget && this.inspectorTarget.agentId !== nextId) {
@@ -1602,6 +1827,18 @@ export const useCreationsStore = defineStore('creations', {
         }
         throw err;
       }
+    },
+
+    async importSourceFolder(agentId, creationId, sourceDir, { importKey, expectedBindingRevision } = {}) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      const res = await this.request(targetId, 'import_source_folder', {
+        creationId,
+        sourceDir,
+        ...(importKey ? { importKey } : {}),
+        ...(expectedBindingRevision ? { expectedBindingRevision } : {}),
+      });
+      if (res?.creation) this._upsertSummary(targetId, res.creation);
+      return res;
     },
 
     async createCreation(agentId, payload = {}) {

@@ -4467,7 +4467,10 @@ describe('Folder Creation and Files in Workbench', () => {
     await topbar().get(`[aria-label="${t('creation.workbench.addMenu')}"]`).trigger('click');
     const add = topbar().get('.creation-wb-add-menu');
     expect(add.findAll('[role="menuitem"]').map(item => item.text())).toEqual([
-      t('creation.workbench.newDoc'), t('creation.workbench.newFolder'), t('creation.workbench.uploadMedia'),
+      t('creation.workbench.newDoc'),
+      t('creation.workbench.newFolder'),
+      t('creation.workbench.uploadMedia'),
+      t('creation.workbench.importSourceFolder'),
     ]);
     await button(add, t('creation.workbench.newDoc'), '[role="menuitem"]').trigger('click');
     expect(wrapper.get('.creation-wb-mini-input').isVisible()).toBe(true);
@@ -4529,7 +4532,7 @@ describe('Folder Creation and Files in Workbench', () => {
       expect(modal.get('.creation-create-settings-toggle').attributes('aria-expanded')).toBe('true');
       expect(modal.get('.creation-create-settings-panel').isVisible()).toBe(true);
     } else if (mode === 'prefilled folder') {
-      expect(panel.get('#creation-create-folder').element.value).toBe(rootDir);
+      expect(modal.get('#creation-create-folder').element.value).toBe(rootDir);
     } else {
       expect(panel.get('.creation-create-hint.is-warning').text()).toMatch(/agent/i);
     }
@@ -6516,5 +6519,149 @@ describe('Creation launchers in Classic and Cosmos', () => {
     const galaxyCss = readFileSync(resolve('web/styles/cosmos/creations.css'), 'utf8');
     expect(galaxyCss).toMatch(/\.creation-galaxy-overlay\s*\{[^}]*padding:\s*calc\(10px\s*\+\s*env\(safe-area-inset-top,\s*0px\)\)/s);
     expect(galaxyCss).toMatch(/@media\s*\(max-width:\s*1280px\)/);
+  });
+
+  it('promotes Working Directory, inherits existing Session workDir, and imports local folders into sources/', async () => {
+    const { useSessionsStore } = await import('../../web/stores/sessions.js');
+    const sessions = useSessionsStore();
+    sessions.applySnapshotUpsert(
+      { id: 'sess-existing', agentId: alpha.id, name: 'Existing Research', workDir: '/workspace/existing-session-dir', runtimeProvider: 'yeaft' },
+      alpha.id,
+    );
+    chat.agents = [
+      { ...alpha, capabilities: [...alpha.capabilities, 'creation_import_source_folder'] },
+      beta,
+    ];
+    const wsCalls = [];
+    chat.sendWsMessage = vi.fn((msg) => { wsCalls.push(msg); return true; });
+    const submit = vi.spyOn(creations, 'createWorkspaceCreation').mockResolvedValue({
+      agentId: alpha.id,
+      creation: { id: 'study-2', title: 'Systems Design', category: 'study', rootDir: '/workspace/existing-session-dir' },
+      sessionId: 'sess-existing',
+      rootDir: '/workspace/existing-session-dir',
+      prompt: 'ok',
+    });
+
+    const wrapper = render(CreationCreateModal, { stubs: { Teleport: true }, attachTo: document.body });
+    await flushPromises();
+
+    // Working directory input is immediately visible in the main form without expanding settings
+    expect(wrapper.get('#creation-create-folder').isVisible()).toBe(true);
+    expect(wrapper.get('.creation-create-settings-toggle').attributes('aria-expanded')).toBe('false');
+    expect(wrapper.get('.creation-create-settings-panel').isVisible()).toBe(false);
+
+    // Import a local folder via FolderPickerDialog in sourceDir mode
+    await wrapper.get('.creation-import-folder-btn').trigger('click');
+    await Vue.nextTick();
+    const listMsg = wsCalls.find((m) => m.type === 'list_directory' && m.conversationId === '_workdir_picker');
+    expect(listMsg).toBeTruthy();
+    window.dispatchEvent(new CustomEvent('workbench-message', {
+      detail: {
+        type: 'directory_listing',
+        conversationId: '_workdir_picker',
+        requestId: listMsg.requestId,
+        agentId: alpha.id,
+        dirPath: '/data/reference-books',
+        entries: [{ name: 'notes', type: 'directory' }],
+      },
+    }));
+    await Vue.nextTick();
+    wrapper.getComponent({ name: 'FolderPickerDialog' }).vm.$emit('confirm');
+    await Vue.nextTick();
+    expect(wrapper.find('.creation-file-item.is-source-dir').text()).toContain('/data/reference-books');
+    expect(wrapper.find('.creation-file-target-badge').text()).toContain('sources/reference-books/');
+
+    // Switch to linking an existing session that has a workDir — folder path should inherit and lock
+    await wrapper.get('.creation-create-settings-toggle').trigger('click');
+    await Vue.nextTick();
+    const existingBtn = wrapper.findAll('.creation-mode-btn')[1];
+    await existingBtn.trigger('click');
+    await Vue.nextTick();
+    expect(wrapper.get('#creation-create-folder').element.value).toBe(linkedSession.workDir);
+    expect(wrapper.get('#creation-create-folder').element.disabled).toBe(true);
+    expect(wrapper.find('.creation-folder-inherited-badge').exists()).toBe(true);
+
+    // Switching to another existing session updates the inherited workDir
+    const sessionSelect = wrapper.findAllComponents({ name: 'ModernSelect' }).find((c) => c.attributes('id') === 'creation-create-session');
+    sessionSelect.vm.$emit('update:modelValue', 'sess-existing');
+    await Vue.nextTick();
+    expect(wrapper.get('#creation-create-folder').element.value).toBe('/workspace/existing-session-dir');
+
+    // Select study category and submit
+    const studyCard = wrapper.findAll('.creation-create-category-card')[7];
+    await studyCard.trigger('click');
+    await wrapper.get('#creation-create-title').setValue('Systems Design');
+    await wrapper.get('form').trigger('submit');
+    await flushPromises();
+
+    expect(submit).toHaveBeenCalledTimes(1);
+    const arg = submit.mock.calls[0][0];
+    expect(arg.rootDir).toBe('/workspace/existing-session-dir');
+    expect(arg.sourceDirs).toEqual(['/data/reference-books']);
+    expect(typeof arg.promptBuilder).toBe('function');
+    // promptBuilder uses confirmed Agent destRelPath (including deduplicated suffixes)
+    expect(arg.promptBuilder([{ destRelPath: 'sources/reference-books-2' }])).toContain('sources/reference-books-2/');
+  });
+
+  it('supports working directory and local folder import in Galaxy Ignite Dock', async () => {
+    const { default: CosmosGalaxyOverlay } = await import('../../web/components/cosmos/creations/CosmosGalaxyOverlay.js');
+    chat.agents = [
+      { ...alpha, capabilities: [...alpha.capabilities, 'creation_import_source_folder'] },
+      beta,
+    ];
+    creations.selectedAgentId = alpha.id;
+    const wsCalls = [];
+    chat.sendWsMessage = vi.fn((msg) => { wsCalls.push(msg); return true; });
+    const submit = vi.spyOn(creations, 'createWorkspaceCreation').mockResolvedValue({
+      agentId: alpha.id,
+      creation: { id: 'ig-1', title: 'Ignite Study', category: 'study', rootDir: '/workspace/ignite-dir' },
+      sessionId: 'sess-ig',
+      rootDir: '/workspace/ignite-dir',
+      prompt: 'ok',
+    });
+
+    const wrapper = render(CosmosGalaxyOverlay, {
+      props: { visible: true, agents: chat.agents },
+      stubs: { Teleport: true },
+    });
+    await flushPromises();
+    await wrapper.get('.creation-ignite-input').setValue('Build a distributed systems guide');
+    await wrapper.get('.creation-ignite-input').trigger('focus');
+    await Vue.nextTick();
+
+    // Set working directory directly in the expanded Ignite dock
+    const workdirInput = wrapper.get('.creation-ignite-workdir-input');
+    await workdirInput.setValue('/workspace/ignite-dir');
+
+    // Import a local folder via the Ignite dock button
+    await wrapper.get(`[aria-label="${t('creation.create.importFolderBtn')}"]`).trigger('click');
+    await Vue.nextTick();
+    const listMsg = wsCalls.find((m) => m.type === 'list_directory' && m.conversationId === '_workdir_picker');
+    expect(listMsg).toBeTruthy();
+    window.dispatchEvent(new CustomEvent('workbench-message', {
+      detail: {
+        type: 'directory_listing',
+        conversationId: '_workdir_picker',
+        requestId: listMsg.requestId,
+        agentId: alpha.id,
+        dirPath: '/data/papers',
+        entries: [],
+      },
+    }));
+    await Vue.nextTick();
+    wrapper.getComponent({ name: 'FolderPickerDialog' }).vm.$emit('confirm');
+    await Vue.nextTick();
+    expect(wrapper.find('.creation-file-chip.is-source-dir').text()).toContain('papers');
+
+    await wrapper.get('form.creation-ignite-dock').trigger('submit');
+    await flushPromises();
+
+    expect(submit).toHaveBeenCalledTimes(1);
+    const arg = submit.mock.calls[0][0];
+    expect(arg.rootDir).toBe('/workspace/ignite-dir');
+    expect(arg.sourceDirs).toEqual(['/data/papers']);
+    expect(arg.prompt).toBe('Build a distributed systems guide');
+    expect(typeof arg.promptBuilder).toBe('function');
+    expect(arg.promptBuilder([{ destRelPath: 'sources/papers-2' }])).toContain('sources/papers-2/');
   });
 });

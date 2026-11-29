@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import { basename, dirname, extname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { writeAtomic } from '../storage/atomic.js';
+import { loadSessionMeta } from '../sessions/session-store.js';
 import {
   CREATION_KINDS, MODALITIES, MODALITY_BY_KIND, CREATION_STATUSES, CANON_TYPES, NODE_STATUSES, PROPOSAL_STATUSES, RUN_STATUSES,
   DEFAULT_KIND_BY_CATEGORY, DOC_WORKFLOW_STATUSES, inferCategoryFromKind, normalizeCategory,
@@ -53,6 +54,10 @@ CREATE TABLE IF NOT EXISTS creation_materialization_journal (
   planned_outputs_json TEXT NOT NULL, published_outputs_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS creation_import_keys (
   import_key TEXT PRIMARY KEY, creation_id TEXT NOT NULL UNIQUE REFERENCES creations ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS creation_source_folder_imports (
+  creation_id TEXT NOT NULL REFERENCES creations ON DELETE CASCADE,
+  import_key TEXT NOT NULL, data TEXT NOT NULL,
+  PRIMARY KEY (creation_id, import_key));
 CREATE TABLE IF NOT EXISTS creation_sources (
   creation_id TEXT NOT NULL REFERENCES creations ON DELETE CASCADE, id TEXT NOT NULL, data TEXT NOT NULL,
   PRIMARY KEY (creation_id, id));
@@ -161,6 +166,11 @@ function workspaceName(value, fallback) {
   return clipBytes(name, 180).replace(/[. ]+$/g, '') || fallback;
 }
 const WORKSPACE_DIRS = ['docs', 'images', 'videos', 'sources'];
+const IMPORT_SKIP_DIRS = new Set([
+  '.git', '.hg', '.svn', 'node_modules', '.yeaft', '__pycache__',
+  '.venv', 'venv', '.next', '.nuxt', '.cache', 'dist', 'build', 'target', '.idea', '.vscode',
+]);
+const IMPORT_SKIP_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
 const CREATE_EXCLUSIVE = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
 const workspaceDigest = bytes => createHash('sha256').update(bytes).digest('hex');
 const workspaceOccupied = () => fail('CONFLICT', 'A planned workspace output is occupied or has changed');
@@ -705,6 +715,35 @@ export class CreationStore {
         const expected = optionalLinkId(patch.expectedSessionId, 'expectedSessionId');
         if ((record.sessionId ?? null) !== expected) fail('CONFLICT', 'Creation session link changed concurrently');
       }
+      if (own(patch, 'expectedBindingRevision') && patch.expectedBindingRevision != null) {
+        if (typeof patch.expectedBindingRevision !== 'string' || bindingRevOf(record) !== patch.expectedBindingRevision) {
+          fail('CONFLICT', 'Creation workspace binding changed concurrently');
+        }
+      }
+      if (patch.verifySessionExists === true && own(patch, 'sessionId') && patch.sessionId != null) {
+        const nextSessionId = optionalLinkId(patch.sessionId, 'sessionId');
+        const sessionRoots = [join(this.yeaftDir, 'sessions'), join(this.yeaftDir, 'groups')]
+          .filter(root => fs.existsSync(root));
+        if (nextSessionId && sessionRoots.length > 0) {
+          let foundMeta = null;
+          for (const root of sessionRoots) {
+            const sessionDir = join(root, nextSessionId);
+            if (!contains(root, sessionDir)) continue;
+            const meta = loadSessionMeta(sessionDir);
+            if (meta && meta.id === nextSessionId) {
+              foundMeta = meta;
+              break;
+            }
+          }
+          if (!foundMeta) {
+            fail('NOT_FOUND', 'Linked Session no longer exists on this Agent');
+          }
+          const sessionWorkDir = String(foundMeta.workDir || '').trim();
+          if (record.rootDir && (!sessionWorkDir || resolve(sessionWorkDir) !== resolve(record.rootDir))) {
+            fail('CONFLICT', 'Linked Session working directory does not match the Creation workspace');
+          }
+        }
+      }
       const previousRoot = record.rootDir ?? null;
       this.#creationFields(record, patch);
       if (own(patch, 'rootDir')) {
@@ -713,6 +752,7 @@ export class CreationStore {
           this.run('DELETE FROM creation_doc_states WHERE creation_id=?', id);
           this.run('DELETE FROM creation_doc_reviews WHERE creation_id=?', id);
           this.run('DELETE FROM creation_doc_review_attempts WHERE creation_id=?', id);
+          this.run('DELETE FROM creation_source_folder_imports WHERE creation_id=?', id);
         }
         const journal = this.one('SELECT temp_files_json FROM creation_materialization_journal WHERE creation_id=?', id);
         if ((record.rootDir ?? null) !== previousRoot || (record.rootDir == null && (journal || record.pendingBindTarget))) {
@@ -1251,7 +1291,7 @@ export class CreationStore {
     }
   }
 
-  #withExternalDirectory(root, path, { rootIdentity, onCreate, allowMissing = false, matchCase = false }, use) {
+  #withExternalDirectory(root, path, { rootIdentity, onCreate, allowMissing = false, matchCase = false, exactName = false }, use) {
     requirePinnedWorkspace();
     if (!isWithin(root, path)) fail('INVALID_PATH', 'Invalid workspace directory');
     const handles = [];
@@ -1302,7 +1342,7 @@ export class CreationStore {
       let fd = open(root, root);
       for (const part of path === root ? [] : relative(root, path).split(sep)) {
         check();
-        const name = this.#externalEntryName(fd, part);
+        const name = exactName ? part : this.#externalEntryName(fd, part);
         if (!matchCase && name !== part) workspaceOccupied();
         canonical = join(canonical, name);
         fd = open(`${fdPath(fd)}/${name}`, canonical, fd);
@@ -1653,6 +1693,7 @@ export class CreationStore {
           this.run('DELETE FROM creation_doc_states WHERE creation_id=?', id);
           this.run('DELETE FROM creation_doc_reviews WHERE creation_id=?', id);
           this.run('DELETE FROM creation_doc_review_attempts WHERE creation_id=?', id);
+          this.run('DELETE FROM creation_source_folder_imports WHERE creation_id=?', id);
         }
         current.boundRootIdentity = rootIdentity;
         delete current.pendingBindTarget;
@@ -1707,6 +1748,7 @@ export class CreationStore {
         this.run('DELETE FROM creation_doc_states WHERE creation_id=?', id);
         this.run('DELETE FROM creation_doc_reviews WHERE creation_id=?', id);
         this.run('DELETE FROM creation_doc_review_attempts WHERE creation_id=?', id);
+        this.run('DELETE FROM creation_source_folder_imports WHERE creation_id=?', id);
       }
       this.run('UPDATE creations SET updated_at=?,data=? WHERE id=?', now(), json(current), id);
       return { creation: this.getCreation(id), rootDir: current.rootDir, materialized: true };
@@ -1759,6 +1801,409 @@ export class CreationStore {
       if (results.length) this.#touch(id);
       return results;
     });
+  }
+  importSourceFolder(id, sourceDir, { importKey, expectedBindingRevision } = {}) {
+    safeId(id);
+    if (importKey !== undefined) {
+      if (typeof importKey !== 'string' || importKey.length > 128 || !importKey.trim() || importKey.includes('\0')
+        || !importKey.isWellFormed()) fail('INVALID_REQUEST', 'Invalid import key');
+    }
+    requirePinnedWorkspace();
+    const row = this.#creation(id);
+    const creation = data(row);
+    const currentBindingRev = bindingRevOf(creation);
+    if (expectedBindingRevision !== undefined && expectedBindingRevision !== null) {
+      if (typeof expectedBindingRevision !== 'string' || currentBindingRev !== expectedBindingRevision) {
+        fail('CONFLICT', 'Creation workspace binding changed');
+      }
+    }
+    const rootDir = creation?.rootDir == null ? null : this.#recordedWorkspace(id, creation);
+    if (!rootDir) fail('INVALID_STATE', 'Creation workspace folder is not initialized');
+
+    let priorPending = null;
+    if (importKey !== undefined) {
+      const existing = this.one('SELECT data FROM creation_source_folder_imports WHERE creation_id=? AND import_key=?', id, importKey);
+      if (existing) {
+        const parsed = JSON.parse(existing.data);
+        if (parsed.bindingRev === currentBindingRev && parsed.status === 'committed') {
+          return parsed.result;
+        }
+        if (parsed.bindingRev === currentBindingRev && parsed.status === 'pending') {
+          priorPending = parsed;
+        } else {
+          this.transaction(() => this.run('DELETE FROM creation_source_folder_imports WHERE creation_id=? AND import_key=?', id, importKey));
+        }
+      }
+    }
+
+    const resolvedSrc = folderPath(sourceDir);
+    const DIR_FLAGS = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+    const FILE_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0);
+
+    // Open and pin the source root directory handle first.
+    let srcRootFd;
+    try {
+      srcRootFd = fs.openSync(resolvedSrc, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    } catch (error) {
+      if (error.code === 'ENOENT') fail('NOT_FOUND', 'Source folder does not exist');
+      if (error.code === 'ENOTDIR') fail('INVALID_REQUEST', 'Source path must be a directory');
+      if (['EACCES', 'EPERM', 'ENAMETOOLONG', 'EINVAL', 'ELOOP'].includes(error.code)) {
+        fail('INVALID_PATH', 'Source folder path is invalid or not readable');
+      }
+      throw error;
+    }
+
+    try {
+      const srcReal = fs.realpathSync(fdPath(srcRootFd));
+      const rootReal = fs.realpathSync(rootDir);
+      const protectedRoots = [this.yeaftDir, this.creationsRoot, this.root]
+        .filter(Boolean)
+        .map(p => (fs.existsSync(p) ? fs.realpathSync(p) : p));
+      for (const protectedRoot of protectedRoots) {
+        if (overlaps(srcReal, protectedRoot)) {
+          fail('INVALID_PATH', 'Source folder cannot overlap Agent or Creations private storage');
+        }
+      }
+      if (srcReal === rootReal || isWithin(srcReal, rootReal)) {
+        fail('INVALID_REQUEST', 'Source folder cannot be the workspace itself or an ancestor of the workspace');
+      }
+      const sourcesReal = join(rootReal, 'sources');
+      if (srcReal === sourcesReal || isWithin(sourcesReal, srcReal)) {
+        fail('INVALID_REQUEST', 'Source folder is already inside workspace sources');
+      }
+
+      const rootIdentity = creation.boundRootIdentity
+        ?? (creation.workspaceIdentity ? { dev: String(creation.workspaceIdentity.dev), ino: String(creation.workspaceIdentity.ino) } : undefined);
+
+      let result;
+      try {
+        result = this.#withExternalDirectory(
+        rootDir,
+        join(rootDir, 'sources'),
+        { rootIdentity, onCreate: () => {}, exactName: true },
+        (sourcesFd, checkSources, sourcesCanonical) => {
+          // If a previous attempt with the same importKey crashed mid-copy, fail closed if
+          // its directory still exists and cannot be reconciled cleanly, or clear stale pending row.
+          if (priorPending?.folderName && priorPending?.destIdentity) {
+            const prevPath = `${fdPath(sourcesFd)}/${priorPending.folderName}`;
+            const prevStat = fs.lstatSync(prevPath, { bigint: true, throwIfNoEntry: false });
+            if (prevStat?.isDirectory() && matchesRootIdentity(prevStat, priorPending.destIdentity)) {
+              // Remove empty prior directory if untouched; otherwise refuse silent duplicate.
+              try {
+                fs.rmdirSync(prevPath);
+              } catch {
+                fail('CONFLICT', `Previous interrupted import left partial folder "sources/${priorPending.folderName}"; remove it before retrying`);
+              }
+            }
+            // Always fsync sourcesFd before retiring a pending receipt, even if the directory is already absent.
+            fs.fsyncSync(sourcesFd);
+            this.transaction(() => this.run('DELETE FROM creation_source_folder_imports WHERE creation_id=? AND import_key=?', id, importKey));
+          }
+
+          const baseName = workspaceName(basename(srcReal), 'imported-folder');
+          const expectedUid = typeof process.getuid === 'function' ? BigInt(process.getuid()) : null;
+          let folderName = null;
+          let destFd;
+          let destStat = null;
+          const ownedDirs = [];
+          const ownedFiles = [];
+          let copiedFiles = 0;
+          let skippedFiles = 0;
+          let totalBytes = 0;
+          let visitedEntries = 0;
+          let visitedDirs = 0;
+
+          const openOwnedDir = (dirPath) => {
+            let fd;
+            try {
+              fd = fs.openSync(dirPath, DIR_FLAGS);
+              const stat = fs.fstatSync(fd, { bigint: true });
+              if ((expectedUid !== null && stat.uid !== expectedUid) || fs.readdirSync(fdPath(fd)).length !== 0) {
+                fail('INVALID_PATH', 'Destination import folder was modified concurrently');
+              }
+              const held = fd;
+              fd = undefined;
+              return { fd: held, stat };
+            } finally {
+              if (fd !== undefined) {
+                try { fs.closeSync(fd); } catch { /* ignore */ }
+              }
+            }
+          };
+
+          const closeOwnedHandles = () => {
+            for (const item of ownedDirs) {
+              if (item.fd !== undefined) {
+                try { fs.closeSync(item.fd); } catch { /* ignore */ }
+                item.fd = undefined;
+              }
+            }
+            if (destFd !== undefined) {
+              try { fs.closeSync(destFd); } catch { /* ignore */ }
+              destFd = undefined;
+            }
+          };
+
+          const verifyDest = () => {
+            checkSources();
+            if (!folderName || !destStat) return;
+            const live = fs.lstatSync(`${fdPath(sourcesFd)}/${folderName}`, { bigint: true, throwIfNoEntry: false });
+            if (!live?.isDirectory() || !sameInode(live, destStat)) {
+              fail('INVALID_PATH', 'Destination import folder changed during copy');
+            }
+          };
+
+          const rollbackOwned = () => {
+            // Remove ONLY files and directories created by this attempt, verifying inode identity before each removal.
+            for (const item of [...ownedFiles].reverse()) {
+              try {
+                if (item.parentFd === undefined) continue;
+                const target = `${fdPath(item.parentFd)}/${item.name}`;
+                const stat = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+                if (stat?.isFile() && sameInode(stat, item.stat)) fs.unlinkSync(target);
+              } catch { /* best-effort rollback */ }
+            }
+            for (const item of [...ownedDirs].reverse()) {
+              try {
+                if (item.fd !== undefined) {
+                  try { fs.closeSync(item.fd); } catch { /* ignore */ }
+                  item.fd = undefined;
+                }
+                if (item.parentFd === undefined) continue;
+                const target = `${fdPath(item.parentFd)}/${item.name}`;
+                const stat = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+                if (stat?.isDirectory() && sameInode(stat, item.stat)) fs.rmdirSync(target);
+              } catch { /* best-effort rollback */ }
+            }
+            if (destFd !== undefined) {
+              try { fs.closeSync(destFd); } catch { /* ignore */ }
+              destFd = undefined;
+            }
+            if (!folderName || !destStat) return true;
+            try {
+              const rootTarget = `${fdPath(sourcesFd)}/${folderName}`;
+              const stat = fs.lstatSync(rootTarget, { bigint: true, throwIfNoEntry: false });
+              if (stat) {
+                if (!stat.isDirectory() || !sameInode(stat, destStat)) return false;
+                fs.rmdirSync(rootTarget);
+                if (fs.lstatSync(rootTarget, { throwIfNoEntry: false })) return false;
+              }
+              fs.fsyncSync(sourcesFd);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+
+          const copyDirPinned = (srcDirFd, dstDirFd, depth) => {
+            if (depth > LIMITS.importFolderMaxDepth) {
+              fail('LIMIT_EXCEEDED', `Source folder exceeds maximum nesting depth (${LIMITS.importFolderMaxDepth})`);
+            }
+            visitedDirs += 1;
+            if (visitedDirs > LIMITS.importFolderMaxDirs) {
+              fail('LIMIT_EXCEEDED', `Source folder exceeds maximum directory count (${LIMITS.importFolderMaxDirs})`);
+            }
+            let dir;
+            try {
+              dir = fs.opendirSync(fdPath(srcDirFd));
+            } catch (error) {
+              if (error.code === 'EACCES' || error.code === 'EPERM') fail('INVALID_PATH', 'Source subdirectory is not readable');
+              throw error;
+            }
+            try {
+              let entry;
+              while ((entry = dir.readSync()) !== null) {
+                visitedEntries += 1;
+                if (visitedEntries > LIMITS.importFolderMaxEntries) {
+                  fail('LIMIT_EXCEEDED', `Source folder exceeds maximum entry count (${LIMITS.importFolderMaxEntries})`);
+                }
+                if (entry.isSymbolicLink()) {
+                  skippedFiles += 1;
+                  continue;
+                }
+                if (entry.isDirectory()) {
+                  if (IMPORT_SKIP_DIRS.has(entry.name)) {
+                    skippedFiles += 1;
+                    continue;
+                  }
+                  let childSrcFd;
+                  let childDstFd;
+                  try {
+                    try {
+                      childSrcFd = fs.openSync(`${fdPath(srcDirFd)}/${entry.name}`, DIR_FLAGS);
+                    } catch (error) {
+                      if (error.code === 'ELOOP' || error.code === 'ENOTDIR' || error.code === 'ENOENT') {
+                        skippedFiles += 1;
+                        continue;
+                      }
+                      if (error.code === 'EACCES' || error.code === 'EPERM') {
+                        fail('INVALID_PATH', 'Source subdirectory is not readable');
+                      }
+                      throw error;
+                    }
+                    verifyDest();
+                    const childDstPath = `${fdPath(dstDirFd)}/${entry.name}`;
+                    fs.mkdirSync(childDstPath, { mode: 0o700 });
+                    const { fd: openedChildFd, stat: childStat } = openOwnedDir(childDstPath);
+                    childDstFd = openedChildFd;
+                    ownedDirs.push({ parentFd: dstDirFd, name: entry.name, stat: childStat, fd: childDstFd });
+                    copyDirPinned(childSrcFd, childDstFd, depth + 1);
+                  } finally {
+                    if (childSrcFd !== undefined) fs.closeSync(childSrcFd);
+                  }
+                  continue;
+                }
+                if (!entry.isFile() || IMPORT_SKIP_FILES.has(entry.name)) {
+                  skippedFiles += 1;
+                  continue;
+                }
+                if (copiedFiles >= LIMITS.importFolderMaxFiles) {
+                  fail('LIMIT_EXCEEDED', `Source folder exceeds maximum file count (${LIMITS.importFolderMaxFiles})`);
+                }
+                let srcFileFd;
+                let dstFileFd;
+                try {
+                  try {
+                    srcFileFd = fs.openSync(`${fdPath(srcDirFd)}/${entry.name}`, FILE_FLAGS);
+                  } catch (error) {
+                    if (error.code === 'ELOOP' || error.code === 'ENOENT' || error.code === 'ENXIO') {
+                      skippedFiles += 1;
+                      continue;
+                    }
+                    if (error.code === 'EACCES' || error.code === 'EPERM') {
+                      fail('INVALID_PATH', `File "${entry.name}" is not readable`);
+                    }
+                    throw error;
+                  }
+                  const liveStat = fs.fstatSync(srcFileFd);
+                  if (!liveStat.isFile()) {
+                    skippedFiles += 1;
+                    continue;
+                  }
+                  if (liveStat.size > LIMITS.importFolderMaxFileBytes) {
+                    fail('LIMIT_EXCEEDED', `File "${entry.name}" exceeds maximum size (${Math.round(LIMITS.importFolderMaxFileBytes / (1024 * 1024))} MB)`);
+                  }
+                  if (totalBytes + liveStat.size > LIMITS.importFolderMaxBytes) {
+                    fail('LIMIT_EXCEEDED', `Source folder exceeds maximum total size (${Math.round(LIMITS.importFolderMaxBytes / (1024 * 1024))} MB)`);
+                  }
+                  const buf = Buffer.alloc(liveStat.size);
+                  let offset = 0;
+                  while (offset < buf.length) {
+                    const count = fs.readSync(srcFileFd, buf, offset, buf.length - offset, offset);
+                    if (!count) break;
+                    offset += count;
+                  }
+                  const bytes = offset === buf.length ? buf : buf.subarray(0, offset);
+                  if (totalBytes + bytes.length > LIMITS.importFolderMaxBytes) {
+                    fail('LIMIT_EXCEEDED', `Source folder exceeds maximum total size (${Math.round(LIMITS.importFolderMaxBytes / (1024 * 1024))} MB)`);
+                  }
+                  verifyDest();
+                  dstFileFd = fs.openSync(`${fdPath(dstDirFd)}/${entry.name}`, CREATE_EXCLUSIVE, 0o600);
+                  const dstFileStat = fs.fstatSync(dstFileFd, { bigint: true });
+                  ownedFiles.push({ parentFd: dstDirFd, name: entry.name, stat: dstFileStat });
+                  fs.writeFileSync(dstFileFd, bytes);
+                  fs.fsyncSync(dstFileFd);
+                  copiedFiles += 1;
+                  totalBytes += bytes.length;
+                } finally {
+                  if (dstFileFd !== undefined) fs.closeSync(dstFileFd);
+                  if (srcFileFd !== undefined) fs.closeSync(srcFileFd);
+                }
+              }
+            } finally {
+              dir.closeSync();
+            }
+          };
+
+          try {
+            // Atomically claim a unique destination directory via no-clobber mkdir.
+            checkSources();
+            for (let index = 1; index <= 999; index += 1) {
+              const candidateName = index === 1 ? baseName : `${baseName}-${index}`;
+              const candidateFdPath = `${fdPath(sourcesFd)}/${candidateName}`;
+              try {
+                fs.mkdirSync(candidateFdPath, { mode: 0o700 });
+              } catch (error) {
+                if (error.code === 'EEXIST') continue;
+                if (error.code === 'EACCES' || error.code === 'EPERM') fail('INVALID_PATH', 'Workspace sources directory is not writable');
+                throw error;
+              }
+              const { fd: openedFd, stat: openedStat } = openOwnedDir(candidateFdPath);
+              folderName = candidateName;
+              destFd = openedFd;
+              destStat = openedStat;
+              break;
+            }
+            if (!folderName || destFd === undefined) fail('CONFLICT', 'Too many imported folders with the same name');
+
+            // Checkpoint recoverable pending intent BEFORE writing files.
+            if (importKey !== undefined) {
+              this.transaction(() => {
+                this.run(
+                  'INSERT OR REPLACE INTO creation_source_folder_imports VALUES (?,?,?)',
+                  id,
+                  importKey,
+                  json({ status: 'pending', bindingRev: currentBindingRev, folderName, destIdentity: rootIdentityOf(destStat) }),
+                );
+              });
+            }
+
+            copyDirPinned(srcRootFd, destFd, 0);
+
+            // Sync directories bottom-up while handles remain open so rollback can still operate on sync/commit failure.
+            verifyDest();
+            for (const item of [...ownedDirs].reverse()) {
+              if (item.fd !== undefined) fs.fsyncSync(item.fd);
+            }
+            fs.fsyncSync(destFd);
+            fs.fsyncSync(sourcesFd);
+
+            const importedResult = {
+              creationId: id,
+              sourceDir: srcReal,
+              folderName,
+              destRelPath: `sources/${folderName}`,
+              destPath: join(sourcesCanonical, folderName),
+              copiedFiles,
+              skippedFiles,
+              totalBytes,
+            };
+
+            this.transaction(() => {
+              if (importKey !== undefined) {
+                this.run(
+                  'INSERT OR REPLACE INTO creation_source_folder_imports VALUES (?,?,?)',
+                  id,
+                  importKey,
+                  json({ status: 'committed', bindingRev: currentBindingRev, result: importedResult }),
+                );
+              }
+              this.#touch(id);
+            });
+            return importedResult;
+          } catch (error) {
+            const fullyCleaned = rollbackOwned();
+            if (importKey !== undefined && fullyCleaned) {
+              try {
+                this.transaction(() => this.run('DELETE FROM creation_source_folder_imports WHERE creation_id=? AND import_key=?', id, importKey));
+              } catch { /* ignore */ }
+            }
+            throw error;
+          } finally {
+            closeOwnedHandles();
+          }
+        },
+      );
+      } catch (error) {
+        if (error?.code === 'EACCES' || error?.code === 'EPERM') {
+          fail('INVALID_PATH', 'Workspace sources directory is not accessible');
+        }
+        throw error;
+      }
+      return result;
+    } finally {
+      fs.closeSync(srcRootFd);
+    }
   }
   getSource(id, sourceId) {
     const source = data(this.one('SELECT data FROM creation_sources WHERE creation_id=? AND id=?', safeId(id), safeId(sourceId))) ?? notFound('Source');

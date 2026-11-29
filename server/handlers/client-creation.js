@@ -8,7 +8,7 @@ import { resolveAgentAccessError, sendToAgent, sendToWebClient } from '../ws-uti
 
 const OPS = new Set([
   'list_creations', 'create_creation', 'get_creation', 'update_creation', 'delete_creation', 'ensure_workspace', 'find_by_folder',
-  'add_sources', 'get_source', 'delete_source', 'upsert_canon', 'get_canon', 'delete_canon',
+  'add_sources', 'import_source_folder', 'get_source', 'delete_source', 'upsert_canon', 'get_canon', 'delete_canon',
   'create_node', 'get_node', 'update_node', 'reorder_nodes', 'delete_node', 'restore_revision',
   'list_proposals', 'get_proposal', 'resolve_proposal', 'get_thread', 'send_message', 'start_batch_run', 'control_run', 'export_creation',
   'inline_edit', 'review_document', 'cancel_ai_job', 'get_doc_states', 'set_doc_state', 'get_doc_review', 'update_review_annotation',
@@ -121,6 +121,10 @@ export function createCreationRelay({
       }
       if (!agent.capabilities?.includes('creations')) {
         await reject('unsupported_capability', 'Agent does not support Creations');
+        return true;
+      }
+      if (op === 'import_source_folder' && !agent.capabilities?.includes('creation_import_source_folder')) {
+        await reject('unsupported_capability', 'Agent does not support importing local source folders');
         return true;
       }
       if (pending.size >= MAX_PENDING || (counts.get(client) || 0) >= MAX_PENDING_PER_CLIENT) {

@@ -10,10 +10,12 @@ import { getLocale, t } from '../../../utils/i18n.js';
 import { COSMOS_BOOKS_KEY } from '../../../cosmos/constants.js';
 import {
   DEFAULT_STUDY_OPTIONS,
+  appendImportedSourcesToPrompt,
   buildStudyCreationPrompt,
   defaultKindForCategory,
 } from '../../../utils/creation-categories.js';
 import ModernSelect from '../../ModernSelect.js';
+import FolderPickerDialog from '../../FolderPickerDialog.js';
 
 const { creationSessionsForAgent, newCreationAttemptKey, useCreationsStore } = creationsStoreModule;
 
@@ -117,7 +119,7 @@ const STARTER_EXAMPLES = [
 
 export default {
   name: 'CosmosGalaxyOverlay',
-  components: { ModernSelect },
+  components: { ModernSelect, FolderPickerDialog },
   props: {
     agents: {
       type: Array,
@@ -516,6 +518,20 @@ export default {
           </button>
 
           <button
+            type="button"
+            class="creation-glass-btn"
+            :disabled="!canMutateSelectedAgent || creationsStore.igniteDraft.submitting || !canImportIgniteSourceFolder"
+            :title="$t('creation.create.importFolderBtn')"
+            :aria-label="$t('creation.create.importFolderBtn')"
+            @click="openIgniteFolderPicker('sourceDir')"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v5M9.5 13.5h5" />
+            </svg>
+          </button>
+
+          <button
             type="submit"
             class="creation-glass-btn is-primary"
             :disabled="!canSubmitIgnite"
@@ -524,8 +540,24 @@ export default {
           </button>
         </div>
 
-        <!-- Pending Attached File Chips -->
-        <div v-if="creationsStore.igniteDraft.pendingFiles.length" class="creation-ignite-files">
+        <!-- Pending Attached File & Imported Folder Chips -->
+        <div v-if="creationsStore.igniteDraft.pendingFiles.length || (creationsStore.igniteDraft.pendingSourceDirs && creationsStore.igniteDraft.pendingSourceDirs.length)" class="creation-ignite-files">
+          <span
+            v-for="(dir, idx) in (creationsStore.igniteDraft.pendingSourceDirs || [])"
+            :key="'dir-' + dir"
+            class="creation-file-chip is-source-dir"
+            :title="dir"
+          >
+            <span class="creation-file-chip-name">📁 {{ igniteFolderBaseName(dir) }} → sources/</span>
+            <button
+              type="button"
+              class="creation-file-chip-remove"
+              :aria-label="$t('common.delete')"
+              @click="removePendingSourceDir(idx)"
+            >
+              ✕
+            </button>
+          </span>
           <span
             v-for="(file, idx) in creationsStore.igniteDraft.pendingFiles"
             :key="(file.name || 'file') + '-' + idx"
@@ -618,6 +650,44 @@ export default {
               :menu-min-width="200"
               menu-class="creation-glass-select-menu"
             />
+
+            <!-- Working Directory (Session Path) -->
+            <div class="creation-ignite-selector-field creation-ignite-workdir-field">
+              <label class="creation-ignite-selector-label" for="creation-ignite-workdir">{{ $t('creation.galaxy.folder') }}</label>
+              <div class="creation-ignite-workdir-group">
+                <input
+                  v-if="igniteInheritedWorkDir"
+                  id="creation-ignite-workdir"
+                  :value="igniteInheritedWorkDir"
+                  type="text"
+                  class="creation-ignite-inline-input creation-ignite-workdir-input is-inherited"
+                  :title="igniteInheritedWorkDir"
+                  readonly
+                  disabled
+                />
+                <input
+                  v-else
+                  id="creation-ignite-workdir"
+                  v-model.trim="creationsStore.igniteDraft.rootDir"
+                  type="text"
+                  class="creation-ignite-inline-input creation-ignite-workdir-input"
+                  :placeholder="$t('creation.create.folderPlaceholder')"
+                  :disabled="!canMutateSelectedAgent || creationsStore.igniteDraft.submitting"
+                />
+                <button
+                  type="button"
+                  class="creation-glass-btn creation-ignite-browse-btn"
+                  :disabled="!canMutateSelectedAgent || creationsStore.igniteDraft.submitting || !canBrowseIgniteFolder || Boolean(igniteInheritedWorkDir)"
+                  :title="$t('modal.newConv.browse')"
+                  :aria-label="$t('modal.newConv.browse')"
+                  @click="openIgniteFolderPicker('rootDir')"
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                  </svg>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -644,6 +714,15 @@ export default {
           </span>
         </div>
       </form>
+
+      <FolderPickerDialog
+        v-if="igniteFolderPickerOpen"
+        :state="igniteFolderPickerState"
+        @navigate="loadIgniteFolderPickerDir"
+        @edit-path="igniteFolderPickerEditPath"
+        @confirm="confirmIgniteFolderPicker"
+        @close="closeIgniteFolderPicker"
+      />
     </div>
   `,
   setup(props, { emit }) {
@@ -763,7 +842,7 @@ export default {
 
     const isIgniteExpanded = Vue.computed(() => {
       const d = creationsStore.igniteDraft;
-      return Boolean(d.open || d.title.trim() || d.prompt.trim() || d.pendingFiles.length);
+      return Boolean(d.open || d.title.trim() || d.prompt.trim() || d.pendingFiles.length || (d.pendingSourceDirs && d.pendingSourceDirs.length) || String(d.rootDir || '').trim());
     });
 
     const canSubmitIgnite = Vue.computed(() => {
@@ -771,7 +850,7 @@ export default {
       if (!canMutateSelectedAgent.value || d.submitting) return false;
       if (igniteProjectSelection.value === '__new__' && !igniteNewProjectName.value.trim()) return false;
       if (igniteSessionMode.value === 'existing' && !agentSessions.value.some(s => s.id === igniteExistingSessionId.value)) return false;
-      return Boolean(d.title.trim() || d.prompt.trim() || d.pendingFiles.length);
+      return Boolean(d.title.trim() || d.prompt.trim() || d.pendingFiles.length || (d.pendingSourceDirs && d.pendingSourceDirs.length));
     });
 
     const showGalaxyEmptyState = Vue.computed(() => {
@@ -867,6 +946,13 @@ export default {
     }
 
     function selectAgent(agentId) {
+      if (agentId !== creationsStore.selectedAgentId) {
+        closeIgniteFolderPicker();
+        if (creationsStore.igniteDraft) {
+          creationsStore.igniteDraft.rootDir = '';
+          creationsStore.igniteDraft.pendingSourceDirs = [];
+        }
+      }
       creationsStore.selectGalaxyAgent(agentId).catch(() => {});
     }
 
@@ -920,6 +1006,214 @@ export default {
     const igniteExistingSessionOptions = Vue.computed(() => (
       agentSessions.value.map((sess) => ({ value: sess.id, label: sess.title || sess.name || sess.id }))
     ));
+
+    const igniteInheritedWorkDir = Vue.computed(() => {
+      if (igniteSessionMode.value !== 'existing' || !igniteExistingSessionId.value) return '';
+      const sess = agentSessions.value.find((s) => s.id === igniteExistingSessionId.value);
+      return String(sess?.workDir || '').trim();
+    });
+
+    function igniteFolderBaseName(dirPath) {
+      const parts = String(dirPath || '').trim().replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
+      return parts[parts.length - 1] || 'folder';
+    }
+
+    // Folder picker for Ignite Dock (rootDir or sourceDir)
+    const igniteFolderPickerOpen = Vue.ref(false);
+    const igniteFolderPickerPurpose = Vue.ref('rootDir');
+    const igniteFolderPickerPath = Vue.ref('');
+    const igniteFolderPickerDraft = Vue.ref('');
+    const igniteFolderPickerEntries = Vue.ref([]);
+    const igniteFolderPickerLoading = Vue.ref(false);
+    const igniteFolderPickerLoaded = Vue.ref(false);
+    const igniteFolderPickerLoadedAgentId = Vue.ref(null);
+    const igniteFolderPickerError = Vue.ref('');
+    const igniteFolderPickerErrorDetail = Vue.ref('');
+    let igniteFolderPickerTimer = null;
+    let igniteFolderPickerRequestId = null;
+    let igniteFolderPickerRequestAgentId = null;
+    let igniteFolderPickerRequestSeq = 0;
+
+    const canBrowseIgniteFolder = Vue.computed(() => (
+      Boolean(creationsStore.selectedAgentId && selectedAgent.value?.online && typeof chatStore?.sendWsMessage === 'function')
+    ));
+
+    const canImportIgniteSourceFolder = Vue.computed(() => (
+      Boolean(canBrowseIgniteFolder.value && Array.isArray(selectedAgent.value?.capabilities)
+        && selectedAgent.value.capabilities.includes('creation_import_source_folder'))
+    ));
+
+    Vue.watch(() => creationsStore.selectedAgentId, (nextId, prevId) => {
+      if (prevId && nextId !== prevId) {
+        closeIgniteFolderPicker();
+        if (creationsStore.igniteDraft) {
+          creationsStore.igniteDraft.rootDir = '';
+          creationsStore.igniteDraft.pendingSourceDirs = [];
+        }
+      }
+    });
+
+    const canConfirmIgniteFolderPicker = () => Boolean(
+      igniteFolderPickerOpen.value
+      && igniteFolderPickerPath.value
+      && igniteFolderPickerLoaded.value
+      && !igniteFolderPickerLoading.value
+      && !igniteFolderPickerError.value
+      && igniteFolderPickerDraft.value === igniteFolderPickerPath.value
+      && igniteFolderPickerLoadedAgentId.value === creationsStore.selectedAgentId
+    );
+
+    const igniteFolderPickerState = Vue.computed(() => ({
+      path: igniteFolderPickerPath.value,
+      draft: igniteFolderPickerDraft.value,
+      entries: igniteFolderPickerEntries.value,
+      loading: igniteFolderPickerLoading.value,
+      error: igniteFolderPickerError.value,
+      errorDetail: igniteFolderPickerErrorDetail.value,
+      canConfirm: canConfirmIgniteFolderPicker(),
+    }));
+
+    function invalidateIgniteFolderPickerRequest() {
+      igniteFolderPickerRequestId = null;
+      igniteFolderPickerRequestAgentId = null;
+      if (igniteFolderPickerTimer) clearTimeout(igniteFolderPickerTimer);
+      igniteFolderPickerTimer = null;
+    }
+
+    function closeIgniteFolderPicker() {
+      igniteFolderPickerOpen.value = false;
+      invalidateIgniteFolderPickerRequest();
+    }
+
+    function failIgniteFolderPicker(error, detail = '') {
+      invalidateIgniteFolderPickerRequest();
+      igniteFolderPickerLoading.value = false;
+      igniteFolderPickerLoaded.value = false;
+      igniteFolderPickerError.value = error;
+      igniteFolderPickerErrorDetail.value = detail;
+    }
+
+    function requestIgniteFolderPickerDir(dirPath, retry = false) {
+      const agentId = creationsStore.selectedAgentId;
+      invalidateIgniteFolderPickerRequest();
+      if (!agentId || typeof chatStore?.sendWsMessage !== 'function') {
+        failIgniteFolderPicker('unavailable');
+        return;
+      }
+      const reqId = `ignite-folder-picker-${Date.now()}-${++igniteFolderPickerRequestSeq}`;
+      igniteFolderPickerRequestId = reqId;
+      igniteFolderPickerRequestAgentId = agentId;
+      try {
+        const sent = chatStore.sendWsMessage({
+          type: 'list_directory',
+          conversationId: '_workdir_picker',
+          directoryPickerScope: 'agent',
+          requestId: reqId,
+          agentId,
+          dirPath,
+        });
+        if (sent === false) {
+          failIgniteFolderPicker('unavailable');
+          return;
+        }
+      } catch {
+        failIgniteFolderPicker('unavailable');
+        return;
+      }
+      igniteFolderPickerTimer = setTimeout(() => {
+        if (!igniteFolderPickerOpen.value || igniteFolderPickerRequestId !== reqId) return;
+        if (creationsStore.selectedAgentId !== agentId) {
+          failIgniteFolderPicker('unavailable');
+        } else if (retry) {
+          failIgniteFolderPicker('timeout');
+        } else {
+          requestIgniteFolderPickerDir(dirPath, true);
+        }
+      }, 5000);
+    }
+
+    function loadIgniteFolderPickerDir(dirPath) {
+      const normalized = /^[a-z]:$/i.test(String(dirPath || '')) ? `${dirPath}\\` : String(dirPath || '');
+      igniteFolderPickerPath.value = normalized;
+      igniteFolderPickerDraft.value = normalized;
+      igniteFolderPickerLoading.value = true;
+      igniteFolderPickerLoaded.value = false;
+      igniteFolderPickerLoadedAgentId.value = null;
+      igniteFolderPickerError.value = '';
+      igniteFolderPickerErrorDetail.value = '';
+      igniteFolderPickerEntries.value = [];
+      requestIgniteFolderPickerDir(normalized);
+    }
+
+    function openIgniteFolderPicker(purpose = 'rootDir') {
+      if (!canBrowseIgniteFolder.value || creationsStore.igniteDraft.submitting) return;
+      if (purpose === 'rootDir' && igniteInheritedWorkDir.value) return;
+      if (purpose === 'sourceDir' && !canImportIgniteSourceFolder.value) return;
+      igniteFolderPickerPurpose.value = purpose === 'sourceDir' ? 'sourceDir' : 'rootDir';
+      igniteFolderPickerOpen.value = true;
+      const initialDir = igniteFolderPickerPurpose.value === 'rootDir'
+        ? (String(creationsStore.igniteDraft.rootDir || '').trim() || selectedAgent.value?.workDir || '')
+        : (selectedAgent.value?.workDir || String(creationsStore.igniteDraft.rootDir || '').trim() || '');
+      loadIgniteFolderPickerDir(initialDir);
+    }
+
+    function igniteFolderPickerEditPath(path) {
+      igniteFolderPickerDraft.value = path;
+    }
+
+    function confirmIgniteFolderPicker() {
+      if (!canConfirmIgniteFolderPicker()) return;
+      const picked = igniteFolderPickerPath.value;
+      if (igniteFolderPickerPurpose.value === 'sourceDir') {
+        const list = Array.isArray(creationsStore.igniteDraft.pendingSourceDirs)
+          ? creationsStore.igniteDraft.pendingSourceDirs.slice()
+          : [];
+        if (picked && !list.includes(picked)) {
+          list.push(picked);
+          creationsStore.igniteDraft.pendingSourceDirs = list;
+          creationsStore.igniteDraft.open = true;
+        }
+      } else {
+        creationsStore.igniteDraft.rootDir = picked;
+        creationsStore.igniteDraft.open = true;
+      }
+      closeIgniteFolderPicker();
+    }
+
+    function removePendingSourceDir(idx) {
+      const list = Array.isArray(creationsStore.igniteDraft.pendingSourceDirs)
+        ? creationsStore.igniteDraft.pendingSourceDirs.slice()
+        : [];
+      list.splice(idx, 1);
+      creationsStore.igniteDraft.pendingSourceDirs = list;
+    }
+
+    function handleIgniteFolderPickerMessage(event) {
+      const msg = event?.detail;
+      if (!msg || msg.type !== 'directory_listing' || msg.conversationId !== '_workdir_picker') return;
+      if (
+        !igniteFolderPickerOpen.value
+        || !igniteFolderPickerRequestId
+        || msg.requestId !== igniteFolderPickerRequestId
+        || creationsStore.selectedAgentId !== igniteFolderPickerRequestAgentId
+        || (msg.agentId != null && msg.agentId !== igniteFolderPickerRequestAgentId)
+      ) return;
+      if (msg.error || !Array.isArray(msg.entries) || typeof msg.dirPath !== 'string') {
+        failIgniteFolderPicker('loadFailed', typeof msg.error === 'string' ? msg.error : '');
+        return;
+      }
+      invalidateIgniteFolderPickerRequest();
+      igniteFolderPickerLoading.value = false;
+      igniteFolderPickerLoaded.value = true;
+      igniteFolderPickerLoadedAgentId.value = creationsStore.selectedAgentId;
+      igniteFolderPickerEntries.value = msg.entries
+        .filter((e) => e?.type === 'directory' && typeof e.name === 'string')
+        .sort((a, b) => a.name.localeCompare(b.name));
+      if (igniteFolderPickerDraft.value === igniteFolderPickerPath.value) {
+        igniteFolderPickerDraft.value = msg.dirPath;
+      }
+      igniteFolderPickerPath.value = msg.dirPath;
+    }
 
     const activeIgniteKindId = Vue.computed(() => {
       const cat = String(creationsStore.igniteDraft.category || '').trim();
@@ -1006,15 +1300,26 @@ export default {
       const categoryVal = String(liveDraft.category || '').trim() || undefined;
       const kindVal = liveDraft.kind || (categoryVal ? defaultKindForCategory(categoryVal) : 'book');
       const celestialVal = submittedCelestial || undefined;
-      const effectivePrompt = categoryVal === 'study'
-        ? buildStudyCreationPrompt({
+      const sourceDirsToSend = Array.isArray(liveDraft.pendingSourceDirs) ? liveDraft.pendingSourceDirs.slice() : [];
+      const manualRootDirVal = String(liveDraft.rootDir || '').trim();
+      const rootDirVal = igniteInheritedWorkDir.value || manualRootDirVal || '';
+      const buildIgniteEffectivePrompt = (confirmedFolders = []) => {
+        const sourceFolders = Array.isArray(confirmedFolders)
+          ? confirmedFolders.map((f) => f?.destRelPath || f?.folderName).filter(Boolean)
+          : [];
+        if (categoryVal === 'study') {
+          return buildStudyCreationPrompt({
             title: titleText,
             userPrompt: promptText,
             fileNames: filesToSend.map((f) => f?.name).filter(Boolean),
+            sourceFolders,
             options: DEFAULT_STUDY_OPTIONS,
             locale: getLocale(),
-          })
-        : promptText;
+          });
+        }
+        return appendImportedSourcesToPrompt(promptText, { sourceFolders, locale: getLocale() });
+      };
+      const effectivePrompt = buildIgniteEffectivePrompt([]);
       const projectIdVal = (igniteProjectSelection.value && igniteProjectSelection.value !== '__new__')
         ? igniteProjectSelection.value
         : undefined;
@@ -1049,14 +1354,26 @@ export default {
               newProjectName: newProjectNameVal,
               sessionMode: sessionModeVal,
               existingSessionId: existingSessionIdVal,
+              ...(rootDirVal ? { rootDir: rootDirVal } : {}),
               prompt: effectivePrompt || undefined,
+              promptBuilder: (confirmedFolders) => buildIgniteEffectivePrompt(confirmedFolders),
               rawFiles: filesToSend,
+              ...(sourceDirsToSend.length ? { sourceDirs: sourceDirsToSend } : {}),
+              ...(Array.isArray(resumeState.importedSourceDirs) && resumeState.importedSourceDirs.length
+                ? { importedSourceDirs: resumeState.importedSourceDirs }
+                : {}),
+              ...(Array.isArray(resumeState.importedFolders) && resumeState.importedFolders.length
+                ? { importedFolders: resumeState.importedFolders }
+                : {}),
               celestial: celestialVal,
               attemptKey: resumeState.attemptKey,
               projectAttempted: resumeState.projectAttempted,
               sessionAttempted: resumeState.sessionAttempted,
               baselineProjectIds: resumeState.baselineProjectIds,
               baselineSessionIds: resumeState.baselineSessionIds,
+              ...(Array.isArray(resumeState.rejectedSessionIds) && resumeState.rejectedSessionIds.length
+                ? { rejectedSessionIds: resumeState.rejectedSessionIds }
+                : {}),
               ...(resumeState.projectId ? { resumeProjectId: resumeState.projectId } : {}),
               ...(resumeState.creationId ? { resumeCreationId: resumeState.creationId } : {}),
               ...(resumeState.sessionId ? { resumeSessionId: resumeState.sessionId } : {}),
@@ -1091,6 +1408,12 @@ export default {
           for (const file of filesToSend) actuallySubmittedFiles.add(Vue.toRaw(file));
         }
         currentDraft.pendingFiles = currentDraft.pendingFiles.filter(f => !actuallySubmittedFiles.has(Vue.toRaw(f)));
+        if (sourceDirsToSend.length) {
+          currentDraft.pendingSourceDirs = (currentDraft.pendingSourceDirs || []).filter(d => !sourceDirsToSend.includes(d));
+        }
+        if (String(currentDraft.rootDir || '').trim() === manualRootDirVal && manualRootDirVal) {
+          currentDraft.rootDir = '';
+        }
         creationsStore.resetIgniteResume();
 
         if (res?.initialTurnError) {
@@ -1106,7 +1429,7 @@ export default {
         }
         const currentPromptVal = snapshot ? currentDraft.prompt.trim() : currentDraft.prompt;
         if (currentPromptVal === (snapshot?.prompt ?? submittedPrompt)
-          || (categoryVal === 'study' && currentPromptVal === promptText && snapshot?.prompt === effectivePrompt)) {
+          || (snapshot && currentPromptVal === promptText && snapshot.rawPrompt === effectivePrompt)) {
           currentDraft.prompt = '';
         }
         if (currentDraft.celestial === (snapshot ? snapshot.celestial : submittedCelestial)) {
@@ -1145,11 +1468,14 @@ export default {
         if (!isStillCurrent()) return;
         resumeState.projectId = err?.partialProjectId || resumeState.projectId;
         resumeState.creationId = err?.partialCreation?.id || err?.partialCreationId || resumeState.creationId;
-        resumeState.sessionId = err?.partialSessionId || resumeState.sessionId;
+        resumeState.sessionId = err?.clearSessionCheckpoint ? '' : (err?.partialSessionId || resumeState.sessionId);
         resumeState.projectAttempted = err?.projectAttempted ?? resumeState.projectAttempted;
         resumeState.sessionAttempted = err?.sessionAttempted ?? resumeState.sessionAttempted;
         resumeState.baselineProjectIds = err?.baselineProjectIds ?? resumeState.baselineProjectIds;
         resumeState.baselineSessionIds = err?.baselineSessionIds ?? resumeState.baselineSessionIds;
+        resumeState.importedSourceDirs = err?.partialImportedSourceDirs ?? resumeState.importedSourceDirs;
+        resumeState.importedFolders = err?.partialImportedFolders ?? resumeState.importedFolders;
+        resumeState.rejectedSessionIds = err?.rejectedSessionIds ?? resumeState.rejectedSessionIds;
         creationsStore.igniteDraft.error = err?.message || 'Failed to ignite creation';
       } finally {
         creationsStore.finishIgniteAttempt(myAttemptId);
@@ -1219,6 +1545,7 @@ export default {
       window.addEventListener('dragover', onWindowDragOver);
       window.addEventListener('dragleave', onWindowDragLeave);
       window.addEventListener('drop', onWindowDrop);
+      window.addEventListener('workbench-message', handleIgniteFolderPickerMessage);
     });
 
     Vue.onBeforeUnmount(() => {
@@ -1226,11 +1553,13 @@ export default {
       // the attempt key and checkpoints in Pinia. A remount can join the same
       // in-flight workspace creation without letting this instance navigate.
       canOpenAfterIgnite = false;
+      closeIgniteFolderPicker();
       releaseIgniteAttempt();
       window.removeEventListener('dragenter', onWindowDragEnter);
       window.removeEventListener('dragover', onWindowDragOver);
       window.removeEventListener('dragleave', onWindowDragLeave);
       window.removeEventListener('drop', onWindowDrop);
+      window.removeEventListener('workbench-message', handleIgniteFolderPickerMessage);
     });
 
     return {
@@ -1252,6 +1581,18 @@ export default {
       igniteProjectOptions,
       igniteSessionModeOptions,
       igniteExistingSessionOptions,
+      igniteInheritedWorkDir,
+      igniteFolderBaseName,
+      canBrowseIgniteFolder,
+      canImportIgniteSourceFolder,
+      igniteFolderPickerOpen,
+      igniteFolderPickerState,
+      openIgniteFolderPicker,
+      closeIgniteFolderPicker,
+      loadIgniteFolderPickerDir,
+      igniteFolderPickerEditPath,
+      confirmIgniteFolderPicker,
+      removePendingSourceDir,
       activeIgniteKindId,
       selectIgniteKind,
       selectedAgent,

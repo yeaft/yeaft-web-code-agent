@@ -143,6 +143,14 @@ export function createCreationService({ yeaftDir, storageRoot, namespaceKey, nam
       if (sources.length) summaryChanged(id);
       return { sources, creation: store.getCreation(id) };
     },
+    import_source_folder: (id, p) => {
+      const imported = store.importSourceFolder(id, p.sourceDir, {
+        importKey: p.importKey,
+        expectedBindingRevision: p.expectedBindingRevision,
+      });
+      summaryChanged(id);
+      return { imported, creation: store.getCreation(id) };
+    },
     get_source: (id, p) => ({ source: media(store.getSource(id, p.sourceId), 'source') }),
     delete_source: (id, p) => {
       const result = store.deleteSource(id, p.sourceId);
