@@ -17,7 +17,8 @@ vi.mock('../../server/ws-utils.js', () => ({
 const client = { userId: 'owner' };
 const request = { type: 'upgrade_agent', agentId: 'agent', requestId: 'request', requireIdle: true };
 const access = () => true;
-const storeAgent = (state) => agents.set('agent', { platform: 'linux', ...state });
+const capabilities = ['remote_upgrade_safe', 'remote_upgrade_idle', 'settings_request_correlation'];
+const storeAgent = (state) => agents.set('agent', { platform: 'linux', capabilities, ...state });
 const requestUpgrade = (message = request, checkAccess = access) => handleClientMisc('client', client, message, checkAccess);
 
 afterEach(() => {
@@ -45,16 +46,35 @@ it('checks access before reporting busy state', async () => {
   expect(forwardToAgent).not.toHaveBeenCalled();
 });
 
-it('forwards opt-in to a legacy Agent and leaves Classic unchanged', async () => {
+it.each([
+  { capabilities: undefined },
+  { capabilities: ['remote_upgrade_safe'] },
+  { capabilities: ['remote_upgrade_idle'] },
+  { platform: 'darwin' },
+  { platform: 'win32' },
+  { platform: undefined },
+])('fails closed for unsupported guarded requests: %j', async (state) => {
+  storeAgent(state);
+  await requestUpgrade();
+  expect(sendToWebClient).toHaveBeenCalledExactlyOnceWith(client, expect.objectContaining({
+    type: 'upgrade_agent_ack', agentId: 'agent', requestId: 'request', success: false,
+    reason: 'idle_upgrade_unsupported', requiredCapability: 'remote_upgrade_idle',
+  }));
+  expect(forwardToAgent).not.toHaveBeenCalled();
+  expect(registerAgentSettingsRequest).not.toHaveBeenCalled();
+});
+
+it('forwards guarded requests only with both Linux capabilities and leaves legacy Classic unchanged', async () => {
   storeAgent({ status: 'online' });
   await requestUpgrade();
   expect(forwardToAgent).toHaveBeenLastCalledWith('agent', {
     type: 'upgrade_agent', requestId: 'request', clientId: 'client', requireIdle: true,
   });
-  expect(registerAgentSettingsRequest).toHaveBeenCalledWith(expect.objectContaining({ allowLegacyReply: true }));
-  storeAgent({ status: 'syncing' });
+  expect(registerAgentSettingsRequest).toHaveBeenCalledWith(expect.objectContaining({ allowLegacyReply: false }));
+  storeAgent({ status: 'syncing', capabilities: undefined });
   await requestUpgrade({ type: 'upgrade_agent', agentId: 'agent', requestId: 'classic' });
   expect(forwardToAgent).toHaveBeenLastCalledWith('agent', {
     type: 'upgrade_agent', requestId: 'classic', clientId: 'client',
   });
+  expect(registerAgentSettingsRequest).toHaveBeenLastCalledWith(expect.objectContaining({ allowLegacyReply: true }));
 });

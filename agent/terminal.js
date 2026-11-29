@@ -1,3 +1,4 @@
+import { isUpgradeAdmissionClosed, UPGRADE_ADMISSION_ERROR } from './connection/upgrade-admission.js';
 import { platform, arch } from 'os';
 import { existsSync, chmodSync, statSync } from 'fs';
 import { join, dirname } from 'path';
@@ -138,6 +139,11 @@ export function cleanupTerminalsForDisconnect() {
 export async function handleTerminalCreate(msg) {
   const { conversationId, cols, rows } = msg;
   const terminalId = msg.terminalId || conversationId;
+  if (isUpgradeAdmissionClosed()) {
+    ctx.sendToServer({ type: 'terminal_error', conversationId, terminalId,
+      message: UPGRADE_ADMISSION_ERROR, ...terminalRoutingFields(msg) });
+    return;
+  }
   const conv = ctx.conversations.get(conversationId);
   const routeScoped = !!msg.workbenchRouteKey;
   if (routeScoped && !msg.workbenchWorkspaceGeneration) {

@@ -252,7 +252,11 @@ export async function handleAgentConversation(agentId, agent, msg) {
           console.warn(`[turn_completed] Ignoring duplicate for ${msg.conversationId}`);
           break;
         }
-        userStatsDb.recordTurnCompleted(turnConv?.userId || agent.ownerId, Date.now());
+        if (!msg.admissionRejected) userStatsDb.recordTurnCompleted(turnConv?.userId || agent.ownerId, Date.now());
+        if (msg.admissionRejected && turnConv) {
+          delete turnConv._pendingExperts;
+          delete turnConv._pendingClientMessageId;
+        }
         if (turnConv) {
           turnConv.processing = false;
           if (msg.claudeSessionId) {

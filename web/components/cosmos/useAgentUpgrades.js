@@ -33,7 +33,7 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
     if (!agent.online) return 'offline';
     if (agent.raw?.status === 'syncing') return 'syncing';
     if (agent.capabilities.includes('container_agent')) return 'container';
-    if (!agent.capabilities.includes('remote_upgrade_safe')) return 'unsupported';
+    if (!agent.capabilities.includes('remote_upgrade_safe') || !agent.capabilities.includes('remote_upgrade_idle')) return 'unsupported';
     if (store.agentOperations?.[agent.id]?.restart?.pending) return 'restarting';
     if (activeAgentIds.value.has(agent.id) || agent.liveSessions.length || agent.raw?.status === 'busy'
         || agent.raw?.conversations?.some(conv => conv.processing || store.processingConversations?.[conv.id])) return 'active';
@@ -50,6 +50,7 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
   function failureMessage(name, detail) {
     if (detail.reason === 'agent_busy') return `${name}\n${t('cosmos.upgrade.active')}`;
     if (detail.reason === 'agent_syncing') return `${name}\n${t('cosmos.upgrade.syncing')}`;
+    if (detail.reason === 'idle_upgrade_unsupported') return `${name}\n${t('cosmos.upgrade.unsupported')}`;
     if (detail.reason === 'node_incompatible') {
       return `${name}\n${t('chat.agent.nodeIncompatible', {
         current: detail.currentNode || '?', required: detail.requiredNode || '?', version: detail.version || '',

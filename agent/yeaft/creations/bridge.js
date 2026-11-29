@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import ctx from '../../context.js';
 import { sendToServer } from '../../connection/buffer.js';
+import { dispatchUpgradeGuardedWork, UPGRADE_ADMISSION_ERROR } from '../../connection/upgrade-admission.js';
 import { safeId, fail, PRIVATE_AI_EVENT_TYPES } from './constants.js';
 import { readMediaChunk } from './media.js';
 
@@ -150,6 +151,7 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
     return typeof msg.requestId === 'string' && msg.requestId.length > 0 && msg.requestId.length <= 128 ? msg.requestId : null;
   }
   const bridge = {
+    hasActiveWork: () => [...scopes.values()].some(scope => scope.runtime.hasActiveWork()),
     cancelSocketJobs(socket) {
       for (const { runtime } of scopes.values()) runtime.aiAssistant?.cancelSocketJobs?.(socket);
     },
@@ -269,7 +271,9 @@ export async function resolveCreationWorkspaceRoot(ownerId, creationId, options)
 }
 
 const bridge = createCreationBridge();
-export const handleCreationRequest = msg => bridge.request(msg);
+export const handleCreationRequest = msg => dispatchUpgradeGuardedWork(() => bridge.request(msg), () => sendToServer({
+  type: 'creation_response', requestId: msg.requestId, op: msg.op, ok: false, errorCode: 'busy', error: UPGRADE_ADMISSION_ERROR,
+}));
 export const handleCreationMediaRead = msg => bridge.mediaRead(msg);
 export const cancelCreationsForSocket = socket => ctx.creationBridge?.cancelSocketJobs?.(socket);
 export const shutdownCreations = () => bridge.close();

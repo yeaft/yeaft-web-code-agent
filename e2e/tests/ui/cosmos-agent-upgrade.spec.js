@@ -4,8 +4,9 @@ import { test } from '../../fixtures/test-server.js';
 test.use({ serverEnv: { YEAFT_LOCAL_RUN: 'true', SERVE_DIST: process.env.SERVE_DIST || 'false' }, uiMode: null });
 
 const safe = 'remote_upgrade_safe';
+const idle = 'remote_upgrade_idle';
 const agent = (id, name, overrides = {}) => ({
-  id, name, online: true, status: 'ready', version: '1.0.0', capabilities: [safe], conversations: [], ...overrides,
+  id, name, online: true, status: 'ready', version: '1.0.0', capabilities: [safe, idle], conversations: [], ...overrides,
 });
 
 async function openCosmos(page, serverUrl, initialAgents) {
@@ -128,7 +129,7 @@ test('Bulk includes unbound Agents, revalidates the confirmed snapshot, and summ
   const excluded = [
     agent('busy', 'Busy', { status: 'busy' }),
     agent('container', 'Container', { capabilities: [safe, 'container_agent'] }),
-    agent('legacy', 'Legacy', { capabilities: [] }),
+    agent('legacy', 'Legacy', { capabilities: [safe] }),
     agent('offline', 'Offline', { online: false }),
   ];
   const wire = await openCosmos(page, serverUrl, [...eligible, ...excluded]);
@@ -143,6 +144,7 @@ test('Bulk includes unbound Agents, revalidates the confirmed snapshot, and summ
   await expect(confirmation).toHaveAttribute('data-planet-theme', 'system');
   await expect(confirmation).toContainText('Agent 8');
   await expect(confirmation).not.toContainText('• Offline');
+  await expect(confirmation).not.toContainText('• Legacy');
   // As confirmation stays open, one selected Agent leaves; an unselected Agent reconnects.
   const liveAgents = [...eligible.slice(1), ...excluded.slice(0, -1), { ...excluded[3], online: true }];
   wire.list(liveAgents);

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -72,7 +72,9 @@ describe('Unix remote upgrade ownership and handoff', () => {
     const secondConfig = join(f.root, 'second config');
     mkdirSync(join(secondConfig, 'logs'), { recursive: true });
     const secondRun = createUnixUpgradeRun(secondConfig);
-    const second = startScript({ ...f, configDir: secondConfig, run: secondRun });
+    const installAlias = join(f.root, 'install alias');
+    symlinkSync(f.installDir, installAlias);
+    const second = startScript({ ...f, installDir: installAlias, configDir: secondConfig, run: secondRun }, { instanceId: 'server-3' });
     expect(await second.finished).toBe(1);
     expect(readFileSync(secondRun.errorPath, 'utf8')).toContain('Another Agent');
     expect(existsSync(secondRun.readyPath)).toBe(false);

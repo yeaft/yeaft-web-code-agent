@@ -25,6 +25,7 @@ import {
 import { sendToServer, flushMessageBuffer } from './buffer.js';
 import { sendAgentMetricsSnapshot } from '../metrics.js';
 import { handleRestartAgent, handleUpgradeAgent } from './upgrade.js';
+import { dispatchUpgradeGuardedWork, UPGRADE_ADMISSION_ERROR } from './upgrade-admission.js';
 import { loadMcpServers, updateMcpConfig } from '../mcp.js';
 import { getLlmConfig, updateLlmConfig, getYeaftSettings, updateYeaftSettings, getPluginConfig, updatePluginConfig, getTelemetrySettings, updateTelemetrySettings, getSearchSettings, updateSearchSettings, fetchTavilyUsage } from '../yeaft/config-api.js';
 import { loadConfig } from '../yeaft/config.js';
@@ -97,6 +98,11 @@ export function applyRegisteredTransport(msg) {
     ctx.serverEncryptionRequired = false;
     console.log('[WS] Server accepts plaintext, disabling outbound encryption');
   }
+}
+
+function rejectCliWork({ conversationId }, { completeTurn = false } = {}) {
+  sendToServer({ type: 'error', conversationId, message: UPGRADE_ADMISSION_ERROR });
+  if (completeTurn) sendToServer({ type: 'turn_completed', conversationId, admissionRejected: true });
 }
 
 export async function handleMessage(msg) {
@@ -180,7 +186,7 @@ export async function handleMessage(msg) {
       break;
 
     case 'create_conversation':
-      await createConversation(msg);
+      await dispatchUpgradeGuardedWork(() => createConversation(msg), () => rejectCliWork(msg));
       break;
 
     case 'request_slash_commands':
@@ -188,7 +194,7 @@ export async function handleMessage(msg) {
       break;
 
     case 'resume_conversation':
-      await resumeConversation(msg);
+      await dispatchUpgradeGuardedWork(() => resumeConversation(msg), () => rejectCliWork(msg));
       break;
 
     case 'delete_conversation':
@@ -216,15 +222,17 @@ export async function handleMessage(msg) {
       break;
 
     case 'transfer_files':
-      await handleTransferFiles(msg);
+      await dispatchUpgradeGuardedWork(() => handleTransferFiles(msg), () => rejectCliWork(msg, { completeTurn: true }));
       break;
 
     case 'execute':
-      await handleUserInput(msg);
+      await dispatchUpgradeGuardedWork(() => handleUserInput(msg), () => rejectCliWork(msg, { completeTurn: true }));
       break;
 
     case 'btw_question':
-      await handleBtwQuestion(msg);
+      await dispatchUpgradeGuardedWork(() => handleBtwQuestion(msg), () => sendToServer({
+        type: 'btw_error', conversationId: msg.conversationId, error: UPGRADE_ADMISSION_ERROR,
+      }));
       break;
 
     case 'cancel_execution':
@@ -855,10 +863,11 @@ export async function handleMessage(msg) {
       const originWs = ctx.ws;
       const isCurrent = () => !!originWs && ctx.ws === originWs && originWs.readyState === 1;
       if (!isCurrent()) break;
-      void handleCosmicWebAiRequest(msg, {
+      await dispatchUpgradeGuardedWork(() => handleCosmicWebAiRequest(msg, {
         yeaftDir: ctx.CONFIG?.yeaftDir,
         sendToServer: reply => isCurrent() && sendToServer(reply, { isCurrent }),
-      });
+      }), () => sendToServer({ type: 'cosmic_web_ai_response', requestId: msg.requestId,
+        ok: false, error: UPGRADE_ADMISSION_ERROR, result: null, meta: null }, { isCurrent }));
       break;
     }
 

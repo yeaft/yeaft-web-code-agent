@@ -5,7 +5,7 @@ test.use({ serverEnv: { YEAFT_LOCAL_RUN: 'true', SERVE_DIST: process.env.SERVE_D
 
 const agents = ['alpha', 'beta'].map(id => ({
   id, name: id === 'alpha' ? 'Alpha' : 'Beta', online: true, status: 'ready', version: '1.0.0',
-  capabilities: ['remote_upgrade_safe', 'session_auto_route'], workDir: '/fixture', conversations: [],
+  capabilities: ['remote_upgrade_safe', 'remote_upgrade_idle', 'session_auto_route'], workDir: '/fixture', conversations: [],
 }));
 const config = id => ({ providers: Array.from({ length: 3 }, (_, i) => ({
   name: `${id}-${i}`, baseUrl: 'https://provider.invalid', apiKey: 'fixture-only', protocol: 'openai-responses', models: ['gpt-5.4'],

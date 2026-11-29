@@ -103,25 +103,23 @@ export async function launchUnixUpgrade({
       await delay(50);
     }
     if (!ownerPid) throw new Error('Unix upgrade runner did not become ready; Agent remains online');
-    // Unix requires a sent ACK before authorization. Check again at the actual
-    // socket send so work admitted while the success ACK is queued can veto it.
+    // Reserve admission once, before the queued success ACK. If the ACK
+    // times out, a later outbound drain must not send stale success.
     beforeAuthorize?.();
-    let guardError;
-    const ackOptions = beforeAuthorize && { isCurrent: () => {
-      try { beforeAuthorize(); return true; }
-      catch (error) { guardError = error; return false; }
-    } };
+    let ackPending = true;
     let ackTimer;
     try {
       const outcome = await Promise.race([
-        sendUpgradeAck({ success: true, version, pendingRestart: true }, ackOptions),
+        sendUpgradeAck({ success: true, version, pendingRestart: true }, { isCurrent: () => ackPending }),
         new Promise((_, reject) => {
           ackTimer = setTimeout(() => reject(new Error('Upgrade acknowledgement timed out; Agent remains online')), timeoutMs);
         }),
       ]);
-      if (guardError) throw guardError;
       if (outcome !== 'sent') throw new Error('Upgrade acknowledgement was not sent; Agent remains online');
-    } finally { clearTimeout(ackTimer); }
+    } finally {
+      ackPending = false;
+      clearTimeout(ackTimer);
+    }
     if (!running(ownerPid)) throw new Error('Unix upgrade runner exited during acknowledgement; Agent remains online');
     writeFileSync(run.authorizePath, 'authorized');
     const acceptDeadline = Date.now() + timeoutMs;

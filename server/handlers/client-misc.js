@@ -18,6 +18,7 @@ import {
 // may receive remote upgrade commands. Version thresholds are insufficient:
 // builds without this capability may still inherit the installed package cwd.
 export const SAFE_REMOTE_UPGRADE_CAPABILITY = 'remote_upgrade_safe';
+export const IDLE_REMOTE_UPGRADE_CAPABILITY = 'remote_upgrade_idle';
 export const CONTAINER_AGENT_CAPABILITY = 'container_agent';
 export const CONTAINER_IMAGE_UPGRADE_REASON = 'container_image_upgrade_required';
 export { YEAFT_PLUGINS_CAPABILITY, YEAFT_PLUGINS_UNSUPPORTED_ERROR };
@@ -120,6 +121,20 @@ export async function handleClientMisc(clientId, client, msg, checkAgentAccess) 
         });
         break;
       }
+      const requireIdle = msg.requireIdle === true;
+      if (requireIdle && (upgradeAgent?.platform !== 'linux'
+          || !Array.isArray(upgradeAgent.capabilities)
+          || !upgradeAgent.capabilities.includes(SAFE_REMOTE_UPGRADE_CAPABILITY)
+          || !upgradeAgent.capabilities.includes(IDLE_REMOTE_UPGRADE_CAPABILITY))) {
+        await sendToWebClient(client, {
+          type: 'upgrade_agent_ack', agentId: upgradeAgentId, requestId: msg.requestId,
+          success: false, reason: 'idle_upgrade_unsupported',
+          version: upgradeAgent?.version || null,
+          requiredCapability: IDLE_REMOTE_UPGRADE_CAPABILITY,
+          error: 'Guarded remote upgrade requires a Linux Agent that advertises both safe and idle upgrade support.',
+        });
+        break;
+      }
       if (requiresManualUpgradeBridge(upgradeAgent?.capabilities, upgradeAgent?.platform)) {
         await sendToWebClient(client, {
           type: 'upgrade_agent_ack',
@@ -133,7 +148,6 @@ export async function handleClientMisc(clientId, client, msg, checkAgentAccess) 
         });
         break;
       }
-      const requireIdle = msg.requireIdle === true;
       // Check Agent-wide CLI state, not the requesting client's visible list.
       if (requireIdle && (upgradeAgent?.status === 'syncing'
           || [...(upgradeAgent?.conversations?.values() || [])].some(conv => conv.processing))) {

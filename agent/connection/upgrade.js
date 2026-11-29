@@ -12,6 +12,8 @@ import {
   CONTAINER_AGENT_CAPABILITY,
   CONTAINER_IMAGE_UPGRADE_REASON,
   isContainerAgentRuntime,
+  supportsIdleRemoteUpgrade,
+  IDLE_REMOTE_UPGRADE_CAPABILITY,
   createWindowsUpgradeRun,
   launchWindowsUpgradeScript,
   prepareWindowsUpgradeRunner,
@@ -21,6 +23,7 @@ import {
 } from '../upgrade-command.js';
 import { hasActiveNativeWork } from '../yeaft/web-bridge.js';
 import { sendToServer } from './buffer.js';
+import { reserveUpgradeAdmission, isUpgradeAdmissionClosed } from './upgrade-admission.js';
 import { stopAgentHeartbeat } from './heartbeat.js';
 import { createUnixUpgradeRun, getUnixUpgradeLockPath, launchUnixUpgrade, shellQuote } from '../unix-upgrade.js';
 
@@ -185,13 +188,15 @@ function compareCmp(cur, cmp) {
 
 class AgentBusyError extends Error {}
 
-function assertIdleForUpgrade() {
-  const error = 'Agent has active work. Try again when it is idle.';
+function hasActiveWork() {
+  if (ctx.terminals.size || ctx.browserRuntime?.sessions?.size || ctx.creationBridge?.hasActiveWork?.()) return true;
   for (const state of ctx.conversations.values()) {
-    if (state.turnActive) throw new AgentBusyError(error);
+    if (state.turnActive) return true;
   }
-  if (hasActiveNativeWork()) throw new AgentBusyError(error);
+  return hasActiveNativeWork();
 }
+
+const activeWorkError = () => new AgentBusyError('Agent has active work. Try again when it is idle.');
 
 let upgradesInFlight = 0;
 
@@ -215,15 +220,28 @@ export async function handleUpgradeAgent(correlation = {}) {
     return;
   }
 
-  const beforeAuthorize = correlation.requireIdle === true ? assertIdleForUpgrade : undefined;
-  if (beforeAuthorize && upgradesInFlight) {
+  const guarded = correlation.requireIdle === true;
+  if (guarded && !supportsIdleRemoteUpgrade(platform())) {
+    await sendUpgradeAck({ success: false, reason: 'idle_upgrade_unsupported',
+      requiredCapability: IDLE_REMOTE_UPGRADE_CAPABILITY,
+      error: 'Guarded remote upgrade requires Linux installation locking.' });
+    return;
+  }
+  if ((guarded && upgradesInFlight) || isUpgradeAdmissionClosed()) {
     await sendUpgradeAck({ success: false, reason: 'agent_busy', error: 'Agent is already checking for or applying an upgrade.' });
     return;
   }
+  let releaseAdmission;
+  const beforeAuthorize = guarded ? () => {
+    // The runner already owns the installation lock. Keep admission closed
+    // through ACK, authorization and shutdown (or until handoff fails).
+    releaseAdmission = reserveUpgradeAdmission(() => upgradesInFlight !== 1 || hasActiveWork());
+    if (!releaseAdmission) throw activeWorkError();
+  } : undefined;
   upgradesInFlight += 1;
   let shuttingDown = false;
   try {
-    beforeAuthorize?.();
+    if (guarded && hasActiveWork()) throw activeWorkError();
     console.log('[Agent] Upgrade requested, checking for updates...');
     const pkgName = ctx.pkgName || '@yeaft/webchat-agent';
     // Force an online refresh from the company-approved Yeaft registry instead
@@ -289,7 +307,7 @@ export async function handleUpgradeAgent(correlation = {}) {
     const instanceId = resolveInstanceId();
 
     if (isWindows) {
-      await spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize);
+      await spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck);
     } else {
       await spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize);
     }
@@ -310,6 +328,7 @@ export async function handleUpgradeAgent(correlation = {}) {
     cleanupAndExit(0, { maxCleanupMs: 20_000 });
     shuttingDown = true;
   } catch (e) {
+    releaseAdmission?.();
     if (e instanceof AgentBusyError) {
       await sendUpgradeAck({ success: false, reason: 'agent_busy', error: e.message });
     } else {
@@ -317,11 +336,14 @@ export async function handleUpgradeAgent(correlation = {}) {
       await sendUpgradeAck({ success: false, error: e.message });
     }
   } finally {
-    if (!shuttingDown) upgradesInFlight -= 1;
+    if (!shuttingDown) {
+      releaseAdmission?.();
+      upgradesInFlight -= 1;
+    }
   }
 }
 
-async function spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize) {
+async function spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck) {
   const configDir = getConfigDir(instanceId);
   const upgradeDir = join(configDir, 'upgrade-runtime');
   const logDir = join(configDir, 'logs');
@@ -387,7 +409,6 @@ async function spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, l
   }
 
   const launcher = await launchWindowsUpgradeScript({
-    beforeAuthorize,
     runId,
     nodePath: process.execPath,
     bootstrapPath,

@@ -39,6 +39,9 @@ import {
 } from './skills.js';
 import { buildPluginCatalog, buildPluginSkillDetail, createPluginSkillManager, resolveMcpPluginPolicy } from './plugins.js';
 import { MCPManager } from './mcp.js';
+import {
+  dispatchUpgradeGuardedWork, isUpgradeAdmissionClosed, UPGRADE_ADMISSION_CODE, UPGRADE_ADMISSION_ERROR,
+} from '../connection/upgrade-admission.js';
 import { sendToServer } from '../connection/buffer.js';
 import ctx from '../context.js';
 
@@ -4325,7 +4328,7 @@ export function invalidateYeaftProjectContexts() {
 }
 
 function scheduledSessionReady(sessionId) {
-  return ctx.ws?.readyState === 1 && projectContextBySession.has(sessionId);
+  return !isUpgradeAdmissionClosed() && ctx.ws?.readyState === 1 && projectContextBySession.has(sessionId);
 }
 
 /** Start once per Agent data root, not per browser subscription or reconnect. */
@@ -4368,6 +4371,9 @@ export function handleYeaftScheduledTask(msg = {}) {
     { requestId, requestClientId: msg._requestClientId });
   try {
     if (!['update', 'run'].includes(msg.op)) throw new Error('Invalid scheduled task operation');
+    if (msg.op === 'run' && isUpgradeAdmissionClosed()) {
+      throw Object.assign(new Error(UPGRADE_ADMISSION_ERROR), { code: UPGRADE_ADMISSION_CODE });
+    }
     if (msg.op === 'run' && msg.task !== undefined) throw new Error('task is only accepted for update');
     if (!validateSessionId(msg.sessionId).ok) throw new Error('Invalid Session id');
     if (msg.op === 'run' && Object.hasOwn(msg, 'projectContext')) {
@@ -5919,6 +5925,8 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
     }
     return { ok: false, code, error };
   };
+  if (isUpgradeAdmissionClosed()) return reject(UPGRADE_ADMISSION_CODE, UPGRADE_ADMISSION_ERROR, { inlineError: true });
+
   // Cache authority before the first await: an accepted send from the previous
   // transport must not repopulate stale context after disconnect invalidation.
   const hasInboundProjectContext = Object.prototype.hasOwnProperty.call(msg, 'projectContext');
@@ -7674,6 +7682,7 @@ export async function handleYeaftSessionRetry(msg = {}) {
   if (!_requestClientId || !requestId) return;
   const respond = (ok, error) => sendToServer({ type: 'yeaft_session_retry_result',
     sessionId, turnId, requestId, _requestClientId, _dispatchId, ok, ...(error ? { error } : {}) });
+  if (isUpgradeAdmissionClosed()) return respond(false, UPGRADE_ADMISSION_ERROR);
   const entry = failedTurnRetries.get(turnId);
   const root = ctx.CONFIG?.yeaftDir;
   if (!root || !entry || entry.sessionId !== sessionId || entry.retryToken !== retryToken
@@ -8208,7 +8217,7 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
     type: 'yeaft_session_routed', requestId, clientMessageId, _requestClientId: requestClientId,
     ...result,
   });
-  return withAutoRouteLock(ownerKey, async () => {
+  return dispatchUpgradeGuardedWork(() => withAutoRouteLock(ownerKey, async () => {
     let validatedTurnConfig = null;
     if (msg.quickSend !== undefined) {
       try {
@@ -8347,6 +8356,9 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
     }
     await reply(receipt);
     return result || null;
+  }), async () => {
+    await reply({ ok: false, code: UPGRADE_ADMISSION_CODE, error: UPGRADE_ADMISSION_ERROR });
+    return null;
   });
 }
 
@@ -8367,6 +8379,7 @@ export function handleYeaftSubAgentPrompt(msg) {
     }, sessionId ? { sessionId } : undefined);
   };
 
+  if (isUpgradeAdmissionClosed()) return fail(UPGRADE_ADMISSION_ERROR);
   if (!sessionId || !taskId || !subAgentId || !message) {
     fail('sessionId, taskId, subAgentId and message are required');
     return;
