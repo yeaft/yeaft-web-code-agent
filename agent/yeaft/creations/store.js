@@ -725,18 +725,22 @@ export class CreationStore {
         const sessionRoots = [join(this.yeaftDir, 'sessions'), join(this.yeaftDir, 'groups')]
           .filter(root => fs.existsSync(root));
         if (nextSessionId && sessionRoots.length > 0) {
-          let foundValid = false;
+          let foundMeta = null;
           for (const root of sessionRoots) {
             const sessionDir = join(root, nextSessionId);
             if (!contains(root, sessionDir)) continue;
             const meta = loadSessionMeta(sessionDir);
             if (meta && meta.id === nextSessionId) {
-              foundValid = true;
+              foundMeta = meta;
               break;
             }
           }
-          if (!foundValid) {
+          if (!foundMeta) {
             fail('NOT_FOUND', 'Linked Session no longer exists on this Agent');
+          }
+          const sessionWorkDir = String(foundMeta.workDir || '').trim();
+          if (sessionWorkDir && record.rootDir && resolve(sessionWorkDir) !== resolve(record.rootDir)) {
+            fail('CONFLICT', 'Linked Session working directory does not match the Creation workspace');
           }
         }
       }

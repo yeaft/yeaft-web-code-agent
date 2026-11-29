@@ -1366,7 +1366,9 @@ export const useCreationsStore = defineStore('creations', {
           }
         }
 
-        // Guard against linking a reused/recovered Session that was deleted or belongs to an older workspace root.
+        // Guard against linking a reused/recovered Session that belongs to an older workspace root.
+        // Authoritative Session existence is enforced on the Agent via `verifySessionExists: true` in Step 5
+        // (using `loadSessionMeta` directly, independent of `sessions-manifest.json`).
         if (targetSessionId && created?.rootDir) {
           let linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId) || null;
           if (!linkedSessionObj && reusedSession && typeof chatStore?.sessionCrudRequest === 'function') {
@@ -1374,14 +1376,8 @@ export const useCreationsStore = defineStore('creations', {
             ensureSameStore();
             if (Array.isArray(listRes?.sessions)) {
               linkedSessionObj = listRes.sessions.find((s) => s?.id === targetSessionId) || null;
-              if (!linkedSessionObj) {
-                throw Object.assign(new Error('Linked Session no longer exists on this Agent'), { errorCode: 'not_found' });
-              }
             } else {
               linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId) || null;
-              if (!linkedSessionObj) {
-                throw new Error('Selected session metadata could not be verified on this Agent');
-              }
             }
           }
           const linkedWorkDir = String(linkedSessionObj?.workDir || '').trim();
