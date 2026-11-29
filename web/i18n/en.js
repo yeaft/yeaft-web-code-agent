@@ -1203,6 +1203,7 @@ export default {
 
   // ============ Settings ============
   'settings.close': 'Close settings',
+  'settings.backToCategories': 'Back to all settings',
   'settings.tabs.account': 'Account',
   'settings.tabs.security': 'Security',
   'settings.tabs.general': 'General',

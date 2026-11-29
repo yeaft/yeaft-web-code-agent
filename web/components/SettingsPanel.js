@@ -23,14 +23,18 @@ import { confirmDialog } from '../utils/dialog.js';
 import NavigationIcon from './NavigationIcon.js';
 import { WAITING_ANIMATION_CHOICES } from './waiting/index.js';
 
+// Keep in sync with the compact Settings layout in settings.css.
+const SETTINGS_COMPACT_QUERY = '(max-width: 768px)';
+const SETTINGS_FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, a[href], [tabindex]:not([tabindex="-1"])';
+
 export default {
   name: 'SettingsPanel',
   components: { NavigationIcon, DashboardTab, AgentInstaller, VpCrudPanel, SearchSettingsTab, McpTab, UserShortcutsSettings, SavedShareSettings },
   props: {
     visible: Boolean,
+    defaultTab: { type: String, default: 'general' },
     initialTab: { type: String, default: '' },
     initialSubTab: { type: String, default: '' },
-    initialEditVpId: { type: String, default: '' },
   },
   emits: ['close'],
   template: `
@@ -42,16 +46,18 @@ export default {
       @pointercancel="clearOverlayPointerGesture"
       @click="onSettingsOverlayClick"
     >
-      <div class="settings-dialog">
-        <!-- Left Navigation -->
-        <div class="settings-nav">
+      <div ref="dialog" class="settings-dialog" role="dialog" aria-modal="true"
+        :aria-label="$t('chat.sidebar.settings')" :inert="bindQrOpen" @keydown="onDialogKeydown">
+        <nav v-show="!isCompact || showCategoryIndex" ref="categories" class="settings-nav" :aria-label="$t('chat.sidebar.settings')">
           <div class="settings-nav-title">{{ $t('chat.sidebar.settings') }}</div>
           <button
             v-for="tab in visibleTabs"
             :key="tab.key"
-            class="settings-nav-item"
-            :class="{ active: activeTab === tab.key }"
-            @click="activeTab = tab.key"
+            class="settings-nav-item" type="button"
+            :data-settings-tab="tab.key"
+            :class="{ active: visibleTab === tab.key }"
+            :aria-current="visibleTab === tab.key ? 'page' : undefined"
+            @click="selectTab(tab.key)"
           >
             <NavigationIcon v-if="tab.key === 'general'" class="settings-nav-icon" name="settings" :size="18" />
             <svg v-else-if="tab.key === 'account'" class="settings-nav-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/></svg>
@@ -59,24 +65,29 @@ export default {
             <svg v-else-if="tab.key === 'sandbox'" class="settings-nav-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M9 8V4h6v4M9 13h.01M15 13h.01M9 16.5h6"/></svg>
             <svg v-else-if="tab.key === 'invitations'" class="settings-nav-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="8" r="4"/><path d="M3 20a7 7 0 0 1 12.5-4.3M19 14v6M16 17h6"/></svg>
             <svg v-else-if="tab.key === 'dashboard'" class="settings-nav-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="9" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="5" rx="1.5"/><rect x="13.5" y="11.5" width="7" height="9" rx="1.5"/><rect x="3.5" y="15.5" width="7" height="5" rx="1.5"/></svg>
-            <svg v-else-if="tab.key === 'tools'" class="settings-nav-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
-            <svg v-else-if="tab.key === 'llm'" class="settings-nav-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M10 10h4v4h-4zM9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg>
             <svg v-else-if="tab.key === 'yeaft'" class="settings-nav-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></svg>
             <span>{{ tab.label }}</span>
+            <NavigationIcon class="settings-nav-chevron" name="chevron" :size="16" />
           </button>
-        </div>
+        </nav>
 
-        <!-- Right Content -->
-        <div class="settings-content">
-          <div class="settings-content-header">
-            <h2 class="settings-content-title">{{ currentTabLabel }}</h2>
-            <button class="settings-close" @click="$emit('close')" :title="$t('settings.close')">
-              <NavigationIcon name="close" :size="18" />
-            </button>
-          </div>
-          <div class="settings-scroll" :class="{ 'settings-scroll-yeaft': activeTab === 'yeaft' }">
+        <header class="settings-content-header">
+          <button v-if="isCompact && !showCategoryIndex" ref="backToCategories"
+            class="settings-back" type="button" :aria-label="$t('settings.backToCategories')"
+            @click="backToCategories">
+            <NavigationIcon name="back" :size="18" />
+            {{ $t('chat.sidebar.settings') }}
+          </button>
+          <h2 class="settings-content-title">{{ showCategoryIndex ? $t('chat.sidebar.settings') : currentTab.label }}</h2>
+          <button ref="close" class="settings-close" type="button" @click="$emit('close')"
+            :aria-label="$t('settings.close')" :title="$t('settings.close')">
+            <NavigationIcon name="close" :size="18" />
+          </button>
+        </header>
+        <div v-show="!showCategoryIndex" class="settings-content">
+          <div ref="scroll" class="settings-scroll" :class="{ 'settings-scroll-yeaft': visibleTab === 'yeaft' }">
             <!-- Account -->
-            <div v-show="activeTab === 'account'" class="settings-pane">
+            <div v-show="visibleTab === 'account'" class="settings-pane">
               <div class="sp-group">
                 <div class="sp-row">
                   <div class="sp-row-left">
@@ -140,7 +151,7 @@ export default {
             </div>
 
             <!-- Security -->
-            <div v-show="activeTab === 'security'" class="settings-pane">
+            <div v-show="visibleTab === 'security'" class="settings-pane">
               <div class="sp-group">
                 <div class="sp-group-title">{{ $t('settings.security.agentKey') }}</div>
                 <p class="sp-desc">{{ $t('settings.security.agentKeyDesc') }}</p>
@@ -216,7 +227,7 @@ export default {
             </div>
 
             <!-- General -->
-            <div v-show="activeTab === 'general'" class="settings-pane">
+            <div v-show="visibleTab === 'general'" class="settings-pane">
               <div class="sp-group">
                 <div class="sp-row sp-general-select-row">
                   <span class="sp-label">{{ $t('settings.general.theme') }}</span>
@@ -345,11 +356,11 @@ export default {
                 </div>
               </div>
               <UserShortcutsSettings />
-              <SavedShareSettings v-if="activeTab === 'general' && chatStore.sessionDiscoverySupported" :store="chatStore" />
+              <SavedShareSettings v-if="visibleTab === 'general' && chatStore.sessionDiscoverySupported" :store="chatStore" />
             </div>
 
             <!-- Managed Sandbox -->
-            <div v-show="activeTab === 'sandbox'" class="settings-pane">
+            <div v-show="visibleTab === 'sandbox'" class="settings-pane">
               <div class="sp-group">
                 <div v-if="sandboxLoading" class="sp-desc" role="status">{{ $t('common.loading') }}</div>
                 <div v-else-if="sandboxLoadError" role="alert">
@@ -402,7 +413,7 @@ export default {
               </div>
             </div>
 
-            <div v-show="activeTab === 'invitations'" class="settings-pane" v-if="authStore.role === 'admin'">
+            <div v-show="visibleTab === 'invitations'" class="settings-pane" v-if="authStore.role === 'admin'">
               <div class="sp-group">
                 <div class="sp-row">
                   <span class="sp-label">{{ $t('settings.invite.create') }}</span>
@@ -467,7 +478,7 @@ export default {
             <!-- Yeaft sub-section (LLM / VPs / Search). Replaces the old
                  standalone YeaftSettings modal — everything Yeaft-scoped
                  lives behind this single nav entry. -->
-            <div v-show="activeTab === 'yeaft'" class="settings-pane settings-pane-yeaft">
+            <div v-show="visibleTab === 'yeaft'" class="settings-pane settings-pane-yeaft">
               <div class="sp-subtab-bar" role="tablist" :aria-label="$t('settings.tabs.yeaft')">
                 <button v-for="st in yeaftSubTabs" :key="st.key"
                   class="sp-subtab"
@@ -483,7 +494,7 @@ export default {
               </div>
               <div v-show="yeaftSubTab === 'vp'" id="yeaft-settings-panel-vp" class="sp-subpane"
                 role="tabpanel" aria-labelledby="yeaft-settings-tab-vp">
-                <VpCrudPanel :initial-edit-vp-id="initialEditVpId" />
+                <VpCrudPanel />
               </div>
               <div v-show="yeaftSubTab === 'search'" id="yeaft-settings-panel-search" class="sp-subpane"
                 role="tabpanel" aria-labelledby="yeaft-settings-tab-search">
@@ -496,7 +507,7 @@ export default {
             </div>
 
             <!-- Dashboard (admin only) -->
-            <div v-show="activeTab === 'dashboard'" class="settings-pane" v-if="authStore.role === 'admin'">
+            <div v-show="visibleTab === 'dashboard'" class="settings-pane" v-if="authStore.role === 'admin'">
               <DashboardTab />
             </div>
           </div>
@@ -512,14 +523,15 @@ export default {
            identical to logging in. Only shown for QR providers (alipay/
            wechat); other providers still use the redirect flow. -->
       <div
-        v-if="authStore.qrPanel && authStore.qrPanel.intent === 'bind'"
+        v-if="bindQrOpen"
         class="settings-overlay sp-qr-overlay"
         @pointerdown="trackOverlayPointerDown"
         @pointerup="trackOverlayPointerUp"
         @pointercancel="clearOverlayPointerGesture"
         @click="onQrOverlayClick"
       >
-        <div class="sp-qr-card">
+        <div ref="qrDialog" class="sp-qr-card" role="dialog" aria-modal="true"
+          :aria-label="qrModalTitle" @keydown="onDialogKeydown">
           <p class="totp-title">{{ qrModalTitle }}</p>
           <template v-if="authStore.qrPanel.mobileDeepLink">
             <p class="totp-hint">{{ $t('login.alipay.mobileWaiting') }}</p>
@@ -540,7 +552,7 @@ export default {
               {{ authStore.qrPanel.error }}
             </p>
           </template>
-          <button class="sp-btn sp-btn-muted" @click="cancelQrBind">
+          <button ref="cancelQr" class="sp-btn sp-btn-muted" @click="cancelQrBind">
             {{ $t('common.back') }}
           </button>
         </div>
@@ -563,7 +575,9 @@ export default {
   data() {
     const chatStore = Pinia.useChatStore();
     return {
-      activeTab: 'general',
+      activeTab: '',
+      isCompact: false,
+      showCategoriesOnMobile: true,
       yeaftSubTab: 'search',
       profile: null,
       agentSecret: null,
@@ -651,9 +665,19 @@ export default {
       }
       return tabs;
     },
-    currentTabLabel() {
-      const tab = this.visibleTabs.find(t => t.key === this.activeTab);
-      return tab?.label || '';
+    bindQrOpen() {
+      return this.authStore.qrPanel?.intent === 'bind';
+    },
+    currentTab() {
+      return this.visibleTabs.find(tab => tab.key === this.activeTab)
+        || this.visibleTabs.find(tab => tab.key === this.defaultTab)
+        || this.visibleTabs[0];
+    },
+    showCategoryIndex() {
+      return this.isCompact && this.showCategoriesOnMobile;
+    },
+    visibleTab() {
+      return this.visible && !this.showCategoryIndex ? this.currentTab.key : '';
     },
     telemetrySettings() {
       return this.chatStore.telemetrySettings;
@@ -750,38 +774,36 @@ export default {
     }
   },
   mounted() {
-    if (this.visible) {
-      this.applyInitialEntryPoint();
-      this.loadTelemetry();
-      return this.loadData();
-    }
-    return undefined;
+    this._compactMedia = window.matchMedia?.(SETTINGS_COMPACT_QUERY);
+    this.isCompact = this._compactMedia?.matches === true;
+    this._compactMedia?.addEventListener('change', this.onCompactChange);
+    if (this.visible) this.onOpen();
   },
   beforeUnmount() {
+    this._compactMedia?.removeEventListener('change', this.onCompactChange);
+    this.restoreOpenerFocus();
     this.invalidateTelemetry();
     this.invalidateSandboxLoads();
     this.stopSandboxPolling();
+    if (this.bindQrOpen) this.cancelQrBind();
   },
   watch: {
     visible(val) {
       if (val) {
-        this.applyInitialEntryPoint();
-        this.loadTelemetry();
-        this.loadData();
-        if (this.activeTab === 'sandbox') this.loadSandbox();
+        this.onOpen();
       } else {
+        this.restoreOpenerFocus();
         this.invalidateTelemetry();
-        this.invalidateSandboxLoads();
-        this.stopSandboxPolling();
         // Closing settings while a bind QR is up should tear it down too.
-        if (this.authStore.qrPanel) this.cancelQrBind();
+        if (this.bindQrOpen) this.cancelQrBind();
       }
     },
     'chatStore.currentAgent'() {
       this.invalidateTelemetry();
       if (this.visible) this.loadTelemetry();
     },
-    activeTab(tab) {
+    visibleTab(tab) {
+      if (this.$refs.scroll) this.$refs.scroll.scrollTop = 0;
       if (tab === 'invitations' && this.authStore.role === 'admin') {
         this.loadInvitations();
       }
@@ -790,6 +812,16 @@ export default {
         this.invalidateSandboxLoads();
         this.stopSandboxPolling();
       }
+    },
+    bindQrOpen(open) {
+      if (open) this._qrOpener = document.activeElement;
+      const opener = this._qrOpener;
+      if (!open) this._qrOpener = null;
+      this.$nextTick(() => {
+        if (open) this.$refs.cancelQr?.focus({ preventScroll: true });
+        else if (opener?.isConnected && opener.getClientRects().length) opener.focus({ preventScroll: true });
+        else this.focusHeader();
+      });
     },
     // When the bind QR completes (server reports status='bound'), close the
     // modal, refresh the linked-identities list, and surface a success toast.
@@ -812,12 +844,70 @@ export default {
     }
   },
   methods: {
+    onOpen() {
+      this._opener = document.activeElement;
+      this.applyInitialEntryPoint();
+      this.loadTelemetry();
+      this.loadData();
+      this.$nextTick(() => this.focusHeader());
+    },
+    onCompactChange({ matches }) {
+      const focusWasInDialog = this.$refs.dialog?.contains(document.activeElement);
+      this.isCompact = matches;
+      if (!focusWasInDialog) return;
+      this.$nextTick(() => {
+        if (!this.$refs.dialog?.contains(document.activeElement) || !document.activeElement.getClientRects().length) {
+          this.focusHeader();
+        }
+      });
+    },
+    focusHeader() {
+      (this.$refs.backToCategories || this.$refs.close)?.focus({ preventScroll: true });
+    },
+    restoreOpenerFocus() {
+      const opener = this._opener;
+      this._opener = null;
+      if (opener?.isConnected) this.$nextTick(() => opener.focus({ preventScroll: true }));
+    },
+    selectTab(tab) {
+      this.activeTab = tab;
+      this.showCategoriesOnMobile = false;
+      if (this.isCompact) this.$nextTick(() => this.focusHeader());
+    },
+    backToCategories() {
+      this.showCategoriesOnMobile = true;
+      const lastTab = this.currentTab.key;
+      this.$nextTick(() => {
+        const button = this.$refs.categories?.querySelector(`[data-settings-tab="${lastTab}"]`);
+        (button || this.$refs.close)?.focus();
+      });
+    },
+    onDialogKeydown(event) {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (this.bindQrOpen) this.cancelQrBind();
+        else if (this.openDropdown) this.openDropdown = null;
+        else this.$emit('close');
+      } else if (event.key === 'Tab') {
+        const dialog = this.bindQrOpen ? this.$refs.qrDialog : this.$refs.dialog;
+        const controls = [...dialog.querySelectorAll(SETTINGS_FOCUSABLE)]
+          .filter(control => control.getClientRects().length && control.tabIndex >= 0);
+        const first = controls[0];
+        const last = controls.at(-1);
+        if (event.shiftKey ? event.target === first : event.target === last) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      }
+    },
     sandboxNeedsPolling(snapshot = this.sandboxSnapshot) {
       return snapshot?.operation?.status === 'pending' || snapshot?.operation?.status === 'running';
     },
 
     syncSandboxPolling() {
-      if (!this.visible || this.activeTab !== 'sandbox' || !this.sandboxNeedsPolling()) {
+      if (!this.visible || this.visibleTab !== 'sandbox' || !this.sandboxNeedsPolling()) {
         this.stopSandboxPolling();
         return;
       }
@@ -1053,16 +1143,13 @@ export default {
       // Honour caller-requested entry point each time the panel opens,
       // including first mount with v-if + visible=true. Vue does not fire
       // the visible watcher for that initial prop value.
-      if (this.initialTab && this.visibleTabs.some(t => t.key === this.initialTab)) {
-        this.activeTab = this.initialTab;
-      }
-      if (this.initialSubTab && this.activeTab === 'yeaft') {
+      const requestedTab = this.visibleTabs.find(tab => tab.key === this.initialTab);
+      this.showCategoriesOnMobile = !requestedTab;
+      this.activeTab = requestedTab?.key || '';
+      if (this.initialSubTab && this.currentTab.key === 'yeaft') {
         this.yeaftSubTab = this.yeaftSubTabs.some(st => st.key === this.initialSubTab)
           ? this.initialSubTab
           : 'search';
-      }
-      if (this.initialEditVpId && this.activeTab === 'yeaft') {
-        this.yeaftSubTab = 'vp';
       }
     },
 
@@ -1085,9 +1172,6 @@ export default {
           const data = await secretRes.json();
           this.applyAgentSecretResponse(data);
         }
-        if (this.authStore.role === 'admin' && this.activeTab === 'invitations') {
-          await this.loadInvitations();
-        }
         // Load linked SSO identities (best-effort).
         try { await this.authStore.loadIdentities(); } catch {}
       } catch (e) {
@@ -1108,10 +1192,12 @@ export default {
       if (bound) {
         this.ssoBoundMessage = this.$t('settings.account.ssoBoundMsg', { provider: bound });
         this.activeTab = 'account';
+        this.showCategoriesOnMobile = false;
       }
       if (err === 'conflict') {
         this.ssoConflictMessage = this.$t('settings.account.ssoConflictMsg', { provider: provider || '' });
         this.activeTab = 'account';
+        this.showCategoriesOnMobile = false;
       }
       if (bound || err) {
         try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch {}

@@ -139,7 +139,7 @@ export default {
 
         <div class="sidebar-bottom">
           <div class="sidebar-bottom-row">
-            <button class="sidebar-nav-item" @click="showSettingsPanel = true">
+            <button class="sidebar-nav-item" @click="openSettings()">
               <NavigationIcon name="settings" :size="18" />
               <span>{{ $t('chat.sidebar.settings') }}</span>
               <span v-if="serverVersion" class="sidebar-version">{{ serverVersion }}</span>
@@ -170,7 +170,7 @@ export default {
               <MessageList
                 @new-conversation="onUnifiedCreate"
                 @resume-conversation="openConversationModalResume"
-                @open-settings="showSettingsPanel = true"
+                @open-settings="openSettings('security')"
               />
               <BtwOverlay />
               <ChatInput v-if="store.activeConversationId || onlineAgents.length > 0" :conversation-id="store.activeConversationId" />
@@ -205,7 +205,7 @@ export default {
       </div>
 
       <!-- Settings (floating modal) -->
-      <SettingsPanel :visible="showSettingsPanel" @close="showSettingsPanel = false" />
+      <SettingsPanel :visible="showSettingsPanel" :initial-tab="settingsEntryTab" @close="showSettingsPanel = false" />
       <AgentSettingsPanel v-if="showAgentSettings" :initial-agent-id="agentSettingsAgentId" @close="showAgentSettings = false" />
 
 
@@ -369,6 +369,7 @@ export default {
       digitalPersonModalOpen: false,
       showAgentDropdown: false,
       showSettingsPanel: false,
+      settingsEntryTab: '',
       showAgentSettings: false,
       agentSettingsAgentId: null,
       // Unified conversation modal state
@@ -470,6 +471,10 @@ export default {
     },
   },
   methods: {
+    openSettings(tab = '') {
+      this.settingsEntryTab = tab;
+      this.showSettingsPanel = true;
+    },
     isConversationHidden(conv) {
       if (!conv?.id) return false;
       return (this.store.hiddenSessionCatalog || []).some(row => (
