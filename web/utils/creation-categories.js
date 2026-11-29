@@ -122,6 +122,7 @@ export function buildStudyCreationPrompt({
   title = '',
   userPrompt = '',
   fileNames = [],
+  sourceFolders = [],
   options = DEFAULT_STUDY_OPTIONS,
   locale = 'zh-CN',
 } = {}) {
@@ -136,8 +137,11 @@ export function buildStudyCreationPrompt({
   const files = Array.isArray(fileNames)
     ? fileNames.map((n) => String(n || '').trim()).filter(Boolean)
     : [];
+  const folders = Array.isArray(sourceFolders)
+    ? sourceFolders.map((n) => String(n || '').trim()).filter(Boolean)
+    : [];
   const hasAnyOption = opts.deepResearch || opts.framework || opts.examples || opts.qa;
-  if (!hasAnyOption) return trimmedPrompt;
+  if (!hasAnyOption) return appendImportedSourcesToPrompt(trimmedPrompt, { sourceFolders: folders, locale });
 
   const isZh = String(locale || '').toLowerCase().startsWith('zh');
   if (isZh) {
@@ -148,9 +152,12 @@ export function buildStudyCreationPrompt({
       lines.push('【学习目标与要求】');
       lines.push(trimmedPrompt);
     }
-    if (files.length > 0) {
+    if (files.length > 0 || folders.length > 0) {
+      const parts = [];
+      if (files.length > 0) parts.push(`已上传文件：${files.join('、')}`);
+      if (folders.length > 0) parts.push(`已导入资料目录：${folders.map((f) => `sources/${f}/`).join('、')}`);
       lines.push('');
-      lines.push(`【已上传参考素材】请先完整阅读并提炼工作区中的参考文件：${files.join('、')}，将其中核心概念、数据与脉络融入学习资料，并标明关键来源。`);
+      lines.push(`【参考素材（位于工作区 sources/）】请先完整阅读并提炼工作区 sources/ 中的参考资料（${parts.join('；')}），将其中核心概念、数据与脉络融入学习资料，并标明关键来源。`);
     }
     lines.push('');
     lines.push('【产出要求】');
@@ -176,9 +183,12 @@ export function buildStudyCreationPrompt({
     lines.push('Learning Goal & Requirements:');
     lines.push(trimmedPrompt);
   }
-  if (files.length > 0) {
+  if (files.length > 0 || folders.length > 0) {
+    const parts = [];
+    if (files.length > 0) parts.push(`uploaded files: ${files.join(', ')}`);
+    if (folders.length > 0) parts.push(`imported folders: ${folders.map((f) => `sources/${f}/`).join(', ')}`);
     lines.push('');
-    lines.push(`Uploaded Reference Materials: First read and synthesize the workspace reference files (${files.join(', ')}), weaving their key concepts and context into the study guide.`);
+    lines.push(`Reference Materials (in workspace sources/): First read and synthesize the reference materials under sources/ (${parts.join('; ')}), weaving their key concepts and context into the study guide.`);
   }
   lines.push('');
   lines.push('Deliverables:');
@@ -195,6 +205,27 @@ export function buildStudyCreationPrompt({
     lines.push('- Practice Questions & Q&A: Add tiered self-check questions (recall, applied, open-ended) with clear answers and explanations in each chapter or a dedicated `qa-practice.md`, and be ready for interactive Q&A follow-ups.');
   }
   return lines.join('\n');
+}
+
+/**
+ * Append imported `sources/` folder context to a non-study initial prompt when
+ * local source folders were imported during creation.
+ *
+ * @param {string} userPrompt
+ * @param {{ sourceFolders?: string[], locale?: string }} [params]
+ * @returns {string}
+ */
+export function appendImportedSourcesToPrompt(userPrompt = '', { sourceFolders = [], locale = 'zh-CN' } = {}) {
+  const trimmed = String(userPrompt || '').trim();
+  const folders = Array.isArray(sourceFolders)
+    ? sourceFolders.map((n) => String(n || '').trim()).filter(Boolean)
+    : [];
+  if (!trimmed || folders.length === 0) return trimmed;
+  const isZh = String(locale || '').toLowerCase().startsWith('zh');
+  const list = folders.map((f) => `sources/${f}/`).join(isZh ? '、' : ', ');
+  return isZh
+    ? `${trimmed}\n\n【参考资料（位于工作区 sources/）】已导入本机资料目录：${list}，请先查阅并结合这些资料开展创作。`
+    : `${trimmed}\n\nReference Materials (in workspace sources/): Imported local folders (${list}). Please review and incorporate them.`;
 }
 
 /**

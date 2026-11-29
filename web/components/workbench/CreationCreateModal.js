@@ -16,6 +16,7 @@ import {
 import {
   CREATION_CATEGORIES,
   DEFAULT_STUDY_OPTIONS,
+  appendImportedSourcesToPrompt,
   buildStudyCreationPrompt,
   defaultKindForCategory,
   inferCategoryFromKind,
@@ -48,6 +49,18 @@ function formatFileSize(bytes) {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function folderBaseName(dirPath) {
+  const parts = String(dirPath || '').trim().replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || 'folder';
+}
+
+function formatSourcesSubdir(dirPath) {
+  const trimmed = String(dirPath || '').trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return 'sources/';
+  const sep = trimmed.includes('\\') && !trimmed.includes('/') ? '\\' : '/';
+  return `${trimmed}${sep}sources${sep}`;
 }
 
 export default {
@@ -167,7 +180,61 @@ export default {
                 </div>
               </div>
 
-              <!-- Optional Initial Prompt & Source Files -->
+              <!-- Working Directory (Session Path — Single Source of Truth) -->
+              <div class="creation-create-field">
+                <div class="creation-create-label-row">
+                  <label class="creation-create-label" for="creation-create-folder">
+                    {{ tr('creation.create.folderLabel', 'Working Directory (Session Path)') }}
+                  </label>
+                  <span v-if="inheritedSessionWorkDir" class="creation-folder-inherited-badge">
+                    {{ tr('creation.create.folderInheritedBadge', 'Inherited from Session') }}
+                  </span>
+                </div>
+                <div class="workdir-input-group creation-folder-input-group">
+                  <input
+                    v-if="inheritedSessionWorkDir"
+                    id="creation-create-folder"
+                    :value="inheritedSessionWorkDir"
+                    type="text"
+                    class="creation-create-input creation-create-mono is-inherited"
+                    readonly
+                    disabled
+                  />
+                  <input
+                    v-else
+                    id="creation-create-folder"
+                    v-model.trim="form.rootDir"
+                    type="text"
+                    class="creation-create-input creation-create-mono"
+                    autocomplete="off"
+                    :disabled="submitting || workspaceLockedForRetry"
+                    :placeholder="tr('creation.create.folderPlaceholder', 'Leave blank to auto-create inside Agent workspace')"
+                  />
+                  <button
+                    type="button"
+                    class="workdir-browse-btn creation-folder-browse-btn"
+                    :disabled="submitting || workspaceLockedForRetry || !canBrowseFolder || Boolean(inheritedSessionWorkDir)"
+                    :title="tr('modal.newConv.browse', 'Browse folder')"
+                    :aria-label="tr('modal.newConv.browse', 'Browse folder')"
+                    @click="openFolderPicker('rootDir')"
+                  >
+                    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                      <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                    </svg>
+                  </button>
+                </div>
+                <p v-if="inheritedSessionWorkDir" class="creation-create-hint">
+                  {{ tr('creation.create.folderInheritedHint', 'Linked to an existing Session; uploaded and imported sources will go into its sources/ folder.') }}
+                </p>
+                <p v-else-if="form.rootDir" class="creation-create-hint">
+                  {{ tr('creation.create.folderCustomHint', 'Session and outputs will live here; uploaded and imported references will be placed in {path}.', { path: formatSourcesSubdir(form.rootDir) }) }}
+                </p>
+                <p v-else class="creation-create-hint">
+                  {{ tr('creation.create.folderAutoHint', 'Session, generated documents, and reference sources (sources/) are all stored in this workspace.') }}
+                </p>
+              </div>
+
+              <!-- Optional Initial Prompt & Reference Sources (all stored under sources/) -->
               <div class="creation-create-field">
                 <label class="creation-create-label" for="creation-create-prompt">
                   {{ tr('creation.create.promptLabel', 'Initial Prompt (optional)') }}
@@ -183,32 +250,51 @@ export default {
                     : tr('creation.create.promptPlaceholder', 'Describe what to draft, illustrate, or assemble...')"
                 ></textarea>
 
-                <div
-                  class="creation-dropzone creation-dropzone-compact"
-                  role="button"
-                  :tabindex="(submitting || workspaceLockedForRetry) ? -1 : 0"
-                  :aria-disabled="submitting || workspaceLockedForRetry"
-                  :class="{ 'is-dragover': dragOver && !workspaceLockedForRetry, 'is-disabled': submitting || workspaceLockedForRetry }"
-                  @dragover.prevent="onDropzoneDragOver"
-                  @dragleave="dragOver = false"
-                  @drop.prevent="onFileDrop"
-                  @click="triggerFilePicker"
-                  @keydown.enter.prevent="triggerFilePicker"
-                  @keydown.space.prevent="triggerFilePicker"
-                >
-                  <input
-                    ref="fileInputRef"
-                    type="file"
-                    multiple
-                    class="creation-hidden-file-input"
-                    :disabled="submitting || workspaceLockedForRetry"
-                    @change="onFileInputChange"
-                  />
-                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-                    <path fill="currentColor" d="M19.35 10.04A7.49 7.49 0 0012 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 000 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z" />
-                  </svg>
-                  <span>{{ tr('creation.create.dropFilesHint', 'Drop files here or click to browse') }}</span>
+                <div class="creation-sources-actions">
+                  <div
+                    class="creation-dropzone creation-dropzone-compact"
+                    role="button"
+                    :tabindex="(submitting || workspaceLockedForRetry) ? -1 : 0"
+                    :aria-disabled="submitting || workspaceLockedForRetry"
+                    :class="{ 'is-dragover': dragOver && !workspaceLockedForRetry, 'is-disabled': submitting || workspaceLockedForRetry }"
+                    @dragover.prevent="onDropzoneDragOver"
+                    @dragleave="dragOver = false"
+                    @drop.prevent="onFileDrop"
+                    @click="triggerFilePicker"
+                    @keydown.enter.prevent="triggerFilePicker"
+                    @keydown.space.prevent="triggerFilePicker"
+                  >
+                    <input
+                      ref="fileInputRef"
+                      type="file"
+                      multiple
+                      class="creation-hidden-file-input"
+                      :disabled="submitting || workspaceLockedForRetry"
+                      @change="onFileInputChange"
+                    />
+                    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                      <path fill="currentColor" d="M19.35 10.04A7.49 7.49 0 0012 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 000 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z" />
+                    </svg>
+                    <span>{{ tr('creation.create.dropFilesHint', 'Drop files here or click to browse') }}</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    class="creation-import-folder-btn"
+                    :disabled="submitting || workspaceLockedForRetry || !canBrowseFolder"
+                    @click="openFolderPicker('sourceDir')"
+                  >
+                    <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                      <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                      <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 11v5M9.5 13.5h5" />
+                    </svg>
+                    <span>{{ tr('creation.create.importFolderBtn', 'Import local folder') }}</span>
+                  </button>
                 </div>
+
+                <p class="creation-create-hint">
+                  {{ tr('creation.create.importFolderHint', 'Uploaded files and imported local folders are copied safely into <workspace>/sources/ without modifying the originals.') }}
+                </p>
 
                 <p v-if="workspaceCommitted" class="creation-create-hint" role="status">
                   {{ tr('creation.create.workspaceCommittedHint', 'Workspace folder and initial files are already saved; retry will finish linking Session and Project.') }}
@@ -217,7 +303,23 @@ export default {
                   {{ tr('creation.create.workspacePendingHint', 'Workspace creation outcome is pending confirmation; retry will reconcile the original folder and files.') }}
                 </p>
 
-                <ul v-if="form.files.length > 0" class="creation-file-list">
+                <ul v-if="form.sourceDirs.length > 0 || form.files.length > 0" class="creation-file-list">
+                  <li v-for="(dir, idx) in form.sourceDirs" :key="'dir-' + dir" class="creation-file-item is-source-dir">
+                    <svg class="creation-file-dir-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                      <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                    </svg>
+                    <span class="creation-file-name creation-create-mono" :title="dir">{{ dir }}</span>
+                    <span class="creation-file-target-badge">{{ tr('creation.create.importFolderTarget', 'Copy to sources/{name}/', { name: folderBaseName(dir) }) }}</span>
+                    <button
+                      type="button"
+                      class="creation-file-remove"
+                      :disabled="submitting || workspaceLockedForRetry"
+                      :aria-label="tr('common.remove', 'Remove')"
+                      @click="removeSourceDir(idx)"
+                    >
+                      <NavigationIcon name="close" :size="14" />
+                    </button>
+                  </li>
                   <li v-for="(file, idx) in form.files" :key="file.name + '-' + idx" class="creation-file-item">
                     <span class="creation-file-name" :title="file.name">{{ file.name }}</span>
                     <span class="creation-file-size">{{ formatFileSize(file.size) }}</span>
@@ -362,42 +464,6 @@ export default {
                       />
                     </div>
                   </div>
-
-                  <!-- Folder Path -->
-                  <div class="creation-create-field">
-                    <label class="creation-create-label" for="creation-create-folder">
-                      {{ tr('creation.create.folderLabel', 'Folder Path (optional)') }}
-                    </label>
-                    <div class="workdir-input-group creation-folder-input-group">
-                      <input
-                        id="creation-create-folder"
-                        v-model.trim="form.rootDir"
-                        type="text"
-                        class="creation-create-input creation-create-mono"
-                        autocomplete="off"
-                        :disabled="submitting || workspaceLockedForRetry"
-                        :placeholder="tr('creation.create.folderPlaceholder', 'Leave blank to auto-create inside Agent workspace')"
-                      />
-                      <button
-                        type="button"
-                        class="workdir-browse-btn creation-folder-browse-btn"
-                        :disabled="submitting || workspaceLockedForRetry || !canBrowseFolder"
-                        :title="tr('modal.newConv.browse', 'Browse folder')"
-                        :aria-label="tr('modal.newConv.browse', 'Browse folder')"
-                        @click="openFolderPicker"
-                      >
-                        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-                          <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-                        </svg>
-                      </button>
-                    </div>
-                    <p v-if="workspaceCommitted" class="creation-create-hint">
-                      {{ tr('creation.create.workspaceCommittedHint', 'Workspace folder and initial files are already saved; retry will finish linking Session and Project.') }}
-                    </p>
-                    <p v-else-if="workspaceOutcomePending" class="creation-create-hint">
-                      {{ tr('creation.create.workspacePendingHint', 'Workspace creation outcome is pending confirmation; retry will reconcile the original folder and files.') }}
-                    </p>
-                  </div>
                 </div>
               </div>
             </div>
@@ -451,8 +517,13 @@ export default {
 
     const tr = (key, fallback, params) => {
       const translated = instance?.proxy?.$t?.(key, params);
-      if (translated && translated !== key) return translated;
-      return fallback || key;
+      let text = (translated && translated !== key) ? translated : (fallback || key);
+      if (params && typeof params === 'object') {
+        for (const [k, v] of Object.entries(params)) {
+          text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v ?? ''));
+        }
+      }
+      return text;
     };
 
     const modalEl = Vue.ref(null);
@@ -500,6 +571,7 @@ export default {
       rootDir: props.initialRootDir || '',
       prompt: props.initialPrompt || '',
       files: Array.isArray(props.initialFiles) ? [...props.initialFiles] : [],
+      sourceDirs: [],
       studyOptions: { ...DEFAULT_STUDY_OPTIONS },
     });
 
@@ -558,7 +630,21 @@ export default {
 
     const existingSessionOptions = Vue.computed(() => (
       creationSessionsForAgent(sessionsStore, form.agentId)
-        .map(s => ({ id: s.id, label: s.name || s.title || s.id }))
+        .map(s => ({ id: s.id, label: s.name || s.title || s.id, workDir: s.workDir || '' }))
+    ));
+
+    const selectedExistingSession = Vue.computed(() => (
+      form.sessionMode === 'existing'
+        ? (existingSessionOptions.value.find(s => s.id === form.existingSessionId) || null)
+        : null
+    ));
+
+    const inheritedSessionWorkDir = Vue.computed(() => (
+      String(selectedExistingSession.value?.workDir || '').trim()
+    ));
+
+    const effectiveRootDir = Vue.computed(() => (
+      inheritedSessionWorkDir.value || form.rootDir.trim()
     ));
 
     const agentSelectOptions = Vue.computed(() => agentOptions.value.map((ag) => ({
@@ -581,6 +667,7 @@ export default {
 
     // Shared Agent work-directory picker (same list_directory protocol as SessionCreateModal)
     const folderPickerOpen = Vue.ref(false);
+    const folderPickerPurpose = Vue.ref('rootDir'); // 'rootDir' | 'sourceDir'
     const folderPickerPath = Vue.ref('');
     const folderPickerDraft = Vue.ref('');
     const folderPickerEntries = Vue.ref([]);
@@ -690,11 +777,15 @@ export default {
       requestFolderPickerDir(normalized);
     };
 
-    const openFolderPicker = () => {
+    const openFolderPicker = (purpose = 'rootDir') => {
       if (!canBrowseFolder.value || submitting.value || workspaceLockedForRetry.value) return;
+      if (purpose === 'rootDir' && inheritedSessionWorkDir.value) return;
+      folderPickerPurpose.value = purpose === 'sourceDir' ? 'sourceDir' : 'rootDir';
       folderPickerOpen.value = true;
       const agentRecord = (Array.isArray(chatStore.agents) ? chatStore.agents : []).find((a) => a.id === form.agentId);
-      const initialDir = form.rootDir.trim() || agentRecord?.workDir || '';
+      const initialDir = folderPickerPurpose.value === 'rootDir'
+        ? (form.rootDir.trim() || agentRecord?.workDir || '')
+        : (agentRecord?.workDir || form.rootDir.trim() || '');
       loadFolderPickerDir(initialDir);
     };
 
@@ -704,8 +795,20 @@ export default {
 
     const confirmFolderPicker = () => {
       if (!canConfirmFolderPicker()) return;
-      form.rootDir = folderPickerPath.value;
+      const picked = folderPickerPath.value;
+      if (folderPickerPurpose.value === 'sourceDir') {
+        if (picked && !form.sourceDirs.includes(picked)) {
+          form.sourceDirs.push(picked);
+        }
+      } else {
+        form.rootDir = picked;
+      }
       closeFolderPicker();
+    };
+
+    const removeSourceDir = (index) => {
+      if (submitting.value || workspaceLockedForRetry.value) return;
+      form.sourceDirs.splice(index, 1);
     };
 
     const handleFolderPickerMessage = (event) => {
@@ -803,6 +906,7 @@ export default {
       form.rootDir = props.initialRootDir || '';
       form.prompt = props.initialPrompt || '';
       form.files = Array.isArray(props.initialFiles) ? [...props.initialFiles] : [];
+      form.sourceDirs = [];
       form.studyOptions = { ...DEFAULT_STUDY_OPTIONS };
       closeFolderPicker();
       folderExpanded.value = Boolean(props.initialRootDir);
@@ -875,6 +979,7 @@ export default {
 
     Vue.watch(() => form.agentId, () => {
       closeFolderPicker();
+      form.sourceDirs = [];
       submitting.value = false;
       resetResumeState();
       errorMessage.value = '';
@@ -977,11 +1082,15 @@ export default {
 
     const buildEffectivePrompt = () => {
       const trimmed = form.prompt.trim();
-      if (form.category !== 'study') return trimmed;
+      const sourceFolders = form.sourceDirs.map(folderBaseName);
+      if (form.category !== 'study') {
+        return appendImportedSourcesToPrompt(trimmed, { sourceFolders, locale: getLocale() });
+      }
       return buildStudyCreationPrompt({
         title: form.title.trim(),
         userPrompt: trimmed,
         fileNames: form.files.map((f) => f?.name).filter(Boolean),
+        sourceFolders,
         options: form.studyOptions,
         locale: getLocale(),
       });
@@ -998,7 +1107,7 @@ export default {
         category: creation?.category || form.category,
         sessionId: result?.sessionId || creation?.sessionId || (form.sessionMode === 'existing' ? form.existingSessionId : ''),
         projectId: result?.projectId ?? creation?.projectId ?? null,
-        rootDir: result?.rootDir || creation?.rootDir || form.rootDir.trim(),
+        rootDir: result?.rootDir || creation?.rootDir || effectiveRootDir.value,
         prompt: finalPrompt,
       });
       emit('close');
@@ -1044,6 +1153,7 @@ export default {
           sessionAttempted: false,
           baselineProjectIds: [],
           baselineSessionIds: [],
+          importedSourceDirs: [],
         };
       }
       const state = resumeState.value;
@@ -1060,9 +1170,11 @@ export default {
           newProjectName: newProjectName.value,
           sessionMode: form.sessionMode,
           existingSessionId: form.sessionMode === 'existing' ? form.existingSessionId : '',
-          rootDir: form.rootDir.trim(),
+          rootDir: effectiveRootDir.value,
           prompt: effectivePrompt,
           rawFiles: form.files.slice(),
+          sourceDirs: form.sourceDirs.slice(),
+          importedSourceDirs: state.importedSourceDirs,
           celestial: props.celestial || null,
           attemptKey: state.attemptKey,
           resumeProjectId: state.projectId || undefined,
@@ -1112,6 +1224,7 @@ export default {
         state.sessionAttempted = err?.sessionAttempted ?? state.sessionAttempted;
         state.baselineProjectIds = err?.baselineProjectIds ?? state.baselineProjectIds;
         state.baselineSessionIds = err?.baselineSessionIds ?? state.baselineSessionIds;
+        state.importedSourceDirs = err?.partialImportedSourceDirs ?? state.importedSourceDirs;
         errorMessage.value = err?.message || tr('creation.create.failed', 'Failed to create Creation');
         if (shouldExpandSettingsOnSubmitError(state, err)) {
           settingsExpanded.value = true;
@@ -1145,6 +1258,8 @@ export default {
       hasEligibleAgent,
       projectOptions,
       existingSessionOptions,
+      inheritedSessionWorkDir,
+      effectiveRootDir,
       agentSelectOptions,
       projectSelectOptions,
       existingSessionSelectOptions,
@@ -1157,6 +1272,9 @@ export default {
       loadFolderPickerDir,
       folderPickerEditPath,
       confirmFolderPicker,
+      removeSourceDir,
+      folderBaseName,
+      formatSourcesSubdir,
       canSubmit,
       tr,
       formatFileSize,

@@ -2674,4 +2674,60 @@ describe('Creation categories and document review workflow', () => {
       expect(await editDone).toMatchObject({ status: 'cancelled' });
     } finally { await bridge.close(); }
   });
+
+  it('safely copies a local reference folder into workspace sources/ and rejects invalid or oversized imports', async () => {
+    const service = createCreationService({ yeaftDir: dir });
+    try {
+      const { creation } = service.request({ op: 'create_creation', payload: { title: 'Study Workspace', initializeFolder: true, autoPlan: false } });
+
+      const externalRoot = join(dir, 'study-materials');
+      mkdirSync(join(externalRoot, 'chapters'), { recursive: true });
+      mkdirSync(join(externalRoot, '.git'), { recursive: true });
+      mkdirSync(join(externalRoot, 'node_modules', 'pkg'), { recursive: true });
+      writeFileSync(join(externalRoot, 'overview.md'), '# Overview\nCore notes');
+      writeFileSync(join(externalRoot, 'chapters', 'ch1.md'), '# Chapter 1');
+      writeFileSync(join(externalRoot, '.git', 'HEAD'), 'ref: refs/heads/main');
+      writeFileSync(join(externalRoot, 'node_modules', 'pkg', 'index.js'), 'export default 1;');
+      writeFileSync(join(externalRoot, '.DS_Store'), 'junk');
+      symlinkSync(join(externalRoot, 'overview.md'), join(externalRoot, 'linked.md'));
+
+      const res1 = service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: externalRoot } });
+      expect(res1.imported).toMatchObject({
+        folderName: 'study-materials',
+        destRelPath: 'sources/study-materials',
+        copiedFiles: 2,
+      });
+      expect(res1.imported.skippedFiles).toBeGreaterThanOrEqual(4);
+      expect(readFileSync(join(creation.rootDir, 'sources', 'study-materials', 'overview.md'), 'utf8')).toBe('# Overview\nCore notes');
+      expect(readFileSync(join(creation.rootDir, 'sources', 'study-materials', 'chapters', 'ch1.md'), 'utf8')).toBe('# Chapter 1');
+      expect(existsSync(join(creation.rootDir, 'sources', 'study-materials', '.git'))).toBe(false);
+      expect(existsSync(join(creation.rootDir, 'sources', 'study-materials', 'node_modules'))).toBe(false);
+      expect(existsSync(join(creation.rootDir, 'sources', 'study-materials', '.DS_Store'))).toBe(false);
+      expect(existsSync(join(creation.rootDir, 'sources', 'study-materials', 'linked.md'))).toBe(false);
+      // Original folder remains intact
+      expect(readFileSync(join(externalRoot, 'overview.md'), 'utf8')).toBe('# Overview\nCore notes');
+
+      // Second import of same folder name auto-deduplicates to study-materials-2
+      const res2 = service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: externalRoot } });
+      expect(res2.imported).toMatchObject({
+        folderName: 'study-materials-2',
+        destRelPath: 'sources/study-materials-2',
+        copiedFiles: 2,
+      });
+
+      // Reject self, ancestor, already-inside-sources, non-existent, and file paths
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: creation.rootDir } }))
+        .toThrow(/cannot be the workspace itself|ancestor|overlap Creations storage/i);
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: dirname(creation.rootDir) } }))
+        .toThrow(/overlap Creations storage|ancestor/i);
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: join(creation.rootDir, 'sources', 'study-materials') } }))
+        .toThrow(/already inside workspace sources|overlap Creations storage/i);
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: join(dir, 'does-not-exist') } }))
+        .toThrow(/does not exist/i);
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: join(externalRoot, 'overview.md') } }))
+        .toThrow(/must be a directory/i);
+    } finally {
+      await service.close();
+    }
+  });
 });

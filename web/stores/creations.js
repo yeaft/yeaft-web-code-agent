@@ -230,7 +230,8 @@ function defaultIgniteResume() {
   return {
     agentId: '', attemptKey: '', projectId: '', creationId: '', sessionId: '',
     projectSelection: '', newProjectName: '', sessionMode: 'new', existingSessionId: '',
-    baselineProjectIds: [], baselineSessionIds: [], projectAttempted: false, sessionAttempted: false,
+    baselineProjectIds: [], baselineSessionIds: [], importedSourceDirs: [],
+    projectAttempted: false, sessionAttempted: false,
   };
 }
 
@@ -240,8 +241,10 @@ function defaultIgniteDraft() {
     title: '',
     kind: 'book',
     category: '',
+    rootDir: '',
     prompt: '',
     pendingFiles: [],
+    pendingSourceDirs: [],
     celestial: null,
     submitting: false,
     attemptId: 0,
@@ -903,6 +906,8 @@ export const useCreationsStore = defineStore('creations', {
       rootDir = '',
       prompt = '',
       rawFiles = [],
+      sourceDirs = [],
+      importedSourceDirs = [],
       celestial = null,
       resumeProjectId = null,
       resumeCreationId = null,
@@ -921,7 +926,19 @@ export const useCreationsStore = defineStore('creations', {
       let targetSessionId = String(resumeSessionId || '').trim() || null;
       const trimmedProjectName = String(newProjectName || '').trim();
       const trimmedTitle = String(title || '').trim();
-      const trimmedRootDir = String(rootDir || '').trim();
+      const existingSessionObj = sessionMode === 'existing' && existingSessionId
+        ? (sessionsStore?.sessionById?.(existingSessionId, targetId) || null)
+        : null;
+      // When linking an existing Session that already has a workDir, inherit it as the single source of truth.
+      const inheritedSessionWorkDir = String(existingSessionObj?.workDir || '').trim();
+      const trimmedRootDir = inheritedSessionWorkDir || String(rootDir || '').trim();
+      const normalizedSourceDirs = Array.from(new Set(
+        (Array.isArray(sourceDirs) ? sourceDirs : [])
+          .map((d) => String(d || '').trim())
+          .filter(Boolean),
+      ));
+      const completedSourceDirs = Array.isArray(importedSourceDirs) ? [...importedSourceDirs] : [];
+      const importedFolders = [];
       const trimmedResumeId = String(resumeCreationId || '').trim();
       let created = null;
       let createRes = null;
@@ -962,6 +979,7 @@ export const useCreationsStore = defineStore('creations', {
           sessionAttempted: didAttemptSession,
           baselineProjectIds: capturedBaselineProjects,
           baselineSessionIds: capturedBaselineSessions,
+          importedSourceDirs: [...completedSourceDirs],
         });
       };
 
@@ -1095,6 +1113,18 @@ export const useCreationsStore = defineStore('creations', {
 
         checkpointResume();
 
+        // Step 2.5: Copy any selected local reference folders into <rootDir>/sources/<folderName>/
+        if (normalizedSourceDirs.length > 0 && created?.id) {
+          for (const sourceDir of normalizedSourceDirs) {
+            if (completedSourceDirs.includes(sourceDir)) continue;
+            const impRes = await this.importSourceFolder(targetId, created.id, sourceDir);
+            ensureSameStore();
+            completedSourceDirs.push(sourceDir);
+            if (impRes?.imported) importedFolders.push(impRes.imported);
+            checkpointResume();
+          }
+        }
+
         // Step 3: Resolve or create the linked Yeaft Session with strict ack validation.
         if (!Array.isArray(baselineSessionIds) || (!sessionAttempted && !baselineSessionIds.length)) {
           capturedBaselineSessions = idsOf(sessionRows());
@@ -1207,6 +1237,7 @@ export const useCreationsStore = defineStore('creations', {
           projectId: appliedProjectId,
           ...(projectWarning ? { projectWarning, requestedProjectId: targetProjectId } : {}),
           ...(unconfirmedFiles.length ? { unconfirmedFiles } : {}),
+          ...(importedFolders.length ? { importedFolders } : {}),
           rootDir: updated?.rootDir || created.rootDir || trimmedRootDir || '',
           prompt,
           _submittedSnapshot: {
@@ -1218,6 +1249,7 @@ export const useCreationsStore = defineStore('creations', {
         wrapped.partialProjectId = targetProjectId || null;
         wrapped.partialCreation = created || (trimmedResumeId ? { id: trimmedResumeId } : null);
         wrapped.partialSessionId = targetSessionId;
+        wrapped.partialImportedSourceDirs = [...completedSourceDirs];
         wrapped.workspaceCreateOutcome = workspaceCreateOutcome;
         wrapped.createAttempted = workspaceCreateOutcome === 'ambiguous' || workspaceCreateOutcome === 'committed';
         wrapped.projectAttempted = didAttemptProject;
@@ -1602,6 +1634,13 @@ export const useCreationsStore = defineStore('creations', {
         }
         throw err;
       }
+    },
+
+    async importSourceFolder(agentId, creationId, sourceDir) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      const res = await this.request(targetId, 'import_source_folder', { creationId, sourceDir });
+      if (res?.creation) this._upsertSummary(targetId, res.creation);
+      return res;
     },
 
     async createCreation(agentId, payload = {}) {

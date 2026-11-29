@@ -19,6 +19,7 @@ import { CREATION_CATEGORIES, resolveCreationCategory } from '../../utils/creati
 import FileCanvasView, { binaryDraftWarning } from './FileCanvasView.js';
 import { getLocale } from '../../utils/i18n.js';
 import CreationCreateModal from './CreationCreateModal.js';
+import FolderPickerDialog from '../FolderPickerDialog.js';
 import NavigationIcon from '../NavigationIcon.js';
 import SvgPreview from '../files/SvgPreview.js';
 
@@ -250,7 +251,7 @@ function formatSize(bytes) {
 
 export default {
   name: 'CreationTab',
-  components: { FileCanvasView, CreationCreateModal, NavigationIcon, SvgPreview },
+  components: { FileCanvasView, CreationCreateModal, FolderPickerDialog, NavigationIcon, SvgPreview },
   props: {
     routeKey: { type: String, required: true },
     runtimeProvider: { type: String, required: true },
@@ -436,6 +437,17 @@ export default {
                 </button>
                 <button type="button" class="ctx-menu-item" role="menuitem" @click="triggerMediaUpload('auto')">
                   {{ tr('creation.workbench.uploadMedia', 'Upload Media') }}
+                </button>
+                <button
+                  type="button"
+                  class="ctx-menu-item"
+                  role="menuitem"
+                  :disabled="importingFolder || !activeCreation?.id"
+                  @click="openSourceFolderPicker"
+                >
+                  {{ importingFolder
+                    ? tr('creation.workbench.importingFolder', 'Importing folder…')
+                    : tr('creation.workbench.importSourceFolder', 'Import local folder to sources/') }}
                 </button>
               </div>
             </div>
@@ -863,6 +875,16 @@ export default {
         @close="createModalOpen = false"
         @created="onCreationCreated"
       />
+
+      <!-- Import Local Folder into sources/ Dialog -->
+      <FolderPickerDialog
+        v-if="sourceFolderPickerOpen"
+        :state="sourceFolderPickerState"
+        @navigate="loadSourceFolderPickerDir"
+        @edit-path="sourceFolderPickerEditPath"
+        @confirm="confirmSourceFolderPicker"
+        @close="closeSourceFolderPicker"
+      />
     </div>
   `,
   setup(props) {
@@ -873,8 +895,13 @@ export default {
 
     const tr = (key, fallback, params) => {
       const translated = instance?.proxy?.$t?.(key, params);
-      if (translated && translated !== key) return translated;
-      return fallback || key;
+      let text = (translated && translated !== key) ? translated : (fallback || key);
+      if (params && typeof params === 'object') {
+        for (const [k, v] of Object.entries(params)) {
+          text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v ?? ''));
+        }
+      }
+      return text;
     };
 
     const rootEl = Vue.ref(null);
@@ -898,7 +925,164 @@ export default {
     const moreMenuOpen = Vue.ref(false);
     const scanning = Vue.ref(false);
     const uploading = Vue.ref(false);
+    const importingFolder = Vue.ref(false);
     const uploadTargetSubdir = Vue.ref('images');
+
+    // Import local folder to <rootDir>/sources/ picker state
+    const sourceFolderPickerOpen = Vue.ref(false);
+    const sourceFolderPickerPath = Vue.ref('');
+    const sourceFolderPickerDraft = Vue.ref('');
+    const sourceFolderPickerEntries = Vue.ref([]);
+    const sourceFolderPickerLoading = Vue.ref(false);
+    const sourceFolderPickerLoaded = Vue.ref(false);
+    const sourceFolderPickerError = Vue.ref('');
+    const sourceFolderPickerErrorDetail = Vue.ref('');
+    let sourceFolderPickerTimer = null;
+    let sourceFolderPickerRequestId = null;
+    let sourceFolderPickerRequestSeq = 0;
+
+    const canConfirmSourceFolderPicker = () => Boolean(
+      sourceFolderPickerOpen.value
+      && sourceFolderPickerPath.value
+      && sourceFolderPickerLoaded.value
+      && !sourceFolderPickerLoading.value
+      && !sourceFolderPickerError.value
+      && sourceFolderPickerDraft.value === sourceFolderPickerPath.value
+    );
+
+    const sourceFolderPickerState = Vue.computed(() => ({
+      path: sourceFolderPickerPath.value,
+      draft: sourceFolderPickerDraft.value,
+      entries: sourceFolderPickerEntries.value,
+      loading: sourceFolderPickerLoading.value,
+      error: sourceFolderPickerError.value,
+      errorDetail: sourceFolderPickerErrorDetail.value,
+      canConfirm: canConfirmSourceFolderPicker(),
+    }));
+
+    const invalidateSourceFolderPickerRequest = () => {
+      sourceFolderPickerRequestId = null;
+      if (sourceFolderPickerTimer) clearTimeout(sourceFolderPickerTimer);
+      sourceFolderPickerTimer = null;
+    };
+
+    const closeSourceFolderPicker = () => {
+      sourceFolderPickerOpen.value = false;
+      invalidateSourceFolderPickerRequest();
+    };
+
+    const failSourceFolderPicker = (error, detail = '') => {
+      invalidateSourceFolderPickerRequest();
+      sourceFolderPickerLoading.value = false;
+      sourceFolderPickerLoaded.value = false;
+      sourceFolderPickerError.value = error;
+      sourceFolderPickerErrorDetail.value = detail;
+    };
+
+    const requestSourceFolderPickerDir = (dirPath, retry = false) => {
+      const agentId = props.agentId;
+      invalidateSourceFolderPickerRequest();
+      if (!agentId || typeof liveStore?.sendWsMessage !== 'function') {
+        failSourceFolderPicker('unavailable');
+        return;
+      }
+      const reqId = `creation-tab-source-picker-${Date.now()}-${++sourceFolderPickerRequestSeq}`;
+      sourceFolderPickerRequestId = reqId;
+      try {
+        const sent = liveStore.sendWsMessage({
+          type: 'list_directory',
+          conversationId: '_workdir_picker',
+          directoryPickerScope: 'agent',
+          requestId: reqId,
+          agentId,
+          dirPath,
+        });
+        if (sent === false) {
+          failSourceFolderPicker('unavailable');
+          return;
+        }
+      } catch {
+        failSourceFolderPicker('unavailable');
+        return;
+      }
+      sourceFolderPickerTimer = setTimeout(() => {
+        if (!sourceFolderPickerOpen.value || sourceFolderPickerRequestId !== reqId) return;
+        if (retry) {
+          failSourceFolderPicker('timeout');
+        } else {
+          requestSourceFolderPickerDir(dirPath, true);
+        }
+      }, 5000);
+    };
+
+    const loadSourceFolderPickerDir = (dirPath) => {
+      const normalized = /^[a-z]:$/i.test(String(dirPath || '')) ? `${dirPath}\\` : String(dirPath || '');
+      sourceFolderPickerPath.value = normalized;
+      sourceFolderPickerDraft.value = normalized;
+      sourceFolderPickerLoading.value = true;
+      sourceFolderPickerLoaded.value = false;
+      sourceFolderPickerError.value = '';
+      sourceFolderPickerErrorDetail.value = '';
+      sourceFolderPickerEntries.value = [];
+      requestSourceFolderPickerDir(normalized);
+    };
+
+    const openSourceFolderPicker = () => {
+      addMenuOpen.value = false;
+      if (importingFolder.value || !activeCreation.value?.id) return;
+      sourceFolderPickerOpen.value = true;
+      const agentRecord = (Array.isArray(chatStore.agents) ? chatStore.agents : []).find((a) => a.id === props.agentId);
+      const initialDir = agentRecord?.workDir || props.workDir || '';
+      loadSourceFolderPickerDir(initialDir);
+    };
+
+    const sourceFolderPickerEditPath = (path) => {
+      sourceFolderPickerDraft.value = path;
+    };
+
+    const handleSourceFolderPickerMessage = (event) => {
+      const msg = event?.detail;
+      if (!msg || msg.type !== 'directory_listing' || msg.conversationId !== '_workdir_picker') return;
+      if (
+        !sourceFolderPickerOpen.value
+        || !sourceFolderPickerRequestId
+        || msg.requestId !== sourceFolderPickerRequestId
+        || (msg.agentId != null && msg.agentId !== props.agentId)
+      ) return;
+      if (msg.error || !Array.isArray(msg.entries) || typeof msg.dirPath !== 'string') {
+        failSourceFolderPicker('loadFailed', typeof msg.error === 'string' ? msg.error : '');
+        return;
+      }
+      invalidateSourceFolderPickerRequest();
+      sourceFolderPickerLoading.value = false;
+      sourceFolderPickerLoaded.value = true;
+      sourceFolderPickerEntries.value = msg.entries
+        .filter((e) => e?.type === 'directory' && typeof e.name === 'string')
+        .sort((a, b) => a.name.localeCompare(b.name));
+      if (sourceFolderPickerDraft.value === sourceFolderPickerPath.value) {
+        sourceFolderPickerDraft.value = msg.dirPath;
+      }
+      sourceFolderPickerPath.value = msg.dirPath;
+    };
+
+    const confirmSourceFolderPicker = async () => {
+      if (!canConfirmSourceFolderPicker() || !activeCreation.value?.id || importingFolder.value) return;
+      const picked = sourceFolderPickerPath.value;
+      const creationId = activeCreation.value.id;
+      closeSourceFolderPicker();
+      importingFolder.value = true;
+      try {
+        const res = await creationsStore.importSourceFolder(props.agentId, creationId, picked);
+        const dest = res?.imported?.destRelPath || 'sources/';
+        const count = res?.imported?.copiedFiles ?? 0;
+        showFeedback(true, tr('creation.workbench.importedFolder', 'Imported to {dest} ({count} files)', { dest, count }));
+        await refreshWorkspace();
+      } catch (err) {
+        showFeedback(false, err?.message || tr('creation.workbench.importFolderFailed', 'Failed to import folder'));
+      } finally {
+        importingFolder.value = false;
+      }
+    };
     const feedback = Vue.ref(null);
     let feedbackTimer = null;
 
@@ -2642,6 +2826,7 @@ export default {
 
     Vue.onMounted(() => {
       window.addEventListener('workbench-message', handleWorkbenchMessage);
+      window.addEventListener('workbench-message', handleSourceFolderPickerMessage);
       window.addEventListener('workbench-creation-target', handleCreationTargetEvent);
       window.addEventListener('creation-check-dirty', handleCreationCheckDirty);
       window.addEventListener('workbench-close-creation-capability', handleCreationCheckDirty);
@@ -2696,7 +2881,9 @@ export default {
 
     Vue.onUnmounted(() => {
       activationEpoch += 1;
+      closeSourceFolderPicker();
       window.removeEventListener('workbench-message', handleWorkbenchMessage);
+      window.removeEventListener('workbench-message', handleSourceFolderPickerMessage);
       window.removeEventListener('workbench-creation-target', handleCreationTargetEvent);
       document.removeEventListener('click', handleDocumentClick);
       if (feedbackTimer) clearTimeout(feedbackTimer);
@@ -2740,6 +2927,14 @@ export default {
       moreMenuOpen,
       scanning,
       uploading,
+      importingFolder,
+      sourceFolderPickerOpen,
+      sourceFolderPickerState,
+      openSourceFolderPicker,
+      closeSourceFolderPicker,
+      loadSourceFolderPickerDir,
+      sourceFolderPickerEditPath,
+      confirmSourceFolderPicker,
       uploadAccept,
       feedback,
       miniDialog,
