@@ -3191,24 +3191,152 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     const r6BmOff = webStore.toggleBookmark('bm-2');
     await flushPromises();
     expect(rejQueue).toHaveLength(1);
+    // Reject PATCH #1 -> pump retries newer queued OFF intent (PATCH #2) -> reject PATCH #2 too
     rejQueue[0]();
+    await flushPromises();
+    expect(rejQueue).toHaveLength(2);
+    rejQueue[1]();
     await Promise.all([r6BmOn, r6BmOff]);
     await flushPromises();
     expect(webStore.feedItems[0].bookmarked).toBe(false);
     expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(false);
     expect(webStore.stats.bookmarkedCount).toBe(0);
 
-    // Same rollback for markRead when PATCH #1 fails while toggled back
+    // Same rollback for markRead when PATCH #1 and queued PATCH #2 both fail
     rejQueue.length = 0;
     const r6ReadOn = webStore.markRead('bm-2', true);
     const r6ReadOff = webStore.markRead('bm-2', false);
     await flushPromises();
     expect(rejQueue).toHaveLength(1);
     rejQueue[0]();
+    await flushPromises();
+    expect(rejQueue).toHaveLength(2);
+    rejQueue[1]();
     await Promise.all([r6ReadOn, r6ReadOff]);
     await flushPromises();
     expect(webStore.feedItems[0].unread).toBe(true);
     expect(webStore.stats.unreadCount).toBe(1);
+
+    // R8 Finding #1: Ambiguous failure where server COMMITS PATCH #1 (ON) before dropping the response,
+    // while newer OFF intent is queued -> pump MUST still dispatch PATCH #2 (OFF) so server persists OFF!
+    let ambigServerBookmarked = false;
+    let ambigPatchIdx = 0;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        const body = JSON.parse(opts.body || '{}');
+        ambigPatchIdx += 1;
+        // Server commits the write BEFORE responding
+        ambigServerBookmarked = Boolean(body.bookmarked);
+        if (ambigPatchIdx === 1) {
+          return Promise.reject(new Error('Connection dropped after commit'));
+        }
+        return Promise.resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            clusters: [{ id: 'bm-ambig', domainId: 'ai', headline: 'Ambiguous Drop Story', unread: true, bookmarked: ambigServerBookmarked, isBookmarked: ambigServerBookmarked }],
+            total: 1,
+            hasMore: false,
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'bm-ambig', domainId: 'ai', headline: 'Ambiguous Drop Story', unread: true, bookmarked: false, isBookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    const ambOn = webStore.toggleBookmark('bm-ambig');
+    const ambOff = webStore.toggleBookmark('bm-ambig');
+    await Promise.all([ambOn, ambOff]);
+    await flushPromises();
+    expect(ambigPatchIdx).toBe(2);
+    expect(ambigServerBookmarked).toBe(false);
+    await webStore.fetchFeed({ reset: true });
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
+
+    // R8 Finding #2: Failed read PATCH settles BEFORE a deferred savePreferences PUT returns
+    // (disabling a domain with unread stories) -> rollback bumps graphMutationEpoch so PUT reconciles authoritative unreadCount=2!
+    let rejectR8Read = null;
+    let finishR8Put = null;
+    let r8GraphReconciles = 0;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        return new Promise((_, reject) => {
+          rejectR8Read = () => reject(new Error('Read PATCH failed'));
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
+        return new Promise((resolve) => {
+          finishR8Put = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              prefs: { onboarded: true, enabledDomains: ['ai'] },
+              graph: { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:r8-s', clusterId: 'r8-s', domainId: 'ai', unread: true }], edges: [] },
+              stats: { totalClusters: 2, unreadCount: 2, bookmarkedCount: 0, watchHitCount: 0 },
+            }),
+          });
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        r8GraphReconciles += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:r8-s', clusterId: 'r8-s', domainId: 'ai', unread: true }],
+            edges: [],
+            stats: { totalClusters: 2, unreadCount: 2, bookmarkedCount: 0, watchHitCount: 0 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            clusters: [{ id: 'r8-s', domainId: 'ai', headline: 'R8 Read Rollback Story', unread: true }],
+            total: 2,
+            hasMore: false,
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.activeDomain = 'all';
+    webStore.searchQuery = '';
+    webStore.stats = { totalClusters: 5, unreadCount: 5, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'r8-s', domainId: 'ai', headline: 'R8 Read Rollback Story', unread: true, isRead: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:r8-s', clusterId: 'r8-s', domainId: 'ai', unread: true }], edges: [] };
+    webStore.appliedGraphScopeKey = '';
+    const r8ReadP = webStore.markRead('r8-s', true);
+    const r8PutP = webStore.savePreferences({ enabledDomains: ['ai'] });
+    await flushPromises();
+    expect(rejectR8Read).toBeTypeOf('function');
+    expect(finishR8Put).toBeTypeOf('function');
+    // Read PATCH fails BEFORE PUT resolves -> rolls back to unreadCount=5 & bumps graphMutationEpoch
+    rejectR8Read();
+    await r8ReadP;
+    expect(webStore.stats.unreadCount).toBe(5);
+    // PUT resolves -> reconciles with fresh graph GET so authoritative unreadCount=2 commits!
+    finishR8Put();
+    await r8PutP;
+    await flushPromises();
+    expect(r8GraphReconciles).toBeGreaterThanOrEqual(1);
+    expect(webStore.stats.unreadCount).toBe(2);
 
     // R7 Major #2: Graph-only unread story (absent from feedItems & activeClusterDetail) opened TWICE before first PATCH returns
     // MUST send only ONE PATCH and keep unreadCount === 0 after settlement (never +1 phantom unread!)
