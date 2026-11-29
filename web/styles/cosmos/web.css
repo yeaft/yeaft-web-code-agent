@@ -2527,12 +2527,20 @@
     left: 8px;
     right: 8px;
     flex-direction: column;
+    flex-wrap: nowrap;
     align-items: stretch;
     gap: 6px;
     padding: 8px 10px;
   }
 
+  .cw-hud-pills {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
   .cw-hud-controls {
+    flex: 0 0 auto;
+    width: 100%;
     flex-wrap: wrap;
     justify-content: space-between;
   }

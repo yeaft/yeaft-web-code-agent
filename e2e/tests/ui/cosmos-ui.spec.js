@@ -1704,16 +1704,40 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect.poll(assertHudControlsContained, { timeout: 3000 }).toBe(true);
     await page.evaluate(() => { window.Pinia.useCosmicWebStore().setDrawerWidth(480, { persist: false }); });
 
-    // 4. Mobile portrait (390x844) keeps corner actions, voyage bar, HUD bar & bottom-sheet news drawer collision-free
+    // 4. Mobile portrait (390x844) keeps corner actions, voyage bar, HUD bar, pills height, HUD controls & bottom-sheet news drawer collision-free
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator('.cosmos-page')).not.toHaveClass(/is-web-drawer-open/);
+    await expect(page.locator('.cosmos-page')).toHaveClass(/is-web-sheet-open/);
     await expect.poll(async () => {
-      const [cBox, hBox, vBox] = await Promise.all([
+      const [cBox, hBox, vBox, dBox, pillsBox, mobileControlsOk] = await Promise.all([
         page.locator('.cosmos-corner-actions').boundingBox(),
         page.locator('.cw-hud-bar').boundingBox(),
         page.locator('.cosmos-voyage-bar').boundingBox(),
+        page.locator('.cw-drawer').boundingBox(),
+        page.locator('.cw-hud-pills').boundingBox(),
+        page.evaluate(() => {
+          const hud = document.querySelector('.cw-hud-bar');
+          const controls = document.querySelector('.cw-hud-controls');
+          if (!hud || !controls) return false;
+          const hRect = hud.getBoundingClientRect();
+          const cRect = controls.getBoundingClientRect();
+          if (cRect.right > hRect.right + 1 || cRect.bottom > hRect.bottom + 1) return false;
+          for (const el of controls.querySelectorAll('button, input')) {
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            if (r.right > hRect.right + 1 || r.bottom > hRect.bottom + 1) return false;
+          }
+          return true;
+        }),
       ]);
-      return Boolean(cBox && hBox && vBox && !overlaps(cBox, hBox) && !overlaps(cBox, vBox));
+      return Boolean(
+        cBox && hBox && vBox && dBox && pillsBox && mobileControlsOk
+        && pillsBox.height < 60
+        && !overlaps(cBox, hBox)
+        && !overlaps(cBox, vBox)
+        && !overlaps(cBox, dBox)
+        && !overlaps(hBox, dBox),
+      );
     }, { timeout: 3000 }).toBe(true);
 
     // 5. Restore 1440x900 & verify real wheel zoom IN through 4.5x automatically switches to Milky Way (10^21)

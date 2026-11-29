@@ -6204,8 +6204,12 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
 
       // Escape & j/k shortcuts are ignored by CosmosWebOverlay when higher-layer Settings modal (z-index 80) is open
       wrapper.vm.settingsModal.open = true;
+      wrapper.vm.cosmicWebStore.cursorClusterId = null;
       await flushPromises();
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', cancelable: true }));
+      const jEv = new KeyboardEvent('keydown', { key: 'j', cancelable: true });
+      window.dispatchEvent(jEv);
+      expect(jEv.defaultPrevented).toBe(false);
+      expect(wrapper.vm.cosmicWebStore.cursorClusterId).toBeFalsy();
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
       await flushPromises();
       expect(wrapper.vm.settingsModal.open).toBe(false);
