@@ -1228,7 +1228,7 @@ export default {
         if (resumeState.value !== state) return;
         state.projectId = err?.partialProjectId || state.projectId;
         state.creationId = err?.partialCreation?.id || err?.partialCreationId || state.creationId;
-        state.sessionId = err?.partialSessionId || state.sessionId;
+        state.sessionId = err?.clearSessionCheckpoint ? '' : (err?.partialSessionId || state.sessionId);
         if (state.creationId) {
           state.workspaceCreateOutcome = 'committed';
         } else if (state.workspaceCreateOutcome === 'ambiguous') {

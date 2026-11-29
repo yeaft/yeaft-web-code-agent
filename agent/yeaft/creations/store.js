@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import { basename, dirname, extname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { writeAtomic } from '../storage/atomic.js';
+import { loadSessionMeta } from '../sessions/session-store.js';
 import {
   CREATION_KINDS, MODALITIES, MODALITY_BY_KIND, CREATION_STATUSES, CANON_TYPES, NODE_STATUSES, PROPOSAL_STATUSES, RUN_STATUSES,
   DEFAULT_KIND_BY_CATEGORY, DOC_WORKFLOW_STATUSES, inferCategoryFromKind, normalizeCategory,
@@ -728,19 +729,11 @@ export class CreationStore {
           for (const root of sessionRoots) {
             const sessionDir = join(root, nextSessionId);
             if (!contains(root, sessionDir)) continue;
-            for (const metaName of ['session.json', 'group.json']) {
-              const metaPath = join(sessionDir, metaName);
-              if (!fs.existsSync(metaPath)) continue;
-              try {
-                const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-                  && (parsed.id === nextSessionId || parsed.groupId === nextSessionId)) {
-                  foundValid = true;
-                  break;
-                }
-              } catch { /* corrupt metadata does not satisfy existence check */ }
+            const meta = loadSessionMeta(sessionDir);
+            if (meta && meta.id === nextSessionId) {
+              foundValid = true;
+              break;
             }
-            if (foundValid) break;
           }
           if (!foundValid) {
             fail('NOT_FOUND', 'Linked Session no longer exists on this Agent');

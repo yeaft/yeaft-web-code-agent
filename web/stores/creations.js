@@ -1016,17 +1016,18 @@ export const useCreationsStore = defineStore('creations', {
         if (gen !== storeGeneration) throw new Error('Creations store cleared');
       };
 
+      let clearSessionCheckpoint = false;
       const checkpointResume = () => {
         const resume = this.igniteDraft?.resume;
         if (gen !== storeGeneration || !attemptKey || resume?.attemptKey !== attemptKey || resume.agentId !== targetId) return;
         Object.assign(resume, {
           projectId: targetProjectId || resume.projectId,
           creationId: created?.id || trimmedResumeId || resume.creationId,
-          sessionId: targetSessionId || resume.sessionId,
+          sessionId: clearSessionCheckpoint ? '' : (targetSessionId || resume.sessionId),
           workspaceCreateOutcome,
           createAttempted: workspaceCreateOutcome === 'ambiguous' || workspaceCreateOutcome === 'committed',
           projectAttempted: didAttemptProject,
-          sessionAttempted: didAttemptSession,
+          sessionAttempted: clearSessionCheckpoint ? false : didAttemptSession,
           baselineProjectIds: capturedBaselineProjects,
           baselineSessionIds: capturedBaselineSessions,
           importedSourceDirs: [...completedSourceDirs],
@@ -1412,6 +1413,14 @@ export const useCreationsStore = defineStore('creations', {
         };
       } catch (err) {
         const wrapped = err instanceof Error ? err : new Error(String(err || 'Failed to create Creation'));
+        const isDefinitiveMissingSession = (err?.errorCode === 'not_found' || err?.code === 'NOT_FOUND')
+          && /Linked Session no longer exists/i.test(String(err?.message || ''));
+        if (isDefinitiveMissingSession && sessionMode === 'new') {
+          targetSessionId = null;
+          didAttemptSession = false;
+          clearSessionCheckpoint = true;
+          wrapped.clearSessionCheckpoint = true;
+        }
         wrapped.partialProjectId = targetProjectId || null;
         wrapped.partialCreation = created || (trimmedResumeId ? { id: trimmedResumeId } : null);
         wrapped.partialSessionId = targetSessionId;

@@ -1465,7 +1465,7 @@ export default {
         if (!isStillCurrent()) return;
         resumeState.projectId = err?.partialProjectId || resumeState.projectId;
         resumeState.creationId = err?.partialCreation?.id || err?.partialCreationId || resumeState.creationId;
-        resumeState.sessionId = err?.partialSessionId || resumeState.sessionId;
+        resumeState.sessionId = err?.clearSessionCheckpoint ? '' : (err?.partialSessionId || resumeState.sessionId);
         resumeState.projectAttempted = err?.projectAttempted ?? resumeState.projectAttempted;
         resumeState.sessionAttempted = err?.sessionAttempted ?? resumeState.sessionAttempted;
         resumeState.baselineProjectIds = err?.baselineProjectIds ?? resumeState.baselineProjectIds;

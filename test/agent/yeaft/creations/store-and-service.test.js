@@ -2758,14 +2758,17 @@ describe('Creation categories and document review workflow', () => {
         payload: { creationId: creation.id, patch: { mission: 'new', expectedBindingRevision: 'stale-rev' } },
       })).toThrow(/workspace binding changed/i);
 
-      // When native sessions storage exists on disk, linking a deleted/invalid Session with verifySessionExists fails with NOT_FOUND,
-      // while valid session.json and legacy group.json Sessions succeed.
+      // When native sessions storage exists on disk, verifySessionExists uses native loadSessionMeta semantics:
+      // valid session.json and legacy group.json succeed; deleted, missing-roster, or invalid-canonical-over-legacy fail with NOT_FOUND.
       mkdirSync(join(yeaftRoot, 'sessions', 'live-session'), { recursive: true });
-      writeFileSync(join(yeaftRoot, 'sessions', 'live-session', 'session.json'), JSON.stringify({ id: 'live-session' }));
+      writeFileSync(join(yeaftRoot, 'sessions', 'live-session', 'session.json'), JSON.stringify({ id: 'live-session', roster: [] }));
       mkdirSync(join(yeaftRoot, 'sessions', 'legacy-session'), { recursive: true });
-      writeFileSync(join(yeaftRoot, 'sessions', 'legacy-session', 'group.json'), JSON.stringify({ id: 'legacy-session' }));
+      writeFileSync(join(yeaftRoot, 'sessions', 'legacy-session', 'group.json'), JSON.stringify({ id: 'legacy-session', roster: [] }));
       mkdirSync(join(yeaftRoot, 'sessions', 'corrupt-session'), { recursive: true });
-      writeFileSync(join(yeaftRoot, 'sessions', 'corrupt-session', 'session.json'), '{}');
+      writeFileSync(join(yeaftRoot, 'sessions', 'corrupt-session', 'session.json'), JSON.stringify({ id: 'corrupt-session' }));
+      mkdirSync(join(yeaftRoot, 'sessions', 'bad-canonical-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'bad-canonical-session', 'session.json'), '{broken');
+      writeFileSync(join(yeaftRoot, 'sessions', 'bad-canonical-session', 'group.json'), JSON.stringify({ id: 'bad-canonical-session', roster: [] }));
       expect(() => service.request({
         op: 'update_creation',
         payload: { creationId: creation.id, patch: { sessionId: 'deleted-session', verifySessionExists: true } },
@@ -2773,6 +2776,10 @@ describe('Creation categories and document review workflow', () => {
       expect(() => service.request({
         op: 'update_creation',
         payload: { creationId: creation.id, patch: { sessionId: 'corrupt-session', verifySessionExists: true } },
+      })).toThrow(/no longer exists/i);
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'bad-canonical-session', verifySessionExists: true } },
       })).toThrow(/no longer exists/i);
       const linked = service.request({
         op: 'update_creation',
