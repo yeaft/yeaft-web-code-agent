@@ -2343,10 +2343,10 @@ export default {
             </span>
             <div class="cw-search-context-actions">
               <button
-                v-if="!searchInputError && webStore.graphError && !webStore.graphLoading"
+                v-if="webStore.graphError && !webStore.graphLoading"
                 type="button"
                 class="cw-text-btn cw-search-scope-btn cw-graph-retry-btn"
-                @click="webStore.retryCurrentScope()"
+                @click="searchInputError ? webStore.fetchGraph() : webStore.retryCurrentScope()"
               >{{ $t('cosmos.web.search.retryGraph') }}</button>
               <button
                 v-if="!searchInputError && webStore.activeDomain !== 'all'"

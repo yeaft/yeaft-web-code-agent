@@ -3135,9 +3135,12 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(webStore.stats.watchHitCount).toBe(7);
     expect(webStore.stats.bookmarkedCount).toBe(0);
 
-    // Resolve in REVERSE order: OFF (#2) first, then late ON (#1)
+    // Resolve in REVERSE order: OFF (#2) first -> run a mid-window feed refresh BEFORE late ON (#1) drains!
     bookmarkResolvers[1]();
     await bmOffP;
+    await webStore.fetchFeed({ reset: true });
+    // Even while superseded ON (#1) is still draining, feed refresh MUST overlay effective OFF (false), NOT superseded ON!
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
     bookmarkResolvers[0]();
     await bmOnP;
     await flushPromises();
@@ -3147,6 +3150,137 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(webStore.stats.bookmarkedCount).toBe(0);
     expect(webStore.stats.watchHitCount).toBe(7);
     expect(reconciledGraphCalls).toBeGreaterThanOrEqual(1);
+
+    // R6 Major #2: Reverse-order DOUBLE rejection (ON then OFF -> reject OFF first, then reject ON)
+    // settles cleanly back to confirmedValue=false with bookmarkedCount=0 (and same for markRead)!
+    const rejQueue = [];
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      if (String(url).includes('/state') && String(opts.method || '').toUpperCase() === 'PATCH') {
+        return new Promise((_, reject) => {
+          rejQueue.push(() => reject(new Error('Network down')));
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 7 };
+    webStore.feedItems = [{ id: 'bm-2', domainId: 'ai', headline: 'Double Reject Story', unread: true, isRead: false, bookmarked: false, isBookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:bm-2', clusterId: 'bm-2', domainId: 'ai', unread: true, bookmarked: false }], edges: [] };
+    webStore.appliedGraphScopeKey = '';
+    const r6BmOn = webStore.toggleBookmark('bm-2');
+    const r6BmOff = webStore.toggleBookmark('bm-2');
+    await flushPromises();
+    expect(rejQueue).toHaveLength(2);
+    // Reject OFF (#2) first, then reject ON (#1)
+    rejQueue[1]();
+    await r6BmOff;
+    rejQueue[0]();
+    await r6BmOn;
+    await flushPromises();
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
+    expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(false);
+    expect(webStore.stats.bookmarkedCount).toBe(0);
+
+    // Same reverse-order double rejection for markRead (read=true then read=false -> reject false first, then reject true)
+    rejQueue.length = 0;
+    const r6ReadOn = webStore.markRead('bm-2', true);
+    const r6ReadOff = webStore.markRead('bm-2', false);
+    await flushPromises();
+    expect(rejQueue).toHaveLength(2);
+    rejQueue[1]();
+    await r6ReadOff;
+    rejQueue[0]();
+    await r6ReadOn;
+    await flushPromises();
+    expect(webStore.feedItems[0].unread).toBe(true);
+    expect(webStore.stats.unreadCount).toBe(1);
+
+    // R6 Minor #1: savePreferences during active NON-EMPTY search + deferred bookmark PATCH still preserves optimistic bookmarkedCount while merging unrelated watchHitCount!
+    let finishSearchBmPatch = null;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        return new Promise((resolve) => {
+          finishSearchBmPatch = () => resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) });
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            prefs: { onboarded: true, enabledDomains: ['ai'], watchKeywords: ['chip'] },
+            graph: { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [], edges: [] },
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 77, watchHitCount: 9 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:bm-2', clusterId: 'bm-2', domainId: 'ai', unread: true, bookmarked: true }],
+            edges: [],
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 1, watchHitCount: 9 },
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+    webStore.searchQuery = 'ai';
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.appliedGraphScopeKey = webStore.currentGraphScopeKey;
+    const searchBmP = webStore.toggleBookmark('bm-2');
+    await flushPromises();
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+    await webStore.savePreferences({ enabledDomains: ['ai'], watchKeywords: ['chip'] });
+    expect(webStore.stats.watchHitCount).toBe(9);
+    expect(webStore.stats.bookmarkedCount).toBe(1); // held! NOT overwritten by stale 77!
+    finishSearchBmPatch();
+    await searchBmP;
+    await flushPromises();
+    expect(webStore.stats.bookmarkedCount).toBe(1);
+
+    // R6 Minor #2: Compact mobile viewport with open drawer + BOTH searchInputError AND graphError
+    // keeps .cw-graph-retry-btn visible & retries last applied graph scope WITHOUT submitting invalid draft
+    let mobileRetryGraphCalls = 0;
+    let mobileRetryFeedCalls = 0;
+    globalThis.fetch = vi.fn((url) => {
+      const u = String(url);
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        mobileRetryGraphCalls += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [], edges: [] }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) mobileRetryFeedCalls += 1;
+      return prevFetchR3(url);
+    });
+    await staleWrapper.setProps({ isCompact: true });
+    webStore.drawerCollapsed = false;
+    webStore.readerOpen = false;
+    webStore.graphError = 'Mobile combined error';
+    webStore.graphLoading = false;
+    staleWrapper.vm.searchDraft = '"   "';
+    staleWrapper.vm.submitSearchNow();
+    await flushPromises();
+    expect(staleWrapper.vm.searchInputError).toBeTruthy();
+    const combinedRetryBtn = staleWrapper.find('.cw-search-context .cw-graph-retry-btn');
+    expect(combinedRetryBtn.exists()).toBe(true);
+    await combinedRetryBtn.trigger('click');
+    await flushPromises();
+    expect(mobileRetryGraphCalls).toBe(1);
+    expect(mobileRetryFeedCalls).toBe(0);
+    expect(webStore.graphError).toBeNull();
+    expect(staleWrapper.vm.searchInputError).toBeTruthy();
 
     staleWrapper.unmount();
   });
