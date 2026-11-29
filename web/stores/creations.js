@@ -7,13 +7,199 @@
  */
 import { useChatStore } from './chat.js';
 import { useAuthStore } from './auth.js';
+import { yeaftSessionIdentityKey } from './helpers/yeaft-session-identity.js';
+import { hasBufferedLiveYeaftSession } from './helpers/messageHandler.js';
+import { workbenchRouteKey, workbenchWorkspaceGeneration } from '../utils/workbench-route.js';
+import { defaultKindForCategory } from '../utils/creation-categories.js';
+import * as canvasContext from '../utils/canvas-context.js';
 
 const { defineStore } = Pinia;
 
 const KEY_SEP = '\u001f';
+const USER_PREFIX_RE = /^user_\d+_[a-zA-Z0-9]+:/;
 const pendingRequests = new Map();
+const inFlightBindFolder = new Map();
+const inFlightResolveSession = new Map();
+const inFlightWorkspaceCreates = new Map();
+const pendingOpenActivations = new Map();
+const aiJobTimers = new Map();
+const INLINE_EDIT_CLIENT_TIMEOUT_MS = 95_000;
+const REVIEW_CLIENT_TIMEOUT_MS = 105_000;
 let requestSeq = 0;
+let pendingWorkbenchSeq = 0;
+let igniteAttemptSeq = 0;
 let storeGeneration = 0;
+
+function clearAiJobTimer(jobId) {
+  if (!jobId) return;
+  const timer = aiJobTimers.get(jobId);
+  if (timer) {
+    clearTimeout(timer);
+    aiJobTimers.delete(jobId);
+  }
+}
+
+function clearAllAiJobTimers() {
+  for (const timer of aiJobTimers.values()) {
+    clearTimeout(timer);
+  }
+  aiJobTimers.clear();
+}
+
+function ackErrorMessage(res, fallback) {
+  if (!res) return fallback;
+  if (typeof res.error === 'string' && res.error.trim()) return res.error.trim();
+  if (res.error && typeof res.error.message === 'string' && res.error.message.trim()) {
+    return res.error.message.trim();
+  }
+  if (typeof res.message === 'string' && res.message.trim()) return res.message.trim();
+  if (res.error && typeof res.error.code === 'string' && res.error.code.trim()) {
+    return `${fallback} (${res.error.code.trim()})`;
+  }
+  return fallback;
+}
+
+export function isAmbiguousRpcResult(res) {
+  const code = res?.error?.code || res?.errorCode || res?.code;
+  return !res || res.ambiguous === true
+    || ['timeout', 'disconnected', 'connection_closed', 'offline', 'outcome_unknown'].includes(code)
+    || /timed?\s*out|disconnect|connection\s+closed|offline|delivery\s+could\s+not\s+be\s+confirmed/i.test(String(res.error?.message || res.message || res.error || ''));
+}
+
+function extractSessionId(res) {
+  return res?.session?.id
+    || res?.group?.id
+    || res?.sessionId
+    || res?.id
+    || null;
+}
+
+function extractProjectId(res) {
+  return res?.result?.id
+    || res?.project?.id
+    || res?.id
+    || null;
+}
+
+/**
+ * Explicitly switch the active route to `(agentId, sessionId)`, verify that the
+ * active route matches before sending, and dispatch the initial creation prompt
+ * using the exact `sendYeaftSessionMessage` contract.
+ *
+ * @param {string} agentId
+ * @param {string} sessionId
+ * @param {string} text
+ * @returns {Promise<{ ok: boolean, error?: string, result?: any }>}
+ */
+export async function sendInitialCreationPrompt(agentId, sessionId, text, {
+  isOpenStillCurrent = () => true, routeReady = false, cosmosDelivery = false,
+} = {}) {
+  const targetAgentId = String(agentId || '').trim();
+  const targetSessionId = String(sessionId || '').trim();
+  const trimmedText = String(text || '').trim();
+  if (!targetAgentId || !targetSessionId || !trimmedText) {
+    return { ok: false, error: 'Missing agentId, sessionId, or prompt text' };
+  }
+
+  const chatStore = getChatStoreSafe();
+  const sessionsStore = getSessionsStoreSafe();
+  if (!chatStore || typeof chatStore.sendYeaftSessionMessage !== 'function') {
+    return { ok: false, error: 'Chat store unavailable' };
+  }
+
+  if (!isOpenStillCurrent()) return { ok: false };
+  if (!routeReady) {
+    if (chatStore.currentAgent !== targetAgentId) chatStore.selectAgent?.(targetAgentId);
+    chatStore.enterYeaft?.(targetAgentId, { deferBootstrap: true });
+    sessionsStore?.setActive?.(targetSessionId, targetAgentId);
+    chatStore.setActiveSessionFilter?.(targetSessionId, { agentId: targetAgentId, force: true });
+  }
+
+  const authStore = useAuthStore();
+  const sessionKey = yeaftSessionIdentityKey(targetAgentId, targetSessionId);
+  const routeState = () => [chatStore.currentAgent, chatStore.currentView, chatStore.uiMode,
+    chatStore.yeaftActiveSessionFilter, chatStore.activeSessionRoute?.agentId,
+    chatStore.activeSessionRoute?.sessionId, authStore?.authGeneration,
+    chatStore.chatHistoryConnectionGeneration];
+  const startRoute = routeState();
+  let routeChanged = false;
+  const stop = globalThis.Vue?.watch?.(routeState, () => { routeChanged = true; }, { flush: 'sync' });
+  const canSend = () => isOpenStillCurrent() && !routeChanged
+    && routeState().every((value, i) => value === startRoute[i]);
+  const matchesRoute = () => chatStore.currentAgent === targetAgentId
+    && (!chatStore.yeaftActiveSessionFilter || chatStore.yeaftActiveSessionFilter === targetSessionId)
+    && (chatStore.resolveYeaftSessionAgentId?.(targetSessionId) ?? targetAgentId) === targetAgentId;
+  const sendError = { ok: false, error: 'Failed to send initial creation prompt' };
+  try {
+    if (!matchesRoute()) return { ok: false, error: 'Active session route does not match target creation session' };
+    // chat.js recursively sends after pending config promises, without a navigation
+    // fence. Drain that same queue here so the actual send starts synchronously.
+    const pendingConfig = () => chatStore._sessionSceneSwitches?.get(sessionKey)?.promise
+      || chatStore._sessionModelSwitchQueue?.get(sessionKey);
+    for (let pending = pendingConfig(); pending; pending = pendingConfig()) {
+      const result = await pending.catch(() => null);
+      if (!canSend()) return { ok: false };
+      if (!result?.ok || pendingConfig() === pending) return sendError;
+    }
+    if (!matchesRoute()) return sendError;
+    if (!canSend()) return { ok: false };
+    const sent = await chatStore.sendYeaftSessionMessage({
+      groupId: targetSessionId,
+      text: trimmedText,
+      ...(cosmosDelivery ? { cosmosDelivery: true } : {}),
+    });
+    if (!canSend()) return { ok: false };
+    return sent === false ? sendError : { ok: true, result: sent };
+  } finally {
+    stop?.();
+  }
+}
+
+/**
+ * Return a human-readable Agent display name, stripping internal `user_<ts>_<rand>:` prefixes
+ * when falling back to raw Agent IDs.
+ * @param {object|string|null|undefined} agent
+ * @returns {string}
+ */
+export function formatAgentDisplayName(agent) {
+  if (!agent) return '';
+  if (typeof agent === 'string') {
+    const trimmed = agent.trim();
+    return trimmed.replace(USER_PREFIX_RE, '') || trimmed;
+  }
+  const rawName = typeof agent.name === 'string' ? agent.name.trim() : '';
+  if (rawName && !USER_PREFIX_RE.test(rawName)) {
+    return rawName;
+  }
+  const fallback = rawName || (typeof agent.id === 'string' ? agent.id.trim() : '');
+  if (!fallback) return '';
+  return fallback.replace(USER_PREFIX_RE, '') || fallback;
+}
+
+function getChatStoreSafe() {
+  try {
+    if (typeof Pinia !== 'undefined' && typeof Pinia.useChatStore === 'function') {
+      return Pinia.useChatStore();
+    }
+  } catch {
+    // fallback to module import
+  }
+  return useChatStore();
+}
+
+function getSessionsStoreSafe() {
+  try {
+    if (typeof Pinia !== 'undefined' && typeof Pinia.useSessionsStore === 'function') {
+      return Pinia.useSessionsStore();
+    }
+    if (typeof window !== 'undefined' && typeof window.Pinia?.useSessionsStore === 'function') {
+      return window.Pinia.useSessionsStore();
+    }
+  } catch {
+    // sessions store unavailable
+  }
+  return null;
+}
 
 export function creationDetailKey(agentId, creationId) {
   return `${agentId}${KEY_SEP}${creationId}`;
@@ -27,8 +213,25 @@ export function creationThreadKey(agentId, creationId, threadId) {
   return `${agentId}${KEY_SEP}${creationId}${KEY_SEP}${threadId}`;
 }
 
+export function creationDocReviewKey(agentId, creationId, relPath) {
+  return `${agentId}${KEY_SEP}${creationId}${KEY_SEP}${relPath}`;
+}
+
+function countOpenReviewAnnotations(review) {
+  const annotations = Array.isArray(review?.annotations) ? review.annotations : [];
+  return annotations.filter((a) => a && (!a.status || a.status === 'open')).length;
+}
+
 function emptyAgentBucket() {
   return { list: [], loaded: false, loading: false, error: null };
+}
+
+function defaultIgniteResume() {
+  return {
+    agentId: '', attemptKey: '', projectId: '', creationId: '', sessionId: '',
+    projectSelection: '', newProjectName: '', sessionMode: 'new', existingSessionId: '',
+    baselineProjectIds: [], baselineSessionIds: [], projectAttempted: false, sessionAttempted: false,
+  };
 }
 
 function defaultIgniteDraft() {
@@ -40,8 +243,50 @@ function defaultIgniteDraft() {
     pendingFiles: [],
     celestial: null,
     submitting: false,
+    attemptId: 0,
     error: null,
+    resume: defaultIgniteResume(),
   };
+}
+
+export function normalizeWorkspacePath(raw) {
+  const path = String(raw ?? '').trim();
+  if (!path) return '';
+  const unc = /^\\\\[^\\/]/.test(path) || /^\/\/[^\\/]/.test(path);
+  const drive = /^[A-Za-z]:[\\/]/.test(path);
+  const normalized = (unc || drive ? path.replace(/\\/g, '/') : path).replace(/\/+/g, '/');
+  if (unc) return `/${normalized.replace(/\/+$/, '')}`;
+  if (drive) {
+    const withLowerDrive = normalized[0].toLowerCase() + normalized.slice(1);
+    // Keep a bare drive root absolute (c:/, not c:).
+    return withLowerDrive.length === 3 ? withLowerDrive : withLowerDrive.replace(/\/+$/, '');
+  }
+  return normalized.replace(/\/+$/, '') || '/';
+}
+
+function folderImportKey(folderIdentity) {
+  // FNV-1a over the serialized tuple works even outside a secure browser context.
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(folderIdentity)) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+  }
+  return `bind-folder:${hash.toString(16).padStart(16, '0')}`;
+}
+
+function normalizeDraftKey(rootDir, filePath) {
+  return `${normalizeWorkspacePath(rootDir)}::${normalizeWorkspacePath(filePath)}`;
+}
+
+/** Only the native Sessions inventory is eligible for linking a Creation. */
+export function creationSessionsForAgent(sessionsStore, agentId) {
+  if (!agentId) return [];
+  const rows = sessionsStore?.sessionsForAgent?.(agentId) || sessionsStore?.sessionList || [];
+  return rows.filter(s => s?.id && s.agentId === agentId && (!s.runtimeProvider || s.runtimeProvider === 'yeaft'));
+}
+
+/** Keep a single Agent import key for the lifetime of a form, not a submission. */
+export function newCreationAttemptKey() {
+  return `workspace:${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
 }
 
 function upsertById(list, item) {
@@ -109,12 +354,22 @@ export const useCreationsStore = defineStore('creations', {
     detailsByKey: {},
     nodeContentsByKey: {},
     threadMessagesByKey: {},
+    docStatesByKey: {},
+    docReviewsByKey: {},
+    refreshingReviewKeys: {},
+    reviewRefreshErrorKeys: {},
+    inlineEditJobs: {},
+    reviewJobs: {},
     activeCreation: null,
     inspectorTarget: null,
     viewMode: 'galaxy',
     kindFilter: 'all',
     searchQuery: '',
     openActivationSeq: 0,
+    openWorkspaceSeq: 0,
+    mountedCreationTabRoutes: {},
+    docDraftsByAgent: {},
+    pendingWorkbenchTarget: null,
     igniteDraft: defaultIgniteDraft(),
   }),
 
@@ -199,6 +454,144 @@ export const useCreationsStore = defineStore('creations', {
   },
 
   actions: {
+    getDocDraft(agentId, rootDir, filePath) {
+      if (!Object.hasOwn(this.docDraftsByAgent, agentId)) return null;
+      return this.docDraftsByAgent[agentId]?.[normalizeDraftKey(rootDir, filePath)] ?? null;
+    },
+
+    getOrCreateDocDraft(agentId, rootDir, filePath, initial = {}) {
+      if (!agentId) return null;
+      const existing = this.getDocDraft(agentId, rootDir, filePath);
+      if (existing) return existing;
+      if (!Object.hasOwn(this.docDraftsByAgent, agentId)) {
+        this.docDraftsByAgent = { ...this.docDraftsByAgent, [agentId]: {} };
+      }
+      const bucket = this.docDraftsByAgent[agentId];
+      const key = normalizeDraftKey(rootDir, filePath);
+      bucket[key] = Vue.reactive({
+        content: '', loaded: false, loading: false, saving: false, loadError: null,
+        diskMtimeMs: null, diskSize: null, isBinary: false, diskChangedToBinary: false,
+        isDirty: initial?.dirty ?? false,
+        ...initial,
+        rootDir,
+        path: filePath,
+        bufferVersion: 1,
+        probeSeq: 0,
+      });
+      return bucket[key];
+    },
+
+    setDocDraft(agentId, rootDir, filePath, draft = {}) {
+      const existing = this.getDocDraft(agentId, rootDir, filePath);
+      if (!existing) return this.getOrCreateDocDraft(agentId, rootDir, filePath, draft);
+      const patch = { ...draft };
+      if (!Object.hasOwn(patch, 'isDirty') && Object.hasOwn(patch, 'dirty')) patch.isDirty = patch.dirty;
+      const changed = ['content', 'isDirty'].some(key => Object.hasOwn(patch, key) && patch[key] !== existing[key]);
+      const bufferVersion = existing.bufferVersion + (changed ? 1 : 0);
+      Object.assign(existing, patch, { bufferVersion });
+      return existing;
+    },
+
+    deleteDocDraft(agentId, rootDir, filePath) {
+      if (!Object.hasOwn(this.docDraftsByAgent, agentId)) return;
+      delete this.docDraftsByAgent[agentId][normalizeDraftKey(rootDir, filePath)];
+    },
+
+    clearDocDraftsForRoot(agentId, rootDir) {
+      const drafts = Object.hasOwn(this.docDraftsByAgent, agentId) && this.docDraftsByAgent[agentId];
+      if (drafts) deleteKeysWithPrefix(drafts, normalizeDraftKey(rootDir, ''));
+    },
+
+    listDirtyDocDrafts(agentId, rootDir = null) {
+      if (!Object.hasOwn(this.docDraftsByAgent, agentId)) return [];
+      const prefix = rootDir ? normalizeDraftKey(rootDir, '') : '';
+      return Object.entries(this.docDraftsByAgent[agentId])
+        .filter(([key, draft]) => key.startsWith(prefix) && (draft?.isDirty ?? draft?.dirty))
+        .map(([, draft]) => draft);
+    },
+
+    registerCreationTabRoute(routeKey, { agentId, sessionId, workspaceGeneration } = {}) {
+      if (!routeKey) return;
+      const previous = Object.hasOwn(this.mountedCreationTabRoutes, routeKey)
+        ? this.mountedCreationTabRoutes[routeKey] : null;
+      this.mountedCreationTabRoutes[routeKey] = {
+        agentId: agentId ?? previous?.agentId,
+        sessionId: sessionId ?? previous?.sessionId,
+        workspaceGeneration: workspaceGeneration ?? previous?.workspaceGeneration,
+        count: (previous?.count || 0) + 1,
+      };
+    },
+
+    unregisterCreationTabRoute(routeKey) {
+      if (!Object.hasOwn(this.mountedCreationTabRoutes, routeKey)) return;
+      const route = this.mountedCreationTabRoutes[routeKey];
+      if (route.count > 1) route.count -= 1;
+      else delete this.mountedCreationTabRoutes[routeKey];
+      for (const [openSeq, { agentId, sessionId }] of pendingOpenActivations) {
+        if (route.agentId === agentId && route.sessionId === sessionId && !this.hasMountedCreationTab(agentId, sessionId)) {
+          this.resolveCreationActivation(openSeq, false);
+        }
+      }
+    },
+
+    isCreationTabMounted(routeKey) {
+      return Number(this.mountedCreationTabRoutes[routeKey]?.count || 0) > 0;
+    },
+
+    hasMountedCreationTab(agentId, sessionId) {
+      const routeKey = workbenchRouteKey({ runtimeProvider: 'yeaft', agentId, sessionId });
+      return this.isCreationTabMounted(routeKey) || Object.values(this.mountedCreationTabRoutes).some(route => (
+        route.count > 0 && route.agentId === agentId && route.sessionId === sessionId
+      ));
+    },
+
+    waitForCreationActivation(openSeq, { agentId, sessionId, workspaceGeneration }) {
+      if (!Number.isSafeInteger(openSeq) || openSeq !== this.openWorkspaceSeq) return Promise.resolve(false);
+      const existing = pendingOpenActivations.get(openSeq);
+      if (existing) return existing.promise;
+      let resolve;
+      const promise = new Promise(done => { resolve = done; });
+      const routeKey = workbenchRouteKey({ runtimeProvider: 'yeaft', agentId, sessionId });
+      pendingOpenActivations.set(openSeq, { agentId, sessionId, routeKey, workspaceGeneration, resolve, promise });
+      return promise;
+    },
+
+    resolveCreationActivation(openSeq, accepted, { workspaceGeneration } = {}) {
+      const pending = pendingOpenActivations.get(openSeq);
+      if (!pending) return;
+      pendingOpenActivations.delete(openSeq);
+      pending.resolve(accepted === true && openSeq === this.openWorkspaceSeq
+        && (pending.workspaceGeneration == null || workspaceGeneration === pending.workspaceGeneration));
+    },
+
+    cancelStaleGenerationActivations(routeKey, liveWorkspaceGeneration) {
+      let canceled = false;
+      for (const [openSeq, pending] of pendingOpenActivations) {
+        if (pending.routeKey === routeKey && pending.workspaceGeneration != null
+          && pending.workspaceGeneration !== liveWorkspaceGeneration) {
+          this.resolveCreationActivation(openSeq, false);
+          canceled = true;
+        }
+      }
+      return canceled;
+    },
+
+    resetIgniteResume() {
+      this.igniteDraft.resume = defaultIgniteResume();
+    },
+
+    beginIgniteAttempt() {
+      const attemptId = ++igniteAttemptSeq;
+      Object.assign(this.igniteDraft, { attemptId, submitting: true, error: null });
+      return attemptId;
+    },
+
+    finishIgniteAttempt(attemptId) {
+      if (!attemptId || this.igniteDraft.attemptId !== attemptId) return;
+      // Release ownership as well as the lock: a late finally becomes a no-op.
+      Object.assign(this.igniteDraft, { submitting: false, attemptId: 0 });
+    },
+
     _ensureAgentBucket(agentId) {
       if (!this.byAgent[agentId]) {
         this.byAgent[agentId] = emptyAgentBucket();
@@ -335,13 +728,831 @@ export const useCreationsStore = defineStore('creations', {
       }
     },
 
+    _upsertSummary(agentId, creation) {
+      if (!agentId || !creation || !creation.id) return;
+      const bucket = this._ensureAgentBucket(agentId);
+      bucket.list = upsertById(bucket.list, creation);
+      const dKey = creationDetailKey(agentId, creation.id);
+      if (this.detailsByKey[dKey]) {
+        this.detailsByKey[dKey].creation = {
+          ...(this.detailsByKey[dKey].creation || {}),
+          ...creation,
+        };
+      }
+    },
+
+    setPendingWorkbenchTarget(target) {
+      if (!target || typeof target !== 'object') {
+        this.pendingWorkbenchTarget = null;
+        return null;
+      }
+      const next = { ...target, seq: ++pendingWorkbenchSeq };
+      this.pendingWorkbenchTarget = next;
+      return next;
+    },
+
+    clearPendingWorkbenchTarget(seq) {
+      if (!seq || this.pendingWorkbenchTarget?.seq === seq) {
+        this.pendingWorkbenchTarget = null;
+      }
+    },
+
+    async ensureWorkspace(agentId, creationId, { rootDir } = {}) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      if (!targetId || !creationId) throw new Error('Missing agentId or creationId');
+      const gen = storeGeneration;
+      const res = await this.request(targetId, 'ensure_workspace', {
+        creationId,
+        ...(rootDir ? { rootDir } : {}),
+      });
+      if (gen === storeGeneration && res?.creation?.id) {
+        this._upsertSummary(targetId, res.creation);
+      }
+      return res;
+    },
+
+    async findByFolder(agentId, rootDir) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      const trimmedDir = String(rootDir || '').trim();
+      if (!targetId || !trimmedDir) return null;
+      const res = await this.request(targetId, 'find_by_folder', { rootDir: trimmedDir });
+      return res?.creation || null;
+    },
+
+    async bindFolderAsCreation({
+      agentId,
+      rootDir,
+      title,
+      kind = 'book',
+      sessionId = null,
+      projectId = null,
+    } = {}) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      const trimmedDir = String(rootDir || '').trim();
+      if (!targetId || !trimmedDir) {
+        throw new Error('Missing agentId or rootDir');
+      }
+
+      const dedupeKey = JSON.stringify([targetId, normalizeWorkspacePath(trimmedDir)]);
+      if (inFlightBindFolder.has(dedupeKey)) {
+        return inFlightBindFolder.get(dedupeKey);
+      }
+
+      const run = (async () => {
+        const found = await this.findByFolder(targetId, trimmedDir);
+        if (found?.id) {
+          let existing = found;
+          if (!String(found.rootDir ?? '').trim()) {
+            const ensured = await this.ensureWorkspace(targetId, found.id, { rootDir: trimmedDir });
+            existing = ensured?.creation || ensured;
+            if (!String(existing?.rootDir ?? '').trim()) throw new Error('Failed to prepare workspace');
+          }
+          if ((sessionId && !existing.sessionId) || (projectId && !existing.projectId)) {
+            const patch = {
+              ...(sessionId && !existing.sessionId ? { sessionId } : {}),
+              ...(projectId && !existing.projectId ? { projectId } : {}),
+            };
+            const updated = await this.updateCreation(targetId, found.id, patch);
+            return { creation: { ...existing, ...updated, rootDir: updated?.rootDir || existing.rootDir }, existed: true };
+          }
+          this._upsertSummary(targetId, existing);
+          return { creation: existing, existed: true };
+        }
+
+        const normalized = trimmedDir.replace(/[\\/]+$/, '');
+        const lastSegment = normalized.split(/[\\/]/).filter(Boolean).pop() || 'Creation';
+        const resolvedTitle = String(title || '').trim() || lastSegment;
+
+        const res = await this.createCreation(targetId, {
+          title: resolvedTitle,
+          kind,
+          rootDir: trimmedDir,
+          importKey: folderImportKey(dedupeKey),
+          ...(sessionId ? { sessionId } : {}),
+          ...(projectId ? { projectId } : {}),
+          initializeFolder: true,
+          autoPlan: false,
+        });
+        const created = res?.creation || (res?.id ? res : null);
+        return { creation: created, existed: false };
+      })().finally(() => {
+        if (inFlightBindFolder.get(dedupeKey) === run) {
+          inFlightBindFolder.delete(dedupeKey);
+        }
+      });
+
+      inFlightBindFolder.set(dedupeKey, run);
+      return run;
+    },
+
+    createWorkspaceCreation(options) {
+      return this.createCreationWithWorkspace(options);
+    },
+
+    async createCreationWithWorkspace(options = {}) {
+      const targetId = String(options.agentId || this.selectedAgentId || '').trim();
+      const { attemptKey, title, category = '', rawFiles } = options;
+      const kind = options.kind || (category ? defaultKindForCategory(category) : 'book');
+      const trimmedTitle = String(title || '').trim();
+      const flightKey = typeof attemptKey === 'string' && attemptKey.trim() ? `${targetId}::${attemptKey}` : null;
+      const gen = storeGeneration;
+      const existing = flightKey && inFlightWorkspaceCreates.get(flightKey);
+      if (existing) {
+        const baseRes = await existing.promise;
+        if (gen !== storeGeneration) throw new Error('Creations store cleared');
+        const patch = {
+          ...(trimmedTitle && trimmedTitle !== baseRes.creation.title ? { title: trimmedTitle } : {}),
+          ...(kind !== baseRes.creation.kind ? { kind } : {}),
+          ...(category && category !== baseRes.creation.category ? { category } : {}),
+        };
+        const updated = Object.keys(patch).length
+          ? await this.updateCreation(targetId, baseRes.creation.id, patch) : null;
+        if (gen !== storeGeneration) throw new Error('Creations store cleared');
+        return {
+          ...baseRes,
+          ...(updated ? { creation: { ...baseRes.creation, ...updated } } : {}),
+          _submittedSnapshot: { ...baseRes._submittedSnapshot, files: existing.submittedFiles },
+        };
+      }
+
+      const entry = { promise: null, submittedFiles: [] };
+      const filesAtStart = Array.isArray(rawFiles) ? rawFiles.slice() : [];
+      // Reserve the attempt before issuing any RPC; remounts reuse this promise.
+      entry.promise = Promise.resolve().then(() => {
+        if (gen !== storeGeneration) throw new Error('Creations store cleared');
+        return this._createWorkspace(targetId, { ...options, kind, category, rawFiles: filesAtStart });
+      }).then(result => {
+        entry.submittedFiles = result._submittedSnapshot.files;
+        return result;
+      }).finally(() => {
+        if (flightKey && inFlightWorkspaceCreates.get(flightKey) === entry) inFlightWorkspaceCreates.delete(flightKey);
+      });
+      if (flightKey) inFlightWorkspaceCreates.set(flightKey, entry);
+      return entry.promise;
+    },
+
+    async _createWorkspace(targetId, {
+      title,
+      kind = 'book',
+      category = '',
+      projectId = null,
+      newProjectName = '',
+      sessionMode = 'new',
+      existingSessionId = null,
+      rootDir = '',
+      prompt = '',
+      rawFiles = [],
+      celestial = null,
+      resumeProjectId = null,
+      resumeCreationId = null,
+      resumeSessionId = null,
+      attemptKey = null,
+      baselineProjectIds,
+      baselineSessionIds,
+      createAttempted = false,
+      projectAttempted = false,
+      sessionAttempted = false,
+    }) {
+      const gen = storeGeneration;
+      const chatStore = getChatStoreSafe();
+      const sessionsStore = getSessionsStoreSafe();
+      let targetProjectId = String(resumeProjectId || projectId || '').trim() || null;
+      let targetSessionId = String(resumeSessionId || '').trim() || null;
+      const trimmedProjectName = String(newProjectName || '').trim();
+      const trimmedTitle = String(title || '').trim();
+      const trimmedRootDir = String(rootDir || '').trim();
+      const trimmedResumeId = String(resumeCreationId || '').trim();
+      let created = null;
+      let createRes = null;
+      let uploadedFilesThisCall = [];
+      let unconfirmedFiles = [];
+      let workspaceCreateOutcome = trimmedResumeId
+        ? 'committed'
+        : (createAttempted ? 'ambiguous' : 'not_sent');
+      let didAttemptCreate = workspaceCreateOutcome === 'ambiguous' || workspaceCreateOutcome === 'committed';
+      let didAttemptProject = projectAttempted;
+      let didAttemptSession = sessionAttempted;
+      const projectRows = () => chatStore?.yeaftProjects || chatStore?.sessionProjects || [];
+      const sessionRows = () => sessionsStore?.sessionsForAgent?.(targetId) || chatStore?.yeaftSessions || [];
+      const idsOf = rows => rows.map(row => row?.id).filter(Boolean);
+      // An empty inventory is a valid baseline if the mutation was already attempted.
+      const capturedBaselineProjects = Array.isArray(baselineProjectIds) && (projectAttempted || baselineProjectIds.length)
+        ? [...baselineProjectIds] : idsOf(projectRows());
+      let capturedBaselineSessions = Array.isArray(baselineSessionIds) ? [...baselineSessionIds] : [];
+      const refreshNativeInventory = async () => {
+        const res = await chatStore?.sessionCrudRequest?.('list', {}, { agentId: targetId });
+        if (res?.ok === false) throw new Error(ackErrorMessage(res, 'Failed to refresh Session inventory'));
+        return res;
+      };
+      const ensureSameStore = () => {
+        if (gen !== storeGeneration) throw new Error('Creations store cleared');
+      };
+
+      const checkpointResume = () => {
+        const resume = this.igniteDraft?.resume;
+        if (gen !== storeGeneration || !attemptKey || resume?.attemptKey !== attemptKey || resume.agentId !== targetId) return;
+        Object.assign(resume, {
+          projectId: targetProjectId || resume.projectId,
+          creationId: created?.id || trimmedResumeId || resume.creationId,
+          sessionId: targetSessionId || resume.sessionId,
+          workspaceCreateOutcome,
+          createAttempted: workspaceCreateOutcome === 'ambiguous' || workspaceCreateOutcome === 'committed',
+          projectAttempted: didAttemptProject,
+          sessionAttempted: didAttemptSession,
+          baselineProjectIds: capturedBaselineProjects,
+          baselineSessionIds: capturedBaselineSessions,
+        });
+      };
+
+      try {
+        if (!targetId) throw new Error('No Agent selected');
+        // Project creation is checkpointed before any workspace/session RPC.
+        if (!targetProjectId && trimmedProjectName && projectAttempted) {
+          const loadProjects = chatStore?.loadYeaftProjects || chatStore?.fetchProjects;
+          const snapshot = loadProjects ? await loadProjects.call(chatStore) : await refreshNativeInventory();
+          ensureSameStore();
+          const rows = Array.isArray(snapshot?.projects) ? snapshot.projects
+            : Array.isArray(snapshot) ? snapshot : projectRows();
+          const matches = rows.filter(p => p?.id && p.name === trimmedProjectName && !capturedBaselineProjects.includes(p.id));
+          if (matches.length > 1) throw new Error('Multiple Projects match the previous creation attempt');
+          if (matches.length === 1) targetProjectId = matches[0].id;
+        }
+        if (!targetProjectId && trimmedProjectName) {
+          if (typeof chatStore?.mutateProject !== 'function') {
+            throw new Error('Project creation unavailable');
+          }
+          didAttemptProject = true;
+          checkpointResume();
+          const projRes = await chatStore.mutateProject('create', { name: trimmedProjectName }, targetId);
+          const createdProjectId = extractProjectId(projRes);
+          if (projRes && projRes.ok === false) {
+            if (!isAmbiguousRpcResult(projRes)) didAttemptProject = false;
+            throw new Error(ackErrorMessage(projRes, 'Failed to create Project'));
+          }
+          if (!projRes || !createdProjectId) {
+            throw new Error(ackErrorMessage(projRes, 'Failed to create Project'));
+          }
+          targetProjectId = createdProjectId;
+          ensureSameStore();
+        }
+
+        checkpointResume();
+
+        // Step 2: Create or resume the folder-backed Creation.
+        // Do NOT persist targetProjectId before move_session succeeds.
+        if (trimmedResumeId) {
+          const dKey = creationDetailKey(targetId, trimmedResumeId);
+          created = this.detailsByKey[dKey]?.creation
+            || (this.byAgent[targetId]?.list || []).find((c) => c && c.id === trimmedResumeId)
+            || null;
+          if (!created) {
+            const getRes = await this.request(targetId, 'get_creation', { creationId: trimmedResumeId });
+            created = getRes?.creation || (getRes?.id ? getRes : null);
+            ensureSameStore();
+            if (created?.id) {
+              this._upsertSummary(targetId, created);
+            }
+          }
+          if (!created?.id) {
+            throw new Error('Failed to resume Creation');
+          }
+        } else {
+          const filesToSubmit = Array.isArray(rawFiles) ? rawFiles.slice() : [];
+          let uploadedAttachments = [];
+          if (filesToSubmit.length > 0) {
+            uploadedAttachments = await this.uploadRawFiles(filesToSubmit);
+            ensureSameStore();
+          }
+          workspaceCreateOutcome = 'ambiguous';
+          didAttemptCreate = true;
+          checkpointResume();
+          try {
+            createRes = await this.createCreation(targetId, {
+              ...(trimmedTitle ? { title: trimmedTitle } : {}),
+              kind,
+              ...(category ? { category } : {}),
+              mission: prompt || '',
+              prompt: prompt || '',
+              ...(trimmedRootDir ? { rootDir: trimmedRootDir } : {}),
+              initializeFolder: true,
+              autoPlan: false,
+              ...(attemptKey ? { importKey: attemptKey } : {}),
+              ...(celestial ? { celestial } : {}),
+              ...(uploadedAttachments.length ? { attachments: uploadedAttachments } : {}),
+            });
+          } catch (createErr) {
+            if (!isAmbiguousRpcResult(createErr)) {
+              workspaceCreateOutcome = 'rejected_definite';
+              didAttemptCreate = false;
+            }
+            throw createErr;
+          }
+          created = createRes?.creation || (createRes?.id ? createRes : null);
+          ensureSameStore();
+          if (!created?.id) {
+            workspaceCreateOutcome = 'rejected_definite';
+            didAttemptCreate = false;
+            throw new Error('Failed to create Creation');
+          }
+          workspaceCreateOutcome = 'committed';
+          didAttemptCreate = true;
+          if (created.deduplicated || createRes?.deduplicated) {
+            // importKey deduplication happens before attachment ingestion. Only
+            // consume files that the Agent confirms were already attached.
+            const sources = createRes?.sources ?? this.detailsByKey[creationDetailKey(targetId, created.id)]?.sources;
+            const subtle = globalThis.crypto?.subtle;
+            if (Array.isArray(sources) && subtle?.digest) {
+              // Each stored source can confirm only one selection, even for identical files.
+              const remainingSources = sources.filter(source => typeof source?.name === 'string' && source.name.trim()
+                && typeof source.sha256 === 'string' && source.sha256.trim());
+              for (const file of filesToSubmit) {
+                if (!remainingSources.some(source => source.name === file.name)) continue;
+                let fileSha256;
+                try {
+                  const digest = await subtle.digest('SHA-256', await file.arrayBuffer());
+                  fileSha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+                } catch {
+                  continue; // An unreadable file or unavailable digest cannot confirm ingestion.
+                }
+                const confirmedIndex = remainingSources.findIndex(source => source.name === file.name && source.sha256 === fileSha256);
+                if (confirmedIndex < 0) continue;
+                remainingSources.splice(confirmedIndex, 1);
+                uploadedFilesThisCall.push(file);
+              }
+              ensureSameStore();
+            }
+            if (filesToSubmit.length > 0) {
+              unconfirmedFiles = filesToSubmit
+                .filter(file => !uploadedFilesThisCall.includes(file))
+                .map(file => file?.name)
+                .filter(Boolean);
+            }
+          } else {
+            uploadedFilesThisCall = filesToSubmit;
+          }
+        }
+
+        checkpointResume();
+
+        // Step 3: Resolve or create the linked Yeaft Session with strict ack validation.
+        if (!Array.isArray(baselineSessionIds) || (!sessionAttempted && !baselineSessionIds.length)) {
+          capturedBaselineSessions = idsOf(sessionRows());
+        }
+        if (!targetSessionId && sessionMode === 'new') {
+          targetSessionId = created.sessionId || null;
+          if (!targetSessionId && sessionAttempted) {
+            const snapshot = typeof chatStore?.loadYeaftSessions === 'function'
+              ? await chatStore.loadYeaftSessions(targetId) : await refreshNativeInventory();
+            ensureSameStore();
+            const scopedRows = Array.isArray(snapshot) ? snapshot : snapshot?.sessions;
+            const workspace = normalizeWorkspacePath(created.rootDir);
+            const sessionTitle = created.title || trimmedTitle;
+            const matches = (scopedRows || sessionRows()).filter(s => s?.id
+              && (s.agentId === targetId || (scopedRows && !s.agentId))
+              && (!s.runtimeProvider || s.runtimeProvider === 'yeaft')
+              && !capturedBaselineSessions.includes(s.id)
+              && (workspace ? normalizeWorkspacePath(s.workDir) === workspace
+                : sessionTitle && (s.displayName || s.name || s.title) === sessionTitle));
+            if (matches.length > 1) throw new Error('Multiple Sessions match the previous creation attempt');
+            if (matches.length === 1) targetSessionId = matches[0].id;
+          }
+        }
+        if (sessionMode === 'existing' && (!targetSessionId || targetSessionId === existingSessionId)) {
+          const existingSession = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
+          const hasKnownSession = Boolean(
+            existingSession || chatStore?.hasKnownYeaftSession?.(existingSessionId, targetId),
+          );
+          if (!existingSessionId || !hasKnownSession) {
+            throw new Error('Selected session does not exist on this Agent');
+          }
+          targetSessionId = existingSessionId;
+          checkpointResume();
+          if (created.rootDir && existingSession && !existingSession.workDir) {
+            if (typeof chatStore?.sessionCrudRequest === 'function') {
+              const updRes = await chatStore.sessionCrudRequest(
+                'update',
+                { sessionId: existingSessionId, patch: { workDir: created.rootDir } },
+                { agentId: targetId },
+              );
+              ensureSameStore();
+              if (!updRes || updRes.ok === false) {
+                throw new Error(ackErrorMessage(updRes, 'Failed to update session working directory'));
+              }
+            }
+          }
+        } else if (!targetSessionId) {
+          if (typeof chatStore?.createYeaftSession !== 'function') {
+            throw new Error('Session creation unavailable');
+          }
+          didAttemptSession = true;
+          checkpointResume();
+          const sessionRes = await chatStore.createYeaftSession({
+            displayName: created.title || trimmedTitle || 'Creation',
+            workDir: created.rootDir || trimmedRootDir || undefined,
+            agentId: targetId,
+          });
+          const createdSessionId = extractSessionId(sessionRes);
+          if (sessionRes && sessionRes.ok === false) {
+            if (!isAmbiguousRpcResult(sessionRes)) didAttemptSession = false;
+            throw new Error(ackErrorMessage(sessionRes, 'Failed to create Session'));
+          }
+          if (!sessionRes || !createdSessionId) {
+            throw new Error(ackErrorMessage(sessionRes, 'Failed to create Session'));
+          }
+          targetSessionId = createdSessionId;
+          ensureSameStore();
+        }
+
+        checkpointResume();
+
+        // Step 4: Assign the Session to the Project (only persist projectId when ack succeeds).
+        let appliedProjectId = null;
+        let projectWarning = null;
+        if (targetProjectId && targetSessionId) {
+          if (typeof chatStore?.mutateProject === 'function') {
+            const moveRes = await chatStore.mutateProject('move_session', {
+              sessionId: targetSessionId,
+              projectId: targetProjectId,
+            }, targetId);
+            ensureSameStore();
+            if (moveRes && moveRes.ok !== false) {
+              appliedProjectId = targetProjectId;
+            } else {
+              projectWarning = ackErrorMessage(moveRes, 'Failed to assign session to project');
+            }
+          } else {
+            projectWarning = 'Project assignment unavailable';
+          }
+        }
+
+        // Step 5: Persist confirmed sessionId & appliedProjectId on the Creation.
+        const isResumedOrDeduplicated = Boolean(trimmedResumeId || created?.deduplicated || createRes?.deduplicated);
+        const updated = await this.updateCreation(targetId, created.id, {
+          sessionId: targetSessionId,
+          projectId: appliedProjectId,
+          ...(isResumedOrDeduplicated && trimmedTitle && trimmedTitle !== created.title ? { title: trimmedTitle } : {}),
+          ...(isResumedOrDeduplicated && kind && kind !== created.kind ? { kind } : {}),
+          ...(isResumedOrDeduplicated && category && category !== created.category ? { category } : {}),
+        });
+        ensureSameStore();
+        if (!updated?.id) {
+          throw new Error('Failed to save Creation session link');
+        }
+
+        return {
+          agentId: targetId,
+          creation: { ...created, ...updated },
+          sessionId: targetSessionId,
+          projectId: appliedProjectId,
+          ...(projectWarning ? { projectWarning, requestedProjectId: targetProjectId } : {}),
+          ...(unconfirmedFiles.length ? { unconfirmedFiles } : {}),
+          rootDir: updated?.rootDir || created.rootDir || trimmedRootDir || '',
+          prompt,
+          _submittedSnapshot: {
+            files: uploadedFilesThisCall, title: trimmedTitle, prompt: String(prompt || ''), kind, category: category || '', celestial: celestial || null,
+          },
+        };
+      } catch (err) {
+        const wrapped = err instanceof Error ? err : new Error(String(err || 'Failed to create Creation'));
+        wrapped.partialProjectId = targetProjectId || null;
+        wrapped.partialCreation = created || (trimmedResumeId ? { id: trimmedResumeId } : null);
+        wrapped.partialSessionId = targetSessionId;
+        wrapped.workspaceCreateOutcome = workspaceCreateOutcome;
+        wrapped.createAttempted = workspaceCreateOutcome === 'ambiguous' || workspaceCreateOutcome === 'committed';
+        wrapped.projectAttempted = didAttemptProject;
+        wrapped.sessionAttempted = didAttemptSession;
+        wrapped.baselineProjectIds = capturedBaselineProjects;
+        wrapped.baselineSessionIds = capturedBaselineSessions;
+        checkpointResume();
+        throw wrapped;
+      }
+    },
+
+    async resolveCreationSession(agentId, creation, { createIfMissing = true } = {}) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      if (!targetId || !creation?.id) {
+        throw new Error('Missing agentId or creation');
+      }
+
+      const dedupeKey = `${targetId}::${creation.id}`;
+      if (inFlightResolveSession.has(dedupeKey)) {
+        return inFlightResolveSession.get(dedupeKey);
+      }
+
+      // This resolution is shared across launchers. It never navigates; the
+      // caller must commit its route only while it still owns the open request.
+      const gen = storeGeneration;
+      const run = (async () => {
+        let latest = creation;
+        let rootDir = latest.rootDir || '';
+        if (!rootDir) {
+          const wsRes = await this.ensureWorkspace(targetId, latest.id);
+          if (gen !== storeGeneration) return null;
+          if (wsRes?.creation) {
+            latest = { ...latest, ...wsRes.creation };
+          }
+          rootDir = wsRes?.rootDir || latest.rootDir || '';
+        }
+
+        const chatStore = getChatStoreSafe();
+        const sessionsStore = getSessionsStoreSafe();
+        const linkedSessionId = record => String(record?.sessionId || '').trim() || null;
+        let expectedSessionId = linkedSessionId(latest);
+        const isDeleted = id => sessionsStore?.isConfirmedDeletedSession?.(targetId, id);
+        const hasLiveSession = id => (
+          (!isDeleted(id) && Boolean(sessionsStore?.sessionById?.(id, targetId)))
+          || hasBufferedLiveYeaftSession(chatStore, targetId, id)
+        );
+        const creationId = latest.id;
+        const getLatestCreation = async () => {
+          const res = await this.request(targetId, 'get_creation', { creationId });
+          const record = res?.creation || (res?.id ? res : null);
+          if (gen === storeGeneration && record?.id) this._upsertSummary(targetId, record);
+          return record;
+        };
+        const useLink = (record, id) => ({ creation: record, sessionId: id, rootDir: record.rootDir || rootDir });
+
+        let list;
+        const listHasSession = id => list?.ok === true && Array.isArray(list.sessions)
+          && list.sessions.some(row => row?.id === id);
+        if (expectedSessionId) {
+          if (hasLiveSession(expectedSessionId)) return useLink(latest, expectedSessionId);
+          if (!isDeleted(expectedSessionId) && chatStore?.connectionState === 'connected'
+              && chatStore.agents?.find(agent => agent?.id === targetId)?.online !== false
+              && typeof chatStore.sessionCrudRequest === 'function') {
+            try {
+              list = await chatStore.sessionCrudRequest('list', {}, { agentId: targetId, suppressAutoSelect: true });
+            } catch {
+              // A failed refresh isn't evidence that the linked Session is gone.
+            }
+            if (gen !== storeGeneration) return null;
+          }
+        }
+
+        // The Agent may have broadcast a relink while the list was in flight.
+        const cached = this.byAgent[targetId]?.list?.find(row => row?.id === creationId)
+          || this.detailsByKey[creationDetailKey(targetId, creationId)]?.creation;
+        const cachedId = linkedSessionId(cached);
+        if (cachedId && cachedId !== expectedSessionId && !isDeleted(cachedId)
+            && (hasLiveSession(cachedId) || listHasSession(cachedId))) {
+          return useLink({ ...latest, ...cached }, cachedId);
+        }
+        if (expectedSessionId && !isDeleted(expectedSessionId)) {
+          const confirmedAbsent = list?.ok === true && Array.isArray(list.sessions)
+            ? !listHasSession(expectedSessionId)
+            : !hasLiveSession(expectedSessionId) && sessionsStore?.authoritativeSnapshotAgents?.[targetId] === true;
+          // Catalog and Server replay misses are not proof of deletion.
+          if (!confirmedAbsent) return useLink(latest, expectedSessionId);
+        }
+        if (!createIfMissing) return useLink(latest, null);
+
+        // No live cached winner. Re-read before creating to catch an unbroadcast relink.
+        const current = await getLatestCreation();
+        if (gen !== storeGeneration) return null;
+        if (!current?.id) throw new Error('Creation not found');
+        const currentId = linkedSessionId(current);
+        latest = { ...latest, ...current };
+        rootDir = current.rootDir || rootDir;
+        // The earlier inventory may predate this newer link or a live restore. Don't replace it on stale evidence.
+        if (currentId && currentId !== expectedSessionId && !isDeleted(currentId)) return useLink(latest, currentId);
+        if (currentId && hasLiveSession(currentId)) return useLink(latest, currentId);
+        expectedSessionId = currentId;
+
+        let sessionId;
+        if (typeof chatStore?.createYeaftSession !== 'function') {
+          throw new Error('Session creation unavailable');
+        }
+        const sessionRes = await chatStore.createYeaftSession({
+          displayName: latest.title || 'Creation',
+          workDir: rootDir || undefined,
+          agentId: targetId,
+        });
+        if (gen !== storeGeneration) return null;
+        sessionId = extractSessionId(sessionRes);
+        if (!sessionRes || sessionRes.ok === false || !sessionId) {
+          throw new Error(ackErrorMessage(sessionRes, 'Failed to create Session'));
+        }
+
+        let projectPatch = {};
+        if (latest.projectId && typeof chatStore?.mutateProject === 'function') {
+          try {
+            const moveRes = await chatStore.mutateProject('move_session', {
+              sessionId,
+              projectId: latest.projectId,
+            }, targetId);
+            if (!moveRes || moveRes.ok === false) {
+              projectPatch = { projectId: null };
+            }
+          } catch {
+            projectPatch = { projectId: null };
+          }
+        }
+        if (gen !== storeGeneration) return null;
+        try {
+          latest = await this.updateCreation(targetId, creationId, { sessionId, expectedSessionId, ...projectPatch });
+        } catch (err) {
+          if (String(err?.errorCode || err?.code).toUpperCase() !== 'CONFLICT') throw err;
+          if (gen !== storeGeneration) return null;
+          const winner = await getLatestCreation();
+          if (gen !== storeGeneration) return null;
+          const winnerId = linkedSessionId(winner);
+          // Do NOT hard-delete the candidate Session: it was already broadcast to
+          // other tabs and may contain user messages or links to another Creation.
+          if (!winnerId) throw err;
+          return useLink(winner, winnerId);
+        }
+        if (gen !== storeGeneration) return null;
+        if (!latest?.id) {
+          throw new Error('Failed to save Creation session link');
+        }
+
+        return { creation: latest, sessionId, rootDir };
+      })().finally(() => {
+        if (inFlightResolveSession.get(dedupeKey) === run) {
+          inFlightResolveSession.delete(dedupeKey);
+        }
+      });
+
+      inFlightResolveSession.set(dedupeKey, run);
+      return run;
+    },
+
+    openCreationInClassic(options) {
+      return this.openCreationWorkspace({ ...options, uiMode: 'classic' });
+    },
+
+    async openCreationWorkspace(agentOrOptions, creationOrId, openOptions = {}) {
+      const options = typeof agentOrOptions === 'string'
+        ? { ...openOptions, agentId: agentOrOptions, creationId: creationOrId?.id || creationOrId }
+        : (agentOrOptions || {});
+      const { agentId, creationId, mode = 'studio', promptToSend = '', initialPrompt = promptToSend,
+        openedFromGalaxy = false, maximize = mode === 'read' } = options;
+      const mySeq = this.cancelPendingWorkspaceOpen();
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      if (!targetId || !creationId) throw new Error('Missing agentId or creationId');
+
+      const chatStore = getChatStoreSafe();
+      const targetUiMode = options.uiMode || chatStore?.uiMode || 'classic';
+      const sessionsStore = getSessionsStoreSafe();
+      const authStore = useAuthStore();
+      const authUser = () => authStore?.userId || authStore?.username || '';
+      const startAuthUser = authUser();
+      const startAuthGeneration = authStore?.authGeneration;
+      const startView = chatStore.currentView;
+      const startUiMode = chatStore.uiMode;
+      const sessionIdForRoute = () => chatStore.yeaftActiveSessionFilter || chatStore.currentConversation;
+      const startRoute = { agentId: chatStore.currentAgent, sessionId: sessionIdForRoute() };
+      const ownsOpen = () => (
+        this.openWorkspaceSeq === mySeq
+        && authUser() === startAuthUser
+        && authStore?.authGeneration === startAuthGeneration
+      );
+      let applyingRoute = false;
+      let appliedRoute = null;
+      const isOpenStillCurrent = () => ownsOpen() && (applyingRoute || (
+        chatStore.currentView === (appliedRoute?.view ?? startView)
+        && chatStore.uiMode === (appliedRoute?.uiMode ?? startUiMode)
+        && chatStore.currentAgent === (appliedRoute?.agentId ?? startRoute.agentId)
+        && sessionIdForRoute() === (appliedRoute?.sessionId ?? startRoute.sessionId)
+      ));
+
+      // Capture navigation even if the user returns to the original route before the ACK.
+      const stopWatchingRoute = globalThis.Vue?.watch?.(
+        [() => chatStore.currentView, () => chatStore.uiMode, () => chatStore.currentAgent,
+          sessionIdForRoute, authUser, () => authStore?.authGeneration],
+        () => {
+          if (this.openWorkspaceSeq === mySeq && !applyingRoute) this.cancelPendingWorkspaceOpen();
+        },
+        { flush: 'sync' },
+      );
+      sessionsStore?.beginSuppressAutoSelect?.();
+      try {
+        const dKey = creationDetailKey(targetId, creationId);
+        const acknowledgedSessionId = typeof options.sessionId === 'string' ? options.sessionId.trim() : '';
+        const acknowledgedRootDir = typeof options.rootDir === 'string' ? options.rootDir.trim() : '';
+        const hasAcknowledgedRoute = Boolean(acknowledgedSessionId && acknowledgedRootDir);
+        let creation = (creationOrId?.id ? creationOrId : null) || this.detailsByKey[dKey]?.creation
+          || (this.byAgent[targetId]?.list || []).find((c) => c && c.id === creationId)
+          || null;
+
+        if (!creation && hasAcknowledgedRoute) creation = { id: creationId };
+        if (!creation) {
+          const res = await this.request(targetId, 'get_creation', { creationId });
+          if (!isOpenStillCurrent()) return null;
+          creation = res?.creation || (res?.id ? res : null);
+          if (creation?.id) this._upsertSummary(targetId, creation);
+        }
+        if (!creation?.id) throw new Error('Creation not found');
+
+        const resolved = hasAcknowledgedRoute
+          ? {
+              creation: { ...creation, sessionId: acknowledgedSessionId, rootDir: acknowledgedRootDir },
+              sessionId: acknowledgedSessionId,
+              rootDir: acknowledgedRootDir,
+            }
+          : await this.resolveCreationSession(targetId, creation, { createIfMissing: true });
+        if (!isOpenStillCurrent()) return null;
+        if (!resolved?.sessionId) throw new Error('Failed to resolve Creation session');
+        const { creation: latest, sessionId, rootDir } = resolved;
+        // A caller-supplied path can be a materialization hint for a cached, unbound Creation.
+        const hasRecordedRoot = Boolean(String((hasAcknowledgedRoute ? creation.rootDir : rootDir) || '').trim());
+        const target = {
+          agentId: targetId, sessionId, creationId: latest.id,
+          rootDir: rootDir || latest.rootDir || '', maximize, openSeq: mySeq,
+          openedFromGalaxy: Boolean(openedFromGalaxy),
+        };
+
+        // The drawer (or Classic route commit below) owns its synchronous route changes.
+        applyingRoute = true;
+        if (targetUiMode === 'cosmos') {
+          if (!isOpenStillCurrent()) return null;
+          // CosmosPage must register its activation waiter before publishing the target.
+          const detail = { ...target, hasRecordedRoot, initialPrompt: initialPrompt || '', handled: false };
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('cosmos-open-creation-workspace', { detail }));
+          }
+          if (detail.handled) {
+            return { creation: latest, sessionId, rootDir };
+          }
+        }
+
+        if (chatStore.uiMode === 'cosmos') chatStore.setUiMode?.('classic');
+        if (!isOpenStillCurrent()) return null;
+        if (chatStore.currentAgent !== targetId) chatStore.selectAgent?.(targetId);
+        chatStore.enterYeaft?.(targetId, { deferBootstrap: true });
+        sessionsStore?.setActive?.(sessionId, targetId);
+        chatStore.setActiveSessionFilter?.(sessionId, { agentId: targetId, force: true });
+
+        appliedRoute = { view: chatStore.currentView, uiMode: chatStore.uiMode,
+          agentId: chatStore.currentAgent, sessionId: sessionIdForRoute() };
+        applyingRoute = false;
+        if (!isOpenStillCurrent()) return null;
+        const liveWorkspaceGeneration = () => workbenchWorkspaceGeneration(
+          workbenchRouteKey(chatStore.activeSessionRoute), chatStore.effectiveWorkDir,
+        );
+        const workspaceGeneration = liveWorkspaceGeneration();
+        target.workspaceGeneration = workspaceGeneration;
+        const isPromptTargetCurrent = () => isOpenStillCurrent() && liveWorkspaceGeneration() === workspaceGeneration;
+        const trimmedPrompt = String(initialPrompt || '').trim();
+        const needsActivationReceipt = !hasRecordedRoot || (this.hasMountedCreationTab(targetId, sessionId)
+          && this.listDirtyDocDrafts(targetId).length > 0);
+        const activationPromise = trimmedPrompt && needsActivationReceipt ? this.waitForCreationActivation(mySeq, target) : null;
+        this.setPendingWorkbenchTarget(target);
+
+        if (!isOpenStillCurrent()) return null;
+        chatStore.openWorkbench?.();
+
+        let promptError = null;
+        if (activationPromise) {
+          // Give Workbench a render cycle to mount the destination before treating it as absent.
+          await globalThis.Vue?.nextTick?.();
+          if (!this.hasMountedCreationTab(targetId, sessionId)) this.resolveCreationActivation(mySeq, false);
+        }
+        if (trimmedPrompt && (!activationPromise || await activationPromise)) {
+          if (!isPromptTargetCurrent()) return null;
+          const sendRes = await sendInitialCreationPrompt(targetId, sessionId, trimmedPrompt, {
+            isOpenStillCurrent: isPromptTargetCurrent, routeReady: true,
+          });
+          if (!isOpenStillCurrent()) return null;
+          if (!sendRes?.ok) promptError = sendRes?.error || 'Failed to send initial creation prompt';
+        }
+
+        if (!isOpenStillCurrent()) return null;
+        return {
+          creation: latest,
+          sessionId,
+          rootDir,
+          ...(promptError ? { promptError } : {}),
+        };
+      } catch (err) {
+        if (!isOpenStillCurrent()) return null;
+        throw err;
+      } finally {
+        stopWatchingRoute?.();
+        sessionsStore?.endSuppressAutoSelect?.();
+      }
+    },
+
+    cancelPendingWorkspaceOpen() {
+      const seq = ++this.openWorkspaceSeq;
+      for (const openSeq of pendingOpenActivations.keys()) {
+        this.resolveCreationActivation(openSeq, false);
+      }
+      if (this.pendingWorkbenchTarget?.openSeq != null && this.pendingWorkbenchTarget.openSeq !== seq) {
+        this.clearPendingWorkbenchTarget(this.pendingWorkbenchTarget.seq);
+      }
+      return seq;
+    },
+
     invalidatePendingOpen() {
       this.openActivationSeq += 1;
+      this.cancelPendingWorkspaceOpen();
     },
 
     async selectGalaxyAgent(agentId, { force = false } = {}) {
       this.openActivationSeq += 1;
       const nextId = String(agentId || '').trim();
+      if (this.selectedAgentId !== nextId) this.cancelPendingWorkspaceOpen();
       this.selectedAgentId = nextId;
 
       if (this.inspectorTarget && this.inspectorTarget.agentId !== nextId) {
@@ -373,6 +1584,11 @@ export const useCreationsStore = defineStore('creations', {
           : (Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : []));
         const currentBucket = this._ensureAgentBucket(targetId);
         currentBucket.list = list;
+        for (const item of list) {
+          if (!item?.id) continue;
+          const detail = this.detailsByKey[creationDetailKey(targetId, item.id)];
+          if (detail?.creation) detail.creation = { ...detail.creation, ...item };
+        }
         currentBucket.loaded = true;
         currentBucket.loading = false;
         currentBucket.error = null;
@@ -396,11 +1612,13 @@ export const useCreationsStore = defineStore('creations', {
       let attachments = Array.isArray(rest.attachments) ? rest.attachments.slice() : [];
       if (rawFiles && rawFiles.length > 0) {
         const uploaded = await this.uploadRawFiles(rawFiles);
+        if (gen !== storeGeneration) throw new Error('Creations store cleared');
         attachments = [...attachments, ...uploaded];
       }
 
       const reqPayload = {
         ...rest,
+        ...(!rest.kind && rest.category ? { kind: defaultKindForCategory(rest.category) } : {}),
         ...(attachments.length ? { attachments } : {}),
       };
 
@@ -503,7 +1721,7 @@ export const useCreationsStore = defineStore('creations', {
     },
 
     closeCreation() {
-      this.openActivationSeq += 1;
+      this.invalidatePendingOpen();
       this.activeCreation = null;
     },
 
@@ -553,8 +1771,10 @@ export const useCreationsStore = defineStore('creations', {
     },
 
     async updateCreation(agentId, creationId, patch = {}) {
+      const gen = storeGeneration;
       const res = await this.request(agentId, 'update_creation', { creationId, ...patch, patch });
       const updated = res?.creation || (res?.id ? res : { id: creationId, ...patch });
+      if (gen !== storeGeneration) return updated;
 
       const bucket = this._ensureAgentBucket(agentId);
       bucket.list = upsertById(bucket.list, updated);
@@ -570,7 +1790,12 @@ export const useCreationsStore = defineStore('creations', {
     },
 
     async deleteCreation(agentId, creationId) {
+      const existing = this.detailsByKey[creationDetailKey(agentId, creationId)]?.creation;
+      const rootDir = existing?.rootDir || this.byAgent[agentId]?.list.find(c => c?.id === creationId)?.rootDir;
+      const gen = storeGeneration;
       const res = await this.request(agentId, 'delete_creation', { creationId });
+      if (gen !== storeGeneration) return res;
+      if (rootDir) this.clearDocDraftsForRoot(agentId, rootDir);
       this._removeCreationLocal(agentId, creationId);
       return res;
     },
@@ -582,9 +1807,13 @@ export const useCreationsStore = defineStore('creations', {
       }
       const dKey = creationDetailKey(agentId, creationId);
       delete this.detailsByKey[dKey];
+      delete this.docStatesByKey[dKey];
       const prefix = `${dKey}${KEY_SEP}`;
       deleteKeysWithPrefix(this.nodeContentsByKey, prefix);
       deleteKeysWithPrefix(this.threadMessagesByKey, prefix);
+      deleteKeysWithPrefix(this.docReviewsByKey, prefix);
+      deleteKeysWithPrefix(this.refreshingReviewKeys, prefix);
+      deleteKeysWithPrefix(this.reviewRefreshErrorKeys, prefix);
 
       if (this.activeCreation?.agentId === agentId && this.activeCreation?.creationId === creationId) {
         this.activeCreation = null;
@@ -1132,6 +2361,325 @@ export const useCreationsStore = defineStore('creations', {
       return this.request(agentId, 'export_creation', { creationId, format });
     },
 
+    _scheduleAiJobTimer(kind, jobId, generation, timeoutMs) {
+      if (!jobId) return;
+      clearAiJobTimer(jobId);
+      const timer = setTimeout(() => {
+        aiJobTimers.delete(jobId);
+        if (generation !== storeGeneration) return;
+        const bucket = kind === 'inline_edit' ? this.inlineEditJobs : this.reviewJobs;
+        const job = bucket[jobId];
+        if (!job || job.generation !== generation || job.status !== 'running') return;
+        bucket[jobId] = {
+          ...job,
+          status: 'failed',
+          errorCode: 'client_timeout',
+          error: 'client_timeout',
+        };
+      }, timeoutMs);
+      aiJobTimers.set(jobId, timer);
+    },
+
+    async startInlineEdit(agentId, payload = {}) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      const startGen = storeGeneration;
+      const data = await this.request(targetId, 'inline_edit', payload);
+      const jobId = data?.jobId;
+      if (storeGeneration !== startGen) {
+        if (jobId && targetId) {
+          this.request(targetId, 'cancel_ai_job', { jobId }).catch(() => {});
+        }
+        return data;
+      }
+      if (jobId) {
+        const existing = this.inlineEditJobs[jobId];
+        const sameGenExisting = existing && existing.generation === startGen ? existing : null;
+        const status = sameGenExisting && sameGenExisting.status !== 'running'
+          ? sameGenExisting.status
+          : (data.status || 'running');
+        this.inlineEditJobs[jobId] = {
+          jobId,
+          agentId: targetId,
+          generation: startGen,
+          creationId: payload?.creationId || sameGenExisting?.creationId || '',
+          filePath: data?.filePath || payload?.filePath || sameGenExisting?.filePath || '',
+          status,
+          originalText: sameGenExisting?.originalText || payload?.selectedText || '',
+          revisedText: sameGenExisting?.revisedText || '',
+          diffHunks: Array.isArray(sameGenExisting?.diffHunks) ? sameGenExisting.diffHunks : [],
+          error: sameGenExisting?.error ?? null,
+        };
+        if (status === 'running') {
+          this._scheduleAiJobTimer('inline_edit', jobId, startGen, INLINE_EDIT_CLIENT_TIMEOUT_MS);
+        } else {
+          clearAiJobTimer(jobId);
+        }
+      }
+      return data;
+    },
+
+    async startDocumentReview(agentId, payload = {}) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      const startGen = storeGeneration;
+      const data = await this.request(targetId, 'review_document', payload);
+      const jobId = data?.jobId;
+      if (storeGeneration !== startGen) {
+        if (jobId && targetId) {
+          this.request(targetId, 'cancel_ai_job', { jobId }).catch(() => {});
+        }
+        return data;
+      }
+      if (jobId) {
+        const existing = this.reviewJobs[jobId];
+        const sameGenExisting = existing && existing.generation === startGen ? existing : null;
+        const status = sameGenExisting && sameGenExisting.status !== 'running'
+          ? sameGenExisting.status
+          : (data.status || 'running');
+        this.reviewJobs[jobId] = {
+          jobId,
+          agentId: targetId,
+          generation: startGen,
+          creationId: payload?.creationId || sameGenExisting?.creationId || '',
+          filePath: data?.filePath || payload?.filePath || sameGenExisting?.filePath || '',
+          scope: data?.scope || payload?.scope || sameGenExisting?.scope || 'document',
+          category: data?.category || payload?.category || sameGenExisting?.category || '',
+          status,
+          lenses: Array.isArray(data?.lenses) ? data.lenses : (Array.isArray(sameGenExisting?.lenses) ? sameGenExisting.lenses : []),
+          lensResults: Array.isArray(sameGenExisting?.lensResults) ? sameGenExisting.lensResults : [],
+          annotations: Array.isArray(sameGenExisting?.annotations) ? sameGenExisting.annotations : [],
+          overallSummary: sameGenExisting?.overallSummary || '',
+          contentHash: sameGenExisting?.contentHash || '',
+          truncated: Boolean(data?.truncated ?? sameGenExisting?.truncated),
+          truncatedEndLine: data?.truncatedEndLine ?? sameGenExisting?.truncatedEndLine ?? null,
+          reviewedLines: data?.reviewedLines && typeof data.reviewedLines === 'object'
+            ? { start: data.reviewedLines.start, end: data.reviewedLines.end }
+            : (sameGenExisting?.reviewedLines ? { start: sameGenExisting.reviewedLines.start, end: sameGenExisting.reviewedLines.end } : null),
+          errorCode: sameGenExisting?.errorCode ?? null,
+          error: sameGenExisting?.error ?? null,
+        };
+        if (status === 'running') {
+          this._scheduleAiJobTimer('review', jobId, startGen, REVIEW_CLIENT_TIMEOUT_MS);
+        } else {
+          clearAiJobTimer(jobId);
+        }
+      }
+      return data;
+    },
+
+    async cancelAiJob(agentId, jobId) {
+      if (!jobId) return null;
+      clearAiJobTimer(jobId);
+      if (this.inlineEditJobs[jobId]?.status === 'running') {
+        this.inlineEditJobs[jobId] = { ...this.inlineEditJobs[jobId], status: 'cancelled' };
+      }
+      if (this.reviewJobs[jobId]?.status === 'running') {
+        this.reviewJobs[jobId] = { ...this.reviewJobs[jobId], status: 'cancelled' };
+      }
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      if (!targetId) return null;
+      return this.request(targetId, 'cancel_ai_job', { jobId });
+    },
+
+    clearAiJob(jobId) {
+      if (!jobId) return;
+      clearAiJobTimer(jobId);
+      delete this.inlineEditJobs[jobId];
+      delete this.reviewJobs[jobId];
+    },
+
+    failStaleAiJobs(agentId = null, reason = 'connection_interrupted', errorCode = null) {
+      const filterAgentId = agentId ? String(agentId).trim() : null;
+      const resolvedCode = errorCode || (reason === 'connection_interrupted' || reason === 'client_timeout' ? reason : null);
+      for (const [jobId, job] of Object.entries(this.inlineEditJobs)) {
+        if (!job || job.status !== 'running') continue;
+        if (filterAgentId && job.agentId !== filterAgentId) continue;
+        clearAiJobTimer(jobId);
+        this.inlineEditJobs[jobId] = {
+          ...job,
+          status: 'failed',
+          ...(resolvedCode ? { errorCode: resolvedCode } : {}),
+          error: reason,
+        };
+      }
+      for (const [jobId, job] of Object.entries(this.reviewJobs)) {
+        if (!job || job.status !== 'running') continue;
+        if (filterAgentId && job.agentId !== filterAgentId) continue;
+        clearAiJobTimer(jobId);
+        this.reviewJobs[jobId] = {
+          ...job,
+          status: 'failed',
+          ...(resolvedCode ? { errorCode: resolvedCode } : {}),
+          error: reason,
+        };
+      }
+    },
+
+    settleDisconnectedAiJobs(agentId = null) {
+      this.failStaleAiJobs(agentId, 'connection_interrupted', 'connection_interrupted');
+    },
+
+    async loadDocStates(agentId, creationId) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      if (!targetId || !creationId) return {};
+      const gen = storeGeneration;
+      const data = await this.request(targetId, 'get_doc_states', { creationId });
+      if (gen !== storeGeneration) return {};
+      const states = data?.states && typeof data.states === 'object' ? { ...data.states } : {};
+      this.docStatesByKey[creationDetailKey(targetId, creationId)] = states;
+      return states;
+    },
+
+    getDocState(agentId, creationId, filePath) {
+      if (!agentId || !creationId || !filePath) return null;
+      const bucket = this.docStatesByKey[creationDetailKey(agentId, creationId)];
+      if (!bucket || !Object.hasOwn(bucket, filePath)) return null;
+      return bucket[filePath] || null;
+    },
+
+    async setDocState(agentId, creationId, filePath, status) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      if (!targetId || !creationId || !filePath) throw new Error('Missing agentId, creationId, or filePath');
+      const gen = storeGeneration;
+      const data = await this.request(targetId, 'set_doc_state', { creationId, filePath, status });
+      if (gen !== storeGeneration) return data;
+      const canonicalPath = (typeof data?.filePath === 'string' && data.filePath) ? data.filePath : filePath;
+      const dKey = creationDetailKey(targetId, creationId);
+      const prevBucket = this.docStatesByKey[dKey] || {};
+      const prevEntry = prevBucket[canonicalPath] || {};
+      const nextEntry = data?.docState && typeof data.docState === 'object'
+        ? { ...prevEntry, ...data.docState }
+        : { ...prevEntry, status, updatedAt: data?.updatedAt || Date.now() };
+      this.docStatesByKey[dKey] = { ...prevBucket, [canonicalPath]: nextEntry };
+      return data;
+    },
+
+    _retireDisconnectedReviewJobs(agentId, creationId, filePath) {
+      if (!agentId || !creationId || !filePath) return;
+      for (const [jobId, job] of Object.entries(this.reviewJobs)) {
+        if (!job) continue;
+        if (
+          job.scope === 'document'
+          && job.errorCode === 'connection_interrupted'
+          && job.agentId === agentId
+          && job.creationId === creationId
+          && job.filePath === filePath
+        ) {
+          clearAiJobTimer(jobId);
+          delete this.reviewJobs[jobId];
+        }
+      }
+    },
+
+    async loadDocReview(agentId, creationId, filePath) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      if (!targetId || !creationId || !filePath) return null;
+      const gen = storeGeneration;
+      const submittedKey = creationDocReviewKey(targetId, creationId, filePath);
+      let data;
+      try {
+        data = await this.request(targetId, 'get_doc_review', { creationId, filePath });
+      } catch (err) {
+        if (
+          gen === storeGeneration
+          && (this.docReviewsByKey[submittedKey]
+            || this.refreshingReviewKeys[submittedKey]
+            || this.reviewRefreshErrorKeys[submittedKey])
+        ) {
+          this.reviewRefreshErrorKeys[submittedKey] = true;
+        }
+        throw err;
+      }
+      if (gen !== storeGeneration) return data;
+      const canonicalPath = (typeof data?.filePath === 'string' && data.filePath) ? data.filePath : filePath;
+      const rKey = creationDocReviewKey(targetId, creationId, canonicalPath);
+      if (data?.review) {
+        this.docReviewsByKey[rKey] = data.review;
+      } else {
+        delete this.docReviewsByKey[rKey];
+      }
+      delete this.reviewRefreshErrorKeys[submittedKey];
+      delete this.reviewRefreshErrorKeys[rKey];
+      this._retireDisconnectedReviewJobs(targetId, creationId, filePath);
+      if (canonicalPath !== filePath) {
+        this._retireDisconnectedReviewJobs(targetId, creationId, canonicalPath);
+      }
+      if (data?.docState && typeof data.docState === 'object') {
+        const dKey = creationDetailKey(targetId, creationId);
+        const prevBucket = this.docStatesByKey[dKey] || {};
+        this.docStatesByKey[dKey] = {
+          ...prevBucket,
+          [canonicalPath]: { ...(prevBucket[canonicalPath] || {}), ...data.docState },
+        };
+      }
+      return data;
+    },
+
+    getDocReview(agentId, creationId, filePath) {
+      if (!agentId || !creationId || !filePath) return null;
+      return this.docReviewsByKey[creationDocReviewKey(agentId, creationId, filePath)] || null;
+    },
+
+    isDocReviewRefreshing(agentId, creationId, filePath) {
+      if (!agentId || !creationId || !filePath) return false;
+      return Boolean(this.refreshingReviewKeys[creationDocReviewKey(agentId, creationId, filePath)]);
+    },
+
+    isDocReviewStale(agentId, creationId, filePath) {
+      if (!agentId || !creationId || !filePath) return false;
+      return Boolean(this.reviewRefreshErrorKeys[creationDocReviewKey(agentId, creationId, filePath)]);
+    },
+
+    async resolveReviewAnnotation(agentId, creationId, filePath, annotationId, status) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      if (!targetId || !creationId || !filePath || !annotationId) {
+        throw new Error('Missing agentId, creationId, filePath, or annotationId');
+      }
+      const gen = storeGeneration;
+      let data;
+      try {
+        data = await this.request(targetId, 'update_review_annotation', {
+          creationId,
+          filePath,
+          annotationId,
+          status,
+        });
+      } catch (err) {
+        if (gen === storeGeneration && isAmbiguousRpcResult(err)) {
+          this.reviewRefreshErrorKeys[creationDocReviewKey(targetId, creationId, filePath)] = true;
+        }
+        throw err;
+      }
+      if (gen !== storeGeneration) return data;
+      const canonicalPath = (typeof data?.filePath === 'string' && data.filePath) ? data.filePath : filePath;
+      const rKey = creationDocReviewKey(targetId, creationId, canonicalPath);
+      let nextReview = data?.review || null;
+      if (!nextReview && this.docReviewsByKey[rKey]) {
+        const prev = this.docReviewsByKey[rKey];
+        const nextAnns = Array.isArray(prev.annotations)
+          ? prev.annotations.map((ann) => (ann && ann.id === annotationId ? { ...ann, status } : ann))
+          : [];
+        nextReview = { ...prev, annotations: nextAnns };
+      }
+      if (nextReview) {
+        this.docReviewsByKey[rKey] = nextReview;
+      }
+      const dKey = creationDetailKey(targetId, creationId);
+      const prevBucket = this.docStatesByKey[dKey] || {};
+      const prevEntry = prevBucket[canonicalPath] || {};
+      const openReviewCount = typeof data?.docState?.openReviewCount === 'number'
+        ? data.docState.openReviewCount
+        : (nextReview ? countOpenReviewAnnotations(nextReview) : (prevEntry.openReviewCount || 0));
+      this.docStatesByKey[dKey] = {
+        ...prevBucket,
+        [canonicalPath]: {
+          ...prevEntry,
+          ...(data?.docState && typeof data.docState === 'object' ? data.docState : {}),
+          openReviewCount,
+        },
+      };
+      return data;
+    },
+
     mediaUrl(agentId, creationId, mediaKind, mediaId) {
       if (!agentId || !creationId || !mediaKind || !mediaId) return '';
       return `/api/yeaft/creations/${encodeURIComponent(agentId)}/${encodeURIComponent(creationId)}/media/${encodeURIComponent(mediaKind)}/${encodeURIComponent(mediaId)}`;
@@ -1506,6 +3054,223 @@ export const useCreationsStore = defineStore('creations', {
           break;
         }
 
+        case 'inline_edit_delta': {
+          const jobId = payload.jobId || msg.jobId;
+          if (!jobId) return;
+          const prev = this.inlineEditJobs[jobId];
+          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+            return;
+          }
+          const delta = typeof payload.delta === 'string' ? payload.delta : '';
+          this.inlineEditJobs[jobId] = {
+            ...prev,
+            revisedText: `${prev.revisedText || ''}${delta}`,
+          };
+          break;
+        }
+
+        case 'inline_edit_complete': {
+          const jobId = payload.jobId || msg.jobId;
+          if (!jobId) return;
+          const prev = this.inlineEditJobs[jobId];
+          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+            return;
+          }
+          clearAiJobTimer(jobId);
+          this.inlineEditJobs[jobId] = {
+            ...prev,
+            status: payload.status || (payload.error ? 'failed' : 'completed'),
+            originalText: payload.originalText !== undefined ? payload.originalText : prev.originalText,
+            revisedText: payload.revisedText !== undefined ? payload.revisedText : prev.revisedText,
+            diffHunks: Array.isArray(payload.diffHunks) ? payload.diffHunks : prev.diffHunks,
+            error: payload.error ?? null,
+          };
+          break;
+        }
+
+        case 'review_lens_complete': {
+          const jobId = payload.jobId || msg.jobId;
+          if (!jobId) return;
+          const prev = this.reviewJobs[jobId];
+          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+            return;
+          }
+          const lensId = payload.lensId || payload.lensResult?.lensId;
+          const lensResult = payload.lensResult || (lensId ? {
+            lensId,
+            status: payload.status || (payload.error ? 'failed' : 'completed'),
+            summary: payload.summary || '',
+            error: payload.error ?? null,
+            annotationCount: Array.isArray(payload.annotations) ? payload.annotations.length : 0,
+          } : null);
+          const nextLensResults = prev.lensResults.slice();
+          if (lensResult && lensResult.lensId) {
+            const idx = nextLensResults.findIndex((r) => r && r.lensId === lensResult.lensId);
+            if (idx >= 0) nextLensResults[idx] = { ...nextLensResults[idx], ...lensResult };
+            else nextLensResults.push(lensResult);
+          }
+          const incomingAnns = Array.isArray(payload.annotations) ? payload.annotations : [];
+          let nextAnns = prev.annotations.slice();
+          if (lensId && incomingAnns.length > 0) {
+            nextAnns = nextAnns.filter((a) => a && a.lensId !== lensId);
+            nextAnns.push(...incomingAnns);
+          } else if (incomingAnns.length > 0) {
+            for (const ann of incomingAnns) {
+              nextAnns = upsertById(nextAnns, ann);
+            }
+          }
+          this.reviewJobs[jobId] = {
+            ...prev,
+            lensResults: nextLensResults,
+            annotations: nextAnns,
+          };
+          break;
+        }
+
+        case 'review_complete': {
+          const jobId = payload.jobId || msg.jobId;
+          if (!jobId) return;
+          const prev = this.reviewJobs[jobId];
+          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+            return;
+          }
+          clearAiJobTimer(jobId);
+          const nextStatus = payload.status || (payload.error ? 'failed' : 'completed');
+          const rawReviewedLines = payload.reviewedLines && typeof payload.reviewedLines === 'object'
+            ? payload.reviewedLines
+            : (payload.review?.reviewedLines && typeof payload.review.reviewedLines === 'object'
+              ? payload.review.reviewedLines
+              : prev.reviewedLines);
+          const reviewedLines = rawReviewedLines && typeof rawReviewedLines === 'object'
+            ? { start: rawReviewedLines.start, end: rawReviewedLines.end }
+            : null;
+          const truncated = payload.truncated !== undefined
+            ? Boolean(payload.truncated)
+            : Boolean(payload.review?.truncated ?? prev.truncated);
+          const truncatedEndLine = payload.truncatedEndLine !== undefined
+            ? payload.truncatedEndLine
+            : (prev.truncatedEndLine ?? reviewedLines?.end ?? null);
+          const superseded = Boolean(payload.superseded);
+          const nextJob = {
+            ...prev,
+            creationId: creationId || prev.creationId,
+            filePath: payload.filePath || prev.filePath,
+            scope: payload.scope || prev.scope,
+            category: payload.category || prev.category,
+            status: nextStatus,
+            superseded,
+            overallSummary: payload.overallSummary !== undefined ? payload.overallSummary : prev.overallSummary,
+            lensResults: Array.isArray(payload.lensResults) ? payload.lensResults : prev.lensResults,
+            annotations: Array.isArray(payload.annotations) ? payload.annotations : prev.annotations,
+            contentHash: payload.contentHash !== undefined ? payload.contentHash : prev.contentHash,
+            truncated,
+            truncatedEndLine,
+            reviewedLines,
+            errorCode: payload.errorCode ?? null,
+            error: payload.error ?? null,
+          };
+          this.reviewJobs[jobId] = nextJob;
+
+          if (
+            !superseded
+            && nextJob.creationId
+            && nextJob.filePath
+            && nextJob.scope === 'document'
+            && (nextStatus === 'completed' || nextStatus === 'partial')
+          ) {
+            const rKey = creationDocReviewKey(agentId, nextJob.creationId, nextJob.filePath);
+            const reviewRecord = payload.review
+              ? {
+                  ...payload.review,
+                  truncated: nextJob.truncated,
+                  truncatedEndLine: nextJob.truncatedEndLine,
+                  reviewedLines: nextJob.reviewedLines,
+                  superseded: nextJob.superseded,
+                }
+              : {
+                  jobId,
+                  creationId: nextJob.creationId,
+                  filePath: nextJob.filePath,
+                  scope: nextJob.scope,
+                  category: nextJob.category,
+                  status: nextStatus,
+                  overallSummary: nextJob.overallSummary,
+                  lensResults: nextJob.lensResults,
+                  annotations: nextJob.annotations,
+                  contentHash: nextJob.contentHash,
+                  truncated: nextJob.truncated,
+                  truncatedEndLine: nextJob.truncatedEndLine,
+                  reviewedLines: nextJob.reviewedLines,
+                  superseded: nextJob.superseded,
+                  updatedAt: payload.updatedAt || Date.now(),
+                };
+            this.docReviewsByKey[rKey] = reviewRecord;
+            const dKey = creationDetailKey(agentId, nextJob.creationId);
+            const prevBucket = this.docStatesByKey[dKey] || {};
+            this.docStatesByKey[dKey] = {
+              ...prevBucket,
+              [nextJob.filePath]: {
+                ...(prevBucket[nextJob.filePath] || {}),
+                openReviewCount: countOpenReviewAnnotations(reviewRecord),
+              },
+            };
+          }
+          break;
+        }
+
+        case 'doc_state_updated': {
+          const relPath = payload.filePath;
+          if (!creationId || !relPath) return;
+          const dKey = creationDetailKey(agentId, creationId);
+          const prevBucket = this.docStatesByKey[dKey] || {};
+          const prevEntry = prevBucket[relPath] || {};
+          const patch = payload.docState && typeof payload.docState === 'object'
+            ? payload.docState
+            : {
+                ...(payload.status !== undefined ? { status: payload.status } : {}),
+                ...(payload.updatedAt !== undefined ? { updatedAt: payload.updatedAt } : {}),
+                ...(payload.openReviewCount !== undefined ? { openReviewCount: payload.openReviewCount } : {}),
+              };
+          this.docStatesByKey[dKey] = {
+            ...prevBucket,
+            [relPath]: { ...prevEntry, ...patch },
+          };
+          break;
+        }
+
+        case 'doc_review_updated': {
+          const relPath = payload.filePath;
+          if (!creationId || !relPath) return;
+          const rKey = creationDocReviewKey(agentId, creationId, relPath);
+          delete this.reviewRefreshErrorKeys[rKey];
+          let nextReview = payload.review || null;
+          if (!nextReview && payload.annotationId && this.docReviewsByKey[rKey]) {
+            const prev = this.docReviewsByKey[rKey];
+            const nextAnns = Array.isArray(prev.annotations)
+              ? prev.annotations.map((ann) => (
+                  ann && ann.id === payload.annotationId
+                    ? { ...ann, status: payload.status || ann.status }
+                    : ann
+                ))
+              : [];
+            nextReview = { ...prev, annotations: nextAnns };
+          }
+          if (nextReview) {
+            this.docReviewsByKey[rKey] = nextReview;
+          }
+          const dKey = creationDetailKey(agentId, creationId);
+          const prevBucket = this.docStatesByKey[dKey] || {};
+          const prevEntry = prevBucket[relPath] || {};
+          const openReviewCount = typeof payload.openReviewCount === 'number'
+            ? payload.openReviewCount
+            : (nextReview ? countOpenReviewAnnotations(nextReview) : (prevEntry.openReviewCount || 0));
+          this.docStatesByKey[dKey] = {
+            ...prevBucket,
+            [relPath]: { ...prevEntry, openReviewCount },
+          };
+          break;
+        }
+
         default:
           break;
       }
@@ -1514,13 +3279,94 @@ export const useCreationsStore = defineStore('creations', {
     async reconcileAfterReconnect(agentId = null) {
       const gen = storeGeneration;
       const filterAgentId = agentId ? String(agentId).trim() : null;
+
+      // Collect cached and in-flight document review keys BEFORE settling
+      // disconnected running reviewJobs so open review panels sync latest state.
+      const docReviewReloadTargets = new Map();
+      for (const key of Object.keys(this.docReviewsByKey)) {
+        const firstSep = key.indexOf(KEY_SEP);
+        if (firstSep <= 0) continue;
+        const secondSep = key.indexOf(KEY_SEP, firstSep + KEY_SEP.length);
+        if (secondSep <= firstSep + KEY_SEP.length) continue;
+        const aId = key.slice(0, firstSep);
+        const cId = key.slice(firstSep + KEY_SEP.length, secondSep);
+        const filePath = key.slice(secondSep + KEY_SEP.length);
+        if (!aId || !cId || !filePath) continue;
+        if (filterAgentId && aId !== filterAgentId) continue;
+        docReviewReloadTargets.set(key, { agentId: aId, creationId: cId, filePath });
+      }
+      for (const job of Object.values(this.reviewJobs)) {
+        if (!job || job.status !== 'running' || job.scope !== 'document') continue;
+        const aId = job.agentId;
+        const cId = job.creationId;
+        const filePath = job.filePath;
+        if (!aId || !cId || !filePath) continue;
+        if (filterAgentId && aId !== filterAgentId) continue;
+        const rKey = creationDocReviewKey(aId, cId, filePath);
+        docReviewReloadTargets.set(rKey, { agentId: aId, creationId: cId, filePath });
+      }
+      for (const key of Object.keys(this.reviewRefreshErrorKeys)) {
+        const firstSep = key.indexOf(KEY_SEP);
+        if (firstSep <= 0) continue;
+        const secondSep = key.indexOf(KEY_SEP, firstSep + KEY_SEP.length);
+        if (secondSep <= firstSep + KEY_SEP.length) continue;
+        const aId = key.slice(0, firstSep);
+        const cId = key.slice(firstSep + KEY_SEP.length, secondSep);
+        const filePath = key.slice(secondSep + KEY_SEP.length);
+        if (!aId || !cId || !filePath) continue;
+        if (filterAgentId && aId !== filterAgentId) continue;
+        docReviewReloadTargets.set(key, { agentId: aId, creationId: cId, filePath });
+      }
+
+      for (const rKey of docReviewReloadTargets.keys()) {
+        this.refreshingReviewKeys[rKey] = true;
+      }
+      this.settleDisconnectedAiJobs(filterAgentId);
       const tasks = [];
 
       if (this.selectedAgentId && (!filterAgentId || this.selectedAgentId === filterAgentId)) {
         tasks.push(this.listCreations(this.selectedAgentId).catch(() => {}));
       }
 
+      const docStateReloadTargets = new Map();
+      for (const key of Object.keys(this.docStatesByKey)) {
+        const sepIdx = key.indexOf(KEY_SEP);
+        if (sepIdx <= 0) continue;
+        const aId = key.slice(0, sepIdx);
+        const cId = key.slice(sepIdx + KEY_SEP.length);
+        if (!aId || !cId) continue;
+        if (filterAgentId && aId !== filterAgentId) continue;
+        docStateReloadTargets.set(key, { agentId: aId, creationId: cId });
+      }
       const active = this.activeCreation;
+      if (active && active.agentId && active.creationId && (!filterAgentId || active.agentId === filterAgentId)) {
+        const activeDKey = creationDetailKey(active.agentId, active.creationId);
+        docStateReloadTargets.set(activeDKey, { agentId: active.agentId, creationId: active.creationId });
+      }
+      for (const { agentId: aId, creationId: cId } of docStateReloadTargets.values()) {
+        tasks.push(this.loadDocStates(aId, cId).catch(() => {}));
+      }
+
+      for (const [rKey, { agentId: aId, creationId: cId, filePath }] of docReviewReloadTargets.entries()) {
+        tasks.push((async () => {
+          try {
+            await this.loadDocReview(aId, cId, filePath);
+            if (gen === storeGeneration) {
+              delete this.reviewRefreshErrorKeys[rKey];
+              this._retireDisconnectedReviewJobs(aId, cId, filePath);
+            }
+          } catch {
+            if (gen === storeGeneration) {
+              this.reviewRefreshErrorKeys[rKey] = true;
+            }
+          } finally {
+            if (gen === storeGeneration) {
+              delete this.refreshingReviewKeys[rKey];
+            }
+          }
+        })());
+      }
+
       if (active && active.agentId && active.creationId && (!filterAgentId || active.agentId === filterAgentId)) {
         const { agentId: aId, creationId: cId } = active;
         tasks.push((async () => {
@@ -1596,20 +3442,39 @@ export const useCreationsStore = defineStore('creations', {
 
     clearAll() {
       storeGeneration += 1;
-      this.openActivationSeq += 1;
+      clearAllAiJobTimers();
+      this.invalidatePendingOpen();
       for (const [, pending] of pendingRequests) {
         clearTimeout(pending.timer);
         pending.reject(new Error('Creations store cleared'));
       }
       pendingRequests.clear();
+      inFlightBindFolder.clear();
+      inFlightResolveSession.clear();
+      inFlightWorkspaceCreates.clear();
+      this.clearPendingWorkbenchTarget();
+      if (typeof canvasContext.clearAllCanvasContextRefs === 'function') {
+        canvasContext.clearAllCanvasContextRefs();
+      } else if (typeof canvasContext.clearCanvasContextRefs === 'function') {
+        canvasContext.clearCanvasContextRefs();
+      }
 
       this.selectedAgentId = '';
       this.byAgent = {};
+      this.docDraftsByAgent = {};
+      this.mountedCreationTabRoutes = {};
       this.detailsByKey = {};
       this.nodeContentsByKey = {};
       this.threadMessagesByKey = {};
+      this.docStatesByKey = {};
+      this.docReviewsByKey = {};
+      this.refreshingReviewKeys = {};
+      this.reviewRefreshErrorKeys = {};
+      this.inlineEditJobs = {};
+      this.reviewJobs = {};
       this.activeCreation = null;
       this.inspectorTarget = null;
+      this.pendingWorkbenchTarget = null;
       this.viewMode = 'galaxy';
       this.kindFilter = 'all';
       this.searchQuery = '';

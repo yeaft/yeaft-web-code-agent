@@ -37,7 +37,13 @@ import {
 import { useUserPreferences } from '../../utils/user-preferences.js';
 import { createCosmosEngine } from '../../cosmos/gl-engine.js';
 import { createParticlePools } from '../../cosmos/particle-hud.js';
-import { buildSemanticCosmicWebGraph, triggerCosmicWebPulse } from '../../cosmos/web-graph.js';
+import {
+  buildSemanticCosmicWebGraph,
+  triggerCosmicWebPulse,
+  WEB_ZOOM_LIMITS,
+  getWebLodTier,
+  findWebNodeFocusTarget,
+} from '../../cosmos/web-graph.js';
 import {
   COSMIC_EVENTS,
   createCosmicEventState,
@@ -78,12 +84,12 @@ import CosmosEventsOverlay from './CosmosEventsOverlay.js';
 import CosmosVoyageOverlay from './CosmosVoyageOverlay.js';
 import CosmosSignalStream from './CosmosSignalStream.js';
 import CosmosGalaxyOverlay from './creations/CosmosGalaxyOverlay.js';
-import CreationInteriorModal from './creations/CreationInteriorModal.js';
 import CosmosWebOverlay from './web/CosmosWebOverlay.js';
 import SettingsPanel from '../SettingsPanel.js';
 import AgentSettingsPanel from '../AgentSettingsPanel.js';
 import SessionSettingsModal from '../SessionSettingsModal.js';
-import { useCreationsStore } from '../../stores/creations.js';
+import { useCreationsStore, sendInitialCreationPrompt, creationDetailKey } from '../../stores/creations.js';
+import { workbenchRouteKey, workbenchWorkspaceGeneration } from '../../utils/workbench-route.js';
 import { useCosmicWebStore } from '../../stores/cosmicWeb.js';
 
 const COSMIC_WEB_INTENT_KEYS = Object.freeze({
@@ -144,7 +150,6 @@ export default {
     CosmosVoyageOverlay,
     CosmosSignalStream,
     CosmosGalaxyOverlay,
-    CreationInteriorModal,
     CosmosWebOverlay,
     SettingsPanel,
     AgentSettingsPanel,
@@ -191,6 +196,7 @@ export default {
             :ref="(el) => setMapRef(domRefs.hits, p.id, el)"
             class="cosmos-planet-hit"
             @pointerdown.stop="onPlanetPointerDown(p.id, $event)"
+            @contextmenu="onCanvasContextMenu"
           ></div>
 
           <button
@@ -199,6 +205,7 @@ export default {
             class="cosmos-planet-tag"
             :class="planetTagClass(p.id)"
             @pointerdown.stop="onPlanetPointerDown(p.id, $event)"
+            @contextmenu="onCanvasContextMenu"
           >
             <template v-if="agentsByPlanet[p.id]">
               <span class="cosmos-status-pip" :class="planetPipClass(agentsByPlanet[p.id])"></span>
@@ -290,7 +297,7 @@ export default {
           <span>{{ b.title }}</span>
         </button>
 
-        <!-- Cosmic Web Interactive 3D Hubs & Hot Story Stars -->
+        <!-- Cosmic Web Interactive 3D Hubs, LOD Story Stars & Event Micro-Detail Satellites -->
         <button
           v-for="wn in activeWebDomNodes"
           :key="wn.id"
@@ -308,10 +315,45 @@ export default {
           @pointerenter="onEnterWebNode(wn)"
           @pointerleave="onLeaveWebNode(wn)"
           @click.stop="onClickWebNode(wn)"
+          @dblclick.stop="onDblClickWebNode(wn)"
         >
           <span class="cosmos-web-node-dot" :class="'is-' + (wn.colorToken || 'cyan')" aria-hidden="true"></span>
           <span class="cosmos-web-node-text">{{ webNodeDisplayLabel(wn) }}</span>
           <span v-if="wn.isHub && wn.count > 0" class="cosmos-web-node-count">{{ wn.count }}</span>
+          <span v-else-if="!wn.isHub && wn.itemCount > 1" class="cosmos-web-node-count">{{ wn.itemCount }}</span>
+        </button>
+
+        <button
+          v-for="sat in activeWebSatellites"
+          :key="sat.id"
+          :ref="(el) => setMapRef(domRefs.webSatellites, sat.id, el)"
+          type="button"
+          class="cosmos-web-sat-card"
+          :class="['is-' + (sat.kind || 'source'), 'is-tone-' + (sat.colorToken || 'cyan')]"
+          :style="{ maxWidth: (sat.width || 148) + 'px', maxHeight: (sat.height || 36) + 'px', display: 'none' }"
+          @pointerdown.stop
+          @click.stop="onClickWebSatellite(sat)"
+        >
+          <img
+            v-if="sat.kind === 'media' && sat.mediaPreview?.proxyUrl && !failedSatMediaUrls[sat.mediaPreview.proxyUrl]"
+            :key="sat.mediaPreview.proxyUrl"
+            :src="sat.mediaPreview.proxyUrl"
+            alt=""
+            class="cosmos-web-sat-thumb"
+            loading="lazy"
+            @error="onSatMediaError(sat.mediaPreview.proxyUrl)"
+          />
+          <span v-if="sat.kind === 'media'" class="cosmos-web-sat-badge">
+            {{ sat.mediaPreview?.kind === 'gif' ? 'GIF' : $t('cosmos.web.mediaBadge') }}
+          </span>
+          <span v-else-if="sat.kind === 'comment'" class="cosmos-web-sat-comment">
+            <span class="cosmos-web-sat-meta">
+              <span v-if="sat.topCommentPreview?.platform" class="cosmos-web-sat-platform">{{ sat.topCommentPreview.platform }}</span>
+              <span v-if="sat.topCommentPreview?.likes" class="cosmos-web-sat-likes">{{ sat.topCommentPreview.likes }}</span>
+            </span>
+            <span class="cosmos-web-sat-text">{{ sat.label }}</span>
+          </span>
+          <span v-else class="cosmos-web-sat-text">{{ sat.label }}</span>
         </button>
       </div>
 
@@ -549,10 +591,10 @@ export default {
         :drawer-open="drawerOpen"
         :is-compact="isCompactViewport"
         :preview-mode="constants.livePreviewMode"
-        :popover-open="signalPopoverOpen && !creationsStore.activeCreation && !isWebModalBlocking"
+        :popover-open="signalPopoverOpen && !isWebModalBlocking"
         :stream-hidden="signalStreamHidden"
         :suppressed="constantsOpen || isObservingEvent"
-        :suppress-floating="currentBand === 'galaxy' || currentBand === 'web' || Boolean(creationsStore.activeCreation)"
+        :suppress-floating="currentBand === 'galaxy' || currentBand === 'web'"
         @open-signal="onOpenSignal"
         @dismiss-signal="onDismissSignal"
         @mark-all-read="onMarkAllSignalsRead"
@@ -608,7 +650,9 @@ export default {
         :max-drawer-width="drawerMaxWidth"
         :viewport-width="viewportWidth"
         :resizing="drawerResizing"
+        :opened-from-galaxy="drawerOpenedFromGalaxy"
         @close="closeDrawer()"
+        @return-galaxy="onReturnToGalaxy"
         @select-session="onDrawerSelectSession"
         @open-quick-composer="openQuickComposerFromDrawer"
         @open-session-settings="openSessionSettings"
@@ -625,7 +669,7 @@ export default {
       <CosmosGalaxyOverlay
         ref="galaxyOverlayRef"
         :agents="projectedAgentList"
-        :visible="currentBand === 'galaxy'"
+        :visible="currentBand === 'galaxy' && !drawerOpen"
         @open-creation="openGalaxyCreation"
         @toast="showToast"
       />
@@ -638,45 +682,21 @@ export default {
         :agents-live="agentsLiveForCosmos"
         :agent-to-planet="assignments.agentToPlanet"
         :is-compact="isCompactViewport"
+        :drawer-width="webDrawerWidth"
+        :min-drawer-width="360"
+        :max-drawer-width="webDrawerMaxWidth"
+        :viewport-width="viewportWidth"
+        :web-zoom="webCameraZoomRef"
+        :web-lod-tier="webLodTierRef"
         @toast="showToast"
         @dispatch-to-planet="onDispatchCosmicWebToPlanet"
         @escape-solar="jumpToScale(13.0)"
+        @drawer-resize="onWebDrawerResize"
+        @drawer-resize-end="onWebDrawerResizeEnd"
+        @drawer-resize-reset="onWebDrawerResizeReset"
+        @web-zoom-delta="onWebZoomDelta"
+        @web-zoom-reset="onWebZoomReset"
       />
-
-      <!-- L3 Full-Screen Creation Interior (Read Mode & Co-Creation Studio) -->
-      <CreationInteriorModal
-        v-if="creationsStore.activeCreation"
-        ref="creationInteriorRef"
-        :signal-count="signalStream.badgeCount"
-        :signal-waiting-count="signalStream.waitingCount"
-        :signal-running-count="signalStream.runningCount"
-        :signal-open="signalPopoverOpen"
-        :signal-label="signalTriggerLabel"
-        @toggle-signal="onToggleSignalTrigger"
-        @close-signal="closeSignalPopover({ restoreFocus: true })"
-      >
-        <template #signal-popover>
-          <CosmosSignalStream
-            :items="signalStream.items"
-            :waiting-count="signalStream.waitingCount"
-            :unread-count="signalStream.unreadCount"
-            :running-count="signalStream.runningCount"
-            :badge-count="signalStream.badgeCount"
-            :drawer-open="false"
-            :is-compact="isCompactViewport"
-            :preview-mode="constants.livePreviewMode"
-            :popover-open="signalPopoverOpen"
-            :stream-hidden="true"
-            :suppressed="false"
-            :suppress-floating="true"
-            @open-signal="onOpenSignal"
-            @dismiss-signal="onDismissSignal"
-            @mark-all-read="onMarkAllSignalsRead"
-            @close-popover="closeSignalPopover({ restoreFocus: true })"
-            @restore-trigger-focus="focusSignalTrigger"
-          />
-        </template>
-      </CreationInteriorModal>
 
       <!-- Black Hole Horizon Minimal Whisper Dock -->
       <div v-if="currentBand === 'horizon'" class="cosmos-corner-dock" @pointerdown.stop>
@@ -748,7 +768,6 @@ export default {
     const drawerRef = Vue.ref(null);
     const galaxyOverlayRef = Vue.ref(null);
     const webOverlayRef = Vue.ref(null);
-    const creationInteriorRef = Vue.ref(null);
     const signalTriggerRef = Vue.ref(null);
     const voyageOverlayRef = Vue.ref(null);
 
@@ -762,6 +781,7 @@ export default {
       portals: {},
       books: {},
       webNodes: {},
+      webSatellites: {},
       homeBeacon: { value: null },
       eventBeacon: { value: null },
     };
@@ -863,8 +883,19 @@ export default {
     const quickAgentId = Vue.ref(null);
     const drawerOpen = Vue.ref(false);
     const drawerAgentId = Vue.ref(null);
+    const drawerOpenedFromGalaxy = Vue.ref(false);
     const workbenchWidened = Vue.ref(false);
     const workbenchMaximized = Vue.computed(() => Boolean(store.workbenchExpanded && store.workbenchMaximized));
+    Vue.watch(
+      () => store.workbenchExpanded,
+      (expanded) => {
+        if (expanded && drawerOpen.value && drawerOpenedFromGalaxy.value) {
+          workbenchWidened.value = true;
+        } else if (!expanded && workbenchWidened.value) {
+          workbenchWidened.value = false;
+        }
+      },
+    );
     const viewportWidth = Vue.ref(typeof window !== 'undefined' ? (window.innerWidth || 1280) : 1280);
     const isCompactViewport = Vue.computed(() => viewportWidth.value <= 768);
     const customDrawerWidth = Vue.ref(loadCosmosDrawerWidth());
@@ -879,8 +910,13 @@ export default {
     const effectiveDrawerWidth = Vue.computed(() => {
       const vw = viewportWidth.value;
       if (vw <= 768) return vw;
-      if (workbenchMaximized.value) return drawerMaxWidth.value;
+      if (workbenchMaximized.value) {
+        return drawerMaxWidth.value;
+      }
       if (workbenchWidened.value) {
+        if (vw >= 1024) {
+          return Math.max(drawerMinWidth, Math.min(drawerMaxWidth.value, Math.max(960, Math.floor(vw * 0.85))));
+        }
         const customClamped = customDrawerWidth.value != null
           ? clampCosmosDrawerWidth(customDrawerWidth.value, vw)
           : 0;
@@ -1014,7 +1050,7 @@ export default {
         : $t('cosmos.signals.triggerIdleAria')
     ));
     const signalFloatingSuppressed = Vue.computed(() => (
-      currentBand.value === 'galaxy' || Boolean(creationsStore.activeCreation)
+      currentBand.value === 'galaxy'
     ));
     const signalTriggerExpanded = Vue.computed(() => {
       if (signalPopoverOpen.value) return true;
@@ -1220,6 +1256,14 @@ export default {
         inspectPitch: 0,
         targetInspectYaw: 0,
         targetInspectPitch: 0,
+      },
+      webCamera: {
+        zoom: 1.0,
+        targetZoom: 1.0,
+        panX: 0,
+        panY: 0,
+        targetPanX: 0,
+        targetPanY: 0,
       },
       lastEventFrames: [],
       meteors: [], nextMeteorAt: 4.5,
@@ -1476,7 +1520,7 @@ export default {
     }
 
     function onCanvasContextMenu(e) {
-      if (currentBand.value === 'solar' || anim.camDrag) {
+      if (currentBand.value === 'solar' || currentBand.value === 'web' || anim.camDrag) {
         e.preventDefault();
       }
     }
@@ -1494,14 +1538,16 @@ export default {
           return;
         }
       }
-      const isRightOrShiftOrbit = e.pointerType !== 'touch' && (e.button === 2 || (e.button === 0 && e.shiftKey));
+      const isRightOrShift = e.pointerType !== 'touch' && (e.button === 2 || (e.button === 0 && e.shiftKey));
       const mode = eventSim.active?.observing
         ? 'event'
         : (voyage.soaring
           ? 'soar'
           : (anim.planetFocus.planetId
             ? 'planet'
-            : (currentBand.value === 'solar' && !isRightOrShiftOrbit ? 'solar-pan' : 'solar-orbit')));
+            : (currentBand.value === 'web' && !isRightOrShift
+              ? 'web-pan'
+              : (currentBand.value === 'solar' && isRightOrShift ? 'solar-pan' : 'solar-orbit'))));
       anim.camDrag = {
         pointerId: e.pointerId ?? null,
         pointerType: e.pointerType || 'mouse',
@@ -1511,6 +1557,8 @@ export default {
         startY: e.clientY,
         panX0: anim.camPan.tx,
         panY0: anim.camPan.ty,
+        webPanX0: anim.webCamera.targetPanX,
+        webPanY0: anim.webCamera.targetPanY,
         span0: anim.lastSpan || 520,
         yaw0: mode === 'event'
           ? (eventSim.active?.targetViewYaw || 0)
@@ -1569,10 +1617,77 @@ export default {
     const isWebModalBlocking = Vue.computed(() => Boolean(
       cosmicWebStore.readerExpanded
       || cosmicWebStore.dailyBriefingOpen
-      || cosmicWebStore.prefsModalOpen,
+      || cosmicWebStore.prefsModalOpen
+      || cosmicWebStore.lightboxMedia,
     ));
 
-    // Surface Hub labels + Top Hot Story Stars as interactive 3D DOM buttons (kept bounded for crispness)
+    const webCameraZoomRef = Vue.ref(1.0);
+    const webLodTierRef = Vue.ref(1);
+    const activeWebSatellites = Vue.ref([]);
+    const failedSatMediaUrls = Vue.ref({});
+    function onSatMediaError(url) {
+      if (!url || failedSatMediaUrls.value[url]) return;
+      failedSatMediaUrls.value = { ...failedSatMediaUrls.value, [url]: true };
+    }
+    const webDrawerMaxWidth = Vue.computed(() => (
+      Math.max(360, Math.min(960, Math.floor(viewportWidth.value - 240)))
+    ));
+    const webDrawerWidth = Vue.computed(() => {
+      if (viewportWidth.value <= 768) return viewportWidth.value;
+      const raw = Number(cosmicWebStore.drawerWidth) || 480;
+      return Math.max(360, Math.min(webDrawerMaxWidth.value, Math.round(raw)));
+    });
+
+    // CosmosWebOverlay is the single persistence owner for drawerWidth (live resize uses persist:false, drag end persists once).
+    function onWebDrawerResize() {}
+    function onWebDrawerResizeEnd() {}
+    function onWebDrawerResizeReset() {}
+
+    function clampWebPan(px, py) {
+      const lim = 1.25;
+      return {
+        x: Math.max(-lim, Math.min(lim, Number.isFinite(px) ? px : 0)),
+        y: Math.max(-lim, Math.min(lim, Number.isFinite(py) ? py : 0)),
+      };
+    }
+
+    function setWebZoom(nextZoom, { panX, panY } = {}) {
+      const clamped = Math.max(WEB_ZOOM_LIMITS.min, Math.min(WEB_ZOOM_LIMITS.max, Number(nextZoom) || 1.0));
+      anim.webCamera.targetZoom = clamped;
+      webCameraZoomRef.value = clamped;
+      webLodTierRef.value = getWebLodTier(clamped);
+      if (Number.isFinite(panX) && Number.isFinite(panY)) {
+        const nextPan = clampWebPan(panX, panY);
+        anim.webCamera.targetPanX = nextPan.x;
+        anim.webCamera.targetPanY = nextPan.y;
+      } else if (clamped <= WEB_ZOOM_LIMITS.min + 0.02) {
+        anim.webCamera.targetPanX = 0;
+        anim.webCamera.targetPanY = 0;
+      }
+    }
+
+    function onWebZoomDelta(delta) {
+      const d = Number(delta) || 0;
+      setWebZoom(anim.webCamera.targetZoom + d);
+    }
+
+    function onWebZoomReset({ silent = false } = {}) {
+      setWebZoom(1.0, { panX: 0, panY: 0 });
+      anim.camRot.tx = 0;
+      anim.camRot.ty = 0;
+      if (!silent) showToast($t('cosmos.scale.resetView'));
+    }
+
+    function focusWebNodeCamera({ domainId = null, clusterId = null } = {}) {
+      const graph = getWebGraph();
+      const target = findWebNodeFocusTarget(graph, { domainId, clusterId });
+      if (!target) return false;
+      setWebZoom(target.targetZoom, { panX: target.panX, panY: target.panY });
+      return true;
+    }
+
+    // Surface all Domain Hubs + up to 180 Cluster Stars to the zero-VDOM spatial layer;
+    // `stage-loop.js` + `computeWebLodLayout` strictly cull, apply 3-tier LOD & prevent label collisions.
     const activeWebDomNodes = Vue.computed(() => {
       const g = cosmicWebStore.graph;
       if (!g || (!Array.isArray(g.hubs) && !Array.isArray(g.nodes))) return [];
@@ -1583,21 +1698,23 @@ export default {
         labelZh: h.labelZh || h.nameZh || h.domainId,
         labelEn: h.labelEn || h.nameEn || h.domainId,
         colorToken: h.colorToken || 'cyan',
-        count: Number(h.count || 0),
+        count: Number(h.itemCount ?? h.count ?? 0),
         watchHit: false,
       }));
       const rawNodes = Array.isArray(g.nodes) ? g.nodes.slice() : [];
       rawNodes.sort((a, b) => (Number(Boolean(b.watchHit)) - Number(Boolean(a.watchHit))) || (Number(b.heatScore || 0) - Number(a.heatScore || 0)));
-      const topStars = rawNodes.slice(0, 10).map((n) => ({
+      const stars = rawNodes.slice(0, 180).map((n) => ({
         id: n.id || `cluster:${n.clusterId}`,
         isHub: false,
         domainId: n.domainId,
         clusterId: n.clusterId,
         headline: n.headline || '',
         colorToken: n.colorToken || 'cyan',
+        itemCount: Number(n.itemCount || 1),
+        lodTier: Number(n.lodTier || 1),
         watchHit: Boolean(n.watchHit),
       }));
-      return [...hubs, ...topStars];
+      return [...hubs, ...stars];
     });
 
     function webNodeDisplayLabel(wn) {
@@ -1628,10 +1745,41 @@ export default {
     function onClickWebNode(wn) {
       if (!wn) return;
       if (wn.isHub && wn.domainId) {
-        const next = cosmicWebStore.activeDomain === wn.domainId ? 'all' : wn.domainId;
+        const clearing = cosmicWebStore.activeDomain === wn.domainId;
+        const next = clearing ? 'all' : wn.domainId;
         cosmicWebStore.selectDomain(next);
+        if (clearing) {
+          onWebZoomReset({ silent: true });
+        } else {
+          focusWebNodeCamera({ domainId: wn.domainId });
+        }
       } else if (wn.clusterId) {
-        cosmicWebStore.openClusterReader(wn.clusterId, { tab: 'article', expanded: false });
+        cosmicWebStore.openClusterReader(wn.clusterId, { expanded: false });
+        if (anim.webCamera.targetZoom >= WEB_ZOOM_LIMITS.lod2) {
+          focusWebNodeCamera({ clusterId: wn.clusterId });
+        }
+      }
+    }
+
+    function onDblClickWebNode(wn) {
+      if (!wn) return;
+      if (wn.isHub && wn.domainId) {
+        cosmicWebStore.selectDomain(wn.domainId);
+        focusWebNodeCamera({ domainId: wn.domainId });
+      } else if (wn.clusterId) {
+        focusWebNodeCamera({ clusterId: wn.clusterId });
+        cosmicWebStore.openClusterReader(wn.clusterId, { expanded: false });
+      }
+    }
+
+    function onClickWebSatellite(sat) {
+      if (!sat) return;
+      if (sat.kind === 'media' && sat.mediaPreview?.proxyUrl) {
+        cosmicWebStore.openLightbox?.(sat.mediaPreview);
+        return;
+      }
+      if (sat.clusterId) {
+        cosmicWebStore.openClusterReader(sat.clusterId, { expanded: false });
       }
     }
 
@@ -1725,21 +1873,46 @@ export default {
         cosmicWebStore?.enterWebBand?.()?.catch?.(() => {});
       } else if (prev === 'web') {
         cosmicWebStore?.leaveWebBand?.();
+        anim.webCamera.zoom = 1.0;
+        anim.webCamera.targetZoom = 1.0;
+        anim.webCamera.panX = 0;
+        anim.webCamera.panY = 0;
+        anim.webCamera.targetPanX = 0;
+        anim.webCamera.targetPanY = 0;
+        anim.lastWebLodSignature = null;
+        webCameraZoomRef.value = 1.0;
+        webLodTierRef.value = 1;
+        activeWebSatellites.value = [];
       }
     }, { immediate: true });
+
+    let openCreationEpoch = 0;
+    let isUnmounted = false;
+
+    function invalidateGalaxyCreationOpen() {
+      openCreationEpoch += 1;
+      creationsStore.clearPendingWorkbenchTarget?.();
+    }
 
     Vue.watch([currentBand, projectedAgentList], ([band], prev) => {
       if (band === 'galaxy') {
         ensureGalaxyAgentSelected();
-      } else if (prev && prev[0] === 'galaxy') {
+      } else if (prev && prev[0] === 'galaxy' && (!drawerOpen.value || !drawerOpenedFromGalaxy.value)) {
+        invalidateGalaxyCreationOpen();
         creationsStore.invalidatePendingOpen?.();
         creationsStore.inspectorTarget = null;
         if (creationsStore.igniteDraft) {
           creationsStore.igniteDraft.open = false;
         }
-        creationsStore.closeCreation();
+        creationsStore.closeCreation?.();
       }
     }, { immediate: true });
+
+    Vue.watch(() => creationsStore.selectedAgentId, (next, prev) => {
+      if (prev && next !== prev) {
+        invalidateGalaxyCreationOpen();
+      }
+    });
 
     function onClickGalaxyStar(star) {
       if (!star?.id || !creationsStore.selectedAgentId) return;
@@ -1748,15 +1921,144 @@ export default {
 
     function onDblClickGalaxyStar(star) {
       if (!star?.id || !creationsStore.selectedAgentId) return;
-      openGalaxyCreation({ agentId: creationsStore.selectedAgentId, creationId: star.id });
+      openGalaxyCreation({ agentId: creationsStore.selectedAgentId, creationId: star.id, mode: 'read' });
     }
 
-    async function openGalaxyCreation({ agentId, creationId, mode } = {}) {
+    function cachedCreationFor(agentId, creationId) {
+      const summary = creationsStore.creationsForAgent(agentId).find(c => c?.id === creationId);
+      const detail = creationsStore.detailsByKey?.[creationDetailKey(agentId, creationId)]?.creation;
+      return summary ? { ...detail, ...summary } : (detail || null);
+    }
+
+    async function openCreationInDrawer({ agentId, sessionId, creationId, rootDir, initialPrompt, openSeq, maximize,
+      hasRecordedRoot = false,
+      openedFromGalaxy = currentBand.value === 'galaxy', keepIgniteDockOpen = false }) {
+      const epoch = ++openCreationEpoch;
+      const uiMode = store.uiMode;
+      const band = currentBand.value;
+      const authUser = currentAuthStore()?.userId;
+      const authGeneration = currentAuthStore()?.authGeneration;
+      const isOpenStillCurrent = () => !isUnmounted && epoch === openCreationEpoch
+        && openSeq === creationsStore.openWorkspaceSeq && store.uiMode === uiMode && currentBand.value === band
+        && currentAuthStore()?.userId === authUser && currentAuthStore()?.authGeneration === authGeneration;
+      if (!isOpenStillCurrent()) return;
+
+      creationsStore.inspectorTarget = null;
+      if (!keepIgniteDockOpen && creationsStore.igniteDraft) creationsStore.igniteDraft.open = false;
+      // The drawer uses the existing Yeaft conversation projection without
+      // changing uiMode. WorkbenchPanel consumes the route-scoped pending target.
+      if (!openSessionInDrawer(agentId, sessionId ? { id: sessionId, runtimeProvider: 'yeaft' } : null, { keepBand: true, creationOpen: true })) {
+        showToast($t('creation.galaxy.offlineReadonly'));
+        return;
+      }
+      drawerOpenedFromGalaxy.value = openedFromGalaxy;
+      workbenchWidened.value = false;
+      if (!isOpenStillCurrent()) return;
+      const liveWorkspaceGeneration = () => workbenchWorkspaceGeneration(
+        workbenchRouteKey(store.activeSessionRoute), store.effectiveWorkDir,
+      );
+      const workspaceGeneration = liveWorkspaceGeneration();
+      const hasPrompt = typeof initialPrompt === 'string' && initialPrompt.trim() && sessionId;
+      const cachedCreation = cachedCreationFor(agentId, creationId);
+      const recordedRootConfirmed = hasRecordedRoot === true && (!cachedCreation || Boolean(String(cachedCreation.rootDir || '').trim()));
+      const needsActivationReceipt = !recordedRootConfirmed || (hasPrompt && creationsStore.hasMountedCreationTab(agentId, sessionId)
+        && creationsStore.listDirtyDocDrafts(agentId).length > 0);
+      const activationPromise = hasPrompt && needsActivationReceipt
+        ? creationsStore.waitForCreationActivation(openSeq, { agentId, sessionId, workspaceGeneration }) : null;
+      if (!creationsStore.pendingWorkbenchTarget || creationsStore.pendingWorkbenchTarget.openSeq !== openSeq) {
+        creationsStore.setPendingWorkbenchTarget?.({ agentId, sessionId, creationId, rootDir, maximize, openSeq, openedFromGalaxy, workspaceGeneration });
+      }
+      if (!hasPrompt) return;
+
+      const isDrawerTargetCurrent = () => isOpenStillCurrent() && drawerOpen.value
+        && drawerAgentId.value === agentId && store.currentAgent === agentId
+        && store.yeaftActiveSessionFilter === sessionId && liveWorkspaceGeneration() === workspaceGeneration;
+      try {
+        await Vue.nextTick();
+        if (activationPromise) {
+          if (!creationsStore.hasMountedCreationTab(agentId, sessionId)) creationsStore.resolveCreationActivation(openSeq, false);
+          if (!(await activationPromise)) return;
+        }
+        if (!isDrawerTargetCurrent()) return;
+        const result = await sendInitialCreationPrompt(agentId, sessionId, initialPrompt, {
+          isOpenStillCurrent: isDrawerTargetCurrent, routeReady: true, cosmosDelivery: true,
+        });
+        if (isDrawerTargetCurrent() && result?.error) showToast(result.error);
+      } catch (err) {
+        if (isDrawerTargetCurrent()) showToast(err?.message || $t('creation.galaxy.offlineReadonly'));
+      }
+    }
+
+    function onCosmosOpenCreationWorkspace(event) {
+      const detail = event.detail;
+      if (!detail?.agentId || !detail.creationId || !detail.sessionId
+        || !Number.isSafeInteger(detail.openSeq) || detail.openSeq !== creationsStore.openWorkspaceSeq
+        || store.uiMode !== 'cosmos') return;
+      detail.handled = true;
+      void openCreationInDrawer({ ...detail, openedFromGalaxy: detail.openedFromGalaxy || drawerOpenedFromGalaxy.value || currentBand.value === 'galaxy' });
+    }
+
+    async function openGalaxyCreation({
+      agentId,
+      creationId,
+      sessionId = '',
+      rootDir = '',
+      mode = 'read',
+      promptToSend = '',
+      keepIgniteDockOpen = false,
+    } = {}) {
       const targetAgentId = agentId || creationsStore.selectedAgentId;
       if (!targetAgentId || !creationId) return;
+
+      const epoch = ++openCreationEpoch;
+      const openSeq = creationsStore.cancelPendingWorkspaceOpen?.();
+      const startBand = currentBand.value;
+      const startAgent = creationsStore.selectedAgentId || targetAgentId;
+      const isStaleOpen = () => (
+        isUnmounted
+        || epoch !== openCreationEpoch
+        || openSeq !== creationsStore.openWorkspaceSeq
+        || currentBand.value !== startBand
+        || (creationsStore.selectedAgentId && startAgent && creationsStore.selectedAgentId !== startAgent)
+      );
+
       try {
-        await creationsStore.openCreation(targetAgentId, creationId, { mode });
+        let creation = cachedCreationFor(targetAgentId, creationId);
+        if (!creation && typeof creationsStore.listCreations === 'function') {
+          await creationsStore.listCreations(targetAgentId).catch(() => {});
+          if (isStaleOpen()) return;
+          creation = cachedCreationFor(targetAgentId, creationId);
+        }
+
+        let recordedRootDir = String(creation?.rootDir || '').trim();
+        let resolvedSessionId = String(sessionId || '').trim();
+        let resolvedRootDir = String(rootDir || '').trim();
+        // Only Ignite supplies both explicit route inputs. A recorded link
+        // from Galaxy inventory still needs the shared resolver's check.
+        const hasVerifiedRoute = resolvedSessionId && resolvedRootDir && (
+          sessionsStore?.sessionById?.(resolvedSessionId, targetAgentId)
+          || store.hasKnownYeaftSession?.(resolvedSessionId, targetAgentId)
+        );
+        if (!hasVerifiedRoute) {
+          const resolved = await creationsStore.resolveCreationSession(
+            targetAgentId,
+            creation || { id: creationId },
+            { createIfMissing: true },
+          );
+          if (isStaleOpen()) return;
+          if (!resolved?.sessionId) throw new Error('Failed to resolve Creation session');
+          resolvedSessionId = String(resolved.sessionId).trim();
+          recordedRootDir = String(resolved.creation?.rootDir || '').trim() || recordedRootDir;
+          resolvedRootDir = String(resolved.rootDir || recordedRootDir).trim();
+        }
+        if (isStaleOpen()) return;
+
+        await openCreationInDrawer({
+          agentId: targetAgentId, sessionId: resolvedSessionId, creationId, rootDir: resolvedRootDir,
+          hasRecordedRoot: Boolean(recordedRootDir), maximize: mode === 'read', initialPrompt: promptToSend, openSeq, openedFromGalaxy: true, keepIgniteDockOpen,
+        });
       } catch (err) {
+        if (isStaleOpen()) return;
         showToast(err?.message || $t('creation.galaxy.offlineReadonly'));
       }
     }
@@ -1779,6 +2081,10 @@ export default {
         showToast($t('cosmos.scale.resetView'));
         return;
       }
+      if (currentBand.value === 'web') {
+        onWebZoomReset({ silent: false });
+        return;
+      }
       resetCanvasPan({ withView: true, silent: false });
     }
 
@@ -1786,7 +2092,7 @@ export default {
       if (
         currentBand.value === 'galaxy'
         && creationsStore.viewMode === 'galaxy'
-        && !creationsStore.activeCreation
+        && !drawerOpen.value
         && creationsStore.selectedAgentId
       ) {
         const w = window.innerWidth || 1280;
@@ -1810,6 +2116,10 @@ export default {
 
     function onPlanetPointerDown(planetId, ev) {
       if (voyage.systemId !== 'sol' || voyage.soaring || voyage.warp) return;
+      if (ev.pointerType !== 'touch' && (ev.button === 2 || (ev.button === 0 && ev.shiftKey))) {
+        onCanvasPointerDown(ev);
+        return;
+      }
       if (ev.pointerType !== 'touch' && ev.button !== 0) return;
       if (ev.pointerType === 'touch') {
         activeTouchPointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
@@ -1882,6 +2192,9 @@ export default {
             } else if (anim.planetFocus.planetId) {
               const ratio = dist / Math.max(pinchPrevDist, 1);
               setPlanetZoom(anim.planetFocus.targetZoom * Math.pow(ratio, 1.35));
+            } else if (currentBand.value === 'web') {
+              const ratio = dist / Math.max(pinchPrevDist, 1);
+              setWebZoom(anim.webCamera.targetZoom * Math.pow(ratio, 1.35));
             } else {
               const ratio = pinchPrevDist / dist;
               const step = Math.max(-1.2, Math.min(1.2, Math.log(ratio) * 4.4));
@@ -1947,6 +2260,16 @@ export default {
           anim.planetFocus.targetInspectYaw = anim.camDrag.yaw0 + dx * 0.0075;
           anim.planetFocus.targetInspectPitch = Math.max(-1.05, Math.min(1.05, anim.camDrag.pitch0 + dy * 0.0055));
           planetFocusRotated.value = Math.abs(anim.planetFocus.targetInspectYaw) > 0.04 || Math.abs(anim.planetFocus.targetInspectPitch) > 0.04;
+        } else if (anim.camDrag.mode === 'web-pan') {
+          const vw = Math.max(320, window.innerWidth || 1280);
+          const vh = Math.max(240, window.innerHeight || 720);
+          const zoom = Math.max(0.85, anim.webCamera.zoom || 1);
+          const nextPan = clampWebPan(
+            (anim.camDrag.webPanX0 || 0) + dx / (vw * 0.52 * zoom),
+            (anim.camDrag.webPanY0 || 0) + dy / (vh * 0.66 * zoom),
+          );
+          anim.webCamera.targetPanX = nextPan.x;
+          anim.webCamera.targetPanY = nextPan.y;
         } else if (anim.camDrag.mode === 'solar-pan') {
           const baseSpan = Math.max(160, anim.camDrag.span0 || anim.lastSpan || 480);
           const nextPan = clampCamPan(
@@ -2079,8 +2402,8 @@ export default {
     }
 
     function onStageWheel(e) {
-      if (settingsModal.open || agentSettingsModal.open || sessionSettingsModal.open || creationsStore.activeCreation || isWebModalBlocking.value) return;
-      if (e.target.closest('.cosmos-drawer, .cosmos-quick-composer, .cosmos-constants-popover, .cosmos-hover-card, .cosmos-event-almanac, .cosmos-book-popover, .cosmos-signal-stream, .cosmos-signal-popover, .cosmos-signal-mobile-banner, .cosmos-voyage-atlas, .cosmos-voyage-dock, .creation-galaxy-hud, .creation-catalog-panel, .creation-inspector-card, .creation-ignite-dock, .creation-interior-modal, .cw-hud-bar, .cw-drawer, .cw-onboarding-card, .cw-modal-backdrop, .cw-hover-preview')) return;
+      if (settingsModal.open || agentSettingsModal.open || sessionSettingsModal.open || isWebModalBlocking.value) return;
+      if (e.target.closest('.cosmos-drawer, .cosmos-quick-composer, .cosmos-constants-popover, .cosmos-hover-card, .cosmos-event-almanac, .cosmos-book-popover, .cosmos-signal-stream, .cosmos-signal-popover, .cosmos-signal-mobile-banner, .cosmos-voyage-atlas, .cosmos-voyage-dock, .creation-galaxy-hud, .creation-catalog-panel, .creation-inspector-card, .creation-ignite-dock, .cw-hud-bar, .cw-drawer, .cw-onboarding-card, .cw-modal-backdrop, .cw-hover-preview, .cw-zoom-dock, .cw-lightbox-backdrop, .cosmos-web-sat-card')) return;
       e.preventDefault();
       if (eventSim.active?.observing) {
         const delta = -Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 100) * 0.0032;
@@ -2107,6 +2430,31 @@ export default {
         hideHoverImmediate();
         return;
       }
+      // Inside Cosmic Web (10^24), scroll wheel smoothly drives 3-tier Semantic LOD zoom (1.0x - 4.5x)
+      if (currentBand.value === 'web' && anim.scaleLog >= 22.8) {
+        const clampedDelta = Math.max(-140, Math.min(140, e.deltaY));
+        const factor = Math.exp(-clampedDelta * 0.0024);
+        const prevZoom = anim.webCamera.targetZoom;
+        const nextZoom = Math.max(WEB_ZOOM_LIMITS.min, Math.min(WEB_ZOOM_LIMITS.max, prevZoom * factor));
+        if (nextZoom > prevZoom + 0.001) {
+          const vw = Math.max(320, window.innerWidth || 1280);
+          const vh = Math.max(240, window.innerHeight || 720);
+          const docked = !cosmicWebStore.drawerCollapsed && !isCompactViewport.value && !isWebModalBlocking.value;
+          const shiftX = docked ? -Math.min(webDrawerWidth.value * 0.46, vw * 0.36) : 0;
+          const cx = vw * 0.5 + shiftX;
+          const cy = vh * 0.5;
+          const relX = (e.clientX - cx) / (vw * 0.52);
+          const relY = (e.clientY - cy) / (vh * 0.66);
+          const zoomGain = (1 / prevZoom) - (1 / nextZoom);
+          setWebZoom(nextZoom, {
+            panX: anim.webCamera.targetPanX - relX * zoomGain,
+            panY: anim.webCamera.targetPanY - relY * zoomGain,
+          });
+        } else {
+          setWebZoom(nextZoom);
+        }
+        return;
+      }
       const step = Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 120) * 0.0115;
       // Only Sol allows diving into Black Hole Event Horizon game (scaleLog < 10.2)
       const minScale = voyage.systemId === 'sol' ? 7.0 : 11.2;
@@ -2116,19 +2464,18 @@ export default {
         resetCanvasPan({ silent: true });
       }
       hideHoverImmediate();
-      if (scaleBand(anim.targetScaleLog) !== 'solar') {
+      const nextBand = scaleBand(anim.targetScaleLog);
+      if (nextBand !== 'solar') {
         quickAgentId.value = null;
-        if (drawerOpen.value) closeDrawer();
+        if (drawerOpen.value && !(drawerOpenedFromGalaxy.value && nextBand === 'galaxy')) {
+          closeDrawer();
+        }
       }
     }
 
     function focusSignalTrigger() {
       Vue.nextTick(() => {
-        if (creationsStore.activeCreation) {
-          creationInteriorRef.value?.focusSignalTrigger?.();
-        } else {
-          signalTriggerRef.value?.focus?.();
-        }
+        signalTriggerRef.value?.focus?.();
       });
     }
 
@@ -2138,24 +2485,28 @@ export default {
       if (restoreFocus) focusSignalTrigger();
     }
 
-    function openSessionInDrawer(agentId, session) {
+    function openSessionInDrawer(agentId, session, { keepBand = false, creationOpen = false } = {}) {
+      if (!creationOpen) creationsStore.cancelPendingWorkspaceOpen?.();
       hideHoverImmediate();
       signalPopoverOpen.value = false;
       if (!agentId || !projectedAgentsMap.value[agentId]) return false;
-      if (voyage.soaring || voyage.systemId !== 'sol' || voyage.warp) {
+      if (!keepBand && (voyage.soaring || voyage.systemId !== 'sol' || voyage.warp)) {
         voyage.soaring = false;
         voyage.warp = null;
         voyage.systemId = 'sol';
         syncVoyageRefs();
       }
-      if (currentBand.value !== 'solar') jumpToScale(13.0);
+      if (!keepBand && currentBand.value !== 'solar') jumpToScale(13.0);
       if (eventSim.active?.observing) {
         unfocusCosmicEvent(eventSim);
         syncEventRefs();
       }
       if (store.workbenchExpanded) collapseOpenWorkbench();
-      const targetPlanetId = assignments.value.agentToPlanet[agentId];
-      if (targetPlanetId) focusPlanet(targetPlanetId, { defaultZoom: 1.9 });
+      if (!keepBand) {
+        drawerOpenedFromGalaxy.value = false;
+        const targetPlanetId = assignments.value.agentToPlanet[agentId];
+        if (targetPlanetId) focusPlanet(targetPlanetId, { defaultZoom: 1.9 });
+      }
       quickAgentId.value = null;
       drawerAgentId.value = agentId;
       drawerOpen.value = true;
@@ -2163,7 +2514,7 @@ export default {
         store.openCatalogSession?.(session.descriptor);
       } else if (session?.id) {
         store.enterYeaft?.(agentId, { deferBootstrap: true });
-        store.setActiveSessionFilter?.(session.id, { agentId, force: false });
+        store.setActiveSessionFilter?.(session.id, { agentId, force: creationOpen });
         store.reloadYeaftMessages?.();
       } else if (agentId) {
         store.enterYeaft?.(agentId);
@@ -2332,12 +2683,24 @@ export default {
     }
 
     function closeDrawer({ returnToSun = true } = {}) {
+      creationsStore.cancelPendingWorkspaceOpen?.();
+      invalidateGalaxyCreationOpen();
+      const wasFromGalaxy = drawerOpenedFromGalaxy.value;
       drawerResizing.value = false;
       drawerOpen.value = false;
       drawerAgentId.value = null;
+      drawerOpenedFromGalaxy.value = false;
       workbenchWidened.value = false;
       collapseOpenWorkbench();
-      if (returnToSun) unfocusPlanet();
+      if (returnToSun && !wasFromGalaxy && currentBand.value === 'solar') unfocusPlanet();
+    }
+
+    function onReturnToGalaxy() {
+      // Closing the drawer invalidates navigation, not the store-owned document drafts.
+      closeDrawer({ returnToSun: false });
+      if (currentBand.value !== 'galaxy') {
+        jumpToScale(21.0);
+      }
     }
 
     function openQuickComposerFromDrawer(agentId) {
@@ -2601,11 +2964,10 @@ export default {
 
     function onKeyDown(e) {
       if (e.defaultPrevented) return;
-      if (creationsStore.activeCreation) return;
       if ((e.metaKey || e.ctrlKey) && !e.altKey && String(e.key || '').toLowerCase() === 'k') {
         if (settingsModal.open || agentSettingsModal.open || sessionSettingsModal.open || isWebModalBlocking.value) return;
         e.preventDefault();
-        if (currentBand.value === 'galaxy') {
+        if (currentBand.value === 'galaxy' && !drawerOpen.value) {
           galaxyOverlayRef.value?.focusSearch?.();
           return;
         }
@@ -2771,7 +3133,7 @@ export default {
           getUiState: () => ({
             currentBand: currentBand.value,
             viewMode: creationsStore.viewMode,
-            interiorOpen: Boolean(creationsStore.activeCreation),
+            interiorOpen: Boolean(drawerOpen.value && currentBand.value === 'galaxy'),
             drawerOpen: drawerOpen.value,
             drawerWidth: effectiveDrawerWidth.value,
             quickOpen: Boolean(quickAgentId.value),
@@ -2782,10 +3144,30 @@ export default {
             hoverPlanetId: hoverPlanetId.value,
             isCompact: isCompactViewport.value,
             webDrawerOpen: currentBand.value === 'web' && !cosmicWebStore.drawerCollapsed,
+            webDrawerWidth: webDrawerWidth.value,
+            webDrawerRightEdge: isCompactViewport.value
+              ? viewportWidth.value
+              : Math.max(0, viewportWidth.value - webDrawerWidth.value),
             webModalOpen: isWebModalBlocking.value,
             webHoveredClusterId: cosmicWebStore.hoveredClusterId,
             webSelectedClusterId: cosmicWebStore.cursorClusterId || cosmicWebStore.readerClusterId || cosmicWebStore.selectedClusterId,
             webFocusedDomainId: cosmicWebStore.focusedDomainId,
+            webActiveClusterDetail: (() => {
+              const det = cosmicWebStore.activeClusterDetail;
+              const brief = cosmicWebStore.aiBriefData;
+              if (!det) return null;
+              if (!brief || cosmicWebStore.readerClusterId !== det.id) return det;
+              const mergedMedia = Array.isArray(brief.media) && brief.media.length ? brief.media : det.media;
+              const mergedComments = Array.isArray(brief.communityHighlights) && brief.communityHighlights.length
+                ? brief.communityHighlights
+                : det.communityComments;
+              if (mergedMedia === det.media && mergedComments === det.communityComments) return det;
+              return { ...det, media: mergedMedia, communityComments: mergedComments };
+            })(),
+            onWebLodFrame: ({ lodTier, satellites }) => {
+              if (webLodTierRef.value !== lodTier) webLodTierRef.value = lodTier;
+              activeWebSatellites.value = satellites;
+            },
           }),
           onBandChange: (band) => { currentBand.value = band; },
           onSyncEvents: syncEventRefs,
@@ -2966,6 +3348,7 @@ export default {
         mountRafId = 0;
         if (!unmounted) mountEngine();
       });
+      window.addEventListener('cosmos-open-creation-workspace', onCosmosOpenCreationWorkspace);
       window.addEventListener('resize', onWindowResize);
       window.addEventListener('blur', onWindowBlur);
       window.addEventListener('pagehide', onPageHide);
@@ -2983,7 +3366,10 @@ export default {
 
     Vue.onBeforeUnmount(() => {
       flushPendingCloudConstants();
+      isUnmounted = true;
       unmounted = true;
+      if (store.uiMode === 'cosmos') creationsStore.cancelPendingWorkspaceOpen?.();
+      invalidateGalaxyCreationOpen();
       activeTouchPointers.clear();
       cancelAnimationFrame(mountRafId);
       mountRafId = 0;
@@ -2996,6 +3382,7 @@ export default {
         waitJumpTimer = null;
       }
       clearInterval(nowInterval);
+      window.removeEventListener('cosmos-open-creation-workspace', onCosmosOpenCreationWorkspace);
       window.removeEventListener('resize', onWindowResize);
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('pagehide', onPageHide);
@@ -3012,9 +3399,11 @@ export default {
     });
 
     return {
-      glCanvasRef, hudCanvasRef, hoverCardRef, drawerRef, galaxyOverlayRef, webOverlayRef, creationInteriorRef, signalTriggerRef, voyageOverlayRef, domRefs, setMapRef, canvasEpoch, rendererMode,
-      creationsStore, activeGalaxyStars, cosmicWebStore, agentsLiveForCosmos, isWebModalBlocking, activeWebDomNodes,
-      webNodeDisplayLabel, onEnterWebNode, onLeaveWebNode, onClickWebNode, onDispatchCosmicWebToPlanet,
+      glCanvasRef, hudCanvasRef, hoverCardRef, drawerRef, galaxyOverlayRef, webOverlayRef, signalTriggerRef, voyageOverlayRef, domRefs, setMapRef, canvasEpoch, rendererMode,
+      creationsStore, activeGalaxyStars, cosmicWebStore, agentsLiveForCosmos, isWebModalBlocking, activeWebDomNodes, activeWebSatellites, failedSatMediaUrls, onSatMediaError,
+      webCameraZoomRef, webLodTierRef, webDrawerWidth, webDrawerMaxWidth,
+      onWebDrawerResize, onWebDrawerResizeEnd, onWebDrawerResizeReset, onWebZoomDelta, onWebZoomReset,
+      webNodeDisplayLabel, onEnterWebNode, onLeaveWebNode, onClickWebNode, onDblClickWebNode, onClickWebSatellite, onDispatchCosmicWebToPlanet,
       planets: PLANETS, bookDomains: BOOK_DOMAINS,
       portals: [
         { id: 'to-galaxy', labelKey: 'cosmos.scale.galaxy', scale: '10²¹', target: 21.0, ring: 64 },
@@ -3027,7 +3416,7 @@ export default {
         { band: 'horizon', exp: '10⁷', labelKey: 'cosmos.scale.horizon', target: 7.0 },
       ],
       constants, constantsOpen, signalPopoverOpen, signalStreamHidden, galaxyBooks,
-      quickAgentId, quickAgent, drawerOpen, drawerAgent, workbenchWidened, workbenchMaximized,
+      quickAgentId, quickAgent, drawerOpen, drawerAgent, drawerOpenedFromGalaxy, workbenchWidened, workbenchMaximized,
       viewportWidth, isCompactViewport, drawerResizing, drawerMinWidth, drawerMaxWidth, effectiveDrawerWidth, cosmosPageStyle,
       hoverPlanetId, hoverCardAgent, hoverPreviewSessions, hoverCardStyle, emptyPlanetMenu,
       camOrbiting, currentBand, projectedAgentList, assignments, agentsByPlanet, focusedPlanetId, waitingAgent,
@@ -3046,7 +3435,7 @@ export default {
       onCanvasPointerDown, onCanvasContextMenu, onCanvasDblClick, resetCamera, onPlanetPointerDown, onPlanetEnter, onPlanetLeave,
       onClickGalaxyStar, onDblClickGalaxyStar, openGalaxyCreation,
       onHoverCardEnter, onHoverCardLeave, onStageWheel, jumpToScale,
-      openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer,
+      openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer, onReturnToGalaxy,
       onToggleConstants, onToggleSignalTrigger, focusSignalTrigger, closeSignalPopover, onOpenSignal, onDismissSignal, onMarkAllSignalsRead,
       openQuickComposerFromDrawer, onDrawerResizeStart, onDrawerResize, onDrawerResizeEnd, onDrawerResizeReset,
       emitTelemetryBeam, onAutoRouted, jumpToWaitingAgent, assignFromMenu,
