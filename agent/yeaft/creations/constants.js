@@ -13,6 +13,7 @@ export const LIMITS = Object.freeze({
   sourceBytes: 25 * 1024 * 1024, sourceBatchBytes: 50 * 1024 * 1024, sources: 64,
   importFolderMaxFiles: 500, importFolderMaxBytes: 100 * 1024 * 1024,
   importFolderMaxFileBytes: 25 * 1024 * 1024, importFolderMaxDepth: 12,
+  importFolderMaxEntries: 4000, importFolderMaxDirs: 500,
   parsedChars: 120_000, chunkChars: 2000, assetBytes: 8 * 1024 * 1024, assets: 256,
   nodeBytes: 512 * 1024, nodes: 500, treeDepth: 12, canon: 500, docStates: 500, proposalCount: 1000,
   mediaRangeBytes: 1024 * 1024, promptBytes: 32 * 1024, responseChars: 256 * 1024,

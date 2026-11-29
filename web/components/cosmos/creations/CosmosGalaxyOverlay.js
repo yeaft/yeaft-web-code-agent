@@ -520,7 +520,7 @@ export default {
           <button
             type="button"
             class="creation-glass-btn"
-            :disabled="!canMutateSelectedAgent || creationsStore.igniteDraft.submitting || !canBrowseIgniteFolder"
+            :disabled="!canMutateSelectedAgent || creationsStore.igniteDraft.submitting || !canImportIgniteSourceFolder"
             :title="$t('creation.create.importFolderBtn')"
             :aria-label="$t('creation.create.importFolderBtn')"
             @click="openIgniteFolderPicker('sourceDir')"
@@ -653,10 +653,11 @@ export default {
 
             <!-- Working Directory (Session Path) -->
             <div class="creation-ignite-selector-field creation-ignite-workdir-field">
-              <span class="creation-ignite-selector-label">{{ $t('creation.galaxy.folder') }}</span>
+              <label class="creation-ignite-selector-label" for="creation-ignite-workdir">{{ $t('creation.galaxy.folder') }}</label>
               <div class="creation-ignite-workdir-group">
                 <input
                   v-if="igniteInheritedWorkDir"
+                  id="creation-ignite-workdir"
                   :value="igniteInheritedWorkDir"
                   type="text"
                   class="creation-ignite-inline-input creation-ignite-workdir-input is-inherited"
@@ -666,6 +667,7 @@ export default {
                 />
                 <input
                   v-else
+                  id="creation-ignite-workdir"
                   v-model.trim="creationsStore.igniteDraft.rootDir"
                   type="text"
                   class="creation-ignite-inline-input creation-ignite-workdir-input"
@@ -1036,6 +1038,21 @@ export default {
       Boolean(creationsStore.selectedAgentId && selectedAgent.value?.online && typeof chatStore?.sendWsMessage === 'function')
     ));
 
+    const canImportIgniteSourceFolder = Vue.computed(() => (
+      Boolean(canBrowseIgniteFolder.value && Array.isArray(selectedAgent.value?.capabilities)
+        && selectedAgent.value.capabilities.includes('creation_import_source_folder'))
+    ));
+
+    Vue.watch(() => creationsStore.selectedAgentId, (nextId, prevId) => {
+      if (prevId && nextId !== prevId) {
+        closeIgniteFolderPicker();
+        if (creationsStore.igniteDraft) {
+          creationsStore.igniteDraft.rootDir = '';
+          creationsStore.igniteDraft.pendingSourceDirs = [];
+        }
+      }
+    });
+
     const canConfirmIgniteFolderPicker = () => Boolean(
       igniteFolderPickerOpen.value
       && igniteFolderPickerPath.value
@@ -1131,6 +1148,7 @@ export default {
     function openIgniteFolderPicker(purpose = 'rootDir') {
       if (!canBrowseIgniteFolder.value || creationsStore.igniteDraft.submitting) return;
       if (purpose === 'rootDir' && igniteInheritedWorkDir.value) return;
+      if (purpose === 'sourceDir' && !canImportIgniteSourceFolder.value) return;
       igniteFolderPickerPurpose.value = purpose === 'sourceDir' ? 'sourceDir' : 'rootDir';
       igniteFolderPickerOpen.value = true;
       const initialDir = igniteFolderPickerPurpose.value === 'rootDir'
@@ -1283,18 +1301,29 @@ export default {
       const kindVal = liveDraft.kind || (categoryVal ? defaultKindForCategory(categoryVal) : 'book');
       const celestialVal = submittedCelestial || undefined;
       const sourceDirsToSend = Array.isArray(liveDraft.pendingSourceDirs) ? liveDraft.pendingSourceDirs.slice() : [];
-      const sourceFolderNames = sourceDirsToSend.map(igniteFolderBaseName);
-      const rootDirVal = igniteInheritedWorkDir.value || String(liveDraft.rootDir || '').trim() || '';
-      const effectivePrompt = categoryVal === 'study'
-        ? buildStudyCreationPrompt({
+      const manualRootDirVal = String(liveDraft.rootDir || '').trim();
+      const rootDirVal = igniteInheritedWorkDir.value || manualRootDirVal || '';
+      const buildIgniteEffectivePrompt = (confirmedFolders = null) => {
+        const sourceFolders = Array.isArray(confirmedFolders) && confirmedFolders.length > 0
+          ? confirmedFolders.map((f) => f?.destRelPath || f?.folderName).filter(Boolean)
+          : sourceDirsToSend.map(igniteFolderBaseName);
+        if (categoryVal === 'study') {
+          return buildStudyCreationPrompt({
             title: titleText,
             userPrompt: promptText,
             fileNames: filesToSend.map((f) => f?.name).filter(Boolean),
-            sourceFolders: sourceFolderNames,
+            sourceFolders,
             options: DEFAULT_STUDY_OPTIONS,
             locale: getLocale(),
-          })
-        : appendImportedSourcesToPrompt(promptText, { sourceFolders: sourceFolderNames, locale: getLocale() });
+          });
+        }
+        return appendImportedSourcesToPrompt(promptText, { sourceFolders, locale: getLocale() });
+      };
+      const effectivePrompt = buildIgniteEffectivePrompt(
+        Array.isArray(liveDraft.resume?.importedFolders) && liveDraft.resume.importedFolders.length
+          ? liveDraft.resume.importedFolders
+          : null,
+      );
       const projectIdVal = (igniteProjectSelection.value && igniteProjectSelection.value !== '__new__')
         ? igniteProjectSelection.value
         : undefined;
@@ -1331,10 +1360,14 @@ export default {
               existingSessionId: existingSessionIdVal,
               ...(rootDirVal ? { rootDir: rootDirVal } : {}),
               prompt: effectivePrompt || undefined,
+              promptBuilder: (confirmedFolders) => buildIgniteEffectivePrompt(confirmedFolders),
               rawFiles: filesToSend,
               ...(sourceDirsToSend.length ? { sourceDirs: sourceDirsToSend } : {}),
               ...(Array.isArray(resumeState.importedSourceDirs) && resumeState.importedSourceDirs.length
                 ? { importedSourceDirs: resumeState.importedSourceDirs }
+                : {}),
+              ...(Array.isArray(resumeState.importedFolders) && resumeState.importedFolders.length
+                ? { importedFolders: resumeState.importedFolders }
                 : {}),
               celestial: celestialVal,
               attemptKey: resumeState.attemptKey,
@@ -1379,7 +1412,7 @@ export default {
         if (sourceDirsToSend.length) {
           currentDraft.pendingSourceDirs = (currentDraft.pendingSourceDirs || []).filter(d => !sourceDirsToSend.includes(d));
         }
-        if (String(currentDraft.rootDir || '').trim() === rootDirVal) {
+        if (String(currentDraft.rootDir || '').trim() === manualRootDirVal && manualRootDirVal) {
           currentDraft.rootDir = '';
         }
         creationsStore.resetIgniteResume();
@@ -1397,7 +1430,7 @@ export default {
         }
         const currentPromptVal = snapshot ? currentDraft.prompt.trim() : currentDraft.prompt;
         if (currentPromptVal === (snapshot?.prompt ?? submittedPrompt)
-          || (categoryVal === 'study' && currentPromptVal === promptText && snapshot?.prompt === effectivePrompt)) {
+          || (snapshot && currentPromptVal === promptText && snapshot.rawPrompt === effectivePrompt)) {
           currentDraft.prompt = '';
         }
         if (currentDraft.celestial === (snapshot ? snapshot.celestial : submittedCelestial)) {
@@ -1442,6 +1475,7 @@ export default {
         resumeState.baselineProjectIds = err?.baselineProjectIds ?? resumeState.baselineProjectIds;
         resumeState.baselineSessionIds = err?.baselineSessionIds ?? resumeState.baselineSessionIds;
         resumeState.importedSourceDirs = err?.partialImportedSourceDirs ?? resumeState.importedSourceDirs;
+        resumeState.importedFolders = err?.partialImportedFolders ?? resumeState.importedFolders;
         creationsStore.igniteDraft.error = err?.message || 'Failed to ignite creation';
       } finally {
         creationsStore.finishIgniteAttempt(myAttemptId);
@@ -1550,6 +1584,7 @@ export default {
       igniteInheritedWorkDir,
       igniteFolderBaseName,
       canBrowseIgniteFolder,
+      canImportIgniteSourceFolder,
       igniteFolderPickerOpen,
       igniteFolderPickerState,
       openIgniteFolderPicker,

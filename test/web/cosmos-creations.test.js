@@ -6528,6 +6528,10 @@ describe('Creation launchers in Classic and Cosmos', () => {
       { id: 'sess-existing', agentId: alpha.id, name: 'Existing Research', workDir: '/workspace/existing-session-dir', runtimeProvider: 'yeaft' },
       alpha.id,
     );
+    chat.agents = [
+      { ...alpha, capabilities: [...alpha.capabilities, 'creation_import_source_folder'] },
+      beta,
+    ];
     const wsCalls = [];
     chat.sendWsMessage = vi.fn((msg) => { wsCalls.push(msg); return true; });
     const submit = vi.spyOn(creations, 'createWorkspaceCreation').mockResolvedValue({
@@ -6594,11 +6598,17 @@ describe('Creation launchers in Classic and Cosmos', () => {
     const arg = submit.mock.calls[0][0];
     expect(arg.rootDir).toBe('/workspace/existing-session-dir');
     expect(arg.sourceDirs).toEqual(['/data/reference-books']);
-    expect(arg.prompt).toContain('sources/reference-books/');
+    expect(typeof arg.promptBuilder).toBe('function');
+    // promptBuilder uses confirmed Agent destRelPath (including deduplicated suffixes)
+    expect(arg.promptBuilder([{ destRelPath: 'sources/reference-books-2' }])).toContain('sources/reference-books-2/');
   });
 
   it('supports working directory and local folder import in Galaxy Ignite Dock', async () => {
     const { default: CosmosGalaxyOverlay } = await import('../../web/components/cosmos/creations/CosmosGalaxyOverlay.js');
+    chat.agents = [
+      { ...alpha, capabilities: [...alpha.capabilities, 'creation_import_source_folder'] },
+      beta,
+    ];
     creations.selectedAgentId = alpha.id;
     const wsCalls = [];
     chat.sendWsMessage = vi.fn((msg) => { wsCalls.push(msg); return true; });

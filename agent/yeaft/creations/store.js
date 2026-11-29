@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS creation_materialization_journal (
   planned_outputs_json TEXT NOT NULL, published_outputs_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS creation_import_keys (
   import_key TEXT PRIMARY KEY, creation_id TEXT NOT NULL UNIQUE REFERENCES creations ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS creation_source_folder_imports (
+  creation_id TEXT NOT NULL REFERENCES creations ON DELETE CASCADE,
+  import_key TEXT NOT NULL, data TEXT NOT NULL,
+  PRIMARY KEY (creation_id, import_key));
 CREATE TABLE IF NOT EXISTS creation_sources (
   creation_id TEXT NOT NULL REFERENCES creations ON DELETE CASCADE, id TEXT NOT NULL, data TEXT NOT NULL,
   PRIMARY KEY (creation_id, id));
@@ -1765,166 +1769,285 @@ export class CreationStore {
       return results;
     });
   }
-  importSourceFolder(id, sourceDir) {
+  importSourceFolder(id, sourceDir, { importKey } = {}) {
+    safeId(id);
+    if (importKey !== undefined) {
+      if (typeof importKey !== 'string' || importKey.length > 128 || !importKey.trim() || importKey.includes('\0')
+        || !importKey.isWellFormed()) fail('INVALID_REQUEST', 'Invalid import key');
+      const existing = this.one('SELECT data FROM creation_source_folder_imports WHERE creation_id=? AND import_key=?', id, importKey);
+      if (existing) return JSON.parse(existing.data);
+    }
+    requirePinnedWorkspace();
     const row = this.#creation(id);
     const creation = data(row);
     const rootDir = creation?.rootDir == null ? null : this.#recordedWorkspace(id, creation);
     if (!rootDir) fail('INVALID_STATE', 'Creation workspace folder is not initialized');
     const resolvedSrc = folderPath(sourceDir);
-    let srcStat;
-    try { srcStat = fs.statSync(resolvedSrc); } catch { fail('NOT_FOUND', 'Source folder does not exist'); }
-    if (!srcStat.isDirectory()) fail('INVALID_REQUEST', 'Source path must be a directory');
-    const srcReal = fs.realpathSync(resolvedSrc);
-    const rootReal = fs.realpathSync(rootDir);
-    const storeReal = fs.existsSync(this.root) ? fs.realpathSync(this.root) : this.root;
-    if (overlaps(srcReal, storeReal)) fail('INVALID_PATH', 'Source folder cannot overlap Creations storage');
-    if (srcReal === rootReal || isWithin(srcReal, rootReal)) {
-      fail('INVALID_REQUEST', 'Source folder cannot be the workspace itself or an ancestor of the workspace');
-    }
-    const sourcesReal = join(rootReal, 'sources');
-    if (srcReal === sourcesReal || isWithin(sourcesReal, srcReal)) {
-      fail('INVALID_REQUEST', 'Source folder is already inside workspace sources');
-    }
 
-    // Phase 1: Scan source folder and enforce depth, file count, and byte limits before writing.
-    const plannedFiles = [];
-    let skippedFiles = 0;
-    let totalBytes = 0;
-    const scanDir = (currentDir, relSegments, depth) => {
-      if (depth > LIMITS.importFolderMaxDepth) {
-        fail('LIMIT_EXCEEDED', `Source folder exceeds maximum nesting depth (${LIMITS.importFolderMaxDepth})`);
-      }
-      const entries = fs.readdirSync(currentDir, { withFileTypes: true })
-        .sort((a, b) => a.name.localeCompare(b.name));
-      for (const entry of entries) {
-        if (entry.isSymbolicLink()) {
-          skippedFiles += 1;
-          continue;
-        }
-        if (entry.isDirectory()) {
-          if (IMPORT_SKIP_DIRS.has(entry.name)) {
-            skippedFiles += 1;
-            continue;
-          }
-          scanDir(join(currentDir, entry.name), [...relSegments, entry.name], depth + 1);
-          continue;
-        }
-        if (!entry.isFile()) {
-          skippedFiles += 1;
-          continue;
-        }
-        if (IMPORT_SKIP_FILES.has(entry.name)) {
-          skippedFiles += 1;
-          continue;
-        }
-        const srcFile = join(currentDir, entry.name);
-        const stat = fs.lstatSync(srcFile);
-        if (stat.isSymbolicLink() || !stat.isFile()) {
-          skippedFiles += 1;
-          continue;
-        }
-        if (stat.size > LIMITS.importFolderMaxFileBytes) {
-          fail('LIMIT_EXCEEDED', `File "${entry.name}" exceeds maximum size (${Math.round(LIMITS.importFolderMaxFileBytes / (1024 * 1024))} MB)`);
-        }
-        if (plannedFiles.length >= LIMITS.importFolderMaxFiles) {
-          fail('LIMIT_EXCEEDED', `Source folder exceeds maximum file count (${LIMITS.importFolderMaxFiles})`);
-        }
-        totalBytes += stat.size;
-        if (totalBytes > LIMITS.importFolderMaxBytes) {
-          fail('LIMIT_EXCEEDED', `Source folder exceeds maximum total size (${Math.round(LIMITS.importFolderMaxBytes / (1024 * 1024))} MB)`);
-        }
-        plannedFiles.push({ srcFile, relSegments: [...relSegments, entry.name], size: stat.size });
-      }
-    };
-    scanDir(srcReal, [], 0);
+    const DIR_FLAGS = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+    const FILE_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0);
 
-    // Phase 2: Ensure <rootDir>/sources/ exists and copy into a unique subfolder.
-    const sourcesDir = this.transaction(() => this.#walkWorkspace(rootDir, join(rootDir, 'sources'), true));
-    const baseName = workspaceName(basename(srcReal), 'imported-folder');
-    let folderName = null;
-    let destDir = null;
-    for (let index = 1; index <= 999; index += 1) {
-      const candidateName = index === 1 ? baseName : `${baseName}-${index}`;
-      const candidatePath = join(sourcesDir, candidateName);
-      if (!contains(sourcesDir, candidatePath) || dirname(candidatePath) !== sourcesDir) {
-        fail('INVALID_PATH', 'Invalid destination folder name');
-      }
-      if (!fs.lstatSync(candidatePath, { throwIfNoEntry: false })) {
-        folderName = candidateName;
-        destDir = candidatePath;
-        break;
-      }
-    }
-    if (!destDir || !folderName) fail('CONFLICT', 'Too many imported folders with the same name');
-
-    let createdDest = false;
-    let copiedFiles = 0;
-    let copiedBytes = 0;
+    // Open and pin the source root directory handle first.
+    let srcRootFd;
     try {
-      fs.mkdirSync(destDir, { mode: 0o700 });
-      createdDest = true;
-      const createdSubdirs = new Set([destDir]);
-      for (const item of plannedFiles) {
-        const destFile = join(destDir, ...item.relSegments);
-        if (!contains(destDir, destFile)) fail('INVALID_PATH', 'Invalid imported file path');
-        const parentDir = dirname(destFile);
-        if (!createdSubdirs.has(parentDir)) {
-          let cur = destDir;
-          for (const seg of item.relSegments.slice(0, -1)) {
-            cur = join(cur, seg);
-            if (!createdSubdirs.has(cur)) {
-              fs.mkdirSync(cur, { mode: 0o700 });
-              createdSubdirs.add(cur);
-            }
-          }
-        }
-        const srcFd = fs.openSync(item.srcFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-        let dstFd = null;
-        try {
-          const liveStat = fs.fstatSync(srcFd);
-          if (!liveStat.isFile()) {
-            skippedFiles += 1;
-            continue;
-          }
-          if (liveStat.size > LIMITS.importFolderMaxFileBytes) {
-            fail('LIMIT_EXCEEDED', 'Imported file grew beyond size limit during copy');
-          }
-          const buf = Buffer.alloc(liveStat.size);
-          let offset = 0;
-          while (offset < buf.length) {
-            const count = fs.readSync(srcFd, buf, offset, buf.length - offset, offset);
-            if (!count) break;
-            offset += count;
-          }
-          const bytes = offset === buf.length ? buf : buf.subarray(0, offset);
-          if (copiedBytes + bytes.length > LIMITS.importFolderMaxBytes) {
-            fail('LIMIT_EXCEEDED', 'Imported folder grew beyond total size limit during copy');
-          }
-          dstFd = fs.openSync(destFile, CREATE_EXCLUSIVE, 0o600);
-          fs.writeFileSync(dstFd, bytes);
-          copiedFiles += 1;
-          copiedBytes += bytes.length;
-        } finally {
-          if (dstFd != null) fs.closeSync(dstFd);
-          fs.closeSync(srcFd);
-        }
-      }
-      this.transaction(() => this.#touch(id));
-      return {
-        creationId: id,
-        sourceDir: srcReal,
-        folderName,
-        destRelPath: `sources/${folderName}`,
-        destPath: destDir,
-        copiedFiles,
-        skippedFiles,
-        totalBytes: copiedBytes,
-      };
+      srcRootFd = fs.openSync(resolvedSrc, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
     } catch (error) {
-      if (createdDest) {
-        try { this.#remove(destDir); } catch { /* best-effort cleanup */ }
-      }
+      if (error.code === 'ENOENT') fail('NOT_FOUND', 'Source folder does not exist');
+      if (error.code === 'ENOTDIR') fail('INVALID_REQUEST', 'Source path must be a directory');
+      if (error.code === 'EACCES' || error.code === 'EPERM') fail('INVALID_PATH', 'Source folder is not readable');
       throw error;
+    }
+
+    const cleanupPinnedTree = (parentFd, dirName, expectedStat) => {
+      const targetPath = `${fdPath(parentFd)}/${dirName}`;
+      const cur = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
+      if (!cur?.isDirectory() || !sameInode(cur, expectedStat)) return;
+      const walkRemove = (dirFd) => {
+        for (const entry of fs.readdirSync(fdPath(dirFd), { withFileTypes: true })) {
+          const childPath = `${fdPath(dirFd)}/${entry.name}`;
+          if (entry.isDirectory() && !entry.isSymbolicLink()) {
+            let childFd;
+            try {
+              childFd = fs.openSync(childPath, DIR_FLAGS);
+              walkRemove(childFd);
+            } finally {
+              if (childFd !== undefined) fs.closeSync(childFd);
+            }
+            fs.rmdirSync(childPath);
+          } else {
+            fs.unlinkSync(childPath);
+          }
+        }
+      };
+      let rootStagingFd;
+      try {
+        rootStagingFd = fs.openSync(targetPath, DIR_FLAGS);
+        const live = fs.fstatSync(rootStagingFd, { bigint: true });
+        if (!sameInode(live, expectedStat)) return;
+        walkRemove(rootStagingFd);
+      } finally {
+        if (rootStagingFd !== undefined) fs.closeSync(rootStagingFd);
+      }
+      fs.rmdirSync(targetPath);
+    };
+
+    try {
+      const srcReal = fs.realpathSync(fdPath(srcRootFd));
+      const rootReal = fs.realpathSync(rootDir);
+      const protectedRoots = [this.yeaftDir, this.creationsRoot, this.root]
+        .filter(Boolean)
+        .map(p => (fs.existsSync(p) ? fs.realpathSync(p) : p));
+      for (const protectedRoot of protectedRoots) {
+        if (overlaps(srcReal, protectedRoot)) {
+          fail('INVALID_PATH', 'Source folder cannot overlap Agent or Creations private storage');
+        }
+      }
+      if (srcReal === rootReal || isWithin(srcReal, rootReal)) {
+        fail('INVALID_REQUEST', 'Source folder cannot be the workspace itself or an ancestor of the workspace');
+      }
+      const sourcesReal = join(rootReal, 'sources');
+      if (srcReal === sourcesReal || isWithin(sourcesReal, srcReal)) {
+        fail('INVALID_REQUEST', 'Source folder is already inside workspace sources');
+      }
+
+      const rootIdentity = creation.boundRootIdentity
+        ?? (creation.workspaceIdentity ? { dev: String(creation.workspaceIdentity.dev), ino: String(creation.workspaceIdentity.ino) } : undefined);
+
+      const result = this.#withExternalDirectory(
+        rootDir,
+        join(rootDir, 'sources'),
+        { rootIdentity, onCreate: () => {} },
+        (sourcesFd, checkSources, sourcesCanonical) => {
+          const baseName = workspaceName(basename(srcReal), 'imported-folder');
+          const stagingName = `.import-staging-${randomUUID()}`;
+          const stagingPath = `${fdPath(sourcesFd)}/${stagingName}`;
+          let stagingStat = null;
+          let stagingCreated = false;
+          let stagingFd;
+          let copiedFiles = 0;
+          let skippedFiles = 0;
+          let totalBytes = 0;
+          let visitedEntries = 0;
+          let visitedDirs = 0;
+
+          const copyDirPinned = (srcDirFd, dstDirFd, depth) => {
+            if (depth > LIMITS.importFolderMaxDepth) {
+              fail('LIMIT_EXCEEDED', `Source folder exceeds maximum nesting depth (${LIMITS.importFolderMaxDepth})`);
+            }
+            visitedDirs += 1;
+            if (visitedDirs > LIMITS.importFolderMaxDirs) {
+              fail('LIMIT_EXCEEDED', `Source folder exceeds maximum directory count (${LIMITS.importFolderMaxDirs})`);
+            }
+            let dir;
+            try {
+              dir = fs.opendirSync(fdPath(srcDirFd));
+            } catch (error) {
+              if (error.code === 'EACCES' || error.code === 'EPERM') fail('INVALID_PATH', 'Source subdirectory is not readable');
+              throw error;
+            }
+            try {
+              let entry;
+              while ((entry = dir.readSync()) !== null) {
+                visitedEntries += 1;
+                if (visitedEntries > LIMITS.importFolderMaxEntries) {
+                  fail('LIMIT_EXCEEDED', `Source folder exceeds maximum entry count (${LIMITS.importFolderMaxEntries})`);
+                }
+                if (entry.isSymbolicLink()) {
+                  skippedFiles += 1;
+                  continue;
+                }
+                if (entry.isDirectory()) {
+                  if (IMPORT_SKIP_DIRS.has(entry.name)) {
+                    skippedFiles += 1;
+                    continue;
+                  }
+                  let childSrcFd;
+                  let childDstFd;
+                  try {
+                    try {
+                      childSrcFd = fs.openSync(`${fdPath(srcDirFd)}/${entry.name}`, DIR_FLAGS);
+                    } catch (error) {
+                      if (error.code === 'ELOOP' || error.code === 'ENOTDIR' || error.code === 'ENOENT') {
+                        skippedFiles += 1;
+                        continue;
+                      }
+                      if (error.code === 'EACCES' || error.code === 'EPERM') {
+                        fail('INVALID_PATH', 'Source subdirectory is not readable');
+                      }
+                      throw error;
+                    }
+                    checkSources();
+                    const childDstPath = `${fdPath(dstDirFd)}/${entry.name}`;
+                    fs.mkdirSync(childDstPath, { mode: 0o700 });
+                    childDstFd = fs.openSync(childDstPath, DIR_FLAGS);
+                    copyDirPinned(childSrcFd, childDstFd, depth + 1);
+                  } finally {
+                    if (childDstFd !== undefined) fs.closeSync(childDstFd);
+                    if (childSrcFd !== undefined) fs.closeSync(childSrcFd);
+                  }
+                  continue;
+                }
+                if (!entry.isFile() || IMPORT_SKIP_FILES.has(entry.name)) {
+                  skippedFiles += 1;
+                  continue;
+                }
+                if (copiedFiles >= LIMITS.importFolderMaxFiles) {
+                  fail('LIMIT_EXCEEDED', `Source folder exceeds maximum file count (${LIMITS.importFolderMaxFiles})`);
+                }
+                let srcFileFd;
+                let dstFileFd;
+                try {
+                  try {
+                    srcFileFd = fs.openSync(`${fdPath(srcDirFd)}/${entry.name}`, FILE_FLAGS);
+                  } catch (error) {
+                    if (error.code === 'ELOOP' || error.code === 'ENOENT' || error.code === 'ENXIO') {
+                      skippedFiles += 1;
+                      continue;
+                    }
+                    if (error.code === 'EACCES' || error.code === 'EPERM') {
+                      fail('INVALID_PATH', `File "${entry.name}" is not readable`);
+                    }
+                    throw error;
+                  }
+                  const liveStat = fs.fstatSync(srcFileFd);
+                  if (!liveStat.isFile()) {
+                    skippedFiles += 1;
+                    continue;
+                  }
+                  if (liveStat.size > LIMITS.importFolderMaxFileBytes) {
+                    fail('LIMIT_EXCEEDED', `File "${entry.name}" exceeds maximum size (${Math.round(LIMITS.importFolderMaxFileBytes / (1024 * 1024))} MB)`);
+                  }
+                  if (totalBytes + liveStat.size > LIMITS.importFolderMaxBytes) {
+                    fail('LIMIT_EXCEEDED', `Source folder exceeds maximum total size (${Math.round(LIMITS.importFolderMaxBytes / (1024 * 1024))} MB)`);
+                  }
+                  const buf = Buffer.alloc(liveStat.size);
+                  let offset = 0;
+                  while (offset < buf.length) {
+                    const count = fs.readSync(srcFileFd, buf, offset, buf.length - offset, offset);
+                    if (!count) break;
+                    offset += count;
+                  }
+                  const bytes = offset === buf.length ? buf : buf.subarray(0, offset);
+                  if (totalBytes + bytes.length > LIMITS.importFolderMaxBytes) {
+                    fail('LIMIT_EXCEEDED', `Source folder exceeds maximum total size (${Math.round(LIMITS.importFolderMaxBytes / (1024 * 1024))} MB)`);
+                  }
+                  checkSources();
+                  dstFileFd = fs.openSync(`${fdPath(dstDirFd)}/${entry.name}`, CREATE_EXCLUSIVE, 0o600);
+                  fs.writeFileSync(dstFileFd, bytes);
+                  copiedFiles += 1;
+                  totalBytes += bytes.length;
+                } finally {
+                  if (dstFileFd !== undefined) fs.closeSync(dstFileFd);
+                  if (srcFileFd !== undefined) fs.closeSync(srcFileFd);
+                }
+              }
+            } finally {
+              dir.closeSync();
+            }
+          };
+
+          try {
+            checkSources();
+            fs.mkdirSync(stagingPath, { mode: 0o700 });
+            stagingFd = fs.openSync(stagingPath, DIR_FLAGS);
+            stagingStat = fs.fstatSync(stagingFd, { bigint: true });
+            stagingCreated = true;
+
+            copyDirPinned(srcRootFd, stagingFd, 0);
+            fs.closeSync(stagingFd);
+            stagingFd = undefined;
+
+            // Atomically publish completed staging folder under a unique name in sources/.
+            checkSources();
+            let folderName = null;
+            for (let index = 1; index <= 999; index += 1) {
+              const candidateName = index === 1 ? baseName : `${baseName}-${index}`;
+              const candidateFdPath = `${fdPath(sourcesFd)}/${candidateName}`;
+              if (fs.lstatSync(candidateFdPath, { throwIfNoEntry: false })) continue;
+              try {
+                fs.renameSync(stagingPath, candidateFdPath);
+                folderName = candidateName;
+                stagingCreated = false;
+                break;
+              } catch (error) {
+                if (['EEXIST', 'ENOTEMPTY', 'ENOTDIR', 'EISDIR'].includes(error.code)) continue;
+                throw error;
+              }
+            }
+            if (!folderName) fail('CONFLICT', 'Too many imported folders with the same name');
+            fs.fsyncSync(sourcesFd);
+            return {
+              creationId: id,
+              sourceDir: srcReal,
+              folderName,
+              destRelPath: `sources/${folderName}`,
+              destPath: join(sourcesCanonical, folderName),
+              copiedFiles,
+              skippedFiles,
+              totalBytes,
+            };
+          } catch (error) {
+            if (stagingFd !== undefined) {
+              try { fs.closeSync(stagingFd); } catch { /* ignore */ }
+              stagingFd = undefined;
+            }
+            if (stagingCreated && stagingStat) {
+              try { cleanupPinnedTree(sourcesFd, stagingName, stagingStat); } catch { /* best-effort cleanup */ }
+            }
+            throw error;
+          }
+        },
+      );
+
+      this.transaction(() => {
+        if (importKey !== undefined) {
+          this.run('INSERT OR IGNORE INTO creation_source_folder_imports VALUES (?,?,?)', id, importKey, json(result));
+        }
+        this.#touch(id);
+      });
+      return result;
+    } finally {
+      fs.closeSync(srcRootFd);
     }
   }
   getSource(id, sourceId) {

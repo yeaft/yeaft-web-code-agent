@@ -144,7 +144,7 @@ export function createCreationService({ yeaftDir, storageRoot, namespaceKey, nam
       return { sources, creation: store.getCreation(id) };
     },
     import_source_folder: (id, p) => {
-      const imported = store.importSourceFolder(id, p.sourceDir);
+      const imported = store.importSourceFolder(id, p.sourceDir, { importKey: p.importKey });
       summaryChanged(id);
       return { imported, creation: store.getCreation(id) };
     },

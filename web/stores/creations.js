@@ -230,9 +230,23 @@ function defaultIgniteResume() {
   return {
     agentId: '', attemptKey: '', projectId: '', creationId: '', sessionId: '',
     projectSelection: '', newProjectName: '', sessionMode: 'new', existingSessionId: '',
-    baselineProjectIds: [], baselineSessionIds: [], importedSourceDirs: [],
+    baselineProjectIds: [], baselineSessionIds: [], importedSourceDirs: [], importedFolders: [],
     projectAttempted: false, sessionAttempted: false,
   };
+}
+
+function stableSourceDirKey(attemptKey, sourceDir) {
+  if (!attemptKey) return undefined;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  const str = String(sourceDir || '');
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+  const base = String(attemptKey).slice(0, 96);
+  return `${base}:dir:${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
 }
 
 function defaultIgniteDraft() {
@@ -905,9 +919,11 @@ export const useCreationsStore = defineStore('creations', {
       existingSessionId = null,
       rootDir = '',
       prompt = '',
+      promptBuilder = null,
       rawFiles = [],
       sourceDirs = [],
       importedSourceDirs = [],
+      importedFolders: initialImportedFolders = [],
       celestial = null,
       resumeProjectId = null,
       resumeCreationId = null,
@@ -937,8 +953,17 @@ export const useCreationsStore = defineStore('creations', {
           .map((d) => String(d || '').trim())
           .filter(Boolean),
       ));
-      const completedSourceDirs = Array.isArray(importedSourceDirs) ? [...importedSourceDirs] : [];
-      const importedFolders = [];
+      const completedFolderMap = new Map();
+      if (Array.isArray(initialImportedFolders)) {
+        for (const rec of initialImportedFolders) {
+          if (rec?.sourceDir) completedFolderMap.set(rec.sourceDir, rec);
+        }
+      }
+      const completedSourceDirs = Array.from(new Set([
+        ...(Array.isArray(importedSourceDirs) ? importedSourceDirs : []),
+        ...completedFolderMap.keys(),
+      ]));
+      const confirmedImportedFolders = () => Array.from(completedFolderMap.values());
       const trimmedResumeId = String(resumeCreationId || '').trim();
       let created = null;
       let createRes = null;
@@ -980,6 +1005,7 @@ export const useCreationsStore = defineStore('creations', {
           baselineProjectIds: capturedBaselineProjects,
           baselineSessionIds: capturedBaselineSessions,
           importedSourceDirs: [...completedSourceDirs],
+          importedFolders: confirmedImportedFolders(),
         });
       };
 
@@ -1113,17 +1139,41 @@ export const useCreationsStore = defineStore('creations', {
 
         checkpointResume();
 
+        // Validate existing Session and workspace root compatibility BEFORE copying folders or linking.
+        if (sessionMode === 'existing') {
+          const liveExistingSession = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
+          const hasKnownSession = Boolean(
+            liveExistingSession || chatStore?.hasKnownYeaftSession?.(existingSessionId, targetId),
+          );
+          if (!existingSessionId || !hasKnownSession) {
+            throw new Error('Selected session does not exist on this Agent');
+          }
+          const liveWorkDir = String(liveExistingSession?.workDir || '').trim();
+          if (liveWorkDir && created?.rootDir
+            && normalizeWorkspacePath(liveWorkDir) !== normalizeWorkspacePath(created.rootDir)) {
+            throw new Error('Selected Session working directory does not match the committed Creation workspace');
+          }
+        }
+
         // Step 2.5: Copy any selected local reference folders into <rootDir>/sources/<folderName>/
         if (normalizedSourceDirs.length > 0 && created?.id) {
           for (const sourceDir of normalizedSourceDirs) {
             if (completedSourceDirs.includes(sourceDir)) continue;
-            const impRes = await this.importSourceFolder(targetId, created.id, sourceDir);
+            const dirImportKey = stableSourceDirKey(attemptKey, sourceDir);
+            const impRes = await this.importSourceFolder(targetId, created.id, sourceDir, { importKey: dirImportKey });
             ensureSameStore();
-            completedSourceDirs.push(sourceDir);
-            if (impRes?.imported) importedFolders.push(impRes.imported);
+            if (!completedSourceDirs.includes(sourceDir)) completedSourceDirs.push(sourceDir);
+            if (impRes?.imported) {
+              completedFolderMap.set(sourceDir, { ...impRes.imported, sourceDir });
+            }
             checkpointResume();
           }
         }
+
+        const resolvedImportedFolders = confirmedImportedFolders();
+        const finalPrompt = typeof promptBuilder === 'function'
+          ? String(promptBuilder(resolvedImportedFolders) || '')
+          : String(prompt || '');
 
         // Step 3: Resolve or create the linked Yeaft Session with strict ack validation.
         if (!Array.isArray(baselineSessionIds) || (!sessionAttempted && !baselineSessionIds.length)) {
@@ -1237,11 +1287,12 @@ export const useCreationsStore = defineStore('creations', {
           projectId: appliedProjectId,
           ...(projectWarning ? { projectWarning, requestedProjectId: targetProjectId } : {}),
           ...(unconfirmedFiles.length ? { unconfirmedFiles } : {}),
-          ...(importedFolders.length ? { importedFolders } : {}),
+          ...(resolvedImportedFolders.length ? { importedFolders: resolvedImportedFolders } : {}),
+          ...(completedSourceDirs.length ? { importedSourceDirs: [...completedSourceDirs] } : {}),
           rootDir: updated?.rootDir || created.rootDir || trimmedRootDir || '',
-          prompt,
+          prompt: finalPrompt,
           _submittedSnapshot: {
-            files: uploadedFilesThisCall, title: trimmedTitle, prompt: String(prompt || ''), kind, category: category || '', celestial: celestial || null,
+            files: uploadedFilesThisCall, title: trimmedTitle, prompt: finalPrompt, rawPrompt: String(prompt || ''), kind, category: category || '', celestial: celestial || null,
           },
         };
       } catch (err) {
@@ -1250,6 +1301,7 @@ export const useCreationsStore = defineStore('creations', {
         wrapped.partialCreation = created || (trimmedResumeId ? { id: trimmedResumeId } : null);
         wrapped.partialSessionId = targetSessionId;
         wrapped.partialImportedSourceDirs = [...completedSourceDirs];
+        wrapped.partialImportedFolders = confirmedImportedFolders();
         wrapped.workspaceCreateOutcome = workspaceCreateOutcome;
         wrapped.createAttempted = workspaceCreateOutcome === 'ambiguous' || workspaceCreateOutcome === 'committed';
         wrapped.projectAttempted = didAttemptProject;
@@ -1585,7 +1637,13 @@ export const useCreationsStore = defineStore('creations', {
     async selectGalaxyAgent(agentId, { force = false } = {}) {
       this.openActivationSeq += 1;
       const nextId = String(agentId || '').trim();
-      if (this.selectedAgentId !== nextId) this.cancelPendingWorkspaceOpen();
+      if (this.selectedAgentId !== nextId) {
+        this.cancelPendingWorkspaceOpen();
+        if (this.igniteDraft) {
+          this.igniteDraft.rootDir = '';
+          this.igniteDraft.pendingSourceDirs = [];
+        }
+      }
       this.selectedAgentId = nextId;
 
       if (this.inspectorTarget && this.inspectorTarget.agentId !== nextId) {
@@ -1636,9 +1694,13 @@ export const useCreationsStore = defineStore('creations', {
       }
     },
 
-    async importSourceFolder(agentId, creationId, sourceDir) {
+    async importSourceFolder(agentId, creationId, sourceDir, { importKey } = {}) {
       const targetId = String(agentId || this.selectedAgentId || '').trim();
-      const res = await this.request(targetId, 'import_source_folder', { creationId, sourceDir });
+      const res = await this.request(targetId, 'import_source_folder', {
+        creationId,
+        sourceDir,
+        ...(importKey ? { importKey } : {}),
+      });
       if (res?.creation) this._upsertSummary(targetId, res.creation);
       return res;
     },

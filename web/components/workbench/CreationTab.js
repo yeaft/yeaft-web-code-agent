@@ -442,7 +442,7 @@ export default {
                   type="button"
                   class="ctx-menu-item"
                   role="menuitem"
-                  :disabled="importingFolder || !activeCreation?.id"
+                  :disabled="importingFolder || !canImportSourceFolder"
                   @click="openSourceFolderPicker"
                 >
                   {{ importingFolder
@@ -898,7 +898,7 @@ export default {
       let text = (translated && translated !== key) ? translated : (fallback || key);
       if (params && typeof params === 'object') {
         for (const [k, v] of Object.entries(params)) {
-          text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v ?? ''));
+          text = text.replaceAll(`{${k}}`, String(v ?? ''));
         }
       }
       return text;
@@ -928,6 +928,12 @@ export default {
     const importingFolder = Vue.ref(false);
     const uploadTargetSubdir = Vue.ref('images');
 
+    const canImportSourceFolder = Vue.computed(() => {
+      if (!activeCreation.value?.id || !props.agentId) return false;
+      const agent = (Array.isArray(chatStore.agents) ? chatStore.agents : []).find((a) => a && a.id === props.agentId);
+      return Boolean(agent?.online && Array.isArray(agent.capabilities) && agent.capabilities.includes('creation_import_source_folder'));
+    });
+
     // Import local folder to <rootDir>/sources/ picker state
     const sourceFolderPickerOpen = Vue.ref(false);
     const sourceFolderPickerPath = Vue.ref('');
@@ -940,9 +946,11 @@ export default {
     let sourceFolderPickerTimer = null;
     let sourceFolderPickerRequestId = null;
     let sourceFolderPickerRequestSeq = 0;
+    let sourceFolderPickerCtx = null;
 
     const canConfirmSourceFolderPicker = () => Boolean(
       sourceFolderPickerOpen.value
+      && sourceFolderPickerCtx
       && sourceFolderPickerPath.value
       && sourceFolderPickerLoaded.value
       && !sourceFolderPickerLoading.value
@@ -968,6 +976,7 @@ export default {
 
     const closeSourceFolderPicker = () => {
       sourceFolderPickerOpen.value = false;
+      sourceFolderPickerCtx = null;
       invalidateSourceFolderPickerRequest();
     };
 
@@ -980,7 +989,7 @@ export default {
     };
 
     const requestSourceFolderPickerDir = (dirPath, retry = false) => {
-      const agentId = props.agentId;
+      const agentId = sourceFolderPickerCtx?.agentId || props.agentId;
       invalidateSourceFolderPickerRequest();
       if (!agentId || typeof liveStore?.sendWsMessage !== 'function') {
         failSourceFolderPicker('unavailable');
@@ -1029,7 +1038,12 @@ export default {
 
     const openSourceFolderPicker = () => {
       addMenuOpen.value = false;
-      if (importingFolder.value || !activeCreation.value?.id) return;
+      if (importingFolder.value || !canImportSourceFolder.value || !activeCreation.value?.id) return;
+      sourceFolderPickerCtx = {
+        opCtx: captureOp(activeRootDir.value),
+        agentId: props.agentId,
+        creationId: activeCreation.value.id,
+      };
       sourceFolderPickerOpen.value = true;
       const agentRecord = (Array.isArray(chatStore.agents) ? chatStore.agents : []).find((a) => a.id === props.agentId);
       const initialDir = agentRecord?.workDir || props.workDir || '';
@@ -1043,11 +1057,12 @@ export default {
     const handleSourceFolderPickerMessage = (event) => {
       const msg = event?.detail;
       if (!msg || msg.type !== 'directory_listing' || msg.conversationId !== '_workdir_picker') return;
+      const expectedAgentId = sourceFolderPickerCtx?.agentId || props.agentId;
       if (
         !sourceFolderPickerOpen.value
         || !sourceFolderPickerRequestId
         || msg.requestId !== sourceFolderPickerRequestId
-        || (msg.agentId != null && msg.agentId !== props.agentId)
+        || (msg.agentId != null && msg.agentId !== expectedAgentId)
       ) return;
       if (msg.error || !Array.isArray(msg.entries) || typeof msg.dirPath !== 'string') {
         failSourceFolderPicker('loadFailed', typeof msg.error === 'string' ? msg.error : '');
@@ -1066,18 +1081,24 @@ export default {
     };
 
     const confirmSourceFolderPicker = async () => {
-      if (!canConfirmSourceFolderPicker() || !activeCreation.value?.id || importingFolder.value) return;
+      const ctx = sourceFolderPickerCtx;
+      if (!canConfirmSourceFolderPicker() || !ctx || importingFolder.value) return;
+      if (disposed || isDeactivated || !isOpCurrent(ctx.opCtx) || activeCreation.value?.id !== ctx.creationId) {
+        closeSourceFolderPicker();
+        return;
+      }
       const picked = sourceFolderPickerPath.value;
-      const creationId = activeCreation.value.id;
       closeSourceFolderPicker();
       importingFolder.value = true;
       try {
-        const res = await creationsStore.importSourceFolder(props.agentId, creationId, picked);
+        const res = await creationsStore.importSourceFolder(ctx.agentId, ctx.creationId, picked);
+        if (disposed || isDeactivated || !isOpCurrent(ctx.opCtx) || activeCreation.value?.id !== ctx.creationId) return;
         const dest = res?.imported?.destRelPath || 'sources/';
         const count = res?.imported?.copiedFiles ?? 0;
         showFeedback(true, tr('creation.workbench.importedFolder', 'Imported to {dest} ({count} files)', { dest, count }));
         await refreshWorkspace();
       } catch (err) {
+        if (disposed || isDeactivated || !isOpCurrent(ctx.opCtx) || activeCreation.value?.id !== ctx.creationId) return;
         showFeedback(false, err?.message || tr('creation.workbench.importFolderFailed', 'Failed to import folder'));
       } finally {
         importingFolder.value = false;
@@ -2571,6 +2592,7 @@ export default {
     };
 
     const activateTarget = async (target = {}) => {
+      closeSourceFolderPicker();
       if (isDeactivated || (target.workspaceGeneration != null && target.workspaceGeneration !== props.workspaceGeneration)) {
         return { accepted: false };
       }
@@ -2849,6 +2871,7 @@ export default {
     });
 
     Vue.onDeactivated(() => {
+      closeSourceFolderPicker();
       isDeactivated = true;
       if (pendingActivation) cancelTargetActivation();
       else activationEpoch += 1;
@@ -2928,6 +2951,7 @@ export default {
       scanning,
       uploading,
       importingFolder,
+      canImportSourceFolder,
       sourceFolderPickerOpen,
       sourceFolderPickerState,
       openSourceFolderPicker,

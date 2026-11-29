@@ -2675,23 +2675,33 @@ describe('Creation categories and document review workflow', () => {
     } finally { await bridge.close(); }
   });
 
-  it('safely copies a local reference folder into workspace sources/ and rejects invalid or oversized imports', async () => {
-    const service = createCreationService({ yeaftDir: dir });
+  it('safely copies a local reference folder into workspace sources/, enforces idempotency/limits, and rolls back cleanly', async () => {
+    const yeaftRoot = join(dir, 'yeaft-private');
+    const externalWorkspace = join(dir, 'external-workspace');
+    const externalRoot = join(dir, 'study-materials');
+    mkdirSync(yeaftRoot, { recursive: true });
+    mkdirSync(externalWorkspace, { recursive: true });
+    mkdirSync(join(externalRoot, 'chapters'), { recursive: true });
+    mkdirSync(join(externalRoot, '.git'), { recursive: true });
+    mkdirSync(join(externalRoot, 'node_modules', 'pkg'), { recursive: true });
+    writeFileSync(join(externalRoot, 'overview.md'), '# Overview\nCore notes');
+    writeFileSync(join(externalRoot, 'chapters', 'ch1.md'), '# Chapter 1');
+    writeFileSync(join(externalRoot, '.git', 'HEAD'), 'ref: refs/heads/main');
+    writeFileSync(join(externalRoot, 'node_modules', 'pkg', 'index.js'), 'export default 1;');
+    writeFileSync(join(externalRoot, '.DS_Store'), 'junk');
+    symlinkSync(join(externalRoot, 'overview.md'), join(externalRoot, 'linked.md'));
+
+    const service = createCreationService({ yeaftDir: yeaftRoot });
     try {
-      const { creation } = service.request({ op: 'create_creation', payload: { title: 'Study Workspace', initializeFolder: true, autoPlan: false } });
+      const { creation } = service.request({
+        op: 'create_creation',
+        payload: { title: 'Study Workspace', rootDir: externalWorkspace, initializeFolder: true, autoPlan: false },
+      });
 
-      const externalRoot = join(dir, 'study-materials');
-      mkdirSync(join(externalRoot, 'chapters'), { recursive: true });
-      mkdirSync(join(externalRoot, '.git'), { recursive: true });
-      mkdirSync(join(externalRoot, 'node_modules', 'pkg'), { recursive: true });
-      writeFileSync(join(externalRoot, 'overview.md'), '# Overview\nCore notes');
-      writeFileSync(join(externalRoot, 'chapters', 'ch1.md'), '# Chapter 1');
-      writeFileSync(join(externalRoot, '.git', 'HEAD'), 'ref: refs/heads/main');
-      writeFileSync(join(externalRoot, 'node_modules', 'pkg', 'index.js'), 'export default 1;');
-      writeFileSync(join(externalRoot, '.DS_Store'), 'junk');
-      symlinkSync(join(externalRoot, 'overview.md'), join(externalRoot, 'linked.md'));
-
-      const res1 = service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: externalRoot } });
+      const res1 = service.request({
+        op: 'import_source_folder',
+        payload: { creationId: creation.id, sourceDir: externalRoot, importKey: 'attempt-1:dir:a' },
+      });
       expect(res1.imported).toMatchObject({
         folderName: 'study-materials',
         destRelPath: 'sources/study-materials',
@@ -2707,21 +2717,43 @@ describe('Creation categories and document review workflow', () => {
       // Original folder remains intact
       expect(readFileSync(join(externalRoot, 'overview.md'), 'utf8')).toBe('# Overview\nCore notes');
 
-      // Second import of same folder name auto-deduplicates to study-materials-2
-      const res2 = service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: externalRoot } });
+      // Replaying with the same importKey returns the cached result without duplicating
+      const replay = service.request({
+        op: 'import_source_folder',
+        payload: { creationId: creation.id, sourceDir: externalRoot, importKey: 'attempt-1:dir:a' },
+      });
+      expect(replay.imported).toEqual(res1.imported);
+      expect(existsSync(join(creation.rootDir, 'sources', 'study-materials-2'))).toBe(false);
+
+      // Second import with a different importKey auto-deduplicates to study-materials-2
+      const res2 = service.request({
+        op: 'import_source_folder',
+        payload: { creationId: creation.id, sourceDir: externalRoot, importKey: 'attempt-2:dir:a' },
+      });
       expect(res2.imported).toMatchObject({
         folderName: 'study-materials-2',
         destRelPath: 'sources/study-materials-2',
         copiedFiles: 2,
       });
 
-      // Reject self, ancestor, already-inside-sources, non-existent, and file paths
+      // Oversized folder (> 500 files) fails with LIMIT_EXCEEDED and leaves zero partial staging artifacts in external workspace
+      const tooManyDir = join(dir, 'too-many-files');
+      mkdirSync(tooManyDir, { recursive: true });
+      for (let i = 0; i <= 500; i += 1) writeFileSync(join(tooManyDir, `f-${i}.txt`), 'x');
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: tooManyDir } }))
+        .toThrow(/exceeds maximum file count/i);
+      const sourcesEntries = readdirSync(join(creation.rootDir, 'sources'));
+      expect(sourcesEntries.filter((n) => n.startsWith('.import-staging-') || n.startsWith('too-many-files'))).toEqual([]);
+
+      // Reject private Agent storage, self, ancestor, already-inside-sources, non-existent, and file paths
+      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: yeaftRoot } }))
+        .toThrow(/private storage/i);
       expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: creation.rootDir } }))
-        .toThrow(/cannot be the workspace itself|ancestor|overlap Creations storage/i);
+        .toThrow(/cannot be the workspace itself|ancestor/i);
       expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: dirname(creation.rootDir) } }))
-        .toThrow(/overlap Creations storage|ancestor/i);
+        .toThrow(/ancestor|private storage/i);
       expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: join(creation.rootDir, 'sources', 'study-materials') } }))
-        .toThrow(/already inside workspace sources|overlap Creations storage/i);
+        .toThrow(/already inside workspace sources/i);
       expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: join(dir, 'does-not-exist') } }))
         .toThrow(/does not exist/i);
       expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: join(externalRoot, 'overview.md') } }))

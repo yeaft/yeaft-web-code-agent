@@ -118,6 +118,12 @@ export const STUDY_ASSISTANT_ACTIONS = Object.freeze([
  * }} [params]
  * @returns {string}
  */
+function formatSourceFolderRef(entry) {
+  const clean = String(entry || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  return clean.startsWith('sources/') ? `${clean}/` : `sources/${clean}/`;
+}
+
 export function buildStudyCreationPrompt({
   title = '',
   userPrompt = '',
@@ -138,7 +144,7 @@ export function buildStudyCreationPrompt({
     ? fileNames.map((n) => String(n || '').trim()).filter(Boolean)
     : [];
   const folders = Array.isArray(sourceFolders)
-    ? sourceFolders.map((n) => String(n || '').trim()).filter(Boolean)
+    ? sourceFolders.map(formatSourceFolderRef).filter(Boolean)
     : [];
   const hasAnyOption = opts.deepResearch || opts.framework || opts.examples || opts.qa;
   if (!hasAnyOption) return appendImportedSourcesToPrompt(trimmedPrompt, { sourceFolders: folders, locale });
@@ -155,7 +161,7 @@ export function buildStudyCreationPrompt({
     if (files.length > 0 || folders.length > 0) {
       const parts = [];
       if (files.length > 0) parts.push(`已上传文件：${files.join('、')}`);
-      if (folders.length > 0) parts.push(`已导入资料目录：${folders.map((f) => `sources/${f}/`).join('、')}`);
+      if (folders.length > 0) parts.push(`已导入资料目录：${folders.join('、')}`);
       lines.push('');
       lines.push(`【参考素材（位于工作区 sources/）】请先完整阅读并提炼工作区 sources/ 中的参考资料（${parts.join('；')}），将其中核心概念、数据与脉络融入学习资料，并标明关键来源。`);
     }
@@ -186,7 +192,7 @@ export function buildStudyCreationPrompt({
   if (files.length > 0 || folders.length > 0) {
     const parts = [];
     if (files.length > 0) parts.push(`uploaded files: ${files.join(', ')}`);
-    if (folders.length > 0) parts.push(`imported folders: ${folders.map((f) => `sources/${f}/`).join(', ')}`);
+    if (folders.length > 0) parts.push(`imported folders: ${folders.join(', ')}`);
     lines.push('');
     lines.push(`Reference Materials (in workspace sources/): First read and synthesize the reference materials under sources/ (${parts.join('; ')}), weaving their key concepts and context into the study guide.`);
   }
@@ -218,11 +224,11 @@ export function buildStudyCreationPrompt({
 export function appendImportedSourcesToPrompt(userPrompt = '', { sourceFolders = [], locale = 'zh-CN' } = {}) {
   const trimmed = String(userPrompt || '').trim();
   const folders = Array.isArray(sourceFolders)
-    ? sourceFolders.map((n) => String(n || '').trim()).filter(Boolean)
+    ? sourceFolders.map(formatSourceFolderRef).filter(Boolean)
     : [];
   if (!trimmed || folders.length === 0) return trimmed;
   const isZh = String(locale || '').toLowerCase().startsWith('zh');
-  const list = folders.map((f) => `sources/${f}/`).join(isZh ? '、' : ', ');
+  const list = folders.join(isZh ? '、' : ', ');
   return isZh
     ? `${trimmed}\n\n【参考资料（位于工作区 sources/）】已导入本机资料目录：${list}，请先查阅并结合这些资料开展创作。`
     : `${trimmed}\n\nReference Materials (in workspace sources/): Imported local folders (${list}). Please review and incorporate them.`;

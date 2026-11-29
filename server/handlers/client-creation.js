@@ -123,6 +123,10 @@ export function createCreationRelay({
         await reject('unsupported_capability', 'Agent does not support Creations');
         return true;
       }
+      if (op === 'import_source_folder' && !agent.capabilities?.includes('creation_import_source_folder')) {
+        await reject('unsupported_capability', 'Agent does not support importing local source folders');
+        return true;
+      }
       if (pending.size >= MAX_PENDING || (counts.get(client) || 0) >= MAX_PENDING_PER_CLIENT) {
         await reject('busy', 'Too many pending Creation requests');
         return true;

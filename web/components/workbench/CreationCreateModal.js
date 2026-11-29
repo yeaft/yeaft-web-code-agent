@@ -281,7 +281,7 @@ export default {
                   <button
                     type="button"
                     class="creation-import-folder-btn"
-                    :disabled="submitting || workspaceLockedForRetry || !canBrowseFolder"
+                    :disabled="submitting || !canImportSourceFolder"
                     @click="openFolderPicker('sourceDir')"
                   >
                     <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
@@ -313,8 +313,8 @@ export default {
                     <button
                       type="button"
                       class="creation-file-remove"
-                      :disabled="submitting || workspaceLockedForRetry"
-                      :aria-label="tr('common.remove', 'Remove')"
+                      :disabled="submitting || isSourceDirLocked(dir)"
+                      :aria-label="tr('common.remove', 'Remove') + ' ' + dir"
                       @click="removeSourceDir(idx)"
                     >
                       <NavigationIcon name="close" :size="14" />
@@ -327,7 +327,7 @@ export default {
                       type="button"
                       class="creation-file-remove"
                       :disabled="submitting || workspaceLockedForRetry"
-                      :aria-label="tr('common.remove', 'Remove')"
+                      :aria-label="tr('common.remove', 'Remove') + ' ' + file.name"
                       @click="removeFile(idx)"
                     >
                       <NavigationIcon name="close" :size="14" />
@@ -520,7 +520,7 @@ export default {
       let text = (translated && translated !== key) ? translated : (fallback || key);
       if (params && typeof params === 'object') {
         for (const [k, v] of Object.entries(params)) {
-          text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v ?? ''));
+          text = text.replaceAll(`{${k}}`, String(v ?? ''));
         }
       }
       return text;
@@ -585,12 +585,14 @@ export default {
       const mapped = rawAgents.map(ag => {
         const caps = Array.isArray(ag.capabilities) ? ag.capabilities : [];
         const hasCreationCap = caps.includes('creations');
+        const hasImportFolderCap = caps.includes('creation_import_source_folder');
         const online = Boolean(ag.online);
         return {
           id: ag.id,
           label: (ag.name && String(ag.name).trim()) || shortAgentLabel(ag.id),
           online,
           hasCreationCap,
+          hasImportFolderCap,
           eligible: online && hasCreationCap,
         };
       });
@@ -685,6 +687,14 @@ export default {
       Boolean(form.agentId && selectedAgentOption.value?.online && typeof chatStore?.sendWsMessage === 'function')
     ));
 
+    const canImportSourceFolder = Vue.computed(() => (
+      Boolean(canBrowseFolder.value && selectedAgentOption.value?.hasImportFolderCap)
+    ));
+
+    const isSourceDirLocked = (dir) => Boolean(
+      resumeState.value?.importedSourceDirs?.includes(dir)
+    );
+
     const canConfirmFolderPicker = () => Boolean(
       folderPickerOpen.value
       && folderPickerPath.value
@@ -778,8 +788,9 @@ export default {
     };
 
     const openFolderPicker = (purpose = 'rootDir') => {
-      if (!canBrowseFolder.value || submitting.value || workspaceLockedForRetry.value) return;
-      if (purpose === 'rootDir' && inheritedSessionWorkDir.value) return;
+      if (!canBrowseFolder.value || submitting.value) return;
+      if (purpose === 'rootDir' && (workspaceLockedForRetry.value || inheritedSessionWorkDir.value)) return;
+      if (purpose === 'sourceDir' && !canImportSourceFolder.value) return;
       folderPickerPurpose.value = purpose === 'sourceDir' ? 'sourceDir' : 'rootDir';
       folderPickerOpen.value = true;
       const agentRecord = (Array.isArray(chatStore.agents) ? chatStore.agents : []).find((a) => a.id === form.agentId);
@@ -807,7 +818,8 @@ export default {
     };
 
     const removeSourceDir = (index) => {
-      if (submitting.value || workspaceLockedForRetry.value) return;
+      const dir = form.sourceDirs[index];
+      if (submitting.value || isSourceDirLocked(dir)) return;
       form.sourceDirs.splice(index, 1);
     };
 
@@ -1080,9 +1092,11 @@ export default {
       window.removeEventListener('workbench-message', handleFolderPickerMessage);
     });
 
-    const buildEffectivePrompt = () => {
+    const buildEffectivePrompt = (confirmedFolders = null) => {
       const trimmed = form.prompt.trim();
-      const sourceFolders = form.sourceDirs.map(folderBaseName);
+      const sourceFolders = Array.isArray(confirmedFolders) && confirmedFolders.length > 0
+        ? confirmedFolders.map((f) => f?.destRelPath || f?.folderName).filter(Boolean)
+        : form.sourceDirs.map(folderBaseName);
       if (form.category !== 'study') {
         return appendImportedSourcesToPrompt(trimmed, { sourceFolders, locale: getLocale() });
       }
@@ -1154,13 +1168,14 @@ export default {
           baselineProjectIds: [],
           baselineSessionIds: [],
           importedSourceDirs: [],
+          importedFolders: [],
         };
       }
       const state = resumeState.value;
       submitting.value = true;
       errorMessage.value = '';
       try {
-        const effectivePrompt = buildEffectivePrompt();
+        const effectivePrompt = buildEffectivePrompt(state.importedFolders.length ? state.importedFolders : null);
         const result = await creationsStore.createWorkspaceCreation({
           agentId: state.agentId,
           title: form.title.trim(),
@@ -1172,9 +1187,11 @@ export default {
           existingSessionId: form.sessionMode === 'existing' ? form.existingSessionId : '',
           rootDir: effectiveRootDir.value,
           prompt: effectivePrompt,
+          promptBuilder: (confirmedFolders) => buildEffectivePrompt(confirmedFolders),
           rawFiles: form.files.slice(),
           sourceDirs: form.sourceDirs.slice(),
           importedSourceDirs: state.importedSourceDirs,
+          importedFolders: state.importedFolders,
           celestial: props.celestial || null,
           attemptKey: state.attemptKey,
           resumeProjectId: state.projectId || undefined,
@@ -1187,6 +1204,8 @@ export default {
           baselineSessionIds: state.baselineSessionIds,
         });
         if (resumeState.value !== state) return;
+        if (Array.isArray(result?.importedSourceDirs)) state.importedSourceDirs = result.importedSourceDirs;
+        if (Array.isArray(result?.importedFolders)) state.importedFolders = result.importedFolders;
         const warning = result?.projectAssignError || result?.projectWarning;
         if (warning) {
           state.projectId = result.requestedProjectId || result.partialProjectId || result.projectId || state.projectId || form.projectId;
@@ -1225,6 +1244,7 @@ export default {
         state.baselineProjectIds = err?.baselineProjectIds ?? state.baselineProjectIds;
         state.baselineSessionIds = err?.baselineSessionIds ?? state.baselineSessionIds;
         state.importedSourceDirs = err?.partialImportedSourceDirs ?? state.importedSourceDirs;
+        state.importedFolders = err?.partialImportedFolders ?? state.importedFolders;
         errorMessage.value = err?.message || tr('creation.create.failed', 'Failed to create Creation');
         if (shouldExpandSettingsOnSubmitError(state, err)) {
           settingsExpanded.value = true;
@@ -1265,6 +1285,8 @@ export default {
       existingSessionSelectOptions,
       studyOptionDefs,
       canBrowseFolder,
+      canImportSourceFolder,
+      isSourceDirLocked,
       folderPickerOpen,
       folderPickerState,
       openFolderPicker,
