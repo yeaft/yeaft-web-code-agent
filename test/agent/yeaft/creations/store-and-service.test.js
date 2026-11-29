@@ -2736,14 +2736,26 @@ describe('Creation categories and document review workflow', () => {
         copiedFiles: 2,
       });
 
-      // Oversized folder (> 500 files) fails with LIMIT_EXCEEDED and leaves zero partial staging artifacts in external workspace
+      // Oversized folder (> 500 files) with importKey fails with LIMIT_EXCEEDED, rolls back cleanly, and retires pending receipt
       const tooManyDir = join(dir, 'too-many-files');
       mkdirSync(tooManyDir, { recursive: true });
       for (let i = 0; i <= 500; i += 1) writeFileSync(join(tooManyDir, `f-${i}.txt`), 'x');
-      expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: tooManyDir } }))
-        .toThrow(/exceeds maximum file count/i);
+      expect(() => service.request({
+        op: 'import_source_folder',
+        payload: { creationId: creation.id, sourceDir: tooManyDir, importKey: 'attempt-fail:dir:big' },
+      })).toThrow(/exceeds maximum file count/i);
       const sourcesEntries = readdirSync(join(creation.rootDir, 'sources'));
       expect(sourcesEntries.filter((n) => n.startsWith('.import-staging-') || n.startsWith('too-many-files'))).toEqual([]);
+
+      // Rejects stale expectedBindingRevision before touching the filesystem
+      expect(() => service.request({
+        op: 'import_source_folder',
+        payload: { creationId: creation.id, sourceDir: externalRoot, expectedBindingRevision: 'stale-rev' },
+      })).toThrow(/workspace binding changed/i);
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { mission: 'new', expectedBindingRevision: 'stale-rev' } },
+      })).toThrow(/workspace binding changed/i);
 
       // Reject private Agent storage, self, ancestor, already-inside-sources, non-existent, and file paths
       expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: yeaftRoot } }))

@@ -714,6 +714,11 @@ export class CreationStore {
         const expected = optionalLinkId(patch.expectedSessionId, 'expectedSessionId');
         if ((record.sessionId ?? null) !== expected) fail('CONFLICT', 'Creation session link changed concurrently');
       }
+      if (own(patch, 'expectedBindingRevision') && patch.expectedBindingRevision != null) {
+        if (typeof patch.expectedBindingRevision !== 'string' || bindingRevOf(record) !== patch.expectedBindingRevision) {
+          fail('CONFLICT', 'Creation workspace binding changed concurrently');
+        }
+      }
       const previousRoot = record.rootDir ?? null;
       this.#creationFields(record, patch);
       if (own(patch, 'rootDir')) {
@@ -1772,7 +1777,7 @@ export class CreationStore {
       return results;
     });
   }
-  importSourceFolder(id, sourceDir, { importKey } = {}) {
+  importSourceFolder(id, sourceDir, { importKey, expectedBindingRevision } = {}) {
     safeId(id);
     if (importKey !== undefined) {
       if (typeof importKey !== 'string' || importKey.length > 128 || !importKey.trim() || importKey.includes('\0')
@@ -1782,6 +1787,11 @@ export class CreationStore {
     const row = this.#creation(id);
     const creation = data(row);
     const currentBindingRev = bindingRevOf(creation);
+    if (expectedBindingRevision !== undefined && expectedBindingRevision !== null) {
+      if (typeof expectedBindingRevision !== 'string' || currentBindingRev !== expectedBindingRevision) {
+        fail('CONFLICT', 'Creation workspace binding changed');
+      }
+    }
     const rootDir = creation?.rootDir == null ? null : this.#recordedWorkspace(id, creation);
     if (!rootDir) fail('INVALID_STATE', 'Creation workspace folder is not initialized');
 
@@ -1856,6 +1866,7 @@ export class CreationStore {
               // Remove empty prior directory if untouched; otherwise refuse silent duplicate.
               try {
                 fs.rmdirSync(prevPath);
+                fs.fsyncSync(sourcesFd);
               } catch {
                 fail('CONFLICT', `Previous interrupted import left partial folder "sources/${priorPending.folderName}"; remove it before retrying`);
               }
@@ -1864,6 +1875,7 @@ export class CreationStore {
           }
 
           const baseName = workspaceName(basename(srcReal), 'imported-folder');
+          const expectedUid = typeof process.getuid === 'function' ? BigInt(process.getuid()) : null;
           let folderName = null;
           let destFd;
           let destStat = null;
@@ -1874,6 +1886,24 @@ export class CreationStore {
           let totalBytes = 0;
           let visitedEntries = 0;
           let visitedDirs = 0;
+
+          const openOwnedDir = (dirPath) => {
+            let fd;
+            try {
+              fd = fs.openSync(dirPath, DIR_FLAGS);
+              const stat = fs.fstatSync(fd, { bigint: true });
+              if ((expectedUid !== null && stat.uid !== expectedUid) || fs.readdirSync(fdPath(fd)).length !== 0) {
+                fail('INVALID_PATH', 'Destination import folder was modified concurrently');
+              }
+              const held = fd;
+              fd = undefined;
+              return { fd: held, stat };
+            } finally {
+              if (fd !== undefined) {
+                try { fs.closeSync(fd); } catch { /* ignore */ }
+              }
+            }
+          };
 
           const closeOwnedHandles = () => {
             for (const item of ownedDirs) {
@@ -1930,7 +1960,9 @@ export class CreationStore {
               if (!stat) return true;
               if (stat.isDirectory() && sameInode(stat, destStat)) {
                 fs.rmdirSync(rootTarget);
-                return !fs.lstatSync(rootTarget, { throwIfNoEntry: false });
+                if (fs.lstatSync(rootTarget, { throwIfNoEntry: false })) return false;
+                fs.fsyncSync(sourcesFd);
+                return true;
               }
               return false;
             } catch {
@@ -1987,12 +2019,8 @@ export class CreationStore {
                     verifyDest();
                     const childDstPath = `${fdPath(dstDirFd)}/${entry.name}`;
                     fs.mkdirSync(childDstPath, { mode: 0o700 });
-                    childDstFd = fs.openSync(childDstPath, DIR_FLAGS);
-                    const childStat = fs.fstatSync(childDstFd, { bigint: true });
-                    if (fs.readdirSync(fdPath(childDstFd)).length !== 0) {
-                      fs.closeSync(childDstFd);
-                      fail('INVALID_PATH', 'Destination subdirectory was modified concurrently');
-                    }
+                    const { fd: openedChildFd, stat: childStat } = openOwnedDir(childDstPath);
+                    childDstFd = openedChildFd;
                     ownedDirs.push({ parentFd: dstDirFd, name: entry.name, stat: childStat, fd: childDstFd });
                     copyDirPinned(childSrcFd, childDstFd, depth + 1);
                   } finally {
@@ -2065,7 +2093,6 @@ export class CreationStore {
           try {
             // Atomically claim a unique destination directory via no-clobber mkdir.
             checkSources();
-            const expectedUid = typeof process.getuid === 'function' ? BigInt(process.getuid()) : null;
             for (let index = 1; index <= 999; index += 1) {
               const candidateName = index === 1 ? baseName : `${baseName}-${index}`;
               const candidateFdPath = `${fdPath(sourcesFd)}/${candidateName}`;
@@ -2076,12 +2103,7 @@ export class CreationStore {
                 if (error.code === 'EACCES' || error.code === 'EPERM') fail('INVALID_PATH', 'Workspace sources directory is not writable');
                 throw error;
               }
-              const openedFd = fs.openSync(candidateFdPath, DIR_FLAGS);
-              const openedStat = fs.fstatSync(openedFd, { bigint: true });
-              if ((expectedUid !== null && openedStat.uid !== expectedUid) || fs.readdirSync(fdPath(openedFd)).length !== 0) {
-                fs.closeSync(openedFd);
-                fail('INVALID_PATH', 'Destination import folder was modified concurrently');
-              }
+              const { fd: openedFd, stat: openedStat } = openOwnedDir(candidateFdPath);
               folderName = candidateName;
               destFd = openedFd;
               destStat = openedStat;

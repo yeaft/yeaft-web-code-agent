@@ -966,12 +966,12 @@ export const useCreationsStore = defineStore('creations', {
       let targetSessionId = String(resumeSessionId || '').trim() || null;
       const trimmedProjectName = String(newProjectName || '').trim();
       const trimmedTitle = String(title || '').trim();
-      const existingSessionObj = sessionMode === 'existing' && existingSessionId
+      let existingSessionObj = sessionMode === 'existing' && existingSessionId
         ? (sessionsStore?.sessionById?.(existingSessionId, targetId) || null)
         : null;
       // When linking an existing Session that already has a workDir, inherit it as the single source of truth.
-      const inheritedSessionWorkDir = String(existingSessionObj?.workDir || '').trim();
-      const trimmedRootDir = inheritedSessionWorkDir || String(rootDir || '').trim();
+      let inheritedSessionWorkDir = String(existingSessionObj?.workDir || '').trim();
+      let trimmedRootDir = inheritedSessionWorkDir || String(rootDir || '').trim();
       const normalizedSourceDirs = Array.from(new Set(
         (Array.isArray(sourceDirs) ? sourceDirs : [])
           .map((d) => String(d || '').trim())
@@ -1067,6 +1067,19 @@ export const useCreationsStore = defineStore('creations', {
         }
 
         checkpointResume();
+
+        // If linking an existing Session whose native metadata is not yet cached (catalog-only),
+        // fetch live Agent inventory BEFORE creating the workspace so workDir inheritance is accurate.
+        if (sessionMode === 'existing' && existingSessionId && !existingSessionObj && typeof chatStore?.sessionCrudRequest === 'function') {
+          const listRes = await refreshNativeInventory();
+          ensureSameStore();
+          const rows = Array.isArray(listRes?.sessions) ? listRes.sessions : [];
+          existingSessionObj = sessionsStore?.sessionById?.(existingSessionId, targetId)
+            || rows.find((s) => s?.id === existingSessionId)
+            || null;
+          inheritedSessionWorkDir = String(existingSessionObj?.workDir || '').trim();
+          trimmedRootDir = inheritedSessionWorkDir || String(rootDir || '').trim();
+        }
 
         // Step 2: Create or resume the folder-backed Creation.
         // Do NOT persist targetProjectId before move_session succeeds.
@@ -1206,7 +1219,10 @@ export const useCreationsStore = defineStore('creations', {
             const bindingMatches = Boolean(currentBindingRev && cachedRec?.bindingRev && cachedRec.bindingRev === currentBindingRev);
             if (cachedRec && bindingMatches && completedSourceDirs.includes(sourceDir)) continue;
             const dirImportKey = stableSourceDirKey(attemptKey, sourceDir);
-            const impRes = await this.importSourceFolder(targetId, created.id, sourceDir, { importKey: dirImportKey });
+            const impRes = await this.importSourceFolder(targetId, created.id, sourceDir, {
+              importKey: dirImportKey,
+              expectedBindingRevision: currentBindingRev || undefined,
+            });
             ensureSameStore();
             const postBindingRev = impRes?.creation?.workspaceBindingRevision || currentBindingRev;
             if (currentBindingRev && postBindingRev && postBindingRev !== currentBindingRev) {
@@ -1321,10 +1337,15 @@ export const useCreationsStore = defineStore('creations', {
 
         // Step 5: Persist confirmed sessionId, appliedProjectId, and confirmed mission on the Creation.
         const isResumedOrDeduplicated = Boolean(trimmedResumeId || created?.deduplicated || createRes?.deduplicated);
+        const shouldPersistMission = (typeof promptBuilder === 'function' || isResumedOrDeduplicated)
+          && finalPrompt !== String(created?.mission || '');
         const updated = await this.updateCreation(targetId, created.id, {
           sessionId: targetSessionId,
           projectId: appliedProjectId,
-          ...(finalPrompt && finalPrompt !== String(created?.mission || '') ? { mission: finalPrompt } : {}),
+          ...(currentBindingRev && (normalizedSourceDirs.length > 0 || resolvedImportedFolders.length > 0)
+            ? { expectedBindingRevision: currentBindingRev }
+            : {}),
+          ...(shouldPersistMission ? { mission: finalPrompt } : {}),
           ...(isResumedOrDeduplicated && trimmedTitle && trimmedTitle !== created.title ? { title: trimmedTitle } : {}),
           ...(isResumedOrDeduplicated && kind && kind !== created.kind ? { kind } : {}),
           ...(isResumedOrDeduplicated && category && category !== created.category ? { category } : {}),
@@ -1748,12 +1769,13 @@ export const useCreationsStore = defineStore('creations', {
       }
     },
 
-    async importSourceFolder(agentId, creationId, sourceDir, { importKey } = {}) {
+    async importSourceFolder(agentId, creationId, sourceDir, { importKey, expectedBindingRevision } = {}) {
       const targetId = String(agentId || this.selectedAgentId || '').trim();
       const res = await this.request(targetId, 'import_source_folder', {
         creationId,
         sourceDir,
         ...(importKey ? { importKey } : {}),
+        ...(expectedBindingRevision ? { expectedBindingRevision } : {}),
       });
       if (res?.creation) this._upsertSummary(targetId, res.creation);
       return res;
