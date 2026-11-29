@@ -1383,7 +1383,7 @@ export const useCreationsStore = defineStore('creations', {
         const updated = await this.updateCreation(targetId, created.id, {
           sessionId: targetSessionId,
           projectId: appliedProjectId,
-          ...(reusedSession ? { verifySessionExists: true } : {}),
+          ...(targetSessionId ? { verifySessionExists: true } : {}),
           ...(currentBindingRev && created?.rootDir ? { expectedBindingRevision: currentBindingRev } : {}),
           ...(shouldPersistMission ? { mission: finalPrompt } : {}),
           ...(isResumedOrDeduplicated && trimmedTitle && trimmedTitle !== created.title ? { title: trimmedTitle } : {}),

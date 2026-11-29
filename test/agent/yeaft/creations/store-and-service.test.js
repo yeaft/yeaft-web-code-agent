@@ -2758,18 +2758,32 @@ describe('Creation categories and document review workflow', () => {
         payload: { creationId: creation.id, patch: { mission: 'new', expectedBindingRevision: 'stale-rev' } },
       })).toThrow(/workspace binding changed/i);
 
-      // When native sessions storage exists on disk, linking a deleted/missing Session with verifySessionExists fails with NOT_FOUND
+      // When native sessions storage exists on disk, linking a deleted/invalid Session with verifySessionExists fails with NOT_FOUND,
+      // while valid session.json and legacy group.json Sessions succeed.
       mkdirSync(join(yeaftRoot, 'sessions', 'live-session'), { recursive: true });
-      writeFileSync(join(yeaftRoot, 'sessions', 'live-session', 'session.json'), '{}');
+      writeFileSync(join(yeaftRoot, 'sessions', 'live-session', 'session.json'), JSON.stringify({ id: 'live-session' }));
+      mkdirSync(join(yeaftRoot, 'sessions', 'legacy-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'legacy-session', 'group.json'), JSON.stringify({ id: 'legacy-session' }));
+      mkdirSync(join(yeaftRoot, 'sessions', 'corrupt-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'corrupt-session', 'session.json'), '{}');
       expect(() => service.request({
         op: 'update_creation',
         payload: { creationId: creation.id, patch: { sessionId: 'deleted-session', verifySessionExists: true } },
+      })).toThrow(/no longer exists/i);
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'corrupt-session', verifySessionExists: true } },
       })).toThrow(/no longer exists/i);
       const linked = service.request({
         op: 'update_creation',
         payload: { creationId: creation.id, patch: { sessionId: 'live-session', verifySessionExists: true } },
       });
       expect(linked.creation.sessionId).toBe('live-session');
+      const linkedLegacy = service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'legacy-session', verifySessionExists: true } },
+      });
+      expect(linkedLegacy.creation.sessionId).toBe('legacy-session');
 
       // Reject private Agent storage, self, ancestor, already-inside-sources, non-existent, and file paths
       expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: yeaftRoot } }))

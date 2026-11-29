@@ -721,10 +721,28 @@ export class CreationStore {
       }
       if (patch.verifySessionExists === true && own(patch, 'sessionId') && patch.sessionId != null) {
         const nextSessionId = optionalLinkId(patch.sessionId, 'sessionId');
-        const sessionsRoot = join(this.yeaftDir, 'sessions');
-        if (nextSessionId && fs.existsSync(sessionsRoot)) {
-          const sessionDir = join(sessionsRoot, nextSessionId);
-          if (!contains(sessionsRoot, sessionDir) || !fs.existsSync(join(sessionDir, 'session.json'))) {
+        const sessionRoots = [join(this.yeaftDir, 'sessions'), join(this.yeaftDir, 'groups')]
+          .filter(root => fs.existsSync(root));
+        if (nextSessionId && sessionRoots.length > 0) {
+          let foundValid = false;
+          for (const root of sessionRoots) {
+            const sessionDir = join(root, nextSessionId);
+            if (!contains(root, sessionDir)) continue;
+            for (const metaName of ['session.json', 'group.json']) {
+              const metaPath = join(sessionDir, metaName);
+              if (!fs.existsSync(metaPath)) continue;
+              try {
+                const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                  && (parsed.id === nextSessionId || parsed.groupId === nextSessionId)) {
+                  foundValid = true;
+                  break;
+                }
+              } catch { /* corrupt metadata does not satisfy existence check */ }
+            }
+            if (foundValid) break;
+          }
+          if (!foundValid) {
             fail('NOT_FOUND', 'Linked Session no longer exists on this Agent');
           }
         }
