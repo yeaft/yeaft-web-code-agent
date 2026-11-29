@@ -125,7 +125,7 @@ export default {
         @select-chat="onSelectChat"
         @toggle-sidebar="toggleSidebar"
         @back="goBack"
-        @open-settings="toggleSettings"
+        @open-settings="openSettings()"
         @open-agent-settings="openAgentSettings"
         @open-group-settings="openSessionSettings"
       />
@@ -261,7 +261,7 @@ export default {
                   :agent-secret="agentSecret"
                   :loading="agentSecretLoading"
                   :error="agentSecretError"
-                  @open-settings="openSettings({ initialTab: 'security' })"
+                  @open-settings="openSettings({ tab: 'security' })"
                 />
               </article>
             </div>
@@ -495,9 +495,9 @@ export default {
       <SettingsPanel
         v-if="showSettings"
         :visible="showSettings"
-        :initial-tab="'yeaft'"
-        :initial-sub-tab="settingsInitialTab"
-        :initial-edit-vp-id="settingsInitialEditVpId"
+        default-tab="yeaft"
+        :initial-tab="settingsEntry.tab"
+        :initial-sub-tab="settingsEntry.subTab"
         @close="showSettings = false"
       />
 
@@ -563,8 +563,7 @@ export default {
     const agentSecret = Vue.ref('');
     const agentSecretLoading = Vue.ref(false);
     const agentSecretError = Vue.ref('');
-    const settingsInitialTab = Vue.ref('search');
-    const settingsInitialEditVpId = Vue.ref(null);
+    const settingsEntry = Vue.ref({ tab: '', subTab: '' });
     const chatInputRef = Vue.ref(null);
     const messageQuote = Vue.ref(null);
     const pageRef = Vue.ref(null);
@@ -962,6 +961,7 @@ export default {
     // Esc handling — close transient controls. Detail drill-down layers were
     // removed; the center pane always stays on the Session stream.
     const onKeyDown = (e) => {
+      if (e.defaultPrevented || showSettings.value) return;
       if ((e.metaKey || e.ctrlKey) && String(e.key).toLowerCase() === 'f') {
         e.preventDefault();
         openHistorySearch();
@@ -1374,19 +1374,8 @@ export default {
       showAgentSettings.value = true;
     };
 
-    const toggleSettings = () => {
-      if (!showSettings.value) {
-        settingsInitialTab.value = 'search';
-        settingsInitialEditVpId.value = null;
-      }
-      showSettings.value = !showSettings.value;
-    };
-
-    // task-343: VP library lives inside Settings as a tab. Helper to open
-    // Settings at a specific tab (used by SessionInviteModal CTA).
-    const openSettings = ({ initialTab = 'search', editVpId = null } = {}) => {
-      settingsInitialTab.value = ['vp', 'search', 'mcp', 'security'].includes(initialTab) ? initialTab : 'search';
-      settingsInitialEditVpId.value = settingsInitialTab.value === 'vp' ? (editVpId || null) : null;
+    const openSettings = ({ tab = '', subTab = '' } = {}) => {
+      settingsEntry.value = { tab, subTab };
       showSettings.value = true;
     };
 
@@ -1555,7 +1544,7 @@ export default {
     // visually, then jump into YeaftSettings with the 'vp' tab focused.
     const openVpLibraryFromGroupSettings = () => {
       closeGroupSettings();
-      openSettings({ initialTab: 'vp' });
+      openSettings({ tab: 'yeaft', subTab: 'vp' });
     };
     // Backwards-compat shim — the empty-group hero, the sidebar kebab,
     // and the invite-modal "open library" CTA still call this. Maps to
@@ -1685,8 +1674,7 @@ export default {
       agentSettingsAgentId,
       agentSettingsInitialCategory,
       sessionCreateOpen,
-      settingsInitialTab,
-      settingsInitialEditVpId,
+      settingsEntry,
       chatInputRef,
       messageQuote,
       messageListRef,
@@ -1733,7 +1721,6 @@ export default {
       onSessionCreated,
       formatTokens,
       formatModelCtx,
-      toggleSettings,
       openAgentSettings,
       onSettingsSaved,
       sidebarV2Enabled,

@@ -170,7 +170,13 @@ export class ScheduledTaskScheduler {
       guard();
       const result = this.dispatch({ type: 'yeaft_session_send', sessionId, id: run.id, text: task.prompt,
         [SCHEDULED_TASK_DISPATCH_GUARD]: guard });
-      Promise.resolve(result).then(() => { active.routed = true; }, error => {
+      Promise.resolve(result).then(outcome => {
+        if (outcome?.ok === false) {
+          if (outcome.code === 'delivery_cancelled') active.interrupted = true;
+          else active.error = outcome.error || 'Session dispatch failed';
+        }
+        active.routed = true;
+      }, error => {
         active.error = error?.message || String(error); active.routed = true;
       });
     } catch (error) {

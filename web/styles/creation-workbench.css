@@ -30,6 +30,14 @@
   background: var(--creation-star-video);
 }
 
+.creation-kind-swatch.is-design {
+  background: var(--creation-star-design);
+}
+
+.creation-kind-swatch.is-study {
+  background: var(--creation-star-study);
+}
+
 .creation-hidden-file-input {
   position: absolute;
   width: 1px;
@@ -1025,8 +1033,8 @@
 }
 
 .creation-create-modal {
-  width: min(560px, calc(100vw - 24px));
-  max-height: min(86dvh, 760px);
+  width: min(620px, calc(100vw - 24px));
+  max-height: min(86dvh, 780px);
   display: flex;
   flex-direction: column;
   padding: 0;
@@ -1583,8 +1591,113 @@
 /* ==================== CreationCreateModal Simplified Category & Settings ==================== */
 .creation-create-category-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-2);
+}
+
+/* Study capabilities chip row */
+.creation-study-options-box {
+  padding: var(--space-2) var(--space-2-5);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+  background: var(--bg-sidebar);
+}
+
+.creation-study-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+}
+
+.creation-study-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 28px;
+  padding: 0 var(--space-2-5);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-color);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.creation-study-chip:hover:not(:disabled) {
+  background: var(--sidebar-hover);
+  color: var(--text-primary);
+}
+
+.creation-study-chip.active {
+  background: var(--session-active);
+  border-color: var(--accent-blue);
+  color: var(--text-primary);
+}
+
+.creation-study-chip-check {
+  font-size: var(--font-size-2xs);
+  color: var(--accent-blue);
+}
+
+/* ModernSelect & FolderPicker integration inside CreationCreateModal */
+.creation-create-modal .modern-select-trigger {
+  height: var(--control-height-lg);
+  min-height: var(--control-height-lg);
+  border-radius: var(--radius-md);
+  border-color: var(--border-color);
+  background: var(--bg-input);
+  font-size: var(--font-size-sm);
+}
+
+.creation-create-select-menu.modern-select-menu {
+  z-index: 1350;
+}
+
+.creation-folder-input-group {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-1-5);
+}
+
+.creation-folder-input-group .creation-create-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.creation-folder-browse-btn {
+  flex-shrink: 0;
+  width: var(--control-height-lg);
+  height: var(--control-height-lg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.creation-folder-browse-btn:hover:not(:disabled) {
+  background: var(--sidebar-hover);
+  border-color: var(--text-muted);
+  color: var(--text-primary);
+}
+
+.creation-folder-browse-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.canvas-study-menu {
+  min-width: 176px;
 }
 
 .creation-create-category-card {

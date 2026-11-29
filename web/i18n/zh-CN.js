@@ -1169,6 +1169,7 @@ export default {
 
   // ============ Settings ============
   'settings.close': '关闭设置',
+  'settings.backToCategories': '返回全部设置',
   'settings.tabs.account': '账号',
   'settings.tabs.security': '安全',
   'settings.tabs.general': '通用',

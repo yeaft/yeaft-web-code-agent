@@ -33,6 +33,12 @@ export default {
         </span>
       </div>
 
+      <button type="button" class="cosmos-cfg-item cosmos-cfg-settings"
+        @click="$emit('open-settings', {})">
+        {{ $t('chat.sidebar.settings') }}
+        <span class="cosmos-cfg-chevron" aria-hidden="true">›</span>
+      </button>
+
       <div class="cosmos-const-slider">
         <div class="cosmos-const-slider-top">
           <span>{{ $t('cosmos.constants.orbitSpeed') }}</span>

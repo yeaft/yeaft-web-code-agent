@@ -57,25 +57,25 @@
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: calc(58px + env(safe-area-inset-top, 0px)) 56px calc(18px + env(safe-area-inset-bottom, 0px)) 56px;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 56px calc(18px + env(safe-area-inset-bottom, 0px)) 56px;
 }
 
 .creation-galaxy-overlay * {
   box-sizing: border-box;
 }
 
-/* ── Top Galaxy HUD Bar ── */
+/* ── Top Galaxy HUD Bar (aligned on the same horizontal band as top-right notifications) ── */
 .creation-galaxy-hud {
   pointer-events: auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: var(--space-2-5);
-  max-width: 1180px;
+  gap: var(--space-2);
+  max-width: min(1140px, calc(100vw - 440px));
   width: 100%;
   margin: 0 auto;
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-1-5) var(--space-3);
   border-radius: var(--radius-xl);
   background: var(--creation-glass-bg);
   border: 1px solid var(--creation-glass-border);
@@ -206,6 +206,8 @@
 .creation-galaxy-overlay .creation-kind-swatch.is-deck { background: var(--creation-star-deck); }
 .creation-galaxy-overlay .creation-kind-swatch.is-gallery { background: var(--creation-star-gallery); }
 .creation-galaxy-overlay .creation-kind-swatch.is-video { background: var(--creation-star-video); }
+.creation-galaxy-overlay .creation-kind-swatch.is-design { background: var(--creation-star-design); }
+.creation-galaxy-overlay .creation-kind-swatch.is-study { background: var(--creation-star-study); }
 
 /* Search + View Mode Controls */
 .creation-hud-search {
@@ -992,7 +994,79 @@
   color: var(--creation-glass-muted);
 }
 
+/* ── ModernSelect Glass Styling inside Galaxy Ignite Dock ── */
+.creation-glass-modern-select {
+  min-width: 112px;
+  max-width: 180px;
+}
+
+.creation-glass-modern-select.is-session-picker {
+  max-width: 220px;
+}
+
+.creation-glass-modern-select .modern-select-trigger {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--creation-glass-border);
+  background: var(--creation-glass-subtle);
+  color: var(--creation-glass-ink);
+  font-size: var(--font-size-xs);
+}
+
+.creation-glass-modern-select .modern-select-trigger:hover:not(:disabled) {
+  border-color: var(--creation-glass-border-strong);
+  background: var(--creation-glass-hover);
+}
+
+.creation-glass-modern-select .modern-select-caret {
+  color: var(--creation-glass-muted);
+}
+
+.creation-glass-select-menu.modern-select-menu {
+  z-index: 1350;
+  background: var(--creation-glass-bg-strong);
+  border-color: var(--creation-glass-border);
+  color: var(--creation-glass-ink);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+}
+
+.creation-glass-select-menu .modern-select-option {
+  color: var(--creation-glass-ink);
+}
+
+.creation-glass-select-menu .modern-select-option:hover:not(.is-disabled),
+.creation-glass-select-menu .modern-select-option.is-active:not(.is-disabled) {
+  background: var(--creation-glass-hover);
+}
+
+.creation-glass-select-menu .modern-select-option.is-selected {
+  background: var(--creation-glass-accent-bg);
+}
+
+.creation-glass-select-menu .modern-select-search {
+  border-bottom-color: var(--creation-glass-divider);
+}
+
+.creation-glass-select-menu .modern-select-search input {
+  background: var(--creation-glass-subtle);
+  border-color: var(--creation-glass-border);
+  color: var(--creation-glass-ink);
+}
+
 /* ── Responsive Galaxy Layout ── */
+@media (max-width: 1280px) {
+  .creation-galaxy-overlay {
+    padding: calc(58px + env(safe-area-inset-top, 0px)) 24px calc(18px + env(safe-area-inset-bottom, 0px)) 24px;
+  }
+
+  .creation-galaxy-hud {
+    max-width: 1180px;
+  }
+}
+
 @media (max-width: 768px) {
   .creation-galaxy-overlay {
     padding: calc(56px + env(safe-area-inset-top, 0px)) 12px calc(12px + env(safe-area-inset-bottom, 0px)) 12px;

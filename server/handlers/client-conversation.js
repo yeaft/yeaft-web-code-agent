@@ -1934,6 +1934,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           _projectContextsBySession: _untrustedProjectContexts,
           _shareOwnerId: _untrustedShareOwner,
           _knowledgeSessionIds: _untrustedKnowledgeIds,
+          _requestClientId: _untrustedRequestClientId,
           cosmosDelivery,
           ...rest
         } = msg;
@@ -1983,6 +1984,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           rest._requestClientId = clientId;
         }
         if (rest.type === 'yeaft_session_send' || rest.type === 'yeaft_session_chat') {
+          rest._requestClientId = clientId;
           trackUserTurn(client.userId, Buffer.byteLength(JSON.stringify(msg)));
           const sessionId = typeof rest.sessionId === 'string' ? rest.sessionId.trim() : '';
           if (sessionId && client.userId) {

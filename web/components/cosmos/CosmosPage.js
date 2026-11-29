@@ -566,6 +566,7 @@ export default {
 
         <button
           type="button"
+          ref="constantsTriggerRef"
           class="cosmos-corner-icon"
           :aria-expanded="constantsOpen ? 'true' : 'false'"
           :title="$t('cosmos.constants.title')"
@@ -749,7 +750,7 @@ export default {
       </div>
 
       <!-- Authentic Yeaft Modals -->
-      <SettingsPanel v-if="settingsModal.open" :visible="settingsModal.open" :initial-tab="settingsModal.tab" :initial-sub-tab="settingsModal.subTab" @close="settingsModal.open = false" />
+      <SettingsPanel v-if="settingsModal.open" :visible="settingsModal.open" :initial-tab="settingsModal.tab" :initial-sub-tab="settingsModal.subTab" @close="closeYeaftSettings" />
       <AgentSettingsPanel v-if="agentSettingsModal.open" :initial-agent-id="agentSettingsModal.agentId" :initial-category="agentSettingsModal.category" @close="agentSettingsModal.open = false" />
       <SessionSettingsModal
         v-if="sessionSettingsModal.open && sessionSettingsModal.sessionId"
@@ -885,6 +886,7 @@ export default {
     }
 
     const constantsOpen = Vue.ref(false);
+    const constantsTriggerRef = Vue.ref(null);
     const signalPopoverOpen = Vue.ref(false);
     const signalStreamHidden = Vue.ref(false);
     const quickAgentId = Vue.ref(null);
@@ -969,7 +971,8 @@ export default {
     const bookDraftTitle = Vue.ref('');
     const bookDraftDomain = Vue.ref('auto');
 
-    const settingsModal = Vue.reactive({ open: false, tab: 'general', subTab: '' });
+    const settingsModal = Vue.reactive({ open: false, tab: '', subTab: '' });
+    let settingsOpenedFromConstants = false;
     const agentSettingsModal = Vue.reactive({ open: false, agentId: null, category: 'llm' });
     const sessionSettingsModal = Vue.reactive({ open: false, sessionId: null, agentId: null, section: 'session' });
 
@@ -3035,9 +3038,18 @@ export default {
     }
     function onAssignPlanet({ agentId, planetId }) { if (agentId && planetId) performMoveOrSwap(agentId, planetId); }
 
-    function openYeaftSettings({ tab = 'general', subTab = '' } = {}) {
+    function openYeaftSettings({ tab = '', subTab = '' } = {}) {
+      settingsOpenedFromConstants = constantsOpen.value;
       constantsOpen.value = false;
       settingsModal.tab = tab; settingsModal.subTab = subTab; settingsModal.open = true;
+    }
+    function closeYeaftSettings() {
+      settingsModal.open = false;
+      // The popover is gone: return keyboard focus to its launcher.
+      if (settingsOpenedFromConstants) {
+        settingsOpenedFromConstants = false;
+        Vue.nextTick(() => constantsTriggerRef.value?.focus({ preventScroll: true }));
+      }
     }
     function openYeaftAgentSettings({ agentId = null, category = 'operations' } = {}) {
       constantsOpen.value = false;
@@ -3136,7 +3148,7 @@ export default {
       if (e.key !== 'Escape') return;
       // Let SessionSettingsModal (and its nested FolderPickerDialog) own Escape & busy guards.
       if (sessionSettingsModal.open) return;
-      if (settingsModal.open) { settingsModal.open = false; return; }
+      if (settingsModal.open) { closeYeaftSettings(); return; }
       if (agentSettingsModal.open) { agentSettingsModal.open = false; return; }
       if (emptyPlanetMenu.value) { emptyPlanetMenu.value = null; return; }
       if (voyageOverlayRef.value?.isAtlasOpen?.()) { voyageOverlayRef.value.closeAtlas({ restoreFocus: true }); return; }
@@ -3531,7 +3543,7 @@ export default {
     });
 
     return {
-      glCanvasRef, hudCanvasRef, hoverCardRef, drawerRef, galaxyOverlayRef, webOverlayRef, signalTriggerRef, voyageOverlayRef, domRefs, setMapRef, canvasEpoch, rendererMode,
+      glCanvasRef, hudCanvasRef, hoverCardRef, drawerRef, galaxyOverlayRef, webOverlayRef, signalTriggerRef, constantsTriggerRef, voyageOverlayRef, domRefs, setMapRef, canvasEpoch, rendererMode,
       creationsStore, activeGalaxyStars, cosmicWebStore, agentsLiveForCosmos, isWebModalBlocking, activeWebDomNodes, activeWebSatellites, failedSatMediaUrls, onSatMediaError,
       webCameraZoomRef, webLodTierRef, webDrawerWidth, webDrawerMaxWidth, webDrawerDocked, webDrawerResizing,
       onWebDrawerResizeStart, onWebDrawerResize, onWebDrawerResizeEnd, onWebDrawerResizeReset, onWebZoomDelta, onWebZoomReset,
@@ -3579,7 +3591,7 @@ export default {
       openQuickComposerFromDrawer, onDrawerResizeStart, onDrawerResize, onDrawerResizeEnd, onDrawerResizeReset,
       emitTelemetryBeam, onAutoRouted, jumpToWaitingAgent, assignFromMenu,
       onObserveEvent, onFocusDistantEvent, onReturnFromEvent, onStopEvent, onToggleAutoEvents, onToggleAutoZoom, onTogglePauseEvent, onReplayEvent, onNextRandomEvent, onSetEventZoom, onResetEventView, onScrubEvent,
-      onUpdateConstant, onResetConstants, onAssignPlanet, openYeaftSettings, openYeaftAgentSettings, openAgentLlmConfig, openSessionSettings, closeSessionSettings, openVpLibraryFromSessionSettings,
+      onUpdateConstant, onResetConstants, onAssignPlanet, openYeaftSettings, closeYeaftSettings, openYeaftAgentSettings, openAgentLlmConfig, openSessionSettings, closeSessionSettings, openVpLibraryFromSessionSettings,
       abandonCosmos, submitNewBook, showToast, runToastAction,
     };
   },
