@@ -1842,6 +1842,24 @@ test.describe('Yeaft Cosmos UI', () => {
     await page.locator('.cw-domain-trigger').click();
     await page.locator('.cw-domain-quick-item').first().click();
 
+    // 4c. On short-landscape phone (667x375) with bottom sheet & inline reader OPEN, graph sync retry stays visible & clickable inside drawer
+    await page.setViewportSize({ width: 667, height: 375 });
+    await page.evaluate(() => {
+      const cw = window.Pinia.useCosmicWebStore();
+      cw.drawerCollapsed = false;
+      cw.readerOpen = true;
+      cw.readerExpanded = false;
+      cw.readerClusterId = 'cw-1';
+      cw.activeClusterDetail = { id: 'cw-1', domainId: 'ai', headline: 'Open-weights reasoning model', items: [] };
+      cw.graphError = 'Short-landscape graph sync failed';
+      cw.graphLoading = false;
+    });
+    const inlineGraphRetry = page.locator('.cw-drawer .cw-graph-retry-btn');
+    await expect(inlineGraphRetry).toBeVisible();
+    await inlineGraphRetry.click();
+    await expect(inlineGraphRetry).toHaveCount(0, { timeout: 4000 });
+    await page.evaluate(() => { window.Pinia.useCosmicWebStore().closeClusterReader(); });
+
     // 5. Restore 1440x900 & verify real wheel zoom IN through 4.5x automatically switches to Milky Way (10^21)
     await page.setViewportSize({ width: 1440, height: 900 });
     await expect(page.locator('.cosmos-page')).toHaveClass(/is-web-drawer-open/);

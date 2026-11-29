@@ -102,6 +102,11 @@ function isCombiningMark(cp) {
   return /^\p{M}$/u.test(String.fromCodePoint(cp));
 }
 
+function endsWithHangulLV(nfkd) {
+  if (!nfkd || nfkd.length < 2) return false;
+  return isHangulL(nfkd.charCodeAt(nfkd.length - 2)) && isHangulV(nfkd.charCodeAt(nfkd.length - 1));
+}
+
 function firstCodePoint(s) {
   return s ? s.codePointAt(0) : -1;
 }
@@ -164,7 +169,7 @@ export function splitNfkcHighlightSegments(text, normalizedTerms) {
         tailCp = lastCodePoint(units[uIdx].nfkd);
         uIdx += 1;
       }
-    } else if (isHangulV(tailCp) && uIdx < units.length && isHangulT(firstCodePoint(units[uIdx].nfkd))) {
+    } else if (endsWithHangulLV(units[uIdx - 1].nfkd) && uIdx < units.length && isHangulT(firstCodePoint(units[uIdx].nfkd))) {
       // Precomposed LV (`가` -> NFKD `L + V`) followed by canonical or compatibility T (`\u11A8` / `ㄱ`).
       end = units[uIdx].end;
       uIdx += 1;

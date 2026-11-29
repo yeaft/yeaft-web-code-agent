@@ -2442,14 +2442,15 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(webStore.lastPulseEvent?.clusterId).toBe('s-ai');
 
     // NFKC + whole-string case-folding highlight parity (full-width ASCII, combining accent, Greek final sigma,
-    // mixed composed/decomposed + compatibility Hangul `가\u11A8 ﬃ ㄱㅏ` and single syllable inside multi-syllable Jamo `\u1100\u1161\u1102\u1161`)
+    // mixed composed/decomposed + compatibility Hangul `가\u11A8 ﬃ ㄱㅏ`, multi-syllable Jamo `\u1100\u1161\u1102\u1161`,
+    // and standalone V+T `\u1161\u11a8` where `\u1161` must NOT swallow `\u11a8`)
     webStore.feedItems = [
-      { id: 's-nfkc', domainId: 'ai', headline: '新一代 ＡＩ 與 cafe\u0301 ΛΟΓΟΣ 가\u11a8 ﬃ ㄱㅏ \u1100\u1161\u1102\u1161', summaryExcerpt: 'ＡＩ 模型评测', colorToken: 'cyan', heatScore: 90, unread: true },
+      { id: 's-nfkc', domainId: 'ai', headline: '新一代 ＡＩ 與 cafe\u0301 ΛΟΓΟΣ 가\u11a8 ﬃ ㄱㅏ \u1100\u1161\u1102\u1161 \u1161\u11a8', summaryExcerpt: 'ＡＩ 模型评测', colorToken: 'cyan', heatScore: 90, unread: true },
     ];
-    webStore.searchQuery = 'ai café ος 각 가';
+    webStore.searchQuery = 'ai café ος 각 가 \u1161';
     webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
     await flushPromises();
-    expect(wrapper.findAll('.cw-card-headline mark.cw-search-hl').map((m) => m.text())).toEqual(['ＡＩ', 'cafe\u0301', 'ΟΣ', '가\u11a8', 'ㄱㅏ', '\u1100\u1161']);
+    expect(wrapper.findAll('.cw-card-headline mark.cw-search-hl').map((m) => m.text())).toEqual(['ＡＩ', 'cafe\u0301', 'ΟΣ', '가\u11a8', 'ㄱㅏ', '\u1100\u1161', '\u1161']);
 
     // Invalid syntax query (empty quotes) shows inline validation error & disables Mark all read (Major #1/#4)
     await searchInput.setValue('"   "');
@@ -3046,6 +3047,106 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     // Next J MUST advance cleanly to c-2 (index 2), NOT reset to c-0!
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
     expect(webStore.cursorClusterId).toBe('c-2');
+
+    // R5 Major #1 + Minor #1:
+    // (a) Reverse-order deferred bookmark PATCHes (true -> false, resolving false first then late true)
+    //     MUST NOT overwrite the newer bookmarked=false state on feed or graph.
+    // (b) savePreferences embedded stats during a pending bookmark PATCH preserves unrelated stats (watchHitCount)
+    //     immediately while holding only bookmarkedCount and reconciling after the final PATCH settles.
+    const bookmarkResolvers = [];
+    let reconciledGraphCalls = 0;
+    globalThis.fetch = vi.fn((url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (u.includes('/state') && method === 'PATCH') {
+        return new Promise((resolve) => {
+          bookmarkResolvers.push(() => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ ok: true }),
+          }));
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/preferences') && method === 'PUT') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            prefs: { onboarded: true, enabledDomains: ['ai'], watchKeywords: ['blackwell'] },
+            graph: {
+              hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+              nodes: [{ id: 'cluster:bm-1', clusterId: 'bm-1', domainId: 'ai', unread: true, bookmarked: false }],
+              edges: [],
+            },
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 99, watchHitCount: 7 },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/feed')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            clusters: [{ id: 'bm-1', domainId: 'ai', headline: 'Bookmark Race Story', unread: true, bookmarked: false, isBookmarked: false }],
+            total: 1,
+            hasMore: false,
+          }),
+        });
+      }
+      if (u.startsWith('/api/cosmic-web/graph')) {
+        reconciledGraphCalls += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            hubs: [{ id: 'hub:ai', domainId: 'ai' }],
+            nodes: [{ id: 'cluster:bm-1', clusterId: 'bm-1', domainId: 'ai', unread: true, bookmarked: false }],
+            edges: [],
+            stats: { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 7 },
+          }),
+        });
+      }
+      return prevFetchR3(url, opts);
+    });
+
+    webStore.activeDomain = 'all';
+    webStore.searchQuery = '';
+    webStore.stats = { totalClusters: 1, unreadCount: 1, bookmarkedCount: 0, watchHitCount: 0 };
+    webStore.feedItems = [{ id: 'bm-1', domainId: 'ai', headline: 'Bookmark Race Story', unread: true, bookmarked: false, isBookmarked: false }];
+    webStore.appliedFeedScopeKey = webStore.currentFeedScopeKey;
+    webStore.graph = { hubs: [{ id: 'hub:ai', domainId: 'ai' }], nodes: [{ id: 'cluster:bm-1', clusterId: 'bm-1', domainId: 'ai', unread: true, bookmarked: false }], edges: [] };
+    webStore.appliedGraphScopeKey = '';
+    await flushPromises();
+
+    // Bookmark ON then immediately OFF (2 concurrent deferred PATCHes)
+    const bmOnP = webStore.toggleBookmark('bm-1');
+    const bmOffP = webStore.toggleBookmark('bm-1');
+    await flushPromises();
+    expect(bookmarkResolvers).toHaveLength(2);
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
+    expect(webStore.stats.bookmarkedCount).toBe(0);
+
+    // savePreferences runs while bookmark PATCHes are pending -> watchHitCount=7 commits immediately, bookmarkedCount=99 is held!
+    await webStore.savePreferences({ enabledDomains: ['ai'], watchKeywords: ['blackwell'] });
+    expect(webStore.stats.watchHitCount).toBe(7);
+    expect(webStore.stats.bookmarkedCount).toBe(0);
+
+    // Resolve in REVERSE order: OFF (#2) first, then late ON (#1)
+    bookmarkResolvers[1]();
+    await bmOffP;
+    bookmarkResolvers[0]();
+    await bmOnP;
+    await flushPromises();
+
+    expect(webStore.feedItems[0].bookmarked).toBe(false);
+    expect(webStore.visibleGraph.nodes[0].bookmarked).toBe(false);
+    expect(webStore.stats.bookmarkedCount).toBe(0);
+    expect(webStore.stats.watchHitCount).toBe(7);
+    expect(reconciledGraphCalls).toBeGreaterThanOrEqual(1);
 
     staleWrapper.unmount();
   });

@@ -1651,9 +1651,9 @@ export default {
         <span>{{ $t('cosmos.web.status.offlineHint') }}</span>
       </div>
 
-      <!-- Persistent Graph Sync Error Banner (ensures retry is reachable on mobile & when drawer is retracted) -->
+      <!-- Persistent Graph Sync Error Banner (shown when drawer is retracted so retry stays reachable on both desktop & mobile) -->
       <div
-        v-else-if="webStore.graphError && !webStore.graphLoading && (webStore.drawerCollapsed || isCompact)"
+        v-else-if="webStore.graphError && !webStore.graphLoading && webStore.drawerCollapsed"
         class="cw-status-banner cw-graph-error-banner"
         role="status"
         aria-live="polite"
@@ -1879,6 +1879,18 @@ export default {
                   <path d="M5.5 3.5 10 8l-4.5 4.5M12.5 3.5v9" />
                 </svg>
               </button>
+            </div>
+          </div>
+
+          <!-- Graph Sync Error Strip inside Inline Reader (stays reachable on short-landscape & mobile sheets) -->
+          <div v-if="webStore.graphError && !webStore.graphLoading" class="cw-search-context is-error" role="status" aria-live="polite">
+            <span class="cw-search-context-text">{{ $t('cosmos.web.search.graphSyncFailed') }}</span>
+            <div class="cw-search-context-actions">
+              <button
+                type="button"
+                class="cw-text-btn cw-search-scope-btn cw-graph-retry-btn"
+                @click="webStore.retryCurrentScope()"
+              >{{ $t('cosmos.web.search.retryGraph') }}</button>
             </div>
           </div>
 
