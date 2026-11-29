@@ -1172,6 +1172,7 @@ export default {
           baselineSessionIds: [],
           importedSourceDirs: [],
           importedFolders: [],
+          rejectedSessionIds: [],
         };
       }
       const state = resumeState.value;
@@ -1205,6 +1206,7 @@ export default {
           sessionAttempted: state.sessionAttempted,
           baselineProjectIds: state.baselineProjectIds,
           baselineSessionIds: state.baselineSessionIds,
+          rejectedSessionIds: state.rejectedSessionIds,
         });
         if (resumeState.value !== state) return;
         if (Array.isArray(result?.importedSourceDirs)) state.importedSourceDirs = result.importedSourceDirs;
@@ -1248,6 +1250,7 @@ export default {
         state.baselineSessionIds = err?.baselineSessionIds ?? state.baselineSessionIds;
         state.importedSourceDirs = err?.partialImportedSourceDirs ?? state.importedSourceDirs;
         state.importedFolders = err?.partialImportedFolders ?? state.importedFolders;
+        state.rejectedSessionIds = err?.rejectedSessionIds ?? state.rejectedSessionIds;
         errorMessage.value = err?.message || tr('creation.create.failed', 'Failed to create Creation');
         if (shouldExpandSettingsOnSubmitError(state, err)) {
           settingsExpanded.value = true;

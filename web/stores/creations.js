@@ -231,6 +231,7 @@ function defaultIgniteResume() {
     agentId: '', attemptKey: '', projectId: '', creationId: '', sessionId: '',
     projectSelection: '', newProjectName: '', sessionMode: 'new', existingSessionId: '',
     baselineProjectIds: [], baselineSessionIds: [], importedSourceDirs: [], importedFolders: [],
+    rejectedSessionIds: [],
     projectAttempted: false, sessionAttempted: false,
   };
 }
@@ -955,6 +956,7 @@ export const useCreationsStore = defineStore('creations', {
       attemptKey = null,
       baselineProjectIds,
       baselineSessionIds,
+      rejectedSessionIds = [],
       createAttempted = false,
       projectAttempted = false,
       sessionAttempted = false,
@@ -1016,6 +1018,12 @@ export const useCreationsStore = defineStore('creations', {
         if (gen !== storeGeneration) throw new Error('Creations store cleared');
       };
 
+      const excludedSessionIds = new Set(
+        Array.isArray(rejectedSessionIds) ? rejectedSessionIds.map(s => String(s || '').trim()).filter(Boolean) : [],
+      );
+      if (targetSessionId && excludedSessionIds.has(targetSessionId)) {
+        targetSessionId = null;
+      }
       let clearSessionCheckpoint = false;
       const checkpointResume = () => {
         const resume = this.igniteDraft?.resume;
@@ -1032,6 +1040,7 @@ export const useCreationsStore = defineStore('creations', {
           baselineSessionIds: capturedBaselineSessions,
           importedSourceDirs: [...completedSourceDirs],
           importedFolders: confirmedImportedFolders(),
+          rejectedSessionIds: Array.from(excludedSessionIds),
         });
       };
 
@@ -1266,7 +1275,7 @@ export const useCreationsStore = defineStore('creations', {
           capturedBaselineSessions = idsOf(sessionRows());
         }
         if (!targetSessionId && sessionMode === 'new') {
-          targetSessionId = created.sessionId || null;
+          targetSessionId = (created.sessionId && !excludedSessionIds.has(created.sessionId)) ? created.sessionId : null;
           if (targetSessionId) reusedSession = true;
           if (!targetSessionId && sessionAttempted) {
             const snapshot = typeof chatStore?.loadYeaftSessions === 'function'
@@ -1279,6 +1288,7 @@ export const useCreationsStore = defineStore('creations', {
               && (s.agentId === targetId || (scopedRows && !s.agentId))
               && (!s.runtimeProvider || s.runtimeProvider === 'yeaft')
               && !capturedBaselineSessions.includes(s.id)
+              && !excludedSessionIds.has(s.id)
               && (workspace ? normalizeWorkspacePath(s.workDir) === workspace
                 : sessionTitle && (s.displayName || s.name || s.title) === sessionTitle));
             if (matches.length > 1) throw new Error('Multiple Sessions match the previous creation attempt');
@@ -1416,10 +1426,12 @@ export const useCreationsStore = defineStore('creations', {
         const isDefinitiveMissingSession = (err?.errorCode === 'not_found' || err?.code === 'NOT_FOUND')
           && /Linked Session no longer exists/i.test(String(err?.message || ''));
         if (isDefinitiveMissingSession && sessionMode === 'new') {
+          if (targetSessionId) excludedSessionIds.add(targetSessionId);
           targetSessionId = null;
           didAttemptSession = false;
           clearSessionCheckpoint = true;
           wrapped.clearSessionCheckpoint = true;
+          wrapped.rejectedSessionIds = Array.from(excludedSessionIds);
         }
         wrapped.partialProjectId = targetProjectId || null;
         wrapped.partialCreation = created || (trimmedResumeId ? { id: trimmedResumeId } : null);

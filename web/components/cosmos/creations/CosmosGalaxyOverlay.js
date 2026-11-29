@@ -1371,6 +1371,9 @@ export default {
               sessionAttempted: resumeState.sessionAttempted,
               baselineProjectIds: resumeState.baselineProjectIds,
               baselineSessionIds: resumeState.baselineSessionIds,
+              ...(Array.isArray(resumeState.rejectedSessionIds) && resumeState.rejectedSessionIds.length
+                ? { rejectedSessionIds: resumeState.rejectedSessionIds }
+                : {}),
               ...(resumeState.projectId ? { resumeProjectId: resumeState.projectId } : {}),
               ...(resumeState.creationId ? { resumeCreationId: resumeState.creationId } : {}),
               ...(resumeState.sessionId ? { resumeSessionId: resumeState.sessionId } : {}),
@@ -1472,6 +1475,7 @@ export default {
         resumeState.baselineSessionIds = err?.baselineSessionIds ?? resumeState.baselineSessionIds;
         resumeState.importedSourceDirs = err?.partialImportedSourceDirs ?? resumeState.importedSourceDirs;
         resumeState.importedFolders = err?.partialImportedFolders ?? resumeState.importedFolders;
+        resumeState.rejectedSessionIds = err?.rejectedSessionIds ?? resumeState.rejectedSessionIds;
         creationsStore.igniteDraft.error = err?.message || 'Failed to ignite creation';
       } finally {
         creationsStore.finishIgniteAttempt(myAttemptId);
