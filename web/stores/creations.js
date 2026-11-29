@@ -239,6 +239,7 @@ function defaultIgniteDraft() {
     open: false,
     title: '',
     kind: 'book',
+    category: '',
     prompt: '',
     pendingFiles: [],
     celestial: null,

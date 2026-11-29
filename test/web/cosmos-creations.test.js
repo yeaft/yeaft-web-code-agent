@@ -726,7 +726,9 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
       await flushPromises();
       Object.assign(creationsStore.igniteDraft, { open: true, title: 'Resumable Atlas' });
       await Vue.nextTick();
-      await wrapper.get('.creation-ignite-selectors select:has(option[value="__new__"])').setValue('__new__');
+      const projectSelect = wrapper.findAllComponents({ name: 'ModernSelect' })[1];
+      projectSelect.vm.$emit('update:modelValue', '__new__');
+      await Vue.nextTick();
       await wrapper.get('.creation-ignite-inline-input').setValue('New Maps');
       submit = () => wrapper.vm.submitIgnite();
     }
@@ -881,7 +883,8 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     await flushPromises();
     Object.assign(creationsStore.igniteDraft, { open: true, title: 'Resumable Ignite' });
     await Vue.nextTick();
-    await first.get('.creation-ignite-selectors select:has(option[value="__new__"])').setValue('__new__');
+    first.findAllComponents({ name: 'ModernSelect' })[1].vm.$emit('update:modelValue', '__new__');
+    await Vue.nextTick();
     await first.get('.creation-ignite-inline-input').setValue('Saved Maps');
     const completion = first.vm.submitIgnite();
     const link = await linkStarted.promise;
@@ -1085,7 +1088,8 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     await flushPromises();
     Object.assign(creationsStore.igniteDraft, { open: true, title: 'In-flight Atlas' });
     await Vue.nextTick();
-    await first.get('.creation-ignite-selectors select:has(option[value="__new__"])').setValue('__new__');
+    first.findAllComponents({ name: 'ModernSelect' })[1].vm.$emit('update:modelValue', '__new__');
+    await Vue.nextTick();
     await first.get('.creation-ignite-inline-input').setValue('Maps');
     first.get('button[type="submit"]').element.click();
     await flushPromises();
@@ -1153,7 +1157,8 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const first = mountGalaxy();
     Object.assign(draft, { open: true, title: 'Original', prompt: 'Original prompt', pendingFiles: [file1] });
     await Vue.nextTick();
-    await first.get('.creation-ignite-selectors select:has(option[value="__new__"])').setValue('__new__');
+    first.findAllComponents({ name: 'ModernSelect' })[1].vm.$emit('update:modelValue', '__new__');
+    await Vue.nextTick();
     await first.get('.creation-ignite-inline-input').setValue('Maps');
     const firstSubmit = first.vm.submitIgnite();
     const createProjectRequest = await project.promise;
@@ -1888,19 +1893,23 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     await Vue.nextTick();
     expect(creationsStore.igniteDraft.submitting).toBe(false);
     creationsStore.igniteDraft.error = 'Beta validation error';
-    const [, project, sessionMode] = wrapper.findAll('.creation-ignite-selectors label select');
-    await project.setValue('__new__');
+    const [, project, sessionMode] = wrapper.findAllComponents({ name: 'ModernSelect' });
+    project.vm.$emit('update:modelValue', '__new__');
+    await Vue.nextTick();
     await wrapper.get('.creation-ignite-inline-input').setValue('Beta project name');
-    await sessionMode.setValue('existing');
-    await wrapper.get('.is-session-picker').setValue('beta-session');
+    sessionMode.vm.$emit('update:modelValue', 'existing');
+    await Vue.nextTick();
+    const sessionPicker = () => wrapper.findAllComponents({ name: 'ModernSelect' })[3];
+    sessionPicker().vm.$emit('update:modelValue', 'beta-session');
+    await Vue.nextTick();
     receipt.resolve();
     await submit;
     await flushPromises();
     expect(wrapper.get('.creation-ignite-error').text()).toBe('Beta validation error');
-    expect(project.element.value).toBe('__new__');
+    expect(project.props('modelValue')).toBe('__new__');
     expect(wrapper.get('.creation-ignite-inline-input').element.value).toBe('Beta project name');
-    expect(sessionMode.element.value).toBe('existing');
-    expect(wrapper.get('.is-session-picker').element.value).toBe('beta-session');
+    expect(sessionMode.props('modelValue')).toBe('existing');
+    expect(sessionPicker().props('modelValue')).toBe('beta-session');
     expect(wrapper.emitted('open-creation')).toBeUndefined();
   });
 
@@ -4466,7 +4475,7 @@ describe('Folder Creation and Files in Workbench', () => {
     const more = () => topbar().get(`[aria-label="${t('creation.workbench.moreActions')}"]`);
     await more().trigger('click');
     const categories = () => topbar().get('.creation-wb-more-menu [role="radiogroup"]');
-    expect(categories().findAll('[role="radio"]')).toHaveLength(6);
+    expect(categories().findAll('[role="radio"]')).toHaveLength(8);
     expect(categories().get('[aria-checked="true"]').text()).toBe(t('creation.category.book'));
     await button(categories(), t('creation.category.office_doc'), '[role="radio"]').trigger('click');
     await flushPromises();
@@ -4499,13 +4508,13 @@ describe('Folder Creation and Files in Workbench', () => {
     }
   });
 
-  it.each(['eligible', 'offline', 'prefilled folder'])('shows six category cards and the expected settings disclosure (%s)', async mode => {
+  it.each(['eligible', 'offline', 'prefilled folder'])('shows eight category cards and the expected settings disclosure (%s)', async mode => {
     const { default: CreationCreateModal } = await import('../../web/components/workbench/CreationCreateModal.js');
     chat.agents = mode === 'offline' ? [] : [{ ...chat.agents[0], name: 'Atlas Agent' }];
     const props = mode === 'prefilled folder' ? { initialRootDir: rootDir } : {};
     const modal = render(CreationCreateModal, { props, stubs: { Teleport: true }, attachTo: document.body });
     await flushPromises();
-    const expected = ['article', 'book', 'office_doc', 'deck', 'sheet', 'media'].map(id => t(`creation.category.${id}`));
+    const expected = ['article', 'book', 'office_doc', 'deck', 'sheet', 'media', 'design', 'study'].map(id => t(`creation.category.${id}`));
     expect(modal.findAll('.creation-create-category-card .creation-create-category-title').map(item => item.text())).toEqual(expected);
     expect(modal.get('.creation-create-category-card[aria-checked="true"]').text()).toContain(t('creation.category.book'));
     const settings = modal.get('.creation-create-settings-bar');
@@ -6049,21 +6058,24 @@ describe('Creation launchers in Classic and Cosmos', () => {
     creations.createWorkspaceCreation = vi.fn().mockResolvedValue({ agentId: alpha.id, creation: atlas, sessionId: atlas.sessionId });
     // Inline only Teleport so the real form remains queryable within its wrapper.
     const wrapper = render(CreationCreateModal, { stubs: { Teleport: true } });
-    const agentSelect = wrapper.get('#creation-create-agent');
-    expect(agentSelect.findAll('option').map(option => option.text())).toEqual(['Alpha', 'Beta Studio']);
-    expect(agentSelect.element.value).toBe(alpha.id);
+    const [agentSelect, projectSelect] = wrapper.findAllComponents({ name: 'ModernSelect' });
+    expect(agentSelect.props('options').map(option => option.label)).toEqual(['Alpha', 'Beta Studio']);
+    expect(agentSelect.props('modelValue')).toBe(alpha.id);
     expect(wrapper.get('button[type="submit"]').element.disabled).toBe(true);
     await wrapper.get('#creation-create-title').setValue('New Atlas');
-    const projectSelect = wrapper.get('select#creation-create-project');
-    expect(projectSelect.get(`option[value="${project.id}"]`).text()).toBe(project.name);
-    await projectSelect.setValue(project.id);
+    const liveProjectSelect = wrapper.findAllComponents({ name: 'ModernSelect' })[1];
+    expect(liveProjectSelect.props('options').find(option => option.value === project.id)?.label).toBe(project.name);
+    await liveProjectSelect.get('.modern-select-trigger').trigger('click');
+    await liveProjectSelect.findAll('.modern-select-option').find(opt => opt.text().includes(project.name)).trigger('click');
+    await Vue.nextTick();
     const modes = () => wrapper.findAll('.creation-session-mode-toggle [role="radio"]');
     expect(modes().map(mode => mode.attributes('aria-checked'))).toEqual(['true', 'false']);
     await modes()[1].trigger('click');
     expect(modes()[1].attributes('aria-checked')).toBe('true');
-    const sessionSelect = wrapper.get('.creation-existing-session-wrap select');
-    expect(sessionSelect.findAll('option').map(option => option.text())).toEqual([linkedSession.name]);
-    await sessionSelect.setValue(linkedSession.id);
+    const sessionSelect = wrapper.findAllComponents({ name: 'ModernSelect' })[2];
+    expect(sessionSelect.props('options').map(option => option.label)).toEqual([linkedSession.name]);
+    sessionSelect.vm.pick(sessionSelect.props('options').find(option => option.value === linkedSession.id));
+    await Vue.nextTick();
     if (selection.newProjectName) {
       const toggle = wrapper.get('.creation-create-inline-toggle');
       expect(toggle.text()).toBe(`+ ${t('creation.create.newProject')}`);
@@ -6137,16 +6149,19 @@ describe('Creation launchers in Classic and Cosmos', () => {
     expect(wrapper.text()).toContain(t('creation.create.workspaceCommittedHint'));
     const title = wrapper.get('#creation-create-title');
     const category = wrapper.findAll('.creation-create-category-card').find(card => card.text().includes(t('creation.category.deck')));
-    const projectSelect = wrapper.get('select#creation-create-project');
+    const projectSelect = wrapper.findAllComponents({ name: 'ModernSelect' })[1];
     const existingMode = wrapper.findAll('.creation-session-mode-toggle [role="radio"]')[1];
-    expect([title, category, projectSelect, existingMode].map(control => control.element.disabled)).toEqual([false, false, false, false]);
+    expect([title.element.disabled, category.element.disabled, projectSelect.props('disabled'), existingMode.element.disabled]).toEqual([false, false, false, false]);
     await title.setValue('Revised Atlas');
     await category.trigger('click');
-    await projectSelect.setValue(project.id);
+    const liveProjectSelect = wrapper.findAllComponents({ name: 'ModernSelect' })[1];
+    liveProjectSelect.vm.pick(liveProjectSelect.props('options').find(option => option.value === project.id));
+    await Vue.nextTick();
     await existingMode.trigger('click');
-    const session = wrapper.get('.creation-existing-session-wrap select');
-    expect(session.element.disabled).toBe(false);
-    await session.setValue(linkedSession.id);
+    const session = wrapper.findAllComponents({ name: 'ModernSelect' })[2];
+    expect(session.props('disabled')).toBe(false);
+    session.vm.pick(session.props('options').find(option => option.value === linkedSession.id));
+    await Vue.nextTick();
     await wrapper.get('form').trigger('submit');
     await flushPromises();
     expect(create).toHaveBeenCalledTimes(2);
@@ -6265,10 +6280,12 @@ describe('Creation launchers in Classic and Cosmos', () => {
     await flushPromises();
     await wrapper.get('.creation-ignite-input').trigger('focus');
     await wrapper.get('.creation-ignite-title-input').setValue('Named Creation');
-    const [, projectSelect, sessionMode] = wrapper.findAll('.creation-ignite-selectors label select');
-    await sessionMode.setValue('existing');
-    expect(wrapper.get('.is-session-picker').findAll('option').map(option => option.element.value)).toEqual([linkedSession.id]);
-    await projectSelect.setValue('__new__');
+    const [, projectSelect, sessionMode] = wrapper.findAllComponents({ name: 'ModernSelect' });
+    sessionMode.vm.$emit('update:modelValue', 'existing');
+    await Vue.nextTick();
+    expect(wrapper.findAllComponents({ name: 'ModernSelect' })[3].props('options').map(option => option.value)).toEqual([linkedSession.id]);
+    projectSelect.vm.$emit('update:modelValue', '__new__');
+    await Vue.nextTick();
     const name = wrapper.get('.creation-ignite-inline-input');
     await name.setValue('   ');
     expect(wrapper.get('button[type="submit"]').element.disabled).toBe(true);
@@ -6290,7 +6307,8 @@ describe('Creation launchers in Classic and Cosmos', () => {
     });
     const wrapper = render(CreationCreateModal, { stubs: { Teleport: true } });
     await wrapper.get('#creation-create-title').setValue('Unassigned Atlas');
-    await wrapper.get('#creation-create-project').setValue(project.id);
+    wrapper.findAllComponents({ name: 'ModernSelect' })[1].vm.$emit('update:modelValue', project.id);
+    await Vue.nextTick();
     await wrapper.get('form').trigger('submit');
     await flushPromises();
     expect(wrapper.get('[role="dialog"]').isVisible()).toBe(true);
@@ -6309,12 +6327,13 @@ describe('Creation launchers in Classic and Cosmos', () => {
     await flushPromises();
     expect(wrapper.findAll('.creation-agent-pill').map(pill => pill.findAll('span')[1].text())).toEqual(['Alpha', 'Beta Studio']);
     await wrapper.get('.creation-ignite-input').trigger('focus');
-    const [agent, projectSelect, session] = wrapper.findAll('.creation-ignite-selectors label select');
-    expect(agent.get(`option[value="${alpha.id}"]`).text()).toBe('Alpha');
-    expect(projectSelect.get(`option[value="${project.id}"]`).text()).toBe(project.name);
-    expect([...session.element.options].map(option => option.value)).toEqual(['new', 'existing']);
-    await session.setValue('existing');
-    expect(wrapper.get('.is-session-picker').get('option').text()).toBe(linkedSession.name);
+    const [agent, projectSelect, session] = wrapper.findAllComponents({ name: 'ModernSelect' });
+    expect(agent.props('options').find(option => option.value === alpha.id)?.label).toBe('Alpha');
+    expect(projectSelect.props('options').find(option => option.value === project.id)?.label).toBe(project.name);
+    expect(session.props('options').map(option => option.value)).toEqual(['new', 'existing']);
+    session.vm.$emit('update:modelValue', 'existing');
+    await Vue.nextTick();
+    expect(wrapper.findAllComponents({ name: 'ModernSelect' })[3].props('options')[0]?.label).toBe(linkedSession.name);
 
     await wrapper.findAll('.creation-view-btn')[1].trigger('click');
     expect(wrapper.get('.creation-catalog-card').text()).toContain(atlas.title);
@@ -6404,6 +6423,98 @@ describe('Creation launchers in Classic and Cosmos', () => {
     await section.get('.sidebar-creations-add-btn').trigger('click');
     const modal = wrapper.getComponent(CreationCreateModal);
     expect(modal.get('[role="dialog"]').isVisible()).toBe(true);
-    expect(modal.get('#creation-create-agent').element.value).toBe(alpha.id);
+    expect(modal.findAllComponents({ name: 'ModernSelect' })[0].props('modelValue')).toBe(alpha.id);
+  });
+
+  it('supports Design and Study categories, builds deep-research study prompts with uploaded files, and browses Agent folders via FolderPickerDialog', async () => {
+    const submit = vi.spyOn(creations, 'createWorkspaceCreation').mockResolvedValue({
+      agentId: alpha.id, creation: { ...atlas, category: 'study' }, sessionId: linkedSession.id, rootDir: '/workspace/study-notes',
+    });
+    const sendWs = vi.fn().mockReturnValue(true);
+    chat.sendWsMessage = sendWs;
+    const wrapper = render(CreationCreateModal, { stubs: { Teleport: true } });
+
+    // Select Study category and verify capability chips appear
+    const studyCard = wrapper.findAll('.creation-create-category-card').find(card => card.text().includes(t('creation.category.study')));
+    const designCard = wrapper.findAll('.creation-create-category-card').find(card => card.text().includes(t('creation.category.design')));
+    expect(designCard).toBeTruthy();
+    expect(studyCard).toBeTruthy();
+    await studyCard.trigger('click');
+    const chips = wrapper.findAll('.creation-study-chip');
+    expect(chips).toHaveLength(4);
+    expect(chips.every(chip => chip.attributes('aria-pressed') === 'true')).toBe(true);
+
+    // Browse folder using FolderPickerDialog
+    await wrapper.get('.creation-create-settings-toggle').trigger('click');
+    const browseBtn = wrapper.get('.creation-folder-browse-btn');
+    expect(browseBtn.element.disabled).toBe(false);
+    await browseBtn.trigger('click');
+    expect(sendWs).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'list_directory',
+      conversationId: '_workdir_picker',
+      directoryPickerScope: 'agent',
+      agentId: alpha.id,
+    }));
+    const reqId = sendWs.mock.calls[0][0].requestId;
+    window.dispatchEvent(new CustomEvent('workbench-message', {
+      detail: {
+        type: 'directory_listing',
+        conversationId: '_workdir_picker',
+        requestId: reqId,
+        agentId: alpha.id,
+        dirPath: '/workspace/study-notes',
+        entries: [{ name: 'chapters', type: 'directory' }],
+      },
+    }));
+    await Vue.nextTick();
+    const picker = wrapper.getComponent({ name: 'FolderPickerDialog' });
+    picker.vm.$emit('confirm');
+    await Vue.nextTick();
+    expect(wrapper.get('#creation-create-folder').element.value).toBe('/workspace/study-notes');
+
+    // Attach a reference file and submit Study creation
+    await wrapper.get('#creation-create-title').setValue('Raft Consensus');
+    const fileInput = wrapper.get('.creation-dropzone input[type="file"]');
+    Object.defineProperty(fileInput.element, 'files', { configurable: true, value: [new File(['raft paper'], 'raft.pdf')] });
+    await fileInput.trigger('change');
+    await wrapper.get('form').trigger('submit');
+    await flushPromises();
+
+    expect(submit).toHaveBeenCalledTimes(1);
+    const callArg = submit.mock.calls[0][0];
+    expect(callArg.category).toBe('study');
+    expect(callArg.rootDir).toBe('/workspace/study-notes');
+    expect(callArg.prompt).toContain('Raft Consensus');
+    expect(callArg.prompt).toContain('raft.pdf');
+    expect(callArg.prompt).toMatch(/Deep Research|深入检索/i);
+    expect(callArg.prompt).toMatch(/Learning Framework|学习框架/i);
+    expect(callArg.prompt).toMatch(/Worked Examples|实战样例/i);
+    expect(callArg.prompt).toMatch(/Practice Questions|题目问答/i);
+  });
+
+  it('exposes Study AI assistant actions in FileCanvasView and aligns Galaxy HUD top bar with notifications', async () => {
+    const { default: FileCanvasView } = await import('../../web/components/workbench/FileCanvasView.js');
+    const wrapper = render(FileCanvasView, {
+      props: {
+        file: { path: '/workspace/study/01-intro.md', name: '01-intro.md', content: '# Intro\nCore concepts.' },
+        category: 'study',
+        routeKey: 'agent-a:sess-study',
+        creationId: 'study-1',
+        persistedDocKey: '01-intro.md',
+      },
+      stubs: { Teleport: true },
+    });
+    const trigger = wrapper.get('.canvas-study-trigger');
+    await trigger.trigger('click');
+    const items = wrapper.findAll('.canvas-study-menu [role="menuitem"]');
+    expect(items).toHaveLength(4);
+    await items[3].trigger('click');
+    const emitted = wrapper.emitted('referenced');
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0][0].snippet).toMatch(/practice questions|练习题/i);
+
+    const galaxyCss = readFileSync(resolve('web/styles/cosmos/creations.css'), 'utf8');
+    expect(galaxyCss).toMatch(/\.creation-galaxy-overlay\s*\{[^}]*padding:\s*calc\(10px\s*\+\s*env\(safe-area-inset-top,\s*0px\)\)/s);
+    expect(galaxyCss).toMatch(/@media\s*\(max-width:\s*1280px\)/);
   });
 });

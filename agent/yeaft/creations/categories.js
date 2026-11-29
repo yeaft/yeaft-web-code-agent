@@ -1,7 +1,16 @@
 import { fail } from './constants.js';
 
-export const CREATION_CATEGORIES = Object.freeze(['article', 'book', 'office_doc', 'deck', 'sheet', 'media']);
-export const DEFAULT_KIND_BY_CATEGORY = Object.freeze({ article: 'book', book: 'book', office_doc: 'book', deck: 'deck', sheet: 'book', media: 'video' });
+export const CREATION_CATEGORIES = Object.freeze(['article', 'book', 'office_doc', 'deck', 'sheet', 'media', 'design', 'study']);
+export const DEFAULT_KIND_BY_CATEGORY = Object.freeze({
+  article: 'book',
+  book: 'book',
+  office_doc: 'book',
+  deck: 'deck',
+  sheet: 'book',
+  media: 'video',
+  design: 'book',
+  study: 'book',
+});
 export const DOC_WORKFLOW_STATUSES = Object.freeze(['draft', 'review', 'final']);
 
 export function inferCategoryFromKind(kind) {
@@ -27,6 +36,10 @@ export const QUICK_EDIT_PRESETS = Object.freeze({
   clarify: 'Make terms, units, relationships, and conditions explicit without changing values or formulas.',
   hook: 'Lead with a concrete tension, promise, or surprising detail that the text can actually deliver.',
   spoken: 'Make this natural to say aloud, with breath-length phrases and clear verbal transitions.',
+  spec_detail: 'Make states, interactions, visual hierarchy, constraints, and edge cases concrete without inventing unrequested scope.',
+  explain_simply: 'Explain the concept in plain, intuitive language with clear intuition and analogies while keeping every technical fact accurate.',
+  add_example: 'Keep the core explanation and append 1-2 concrete, self-contained worked examples or real-world walkthroughs that illustrate how it works in practice.',
+  add_quiz: 'Keep the passage intact and append 2-3 self-check Q&A practice questions (from recall to application) with concise answers and explanations.',
 });
 
 export const QUICK_EDIT_PRESETS_BY_CATEGORY = Object.freeze({
@@ -36,6 +49,8 @@ export const QUICK_EDIT_PRESETS_BY_CATEGORY = Object.freeze({
   deck: Object.freeze(['punchy', 'bullets', 'concise']),
   sheet: Object.freeze(['clarify', 'concise', 'bullets']),
   media: Object.freeze(['hook', 'spoken', 'pace']),
+  design: Object.freeze(['spec_detail', 'concise', 'bullets']),
+  study: Object.freeze(['explain_simply', 'add_example', 'add_quiz']),
 });
 
 const lensDefinitions = {
@@ -68,6 +83,16 @@ const lensDefinitions = {
     ['opening_retention', 'Opening & retention', '开场与留存', 'Check the first beat for a promise matched to the payoff. Identify slow setup, repeated information, and points where curiosity drops; suggest specific beats to advance or cut without adding clickbait.'],
     ['audiovisual_storyboard', 'Audiovisual storyboard', '视听分镜', 'Check if narration, visuals, on-screen text, and transitions reinforce one another. Flag unscripted visual dependencies, overloaded beats, or mismatched cues and suggest shootable alternatives.'],
     ['platform_compliance', 'Platform compliance', '平台合规', 'Flag text that may need rights clearance, disclosure, privacy protection, accessibility support, or platform-policy verification. State uncertainty and avoid asserting a violation without evidence or a named policy.'],
+  ],
+  design: [
+    ['ux_clarity', 'UX & clarity', '体验与清晰度', 'Evaluate user flow, information hierarchy, affordances, and terminology. Flag ambiguous interactions, unnecessary steps, or unclear visual priorities and suggest concrete improvements.'],
+    ['design_constraints', 'States & edge cases', '状态与边界', 'Audit empty, loading, error, offline, permission, overflow, narrow-screen, and accessibility states. Point out missing constraints or undefined failure transitions.'],
+    ['design_feasibility', 'Feasibility & consistency', '落地与一致性', 'Check alignment with existing design tokens, component patterns, and engineering constraints. Flag fragile specs, inconsistent naming, or missing handoff details.'],
+  ],
+  study: [
+    ['pedagogy_structure', 'Learning progression', '知识结构与梯度', 'Audit prerequisite ordering, concept scaffolding, and cognitive load. Flag concepts introduced before their prerequisites, abrupt difficulty jumps, or missing summaries that connect chapters.'],
+    ['depth_accuracy', 'Depth & accuracy', '深度与事实准确', 'Verify technical definitions, mental models, boundary conditions, and cited facts. Flag hand-waving, oversimplifications that mislead, or claims that need verification against authoritative sources.'],
+    ['examples_qa', 'Examples & Q&A', '样例与问答质量', 'Evaluate whether worked examples illuminate the core principle and whether practice questions genuinely test understanding rather than rote memorization. Flag missing counterexamples, edge cases, or answer explanations.'],
   ],
 };
 
