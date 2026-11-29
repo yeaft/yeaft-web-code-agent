@@ -2758,6 +2758,19 @@ describe('Creation categories and document review workflow', () => {
         payload: { creationId: creation.id, patch: { mission: 'new', expectedBindingRevision: 'stale-rev' } },
       })).toThrow(/workspace binding changed/i);
 
+      // When native sessions storage exists on disk, linking a deleted/missing Session with verifySessionExists fails with NOT_FOUND
+      mkdirSync(join(yeaftRoot, 'sessions', 'live-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'live-session', 'session.json'), '{}');
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'deleted-session', verifySessionExists: true } },
+      })).toThrow(/no longer exists/i);
+      const linked = service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'live-session', verifySessionExists: true } },
+      });
+      expect(linked.creation.sessionId).toBe('live-session');
+
       // Reject private Agent storage, self, ancestor, already-inside-sources, non-existent, and file paths
       expect(() => service.request({ op: 'import_source_folder', payload: { creationId: creation.id, sourceDir: yeaftRoot } }))
         .toThrow(/private storage/i);

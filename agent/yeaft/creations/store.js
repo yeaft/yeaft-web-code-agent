@@ -719,6 +719,16 @@ export class CreationStore {
           fail('CONFLICT', 'Creation workspace binding changed concurrently');
         }
       }
+      if (patch.verifySessionExists === true && own(patch, 'sessionId') && patch.sessionId != null) {
+        const nextSessionId = optionalLinkId(patch.sessionId, 'sessionId');
+        const sessionsRoot = join(this.yeaftDir, 'sessions');
+        if (nextSessionId && fs.existsSync(sessionsRoot)) {
+          const sessionDir = join(sessionsRoot, nextSessionId);
+          if (!contains(sessionsRoot, sessionDir) || !fs.existsSync(join(sessionDir, 'session.json'))) {
+            fail('NOT_FOUND', 'Linked Session no longer exists on this Agent');
+          }
+        }
+      }
       const previousRoot = record.rootDir ?? null;
       this.#creationFields(record, patch);
       if (own(patch, 'rootDir')) {
