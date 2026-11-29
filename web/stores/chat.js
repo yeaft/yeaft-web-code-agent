@@ -5382,10 +5382,11 @@ export const useChatStore = defineStore('chat', {
         });
         return;
       }
-      // Older Agents followed a pre-execution rejection with an empty, unowned
-      // error result. It cannot finish a native sibling's active stream.
-      if (sendError?.type === 'result' && sendError.is_error && !sendError.result_text
-          && !msg.turnId && (msg.sessionId || msg.groupId)) return;
+      // Unowned results from old Agents and the scoped legacy notice sent
+      // through an old Server are not execution output in this Web bundle.
+      if (sendError?.type === 'result' && sendError.is_error && (msg.sessionId || msg.groupId)
+          && ((!msg.turnId && !sendError.result_text)
+            || (sendError.clientMessageId && msg.turnId === `send-rejected:${sendError.clientMessageId}`))) return;
       const envelopeAgentId = msg.agentId || this.yeaftAgentId || this.currentAgent || null;
       const envelopeConversationId = msg.conversationId || msg.event?.conversationId || null;
       const retiredEnvelopeConversation = isRetiredYeaftConversation(

@@ -85,7 +85,12 @@ export function clearLiveSessionTurns(store, agentId, sessionId) {
   const snapshot = store.yeaftSessionTurnsBySession?.[key];
   if (snapshot) {
     store.yeaftSessionTurnsBySession = { ...store.yeaftSessionTurnsBySession, [key]: {
-      ...snapshot, turns: snapshot.turns.filter(turn => !LIVE_SESSION_TURN_STATES.has(turn.state)),
+      ...snapshot,
+      turns: snapshot.turns.map(turn => LIVE_SESSION_TURN_STATES.has(turn.state) ? {
+        ...turn,
+        state: 'aborted',
+        executions: turn.executions.map(ex => LIVE_SESSION_TURN_STATES.has(ex.state) ? { ...ex, state: 'aborted' } : ex),
+      } : turn),
     } };
   }
   if (store.yeaftUserMessageRoutes?.[key]) {

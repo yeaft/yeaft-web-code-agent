@@ -661,9 +661,14 @@ describe('Cosmos send lifecycle', () => {
       store.handleMessage(error);
       store.handleMessage(error); // Duplicate delivery is harmless.
       store.handleMessage({ ...envelope, vpId: 'omni', data: { type: 'result', is_error: true, result_text: '' } }); // Old Agent.
+      store.handleMessage({ ...envelope, turnId: `send-rejected:${id}`, data: {
+        type: 'result', clientMessageId: id, is_error: true, result_text: `⚠️ ${error.data.message}`,
+      } }); // Old Server.
+      expect(store.activeVpTurns[`agent-a\u001fsend-rejected:${id}`]).toBeUndefined();
       const rows = store.messagesMap.native;
       expect(rows.find(row => row.clientMessageId === id)).toMatchObject({ status: 'error', error: error.data.message });
       expect(rows.filter(row => row.type === 'error')).toHaveLength(1);
+      expect(rows.some(row => row.turnId === `send-rejected:${id}`)).toBe(false);
       expect(store.isYeaftSessionProcessing('target', 'agent-a')).toBe(sibling);
       expect(store.yeaftSessionReplyPreviewByKey['yeaft:agent-a:target'].roots[id].hasLiveExecution).toBe(false);
       if (sibling) {

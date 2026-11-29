@@ -848,6 +848,22 @@ it('reports a removed quick-send model as a correlated rejection, never as a tur
   expect(store.loadAllBySession(sessionId)).toEqual([]);
 });
 
+it('scopes pre-execution rejection notices even when the Server predates the error relay', async () => {
+  const { sessionId } = setup({ async *stream() { throw new Error('must not start an execution'); } });
+  const response = await bridge.handleYeaftSessionSend({ type: 'yeaft_session_send', sessionId, id: 'legacy-send',
+    text: 'quick send', quickSend: { model: 'removed-provider/removed-model' }, _requestClientId: 'untrusted-on-legacy' });
+  expect(response).toMatchObject({ ok: false, code: 'invalid_quick_send' });
+  const output = frames().filter(frame => frame.sessionId === sessionId && frame.data);
+  expect(output).toEqual([
+    expect.objectContaining({ data: expect.objectContaining({ type: 'error', clientMessageId: 'legacy-send' }) }),
+    expect.objectContaining({ turnId: 'send-rejected:legacy-send', data: expect.objectContaining({
+      type: 'result', is_error: true, clientMessageId: 'legacy-send', result_text: `⚠️ ${response.error}`,
+    }) }),
+  ]);
+  expect(output.every(frame => !frame._requestClientId)).toBe(true);
+  expect(events('vp_turn_start')).toEqual([]);
+});
+
 it('scopes a warm history VP snapshot to the tab that requested it', async () => {
   const { sessionId } = setup({});
   await bridge.handleYeaftLoadHistory({ sessionId, limit: 0, requestId: 'history-tab-b', _requestClientId: 'tab-b' });

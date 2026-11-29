@@ -5882,22 +5882,27 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
   const sessionId = (typeof msg.sessionId === 'string' && msg.sessionId.trim())
     ? msg.sessionId.trim()
     : 'grp_default';
-  // Auto Route owns its receipt. A direct, correlated rejection ends only
-  // the submitted message, not a VP execution in the same Session.
+  // Auto Route owns its receipt; internal scheduler dispatch is not a Web send.
   const reject = (code, error, { inlineError = false, clientMessageId = msg.id || null } = {}) => {
-    if (reportToSession) {
-      if (clientMessageId && msg._requestClientId && ctx.serverCapabilities?.has('session_send_error_relay')) {
-        sendSessionOutputFrame({ type: 'error', code, message: error, clientMessageId }, {
-          sessionId, requestClientId: msg._requestClientId,
-        });
-      } else if (inlineError || clientMessageId) {
-        // Older Servers can relay the error to newer Web clients but cannot
-        // translate it for older Web bundles, which still expect a result.
-        sendSessionOutputFrame({ type: 'error', code, message: error, clientMessageId }, { sessionId });
-        sendSessionOutputFrame({ type: 'result', result_text: '', is_error: true }, { sessionId });
+    if (reportToSession && !msg[SCHEDULED_TASK_DISPATCH_GUARD]) {
+      if (clientMessageId) {
+        const requestClientId = ctx.serverCapabilities?.has('session_send_error_relay') ? msg._requestClientId : null;
+        // Bypass execution accounting: rejecting an input must not fail the
+        // scheduler's current run or produce a terminal frame for a VP turn.
+        sendToServer({ type: 'yeaft_output', conversationId: yeaftConversationId, sessionId,
+          ...(requestClientId ? { _requestClientId: requestClientId } : {}),
+          data: { type: 'error', code, message: error, clientMessageId } });
+        if (!requestClientId) {
+          // Older Web ignores the nested rejection. Its result cleanup must
+          // be scoped to the optimistic message, never another live execution.
+          sendToServer({ type: 'yeaft_output', conversationId: yeaftConversationId, sessionId,
+            turnId: `send-rejected:${clientMessageId}`, data: { type: 'result', result_text: `⚠️ ${error}`, is_error: true, clientMessageId } });
+        }
       } else {
-        sendSessionOutputFrame({ type: 'assistant', message: { content: [{ type: 'text', text: `⚠️ ${error}` }] } }, { sessionId });
-        sendSessionOutputFrame({ type: 'result', result_text: '' }, { sessionId });
+        sendSessionOutputFrame(inlineError
+          ? { type: 'error', code, message: error }
+          : { type: 'assistant', message: { content: [{ type: 'text', text: `⚠️ ${error}` }] } }, { sessionId });
+        sendSessionOutputFrame({ type: 'result', result_text: '', ...(inlineError ? { is_error: true } : {}) }, { sessionId });
       }
     }
     return { ok: false, code, error };

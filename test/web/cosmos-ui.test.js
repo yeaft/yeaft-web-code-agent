@@ -5063,6 +5063,25 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     }] } });
     emit({ event: { type: 'vp_turn_end', sessionId: 's-1', vpId: dest.vpId, turnId: dest.turnId, userTurnId: 'ut-stop-B', reason: 'aborted' } });
     expect.soft(signal()).toBe('Unread A survives Stop.');
+
+    // Fan-out: B already has a confirmed reply while another VP is working.
+    // The optimistic Stop and an ack arriving before the final VP's end frame
+    // both retain B, while the separate uncached B case above stays fenced.
+    for (const waitForAck of [false, true]) {
+      completeUnreadA();
+      emit({ event: { type: 'session_turns', sessionId: 's-1', turns: [turnA, turnB] } });
+      emit({ event: { type: 'vp_turn_start', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-B', userTurnId: 'ut-stop-B' } });
+      emit({ event: { type: 'vp_turn_start', sessionId: 's-1', vpId: dest.vpId, turnId: dest.turnId, userTurnId: 'ut-stop-B' } });
+      emit({ vpId: 'vp-1', turnId: 't-stop-B', userTurnId: 'ut-stop-B', data: {
+        type: 'assistant', ts: 96050, message: { id: 'm-completed-B', content: [{ type: 'text', text: 'Confirmed fan-out reply B.' }] },
+      } });
+      emit({ event: { type: 'session_turns', sessionId: 's-1', turns: [turnA, handoffB] } });
+      emit({ event: { type: 'vp_turn_end', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-B', userTurnId: 'ut-stop-B', reason: 'end_turn' } });
+      expect(chatStore.cancelYeaftSession('s-1', { agentId: 'ag-1', waitForAck })).toBe(true);
+      if (!waitForAck) expect.soft(signal()).toBe('Confirmed fan-out reply B.');
+      emit({ event: { type: 'yeaft_aborted', sessionId: 's-1', aborted: [dest.turnId] } });
+      expect.soft(signal()).toBe('Confirmed fan-out reply B.');
+    }
   });
 
   it('computes and renders sculpted 3D-occluded artificial satellites for running and waiting sessions', () => {
