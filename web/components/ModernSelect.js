@@ -24,6 +24,7 @@ export default {
   },
   emits: ['update:modelValue', 'change'],
   setup(props, { emit }) {
+    const planetTheme = Vue.inject('cosmosSettingsPlanet', null);
     const open = Vue.ref(false);
     const search = Vue.ref('');
     const triggerEl = Vue.ref(null);
@@ -168,7 +169,7 @@ export default {
 
     return {
       open, search, triggerEl, menuEl, searchEl, activeIdx, selected, filtered,
-      menuId, menuStyle, listEl, optionId, activeOptionId, toggle, close, pick, onKey,
+      planetTheme, menuId, menuStyle, listEl, optionId, activeOptionId, toggle, close, pick, onKey,
     };
   },
   template: `
@@ -201,7 +202,8 @@ export default {
           <div
             v-if="open"
             class="modern-select-menu"
-            :class="menuClass"
+            :class="[menuClass, { 'cosmos-settings-surface': planetTheme }]"
+            :data-planet-theme="planetTheme"
             :style="menuStyle"
             ref="menuEl"
           >

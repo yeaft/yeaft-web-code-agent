@@ -671,6 +671,18 @@ function hasSessionRuntimeWork(sessionId) {
   return false;
 }
 
+// Read live process state, including work for Sessions absent from snapshots.
+export function hasActiveNativeWork() {
+  if (pendingSessionIngress.size || vpDrivers.size || vpAborts.size || turnAbortCtrls.size
+      || currentAbortCtrl || asyncTaskOwners.size || modelReentryActivity.size) return true;
+  for (const epoch of sessionCopyEpochs.values()) if (epoch.pending > 0) return true;
+  for (const inbox of vpInboxes.values()) if (inbox?.length) return true;
+  for (const threads of vpThreads.values()) {
+    for (const thread of threads.values()) if (thread.pendingQueries?.length) return true;
+  }
+  return !!session?.taskManager?.listActiveTasks?.().length;
+}
+
 // Only an opaque prefix token is persisted, never conversation text or runtime
 // state. It survives Agent restart so orphaned task-result reentry can still
 // fork the same safe history. ConversationStore validates it when copying.

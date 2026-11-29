@@ -165,6 +165,16 @@ export function handleAgentList(store, msg) {
         }
         continue;
       }
+      if (operation === 'upgrade' && state.requireIdle) {
+        // Acceptance means the updater is ready, not that installation succeeded.
+        if (current.status === 'syncing') continue;
+        if (current.version && state.targetVersion && current.version === state.targetVersion) {
+          store.finishAgentOperation?.(agentId, operation);
+        } else if (state.sawOffline) {
+          store.finishAgentOperation?.(agentId, operation, 'version_unconfirmed');
+        }
+        continue;
+      }
       const versionChanged = operation === 'upgrade' && state.oldVersion && current.version !== state.oldVersion;
       if (!state.sawOffline && !versionChanged) continue;
       store.finishAgentOperation?.(agentId, operation);

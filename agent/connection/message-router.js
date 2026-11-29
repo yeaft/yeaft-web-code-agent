@@ -384,7 +384,7 @@ export async function handleMessage(msg) {
     }
 
     case 'upgrade_agent':
-      await handleUpgradeAgent({ requestId: msg.requestId, clientId: msg.clientId });
+      await handleUpgradeAgent({ requestId: msg.requestId, clientId: msg.clientId, requireIdle: msg.requireIdle });
       break;
 
     // MCP configuration

@@ -19,6 +19,7 @@ import {
   resolveWindowsNpmCliPath,
   resolveWindowsPm2CliPath,
 } from '../upgrade-command.js';
+import { hasActiveNativeWork } from '../yeaft/web-bridge.js';
 import { sendToServer } from './buffer.js';
 import { stopAgentHeartbeat } from './heartbeat.js';
 import { createUnixUpgradeRun, getUnixUpgradeLockPath, launchUnixUpgrade, shellQuote } from '../unix-upgrade.js';
@@ -182,13 +183,25 @@ function compareCmp(cur, cmp) {
   }
 }
 
+class AgentBusyError extends Error {}
+
+function assertIdleForUpgrade() {
+  const error = 'Agent has active work. Try again when it is idle.';
+  for (const state of ctx.conversations.values()) {
+    if (state.turnActive) throw new AgentBusyError(error);
+  }
+  if (hasActiveNativeWork()) throw new AgentBusyError(error);
+}
+
+let upgradesInFlight = 0;
+
 export async function handleUpgradeAgent(correlation = {}) {
-  const sendUpgradeAck = (payload) => sendToServer({
+  const sendUpgradeAck = (payload, options) => sendToServer({
     type: 'upgrade_agent_ack',
     ...payload,
     requestId: correlation.requestId,
     clientId: correlation.clientId,
-  });
+  }, options);
   if (isContainerAgentRuntime() || ctx.agentCapabilities?.includes(CONTAINER_AGENT_CAPABILITY)) {
     const version = ctx.agentVersion || null;
     const error = buildContainerImageUpgradeMessage(version);
@@ -202,8 +215,16 @@ export async function handleUpgradeAgent(correlation = {}) {
     return;
   }
 
-  console.log('[Agent] Upgrade requested, checking for updates...');
+  const beforeAuthorize = correlation.requireIdle === true ? assertIdleForUpgrade : undefined;
+  if (beforeAuthorize && upgradesInFlight) {
+    await sendUpgradeAck({ success: false, reason: 'agent_busy', error: 'Agent is already checking for or applying an upgrade.' });
+    return;
+  }
+  upgradesInFlight += 1;
+  let shuttingDown = false;
   try {
+    beforeAuthorize?.();
+    console.log('[Agent] Upgrade requested, checking for updates...');
     const pkgName = ctx.pkgName || '@yeaft/webchat-agent';
     // Force an online refresh from the company-approved Yeaft registry instead
     // of inheriting a blocked or stale registry from the user's npm config.
@@ -268,9 +289,9 @@ export async function handleUpgradeAgent(correlation = {}) {
     const instanceId = resolveInstanceId();
 
     if (isWindows) {
-      await spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck);
+      await spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize);
     } else {
-      await spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck);
+      await spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize);
     }
 
     // On Windows the detached runner removes the PM2 app only after this
@@ -287,13 +308,20 @@ export async function handleUpgradeAgent(correlation = {}) {
 
     // 清理并退出，让升级脚本接管
     cleanupAndExit(0, { maxCleanupMs: 20_000 });
+    shuttingDown = true;
   } catch (e) {
-    console.error('[Agent] Upgrade failed:', e.message);
-    await sendUpgradeAck({ success: false, error: e.message });
+    if (e instanceof AgentBusyError) {
+      await sendUpgradeAck({ success: false, reason: 'agent_busy', error: e.message });
+    } else {
+      console.error('[Agent] Upgrade failed:', e.message);
+      await sendUpgradeAck({ success: false, error: e.message });
+    }
+  } finally {
+    if (!shuttingDown) upgradesInFlight -= 1;
   }
 }
 
-async function spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId = DEFAULT_INSTANCE_ID, sendUpgradeAck = (payload) => sendToServer({ type: 'upgrade_agent_ack', ...payload })) {
+async function spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize) {
   const configDir = getConfigDir(instanceId);
   const upgradeDir = join(configDir, 'upgrade-runtime');
   const logDir = join(configDir, 'logs');
@@ -359,6 +387,7 @@ async function spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, l
   }
 
   const launcher = await launchWindowsUpgradeScript({
+    beforeAuthorize,
     runId,
     nodePath: process.execPath,
     bootstrapPath,
@@ -582,7 +611,7 @@ export function buildUnixUpgradeScript({
   return shLines.join('\n');
 }
 
-async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId = DEFAULT_INSTANCE_ID, sendUpgradeAck = (payload) => sendToServer({ type: 'upgrade_agent_ack', ...payload })) {
+async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize) {
   const configDir = getConfigDir(instanceId);
   // Create logs/ too: the generated script's `exec > "$LOGFILE" 2>&1` aborts
   // the whole upgrade silently if that directory is missing.
@@ -621,6 +650,7 @@ async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, late
     env: safeEnv,
     serviceRunnerPath: fileURLToPath(new URL('../yeaft/systemd-service-runner.js', import.meta.url)),
     sendUpgradeAck,
+    beforeAuthorize,
     version: latestVersion,
   });
   console.log(`[Agent] Upgrade runner ready outside service cgroup: ${run.scriptPath}`);

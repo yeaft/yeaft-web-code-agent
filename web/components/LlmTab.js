@@ -34,7 +34,7 @@ export default {
   },
   emits: ['message', 'saved'],
   template: `
-    <div class="llm-tab">
+    <div class="llm-tab" @keydown.esc="onEscape">
       <!-- No agent selected -->
       <div v-if="!effectiveAgentId" class="sp-desc">
         {{ $t('settings.llm.noAgent') }}
@@ -57,6 +57,7 @@ export default {
 
       <!-- Config loaded -->
       <div v-else class="llm-config-surface">
+        <div class="llm-form-scroll">
         <section class="llm-hero">
           <div class="llm-hero-copy">
             <p class="llm-kicker">{{ $t('settings.llm.configureMenu') }}</p>
@@ -173,15 +174,11 @@ export default {
             <button class="sp-btn llm-add-btn" @click="addProvider">
               {{ $t('settings.llm.addProvider') }}
             </button>
-            <button v-if="context === 'yeaft'" class="sp-btn llm-add-btn" @click="showPresetPicker = true">
+            <button v-if="context === 'yeaft'" ref="presetLauncher" class="sp-btn llm-add-btn" @click="showPresetPicker = true">
               {{ $t('settings.llm.addFromPreset') }}
             </button>
           </div>
         </div>
-
-        <provider-preset-picker v-if="showPresetPicker"
-          @close="showPresetPicker = false"
-          @pick="onPresetPick" />
 
         <!-- Model Selection Section -->
         <div class="sp-group llm-section llm-model-section">
@@ -307,6 +304,10 @@ export default {
             <span class="llm-toggle-label">{{ $t('settings.llm.enableDebug') }}</span>
           </label>
         </div>
+
+        </div>
+
+        <provider-preset-picker v-if="showPresetPicker" @close="closePresetPicker" @pick="onPresetPick" />
 
         <!-- Save button -->
         <div class="llm-save-row">
@@ -823,7 +824,7 @@ export default {
     // Append a provider pre-filled from the models.dev preset picker.
     // API key is intentionally left blank — picker has no way to know it.
     onPresetPick(payload) {
-      this.showPresetPicker = false;
+      this.closePresetPicker();
       if (!payload || !payload.name) return;
       // Avoid duplicate provider names — append numeric suffix if needed.
       const existing = new Set(this.editableProviders.map(p => (p.name || '').trim()));
@@ -926,6 +927,18 @@ export default {
       this.openDropdown = this.openDropdown === name ? null : name;
     },
 
+    onEscape(event) {
+      if (event.defaultPrevented) return;
+      if (this.showPresetPicker) this.closePresetPicker();
+      else if (this.openDropdown) this.openDropdown = null;
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+    },
+    closePresetPicker() {
+      this.showPresetPicker = false;
+      this.$nextTick(() => this.$refs.presetLauncher?.focus());
+    },
     closeDropdown(name) {
       if (this.openDropdown === name) this.openDropdown = null;
     },

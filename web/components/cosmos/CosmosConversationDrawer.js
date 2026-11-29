@@ -10,6 +10,7 @@
  *   ChatInput + CosmosComposerTuning,
  *   YeaftConversationOutline and WorkbenchPanel.
  */
+import CosmosAgentUpgradeButton from './CosmosAgentUpgradeButton.js';
 import MessageList from '../MessageList.js';
 import ChatInput from '../ChatInput.js';
 import CosmosComposerTuning from './CosmosComposerTuning.js';
@@ -71,6 +72,7 @@ function sessionTaskSortTime(task) {
 export default {
   name: 'CosmosConversationDrawer',
   components: {
+    CosmosAgentUpgradeButton,
     MessageList,
     ChatInput,
     CosmosComposerTuning,
@@ -83,6 +85,7 @@ export default {
   props: {
     agent: { type: Object, required: true },
     planetId: { type: String, required: true },
+    upgradeReason: { type: String, default: '' },
     allAgents: { type: Array, default: () => [] },
     agentToPlanet: { type: Object, default: () => ({}) },
     widened: { type: Boolean, default: false },
@@ -94,6 +97,7 @@ export default {
     openedFromGalaxy: { type: Boolean, default: false },
   },
   emits: [
+    'upgrade-agent',
     'close',
     'return-galaxy',
     'select-session',
@@ -267,6 +271,7 @@ export default {
           </button>
         </div>
       </header>
+      <CosmosAgentUpgradeButton :reason="upgradeReason" @upgrade="$emit('upgrade-agent', agent.id, planetId)" />
 
       <!-- Sidebar History, Project Tree & Session Search Switcher (opened via ☰) -->
       <div v-if="historyOpen" class="cosmos-history-drawer" @keydown.esc.stop.prevent="closeHistoryDrawer">

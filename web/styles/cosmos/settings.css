@@ -1,0 +1,221 @@
+/* Settings share the planet tokens used by its composer and drawer. This adapter
+   also runs on teleported layers; Classic inherits none of these overrides. */
+.cosmos-settings-surface {
+  color-scheme: dark;
+  --settings-glass: rgba(var(--p-tint-rgb), .93);
+  --settings-orbit-glow: radial-gradient(ellipse at 92% 0%, rgba(var(--p-accent-rgb), .16), transparent 60%);
+  --bg-main: rgb(var(--p-tint-rgb));
+  --bg-sidebar: rgba(var(--p-tint-rgb), .58);
+  --bg-workbench: var(--bg-main);
+  --bg-elevated: color-mix(in srgb, var(--bg-main) 93%, var(--p-accent));
+  --bg-input: color-mix(in srgb, var(--bg-main) 94%, var(--p-accent));
+  --bg-input-wrapper: var(--bg-input);
+  --bg-user-msg-subtle: var(--p-user-bg);
+  --text-primary: var(--p-ink);
+  --text-secondary: var(--p-muted);
+  --text-muted: var(--p-muted);
+  --border-color: var(--p-border-strong);
+  --border-light: var(--p-border);
+  --accent: var(--p-accent);
+  --accent-hover: color-mix(in srgb, var(--p-accent) 82%, white);
+  --accent-fg: var(--p-send-ink);
+  --accent-blue: var(--p-accent);
+  --accent-blue-hover: var(--accent-hover);
+  --focus-ring-color: var(--p-accent);
+  --settings-control-active: var(--p-accent);
+  --settings-switch-knob: white;
+  --sidebar-hover: rgba(var(--p-accent-rgb), .10);
+  --session-active: rgba(var(--p-accent-rgb), .16);
+  --elevated-hover: var(--sidebar-hover);
+  --elevated-active: var(--session-active);
+  --modal-overlay-bg: rgba(2, 4, 10, .72);
+  --modal-shadow: 0 24px 62px rgba(0, 0, 0, .54);
+  --error: var(--c-danger);
+  --error-bg: color-mix(in srgb, var(--c-danger) 12%, transparent);
+  --success: var(--c-mint);
+  --success-text: var(--c-mint);
+  --warn-text: var(--c-gold);
+  --select-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath fill='%23c6d6ee' d='M5.25 7.5l4.75 4.75L14.75 7.5z'/%3E%3C/svg%3E");
+  color: var(--text-primary);
+  accent-color: var(--p-accent);
+  scrollbar-color: var(--p-border-strong) transparent;
+}
+
+.cosmos-settings-surface[data-planet-theme="system"] {
+  --p-accent: var(--c-cyan);
+  --p-accent-rgb: 124, 196, 255;
+  --p-tint-rgb: 6, 12, 24;
+  --p-radius: 15px;
+}
+
+.cosmos-settings-surface:is(.group-settings-overlay, .app-dialog-overlay) {
+  background: var(--modal-overlay-bg);
+}
+
+.cosmos-settings-surface :is(.settings-dialog, .agent-settings-dialog, .group-settings-modal,
+    .folder-picker-dialog, .app-dialog),
+.cosmos-settings-surface .llm-preset-modal {
+  background: var(--settings-orbit-glow), var(--settings-glass);
+  border: 1px solid var(--p-border-strong);
+  border-radius: calc(var(--p-radius) + 4px);
+  color: var(--text-primary);
+  box-shadow: var(--modal-shadow);
+}
+
+.cosmos-settings-surface :is(.settings-nav, .agent-settings-nav, .group-settings-nav) {
+  background: var(--bg-sidebar);
+  border-color: var(--border-light);
+}
+
+.cosmos-settings-surface :is(.settings-nav-item, .agent-settings-nav-item, .group-settings-nav-item, .session-tab) {
+  border-radius: var(--p-radius);
+}
+
+.cosmos-settings-surface :is(.settings-nav-item.active, .agent-settings-nav-item.active,
+    .group-settings-nav-item.is-active, .session-tab.active) {
+  color: var(--p-accent);
+  background: var(--session-active);
+  box-shadow: inset 0 0 0 1px var(--p-border);
+}
+
+.cosmos-settings-surface :is(.settings-content-title, .group-settings-title, .llm-hero h2, .app-dialog-header h2) {
+  font-family: var(--p-font-head);
+}
+
+.cosmos-settings-location {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px 14px;
+  color: var(--p-accent);
+  font-family: var(--p-font-head);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cosmos-settings-location .cosmos-planet-emblem { width: 18px; height: 18px; }
+[data-planet-theme="system"] .cosmos-settings-location .cosmos-planet-emblem {
+  background: radial-gradient(circle at 34% 30%, #ffebc4, var(--c-amber) 56%, #925326 100%);
+}
+
+.cosmos-settings-surface .agent-settings-upgrade-note { flex-basis: 100%; }
+.cosmos-settings-surface .agent-settings-maintenance { flex-wrap: wrap; }
+
+/* Give the form its own scroll region: the save bar is a sibling, not an
+   opaque sticky rectangle obscuring the next provider or its dropdown. */
+.cosmos-settings-llm-pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
+.cosmos-settings-llm-pane :is(.agent-settings-llm, .llm-tab, .llm-config-surface) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  gap: 0;
+}
+
+.cosmos-settings-llm-pane .llm-form-scroll {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  gap: 20px;
+  padding: 24px 48px 24px 24px;
+}
+
+.cosmos-settings-llm-pane .agent-settings-inline-message,
+.cosmos-settings-llm-pane .llm-tab > .sp-desc { padding: 16px 48px 4px 24px; }
+
+.cosmos-settings-surface .llm-provider-card {
+  padding: 16px;
+  margin: 0 0 10px;
+  border: 1px solid var(--p-border);
+  border-radius: var(--p-radius);
+  background: var(--p-user-bg);
+}
+
+.cosmos-settings-surface .llm-provider-index { color: var(--p-accent); }
+.cosmos-settings-surface .llm-field { min-width: 0; }
+.cosmos-settings-surface .llm-tab .sp-custom-select-trigger { background: var(--bg-input); }
+.cosmos-settings-surface .llm-tab .sp-custom-select-menu { background: var(--bg-elevated); }
+.cosmos-settings-surface .llm-tab .sp-input { min-width: 0; }
+
+.cosmos-settings-surface .llm-save-row {
+  position: static;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 10px 24px max(10px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border-light);
+  background: var(--bg-sidebar);
+}
+
+.cosmos-settings-surface :is(.llm-save-row, .agent-settings-save-row, .app-dialog-footer)
+:is(.sp-btn-primary, .btn-primary):not(.app-dialog-destructive):not(:disabled) {
+  color: var(--p-send-ink);
+  background: var(--p-accent);
+  border-color: var(--p-accent);
+}
+
+.cosmos-settings-surface :is(.llm-save-row, .agent-settings-save-row, .app-dialog-footer)
+:is(.sp-btn-primary, .btn-primary):not(.app-dialog-destructive):hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.modern-select-menu.cosmos-settings-surface {
+  z-index: 1100;
+  background: var(--settings-orbit-glow), var(--bg-elevated);
+  border: 1px solid var(--p-border-strong);
+  border-radius: var(--p-radius);
+  box-shadow: var(--modal-shadow);
+}
+
+.cosmos-settings-surface .folder-picker-dialog { color-scheme: dark; }
+.cosmos-settings-surface .app-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 40px);
+}
+.cosmos-settings-surface .app-dialog-body { overflow-y: auto; }
+.cosmos-settings-surface .app-dialog-footer { flex-wrap: wrap; }
+
+@media (max-width: 768px) {
+  .cosmos-settings-surface .settings-dialog {
+    border: 0;
+    border-radius: 0;
+  }
+  .cosmos-settings-surface .settings-nav { background: transparent; }
+}
+
+@media (max-width: 680px) {
+  .cosmos-settings-surface .agent-settings-dialog {
+    border: 0;
+    border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .cosmos-settings-surface .agent-settings-close { min-width: 44px; min-height: 44px; justify-content: center; }
+  .cosmos-settings-surface .agent-settings-nav { padding-inline-end: 10px; }
+  .cosmos-settings-location { padding-block-start: 0; }
+  .cosmos-settings-surface .agent-settings-nav nav {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    overflow: visible;
+  }
+  .cosmos-settings-surface .agent-settings-nav-item {
+    min-width: 0;
+    min-height: 44px;
+    overflow-wrap: anywhere;
+    text-align: start;
+  }
+  .cosmos-settings-surface .agent-settings-nav-item svg { flex-shrink: 0; }
+  .cosmos-settings-llm-pane .llm-form-scroll { padding: 16px 12px; }
+  .cosmos-settings-llm-pane .agent-settings-inline-message,
+  .cosmos-settings-llm-pane .llm-tab > .sp-desc { padding: 16px 12px 0; }
+  .cosmos-settings-surface .llm-save-row { padding-inline: 12px; }
+  .cosmos-settings-surface .llm-preset-modal { max-height: min(80dvh, 550px); }
+  .cosmos-settings-surface .llm-preset-body { overflow: auto; }
+}

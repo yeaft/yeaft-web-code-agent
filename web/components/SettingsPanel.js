@@ -35,11 +35,14 @@ export default {
     defaultTab: { type: String, default: 'general' },
     initialTab: { type: String, default: '' },
     initialSubTab: { type: String, default: '' },
+    planetTheme: { type: String, default: null },
   },
   emits: ['close'],
+  provide() { return { cosmosSettingsPlanet: this.planetTheme }; },
   template: `
     <div
       class="settings-overlay"
+      :class="{ 'cosmos-settings-surface': planetTheme }" :data-planet-theme="planetTheme"
       v-if="visible"
       @pointerdown="trackOverlayPointerDown"
       @pointerup="trackOverlayPointerUp"

@@ -7,6 +7,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/agent/file-reference-resolver.test.js",
   "test/agent/cosmic-web-briefing.test.js",
   "test/agent/unix-upgrade.test.js",
+  "test/agent/upgrade-idle.test.js",
   "test/agent/retired-features.test.js",
   "test/agent/sub-agent/execution-control.test.js",
   "test/agent/sub-agent/sub-agent-reliability.test.js",
@@ -69,6 +70,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/agent/yeaft/work-center/store-migration.test.js",
   "test/agent/yeaft/work-center/transaction.test.js",
   "test/server/agent-access-error.test.js",
+  "test/server/agent-upgrade-idle.test.js",
   "test/server/session-discovery.test.js",
   "test/server/shared-knowledge-relay.test.js",
   "test/server/agent-connection-fence.test.js",
@@ -127,6 +129,8 @@ export const E2E_TEST_FILES = Object.freeze([
   "e2e/tests/ui/sidebar-layout.spec.js",
   "e2e/tests/ui/vp-catalog.spec.js",
   "e2e/tests/ui/cosmos-ui.spec.js",
+  "e2e/tests/ui/cosmos-agent-upgrade.spec.js",
+  "e2e/tests/ui/cosmos-settings.spec.js",
   "e2e/tests/workbench/external-files.spec.js"
 ]);
 

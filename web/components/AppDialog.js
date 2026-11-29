@@ -77,6 +77,7 @@ export default {
     const onKeydown = event => {
       if (event.key === 'Escape') {
         event.preventDefault();
+        event.stopPropagation();
         cancel();
       } else if (event.key === 'Tab') {
         trapFocus(event);
@@ -96,7 +97,7 @@ export default {
   },
   template: `
     <Teleport to="body">
-      <div v-if="state.open" class="modal-overlay app-dialog-overlay" @click.self="cancel">
+      <div v-if="state.open" class="modal-overlay app-dialog-overlay" :class="{ 'cosmos-settings-surface': state.planetTheme }" :data-planet-theme="state.planetTheme" @click.self="cancel">
         <section ref="dialog" class="modal app-dialog" role="dialog" aria-modal="true" tabindex="-1" :aria-labelledby="'app-dialog-title-' + state.id" :aria-describedby="'app-dialog-message-' + state.id">
           <header class="app-dialog-header">
             <h2 :id="'app-dialog-title-' + state.id">{{ state.title || 'Yeaft' }}</h2>

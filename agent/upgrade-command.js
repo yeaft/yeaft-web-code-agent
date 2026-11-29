@@ -311,6 +311,7 @@ export async function launchWindowsUpgradeScript({
   cancelPath,
   lockPath,
   spawnProcess,
+  beforeAuthorize,
   fileExists = existsSync,
   removeFile = path => rmSync(path, { force: true }),
   writeCancel = (path, id) => writeFileSync(path, JSON.stringify({ runId: id, cancelledAt: Date.now() })),
@@ -362,6 +363,7 @@ export async function launchWindowsUpgradeScript({
     if (!processRunning(handoff.runnerPid)) {
       throw new Error('Windows upgrade runner did not survive bootstrap exit');
     }
+    beforeAuthorize?.();
     writeAuthorize(authorizePath, runId);
   } catch (err) {
     try { writeCancel(cancelPath, runId); } catch {}

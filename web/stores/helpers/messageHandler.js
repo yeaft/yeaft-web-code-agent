@@ -1268,7 +1268,7 @@ export function handleMessage(store, msg) {
             store.recordAgentUpgradeBatchResult?.(msg.agentId, { status: 'failed', error: msg.error || null, reason: msg.reason || null, version: msg.version || null }, current.batchId);
           }
           store.finishAgentOperation?.(msg.agentId, 'upgrade', msg.error || null);
-        } else store.agentOperations = { ...store.agentOperations, [msg.agentId]: { ...(store.agentOperations[msg.agentId] || {}), upgrade: { ...current, acknowledged: true } } };
+        } else store.agentOperations = { ...store.agentOperations, [msg.agentId]: { ...(store.agentOperations[msg.agentId] || {}), upgrade: { ...current, acknowledged: true, targetVersion: msg.version || null } } };
       }
       window.dispatchEvent(new CustomEvent('agent-upgrade-ack', { detail: { agentId: msg.agentId, requestId: msg.requestId, batchId: current.batchId || null, success: msg.success, error: msg.error, alreadyLatest: msg.alreadyLatest, version: msg.version, reason: msg.reason, currentNode: msg.currentNode, requiredNode: msg.requiredNode, requiredCapability: msg.requiredCapability } }));
       break;

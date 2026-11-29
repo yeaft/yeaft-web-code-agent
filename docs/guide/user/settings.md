@@ -2,6 +2,12 @@
 
 Open **Settings** at the bottom of the Classic sidebar, or choose **Settings** at the top of **Cosmic Constants** in Cosmos. On a phone, choose a category from the list. Use **← Settings** to return to the list even when you arrived through **Connect Agent**. On desktop, categories remain visible beside the settings page.
 
+## Agents in Cosmos
+
+Select a planet and choose **Upgrade Agent** to update just its Agent. For several Agents, open **Cosmic Constants → Upgrade Agents**. The confirmation lists the Agents that can be upgraded. The batch updates them one at a time because several instances can share one installation. Offline Agents, Agents with active sessions, and those that require a manual or container image update are skipped. The result distinguishes upgrades, Agents already up to date, failures, and skipped Agents.
+
+Agent and Session settings use the target planet’s palette, including menus and file pickers. Changing the selected Agent in LLM settings changes both the palette and the configuration you are editing.
+
 ## General
 
 - **Theme** — Light / Dark

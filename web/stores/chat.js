@@ -7936,19 +7936,22 @@ export const useChatStore = defineStore('chat', {
       return true;
     },
 
-    upgradeAgent(agentId, batchId = null) {
-      if (!agentId || this.agentOperations?.[agentId]?.upgrade?.pending) return false;
+    upgradeAgent(agentId, batchId = null, { requireIdle = false } = {}) {
+      if (!agentId || this.agentOperations?.[agentId]?.upgrade?.pending
+        || (requireIdle && (this.agentOperations?.[agentId]?.restart?.pending || this.agentUpgradeBatch?.pending && batchId !== this.agentUpgradeBatch.id))) return false;
       const agent = this.agents.find(item => item.id === agentId);
       const requestId = `upgrade-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      if (!this.sendWsMessage({ type: 'upgrade_agent', agentId, requestId, ...(requireIdle ? { requireIdle: true } : {}) })) return false;
       const timer = setTimeout(() => this.finishAgentOperation(agentId, 'upgrade', 'timeout'), 120000);
-      this.agentOperations = { ...this.agentOperations, [agentId]: { ...(this.agentOperations[agentId] || {}), upgrade: { pending: true, acknowledged: false, startedAt: Date.now(), requestId, oldVersion: agent?.version || null, batchId, timer, error: null } } };
-      this.sendWsMessage({ type: 'upgrade_agent', agentId, requestId });
+      this.agentOperations = { ...this.agentOperations, [agentId]: { ...(this.agentOperations[agentId] || {}), upgrade: { pending: true, acknowledged: false, startedAt: Date.now(), requestId, oldVersion: agent?.version || null, batchId, requireIdle, timer, error: null } } };
       return true;
     },
 
-    getUpgradableAgents() {
+    getUpgradableAgents(agentIds = null) {
+      const selected = agentIds === null ? null : new Set(agentIds);
       return (this.agents || []).filter(agent => (
         agent?.online
+        && (!selected || selected.has(agent.id))
         && Array.isArray(agent.capabilities)
         && agent.capabilities.includes('remote_upgrade_safe')
         && !agent.capabilities.includes('container_agent')
@@ -7957,9 +7960,10 @@ export const useChatStore = defineStore('chat', {
       ));
     },
 
-    upgradeAllAgents() {
+    // An explicit selection is a confirmed snapshot; newly eligible Agents must not join it.
+    upgradeAllAgents(agentIds = null, { canStart = null } = {}) {
       if (this.agentUpgradeBatch?.pending) return null;
-      const candidates = this.getUpgradableAgents();
+      const candidates = this.getUpgradableAgents(agentIds);
       if (candidates.length === 0) return null;
       const batch = {
         id: `upgrade-batch-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -7970,17 +7974,52 @@ export const useChatStore = defineStore('chat', {
         results: {},
       };
       this.agentUpgradeBatch = batch;
-      for (const agent of candidates) {
-        if (!this.upgradeAgent(agent.id, batch.id)) {
-          this.recordAgentUpgradeBatchResult(agent.id, { status: 'failed', error: 'not_started' }, batch.id);
+      if (canStart) void this.runIdleUpgradeBatch(batch, canStart);
+      else {
+        for (const agent of candidates) {
+          if (!this.upgradeAgent(agent.id, batch.id)) {
+            this.recordAgentUpgradeBatchResult(agent.id, { status: 'failed', error: 'not_started' }, batch.id);
+          }
         }
       }
       return batch.agentIds.length;
     },
 
+    async runIdleUpgradeBatch(batch, canStart) {
+      // Instances can share the same package installation. Do not start the
+      // next handoff while the current updater may still hold its install lock.
+      for (const agentId of batch.agentIds) {
+        if (this.agentUpgradeBatch?.id !== batch.id) return;
+        if (!canStart(agentId)) {
+          this.recordAgentUpgradeBatchResult(agentId, { status: 'skipped' }, batch.id);
+          continue;
+        }
+        if (!this.upgradeAgent(agentId, batch.id, { requireIdle: true })) {
+          this.recordAgentUpgradeBatchResult(agentId, { status: 'failed', error: 'not_started' }, batch.id);
+          continue;
+        }
+        await new Promise(resolve => {
+          const stop = Vue.watch(() => this.agentUpgradeBatch, active => {
+            if (active?.id !== batch.id || Object.hasOwn(active.results, agentId)) {
+              stop();
+              resolve();
+            }
+          });
+        });
+        const outcome = this.agentUpgradeBatch?.results[agentId];
+        if (outcome?.error === 'timeout') {
+          // Still no evidence that the first installer released a shared lock.
+          for (const queuedId of batch.agentIds) {
+            this.recordAgentUpgradeBatchResult(queuedId, { status: 'skipped' }, batch.id);
+          }
+          return;
+        }
+      }
+    },
+
     recordAgentUpgradeBatchResult(agentId, result = {}, batchId = null) {
       const batch = this.agentUpgradeBatch;
-      if (!batch?.pending || (batchId && batch.id !== batchId) || !batch.agentIds.includes(agentId) || batch.results[agentId]) return null;
+      if (!batch?.pending || (batchId && batch.id !== batchId) || !batch.agentIds.includes(agentId) || Object.hasOwn(batch.results, agentId)) return null;
       const next = {
         ...batch,
         results: {
@@ -7993,7 +8032,7 @@ export const useChatStore = defineStore('chat', {
           },
         },
       };
-      const settled = next.agentIds.every(id => next.results[id]);
+      const settled = next.agentIds.every(id => Object.hasOwn(next.results, id));
       this.agentUpgradeBatch = settled ? { ...next, pending: false, completedAt: Date.now() } : next;
       if (settled && typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('agent-upgrade-batch-complete', { detail: this.agentUpgradeBatch }));
@@ -8008,8 +8047,8 @@ export const useChatStore = defineStore('chat', {
       this.agentOperations = { ...this.agentOperations, [agentId]: { ...(this.agentOperations[agentId] || {}), [operation]: { ...current, pending: false, timer: null, error } } };
       if (operation === 'upgrade' && current.batchId) {
         this.recordAgentUpgradeBatchResult(agentId, error
-          ? { status: 'failed', error }
-          : { status: 'upgraded' }, current.batchId);
+          ? { status: 'failed', error, version: current.targetVersion }
+          : { status: 'upgraded', version: current.targetVersion }, current.batchId);
       }
     },
 

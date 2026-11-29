@@ -133,11 +133,26 @@ export async function handleClientMisc(clientId, client, msg, checkAgentAccess) 
         });
         break;
       }
+      const requireIdle = msg.requireIdle === true;
+      // Check Agent-wide CLI state, not the requesting client's visible list.
+      if (requireIdle && (upgradeAgent?.status === 'syncing'
+          || [...(upgradeAgent?.conversations?.values() || [])].some(conv => conv.processing))) {
+        await sendToWebClient(client, {
+          type: 'upgrade_agent_ack',
+          agentId: upgradeAgentId,
+          requestId: msg.requestId,
+          success: false,
+          reason: 'agent_busy',
+          error: 'Agent is syncing or has active work. Try again when it is idle.',
+        });
+        break;
+      }
+      const upgradeMessage = { type: 'upgrade_agent', ...(requireIdle ? { requireIdle } : {}) };
       if (msg.requestId) {
         await forwardRegisteredAgentRequest({ client, clientId, agentId: upgradeAgentId, operation: 'upgrade', requestId: msg.requestId,
-          message: { type: 'upgrade_agent', requestId: msg.requestId, clientId }, responseType: 'upgrade_agent_ack' });
+          message: { ...upgradeMessage, requestId: msg.requestId, clientId }, responseType: 'upgrade_agent_ack' });
       } else {
-        await forwardToAgent(upgradeAgentId, { type: 'upgrade_agent' });
+        await forwardToAgent(upgradeAgentId, upgradeMessage);
       }
       break;
     }

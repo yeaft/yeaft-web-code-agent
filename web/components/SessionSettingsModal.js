@@ -46,9 +46,11 @@ export default {
   components: { FolderPickerDialog, ScheduledTaskSettings },
   mixins: [folderPickerMixin],
   emits: ['close', 'open-vp-library'],
+  provide() { return { cosmosSettingsPlanet: Vue.computed(() => this.planetTheme) }; },
   props: {
     groupId: { type: String, required: true },
     agentId: { type: String, default: null },
+    planetTheme: { type: String, default: null },
     initialSection: {
       type: String,
       default: SESSION_SETTINGS_SECTION,
@@ -285,7 +287,7 @@ export default {
     clearOverlayPointerGesture,
 
     onEsc(e) {
-      if (e.key !== 'Escape' || this.folderPickerOpen) return;
+      if (e.defaultPrevented || e.key !== 'Escape' || this.folderPickerOpen) return;
       // Don't close mid-busy operation.
       if (this.taskBusy || this.announcementBusy || this.renameBusy || this.workDirBusy || this.membersBusy || this.deleteBusy) return;
       this.requestClose();
@@ -446,7 +448,8 @@ export default {
     <Teleport to="body">
     <div
       class="group-settings-overlay"
-      :class="{ 'task-settings-overlay': !!group?.task }"
+      :class="{ 'task-settings-overlay': !!group?.task, 'cosmos-settings-surface': planetTheme }"
+      :data-planet-theme="planetTheme"
       @pointerdown="trackOverlayPointerDown"
       @pointerup="trackOverlayPointerUp"
       @pointercancel="clearOverlayPointerGesture"

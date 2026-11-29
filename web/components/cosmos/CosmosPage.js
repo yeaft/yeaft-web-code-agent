@@ -83,6 +83,7 @@ import { setThemeColorSurface } from '../../utils/document-theme.js';
 import CosmosQuickComposer from './CosmosQuickComposer.js';
 import CosmosConversationDrawer from './CosmosConversationDrawer.js';
 import CosmosConstantsPopover from './CosmosConstantsPopover.js';
+import { useAgentUpgrades } from './useAgentUpgrades.js';
 import CosmosEventsOverlay from './CosmosEventsOverlay.js';
 import CosmosVoyageOverlay from './CosmosVoyageOverlay.js';
 import CosmosSignalStream from './CosmosSignalStream.js';
@@ -616,6 +617,9 @@ export default {
         :agents="projectedAgentList"
         :agent-to-planet="assignments.agentToPlanet"
         :renderer-mode="rendererMode"
+        :upgrade-count="upgradeCount"
+        :upgrade-progress="upgradeProgress"
+        @upgrade-agents="upgradeBulk"
         @update-constant="onUpdateConstant"
         @reset-constants="onResetConstants"
         @assign-planet="onAssignPlanet"
@@ -635,6 +639,8 @@ export default {
       <CosmosQuickComposer
         v-if="quickAgent && !drawerOpen && currentBand === 'solar' && voyageSystemId === 'sol' && !voyageSoaring && !voyageWarpingToId"
         :agent="quickAgent"
+        :upgrade-reason="upgradeReasons[quickAgent.id]"
+        @upgrade-agent="upgradeOne"
         :planet-id="assignments.agentToPlanet[quickAgent.id] || 'earth'"
         @close="closeQuickComposer()"
         @open-conversation="openAgentConversationFromQuick"
@@ -648,6 +654,8 @@ export default {
         v-if="drawerOpen && drawerAgent"
         ref="drawerRef"
         :agent="drawerAgent"
+        :upgrade-reason="upgradeReasons[drawerAgent.id]"
+        @upgrade-agent="upgradeOne"
         :planet-id="assignments.agentToPlanet[drawerAgent.id] || 'earth'"
         :all-agents="projectedAgentList"
         :agent-to-planet="assignments.agentToPlanet"
@@ -754,13 +762,17 @@ export default {
         <button v-if="toast.actionLabel && toast.onAction" type="button" class="cosmos-toast-action" @click="runToastAction">{{ toast.actionLabel }}</button>
       </div>
 
-      <!-- Authentic Yeaft Modals -->
-      <SettingsPanel v-if="settingsModal.open" :visible="settingsModal.open" :initial-tab="settingsModal.tab" :initial-sub-tab="settingsModal.subTab" @close="closeYeaftSettings" />
-      <AgentSettingsPanel v-if="agentSettingsModal.open" :initial-agent-id="agentSettingsModal.agentId" :initial-category="agentSettingsModal.category" @close="agentSettingsModal.open = false" />
+      <!-- Shared settings forms, with Cosmos presentation scoped to these entry points. -->
+      <SettingsPanel v-if="settingsModal.open" planet-theme="system"
+        :visible="settingsModal.open" :initial-tab="settingsModal.tab" :initial-sub-tab="settingsModal.subTab" @close="closeYeaftSettings" />
+      <AgentSettingsPanel v-if="agentSettingsModal.open" :agent-to-planet="assignments.agentToPlanet"
+        :initial-agent-id="agentSettingsModal.agentId" :initial-category="agentSettingsModal.category"
+        :upgrade-reasons="upgradeReasons" @upgrade-agent="upgradeOne" @close="closeYeaftAgentSettings" />
       <SessionSettingsModal
         v-if="sessionSettingsModal.open && sessionSettingsModal.sessionId"
         :group-id="sessionSettingsModal.sessionId"
         :agent-id="sessionSettingsModal.agentId"
+        :planet-theme="assignments.agentToPlanet[sessionSettingsModal.agentId] || 'system'"
         :initial-section="sessionSettingsModal.section"
         @close="closeSessionSettings"
         @open-vp-library="openVpLibraryFromSessionSettings"
@@ -1707,6 +1719,9 @@ export default {
       && store._hasHandledAgentList
       && store.connectionState === 'connected',
     ));
+
+    const { reasons: upgradeReasons, count: upgradeCount, upgrading: upgradeProgress, upgradeOne, upgradeBulk } =
+      useAgentUpgrades(store, projectedAgentList, agentsLiveForCosmos, $t, agentId => assignments.value.agentToPlanet[agentId]);
 
     const isWebModalBlocking = Vue.computed(() => Boolean(
       cosmicWebStore.readerExpanded
@@ -3107,11 +3122,20 @@ export default {
         Vue.nextTick(() => constantsTriggerRef.value?.focus({ preventScroll: true }));
       }
     }
+    let agentSettingsOpenedFromConstants = false;
     function openYeaftAgentSettings({ agentId = null, category = 'operations' } = {}) {
+      agentSettingsOpenedFromConstants = constantsOpen.value;
       constantsOpen.value = false;
       agentSettingsModal.agentId = agentId || drawerAgentId.value || quickAgentId.value || store.currentAgent || null;
       agentSettingsModal.category = category;
       agentSettingsModal.open = true;
+    }
+    function closeYeaftAgentSettings() {
+      agentSettingsModal.open = false;
+      if (agentSettingsOpenedFromConstants) {
+        agentSettingsOpenedFromConstants = false;
+        Vue.nextTick(() => constantsTriggerRef.value?.focus({ preventScroll: true }));
+      }
     }
     function openAgentLlmConfig(agentId) { openYeaftAgentSettings({ agentId, category: 'llm' }); }
     function openSessionSettings({ sessionId, agentId = null, section = 'session' } = {}) {
@@ -3205,7 +3229,7 @@ export default {
       // Let SessionSettingsModal (and its nested FolderPickerDialog) own Escape & busy guards.
       if (sessionSettingsModal.open) return;
       if (settingsModal.open) { e.preventDefault(); closeYeaftSettings(); return; }
-      if (agentSettingsModal.open) { e.preventDefault(); agentSettingsModal.open = false; return; }
+      if (agentSettingsModal.open) { e.preventDefault(); closeYeaftAgentSettings(); return; }
       if (emptyPlanetMenu.value) { e.preventDefault(); emptyPlanetMenu.value = null; return; }
       if (voyageOverlayRef.value?.isAtlasOpen?.()) { e.preventDefault(); voyageOverlayRef.value.closeAtlas({ restoreFocus: true }); return; }
       if (signalPopoverOpen.value) { e.preventDefault(); closeSignalPopover({ restoreFocus: true }); return; }
@@ -3231,6 +3255,8 @@ export default {
     }
 
     function onDocClick(e) {
+      // A teleported upgrade dialog is not an outside click on Cosmic Constants.
+      if (e.target.closest('.app-dialog-overlay[data-planet-theme]')) return;
       if (emptyPlanetMenu.value && !e.target.closest('.cosmos-context-menu')) emptyPlanetMenu.value = null;
       if (constantsOpen.value && !e.target.closest('.cosmos-constants-popover, .cosmos-corner-actions')) constantsOpen.value = false;
       if (signalPopoverOpen.value && !e.target.closest('.cosmos-signal-popover, .cosmos-corner-actions, .creation-signal-trigger')) signalPopoverOpen.value = false;
@@ -3649,6 +3675,7 @@ export default {
         { band: 'horizon', exp: '10⁷', labelKey: 'cosmos.scale.horizon', target: 7.0 },
       ],
       constants, constantsOpen, signalPopoverOpen, signalStreamHidden, galaxyBooks,
+      upgradeReasons, upgradeCount, upgradeProgress, upgradeOne, upgradeBulk,
       quickAgentId, quickAgent, drawerOpen, drawerAgent, drawerOpenedFromGalaxy, workbenchWidened, workbenchMaximized,
       viewportWidth, isCompactViewport, drawerResizing, drawerMinWidth, drawerMaxWidth, effectiveDrawerWidth, cosmosPageStyle,
       hoverPlanetId, hoverCardAgent, hoverPreviewSessions, hoverCardStyle, emptyPlanetMenu,
@@ -3673,7 +3700,7 @@ export default {
       openQuickComposerFromDrawer, onDrawerResizeStart, onDrawerResize, onDrawerResizeEnd, onDrawerResizeReset,
       emitTelemetryBeam, onAutoRouted, jumpToWaitingAgent, assignFromMenu,
       onObserveEvent, onFocusDistantEvent, onReturnFromEvent, onStopEvent, onToggleAutoEvents, onToggleAutoZoom, onTogglePauseEvent, onReplayEvent, onNextRandomEvent, onSetEventZoom, onResetEventView, onScrubEvent,
-      onUpdateConstant, onResetConstants, onAssignPlanet, openYeaftSettings, closeYeaftSettings, openYeaftAgentSettings, openAgentLlmConfig, openSessionSettings, closeSessionSettings, openVpLibraryFromSessionSettings,
+      onUpdateConstant, onResetConstants, onAssignPlanet, openYeaftSettings, closeYeaftSettings, openYeaftAgentSettings, closeYeaftAgentSettings, openAgentLlmConfig, openSessionSettings, closeSessionSettings, openVpLibraryFromSessionSettings,
       abandonCosmos, submitNewBook, showToast, runToastAction,
     };
   },

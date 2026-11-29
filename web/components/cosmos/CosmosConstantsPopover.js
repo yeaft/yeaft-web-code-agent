@@ -10,8 +10,10 @@ export default {
     agents: { type: Array, default: () => [] },
     agentToPlanet: { type: Object, default: () => ({}) },
     rendererMode: { type: String, default: 'webgl2' },
+    upgradeCount: { type: Number, default: 0 },
+    upgradeProgress: { type: String, default: '' },
   },
-  emits: ['update-constant', 'reset-constants', 'assign-planet', 'open-settings', 'open-agent-settings'],
+  emits: ['update-constant', 'reset-constants', 'assign-planet', 'open-settings', 'open-agent-settings', 'upgrade-agents'],
   template: `
     <section
       class="cosmos-constants-popover"
@@ -30,6 +32,15 @@ export default {
             :title="$t('cosmos.constants.resetTitle')"
             @click="$emit('reset-constants')"
           >{{ $t('cosmos.constants.reset') }}</button>
+        </span>
+      </div>
+
+      <div class="cosmos-upgrade-bulk">
+        <button type="button" class="cosmos-upgrade-button" :disabled="!upgradeCount || !!upgradeProgress" @click="$emit('upgrade-agents')">
+          {{ $t('cosmos.upgrade.bulk') }} <span v-if="upgradeCount">{{ upgradeCount }}</span>
+        </button>
+        <span v-if="upgradeProgress || !upgradeCount" class="cosmos-upgrade-status" role="status">
+          {{ $t('cosmos.upgrade.' + (upgradeProgress || 'noneEligible')) }}
         </span>
       </div>
 
