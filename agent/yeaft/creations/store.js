@@ -739,7 +739,7 @@ export class CreationStore {
             fail('NOT_FOUND', 'Linked Session no longer exists on this Agent');
           }
           const sessionWorkDir = String(foundMeta.workDir || '').trim();
-          if (sessionWorkDir && record.rootDir && resolve(sessionWorkDir) !== resolve(record.rootDir)) {
+          if (record.rootDir && (!sessionWorkDir || resolve(sessionWorkDir) !== resolve(record.rootDir))) {
             fail('CONFLICT', 'Linked Session working directory does not match the Creation workspace');
           }
         }

@@ -2759,16 +2759,21 @@ describe('Creation categories and document review workflow', () => {
       })).toThrow(/workspace binding changed/i);
 
       // When native sessions storage exists on disk, verifySessionExists uses native loadSessionMeta semantics:
-      // valid session.json and legacy group.json succeed; deleted, missing-roster, or invalid-canonical-over-legacy fail with NOT_FOUND.
+      // valid session.json and legacy group.json with matching workDir succeed; deleted, missing-roster,
+      // invalid-canonical-over-legacy, empty workDir, or mismatched workDir fail.
       mkdirSync(join(yeaftRoot, 'sessions', 'live-session'), { recursive: true });
-      writeFileSync(join(yeaftRoot, 'sessions', 'live-session', 'session.json'), JSON.stringify({ id: 'live-session', roster: [] }));
+      writeFileSync(join(yeaftRoot, 'sessions', 'live-session', 'session.json'), JSON.stringify({ id: 'live-session', roster: [], workDir: creation.rootDir }));
       mkdirSync(join(yeaftRoot, 'sessions', 'legacy-session'), { recursive: true });
-      writeFileSync(join(yeaftRoot, 'sessions', 'legacy-session', 'group.json'), JSON.stringify({ id: 'legacy-session', roster: [] }));
+      writeFileSync(join(yeaftRoot, 'sessions', 'legacy-session', 'group.json'), JSON.stringify({ id: 'legacy-session', roster: [], workDir: creation.rootDir }));
+      mkdirSync(join(yeaftRoot, 'sessions', 'empty-workdir-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'empty-workdir-session', 'session.json'), JSON.stringify({ id: 'empty-workdir-session', roster: [] }));
+      mkdirSync(join(yeaftRoot, 'sessions', 'wrong-workdir-session'), { recursive: true });
+      writeFileSync(join(yeaftRoot, 'sessions', 'wrong-workdir-session', 'session.json'), JSON.stringify({ id: 'wrong-workdir-session', roster: [], workDir: externalRoot }));
       mkdirSync(join(yeaftRoot, 'sessions', 'corrupt-session'), { recursive: true });
       writeFileSync(join(yeaftRoot, 'sessions', 'corrupt-session', 'session.json'), JSON.stringify({ id: 'corrupt-session' }));
       mkdirSync(join(yeaftRoot, 'sessions', 'bad-canonical-session'), { recursive: true });
       writeFileSync(join(yeaftRoot, 'sessions', 'bad-canonical-session', 'session.json'), '{broken');
-      writeFileSync(join(yeaftRoot, 'sessions', 'bad-canonical-session', 'group.json'), JSON.stringify({ id: 'bad-canonical-session', roster: [] }));
+      writeFileSync(join(yeaftRoot, 'sessions', 'bad-canonical-session', 'group.json'), JSON.stringify({ id: 'bad-canonical-session', roster: [], workDir: creation.rootDir }));
       expect(() => service.request({
         op: 'update_creation',
         payload: { creationId: creation.id, patch: { sessionId: 'deleted-session', verifySessionExists: true } },
@@ -2781,6 +2786,14 @@ describe('Creation categories and document review workflow', () => {
         op: 'update_creation',
         payload: { creationId: creation.id, patch: { sessionId: 'bad-canonical-session', verifySessionExists: true } },
       })).toThrow(/no longer exists/i);
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'empty-workdir-session', verifySessionExists: true } },
+      })).toThrow(/working directory does not match/i);
+      expect(() => service.request({
+        op: 'update_creation',
+        payload: { creationId: creation.id, patch: { sessionId: 'wrong-workdir-session', verifySessionExists: true } },
+      })).toThrow(/working directory does not match/i);
       const linked = service.request({
         op: 'update_creation',
         payload: { creationId: creation.id, patch: { sessionId: 'live-session', verifySessionExists: true } },

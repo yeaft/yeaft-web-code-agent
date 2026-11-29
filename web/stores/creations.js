@@ -1088,7 +1088,7 @@ export const useCreationsStore = defineStore('creations', {
           if ((!existingSessionObj || didAttemptProject) && typeof chatStore?.sessionCrudRequest === 'function') {
             const listRes = await refreshNativeInventory();
             ensureSameStore();
-            if (Array.isArray(listRes?.sessions)) {
+            if (Array.isArray(listRes?.sessions) && (listRes.sessions.length > 0 || !existingSessionObj)) {
               existingSessionObj = listRes.sessions.find((s) => s?.id === existingSessionId) || null;
               if (!existingSessionObj) {
                 throw new Error('Selected session does not exist on this Agent');
