@@ -6090,6 +6090,8 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       }),
     }));
 
+    const now = Date.now();
+    const unreadKey = 'yeaft:ag-earth:sess-1';
     const chatStore = Vue.reactive({
       agents: [{ id: 'ag-earth', name: 'EarthBot', online: true, capabilities: ['yeaft'] }],
       currentAgent: 'ag-earth',
@@ -6099,15 +6101,27 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       connectionState: 'connected',
       workbenchExpanded: false,
       workbenchMaximized: false,
-      sessionCatalog: [
-        { id: 'sess-1', agentId: 'ag-earth', title: 'Build fix', runtimeProvider: 'yeaft', updatedAt: Date.now() },
+      sidebarSessionCatalog: [
+        {
+          catalogKey: unreadKey,
+          runtimeProvider: 'yeaft',
+          routeRef: { runtimeProvider: 'yeaft', agentId: 'ag-earth', sessionId: 'sess-1' },
+          title: 'Build fix',
+          availability: 'online',
+          createdAt: new Date(now - 60000).toISOString(),
+          metadataUpdatedAt: new Date(now - 5000).toISOString(),
+          sortRank: 0,
+        },
       ],
       sessionProjects: [],
       yeaftProcessingSessions: {},
       yeaftActiveTasksBySession: {},
-      yeaftUnreadSessionKeys: { 'ag-earth\u001fsess-1': true },
+      yeaftUnreadSessionKeys: { [unreadKey]: true },
+      isYeaftSessionUnread(sessionId, agentId = 'ag-earth') {
+        return Boolean(this.yeaftUnreadSessionKeys[`yeaft:${agentId}:${sessionId}`]);
+      },
       yeaftSessionReplyPreviewByKey: {
-        'yeaft:ag-earth:sess-1': { text: 'Finished running build checks.', at: Date.now() },
+        [unreadKey]: { text: 'Finished running build checks.', at: now - 5000, kind: 'assistant', updatedAt: now - 5000 },
       },
       scheduledTaskNotifications: [],
       messagesMap: {},
@@ -6155,7 +6169,7 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       });
       await flushPromises();
 
-      // Enter Cosmic Web (10^24) immediately with News drawer open on desktop
+      // Enter Cosmic Web (10^24) immediately with News drawer open on desktop & REAL unread notification active
       wrapper.vm.setScaleLogImmediate(24.0);
       wrapper.vm.cosmicWebStore.drawerCollapsed = false;
       wrapper.vm.cosmicWebStore.setDrawerWidth(520, { persist: false });
@@ -6163,14 +6177,21 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
 
       expect(wrapper.vm.currentBand).toBe('web');
       expect(wrapper.vm.webDrawerDocked).toBe(true);
+      expect(wrapper.vm.signalStream.badgeCount).toBe(1);
+      expect(wrapper.find('.cosmos-signal-trigger-count').text()).toBe('1');
+      expect(wrapper.find('.cosmos-signal-trigger').attributes('aria-expanded')).toBe('false');
+      expect(wrapper.find('.cosmos-signal-stream').exists()).toBe(false);
       expect(wrapper.find('.cosmos-page').classes()).toContain('is-web-band');
       expect(wrapper.find('.cosmos-page').classes()).toContain('is-web-drawer-open');
       expect(wrapper.find('.cosmos-page').attributes('style')).toContain('--c-web-panel-w: 520px');
 
-      // Opening Signal Stream popover while News drawer is open docks it beside the News drawer
+      // Clicking Signal Stream trigger with active unread signals MUST open the docked popover with real card rendered
       await wrapper.find('.cosmos-signal-trigger').trigger('click');
       await flushPromises();
+      expect(wrapper.vm.signalPopoverOpen).toBe(true);
+      expect(wrapper.find('.cosmos-signal-trigger').attributes('aria-expanded')).toBe('true');
       expect(wrapper.find('.cosmos-signal-popover.is-drawer-docked').exists()).toBe(true);
+      expect(wrapper.find('.cosmos-signal-popover .cosmos-signal-card').text()).toContain('Finished running build checks.');
 
       // Escape closes topmost Signal popover first WITHOUT closing an open inline news reader
       wrapper.vm.cosmicWebStore.readerOpen = true;
@@ -6181,27 +6202,56 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       expect(wrapper.vm.signalPopoverOpen).toBe(false);
       expect(wrapper.vm.cosmicWebStore.readerOpen).toBe(true);
 
-      // Opening full-screen News modal elevates .cw-overlay (.is-modal-open) & auto-closes corner popovers
+      // Escape & j/k shortcuts are ignored by CosmosWebOverlay when higher-layer Settings modal (z-index 80) is open
+      wrapper.vm.settingsModal.open = true;
+      await flushPromises();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await flushPromises();
+      expect(wrapper.vm.settingsModal.open).toBe(false);
+      expect(wrapper.vm.cosmicWebStore.readerOpen).toBe(true);
+
+      // Escape closes Star Atlas dropdown (z-index 31) before touching background inline news reader
+      await wrapper.find('.cosmos-voyage-sys-btn').trigger('click');
+      await flushPromises();
+      expect(wrapper.vm.voyageOverlayRef?.isAtlasOpen?.()).toBe(true);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await flushPromises();
+      expect(wrapper.vm.voyageOverlayRef?.isAtlasOpen?.()).toBe(false);
+      expect(wrapper.vm.cosmicWebStore.readerOpen).toBe(true);
+
+      // Opening full-screen News modal elevates .cw-overlay (.is-modal-open) & auto-closes corner popovers + Star Atlas
       await wrapper.find('.cosmos-signal-trigger').trigger('click');
+      await wrapper.find('.cosmos-voyage-sys-btn').trigger('click');
       await flushPromises();
       expect(wrapper.vm.signalPopoverOpen).toBe(true);
+      expect(wrapper.vm.voyageOverlayRef?.isAtlasOpen?.()).toBe(true);
       wrapper.vm.cosmicWebStore.prefsModalOpen = true;
       await flushPromises();
       expect(wrapper.vm.signalPopoverOpen).toBe(false);
+      expect(wrapper.vm.voyageOverlayRef?.isAtlasOpen?.()).toBe(false);
       expect(wrapper.find('.cw-overlay').classes()).toContain('is-modal-open');
       wrapper.vm.cosmicWebStore.prefsModalOpen = false;
       wrapper.vm.cosmicWebStore.readerOpen = false;
       await flushPromises();
 
-      // Collapsing News drawer removes .is-web-drawer-open so corner actions glide cleanly back to right edge
+      // Interrupted drag-resize cleans up cleanly if News drawer collapses mid-drag
+      const handle = wrapper.find('.cw-drawer-resize-handle');
+      await handle.trigger('pointerdown', { button: 0, pointerId: 1, clientX: 920 });
+      window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientX: 880 }));
+      await flushPromises();
+      expect(wrapper.vm.webDrawerResizing).toBe(true);
       wrapper.vm.cosmicWebStore.drawerCollapsed = true;
       await flushPromises();
       expect(wrapper.vm.webDrawerDocked).toBe(false);
+      expect(wrapper.vm.webDrawerResizing).toBe(false);
+      expect(document.body.style.cursor).toBe('');
       expect(wrapper.find('.cosmos-page').classes()).not.toContain('is-web-drawer-open');
       wrapper.vm.cosmicWebStore.drawerCollapsed = false;
       await flushPromises();
 
-      // 4. Wheel zoom IN inside Cosmic Web zooms 1.0x -> 4.5x, then continuing past 4.5x dives cleanly into Milky Way (21.0)!
+      // 4. Wheel zoom inside Cosmic Web:
+      //    (a) scrolling OUT at 1.0x when targetScaleLog < 24.0 finishes arriving cleanly to 24.0
       const mkWheel = (deltaY, extra = {}) => ({
         deltaY,
         deltaMode: 0,
@@ -6211,29 +6261,72 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
         target: { closest: () => null },
         ...extra,
       });
-      // Zoom up to max 4.5x
+      wrapper.vm.setScaleLogImmediate(23.1);
+      await flushPromises();
+      wrapper.vm.onStageWheel(mkWheel(120));
+      expect(wrapper.vm.getTargetScaleLog()).toBe(24.0);
+      wrapper.vm.setScaleLogImmediate(24.0);
+      await flushPromises();
+
+      //    (b) Wheel zoom IN zooms 1.0x -> 4.5x, then continuing past 4.5x dives cleanly into Milky Way (21.0)!
       for (let i = 0; i < 8; i++) wrapper.vm.onStageWheel(mkWheel(-120));
       expect(wrapper.vm.webCameraZoomRef).toBeCloseTo(WEB_ZOOM_LIMITS.max, 2);
-      // Continued scroll IN at 4.5x triggers automatic dive into Milky Way (targetScaleLog = 21.0)
       for (let i = 0; i < 3; i++) wrapper.vm.onStageWheel(mkWheel(-120));
       expect(wrapper.vm.getTargetScaleLog()).toBe(21.0);
       // Cooldown prevents immediate wheel inertia from overshooting past Milky Way into Solar System
       wrapper.vm.onStageWheel(mkWheel(-120));
       expect(wrapper.vm.getTargetScaleLog()).toBe(21.0);
 
-      // 5. Planet Focus in Solar System: zooming IN stays on planet (never enters Horizon),
-      //    while zooming OUT past 0.8x smoothly exits planet focus so user can zoom out to Milky Way!
+      //    (c) Touch pinch OUT inside Cosmic Web at 4.5x survives neutral ratio===1 frames and dives into Milky Way (21.0)!
+      wrapper.vm.jumpToScale(24.0);
+      wrapper.vm.setScaleLogImmediate(24.0);
+      wrapper.vm.onWebZoomDelta(4.0); // reaches 4.5x
+      await flushPromises();
+      expect(wrapper.vm.webCameraZoomRef).toBeCloseTo(WEB_ZOOM_LIMITS.max, 2);
+      const canvas = wrapper.find('.cosmos-gl-canvas');
+      await canvas.trigger('pointerdown', { pointerType: 'touch', pointerId: 10, clientX: 200, clientY: 300 });
+      await canvas.trigger('pointerdown', { pointerType: 'touch', pointerId: 11, clientX: 300, clientY: 300 }); // dist = 100
+      window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'touch', pointerId: 11, clientX: 310, clientY: 300 })); // dist = 110 (log ~0.095)
+      // Neutral frame (same distance) must NOT wipe accumulated overscroll
+      window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'touch', pointerId: 11, clientX: 310, clientY: 300 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'touch', pointerId: 11, clientX: 325, clientY: 300 })); // dist = 125 (total log ~0.22 >= 0.16)
+      expect(wrapper.vm.getTargetScaleLog()).toBe(21.0);
+      window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'touch', pointerId: 10 }));
+      window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'touch', pointerId: 11 }));
+
+      // 5. Planet Focus in Solar System:
+      //    (a) zooming IN stays on planet up to 24x (NEVER enters Black Hole Horizon)
       wrapper.vm.jumpToScale(13.0);
       wrapper.vm.setScaleLogImmediate(13.0);
       wrapper.vm.focusPlanet('earth', { defaultZoom: 1.4 });
       await flushPromises();
       expect(wrapper.vm.focusedCameraPlanetId).toBe('earth');
-      // Zoom down to 0.8x and keep scrolling OUT past boundary resistance
+      for (let i = 0; i < 15; i++) wrapper.vm.onStageWheel(mkWheel(-120));
+      expect(wrapper.vm.planetFocusZoom).toBeCloseTo(24, 1);
+      expect(wrapper.vm.focusedCameraPlanetId).toBe('earth');
+      expect(wrapper.vm.getTargetScaleLog()).toBe(13.0);
+
+      //    (b) zooming OUT past 0.8x smoothly exits planet focus so user can zoom out to Milky Way
+      wrapper.vm.setPlanetZoom(1.1);
       for (let i = 0; i < 8; i++) wrapper.vm.onStageWheel(mkWheel(120));
       expect(wrapper.vm.focusedCameraPlanetId).toBeNull();
       expect(wrapper.vm.currentBand).toBe('solar');
 
-      // Now zoom OUT via Firefox DOM_DELTA_LINE wheel events cleanly reaches Milky Way (>= 18.2)
+      //    (c) Touch pinch IN on focused planet at 0.8x survives neutral ratio===1 frames and exits planet focus
+      wrapper.vm.jumpToScale(13.0);
+      wrapper.vm.setScaleLogImmediate(13.0);
+      wrapper.vm.focusPlanet('earth', { defaultZoom: 0.8 });
+      await flushPromises();
+      await canvas.trigger('pointerdown', { pointerType: 'touch', pointerId: 20, clientX: 200, clientY: 300 });
+      await canvas.trigger('pointerdown', { pointerType: 'touch', pointerId: 21, clientX: 400, clientY: 300 }); // dist = 200
+      window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'touch', pointerId: 21, clientX: 380, clientY: 300 })); // dist = 180 (log ~0.105)
+      window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'touch', pointerId: 21, clientX: 380, clientY: 300 })); // neutral frame
+      window.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'touch', pointerId: 21, clientX: 360, clientY: 300 })); // dist = 160 (total log ~0.223 >= 0.16)
+      expect(wrapper.vm.focusedCameraPlanetId).toBeNull();
+      window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'touch', pointerId: 20 }));
+      window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'touch', pointerId: 21 }));
+
+      //    (d) Zoom OUT via Firefox DOM_DELTA_LINE wheel events cleanly reaches Milky Way (>= 18.2)
       wrapper.vm.jumpToScale(13.0); // clears transition cooldown immediately
       for (let i = 0; i < 6; i++) wrapper.vm.onStageWheel(mkWheel(3, { deltaMode: 1 }));
       expect(wrapper.vm.getTargetScaleLog()).toBeGreaterThanOrEqual(18.2);

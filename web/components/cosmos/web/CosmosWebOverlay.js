@@ -138,6 +138,10 @@ export default {
       type: Boolean,
       default: false,
     },
+    globalModalOpen: {
+      type: Boolean,
+      default: false,
+    },
   },
   emits: [
     'toast',
@@ -417,10 +421,17 @@ export default {
           this.searchDraft = this.webStore?.searchQuery || '';
           this.activePerspective = this.webStore?.prefs?.defaultPerspective || 'balanced';
         } else if (prev === true) {
+          this.endDrawerResize();
           this.clearSearchDebounce();
           this.agentPickerOpen = false;
         }
       },
+    },
+    isCompact(val) {
+      if (val) this.endDrawerResize();
+    },
+    'webStore.drawerCollapsed'(val) {
+      if (val) this.endDrawerResize();
     },
     'webStore.domains': {
       immediate: true,
@@ -539,7 +550,7 @@ export default {
       }
     },
     onLightboxKeydown(e) {
-      if (!this.webStore.lightboxMedia) return;
+      if (!this.webStore.lightboxMedia || this.globalModalOpen) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -911,7 +922,7 @@ export default {
 
     // Global Keyboard Shortcuts
     handleGlobalKeydown(e) {
-      if (!this.visible) return;
+      if (!this.visible || this.globalModalOpen) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isEditableElement(e.target)) return;
 
@@ -931,7 +942,7 @@ export default {
           this.webStore.readerExpanded = false;
           e.preventDefault();
         } else if (this.cornerPopoverOpen) {
-          // Let CosmosPage close the topmost Signal / Constants popover before touching drawer sub-state.
+          // Let CosmosPage close the topmost Signal / Constants popover or Star Atlas before touching drawer sub-state.
           return;
         } else if (this.agentPickerOpen) {
           this.agentPickerOpen = false;
@@ -943,7 +954,7 @@ export default {
         return;
       }
 
-      if (this.webStore.prefsModalOpen || this.webStore.dailyBriefingOpen || this.webStore.lightboxMedia) return;
+      if (this.cornerPopoverOpen || this.webStore.prefsModalOpen || this.webStore.dailyBriefingOpen || this.webStore.lightboxMedia) return;
 
       const items = this.webStore.feedItems || [];
       if (key === 'j' || key === 'J') {

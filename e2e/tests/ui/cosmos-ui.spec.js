@@ -1578,24 +1578,67 @@ test.describe('Yeaft Cosmos UI', () => {
       return Boolean(chat && (chat.agents || []).some((a) => a.id === agentId && a.online === true));
     }, mockAgent.agentId, { timeout: 15000 });
 
-    // Seed an unread signal so the top-right notification capsule has an active count badge
+    // Seed a genuine unread Signal Stream notification (using real sidebarSessionCatalog + yeaft:<agent>:<session> key)
     await page.evaluate((agentId) => {
       const chat = window.Pinia.useChatStore();
       const now = Date.now();
-      chat.sessionCatalog = [
-        { id: 'sess-cw-sig', agentId, title: 'Release check', runtimeProvider: 'yeaft', updatedAt: now },
-      ];
-      chat.yeaftUnreadSessionKeys = { [`${agentId}\u001fsess-cw-sig`]: true };
+      const key = `yeaft:${agentId}:sess-cw-sig`;
+      chat.applySessionCatalogSnapshot([
+        {
+          catalogKey: key,
+          runtimeProvider: 'yeaft',
+          routeRef: { runtimeProvider: 'yeaft', agentId, sessionId: 'sess-cw-sig' },
+          title: 'Release check',
+          workDir: '/Users/dev/yeaft',
+          availability: 'online',
+          createdAt: new Date(now - 60000).toISOString(),
+          metadataUpdatedAt: new Date(now - 5000).toISOString(),
+          sortRank: 0,
+        },
+      ], []);
+      chat.yeaftUnreadSessionKeys = { [key]: true };
       chat.yeaftSessionReplyPreviewByKey = {
-        [`yeaft:${agentId}:sess-cw-sig`]: { text: 'All integration suites are green and ready for tag.', at: now },
+        [key]: {
+          text: 'All integration suites are green and ready for tag.',
+          at: now - 5000,
+          kind: 'assistant',
+          askQuestion: '',
+          updatedAt: now - 5000,
+        },
       };
     }, mockAgent.agentId);
 
-    // 1. Switch to Cosmic Web (10^24) via scale gauge and verify ZERO UI collisions
+    const assertHudControlsContained = async () => {
+      const check = await page.evaluate(() => {
+        const hud = document.querySelector('.cw-hud-bar');
+        const controls = document.querySelector('.cw-hud-controls');
+        const drawer = document.querySelector('.cw-drawer');
+        if (!hud || !controls || !drawer) return { ok: false, reason: 'missing' };
+        const hRect = hud.getBoundingClientRect();
+        const cRect = controls.getBoundingClientRect();
+        const dRect = drawer.getBoundingClientRect();
+        if (cRect.right > hRect.right + 1 || cRect.right > dRect.left + 1) {
+          return { ok: false, reason: `controls right ${cRect.right} exceeds hud ${hRect.right} / drawer ${dRect.left}` };
+        }
+        for (const btn of controls.querySelectorAll('button, input')) {
+          const r = btn.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (r.right > hRect.right + 1 || r.right > dRect.left + 1) {
+            return { ok: false, reason: `child right ${r.right} exceeds hud ${hRect.right} / drawer ${dRect.left}` };
+          }
+        }
+        return { ok: true };
+      });
+      return check.ok;
+    };
+
+    // 1. Switch to Cosmic Web (10^24) via scale gauge and verify real badge + ZERO UI collisions
     await page.locator('.cosmos-scale-tick').nth(0).click();
     await expect(page.locator('.cw-overlay')).toBeVisible({ timeout: 6000 });
     await expect(page.locator('.cw-drawer')).toBeVisible({ timeout: 6000 });
     await expect(page.locator('.cosmos-page')).toHaveClass(/is-web-drawer-open/);
+    await expect(page.locator('.cosmos-signal-trigger .cosmos-signal-trigger-count')).toHaveText('1');
+    await expect(page.locator('.cosmos-signal-trigger')).toHaveAttribute('aria-expanded', 'false');
     // Wait for corner-actions transition to settle cleanly beside the News drawer
     await expect.poll(async () => {
       const [cornerBox, drawerBox] = await Promise.all([
@@ -1615,11 +1658,15 @@ test.describe('Yeaft Cosmos UI', () => {
     expect(overlaps(cornerBox, hudBox)).toBe(false);
     expect(overlaps(cornerBox, voyageBox)).toBe(false);
     expect(overlaps(hudBox, drawerBox)).toBe(false);
+    expect(await assertHudControlsContained()).toBe(true);
 
-    // 2. Opening Signal Stream popover docks cleanly left of the News drawer (zero overlap with drawer)
+    // 2. Clicking Signal Stream trigger with active unread notification opens docked popover with real card left of News drawer
     await page.locator('.cosmos-signal-trigger').click();
     const signalPopover = page.locator('.cosmos-signal-popover.is-drawer-docked');
     await expect(signalPopover).toBeVisible();
+    await expect(page.locator('.cosmos-signal-trigger')).toHaveAttribute('aria-expanded', 'true');
+    await expect(signalPopover.locator('.cosmos-signal-card')).toHaveCount(1);
+    await expect(signalPopover.locator('.cosmos-signal-card').first()).toContainText('All integration suites are green');
     await expect.poll(async () => {
       const [popBox, dwBox] = await Promise.all([
         signalPopover.boundingBox(),
@@ -1630,23 +1677,32 @@ test.describe('Yeaft Cosmos UI', () => {
     await page.keyboard.press('Escape');
     await expect(signalPopover).toHaveCount(0);
 
-    // 3. Narrow desktop (900x768) keeps HUD bar, corner actions, voyage pill & news drawer completely collision-free
-    await page.setViewportSize({ width: 900, height: 768 });
-    await expect.poll(async () => {
-      const [cBox, dBox, hBox, vBox] = await Promise.all([
-        page.locator('.cosmos-corner-actions').boundingBox(),
-        page.locator('.cw-drawer').boundingBox(),
-        page.locator('.cw-hud-bar').boundingBox(),
-        page.locator('.cosmos-voyage-bar').boundingBox(),
-      ]);
-      return Boolean(
-        cBox && dBox && hBox && vBox
-        && !overlaps(cBox, dBox)
-        && !overlaps(cBox, hBox)
-        && !overlaps(cBox, vBox)
-        && !overlaps(hBox, dBox),
-      );
-    }, { timeout: 3000 }).toBe(true);
+    // 3. Narrow desktop (900x768 & 769x768) keeps HUD bar, HUD control buttons, corner actions, voyage pill & news drawer collision-free
+    for (const vp of [{ width: 900, height: 768 }, { width: 769, height: 768 }]) {
+      await page.setViewportSize(vp);
+      await expect.poll(async () => {
+        const [cBox, dBox, hBox, vBox, contained] = await Promise.all([
+          page.locator('.cosmos-corner-actions').boundingBox(),
+          page.locator('.cw-drawer').boundingBox(),
+          page.locator('.cw-hud-bar').boundingBox(),
+          page.locator('.cosmos-voyage-bar').boundingBox(),
+          assertHudControlsContained(),
+        ]);
+        return Boolean(
+          cBox && dBox && hBox && vBox && contained
+          && !overlaps(cBox, dBox)
+          && !overlaps(cBox, hBox)
+          && !overlaps(cBox, vBox)
+          && !overlaps(hBox, dBox),
+        );
+      }, { timeout: 3000 }).toBe(true);
+    }
+
+    // 3b. Max-widened News drawer on 1440x900 still keeps HUD controls strictly inside HUD bar with zero overflow under drawer
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => { window.Pinia.useCosmicWebStore().setDrawerWidth(960, { persist: false }); });
+    await expect.poll(assertHudControlsContained, { timeout: 3000 }).toBe(true);
+    await page.evaluate(() => { window.Pinia.useCosmicWebStore().setDrawerWidth(480, { persist: false }); });
 
     // 4. Mobile portrait (390x844) keeps corner actions, voyage bar, HUD bar & bottom-sheet news drawer collision-free
     await page.setViewportSize({ width: 390, height: 844 });

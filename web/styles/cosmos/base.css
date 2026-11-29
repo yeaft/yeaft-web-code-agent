@@ -256,9 +256,11 @@
   border-color: rgba(255, 214, 134, 0.78);
 }
 
-/* Clear the Cosmic Web top HUD bar so gravity alerts never overlap domain filters */
+/* Anchor gravity alerts cleanly at bottom-left above .cw-zoom-dock in Cosmic Web so wrapped HUD rows never overlap */
 .cosmos-page.is-web-band .cosmos-gravity-alert {
-  top: calc(108px + env(safe-area-inset-top, 0px));
+  top: auto;
+  bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+  left: calc(20px + env(safe-area-inset-left, 0px));
 }
 
 /* ── Deferred Galaxy & Horizon Minimal Corner Docks ── */
@@ -545,7 +547,12 @@
     pointer-events: none;
   }
   .cosmos-page.is-web-band .cosmos-gravity-alert {
-    top: calc(144px + env(safe-area-inset-top, 0px));
+    top: auto;
+    bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+    left: calc(12px + env(safe-area-inset-left, 0px));
+  }
+  .cosmos-page.is-web-band.is-web-sheet-open .cosmos-gravity-alert {
+    bottom: calc(min(62vh, 540px) + 16px + env(safe-area-inset-bottom, 0px));
   }
   .cosmos-scale-gauge {
     left: calc(10px + env(safe-area-inset-left, 0px));

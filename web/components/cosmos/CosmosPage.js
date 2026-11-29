@@ -165,6 +165,7 @@ export default {
         'is-drawer-open': drawerOpen,
         'is-web-band': currentBand === 'web',
         'is-web-drawer-open': webDrawerDocked,
+        'is-web-sheet-open': currentBand === 'web' && !cosmicWebStore.drawerCollapsed && isCompactViewport,
         'is-drawer-resizing': drawerResizing || webDrawerResizing,
         'is-workbench-widened': workbenchWidened,
         'is-workbench-maximized': drawerOpen && workbenchMaximized,
@@ -600,7 +601,7 @@ export default {
         :popover-open="signalPopoverOpen && !isWebModalBlocking"
         :stream-hidden="signalStreamHidden"
         :suppressed="constantsOpen || isObservingEvent"
-        :suppress-floating="currentBand === 'galaxy' || currentBand === 'web'"
+        :suppress-floating="signalFloatingSuppressed"
         @open-signal="onOpenSignal"
         @dismiss-signal="onDismissSignal"
         @mark-all-read="onMarkAllSignalsRead"
@@ -694,7 +695,8 @@ export default {
         :viewport-width="viewportWidth"
         :web-zoom="webCameraZoomRef"
         :web-lod-tier="webLodTierRef"
-        :corner-popover-open="signalPopoverOpen || constantsOpen"
+        :corner-popover-open="Boolean(signalPopoverOpen || constantsOpen || voyageOverlayRef?.isAtlasOpen?.())"
+        :global-modal-open="Boolean(settingsModal.open || agentSettingsModal.open || sessionSettingsModal.open)"
         @toast="showToast"
         @dispatch-to-planet="onDispatchCosmicWebToPlanet"
         @escape-solar="jumpToScale(13.0)"
@@ -1079,7 +1081,7 @@ export default {
         : $t('cosmos.signals.triggerIdleAria')
     ));
     const signalFloatingSuppressed = Vue.computed(() => (
-      currentBand.value === 'galaxy'
+      currentBand.value === 'galaxy' || currentBand.value === 'web'
     ));
     const signalTriggerExpanded = Vue.computed(() => {
       if (signalPopoverOpen.value) return true;
@@ -1703,10 +1705,15 @@ export default {
       webDrawerResizing.value = false;
     }
 
+    Vue.watch(webDrawerDocked, (docked) => {
+      if (!docked) webDrawerResizing.value = false;
+    });
+
     Vue.watch(isWebModalBlocking, (blocking) => {
       if (blocking) {
         constantsOpen.value = false;
         signalPopoverOpen.value = false;
+        voyageOverlayRef.value?.closeAtlas?.();
       }
     });
 
@@ -2250,6 +2257,10 @@ export default {
         if (activeTouchPointers.size >= 2) {
           const dist = getTouchPinchDist();
           if (pinchPrevDist > 12 && dist > 12) {
+            if (Math.abs(dist - pinchPrevDist) < 0.001) {
+              pinchPrevDist = dist;
+              return;
+            }
             const nowMs = Date.now();
             if (eventSim.active?.observing) {
               const zoomDelta = (dist - pinchPrevDist) * 0.008;
@@ -2274,7 +2285,9 @@ export default {
                 planetExitPinchOverscroll = res.next;
                 if (res.triggered) exitPlanetFocusByZoom(nowMs);
               } else {
-                planetExitPinchOverscroll = { accum: 0, lastAt: 0 };
+                if (ratio > 1 || prevZoom > 0.82) {
+                  planetExitPinchOverscroll = { accum: 0, lastAt: 0 };
+                }
                 setPlanetZoom(prevZoom * Math.pow(ratio, 1.35));
               }
             } else if (currentBand.value === 'web' && anim.scaleLog >= 22.8 && anim.targetScaleLog >= 22.4) {
@@ -2294,7 +2307,9 @@ export default {
                 const step = Math.min(1.2, Math.log(1 / Math.max(ratio, 0.25)) * 4.4);
                 anim.targetScaleLog = Math.min(24.0, anim.targetScaleLog + step);
               } else {
-                webDivePinchOverscroll = { accum: 0, lastAt: 0 };
+                if (ratio < 1 || prevZoom < WEB_ZOOM_LIMITS.max - 0.02) {
+                  webDivePinchOverscroll = { accum: 0, lastAt: 0 };
+                }
                 setWebZoom(prevZoom * Math.pow(ratio, 1.35));
               }
             } else {
@@ -3148,10 +3163,10 @@ export default {
       if (e.key !== 'Escape') return;
       // Let SessionSettingsModal (and its nested FolderPickerDialog) own Escape & busy guards.
       if (sessionSettingsModal.open) return;
-      if (settingsModal.open) { closeYeaftSettings(); return; }
-      if (agentSettingsModal.open) { agentSettingsModal.open = false; return; }
-      if (emptyPlanetMenu.value) { emptyPlanetMenu.value = null; return; }
-      if (voyageOverlayRef.value?.isAtlasOpen?.()) { voyageOverlayRef.value.closeAtlas({ restoreFocus: true }); return; }
+      if (settingsModal.open) { e.preventDefault(); closeYeaftSettings(); return; }
+      if (agentSettingsModal.open) { e.preventDefault(); agentSettingsModal.open = false; return; }
+      if (emptyPlanetMenu.value) { e.preventDefault(); emptyPlanetMenu.value = null; return; }
+      if (voyageOverlayRef.value?.isAtlasOpen?.()) { e.preventDefault(); voyageOverlayRef.value.closeAtlas({ restoreFocus: true }); return; }
       if (signalPopoverOpen.value) { e.preventDefault(); closeSignalPopover({ restoreFocus: true }); return; }
       if (constantsOpen.value) { e.preventDefault(); constantsOpen.value = false; return; }
       if (currentBand.value === 'galaxy' && creationsStore.inspectorTarget) { creationsStore.inspectorTarget = null; return; }
@@ -3571,7 +3586,7 @@ export default {
       viewportWidth, isCompactViewport, drawerResizing, drawerMinWidth, drawerMaxWidth, effectiveDrawerWidth, cosmosPageStyle,
       hoverPlanetId, hoverCardAgent, hoverPreviewSessions, hoverCardStyle, emptyPlanetMenu,
       camOrbiting, currentBand, projectedAgentList, assignments, agentsByPlanet, focusedPlanetId, waitingAgent,
-      signalStream, signalTriggerLabel, signalTriggerExpanded,
+      signalStream, signalTriggerLabel, signalTriggerExpanded, signalFloatingSuppressed,
       dragActive, dragFromPlanetId, dragOverPlanetId, dragX, dragY, dragIsSwap, dragGhostText,
       bookCreateOpen, bookDraftTitle, bookDraftDomain, toast,
       settingsModal, agentSettingsModal, sessionSettingsModal,

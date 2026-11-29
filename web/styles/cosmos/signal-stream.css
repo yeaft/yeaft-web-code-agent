@@ -664,12 +664,12 @@
   -webkit-backdrop-filter: blur(24px) saturate(148%);
   box-shadow: 0 22px 60px rgba(0, 0, 0, 0.66);
   animation: cosmos-hover-pop 180ms var(--c-ease);
+  transition: right 260ms var(--c-ease);
 }
 
 .cosmos-signal-popover.is-drawer-docked {
   right: calc(var(--c-panel-w) + 14px);
   max-width: min(332px, calc(100vw - var(--c-panel-w) - 28px));
-  transition: right 260ms var(--c-ease);
 }
 
 .cosmos-page.is-web-drawer-open .cosmos-signal-popover.is-drawer-docked {
@@ -677,7 +677,7 @@
   max-width: min(332px, calc(100vw - var(--c-web-panel-w, 480px) - 34px));
 }
 
-.cosmos-page.is-drawer-resizing .cosmos-signal-popover.is-drawer-docked {
+.cosmos-page.is-drawer-resizing .cosmos-signal-popover {
   transition: none !important;
 }
 
