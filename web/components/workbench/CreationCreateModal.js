@@ -1178,7 +1178,7 @@ export default {
       submitting.value = true;
       errorMessage.value = '';
       try {
-        const initialPrompt = buildEffectivePrompt(state.importedFolders);
+        const initialPrompt = buildEffectivePrompt([]);
         const result = await creationsStore.createWorkspaceCreation({
           agentId: state.agentId,
           title: form.title.trim(),

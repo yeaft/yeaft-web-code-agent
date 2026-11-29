@@ -1840,7 +1840,9 @@ export class CreationStore {
       const rootIdentity = creation.boundRootIdentity
         ?? (creation.workspaceIdentity ? { dev: String(creation.workspaceIdentity.dev), ino: String(creation.workspaceIdentity.ino) } : undefined);
 
-      const result = this.#withExternalDirectory(
+      let result;
+      try {
+        result = this.#withExternalDirectory(
         rootDir,
         join(rootDir, 'sources'),
         { rootIdentity, onCreate: () => {}, exactName: true },
@@ -1873,6 +1875,19 @@ export class CreationStore {
           let visitedEntries = 0;
           let visitedDirs = 0;
 
+          const closeOwnedHandles = () => {
+            for (const item of ownedDirs) {
+              if (item.fd !== undefined) {
+                try { fs.closeSync(item.fd); } catch { /* ignore */ }
+                item.fd = undefined;
+              }
+            }
+            if (destFd !== undefined) {
+              try { fs.closeSync(destFd); } catch { /* ignore */ }
+              destFd = undefined;
+            }
+          };
+
           const verifyDest = () => {
             checkSources();
             if (!folderName || !destStat) return;
@@ -1884,19 +1899,21 @@ export class CreationStore {
 
           const rollbackOwned = () => {
             // Remove ONLY files and directories created by this attempt, verifying inode identity before each removal.
-            for (const item of ownedFiles.reverse()) {
+            for (const item of [...ownedFiles].reverse()) {
               try {
+                if (item.parentFd === undefined) continue;
                 const target = `${fdPath(item.parentFd)}/${item.name}`;
                 const stat = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
                 if (stat?.isFile() && sameInode(stat, item.stat)) fs.unlinkSync(target);
               } catch { /* best-effort rollback */ }
             }
-            for (const item of ownedDirs.reverse()) {
+            for (const item of [...ownedDirs].reverse()) {
               try {
                 if (item.fd !== undefined) {
                   try { fs.closeSync(item.fd); } catch { /* ignore */ }
                   item.fd = undefined;
                 }
+                if (item.parentFd === undefined) continue;
                 const target = `${fdPath(item.parentFd)}/${item.name}`;
                 const stat = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
                 if (stat?.isDirectory() && sameInode(stat, item.stat)) fs.rmdirSync(target);
@@ -1906,12 +1923,18 @@ export class CreationStore {
               try { fs.closeSync(destFd); } catch { /* ignore */ }
               destFd = undefined;
             }
-            if (folderName && destStat) {
-              try {
-                const rootTarget = `${fdPath(sourcesFd)}/${folderName}`;
-                const stat = fs.lstatSync(rootTarget, { bigint: true, throwIfNoEntry: false });
-                if (stat?.isDirectory() && sameInode(stat, destStat)) fs.rmdirSync(rootTarget);
-              } catch { /* best-effort rollback */ }
+            if (!folderName || !destStat) return true;
+            try {
+              const rootTarget = `${fdPath(sourcesFd)}/${folderName}`;
+              const stat = fs.lstatSync(rootTarget, { bigint: true, throwIfNoEntry: false });
+              if (!stat) return true;
+              if (stat.isDirectory() && sameInode(stat, destStat)) {
+                fs.rmdirSync(rootTarget);
+                return !fs.lstatSync(rootTarget, { throwIfNoEntry: false });
+              }
+              return false;
+            } catch {
+              return false;
             }
           };
 
@@ -1966,6 +1989,10 @@ export class CreationStore {
                     fs.mkdirSync(childDstPath, { mode: 0o700 });
                     childDstFd = fs.openSync(childDstPath, DIR_FLAGS);
                     const childStat = fs.fstatSync(childDstFd, { bigint: true });
+                    if (fs.readdirSync(fdPath(childDstFd)).length !== 0) {
+                      fs.closeSync(childDstFd);
+                      fail('INVALID_PATH', 'Destination subdirectory was modified concurrently');
+                    }
                     ownedDirs.push({ parentFd: dstDirFd, name: entry.name, stat: childStat, fd: childDstFd });
                     copyDirPinned(childSrcFd, childDstFd, depth + 1);
                   } finally {
@@ -2022,6 +2049,7 @@ export class CreationStore {
                   const dstFileStat = fs.fstatSync(dstFileFd, { bigint: true });
                   ownedFiles.push({ parentFd: dstDirFd, name: entry.name, stat: dstFileStat });
                   fs.writeFileSync(dstFileFd, bytes);
+                  fs.fsyncSync(dstFileFd);
                   copiedFiles += 1;
                   totalBytes += bytes.length;
                 } finally {
@@ -2037,6 +2065,7 @@ export class CreationStore {
           try {
             // Atomically claim a unique destination directory via no-clobber mkdir.
             checkSources();
+            const expectedUid = typeof process.getuid === 'function' ? BigInt(process.getuid()) : null;
             for (let index = 1; index <= 999; index += 1) {
               const candidateName = index === 1 ? baseName : `${baseName}-${index}`;
               const candidateFdPath = `${fdPath(sourcesFd)}/${candidateName}`;
@@ -2047,9 +2076,15 @@ export class CreationStore {
                 if (error.code === 'EACCES' || error.code === 'EPERM') fail('INVALID_PATH', 'Workspace sources directory is not writable');
                 throw error;
               }
+              const openedFd = fs.openSync(candidateFdPath, DIR_FLAGS);
+              const openedStat = fs.fstatSync(openedFd, { bigint: true });
+              if ((expectedUid !== null && openedStat.uid !== expectedUid) || fs.readdirSync(fdPath(openedFd)).length !== 0) {
+                fs.closeSync(openedFd);
+                fail('INVALID_PATH', 'Destination import folder was modified concurrently');
+              }
               folderName = candidateName;
-              destFd = fs.openSync(candidateFdPath, DIR_FLAGS);
-              destStat = fs.fstatSync(destFd, { bigint: true });
+              destFd = openedFd;
+              destStat = openedStat;
               break;
             }
             if (!folderName || destFd === undefined) fail('CONFLICT', 'Too many imported folders with the same name');
@@ -2068,17 +2103,12 @@ export class CreationStore {
 
             copyDirPinned(srcRootFd, destFd, 0);
 
-            // Close owned subdir handles after all files are copied.
-            for (const item of ownedDirs) {
-              if (item.fd !== undefined) {
-                fs.closeSync(item.fd);
-                item.fd = undefined;
-              }
-            }
+            // Sync directories bottom-up while handles remain open so rollback can still operate on sync/commit failure.
             verifyDest();
+            for (const item of [...ownedDirs].reverse()) {
+              if (item.fd !== undefined) fs.fsyncSync(item.fd);
+            }
             fs.fsyncSync(destFd);
-            fs.closeSync(destFd);
-            destFd = undefined;
             fs.fsyncSync(sourcesFd);
 
             const importedResult = {
@@ -2105,16 +2135,24 @@ export class CreationStore {
             });
             return importedResult;
           } catch (error) {
-            rollbackOwned();
-            if (importKey !== undefined) {
+            const fullyCleaned = rollbackOwned();
+            if (importKey !== undefined && fullyCleaned) {
               try {
                 this.transaction(() => this.run('DELETE FROM creation_source_folder_imports WHERE creation_id=? AND import_key=?', id, importKey));
               } catch { /* ignore */ }
             }
             throw error;
+          } finally {
+            closeOwnedHandles();
           }
         },
       );
+      } catch (error) {
+        if (error?.code === 'EACCES' || error?.code === 'EPERM') {
+          fail('INVALID_PATH', 'Workspace sources directory is not accessible');
+        }
+        throw error;
+      }
       return result;
     } finally {
       fs.closeSync(srcRootFd);

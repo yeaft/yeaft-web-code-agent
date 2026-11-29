@@ -272,7 +272,7 @@ function collapsePathSegments(segments, allowRootPop = false) {
   for (const seg of segments) {
     if (!seg || seg === '.') continue;
     if (seg === '..') {
-      if (out.length > 0) out.pop();
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
       else if (allowRootPop) out.push('..');
       continue;
     }
@@ -987,7 +987,8 @@ export const useCreationsStore = defineStore('creations', {
         ...(Array.isArray(importedSourceDirs) ? importedSourceDirs : []),
         ...completedFolderMap.keys(),
       ]));
-      const confirmedImportedFolders = () => Array.from(completedFolderMap.values());
+      const confirmedImportedFolders = (bindingRev = null) => Array.from(completedFolderMap.values())
+        .filter((rec) => !bindingRev || (rec?.bindingRev && rec.bindingRev === bindingRev));
       const trimmedResumeId = String(resumeCreationId || '').trim();
       let created = null;
       let createRes = null;
@@ -1071,9 +1072,12 @@ export const useCreationsStore = defineStore('creations', {
         // Do NOT persist targetProjectId before move_session succeeds.
         if (trimmedResumeId) {
           const dKey = creationDetailKey(targetId, trimmedResumeId);
-          created = this.detailsByKey[dKey]?.creation
-            || (this.byAgent[targetId]?.list || []).find((c) => c && c.id === trimmedResumeId)
-            || null;
+          // When resuming with source folders, always fetch authoritative Creation metadata so workspaceBindingRevision is fresh.
+          created = normalizedSourceDirs.length === 0
+            ? (this.detailsByKey[dKey]?.creation
+              || (this.byAgent[targetId]?.list || []).find((c) => c && c.id === trimmedResumeId)
+              || null)
+            : null;
           if (!created) {
             const getRes = await this.request(targetId, 'get_creation', { creationId: trimmedResumeId });
             created = getRes?.creation || (getRes?.id ? getRes : null);
@@ -1173,10 +1177,16 @@ export const useCreationsStore = defineStore('creations', {
           if (!existingSessionId || !hasKnownSession) {
             throw new Error('Selected session does not exist on this Agent');
           }
-          if (!liveExistingSession && typeof chatStore?.loadYeaftSessions === 'function') {
-            await chatStore.loadYeaftSessions(targetId).catch(() => {});
+          if (!liveExistingSession && typeof chatStore?.sessionCrudRequest === 'function') {
+            const listRes = await refreshNativeInventory();
             ensureSameStore();
-            liveExistingSession = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
+            const rows = Array.isArray(listRes?.sessions) ? listRes.sessions : [];
+            liveExistingSession = sessionsStore?.sessionById?.(existingSessionId, targetId)
+              || rows.find((s) => s?.id === existingSessionId)
+              || null;
+          }
+          if (!liveExistingSession && created?.rootDir && typeof chatStore?.sessionCrudRequest === 'function') {
+            throw new Error('Selected session metadata could not be verified on this Agent');
           }
           const liveWorkDir = String(liveExistingSession?.workDir || '').trim();
           if (liveWorkDir && created?.rootDir
@@ -1193,14 +1203,18 @@ export const useCreationsStore = defineStore('creations', {
         if (normalizedSourceDirs.length > 0 && created?.id) {
           for (const sourceDir of normalizedSourceDirs) {
             const cachedRec = completedFolderMap.get(sourceDir);
-            const bindingMatches = !currentBindingRev || !cachedRec?.bindingRev || cachedRec.bindingRev === currentBindingRev;
+            const bindingMatches = Boolean(currentBindingRev && cachedRec?.bindingRev && cachedRec.bindingRev === currentBindingRev);
             if (cachedRec && bindingMatches && completedSourceDirs.includes(sourceDir)) continue;
             const dirImportKey = stableSourceDirKey(attemptKey, sourceDir);
             const impRes = await this.importSourceFolder(targetId, created.id, sourceDir, { importKey: dirImportKey });
             ensureSameStore();
+            const postBindingRev = impRes?.creation?.workspaceBindingRevision || currentBindingRev;
+            if (currentBindingRev && postBindingRev && postBindingRev !== currentBindingRev) {
+              throw new Error('Creation workspace changed during source folder import');
+            }
             if (!completedSourceDirs.includes(sourceDir)) completedSourceDirs.push(sourceDir);
             if (impRes?.imported) {
-              completedFolderMap.set(sourceDir, { ...impRes.imported, sourceDir, bindingRev: currentBindingRev });
+              completedFolderMap.set(sourceDir, { ...impRes.imported, sourceDir, bindingRev: postBindingRev });
             }
             checkpointResume();
           }
@@ -1209,7 +1223,7 @@ export const useCreationsStore = defineStore('creations', {
         // Re-verify existing Session compatibility right before linking (in case workDir changed during copy).
         await verifyExistingSessionMatch();
 
-        const resolvedImportedFolders = confirmedImportedFolders();
+        const resolvedImportedFolders = confirmedImportedFolders(currentBindingRev || null);
         const finalPrompt = typeof promptBuilder === 'function'
           ? String(promptBuilder(resolvedImportedFolders) || '')
           : String(prompt || '');
@@ -1310,7 +1324,7 @@ export const useCreationsStore = defineStore('creations', {
         const updated = await this.updateCreation(targetId, created.id, {
           sessionId: targetSessionId,
           projectId: appliedProjectId,
-          ...(finalPrompt && finalPrompt !== String(prompt || '') ? { mission: finalPrompt } : {}),
+          ...(finalPrompt && finalPrompt !== String(created?.mission || '') ? { mission: finalPrompt } : {}),
           ...(isResumedOrDeduplicated && trimmedTitle && trimmedTitle !== created.title ? { title: trimmedTitle } : {}),
           ...(isResumedOrDeduplicated && kind && kind !== created.kind ? { kind } : {}),
           ...(isResumedOrDeduplicated && category && category !== created.category ? { category } : {}),

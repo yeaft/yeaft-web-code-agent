@@ -1319,9 +1319,7 @@ export default {
         }
         return appendImportedSourcesToPrompt(promptText, { sourceFolders, locale: getLocale() });
       };
-      const effectivePrompt = buildIgniteEffectivePrompt(
-        Array.isArray(liveDraft.resume?.importedFolders) ? liveDraft.resume.importedFolders : [],
-      );
+      const effectivePrompt = buildIgniteEffectivePrompt([]);
       const projectIdVal = (igniteProjectSelection.value && igniteProjectSelection.value !== '__new__')
         ? igniteProjectSelection.value
         : undefined;
