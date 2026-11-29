@@ -43,7 +43,9 @@ const createServiceWithProvider = call => {
 
 describe('Creation AI assistant', () => {
   it('resolves category defaults, localized labels, and custom lenses with a validated cap', () => {
-    expect(Object.keys(REVIEW_LENSES)).toHaveLength(18);
+    expect(Object.keys(REVIEW_LENSES)).toHaveLength(24);
+    expect(CREATION_CATEGORIES).toContain('design');
+    expect(CREATION_CATEGORIES).toContain('study');
     for (const category of CREATION_CATEGORIES) {
       expect(QUICK_EDIT_PRESETS_BY_CATEGORY[category].every(id => Object.hasOwn(QUICK_EDIT_PRESETS, id))).toBe(true);
       expect(resolveReviewLenses(category, [], '  ', 'zh-CN').map(({ id, label, labelZh }) => [id, label === labelZh]))

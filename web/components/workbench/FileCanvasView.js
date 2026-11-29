@@ -2,7 +2,11 @@ import { canonicalizeCreationUrl, isSafeCreationUrl, isSafeSameOriginPreviewUrl,
 import { openImagePreview } from '../../utils/imagePreview.js';
 import { getLocale } from '../../utils/i18n.js';
 import { addCanvasContextRef, getCanvasContextRefs, formatTimestampLabel } from '../../utils/canvas-context.js';
-import { DOC_WORKFLOW_STATUSES } from '../../utils/creation-categories.js';
+import {
+  DOC_WORKFLOW_STATUSES,
+  STUDY_ASSISTANT_ACTIONS,
+  buildStudyActionPrompt,
+} from '../../utils/creation-categories.js';
 import { useCreationsStore } from '../../stores/creations.js';
 import SvgPreview from '../files/SvgPreview.js';
 import CanvasInlineEditPopover from './CanvasInlineEditPopover.js';
@@ -657,6 +661,34 @@ export default {
           </div>
 
           <div class="canvas-toolbar-group canvas-toolbar-right">
+            <!-- Study Assistant Menu (Study category only) -->
+            <div v-if="category === 'study'" class="canvas-popover-wrap" @click.stop>
+              <button
+                type="button"
+                class="canvas-tool-btn canvas-study-trigger"
+                :class="{ active: studyMenuOpen }"
+                :aria-expanded="studyMenuOpen"
+                :title="tr('creation.study.assistant', 'Study AI')"
+                @click="toggleStudyMenu"
+              >
+                <span aria-hidden="true">◈</span>
+                <span>{{ tr('creation.study.assistant', 'Study AI') }}</span>
+              </button>
+
+              <div v-if="studyMenuOpen" class="canvas-more-menu canvas-study-menu" role="menu">
+                <button
+                  v-for="act in studyAssistantActions"
+                  :key="act.id"
+                  type="button"
+                  role="menuitem"
+                  class="canvas-tool-btn"
+                  @click="triggerStudyAction(act.id)"
+                >
+                  {{ tr(act.labelKey, act.id) }}
+                </button>
+              </div>
+            </div>
+
             <button
               type="button"
               class="canvas-tool-btn canvas-review-trigger"
@@ -1232,11 +1264,35 @@ export default {
     const statusMenuOpen = Vue.ref(false);
     const typographyOpen = Vue.ref(false);
     const moreMenuOpen = Vue.ref(false);
+    const studyMenuOpen = Vue.ref(false);
 
     const closeAllMenus = () => {
       statusMenuOpen.value = false;
       typographyOpen.value = false;
       moreMenuOpen.value = false;
+      studyMenuOpen.value = false;
+    };
+
+    const toggleStudyMenu = () => {
+      const next = !studyMenuOpen.value;
+      closeAllMenus();
+      studyMenuOpen.value = next;
+    };
+
+    const triggerStudyAction = (actionId) => {
+      closeAllMenus();
+      const prompt = buildStudyActionPrompt({
+        action: actionId,
+        fileName: props.file?.name || '',
+        locale: getLocale(),
+      });
+      const ref = addCanvasContextRef(props.routeKey, {
+        kind: 'doc',
+        filePath: props.file?.path || '',
+        fileName: props.file?.name || '',
+        snippet: prompt,
+      });
+      emit('referenced', ref);
     };
 
     const toggleStatusMenu = () => {
@@ -2305,10 +2361,14 @@ export default {
       statusMenuOpen,
       typographyOpen,
       moreMenuOpen,
+      studyMenuOpen,
+      studyAssistantActions: STUDY_ASSISTANT_ACTIONS,
       closeAllMenus,
       toggleStatusMenu,
       toggleTypographyMenu,
       toggleMoreMenu,
+      toggleStudyMenu,
+      triggerStudyAction,
       selectDocStatus,
       // Document
       docMode,

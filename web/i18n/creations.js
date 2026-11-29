@@ -366,7 +366,7 @@ export const zhCN = {
   'creation.sidebar.empty': '暂无创作，点击 + 新建',
   'creation.sidebar.openSession': '打开创作会话',
 
-  // Creation Categories (6-category registry)
+  // Creation Categories (8-category registry)
   'creation.category.article': '文章',
   'creation.category.articleDesc': '专栏、博客、深度长文与评论',
   'creation.category.book': '书籍',
@@ -379,6 +379,25 @@ export const zhCN = {
   'creation.category.sheetDesc': '指标表、数据报告与对比分析',
   'creation.category.media': '音视频与图集',
   'creation.category.mediaDesc': '短视频脚本、分镜与视觉素材',
+  'creation.category.design': '设计',
+  'creation.category.designDesc': 'UI/UX、交互方案、架构与视觉规范',
+  'creation.category.study': '学习',
+  'creation.category.studyDesc': '学习框架、章节详讲、样例与问答',
+
+  // Study Mode Creation & AI Assistant
+  'creation.study.titlePlaceholder': '例如：分布式系统共识算法系统学习',
+  'creation.study.promptPlaceholder': '说明学习主题、当前基础或重点方向，AI 将结合上传素材与深入检索生成学习框架、章节、样例与练习问答…',
+  'creation.study.optionsLabel': 'AI 学习资料生成能力',
+  'creation.study.option.deepResearch': '深入搜索资料',
+  'creation.study.option.framework': '学习框架与章节',
+  'creation.study.option.examples': '实战样例拆解',
+  'creation.study.option.qa': '题目与问答自测',
+  'creation.study.assistant': 'AI 助学',
+  'creation.study.action.deepResearch': '深入搜索并补充资料',
+  'creation.study.action.framework': '梳理学习框架与章节',
+  'creation.study.action.examples': '生成实战样例与拆解',
+  'creation.study.action.qa': '生成练习题与问答',
+  'creation.study.actionQueued': '已将助学指令加入会话',
 
   // Document Workflow Status
   'creation.docStatus.label': '文档状态',
@@ -424,6 +443,10 @@ export const zhCN = {
   'creation.inlineEdit.clarify': '说清楚',
   'creation.inlineEdit.hook': '强开头',
   'creation.inlineEdit.spoken': '口语化',
+  'creation.inlineEdit.spec_detail': '补全规范细节',
+  'creation.inlineEdit.explain_simply': '通俗讲解',
+  'creation.inlineEdit.add_example': '补充样例',
+  'creation.inlineEdit.add_quiz': '生成练习题',
   'creation.inlineEdit.quickReview': '快速审阅',
   'creation.inlineEdit.placeholder': '输入修改指令，如“改为更克制的语气”…',
   'creation.inlineEdit.refinePlaceholder': '继续微调这版改写…',
@@ -521,6 +544,18 @@ export const zhCN = {
   'creation.review.lens.audiovisual_storyboardDesc': '检查画面语言、台词口语化与音画配合度',
   'creation.review.lens.platform_compliance': '平台与合规',
   'creation.review.lens.platform_complianceDesc': '排查敏感措辞、夸大宣传与平台发布风险',
+  'creation.review.lens.ux_clarity': '体验与清晰度',
+  'creation.review.lens.ux_clarityDesc': '审视用户路径、信息层级、交互暗示与文案清晰度',
+  'creation.review.lens.design_constraints': '状态与边界',
+  'creation.review.lens.design_constraintsDesc': '核查空态、加载、错误、窄屏、无障碍与异常边界',
+  'creation.review.lens.design_feasibility': '落地与一致性',
+  'creation.review.lens.design_feasibilityDesc': '检查与现有设计系统、组件模式及工程约束的一致性',
+  'creation.review.lens.pedagogy_structure': '知识结构与梯度',
+  'creation.review.lens.pedagogy_structureDesc': '审视前置知识顺序、章节递进坡度与概念衔接',
+  'creation.review.lens.depth_accuracy': '深度与事实准确',
+  'creation.review.lens.depth_accuracyDesc': '核查原理准确性、边界条件、深入程度与易错点澄清',
+  'creation.review.lens.examples_qa': '样例与问答质量',
+  'creation.review.lens.examples_qaDesc': '评估样例是否直观可复现、题目是否检验真理解并附解析',
 };
 
 export const en = {
@@ -888,7 +923,7 @@ export const en = {
   'creation.sidebar.empty': 'No creations yet',
   'creation.sidebar.openSession': 'Open Creation Session',
 
-  // Creation Categories (6-category registry)
+  // Creation Categories (8-category registry)
   'creation.category.article': 'Article',
   'creation.category.articleDesc': 'Essays, blog posts, and long-form articles',
   'creation.category.book': 'Book',
@@ -901,6 +936,25 @@ export const en = {
   'creation.category.sheetDesc': 'Metrics, data tables, and analytical briefs',
   'creation.category.media': 'Media & Script',
   'creation.category.mediaDesc': 'Video scripts, storyboards, and visual assets',
+  'creation.category.design': 'Design',
+  'creation.category.designDesc': 'UI/UX, interaction specs, architecture & visual systems',
+  'creation.category.study': 'Study',
+  'creation.category.studyDesc': 'Learning frameworks, chapters, worked examples & Q&A',
+
+  // Study Mode Creation & AI Assistant
+  'creation.study.titlePlaceholder': 'e.g. Distributed Consensus Deep-Dive',
+  'creation.study.promptPlaceholder': 'Describe the topic, your background, or goals. AI will combine uploaded materials with deep research to build a learning framework, chapters, examples & Q&A…',
+  'creation.study.optionsLabel': 'AI Study Material Capabilities',
+  'creation.study.option.deepResearch': 'Deep research',
+  'creation.study.option.framework': 'Framework & chapters',
+  'creation.study.option.examples': 'Worked examples',
+  'creation.study.option.qa': 'Practice Q&A',
+  'creation.study.assistant': 'Study AI',
+  'creation.study.action.deepResearch': 'Deep research & enrich',
+  'creation.study.action.framework': 'Build framework & chapters',
+  'creation.study.action.examples': 'Generate worked examples',
+  'creation.study.action.qa': 'Generate practice Q&A',
+  'creation.study.actionQueued': 'Study request added to Session',
 
   // Document Workflow Status
   'creation.docStatus.label': 'Document status',
@@ -946,6 +1000,10 @@ export const en = {
   'creation.inlineEdit.clarify': 'Clarify',
   'creation.inlineEdit.hook': 'Stronger hook',
   'creation.inlineEdit.spoken': 'Conversational',
+  'creation.inlineEdit.spec_detail': 'Add spec details',
+  'creation.inlineEdit.explain_simply': 'Explain simply',
+  'creation.inlineEdit.add_example': 'Add example',
+  'creation.inlineEdit.add_quiz': 'Add Q&A quiz',
   'creation.inlineEdit.quickReview': 'Quick review',
   'creation.inlineEdit.placeholder': 'Tell AI how to edit this selection…',
   'creation.inlineEdit.refinePlaceholder': 'Refine this revision further…',
@@ -1043,4 +1101,16 @@ export const en = {
   'creation.review.lens.audiovisual_storyboardDesc': 'Checks visual cues, spoken delivery, and audio-visual sync',
   'creation.review.lens.platform_compliance': 'Platform & Compliance',
   'creation.review.lens.platform_complianceDesc': 'Flags sensitive phrasing, exaggerated claims, and policy risks',
+  'creation.review.lens.ux_clarity': 'UX & Clarity',
+  'creation.review.lens.ux_clarityDesc': 'Evaluates user flow, hierarchy, affordances, and clear copy',
+  'creation.review.lens.design_constraints': 'States & Edge Cases',
+  'creation.review.lens.design_constraintsDesc': 'Audits empty, loading, error, narrow-screen, and accessibility states',
+  'creation.review.lens.design_feasibility': 'Feasibility & Consistency',
+  'creation.review.lens.design_feasibilityDesc': 'Checks alignment with design tokens, components, and engineering constraints',
+  'creation.review.lens.pedagogy_structure': 'Learning Progression',
+  'creation.review.lens.pedagogy_structureDesc': 'Audits prerequisites, pacing, scaffolding, and chapter continuity',
+  'creation.review.lens.depth_accuracy': 'Depth & Accuracy',
+  'creation.review.lens.depth_accuracyDesc': 'Verifies definitions, mental models, boundary conditions, and cited facts',
+  'creation.review.lens.examples_qa': 'Examples & Q&A',
+  'creation.review.lens.examples_qaDesc': 'Checks whether worked examples and practice questions genuinely build mastery',
 };

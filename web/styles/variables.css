@@ -447,6 +447,8 @@ select option:checked {
   --creation-star-deck: #2188a8;
   --creation-star-gallery: #a04fb8;
   --creation-star-video: #2f6fd6;
+  --creation-star-design: #d95b7a;
+  --creation-star-study: #1f9d6b;
   --creation-diff-add-bg: rgba(46, 140, 67, 0.10);
   --creation-diff-add-text: #216e35;
   --creation-diff-del-bg: rgba(200, 70, 70, 0.10);
@@ -860,6 +862,8 @@ select option:checked {
   --creation-star-deck: #6ed3ec;
   --creation-star-gallery: #d68ef0;
   --creation-star-video: #6ca8ff;
+  --creation-star-design: #f47c9b;
+  --creation-star-study: #56d6a1;
   --creation-diff-add-bg: rgba(74, 174, 100, 0.16);
   --creation-diff-add-text: #86d99a;
   --creation-diff-del-bg: rgba(220, 88, 88, 0.16);
