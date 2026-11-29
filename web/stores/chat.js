@@ -134,7 +134,7 @@ import { planNextYeaftHistoryPage } from './helpers/yeaft-history-pagination.js'
 import { clearLiveSessionTools } from './helpers/session-tool-details.js';
 import { applyQueryProgress, pruneQueryProgress, reconcileQueryProgressSnapshot, reopenQueryProgress, retireQueryProgress, retireSettledQueryProgress } from './helpers/query-progress.js';
 import { normalizeTimelineErrorDetail } from './helpers/vp-timeline.js';
-import { applySessionTurns, applyUserMessageRoute, clearSessionTurns, LIVE_SESSION_TURN_STATES } from './helpers/yeaft-session-turns.js';
+import { applySessionTurns, applyUserMessageRoute, clearSessionTurns, clearLiveSessionTurns, LIVE_SESSION_TURN_STATES } from './helpers/yeaft-session-turns.js';
 import {
   clearYeaftRetryableTurn,
   clearYeaftRetryableTurnsForScope,
@@ -6972,7 +6972,7 @@ export const useChatStore = defineStore('chat', {
             this.stoppingVpTurnIds = Object.fromEntries(
               Object.entries(this.stoppingVpTurnIds || {}).filter(([turnId]) => this.activeVpTurns?.[turnId])
             );
-            clearSessionTurns(this, msg.agentId || null, sessionId);
+            clearLiveSessionTurns(this, msg.agentId || null, sessionId);
             clearYeaftRetryableTurnsForScope(this, msg.agentId || null, sessionId);
             this.vpStatuses = Object.fromEntries(
               Object.entries(this.vpStatuses || {}).filter(([, status]) => (
@@ -9282,7 +9282,7 @@ export const useChatStore = defineStore('chat', {
       // Optimistic cleanup would release their stop latch while abort is in flight.
       if (waitForAck) return true;
       this.recordYeaftSessionPreview(sessionId, targetAgentId, { clearAsk: true, cancelTurn: true });
-      clearSessionTurns(this, targetAgentId, sessionId);
+      clearLiveSessionTurns(this, targetAgentId, sessionId);
       this.activeVpTurns = Object.fromEntries(
         Object.entries(this.activeVpTurns || {}).filter(([, info]) => (
           !matchesYeaftRuntimeIdentity(info, sessionId, targetAgentId)

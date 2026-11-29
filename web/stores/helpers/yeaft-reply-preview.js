@@ -578,7 +578,8 @@ export function recordYeaftSessionReplyPreview(store, {
             existingExec.seq = nextSeq();
             hasAction = true;
           }
-        } else if (!execLive && existingExec.state === 'running') {
+        } else if (!execLive && (existingExec.state === 'running'
+            || (existingExec.state === 'snapshot_settled' && exec.state !== 'completed'))) {
           // A `session_turns` snapshot alone cannot distinguish `end_turn` from
           // `route_forward` or verify that pre-disconnect streamed text is complete.
           // Park in `snapshot_settled` until `vp_turn_end` confirms the disposition.
@@ -978,7 +979,8 @@ export function reconcileYeaftReplyPreviewsFromStatuses(store, {
           ? Boolean(hasLegacyRunning || liveTurnIds?.has(ex.turnId))
           : hasAnyRunningInSession;
         if (!stillLive) {
-          ex.state = 'cancelled';
+          // No live broker entry is not evidence that the execution was stopped.
+          ex.state = 'snapshot_settled';
           seq += 1;
           ex.seq = seq;
           rootTouched = true;

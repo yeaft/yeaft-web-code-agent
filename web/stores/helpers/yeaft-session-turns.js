@@ -77,6 +77,23 @@ export function userMessageRoute(store, agentId, sessionId, messageId) {
   return store.yeaftUserMessageRoutes?.[key]?.[messageId] || null;
 }
 
+// A Session stop invalidates live routing, but does not erase the last settled
+// root (including completions whose replies have not been loaded in this tab).
+export function clearLiveSessionTurns(store, agentId, sessionId) {
+  const key = yeaftSessionIdentityKey(agentId, sessionId);
+  if (!key) return;
+  const snapshot = store.yeaftSessionTurnsBySession?.[key];
+  if (snapshot) {
+    store.yeaftSessionTurnsBySession = { ...store.yeaftSessionTurnsBySession, [key]: {
+      ...snapshot, turns: snapshot.turns.filter(turn => !LIVE_SESSION_TURN_STATES.has(turn.state)),
+    } };
+  }
+  if (store.yeaftUserMessageRoutes?.[key]) {
+    const { [key]: _cleared, ...remaining } = store.yeaftUserMessageRoutes;
+    store.yeaftUserMessageRoutes = remaining;
+  }
+}
+
 export function clearSessionTurns(store, agentId = null, sessionId = null) {
   for (const field of ['yeaftSessionTurnsBySession', 'yeaftUserMessageRoutes']) {
     store[field] = Object.fromEntries(Object.entries(store[field] || {}).filter(([key]) => {

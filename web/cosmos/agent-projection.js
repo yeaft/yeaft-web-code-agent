@@ -270,12 +270,19 @@ function selectActiveYeaftRoot(chatStore, agentId, sessionId, convId, cachedPrev
 
 const NON_REPLY_END_STATES = new Set(['aborted', 'stopped', 'interrupted', 'error', 'errored', 'cancelled', 'route_forward']);
 
+function isExplicitNonReplyExecution(execution) {
+  return execution?.explicitTerminal === true && NON_REPLY_END_STATES.has(execution.state);
+}
+
 function isNonReplySnapshot(turn, cached) {
-  // The Agent's root state is the last execution's state. A sibling may have completed normally.
-  return !cached?.finalizedText && !cached?.finalizedEmpty
-    && NON_REPLY_END_STATES.has(turn.state)
-    && !(turn.executions || []).some(ex => ex.state === 'completed'
-      || LIVE_SESSION_TURN_STATES.has(ex.state));
+  if (cached?.finalizedText || cached?.finalizedEmpty || LIVE_SESSION_TURN_STATES.has(turn.state)) return false;
+  const executions = turn.executions || [];
+  // The root state is the last execution's state. Preserve successful/unknown
+  // siblings, but the explicit handoff outcome wins over a generic "completed".
+  const mayHaveReply = executions.some(ex => (ex.state === 'completed' || LIVE_SESSION_TURN_STATES.has(ex.state))
+    && !isExplicitNonReplyExecution(cached?.executions?.[ex.turnId]));
+  return !mayHaveReply && (NON_REPLY_END_STATES.has(turn.state)
+    || (executions.length > 0 && executions.every(ex => isExplicitNonReplyExecution(cached?.executions?.[ex.turnId]))));
 }
 
 /**
@@ -326,8 +333,8 @@ function selectSettledYeaftRoot(chatStore, agentId, sessionId, convId, cachedPre
     // the caller never falls through to an older cached root.
     const turnIds = new Set(
       (latestTurn.executions || [])
-        .filter((ex) => ex?.turnId && ex.state === 'completed')
-        .map((ex) => ex.turnId),
+        .filter(ex => ex?.turnId && ex.state === 'completed' && !isExplicitNonReplyExecution(matched?.executions?.[ex.turnId]))
+        .map(ex => ex.turnId),
     );
     return {
       kind: 'uncached_snapshot',
@@ -343,6 +350,21 @@ function selectSettledYeaftRoot(chatStore, agentId, sessionId, convId, cachedPre
     if (!root || (!root.finalizedText && !root.finalizedEmpty)) continue;
     if (!latestCompleted || (root.seq || 0) >= (latestCompleted.seq || 0)) {
       latestCompleted = root;
+    }
+  }
+  if (!skipNonReplies) {
+    // Without a Session snapshot, a newer turn retired by the broker has an
+    // unknown outcome. Do not restore an older reply until the outcome is known.
+    let latestUnknown = null;
+    for (const root of Object.values(rootsMap)) {
+      if (root.finalizedText || root.finalizedEmpty || (root.seq || 0) <= (latestCompleted?.seq || 0)) continue;
+      if (Object.values(root.executions || {}).some(ex => ex?.state === 'snapshot_settled')
+          && (!latestUnknown || root.seq > latestUnknown.seq)) latestUnknown = root;
+    }
+    if (latestUnknown) {
+      return { kind: 'uncached_snapshot', rootId: latestUnknown.rootId, endedAt: latestUnknown.startedAt,
+        turnIds: new Set(Object.values(latestUnknown.executions).filter(ex => ex.state === 'snapshot_settled' && ex.turnId).map(ex => ex.turnId)),
+        nonReply: false };
     }
   }
   return latestCompleted ? { kind: 'cached', root: latestCompleted } : null;
@@ -1116,7 +1138,7 @@ export function projectAgentsForCosmos({ chatStore, sessionsStore, nowMs = Date.
       } else if (isYeaft && settledSelection?.kind === 'uncached_snapshot') {
         // Newer uncached settled root beat cached roots: NEVER fall back to older `cachedPreview.text`.
         // Scope transcript lookup strictly to this root's completed execution IDs.
-        const matchesSnapshotTurn = msgTranscriptEligible
+        const matchesSnapshotTurn = !settledSelection.nonReply && msgTranscriptEligible
           && (settledSelection.turnIds.size > 0
             ? Boolean(msgInfo.currentTurnAssistantTurnId && settledSelection.turnIds.has(msgInfo.currentTurnAssistantTurnId))
             : !msgInfo.currentTurnAssistantTurnId);

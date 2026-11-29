@@ -5019,6 +5019,50 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     chatStore.markYeaftSessionRead('s-1', 'ag-1');
     chatStore.markYeaftSessionUnread('s-1', 'ag-1'); // e.g. a later scheduled-task notification
     expect(projectSignals(96220).items.find((x) => x.sessionId === 's-1')?.preview).toBe('Response ready');
+
+    const signal = () => projectSignals(98000).items.find((x) => x.sessionId === 's-1')?.preview;
+    function completeUnreadA() {
+      resetRuntime();
+      emit({ event: { type: 'vp_turn_start', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-A', userTurnId: 'ut-stop-A' } });
+      emit({ vpId: 'vp-1', turnId: 't-stop-A', userTurnId: 'ut-stop-A', data: {
+        type: 'assistant', ts: 95050, message: { id: 'm-stop-A', content: [{ type: 'text', text: 'Unread A survives Stop.' }] },
+      } });
+      emit({ event: { type: 'vp_turn_end', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-A', userTurnId: 'ut-stop-A', reason: 'end_turn' } });
+    }
+
+    // An idle broker snapshot alone cannot distinguish a lost end_turn from a Stop.
+    completeUnreadA();
+    emit({ event: { type: 'vp_turn_start', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-B', userTurnId: 'ut-stop-B' } });
+    chatStore.chatHistoryConnectionGeneration++;
+    emit({ event: { type: 'vp_status_snapshot', statuses: [] } });
+    expect.soft(signal()).toBe('Response ready');
+
+    // An uncached successful B is still newer than A after Stop/ack clears queued C.
+    completeUnreadA();
+    const completedB = { ...abortedB, state: 'completed', executions: [{ ...abortedB.executions[0], state: 'completed' }] };
+    emit({ event: { type: 'session_turns', turns: [turnA, completedB] } });
+    expect(signal()).toBe('Response ready');
+    expect(chatStore.sendYeaftSessionMessage({ groupId: 's-1', text: 'Stop before admission' })).toBe(true);
+    expect(chatStore.cancelYeaftSession('s-1', { agentId: 'ag-1' })).toBe(true);
+    expect.soft(signal()).toBe('Response ready');
+    emit({ event: { type: 'yeaft_aborted', sessionId: 's-1', aborted: [] } });
+    expect.soft(signal()).toBe('Response ready');
+
+    // The broker calls the sender completed, but its explicit terminal reason is a handoff, not a reply.
+    completeUnreadA();
+    emit({ userTurnId: 'ut-stop-B', data: { type: 'user', ts: 96000, message: { id: 'u-stop-B', content: 'Delegate first' } } });
+    emit({ event: { type: 'session_turns', turns: [turnA, turnB] } });
+    emit({ event: { type: 'vp_turn_start', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-B', userTurnId: 'ut-stop-B' } });
+    emit({ event: { type: 'vp_turn_end', sessionId: 's-1', vpId: 'vp-1', turnId: 't-stop-B', userTurnId: 'ut-stop-B', reason: 'route_forward' } });
+    const dest = { vpId: 'vp-dest', turnId: 't-stop-destination', state: 'running' };
+    const handoffB = { ...turnB, executions: [...completedB.executions, dest] };
+    emit({ event: { type: 'session_turns', turns: [turnA, handoffB] } });
+    emit({ event: { type: 'vp_turn_start', sessionId: 's-1', vpId: dest.vpId, turnId: dest.turnId, userTurnId: 'ut-stop-B' } });
+    emit({ event: { type: 'session_turns', turns: [turnA, {
+      ...abortedB, executions: [...completedB.executions, { ...dest, state: 'aborted' }],
+    }] } });
+    emit({ event: { type: 'vp_turn_end', sessionId: 's-1', vpId: dest.vpId, turnId: dest.turnId, userTurnId: 'ut-stop-B', reason: 'aborted' } });
+    expect.soft(signal()).toBe('Unread A survives Stop.');
   });
 
   it('computes and renders sculpted 3D-occluded artificial satellites for running and waiting sessions', () => {
