@@ -1069,14 +1069,25 @@ export const useCreationsStore = defineStore('creations', {
         checkpointResume();
 
         // If linking an existing Session whose native metadata is not yet cached (catalog-only),
-        // fetch live Agent inventory BEFORE creating the workspace so workDir inheritance is accurate.
-        if (sessionMode === 'existing' && existingSessionId && !existingSessionObj && typeof chatStore?.sessionCrudRequest === 'function') {
-          const listRes = await refreshNativeInventory();
-          ensureSameStore();
-          const rows = Array.isArray(listRes?.sessions) ? listRes.sessions : [];
-          existingSessionObj = sessionsStore?.sessionById?.(existingSessionId, targetId)
-            || rows.find((s) => s?.id === existingSessionId)
-            || null;
+        // fetch live Agent inventory BEFORE creating the workspace so workDir inheritance is accurate
+        // and an absent Session is rejected before any workspace is created.
+        if (sessionMode === 'existing') {
+          if (!existingSessionId) {
+            throw new Error('Selected session does not exist on this Agent');
+          }
+          if (!existingSessionObj && typeof chatStore?.sessionCrudRequest === 'function') {
+            const listRes = await refreshNativeInventory();
+            ensureSameStore();
+            const rows = Array.isArray(listRes?.sessions) ? listRes.sessions : [];
+            existingSessionObj = sessionsStore?.sessionById?.(existingSessionId, targetId)
+              || rows.find((s) => s?.id === existingSessionId)
+              || null;
+            if (!existingSessionObj) {
+              throw new Error('Selected session does not exist on this Agent');
+            }
+          } else if (!existingSessionObj && !chatStore?.hasKnownYeaftSession?.(existingSessionId, targetId)) {
+            throw new Error('Selected session does not exist on this Agent');
+          }
           inheritedSessionWorkDir = String(existingSessionObj?.workDir || '').trim();
           trimmedRootDir = inheritedSessionWorkDir || String(rootDir || '').trim();
         }
@@ -1332,6 +1343,15 @@ export const useCreationsStore = defineStore('creations', {
             }
           } else {
             projectWarning = 'Project assignment unavailable';
+          }
+        }
+
+        // Guard against linking a resumed Session created for an older workspace root after a concurrent rebind.
+        if (targetSessionId && created?.rootDir) {
+          const linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId) || null;
+          const linkedWorkDir = String(linkedSessionObj?.workDir || '').trim();
+          if (linkedWorkDir && normalizeWorkspacePath(linkedWorkDir) !== normalizeWorkspacePath(created.rootDir)) {
+            throw new Error('Selected Session working directory does not match the committed Creation workspace');
           }
         }
 

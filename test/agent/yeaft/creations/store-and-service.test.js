@@ -2746,6 +2746,7 @@ describe('Creation categories and document review workflow', () => {
       })).toThrow(/exceeds maximum file count/i);
       const sourcesEntries = readdirSync(join(creation.rootDir, 'sources'));
       expect(sourcesEntries.filter((n) => n.startsWith('.import-staging-') || n.startsWith('too-many-files'))).toEqual([]);
+      expect(service.store.one('SELECT data FROM creation_source_folder_imports WHERE creation_id=? AND import_key=?', creation.id, 'attempt-fail:dir:big')).toBeUndefined();
 
       // Rejects stale expectedBindingRevision before touching the filesystem
       expect(() => service.request({

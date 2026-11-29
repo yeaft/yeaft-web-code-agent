@@ -1866,11 +1866,12 @@ export class CreationStore {
               // Remove empty prior directory if untouched; otherwise refuse silent duplicate.
               try {
                 fs.rmdirSync(prevPath);
-                fs.fsyncSync(sourcesFd);
               } catch {
                 fail('CONFLICT', `Previous interrupted import left partial folder "sources/${priorPending.folderName}"; remove it before retrying`);
               }
             }
+            // Always fsync sourcesFd before retiring a pending receipt, even if the directory is already absent.
+            fs.fsyncSync(sourcesFd);
             this.transaction(() => this.run('DELETE FROM creation_source_folder_imports WHERE creation_id=? AND import_key=?', id, importKey));
           }
 
@@ -1957,14 +1958,13 @@ export class CreationStore {
             try {
               const rootTarget = `${fdPath(sourcesFd)}/${folderName}`;
               const stat = fs.lstatSync(rootTarget, { bigint: true, throwIfNoEntry: false });
-              if (!stat) return true;
-              if (stat.isDirectory() && sameInode(stat, destStat)) {
+              if (stat) {
+                if (!stat.isDirectory() || !sameInode(stat, destStat)) return false;
                 fs.rmdirSync(rootTarget);
                 if (fs.lstatSync(rootTarget, { throwIfNoEntry: false })) return false;
-                fs.fsyncSync(sourcesFd);
-                return true;
               }
-              return false;
+              fs.fsyncSync(sourcesFd);
+              return true;
             } catch {
               return false;
             }
