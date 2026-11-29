@@ -497,6 +497,52 @@ export function scaleBand(scaleLog) {
   return 'horizon';
 }
 
+export const COSMIC_ZOOM_OVERSCROLL = Object.freeze({
+  wheelThreshold: 150,
+  pinchLogThreshold: 0.16,
+  resetGapMs: 1500,
+  transitionCooldownMs: 320,
+});
+
+/**
+ * Normalize WheelEvent.deltaY to CSS pixels across DOM_DELTA_PIXEL (0),
+ * DOM_DELTA_LINE (1, e.g. Firefox mouse wheel), DOM_DELTA_PAGE (2), and
+ * trackpad pinch-to-zoom (synthetic ctrl+wheel with small pixel deltas).
+ */
+export function normalizeWheelDeltaY(e) {
+  const raw = Number(e?.deltaY) || 0;
+  if (!raw) return 0;
+  if (e?.deltaMode === 1) return raw * 32;
+  if (e?.deltaMode === 2) return raw * 120;
+  if (e?.ctrlKey) return raw * 3.2;
+  return raw;
+}
+
+/**
+ * Accumulate boundary overscroll impulse (wheel pixels or pinch log-ratio) so users
+ * can cross smoothly from a sub-camera zoom limit (e.g. Cosmic Web 4.5x -> Milky Way
+ * or Planet Focus 0.8x -> Solar System) without accidental single-notch exits.
+ */
+export function stepBoundaryOverscroll(
+  state,
+  impulse,
+  nowMs = Date.now(),
+  { threshold = COSMIC_ZOOM_OVERSCROLL.wheelThreshold, resetGapMs = COSMIC_ZOOM_OVERSCROLL.resetGapMs } = {},
+) {
+  const val = Number(impulse) || 0;
+  if (val <= 0) {
+    return { triggered: false, next: { accum: 0, lastAt: 0 } };
+  }
+  const prevAccum = Number(state?.accum) || 0;
+  const prevAt = Number(state?.lastAt) || 0;
+  const base = (prevAt > 0 && nowMs - prevAt <= resetGapMs) ? prevAccum : 0;
+  const accum = base + val;
+  if (accum >= threshold) {
+    return { triggered: true, next: { accum: 0, lastAt: 0 } };
+  }
+  return { triggered: false, next: { accum, lastAt: nowMs } };
+}
+
 export function loadGalaxyBooks(storage) {
   const store = getStorage(storage);
   if (!store) return DEFAULT_GALAXY_BOOKS.map((b) => ({ ...b }));

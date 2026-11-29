@@ -24,6 +24,9 @@ import {
   resolvePlanetAssignments,
   moveOrSwapPlanetBinding,
   scaleBand,
+  COSMIC_ZOOM_OVERSCROLL,
+  normalizeWheelDeltaY,
+  stepBoundaryOverscroll,
   loadGalaxyBooks,
   saveGalaxyBooks,
   clampCosmosDrawerWidth,
@@ -160,7 +163,10 @@ export default {
       class="cosmos-page"
       :class="{
         'is-drawer-open': drawerOpen,
-        'is-drawer-resizing': drawerResizing,
+        'is-web-band': currentBand === 'web',
+        'is-web-drawer-open': webDrawerDocked,
+        'is-web-sheet-open': currentBand === 'web' && !cosmicWebStore.drawerCollapsed && isCompactViewport,
+        'is-drawer-resizing': drawerResizing || webDrawerResizing,
         'is-workbench-widened': workbenchWidened,
         'is-workbench-maximized': drawerOpen && workbenchMaximized,
         'is-orbiting': camOrbiting,
@@ -589,13 +595,13 @@ export default {
         :unread-count="signalStream.unreadCount"
         :running-count="signalStream.runningCount"
         :badge-count="signalStream.badgeCount"
-        :drawer-open="drawerOpen"
+        :drawer-open="drawerOpen || webDrawerDocked"
         :is-compact="isCompactViewport"
         :preview-mode="constants.livePreviewMode"
         :popover-open="signalPopoverOpen && !isWebModalBlocking"
         :stream-hidden="signalStreamHidden"
         :suppressed="constantsOpen || isObservingEvent"
-        :suppress-floating="currentBand === 'galaxy' || currentBand === 'web'"
+        :suppress-floating="signalFloatingSuppressed"
         @open-signal="onOpenSignal"
         @dismiss-signal="onDismissSignal"
         @mark-all-read="onMarkAllSignalsRead"
@@ -689,9 +695,12 @@ export default {
         :viewport-width="viewportWidth"
         :web-zoom="webCameraZoomRef"
         :web-lod-tier="webLodTierRef"
+        :corner-popover-open="Boolean(signalPopoverOpen || constantsOpen || voyageOverlayRef?.isAtlasOpen?.())"
+        :global-modal-open="Boolean(settingsModal.open || agentSettingsModal.open || sessionSettingsModal.open)"
         @toast="showToast"
         @dispatch-to-planet="onDispatchCosmicWebToPlanet"
         @escape-solar="jumpToScale(13.0)"
+        @drawer-resize-start="onWebDrawerResizeStart"
         @drawer-resize="onWebDrawerResize"
         @drawer-resize-end="onWebDrawerResizeEnd"
         @drawer-resize-reset="onWebDrawerResizeReset"
@@ -930,9 +939,6 @@ export default {
       }
       return clampCosmosDrawerWidth(Math.min(488, Math.max(388, Math.round(vw * 0.34))), vw);
     });
-    const cosmosPageStyle = Vue.computed(() => (
-      viewportWidth.value > 768 ? { '--c-panel-w': `${effectiveDrawerWidth.value}px` } : {}
-    ));
     const hoverPlanetId = Vue.ref(null);
     const hoverCardPinned = Vue.ref(false);
     const hoverCardStyle = Vue.ref({ left: '0px', top: '0px' });
@@ -940,6 +946,28 @@ export default {
     const camOrbiting = Vue.ref(false);
     const currentBand = Vue.ref('solar');
     const nowTick = Vue.ref(Date.now());
+    const webDrawerResizing = Vue.ref(false);
+    const webDrawerMaxWidth = Vue.computed(() => (
+      Math.max(360, Math.min(960, Math.floor(viewportWidth.value - 380)))
+    ));
+    const webDrawerWidth = Vue.computed(() => {
+      if (viewportWidth.value <= 768) return viewportWidth.value;
+      const raw = Number(cosmicWebStore.drawerWidth) || 480;
+      return Math.max(360, Math.min(webDrawerMaxWidth.value, Math.round(raw)));
+    });
+    const webDrawerDocked = Vue.computed(() => (
+      currentBand.value === 'web'
+      && !cosmicWebStore.drawerCollapsed
+      && !isCompactViewport.value
+    ));
+    const cosmosPageStyle = Vue.computed(() => (
+      viewportWidth.value > 768
+        ? {
+            '--c-panel-w': `${effectiveDrawerWidth.value}px`,
+            '--c-web-panel-w': `${webDrawerWidth.value}px`,
+          }
+        : {}
+    ));
 
     const bookCreateOpen = Vue.ref(false);
     const bookDraftTitle = Vue.ref('');
@@ -1053,7 +1081,7 @@ export default {
         : $t('cosmos.signals.triggerIdleAria')
     ));
     const signalFloatingSuppressed = Vue.computed(() => (
-      currentBand.value === 'galaxy'
+      currentBand.value === 'galaxy' || currentBand.value === 'web'
     ));
     const signalTriggerExpanded = Vue.computed(() => {
       if (signalPopoverOpen.value) return true;
@@ -1285,8 +1313,38 @@ export default {
       if (!silent) showToast($t('cosmos.scale.resetView'));
     }
 
+    let scaleTransitionCooldownUntil = 0;
+    let webDiveWheelOverscroll = { accum: 0, lastAt: 0 };
+    let webDivePinchOverscroll = { accum: 0, lastAt: 0 };
+    let planetExitWheelOverscroll = { accum: 0, lastAt: 0 };
+    let planetExitPinchOverscroll = { accum: 0, lastAt: 0 };
+
+    function resetZoomOverscrolls() {
+      webDiveWheelOverscroll = { accum: 0, lastAt: 0 };
+      webDivePinchOverscroll = { accum: 0, lastAt: 0 };
+      planetExitWheelOverscroll = { accum: 0, lastAt: 0 };
+      planetExitPinchOverscroll = { accum: 0, lastAt: 0 };
+    }
+
+    function diveFromWebToGalaxy(nowMs = Date.now()) {
+      resetZoomOverscrolls();
+      anim.targetScaleLog = 21.0;
+      anim.warpEnergy = Math.min(1.0, anim.warpEnergy + 0.72);
+      scaleTransitionCooldownUntil = nowMs + COSMIC_ZOOM_OVERSCROLL.transitionCooldownMs;
+      hideHoverImmediate();
+      emptyPlanetMenu.value = null;
+    }
+
+    function exitPlanetFocusByZoom(nowMs = Date.now()) {
+      resetZoomOverscrolls();
+      unfocusPlanet();
+      scaleTransitionCooldownUntil = nowMs + 280;
+      hideHoverImmediate();
+    }
+
     function focusPlanet(planetId, { defaultZoom = 2.2 } = {}) {
       if (!planetId) return;
+      resetZoomOverscrolls();
       resetCanvasPan({ silent: true });
       if (eventSim.active?.observing) {
         unfocusCosmicEvent(eventSim);
@@ -1311,6 +1369,7 @@ export default {
     }
 
     function unfocusPlanet() {
+      resetZoomOverscrolls();
       const pf = anim.planetFocus;
       if (!pf.planetId) return;
       pf.planetId = null;
@@ -1460,6 +1519,8 @@ export default {
     }
 
     function jumpToScale(targetLog) {
+      resetZoomOverscrolls();
+      scaleTransitionCooldownUntil = 0;
       unfocusPlanet();
       resetCanvasPan({ silent: true });
       const targetBand = scaleBand(Math.max(7.0, Math.min(24.0, targetLog)));
@@ -1632,19 +1693,29 @@ export default {
       if (!url || failedSatMediaUrls.value[url]) return;
       failedSatMediaUrls.value = { ...failedSatMediaUrls.value, [url]: true };
     }
-    const webDrawerMaxWidth = Vue.computed(() => (
-      Math.max(360, Math.min(960, Math.floor(viewportWidth.value - 240)))
-    ));
-    const webDrawerWidth = Vue.computed(() => {
-      if (viewportWidth.value <= 768) return viewportWidth.value;
-      const raw = Number(cosmicWebStore.drawerWidth) || 480;
-      return Math.max(360, Math.min(webDrawerMaxWidth.value, Math.round(raw)));
+    // CosmosWebOverlay is the single persistence owner for drawerWidth (live resize uses persist:false, drag end persists once).
+    function onWebDrawerResizeStart() {
+      webDrawerResizing.value = true;
+    }
+    function onWebDrawerResize() {}
+    function onWebDrawerResizeEnd() {
+      webDrawerResizing.value = false;
+    }
+    function onWebDrawerResizeReset() {
+      webDrawerResizing.value = false;
+    }
+
+    Vue.watch(webDrawerDocked, (docked) => {
+      if (!docked) webDrawerResizing.value = false;
     });
 
-    // CosmosWebOverlay is the single persistence owner for drawerWidth (live resize uses persist:false, drag end persists once).
-    function onWebDrawerResize() {}
-    function onWebDrawerResizeEnd() {}
-    function onWebDrawerResizeReset() {}
+    Vue.watch(isWebModalBlocking, (blocking) => {
+      if (blocking) {
+        constantsOpen.value = false;
+        signalPopoverOpen.value = false;
+        voyageOverlayRef.value?.closeAtlas?.();
+      }
+    });
 
     function clampWebPan(px, py) {
       const lim = 1.25;
@@ -1872,9 +1943,11 @@ export default {
     });
 
     Vue.watch(currentBand, (band, prev) => {
+      resetZoomOverscrolls();
       if (band === 'web') {
         cosmicWebStore?.enterWebBand?.()?.catch?.(() => {});
       } else if (prev === 'web') {
+        webDrawerResizing.value = false;
         cosmicWebStore?.leaveWebBand?.();
         anim.webCamera.zoom = 1.0;
         anim.webCamera.targetZoom = 1.0;
@@ -2184,20 +2257,61 @@ export default {
         if (activeTouchPointers.size >= 2) {
           const dist = getTouchPinchDist();
           if (pinchPrevDist > 12 && dist > 12) {
+            if (Math.abs(dist - pinchPrevDist) < 0.001) {
+              pinchPrevDist = dist;
+              return;
+            }
+            const nowMs = Date.now();
             if (eventSim.active?.observing) {
               const zoomDelta = (dist - pinchPrevDist) * 0.008;
               const res = setCosmicEventZoom(eventSim, eventSim.active.targetZoom + zoomDelta, { allowExit: true });
               syncEventRefs();
               if (res?.exited) showToast($t('cosmos.events.returnedToast'));
+            } else if (nowMs < Math.max(eventSim.exitCooldownUntil || 0, scaleTransitionCooldownUntil)) {
+              // Brief cooldown after automatic focus/band exit prevents pinch inertia overshoot.
             } else if (voyage.soaring) {
               const ratio = dist / Math.max(pinchPrevDist, 1);
               onSetSoarSpeed(voyage.targetSoarSpeed * Math.pow(ratio, 1.2));
             } else if (anim.planetFocus.planetId) {
               const ratio = dist / Math.max(pinchPrevDist, 1);
-              setPlanetZoom(anim.planetFocus.targetZoom * Math.pow(ratio, 1.35));
-            } else if (currentBand.value === 'web') {
+              const prevZoom = anim.planetFocus.targetZoom;
+              if (ratio < 1 && prevZoom <= 0.82) {
+                const res = stepBoundaryOverscroll(
+                  planetExitPinchOverscroll,
+                  Math.log(1 / Math.max(ratio, 0.25)),
+                  nowMs,
+                  { threshold: COSMIC_ZOOM_OVERSCROLL.pinchLogThreshold },
+                );
+                planetExitPinchOverscroll = res.next;
+                if (res.triggered) exitPlanetFocusByZoom(nowMs);
+              } else {
+                if (ratio > 1 || prevZoom > 0.82) {
+                  planetExitPinchOverscroll = { accum: 0, lastAt: 0 };
+                }
+                setPlanetZoom(prevZoom * Math.pow(ratio, 1.35));
+              }
+            } else if (currentBand.value === 'web' && anim.scaleLog >= 22.8 && anim.targetScaleLog >= 22.4) {
               const ratio = dist / Math.max(pinchPrevDist, 1);
-              setWebZoom(anim.webCamera.targetZoom * Math.pow(ratio, 1.35));
+              const prevZoom = anim.webCamera.targetZoom;
+              if (ratio > 1 && prevZoom >= WEB_ZOOM_LIMITS.max - 0.02) {
+                const res = stepBoundaryOverscroll(
+                  webDivePinchOverscroll,
+                  Math.log(Math.min(ratio, 4)),
+                  nowMs,
+                  { threshold: COSMIC_ZOOM_OVERSCROLL.pinchLogThreshold },
+                );
+                webDivePinchOverscroll = res.next;
+                if (res.triggered) diveFromWebToGalaxy(nowMs);
+              } else if (ratio < 1 && prevZoom <= WEB_ZOOM_LIMITS.min + 0.01 && anim.targetScaleLog < 24.0) {
+                webDivePinchOverscroll = { accum: 0, lastAt: 0 };
+                const step = Math.min(1.2, Math.log(1 / Math.max(ratio, 0.25)) * 4.4);
+                anim.targetScaleLog = Math.min(24.0, anim.targetScaleLog + step);
+              } else {
+                if (ratio < 1 || prevZoom < WEB_ZOOM_LIMITS.max - 0.02) {
+                  webDivePinchOverscroll = { accum: 0, lastAt: 0 };
+                }
+                setWebZoom(prevZoom * Math.pow(ratio, 1.35));
+              }
             } else {
               const ratio = pinchPrevDist / dist;
               const step = Math.max(-1.2, Math.min(1.2, Math.log(ratio) * 4.4));
@@ -2315,13 +2429,17 @@ export default {
     function onWindowBlur() {
       activeTouchPointers.clear();
       pinchPrevDist = 0;
+      resetZoomOverscrolls();
       cancelActiveDrags();
     }
 
     function onGlobalPointerCancel(e) {
       if (e && e.pointerType === 'touch') {
         activeTouchPointers.delete(e.pointerId);
-        if (activeTouchPointers.size < 2) pinchPrevDist = 0;
+        if (activeTouchPointers.size < 2) {
+          pinchPrevDist = 0;
+          resetZoomOverscrolls();
+        }
       }
       if (matchesDragPointer(anim.drag, e)) cancelPlanetDrag();
       if (matchesDragPointer(anim.camDrag, e)) cancelCamDrag();
@@ -2334,7 +2452,10 @@ export default {
       }
       if (e && e.pointerType === 'touch') {
         activeTouchPointers.delete(e.pointerId);
-        if (activeTouchPointers.size < 2) pinchPrevDist = 0;
+        if (activeTouchPointers.size < 2) {
+          pinchPrevDist = 0;
+          resetZoomOverscrolls();
+        }
       }
       if (matchesDragPointer(anim.drag, e)) {
         const drag = anim.drag;
@@ -2408,36 +2529,62 @@ export default {
       if (settingsModal.open || agentSettingsModal.open || sessionSettingsModal.open || isWebModalBlocking.value) return;
       if (e.target.closest('.cosmos-drawer, .cosmos-quick-composer, .cosmos-constants-popover, .cosmos-hover-card, .cosmos-event-almanac, .cosmos-book-popover, .cosmos-signal-stream, .cosmos-signal-popover, .cosmos-signal-mobile-banner, .cosmos-voyage-atlas, .cosmos-voyage-dock, .creation-galaxy-hud, .creation-catalog-panel, .creation-inspector-card, .creation-ignite-dock, .cw-hud-bar, .cw-drawer, .cw-onboarding-card, .cw-modal-backdrop, .cw-hover-preview, .cw-zoom-dock, .cw-lightbox-backdrop, .cosmos-web-sat-card')) return;
       e.preventDefault();
+      const deltaY = normalizeWheelDeltaY(e);
+      if (!deltaY) return;
+      const nowMs = Date.now();
       if (eventSim.active?.observing) {
-        const delta = -Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 100) * 0.0032;
+        const delta = -Math.sign(deltaY) * Math.min(Math.abs(deltaY), 100) * 0.0032;
         const res = setCosmicEventZoom(eventSim, eventSim.active.targetZoom + delta, { allowExit: true });
         syncEventRefs();
         if (res?.exited) showToast($t('cosmos.events.returnedToast'));
         return;
       }
-      if (Date.now() < (eventSim.exitCooldownUntil || 0)) {
+      if (nowMs < Math.max(eventSim.exitCooldownUntil || 0, scaleTransitionCooldownUntil)) {
         return;
       }
       // In Interstellar Soar mode, scroll wheel smoothly controls cruise speed!
       if (voyage.soaring) {
-        const clampedDelta = Math.max(-140, Math.min(140, e.deltaY));
+        const clampedDelta = Math.max(-140, Math.min(140, deltaY));
         const factor = Math.exp(-clampedDelta * 0.0022);
         onSetSoarSpeed(voyage.targetSoarSpeed * factor);
         return;
       }
-      // When focused on a planet, wheel ONLY zooms that planet (0.8x-24x) — NEVER enters Black Hole Horizon!
+      // When focused on a planet, zoom-in stays on planet terrain (up to 24x, NEVER enters Black Hole Horizon);
+      // zooming out past 0.8x with brief boundary resistance smoothly returns to Solar System so user can reach Milky Way!
       if (anim.planetFocus.planetId) {
-        const clampedDelta = Math.max(-140, Math.min(140, e.deltaY));
+        const clampedDelta = Math.max(-140, Math.min(140, deltaY));
+        const prevZoom = anim.planetFocus.targetZoom;
+        if (deltaY > 0 && prevZoom <= 0.82) {
+          const res = stepBoundaryOverscroll(planetExitWheelOverscroll, clampedDelta, nowMs);
+          planetExitWheelOverscroll = res.next;
+          if (res.triggered) exitPlanetFocusByZoom(nowMs);
+          hideHoverImmediate();
+          return;
+        }
+        planetExitWheelOverscroll = { accum: 0, lastAt: 0 };
         const factor = Math.exp(-clampedDelta * 0.0024);
-        setPlanetZoom(anim.planetFocus.targetZoom * factor);
+        setPlanetZoom(prevZoom * factor);
         hideHoverImmediate();
         return;
       }
-      // Inside Cosmic Web (10^24), scroll wheel smoothly drives 3-tier Semantic LOD zoom (1.0x - 4.5x)
-      if (currentBand.value === 'web' && anim.scaleLog >= 22.8) {
-        const clampedDelta = Math.max(-140, Math.min(140, e.deltaY));
-        const factor = Math.exp(-clampedDelta * 0.0024);
+      // Inside Cosmic Web (10^24), scroll wheel drives 3-tier Semantic LOD zoom (1.0x - 4.5x);
+      // continuing to zoom IN past 4.5x smoothly dives back into the Milky Way Galaxy (10^21)!
+      if (currentBand.value === 'web' && anim.scaleLog >= 22.8 && anim.targetScaleLog >= 22.4) {
+        const clampedDelta = Math.max(-140, Math.min(140, deltaY));
         const prevZoom = anim.webCamera.targetZoom;
+        if (deltaY < 0 && prevZoom >= WEB_ZOOM_LIMITS.max - 0.02) {
+          const res = stepBoundaryOverscroll(webDiveWheelOverscroll, -clampedDelta, nowMs);
+          webDiveWheelOverscroll = res.next;
+          if (res.triggered) diveFromWebToGalaxy(nowMs);
+          return;
+        }
+        webDiveWheelOverscroll = { accum: 0, lastAt: 0 };
+        if (deltaY > 0 && prevZoom <= WEB_ZOOM_LIMITS.min + 0.01 && anim.targetScaleLog < 24.0) {
+          const finishStep = Math.min(deltaY, 120) * 0.0115;
+          anim.targetScaleLog = Math.min(24.0, anim.targetScaleLog + finishStep);
+          return;
+        }
+        const factor = Math.exp(-clampedDelta * 0.0024);
         const nextZoom = Math.max(WEB_ZOOM_LIMITS.min, Math.min(WEB_ZOOM_LIMITS.max, prevZoom * factor));
         if (nextZoom > prevZoom + 0.001) {
           const vw = Math.max(320, window.innerWidth || 1280);
@@ -2458,7 +2605,7 @@ export default {
         }
         return;
       }
-      const step = Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 120) * 0.0115;
+      const step = Math.sign(deltaY) * Math.min(Math.abs(deltaY), 120) * 0.0115;
       // Only Sol allows diving into Black Hole Event Horizon game (scaleLog < 10.2)
       const minScale = voyage.systemId === 'sol' ? 7.0 : 11.2;
       anim.targetScaleLog = Math.max(minScale, Math.min(24.0, anim.targetScaleLog + step));
@@ -3016,12 +3163,12 @@ export default {
       if (e.key !== 'Escape') return;
       // Let SessionSettingsModal (and its nested FolderPickerDialog) own Escape & busy guards.
       if (sessionSettingsModal.open) return;
-      if (settingsModal.open) { closeYeaftSettings(); return; }
-      if (agentSettingsModal.open) { agentSettingsModal.open = false; return; }
-      if (emptyPlanetMenu.value) { emptyPlanetMenu.value = null; return; }
-      if (voyageOverlayRef.value?.isAtlasOpen?.()) { voyageOverlayRef.value.closeAtlas({ restoreFocus: true }); return; }
-      if (signalPopoverOpen.value) { closeSignalPopover({ restoreFocus: true }); return; }
-      if (constantsOpen.value) { constantsOpen.value = false; return; }
+      if (settingsModal.open) { e.preventDefault(); closeYeaftSettings(); return; }
+      if (agentSettingsModal.open) { e.preventDefault(); agentSettingsModal.open = false; return; }
+      if (emptyPlanetMenu.value) { e.preventDefault(); emptyPlanetMenu.value = null; return; }
+      if (voyageOverlayRef.value?.isAtlasOpen?.()) { e.preventDefault(); voyageOverlayRef.value.closeAtlas({ restoreFocus: true }); return; }
+      if (signalPopoverOpen.value) { e.preventDefault(); closeSignalPopover({ restoreFocus: true }); return; }
+      if (constantsOpen.value) { e.preventDefault(); constantsOpen.value = false; return; }
       if (currentBand.value === 'galaxy' && creationsStore.inspectorTarget) { creationsStore.inspectorTarget = null; return; }
       if (currentBand.value === 'galaxy' && creationsStore.igniteDraft?.open) { creationsStore.igniteDraft.open = false; return; }
       if (bookCreateOpen.value) { bookCreateOpen.value = false; return; }
@@ -3413,8 +3560,15 @@ export default {
     return {
       glCanvasRef, hudCanvasRef, hoverCardRef, drawerRef, galaxyOverlayRef, webOverlayRef, signalTriggerRef, constantsTriggerRef, voyageOverlayRef, domRefs, setMapRef, canvasEpoch, rendererMode,
       creationsStore, activeGalaxyStars, cosmicWebStore, agentsLiveForCosmos, isWebModalBlocking, activeWebDomNodes, activeWebSatellites, failedSatMediaUrls, onSatMediaError,
-      webCameraZoomRef, webLodTierRef, webDrawerWidth, webDrawerMaxWidth,
-      onWebDrawerResize, onWebDrawerResizeEnd, onWebDrawerResizeReset, onWebZoomDelta, onWebZoomReset,
+      webCameraZoomRef, webLodTierRef, webDrawerWidth, webDrawerMaxWidth, webDrawerDocked, webDrawerResizing,
+      onWebDrawerResizeStart, onWebDrawerResize, onWebDrawerResizeEnd, onWebDrawerResizeReset, onWebZoomDelta, onWebZoomReset,
+      getTargetScaleLog: () => anim.targetScaleLog,
+      setScaleLogImmediate: (val) => {
+        const clamped = Math.max(7.0, Math.min(24.0, Number(val) || 13.0));
+        anim.scaleLog = clamped;
+        anim.targetScaleLog = clamped;
+        currentBand.value = scaleBand(clamped);
+      },
       webNodeDisplayLabel, onEnterWebNode, onLeaveWebNode, onClickWebNode, onDblClickWebNode, onClickWebSatellite, onDispatchCosmicWebToPlanet,
       planets: PLANETS, bookDomains: BOOK_DOMAINS,
       portals: [
@@ -3432,7 +3586,7 @@ export default {
       viewportWidth, isCompactViewport, drawerResizing, drawerMinWidth, drawerMaxWidth, effectiveDrawerWidth, cosmosPageStyle,
       hoverPlanetId, hoverCardAgent, hoverPreviewSessions, hoverCardStyle, emptyPlanetMenu,
       camOrbiting, currentBand, projectedAgentList, assignments, agentsByPlanet, focusedPlanetId, waitingAgent,
-      signalStream, signalTriggerLabel, signalTriggerExpanded,
+      signalStream, signalTriggerLabel, signalTriggerExpanded, signalFloatingSuppressed,
       dragActive, dragFromPlanetId, dragOverPlanetId, dragX, dragY, dragIsSwap, dragGhostText,
       bookCreateOpen, bookDraftTitle, bookDraftDomain, toast,
       settingsModal, agentSettingsModal, sessionSettingsModal,

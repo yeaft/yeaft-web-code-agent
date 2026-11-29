@@ -134,11 +134,20 @@ export default {
       type: Number,
       default: 1,
     },
+    cornerPopoverOpen: {
+      type: Boolean,
+      default: false,
+    },
+    globalModalOpen: {
+      type: Boolean,
+      default: false,
+    },
   },
   emits: [
     'toast',
     'dispatch-to-planet',
     'escape-solar',
+    'drawer-resize-start',
     'drawer-resize',
     'drawer-resize-end',
     'drawer-resize-reset',
@@ -182,11 +191,21 @@ export default {
     };
   },
   computed: {
+    resolvedMaxDrawerWidth() {
+      const vpCap = Math.max(this.minDrawerWidth, (this.viewportWidth || 1280) - 380);
+      return Math.max(this.minDrawerWidth, Math.min(this.maxDrawerWidth, vpCap));
+    },
     effectiveDrawerWidth() {
       const base = this.localDrawerWidth ?? this.webStore.drawerWidth ?? this.drawerWidth ?? 480;
-      const vpCap = Math.max(this.minDrawerWidth, (this.viewportWidth || 1280) - 220);
-      const upper = Math.min(this.maxDrawerWidth, vpCap);
-      return Math.max(this.minDrawerWidth, Math.min(upper, Math.round(base)));
+      return Math.max(this.minDrawerWidth, Math.min(this.resolvedMaxDrawerWidth, Math.round(base)));
+    },
+    isModalOpen() {
+      return Boolean(
+        this.webStore.readerExpanded
+        || this.webStore.dailyBriefingOpen
+        || this.webStore.prefsModalOpen
+        || this.webStore.lightboxMedia,
+      );
     },
     overlayStyleVars() {
       return {
@@ -402,10 +421,17 @@ export default {
           this.searchDraft = this.webStore?.searchQuery || '';
           this.activePerspective = this.webStore?.prefs?.defaultPerspective || 'balanced';
         } else if (prev === true) {
+          this.endDrawerResize();
           this.clearSearchDebounce();
           this.agentPickerOpen = false;
         }
       },
+    },
+    isCompact(val) {
+      if (val) this.endDrawerResize();
+    },
+    'webStore.drawerCollapsed'(val) {
+      if (val) this.endDrawerResize();
     },
     'webStore.domains': {
       immediate: true,
@@ -524,7 +550,7 @@ export default {
       }
     },
     onLightboxKeydown(e) {
-      if (!this.webStore.lightboxMedia) return;
+      if (!this.webStore.lightboxMedia || this.globalModalOpen) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -637,9 +663,9 @@ export default {
         drag.moved = true;
         this.isDraggingResize = true;
         document.body.style.cursor = 'col-resize';
+        this.$emit('drawer-resize-start');
       }
-      const vpCap = Math.max(this.minDrawerWidth, (this.viewportWidth || 1280) - 220);
-      const upper = Math.min(this.maxDrawerWidth, vpCap);
+      const upper = this.resolvedMaxDrawerWidth;
       const nextWidth = Math.max(this.minDrawerWidth, Math.min(upper, Math.round(drag.startWidth + delta)));
       this.localDrawerWidth = nextWidth;
       this.webStore.setDrawerWidth(nextWidth, { persist: false });
@@ -666,16 +692,17 @@ export default {
     },
     resetDrawerResize() {
       this.endDrawerResize();
-      this.localDrawerWidth = 480;
+      this.localDrawerWidth = null;
       this.webStore.resetDrawerWidth();
       this.$emit('drawer-resize-reset');
     },
     onResizeHandleKeydown(ev) {
       const step = 24;
       const baseWidth = this.effectiveDrawerWidth;
+      const upper = this.resolvedMaxDrawerWidth;
       if (ev.key === 'ArrowLeft') {
         ev.preventDefault();
-        const next = Math.min(this.maxDrawerWidth, baseWidth + step);
+        const next = Math.min(upper, baseWidth + step);
         this.localDrawerWidth = next;
         this.webStore.setDrawerWidth(next);
         this.$emit('drawer-resize', next);
@@ -692,8 +719,7 @@ export default {
         this.resetDrawerResize();
       } else if (ev.key === 'End') {
         ev.preventDefault();
-        const vpCap = Math.max(this.minDrawerWidth, (this.viewportWidth || 1280) - 220);
-        const next = Math.min(this.maxDrawerWidth, vpCap);
+        const next = upper;
         this.localDrawerWidth = next;
         this.webStore.setDrawerWidth(next);
         this.$emit('drawer-resize', next);
@@ -896,17 +922,15 @@ export default {
 
     // Global Keyboard Shortcuts
     handleGlobalKeydown(e) {
-      if (!this.visible) return;
+      if (!this.visible || this.globalModalOpen) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isEditableElement(e.target)) return;
 
       const key = e.key;
       if (key === 'Escape') {
+        if (e.defaultPrevented) return;
         if (this.webStore.lightboxMedia) {
           this.webStore.closeLightbox();
-          e.preventDefault();
-        } else if (this.agentPickerOpen) {
-          this.agentPickerOpen = false;
           e.preventDefault();
         } else if (this.webStore.prefsModalOpen) {
           this.webStore.prefsModalOpen = false;
@@ -917,6 +941,12 @@ export default {
         } else if (this.webStore.readerExpanded) {
           this.webStore.readerExpanded = false;
           e.preventDefault();
+        } else if (this.cornerPopoverOpen) {
+          // Let CosmosPage close the topmost Signal / Constants popover or Star Atlas before touching drawer sub-state.
+          return;
+        } else if (this.agentPickerOpen) {
+          this.agentPickerOpen = false;
+          e.preventDefault();
         } else if (this.webStore.readerOpen) {
           this.webStore.closeClusterReader();
           e.preventDefault();
@@ -924,7 +954,7 @@ export default {
         return;
       }
 
-      if (this.webStore.prefsModalOpen || this.webStore.dailyBriefingOpen || this.webStore.lightboxMedia) return;
+      if (this.cornerPopoverOpen || this.webStore.prefsModalOpen || this.webStore.dailyBriefingOpen || this.webStore.lightboxMedia) return;
 
       const items = this.webStore.feedItems || [];
       if (key === 'j' || key === 'J') {
@@ -984,6 +1014,8 @@ export default {
         'is-compact': isCompact,
         'is-drawer-collapsed': webStore.drawerCollapsed,
         'is-drawer-open': !webStore.drawerCollapsed,
+        'is-resizing': isDraggingResize,
+        'is-modal-open': isModalOpen,
       }"
       :style="overlayStyleVars"
       role="region"
@@ -1255,7 +1287,7 @@ export default {
           :aria-label="$t('cosmos.web.drawer.resize')"
           :title="$t('cosmos.web.drawer.resize')"
           :aria-valuemin="minDrawerWidth"
-          :aria-valuemax="maxDrawerWidth"
+          :aria-valuemax="resolvedMaxDrawerWidth"
           :aria-valuenow="effectiveDrawerWidth"
           @pointerdown.stop="startDrawerResize"
           @pointermove="moveDrawerResize"

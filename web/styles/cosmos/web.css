@@ -237,6 +237,12 @@
   color: var(--cw-ink);
 }
 
+/* Elevate overlay stacking context when full-screen modals/lightbox are active so
+   corner actions & popovers stay behind modals while global toasts remain visible above. */
+.cw-overlay.is-modal-open {
+  z-index: 68;
+}
+
 /* ── Focus Rings (Keyboard Accessibility) ── */
 .cosmos-web-scope :is(button, a, input, select, [tabindex]):focus-visible {
   outline: 2px solid var(--cw-accent);
@@ -314,9 +320,10 @@
   right: calc(var(--cw-drawer-w, 480px) + 18px);
   z-index: 26;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 6px 10px;
   border-radius: var(--radius-xl, 16px);
   background: var(--cw-hud-bg);
@@ -325,12 +332,17 @@
   -webkit-backdrop-filter: blur(18px) saturate(140%);
   box-shadow: 0 10px 32px var(--cw-shadow);
   min-width: 0;
+  container-type: inline-size;
   transition: right 200ms var(--cw-ease);
 }
 
 .cw-overlay.is-drawer-collapsed .cw-hud-bar,
 .cw-overlay.is-compact .cw-hud-bar {
   right: 16px;
+}
+
+.cw-overlay.is-resizing .cw-hud-bar {
+  transition: none !important;
 }
 
 .cw-hud-pills {
@@ -340,7 +352,8 @@
   overflow-x: auto;
   scrollbar-width: none;
   min-width: 0;
-  flex: 1 1 auto;
+  max-width: 100%;
+  flex: 1 1 220px;
 }
 .cw-hud-pills::-webkit-scrollbar { display: none; }
 
@@ -391,17 +404,23 @@
 .cw-hud-controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .cw-search-box {
   position: relative;
   display: flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
 }
 .cw-search-input {
   width: 136px;
+  max-width: 100%;
   height: 28px;
   padding: 0 24px 0 10px;
   border-radius: var(--radius-pill, 999px);
@@ -2470,27 +2489,58 @@
   to { transform: rotate(360deg); }
 }
 
-/* ============================================================================
- *  Mobile & 320px Narrow Responsive Layout
- * ============================================================================ */
-@media (max-width: 900px) {
-  .cw-hud-bar {
-    right: 16px;
+/* Adapt HUD bar controls to actual available inline width (both narrow viewports and widened drawers) */
+@container (max-width: 580px) {
+  .cw-search-input {
+    width: 108px;
+  }
+  .cw-search-input:focus {
+    width: 144px;
+  }
+  .cw-hud-btn-label {
+    display: none;
+  }
+  .cw-hud-btn {
+    padding: 0 8px;
   }
 }
 
+@container (max-width: 420px) {
+  .cw-hud-controls {
+    width: 100%;
+  }
+  .cw-search-box {
+    flex: 1 1 110px;
+  }
+  .cw-search-input,
+  .cw-search-input:focus {
+    width: 100%;
+  }
+}
+
+/* ============================================================================
+ *  Mobile & 320px Narrow Responsive Layout
+ * ============================================================================ */
 @media (max-width: 768px) {
   .cw-hud-bar {
-    top: calc(48px + env(safe-area-inset-top, 0px));
+    top: calc(52px + env(safe-area-inset-top, 0px));
     left: 8px;
     right: 8px;
     flex-direction: column;
+    flex-wrap: nowrap;
     align-items: stretch;
     gap: 6px;
     padding: 8px 10px;
   }
 
+  .cw-hud-pills {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
   .cw-hud-controls {
+    flex: 0 0 auto;
+    width: 100%;
     flex-wrap: wrap;
     justify-content: space-between;
   }
