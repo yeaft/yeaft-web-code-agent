@@ -20,6 +20,7 @@ async function sendAgentSettingsReply(agentId, agent, operation, msg, payload) {
   const pending = consumeAgentSettingsRequest({
     agentId, operation, requestId: msg.requestId,
     matches: request => !request.details?.upgradeSocket || request.details.upgradeSocket === agent.ws,
+    upgradeHandoff: operation === 'upgrade' && msg.success === true && !msg.alreadyLatest && msg.pendingRestart === true,
   });
   if (!pending) return false;
   if (!msg.requestId) payload.requestId = pending.requestId;

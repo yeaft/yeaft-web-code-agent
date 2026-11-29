@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import { agents, consumeAgentSettingsRequest, deleteAgentSettingsRequest, registerAgentSettingsRequest, webClients } from '../context.js';
-import { forwardToAgent, sendToWebClient, verifyAgentOwnership } from '../ws-utils.js';
+import { forwardToAgent, sendToAgent, sendToWebClient, verifyAgentOwnership } from '../ws-utils.js';
 
 const operations = new Set(['create_conversation', 'resume_conversation']);
 
@@ -27,7 +27,7 @@ export async function forwardCliConversationStart(clientId, client, agentId, bro
     return false;
   }
   try {
-    if (await forwardToAgent(agentId, { ...command, requestId })) return true;
+    if (await sendToAgent(agent, { ...command, requestId }, { shouldSend: () => agents.get(agentId) === agent })) return true;
   } catch (error) {
     console.warn(`[CLI] Failed to forward ${operation}: ${error.message}`);
   }

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MockWebSocket, WS_CLOSED, WS_OPEN } from '../helpers/mockWs.js';
 
 const broadcastAgentList = vi.fn(async () => {});
+const sendToWebClient = vi.fn(async () => {});
 const clearAgentDirCache = vi.fn();
 const getOrCreateUser = vi.fn(() => ({ id: 'local-user-id', username: 'dev-user' }));
 const upsertAgentInventory = vi.fn();
@@ -25,6 +26,7 @@ vi.mock('../../server/auth.js', () => ({ verifyAgent }));
 vi.mock('../../server/ws-utils.js', () => ({
   parseMessage: vi.fn(async (data) => JSON.parse(data.toString())),
   broadcastAgentList,
+  sendToWebClient,
   clearAgentDirCache,
 }));
 
@@ -53,7 +55,7 @@ const handleAgentOutput = vi.fn(async () => true);
 vi.mock('../../server/handlers/agent-output.js', () => ({ handleAgentOutput }));
 
 const { CONFIG } = await import('../../server/config.js');
-const { agents, pendingAgentConnections } = await import('../../server/context.js');
+const { agents, pendingAgentConnections, pendingAgentSettingsRequests, registerAgentSettingsRequest, webClients } = await import('../../server/context.js');
 const { handleAgentConnection } = await import('../../server/ws-agent.js');
 
 function agentUrl(id = 'agent-1') {
@@ -87,6 +89,7 @@ beforeEach(() => {
   broadcastAgentList.mockClear();
   clearAgentDirCache.mockClear();
   handleAgentOutput.mockClear();
+  sendToWebClient.mockClear();
   verifyAgent.mockReset();
   verifyAgent.mockReturnValue({
     valid: true,
@@ -107,6 +110,8 @@ afterEach(() => {
   }
   agents.clear();
   pendingAgentConnections.clear();
+  webClients.clear();
+  pendingAgentSettingsRequests.clear();
   vi.useRealTimers();
 });
 
@@ -159,6 +164,36 @@ describe('Agent connection replacement fence', () => {
     socket.simulateMessage(rejection);
     await settleMessages();
     expect(handleAgentConversation).toHaveBeenCalledExactlyOnceWith('agent-1', agents.get('agent-1'), rejection);
+  });
+
+  it('fails only correlated CLI starts and unfinished upgrades on the replaced connection', async () => {
+    const initial = new MockWebSocket(WS_OPEN);
+    handleAgentConnection(initial, agentUrl());
+    authenticate(initial);
+    await settleMessages();
+    const agent = agents.get('agent-1');
+    const owner = { authenticated: true, userId: 'owner' };
+    webClients.set('owner-tab', owner);
+    webClients.set('other-tab', { ...owner });
+    for (const operation of ['create_conversation', 'resume_conversation']) {
+      expect(registerAgentSettingsRequest({ agentId: 'agent-1', clientId: 'owner-tab', operation,
+        requestId: operation, details: { agent, userId: owner.userId, conversationId: 'fixture', browserRequestId: 'browser-' + operation } })).toBe(true);
+    }
+    expect(registerAgentSettingsRequest({ agentId: 'agent-1', clientId: 'owner-tab', operation: 'upgrade',
+      requestId: 'upgrade', details: { upgradeSocket: initial } })).toBe(true);
+    const next = new MockWebSocket(WS_OPEN);
+    handleAgentConnection(next, agentUrl());
+    authenticate(next);
+    await settleMessages();
+    expect(sendToWebClient).toHaveBeenCalledTimes(3);
+    for (const operation of ['create_conversation', 'resume_conversation']) {
+      expect(sendToWebClient).toHaveBeenCalledWith(owner, {
+        type: 'conversation_start_rejected', agentId: 'agent-1', operation, conversationId: 'fixture',
+        requestId: 'browser-' + operation, code: 'agent_unavailable',
+      });
+    }
+    expect(sendToWebClient).toHaveBeenCalledWith(owner, expect.objectContaining({ type: 'upgrade_agent_ack', requestId: 'upgrade', success: false }));
+    expect(pendingAgentSettingsRequests.size).toBe(0);
   });
 
   it('does not let another owner claim an authenticated connection generation', async () => {

@@ -321,10 +321,12 @@ function handleAgentDisconnect(agentId, agentName, ws) {
   clearCosmicWebAiRequestsForAgent(agentId, agent);
   clearBrowserRuntimeForAgent(agentId);
   for (const pending of takeAgentSettingsRequestsForAgent(agentId)) {
+    // A prepared upgrader is expected to disconnect; Web checks its new version.
+    if (pending.handoffAcknowledged) continue;
     const client = webClients.get(pending.clientId);
     if (!client?.authenticated) continue;
     if (pending.operation === 'create_conversation' || pending.operation === 'resume_conversation') {
-      if (client.userId === pending.details.userId) {
+      if (pending.details && client.userId === pending.details.userId) {
         void sendCliConversationStartRejection(client, agentId, pending.operation, pending.details, 'agent_unavailable');
       }
       continue;
@@ -420,9 +422,17 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
   persistAgentInventory(agentId, agents.get(agentId));
 
   if (existingAgent?.ws && existingAgent.ws !== ws) {
-    for (const pending of takeAgentSettingsRequestsForAgent(agentId, request => request.details?.upgradeSocket === existingAgent.ws)) {
+    for (const pending of takeAgentSettingsRequestsForAgent(agentId, request => (
+      request.details?.upgradeSocket === existingAgent.ws || request.details?.agent === existingAgent
+    ))) {
       const client = webClients.get(pending.clientId);
-      if (!client?.authenticated) continue;
+      if (!client?.authenticated || pending.handoffAcknowledged) continue;
+      if (pending.operation === 'create_conversation' || pending.operation === 'resume_conversation') {
+        if (pending.details && client.userId === pending.details.userId) {
+          void sendCliConversationStartRejection(client, agentId, pending.operation, pending.details, 'agent_unavailable');
+        }
+        continue;
+      }
       void sendToWebClient(client, { type: 'upgrade_agent_ack', agentId, requestId: pending.requestId,
         success: false, error: 'Agent connection changed before completing the upgrade handoff.' });
     }

@@ -94,15 +94,21 @@ export function registerAgentSettingsRequest({ agentId, operation, requestId, cl
   return true;
 }
 
-/** Consume an exact response, or the sole explicitly legacy-compatible request. */
-export function consumeAgentSettingsRequest({ agentId, operation, requestId, matches }) {
+/** Consume an exact response, or the sole explicitly legacy-compatible request.
+ * An upgrade handoff is progress, leaving one correlated terminal failure possible. */
+export function consumeAgentSettingsRequest({ agentId, operation, requestId, matches, upgradeHandoff = false }) {
   if (!agentId || !operation) return null;
   pruneAgentSettingsRequests();
   if (requestId) {
     const key = agentSettingsRequestKey(agentId, requestId);
     const pending = pendingAgentSettingsRequests.get(key);
     if (!pending || pending.operation !== operation || (matches && !matches(pending))) return null;
-    pendingAgentSettingsRequests.delete(key);
+    if (upgradeHandoff && pending.details?.upgradeSocket) {
+      if (pending.handoffAcknowledged) return null;
+      pending.handoffAcknowledged = true;
+    } else {
+      pendingAgentSettingsRequests.delete(key);
+    }
     return pending;
   }
   let matchKey = null;

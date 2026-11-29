@@ -68,11 +68,30 @@ export function isUpgradeAvailable(currentVersion, latestVersion) {
 }
 
 // Shared cleanup logic for restart/upgrade
-function cleanupAndExit(exitCode, { maxCleanupMs = null } = {}) {
+function cleanupAndExit(exitCode, { maxCleanupMs = null, beforeExit, onExitAborted } = {}) {
   setTimeout(async () => {
-    // The updater waits for this process. Do not let an unbounded async cleanup
-    // outlive the handoff and strand an on-failure service after exit(0).
-    if (maxCleanupMs) setTimeout(() => process.exit(exitCode), maxCleanupMs).unref();
+    // Both the normal path and watchdog pass the handoff's last liveness check.
+    let completed = false;
+    function finish() {
+      if (completed) return;
+      completed = true;
+      clearTimeout(watchdog);
+      try { beforeExit?.(); }
+      catch (error) { void onExitAborted?.(error); return; }
+      stopAgentHeartbeat();
+      if (ctx.ws) {
+        ctx.ws.removeAllListeners('close');
+        ctx.ws.close();
+      }
+      clearTimeout(ctx.reconnectTimer);
+      console.log(`[Agent] Cleanup done, exiting with code ${exitCode}...`);
+      process.exit(exitCode);
+    }
+    const watchdog = maxCleanupMs ? setTimeout(finish, maxCleanupMs) : null;
+    watchdog?.unref();
+    // Avoid tearing down local state if the runner has already disappeared.
+    try { beforeExit?.(); }
+    catch { finish(); return; }
     for (const [, term] of ctx.terminals) {
       if (term.pty) { try { term.pty.kill(); } catch {} }
       if (term.timer) clearTimeout(term.timer);
@@ -89,14 +108,7 @@ function cleanupAndExit(exitCode, { maxCleanupMs = null } = {}) {
     } catch (err) {
       console.warn(`[Agent] Work Center shutdown failed: ${err?.message || err}`);
     }
-    stopAgentHeartbeat();
-    if (ctx.ws) {
-      ctx.ws.removeAllListeners('close');
-      ctx.ws.close();
-    }
-    clearTimeout(ctx.reconnectTimer);
-    console.log(`[Agent] Cleanup done, exiting with code ${exitCode}...`);
-    process.exit(exitCode);
+    finish();
   }, 500);
 }
 
@@ -230,7 +242,7 @@ export async function handleUpgradeAgent(correlation = {}) {
   if (guarded && !supportsIdleRemoteUpgrade(platform())) {
     await sendUpgradeAck({ success: false, reason: 'idle_upgrade_unsupported',
       requiredCapability: IDLE_REMOTE_UPGRADE_CAPABILITY,
-      error: 'Guarded remote upgrade requires Linux installation locking.' });
+      error: 'Guarded remote upgrade requires a Linux systemd Agent.' });
     return;
   }
   if ((guarded && upgradesInFlight) || isUpgradeAdmissionClosed()) {
@@ -313,17 +325,18 @@ export async function handleUpgradeAgent(correlation = {}) {
     const isWindows = platform() === 'win32';
     const instanceId = resolveInstanceId();
 
+    let handoff;
     if (isWindows) {
       await spawnWindowsUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck);
     } else {
-      await spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck,
+      handoff = await spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck,
         beforeAuthorize, guarded ? isOriginCurrent : null);
     }
 
     // On Windows the detached runner removes the PM2 app only after this
     // process exits. Unix keeps the existing pre-exit service-manager behavior.
     const isPm2 = !!process.env.pm_id;
-    if (!isWindows && isPm2) {
+    if (!guarded && !isWindows && isPm2) {
       try {
         execFileSync(pm2Path, ['delete', getPm2AppName(instanceId)], { stdio: 'pipe', env: safeEnv, ...shellOpt });
         console.log('[Agent] PM2 app deleted to prevent auto-restart during upgrade');
@@ -333,7 +346,18 @@ export async function handleUpgradeAgent(correlation = {}) {
     }
 
     // 清理并退出，让升级脚本接管
-    cleanupAndExit(0, { maxCleanupMs: 20_000 });
+    const finalHandoff = guarded ? handoff : null;
+    cleanupAndExit(0, {
+      maxCleanupMs: 20_000,
+      beforeExit: finalHandoff?.assertReady,
+      onExitAborted: async error => {
+        try { await finalHandoff?.cancel(); }
+        catch (cancelError) { console.warn('[Agent] Failed to cancel upgrade runner:', cancelError.message); }
+        finally { releaseAdmission?.(); upgradesInFlight -= 1; }
+        try { await sendUpgradeAck({ success: false, error: error.message }); }
+        catch (ackError) { console.warn('[Agent] Failed to report cancelled upgrade:', ackError.message); }
+      },
+    });
     shuttingDown = true;
   } catch (e) {
     releaseAdmission?.();
@@ -641,6 +665,19 @@ export function buildUnixUpgradeScript({
 }
 
 async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, latestVersion, instanceId, sendUpgradeAck, beforeAuthorize, isOriginCurrent) {
+  if (isOriginCurrent) {
+    // A user shell can inherit INVOCATION_ID. Only stop a service that owns this process.
+    const managerEnv = {
+      ...safeEnv,
+      XDG_RUNTIME_DIR: safeEnv.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`,
+      DBUS_SESSION_BUS_ADDRESS: safeEnv.DBUS_SESSION_BUS_ADDRESS || `unix:path=/run/user/${process.getuid()}/bus`,
+    };
+    const mainPid = await new Promise(resolve => {
+      execFile('systemctl', ['--user', 'show', getServiceName(instanceId), '--property=MainPID', '--value'],
+        { env: managerEnv, timeout: 5000 }, (error, stdout) => resolve(error ? 0 : Number(stdout.trim())));
+    });
+    if (mainPid !== process.pid) throw new Error('Current Agent is not the selected systemd user service; use its original installation method.');
+  }
   const configDir = getConfigDir(instanceId);
   // Create logs/ too: the generated script's `exec > "$LOGFILE" 2>&1` aborts
   // the whole upgrade silently if that directory is missing.
@@ -672,7 +709,7 @@ async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, late
   });
 
   writeFileSync(run.scriptPath, script, { mode: 0o700 });
-  await launchUnixUpgrade({
+  const handoff = await launchUnixUpgrade({
     run,
     instanceId,
     isSystemd,
@@ -684,4 +721,5 @@ async function spawnUnixUpgradeScript(pkgName, installDir, isGlobalInstall, late
     version: latestVersion,
   });
   console.log(`[Agent] Upgrade runner ready outside service cgroup: ${run.scriptPath}`);
+  return handoff;
 }

@@ -18,7 +18,7 @@ export function getAgentUpgradeCapability(env = process.env) {
 }
 
 export function supportsIdleRemoteUpgrade(platform = process.platform, env = process.env) {
-  return platform === 'linux' && !isContainerAgentRuntime(env);
+  return platform === 'linux' && Boolean(env?.INVOCATION_ID) && !env?.pm_id && !isContainerAgentRuntime(env);
 }
 
 export function buildContainerImageUpgradeMessage(version = null) {

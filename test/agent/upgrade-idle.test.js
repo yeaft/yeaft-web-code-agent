@@ -28,12 +28,17 @@ const original = { agentVersion: ctx.agentVersion, conversations: ctx.conversati
 const originSocket = { readyState: 1 };
 const correlation = { socket: originSocket, clientId: 'owner-client', requestId: 'cosmos-upgrade', requireIdle: true };
 
-beforeEach(() => { ctx.ws = originSocket; });
+beforeEach(() => {
+  ctx.ws = originSocket;
+  vi.stubEnv('INVOCATION_ID', 'test-systemd-invocation');
+  vi.stubEnv('pm_id', undefined);
+});
 
 afterEach(() => {
   Object.assign(ctx, original);
   __testHooks.resetAbortState();
   vi.resetAllMocks();
+  vi.unstubAllEnvs();
 });
 
 it.skipIf(process.platform !== 'linux').each(['hidden native turn', 'CLI turn'])('rejects a %s before contacting npm', async (work) => {
@@ -75,11 +80,14 @@ it.skipIf(process.platform !== 'linux')('rejects a second guarded upgrade during
   }), undefined);
 });
 
-it('limits the guarded capability to non-container Linux', () => {
-  expect(supportsIdleRemoteUpgrade('linux', {})).toBe(true);
-  expect(supportsIdleRemoteUpgrade('linux', { YEAFT_AGENT_RUNTIME: 'container_agent' })).toBe(false);
-  expect(supportsIdleRemoteUpgrade('win32', {})).toBe(false);
-  expect(supportsIdleRemoteUpgrade('darwin', {})).toBe(false);
+it('limits guarded upgrade to Linux systemd services with a supported restart path', () => {
+  const systemd = { INVOCATION_ID: 'test' };
+  expect(supportsIdleRemoteUpgrade('linux', systemd)).toBe(true);
+  expect(supportsIdleRemoteUpgrade('linux', {})).toBe(false);
+  expect(supportsIdleRemoteUpgrade('linux', { ...systemd, pm_id: '0' })).toBe(false);
+  expect(supportsIdleRemoteUpgrade('linux', { ...systemd, YEAFT_AGENT_RUNTIME: 'container_agent' })).toBe(false);
+  expect(supportsIdleRemoteUpgrade('win32', systemd)).toBe(false);
+  expect(supportsIdleRemoteUpgrade('darwin', systemd)).toBe(false);
 });
 
 it('does not reserve across a dispatch that has started but not yet published its active state', async () => {
@@ -177,8 +185,8 @@ it.skipIf(process.platform !== 'linux')('reopens admission when the guarded Agen
     process.argv[1] = join(dir, 'node_modules', 'agent', 'cli.js');
     ctx.agentVersion = '1.2.3';
     ctx.conversations = new Map();
-    execFile.mockImplementation((_file, args, _options, callback) => {
-      callback(null, args[0] === 'prefix' ? dir : args.includes('engines.node') ? '>=22' : '1.2.4');
+    execFile.mockImplementation((file, args, _options, callback) => {
+      callback(null, file === 'systemctl' ? String(process.pid) : args[0] === 'prefix' ? dir : args.includes('engines.node') ? '>=22' : '1.2.4');
     });
     await handleUpgradeAgent(correlation);
     expect(launcher).toHaveBeenCalledOnce();
@@ -194,15 +202,18 @@ it.skipIf(process.platform !== 'linux')('reopens admission when the guarded Agen
 });
 
 
-it.each(['replacement', 'runner-exit', 'accepted'])('only acknowledges a live accepted handoff on the original connection (%s)', async mode => {
+it.each(['replacement', 'runner-exit', 'dies-in-queue', 'dies-after-ack', 'accepted'])('only acknowledges a live accepted handoff on the original connection (%s)', async mode => {
   const dir = mkdtempSync(join(tmpdir(), 'yeaft-guarded-handoff-'));
   try {
     const run = createUnixUpgradeRun(dir);
     writeFileSync(run.readyPath, String(process.pid));
     let connected = true;
+    let runnerAlive = true;
     const sendUpgradeAck = vi.fn(async (_payload, options) => {
-      expect(options.isCurrent()).toBe(true);
       expect(existsSync(run.acceptedPath)).toBe(true);
+      if (mode === 'dies-in-queue') runnerAlive = false;
+      if (!options.isCurrent()) return 'dropped';
+      if (mode === 'dies-after-ack') runnerAlive = false;
       return 'sent';
     });
     const handoff = launchUnixUpgrade({
@@ -210,18 +221,25 @@ it.each(['replacement', 'runner-exit', 'accepted'])('only acknowledges a live ac
       isOriginCurrent: () => connected,
       beforeAuthorize: () => {
         if (mode === 'replacement') connected = false;
-        if (mode === 'accepted') setTimeout(() => writeFileSync(run.acceptedPath, ''), 0);
+        if (mode === 'accepted' || mode.startsWith('dies-')) setTimeout(() => writeFileSync(run.acceptedPath, ''), 0);
       },
     }, {
       execFileAsync: vi.fn(async () => {}),
-      processRunning: () => mode !== 'runner-exit' || !existsSync(run.authorizePath),
+      processRunning: () => runnerAlive && (mode !== 'runner-exit' || !existsSync(run.authorizePath)),
     });
     if (mode === 'accepted') {
-      await expect(handoff).resolves.toHaveProperty('unit');
+      const result = await handoff;
       expect(sendUpgradeAck).toHaveBeenCalledOnce();
+      expect(() => result.assertReady()).not.toThrow();
+      runnerAlive = false;
+      expect(() => result.assertReady()).toThrow('no longer ready');
+      await result.cancel();
+      expect(existsSync(run.cancelPath)).toBe(true);
     } else {
-      await expect(handoff).rejects.toThrow(mode === 'replacement' ? /connection changed/ : /before accepting handoff/);
-      expect(sendUpgradeAck).not.toHaveBeenCalled();
+      const errors = { replacement: /connection changed/, 'runner-exit': /before accepting handoff/,
+        'dies-in-queue': /acknowledgement was not sent/, 'dies-after-ack': /no longer ready/ };
+      await expect(handoff).rejects.toThrow(errors[mode]);
+      expect(sendUpgradeAck).toHaveBeenCalledTimes(mode.startsWith('dies-') ? 1 : 0);
       expect(existsSync(run.cancelPath)).toBe(true);
       if (mode === 'replacement') expect(existsSync(run.authorizePath)).toBe(false);
     }

@@ -145,7 +145,7 @@ export async function handleClientMisc(clientId, client, msg, checkAgentAccess) 
           success: false, reason: 'idle_upgrade_unsupported',
           version: upgradeAgent?.version || null,
           requiredCapability: IDLE_REMOTE_UPGRADE_CAPABILITY,
-          error: 'Guarded remote upgrade requires a Linux Agent that advertises both safe and idle upgrade support.',
+          error: 'Guarded remote upgrade requires a compatible Linux systemd Agent.',
         });
         break;
       }
