@@ -1068,13 +1068,13 @@ export const useCreationsStore = defineStore('creations', {
 
         checkpointResume();
 
-        // If linking an existing Session whose native metadata is not yet cached (catalog-only),
-        // fetch live Agent inventory BEFORE creating the workspace so workDir inheritance is accurate
-        // and an absent Session is rejected before any workspace is created.
+        // Re-read Agent-scoped Session metadata AFTER Step 1 (Project creation) so a Session deleted
+        // while Project RPCs were pending is verified before any workspace is created.
         if (sessionMode === 'existing') {
           if (!existingSessionId) {
             throw new Error('Selected session does not exist on this Agent');
           }
+          existingSessionObj = sessionsStore?.sessionById?.(existingSessionId, targetId) || null;
           if (!existingSessionObj && typeof chatStore?.sessionCrudRequest === 'function') {
             const listRes = await refreshNativeInventory();
             ensureSameStore();
@@ -1348,7 +1348,18 @@ export const useCreationsStore = defineStore('creations', {
 
         // Guard against linking a resumed Session created for an older workspace root after a concurrent rebind.
         if (targetSessionId && created?.rootDir) {
-          const linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId) || null;
+          let linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId) || null;
+          if (!linkedSessionObj && (sessionMode === 'existing' || resumeSessionId) && typeof chatStore?.sessionCrudRequest === 'function') {
+            const listRes = await refreshNativeInventory();
+            ensureSameStore();
+            const rows = Array.isArray(listRes?.sessions) ? listRes.sessions : [];
+            linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId)
+              || rows.find((s) => s?.id === targetSessionId)
+              || null;
+            if (!linkedSessionObj) {
+              throw new Error('Selected session metadata could not be verified on this Agent');
+            }
+          }
           const linkedWorkDir = String(linkedSessionObj?.workDir || '').trim();
           if (linkedWorkDir && normalizeWorkspacePath(linkedWorkDir) !== normalizeWorkspacePath(created.rootDir)) {
             throw new Error('Selected Session working directory does not match the committed Creation workspace');
@@ -1362,9 +1373,7 @@ export const useCreationsStore = defineStore('creations', {
         const updated = await this.updateCreation(targetId, created.id, {
           sessionId: targetSessionId,
           projectId: appliedProjectId,
-          ...(currentBindingRev && (normalizedSourceDirs.length > 0 || resolvedImportedFolders.length > 0)
-            ? { expectedBindingRevision: currentBindingRev }
-            : {}),
+          ...(currentBindingRev && created?.rootDir ? { expectedBindingRevision: currentBindingRev } : {}),
           ...(shouldPersistMission ? { mission: finalPrompt } : {}),
           ...(isResumedOrDeduplicated && trimmedTitle && trimmedTitle !== created.title ? { title: trimmedTitle } : {}),
           ...(isResumedOrDeduplicated && kind && kind !== created.kind ? { kind } : {}),
