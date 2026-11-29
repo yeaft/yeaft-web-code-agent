@@ -1374,11 +1374,14 @@ export const useCreationsStore = defineStore('creations', {
             ensureSameStore();
             if (Array.isArray(listRes?.sessions)) {
               linkedSessionObj = listRes.sessions.find((s) => s?.id === targetSessionId) || null;
+              if (!linkedSessionObj) {
+                throw Object.assign(new Error('Linked Session no longer exists on this Agent'), { errorCode: 'not_found' });
+              }
             } else {
               linkedSessionObj = sessionsStore?.sessionById?.(targetSessionId, targetId) || null;
-            }
-            if (!linkedSessionObj) {
-              throw new Error('Selected session metadata could not be verified on this Agent');
+              if (!linkedSessionObj) {
+                throw new Error('Selected session metadata could not be verified on this Agent');
+              }
             }
           }
           const linkedWorkDir = String(linkedSessionObj?.workDir || '').trim();
