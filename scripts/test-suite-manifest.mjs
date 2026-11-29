@@ -114,6 +114,7 @@ export const E2E_TEST_FILES = Object.freeze([
   "e2e/tests/resilience/server-restart.spec.js",
   "e2e/tests/ui/composer.spec.js",
   "e2e/tests/ui/llm-routing-settings.spec.js",
+  "e2e/tests/ui/mobile-settings.spec.js",
   "e2e/tests/gemini-api.spec.js",
   "e2e/tests/ui/failed-turn-retry.spec.js",
   "e2e/tests/ui/query-progress.spec.js",

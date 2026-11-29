@@ -1,6 +1,6 @@
 # Settings
 
-Open via the **⚙ gear** at the bottom of the sidebar. Settings live in a **fixed-shell modal** — switching tabs scrolls content, the modal frame itself stays put.
+Open **Settings** at the bottom of the Classic sidebar, or choose **Settings** at the top of **Cosmic Constants** in Cosmos. On a phone, choose a category from the list. Use **← Settings** to return to the list even when you arrived through **Connect Agent**. On desktop, categories remain visible beside the settings page.
 
 ## General
 
