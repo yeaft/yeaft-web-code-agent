@@ -415,8 +415,9 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
 
     // An intentional override asks for a distinct execution, not an implicit AskUser answer.
     writeFileSync(join(yeaftDir, 'config.json'), JSON.stringify({
-      providers: [{ name: 'proxy', protocol: 'openai-responses', baseUrl: 'https://proxy.invalid/v1', apiKey: 'fixture', models: ['main-model'] }],
+      providers: [{ name: 'proxy', protocol: 'openai-responses', baseUrl: 'https://proxy.invalid/v1', apiKey: 'fixture', models: ['main-model', 'decision-mini'] }],
       primaryModel: 'proxy/main-model',
+      decisionModel: 'proxy/decision-mini',
     }));
     const quickSend = bridge.handleYeaftAutoRouteSend({
       id: 'msg_explicit_override', requestId: 'req_explicit_override', text: 'choose port 8080 with override',
