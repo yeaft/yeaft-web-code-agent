@@ -384,10 +384,16 @@ it('serializes simultaneous routing decisions and fences a stopped classificatio
     entered.resolve(); await classify.promise;
     return { decision: 'related', targetThreadId: runningThreads.find(thread => thread.userTurnId === 'simultaneous-a').threadId };
   });
-  const pending = send('classification-after-stop', 'third request');
+  ctx.serverCapabilities.add('session_send_error_relay');
+  const pending = bridge.handleYeaftSessionSend({ sessionId, id: 'classification-after-stop',
+    text: 'third request', _requestClientId: 'stopping-tab' });
   await entered.promise;
   bridge.handleYeaftAbortTurn({ sessionId, userTurnId: first.userTurnId });
-  classify.resolve(); await pending;
+  classify.resolve();
+  expect(await pending).toMatchObject({ ok: false, code: 'delivery_cancelled' });
+  expect(frames().filter(frame => frame._requestClientId === 'stopping-tab')).toEqual([expect.objectContaining({
+    data: expect.objectContaining({ type: 'error', clientMessageId: 'classification-after-stop', code: 'delivery_cancelled' }),
+  })]);
   expect(calls).toBe(2);
   expect(events('user_message_routed').some(frame => frame.event.messageId === 'classification-after-stop')).toBe(false);
   expect(events('session_turns').some(frame => frame.event.turns.some(turn => turn.userTurnId === first.userTurnId && turn.state === 'cancelling'))).toBe(true);
@@ -829,6 +835,7 @@ it('takes fresh reads after retry when a detached writer can still change state'
 
 it('reports a removed quick-send model as a correlated rejection, never as a turn result', async () => {
   const { sessionId, store } = setup({ async *stream() { throw new Error('must not start an execution'); } });
+  ctx.serverCapabilities.add('session_send_error_relay');
   const response = await bridge.handleYeaftSessionSend({ type: 'yeaft_session_send', sessionId, id: 'stale-quick',
     text: 'quick send', quickSend: { model: 'removed-provider/removed-model' }, _requestClientId: 'sender-tab' });
   expect(response).toMatchObject({ ok: false, code: 'invalid_quick_send' });

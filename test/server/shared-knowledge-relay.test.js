@@ -87,7 +87,8 @@ it('routes request-scoped snapshots and Agent send rejections only to the reques
       _requestClientId: rejectedSend._requestClientId, data: { type: 'error', clientMessageId: 'rejected-send',
         code: 'invalid_quick_send', message: 'Model is unavailable' } });
     expect(sender.ws.getSentMessages()).toEqual([expect.objectContaining({
-      agentId, sessionId: 'target', data: expect.objectContaining({ clientMessageId: 'rejected-send' }),
+      type: 'error', agentId, sessionId: 'target', clientMessageId: 'rejected-send',
+      code: 'invalid_quick_send', message: 'Model is unavailable',
     })]);
     expect(other.ws.getSentMessages()).toEqual([expect.objectContaining({
       agentId, requestId: 'history-request', event: { type: 'vp_status_snapshot', statuses: [] },

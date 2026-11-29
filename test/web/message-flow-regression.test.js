@@ -673,6 +673,28 @@ describe('Cosmos send lifecycle', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('settles a rejected send even after a successful durable echo retained its optimistic message ID', () => {
+    vi.useFakeTimers();
+    try {
+      const { store, envelope, send } = setup();
+      const first = send();
+      store.handleMessage({ ...envelope, userTurnId: first, data: { type: 'user',
+        message: { id: 'm101', clientMessageId: first, content: 'quick send' } } });
+      expect(store.messagesMap.native.find(row => row.clientMessageId === first)).toMatchObject({
+        messageId: first, persistedMessageId: 'm101',
+      });
+      const lifecycle = { sessionId: 'target', vpId: 'omni', turnId: 'exec-first', userTurnId: first };
+      store.handleMessage({ ...envelope, event: { ...lifecycle, type: 'vp_turn_start' } });
+      store.handleMessage({ ...envelope, event: { ...lifecycle, type: 'vp_turn_end', reason: 'end_turn' } });
+      const second = send();
+      store.handleMessage({ type: 'error', agentId: envelope.agentId, sessionId: 'target',
+        clientMessageId: second, code: 'delivery_cancelled', message: 'Cancelled before delivery' });
+      expect(store.messagesMap.native.find(row => row.clientMessageId === second)).toMatchObject({ status: 'error' });
+      expect(store.isYeaftSessionProcessing('target', 'agent-a')).toBe(false);
+      expect(store.processingConversations.native).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('keeps a quick send awaiting classification across an idle VP snapshot, but settles it on reconnect', () => {
     vi.useFakeTimers();
     try {

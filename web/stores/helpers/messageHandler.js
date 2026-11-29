@@ -140,14 +140,6 @@ export function handleYeaftSessionSendError(store, msg) {
     rootId: msg.clientMessageId,
     reason: 'errored',
   });
-  // A rejection can arrive before any Agent status, in either send order.
-  // Other optimistic identities remain in-flight until a durable echo replaces
-  // them or their own rejection arrives; older persisted rows are not pending.
-  const hasOtherPendingSend = rows.some(row => row !== optimistic && row.type === 'user'
-    && row.sessionId === msg.sessionId && row.status !== 'error' && row.clientMessageId
-    && (row.messageId || row.id) === row.clientMessageId);
-  const hasNewerSend = rows.slice(optimisticIndex + 1).some(row => row.type === 'user'
-    && row.sessionId === msg.sessionId && row.status !== 'error');
   store.addMessageToConversation(conversationId, {
     type: 'error',
     content: msg.message,
@@ -156,8 +148,8 @@ export function handleYeaftSessionSendError(store, msg) {
     turnId: msg.clientMessageId,
   });
 
-  if (hasOtherPendingSend || hasNewerSend) return;
-  // Retain a running VP's state if a second send was rejected mid-turn.
+  // The runtime and pending-root ledger, not the transcript's optimistic IDs,
+  // decide if other work is still in flight.
   store.clearYeaftSessionProcessingIfIdle(msg.sessionId, { agentId: msg.agentId });
 }
 

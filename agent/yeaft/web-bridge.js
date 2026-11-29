@@ -5882,20 +5882,22 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
   const sessionId = (typeof msg.sessionId === 'string' && msg.sessionId.trim())
     ? msg.sessionId.trim()
     : 'grp_default';
-  // Auto-route failures go to its submitting composer, not the target's active
-  // turn. Keep legacy session output for ordinary sends and scheduled tasks.
+  // Auto Route owns its receipt. A direct, correlated rejection ends only
+  // the submitted message, not a VP execution in the same Session.
   const reject = (code, error, { inlineError = false, clientMessageId = msg.id || null } = {}) => {
     if (reportToSession) {
-      if (clientMessageId && inlineError) {
-        // Ingress rejected this request; there is no VP execution to finish.
+      if (clientMessageId && msg._requestClientId && ctx.serverCapabilities?.has('session_send_error_relay')) {
         sendSessionOutputFrame({ type: 'error', code, message: error, clientMessageId }, {
           sessionId, requestClientId: msg._requestClientId,
         });
+      } else if (inlineError || clientMessageId) {
+        // Older Servers can relay the error to newer Web clients but cannot
+        // translate it for older Web bundles, which still expect a result.
+        sendSessionOutputFrame({ type: 'error', code, message: error, clientMessageId }, { sessionId });
+        sendSessionOutputFrame({ type: 'result', result_text: '', is_error: true }, { sessionId });
       } else {
-        sendSessionOutputFrame(inlineError
-          ? { type: 'error', code, message: error }
-          : { type: 'assistant', message: { content: [{ type: 'text', text: `⚠️ ${error}` }] } }, { sessionId });
-        sendSessionOutputFrame({ type: 'result', result_text: '', ...(inlineError ? { is_error: true } : {}) }, { sessionId });
+        sendSessionOutputFrame({ type: 'assistant', message: { content: [{ type: 'text', text: `⚠️ ${error}` }] } }, { sessionId });
+        sendSessionOutputFrame({ type: 'result', result_text: '' }, { sessionId });
       }
     }
     return { ok: false, code, error };
@@ -6019,8 +6021,8 @@ async function dispatchAcceptedSessionSend({
 }) {
   const ensureSessionStart = perfNowMs();
   await ensureSessionLoaded({ sessionMeta: sessionMetaForRuntime, perfTraceId });
-  const cancelled = { ok: false, code: 'delivery_cancelled', error: 'Session message was cancelled before delivery.' };
-  if (ingress.cancelled) return cancelled;
+  const rejectCancelled = () => reject('delivery_cancelled', 'Session message was cancelled before delivery.');
+  if (ingress.cancelled) return rejectCancelled();
   // Runtime boot may await I/O. Re-read the claim immediately before ingress
   // so edits, disable, archive or deletion during boot cannot execute stale work.
   msg[SCHEDULED_TASK_DISPATCH_GUARD]?.();
@@ -6140,7 +6142,7 @@ async function dispatchAcceptedSessionSend({
   try {
     return await withSessionRouting(sessionId, async () => {
       const messageId = ingress.messageId;
-      if (ingress.cancelled) return cancelled;
+      if (ingress.cancelled) return rejectCancelled();
       const ownerRoot = findExistingSessionYeaftDir(yeaftDir, sessionId);
       const { operations } = readSessionTurnDeletions(ownerRoot, sessionId);
       // A stale tab must not resurrect the same request by retransmitting its ID.
@@ -6150,7 +6152,7 @@ async function dispatchAcceptedSessionSend({
       if (quote?.id && sessionDeletionProjection(operations).references.has(quote.id)) quote = null;
       const routing = await classifySessionUserInput(sessionId, messageId, text, ingress, turnConfig,
         sceneId ? [] : (mentions.length ? mentions : coord.parseMentions(text)), sceneId);
-      if (!routing) return cancelled;
+      if (!routing) return rejectCancelled();
       const routeOutcomes = [];
       const report = coord.ingest({
         id: messageId,
@@ -6197,7 +6199,7 @@ async function dispatchAcceptedSessionSend({
       });
       const delivery = outcomes.includes('appended') ? 'appended' : outcomes.includes('queued') ? 'queued' : null;
       if (!delivery) {
-        if (ingress.cancelled) return cancelled;
+        if (ingress.cancelled) return rejectCancelled();
         return report.dispatched?.length || report.fallback
           ? reject('session_dispatch_failed', 'No running or queued turn accepted this message.')
           : reject('no_session_responder', 'No VP available to respond — check the group roster.');

@@ -768,6 +768,15 @@ export async function handleAgentOutput(agentId, agent, msg) {
           ? !!agent.ownerId && c.userId === agent.ownerId
           : CONFIG.skipAuth || c.userId === agent.ownerId;
         if (c.authenticated && ownerMatches) {
+          // Correlated ingress rejection, not an assistant result. Keep the
+          // top-level Session error envelope supported by older Web bundles.
+          if (hasRequestedClient && msg.sessionId && !msg.turnId && data?.type === 'error'
+              && typeof data.clientMessageId === 'string' && data.clientMessageId) {
+            await sendToWebClient(c, { type: 'error', agentId, sessionId: msg.sessionId,
+              conversationId: msg.conversationId || null, clientMessageId: data.clientMessageId,
+              id: data.clientMessageId, code: data.code, message: data.message });
+            continue;
+          }
           await sendToWebClient(c, {
             type: 'yeaft_output',
             conversationId: msg.conversationId,
