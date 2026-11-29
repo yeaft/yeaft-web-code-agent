@@ -2265,4 +2265,171 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
 
     wrapper.unmount();
   });
+
+  it('supports single-row HUD with subscription dropdown menu, right-drawer retract & expand tab, and synced Cosmic Web search', async () => {
+    const feedCalls = [];
+    const graphCalls = [];
+    mockApi([
+      {
+        match: (u) => u.startsWith('/api/cosmic-web/feed'),
+        body: (u) => {
+          feedCalls.push(u);
+          const sp = new URL(u, 'http://localhost').searchParams;
+          const q = (sp.get('q') || '').trim().toLowerCase();
+          const domain = sp.get('domain') || '';
+          const allItems = [
+            { id: 's-ai', domainId: 'ai', headline: 'NVIDIA Blackwell inference breakthrough', summaryExcerpt: 'Fast coding throughput on local GPUs', colorToken: 'cyan', heatScore: 95, itemCount: 4, sourceNames: ['Hacker News'], publishedAt: Date.now() - 60000, unread: true },
+            { id: 's-fin', domainId: 'finance', headline: 'Global semiconductor capex surges', summaryExcerpt: 'Foundries report record AI chip orders', colorToken: 'gold', heatScore: 88, itemCount: 2, sourceNames: ['Reuters'], publishedAt: Date.now() - 120000, unread: true },
+          ];
+          const filtered = allItems.filter((it) => {
+            if (domain && it.domainId !== domain) return false;
+            if (!q) return true;
+            const hay = `${it.headline} ${it.summaryExcerpt} ${it.sourceNames.join(' ')}`.toLowerCase();
+            return q.split(/\s+/).every((term) => hay.includes(term));
+          });
+          return { clusters: filtered, total: filtered.length, hasMore: false };
+        },
+      },
+      {
+        match: (u) => u.startsWith('/api/cosmic-web/graph'),
+        body: (u) => {
+          graphCalls.push(u);
+          const sp = new URL(u, 'http://localhost').searchParams;
+          const q = (sp.get('q') || '').trim().toLowerCase();
+          return {
+            hubs: [
+              { id: 'hub:ai', domainId: 'ai', labelZh: 'AI 与大模型', labelEn: 'AI & Models', colorToken: 'cyan', count: 1 },
+              { id: 'hub:finance', domainId: 'finance', labelZh: '财经与市场', labelEn: 'Finance', colorToken: 'gold', count: 1 },
+            ],
+            nodes: q
+              ? [{ id: 'cluster:s-ai', clusterId: 's-ai', domainId: 'ai', headline: 'NVIDIA Blackwell inference breakthrough', colorToken: 'cyan', heatScore: 95 }]
+              : [
+                  { id: 'cluster:s-ai', clusterId: 's-ai', domainId: 'ai', headline: 'NVIDIA Blackwell inference breakthrough', colorToken: 'cyan', heatScore: 95 },
+                  { id: 'cluster:s-fin', clusterId: 's-fin', domainId: 'finance', headline: 'Global semiconductor capex surges', colorToken: 'gold', heatScore: 88 },
+                ],
+            edges: [],
+          };
+        },
+      },
+    ]);
+
+    const webStore = useCosmicWebStore();
+    webStore.bootstrapped = true;
+    webStore.prefs.onboarded = true;
+    webStore.prefs.enabledDomains = ['ai', 'finance'];
+    webStore.prefs.customDomains = [{ id: 'custom-radar', name: '具身智能雷达', colorToken: 'mint', enabled: true }];
+    webStore.domains = [
+      { id: 'ai', labelZh: 'AI 与大模型', labelEn: 'AI & Models', colorToken: 'cyan', unreadCount: 12, itemCount: 12, sources: [] },
+      { id: 'finance', labelZh: '财经与市场', labelEn: 'Finance', colorToken: 'gold', unreadCount: 8, itemCount: 8, sources: [] },
+      { id: 'custom-radar', labelZh: '具身智能雷达', labelEn: 'Robotics Radar', colorToken: 'mint', isCustom: true, unreadCount: 3, itemCount: 3, sources: [] },
+    ];
+    webStore.stats = { totalClusters: 23, unreadCount: 23, bookmarkedCount: 2, watchHitCount: 4 };
+    webStore.feedItems = [
+      { id: 's-ai', domainId: 'ai', headline: 'NVIDIA Blackwell inference breakthrough', summaryExcerpt: 'Fast coding throughput on local GPUs', colorToken: 'cyan', heatScore: 95, itemCount: 4, sourceNames: ['Hacker News'], publishedAt: Date.now() - 60000, unread: true },
+    ];
+    webStore.feedTotal = 1;
+
+    const wrapper = mount(CosmosWebOverlay, {
+      attachTo: document.body,
+      props: {
+        visible: true,
+        agents: [],
+        agentsLive: true,
+        agentToPlanet: {},
+        isCompact: false,
+        viewportWidth: 1440,
+        drawerWidth: 480,
+        voyageBarWidth: 200,
+        cornerActionsWidth: 120,
+      },
+      global: { mocks: { $t: (k, p) => (cosmosZh[k] || k).replace(/\{(\w+)\}/g, (_, key) => String(p?.[key] ?? '')) } },
+    });
+    await flushPromises();
+
+    // 1. Single-row top HUD bar fits cleanly on Row 1 at 1440px and drops to stacked only when narrow
+    expect(wrapper.find('.cw-overlay').classes()).not.toContain('is-hud-stacked');
+    expect(wrapper.find('.cw-hud-pills').exists()).toBe(false);
+    expect(wrapper.find('.cw-domain-trigger').text()).toContain('全部');
+
+    await wrapper.setProps({ viewportWidth: 900 });
+    await flushPromises();
+    expect(wrapper.find('.cw-overlay').classes()).toContain('is-hud-stacked');
+    await wrapper.setProps({ viewportWidth: 1440 });
+    await flushPromises();
+    expect(wrapper.find('.cw-overlay').classes()).not.toContain('is-hud-stacked');
+
+    // 2. Subscription dropdown lists ALL subscribed channels (including custom) + 4 quick views & selects cleanly
+    await wrapper.find('.cw-domain-trigger').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.cw-domain-menu').exists()).toBe(true);
+    expect(wrapper.findAll('.cw-domain-quick-item')).toHaveLength(4);
+    expect(wrapper.findAll('.cw-domain-menu-item')).toHaveLength(3);
+    expect(wrapper.find('.cw-domain-menu').text()).toContain('具身智能雷达');
+
+    // Escape closes domain dropdown & restores focus to trigger
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(wrapper.find('.cw-domain-menu').exists()).toBe(false);
+    expect(document.activeElement).toBe(wrapper.vm.$refs.domainTriggerRef);
+
+    // Reopen and pick Finance channel
+    await wrapper.find('.cw-domain-trigger').trigger('click');
+    await flushPromises();
+    await wrapper.findAll('.cw-domain-menu-item')[1].trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.cw-domain-menu').exists()).toBe(false);
+    expect(webStore.activeDomain).toBe('finance');
+    expect(wrapper.find('.cw-domain-trigger').text()).toContain('财经与市场');
+
+    // 3. Right drawer collapse button retracts panel & reveals right-edge expand tab; clicking tab reopens drawer
+    expect(wrapper.find('.cw-drawer-collapse-btn').exists()).toBe(true);
+    expect(wrapper.find('.cw-drawer-expand-tab').exists()).toBe(false);
+    await wrapper.find('.cw-drawer-collapse-btn').trigger('click');
+    await flushPromises();
+    expect(webStore.drawerCollapsed).toBe(true);
+    expect(wrapper.find('.cw-drawer-expand-tab').exists()).toBe(true);
+    expect(wrapper.find('.cw-drawer-expand-tab .cw-expand-badge').text()).toBe('23');
+    await wrapper.find('.cw-drawer-expand-tab').trigger('click');
+    await flushPromises();
+    expect(webStore.drawerCollapsed).toBe(false);
+    expect(wrapper.find('.cw-drawer-expand-tab').exists()).toBe(false);
+
+    // 4. Search works even when drawer is collapsed OR inline reader is open: auto-reveals feed, syncs /graph?q=..., highlights hits & supports "Search all"
+    webStore.drawerCollapsed = true;
+    webStore.readerOpen = true;
+    webStore.readerClusterId = 's-ai';
+    await flushPromises();
+    const searchInput = wrapper.find('.cw-search-input');
+    await searchInput.setValue('NVIDIA Blackwell');
+    await searchInput.trigger('keydown.enter');
+    await flushPromises();
+
+    // Auto-expanded drawer & exited inline reader to show search results immediately!
+    expect(webStore.drawerCollapsed).toBe(false);
+    expect(webStore.readerOpen).toBe(false);
+    expect(feedCalls.some((u) => u.includes('q=NVIDIA+Blackwell') && u.includes('domain=finance'))).toBe(true);
+    expect(graphCalls.some((u) => u.includes('q=NVIDIA+Blackwell'))).toBe(true);
+    // Scoped to 'finance' returned 0 -> context strip & empty state offer 1-click "搜全部星域"
+    expect(wrapper.find('.cw-search-context').text()).toContain('NVIDIA Blackwell');
+    expect(wrapper.find('.cw-search-scope-btn').exists()).toBe(true);
+
+    // Clicking "搜全部星域" keeps query and surfaces matching AI story with safe <mark> highlighting
+    await wrapper.find('.cw-search-scope-btn').trigger('click');
+    await flushPromises();
+    expect(webStore.activeDomain).toBe('all');
+    expect(webStore.feedItems.map((i) => i.id)).toEqual(['s-ai']);
+    const marks = wrapper.findAll('.cw-card-headline mark.cw-search-hl');
+    expect(marks.map((m) => m.text())).toEqual(['NVIDIA', 'Blackwell']);
+
+    // Clearing search restores unfiltered feed & unfiltered 3D graph
+    const graphCallsBeforeClear = graphCalls.length;
+    await wrapper.find('.cw-search-clear').trigger('click');
+    await flushPromises();
+    expect(webStore.searchQuery).toBe('');
+    expect(wrapper.find('.cw-search-context').exists()).toBe(false);
+    expect(graphCalls.length).toBeGreaterThan(graphCallsBeforeClear);
+    expect(graphCalls.at(-1)).toBe('/api/cosmic-web/graph');
+
+    wrapper.unmount();
+  });
 });

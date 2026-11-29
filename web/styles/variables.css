@@ -546,6 +546,7 @@ select option:checked {
   --cw-tone-coral: #ff7a6b;
   --cw-tone-teal: #3cd6c0;
   --cw-tone-indigo: #8896ff;
+  --cw-tone-violet: #b694ff;
   --cw-orb-mercury: #b8c0cc;
   --cw-orb-venus: #f0c47a;
   --cw-orb-earth: #68c8ff;
@@ -961,6 +962,7 @@ select option:checked {
   --cw-tone-coral: #ff7a6b;
   --cw-tone-teal: #3cd6c0;
   --cw-tone-indigo: #8896ff;
+  --cw-tone-violet: #b694ff;
   --cw-orb-mercury: #b8c0cc;
   --cw-orb-venus: #f0c47a;
   --cw-orb-earth: #68c8ff;

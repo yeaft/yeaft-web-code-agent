@@ -370,13 +370,17 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           this.loading = false;
 
           // If bootstrap didn't embed initial feed, fetch it immediately
-          if (Array.isArray(data.feedItems)) {
+          const hasSearch = Boolean(String(this.searchQuery || '').trim());
+          if (Array.isArray(data.feedItems) && !hasSearch) {
             this.feedItems = data.feedItems;
             this.feedTotal = Number(data.feedTotal ?? data.feedItems.length);
             this.feedHasMore = Boolean(data.feedHasMore ?? (this.feedItems.length < this.feedTotal));
             this.feedLoaded = true;
           } else {
-            await this.fetchFeed({ reset: true });
+            await Promise.all([
+              this.fetchFeed({ reset: true }),
+              hasSearch ? this.fetchGraph() : Promise.resolve(),
+            ]);
           }
         } catch (err) {
           if (isAbortError(err) || isStaleRequest('bootstrap', seq, gen)) return;
@@ -455,8 +459,22 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
 
     async fetchGraph() {
       const { controller, seq, gen } = nextChannelRequest('graph');
+      const params = new URLSearchParams();
+      const q = String(this.searchQuery || '').trim();
+      if (q) {
+        params.set('q', q);
+        if (this.activeDomain && this.activeDomain !== 'all') {
+          if (this.activeDomain === 'watch') params.set('filter', 'watch');
+          else if (this.activeDomain === 'bookmarked') params.set('filter', 'bookmarked');
+          else if (this.activeDomain === 'unread') params.set('filter', 'unread');
+          else params.set('domain', this.activeDomain);
+        }
+      }
+      const qs = params.toString();
       try {
-        const data = await apiJson('/api/cosmic-web/graph', { signal: controller.signal });
+        const data = await apiJson(qs ? `/api/cosmic-web/graph?${qs}` : '/api/cosmic-web/graph', {
+          signal: controller.signal,
+        });
         if (isStaleRequest('graph', seq, gen)) return;
         this.graph = data.graph || data;
         if (Array.isArray(data.domains)) this.domains = data.domains;
@@ -482,12 +500,13 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           signal: controller.signal,
         });
         if (isStaleRequest('refresh', seq, gen)) return;
-        if (data.graph) this.graph = data.graph;
+        const hasSearch = Boolean(String(this.searchQuery || '').trim());
+        if (data.graph && !hasSearch) this.graph = data.graph;
         if (Array.isArray(data.domains)) this.domains = data.domains;
         if (data.stats) this.stats = { ...this.stats, ...data.stats };
         this.emitPulse({ domainId: body.domainId || null, count: 14 });
         await Promise.all([
-          data.graph ? Promise.resolve() : this.fetchGraph(),
+          (data.graph && !hasSearch) ? Promise.resolve() : this.fetchGraph(),
           this.fetchFeed({ reset: true }),
         ]);
       } catch (err) {
@@ -507,7 +526,11 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       const isSpecial = ['all', 'watch', 'bookmarked', 'unread'].includes(next);
       this.focusedDomainId = isSpecial ? null : next;
       this.emitPulse({ domainId: this.focusedDomainId, count: isSpecial ? 10 : 12 });
-      await this.fetchFeed({ reset: true });
+      const hasSearch = Boolean(String(this.searchQuery || '').trim());
+      await Promise.all([
+        this.fetchFeed({ reset: true }),
+        hasSearch ? this.fetchGraph() : Promise.resolve(),
+      ]);
     },
 
     async setSortMode(mode) {
@@ -518,10 +541,28 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       await this.fetchFeed({ reset: true });
     },
 
-    async setSearchQuery(q) {
-      this.searchQuery = String(q ?? '');
+    async setSearchQuery(q, { reveal = true } = {}) {
+      const prevTrimmed = String(this.searchQuery || '').trim();
+      const next = String(q ?? '');
+      const nextTrimmed = next.trim();
+      this.searchQuery = next;
+      if (reveal && nextTrimmed) {
+        this.drawerCollapsed = false;
+        if (this.readerOpen && !this.readerExpanded) {
+          this.closeClusterReader();
+        }
+      }
       this.feedQueryRev += 1;
-      await this.fetchFeed({ reset: true });
+      const rev = this.feedQueryRev;
+      const needsGraphSync = Boolean(nextTrimmed || prevTrimmed);
+      await Promise.all([
+        this.fetchFeed({ reset: true }),
+        needsGraphSync ? this.fetchGraph() : Promise.resolve(),
+      ]);
+      if (this.feedQueryRev === rev && nextTrimmed && this.feedItems.length > 0) {
+        const top = this.feedItems[0];
+        this.emitPulse({ clusterId: top?.id || null, domainId: top?.domainId || null, count: 10 });
+      }
     },
 
     async openClusterReader(clusterId, { expanded = false, itemId = null, url = null, debounceMs = 0 } = {}) {
@@ -1154,11 +1195,12 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         });
         if (isStaleRequest('radarScan', seq, gen)) return null;
         if (Array.isArray(data.domains)) this.domains = data.domains;
-        if (data.graph) this.graph = data.graph;
+        const hasSearch = Boolean(String(this.searchQuery || '').trim());
+        if (data.graph && !hasSearch) this.graph = data.graph;
         if (data.stats) this.stats = { ...this.stats, ...data.stats };
         this.emitPulse({ domainId, count: 16 });
         await Promise.all([
-          data.graph ? Promise.resolve() : this.fetchGraph(),
+          (data.graph && !hasSearch) ? Promise.resolve() : this.fetchGraph(),
           this.fetchFeed({ reset: true }),
         ]);
         if (isStaleRequest('radarScan', seq, gen)) return null;
@@ -1360,8 +1402,12 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         if (data.stats) this.stats = { ...this.stats, ...data.stats };
         else if (!targetDomain && !targetFilter && !targetQ) this.stats.unreadCount = 0;
         if (Array.isArray(data.domains)) this.domains = data.domains;
-        if (data.graph) this.graph = data.graph;
-        await this.fetchFeed({ reset: true });
+        const hasSearch = Boolean(String(this.searchQuery || '').trim());
+        if (data.graph && !hasSearch) this.graph = data.graph;
+        await Promise.all([
+          this.fetchFeed({ reset: true }),
+          hasSearch ? this.fetchGraph() : Promise.resolve(),
+        ]);
       } catch {
         if (gen !== storeGeneration) return;
         if (isAbandoned()) {
@@ -1387,12 +1433,13 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       if (isStaleRequest('savePreferences', seq, gen)) return null;
       this.prefs = normalizePrefs(data.prefs || data.preferences || merged);
       if (Array.isArray(data.domains)) this.domains = data.domains;
-      if (data.graph) this.graph = data.graph;
+      const hasSearch = Boolean(String(this.searchQuery || '').trim());
+      if (data.graph && !hasSearch) this.graph = data.graph;
       if (data.stats) this.stats = { ...this.stats, ...data.stats };
       this.emitPulse({ count: 16 });
       if (isStaleRequest('savePreferences', seq, gen)) return null;
       await Promise.all([
-        data.graph ? Promise.resolve() : this.fetchGraph(),
+        (data.graph && !hasSearch) ? Promise.resolve() : this.fetchGraph(),
         this.fetchFeed({ reset: true }),
       ]);
       if (isStaleRequest('savePreferences', seq, gen)) return null;

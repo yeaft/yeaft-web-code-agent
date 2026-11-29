@@ -36,6 +36,43 @@ function isEditableElement(el) {
   return Boolean(el.isContentEditable);
 }
 
+function parseHighlightTerms(raw) {
+  const clean = String(raw || '').trim().slice(0, 200);
+  if (!clean) return [];
+  const terms = [];
+  const seen = new Set();
+  const re = /"([^"]+)"|(\S+)/g;
+  let m;
+  while ((m = re.exec(clean)) !== null) {
+    const token = (m[1] ?? m[2] ?? '').trim();
+    if (!token) continue;
+    const key = token.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(token);
+    if (terms.length >= 12) break;
+  }
+  return terms.sort((a, b) => b.length - a.length);
+}
+
+function splitHighlightSegments(text, terms) {
+  const str = String(text || '');
+  if (!str || !Array.isArray(terms) || !terms.length) return [{ text: str, hit: false }];
+  const escaped = terms.map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const re = new RegExp(`(${escaped.join('|')})`, 'gi');
+  const out = [];
+  let lastIdx = 0;
+  let match;
+  while ((match = re.exec(str)) !== null) {
+    if (match.index > lastIdx) out.push({ text: str.slice(lastIdx, match.index), hit: false });
+    if (match[0]) out.push({ text: match[0], hit: true });
+    lastIdx = match.index + match[0].length;
+    if (match[0].length === 0) re.lastIndex += 1;
+  }
+  if (lastIdx < str.length) out.push({ text: str.slice(lastIdx), hit: false });
+  return out.length ? out : [{ text: str, hit: false }];
+}
+
 function mergeVerifiedMedia(aiMedia, clusterMedia, failedSet) {
   const seen = new Set();
   const out = [];
@@ -142,11 +179,20 @@ export default {
       type: Boolean,
       default: false,
     },
+    voyageBarWidth: {
+      type: Number,
+      default: 214,
+    },
+    cornerActionsWidth: {
+      type: Number,
+      default: 120,
+    },
   },
   emits: [
     'toast',
     'dispatch-to-planet',
     'escape-solar',
+    'hud-menu-open',
     'drawer-resize-start',
     'drawer-resize',
     'drawer-resize-end',
@@ -162,6 +208,7 @@ export default {
     return {
       searchDraft: '',
       searchTimer: null,
+      domainMenuOpen: false,
       isOffline: typeof navigator !== 'undefined' ? !navigator.onLine : false,
 
       // Onboarding draft
@@ -207,9 +254,86 @@ export default {
         || this.webStore.lightboxMedia,
       );
     },
+    hudLeftBound() {
+      const vWidth = Number.isFinite(this.voyageBarWidth) && this.voyageBarWidth > 0
+        ? Math.ceil(this.voyageBarWidth)
+        : 214;
+      return 16 + vWidth + 12;
+    },
+    hudRightBound() {
+      const cWidth = Number.isFinite(this.cornerActionsWidth) && this.cornerActionsWidth > 0
+        ? Math.ceil(this.cornerActionsWidth)
+        : 120;
+      if (this.webStore.drawerCollapsed || this.isCompact) {
+        return 16 + cWidth + 12;
+      }
+      return this.effectiveDrawerWidth + 18 + cWidth + 12;
+    },
+    hudInlineAvailable() {
+      return (this.viewportWidth || 1280) - this.hudLeftBound - this.hudRightBound;
+    },
+    isHudStacked() {
+      return Boolean(this.isCompact || this.hudInlineAvailable < 360);
+    },
     overlayStyleVars() {
       return {
         '--cw-drawer-w': `${this.effectiveDrawerWidth}px`,
+        '--cw-hud-left': `${this.hudLeftBound}px`,
+        '--cw-hud-right': `${this.hudRightBound}px`,
+      };
+    },
+    activeSearchQuery() {
+      return String(this.webStore.searchQuery || '').trim();
+    },
+    searchHighlightTerms() {
+      return parseHighlightTerms(this.activeSearchQuery);
+    },
+    activeFilterMeta() {
+      const id = this.webStore.activeDomain || 'all';
+      if (id === 'all') {
+        return {
+          id: 'all',
+          label: t('cosmos.web.filter.all'),
+          dotClass: 'cw-dot-cyan',
+          isStar: false,
+          count: Number(this.webStore.stats?.totalClusters || 0),
+        };
+      }
+      if (id === 'watch') {
+        return {
+          id: 'watch',
+          label: t('cosmos.web.filter.watch'),
+          dotClass: 'cw-dot-gold',
+          isStar: false,
+          count: Number(this.webStore.stats?.watchHitCount || 0),
+        };
+      }
+      if (id === 'bookmarked') {
+        return {
+          id: 'bookmarked',
+          label: t('cosmos.web.filter.bookmarked'),
+          dotClass: 'cw-dot-gold',
+          isStar: true,
+          count: Number(this.webStore.stats?.bookmarkedCount || 0),
+        };
+      }
+      if (id === 'unread') {
+        return {
+          id: 'unread',
+          label: t('cosmos.web.filter.unread'),
+          dotClass: 'cw-dot-cyan',
+          isStar: false,
+          count: Number(this.webStore.stats?.unreadCount || 0),
+        };
+      }
+      const d = this.enabledDomains.find((x) => x.id === id)
+        || (this.webStore.domains || []).find((x) => x.id === id);
+      return {
+        id,
+        label: d ? this.domainLabel(d) : id,
+        dotClass: `cw-dot-${d?.colorToken || 'cyan'}`,
+        isStar: false,
+        count: Number(d?.unreadCount ?? d?.itemCount ?? 0),
       };
     },
     enabledDomains() {
@@ -424,8 +548,31 @@ export default {
           this.endDrawerResize();
           this.clearSearchDebounce();
           this.agentPickerOpen = false;
+          this.domainMenuOpen = false;
         }
       },
+    },
+    isModalOpen(val) {
+      if (val) this.domainMenuOpen = false;
+    },
+    cornerPopoverOpen(val) {
+      if (val) this.domainMenuOpen = false;
+    },
+    globalModalOpen(val) {
+      if (val) this.domainMenuOpen = false;
+    },
+    'webStore.searchQuery'(val) {
+      const next = String(val || '');
+      if (next !== this.searchDraft && !this.searchTimer) {
+        this.searchDraft = next;
+      }
+    },
+    'webStore.feedQueryRev'() {
+      this.$nextTick(() => {
+        if (this.$refs.feedScrollRef) {
+          this.$refs.feedScrollRef.scrollTop = 0;
+        }
+      });
     },
     isCompact(val) {
       if (val) this.endDrawerResize();
@@ -487,6 +634,7 @@ export default {
     window.addEventListener('online', this.handleOnlineChange);
     window.addEventListener('offline', this.handleOnlineChange);
     window.addEventListener('blur', this.endDrawerResize);
+    window.addEventListener('pointerdown', this.handleOutsideDomainMenu, true);
     document.addEventListener('pointerdown', this.handleOutsideAgentPicker);
   },
   beforeUnmount() {
@@ -496,6 +644,7 @@ export default {
     window.removeEventListener('online', this.handleOnlineChange);
     window.removeEventListener('offline', this.handleOnlineChange);
     window.removeEventListener('blur', this.endDrawerResize);
+    window.removeEventListener('pointerdown', this.handleOutsideDomainMenu, true);
     document.removeEventListener('pointerdown', this.handleOutsideAgentPicker);
     this.endDrawerResize();
     this.clearSearchDebounce();
@@ -516,6 +665,88 @@ export default {
       if (wrap && !wrap.contains(e.target)) {
         this.agentPickerOpen = false;
       }
+    },
+    handleOutsideDomainMenu(e) {
+      if (!this.domainMenuOpen) return;
+      const wrap = this.$refs.domainPickerWrap;
+      if (wrap && e?.target && wrap.contains(e.target)) return;
+      this.domainMenuOpen = false;
+    },
+    isDomainMenuOpen() {
+      return Boolean(this.domainMenuOpen);
+    },
+    closeDomainMenu({ restoreFocus = false } = {}) {
+      if (!this.domainMenuOpen) return false;
+      this.domainMenuOpen = false;
+      if (restoreFocus) {
+        this.$nextTick(() => this.$refs.domainTriggerRef?.focus?.());
+      }
+      return true;
+    },
+    toggleDomainMenu() {
+      const next = !this.domainMenuOpen;
+      this.domainMenuOpen = next;
+      if (next) {
+        this.$emit('hud-menu-open');
+        this.$nextTick(() => {
+          const activeItem = this.$refs.domainMenuEl?.querySelector?.('[aria-checked="true"]');
+          if (activeItem && typeof activeItem.scrollIntoView === 'function') {
+            activeItem.scrollIntoView({ block: 'nearest' });
+          }
+        });
+      }
+    },
+    onDomainTriggerKeydown(e) {
+      if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+        if (!this.domainMenuOpen && e.key === 'ArrowDown') {
+          e.preventDefault();
+          this.toggleDomainMenu();
+          this.$nextTick(() => {
+            const first = this.$refs.domainMenuEl?.querySelector?.('[role="menuitemradio"], [role="menuitem"]');
+            first?.focus?.();
+          });
+        }
+      } else if (e.key === 'Escape' && this.domainMenuOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeDomainMenu({ restoreFocus: true });
+      }
+    },
+    onDomainMenuKeydown(e) {
+      if (!this.domainMenuOpen) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeDomainMenu({ restoreFocus: true });
+        return;
+      }
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+      const menu = this.$refs.domainMenuEl;
+      if (!menu) return;
+      const items = Array.from(menu.querySelectorAll('[role="menuitemradio"]:not([disabled]), [role="menuitem"]:not([disabled])'));
+      if (!items.length) return;
+      e.preventDefault();
+      const idx = items.indexOf(document.activeElement);
+      if (e.key === 'Home') items[0].focus();
+      else if (e.key === 'End') items[items.length - 1].focus();
+      else if (e.key === 'ArrowDown') items[(idx + 1 + items.length) % items.length].focus();
+      else if (e.key === 'ArrowUp') items[(idx - 1 + items.length) % items.length].focus();
+    },
+    selectDomainFromMenu(domainId) {
+      this.domainMenuOpen = false;
+      this.webStore.drawerCollapsed = false;
+      if (this.inlineReaderActive) {
+        this.webStore.closeClusterReader();
+      }
+      this.webStore.selectDomain(domainId);
+      this.$nextTick(() => this.$refs.domainTriggerRef?.focus?.());
+    },
+    openPrefsFromDomainMenu() {
+      this.domainMenuOpen = false;
+      this.openPrefs();
+    },
+    highlightParts(text) {
+      return splitHighlightSegments(text, this.searchHighlightTerms);
     },
     domainLabel(d) {
       if (!d) return '';
@@ -586,13 +817,32 @@ export default {
     onSearchInput() {
       if (this.searchTimer) clearTimeout(this.searchTimer);
       this.searchTimer = setTimeout(() => {
-        this.webStore.setSearchQuery(this.searchDraft);
-      }, 240);
+        this.searchTimer = null;
+        this.webStore.setSearchQuery(this.searchDraft, { reveal: true });
+      }, 220);
+    },
+    submitSearchNow() {
+      this.clearSearchDebounce();
+      this.webStore.setSearchQuery(this.searchDraft, { reveal: true });
+    },
+    onSearchEsc() {
+      if (this.searchDraft || this.webStore.searchQuery) {
+        this.clearSearch();
+      } else {
+        this.$refs.searchInputRef?.blur?.();
+      }
     },
     clearSearch() {
       this.searchDraft = '';
       this.clearSearchDebounce();
-      this.webStore.setSearchQuery('');
+      this.webStore.setSearchQuery('', { reveal: false });
+    },
+    searchAcrossAllDomains() {
+      this.webStore.drawerCollapsed = false;
+      if (this.inlineReaderActive) {
+        this.webStore.closeClusterReader();
+      }
+      this.webStore.selectDomain('all');
     },
     handleReaderRestoreFocus({ mode } = {}) {
       this.$nextTick(() => {
@@ -609,8 +859,27 @@ export default {
         }
       });
     },
+    collapseDrawer({ restoreFocus = false } = {}) {
+      this.webStore.drawerCollapsed = true;
+      if (restoreFocus) {
+        this.$nextTick(() => this.$refs.drawerExpandTabRef?.focus?.());
+      }
+    },
+    expandDrawer({ restoreFocus = false } = {}) {
+      this.webStore.drawerCollapsed = false;
+      if (restoreFocus) {
+        this.$nextTick(() => {
+          if (this.$refs.drawerCollapseBtn?.isConnected) {
+            this.$refs.drawerCollapseBtn.focus();
+          } else if (this.$refs.drawerShell?.isConnected) {
+            this.$refs.drawerShell.focus();
+          }
+        });
+      }
+    },
     toggleDrawer() {
-      this.webStore.drawerCollapsed = !this.webStore.drawerCollapsed;
+      if (this.webStore.drawerCollapsed) this.expandDrawer();
+      else this.collapseDrawer();
     },
     openPrefs() {
       this.webStore.prefsModalOpen = true;
@@ -944,6 +1213,9 @@ export default {
         } else if (this.cornerPopoverOpen) {
           // Let CosmosPage close the topmost Signal / Constants popover or Star Atlas before touching drawer sub-state.
           return;
+        } else if (this.domainMenuOpen) {
+          this.closeDomainMenu({ restoreFocus: true });
+          e.preventDefault();
         } else if (this.agentPickerOpen) {
           this.agentPickerOpen = false;
           e.preventDefault();
@@ -954,7 +1226,13 @@ export default {
         return;
       }
 
-      if (this.cornerPopoverOpen || this.webStore.prefsModalOpen || this.webStore.dailyBriefingOpen || this.webStore.lightboxMedia) return;
+      if (
+        this.cornerPopoverOpen
+        || this.domainMenuOpen
+        || this.webStore.prefsModalOpen
+        || this.webStore.dailyBriefingOpen
+        || this.webStore.lightboxMedia
+      ) return;
 
       const items = this.webStore.feedItems || [];
       if (key === 'j' || key === 'J') {
@@ -1012,6 +1290,7 @@ export default {
       class="cosmos-web-scope cw-overlay"
       :class="{
         'is-compact': isCompact,
+        'is-hud-stacked': isHudStacked,
         'is-drawer-collapsed': webStore.drawerCollapsed,
         'is-drawer-open': !webStore.drawerCollapsed,
         'is-resizing': isDraggingResize,
@@ -1021,135 +1300,223 @@ export default {
       role="region"
       :aria-label="$t('cosmos.web.regionLabel')"
     >
-      <!-- Top Floating Atmospheric HUD Bar (Positioned cleanly in left/center starfield) -->
-      <header
-        class="cw-hud-bar"
-        :inert="Boolean(webStore.lightboxMedia)"
-        @pointerdown.stop
-        @wheel.stop
-      >
-        <div class="cw-hud-pills" role="tablist" :aria-label="$t('cosmos.web.filter.domainsLabel')">
-          <button
-            type="button"
-            role="tab"
-            class="cw-pill"
-            :class="{ 'is-active': webStore.activeDomain === 'all' }"
-            :aria-selected="webStore.activeDomain === 'all'"
-            @click="webStore.selectDomain('all')"
-          >
-            <span>{{ $t('cosmos.web.filter.all') }}</span>
-            <span v-if="webStore.stats.totalClusters" class="cw-pill-count">{{ webStore.stats.totalClusters }}</span>
-          </button>
+      <!-- Top Floating Atmospheric HUD Bar (Single-Row aligned with Voyage Bar & Corner Actions) -->
+      <div class="cw-hud-slot" :inert="Boolean(webStore.lightboxMedia)">
+        <header
+          class="cw-hud-bar"
+          @pointerdown.stop
+          @wheel.stop
+        >
+          <!-- Subscription & Focus Dropdown Menu -->
+          <div ref="domainPickerWrap" class="cw-domain-picker" :class="{ 'is-open': domainMenuOpen }">
+            <button
+              ref="domainTriggerRef"
+              type="button"
+              class="cw-domain-trigger"
+              aria-haspopup="menu"
+              :aria-expanded="domainMenuOpen ? 'true' : 'false'"
+              aria-controls="cw-domain-dropdown-menu"
+              :aria-label="$t('cosmos.web.filter.domainsLabel') + ' · ' + activeFilterMeta.label"
+              @click="toggleDomainMenu"
+              @keydown="onDomainTriggerKeydown"
+            >
+              <span v-if="activeFilterMeta.isStar" class="cw-domain-star" aria-hidden="true">★</span>
+              <span v-else class="cw-dot" :class="activeFilterMeta.dotClass" aria-hidden="true"></span>
+              <span class="cw-domain-trigger-label">{{ activeFilterMeta.label }}</span>
+              <span v-if="activeFilterMeta.count > 0" class="cw-pill-count">{{ activeFilterMeta.count }}</span>
+              <svg class="cw-domain-caret" :class="{ 'is-open': domainMenuOpen }" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4.5 6.5 8 10l3.5-3.5" />
+              </svg>
+            </button>
 
-          <button
-            v-for="d in enabledDomains"
-            :key="d.id"
-            type="button"
-            role="tab"
-            class="cw-pill"
-            :class="{ 'is-active': webStore.activeDomain === d.id }"
-            :aria-selected="webStore.activeDomain === d.id"
-            @click="webStore.selectDomain(d.id)"
-          >
-            <span class="cw-dot" :class="'cw-dot-' + (d.colorToken || 'cyan')"></span>
-            <span>{{ domainLabel(d) }}</span>
-            <span v-if="d.unreadCount > 0" class="cw-pill-count">{{ d.unreadCount }}</span>
-          </button>
+            <div
+              v-if="domainMenuOpen"
+              id="cw-domain-dropdown-menu"
+              ref="domainMenuEl"
+              class="cw-domain-menu"
+              role="menu"
+              :aria-label="$t('cosmos.web.filter.domainsLabel')"
+              @pointerdown.stop
+              @wheel.stop
+              @keydown="onDomainMenuKeydown"
+            >
+              <!-- Quick Views (All / Unread / Watch Hits / Saved) -->
+              <div class="cw-domain-quick-grid" role="group" :aria-label="$t('cosmos.web.filter.domainsLabel')">
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  class="cw-domain-quick-item"
+                  :class="{ 'is-active': webStore.activeDomain === 'all' }"
+                  :aria-checked="webStore.activeDomain === 'all' ? 'true' : 'false'"
+                  @click="selectDomainFromMenu('all')"
+                >
+                  <span class="cw-dot cw-dot-cyan" aria-hidden="true"></span>
+                  <span class="cw-domain-item-name">{{ $t('cosmos.web.filter.all') }}</span>
+                  <span v-if="webStore.stats.totalClusters" class="cw-pill-count">{{ webStore.stats.totalClusters }}</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  class="cw-domain-quick-item"
+                  :class="{ 'is-active': webStore.activeDomain === 'unread' }"
+                  :aria-checked="webStore.activeDomain === 'unread' ? 'true' : 'false'"
+                  @click="selectDomainFromMenu('unread')"
+                >
+                  <span class="cw-dot cw-dot-teal" aria-hidden="true"></span>
+                  <span class="cw-domain-item-name">{{ $t('cosmos.web.filter.unread') }}</span>
+                  <span v-if="webStore.stats.unreadCount > 0" class="cw-pill-count">{{ webStore.stats.unreadCount }}</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  class="cw-domain-quick-item"
+                  :class="{ 'is-active': webStore.activeDomain === 'watch' }"
+                  :aria-checked="webStore.activeDomain === 'watch' ? 'true' : 'false'"
+                  @click="selectDomainFromMenu('watch')"
+                >
+                  <span class="cw-dot cw-dot-gold" aria-hidden="true"></span>
+                  <span class="cw-domain-item-name">{{ $t('cosmos.web.filter.watch') }}</span>
+                  <span v-if="webStore.stats.watchHitCount > 0" class="cw-pill-count">{{ webStore.stats.watchHitCount }}</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  class="cw-domain-quick-item"
+                  :class="{ 'is-active': webStore.activeDomain === 'bookmarked' }"
+                  :aria-checked="webStore.activeDomain === 'bookmarked' ? 'true' : 'false'"
+                  @click="selectDomainFromMenu('bookmarked')"
+                >
+                  <span class="cw-domain-star" aria-hidden="true">★</span>
+                  <span class="cw-domain-item-name">{{ $t('cosmos.web.filter.bookmarked') }}</span>
+                  <span v-if="webStore.stats.bookmarkedCount > 0" class="cw-pill-count">{{ webStore.stats.bookmarkedCount }}</span>
+                </button>
+              </div>
+
+              <div class="cw-domain-menu-head">
+                <span>{{ $t('cosmos.web.filter.subscribedHeading') }}</span>
+                <span class="cw-domain-menu-total">{{ enabledDomains.length }}</span>
+              </div>
+
+              <div class="cw-domain-menu-list">
+                <button
+                  v-for="d in enabledDomains"
+                  :key="d.id"
+                  type="button"
+                  role="menuitemradio"
+                  class="cw-domain-menu-item"
+                  :class="{ 'is-active': webStore.activeDomain === d.id }"
+                  :aria-checked="webStore.activeDomain === d.id ? 'true' : 'false'"
+                  @click="selectDomainFromMenu(d.id)"
+                >
+                  <span class="cw-dot" :class="'cw-dot-' + (d.colorToken || 'cyan')" aria-hidden="true"></span>
+                  <span class="cw-domain-item-name">{{ domainLabel(d) }}</span>
+                  <span v-if="d.isCustom" class="cw-domain-custom-tag">{{ $t('cosmos.web.filter.customBadge') }}</span>
+                  <span v-if="d.unreadCount > 0" class="cw-pill-count">{{ d.unreadCount }}</span>
+                  <span v-if="webStore.activeDomain === d.id" class="cw-domain-check" aria-hidden="true">✓</span>
+                </button>
+
+                <button
+                  v-if="!enabledDomains.length"
+                  type="button"
+                  role="menuitem"
+                  class="cw-domain-menu-empty"
+                  @click="openPrefsFromDomainMenu"
+                >{{ $t('cosmos.web.filter.noDomainsHint') }}</button>
+              </div>
+
+              <div class="cw-domain-menu-foot">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="cw-domain-manage-btn"
+                  @click="openPrefsFromDomainMenu"
+                >
+                  <svg class="cw-btn-svg" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
+                    <circle cx="5.5" cy="4.5" r="1.4" />
+                    <circle cx="10.5" cy="8" r="1.4" />
+                    <circle cx="6.5" cy="11.5" r="1.4" />
+                  </svg>
+                  <span>{{ $t('cosmos.web.filter.manageDomains') }}</span>
+                </button>
+              </div>
+            </div>
+          </div>
 
           <span class="cw-hud-divider" aria-hidden="true"></span>
 
-          <button
-            type="button"
-            role="tab"
-            class="cw-pill"
-            :class="{ 'is-active': webStore.activeDomain === 'watch' }"
-            :aria-selected="webStore.activeDomain === 'watch'"
-            @click="webStore.selectDomain('watch')"
-          >
-            <span class="cw-dot cw-dot-gold"></span>
-            <span>{{ $t('cosmos.web.filter.watch') }}</span>
-            <span v-if="webStore.stats.watchHitCount > 0" class="cw-pill-count">{{ webStore.stats.watchHitCount }}</span>
-          </button>
+          <div class="cw-hud-controls">
+            <div class="cw-search-box" :class="{ 'is-active': Boolean(activeSearchQuery), 'is-loading': webStore.feedLoading && Boolean(activeSearchQuery) }">
+              <svg class="cw-search-icon" viewBox="0 0 16 16" aria-hidden="true">
+                <circle cx="7" cy="7" r="4.6" />
+                <path d="M10.5 10.5 13.8 13.8" />
+              </svg>
+              <input
+                ref="searchInputRef"
+                v-model="searchDraft"
+                type="search"
+                class="cw-search-input"
+                :placeholder="$t('cosmos.web.search.placeholderShort')"
+                :aria-label="$t('cosmos.web.search.placeholder')"
+                @input="onSearchInput"
+                @keydown.enter.prevent="submitSearchNow"
+                @keydown.esc.stop="onSearchEsc"
+              />
+              <span v-if="webStore.feedLoading && activeSearchQuery" class="cw-spinner cw-spinner-xs cw-search-spinner" aria-hidden="true"></span>
+              <button
+                v-else-if="searchDraft || activeSearchQuery"
+                type="button"
+                class="cw-search-clear"
+                :aria-label="$t('cosmos.web.action.clear')"
+                @click="clearSearch"
+              >×</button>
+            </div>
 
-          <button
-            type="button"
-            role="tab"
-            class="cw-pill"
-            :class="{ 'is-active': webStore.activeDomain === 'bookmarked' }"
-            :aria-selected="webStore.activeDomain === 'bookmarked'"
-            @click="webStore.selectDomain('bookmarked')"
-          >
-            <span>{{ $t('cosmos.web.filter.bookmarked') }}</span>
-            <span v-if="webStore.stats.bookmarkedCount > 0" class="cw-pill-count">{{ webStore.stats.bookmarkedCount }}</span>
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            class="cw-pill"
-            :class="{ 'is-active': webStore.activeDomain === 'unread' }"
-            :aria-selected="webStore.activeDomain === 'unread'"
-            @click="webStore.selectDomain('unread')"
-          >
-            <span>{{ $t('cosmos.web.filter.unread') }}</span>
-            <span v-if="webStore.stats.unreadCount > 0" class="cw-pill-count">{{ webStore.stats.unreadCount }}</span>
-          </button>
-        </div>
-
-        <div class="cw-hud-controls">
-          <div class="cw-search-box">
-            <input
-              ref="searchInputRef"
-              v-model="searchDraft"
-              type="search"
-              class="cw-search-input"
-              :placeholder="$t('cosmos.web.search.placeholder')"
-              :aria-label="$t('cosmos.web.search.placeholder')"
-              @input="onSearchInput"
-              @keydown.esc.stop="clearSearch"
-            />
             <button
-              v-if="searchDraft"
+              ref="dailyBriefingBtn"
               type="button"
-              class="cw-search-clear"
-              :aria-label="$t('cosmos.web.action.clear')"
-              @click="clearSearch"
-            >×</button>
+              class="cw-hud-btn cw-hud-btn-accent"
+              :title="$t('cosmos.web.hud.dailyBriefing')"
+              @click="openDailyBriefing"
+            >
+              <span class="cw-hud-btn-glyph" aria-hidden="true">✦</span>
+              <span class="cw-hud-btn-text">{{ $t('cosmos.web.hud.dailyBriefing') }}</span>
+            </button>
+
+            <button
+              type="button"
+              class="cw-hud-btn"
+              :class="{ 'is-spinning': webStore.refreshing }"
+              :disabled="webStore.refreshing"
+              :title="$t('cosmos.web.hud.refresh')"
+              :aria-label="$t('cosmos.web.hud.refresh')"
+              @click="triggerRefresh"
+            >
+              <span class="cw-refresh-glyph" aria-hidden="true">↻</span>
+              <span class="cw-hud-btn-label">{{ $t('cosmos.web.hud.refresh') }}</span>
+            </button>
+
+            <button
+              type="button"
+              class="cw-hud-btn"
+              :title="$t('cosmos.web.hud.customize')"
+              :aria-label="$t('cosmos.web.hud.customize')"
+              @click="openPrefs"
+            >
+              <svg class="cw-btn-svg" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
+                <circle cx="5.5" cy="4.5" r="1.4" />
+                <circle cx="10.5" cy="8" r="1.4" />
+                <circle cx="6.5" cy="11.5" r="1.4" />
+              </svg>
+              <span class="cw-hud-btn-label">{{ $t('cosmos.web.hud.customize') }}</span>
+            </button>
           </div>
-
-          <button
-            ref="dailyBriefingBtn"
-            type="button"
-            class="cw-hud-btn cw-hud-btn-accent"
-            @click="openDailyBriefing"
-          >{{ $t('cosmos.web.hud.dailyBriefing') }}</button>
-
-          <button
-            type="button"
-            class="cw-hud-btn"
-            :class="{ 'is-spinning': webStore.refreshing }"
-            :disabled="webStore.refreshing"
-            :title="$t('cosmos.web.hud.refresh')"
-            @click="triggerRefresh"
-          >
-            <span class="cw-refresh-glyph" aria-hidden="true">↻</span>
-            <span class="cw-hud-btn-label">{{ $t('cosmos.web.hud.refresh') }}</span>
-          </button>
-
-          <button
-            type="button"
-            class="cw-hud-btn"
-            @click="openPrefs"
-          >{{ $t('cosmos.web.hud.customize') }}</button>
-
-          <button
-            type="button"
-            class="cw-hud-btn"
-            :aria-pressed="!webStore.drawerCollapsed"
-            @click="toggleDrawer"
-          >{{ webStore.drawerCollapsed ? $t('cosmos.web.hud.expandDrawer') : $t('cosmos.web.hud.collapseDrawer') }}</button>
-        </div>
-      </header>
+        </header>
+      </div>
 
       <!-- Offline / Stale Banner -->
       <div v-if="isOffline" class="cw-status-banner" role="status" aria-live="polite" @pointerdown.stop>
@@ -1262,19 +1629,40 @@ export default {
         >{{ $t('cosmos.web.zoom.reset') }}</button>
       </div>
 
-      <!-- Feathered Full-Height Right Intelligence Drawer (Solar-System Aesthetic) -->
-      <aside
-        v-if="!webStore.drawerCollapsed"
-        ref="drawerShell"
-        class="cw-drawer"
-        :class="{ 'is-resizing': isDraggingResize }"
+      <!-- Right-Edge Re-Expand Tab when Drawer is Retracted -->
+      <button
+        v-if="webStore.drawerCollapsed"
+        ref="drawerExpandTabRef"
+        type="button"
+        class="cw-drawer-expand-tab"
         :inert="Boolean(webStore.lightboxMedia)"
-        role="complementary"
-        tabindex="-1"
-        :aria-label="$t('cosmos.web.drawer.label')"
+        :title="$t('cosmos.web.hud.expandDrawer')"
+        :aria-label="$t('cosmos.web.hud.expandDrawer')"
         @pointerdown.stop
         @wheel.stop
+        @click="expandDrawer({ restoreFocus: true })"
       >
+        <svg class="cw-expand-chevron" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M10.5 3.5 6 8l4.5 4.5" />
+        </svg>
+        <span class="cw-expand-label">{{ $t('cosmos.web.hud.panelShort') }}</span>
+        <span v-if="webStore.stats.unreadCount > 0" class="cw-expand-badge">{{ webStore.stats.unreadCount > 999 ? '999+' : webStore.stats.unreadCount }}</span>
+      </button>
+
+      <!-- Feathered Full-Height Right Intelligence Drawer (Solar-System Aesthetic) -->
+      <transition name="cw-drawer-slide">
+        <aside
+          v-if="!webStore.drawerCollapsed"
+          ref="drawerShell"
+          class="cw-drawer"
+          :class="{ 'is-resizing': isDraggingResize }"
+          :inert="Boolean(webStore.lightboxMedia)"
+          role="complementary"
+          tabindex="-1"
+          :aria-label="$t('cosmos.web.drawer.label')"
+          @pointerdown.stop
+          @wheel.stop
+        >
         <!-- Left-Edge Optical Filament Drag Resize Handle -->
         <div
           v-if="!isCompact"
@@ -1321,6 +1709,18 @@ export default {
                 :aria-label="$t('cosmos.web.action.bookmark')"
                 @click="activeCluster && webStore.toggleBookmark(activeCluster.id)"
               >{{ isActiveClusterBookmarked ? '★' : '☆' }}</button>
+              <button
+                ref="drawerCollapseBtn"
+                type="button"
+                class="cw-icon-btn cw-drawer-collapse-btn"
+                :title="$t('cosmos.web.hud.collapseDrawer')"
+                :aria-label="$t('cosmos.web.hud.collapseDrawer')"
+                @click="collapseDrawer({ restoreFocus: true })"
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M5.5 3.5 10 8l-4.5 4.5M12.5 3.5v9" />
+                </svg>
+              </button>
             </div>
           </div>
 
@@ -1741,14 +2141,49 @@ export default {
                 :title="$t('cosmos.web.action.markAllRead')"
                 @click="webStore.markAllRead()"
               >{{ $t('cosmos.web.action.markAllRead') }}</button>
+              <button
+                ref="drawerCollapseBtn"
+                type="button"
+                class="cw-icon-btn cw-drawer-collapse-btn"
+                :title="$t('cosmos.web.hud.collapseDrawer')"
+                :aria-label="$t('cosmos.web.hud.collapseDrawer')"
+                @click="collapseDrawer({ restoreFocus: true })"
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M5.5 3.5 10 8l-4.5 4.5M12.5 3.5v9" />
+                </svg>
+              </button>
             </div>
           </div>
 
-          <div class="cw-drawer-scroll cw-feed-list" role="list">
+          <!-- Active Search Context Strip -->
+          <div v-if="activeSearchQuery" class="cw-search-context" role="status" aria-live="polite">
+            <span class="cw-search-context-text">
+              <span v-if="webStore.feedLoading" class="cw-spinner cw-spinner-xs" aria-hidden="true"></span>
+              {{ webStore.feedLoading
+                ? $t('cosmos.web.search.searching', { query: activeSearchQuery })
+                : $t('cosmos.web.search.resultsSummary', { query: activeSearchQuery, count: webStore.feedTotal }) }}
+            </span>
+            <div class="cw-search-context-actions">
+              <button
+                v-if="webStore.activeDomain !== 'all'"
+                type="button"
+                class="cw-text-btn cw-search-scope-btn"
+                @click="searchAcrossAllDomains"
+              >{{ $t('cosmos.web.search.searchAllDomains') }}</button>
+              <button
+                type="button"
+                class="cw-text-btn"
+                @click="clearSearch"
+              >{{ $t('cosmos.web.action.clear') }}</button>
+            </div>
+          </div>
+
+          <div ref="feedScrollRef" class="cw-drawer-scroll cw-feed-list" role="list">
             <!-- Loading skeleton -->
             <div v-if="(webStore.loading || webStore.feedLoading) && !webStore.feedItems.length" class="cw-state-box">
               <div class="cw-spinner" aria-hidden="true"></div>
-              <p>{{ $t('cosmos.web.feed.loading') }}</p>
+              <p>{{ activeSearchQuery ? $t('cosmos.web.search.searching', { query: activeSearchQuery }) : $t('cosmos.web.feed.loading') }}</p>
             </div>
 
             <!-- Error state -->
@@ -1761,15 +2196,21 @@ export default {
 
             <!-- Empty state -->
             <div v-else-if="!webStore.feedItems.length" class="cw-state-box">
-              <p>{{ $t('cosmos.web.feed.empty') }}</p>
+              <p>{{ activeSearchQuery ? $t('cosmos.web.search.empty', { query: activeSearchQuery }) : $t('cosmos.web.feed.empty') }}</p>
               <div class="cw-state-actions">
+                <button
+                  v-if="activeSearchQuery && webStore.activeDomain !== 'all'"
+                  type="button"
+                  class="cw-btn cw-btn-primary"
+                  @click="searchAcrossAllDomains"
+                >{{ $t('cosmos.web.search.searchAllDomains') }}</button>
                 <button
                   v-if="webStore.searchQuery || webStore.activeDomain !== 'all'"
                   type="button"
                   class="cw-btn cw-btn-subtle"
                   @click="clearSearch(); webStore.selectDomain('all')"
                 >{{ $t('cosmos.web.feed.resetFilter') }}</button>
-                <button type="button" class="cw-btn cw-btn-primary" @click="triggerRefresh">
+                <button v-if="!activeSearchQuery" type="button" class="cw-btn cw-btn-primary" @click="triggerRefresh">
                   {{ $t('cosmos.web.hud.refresh') }}
                 </button>
               </div>
@@ -1802,9 +2243,25 @@ export default {
                   <span class="cw-card-time">{{ formatTime(item.publishedAt) }}</span>
                 </div>
 
-                <h3 class="cw-card-headline">{{ item.headline || item.title }}</h3>
+                <h3 class="cw-card-headline">
+                  <template v-if="searchHighlightTerms.length">
+                    <template v-for="(seg, sIdx) in highlightParts(item.headline || item.title)" :key="sIdx">
+                      <mark v-if="seg.hit" class="cw-search-hl">{{ seg.text }}</mark>
+                      <template v-else>{{ seg.text }}</template>
+                    </template>
+                  </template>
+                  <template v-else>{{ item.headline || item.title }}</template>
+                </h3>
 
-                <p v-if="item.summaryExcerpt || item.excerpt" class="cw-card-excerpt">{{ item.summaryExcerpt || item.excerpt }}</p>
+                <p v-if="item.summaryExcerpt || item.excerpt" class="cw-card-excerpt">
+                  <template v-if="searchHighlightTerms.length">
+                    <template v-for="(seg, sIdx) in highlightParts(item.summaryExcerpt || item.excerpt)" :key="sIdx">
+                      <mark v-if="seg.hit" class="cw-search-hl">{{ seg.text }}</mark>
+                      <template v-else>{{ seg.text }}</template>
+                    </template>
+                  </template>
+                  <template v-else>{{ item.summaryExcerpt || item.excerpt }}</template>
+                </p>
 
                 <div class="cw-card-bottom">
                   <div class="cw-card-meta">
@@ -1848,7 +2305,8 @@ export default {
             </template>
           </div>
         </template>
-      </aside>
+        </aside>
+      </transition>
 
       <!-- Full-Screen Centered Magazine Reader & Daily Briefing Modal -->
       <CosmosWebReaderModal

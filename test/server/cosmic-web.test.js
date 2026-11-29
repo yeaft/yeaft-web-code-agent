@@ -3200,4 +3200,50 @@ describe('2.0 graph and AI contracts', () => {
       vi.useRealTimers();
     }
   });
+
+  it('supports multi-term AND search, quoted phrases, source/domain/excerpt matching, relevance ranking, and graph search filtering', async () => {
+    const svc = makeService();
+    await svc.savePreferences('alice', { enabledDomains: ['ai', 'finance', 'tech'] });
+
+    const seedCluster = (id, domainId, sourceName, headline, summaryExcerpt, publishedAt, hasHotMetric = false) => {
+      const srcId = `src-${id}`;
+      db.upsertSource({ id: srcId, ownerUserId: null, domainId, name: sourceName, url: `https://example.com/${srcId}`, kind: 'rss' });
+      db.upsertCluster({ id, headline, summaryExcerpt, keywords: extractTokens(headline), publishedAt });
+      db.insertItem({
+        id: `it-${id}`,
+        ownerUserId: null,
+        clusterId: id,
+        domainId,
+        sourceId: srcId,
+        url: `https://example.com/${id}`,
+        title: headline,
+        summaryExcerpt,
+        publishedAt,
+        hasHotMetric,
+      });
+    };
+
+    // High-heat excerpt-only match (should rank BELOW direct headline match in heat sort)
+    seedCluster('c-excerpt', 'finance', 'Reuters', 'Quarterly datacenter buildout guidance raised', 'Analysts mention NVIDIA Blackwell chip demand across hyperscalers', NOW - 10 * 60_000, true);
+    // Direct headline multi-term match (older, lower heat, should rank FIRST in heat sort)
+    seedCluster('c-headline', 'ai', 'Hacker News', 'NVIDIA announces next-gen Blackwell inference chip', 'Detailed architecture benchmarks', NOW - 3 * HOUR, false);
+    // Chinese multi-word + source match
+    seedCluster('c-zh', 'tech', '36氪快讯', '开源代码模型发布性能大幅跃升', '支持本地部署与端侧加速', NOW - 30 * 60_000, false);
+
+    // 1. Multi-term AND query matches non-contiguous tokens across Chinese/English
+    expect(svc.feed('alice', { q: 'NVIDIA chip' }).clusters.map((c) => c.id)).toEqual(['c-headline', 'c-excerpt']);
+    // 2. Latest sort keeps chronological order even during search
+    expect(svc.feed('alice', { q: 'NVIDIA chip', sort: 'latest' }).clusters.map((c) => c.id)).toEqual(['c-excerpt', 'c-headline']);
+    // 3. Exact quoted phrase distinguishes contiguous match from non-contiguous terms
+    expect(svc.feed('alice', { q: '"inference chip"' }).clusters.map((c) => c.id)).toEqual(['c-headline']);
+    expect(svc.feed('alice', { q: '"NVIDIA chip"' }).total).toBe(0);
+    // 4. Source name & domain label search work seamlessly
+    expect(svc.feed('alice', { q: '36氪' }).clusters.map((c) => c.id)).toEqual(['c-zh']);
+    expect(svc.feed('alice', { q: 'Hacker News Blackwell' }).clusters.map((c) => c.id)).toEqual(['c-headline']);
+    expect(svc.feed('alice', { q: '财经与市场 Blackwell' }).clusters.map((c) => c.id)).toEqual(['c-excerpt']);
+    // 5. /graph?q=... filters cluster nodes to search matches while keeping enabled domain hubs intact
+    const filteredGraph = svc.graph('alice', { q: '开源 端侧' });
+    expect(filteredGraph.hubs.map((h) => h.domainId)).toEqual(['ai', 'tech', 'finance']);
+    expect(filteredGraph.nodes.map((n) => n.clusterId)).toEqual(['c-zh']);
+  });
 });
