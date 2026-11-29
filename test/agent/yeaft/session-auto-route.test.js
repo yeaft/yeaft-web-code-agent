@@ -157,6 +157,9 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     ctx.messageBufferBytes = 0;
 
     const runningGate = new Promise(resolve => { holdRunningTurn = resolve; });
+    let releaseQuickClassification;
+    const quickClassificationGate = new Promise(resolve => { releaseQuickClassification = resolve; });
+    let classifyingQuickSend = false;
     const decisionCalls = [];
     const adapterInputs = [];
 
@@ -180,6 +183,10 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
         if (Array.isArray(userPayload.candidates)) {
           const runningCand = userPayload.candidates.find(c => c.status === 'running' || c.status === 'waiting_input');
           if (runningCand && userPayload.newQuery.includes('choose port 8080')) {
+            if (userPayload.newQuery === 'choose port 8080 with override') {
+              classifyingQuickSend = true;
+              await quickClassificationGate;
+            }
             const secondPrompt = runningCand.pendingQuestions?.find(q => q.question.includes('Which port'));
             return {
               text: JSON.stringify({
@@ -411,10 +418,23 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
       providers: [{ name: 'proxy', protocol: 'openai-responses', baseUrl: 'https://proxy.invalid/v1', apiKey: 'fixture', models: ['main-model'] }],
       primaryModel: 'proxy/main-model',
     }));
-    await bridge.handleYeaftAutoRouteSend({
-      id: 'msg_explicit_override', requestId: 'req_explicit_override', text: 'choose port 8080',
+    const quickSend = bridge.handleYeaftAutoRouteSend({
+      id: 'msg_explicit_override', requestId: 'req_explicit_override', text: 'choose port 8080 with override',
       quickSend: { model: 'proxy/main-model' }, _allowedSessionIds: [runningSession.id], _shareOwnerId: 'user-1',
+      _requestClientId: 'composer-tab',
     });
+    try {
+      await until(() => classifyingQuickSend);
+      const snapshots = () => allSent().filter(frame => frame.event?.type === 'vp_status_snapshot');
+      const count = snapshots().length;
+      await bridge.handleYeaftLoadHistory({ sessionId: runningSession.id, limit: 0,
+        requestId: 'other-tab-history', _requestClientId: 'other-tab' });
+      await until(() => snapshots().length > count);
+      expect(snapshots().slice(count)).toEqual([expect.objectContaining({
+        requestId: 'other-tab-history', _requestClientId: 'other-tab',
+      })]);
+      expect(allSent().some(f => f.requestId === 'req_explicit_override')).toBe(false);
+    } finally { releaseQuickClassification(); await quickSend; }
     expect(allSent().find(f => f.type === 'yeaft_session_routed' && f.requestId === 'req_explicit_override')).toMatchObject({
       ok: true, delivery: 'queued', sessionId: runningSession.id,
     });

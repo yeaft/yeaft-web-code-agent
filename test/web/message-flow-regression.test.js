@@ -624,3 +624,68 @@ describe('message flow regressions', () => {
   });
 
 });
+
+describe('Cosmos send lifecycle', () => {
+  function setup() {
+    storeFactories.clear();
+    runtimeSessionsStore.sessionList = [{ id: 'target', agentId: 'agent-a' }];
+    runtimeSessionsStore.setActive('target', 'agent-a');
+    const store = useChatStore();
+    const envelope = { type: 'yeaft_output', agentId: 'agent-a', sessionId: 'target', conversationId: 'native' };
+    Object.assign(store, {
+      currentView: 'yeaft', currentAgent: 'agent-a', yeaftAgentId: 'agent-a', yeaftActiveSessionFilter: 'target',
+      yeaftConversationId: 'native', yeaftConversationIdsByAgent: { 'agent-a': 'native' },
+      yeaftSessionAgentById: { target: 'agent-a' }, activeConversations: ['native'],
+      connectionState: 'connected', chatHistoryConnectionGeneration: 1,
+      agents: [{ id: 'agent-a', online: true }], sendWsMessage: vi.fn(() => true),
+    });
+    return { store, envelope, send() {
+      expect(store.sendYeaftSessionMessage({ groupId: 'target', text: 'quick send', cosmosDelivery: true,
+        quickSend: { model: 'provider/removed-model' } })).toBe(true);
+      return store.sendWsMessage.mock.lastCall[0].id;
+    } };
+  }
+
+  it.each([false, true])('settles an Agent-rejected direct send without ending a sibling turn (sibling=%s)', sibling => {
+    vi.useFakeTimers();
+    try {
+      const { store, envelope, send } = setup();
+      if (sibling) {
+        store.handleMessage({ ...envelope, event: { type: 'vp_turn_start', sessionId: 'target', vpId: 'omni', turnId: 'execution-a', userTurnId: 'root-a' } });
+        store.handleMessage({ ...envelope, vpId: 'omni', turnId: 'execution-a', userTurnId: 'root-a',
+          data: { type: 'assistant', message: { content: 'still going' } } });
+      }
+      const id = send();
+      const error = { ...envelope, vpId: 'omni', data: { type: 'error', code: 'invalid_quick_send',
+        message: 'Selected model is no longer available', clientMessageId: id } };
+      store.handleMessage(error);
+      store.handleMessage(error); // Duplicate delivery is harmless.
+      store.handleMessage({ ...envelope, vpId: 'omni', data: { type: 'result', is_error: true, result_text: '' } }); // Old Agent.
+      const rows = store.messagesMap.native;
+      expect(rows.find(row => row.clientMessageId === id)).toMatchObject({ status: 'error', error: error.data.message });
+      expect(rows.filter(row => row.type === 'error')).toHaveLength(1);
+      expect(store.isYeaftSessionProcessing('target', 'agent-a')).toBe(sibling);
+      expect(store.yeaftSessionReplyPreviewByKey['yeaft:agent-a:target'].roots[id].hasLiveExecution).toBe(false);
+      if (sibling) {
+        expect(rows.find(row => row.turnId === 'execution-a')).toMatchObject({ isStreaming: true, status: 'pending' });
+        expect(Object.values(store.activeVpTurns).some(turn => turn.turnId === 'execution-a')).toBe(true);
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a quick send awaiting classification across an idle VP snapshot, but settles it on reconnect', () => {
+    vi.useFakeTimers();
+    try {
+      const { store, envelope, send } = setup();
+      const id = send();
+      const { sessionId: _sessionId, ...agentEnvelope } = envelope;
+      const snapshot = { ...agentEnvelope, requestId: 'history-request', event: { type: 'vp_status_snapshot', statuses: [] } };
+      store.handleMessage(snapshot);
+      expect(store.yeaftSessionReplyPreviewByKey['yeaft:agent-a:target'].roots[id].hasLiveExecution).toBe(true);
+      expect(store.isYeaftSessionProcessing('target', 'agent-a')).toBe(true);
+      store.chatHistoryConnectionGeneration++;
+      store.handleMessage(snapshot);
+      expect(store.isYeaftSessionProcessing('target', 'agent-a')).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+});

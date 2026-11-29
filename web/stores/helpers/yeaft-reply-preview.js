@@ -654,7 +654,8 @@ export function recordYeaftSessionReplyPreview(store, {
           hasAction = true;
         }
       } else if (Object.keys(root.executions).length === 0) {
-        root.executions[PENDING_EXEC_KEY] = { turnId: null, state: 'running', text: '', at: 0, seq: nextSeq() };
+        root.executions[PENDING_EXEC_KEY] = { turnId: null, state: 'running', text: '', at: 0, seq: nextSeq(),
+          connectionGeneration: Number(store.chatHistoryConnectionGeneration || 0) };
         hasAction = true;
       }
       roots[targetRootId] = summarizeRoot(root);
@@ -720,8 +721,9 @@ export function recordYeaftSessionReplyPreview(store, {
         roots[ownerRootId] = summarizeRoot(root);
         hasAction = true;
       }
-    } else if (normRootId && roots[normRootId]) {
+    } else if (normRootId) {
       const root = roots[normRootId];
+      if (!root) return false;
       let touched = false;
       for (const ex of Object.values(root.executions || {})) {
         if (ex && (ex.state === 'running' || ex.state === 'snapshot_settled' || (ex.state === 'completed' && ex.explicitTerminal !== true))) {
@@ -965,8 +967,13 @@ export function reconcileYeaftReplyPreviewsFromStatuses(store, {
     let entryMutated = false;
     for (const [rid, root] of Object.entries(roots)) {
       let rootTouched = false;
-      for (const ex of Object.values(root.executions || {})) {
+      for (const [execKey, ex] of Object.entries(root.executions || {})) {
         if (!ex || ex.state !== 'running') continue;
+        // The broker only knows executions, not sends awaiting classification.
+        // Keep current-connection sends until a route/turn or explicit rejection;
+        // on reconnect an idle snapshot may retire a stale, unconfirmed send.
+        if (execKey === PENDING_EXEC_KEY
+            && ex.connectionGeneration === Number(store.chatHistoryConnectionGeneration || 0)) continue;
         const stillLive = ex.turnId
           ? Boolean(hasLegacyRunning || liveTurnIds?.has(ex.turnId))
           : hasAnyRunningInSession;

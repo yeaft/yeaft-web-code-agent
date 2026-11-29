@@ -5374,6 +5374,18 @@ export const useChatStore = defineStore('chat', {
       // an older Server. Never retain their prompt/response as ordinary turns.
       if (['turn_open', 'loop', 'turn_close'].includes(msg.event?.type)
           && typeof msg.event.turnId === 'string' && msg.event.turnId.startsWith('dream-')) return;
+      const sendError = msg.data;
+      if (sendError?.type === 'error' && !msg.turnId && sendError.clientMessageId
+          && msg.agentId && (msg.sessionId || msg.groupId)) {
+        handlerHelpers.handleYeaftSessionSendError(this, {
+          ...sendError, agentId: msg.agentId, sessionId: msg.sessionId || msg.groupId,
+        });
+        return;
+      }
+      // Older Agents followed a pre-execution rejection with an empty, unowned
+      // error result. It cannot finish a native sibling's active stream.
+      if (sendError?.type === 'result' && sendError.is_error && !sendError.result_text
+          && !msg.turnId && (msg.sessionId || msg.groupId)) return;
       const envelopeAgentId = msg.agentId || this.yeaftAgentId || this.currentAgent || null;
       const envelopeConversationId = msg.conversationId || msg.event?.conversationId || null;
       const retiredEnvelopeConversation = isRetiredYeaftConversation(

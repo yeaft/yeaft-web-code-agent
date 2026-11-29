@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { CONFIG } from '../../server/config.js';
-import { agents } from '../../server/context.js';
+import { agents, webClients } from '../../server/context.js';
+import { handleAgentOutput } from '../../server/handlers/agent-output.js';
 import { sessionUiMetadataDb, yeaftProjectDb, yeaftSessionDb } from '../../server/database.js';
 import { handleClientConversation } from '../../server/handlers/client-conversation.js';
 import { createMockAgent, createMockWebClient } from '../helpers/mockWs.js';
@@ -58,4 +59,41 @@ it('stamps only same-owner native source IDs for Cosmos delivery, independently 
   const oldAgent = await send();
   expect(oldAgent._shareOwnerId).toBe('alice');
   expect(oldAgent).not.toHaveProperty('_knowledgeSessionIds');
+});
+
+it('routes request-scoped snapshots and Agent send rejections only to the requesting tab', async () => {
+  CONFIG.skipAuth = false;
+  const sender = createMockWebClient({ userId: 'alice', encryptOutbound: false });
+  const other = createMockWebClient({ userId: 'alice', encryptOutbound: false });
+  const agent = createMockAgent({ ownerId: 'alice', encryptOutbound: false });
+  agents.set(agentId, agent);
+  webClients.set('sender-tab', sender);
+  webClients.set('history-tab', other);
+  vi.spyOn(yeaftProjectDb, 'contextForSession').mockReturnValue(null);
+  try {
+    await handleClientConversation('sender-tab', sender, { type: 'yeaft_session_send',
+      id: 'rejected-send', agentId, sessionId: 'target', text: 'quick', quickSend: { model: 'removed' },
+      cosmosDelivery: true, _requestClientId: 'history-tab',
+    }, async () => true);
+    const rejectedSend = agent.ws.getLastMessage();
+    expect(rejectedSend._requestClientId).toBe('sender-tab');
+    await handleClientConversation('history-tab', other, { type: 'yeaft_load_history',
+      agentId, sessionId: 'target', limit: 0, requestId: 'history-request',
+    }, async () => true);
+    const history = agent.ws.getLastMessage();
+    await handleAgentOutput(agentId, agent, { type: 'yeaft_output', requestId: history.requestId,
+      _requestClientId: history._requestClientId, event: { type: 'vp_status_snapshot', statuses: [] } });
+    await handleAgentOutput(agentId, agent, { type: 'yeaft_output', sessionId: 'target',
+      _requestClientId: rejectedSend._requestClientId, data: { type: 'error', clientMessageId: 'rejected-send',
+        code: 'invalid_quick_send', message: 'Model is unavailable' } });
+    expect(sender.ws.getSentMessages()).toEqual([expect.objectContaining({
+      agentId, sessionId: 'target', data: expect.objectContaining({ clientMessageId: 'rejected-send' }),
+    })]);
+    expect(other.ws.getSentMessages()).toEqual([expect.objectContaining({
+      agentId, requestId: 'history-request', event: { type: 'vp_status_snapshot', statuses: [] },
+    })]);
+  } finally {
+    webClients.delete('sender-tab');
+    webClients.delete('history-tab');
+  }
 });

@@ -17,7 +17,7 @@ import { stopProcessingWatchdog, startLegacyWatchdog } from './watchdog.js';
 import { clearSessionLoading } from './session.js';
 import { syncConnectionNotice } from './websocket.js';
 import { applyDebugRawRequestDelta } from '../../components/yeaft-debug-helpers.js';
-import { parseYeaftSessionIdentity, readLastViewedYeaftSession } from './yeaft-session-identity.js';
+import { readLastViewedYeaftSession } from './yeaft-session-identity.js';
 import { legacySidebarCatalogReady } from './sidebar-session-catalog.js';
 import { handleAgentList, handleAgentSelected } from './handlers/agentHandler.js';
 import {
@@ -105,7 +105,7 @@ function acceptDebugHistoryChunk(store, msg) {
   }
 }
 
-function handleYeaftSessionSendError(store, msg) {
+export function handleYeaftSessionSendError(store, msg) {
   // Session errors must never fall back to the currently visible CLI/Agent.
   const conversationId = msg.agentId && msg.sessionId
     ? store.yeaftConversationIdsByAgent?.[msg.agentId]
@@ -159,18 +159,6 @@ function handleYeaftSessionSendError(store, msg) {
   if (hasOtherPendingSend || hasNewerSend) return;
   // Retain a running VP's state if a second send was rejected mid-turn.
   store.clearYeaftSessionProcessingIfIdle(msg.sessionId, { agentId: msg.agentId });
-  // One Agent bridge holds multiple Sessions. Only stop its watchdog when all
-  // its Session processing flags have drained; unscoped legacy flags are kept.
-  const hasProcessingSession = Object.entries(store.yeaftProcessingSessions || {}).some(([key, processing]) => {
-    const identity = parseYeaftSessionIdentity(key);
-    return processing && (!identity.agentId || identity.agentId === msg.agentId);
-  });
-  if (!hasProcessingSession) {
-    delete store.processingConversations[conversationId];
-    stopProcessingWatchdog(store, conversationId);
-  }
-  // A server-rejected send never started streaming; do not finalize another
-  // Session/VP's stream through the mutable _currentYeaft* context.
 }
 
 function sessionsStore() {

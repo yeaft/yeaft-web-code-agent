@@ -826,3 +826,27 @@ it('takes fresh reads after retry when a detached writer can still change state'
   expect(reads).toBe(2);
   expect(events('vp_turn_end').at(-1).event.reason).toBe('end_turn');
 });
+
+it('reports a removed quick-send model as a correlated rejection, never as a turn result', async () => {
+  const { sessionId, store } = setup({ async *stream() { throw new Error('must not start an execution'); } });
+  const response = await bridge.handleYeaftSessionSend({ type: 'yeaft_session_send', sessionId, id: 'stale-quick',
+    text: 'quick send', quickSend: { model: 'removed-provider/removed-model' }, _requestClientId: 'sender-tab' });
+  expect(response).toMatchObject({ ok: false, code: 'invalid_quick_send' });
+  expect(frames().filter(frame => frame.sessionId === sessionId && frame.data)).toEqual([
+    expect.objectContaining({ _requestClientId: 'sender-tab', data: expect.objectContaining({
+      type: 'error', code: 'invalid_quick_send', clientMessageId: 'stale-quick',
+    }) }),
+  ]);
+  expect(events('vp_turn_start')).toEqual([]);
+  expect(store.loadAllBySession(sessionId)).toEqual([]);
+});
+
+it('scopes a warm history VP snapshot to the tab that requested it', async () => {
+  const { sessionId } = setup({});
+  await bridge.handleYeaftLoadHistory({ sessionId, limit: 0, requestId: 'history-tab-b', _requestClientId: 'tab-b' });
+  await until(() => events('vp_status_snapshot').length > 0);
+  expect(events('vp_status_snapshot')).toEqual([expect.objectContaining({
+    requestId: 'history-tab-b', _requestClientId: 'tab-b',
+    event: expect.objectContaining({ type: 'vp_status_snapshot', sessionId: null, statuses: expect.any(Array) }),
+  })]);
+});
