@@ -3,7 +3,11 @@ import { handleCreationMediaChunk } from '../creation-media-relay.js';
 import { forwardAgentEvent } from '../ws-utils.js';
 import { deliverCreationResponse, hasClientRelayId } from './client-creation.js';
 
-const PRIVATE_AI_EVENT_TYPES = new Set(['inline_edit_delta', 'inline_edit_complete', 'review_lens_complete', 'review_complete']);
+const PRIVATE_AI_EVENT_TYPES = new Set([
+  'inline_edit_delta', 'inline_edit_complete',
+  'review_lens_complete', 'review_complete',
+  'reading_qa_delta', 'reading_qa_tool', 'reading_qa_complete',
+]);
 
 export async function handleAgentCreation(agentId, agent, msg) {
   switch (msg?.type) {

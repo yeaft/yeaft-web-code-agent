@@ -202,7 +202,7 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
           if (cached) earlyCancelled = cached.runtime.aiAssistant?.cancelClientJobs?.(targetClientId)?.cancelledCount || 0;
         }
         const checkClient = () => {
-          if ((op === 'inline_edit' || op === 'review_document') && isClientCancelled(originSocket, ownerId, targetClientId)) {
+          if ((op === 'inline_edit' || op === 'review_document' || op === 'reading_qa') && isClientCancelled(originSocket, ownerId, targetClientId)) {
             fail('STALE', 'Client connection was cancelled');
           }
         };
@@ -220,7 +220,7 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
           if (closed) fail('INVALID_STATE', 'Creations is closed');
           checkClient(); // Cancellation may arrive while the namespace is opening.
           return scope.runtime.request({ op, payload: msg.payload ?? {},
-            meta: { targetClientId, originSocket, isOriginActive: () => isScopeSocketActive(ownerId, scope, current, originSocket) } });
+            meta: { ownerId, targetClientId, originSocket, isOriginActive: () => isScopeSocketActive(ownerId, scope, current, originSocket) } });
         });
         response.ok = true;
       } catch (error) { Object.assign(response, { ok: false, ...safeError(error) }); }

@@ -8,8 +8,10 @@ import {
   buildStudyActionPrompt,
 } from '../../utils/creation-categories.js';
 import { useCreationsStore } from '../../stores/creations.js';
+import { useChatStore } from '../../stores/chat.js';
 import SvgPreview from '../files/SvgPreview.js';
 import CanvasInlineEditPopover from './CanvasInlineEditPopover.js';
+import CanvasReadingQaPopover, { isAgentAiCapable } from './CanvasReadingQaPopover.js';
 import CanvasReviewPanel from './CanvasReviewPanel.js';
 
 const DOC_EXTS = new Set(['.md', '.markdown', '.mdx', '.txt']);
@@ -535,7 +537,7 @@ export function applyTextReplacement(content, anchor) {
 
 export default {
   name: 'FileCanvasView',
-  components: { SvgPreview, CanvasInlineEditPopover, CanvasReviewPanel },
+  components: { SvgPreview, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel },
   props: {
     file: { type: Object, required: true },
     routeKey: { type: String, default: '' },
@@ -716,10 +718,11 @@ export default {
                   :key="act.id"
                   type="button"
                   role="menuitem"
-                  class="canvas-tool-btn"
+                  class="canvas-tool-btn canvas-study-menu-item"
                   @click="triggerStudyAction(act.id)"
                 >
-                  {{ tr(act.labelKey, act.id) }}
+                  <span class="canvas-study-menu-label">{{ tr(act.labelKey, act.id) }}</span>
+                  <span v-if="act.descKey" class="canvas-study-menu-desc">{{ tr(act.descKey, '') }}</span>
                 </button>
               </div>
             </div>
@@ -849,7 +852,33 @@ export default {
           >×</button>
         </div>
 
+        <div v-if="canvasNotice" class="canvas-undo-toast" role="status" aria-live="polite">
+          <span>{{ canvasNotice }}</span>
+          <button
+            type="button"
+            class="canvas-tool-btn canvas-tool-icon"
+            :title="$t('common.close')"
+            :aria-label="$t('common.close')"
+            @click="canvasNotice = ''"
+          >×</button>
+        </div>
+
         <div class="canvas-doc-layout">
+          <CanvasReadingQaPopover
+            :visible="studyQaPanel.visible"
+            scope="document"
+            :full-content="file.content || ''"
+            :file-path="reviewFilePath"
+            :file-name="file.name || ''"
+            :agent-id="agentId"
+            :creation-id="creationId"
+            :category="category"
+            :initial-preset="studyQaPanel.preset"
+            :initial-title="studyQaPanel.title"
+            :run-trigger="studyQaPanel.trigger"
+            @close="closeStudyQaPanel"
+            @send-to-session="onQaSendToSession"
+          />
           <aside
             v-if="isMarkdown && tocOpen && headings.length > 0"
             class="canvas-toc-rail"
@@ -880,8 +909,31 @@ export default {
           </aside>
 
           <div class="canvas-doc-scroll" ref="docScrollRef" @scroll="onDocScroll">
-            <!-- Inline Quick Edit & Selection Popover (Read & Edit modes) -->
+            <!-- Reading Mode Selection Q&A Popover (never blocked by raw-source ambiguity) -->
+            <CanvasReadingQaPopover
+              v-if="docMode === 'read'"
+              :visible="activePopoverVisible"
+              scope="selection"
+              :top="activePopoverTop"
+              :left="activePopoverLeft"
+              :selected-text="activePopoverText"
+              :full-content="file.content || ''"
+              :line-start="activePopoverLineStart"
+              :line-end="activePopoverLineEnd"
+              :file-path="reviewFilePath"
+              :file-name="file.name || ''"
+              :agent-id="agentId"
+              :creation-id="creationId"
+              :category="category"
+              @close="closeSelectionPopover"
+              @busy-change="popoverLocked = $event"
+              @quote-to-session="quoteActiveSelection"
+              @send-to-session="onQaSendToSession"
+            />
+
+            <!-- Edit Mode Inline Quick Edit & Diff Replacement Popover -->
             <CanvasInlineEditPopover
+              v-else
               :visible="activePopoverVisible"
               :top="activePopoverTop"
               :left="activePopoverLeft"
@@ -1337,8 +1389,48 @@ export default {
       studyMenuOpen.value = next;
     };
 
+    const canvasNotice = Vue.ref('');
+    let canvasNoticeTimer = null;
+    const showCanvasNotice = (message) => {
+      canvasNotice.value = String(message || '');
+      clearTimeout(canvasNoticeTimer);
+      if (canvasNotice.value) {
+        canvasNoticeTimer = setTimeout(() => {
+          canvasNotice.value = '';
+        }, 2800);
+      }
+    };
+
+    const studyQaPanel = Vue.reactive({
+      visible: false,
+      actionId: '',
+      preset: '',
+      title: '',
+      trigger: 0,
+    });
+
+    const closeStudyQaPanel = () => {
+      studyQaPanel.visible = false;
+    };
+
     const triggerStudyAction = (actionId) => {
       closeAllMenus();
+      const action = STUDY_ASSISTANT_ACTIONS.find(a => a.id === actionId);
+      const label = action ? tr(action.labelKey, action.id) : actionId;
+      let chatStore = null;
+      try { chatStore = useChatStore(); } catch { chatStore = null; }
+      const canRunQa = Boolean(props.agentId)
+        && Boolean(action?.qaPreset)
+        && typeof creationsStore?.startReadingQa === 'function'
+        && isAgentAiCapable(chatStore, props.agentId);
+      if (canRunQa) {
+        studyQaPanel.actionId = actionId;
+        studyQaPanel.preset = action.qaPreset;
+        studyQaPanel.title = label;
+        studyQaPanel.visible = true;
+        studyQaPanel.trigger += 1;
+        return;
+      }
       const prompt = buildStudyActionPrompt({
         action: actionId,
         fileName: props.file?.name || '',
@@ -1350,6 +1442,44 @@ export default {
         fileName: props.file?.name || '',
         snippet: prompt,
       });
+      showCanvasNotice(tr('creation.study.actionQueued', 'Study request added to Session'));
+      emit('referenced', ref);
+    };
+
+    const onQaSendToSession = (detail = {}) => {
+      const isDoc = detail.scope === 'document';
+      let snippet = '';
+      if (isDoc && studyQaPanel.actionId) {
+        const basePrompt = buildStudyActionPrompt({
+          action: studyQaPanel.actionId,
+          fileName: props.file?.name || '',
+          locale: getLocale(),
+        });
+        const extras = [];
+        if (detail.question) extras.push(`关注点：${String(detail.question).trim()}`);
+        if (detail.answer) extras.push(`参考结果：\n${String(detail.answer).trim()}`);
+        snippet = (extras.length ? `${basePrompt}\n\n${extras.join('\n\n')}` : basePrompt).slice(0, 800);
+      } else {
+        const parts = [];
+        if (detail.selectedText) parts.push(`「${String(detail.selectedText).trim()}」`);
+        if (detail.question) parts.push(`问题：${String(detail.question).trim()}`);
+        if (detail.answer) parts.push(`AI 初步解答：\n${String(detail.answer).trim()}`);
+        snippet = parts.join('\n\n').slice(0, 800);
+      }
+      const ref = addCanvasContextRef(props.routeKey, {
+        kind: 'doc',
+        filePath: props.file?.path || '',
+        fileName: props.file?.name || '',
+        snippet,
+        ...(isDoc ? {} : { lineStart: selectionBar.lineStart, lineEnd: selectionBar.lineEnd }),
+      });
+      if (isDoc) {
+        closeStudyQaPanel();
+        showCanvasNotice(tr('creation.study.actionQueued', 'Study request added to Session'));
+      } else {
+        closeSelectionPopover();
+        showCanvasNotice(tr('creation.readingQa.quotedNotice', 'Added to session input'));
+      }
       emit('referenced', ref);
     };
 
@@ -1809,6 +1939,7 @@ export default {
         window.getSelection?.()?.removeAllRanges?.();
       }
       hideSelectionBar();
+      showCanvasNotice(tr('creation.readingQa.quotedNotice', 'Added to session input'));
       emit('referenced', ref);
     };
 
@@ -2396,11 +2527,13 @@ export default {
     // Reset per-file ephemeral UI state when switching files
     Vue.watch(() => props.file?.path, () => {
       closeAllMenus();
+      closeStudyQaPanel();
       popoverLocked.value = false;
       hideSelectionBar();
       hideEditorSelection();
       undoSnapshot.value = null;
       applyConflictNotice.value = '';
+      canvasNotice.value = '';
       quickReviewRequest.value = null;
       setImageFit();
       closeLightbox();
@@ -2411,6 +2544,7 @@ export default {
 
     const cleanup = () => {
       mounted = false;
+      clearTimeout(canvasNoticeTimer);
       closeLightbox();
       if (typeof document !== 'undefined') {
         document.removeEventListener('click', onDocumentClick);
@@ -2448,6 +2582,10 @@ export default {
       toggleMoreMenu,
       toggleStudyMenu,
       triggerStudyAction,
+      studyQaPanel,
+      closeStudyQaPanel,
+      onQaSendToSession,
+      canvasNotice,
       selectDocStatus,
       // Document
       docMode,

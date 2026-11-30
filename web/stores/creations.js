@@ -23,12 +23,46 @@ const inFlightResolveSession = new Map();
 const inFlightWorkspaceCreates = new Map();
 const pendingOpenActivations = new Map();
 const aiJobTimers = new Map();
+const earlyReadingQaEvents = new Map();
+const MAX_EARLY_QA_JOBS = 32;
+const MAX_EARLY_QA_EVENTS_PER_JOB = 128;
+const EARLY_QA_TTL_MS = 60_000;
+let pendingReadingQaStarts = 0;
 const INLINE_EDIT_CLIENT_TIMEOUT_MS = 95_000;
 const REVIEW_CLIENT_TIMEOUT_MS = 105_000;
 let requestSeq = 0;
 let pendingWorkbenchSeq = 0;
 let igniteAttemptSeq = 0;
 let storeGeneration = 0;
+
+function pruneEarlyReadingQaEvents() {
+  const cutoff = Date.now() - EARLY_QA_TTL_MS;
+  for (const [key, entry] of earlyReadingQaEvents) {
+    if (!entry || entry.createdAt < cutoff || entry.generation !== storeGeneration) {
+      earlyReadingQaEvents.delete(key);
+    }
+  }
+}
+
+function bufferEarlyReadingQaEvent(agentId, jobId, eventType, payload) {
+  if (pendingReadingQaStarts <= 0 || !jobId || !agentId) return;
+  pruneEarlyReadingQaEvents();
+  const key = `${agentId}\0${jobId}`;
+  let entry = earlyReadingQaEvents.get(key);
+  if (!entry) {
+    if (earlyReadingQaEvents.size >= MAX_EARLY_QA_JOBS) {
+      earlyReadingQaEvents.delete(earlyReadingQaEvents.keys().next().value);
+    }
+    entry = { generation: storeGeneration, createdAt: Date.now(), events: [], terminal: null };
+    earlyReadingQaEvents.set(key, entry);
+  }
+  if (eventType === 'reading_qa_complete') {
+    // Always preserve the terminal completion event independently of the progress budget.
+    entry.terminal = { type: eventType, payload };
+  } else if (entry.events.length < MAX_EARLY_QA_EVENTS_PER_JOB) {
+    entry.events.push({ type: eventType, payload });
+  }
+}
 
 function clearAiJobTimer(jobId) {
   if (!jobId) return;
@@ -44,6 +78,7 @@ function clearAllAiJobTimers() {
     clearTimeout(timer);
   }
   aiJobTimers.clear();
+  earlyReadingQaEvents.clear();
 }
 
 function ackErrorMessage(res, fallback) {
@@ -402,6 +437,7 @@ export const useCreationsStore = defineStore('creations', {
     refreshingReviewKeys: {},
     reviewRefreshErrorKeys: {},
     inlineEditJobs: {},
+    readingQaJobs: {},
     reviewJobs: {},
     activeCreation: null,
     inspectorTarget: null,
@@ -2605,7 +2641,9 @@ export const useCreationsStore = defineStore('creations', {
       const timer = setTimeout(() => {
         aiJobTimers.delete(jobId);
         if (generation !== storeGeneration) return;
-        const bucket = kind === 'inline_edit' ? this.inlineEditJobs : this.reviewJobs;
+        const bucket = kind === 'inline_edit'
+          ? this.inlineEditJobs
+          : (kind === 'reading_qa' ? this.readingQaJobs : this.reviewJobs);
         const job = bucket[jobId];
         if (!job || job.generation !== generation || job.status !== 'running') return;
         bucket[jobId] = {
@@ -2651,6 +2689,67 @@ export const useCreationsStore = defineStore('creations', {
           this._scheduleAiJobTimer('inline_edit', jobId, startGen, INLINE_EDIT_CLIENT_TIMEOUT_MS);
         } else {
           clearAiJobTimer(jobId);
+        }
+      }
+      return data;
+    },
+
+    async startReadingQa(agentId, payload = {}) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      const startGen = storeGeneration;
+      pendingReadingQaStarts += 1;
+      let data;
+      try {
+        data = await this.request(targetId, 'reading_qa', payload);
+      } finally {
+        pendingReadingQaStarts = Math.max(0, pendingReadingQaStarts - 1);
+      }
+      const jobId = data?.jobId;
+      const earlyKey = jobId && targetId ? `${targetId}\0${jobId}` : '';
+      const buffered = earlyKey ? earlyReadingQaEvents.get(earlyKey) : null;
+      if (earlyKey) earlyReadingQaEvents.delete(earlyKey);
+      if (storeGeneration !== startGen) {
+        if (jobId && targetId) {
+          this.request(targetId, 'cancel_ai_job', { jobId }).catch(() => {});
+        }
+        return data;
+      }
+      if (jobId) {
+        const existing = this.readingQaJobs[jobId];
+        const sameGenExisting = existing && existing.generation === startGen ? existing : null;
+        const status = sameGenExisting && sameGenExisting.status !== 'running'
+          ? sameGenExisting.status
+          : (data.status || 'running');
+        this.readingQaJobs[jobId] = {
+          jobId,
+          agentId: targetId,
+          generation: startGen,
+          creationId: payload?.creationId || sameGenExisting?.creationId || '',
+          filePath: data?.filePath || payload?.filePath || sameGenExisting?.filePath || '',
+          status,
+          answer: sameGenExisting?.answer || '',
+          activeTool: sameGenExisting?.activeTool || null,
+          toolsUsed: Array.isArray(sameGenExisting?.toolsUsed) ? sameGenExisting.toolsUsed : [],
+          error: sameGenExisting?.error ?? null,
+        };
+        if (status === 'running') {
+          this._scheduleAiJobTimer('reading_qa', jobId, startGen, INLINE_EDIT_CLIENT_TIMEOUT_MS);
+        } else {
+          clearAiJobTimer(jobId);
+        }
+        // Reconcile any events that overtook the start ACK over the relay.
+        if (buffered && buffered.generation === startGen) {
+          if (Array.isArray(buffered.events)) {
+            for (const ev of buffered.events) {
+              this.handleCreationEvent({ agentId: targetId, event: { ...ev.payload, type: ev.type, jobId } });
+            }
+          }
+          if (buffered.terminal) {
+            this.handleCreationEvent({
+              agentId: targetId,
+              event: { ...buffered.terminal.payload, type: buffered.terminal.type, jobId },
+            });
+          }
         }
       }
       return data;
@@ -2710,6 +2809,9 @@ export const useCreationsStore = defineStore('creations', {
       if (this.inlineEditJobs[jobId]?.status === 'running') {
         this.inlineEditJobs[jobId] = { ...this.inlineEditJobs[jobId], status: 'cancelled' };
       }
+      if (this.readingQaJobs[jobId]?.status === 'running') {
+        this.readingQaJobs[jobId] = { ...this.readingQaJobs[jobId], status: 'cancelled', activeTool: null };
+      }
       if (this.reviewJobs[jobId]?.status === 'running') {
         this.reviewJobs[jobId] = { ...this.reviewJobs[jobId], status: 'cancelled' };
       }
@@ -2722,6 +2824,7 @@ export const useCreationsStore = defineStore('creations', {
       if (!jobId) return;
       clearAiJobTimer(jobId);
       delete this.inlineEditJobs[jobId];
+      delete this.readingQaJobs[jobId];
       delete this.reviewJobs[jobId];
     },
 
@@ -2735,6 +2838,18 @@ export const useCreationsStore = defineStore('creations', {
         this.inlineEditJobs[jobId] = {
           ...job,
           status: 'failed',
+          ...(resolvedCode ? { errorCode: resolvedCode } : {}),
+          error: reason,
+        };
+      }
+      for (const [jobId, job] of Object.entries(this.readingQaJobs)) {
+        if (!job || job.status !== 'running') continue;
+        if (filterAgentId && job.agentId !== filterAgentId) continue;
+        clearAiJobTimer(jobId);
+        this.readingQaJobs[jobId] = {
+          ...job,
+          status: 'failed',
+          activeTool: null,
           ...(resolvedCode ? { errorCode: resolvedCode } : {}),
           error: reason,
         };
@@ -3326,6 +3441,75 @@ export const useCreationsStore = defineStore('creations', {
           break;
         }
 
+        case 'reading_qa_tool': {
+          const jobId = payload.jobId || msg.jobId;
+          if (!jobId) return;
+          const prev = this.readingQaJobs[jobId];
+          if (!prev) {
+            bufferEarlyReadingQaEvent(agentId, jobId, 'reading_qa_tool', payload);
+            return;
+          }
+          if (prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+            return;
+          }
+          const toolEntry = {
+            name: String(payload.toolName || ''),
+            summary: String(payload.summary || ''),
+          };
+          this.readingQaJobs[jobId] = {
+            ...prev,
+            activeTool: toolEntry,
+            toolsUsed: [...(prev.toolsUsed || []), toolEntry],
+          };
+          break;
+        }
+
+        case 'reading_qa_delta': {
+          const jobId = payload.jobId || msg.jobId;
+          if (!jobId) return;
+          const prev = this.readingQaJobs[jobId];
+          if (!prev) {
+            bufferEarlyReadingQaEvent(agentId, jobId, 'reading_qa_delta', payload);
+            return;
+          }
+          if (prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+            return;
+          }
+          const delta = typeof payload.delta === 'string' ? payload.delta : '';
+          this.readingQaJobs[jobId] = {
+            ...prev,
+            activeTool: null,
+            answer: `${prev.answer || ''}${delta}`,
+          };
+          break;
+        }
+
+        case 'reading_qa_complete': {
+          const jobId = payload.jobId || msg.jobId;
+          if (!jobId) return;
+          const prev = this.readingQaJobs[jobId];
+          if (!prev) {
+            bufferEarlyReadingQaEvent(agentId, jobId, 'reading_qa_complete', payload);
+            return;
+          }
+          if (prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+            return;
+          }
+          clearAiJobTimer(jobId);
+          const finalStatus = payload.status || (payload.error ? 'failed' : 'completed');
+          this.readingQaJobs[jobId] = {
+            ...prev,
+            status: finalStatus,
+            activeTool: null,
+            answer: finalStatus === 'completed'
+              ? (payload.answer !== undefined && payload.answer !== '' ? payload.answer : prev.answer)
+              : '',
+            toolsUsed: Array.isArray(payload.toolsUsed) ? payload.toolsUsed : prev.toolsUsed,
+            error: payload.error ?? null,
+          };
+          break;
+        }
+
         case 'review_lens_complete': {
           const jobId = payload.jobId || msg.jobId;
           if (!jobId) return;
@@ -3709,6 +3893,7 @@ export const useCreationsStore = defineStore('creations', {
       this.refreshingReviewKeys = {};
       this.reviewRefreshErrorKeys = {};
       this.inlineEditJobs = {};
+      this.readingQaJobs = {};
       this.reviewJobs = {};
       this.activeCreation = null;
       this.inspectorTarget = null;

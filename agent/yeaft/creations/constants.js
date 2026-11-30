@@ -8,7 +8,11 @@ export const CREATION_STATUSES = Object.freeze(['seed', 'draft', 'active', 'need
 export const NODE_STATUSES = Object.freeze(['outline', 'draft', 'final']);
 export const RUN_STATUSES = Object.freeze(['running', 'paused', 'completed', 'failed', 'cancelled']);
 export const PROPOSAL_STATUSES = Object.freeze(['pending', 'accepted', 'rejected']);
-export const PRIVATE_AI_EVENT_TYPES = new Set(['inline_edit_delta', 'inline_edit_complete', 'review_lens_complete', 'review_complete']);
+export const PRIVATE_AI_EVENT_TYPES = new Set([
+  'inline_edit_delta', 'inline_edit_complete',
+  'review_lens_complete', 'review_complete',
+  'reading_qa_delta', 'reading_qa_tool', 'reading_qa_complete',
+]);
 export const LIMITS = Object.freeze({
   sourceBytes: 25 * 1024 * 1024, sourceBatchBytes: 50 * 1024 * 1024, sources: 64,
   importFolderMaxFiles: 500, importFolderMaxBytes: 100 * 1024 * 1024,
