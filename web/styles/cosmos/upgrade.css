@@ -3,12 +3,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
-  padding: 6px 14px;
-}
-
-.cosmos-drawer > .cosmos-upgrade-row {
-  flex-shrink: 0;
-  padding-inline-start: var(--c-drawer-gutter);
+  margin-bottom: 7px;
+  font-size: 11px;
 }
 
 .cosmos-upgrade-bulk {
@@ -37,7 +33,7 @@
   background: color-mix(in srgb, var(--p-accent, var(--c-cyan)) 16%, transparent);
 }
 
-.cosmos-upgrade-button:hover:not(:disabled) {
+.cosmos-upgrade-button:hover:not(:disabled):not([aria-disabled="true"]) {
   background: color-mix(in srgb, var(--p-accent, var(--c-cyan)) 22%, transparent);
 }
 
@@ -46,7 +42,8 @@
   outline-offset: 2px;
 }
 
-.cosmos-upgrade-button:disabled {
+.cosmos-upgrade-button:disabled,
+.cosmos-upgrade-button[aria-disabled="true"] {
   border-color: var(--c-line);
   background: transparent;
   color: var(--p-muted, var(--c-muted));

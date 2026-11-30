@@ -19,7 +19,14 @@ import { refreshSingleSessionIndex, runDailySessionIndex } from '../../../agent/
 import { createAgentHistoryScan } from '../../../agent/yeaft/conversation/search.js';
 import { listActiveSessionCards, openDiscoveryStore, searchDiscovery, searchDiscoveryRelaxed } from '../../../agent/yeaft/session-discovery/store.js';
 import { decideSessionAutoRoute, collectRecentIdleCandidates } from '../../../agent/yeaft/session-discovery/auto-route.js';
-import { scoreRouteCandidates, tryFastPathRoute, tryLocalFallbackRoute } from '../../../agent/yeaft/session-discovery/route-scorer.js';
+import {
+  isBusyRunningCandidate,
+  isWaitingInputCandidate,
+  scoreRouteCandidates,
+  selectCandidatesForLlm,
+  tryFastPathRoute,
+  tryLocalFallbackRoute,
+} from '../../../agent/yeaft/session-discovery/route-scorer.js';
 
 let tempRoot = null;
 let holdRunningTurn;
@@ -942,6 +949,259 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     const answered = await route('旧容器删了吧，留着没用', { runningSessions: waiting });
     expect(answered).toMatchObject({ sessionId: sProxy.id, answeredQuestion: { requestId: 'ask_proxy_delete' } });
     expect(payloads).toHaveLength(5);
+
+    // 5. Idle-first preference: waiting_input comes first, then non-running (replied/interrupted),
+    // then busy running last; a mid-confidence running match (<0.8) is downgraded to create.
+    const mixedRunning = [
+      { sessionId: sAlert.id, title: 'Safety-Alert', state: 'running', recentMessages: [{ role: 'user', text: '起草吧' }, { role: 'assistant', text: '正在起草…' }] },
+      { sessionId: sProxy.id, title: 'Proxy-Server', state: 'waiting_input', pendingQuestions: [{ requestId: 'ask_proxy_env', question: '先重启哪个节点？', options: ['a', 'b'] }] },
+    ];
+    scripted = () => ({ decision: 'match', sessionId: sAlert.id, answeredRequestId: null, confidence: 0.72, reason: 'same repo loose guess' });
+    const protectedFromRunning = await route('family-app 里顺便看看登录页文案怎么改', { runningSessions: mixedRunning });
+    expect(protectedFromRunning).toMatchObject({ action: 'create', tier: 'create', sessionId: null });
+    const mixedOrder = payloads.at(-1).candidates.map(c => `${c.id}:${c.status}`);
+    expect(mixedOrder[0]).toBe(`${sProxy.id}:waiting_input`);
+    expect(mixedOrder.at(-1)).toBe(`${sAlert.id}:running`);
+    expect(mixedOrder.slice(1, -1).every(entry => !entry.endsWith(':running'))).toBe(true);
+  });
+
+  it('prefers non-running Sessions in scoring, LLM candidate slots, and degraded local fallback unless running context is explicit', () => {
+    const now = Date.now();
+    // 1. Equal lexical overlap: idle Session outranks busy running Session (running does not win via age=0).
+    const runningCand = {
+      sessionId: 's_busy_run',
+      title: 'Repo-Work',
+      workDir: '/tmp/repo',
+      isRunning: true,
+      state: 'running',
+      activeAt: now,
+      windowMessages: [
+        { role: 'user', text: '排查 billing-worker webhook 重试队列延迟', createdAt: now - 30_000 },
+        { role: 'assistant', text: '正在查看 billing-worker 重试队列日志…', createdAt: now - 5_000 },
+      ],
+    };
+    const idleCand = {
+      sessionId: 's_idle_ready',
+      title: 'Repo-Work',
+      workDir: '/tmp/repo',
+      isRunning: false,
+      state: 'idle',
+      activeAt: now - 20 * 60_000,
+      windowMessages: [
+        { role: 'user', text: '排查 billing-worker webhook 重试队列延迟', createdAt: now - 25 * 60_000 },
+        { role: 'assistant', text: '已定位 billing-worker 重试队列延迟原因。', createdAt: now - 20 * 60_000 },
+      ],
+    };
+    expect(isBusyRunningCandidate(runningCand)).toBe(true);
+    expect(isBusyRunningCandidate(idleCand)).toBe(false);
+    expect(isBusyRunningCandidate({ ...runningCand, state: 'waiting_input', pendingQuestions: [{ requestId: 'q1', question: '继续？' }] })).toBe(false);
+
+    const { scored: tieScored } = scoreRouteCandidates({
+      query: '帮我看下 billing-worker 重试队列配置',
+      candidates: [runningCand, idleCand],
+      now,
+    });
+    expect(tieScored[0].sessionId).toBe('s_idle_ready');
+
+    // 2. LLM candidate selection reserves at least half of slots for idle Sessions even when many Sessions are running.
+    const manyScored = [
+      ...Array.from({ length: 6 }, (_, i) => ({
+        sessionId: `s_run_${i}`,
+        isRunning: true,
+        state: 'running',
+        ageMs: i * 1000,
+        totalScore: 10 - i,
+      })),
+      ...Array.from({ length: 5 }, (_, i) => ({
+        sessionId: `s_idle_${i}`,
+        isRunning: false,
+        state: 'idle',
+        ageMs: (i + 1) * 60_000,
+        totalScore: 5 - i,
+      })),
+    ];
+    const selected = selectCandidatesForLlm({ scoredCandidates: manyScored, maxTotal: 8 });
+    const selectedIdle = selected.filter(c => !c.isRunning);
+    const selectedRunning = selected.filter(c => c.isRunning);
+    expect(selected).toHaveLength(8);
+    expect(selectedIdle.length).toBeGreaterThanOrEqual(4);
+    expect(selectedRunning.length).toBeLessThanOrEqual(4);
+
+    // 3. Degraded local fallback: loose lexical match on a busy running Session returns null instead of interrupting it.
+    const looseRunning = {
+      sessionId: 's_run_only',
+      title: 'Cluster-Ops',
+      workDir: '/tmp/ops',
+      isRunning: true,
+      state: 'running',
+      activeAt: now,
+      windowMessages: [
+        { role: 'user', text: '检查 k8s-ingress cert-manager 证书续期失败原因', createdAt: now - 60_000 },
+        { role: 'assistant', text: '正在检查 k8s-ingress 和 cert-manager 事件…', createdAt: now - 10_000 },
+      ],
+    };
+    const distractor = {
+      sessionId: 's_idle_other',
+      title: 'Notes',
+      workDir: '',
+      isRunning: false,
+      state: 'idle',
+      activeAt: now - 4 * 3_600_000,
+      windowMessages: [
+        { role: 'user', text: '整理一下周末旅行清单', createdAt: now - 4 * 3_600_000 },
+        { role: 'assistant', text: '好的，已经整理好。', createdAt: now - 4 * 3_600_000 },
+      ],
+    };
+    const { scored: looseScored } = scoreRouteCandidates({
+      query: '顺便查一下 cert-manager 文档里怎么配新的域名',
+      candidates: [looseRunning, distractor],
+      now,
+    });
+    expect(tryLocalFallbackRoute({ query: '顺便查一下 cert-manager 文档里怎么配新的域名', scoredCandidates: looseScored })).toBeNull();
+
+    // 4. Degraded local fallback: non-pure short anaphoric query does not interrupt a sole busy running Session,
+    // while a pure standalone nudge ("继续") still matches it.
+    const { scored: soleRunningScored } = scoreRouteCandidates({
+      query: '那这个配置也生成了吗',
+      candidates: [looseRunning, distractor],
+      now,
+    });
+    expect(tryLocalFallbackRoute({ query: '那这个配置也生成了吗', scoredCandidates: soleRunningScored })).toBeNull();
+    const { scored: pureNudgeScored } = scoreRouteCandidates({
+      query: '继续',
+      candidates: [looseRunning, distractor],
+      now,
+    });
+    expect(tryLocalFallbackRoute({ query: '继续', scoredCandidates: pureNudgeScored })).toMatchObject({
+      sessionId: 's_run_only',
+      tier: 'running',
+      fastPathRule: 'sole_recent_continuation',
+    });
+
+    // 5. Degraded local fallback: repeating an *earlier* turn of a busy running Session must NOT
+    // interrupt its unrelated in-flight turn, whereas repeating its *current* active turn still matches.
+    const busyMultiTurn = {
+      sessionId: 's_busy_multi',
+      title: 'Multi-Task',
+      workDir: '/tmp/app',
+      isRunning: true,
+      state: 'running',
+      activeAt: now,
+      windowMessages: [
+        { role: 'user', text: '把 invoice-pdf-exporter 的字体加载超时改成 30 秒', createdAt: now - 30 * 60_000 },
+        { role: 'assistant', text: '已将 invoice-pdf-exporter 字体加载超时调整为 30 秒。', createdAt: now - 25 * 60_000 },
+        { role: 'user', text: '现在帮我重写 oauth-pkce-verifier 的 PKCE 校验逻辑', createdAt: now - 60_000 },
+        { role: 'assistant', text: '正在修改 oauth-pkce-verifier 的 PKCE 校验逻辑…', createdAt: now - 5_000 },
+      ],
+    };
+    const { scored: oldTurnExactScored } = scoreRouteCandidates({
+      query: '把 invoice-pdf-exporter 的字体加载超时改成 30 秒',
+      candidates: [busyMultiTurn, distractor],
+      now,
+    });
+    expect(oldTurnExactScored[0].exactUtteranceMatch).toBe(true);
+    expect(oldTurnExactScored[0].activeTurnExactMatch).toBe(false);
+    expect(tryLocalFallbackRoute({
+      query: '把 invoice-pdf-exporter 的字体加载超时改成 30 秒',
+      scoredCandidates: oldTurnExactScored,
+    })).toBeNull();
+
+    const { scored: activeTurnExactScored } = scoreRouteCandidates({
+      query: '现在帮我重写 oauth-pkce-verifier 的 PKCE 校验逻辑',
+      candidates: [busyMultiTurn, distractor],
+      now,
+    });
+    expect(activeTurnExactScored[0].activeTurnExactMatch).toBe(true);
+    expect(tryLocalFallbackRoute({
+      query: '现在帮我重写 oauth-pkce-verifier 的 PKCE 校验逻辑',
+      scoredCandidates: activeTurnExactScored,
+    })).toMatchObject({
+      sessionId: 's_busy_multi',
+      fastPathRule: 'exact_utterance',
+    });
+
+    // 5b. Shared 20-char normalized prefix with a different target must NOT qualify as
+    // activeTurnExactMatch for a busy running Session.
+    const busySharedPrefix = {
+      sessionId: 's_busy_prefix',
+      title: 'Config-Work',
+      workDir: '/tmp/app',
+      isRunning: true,
+      state: 'running',
+      activeAt: now,
+      windowMessages: [
+        { role: 'user', text: 'Please update the configuration for OAuth login callback', createdAt: now - 30_000 },
+        { role: 'assistant', text: 'Updating OAuth login callback configuration…', createdAt: now - 5_000 },
+      ],
+    };
+    const { scored: sharedPrefixScored } = scoreRouteCandidates({
+      query: 'Please update the configuration for invoice exports',
+      candidates: [busySharedPrefix, distractor],
+      now,
+    });
+    expect(sharedPrefixScored[0].activeTurnExactMatch).toBe(false);
+    expect(tryLocalFallbackRoute({
+      query: 'Please update the configuration for invoice exports',
+      scoredCandidates: sharedPrefixScored,
+    })).toBeNull();
+
+    // 6. Saturated waiting_input list (limit=8, 6 waiting + 2 idle + stale-history busy + active-turn-anchored busy):
+    // waiting_input (including state-only and legacy pendingQuestion) keep priority, idle keeps >=1 slot,
+    // and the sole busy exception slot goes to the *active-turn* anchored busy Session rather than stale history.
+    expect(isWaitingInputCandidate({ sessionId: 'w_state', isRunning: false, state: 'waiting_input' })).toBe(true);
+    expect(isWaitingInputCandidate({ sessionId: 'w_legacy', isRunning: false, pendingQuestion: { requestId: 'q_old', question: '确认？' } })).toBe(true);
+    const saturatedScored = [
+      {
+        sessionId: 's_busy_stale_history',
+        isRunning: true,
+        state: 'running',
+        ageMs: 1000,
+        exactUtteranceMatch: true,
+        activeTurnExactMatch: false,
+        normLex: 6.0,
+        activeTurnNormLex: 0,
+        distinctiveHits: 4,
+        activeTurnDistinctiveHits: 0,
+        uniqueHits: 3,
+        activeTurnUniqueHits: 0,
+        totalScore: 25,
+      },
+      {
+        sessionId: 's_busy_active_anchor',
+        isRunning: true,
+        state: 'running',
+        ageMs: 2000,
+        exactUtteranceMatch: true,
+        activeTurnExactMatch: true,
+        normLex: 4.5,
+        activeTurnNormLex: 4.5,
+        distinctiveHits: 3,
+        activeTurnDistinctiveHits: 3,
+        uniqueHits: 2,
+        activeTurnUniqueHits: 2,
+        totalScore: 15,
+      },
+      ...Array.from({ length: 4 }, (_, i) => ({
+        sessionId: `s_wait_${i}`,
+        isRunning: true,
+        state: 'waiting_input',
+        pendingQuestions: [{ requestId: `q_${i}`, question: `问题 ${i}` }],
+        ageMs: (i + 1) * 5000,
+        totalScore: 2,
+      })),
+      { sessionId: 's_wait_state_only', isRunning: false, state: 'waiting_input', ageMs: 30_000, totalScore: 1.5 },
+      { sessionId: 's_wait_legacy', isRunning: false, pendingQuestion: { requestId: 'q_leg', question: '旧格式问题？' }, ageMs: 35_000, totalScore: 1.2 },
+      { sessionId: 's_idle_top', isRunning: false, state: 'idle', ageMs: 60_000, totalScore: 3 },
+      { sessionId: 's_idle_second', isRunning: false, state: 'idle', ageMs: 120_000, totalScore: 1 },
+    ];
+    const saturatedSelected = selectCandidatesForLlm({ scoredCandidates: saturatedScored, maxTotal: 8 });
+    const saturatedIds = saturatedSelected.map(c => c.sessionId);
+    expect(saturatedSelected).toHaveLength(8);
+    expect(saturatedIds).toContain('s_wait_state_only');
+    expect(saturatedIds).toContain('s_wait_legacy');
+    expect(saturatedIds).toContain('s_busy_active_anchor');
+    expect(saturatedIds).not.toContain('s_busy_stale_history');
+    expect(saturatedIds).toContain('s_idle_top');
   });
 
   it('isolates per-session scan budgets in runDailySessionIndex and supports fast multi-segment incremental refresh', () => {
