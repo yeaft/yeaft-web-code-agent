@@ -391,7 +391,10 @@ export function scoreRouteCandidates({
     let exactUtteranceMatch = false;
     let activeTurnExactMatch = false;
     if (qNormExact.length >= 6 && !isMetaTarget) {
-      if (matchesExactText(info.activeTurnUserExact)) {
+      // Active-turn exact match requires full normalized equality so a shared
+      // 20-char prefix ("Please update the configuration for ...") cannot
+      // misroute an unrelated request into an in-flight turn.
+      if (info.activeTurnUserExact && info.activeTurnUserExact === qNormExact) {
         activeTurnExactMatch = true;
         exactUtteranceMatch = true;
       } else if (info.userExactSet.has(qNormExact)) {
@@ -769,20 +772,37 @@ export function selectCandidatesForLlm({
     idlePool.length,
     Math.min(remainingSlots, Math.max(2, Math.ceil(remainingSlots / 2))),
   );
-  const topBusy = busyPool[0] || null;
-  const topBusyAnchored = Boolean(
-    topBusy && (
-      topBusy.activeTurnExactMatch
-      || topBusy.exactUtteranceMatch
-      || (topBusy.normLex >= 1.5 && (topBusy.distinctiveHits >= 1 || topBusy.uniqueHits >= 1))
+  // Find the strongest *active-turn* anchored busy candidate across the entire
+  // busyPool so stale-history matches in busyPool[0] cannot steal the sole
+  // saturation exception slot from a busy Session whose active turn matches.
+  const isActiveTurnAnchored = (c) => Boolean(
+    c && (
+      c.activeTurnExactMatch
+      || (
+        (Number(c.activeTurnNormLex) || 0) >= 1.5
+        && ((Number(c.activeTurnDistinctiveHits) || 0) >= 1 || (Number(c.activeTurnUniqueHits) || 0) >= 1)
+      )
     ),
   );
-  if (topBusyAnchored && remainingSlots >= 2 && remainingSlots - reservedIdleSlots === 0) {
+  const activeAnchoredBusy = busyPool
+    .filter(isActiveTurnAnchored)
+    .sort((a, b) => (
+      Number(Boolean(b.activeTurnExactMatch)) - Number(Boolean(a.activeTurnExactMatch))
+      || (Number(b.activeTurnNormLex) || 0) - (Number(a.activeTurnNormLex) || 0)
+      || (Number(b.totalScore) || 0) - (Number(a.totalScore) || 0)
+    ));
+  const bestActiveAnchoredBusy = activeAnchoredBusy[0] || null;
+  if (bestActiveAnchoredBusy && remainingSlots >= 2 && remainingSlots - reservedIdleSlots === 0) {
     reservedIdleSlots = Math.max(1, remainingSlots - 1);
   }
   const busyRunningCap = Math.max(0, remainingSlots - reservedIdleSlots);
 
   let busyAdded = 0;
+  if (bestActiveAnchoredBusy && busyRunningCap > 0 && chosen.length < limit && !seen.has(bestActiveAnchoredBusy.sessionId)) {
+    chosen.push(bestActiveAnchoredBusy);
+    seen.add(bestActiveAnchoredBusy.sessionId);
+    busyAdded += 1;
+  }
   for (const c of busyPool) {
     if (busyAdded >= busyRunningCap || chosen.length >= limit) break;
     if (!seen.has(c.sessionId)) {

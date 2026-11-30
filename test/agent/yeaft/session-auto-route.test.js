@@ -1120,20 +1120,65 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
       fastPathRule: 'exact_utterance',
     });
 
-    // 6. Saturated waiting_input list (limit=8, 6 waiting + 2 idle + 1 explicitly anchored busy):
+    // 5b. Shared 20-char normalized prefix with a different target must NOT qualify as
+    // activeTurnExactMatch for a busy running Session.
+    const busySharedPrefix = {
+      sessionId: 's_busy_prefix',
+      title: 'Config-Work',
+      workDir: '/tmp/app',
+      isRunning: true,
+      state: 'running',
+      activeAt: now,
+      windowMessages: [
+        { role: 'user', text: 'Please update the configuration for OAuth login callback', createdAt: now - 30_000 },
+        { role: 'assistant', text: 'Updating OAuth login callback configuration…', createdAt: now - 5_000 },
+      ],
+    };
+    const { scored: sharedPrefixScored } = scoreRouteCandidates({
+      query: 'Please update the configuration for invoice exports',
+      candidates: [busySharedPrefix, distractor],
+      now,
+    });
+    expect(sharedPrefixScored[0].activeTurnExactMatch).toBe(false);
+    expect(tryLocalFallbackRoute({
+      query: 'Please update the configuration for invoice exports',
+      scoredCandidates: sharedPrefixScored,
+    })).toBeNull();
+
+    // 6. Saturated waiting_input list (limit=8, 6 waiting + 2 idle + stale-history busy + active-turn-anchored busy):
     // waiting_input (including state-only and legacy pendingQuestion) keep priority, idle keeps >=1 slot,
-    // and the explicitly anchored busy candidate is NOT starved out.
+    // and the sole busy exception slot goes to the *active-turn* anchored busy Session rather than stale history.
     expect(isWaitingInputCandidate({ sessionId: 'w_state', isRunning: false, state: 'waiting_input' })).toBe(true);
     expect(isWaitingInputCandidate({ sessionId: 'w_legacy', isRunning: false, pendingQuestion: { requestId: 'q_old', question: '确认？' } })).toBe(true);
     const saturatedScored = [
       {
-        sessionId: 's_busy_anchor',
+        sessionId: 's_busy_stale_history',
         isRunning: true,
         state: 'running',
         ageMs: 1000,
+        exactUtteranceMatch: true,
+        activeTurnExactMatch: false,
+        normLex: 6.0,
+        activeTurnNormLex: 0,
+        distinctiveHits: 4,
+        activeTurnDistinctiveHits: 0,
+        uniqueHits: 3,
+        activeTurnUniqueHits: 0,
+        totalScore: 25,
+      },
+      {
+        sessionId: 's_busy_active_anchor',
+        isRunning: true,
+        state: 'running',
+        ageMs: 2000,
+        exactUtteranceMatch: true,
+        activeTurnExactMatch: true,
         normLex: 4.5,
+        activeTurnNormLex: 4.5,
         distinctiveHits: 3,
+        activeTurnDistinctiveHits: 3,
         uniqueHits: 2,
+        activeTurnUniqueHits: 2,
         totalScore: 15,
       },
       ...Array.from({ length: 4 }, (_, i) => ({
@@ -1154,7 +1199,8 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     expect(saturatedSelected).toHaveLength(8);
     expect(saturatedIds).toContain('s_wait_state_only');
     expect(saturatedIds).toContain('s_wait_legacy');
-    expect(saturatedIds).toContain('s_busy_anchor');
+    expect(saturatedIds).toContain('s_busy_active_anchor');
+    expect(saturatedIds).not.toContain('s_busy_stale_history');
     expect(saturatedIds).toContain('s_idle_top');
   });
 

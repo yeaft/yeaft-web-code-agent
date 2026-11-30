@@ -248,8 +248,14 @@ export function validateAutoRouteSessionOutput(parsed, {
     .map(f => (typeof f === 'string' ? f : f?.path || '').trim())
     .filter(Boolean));
 
-  const hasExplicitConfidence = typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence);
-  const confidence = clampConfidence(parsed.confidence, decision === 'match' ? 0.8 : 0);
+  // Guard against hostile/malformed JSON values like {"toString": null} that
+  // would throw inside Number(value) and trigger runner fallback.
+  const rawConfidence = parsed.confidence;
+  const hasExplicitConfidence = typeof rawConfidence === 'number' && Number.isFinite(rawConfidence);
+  const safeRawConfidence = (typeof rawConfidence === 'number' || typeof rawConfidence === 'string')
+    ? rawConfidence
+    : undefined;
+  const confidence = clampConfidence(safeRawConfidence, decision === 'match' ? 0.8 : 0);
   const reason = boundedText(parsed.reason || '', 400);
 
   const effectiveMinConfidence = Number.isFinite(minConfidence)

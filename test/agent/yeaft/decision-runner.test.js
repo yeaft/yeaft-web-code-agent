@@ -469,11 +469,13 @@ describe('Decision model configuration & scenario-tailored runner', () => {
       confidence: 0.8,
     });
 
-    // Missing, malformed, or 0.79 confidence must NOT bypass the busy running Session gate.
-    for (const badPayload of [
-      '{"decision":"match","sessionId":"sess_run_1","reason":"missing confidence"}',
-      '{"decision":"match","sessionId":"sess_run_1","confidence":"high","reason":"malformed confidence"}',
-      '{"decision":"match","sessionId":"sess_run_1","confidence":0.79,"reason":"below floor"}',
+    // Missing, malformed (including hostile objects like {"toString":null}), or 0.79 confidence
+    // must NOT bypass the busy running Session gate or throw into runner fallback.
+    for (const [badPayload, expectedConfidence] of [
+      ['{"decision":"match","sessionId":"sess_run_1","reason":"missing confidence"}', 0],
+      ['{"decision":"match","sessionId":"sess_run_1","confidence":"high","reason":"malformed confidence"}', 0],
+      ['{"decision":"match","sessionId":"sess_run_1","confidence":{"toString":null},"reason":"hostile object confidence"}', 0],
+      ['{"decision":"match","sessionId":"sess_run_1","confidence":0.79,"reason":"below floor"}', 0.79],
     ]) {
       const rejected = await runDecision({
         scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
@@ -486,9 +488,11 @@ describe('Decision model configuration & scenario-tailored runner', () => {
           candidateFolders: [{ path: '/workspace/app', name: 'app' }],
         },
       });
+      expect(rejected.meta.usedFallback).toBe(false);
       expect(rejected.result).toMatchObject({
         decision: 'create',
         sessionId: null,
+        confidence: expectedConfidence,
       });
     }
 
