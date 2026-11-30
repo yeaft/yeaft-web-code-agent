@@ -1,48 +1,76 @@
 /**
- * Shared Cosmic Web media canonicalization & deduplication helpers.
+ * Shared Cosmic Web media proxy validation, canonicalization & deduplication helpers.
  *
- * Media proxy URLs carry expiring per-request HMAC tokens (`&exp=...&sig=...`),
- * so comparing raw `proxyUrl` strings misses identical upstream images signed at
- * different times. Canonicalizing by the underlying upstream URL ensures:
- *   1. Story hero media never duplicates between cluster enrichment and AI brief.
- *   2. Follow-up Q&A entries never repeat the story's own images or images already
- *      shown in earlier follow-up turns.
+ * Security & correctness invariants:
+ *   1. Only same-origin `/api/cosmic-web/media-proxy` URLs carrying a valid,
+ *      credential-free HTTP(S) `url` parameter are accepted for rendering.
+ *   2. Canonical identity is derived from the validated upstream HTTP(S) target
+ *      (preserving upstream query strings, stripping only `#hash`) so rotating
+ *      HMAC `&exp=&sig=` tokens deduplicate reliably while malformed `media.url`
+ *      fields cannot hijack a valid proxy identity.
+ *   3. Load failures are tracked strictly by exact `proxyUrl` (never by canonical
+ *      URL), so an expired or transiently failed proxy token falls through cleanly
+ *      to a fresh signed token for the same image.
  */
+
+const MEDIA_PROXY_PATH = '/api/cosmic-web/media-proxy';
+const INTERNAL_ORIGIN = 'http://cosmic-web.local';
+
+function normalizeHttpUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (parsed.username || parsed.password) return '';
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Validate that `proxyUrl` targets the same-origin Cosmic Web media proxy with
+ * a valid HTTP(S) upstream `url` parameter, returning its canonical upstream URL
+ * (or `''` if invalid).
+ */
+export function extractValidatedProxyTargetUrl(proxyUrl) {
+  if (typeof proxyUrl !== 'string') return '';
+  const trimmed = proxyUrl.trim();
+  if (!trimmed || trimmed.startsWith('//')) return '';
+  // Reject explicit schemes / origins: proxy references must be root-relative `/api/cosmic-web/media-proxy?...`.
+  if (!trimmed.startsWith(`${MEDIA_PROXY_PATH}?`)) return '';
+  try {
+    const parsed = new URL(trimmed, INTERNAL_ORIGIN);
+    if (parsed.origin !== INTERNAL_ORIGIN || parsed.pathname !== MEDIA_PROXY_PATH) return '';
+    return normalizeHttpUrl(parsed.searchParams.get('url') || '');
+  } catch {
+    return '';
+  }
+}
+
+export function isValidCosmicWebProxyUrl(proxyUrl) {
+  return Boolean(extractValidatedProxyTargetUrl(proxyUrl));
+}
 
 export function canonicalCosmicWebMediaKey(media) {
   if (!media) return '';
-  const rawUrl = typeof media === 'string'
-    ? media.trim()
-    : (typeof media.url === 'string' && media.url.trim()
-      ? media.url.trim()
-      : '');
-  const proxyUrl = typeof media === 'object' && typeof media.proxyUrl === 'string'
-    ? media.proxyUrl.trim()
-    : '';
-
-  let candidate = rawUrl;
-  if (!candidate && proxyUrl) {
-    try {
-      const parsedProxy = new URL(proxyUrl, 'http://localhost');
-      const proxied = parsedProxy.searchParams.get('url');
-      if (proxied && proxied.trim()) {
-        candidate = proxied.trim();
-      }
-    } catch {
-      // Fall through to raw proxyUrl
-    }
+  if (typeof media === 'string') {
+    const fromProxy = extractValidatedProxyTargetUrl(media);
+    if (fromProxy) return fromProxy;
+    return normalizeHttpUrl(media);
   }
-  if (!candidate) return proxyUrl;
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      parsed.hash = '';
-      return parsed.href;
-    }
-  } catch {
-    // Non-absolute fallback
+  if (typeof media !== 'object') return '';
+  // Prefer the validated proxy target so an arbitrary/relative `media.url` cannot override proxy identity.
+  if (typeof media.proxyUrl === 'string' && media.proxyUrl.trim()) {
+    return extractValidatedProxyTargetUrl(media.proxyUrl);
   }
-  return candidate;
+  if (typeof media.url === 'string' && media.url.trim()) {
+    return normalizeHttpUrl(media.url);
+  }
+  return '';
 }
 
 export function isCosmicWebMediaFailed(media, failedSet) {
@@ -50,9 +78,9 @@ export function isCosmicWebMediaFailed(media, failedSet) {
   const proxyUrl = typeof media === 'string'
     ? media.trim()
     : (typeof media.proxyUrl === 'string' ? media.proxyUrl.trim() : '');
-  if (proxyUrl && failedSet[proxyUrl]) return true;
-  const key = canonicalCosmicWebMediaKey(media);
-  return Boolean(key && failedSet[key]);
+  if (!proxyUrl) return false;
+  if (failedSet instanceof Set) return failedSet.has(proxyUrl);
+  return Object.hasOwn(failedSet, proxyUrl) && Boolean(failedSet[proxyUrl]);
 }
 
 export function mergeVerifiedMedia(aiMedia, clusterMedia, failedSet) {
@@ -62,13 +90,13 @@ export function mergeVerifiedMedia(aiMedia, clusterMedia, failedSet) {
     if (!Array.isArray(list)) continue;
     for (const m of list) {
       if (!m || typeof m !== 'object') continue;
-      const src = typeof m.proxyUrl === 'string' && m.proxyUrl.trim() ? m.proxyUrl.trim() : '';
-      if (!src || isCosmicWebMediaFailed(m, failedSet)) continue;
-      const key = canonicalCosmicWebMediaKey(m) || src;
+      const src = typeof m.proxyUrl === 'string' ? m.proxyUrl.trim() : '';
+      const key = extractValidatedProxyTargetUrl(src);
+      if (!key || isCosmicWebMediaFailed(src, failedSet)) continue;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push({
-        url: typeof m.url === 'string' ? m.url : '',
+        url: key,
         proxyUrl: src,
         kind: m.kind === 'gif' ? 'gif' : 'image',
         caption: typeof m.caption === 'string' ? m.caption : '',
@@ -83,17 +111,21 @@ export function mergeVerifiedMedia(aiMedia, clusterMedia, failedSet) {
 
 /**
  * Filter media lists for each follow-up entry so no follow-up repeats media
- * already displayed in the primary story or in an earlier follow-up turn.
+ * actually displayed in the primary story or in an earlier follow-up turn.
+ * Failed proxy URLs are skipped before canonical deduplication so a fresh
+ * replacement signature for the same image can still render.
  *
  * @param {Array<object>} thread
- * @param {Array<object>} primaryMedia
- * @param {Record<string, boolean>} failedSet
+ * @param {Array<object>} renderedPrimaryMedia
+ * @param {Record<string, boolean> | Set<string>} failedSet
  * @returns {Record<string, Array<object>>}
  */
-export function buildVisibleFollowUpMediaMap(thread, primaryMedia, failedSet) {
+export function buildVisibleFollowUpMediaMap(thread, renderedPrimaryMedia, failedSet) {
   const seen = new Set();
-  if (Array.isArray(primaryMedia)) {
-    for (const m of primaryMedia) {
+  if (Array.isArray(renderedPrimaryMedia)) {
+    for (const m of renderedPrimaryMedia) {
+      const src = typeof m?.proxyUrl === 'string' ? m.proxyUrl.trim() : '';
+      if (src && isCosmicWebMediaFailed(src, failedSet)) continue;
       const key = canonicalCosmicWebMediaKey(m);
       if (key) seen.add(key);
     }
@@ -106,9 +138,9 @@ export function buildVisibleFollowUpMediaMap(thread, primaryMedia, failedSet) {
     if (Array.isArray(fu.media)) {
       for (const m of fu.media) {
         if (!m || typeof m !== 'object') continue;
-        const src = typeof m.proxyUrl === 'string' && m.proxyUrl.trim() ? m.proxyUrl.trim() : '';
-        if (!src || isCosmicWebMediaFailed(m, failedSet)) continue;
-        const key = canonicalCosmicWebMediaKey(m) || src;
+        const src = typeof m.proxyUrl === 'string' ? m.proxyUrl.trim() : '';
+        const key = extractValidatedProxyTargetUrl(src);
+        if (!key || isCosmicWebMediaFailed(src, failedSet)) continue;
         if (seen.has(key)) continue;
         seen.add(key);
         filtered.push(m);

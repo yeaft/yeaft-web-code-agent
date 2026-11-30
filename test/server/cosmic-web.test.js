@@ -977,13 +977,54 @@ describe('2.0 graph and AI contracts', () => {
     expect(follow.body).toMatchObject({ answer: 'Because.', media: [{ url: followUpChartUrl, proxyUrl: toProxyMediaUrl(followUpChartUrl, 'alice', NOW) }] });
     expect(follow.body.media).toHaveLength(1);
     const followReq = requestAi.mock.lastCall[0];
-    expect(followReq).toMatchObject({ mode: 'follow_up', payload: { briefContext: storyResult.tldr, question: 'Why?' } });
+    expect(followReq).toMatchObject({ mode: 'follow_up', payload: { briefContext: storyResult.tldr, question: 'Why?', excludeMediaUrls: [pngUrl] } });
     expect(followReq.payload.media).toBeUndefined();
     expect(followReq.payload.sources.every(src => src.media === undefined)).toBe(true);
-    // When Agent returns media: [] on follow_up, Server must NOT fall back to the story's own media
+    // When Agent returns media: [] on follow_up for a story with stored media, Server returns [] (never restores story media)
     requestAi.mockImplementationOnce(async () => ({ ...followResult, media: [] }));
     const followNoMedia = await svc.followUp('alice', 'user', id, { question: 'No new image needed?' });
     expect(followNoMedia.media).toEqual([]);
+
+    // PR #2044 Review Major #1: Brief-only researched media is excluded from follow-ups AND coalesced/cached follow-ups
+    // stay consistent even when enrichment caches a new story image while a follow-up request is in flight!
+    const briefOnlyUrl = 'https://images.example/brief-only-hero.png';
+    const lateEnrichUrl = 'https://images.example/late-enriched-hero.png';
+    const freshFuUrl = 'https://images.example/fresh-fu-visual.png';
+    ingestCosmicWebItems(source(), [item('Mid-flight enrichment race story', 'https://race.example/story')], NOW + 5000);
+    const raceId = svc.feed('alice').clusters.find(c => c.headline === 'Mid-flight enrichment race story').id;
+    let enrichmentHtml = '';
+    const raceSvc = makeService({
+      now: () => clock,
+      requestAi,
+      fetcher: async url => response(enrichmentHtml, url),
+    });
+    requestAi.mockImplementationOnce(async () => ({ ...richResult, media: [{ url: briefOnlyUrl, kind: 'image' }] }));
+    const freshBrief = await raceSvc.aiBrief('alice', 'user', raceId, { research: true, skipArticleFetch: true });
+    expect(freshBrief.media.map(m => m.url)).toContain(briefOnlyUrl);
+
+    let releaseFollowUp;
+    requestAi.mockImplementationOnce(() => new Promise(resolve => {
+      releaseFollowUp = () => resolve({
+        ...followResult,
+        media: [{ url: briefOnlyUrl, kind: 'image' }, { url: lateEnrichUrl, kind: 'image' }, { url: freshFuUrl, kind: 'image' }],
+      });
+    }));
+    const p1 = raceSvc.followUp('alice', 'user', raceId, { question: 'Race test?' });
+    await Promise.resolve();
+    // Real enrichment completes mid-flight and caches lateEnrichUrl with unchanged empty communityComments (same payload/key)
+    enrichmentHtml = `<html><head><meta property="og:image" content="${lateEnrichUrl}"></head><body><p>Story</p></body></html>`;
+    const enrichedRes = await raceSvc.clusterCommunity('alice', raceId);
+    expect(enrichedRes.media.map(m => m.url)).toContain(lateEnrichUrl);
+    const p2 = raceSvc.followUp('alice', 'user', raceId, { question: 'Race test?' });
+    releaseFollowUp();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    const r3 = await raceSvc.followUp('alice', 'user', raceId, { question: 'Race test?' });
+    expect(r3.cached).toBe(true);
+    // Fresh caller, coalesced caller, and cache hit MUST all agree: brief-only & late-enriched images stripped, fresh visual kept!
+    for (const r of [r1, r2, r3]) {
+      expect(r.media.map(m => m.url)).toEqual([freshFuUrl]);
+    }
+    raceSvc.stopScheduler();
     await expect(svc.radarScan('alice', 'user', 'ai')).rejects.toMatchObject({ status: 404 });
     await request.post(`${api}/domains/space/radar-scan`).set('x-test-user', 'alice').set('Sec-Fetch-Site', 'cross-site').expect(403);
     const radar = await request.post(`${api}/domains/space/radar-scan`).set('x-test-user', 'alice').send({}).expect(200);

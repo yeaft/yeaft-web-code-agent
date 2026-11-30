@@ -865,6 +865,7 @@ function collectPriorMediaUrls(payload) {
     if (item?.url) urls.add(item.url);
   };
   for (const raw of take(payload.media, 12)) add(raw);
+  for (const raw of take(payload.excludeMediaUrls, 24)) add(raw);
   for (const source of take(payload.sources, 12)) {
     for (const raw of take(source?.media, 8)) add(raw);
   }

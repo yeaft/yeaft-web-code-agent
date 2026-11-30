@@ -2058,6 +2058,12 @@
 .cosmos-web-scope .cw-composer-bar .cw-composer-input:focus-visible {
   outline: none;
 }
+@media (forced-colors: active) {
+  .cw-composer-bar:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
 .cw-composer-input::placeholder {
   color: var(--cw-muted);
 }
@@ -2143,15 +2149,17 @@
 .cw-planet-orb.is-uranus { background: var(--cw-orb-uranus); }
 .cw-planet-orb.is-neptune { background: var(--cw-orb-neptune); }
 
-/* Upward-Floating Agent Picker Popover */
+/* Viewport-Contained Floating Agent Picker Popover (never clipped by drawer/modal overflow) */
 .cw-agent-popover {
-  position: absolute;
-  left: 0;
-  bottom: calc(100% + 8px);
+  pointer-events: auto;
+  position: fixed;
+  left: 8px;
+  bottom: 84px;
   min-width: 210px;
-  max-width: min(280px, calc(100vw - 48px));
-  max-height: 240px;
+  max-width: min(280px, calc(100vw - 16px));
+  max-height: min(240px, calc(100dvh - 16px));
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 5px;
   border-radius: var(--radius-lg, 12px);
   background: var(--cw-composer-popover-bg);
@@ -2159,10 +2167,13 @@
   box-shadow: 0 14px 40px var(--cw-shadow);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
-  z-index: 36;
+  z-index: 44;
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.cw-agent-popover.is-modal-popover {
+  z-index: 46;
 }
 .cw-agent-popover-empty {
   padding: 10px 12px;

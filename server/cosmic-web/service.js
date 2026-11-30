@@ -470,7 +470,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     enrichmentInflight.set(key, task);
     return task;
   }
-  function storyMediaUrlSet(c, enrichmentData = null) {
+  function storyMediaUrlSet(c, enrichmentData = null, extraMediaUrls = null) {
     const urls = new Set();
     const add = m => {
       const canonical = canonicalMediaUrl(typeof m === 'string' ? m : m?.url);
@@ -480,6 +480,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       for (const m of item?.media ?? []) add(m);
     }
     for (const m of enrichmentData?.media ?? []) add(m);
+    for (const m of extraMediaUrls ?? []) add(m);
     return urls;
   }
   function filterExcludedMedia(list, excludeUrls = null) {
@@ -687,10 +688,16 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     return { perspective, language, explicitAgentId, agent };
   }
 
-  async function ai(userId, userRole, mode, body, payload, signal, options, { excludeMediaUrls = null } = {}) {
+  async function ai(userId, userRole, mode, body, payload, signal, options, { resolveExcludeMediaUrls = null } = {}) {
     ensureRunning(signal);
     ensureActive(userId);
     const { perspective, language, explicitAgentId, agent } = options;
+    const readExcludeSet = () => (typeof resolveExcludeMediaUrls === 'function' ? resolveExcludeMediaUrls() : null);
+    const projectFollowUpMedia = record => {
+      if (mode !== 'follow_up' || !record || !Array.isArray(record.media)) return record;
+      const rawMedia = payload.isPrivateSource ? [] : filterExcludedMedia(record.media, readExcludeSet());
+      return { ...record, media: signMediaList(rawMedia, userId) };
+    };
     // Version the rendering and private-provenance contracts: old cached private responses may contain pre-upgrade excerpts or unredacted TLDRs,
     // and follow-up cache keys are bumped so previously cached cover-photo echoes do not survive.
     const cacheVersion = mode === 'follow_up'
@@ -699,10 +706,10 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     const key = hash(cacheVersion, mode, perspective, language, explicitAgentId, payload);
     const cached = db.getAiCache(userId, key, now());
     if (cached && body.force !== true) {
-      const cachedRawMedia = mode === 'follow_up' && Array.isArray(cached.media)
-        ? (payload.isPrivateSource ? [] : filterExcludedMedia(cached.media, excludeMediaUrls))
-        : cached.media;
-      const media = Array.isArray(cachedRawMedia) ? signMediaList(cachedRawMedia, userId) : cachedRawMedia;
+      if (mode === 'follow_up') {
+        return { ...projectFollowUpMedia(cached), cached: true };
+      }
+      const media = Array.isArray(cached.media) ? signMediaList(cached.media, userId) : cached.media;
       return { ...cached, ...(media ? { media } : {}), cached: true };
     }
     if (!agent) throw error(503, 'No capable Agent is online');
@@ -714,7 +721,11 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       const onShutdown = () => taskController.abort();
       controller.signal.addEventListener('abort', onShutdown, { once: true });
       const waiters = new Set();
-      const promise = Promise.resolve(requestAi({ userId, userRole, agentId, mode, perspective, language, payload, signal: taskController.signal })).then(result => {
+      const initialExclude = mode === 'follow_up' && !payload.isPrivateSource ? readExcludeSet() : null;
+      const outboundPayload = initialExclude?.size
+        ? { ...payload, excludeMediaUrls: [...initialExclude].slice(0, 24) }
+        : payload;
+      const promise = Promise.resolve(requestAi({ userId, userRole, agentId, mode, perspective, language, payload: outboundPayload, signal: taskController.signal })).then(result => {
         ensureRunning(taskController.signal);
         ensureActive(userId);
         if (!validateCosmicWebAiResult(result, mode)) throw error(502, 'Agent returned an invalid briefing');
@@ -723,7 +734,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
           const rawMedia = payload.isPrivateSource
             ? []
             : (mode === 'follow_up'
-              ? filterExcludedMedia(result.media ?? [], excludeMediaUrls)
+              ? filterExcludedMedia(result.media ?? [], readExcludeSet())
               : (result.media?.length ? result.media : payload.media ?? []));
           enriched.media = signMediaList(rawMedia, userId);
           if (mode !== 'follow_up') enriched.communityHighlights = result.communityHighlights?.length ? result.communityHighlights : payload.communityComments ?? [];
@@ -757,7 +768,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
         val => {
           signal.removeEventListener('abort', onCallerAbort);
           shared.waiters.delete(token);
-          if (!signal.aborted) resolve(val);
+          if (!signal.aborted) resolve(mode === 'follow_up' ? projectFollowUpMedia(val) : val);
         },
         err => {
           signal.removeEventListener('abort', onCallerAbort);
@@ -874,6 +885,20 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     isPrivateSource
       ? hash(5, 'brief-context', PRIVATE_BRIEF_CONTEXT_VERSION, id, itemId, agentId)
       : hash(4, 'brief-context', id, itemId, agentId);
+  const briefMediaKey = (id, itemId) => hash(6, 'brief-media', id, itemId ?? '');
+  function rememberBriefMedia(userId, id, itemId, mediaList) {
+    if (!Array.isArray(mediaList) || !mediaList.length) return;
+    const key = briefMediaKey(id, itemId);
+    const existing = db.getAiCache(userId, key, now());
+    const merged = new Set(Array.isArray(existing) ? existing.filter(u => typeof u === 'string') : []);
+    for (const m of mediaList) {
+      const canonical = canonicalMediaUrl(typeof m === 'string' ? m : m?.url);
+      if (canonical) merged.add(canonical);
+    }
+    if (merged.size) {
+      db.setAiCache(userId, key, [...merged].slice(0, 24), now() + 6 * 60 * minute);
+    }
+  }
 
   function stats(userId, prefs, rows) {
     const states = db.listUserClusterStates(userId);
@@ -1087,6 +1112,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
         const { briefContextVersion: _omitUnverifiedVersion, ...uncertified } = result;
         return uncertified;
       }
+      rememberBriefMedia(userId, id, item.id, result.media);
       return result;
     },
     async followUp(userId, userRole, id, body = {}, reqSignal) {
@@ -1098,7 +1124,14 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       const c = visibleCluster(userId, id);
       const item = selectItem(c, body);
       const cachedContext = c.isPrivateSource ? noEnrichment() : (cachedEnrichment(c) ?? noEnrichment());
-      const excludeMediaUrls = c.isPrivateSource ? new Set() : storyMediaUrlSet(c, cachedContext);
+      const resolveExcludeMediaUrls = () => {
+        if (c.isPrivateSource) return new Set();
+        let currentCluster = c;
+        try { currentCluster = visibleCluster(userId, id); } catch { /* fall back to captured cluster */ }
+        const latestEnrichment = cachedEnrichment(currentCluster);
+        const briefMedia = db.getAiCache(userId, briefMediaKey(id, item.id), now());
+        return storyMediaUrlSet(currentCluster, latestEnrichment, Array.isArray(briefMedia) ? briefMedia : null);
+      };
       const cachedBriefContext = options.agent ? db.getAiCache(userId, briefKey(id, item.id, options.agent.id, c.isPrivateSource), now()) : undefined;
       const rawClientBriefContext = typeof body.briefContext === 'string' ? body.briefContext.trim() : '';
       // For private sources, never trust a plain client-supplied briefContext or version number; require server-owned cache
@@ -1128,7 +1161,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
         question: body.question.trim(), research: allowResearch, briefContext: safeBriefContext ?? undefined,
         sources: followUpSources,
         ...(cachedContext.communityComments?.length ? { communityComments: cachedContext.communityComments } : {}),
-      }, signal, options, { excludeMediaUrls });
+      }, signal, options, { resolveExcludeMediaUrls });
     },
     async radarScan(userId, userRole, domainId, body = {}, reqSignal) {
       const signal = combineSignals(reqSignal);

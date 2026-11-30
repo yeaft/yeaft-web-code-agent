@@ -1819,10 +1819,19 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect(page.locator('.cw-drawer-footer .cw-composer-fly-btn.cw-composer-icon-btn')).toBeVisible();
     await expect(page.locator('.cw-drawer-footer .cw-agent-chevron')).toBeVisible();
 
-    // Keyboard-focus textarea -> NO rectangular outline inside the rounded glass lens
+    // Keyboard-focus textarea -> NO rectangular outline inside the rounded glass lens,
+    // while outer .cw-composer-bar shows visible focus-within styling (including Highlight outline under forced-colors)
+    const composerBar = page.locator('.cw-drawer-footer .cw-composer-bar');
+    const unfocusedShadow = await composerBar.evaluate((el) => getComputedStyle(el).boxShadow);
     await composerTextarea.focus();
     const innerOutline = await composerTextarea.evaluate((el) => getComputedStyle(el).outlineStyle);
     expect(innerOutline).toBe('none');
+    const focusedShadow = await composerBar.evaluate((el) => getComputedStyle(el).boxShadow);
+    expect(focusedShadow).not.toBe(unfocusedShadow);
+    await page.emulateMedia({ forcedColors: 'active' });
+    const forcedOutline = await composerBar.evaluate((el) => getComputedStyle(el).outlineStyle);
+    expect(forcedOutline).toBe('solid');
+    await page.emulateMedia({ forcedColors: 'none' });
 
     // Shift+Enter inserts newline & grows textarea height without submitting; Enter submits & collapses height
     const singleLineHeight = await composerTextarea.evaluate((el) => el.getBoundingClientRect().height);
@@ -1847,6 +1856,43 @@ test.describe('Yeaft Cosmos UI', () => {
     await composerTextarea.press('Enter');
     await expect(followUpEntries).toHaveCount(2, { timeout: 5000 });
     await expect(followUpEntries.nth(1).locator('.cw-media-strip')).toHaveCount(0);
+
+    // PR #2044 Review Major #4: On short mobile 320x460 with multiline draft & 8 Agents,
+    // viewport-contained Agent popover stays inside viewport and both first & last options are reachable & clickable
+    await page.setViewportSize({ width: 320, height: 460 });
+    await page.evaluate((primaryId) => {
+      const chat = window.Pinia.useChatStore();
+      const base = (chat.agents || []).find((a) => a.id === primaryId) || { id: primaryId, name: 'server', online: true };
+      const extra = Array.from({ length: 7 }, (_, i) => ({
+        id: `extra-ag-${i + 1}`,
+        name: `orbital-node-${i + 1}`,
+        online: true,
+        capabilities: ['cosmic_web_briefing', 'cosmic_web_follow_up'],
+      }));
+      chat.agents = [base, ...extra];
+    }, mockAgent.agentId);
+    await composerTextarea.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5');
+    await composerTextarea.dispatchEvent('input');
+    await page.locator('.cw-drawer-footer .cw-agent-trigger').click();
+    const agentPopover = page.locator('.cw-agent-popover');
+    await expect(agentPopover).toBeVisible();
+    const popBox = await agentPopover.boundingBox();
+    expect(popBox).not.toBeNull();
+    expect(popBox.y).toBeGreaterThanOrEqual(4);
+    expect(popBox.y + popBox.height).toBeLessThanOrEqual(456);
+    const firstOpt = agentPopover.locator('.cw-agent-option').first();
+    const lastOpt = agentPopover.locator('.cw-agent-option').last();
+    await firstOpt.scrollIntoViewIfNeeded();
+    await expect(firstOpt).toBeVisible();
+    await lastOpt.scrollIntoViewIfNeeded();
+    await lastOpt.click();
+    await expect(agentPopover).toHaveCount(0);
+    await expect(page.locator('.cw-drawer-footer .cw-agent-trigger-name')).toContainText('orbital-node-7');
+    await page.evaluate((primaryId) => {
+      const chat = window.Pinia.useChatStore();
+      chat.agents = (chat.agents || []).filter((a) => a.id === primaryId);
+    }, mockAgent.agentId);
+    await page.setViewportSize({ width: 1440, height: 900 });
 
     // Return to feed list for subsequent layout checks
     await page.locator('.cw-drawer-head > .cw-text-btn').first().click();

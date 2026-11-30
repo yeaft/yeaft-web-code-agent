@@ -58,8 +58,13 @@ import { drawCosmosHud } from '../../web/cosmos/particle-hud.js';
 import {
   buildVisibleFollowUpMediaMap,
   canonicalCosmicWebMediaKey,
+  extractValidatedProxyTargetUrl,
   mergeVerifiedMedia,
 } from '../../web/cosmos/web-media.js';
+import {
+  COSMIC_WEB_FOLLOW_UP_MAX_LENGTH,
+  computeAgentPopoverStyle,
+} from '../../web/cosmos/web-composer.js';
 
 import { BUILTIN_DOMAINS } from '../../server/cosmic-web/catalog.js';
 import { createI18n, setLocale } from '../../web/utils/i18n.js';
@@ -3743,11 +3748,152 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
 
     webStore.readerExpanded = false;
     webStore.dailyBriefingOpen = true;
-    webStore.dailyBriefingData = { headline: 'Daily', overview: 'Today', sections: [], signalsToWatch: [], followUps: [] };
+    webStore.dailyBriefingData = { headline: 'Daily', overview: 'Today', sections: [], signalsToWatch: [], followUps: ['Daily suggestion?'] };
     await flushPromises();
     expect(wrapper.find('.cw-reader-modal .cw-composer-ask-btn').exists()).toBe(false);
     expect(wrapper.find('.cw-reader-modal .cw-composer-fly-btn').classes()).toContain('cw-send-orb');
-    expect(wrapper.find('.cw-reader-modal textarea.cw-composer-input').attributes('placeholder')).toBe('cosmos.web.report.dailyComposerPlaceholder');
+    const dailyTa = wrapper.find('.cw-reader-modal textarea.cw-composer-input');
+    expect(dailyTa.attributes('placeholder')).toBe('cosmos.web.report.dailyComposerPlaceholder');
+
+    // PR #2044 Review Minor #5: Daily Briefing Enter & primary Fly button emit identical userNote payloads
+    await dailyTa.setValue('Focus on semiconductor capex');
+    await dailyTa.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    const enterPayload = wrapper.emitted('dispatch-to-planet').at(-1)[0];
+    expect(enterPayload).toMatchObject({ mode: 'fly', userNote: 'Focus on semiconductor capex', aiFollowUp: null });
+
+    webStore.dailyBriefingOpen = true;
+    await flushPromises();
+    await wrapper.find('.cw-reader-modal textarea.cw-composer-input').setValue('Focus on semiconductor capex');
+    await wrapper.find('.cw-reader-modal .cw-composer-fly-btn').trigger('click');
+    await flushPromises();
+    const clickPayload = wrapper.emitted('dispatch-to-planet').at(-1)[0];
+    expect(clickPayload).toEqual(enterPayload);
+
+    // Clicking a generated daily suggestion still emits aiFollowUp (not userNote)
+    webStore.dailyBriefingOpen = true;
+    await flushPromises();
+    await wrapper.find('.cw-reader-modal .cw-whisper-btn').trigger('click');
+    await flushPromises();
+    const suggestionPayload = wrapper.emitted('dispatch-to-planet').at(-1)[0];
+    expect(suggestionPayload).toMatchObject({ mode: 'fly', userNote: '', aiFollowUp: 'Daily suggestion?' });
+
+    wrapper.unmount();
+  });
+
+  it('closes PR #2044 review findings: expired-signature fallback, strict proxy validation, error-state follow-up media, popover viewport clamping, remount height restore, and draft preservation on validation/failure', async () => {
+    const expiredHero = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fid3.jpg%3Fw%3D800&exp=1000&sig=expired';
+    const freshHero = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fid3.jpg%3Fw%3D800&exp=9000&sig=fresh';
+    const badCrossOrigin = 'https://evil.example/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fx.png';
+    const badProtoRel = '//evil.example/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fx.png';
+    const badPath = '/other/path?url=https%3A%2F%2Fcdn.example%2Fx.png';
+
+    // Minor #2: Strict same-origin proxy validation + upstream query preservation + relative media.url cannot override proxy identity
+    expect(extractValidatedProxyTargetUrl(expiredHero)).toBe('https://cdn.example/id3.jpg?w=800');
+    expect(extractValidatedProxyTargetUrl(badCrossOrigin)).toBe('');
+    expect(extractValidatedProxyTargetUrl(badProtoRel)).toBe('');
+    expect(extractValidatedProxyTargetUrl(badPath)).toBe('');
+    expect(canonicalCosmicWebMediaKey({ url: '/relative/bogus.png', proxyUrl: freshHero })).toBe('https://cdn.example/id3.jpg?w=800');
+
+    // Major #3: Failed expired proxyUrl does NOT blacklist canonical URL -> fresh cluster proxyUrl immediately survives!
+    const failed = Object.create(null);
+    failed[expiredHero] = true;
+    const survived = mergeVerifiedMedia(
+      [{ proxyUrl: expiredHero, kind: 'image' }, { proxyUrl: badCrossOrigin, kind: 'image' }],
+      [{ proxyUrl: freshHero, kind: 'image', caption: 'Fresh Hero' }],
+      failed,
+    );
+    expect(survived).toHaveLength(1);
+    expect(survived[0].proxyUrl).toBe(freshHero);
+
+    // Major #4: computeAgentPopoverStyle clamps cleanly within short 320x460 and 320x260 viewports
+    const shortAnchor = { getBoundingClientRect: () => ({ left: 20, top: 96, bottom: 248, width: 280, height: 152 }) };
+    const tinyStyle = computeAgentPopoverStyle(shortAnchor, { viewportWidth: 320, viewportHeight: 260 });
+    expect(tinyStyle.position).toBe('fixed');
+    expect(parseInt(tinyStyle.maxHeight, 10)).toBeLessThanOrEqual(80);
+    expect(parseInt(tinyStyle.bottom, 10) + parseInt(tinyStyle.maxHeight, 10)).toBeLessThanOrEqual(252);
+
+    // Component checks: Minor #1 (brief error hides primary gallery -> follow-up media still renders),
+    // Major #3 (onMediaError on expired token promotes fresh token), Minor #4 (remount restores height), Minor #6 (>500 & error restore draft)
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/follow-up')) {
+        return { ok: false, status: 503, headers: { get: () => 'application/json' }, json: async () => ({ error: 'Agent offline' }) };
+      }
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) };
+    });
+
+    const webStore = useCosmicWebStore();
+    webStore.bootstrapped = true;
+    webStore.prefs = { ...webStore.prefs, onboarded: true };
+    webStore.readerOpen = true;
+    webStore.readerClusterId = 'c-r1';
+    webStore.activeClusterDetail = {
+      id: 'c-r1',
+      domainId: 'ai',
+      headline: 'Review test story',
+      summaryExcerpt: 'Summary',
+      media: [{ proxyUrl: freshHero, kind: 'image', caption: 'Fresh' }],
+      items: [{ id: 'it-r1', sourceName: 'HN', title: 'Story', url: 'https://hn.example/r1' }],
+    };
+    webStore.aiBriefData = {
+      tldr: 'Brief',
+      sections: [{ heading: 'S', body: 'B' }],
+      media: [{ proxyUrl: expiredHero, kind: 'image', caption: 'Expired' }],
+      followUps: [],
+    };
+    webStore.followUpThread = [
+      { id: 'fu-r1', question: 'Q', answer: 'A', bullets: [], citations: [], media: [{ proxyUrl: freshHero, kind: 'image', caption: 'Fresh' }] },
+    ];
+
+    const wrapper = mount(CosmosWebOverlay, {
+      props: {
+        visible: true,
+        agents: [{ id: 'a1', name: 'server', online: true, capabilities: ['cosmic_web_briefing', 'cosmic_web_follow_up'] }],
+        agentsLive: true,
+        agentToPlanet: { a1: 'earth' },
+      },
+      global: { mocks: { $t: (k) => k } },
+    });
+    await flushPromises();
+
+    // Trigger @error on expired hero -> fresh cluster hero immediately replaces it instead of vanishing!
+    expect(wrapper.find('.cw-media-img').attributes('src')).toBe(expiredHero);
+    await wrapper.find('.cw-media-img').trigger('error');
+    await flushPromises();
+    expect(wrapper.find('.cw-media-img').attributes('src')).toBe(freshHero);
+
+    // Minor #1: When aiBriefError hides the primary gallery, follow-up media is NOT suppressed by hidden primary media
+    webStore.aiBriefError = 'Brief failed';
+    await flushPromises();
+    expect(wrapper.findAll('.cw-followups-thread .cw-media-tile')).toHaveLength(1);
+    webStore.aiBriefError = null;
+    await flushPromises();
+
+    // Minor #6a: >500-char draft is rejected client-side for inline AI follow-up while preserving draft & keeping Planet dispatch enabled
+    const longDraft = 'x'.repeat(COSMIC_WEB_FOLLOW_UP_MAX_LENGTH + 15);
+    const ta = wrapper.find('.cw-drawer-footer textarea.cw-composer-input');
+    await ta.setValue(longDraft);
+    await ta.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(webStore.followUpError).toBe(cosmosZh['cosmos.web.report.followUpTooLong']);
+    expect(wrapper.vm.composerInput).toBe(longDraft);
+    expect(wrapper.find('.cw-drawer-footer .cw-composer-fly-btn').attributes('disabled')).toBeUndefined();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+
+    // Minor #6b: Failed follow-up request restores submitted draft cleanly when user hasn't typed newer text
+    await ta.setValue('Will this retry cleanly?');
+    await ta.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(webStore.followUpError).toBeTruthy();
+    expect(wrapper.vm.composerInput).toBe('Will this retry cleanly?');
+
+    // Minor #4: Collapsing & reopening drawer calls syncComposerHeight on remounted textarea
+    const syncSpy = vi.spyOn(wrapper.vm, 'syncComposerHeight');
+    webStore.drawerCollapsed = true;
+    await flushPromises();
+    webStore.drawerCollapsed = false;
+    await flushPromises();
+    expect(syncSpy).toHaveBeenCalled();
 
     wrapper.unmount();
   });

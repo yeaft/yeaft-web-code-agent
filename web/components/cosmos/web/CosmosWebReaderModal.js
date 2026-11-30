@@ -9,9 +9,12 @@ import { useCosmicWebStore } from '../../../stores/cosmicWeb.js';
 import { renderCosmicWebProse } from '../../../utils/safe-message-markdown.js';
 import {
   buildVisibleFollowUpMediaMap,
-  canonicalCosmicWebMediaKey,
   mergeVerifiedMedia,
 } from '../../../cosmos/web-media.js';
+import {
+  COSMIC_WEB_FOLLOW_UP_MAX_LENGTH,
+  computeAgentPopoverStyle,
+} from '../../../cosmos/web-composer.js';
 import { getLocale, t } from '../../../utils/i18n.js';
 
 const PERSPECTIVE_OPTIONS = [
@@ -81,6 +84,7 @@ export default {
       dispatchAgentId: '',
       composerInput: '',
       agentPickerOpen: false,
+      agentPopoverStyle: {},
       briefPerspective: 'balanced',
       briefAgentId: '',
       copySuccess: false,
@@ -188,10 +192,15 @@ export default {
         this.failedMediaUrls,
       );
     },
+    renderedPrimaryMedia() {
+      if (this.webStore.aiBriefError) return [];
+      if (!this.aiBrief && !this.webStore.aiBriefLoading) return [];
+      return this.verifiedMedia;
+    },
     followUpMediaById() {
       return buildVisibleFollowUpMediaMap(
         this.webStore.followUpThread,
-        this.verifiedMedia,
+        this.renderedPrimaryMedia,
         this.failedMediaUrls,
       );
     },
@@ -293,9 +302,12 @@ export default {
           this.attachFocusContainment();
           this.$nextTick(() => {
             this.$refs.modalShell?.focus?.();
+            this.attachComposerResizeObserver();
+            this.syncComposerHeight();
           });
         } else {
           this.detachFocusContainment();
+          this.detachComposerResizeObserver();
           this.agentPickerOpen = false;
           if (prev === true) {
             const prevEl = this._previousActiveElement;
@@ -325,6 +337,11 @@ export default {
         }
       },
     },
+    agentPickerOpen(open) {
+      if (open) {
+        this.$nextTick(() => this.updateAgentPopoverPosition());
+      }
+    },
     'webStore.readerClusterId'() {
       this.composerInput = '';
       this.agentPickerOpen = false;
@@ -340,19 +357,58 @@ export default {
   },
   mounted() {
     document.addEventListener('pointerdown', this.handleOutsideAgentPicker);
-    window.addEventListener('resize', this.syncComposerHeight);
+    window.addEventListener('resize', this.handleWindowResize);
+    this.$nextTick(() => {
+      if (this.isOpen) {
+        this.attachComposerResizeObserver();
+        this.syncComposerHeight();
+      }
+    });
   },
   beforeUnmount() {
     this.detachFocusContainment();
+    this.detachComposerResizeObserver();
     document.removeEventListener('pointerdown', this.handleOutsideAgentPicker);
-    window.removeEventListener('resize', this.syncComposerHeight);
+    window.removeEventListener('resize', this.handleWindowResize);
   },
   methods: {
     handleOutsideAgentPicker(e) {
       if (!this.agentPickerOpen) return;
       const wrap = this.$refs.modalAgentPickerWrap;
-      if (wrap && !wrap.contains(e.target)) {
-        this.agentPickerOpen = false;
+      const popover = this.$refs.modalAgentPopover;
+      if ((wrap && wrap.contains(e.target)) || (popover && popover.contains(e.target))) {
+        return;
+      }
+      this.agentPickerOpen = false;
+    },
+    handleWindowResize() {
+      this.syncComposerHeight();
+      if (this.agentPickerOpen) this.updateAgentPopoverPosition();
+    },
+    updateAgentPopoverPosition() {
+      this.agentPopoverStyle = computeAgentPopoverStyle(this.$refs.modalComposerBar);
+    },
+    attachComposerResizeObserver() {
+      this.detachComposerResizeObserver();
+      if (typeof ResizeObserver !== 'function') return;
+      const el = this.$refs.dispatchInput;
+      if (!el) return;
+      let lastWidth = -1;
+      const ro = new ResizeObserver((entries) => {
+        const w = Math.round(entries?.[0]?.contentRect?.width ?? 0);
+        if (w !== lastWidth) {
+          lastWidth = w;
+          this.syncComposerHeight();
+        }
+        if (this.agentPickerOpen) this.updateAgentPopoverPosition();
+      });
+      ro.observe(el);
+      this._composerResizeObserver = ro;
+    },
+    detachComposerResizeObserver() {
+      if (this._composerResizeObserver) {
+        try { this._composerResizeObserver.disconnect(); } catch { /* ignore */ }
+        this._composerResizeObserver = null;
       }
     },
     domainLabel(domainId) {
@@ -369,14 +425,14 @@ export default {
     },
     onMediaError(mediaOrUrl) {
       if (!mediaOrUrl) return;
-      const next = { ...this.failedMediaUrls };
-      if (typeof mediaOrUrl === 'string') {
-        next[mediaOrUrl] = true;
-      } else if (typeof mediaOrUrl === 'object') {
-        if (mediaOrUrl.proxyUrl) next[mediaOrUrl.proxyUrl] = true;
-      }
-      const key = canonicalCosmicWebMediaKey(mediaOrUrl);
-      if (key) next[key] = true;
+      const proxyUrl = typeof mediaOrUrl === 'string'
+        ? mediaOrUrl.trim()
+        : (typeof mediaOrUrl === 'object' && typeof mediaOrUrl.proxyUrl === 'string' ? mediaOrUrl.proxyUrl.trim() : '');
+      if (!proxyUrl) return;
+      // Track failures strictly by exact proxyUrl so an expired/failed signature falls through to a fresh replacement token.
+      const next = Object.create(null);
+      if (this.failedMediaUrls) Object.assign(next, this.failedMediaUrls);
+      next[proxyUrl] = true;
       this.failedMediaUrls = next;
     },
     syncComposerHeight() {
@@ -384,6 +440,7 @@ export default {
       if (!el || !el.style) return;
       if (!this.composerInput) {
         el.style.height = '';
+        if (this.agentPickerOpen) this.updateAgentPopoverPosition();
         return;
       }
       el.style.height = 'auto';
@@ -391,6 +448,7 @@ export default {
       if (sh > 0) {
         el.style.height = `${Math.min(sh, 112)}px`;
       }
+      if (this.agentPickerOpen) this.updateAgentPopoverPosition();
     },
     resetComposerHeight() {
       const el = this.$refs.dispatchInput;
@@ -442,6 +500,12 @@ export default {
     },
     handleModalKeydown(e) {
       if (!this.isOpen || this.webStore.lightboxMedia) return;
+      if (e.key === 'Escape' && this.agentPickerOpen) {
+        this.agentPickerOpen = false;
+        e.preventDefault();
+        this.$nextTick(() => this.$refs.modalAgentTrigger?.focus?.());
+        return;
+      }
       if (e.key === 'Tab') {
         this.handleTabTrap(e);
       }
@@ -449,8 +513,10 @@ export default {
     handleModalFocusIn(e) {
       if (!this.isOpen || this.webStore.lightboxMedia) return;
       const root = this.$refs.modalShell;
+      const popover = this.$refs.modalAgentPopover;
       if (!root) return;
-      if (e.target && !root.contains(e.target)) {
+      const insideModal = root.contains(e.target) || Boolean(popover && popover.contains(e.target));
+      if (e.target && !insideModal) {
         const focusables = this.getFocusableElements(root);
         if (focusables.length) focusables[0].focus();
         else root.focus();
@@ -458,8 +524,12 @@ export default {
     },
     handleTabTrap(e) {
       const root = this.$refs.modalShell;
+      const popover = this.$refs.modalAgentPopover;
       if (!root) return;
-      const focusables = this.getFocusableElements(root);
+      const focusables = [
+        ...this.getFocusableElements(root),
+        ...(popover ? this.getFocusableElements(popover) : []),
+      ];
       if (!focusables.length) {
         e.preventDefault();
         root.focus();
@@ -468,12 +538,13 @@ export default {
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       const active = document.activeElement;
+      const insideAny = root.contains(active) || Boolean(popover && popover.contains(active));
       if (e.shiftKey) {
-        if (active === first || active === root || !root.contains(active)) {
+        if (active === first || active === root || !insideAny) {
           e.preventDefault();
           last.focus();
         }
-      } else if (active === last || !root.contains(active)) {
+      } else if (active === last || !insideAny) {
         e.preventDefault();
         first.focus();
       }
@@ -522,12 +593,19 @@ export default {
     selectAgent(agentId) {
       this.dispatchAgentId = agentId;
       this.agentPickerOpen = false;
+      this.$nextTick(() => this.$refs.modalAgentTrigger?.focus?.());
     },
     async submitModalFollowUp(explicitQuestion = null) {
       const q = String(explicitQuestion ?? this.composerInput ?? '').trim();
       if (!q) return;
       if (this.isDailyMode) {
-        this.dispatchPromptToPlanet(q, 'fly');
+        // Generated daily follow-up suggestions dispatch as aiFollowUp; typed composer drafts use userNote
+        // so pressing Enter and clicking the primary Fly button emit identical payloads.
+        if (explicitQuestion) {
+          this.dispatchPromptToPlanet(q, 'fly');
+        } else {
+          this.submitDispatch('fly');
+        }
         return;
       }
       if (!this.cluster?.id || this.webStore.followUpLoading) return;
@@ -535,14 +613,31 @@ export default {
         this.$emit('toast', t('cosmos.web.report.upgradeAgentHint'));
         return;
       }
+      if (!explicitQuestion && q.length > COSMIC_WEB_FOLLOW_UP_MAX_LENGTH) {
+        this.webStore.followUpError = t('cosmos.web.report.followUpTooLong');
+        return;
+      }
+      const submittedClusterId = this.cluster.id;
+      const submittedSourceRev = this.webStore.sourceSelectionRev;
       if (!explicitQuestion) {
         this.composerInput = '';
         this.$nextTick(() => this.resetComposerHeight());
       }
-      await this.webStore.askFollowUp(this.cluster.id, q, {
+      const entry = await this.webStore.askFollowUp(submittedClusterId, q, {
         agentId: this.effectiveFollowUpAgentId,
         perspective: this.briefPerspective,
       });
+      if (
+        !entry
+        && !explicitQuestion
+        && this.webStore.followUpError
+        && this.cluster?.id === submittedClusterId
+        && this.webStore.sourceSelectionRev === submittedSourceRev
+        && !this.composerInput.trim()
+      ) {
+        this.composerInput = q;
+        this.$nextTick(() => this.syncComposerHeight());
+      }
       this.$nextTick(() => {
         const scroller = this.$refs.modalBodyRef;
         if (scroller) scroller.scrollTop = scroller.scrollHeight;
@@ -1128,7 +1223,7 @@ export default {
 
         <!-- Fixed Two-Row Atmospheric Bottom Composer -->
         <footer class="cw-modal-footer">
-          <div class="cw-composer-bar">
+          <div ref="modalComposerBar" class="cw-composer-bar">
             <textarea
               ref="dispatchInput"
               v-model="composerInput"
@@ -1143,6 +1238,7 @@ export default {
             <div class="cw-composer-toolbar">
               <div ref="modalAgentPickerWrap" class="cw-agent-picker-wrap">
                 <button
+                  ref="modalAgentTrigger"
                   type="button"
                   class="cw-agent-trigger"
                   :aria-expanded="agentPickerOpen"
@@ -1158,26 +1254,6 @@ export default {
                     <path d="M3 4.75L6 7.75L9 4.75" />
                   </svg>
                 </button>
-
-                <div v-if="agentPickerOpen" class="cw-agent-popover" role="region" :aria-label="$t('cosmos.web.report.agentPickerTitle')">
-                  <div v-if="!availableAgents.length" class="cw-agent-popover-empty">
-                    {{ $t('cosmos.web.dispatch.noAgent') }}
-                  </div>
-                  <button
-                    v-for="ag in availableAgents"
-                    :key="ag.id"
-                    type="button"
-                    class="cw-agent-option"
-                    :class="{ 'is-selected': ag.id === effectiveDispatchAgentId }"
-                    :aria-pressed="ag.id === effectiveDispatchAgentId"
-                    @click="selectAgent(ag.id)"
-                  >
-                    <span class="cw-planet-orb" :class="agentPlanetClass(ag.id)"></span>
-                    <span class="cw-agent-option-name">{{ ag.name || ag.id }}</span>
-                    <span class="cw-status-dot" :class="{ 'is-online': ag.online }"></span>
-                    <span v-if="isAgentBriefingCapable(ag)" class="cw-agent-cap-tag">AI</span>
-                  </button>
-                </div>
               </div>
 
               <div class="cw-composer-actions">
@@ -1239,6 +1315,36 @@ export default {
             </div>
           </div>
         </footer>
+      </div>
+
+      <!-- Viewport-Contained Modal Agent Picker Popover (outside .cw-modal overflow clip) -->
+      <div
+        v-if="agentPickerOpen"
+        ref="modalAgentPopover"
+        class="cw-agent-popover is-modal-popover"
+        :style="agentPopoverStyle"
+        role="region"
+        :aria-label="$t('cosmos.web.report.agentPickerTitle')"
+        @pointerdown.stop
+        @wheel.stop
+      >
+        <div v-if="!availableAgents.length" class="cw-agent-popover-empty">
+          {{ $t('cosmos.web.dispatch.noAgent') }}
+        </div>
+        <button
+          v-for="ag in availableAgents"
+          :key="ag.id"
+          type="button"
+          class="cw-agent-option"
+          :class="{ 'is-selected': ag.id === effectiveDispatchAgentId }"
+          :aria-pressed="ag.id === effectiveDispatchAgentId"
+          @click="selectAgent(ag.id)"
+        >
+          <span class="cw-planet-orb" :class="agentPlanetClass(ag.id)"></span>
+          <span class="cw-agent-option-name">{{ ag.name || ag.id }}</span>
+          <span class="cw-status-dot" :class="{ 'is-online': ag.online }"></span>
+          <span v-if="isAgentBriefingCapable(ag)" class="cw-agent-cap-tag">AI</span>
+        </button>
       </div>
     </div>
   `,
