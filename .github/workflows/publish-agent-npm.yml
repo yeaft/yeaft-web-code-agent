@@ -1,0 +1,78 @@
+name: Publish Agent npm artifact
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      commit:
+        type: string
+        required: true
+      run-id:
+        type: string
+        required: true
+      artifact-id:
+        type: string
+        required: true
+      registry:
+        type: string
+        required: true
+    secrets:
+      registry-token:
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: ${{ inputs.registry }}
+          scope: '@yeaft'
+
+      - name: Require immutable artifact coordinates
+        env:
+          ARTIFACT_ID: ${{ inputs.artifact-id }}
+          PACK_RUN_ID: ${{ inputs.run-id }}
+        run: |
+          : "${ARTIFACT_ID:?Missing Agent artifact ID}"
+          : "${PACK_RUN_ID:?Missing Agent pack run ID}"
+
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ inputs.artifact-id }}
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/agent-package
+          merge-multiple: true
+
+      - name: Verify the shared tarball checksum
+        working-directory: ${{ runner.temp }}/agent-package
+        run: sha512sum --check --strict SHA512SUMS
+
+      - name: Revalidate authoritative release refs
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+        run: sh scripts/verify-dev-release.sh verify "$RELEASE_TAG" "$RELEASE_COMMIT"
+
+      - name: Publish shared tarball
+        working-directory: ${{ runner.temp }}/agent-package
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          NPM_REGISTRY: ${{ inputs.registry }}
+          NODE_AUTH_TOKEN: ${{ secrets.registry-token }}
+        run: |
+          VERSION=${RELEASE_TAG#v}
+          sh "$GITHUB_WORKSPACE/scripts/publish-agent-npm.sh" "./yeaft-webchat-agent-${VERSION}.tgz" "$NPM_REGISTRY" "$VERSION"

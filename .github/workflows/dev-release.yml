@@ -91,21 +91,40 @@ jobs:
 
   pack-agent:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [validate-tag, test]
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run-id: ${{ steps.reuse.outputs.run-id || github.run_id }}
+      artifact-id: ${{ steps.reuse.outputs.artifact-id || steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.validate-tag.outputs.commit }}
           persist-credentials: false
 
+      - name: Reuse the original pack on re-runs and manual dispatch
+        id: reuse
+        if: github.event_name != 'push' || github.run_attempt != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.validate-tag.outputs.commit }}
+        run: sh scripts/resolve-agent-npm-artifact.sh "$RELEASE_TAG" "$RELEASE_COMMIT"
+
       - uses: actions/setup-node@v4
+        if: steps.reuse.outcome == 'skipped'
         with:
           node-version: 24
 
       - name: Install dependencies
+        if: steps.reuse.outcome == 'skipped'
         run: npm ci
 
       - name: Pack Agent from tag
+        if: steps.reuse.outcome == 'skipped'
         working-directory: agent
         env:
           RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
@@ -114,61 +133,49 @@ jobs:
           npm version "$VERSION" --no-git-tag-version --allow-same-version
           mkdir -p "$RUNNER_TEMP/agent-package"
           npm pack --pack-destination "$RUNNER_TEMP/agent-package"
+          cd "$RUNNER_TEMP/agent-package"
+          sha512sum "yeaft-webchat-agent-${VERSION}.tgz" > SHA512SUMS
 
       - uses: actions/upload-artifact@v4
+        id: upload
+        if: steps.reuse.outcome == 'skipped'
         with:
           name: agent-npm-package
-          path: ${{ runner.temp }}/agent-package/*.tgz
+          path: ${{ runner.temp }}/agent-package/
           if-no-files-found: error
           compression-level: 0
-          overwrite: true
 
-  publish-agent:
-    name: Publish Agent (${{ matrix.registry-name }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  publish-agent-npmjs:
+    name: Publish Agent (npmjs)
     needs: [validate-tag, pack-agent]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - registry-name: npmjs
-            registry-url: https://registry.npmjs.org/
-            token-secret: NPM_TOKEN
-          - registry-name: Yeaft
-            registry-url: https://pkg.yeaft.com/
-            token-secret: YEAFT_NPM_TOKEN
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.validate-tag.outputs.commit }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/publish-agent-npm.yml
+    with:
+      tag: ${{ needs.validate-tag.outputs.tag }}
+      commit: ${{ needs.validate-tag.outputs.commit }}
+      run-id: ${{ needs.pack-agent.outputs.run-id }}
+      artifact-id: ${{ needs.pack-agent.outputs.artifact-id }}
+      registry: https://registry.npmjs.org/
+    secrets:
+      registry-token: ${{ secrets.NPM_TOKEN }}
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          registry-url: ${{ matrix.registry-url }}
-          scope: '@yeaft'
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: agent-npm-package
-          path: ${{ runner.temp }}/agent-package
-
-      - name: Revalidate authoritative release refs
-        env:
-          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
-          RELEASE_COMMIT: ${{ needs.validate-tag.outputs.commit }}
-        run: sh scripts/verify-dev-release.sh verify "$RELEASE_TAG" "$RELEASE_COMMIT"
-
-      - name: Publish shared tarball
-        working-directory: ${{ runner.temp }}/agent-package
-        env:
-          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
-          NPM_REGISTRY: ${{ matrix.registry-url }}
-          NODE_AUTH_TOKEN: ${{ secrets[matrix.token-secret] }}
-        run: |
-          VERSION=${RELEASE_TAG#v}
-          sh "$GITHUB_WORKSPACE/scripts/publish-agent-npm.sh" "./yeaft-webchat-agent-${VERSION}.tgz" "$NPM_REGISTRY" "$VERSION"
+  publish-agent-yeaft:
+    name: Publish Agent (Yeaft)
+    needs: [validate-tag, pack-agent]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/publish-agent-npm.yml
+    with:
+      tag: ${{ needs.validate-tag.outputs.tag }}
+      commit: ${{ needs.validate-tag.outputs.commit }}
+      run-id: ${{ needs.pack-agent.outputs.run-id }}
+      artifact-id: ${{ needs.pack-agent.outputs.artifact-id }}
+      registry: https://pkg.yeaft.com/
+    secrets:
+      registry-token: ${{ secrets.YEAFT_NPM_TOKEN }}
 
   publish-docker:
     runs-on: ubuntu-latest

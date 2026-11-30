@@ -18,6 +18,8 @@ npm view @yeaft/webchat-agent@<版本> dist.integrity --registry=https://pkg.yea
 npm view @yeaft/webchat-agent@<版本> dist.integrity --registry=https://registry.npmjs.org/
 ```
 
-两路均成功时，同一版本的 `dist.integrity` 应一致。一路失败时，整次 Actions run 标红，但另一边和 Docker 上已经发布的产物不受影响。修复失败源后优先使用 **Re-run failed jobs**，复用同一次运行的 `agent-npm-package`。若某路上传已提交但回执丢失，重试只在该路的包完整性和 `latest` 都匹配时报告成功，不覆盖版本或主动重写标签。Dev Release 的发布门禁仍要求 tag、远端 `main` 与 checkout 指向同一提交；`main` 已前进时用下一个正规 tag 发布，不移动旧 tag。
+两路均成功时，同一版本的 `dist.integrity` 应一致。一路失败时，整次 Actions run 标红，但另一边和 Docker 上已经发布的产物不受影响。修复失败源后优先使用 **Re-run failed jobs**。重跑全部任务或手动 dispatch 也只能复用原始 tag push 的 `agent-npm-package`；两路按同一个 artifact ID 下载，发布前校验 SHA-512。若原制品未生成、已过期或无法唯一确定，就停止 npm 发布，改用下一个 tag，不重打旧版本。
+
+若某路上传已提交但回执丢失，重试只在该路的包完整性和 `latest` 都匹配时报告成功，不覆盖版本或主动重写标签。Dev Release 的发布门禁仍要求 tag、远端 `main` 与 checkout 指向同一提交；`main` 已前进时用下一个正规 tag 发布，不移动旧 tag。
 
 本地源上的新 Agent 包不依赖 npmjs 在线。首次安装时，尚未缓存的第三方依赖仍需要上游可用；这不是全离线安装。

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const script = fileURLToPath(new URL('../scripts/publish-agent-npm.sh', import.meta.url));
+const resolveScript = fileURLToPath(new URL('../scripts/resolve-agent-npm-artifact.sh', import.meta.url));
 const version = '1.0.825';
 const registry = 'https://pkg.yeaft.com/';
 const contents = 'immutable Agent tarball fixture';
@@ -89,5 +90,72 @@ describe.skipIf(process.platform === 'win32')('Agent npm artifact publish', () =
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(`Missing npm publishing token for ${registry}`);
     expect(result.calls).toEqual([]);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('Agent npm artifact reuse', () => {
+  const commit = 'a'.repeat(40);
+  const repo = 'yeaft/example';
+
+  function resolveArtifact(overrides = {}) {
+    const output = join(dir, 'github-output');
+    writeFileSync(output, '');
+    writeFileSync(join(dir, 'gh'), `#!/bin/sh
+printf '%s\n' "$*" >> "$NPM_CALL_LOG"
+case "$*" in
+  *'/actions/workflows/dev-release.yml/runs '*) printf '%s\n' "$ORIGINAL_RUN_IDS" ;;
+  *'/actions/runs/'*'/artifacts '*) printf '%s\n' "$MATCHING_ARTIFACT_IDS" ;;
+  *) exit 99 ;;
+esac
+`, { mode: 0o755 });
+    const result = spawnSync('sh', [resolveScript, `v${version}`, commit], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: repo,
+        GITHUB_OUTPUT: output,
+        GITHUB_EVENT_NAME: 'push',
+        GITHUB_RUN_ID: '500',
+        NPM_CALL_LOG: logPath,
+        ORIGINAL_RUN_IDS: '500',
+        MATCHING_ARTIFACT_IDS: '1000',
+        ...overrides,
+      },
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    return { ...result, output: readFileSync(output, 'utf8'), calls: readFileSync(logPath, 'utf8') };
+  }
+
+  it('pins a complete rerun to the original artifact, even after only one registry published', () => {
+    const result = resolveArtifact({ GITHUB_RUN_ATTEMPT: '2' });
+    expect(result.status).toBe(0);
+    expect(result.output).toBe('run-id=500\nartifact-id=1000\n');
+    expect(result.calls).toContain(`repos/${repo}/actions/runs/500/artifacts`);
+    expect(result.calls).not.toContain('/actions/workflows/');
+  });
+
+  it('ties a manual run to the same tag push and commit, not the current run', () => {
+    const result = resolveArtifact({ GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_RUN_ID: '600' });
+    expect(result.status).toBe(0);
+    expect(result.output).toBe('run-id=500\nartifact-id=1000\n');
+    expect(result.calls).toContain(`event=push -f branch=v${version} -f head_sha=${commit}`);
+    expect(result.calls).not.toContain('/runs/600/artifacts');
+  });
+
+  it.each(['', '1000\n1001'])('fails closed without exactly one usable artifact (%j)', (ids) => {
+    const result = resolveArtifact({ MATCHING_ARTIFACT_IDS: ids });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Refusing to rebuild this version');
+    expect(result.output).toBe('');
+  });
+
+  it('fails closed without exactly one original release run', () => {
+    const result = resolveArtifact({ GITHUB_EVENT_NAME: 'workflow_dispatch', ORIGINAL_RUN_IDS: '500\n501' });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Expected one original tag push run');
+    expect(result.output).toBe('');
+    expect(result.calls).not.toContain('/artifacts');
   });
 });
