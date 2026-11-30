@@ -20,7 +20,7 @@ function useSafeChatStore() {
   }
 }
 
-function isAgentAiCapable(chatStore, agentId) {
+export function isAgentAiCapable(chatStore, agentId) {
   if (!agentId) return false;
   if (!chatStore) return true;
   const agents = Array.isArray(chatStore.agents) ? chatStore.agents : [];
@@ -37,12 +37,58 @@ function isAgentAiCapable(chatStore, agentId) {
   return true;
 }
 
+const MAX_HISTORY_ITEM_BYTES = 7 * 1024;
+const MAX_QA_CONTENT_BYTES = 64 * 1024;
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function utf8ByteLength(str) {
+  const s = String(str || '');
+  if (utf8Encoder) return utf8Encoder.encode(s).length;
+  return s.length * 3;
+}
+
+function sliceUtf8Bytes(text, maxBytes, suffix = '…') {
+  const raw = String(text || '');
+  if (!raw || utf8ByteLength(raw) <= maxBytes) return raw;
+  const budget = Math.max(32, maxBytes - utf8ByteLength(suffix));
+  let lo = 0;
+  let hi = raw.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (utf8ByteLength(raw.slice(0, mid)) <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  const sliced = raw.slice(0, lo).replace(/[\uD800-\uDBFF]$/, '');
+  return `${sliced}${suffix}`;
+}
+
+function buildBoundedContentPayload(fullContent, scope, lineStart) {
+  const raw = String(fullContent || '');
+  if (!raw) return undefined;
+  if (utf8ByteLength(raw) <= MAX_QA_CONTENT_BYTES) return raw;
+  if (scope === 'selection' && Number.isInteger(lineStart) && lineStart > 0) {
+    const lines = raw.split(/\r\n|\n|\r/);
+    const startIdx = Math.max(0, lineStart - 40);
+    const endIdx = Math.min(lines.length, lineStart + 60);
+    return sliceUtf8Bytes(lines.slice(startIdx, endIdx).join('\n'), MAX_QA_CONTENT_BYTES, '\n…');
+  }
+  return sliceUtf8Bytes(raw, MAX_QA_CONTENT_BYTES, '\n…');
+}
+
 function escapeHtml(text) {
   return String(text || '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function stripImagesFromHtml(html) {
+  return String(html || '').replace(/<img\b[^>]*>/gi, (tag) => {
+    const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    const alt = (altMatch?.[1] || altMatch?.[2] || '').trim();
+    return alt ? `[${escapeHtml(alt)}]` : '';
+  });
 }
 
 function renderSafeMarkdown(text) {
@@ -58,7 +104,7 @@ function renderSafeMarkdown(text) {
   } catch {
     html = `<p>${escapeHtml(raw).replace(/\n/g, '<br>')}</p>`;
   }
-  return sanitizeCreationHtml(html);
+  return stripImagesFromHtml(sanitizeCreationHtml(html));
 }
 
 export default {
@@ -85,6 +131,7 @@ export default {
   template: `
     <div
       v-if="visible"
+      ref="popoverRef"
       class="canvas-inline-popover canvas-reading-qa-popover"
       :class="{ 'is-expanded': hasConversation, 'is-doc-panel': scope === 'document' }"
       :style="scope === 'selection' ? { top: top + 'px', left: left + 'px' } : undefined"
@@ -243,6 +290,7 @@ export default {
 
     let requestSeq = 0;
     const activeJobId = Vue.ref('');
+    const activeJobAgentId = Vue.ref('');
     const pendingStart = Vue.ref(false);
     const question = Vue.ref('');
     const localError = Vue.ref('');
@@ -250,6 +298,7 @@ export default {
     const turns = Vue.ref([]);
     const pendingQuestionLabel = Vue.ref('');
     const copied = Vue.ref(false);
+    const popoverRef = Vue.ref(null);
     const inputRef = Vue.ref(null);
     const answerScrollRef = Vue.ref(null);
     let copyTimer = null;
@@ -272,10 +321,12 @@ export default {
       pendingStart.value || job.value?.status === 'running'
     ));
 
-    const liveAnswer = Vue.computed(() => job.value?.answer || '');
+    const liveAnswer = Vue.computed(() => (
+      job.value?.status === 'running' ? (job.value.answer || '') : ''
+    ));
 
+    // Only expose completed turns to Copy / Continue-in-session (never failed partial output).
     const latestAnswer = Vue.computed(() => {
-      if (liveAnswer.value) return liveAnswer.value;
       for (let i = turns.value.length - 1; i >= 0; i--) {
         if (turns.value[i]?.answer) return turns.value[i].answer;
       }
@@ -283,7 +334,7 @@ export default {
     });
 
     const hasConversation = Vue.computed(() => (
-      isRunning.value || turns.value.length > 0 || Boolean(liveAnswer.value)
+      isRunning.value || turns.value.length > 0
     ));
 
     const headerTitle = Vue.computed(() => {
@@ -374,13 +425,15 @@ export default {
 
     const resetState = ({ cancelRunning = true } = {}) => {
       requestSeq += 1;
+      const cancelAgent = activeJobAgentId.value || props.agentId;
       if (cancelRunning && activeJobId.value && job.value?.status === 'running') {
-        creationsStore?.cancelAiJob?.(props.agentId, activeJobId.value)?.catch?.(() => {});
+        creationsStore?.cancelAiJob?.(cancelAgent, activeJobId.value)?.catch?.(() => {});
       }
       if (activeJobId.value) {
         creationsStore?.clearAiJob?.(activeJobId.value);
       }
       activeJobId.value = '';
+      activeJobAgentId.value = '';
       pendingStart.value = false;
       question.value = '';
       localError.value = '';
@@ -394,8 +447,12 @@ export default {
     const buildHistoryPayload = () => {
       const out = [];
       for (const turn of turns.value.slice(-3)) {
-        if (turn.questionLabel) out.push({ role: 'user', content: turn.questionLabel });
-        if (turn.answer) out.push({ role: 'assistant', content: turn.answer });
+        if (turn.questionLabel) {
+          out.push({ role: 'user', content: sliceUtf8Bytes(turn.questionLabel, MAX_HISTORY_ITEM_BYTES) });
+        }
+        if (turn.answer) {
+          out.push({ role: 'assistant', content: sliceUtf8Bytes(turn.answer, MAX_HISTORY_ITEM_BYTES) });
+        }
       }
       return out;
     };
@@ -406,13 +463,26 @@ export default {
       if (!preset && !trimmedQ) return;
       if (props.scope === 'selection' && !String(props.selectedText || '').trim()) return;
 
+      const prevAgent = activeJobAgentId.value || props.agentId;
       if (activeJobId.value && job.value?.status === 'running') {
-        creationsStore?.cancelAiJob?.(props.agentId, activeJobId.value)?.catch?.(() => {});
+        creationsStore?.cancelAiJob?.(prevAgent, activeJobId.value)?.catch?.(() => {});
       }
       if (activeJobId.value) {
         creationsStore?.clearAiJob?.(activeJobId.value);
         activeJobId.value = '';
+        activeJobAgentId.value = '';
       }
+
+      // Snapshot request identity so late ACKs or prop changes never cross-contaminate.
+      const reqAgentId = props.agentId;
+      const reqScope = props.scope === 'document' ? 'document' : 'selection';
+      const reqSelectedText = reqScope === 'selection' ? props.selectedText : undefined;
+      const reqLineStart = props.lineStart;
+      const reqLineEnd = props.lineEnd;
+      const reqFilePath = props.filePath || undefined;
+      const reqFileName = props.fileName || undefined;
+      const reqCreationId = props.creationId || '';
+      const reqCategory = props.category || 'book';
 
       const seq = ++requestSeq;
       localError.value = '';
@@ -424,27 +494,31 @@ export default {
       try {
         const history = buildHistoryPayload();
         const payload = {
-          ...(props.creationId ? { creationId: props.creationId } : {}),
-          scope: props.scope === 'document' ? 'document' : 'selection',
-          category: props.category || 'book',
-          filePath: props.filePath || undefined,
-          fileName: props.fileName || undefined,
-          selectedText: props.scope === 'selection' ? props.selectedText : undefined,
-          fullContent: props.fullContent || undefined,
-          lineStart: props.lineStart,
-          lineEnd: props.lineEnd,
+          ...(reqCreationId ? { creationId: reqCreationId } : {}),
+          scope: reqScope,
+          category: reqCategory,
+          filePath: reqFilePath,
+          fileName: reqFileName,
+          selectedText: reqSelectedText,
+          fullContent: buildBoundedContentPayload(props.fullContent, reqScope, reqLineStart),
+          lineStart: reqLineStart,
+          lineEnd: reqLineEnd,
           locale: typeof getLocale === 'function' ? getLocale() : 'zh-CN',
           ...(preset ? { preset } : {}),
           ...(trimmedQ ? { question: trimmedQ } : {}),
           ...(history.length ? { history } : {}),
         };
-        const res = await creationsStore.startReadingQa(props.agentId, payload);
+        const res = await creationsStore.startReadingQa(reqAgentId, payload);
         if (seq !== requestSeq) {
-          if (res?.jobId) creationsStore?.cancelAiJob?.(props.agentId, res.jobId)?.catch?.(() => {});
+          if (res?.jobId) {
+            creationsStore?.cancelAiJob?.(reqAgentId, res.jobId)?.catch?.(() => {});
+            creationsStore?.clearAiJob?.(res.jobId);
+          }
           return;
         }
         if (res?.jobId) {
           activeJobId.value = res.jobId;
+          activeJobAgentId.value = reqAgentId;
           question.value = '';
         } else {
           localError.value = tr('creation.inlineEdit.failed', 'AI request failed. Please retry.');
@@ -475,16 +549,19 @@ export default {
       if (activeJobId.value && job.value?.status === 'failed') {
         creationsStore?.clearAiJob?.(activeJobId.value);
         activeJobId.value = '';
+        activeJobAgentId.value = '';
       }
     };
 
     const cancelQa = () => {
       requestSeq += 1;
       pendingStart.value = false;
+      const cancelAgent = activeJobAgentId.value || props.agentId;
       if (activeJobId.value) {
-        creationsStore?.cancelAiJob?.(props.agentId, activeJobId.value)?.catch?.(() => {});
+        creationsStore?.cancelAiJob?.(cancelAgent, activeJobId.value)?.catch?.(() => {});
         creationsStore?.clearAiJob?.(activeJobId.value);
         activeJobId.value = '';
+        activeJobAgentId.value = '';
       }
     };
 
@@ -502,12 +579,13 @@ export default {
     };
 
     const sendToSession = () => {
+      const lastCompletedTurn = turns.value.at(-1);
       emit('send-to-session', {
         scope: props.scope,
         selectedText: props.selectedText,
         answer: latestAnswer.value,
         preset: props.initialPreset || lastRequest.value?.preset || '',
-        question: turns.value.at(-1)?.questionLabel || lastRequest.value?.label || '',
+        question: lastCompletedTurn?.questionLabel || '',
       });
     };
 
@@ -535,13 +613,27 @@ export default {
         resetState({ cancelRunning: true });
         ask({ preset: props.initialPreset, label: props.initialTitle || props.initialPreset });
       }
+      if (!prevVisible) {
+        Vue.nextTick(() => {
+          (inputRef.value || popoverRef.value)?.focus?.();
+        });
+      }
     }, { immediate: true });
 
-    Vue.watch(() => props.selectedText, (next, prev) => {
-      if (props.scope === 'selection' && next !== prev && !isRunning.value) {
-        resetState({ cancelRunning: false });
-      }
-    });
+    // Always cancel & reset when selection or document/agent identity changes so
+    // an in-flight answer can never attach to a different passage or file.
+    Vue.watch(
+      () => [props.agentId, props.creationId, props.filePath, props.selectedText, props.lineStart, props.lineEnd],
+      (next, prev) => {
+        if (!Array.isArray(prev)) return;
+        const identityChanged = next[0] !== prev[0] || next[1] !== prev[1] || next[2] !== prev[2];
+        const selectionChanged = props.scope === 'selection'
+          && (next[3] !== prev[3] || next[4] !== prev[4] || next[5] !== prev[5]);
+        if (identityChanged || selectionChanged) {
+          resetState({ cancelRunning: true });
+        }
+      },
+    );
 
     Vue.onBeforeUnmount(() => {
       clearTimeout(copyTimer);
@@ -566,6 +658,7 @@ export default {
       turns,
       question,
       copied,
+      popoverRef,
       inputRef,
       answerScrollRef,
       renderMarkdown: renderSafeMarkdown,

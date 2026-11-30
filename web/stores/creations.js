@@ -23,12 +23,43 @@ const inFlightResolveSession = new Map();
 const inFlightWorkspaceCreates = new Map();
 const pendingOpenActivations = new Map();
 const aiJobTimers = new Map();
+const earlyReadingQaEvents = new Map();
+const MAX_EARLY_QA_JOBS = 32;
+const MAX_EARLY_QA_EVENTS_PER_JOB = 128;
+const EARLY_QA_TTL_MS = 60_000;
+let pendingReadingQaStarts = 0;
 const INLINE_EDIT_CLIENT_TIMEOUT_MS = 95_000;
 const REVIEW_CLIENT_TIMEOUT_MS = 105_000;
 let requestSeq = 0;
 let pendingWorkbenchSeq = 0;
 let igniteAttemptSeq = 0;
 let storeGeneration = 0;
+
+function pruneEarlyReadingQaEvents() {
+  const cutoff = Date.now() - EARLY_QA_TTL_MS;
+  for (const [key, entry] of earlyReadingQaEvents) {
+    if (!entry || entry.createdAt < cutoff || entry.generation !== storeGeneration) {
+      earlyReadingQaEvents.delete(key);
+    }
+  }
+}
+
+function bufferEarlyReadingQaEvent(agentId, jobId, eventType, payload) {
+  if (pendingReadingQaStarts <= 0 || !jobId || !agentId) return;
+  pruneEarlyReadingQaEvents();
+  const key = `${agentId}\0${jobId}`;
+  let entry = earlyReadingQaEvents.get(key);
+  if (!entry) {
+    if (earlyReadingQaEvents.size >= MAX_EARLY_QA_JOBS) {
+      earlyReadingQaEvents.delete(earlyReadingQaEvents.keys().next().value);
+    }
+    entry = { generation: storeGeneration, createdAt: Date.now(), events: [] };
+    earlyReadingQaEvents.set(key, entry);
+  }
+  if (entry.events.length < MAX_EARLY_QA_EVENTS_PER_JOB) {
+    entry.events.push({ type: eventType, payload });
+  }
+}
 
 function clearAiJobTimer(jobId) {
   if (!jobId) return;
@@ -44,6 +75,7 @@ function clearAllAiJobTimers() {
     clearTimeout(timer);
   }
   aiJobTimers.clear();
+  earlyReadingQaEvents.clear();
 }
 
 function ackErrorMessage(res, fallback) {
@@ -2662,8 +2694,17 @@ export const useCreationsStore = defineStore('creations', {
     async startReadingQa(agentId, payload = {}) {
       const targetId = String(agentId || this.selectedAgentId || '').trim();
       const startGen = storeGeneration;
-      const data = await this.request(targetId, 'reading_qa', payload);
+      pendingReadingQaStarts += 1;
+      let data;
+      try {
+        data = await this.request(targetId, 'reading_qa', payload);
+      } finally {
+        pendingReadingQaStarts = Math.max(0, pendingReadingQaStarts - 1);
+      }
       const jobId = data?.jobId;
+      const earlyKey = jobId && targetId ? `${targetId}\0${jobId}` : '';
+      const buffered = earlyKey ? earlyReadingQaEvents.get(earlyKey) : null;
+      if (earlyKey) earlyReadingQaEvents.delete(earlyKey);
       if (storeGeneration !== startGen) {
         if (jobId && targetId) {
           this.request(targetId, 'cancel_ai_job', { jobId }).catch(() => {});
@@ -2692,6 +2733,12 @@ export const useCreationsStore = defineStore('creations', {
           this._scheduleAiJobTimer('reading_qa', jobId, startGen, INLINE_EDIT_CLIENT_TIMEOUT_MS);
         } else {
           clearAiJobTimer(jobId);
+        }
+        // Reconcile any events that overtook the start ACK over the relay.
+        if (buffered && buffered.generation === startGen && Array.isArray(buffered.events)) {
+          for (const ev of buffered.events) {
+            this.handleCreationEvent({ agentId: targetId, event: { ...ev.payload, type: ev.type, jobId } });
+          }
         }
       }
       return data;
@@ -3387,7 +3434,11 @@ export const useCreationsStore = defineStore('creations', {
           const jobId = payload.jobId || msg.jobId;
           if (!jobId) return;
           const prev = this.readingQaJobs[jobId];
-          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+          if (!prev) {
+            bufferEarlyReadingQaEvent(agentId, jobId, 'reading_qa_tool', payload);
+            return;
+          }
+          if (prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
             return;
           }
           const toolEntry = {
@@ -3406,7 +3457,11 @@ export const useCreationsStore = defineStore('creations', {
           const jobId = payload.jobId || msg.jobId;
           if (!jobId) return;
           const prev = this.readingQaJobs[jobId];
-          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+          if (!prev) {
+            bufferEarlyReadingQaEvent(agentId, jobId, 'reading_qa_delta', payload);
+            return;
+          }
+          if (prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
             return;
           }
           const delta = typeof payload.delta === 'string' ? payload.delta : '';
@@ -3422,15 +3477,22 @@ export const useCreationsStore = defineStore('creations', {
           const jobId = payload.jobId || msg.jobId;
           if (!jobId) return;
           const prev = this.readingQaJobs[jobId];
-          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+          if (!prev) {
+            bufferEarlyReadingQaEvent(agentId, jobId, 'reading_qa_complete', payload);
+            return;
+          }
+          if (prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
             return;
           }
           clearAiJobTimer(jobId);
+          const finalStatus = payload.status || (payload.error ? 'failed' : 'completed');
           this.readingQaJobs[jobId] = {
             ...prev,
-            status: payload.status || (payload.error ? 'failed' : 'completed'),
+            status: finalStatus,
             activeTool: null,
-            answer: payload.answer !== undefined && payload.answer !== '' ? payload.answer : prev.answer,
+            answer: finalStatus === 'completed'
+              ? (payload.answer !== undefined && payload.answer !== '' ? payload.answer : prev.answer)
+              : '',
             toolsUsed: Array.isArray(payload.toolsUsed) ? payload.toolsUsed : prev.toolsUsed,
             error: payload.error ?? null,
           };

@@ -8,9 +8,10 @@ import {
   buildStudyActionPrompt,
 } from '../../utils/creation-categories.js';
 import { useCreationsStore } from '../../stores/creations.js';
+import { useChatStore } from '../../stores/chat.js';
 import SvgPreview from '../files/SvgPreview.js';
 import CanvasInlineEditPopover from './CanvasInlineEditPopover.js';
-import CanvasReadingQaPopover from './CanvasReadingQaPopover.js';
+import CanvasReadingQaPopover, { isAgentAiCapable } from './CanvasReadingQaPopover.js';
 import CanvasReviewPanel from './CanvasReviewPanel.js';
 
 const DOC_EXTS = new Set(['.md', '.markdown', '.mdx', '.txt']);
@@ -1416,7 +1417,13 @@ export default {
       closeAllMenus();
       const action = STUDY_ASSISTANT_ACTIONS.find(a => a.id === actionId);
       const label = action ? tr(action.labelKey, action.id) : actionId;
-      if (props.agentId && action?.qaPreset) {
+      let chatStore = null;
+      try { chatStore = useChatStore(); } catch { chatStore = null; }
+      const canRunQa = Boolean(props.agentId)
+        && Boolean(action?.qaPreset)
+        && typeof creationsStore?.startReadingQa === 'function'
+        && isAgentAiCapable(chatStore, props.agentId);
+      if (canRunQa) {
         studyQaPanel.actionId = actionId;
         studyQaPanel.preset = action.qaPreset;
         studyQaPanel.title = label;
@@ -1443,11 +1450,15 @@ export default {
       const isDoc = detail.scope === 'document';
       let snippet = '';
       if (isDoc && studyQaPanel.actionId) {
-        snippet = buildStudyActionPrompt({
+        const basePrompt = buildStudyActionPrompt({
           action: studyQaPanel.actionId,
           fileName: props.file?.name || '',
           locale: getLocale(),
         });
+        const extras = [];
+        if (detail.question) extras.push(`关注点：${String(detail.question).trim()}`);
+        if (detail.answer) extras.push(`参考结果：\n${String(detail.answer).trim()}`);
+        snippet = (extras.length ? `${basePrompt}\n\n${extras.join('\n\n')}` : basePrompt).slice(0, 800);
       } else {
         const parts = [];
         if (detail.selectedText) parts.push(`「${String(detail.selectedText).trim()}」`);

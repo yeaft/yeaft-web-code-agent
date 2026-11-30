@@ -3761,6 +3761,85 @@ describe('File Canvas and route-scoped composer references', () => {
     expect(docPanel.text()).toContain('什么是辨证论治？');
   });
 
+  it('Reading Q&A reconciles completion-before-ACK, strips images, hides failed partial output, and bounds long follow-up history', async () => {
+    let resolveStart;
+    const content = '# Test\n\n**Alpha** passage and **Beta** passage.';
+    const { wrapper, store: creationsStore, wire } = await canvasAiFixture((msg) => {
+      if (msg.op === 'reading_qa' && msg.payload?.preset === 'explain') {
+        return new Promise((resolve) => { resolveStart = resolve; });
+      }
+      if (msg.op === 'reading_qa') {
+        return { jobId: 'qa-followup', status: 'running' };
+      }
+      return {};
+    }, content, { category: 'study' });
+
+    // 1. Completion-before-ACK: event arrives BEFORE startReadingQa resolves
+    const qaPromise = creationsStore.startReadingQa('agent-a', {
+      scope: 'selection', preset: 'explain', selectedText: 'Alpha',
+    });
+    await vi.waitFor(() => expect(resolveStart).toBeTypeOf('function'));
+    creationsStore.handleCreationEvent({
+      agentId: 'agent-a',
+      event: { type: 'reading_qa_delta', jobId: 'qa-early', delta: 'Early answer ' },
+    });
+    creationsStore.handleCreationEvent({
+      agentId: 'agent-a',
+      event: { type: 'reading_qa_complete', jobId: 'qa-early', status: 'completed', answer: 'Early answer ![pixel](https://evil.test/p.png)', toolsUsed: [] },
+    });
+    resolveStart({ jobId: 'qa-early', status: 'running' });
+    await qaPromise;
+    expect(creationsStore.readingQaJobs['qa-early']).toMatchObject({
+      status: 'completed',
+      answer: 'Early answer ![pixel](https://evil.test/p.png)',
+    });
+
+    // 2. Mount selection Q&A, verify <img> is stripped, failed partial output is NOT actionable, and >8KiB history is bounded
+    const paragraph = wrapper.get('.canvas-doc-content p');
+    const anchorNode = paragraph.get('strong').element.firstChild;
+    const selection = vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false, anchorNode, focusNode: anchorNode, toString: () => 'Alpha',
+      getRangeAt: () => ({ getBoundingClientRect: () => ({ top: 10, left: 10, width: 40 }) }),
+    });
+    try {
+      await wrapper.get('.canvas-doc-page').trigger('mouseup');
+      const popover = wrapper.get('.canvas-reading-qa-popover:not(.is-doc-panel)');
+      await button(popover, t('creation.readingQa.example')).trigger('click');
+      await Vue.nextTick();
+      const longAnswer = `${'中'.repeat(3500)} ![img](https://evil.test/x.png)`;
+      creationsStore.handleCreationEvent({
+        agentId: 'agent-a',
+        event: { type: 'reading_qa_complete', jobId: 'qa-followup', status: 'completed', answer: longAnswer, toolsUsed: [] },
+      });
+      await Vue.nextTick();
+      // External <img> stripped
+      expect(popover.find('img').exists()).toBe(false);
+      // Submit follow-up: history entry MUST be <= 8 KiB UTF-8 bytes
+      const input = popover.get('.canvas-inline-input');
+      await input.setValue('继续展开');
+      await input.trigger('keydown', { key: 'Enter' });
+      await Vue.nextTick();
+      const followCall = wire.mock.calls.at(-1)[0];
+      expect(followCall.op).toBe('reading_qa');
+      for (const h of followCall.payload.history) {
+        expect(Buffer.byteLength(h.content, 'utf8')).toBeLessThanOrEqual(8 * 1024);
+      }
+      // Fail the follow-up after a partial delta: failed partial text must NOT overwrite completed answer
+      creationsStore.handleCreationEvent({
+        agentId: 'agent-a',
+        event: { type: 'reading_qa_delta', jobId: 'qa-followup', delta: 'PARTIAL_BROKEN' },
+      });
+      creationsStore.handleCreationEvent({
+        agentId: 'agent-a',
+        event: { type: 'reading_qa_complete', jobId: 'qa-followup', status: 'failed', error: 'timeout' },
+      });
+      await Vue.nextTick();
+      expect(popover.text()).not.toContain('PARTIAL_BROKEN');
+    } finally {
+      selection.mockRestore();
+    }
+  });
+
   it('R3-2: checks repeated unclosed link candidates without rescanning suffixes', async () => {
     const { isInsideHiddenMarkdownSyntax } = await import('../../web/components/workbench/FileCanvasView.js');
     const content = `${']('.repeat(65536)}A B`;

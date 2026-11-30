@@ -527,4 +527,101 @@ describe('Creation AI assistant', () => {
       history: [{ role: 'system', content: 'bad' }],
     })).toThrow(errorCode('INVALID_REQUEST'));
   });
+
+  it('qa-tools enforces public-egress URL/IP rules and pinned no-follow workspace sandboxing', async () => {
+    const fs = await import('node:fs');
+    const {
+      isPublicIp, validatePublicHttpsUrl, redactUrlForSummary,
+      buildDefaultReadingQaTools, sanitizeQaToolInput,
+    } = await import('../../../../agent/yeaft/creations/qa-tools.js');
+
+    // SSRF & credential rejection
+    for (const badIp of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '::1', 'fc00::1', 'fe80::1', '::ffff:127.0.0.1']) {
+      expect(isPublicIp(badIp), badIp).toBe(false);
+    }
+    expect(isPublicIp('93.184.216.34')).toBe(true);
+    expect(() => validatePublicHttpsUrl('http://example.com')).toThrow();
+    expect(() => validatePublicHttpsUrl('https://user:pass@example.com/path')).toThrow();
+    expect(() => validatePublicHttpsUrl('https://127.0.0.1/admin')).toThrow();
+    expect(() => validatePublicHttpsUrl('https://169.254.169.254/latest/meta-data')).toThrow();
+    expect(redactUrlForSummary('https://example.com/docs/a?token=secret#frag')).toBe('https://example.com/docs/a');
+
+    // Workspace sandboxing (symlinks, traversal, boundRootIdentity)
+    const testDir = fs.mkdtempSync(join(tmpdir(), 'qa-tools-'));
+    try {
+      const wsDir = join(testDir, 'qa-ws');
+      const outsideDir = join(testDir, 'outside');
+      mkdirSync(join(wsDir, 'sources'), { recursive: true });
+      mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(join(wsDir, 'sources', 'note.md'), '辨证论治是中医核心。\n第二行内容。');
+      fs.writeFileSync(join(outsideDir, 'secret.txt'), 'TOP_SECRET');
+      fs.symlinkSync(join(outsideDir, 'secret.txt'), join(wsDir, 'sources', 'escape.txt'));
+
+      const realWs = fs.realpathSync(wsDir);
+      const wsStat = fs.statSync(realWs, { bigint: true });
+      const bundle = await buildDefaultReadingQaTools({
+        workspaceBinding: { rootDir: realWs, boundRootIdentity: { dev: String(wsStat.dev), ino: String(wsStat.ino) } },
+        config: { search: { disableWebResearch: true } },
+      });
+      expect(bundle.hasWebTools).toBe(false);
+      expect(bundle.hasLocalTools).toBe(true);
+
+      const byName = new Map(bundle.defs.map(d => [d.name, d]));
+      const listOut = JSON.parse(await byName.get('ListDir').execute({ path: 'sources' }));
+      expect(listOut.entries).toEqual([{ path: 'sources/note.md', type: 'file' }]); // symlink omitted
+
+      const readOut = JSON.parse(await byName.get('FileRead').execute({ file_path: 'sources/note.md', offset: 0, limit: 10 }));
+      expect(readOut.content).toContain('辨证论治是中医核心');
+
+      await expect(byName.get('FileRead').execute({ file_path: 'sources/escape.txt', offset: 0, limit: 10 })).rejects.toThrow();
+      expect(() => sanitizeQaToolInput('FileRead', { file_path: '../outside/secret.txt' })).toThrow();
+
+      const grepOut = JSON.parse(await byName.get('Grep').execute({ pattern: '辨证论治', path: '.', case_insensitive: true }));
+      expect(grepOut.matches).toHaveLength(1);
+      expect(grepOut.matches[0].path).toBe('sources/note.md');
+
+      // Mismatched boundRootIdentity disables local tools
+      const badBundle = await buildDefaultReadingQaTools({
+        workspaceBinding: { rootDir: realWs, boundRootIdentity: { dev: '0', ino: '0' } },
+        config: { search: { disableWebResearch: true } },
+      });
+      expect(badBundle.hasLocalTools).toBe(false);
+    } finally {
+      fs.rmSync(testDir, { recursive: true, force: true });
+    }
+  });
+
+  it('startReadingQa passes job-scoped identity, replays providerState, and rejects abnormal stopReason', async () => {
+    const receivedParams = [];
+    let turn = 0;
+    const stream = vi.fn().mockImplementation(async function* (params) {
+      receivedParams.push(params);
+      turn++;
+      if (turn === 1) {
+        yield { type: 'provider_state', providerState: { version: 1, protocol: 'gemini', items: [{ part: { thoughtSignature: 'sig' } }] } };
+        yield { type: 'tool_call', id: 'tc1', name: 'WebSearch', input: { query: 'test', extra: 'drop-me' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else {
+        yield { type: 'text_delta', text: 'Done.' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      }
+    });
+    assistant = createCreationAiAssistant({
+      adapterFactory: async () => ({ adapter: { stream }, model: 'm', fastModel: 'fast' }),
+      qaToolsFactory: async () => ({
+        hasWebTools: true,
+        hasLocalTools: false,
+        defs: [{ name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: async () => '{"results":[]}' }],
+      }),
+    });
+    const { jobId } = assistant.startReadingQa({
+      scope: 'selection', selectedText: 'hello', question: 'what?',
+    }, { ownerId: 'user-1' });
+    const res = await assistant.waitForJob(jobId);
+    expect(res).toMatchObject({ status: 'completed', answer: 'Done.' });
+    expect(receivedParams[0].identity).toMatchObject({ ownerId: 'user-1', sessionId: `qa:${jobId}` });
+    const replayedAssistant = receivedParams[1].messages.find(m => m.role === 'assistant');
+    expect(replayedAssistant.providerState).toMatchObject({ protocol: 'gemini' });
+    expect(replayedAssistant.toolCalls[0].input).toEqual({ query: 'test', limit: 4 }); // extra stripped
+  });
 });

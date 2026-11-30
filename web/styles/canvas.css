@@ -1472,6 +1472,7 @@
   z-index: 36;
   width: min(540px, calc(100% - 24px));
   max-width: min(540px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
 }
 
 .canvas-qa-header {
@@ -1529,13 +1530,15 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: min(360px, 50vh);
   overflow-y: auto;
   padding-right: var(--space-1);
 }
 
 .canvas-reading-qa-popover.is-doc-panel .canvas-qa-thread {
-  max-height: min(460px, 60vh);
+  max-height: none;
 }
 
 .canvas-qa-question {
