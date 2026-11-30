@@ -6,12 +6,20 @@ import { sendToServer } from './buffer.js';
 // split; the stored bytes, content hash and transcript anchor do not change.
 const CHUNK_CHARS = 256 * 1024;
 const MAX_FRAME_BYTES = CHUNK_CHARS + 16 * 1024;
+const DEFAULT_LEGACY_FRAME_BYTES = 256 * 1024;
+
+function legacyFrameLimit() {
+  // Old Servers do not report their WebSocket limit. Operators of a Server
+  // with a custom cap can set the same (or a smaller) cap on the Agent.
+  const configured = Number(process.env.YEAFT_LEGACY_ASSET_FRAME_BYTES);
+  return Number.isSafeInteger(configured) && configured > 0 ? configured : DEFAULT_LEGACY_FRAME_BYTES;
+}
 
 export async function sendAssetToServer(message, { isPending = () => true } = {}) {
   const socket = ctx.ws;
   if (socket?.readyState !== WebSocket.OPEN) return 'dropped';
   const isCurrent = () => isPending() && ctx.ws === socket && socket.readyState === WebSocket.OPEN;
-  const limit = Math.min(ctx.outboundSendQueueMaxBytes, ctx.assetUploadMaxFrameBytes ?? MAX_FRAME_BYTES);
+  const limit = Math.min(ctx.outboundSendQueueMaxBytes, ctx.assetUploadMaxFrameBytes ?? legacyFrameLimit());
   const data = message.image?.previewData?.data;
   const canChunk = ctx.serverCapabilities.has('yeaft_asset_chunks') && ctx.serverEncryptionRequired === false;
   const wholeFrameLimit = canChunk ? Math.min(MAX_FRAME_BYTES, limit) : limit;

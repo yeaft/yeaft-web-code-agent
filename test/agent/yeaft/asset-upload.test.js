@@ -10,6 +10,7 @@ import { createAssetOutbox } from '../../../agent/yeaft/asset-outbox.js';
 const previous = { ...ctx };
 let root, outbox;
 afterEach(() => {
+  vi.unstubAllEnvs();
   outbox?.close();
   if (root) rmSync(root, { force: true, recursive: true });
   Object.assign(ctx, previous);
@@ -31,11 +32,13 @@ const candidate = data => ({ sessionId: 'session', turnId: 'turn', sourceToolCal
   metadata: { mimeType: 'image/png' }, image: { previewData: { data } } });
 
 it('older Servers get small images without discarding the oversized FIFO head', async () => {
+  vi.stubEnv('YEAFT_LEGACY_ASSET_FRAME_BYTES', '');
   const frames = setup({ chunks: false });
   const original = 'a'.repeat(9 * 1024 * 1024);
   const pendingId = outbox.enqueue(candidate(original));
-  // Legacy cap is unknown, even when the Agent would allow a 600 KiB frame.
-  const mediumId = outbox.enqueue(candidate('a'.repeat(600 * 1024)));
+  // This 198 KiB image would otherwise disconnect a legacy Server capped at
+  // 256 KiB once its 264 KiB base64 is placed in the outbound frame.
+  const mediumId = outbox.enqueue(candidate('a'.repeat(264 * 1024)));
   const smallId = outbox.enqueue(candidate('YWJj'));
   await outbox.drain();
   expect(frames).toMatchObject([{ type: 'yeaft_asset_put', deliveryId: smallId }]);
@@ -47,7 +50,7 @@ it('older Servers get small images without discarding the oversized FIFO head', 
   ctx.assetUploadMaxFrameBytes = 512 * 1024;
   await outbox.drain();
   const chunks = frames.filter(frame => frame.deliveryId === pendingId);
-  expect(frames.filter(frame => frame.deliveryId === mediumId).map(frame => frame.index)).toEqual([0, 1, 2]);
+  expect(frames.filter(frame => frame.deliveryId === mediumId)).toMatchObject([{ type: 'yeaft_asset_put' }]);
   expect(chunks[0]).toMatchObject({ type: 'yeaft_asset_chunk', deliveryId: pendingId, index: 0,
     asset: { sourceToolCallId: 'view', sourceImageIndex: 0, turnId: 'turn' } });
   expect(chunks.every((frame, index) => frame.index === index && Buffer.byteLength(JSON.stringify(frame)) <= 272 * 1024)).toBe(true);
@@ -106,4 +109,19 @@ it('stops a deleted Session’s in-flight image without delaying other Sessions'
   expect(frames.map(frame => [frame.type, frame.index])).toEqual([['yeaft_asset_chunk', 0], ['yeaft_asset_put', undefined]]);
   expect(frames.at(-1).sessionId).toBe('other-session');
   expect(outbox.list()).toHaveLength(1);
+});
+
+
+it('honors a legacy Server’s configured lower frame limit without affecting negotiated uploads', async () => {
+  vi.stubEnv('YEAFT_LEGACY_ASSET_FRAME_BYTES', String(64 * 1024));
+  const frames = setup({ chunks: false });
+  const mediumId = outbox.enqueue(candidate('a'.repeat(80 * 1024)));
+  const smallId = outbox.enqueue(candidate('YWJj'));
+  await outbox.drain();
+  expect(frames).toMatchObject([{ type: 'yeaft_asset_put', deliveryId: smallId }]);
+  outbox.acknowledge(smallId);
+  ctx.serverCapabilities.add('yeaft_asset_chunks');
+  ctx.assetUploadMaxFrameBytes = 512 * 1024;
+  await outbox.drain();
+  expect(frames.at(-1)).toMatchObject({ type: 'yeaft_asset_put', deliveryId: mediumId });
 });
