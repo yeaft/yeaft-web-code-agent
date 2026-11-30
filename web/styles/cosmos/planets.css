@@ -167,6 +167,9 @@
   position: fixed;
   z-index: 28;
   width: 294px;
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  overscroll-behavior: contain;
   padding: 10px 11px 9px;
   border-radius: 14px;
   background: rgba(5, 11, 24, 0.82);
@@ -175,6 +178,12 @@
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.64), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   pointer-events: auto;
   animation: cosmos-hover-fade 120ms var(--c-ease);
+}
+
+.cosmos-hover-card:focus-visible,
+.cosmos-planet-tag:focus-visible {
+  outline: 2px solid var(--p-accent, var(--c-cyan));
+  outline-offset: 2px;
 }
 
 @keyframes cosmos-hover-fade {
