@@ -6379,12 +6379,16 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.canvas-review-trigger\s*\{/);
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.markdown-body\s+code:not\(pre code\)\s*\{/);
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.cm-s-material-darker\.CodeMirror\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.quick-open-dialog/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.folder-picker-dialog/);
     expect(settingsCss).toMatch(/\.creation-create-modal/);
     expect(settingsCss).toMatch(/\.creation-create-select-menu\.modern-select-menu\.cosmos-settings-surface\s*\{[^}]*z-index:\s*1350/);
     expect(termSrc).toMatch(/closest\?\.\('\.cosmos-workbench-host'\)/);
     expect(fileEditorSrc).toMatch(/closest\?\.\('\.cosmos-workbench-host'\)/);
 
-    // Verify Cosmos terminal ANSI black/brightBlack clear >= 4.5:1 contrast on both Earth (#061122) and Venus (#140f07)
+    // Verify Cosmos terminal ANSI palette keeps explicit SGR 40 black background authentically dark
+    // (white/all non-black foregrounds >= 4.5:1 on both all 9 planet backgrounds AND explicit ANSI black bg),
+    // while delegating black-on-dark foreground legibility to xterm's per-cell minimumContrastRatio: 4.5.
     const relLum = (hex) => {
       const [r, g, b] = [1, 3, 5].map((i) => {
         const c = parseInt(hex.slice(i, i + 2), 16) / 255;
@@ -6396,13 +6400,30 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       const [l1, l2] = [relLum(fg), relLum(bg)].sort((a, b) => b - a);
       return (l1 + 0.05) / (l2 + 0.05);
     };
-    const blackMatch = termSrc.match(/black:\s*'(#[0-9a-f]{6})'/i);
-    const brightBlackMatch = termSrc.match(/brightBlack:\s*'(#[0-9a-f]{6})'/i);
-    expect(blackMatch).not.toBeNull();
-    expect(brightBlackMatch).not.toBeNull();
-    for (const bg of ['#061122', '#140f07']) {
-      expect(contrast(blackMatch[1], bg)).toBeGreaterThanOrEqual(4.5);
-      expect(contrast(brightBlackMatch[1], bg)).toBeGreaterThanOrEqual(4.5);
+    const cosmosBlockMatch = termSrc.match(/if \(cosmosHost\)[\s\S]*?return \{([\s\S]*?)\};/);
+    expect(cosmosBlockMatch).not.toBeNull();
+    const cosmosPaletteBlock = cosmosBlockMatch[1];
+    const readPaletteColor = (key) => cosmosPaletteBlock.match(new RegExp(`${key}:\\s*'(#[0-9a-f]{6})'`, 'i'))?.[1];
+    const ansiBlack = readPaletteColor('black');
+    const ansiWhite = readPaletteColor('white');
+    const ansiBrightBlack = readPaletteColor('brightBlack');
+    expect(ansiBlack).toBeTruthy();
+    expect(ansiWhite).toBeTruthy();
+    expect(ansiBrightBlack).toBeTruthy();
+    // Explicit ANSI black background (SGR 40) stays dark with high contrast for standard white
+    expect(relLum(ansiBlack)).toBeLessThan(0.03);
+    expect(contrast(ansiWhite, ansiBlack)).toBeGreaterThanOrEqual(10);
+    const allPlanetBgs = [
+      '#070f1e', '#061122', '#120e08', '#140b09', '#140909',
+      '#0c0e14', '#140f07', '#051116', '#050b1e',
+    ];
+    for (const key of ['foreground', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white', 'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite']) {
+      const color = readPaletteColor(key);
+      expect(color, `missing ${key}`).toBeTruthy();
+      expect(contrast(color, ansiBlack), `${key} on ANSI black`).toBeGreaterThanOrEqual(4.5);
+      for (const bg of allPlanetBgs) {
+        expect(contrast(color, bg), `${key} on ${bg}`).toBeGreaterThanOrEqual(4.5);
+      }
     }
 
     // 2. Mount real teleported CreationCreateModal inside CosmosConversationDrawer to verify planet reactivity + unmount cleanup
@@ -6445,9 +6466,9 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
           agentId: 'ag-earth',
           sessionId: 'sess-1',
           vpId: 'omni',
-          state: 'tool',
+          state: 'thinking',
           turnId: 'turn-wait-1',
-          threads: [{ turnId: 'turn-wait-1', threadId: 'main', state: 'tool' }],
+          threads: [{ turnId: 'turn-wait-1', threadId: 'main', state: 'thinking' }],
         },
       },
       yeaftQueryProgressByTurn: {},
@@ -6488,7 +6509,7 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     globalThis.Pinia = piniaShim;
     window.Pinia = piniaShim;
 
-    // Seed waitingStage through real applyQueryProgress against the registered live execution owner
+    // Seed a waitingStage ('background_task') distinct from broker state ('thinking') via real applyQueryProgress
     applyQueryProgress(chatStore, {
       agentId: 'ag-earth',
       conversationId: 'conv-earth',
@@ -6499,13 +6520,13 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
         turnId: 'turn-wait-1',
         threadId: 'main',
         revision: 1,
-        waitingStage: 'tool',
+        waitingStage: 'background_task',
       },
     });
     const storedProgress = Object.values(chatStore.yeaftQueryProgressByTurn).find((e) => e.progress?.turnId === 'turn-wait-1');
-    expect(storedProgress?.progress?.waitingStage).toBe('tool');
+    expect(storedProgress?.progress?.waitingStage).toBe('background_task');
 
-    // Confirm Cosmos Signal Stream projection still reads waitingStage from yeaftQueryProgressByTurn
+    // Confirm Cosmos Signal Stream projection reads waitingStage ('background_task') rather than falling back to broker ('thinking')
     const projected = projectAgentsForCosmos({
       chatStore,
       sessionsStore,
@@ -6514,7 +6535,7 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       t: (k) => k,
     });
     expect(projected['ag-earth']?.sessions?.[0]?.status).toBe('running');
-    expect(projected['ag-earth']?.sessions?.[0]?.runningStatusText).toBe('正在执行工具…');
+    expect(projected['ag-earth']?.sessions?.[0]?.runningStatusText).toBe('等待后台任务…');
 
     let drawerWrapper = null;
     let listWrapper = null;
@@ -6600,7 +6621,8 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       expect(failureLines).toHaveLength(1);
       expect(failureLines[0].text()).toContain('yeaft.queryProgress.waiting.failedAfterRetry');
 
-      // 4. WorkbenchPanel tab overflow accounts for flex columnGap so the Add button is never clipped
+      // 4. WorkbenchPanel tab overflow measures BOTH tabList flex gap (4px) AND header flex gap (5px in Cosmos)
+      //    so the Add button stays unclipped and overflow does not flap at exact 320px mobile boundaries.
       const { default: WorkbenchPanel } = await import('../../web/components/WorkbenchPanel.js');
       wbWrapper = mount(WorkbenchPanel, {
         attachTo: document.body,
@@ -6613,34 +6635,52 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       await wbWrapper.find('[data-workbench-capability="browser"]').trigger('click');
       await wbWrapper.find('.workbench-add-btn').trigger('click');
       await wbWrapper.find('.workbench-add-menu [data-workbench-capability="files"]').trigger('click');
+      await wbWrapper.find('.workbench-add-btn').trigger('click');
+      await wbWrapper.find('.workbench-add-menu [data-workbench-capability="terminal"]').trigger('click');
       await flushPromises();
-      expect(wbWrapper.findAll('.workbench-item-tab')).toHaveLength(2);
-      // 2 tabs @ 100px + launcher @ 28px = 228px without gap, but with 4px gap: 228 + 2*4 = 236px.
-      // Model real flex shrinkage of .workbench-tab-rail when .workbench-open-items-btn (32px + 6px gap) mounts.
-      let baseRailWidth = 232;
+      expect(wbWrapper.findAll('.workbench-item-tab')).toHaveLength(3);
+      // Cosmos 320px mobile geometry: 3 short tabs @ 76px + 3*4px tabGap + 28px Add = 268px needed.
+      // Header padding 20px + close 28px + headerGap 5px leaves unmounted railWidth = 267px (1px short!).
+      // Mounting the 28px overflow trigger + 5px headerGap shrinks the rail by 33px to 234px (NOT 34px).
+      let baseRailWidth = 267;
+      const headerEl = wbWrapper.find('.workbench-header').element;
       const railEl = wbWrapper.find('.workbench-tab-rail').element;
       const listEl = wbWrapper.find('.workbench-tabs').element;
       const launcherEl = wbWrapper.find('.workbench-add-wrap').element;
-      const currentRailWidth = () => (wbWrapper.find('.workbench-open-items-btn').exists() ? baseRailWidth - 38 : baseRailWidth);
+      const currentRailWidth = () => {
+        const triggerBtn = wbWrapper.find('.workbench-open-items-btn');
+        if (triggerBtn.exists()) {
+          triggerBtn.element.getBoundingClientRect = () => ({ width: 28, height: 28, left: 0, top: 0, right: 28, bottom: 28 });
+          return baseRailWidth - 33; // 28px Cosmos trigger + 5px Cosmos header gap
+        }
+        return baseRailWidth;
+      };
       Object.defineProperty(railEl, 'clientWidth', { configurable: true, get: currentRailWidth });
       railEl.getBoundingClientRect = () => ({ width: currentRailWidth(), height: 40, left: 0, top: 0, right: currentRailWidth(), bottom: 40 });
       launcherEl.getBoundingClientRect = () => ({ width: 28, height: 28, left: 0, top: 0, right: 28, bottom: 28 });
       for (const tabEl of listEl.querySelectorAll('.workbench-item-tab')) {
-        tabEl.getBoundingClientRect = () => ({ width: 100, height: 28, left: 0, top: 0, right: 100, bottom: 28 });
+        tabEl.getBoundingClientRect = () => ({ width: 76, height: 28, left: 0, top: 0, right: 76, bottom: 28 });
       }
       window.getComputedStyle = (el) => {
         if (el === listEl) return { columnGap: '4px', gap: '4px' };
+        if (el === headerEl) return { columnGap: '5px', gap: '5px' };
         return savedGetComputedStyle.call(window, el);
       };
-      // At 232px (just below true all-fit boundary 236px), overflow MUST trigger so Add button is never clipped
+      // At 267px (1px below 268px need): pass 1 mounts trigger -> rail shrinks by 33px to 234px ->
+      // pass 2 recomputes 234 + 28 + 5 = 267 < 268 and MUST keep overflow active without flapping!
       window.dispatchEvent(new Event('resize'));
-      await new Promise((r) => setTimeout(r, 35));
+      await new Promise((r) => setTimeout(r, 40));
       await flushPromises();
       expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(true);
-      // At exact boundary 236px (2*100 + 2*4 + 28), all tabs + Add button fit cleanly without overflow
-      baseRailWidth = 236;
+      // Run a second resize pass while mounted to confirm zero oscillation/re-clearing
       window.dispatchEvent(new Event('resize'));
-      await new Promise((r) => setTimeout(r, 35));
+      await new Promise((r) => setTimeout(r, 40));
+      await flushPromises();
+      expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(true);
+      // At exact boundary 268px (3*76 + 3*4 + 28), all 3 tabs + Add button fit cleanly without overflow
+      baseRailWidth = 268;
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 40));
       await flushPromises();
       expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(false);
       window.getComputedStyle = savedGetComputedStyle;
@@ -6699,6 +6739,7 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       expect(createdTerms.length).toBeGreaterThanOrEqual(2);
       const countBeforePlanetSwitch = createdTerms.length;
       for (const term of createdTerms) {
+        expect(term.options.minimumContrastRatio).toBe(4.5);
         expect(term.options.theme.background).toBe('rgb(6, 17, 34)');
         expect(term.options.theme.cursor).toBe('#68c8ff');
       }

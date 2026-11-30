@@ -132,9 +132,9 @@ export default {
           foreground: '#e8f1ff',
           cursor: accent,
           selectionBackground: 'rgba(110,196,255,0.22)',
-          black: '#7e93ad', red: '#ff8c96', green: '#6be4b8', yellow: '#f4c27a',
+          black: '#121d2e', red: '#ff8c96', green: '#6be4b8', yellow: '#f4c27a',
           blue: '#6ec4ff', magenta: '#c89bff', cyan: '#74edf5', white: '#dbe8fa',
-          brightBlack: '#9cb2cc', brightRed: '#ffa3ab', brightGreen: '#8ef0cc', brightYellow: '#ffd79a',
+          brightBlack: '#8ea4bf', brightRed: '#ffa3ab', brightGreen: '#8ef0cc', brightYellow: '#ffd79a',
           brightBlue: '#95d5ff', brightMagenta: '#dcbaff', brightCyan: '#9cf5fb', brightWhite: '#f4f8ff'
         };
       }
@@ -170,11 +170,13 @@ export default {
       const TermClass = Terminal.Terminal || Terminal;
       const FitClass = FitAddon.FitAddon || FitAddon;
 
+      const inCosmos = Boolean(terminalRoot.value?.closest?.('.cosmos-workbench-host'));
       const term = new TermClass({
         cursorBlink: true,
         fontSize: 13,
         fontFamily: "'SF Mono', 'Fira Code', 'Consolas', monospace, 'Symbols Nerd Font Mono', 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji'",
         theme: getTermTheme(),
+        ...(inCosmos ? { minimumContrastRatio: 4.5 } : {}),
         allowProposedApi: true
       });
       const fitAddon = new FitClass();

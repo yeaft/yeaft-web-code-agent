@@ -1796,11 +1796,14 @@
   border-bottom-color: rgba(var(--p-accent-rgb), 0.16);
 }
 
-/* Floating menus, popovers, floating TOC & sticky table/diff headers keep crisp frosted backing */
+/* Floating menus, popovers, Files/Git dialogs, floating TOC & sticky table/diff headers keep crisp frosted backing */
 .cosmos-workbench-host .ctx-menu,
+.cosmos-workbench-host .quick-open-dialog,
+.cosmos-workbench-host .folder-picker-dialog,
 .cosmos-workbench-host .canvas-toc-rail,
 .cosmos-workbench-host .canvas-selection-bar,
 .cosmos-workbench-host .canvas-inline-popover,
+.cosmos-workbench-host .canvas-inline-review-menu,
 .cosmos-workbench-host .canvas-typography-popover,
 .cosmos-workbench-host .canvas-more-menu,
 .cosmos-workbench-host .canvas-media-loading-overlay {
@@ -1810,6 +1813,17 @@
   backdrop-filter: blur(22px) saturate(140%);
   -webkit-backdrop-filter: blur(22px) saturate(140%);
   box-shadow: 0 16px 42px rgba(0, 0, 0, 0.52);
+}
+
+.cosmos-workbench-host .quick-open-overlay,
+.cosmos-workbench-host .folder-picker-overlay {
+  background: rgba(2, 6, 15, 0.46);
+}
+
+.cosmos-workbench-host .quick-open-dialog,
+.cosmos-workbench-host .folder-picker-dialog {
+  max-width: calc(100% - 24px);
+  border-radius: var(--p-radius);
 }
 
 .cosmos-workbench-host .canvas-toc-head {

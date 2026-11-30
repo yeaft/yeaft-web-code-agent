@@ -661,6 +661,7 @@ test.describe('Yeaft Cosmos UI', () => {
     // Verify conversation text is truly mouse-selectable & copyable (and dragging past left edge does NOT close drawer)
     const assistantMsg = page.locator('.cosmos-drawer').getByText('Procedural textures').first();
     await expect(assistantMsg).toBeVisible();
+    await assistantMsg.evaluate((el) => el.scrollIntoView({ block: 'center' }));
     const assistantUserSelect = await assistantMsg.evaluate((el) => getComputedStyle(el).userSelect);
     expect(assistantUserSelect).not.toBe('none');
     const textRangeBox = await assistantMsg.evaluate((el) => {
@@ -670,7 +671,7 @@ test.describe('Yeaft Cosmos UI', () => {
         if ((node.nodeValue || '').includes('Procedural textures')) {
           const r = document.createRange();
           r.selectNodeContents(node);
-          const rect = r.getBoundingClientRect();
+          const rect = r.getClientRects()[0] || r.getBoundingClientRect();
           return { left: rect.left, right: rect.right, top: rect.top, height: rect.height };
         }
       }
@@ -2306,10 +2307,10 @@ test.describe('Yeaft Cosmos UI', () => {
         statuses: [{
           sessionId: 'sess-tcm-1',
           vpId: 'omni',
-          state: 'tool',
+          state: 'thinking',
           turnId: waitTurnId,
           since: Date.now(),
-          threads: [{ turnId: waitTurnId, threadId: 'main', state: 'tool', since: Date.now() }],
+          threads: [{ turnId: waitTurnId, threadId: 'main', state: 'thinking', since: Date.now() }],
         }],
       },
     });
@@ -2324,21 +2325,27 @@ test.describe('Yeaft Cosmos UI', () => {
         turnId: waitTurnId,
         threadId: 'main',
         revision: 1,
-        waitingStage: 'tool',
+        waitingStage: 'background_task',
       },
     });
     await expect.poll(() => page.evaluate((turnId) => {
       const entry = Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn || {})
         .find(row => row?.progress?.turnId === turnId);
-      return entry ? { waitingStage: entry.progress.waitingStage ?? null, revision: entry.progress.revision } : null;
-    }, waitTurnId)).toEqual({ waitingStage: 'tool', revision: 1 });
+      if (!entry) return null;
+      return {
+        hasWaitingStage: Object.hasOwn(entry.progress, 'waitingStage'),
+        waitingStage: entry.progress.waitingStage === undefined ? 'MISSING' : entry.progress.waitingStage,
+        revision: entry.progress.revision,
+      };
+    }, waitTurnId)).toEqual({ hasWaitingStage: true, waitingStage: 'background_task', revision: 1 });
     await expect(drawer.locator('.session-response-status')).toBeEmpty();
     await expect(drawer.locator('.session-response-status-line')).toHaveCount(0);
-    // Verify Cosmos Signal trigger reflects the live running signal from the same waitingStage state
+    // Verify Cosmos Signal trigger reads query_progress waitingStage ('background_task'),
+    // NOT the distinct broker state ('thinking') fallback.
     await page.locator('.cosmos-signal-trigger').click();
     const signalPopover = page.locator('.cosmos-signal-popover');
     await expect(signalPopover).toBeVisible();
-    await expect(signalPopover.locator('.cosmos-signal-card.is-running').first()).toContainText(/工具|tool/i);
+    await expect(signalPopover.locator('.cosmos-signal-card.is-running').first()).toContainText(/等待后台任务|background task/i);
     await page.locator('.cosmos-signal-trigger').click();
     await expect(signalPopover).toHaveCount(0);
 
@@ -2455,18 +2462,32 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect(wbHost.locator('.workbench-item-tab[data-workbench-item-id="files"]')).toBeVisible();
     await page.keyboard.press('Control+p');
     const quickOpen = wbHost.locator('.quick-open-overlay');
+    const quickOpenDialog = wbHost.locator('.quick-open-dialog');
     await expect(quickOpen).toBeVisible({ timeout: 4000 });
-    const [splitHostBox, splitQoBox, splitChatBox] = await Promise.all([
+    await expect(quickOpenDialog).toBeVisible({ timeout: 4000 });
+    const [splitHostBox, splitQoBox, splitDialogBox, splitChatBox, dialogSurface] = await Promise.all([
       wbHost.boundingBox(),
       quickOpen.boundingBox(),
+      quickOpenDialog.boundingBox(),
       drawer.locator('.cosmos-drawer-chat').boundingBox(),
+      quickOpenDialog.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { bg: cs.backgroundColor, backdropFilter: cs.backdropFilter };
+      }),
     ]);
     expect(splitHostBox).not.toBeNull();
     expect(splitQoBox).not.toBeNull();
+    expect(splitDialogBox).not.toBeNull();
     expect(splitChatBox).not.toBeNull();
     expect(splitQoBox.x).toBeGreaterThanOrEqual(splitHostBox.x - 1);
     expect(splitQoBox.x + splitQoBox.width).toBeLessThanOrEqual(splitHostBox.x + splitHostBox.width + 1);
     expect(splitQoBox.x).toBeGreaterThanOrEqual(splitChatBox.x + splitChatBox.width - 2);
+    expect(splitDialogBox.x).toBeGreaterThanOrEqual(splitHostBox.x - 1);
+    expect(splitDialogBox.x + splitDialogBox.width).toBeLessThanOrEqual(splitHostBox.x + splitHostBox.width + 1);
+    // Quick Open dialog must have an opaque-enough frosted Cosmos backing (>= 0.88 alpha + blur)
+    expect(dialogSurface.bg).toMatch(/rgba\(\s*\d+,\s*\d+,\s*\d+,\s*0\.9\d?\s*\)/);
+    expect(dialogSurface.backdropFilter).not.toBe('none');
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-quick-open-split.png') });
     await page.keyboard.press('Escape');
     await expect(quickOpen).toHaveCount(0);
 
@@ -2550,6 +2571,54 @@ test.describe('Yeaft Cosmos UI', () => {
       if (vp.width === 390) {
         await page.screenshot({ path: info.outputPath('cosmos-workbench-mobile-390.png') });
       }
+    }
+
+    // Verify in real Chromium that opening a 3rd tab at exact tight mobile widths keeps
+    // the entire Add button strictly inside .workbench-tab-rail (never clipped by header/tab gaps).
+    await page.setViewportSize({ width: 520, height: 700 });
+    await wbHost.locator('.workbench-add-btn').click();
+    await wbHost.locator('.workbench-add-menu [data-workbench-capability="browser"]').click();
+    await expect(wbHost.locator('.workbench-item-tab')).toHaveCount(3);
+    const exactBoundaryWidth = await wbHost.evaluate((host) => {
+      const header = host.querySelector('.workbench-header');
+      const tabsEl = host.querySelector('.workbench-tabs');
+      const addWrap = host.querySelector('.workbench-add-wrap');
+      const closeBtn = host.querySelector('.workbench-panel-close');
+      const tabs = Array.from(host.querySelectorAll('.workbench-item-tab'));
+      const hs = getComputedStyle(header);
+      const ts = getComputedStyle(tabsEl);
+      const padX = (parseFloat(hs.paddingLeft) || 0) + (parseFloat(hs.paddingRight) || 0);
+      const headerGap = parseFloat(hs.columnGap || hs.gap || '0') || 0;
+      const tabGap = parseFloat(ts.columnGap || ts.gap || '0') || 0;
+      const tabsTotal = tabs.reduce((sum, t) => sum + Math.ceil(t.getBoundingClientRect().width), 0);
+      const addW = Math.ceil(addWrap.getBoundingClientRect().width);
+      const closeW = Math.ceil(closeBtn.getBoundingClientRect().width);
+      // Mobile (<=768px) hides maximize button; exact all-fit header width is:
+      // padX + (tabsTotal + tabs.length * tabGap + addW) + headerGap + closeW
+      return Math.ceil(padX + tabsTotal + tabs.length * tabGap + addW + headerGap + closeW);
+    });
+    const assertAddButtonUnclipped = async () => {
+      const [railBox, addBox] = await Promise.all([
+        wbHost.locator('.workbench-tab-rail').boundingBox(),
+        wbHost.locator('.workbench-add-btn').boundingBox(),
+      ]);
+      expect(railBox).not.toBeNull();
+      expect(addBox).not.toBeNull();
+      expect(addBox.width).toBeGreaterThanOrEqual(27);
+      expect(addBox.x).toBeGreaterThanOrEqual(railBox.x - 0.5);
+      expect(addBox.x + addBox.width).toBeLessThanOrEqual(railBox.x + railBox.width + 0.5);
+    };
+    // 1px below exact all-fit boundary AND 320px narrow mobile: overflow trigger MUST stay active & Add button unclipped
+    for (const tightWidth of [Math.max(320, exactBoundaryWidth - 1), 320]) {
+      await page.setViewportSize({ width: tightWidth, height: 568 });
+      await expect(wbHost.locator('.workbench-open-items-btn')).toBeVisible({ timeout: 3000 });
+      await assertAddButtonUnclipped();
+    }
+    // Just above exact all-fit boundary: overflow clears cleanly & Add button stays unclipped
+    if (exactBoundaryWidth + 2 <= 768) {
+      await page.setViewportSize({ width: exactBoundaryWidth + 2, height: 568 });
+      await expect(wbHost.locator('.workbench-open-items-btn')).toHaveCount(0, { timeout: 3000 });
+      await assertAddButtonUnclipped();
     }
 
     expect(errors).toEqual([]);

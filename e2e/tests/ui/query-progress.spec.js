@@ -191,13 +191,18 @@ test('native Session progress is ephemeral, scoped and readable in light/dark at
   const storedStage = () => page.evaluate((turnId) => {
     const entry = Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn || {})
       .find(row => row?.progress?.turnId === turnId);
-    return entry ? { waitingStage: entry.progress.waitingStage ?? null, revision: entry.progress.revision } : null;
+    if (!entry) return null;
+    return {
+      hasWaitingStage: Object.hasOwn(entry.progress, 'waitingStage'),
+      waitingStage: entry.progress.waitingStage === undefined ? 'MISSING' : entry.progress.waitingStage,
+      revision: entry.progress.revision,
+    };
   }, event.turnId);
   const wait = { type: event.type, sessionId: event.sessionId, vpId: event.vpId, threadId: event.threadId,
     turnId: event.turnId, revision: event.revision++, waitingStage: 'provider' };
   broker.recordQueryProgress(wait);
   send(wait);
-  await expect.poll(storedStage).toEqual({ waitingStage: 'provider', revision: wait.revision });
+  await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: 'provider', revision: wait.revision });
   const waitStatus = page.locator('.messages > .session-response-status');
   await expect(waitStatus).toHaveRole('status');
   await expect(waitStatus).toBeEmpty();
@@ -205,18 +210,18 @@ test('native Session progress is ephemeral, scoped and readable in light/dark at
   await expect(page.locator('.messages .typing-status-banner').filter({ hasText: 'still waiting for the model provider' })).toHaveCount(0);
   const toolWait = { ...wait, revision: event.revision++, waitingStage: 'tool' };
   send(toolWait);
-  await expect.poll(storedStage).toEqual({ waitingStage: 'tool', revision: toolWait.revision });
+  await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: 'tool', revision: toolWait.revision });
   await expect(waitStatus).toBeEmpty();
   const clearedWait = { ...wait, revision: event.revision++, waitingStage: null };
   send(clearedWait);
-  await expect.poll(storedStage).toEqual({ waitingStage: null, revision: clearedWait.revision });
+  await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: null, revision: clearedWait.revision });
   await expect(waitStatus).toBeEmpty();
   send(wait); // An out-of-order stage cannot resurrect a cleared waitingStage.
   // Flush with an observable store update on the same wire before asserting the stale wait was ignored.
   send({ type: 'vp_status_changed', sessionId: session.id, vpId: 'stale-wait-fence', state: 'idle' });
   await expect.poll(() => page.evaluate(() => Object.values(window.Pinia.useChatStore().vpStatuses)
     .some(status => status.vpId === 'stale-wait-fence'))).toBe(true);
-  await expect.poll(storedStage).toEqual({ waitingStage: null, revision: clearedWait.revision });
+  await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: null, revision: clearedWait.revision });
   const toolFrame = data => mockAgent.send({ type: 'yeaft_output', conversationId, sessionId: session.id,
     vpId: event.vpId, turnId: event.turnId, threadId: event.threadId, data });
   const startCall = (id, name, ts) => toolFrame({ type: 'assistant', ts,
