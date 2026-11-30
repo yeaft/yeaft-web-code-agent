@@ -78,11 +78,13 @@ import { stepCosmosFrame, clampCamPan } from '../../cosmos/stage-loop.js';
 import { projectAgentsForCosmos } from '../../cosmos/agent-projection.js';
 import { buildCosmosSignalStream, computeSignalStateSignature } from '../../cosmos/signal-stream.js';
 import { getLocale } from '../../utils/i18n.js';
+import { useDialogState } from '../../utils/dialog.js';
 import { setThemeColorSurface } from '../../utils/document-theme.js';
 
 import CosmosQuickComposer from './CosmosQuickComposer.js';
 import CosmosConversationDrawer from './CosmosConversationDrawer.js';
 import CosmosConstantsPopover from './CosmosConstantsPopover.js';
+import CosmosAgentUpgradeButton from './CosmosAgentUpgradeButton.js';
 import { useAgentUpgrades } from './useAgentUpgrades.js';
 import CosmosEventsOverlay from './CosmosEventsOverlay.js';
 import CosmosVoyageOverlay from './CosmosVoyageOverlay.js';
@@ -150,6 +152,7 @@ export default {
     CosmosQuickComposer,
     CosmosConversationDrawer,
     CosmosConstantsPopover,
+    CosmosAgentUpgradeButton,
     CosmosEventsOverlay,
     CosmosVoyageOverlay,
     CosmosSignalStream,
@@ -211,6 +214,7 @@ export default {
             :ref="(el) => setMapRef(domRefs.tags, p.id, el)"
             class="cosmos-planet-tag"
             :class="planetTagClass(p.id)"
+            @click.stop="onPlanetTagClick(p.id, $event)"
             @pointerdown.stop="onPlanetPointerDown(p.id, $event)"
             @contextmenu="onCanvasContextMenu"
           >
@@ -369,6 +373,11 @@ export default {
         v-if="hoverCardAgent && !dragActive && currentBand === 'solar' && voyageSystemId === 'sol' && !voyageSoaring && !voyageWarpingToId && !isObservingEvent && !isCompactViewport"
         ref="hoverCardRef"
         class="cosmos-hover-card"
+        :data-planet-theme="hoverPlanetId"
+        role="group"
+        :aria-label="hoverCardAgent.name"
+        tabindex="-1"
+        @focusout="onHoverCardFocusOut"
         :style="hoverCardStyle"
         @pointerenter="onHoverCardEnter"
         @pointerleave="onHoverCardLeave"
@@ -383,6 +392,11 @@ export default {
           </span>
           <span class="cosmos-hover-path" v-if="hoverCardAgent.folder">{{ hoverCardAgent.folder }}</span>
         </div>
+
+        <CosmosAgentUpgradeButton
+          :reason="upgradeReasons[hoverCardAgent.id]"
+          @upgrade="upgradeOne(hoverCardAgent.id, hoverPlanetId)"
+        />
 
         <div class="cosmos-hover-list">
           <button
@@ -640,8 +654,6 @@ export default {
       <CosmosQuickComposer
         v-if="quickAgent && !drawerOpen && currentBand === 'solar' && voyageSystemId === 'sol' && !voyageSoaring && !voyageWarpingToId"
         :agent="quickAgent"
-        :upgrade-reason="upgradeReasons[quickAgent.id]"
-        @upgrade-agent="upgradeOne"
         :planet-id="assignments.agentToPlanet[quickAgent.id] || 'earth'"
         @close="closeQuickComposer()"
         @open-conversation="openAgentConversationFromQuick"
@@ -655,8 +667,6 @@ export default {
         v-if="drawerOpen && drawerAgent"
         ref="drawerRef"
         :agent="drawerAgent"
-        :upgrade-reason="upgradeReasons[drawerAgent.id]"
-        @upgrade-agent="upgradeOne"
         :planet-id="assignments.agentToPlanet[drawerAgent.id] || 'earth'"
         :all-agents="projectedAgentList"
         :agent-to-planet="assignments.agentToPlanet"
@@ -791,6 +801,7 @@ export default {
     const glCanvasRef = Vue.ref(null);
     const hudCanvasRef = Vue.ref(null);
     const hoverCardRef = Vue.ref(null);
+    const dialogState = useDialogState();
     const drawerRef = Vue.ref(null);
     const galaxyOverlayRef = Vue.ref(null);
     const webOverlayRef = Vue.ref(null);
@@ -1454,6 +1465,7 @@ export default {
     let mountRafId = 0;
     let hoverHideTimer = null;
     let hoverAnchoredPlanetId = null;
+    let hoverOpenedByKeyboard = false;
     let hoverEnterPointer = { x: 0, y: 0 };
     let waitJumpTimer = null;
     let nowInterval = null;
@@ -1494,44 +1506,59 @@ export default {
       hoverAnchoredPlanetId = planetId;
     }
 
-    function onPlanetEnter(planetId, e) {
-      if (e?.pointerType === 'touch') return;
-      if (anim.drag?.active || currentBand.value !== 'solar' || isObservingEvent.value || voyage.systemId !== 'sol' || voyage.soaring || voyage.warp) return;
+    function clampHoverCardPosition() {
+      const card = hoverCardRef.value;
+      if (!card) return;
+      const { left, top } = hoverCardStyle.value;
+      const right = window.innerWidth - (drawerOpen.value ? effectiveDrawerWidth.value : 0);
+      hoverCardStyle.value = {
+        left: `${Math.max(16, Math.min(parseFloat(left), right - card.offsetWidth - 16))}px`,
+        top: `${Math.max(16, Math.min(parseFloat(top), window.innerHeight - card.offsetHeight - 16))}px`,
+      };
+    }
+
+    function showPlanetPreview(planetId, { keyboard = false } = {}) {
       clearHoverHideTimer();
+      const changed = hoverPlanetId.value !== planetId;
+      if (changed || hoverAnchoredPlanetId !== planetId) {
+        hoverAnchoredPlanetId = null;
+        updateHoverCardPosition(planetId, true);
+      }
+      if (changed || keyboard) hoverOpenedByKeyboard = keyboard;
+      hoverPlanetId.value = planetId;
+      if (changed) Vue.nextTick(clampHoverCardPosition);
+    }
+
+    const hoverCardHasFocus = () => hoverCardRef.value?.contains(document.activeElement);
+
+    function onPlanetEnter(planetId, e) {
+      if (e?.pointerType === 'touch' || dialogState.open) return;
+      if (anim.drag?.active || currentBand.value !== 'solar' || isObservingEvent.value || voyage.systemId !== 'sol' || voyage.soaring || voyage.warp) return;
+      if (hoverPlanetId.value !== planetId && hoverCardHasFocus()) {
+        // A moving planet can cross a stationary pointer. Only an intentional
+        // pointer move may replace the Agent under a focused action.
+        if (!e || Math.hypot(e.clientX - anim.mouseX, e.clientY - anim.mouseY) < 2) return;
+        document.activeElement.blur();
+      }
       anim.hoverPlanetId = planetId;
       hoverEnterPointer = { x: e?.clientX ?? anim.mouseX, y: e?.clientY ?? anim.mouseY };
-      if (agentsByPlanet.value[planetId]) {
-        const isSwitching = hoverPlanetId.value !== planetId;
-        if (isSwitching || hoverAnchoredPlanetId !== planetId) {
-          const initial = computeHoverCardPosition(planetId, 190);
-          if (initial) {
-            hoverCardStyle.value = initial;
-            hoverAnchoredPlanetId = planetId;
-          } else {
-            hoverAnchoredPlanetId = null;
-          }
-        }
-        hoverPlanetId.value = planetId;
-        if (isSwitching) {
-          Vue.nextTick(() => {
-            const el = hoverCardRef.value;
-            if (!el || hoverPlanetId.value !== planetId) return;
-            const vh = window.innerHeight || 720;
-            const curTop = parseFloat(hoverCardStyle.value.top) || 16;
-            const actualH = el.offsetHeight || 190;
-            if (curTop + actualH > vh - 16) {
-              hoverCardStyle.value = {
-                left: hoverCardStyle.value.left,
-                top: `${Math.round(Math.max(16, vh - actualH - 16))}px`,
-              };
-            }
-          });
-        }
-      } else {
-        hoverAnchoredPlanetId = null;
-        hoverPlanetId.value = null;
-      }
+      if (agentsByPlanet.value[planetId]) showPlanetPreview(planetId);
+      else hideHoverImmediate();
     }
+
+    function onPlanetTagClick(planetId, event) {
+      // Pointer input is handled separately by the planet drag/click gesture.
+      if (event.detail !== 0 || currentBand.value !== 'solar' || isObservingEvent.value || voyage.systemId !== 'sol' || voyage.soaring || voyage.warp) return;
+      const agent = agentsByPlanet.value[planetId];
+      if (!agent) return;
+      if (isCompactViewport.value) {
+        openPlanetComposer(planetId, agent.id);
+        return;
+      }
+      showPlanetPreview(planetId, { keyboard: true });
+      Vue.nextTick(() => hoverCardRef.value?.focus({ preventScroll: true }));
+    }
+
     function onPlanetLeave(planetId, e) {
       if (anim.hoverPlanetId === planetId) anim.hoverPlanetId = null;
       // If the planet drifted under a stationary cursor (orbit or drawer camera
@@ -1544,22 +1571,31 @@ export default {
     }
     function onHoverCardEnter() { hoverCardPinned.value = true; clearHoverHideTimer(); }
     function onHoverCardLeave() { hoverCardPinned.value = false; scheduleHideHover(320); }
+    function onHoverCardFocusOut(event) {
+      if (!event.currentTarget.contains(event.relatedTarget)) scheduleHideHover(320);
+    }
     function scheduleHideHover(delayMs = 480) {
       clearHoverHideTimer();
       hoverHideTimer = setTimeout(() => {
         hoverHideTimer = null;
-        if (!anim.hoverPlanetId && !hoverCardPinned.value) {
-          hoverAnchoredPlanetId = null;
-          hoverPlanetId.value = null;
+        if (!anim.hoverPlanetId && !hoverCardPinned.value && !(hoverOpenedByKeyboard && hoverCardHasFocus()) && !dialogState.open) {
+          hideHoverImmediate();
         }
       }, delayMs);
     }
     function hideHoverImmediate() {
       clearHoverHideTimer();
       hoverCardPinned.value = false;
+      hoverOpenedByKeyboard = false;
       hoverAnchoredPlanetId = null;
       hoverPlanetId.value = null;
     }
+
+    // A teleported dialog temporarily moves focus off the preview. Keep its
+    // trigger mounted for focus restoration, then resume normal dismissal.
+    Vue.watch(() => dialogState.open, (open) => {
+      if (!open && hoverPlanetId.value) scheduleHideHover(320);
+    });
 
     function jumpToScale(targetLog) {
       resetZoomOverscrolls();
@@ -2464,7 +2500,7 @@ export default {
         if (glCanvasRef.value) glCanvasRef.value.style.cursor = '';
       }
 
-      if (hoverPlanetId.value && !anim.hoverPlanetId && !hoverCardPinned.value) {
+      if (hoverPlanetId.value && !anim.hoverPlanetId && !hoverCardPinned.value && !(hoverOpenedByKeyboard && hoverCardHasFocus()) && !dialogState.open) {
         const cardEl = hoverCardRef.value;
         let nearCard = false;
         if (cardEl) {
@@ -2517,10 +2553,7 @@ export default {
           if (drag.overPlanetId) performMoveOrSwap(drag.agentId, drag.overPlanetId);
         } else {
           // Single click on planet -> Center camera on planet + open Quick Auto-Route Composer
-          hideHoverImmediate();
-          if (drawerOpen.value) closeDrawer({ returnToSun: false });
-          focusPlanet(drag.fromPlanetId);
-          quickAgentId.value = drag.agentId;
+          openPlanetComposer(drag.fromPlanetId, drag.agentId);
         }
         return;
       }
@@ -2884,6 +2917,13 @@ export default {
       workbenchWidened.value = true;
     }
 
+    function openPlanetComposer(planetId, agentId) {
+      hideHoverImmediate();
+      if (drawerOpen.value) closeDrawer({ returnToSun: false });
+      focusPlanet(planetId);
+      quickAgentId.value = agentId;
+    }
+
     function closeQuickComposer({ returnToSun = true } = {}) {
       quickAgentId.value = null;
       if (returnToSun) unfocusPlanet();
@@ -3235,6 +3275,13 @@ export default {
       if (voyageOverlayRef.value?.isAtlasOpen?.()) { e.preventDefault(); voyageOverlayRef.value.closeAtlas({ restoreFocus: true }); return; }
       if (signalPopoverOpen.value) { e.preventDefault(); closeSignalPopover({ restoreFocus: true }); return; }
       if (constantsOpen.value) { e.preventDefault(); constantsOpen.value = false; return; }
+      if (hoverCardRef.value) {
+        const trigger = hoverCardHasFocus() ? domRefs.tags[hoverPlanetId.value] : null;
+        hideHoverImmediate();
+        trigger?.focus({ preventScroll: true });
+        e.preventDefault();
+        return;
+      }
       if (currentBand.value === 'galaxy' && creationsStore.inspectorTarget) { creationsStore.inspectorTarget = null; return; }
       if (currentBand.value === 'galaxy' && creationsStore.igniteDraft?.open) { creationsStore.igniteDraft.open = false; return; }
       if (bookCreateOpen.value) { bookCreateOpen.value = false; return; }
@@ -3438,7 +3485,11 @@ export default {
 
     function onWindowResize() {
       viewportWidth.value = window.innerWidth || 1280;
+      Vue.nextTick(clampHoverCardPosition);
     }
+
+    Vue.watch([drawerOpen, effectiveDrawerWidth, hoverPreviewSessions, () => upgradeReasons.value[hoverCardAgent.value?.id]],
+      clampHoverCardPosition, { flush: 'post' });
 
     Vue.watch(
       isDrawerConversationCovered,
@@ -3693,9 +3744,9 @@ export default {
       onSetSoarSpeed, onToggleSoarAutoPilot, onClickSightseeingBody,
       focusPlanet, unfocusPlanet, setPlanetZoom, resetPlanetInspect, resetCanvasPan,
       planetTagClass, planetPipClass,
-      onCanvasPointerDown, onCanvasContextMenu, onCanvasDblClick, resetCamera, onPlanetPointerDown, onPlanetEnter, onPlanetLeave,
+      onCanvasPointerDown, onCanvasContextMenu, onCanvasDblClick, resetCamera, onPlanetPointerDown, onPlanetEnter, onPlanetLeave, onPlanetTagClick,
       onClickGalaxyStar, onDblClickGalaxyStar, openGalaxyCreation,
-      onHoverCardEnter, onHoverCardLeave, onStageWheel, jumpToScale,
+      onHoverCardEnter, onHoverCardLeave, onHoverCardFocusOut, onStageWheel, jumpToScale,
       openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer, onReturnToGalaxy,
       onToggleConstants, onToggleSignalTrigger, focusSignalTrigger, closeSignalPopover, onOpenSignal, onDismissSignal, onMarkAllSignalsRead,
       openQuickComposerFromDrawer, onDrawerResizeStart, onDrawerResize, onDrawerResizeEnd, onDrawerResizeReset,

@@ -51,69 +51,81 @@ async function openCosmos(page, serverUrl, initialAgents, { legacyServer = false
   };
 }
 
-const confirmUpgrade = (page) => page.getByRole('dialog').getByRole('button', { name: 'Upgrade', exact: true });
+const planetTag = (page, name) => page.locator('.cosmos-planet-tag').filter({ hasText: name });
+const preview = (page) => page.locator('.cosmos-hover-card');
+const singleUpgrade = (scope) => scope.getByRole('button', { name: 'Upgrade Agent', exact: true });
+const confirmUpgrade = (page) => page.locator('.app-dialog').getByRole('button', { name: 'Upgrade', exact: true });
 const result = (page) => page.getByRole('dialog', { name: 'Agent upgrade result' });
 const dismissResult = (page) => result(page).locator('.app-dialog-confirm').click();
 
-test('Planet composer and drawer confirm once, show pending, and report real single results', async ({ page, serverUrl }) => {
-  await page.setViewportSize({ width: 320, height: 720 });
+test('Hovering a planet upgrades only its Agent and follows actual operation outcomes', async ({ page, serverUrl }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   const alpha = agent('alpha', 'Alpha');
-  const wire = await openCosmos(page, serverUrl, [alpha]);
-  await page.locator('.cosmos-planet-tag').filter({ hasText: 'Alpha' }).click();
-  const composer = page.locator('.cosmos-quick-composer');
-  const single = composer.getByRole('button', { name: 'Upgrade Agent', exact: true });
-  await expect(single).toBeInViewport();
-  const planetTheme = await composer.getAttribute('data-planet-theme');
+  const beta = agent('beta', 'Beta');
+  const wire = await openCosmos(page, serverUrl, [alpha, beta]);
+  const tag = planetTag(page, 'Alpha');
+  const planetTheme = await tag.locator('..').getAttribute('data-planet-id');
+  const card = preview(page);
+  const single = singleUpgrade(card);
+  await expect(single).toHaveCount(0);
+  await tag.hover();
+  await expect(card).toHaveAttribute('data-planet-theme', planetTheme);
+  await expect(card).toContainText('Alpha');
+  await expect(single).toBeInViewport({ ratio: 1 });
+
   await single.click();
   await expect(page.locator('.app-dialog')).toContainText('Upgrade Agent "Alpha"');
   await expect(page.locator('.app-dialog-overlay')).toHaveAttribute('data-planet-theme', planetTheme);
   await page.keyboard.press('Escape');
   await expect(single).toBeFocused();
   expect(wire.requests).toHaveLength(0);
+  await planetTag(page, 'Beta').hover();
+  await expect(card).toHaveAccessibleName('Beta');
+  await tag.hover();
+  await expect(card).toHaveAccessibleName('Alpha');
 
   await single.click();
   await confirmUpgrade(page).click();
   await expect.poll(() => wire.requests.length).toBe(1);
   await expect(single).toBeDisabled();
-  await expect(composer.getByText('Upgrade in progress…')).toBeVisible();
-  await composer.locator('.cosmos-quick-open-btn').click();
-  const drawer = page.locator('.cosmos-drawer');
-  const drawerUpgrade = drawer.getByRole('button', { name: 'Upgrade Agent', exact: true });
-  await expect(drawerUpgrade).toBeDisabled();
+  await expect(card.getByText('Upgrade in progress…')).toBeVisible();
   wire.ack(wire.requests[0], { version: '2.0.0' });
-  await expect(drawerUpgrade).toBeDisabled();
-  wire.list([{ ...alpha, online: false }]);
+  await expect(single).toBeDisabled();
+  wire.list([{ ...alpha, online: false }, beta]);
   await page.waitForFunction(() => !window.Pinia.useChatStore().agents[0]?.online);
-  wire.list([{ ...alpha, version: '2.0.0' }]);
+  wire.list([{ ...alpha, version: '2.0.0' }, beta]);
   await expect(result(page)).toContainText('Alpha completed the upgrade and reconnected');
   await expect(page.locator('.app-dialog-overlay')).toHaveAttribute('data-planet-theme', planetTheme);
   await dismissResult(page);
 
-  await drawerUpgrade.click();
-  await confirmUpgrade(page).click();
-  await expect.poll(() => wire.requests.length).toBe(2);
-  wire.ack(wire.requests[1], { alreadyLatest: true, version: '2.0.0' });
-  await expect(result(page)).toContainText('already at the latest version');
-  await dismissResult(page);
+  for (const [ack, text] of [
+    [{ alreadyLatest: true, version: '2.0.0' }, 'already at the latest version'],
+    [{ success: false, error: 'Mock upgrade rejected' }, 'Mock upgrade rejected'],
+  ]) {
+    await tag.hover();
+    const index = wire.requests.length;
+    await single.click();
+    await confirmUpgrade(page).click();
+    await expect.poll(() => wire.requests.length).toBe(index + 1);
+    wire.ack(wire.requests[index], ack);
+    await expect(result(page)).toContainText(text);
+    await dismissResult(page);
+  }
 
-  await drawerUpgrade.click();
-  await confirmUpgrade(page).click();
-  await expect.poll(() => wire.requests.length).toBe(3);
-  wire.ack(wire.requests[2], { success: false, error: 'Mock upgrade rejected' });
-  await expect(result(page)).toContainText('Mock upgrade rejected');
-  await dismissResult(page);
-
-  await drawerUpgrade.click();
+  await tag.hover();
+  await single.click();
   await confirmUpgrade(page).click();
   await expect.poll(() => wire.requests.length).toBe(4);
   wire.ack(wire.requests[3], { version: '3.0.0' });
-  wire.list([{ ...alpha, online: false }]);
+  wire.list([{ ...alpha, online: false }, beta]);
   await page.waitForFunction(() => !window.Pinia.useChatStore().agents[0]?.online);
-  wire.list([{ ...alpha, version: '2.0.0' }]);
+  wire.list([{ ...alpha, version: '2.0.0' }, beta]);
   await expect(result(page)).toContainText('upgrade to 3.0.0 could not be confirmed');
   await dismissResult(page);
 
-  await drawerUpgrade.click();
+  await tag.hover();
+  await single.click();
   // The runtime has activity even though this Session has no visible catalog row.
   await page.evaluate(() => {
     const chat = window.Pinia.useChatStore();
@@ -122,9 +134,74 @@ test('Planet composer and drawer confirm once, show pending, and report real sin
   await confirmUpgrade(page).click();
   await expect(result(page)).toContainText('No upgrade requests were sent');
   await dismissResult(page);
-  await expect(drawerUpgrade).toBeDisabled();
-  await expect(drawer.getByText('Agent has a running session or is waiting for input.')).toBeVisible();
-  expect(wire.requests.map(req => [req.agentId, req.type === 'upgrade_agent_idle'])).toEqual(Array(4).fill(['alpha', true]));
+  await tag.hover();
+  await expect(single).toBeDisabled();
+  await expect(card.getByText('Agent has a running session or is waiting for input.')).toBeVisible();
+  expect(wire.requests.map(req => [req.agentId, req.type])).toEqual(Array(4).fill(['alpha', 'upgrade_agent_idle']));
+});
+
+test('The keyboard can open a planet preview, upgrade, and return focus', async ({ page, serverUrl }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const wire = await openCosmos(page, serverUrl, [agent('alpha', 'Alpha')]);
+  const tag = planetTag(page, 'Alpha');
+  const card = preview(page);
+  const single = singleUpgrade(card);
+  await tag.focus();
+  await page.keyboard.press('Enter');
+  await expect(card).toBeFocused();
+  await page.setViewportSize({ width: 900, height: 240 });
+  await expect(card).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Tab');
+  await expect(single).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(confirmUpgrade(page)).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(single).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(confirmUpgrade(page)).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => wire.requests.length).toBe(1);
+  await expect(single).toBeDisabled();
+  await expect(single).toBeFocused();
+  // Re-activation while pending is a no-op; the focus target stays available.
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.app-dialog')).toHaveCount(0);
+  wire.ack(wire.requests[0], { alreadyLatest: true, version: '1.0.0' });
+  await expect(result(page)).toContainText('already at the latest version');
+  await page.keyboard.press('Escape');
+  await expect(single).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(card).toHaveCount(0);
+  await expect(tag).toBeFocused();
+  expect(wire.requests).toHaveLength(1);
+});
+
+test.describe('compact touch layout', () => {
+  test.use({ viewport: { width: 320, height: 720 }, hasTouch: true, isMobile: true });
+
+  test('Conversation surfaces have no upgrade row; Agent operations and batch remain reachable', async ({ page, serverUrl }) => {
+    const wire = await openCosmos(page, serverUrl, [agent('alpha', 'Alpha')]);
+    await planetTag(page, 'Alpha').tap();
+    const composer = page.locator('.cosmos-quick-composer');
+    await expect(composer).toBeVisible();
+    await expect(singleUpgrade(composer)).toHaveCount(0);
+    await composer.locator('.cosmos-quick-open-btn').tap();
+    const drawer = page.locator('.cosmos-drawer');
+    await expect(drawer).toBeVisible();
+    await expect(singleUpgrade(drawer)).toHaveCount(0);
+    await drawer.getByRole('button', { name: 'Close panel', exact: true }).tap();
+    await page.getByRole('button', { name: 'Cosmic Constants' }).tap();
+    const constants = page.getByRole('dialog', { name: 'Cosmic Constants' });
+    await expect(constants.getByRole('button', { name: /Upgrade Agents/ })).toBeInViewport({ ratio: 1 });
+    await constants.getByRole('button', { name: /Agents & Operations/ }).tap();
+    const operations = page.getByRole('dialog', { name: 'Agent settings' });
+    await operations.getByRole('button', { name: 'Upgrade', exact: true }).tap();
+    await expect(page.locator('.app-dialog')).toContainText('Upgrade Agent "Alpha"');
+    await confirmUpgrade(page).tap();
+    await expect.poll(() => wire.requests.map(req => [req.agentId, req.type])).toEqual([['alpha', 'upgrade_agent_idle']]);
+    wire.ack(wire.requests[0], { alreadyLatest: true, version: '1.0.0' });
+    await expect(result(page)).toContainText('already at the latest version');
+  });
 });
 
 test('Bulk includes unbound Agents, revalidates the confirmed snapshot, and summarizes mixed outcomes', async ({ page, serverUrl }) => {
@@ -194,9 +271,8 @@ test('Never falls back to Classic against an older Server even if the Agent adve
   await expect(controls.getByRole('button', { name: /Upgrade Agents/ })).toBeDisabled();
   await expect(controls.getByText('This Server does not support Cosmos upgrades yet.')).toBeVisible();
   await page.keyboard.press('Escape');
-  await page.locator('.cosmos-planet-tag').filter({ hasText: 'Alpha' }).click();
-  const composer = page.locator('.cosmos-quick-composer');
-  await expect(composer.getByRole('button', { name: 'Upgrade Agent', exact: true })).toBeDisabled();
-  await expect(composer.getByText('This Server does not support Cosmos upgrades yet.')).toBeVisible();
+  await planetTag(page, 'Alpha').hover();
+  await expect(singleUpgrade(preview(page))).toBeDisabled();
+  await expect(preview(page).getByText('This Server does not support Cosmos upgrades yet.')).toBeVisible();
   expect(wire.requests).toHaveLength(0);
 });

@@ -6,7 +6,6 @@
  * - Consolidates Model, Effort & localized Scene into a single calm upward-floating tuning popover.
  * - Always provides a clean borderless "Open Chat" link into the right conversation drawer.
  */
-import CosmosAgentUpgradeButton from './CosmosAgentUpgradeButton.js';
 import ChatInput from '../ChatInput.js';
 import CosmosComposerTuning from './CosmosComposerTuning.js';
 import { sessionScenesForAgent } from '../SessionSceneSelect.js';
@@ -19,14 +18,13 @@ import {
 export default {
   name: 'CosmosQuickComposer',
   components: {
-    CosmosAgentUpgradeButton, ChatInput, CosmosComposerTuning,
+    ChatInput, CosmosComposerTuning,
   },
   props: {
     agent: { type: Object, required: true },
     planetId: { type: String, required: true },
-    upgradeReason: { type: String, default: '' },
   },
-  emits: ['upgrade-agent', 'close', 'open-conversation', 'open-search', 'routed', 'open-llm-config'],
+  emits: ['close', 'open-conversation', 'open-search', 'routed', 'open-llm-config'],
   template: `
     <section
       class="cosmos-quick-composer cosmos-composer-surface"
@@ -64,7 +62,6 @@ export default {
           </button>
         </div>
       </header>
-      <CosmosAgentUpgradeButton :reason="upgradeReason" @upgrade="$emit('upgrade-agent', agent.id, planetId)" />
 
       <div v-if="statusBanner" class="cosmos-quick-status" :class="{ 'is-error': statusBanner.error }" role="status">
         <span class="cosmos-quick-status-text">{{ statusBanner.text }}</span>
