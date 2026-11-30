@@ -12,6 +12,7 @@ import {
   AUTO_ROUTE_SESSION_PROMPT,
   AUTO_ROUTE_SESSION_SCENARIO_ID,
   DEFAULT_AUTO_ROUTE_MATCH_MIN_CONFIDENCE,
+  DEFAULT_AUTO_ROUTE_RUNNING_MATCH_MIN_CONFIDENCE,
   PLAN_NEW_SESSION_PROMPT,
   PLAN_NEW_SESSION_SCENARIO_ID,
   ROUTE_RECENT_SESSION_PROMPT,
@@ -423,6 +424,159 @@ describe('Decision model configuration & scenario-tailored runner', () => {
       sceneId: 'writing',
       workDir: '',
       title: '写产品文档',
+    });
+
+    // 3c. Busy running Sessions require a higher confidence floor (0.8) than idle/waiting_input Sessions (0.5).
+    expect(DEFAULT_AUTO_ROUTE_RUNNING_MATCH_MIN_CONFIDENCE).toBe(0.8);
+    const unifiedRunningMidConf = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return { text: '{"decision":"match","sessionId":"sess_run_1","confidence":0.68,"reason":"loose repo overlap"}' };
+        },
+      },
+      input: {
+        newQuery: '帮我查一下另一个接口的超时配置',
+        candidates: [{ sessionId: 'sess_run_1', title: 'Repo-Main', isRunning: true, state: 'running', ageText: 'just now' }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+      },
+    });
+    expect(unifiedRunningMidConf.result).toMatchObject({
+      decision: 'create',
+      sessionId: null,
+    });
+
+    const unifiedRunningBoundaryPass = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return { text: '{"decision":"match","sessionId":"sess_run_1","confidence":0.8,"reason":"exact boundary match"}' };
+        },
+      },
+      input: {
+        newQuery: '顺便把刚才那个迁移脚本加上回滚 SQL',
+        candidates: [{ sessionId: 'sess_run_1', title: 'DB-Migration', isRunning: true, state: 'running', ageText: 'just now' }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+      },
+    });
+    expect(unifiedRunningBoundaryPass.result).toMatchObject({
+      decision: 'match',
+      sessionId: 'sess_run_1',
+      confidence: 0.8,
+    });
+
+    // Missing, malformed (including hostile objects like {"toString":null}), or 0.79 confidence
+    // must NOT bypass the busy running Session gate or throw into runner fallback.
+    for (const [badPayload, expectedConfidence] of [
+      ['{"decision":"match","sessionId":"sess_run_1","reason":"missing confidence"}', 0],
+      ['{"decision":"match","sessionId":"sess_run_1","confidence":"high","reason":"malformed confidence"}', 0],
+      ['{"decision":"match","sessionId":"sess_run_1","confidence":{"toString":null},"reason":"hostile object confidence"}', 0],
+      ['{"decision":"match","sessionId":"sess_run_1","confidence":0.79,"reason":"below floor"}', 0.79],
+    ]) {
+      const rejected = await runDecision({
+        scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+        config: { decisionModel: 'proxy/decision-fast' },
+        adapter: { async call() { return { text: badPayload }; } },
+        input: {
+          newQuery: '顺便看下另一个接口',
+          candidates: [{ sessionId: 'sess_run_1', title: 'DB-Migration', isRunning: true, state: 'running', ageText: 'just now' }],
+          allowedScenes: ['general', 'software'],
+          candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+        },
+      });
+      expect(rejected.meta.usedFallback).toBe(false);
+      expect(rejected.result).toMatchObject({
+        decision: 'create',
+        sessionId: null,
+        confidence: expectedConfidence,
+      });
+    }
+
+    // Idle Session keeps backward-compatible default confidence (0.8) when confidence is omitted.
+    const unifiedIdleOmittedConf = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return { text: '{"decision":"match","sessionId":"sess_idle_1","reason":"omitted confidence on idle"}' };
+        },
+      },
+      input: {
+        newQuery: '继续刚才那个文档',
+        candidates: [{ sessionId: 'sess_idle_1', title: 'Docs', isRunning: false, state: 'idle', ageText: '5m ago' }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+      },
+    });
+    expect(unifiedIdleOmittedConf.result).toMatchObject({
+      decision: 'match',
+      sessionId: 'sess_idle_1',
+      confidence: 0.8,
+    });
+
+    // Explicit null or hostile object confidence on an idle Session must NOT inherit the 0.8 omitted default.
+    for (const badIdlePayload of [
+      '{"decision":"match","sessionId":"sess_idle_1","confidence":null,"reason":"null confidence"}',
+      '{"decision":"match","sessionId":"sess_idle_1","confidence":{"toString":null},"reason":"hostile object on idle"}',
+    ]) {
+      const idleRejected = await runDecision({
+        scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+        config: { decisionModel: 'proxy/decision-fast' },
+        adapter: { async call() { return { text: badIdlePayload }; } },
+        input: {
+          newQuery: '继续刚才那个文档',
+          candidates: [{ sessionId: 'sess_idle_1', title: 'Docs', isRunning: false, state: 'idle', ageText: '5m ago' }],
+          allowedScenes: ['general', 'software'],
+          candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+        },
+      });
+      expect(idleRejected.meta.usedFallback).toBe(false);
+      expect(idleRejected.result).toMatchObject({
+        decision: 'create',
+        sessionId: null,
+        confidence: 0,
+      });
+    }
+
+    // State-only waiting_input candidate (without pendingQuestions) is serialized as waiting_input and ordered first.
+    let stateOnlyPromptPayload = null;
+    const unifiedWaitingMidConf = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call(params) {
+          stateOnlyPromptPayload = JSON.parse(params.messages[0].content);
+          return { text: '{"decision":"match","sessionId":"sess_wait_1","answeredRequestId":"req_q1","confidence":0.68,"reason":"answers pending AskUser"}' };
+        },
+      },
+      input: {
+        newQuery: '用 staging 环境',
+        candidates: [
+          { sessionId: 'sess_run_busy', title: 'Busy', isRunning: true, state: 'running', ageText: 'just now' },
+          { sessionId: 'sess_wait_state_only', title: 'StateOnlyWait', isRunning: false, state: 'waiting_input', ageText: '1m ago' },
+          {
+            sessionId: 'sess_wait_1',
+            title: 'Deploy',
+            isRunning: true,
+            state: 'waiting_input',
+            pendingQuestions: [{ requestId: 'req_q1', question: '部署到哪个环境？', options: ['staging', 'prod'] }],
+          },
+        ],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+      },
+    });
+    expect(stateOnlyPromptPayload.candidates.find(c => c.id === 'sess_wait_state_only')?.status).toBe('waiting_input');
+    expect(stateOnlyPromptPayload.candidates.at(-1)?.id).toBe('sess_run_busy');
+    expect(unifiedWaitingMidConf.result).toMatchObject({
+      decision: 'match',
+      sessionId: 'sess_wait_1',
+      answeredRequestId: 'req_q1',
+      confidence: 0.68,
     });
 
     // 4. Legacy thread-classifier delegates through Decision runner and honors config.decisionModel.
