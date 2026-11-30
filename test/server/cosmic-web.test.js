@@ -654,8 +654,10 @@ describe('REST and scheduler', () => {
 
 const pngUrl = 'https://images.example/game.png';
 const gifUrl = 'https://images.example/replay.gif';
+const followUpChartUrl = 'https://images.example/followup-chart.png';
 const image = { url: pngUrl, kind: 'image' };
-const followResult = { question: 'Why?', answer: 'Because.', bullets: [], media: [image], citations: [], followUps: [], researched: false, searchCount: 0 };
+const followUpChart = { url: followUpChartUrl, kind: 'image', caption: 'Quarter breakdown' };
+const followResult = { question: 'Why?', answer: 'Because.', bullets: [], media: [image, followUpChart], citations: [], followUps: [], researched: false, searchCount: 0 };
 const radarItem = { title: 'Lunar rocket', url: 'https://news.example/story/?utm_source=radar', sourceName: 'Space Desk', summaryExcerpt: 'New coverage', mediaUrl: pngUrl };
 const richResult = { ...storyResult, sections: [{ heading: 'Context', body: 'New release.' }], media: [image],
   communityHighlights: [{ platform: 'Hupu', author: 'fan', quote: 'Good defense', sourceUrl: 'https://bbs.hupu.com/123.html' }],
@@ -971,8 +973,17 @@ describe('2.0 graph and AI contracts', () => {
     await request.post(`${api}/clusters/${id}/follow-up`).expect(401);
     await request.post(`${api}/domains/space/radar-scan`).expect(401);
     const follow = await request.post(`${api}/clusters/${id}/follow-up`).set('x-test-user', 'alice').send({ question: ' Why? ' }).expect(200);
-    expect(follow.body).toMatchObject({ answer: 'Because.', media: [{ proxyUrl: toProxyMediaUrl(pngUrl, 'alice', NOW) }] });
-    expect(requestAi.mock.lastCall[0]).toMatchObject({ mode: 'follow_up', payload: { briefContext: storyResult.tldr, question: 'Why?' } });
+    // Duplicate story cover image echoed by Agent is stripped; only genuinely new follow-up media is signed & returned
+    expect(follow.body).toMatchObject({ answer: 'Because.', media: [{ url: followUpChartUrl, proxyUrl: toProxyMediaUrl(followUpChartUrl, 'alice', NOW) }] });
+    expect(follow.body.media).toHaveLength(1);
+    const followReq = requestAi.mock.lastCall[0];
+    expect(followReq).toMatchObject({ mode: 'follow_up', payload: { briefContext: storyResult.tldr, question: 'Why?' } });
+    expect(followReq.payload.media).toBeUndefined();
+    expect(followReq.payload.sources.every(src => src.media === undefined)).toBe(true);
+    // When Agent returns media: [] on follow_up, Server must NOT fall back to the story's own media
+    requestAi.mockImplementationOnce(async () => ({ ...followResult, media: [] }));
+    const followNoMedia = await svc.followUp('alice', 'user', id, { question: 'No new image needed?' });
+    expect(followNoMedia.media).toEqual([]);
     await expect(svc.radarScan('alice', 'user', 'ai')).rejects.toMatchObject({ status: 404 });
     await request.post(`${api}/domains/space/radar-scan`).set('x-test-user', 'alice').set('Sec-Fetch-Site', 'cross-site').expect(403);
     const radar = await request.post(`${api}/domains/space/radar-scan`).set('x-test-user', 'alice').send({}).expect(200);

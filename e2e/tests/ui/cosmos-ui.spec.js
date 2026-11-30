@@ -1576,6 +1576,73 @@ test.describe('Yeaft Cosmos UI', () => {
         await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(payload) });
         return;
       }
+      if (url.includes('/media-proxy')) {
+        // 1x1 transparent PNG so <img> loads cleanly with zero network errors
+        const png1x1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
+        await route.fulfill({ status: 200, contentType: 'image/png', body: png1x1 });
+        return;
+      }
+      if (url.includes('/clusters/cw-1/follow-up')) {
+        const body = route.request().postDataJSON() || {};
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            question: body.question || '',
+            answer: 'Germany and France accounted for the strongest BEV growth.',
+            bullets: ['Germany +28% YoY'],
+            media: [
+              { url: 'https://cdn.example/hero-ev.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fhero-ev.png&exp=2222&sig=rot2', kind: 'image', caption: 'Repeated Hero' },
+              { url: 'https://cdn.example/new-chart.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fnew-chart.png&exp=2222&sig=chart1', kind: 'image', caption: 'New Chart' },
+            ],
+            citations: [],
+            followUps: [],
+            researched: true,
+            searchCount: 1,
+            evidenceCount: 1,
+          }),
+        });
+        return;
+      }
+      if (url.includes('/clusters/cw-1/ai-brief')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            tldr: 'Open-weights reasoning model ships with 2x throughput.',
+            sections: [{ heading: 'Overview', body: 'Latency dropped across multi-turn coding workloads.' }],
+            bullets: ['2x throughput on long context'],
+            impact: 'Faster local agent loops.',
+            media: [{ url: 'https://cdn.example/hero-ev.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fhero-ev.png&exp=1111&sig=rot1', kind: 'image', caption: 'Hero EV' }],
+            communityHighlights: [],
+            citations: [],
+            followUps: ['Which GPUs benefit most?'],
+            researched: true,
+            searchCount: 1,
+            evidenceCount: 1,
+          }),
+        });
+        return;
+      }
+      if (url.includes('/clusters/cw-1/community')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ media: [], communityComments: [] }) });
+        return;
+      }
+      if (/\/clusters\/cw-1(\?|$)/.test(url)) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: 'cw-1',
+            domainId: 'ai',
+            headline: 'Open-weights reasoning model ships with 2x throughput',
+            summaryExcerpt: 'Benchmarks show sustained latency drops.',
+            media: [{ url: 'https://cdn.example/hero-ev.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fhero-ev.png&exp=1111&sig=rot1', kind: 'image', caption: 'Hero EV' }],
+            items: [{ id: 'it-1', sourceName: 'Hacker News', title: 'Open-weights reasoning model', url: 'https://hn.example/cw-1', summaryExcerpt: 'Benchmarks show sustained latency drops.' }],
+          }),
+        });
+        return;
+      }
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
     });
 
@@ -1734,6 +1801,55 @@ test.describe('Yeaft Cosmos UI', () => {
     expect(recordedGraphUrls.some((u) => u.includes('q=silicon+capex'))).toBe(true);
     await page.locator('.cw-search-clear').click();
     await expect(page.locator('.cw-search-context')).toHaveCount(0);
+    await expect(page.locator('.cw-feed-card')).toHaveCount(2);
+
+    // 1e. Story detail: redesigned multi-line composer (zero inner focus rectangle, primary Ask AI orb, Shift+Enter auto-grow)
+    //     and canonical follow-up media deduplication (never repeats story cover image across rotating signatures)
+    await page.evaluate((agentId) => {
+      const chat = window.Pinia.useChatStore();
+      const ag = (chat.agents || []).find((a) => a.id === agentId);
+      if (ag) {
+        ag.capabilities = [...new Set([...(ag.capabilities || []), 'cosmic_web_briefing', 'cosmic_web_research', 'cosmic_web_follow_up'])];
+      }
+    }, mockAgent.agentId);
+    await page.locator('.cw-feed-card').first().click();
+    const composerTextarea = page.locator('.cw-drawer-footer textarea.cw-composer-input');
+    await expect(composerTextarea).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('.cw-drawer-footer .cw-composer-ask-btn.cw-send-orb')).toBeVisible();
+    await expect(page.locator('.cw-drawer-footer .cw-composer-fly-btn.cw-composer-icon-btn')).toBeVisible();
+    await expect(page.locator('.cw-drawer-footer .cw-agent-chevron')).toBeVisible();
+
+    // Keyboard-focus textarea -> NO rectangular outline inside the rounded glass lens
+    await composerTextarea.focus();
+    const innerOutline = await composerTextarea.evaluate((el) => getComputedStyle(el).outlineStyle);
+    expect(innerOutline).toBe('none');
+
+    // Shift+Enter inserts newline & grows textarea height without submitting; Enter submits & collapses height
+    const singleLineHeight = await composerTextarea.evaluate((el) => el.getBoundingClientRect().height);
+    await composerTextarea.fill('Line one question');
+    await composerTextarea.press('Shift+Enter');
+    await composerTextarea.type('Line two detail');
+    const multiLineHeight = await composerTextarea.evaluate((el) => el.getBoundingClientRect().height);
+    expect(multiLineHeight).toBeGreaterThan(singleLineHeight + 8);
+    await composerTextarea.press('Enter');
+
+    // Follow-up #1 strips duplicated story hero image (even with rotated signature) & renders only the new chart
+    const followUpEntries = page.locator('.cw-followups-thread .cw-followup-entry');
+    await expect(followUpEntries).toHaveCount(1, { timeout: 5000 });
+    await expect(followUpEntries.nth(0).locator('.cw-media-tile')).toHaveCount(1);
+    await expect(followUpEntries.nth(0).locator('.cw-media-img')).toHaveAttribute('src', /new-chart\.png/);
+    await expect(composerTextarea).toHaveValue('');
+    const resetHeight = await composerTextarea.evaluate((el) => el.getBoundingClientRect().height);
+    expect(resetHeight).toBeLessThan(multiLineHeight);
+
+    // Follow-up #2 returning the same hero + same chart renders ZERO media strips
+    await composerTextarea.fill('Second follow-up check');
+    await composerTextarea.press('Enter');
+    await expect(followUpEntries).toHaveCount(2, { timeout: 5000 });
+    await expect(followUpEntries.nth(1).locator('.cw-media-strip')).toHaveCount(0);
+
+    // Return to feed list for subsequent layout checks
+    await page.locator('.cw-drawer-head > .cw-text-btn').first().click();
     await expect(page.locator('.cw-feed-card')).toHaveCount(2);
 
     // 2. Clicking Signal Stream trigger with active unread notification opens docked popover with real card left of News drawer

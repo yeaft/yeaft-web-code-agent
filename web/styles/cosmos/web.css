@@ -243,7 +243,7 @@
 }
 
 /* ── Focus Rings (Keyboard Accessibility) ── */
-.cosmos-web-scope :is(button, a, input, select, [tabindex]):focus-visible {
+.cosmos-web-scope :is(button, a, input, textarea, select, [tabindex]):focus-visible {
   outline: 2px solid var(--cw-accent);
   outline-offset: 2px;
 }
@@ -748,11 +748,7 @@
   pointer-events: none;
 }
 
-.cw-spinner-xs {
-  width: 12px;
-  height: 12px;
-  border-width: 1.5px;
-}
+/* .cw-spinner-xs is defined after .cw-spinner below so size overrides cascade properly. */
 
 .cw-hud-btn {
   display: inline-flex;
@@ -1216,7 +1212,7 @@
 
 .cw-drawer-footer {
   position: relative;
-  padding: 10px 16px calc(14px + env(safe-area-inset-bottom, 0px)) var(--cw-drawer-gutter);
+  padding: 12px 16px calc(14px + env(safe-area-inset-bottom, 0px)) var(--cw-drawer-gutter);
   flex-shrink: 0;
 }
 .cw-drawer-footer::before {
@@ -2000,29 +1996,86 @@
 }
 
 /* ============================================================================
- *  Sleek Single-Surface Atmospheric Bottom Composer (ChatInput Lens Aesthetic)
+ *  Sleek Two-Row Atmospheric Bottom Composer (Matching Solar System Chat Lens)
  * ============================================================================ */
 .cw-composer-bar {
   position: relative;
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 6px;
-  padding: 5px 6px 5px 8px;
-  border-radius: var(--radius-pill, 999px);
+  padding: 10px 10px 8px 12px;
+  border-radius: var(--radius-xl, 16px);
   background: var(--cw-composer-lens-bg);
   border: 1px solid var(--cw-composer-lens-border);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  transition: border-color 160ms ease, background 160ms ease;
+  box-shadow: var(--cw-composer-shadow);
+  backdrop-filter: blur(18px) saturate(136%);
+  -webkit-backdrop-filter: blur(18px) saturate(136%);
+  transition: border-color 180ms ease, background 180ms ease, box-shadow 200ms var(--cw-ease);
+}
+.cw-composer-bar::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: 14%;
+  right: 14%;
+  height: 1px;
+  pointer-events: none;
+  background: var(--cw-composer-specular);
+  opacity: 0.58;
+  transition: opacity 180ms ease;
 }
 .cw-composer-bar:focus-within {
   background: var(--cw-composer-lens-bg-focus);
   border-color: var(--cw-composer-lens-border-focus);
+  box-shadow: var(--cw-composer-shadow-focus);
+}
+.cw-composer-bar:focus-within::before {
+  opacity: 1;
+}
+
+.cw-composer-input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  max-height: 112px;
+  padding: 1px 2px;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--cw-ink);
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.5;
+  resize: none;
+  overflow-y: auto;
+  outline: none;
+  scrollbar-width: thin;
+}
+/* Suppress the inner rectangular outline because the outer .cw-composer-bar:focus-within
+   renders the accessible focus ring cleanly around the entire glass lens. */
+.cosmos-web-scope .cw-composer-bar .cw-composer-input:focus,
+.cosmos-web-scope .cw-composer-bar .cw-composer-input:focus-visible {
+  outline: none;
+}
+.cw-composer-input::placeholder {
+  color: var(--cw-muted);
+}
+
+.cw-composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 30px;
 }
 
 .cw-agent-picker-wrap {
-  position: relative;
-  flex-shrink: 0;
+  /* Position static so .cw-agent-popover anchors cleanly above the entire .cw-composer-bar
+     instead of overlapping multi-line text inside the textarea. */
+  position: static;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .cw-agent-trigger {
@@ -2030,24 +2083,40 @@
   align-items: center;
   gap: 6px;
   height: 28px;
-  max-width: 118px;
-  padding: 0 9px 0 7px;
-  border: 0;
+  max-width: 156px;
+  padding: 0 8px;
+  border: 1px solid var(--cw-composer-pill-border);
   border-radius: var(--radius-pill, 999px);
-  background: var(--cw-subtle);
+  background: var(--cw-composer-pill-bg);
   color: var(--cw-ink);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
-  transition: background 140ms ease;
+  transition: background 140ms ease, border-color 140ms ease;
 }
 .cw-agent-trigger:hover {
-  background: var(--cw-hover);
+  background: var(--cw-composer-pill-hover);
+  border-color: var(--cw-border-strong);
 }
 .cw-agent-trigger-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.cw-agent-chevron {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  color: var(--cw-muted);
+  transition: transform 160ms var(--cw-ease), color 140ms ease;
+}
+.cw-agent-trigger:hover .cw-agent-chevron {
+  color: var(--cw-ink);
+}
+.cw-agent-trigger[aria-expanded="true"] .cw-agent-chevron {
+  transform: rotate(180deg);
+  color: var(--cw-accent);
 }
 .cw-agent-offline-dot {
   width: 5px;
@@ -2059,8 +2128,8 @@
 
 /* Planet Orbs (100% Token-Driven) */
 .cw-planet-orb {
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   border-radius: var(--radius-pill, 999px);
   flex-shrink: 0;
   background: var(--cw-orb-default);
@@ -2080,7 +2149,7 @@
   left: 0;
   bottom: calc(100% + 8px);
   min-width: 210px;
-  max-width: 280px;
+  max-width: min(280px, calc(100vw - 48px));
   max-height: 240px;
   overflow-y: auto;
   padding: 5px;
@@ -2088,6 +2157,8 @@
   background: var(--cw-composer-popover-bg);
   border: 1px solid var(--cw-border-strong);
   box-shadow: 0 14px 40px var(--cw-shadow);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   z-index: 36;
   display: flex;
   flex-direction: column;
@@ -2135,67 +2206,65 @@
   color: var(--cw-accent);
 }
 
-.cw-composer-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 30px;
-  padding: 0 4px;
-  border: 0;
-  background: transparent;
-  color: var(--cw-ink);
-  font-size: 13px;
-  outline: none;
-}
-.cw-composer-input::placeholder {
-  color: var(--cw-muted);
-}
-
 .cw-composer-actions {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cw-composer-divider {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--cw-composer-divider);
   flex-shrink: 0;
 }
 
 .cw-composer-icon-btn {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
   border: 0;
   border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--cw-muted);
-  font-size: 13px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   transition: color 140ms ease, background 140ms ease;
 }
+.cw-composer-icon-btn svg,
+.cw-send-orb svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
 .cw-composer-icon-btn:hover:not(:disabled) {
   color: var(--cw-ink);
   background: var(--cw-hover);
 }
 .cw-composer-icon-btn:disabled {
-  opacity: 0.35;
+  opacity: 0.34;
   cursor: not-allowed;
 }
 
-/* Luminous Accent Send Orb (Matching Solar System .send-btn) */
+/* Luminous Accent Primary Send Orb (Matching Solar System .send-btn) */
 .cw-send-orb {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
   border: 0;
   border-radius: var(--radius-pill, 999px);
   background: var(--cw-send-orb-bg);
   color: var(--cw-send-orb-ink);
   box-shadow: var(--cw-send-orb-shadow);
-  font-size: 14px;
-  font-weight: 700;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: transform 150ms var(--cw-ease), box-shadow 160ms ease;
+  transition: transform 150ms var(--cw-ease), box-shadow 160ms ease, background 150ms ease, color 150ms ease;
 }
 .cw-send-orb:hover:not(:disabled) {
   transform: translateY(-1px) scale(1.04);
@@ -2207,6 +2276,10 @@
   box-shadow: none;
   cursor: not-allowed;
   transform: none;
+}
+.cw-send-orb .cw-spinner-xs {
+  border-color: var(--cw-send-orb-spinner-track);
+  border-top-color: var(--cw-send-orb-spinner-head);
 }
 
 /* ── Atmospheric Shimmer Loading ── */
@@ -2556,6 +2629,11 @@
 .cw-spinner-sm {
   width: 14px;
   height: 14px;
+  border-width: 1.5px;
+}
+.cw-spinner-xs {
+  width: 12px;
+  height: 12px;
   border-width: 1.5px;
 }
 
@@ -3189,12 +3267,29 @@
   }
 }
 
+@media (max-width: 768px) {
+  .cw-composer-bar {
+    padding: 9px 10px 8px 12px;
+  }
+  .cw-composer-input {
+    font-size: 14px;
+  }
+  .cw-agent-trigger {
+    height: 32px;
+  }
+  .cw-composer-icon-btn,
+  .cw-send-orb {
+    width: 34px;
+    height: 34px;
+  }
+}
+
 @media (max-width: 420px) {
   .cw-hud-btn-label { display: none; }
   .cw-onboarding-grid { grid-template-columns: 1fr; }
   .cw-modal-backdrop { padding: 6px; }
   .cw-modal-body { padding: 14px; }
-  .cw-agent-trigger { max-width: 84px; }
+  .cw-agent-trigger { max-width: 132px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -47,7 +47,7 @@ const LENSES = Object.freeze({
 const MODE_GUIDANCE = {
   brief: 'Lead with a one-sentence TL;DR. Tell the story in crisp sections: what happened, key details and data, then impact and what to watch.',
   synthesize: 'Build an event timeline or narrative from the available evidence. Distinguish corroborated facts, single-source claims or conflicts, and what a deep Planet investigation should verify. Trending rank and repetition are not confirmation.',
-  follow_up: 'Answer the supplied question directly in context. Verify its specific premise; do not write another broad story recap.',
+  follow_up: 'Answer the supplied question directly in context. Verify its specific premise; do not write another broad story recap. Return media only for genuinely new, directly relevant images or charts discovered during this follow-up; return an empty media list if none are needed and never repeat the original story image.',
   topic_radar: 'Search for fresh coverage of the supplied topic or keywords. Rank distinct relevant results; prioritize reputable sources and omit unknown dates.',
   daily_briefing: 'Group the most important stories by supplied constellation/domain. Connect trends only when supported. Name concrete signals to watch and actionable questions for Planet Agents.',
 };
@@ -857,7 +857,21 @@ function stripPrivateUrls(text, {
   return out;
 }
 
-function buildNewsData(payload) {
+function collectPriorMediaUrls(payload) {
+  const urls = new Set();
+  if (!isRecord(payload) || payload.isPrivateSource === true) return urls;
+  const add = raw => {
+    const item = mediaItem(raw);
+    if (item?.url) urls.add(item.url);
+  };
+  for (const raw of take(payload.media, 12)) add(raw);
+  for (const source of take(payload.sources, 12)) {
+    for (const raw of take(source?.media, 8)) add(raw);
+  }
+  return urls;
+}
+
+function buildNewsData(payload, { stripMedia = false } = {}) {
   const input = isRecord(payload) ? payload : {};
   const isPrivate = input.isPrivateSource === true;
   // Scrub private evidence BEFORE clipping to field limits so boundary-straddling URLs/credentials cannot survive.
@@ -875,7 +889,7 @@ function buildNewsData(payload) {
     ...projected,
     ...(input.keywords ? { keywords: (Array.isArray(input.keywords) ? take(input.keywords, 12) : [input.keywords])
       .map(keyword => boundedText(keyword, 120)).filter(Boolean) } : {}),
-    ...(!isPrivate && Array.isArray(input.media) ? { media: take(input.media, 12).map(mediaItem).filter(Boolean) } : {}),
+    ...(!isPrivate && !stripMedia && Array.isArray(input.media) ? { media: take(input.media, 12).map(mediaItem).filter(Boolean) } : {}),
     ...(Array.isArray(input.communityComments) ? { communityComments: take(input.communityComments, 24).map(commentItem).filter(Boolean) } : {}),
     sources: take(input.sources, 12).map(source => {
       const scrubbedSource = isPrivate && isRecord(source) ? {
@@ -885,7 +899,7 @@ function buildNewsData(payload) {
         ...(typeof source.summary === 'string' ? { summary: stripPrivateUrls(source.summary, { maxOutputChars: 1000 }) } : {}),
       } : source;
       const evidence = projectEvidence(scrubbedSource, 1000);
-      return !isPrivate && Array.isArray(source?.media) && isRecord(evidence)
+      return !isPrivate && !stripMedia && Array.isArray(source?.media) && isRecord(evidence)
         ? { ...evidence, media: take(source.media, 8).map(mediaItem).filter(Boolean) } : evidence;
     }),
     domains: take(input.domains, 8).map(domain => ({
@@ -989,13 +1003,26 @@ function buildMarkdown(result, daily, language) {
   return boundedText(blocks.filter(Boolean).join('\n\n'), daily ? 12_000 : MAX_MARKDOWN_CHARS);
 }
 
-function evidenceState(news) {
+function evidenceState(news, { followUp = false, priorMediaUrls = new Set() } = {}) {
   const observedComments = news.communityComments || [];
-  const observedMediaUrls = new Set((news.media || []).map(item => item.url));
+  // Follow-ups must never echo the original story's cover media; only genuinely new media discovered during research is eligible.
+  const observedMediaUrls = followUp ? new Set() : new Set((news.media || []).map(item => item.url));
   const observedPageUrls = new Set([news.sourceUrl, ...news.sources.map(source => source?.url),
     ...observedComments.map(comment => comment.sourceUrl)].map(url => normalizedUrl(url)).filter(Boolean));
-  for (const source of news.sources) for (const item of source?.media || []) observedMediaUrls.add(item.url);
-  return { observedComments, observedMediaUrls, observedPageUrls, searchPageUrls: new Set(), deliveredSourceUrls: new Set(), searchCount: 0, evidenceCount: 0, researched: false };
+  if (!followUp) {
+    for (const source of news.sources) for (const item of source?.media || []) observedMediaUrls.add(item.url);
+  }
+  return {
+    observedComments,
+    observedMediaUrls,
+    priorMediaUrls: followUp ? priorMediaUrls : new Set(),
+    observedPageUrls,
+    searchPageUrls: new Set(),
+    deliveredSourceUrls: new Set(),
+    searchCount: 0,
+    evidenceCount: 0,
+    researched: false,
+  };
 }
 
 function groundedItems(items, max, normalize) {
@@ -1062,7 +1089,7 @@ function normalizeOutput(parsed, mode, language, news, evidence, schemaVersion =
   };
   const bullet = value => privateProse(value, 500);
   const question = value => plainProseText(value, daily ? 320 : 120);
-  const { observedMediaUrls, observedPageUrls, searchPageUrls, deliveredSourceUrls, searchCount } = evidence;
+  const { observedMediaUrls, priorMediaUrls, observedPageUrls, searchPageUrls, deliveredSourceUrls, searchCount } = evidence;
   const evidenceCount = deliveredSourceUrls.size;
   const researched = evidenceCount > 0;
   if (mode === 'topic_radar') {
@@ -1095,10 +1122,14 @@ function normalizeOutput(parsed, mode, language, news, evidence, schemaVersion =
     : followUp ? ['question', 'answer', 'bullets', 'media', 'citations', 'followUps', 'researched', 'searchCount', 'evidenceCount']
       : ['tldr', 'sections', 'bullets', 'impact', 'media', 'communityHighlights', 'citations', 'followUps', 'researched', 'searchCount', 'evidenceCount', 'fullMarkdown']);
   const rich = () => ({
-    media: groundedItems(parsed.media ?? news.media, Array.isArray(parsed.media) ? (followUp ? 4 : 6) : 4, item => {
-      const media = mediaItem(item);
-      if (observedMediaUrls.has(media?.url)) return media;
-    }),
+    media: groundedItems(
+      followUp ? (parsed.media ?? []) : (parsed.media ?? news.media),
+      Array.isArray(parsed.media) ? (followUp ? 4 : 6) : 4,
+      item => {
+        const media = mediaItem(item);
+        if (media?.url && observedMediaUrls.has(media.url) && !priorMediaUrls?.has(media.url)) return media;
+      },
+    ),
     citations: groundedItems(parsed.citations, followUp ? 6 : 8, item => {
       const url = normalizedUrl(item?.url);
       const citation = projectText(item, { title: 300, sourceName: 100 });
@@ -1470,8 +1501,11 @@ function harvestResult(raw, name, input, evidence, { redactForRadar = false } = 
   const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
   if (!isRecord(data) || data.error) return { error: 'No usable web result' };
   const observeMedia = items => {
-    for (const item of items) evidence.observedMediaUrls.add(item.url);
-    return items;
+    const filtered = evidence.priorMediaUrls?.size
+      ? items.filter(item => !evidence.priorMediaUrls.has(item.url))
+      : items;
+    for (const item of filtered) evidence.observedMediaUrls.add(item.url);
+    return filtered;
   };
   if (name === 'WebSearch') {
     if (!Array.isArray(data.results)) return { error: 'Invalid search result' };
@@ -1761,8 +1795,10 @@ export async function runCosmicWebBriefing({ mode, perspective = 'balanced', lan
   const skill = loadCosmicWebSkillGuidance({ yeaftDir: yeaftDir || config?.dir, bundledSkillsDir });
   const outputLanguage = languageFor(language || config?.language);
   const system = buildSystemPrompt({ mode, perspective, language: outputLanguage, guidance: skill.text, research, schemaVersion: effectiveSchema });
-  const news = buildNewsData(payload);
-  const evidence = evidenceState(news);
+  const followUpMode = mode === 'follow_up';
+  const priorMediaUrls = followUpMode ? collectPriorMediaUrls(payload) : new Set();
+  const news = buildNewsData(payload, { stripMedia: followUpMode });
+  const evidence = evidenceState(news, { followUp: followUpMode, priorMediaUrls });
   const messages = [{ role: 'user', content: frame('untrusted_news_data', news) }];
   const scope = `cosmic-web:${randomUUID()}`;
   const requestIdentity = { instanceScope: scope, ownerScope: scope, sessionId: scope, vpId: scope, threadId: scope };
