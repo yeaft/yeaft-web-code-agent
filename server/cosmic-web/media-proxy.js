@@ -26,7 +26,7 @@ function signingKey() {
   return `cw-media-proxy-v1:${base}`;
 }
 
-function canonicalMediaUrl(rawUrl) {
+export function canonicalMediaUrl(rawUrl) {
   const valid = resolveHttpUrl(rawUrl);
   if (!valid) return null;
   const target = new URL(valid);

@@ -654,8 +654,10 @@ describe('REST and scheduler', () => {
 
 const pngUrl = 'https://images.example/game.png';
 const gifUrl = 'https://images.example/replay.gif';
+const followUpChartUrl = 'https://images.example/followup-chart.png';
 const image = { url: pngUrl, kind: 'image' };
-const followResult = { question: 'Why?', answer: 'Because.', bullets: [], media: [image], citations: [], followUps: [], researched: false, searchCount: 0 };
+const followUpChart = { url: followUpChartUrl, kind: 'image', caption: 'Quarter breakdown' };
+const followResult = { question: 'Why?', answer: 'Because.', bullets: [], media: [image, followUpChart], citations: [], followUps: [], researched: false, searchCount: 0 };
 const radarItem = { title: 'Lunar rocket', url: 'https://news.example/story/?utm_source=radar', sourceName: 'Space Desk', summaryExcerpt: 'New coverage', mediaUrl: pngUrl };
 const richResult = { ...storyResult, sections: [{ heading: 'Context', body: 'New release.' }], media: [image],
   communityHighlights: [{ platform: 'Hupu', author: 'fan', quote: 'Good defense', sourceUrl: 'https://bbs.hupu.com/123.html' }],
@@ -971,8 +973,112 @@ describe('2.0 graph and AI contracts', () => {
     await request.post(`${api}/clusters/${id}/follow-up`).expect(401);
     await request.post(`${api}/domains/space/radar-scan`).expect(401);
     const follow = await request.post(`${api}/clusters/${id}/follow-up`).set('x-test-user', 'alice').send({ question: ' Why? ' }).expect(200);
-    expect(follow.body).toMatchObject({ answer: 'Because.', media: [{ proxyUrl: toProxyMediaUrl(pngUrl, 'alice', NOW) }] });
-    expect(requestAi.mock.lastCall[0]).toMatchObject({ mode: 'follow_up', payload: { briefContext: storyResult.tldr, question: 'Why?' } });
+    // Duplicate story cover image echoed by Agent is stripped; only genuinely new follow-up media is signed & returned
+    expect(follow.body).toMatchObject({ answer: 'Because.', media: [{ url: followUpChartUrl, proxyUrl: toProxyMediaUrl(followUpChartUrl, 'alice', NOW) }] });
+    expect(follow.body.media).toHaveLength(1);
+    const followReq = requestAi.mock.lastCall[0];
+    expect(followReq).toMatchObject({ mode: 'follow_up', payload: { briefContext: storyResult.tldr, question: 'Why?', excludeMediaUrls: [pngUrl] } });
+    expect(followReq.payload.media).toBeUndefined();
+    expect(followReq.payload.sources.every(src => src.media === undefined)).toBe(true);
+    // When Agent returns media: [] on follow_up for a story with stored media, Server returns [] (never restores story media)
+    requestAi.mockImplementationOnce(async () => ({ ...followResult, media: [] }));
+    const followNoMedia = await svc.followUp('alice', 'user', id, { question: 'No new image needed?' });
+    expect(followNoMedia.media).toEqual([]);
+
+    // PR #2044 Review Major #1: Brief-only researched media is excluded from follow-ups AND coalesced/cached follow-ups
+    // stay consistent even when enrichment caches a new story image while a follow-up request is in flight!
+    const briefOnlyUrl = 'https://images.example/brief-only-hero.png';
+    const lateEnrichUrl = 'https://images.example/late-enriched-hero.png';
+    const freshFuUrl = 'https://images.example/fresh-fu-visual.png';
+    ingestCosmicWebItems(source(), [item('Mid-flight enrichment race story', 'https://race.example/story')], NOW + 5000);
+    const raceId = svc.feed('alice').clusters.find(c => c.headline === 'Mid-flight enrichment race story').id;
+    let enrichmentHtml = '';
+    const raceSvc = makeService({
+      now: () => clock,
+      requestAi,
+      fetcher: async url => response(enrichmentHtml, url),
+    });
+    requestAi.mockImplementationOnce(async () => ({ ...richResult, media: [{ url: briefOnlyUrl, kind: 'image' }] }));
+    const freshBrief = await raceSvc.aiBrief('alice', 'user', raceId, { research: true, skipArticleFetch: true });
+    expect(freshBrief.media.map(m => m.url)).toContain(briefOnlyUrl);
+
+    let releaseFollowUp;
+    requestAi.mockImplementationOnce(() => new Promise(resolve => {
+      releaseFollowUp = () => resolve({
+        ...followResult,
+        media: [{ url: briefOnlyUrl, kind: 'image' }, { url: lateEnrichUrl, kind: 'image' }, { url: freshFuUrl, kind: 'image' }],
+      });
+    }));
+    const p1 = raceSvc.followUp('alice', 'user', raceId, { question: 'Race test?' });
+    await Promise.resolve();
+    // Real enrichment completes mid-flight and caches lateEnrichUrl with unchanged empty communityComments (same payload/key)
+    enrichmentHtml = `<html><head><meta property="og:image" content="${lateEnrichUrl}"></head><body><p>Story</p></body></html>`;
+    const enrichedRes = await raceSvc.clusterCommunity('alice', raceId);
+    expect(enrichedRes.media.map(m => m.url)).toContain(lateEnrichUrl);
+    const p2 = raceSvc.followUp('alice', 'user', raceId, { question: 'Race test?' });
+    releaseFollowUp();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    const r3 = await raceSvc.followUp('alice', 'user', raceId, { question: 'Race test?' });
+    expect(r3.cached).toBe(true);
+    // Fresh caller, coalesced caller, and cache hit MUST all agree: brief-only & late-enriched images stripped, fresh visual kept!
+    for (const r of [r1, r2, r3]) {
+      expect(r.media.map(m => m.url)).toEqual([freshFuUrl]);
+    }
+
+    // PR #2044 Review R2 Major #1:
+    // (a) Full 24-URL brief media history + 25th brand-new brief image keeps the newest brief image (MRU) and excludes it in followUp
+    // (b) Media-heavy cluster (>24 stored item images across multiple sources; DB caps 3 media per item -> 9x3=27 images)
+    //     still prioritizes active brief image inside the 24-URL outbound wire budget while filtering all 27+ server-side
+    const heavyClusterItems = Array.from({ length: 9 }, (_, sIdx) => ({
+      ...item('Media heavy story', `https://heavy-${sIdx}.example/story`),
+      media: Array.from({ length: 3 }, (_, mIdx) => ({ url: `https://images.example/heavy-${sIdx}-${mIdx}.png`, kind: 'image' })),
+    }));
+    for (let sIdx = 0; sIdx < heavyClusterItems.length; sIdx++) {
+      ingestCosmicWebItems(source(`heavy-src-${sIdx}`), [heavyClusterItems[sIdx]], NOW + 6000 + sIdx);
+    }
+    const heavyId = svc.feed('alice').clusters.find(c => c.headline === 'Media heavy story').id;
+    const lastHeavyStoredUrl = 'https://images.example/heavy-8-2.png';
+    // Seed 24 old brief URLs across 4 briefs, then emit a 25th brand-new active brief image
+    for (let batch = 0; batch < 4; batch++) {
+      const sixUrls = Array.from({ length: 6 }, (_, k) => ({ url: `https://images.example/old-brief-${batch * 6 + k}.png`, kind: 'image' }));
+      requestAi.mockImplementationOnce(async () => ({ ...richResult, media: sixUrls }));
+      await raceSvc.aiBrief('alice', 'user', heavyId, { research: true, skipArticleFetch: true, force: true });
+    }
+    const latestBriefUrl = 'https://images.example/latest-brief-25.png';
+    requestAi.mockImplementationOnce(async () => ({ ...richResult, media: [{ url: latestBriefUrl, kind: 'image' }] }));
+    await raceSvc.aiBrief('alice', 'user', heavyId, { research: true, skipArticleFetch: true, force: true });
+    requestAi.mockImplementationOnce(async () => ({
+      ...followResult,
+      media: [{ url: latestBriefUrl, kind: 'image' }, { url: lastHeavyStoredUrl, kind: 'image' }, { url: freshFuUrl, kind: 'image' }],
+    }));
+    const heavyFollow = await raceSvc.followUp('alice', 'user', heavyId, { question: 'Heavy media check?' });
+    const heavyOutbound = requestAi.mock.lastCall[0].payload.excludeMediaUrls;
+    expect(heavyOutbound).toHaveLength(24);
+    expect(heavyOutbound[0]).toBe(latestBriefUrl);
+    expect(heavyFollow.media.map(m => m.url)).toEqual([freshFuUrl]);
+
+    // PR #2044 Review R2 Minor #2: Projection failure inside waiter settlement rejects the caller cleanly (never hangs)
+    let releaseProjErr;
+    requestAi.mockImplementationOnce(() => new Promise(resolve => {
+      releaseProjErr = () => resolve({ ...followResult, media: [{ url: freshFuUrl, kind: 'image' }] });
+    }));
+    const projPromise = raceSvc.followUp('alice', 'user', raceId, { question: 'Projection error test?' });
+    await Promise.resolve();
+    const origGetEnrichment = db.getEnrichmentCache;
+    let calls = 0;
+    const enrichSpy = vi.spyOn(db, 'getEnrichmentCache').mockImplementation((...args) => {
+      calls += 1;
+      // 1st call happens in shared.promise before setAiCache; 2nd call happens in waiter projection
+      if (calls >= 2) throw new Error('Simulated projection DB failure');
+      return origGetEnrichment(...args);
+    });
+    try {
+      releaseProjErr();
+      await expect(projPromise).rejects.toThrow('Simulated projection DB failure');
+    } finally {
+      enrichSpy.mockRestore();
+    }
+    raceSvc.stopScheduler();
     await expect(svc.radarScan('alice', 'user', 'ai')).rejects.toMatchObject({ status: 404 });
     await request.post(`${api}/domains/space/radar-scan`).set('x-test-user', 'alice').set('Sec-Fetch-Site', 'cross-site').expect(403);
     const radar = await request.post(`${api}/domains/space/radar-scan`).set('x-test-user', 'alice').send({}).expect(200);

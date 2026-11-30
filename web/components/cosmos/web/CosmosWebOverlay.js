@@ -13,6 +13,14 @@ import {
   parseCosmicWebSearchQuery,
   splitNfkcHighlightSegments,
 } from '../../../cosmos/web-search.js';
+import {
+  buildVisibleFollowUpMediaMap,
+  mergeVerifiedMedia,
+} from '../../../cosmos/web-media.js';
+import {
+  COSMIC_WEB_FOLLOW_UP_MAX_LENGTH,
+  computeAgentPopoverStyle,
+} from '../../../cosmos/web-composer.js';
 import { getLocale, t } from '../../../utils/i18n.js';
 import CosmosWebReaderModal from './CosmosWebReaderModal.js';
 import CosmosWebPrefsModal from './CosmosWebPrefsModal.js';
@@ -39,29 +47,6 @@ function isEditableElement(el) {
   const tag = (el.tagName || '').toUpperCase();
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
   return Boolean(el.isContentEditable);
-}
-
-function mergeVerifiedMedia(aiMedia, clusterMedia, failedSet) {
-  const seen = new Set();
-  const out = [];
-  for (const list of [aiMedia, clusterMedia]) {
-    if (!Array.isArray(list)) continue;
-    for (const m of list) {
-      if (!m || typeof m !== 'object') continue;
-      const src = typeof m.proxyUrl === 'string' && m.proxyUrl.trim() ? m.proxyUrl.trim() : '';
-      if (!src || seen.has(src) || (failedSet && failedSet[src])) continue;
-      seen.add(src);
-      out.push({
-        proxyUrl: src,
-        kind: m.kind === 'gif' ? 'gif' : 'image',
-        caption: typeof m.caption === 'string' ? m.caption : '',
-        sourceName: typeof m.sourceName === 'string' ? m.sourceName : '',
-        width: m.width || null,
-        height: m.height || null,
-      });
-    }
-  }
-  return out;
 }
 
 function mergeCommunityComments(aiComments, clusterComments) {
@@ -191,6 +176,7 @@ export default {
       dispatchAgentId: '',
       composerInput: '',
       agentPickerOpen: false,
+      agentPopoverStyle: {},
       activePerspective: 'balanced',
 
       // Failed media URLs (graceful hide on upstream error)
@@ -457,6 +443,18 @@ export default {
         this.failedMediaUrls,
       );
     },
+    renderedPrimaryMedia() {
+      if (this.webStore.aiBriefError) return [];
+      if (!this.activeAiBrief && !this.webStore.aiBriefLoading) return [];
+      return this.verifiedMedia;
+    },
+    followUpMediaById() {
+      return buildVisibleFollowUpMediaMap(
+        this.webStore.followUpThread,
+        this.renderedPrimaryMedia,
+        this.failedMediaUrls,
+      );
+    },
     communityComments() {
       return mergeCommunityComments(
         this.activeAiBrief?.communityHighlights,
@@ -547,13 +545,22 @@ export default {
       },
     },
     isModalOpen(val) {
-      if (val) this.domainMenuOpen = false;
+      if (val) {
+        this.domainMenuOpen = false;
+        this.agentPickerOpen = false;
+      }
     },
     cornerPopoverOpen(val) {
-      if (val) this.domainMenuOpen = false;
+      if (val) {
+        this.domainMenuOpen = false;
+        this.agentPickerOpen = false;
+      }
     },
     globalModalOpen(val) {
-      if (val) this.domainMenuOpen = false;
+      if (val) {
+        this.domainMenuOpen = false;
+        this.agentPickerOpen = false;
+      }
     },
     'webStore.searchQuery'(val) {
       const next = String(val || '');
@@ -587,9 +594,38 @@ export default {
     },
     isCompact(val) {
       if (val) this.endDrawerResize();
+      this.$nextTick(() => {
+        this.syncComposerHeight();
+        if (this.agentPickerOpen) this.updateAgentPopoverPosition();
+      });
     },
     'webStore.drawerCollapsed'(val) {
-      if (val) this.endDrawerResize();
+      if (val) {
+        this.endDrawerResize();
+        this.agentPickerOpen = false;
+        this.detachComposerResizeObserver();
+      } else {
+        this.$nextTick(() => {
+          this.attachComposerResizeObserver();
+          this.syncComposerHeight();
+        });
+      }
+    },
+    inlineReaderActive(active) {
+      if (active) {
+        this.$nextTick(() => {
+          this.attachComposerResizeObserver();
+          this.syncComposerHeight();
+        });
+      } else {
+        this.agentPickerOpen = false;
+        this.detachComposerResizeObserver();
+      }
+    },
+    agentPickerOpen(open) {
+      if (open) {
+        this.$nextTick(() => this.updateAgentPopoverPosition());
+      }
     },
     'webStore.domains': {
       immediate: true,
@@ -601,19 +637,29 @@ export default {
         }
       },
     },
+    'webStore.drawerWidth'() {
+      this.$nextTick(() => {
+        this.syncComposerHeight();
+        if (this.agentPickerOpen) this.updateAgentPopoverPosition();
+      });
+    },
     'webStore.readerClusterId'(id) {
       this.composerInput = '';
       this.agentPickerOpen = false;
       this.failedMediaUrls = {};
       this.activePerspective = this.webStore?.prefs?.defaultPerspective || 'balanced';
+      this.$nextTick(() => this.resetComposerHeight());
       if (id) {
         const idx = this.webStore.feedItems.findIndex((it) => it && it.id === id);
         if (idx >= 0) this.focusedFeedIdx = idx;
       }
     },
     'webStore.sourceSelectionRev'() {
-      this.composerInput = '';
       this.failedMediaUrls = {};
+    },
+    'webStore.explicitSourceSwitchRev'() {
+      this.composerInput = '';
+      this.$nextTick(() => this.resetComposerHeight());
     },
     'webStore.lightboxMedia'(media, prev) {
       if (media && !prev) {
@@ -645,8 +691,15 @@ export default {
     window.addEventListener('online', this.handleOnlineChange);
     window.addEventListener('offline', this.handleOnlineChange);
     window.addEventListener('blur', this.endDrawerResize);
+    window.addEventListener('resize', this.handleWindowResize);
     window.addEventListener('pointerdown', this.handleOutsideDomainMenu, true);
     window.addEventListener('pointerdown', this.handleOutsideAgentPicker, true);
+    this.$nextTick(() => {
+      if (this.inlineReaderActive && !this.webStore.drawerCollapsed) {
+        this.attachComposerResizeObserver();
+        this.syncComposerHeight();
+      }
+    });
   },
   beforeUnmount() {
     window.removeEventListener('keydown', this.handleGlobalKeydown);
@@ -655,8 +708,10 @@ export default {
     window.removeEventListener('online', this.handleOnlineChange);
     window.removeEventListener('offline', this.handleOnlineChange);
     window.removeEventListener('blur', this.endDrawerResize);
+    window.removeEventListener('resize', this.handleWindowResize);
     window.removeEventListener('pointerdown', this.handleOutsideDomainMenu, true);
     window.removeEventListener('pointerdown', this.handleOutsideAgentPicker, true);
+    this.detachComposerResizeObserver();
     this.endDrawerResize();
     this.clearSearchDebounce();
   },
@@ -673,8 +728,40 @@ export default {
     handleOutsideAgentPicker(e) {
       if (!this.agentPickerOpen) return;
       const wrap = this.$refs.agentPickerWrap;
-      if (wrap && !wrap.contains(e.target)) {
-        this.agentPickerOpen = false;
+      const popover = this.$refs.inlineAgentPopover;
+      if ((wrap && wrap.contains(e.target)) || (popover && popover.contains(e.target))) {
+        return;
+      }
+      this.agentPickerOpen = false;
+    },
+    handleWindowResize() {
+      this.syncComposerHeight();
+      if (this.agentPickerOpen) this.updateAgentPopoverPosition();
+    },
+    updateAgentPopoverPosition() {
+      this.agentPopoverStyle = computeAgentPopoverStyle(this.$refs.inlineComposerBar);
+    },
+    attachComposerResizeObserver() {
+      this.detachComposerResizeObserver();
+      if (typeof ResizeObserver !== 'function') return;
+      const el = this.$refs.inlineDispatchInput;
+      if (!el) return;
+      let lastWidth = -1;
+      const ro = new ResizeObserver((entries) => {
+        const w = Math.round(entries?.[0]?.contentRect?.width ?? 0);
+        if (w !== lastWidth) {
+          lastWidth = w;
+          this.syncComposerHeight();
+        }
+        if (this.agentPickerOpen) this.updateAgentPopoverPosition();
+      });
+      ro.observe(el);
+      this._composerResizeObserver = ro;
+    },
+    detachComposerResizeObserver() {
+      if (this._composerResizeObserver) {
+        try { this._composerResizeObserver.disconnect(); } catch { /* ignore */ }
+        this._composerResizeObserver = null;
       }
     },
     handleOutsideDomainMenu(e) {
@@ -820,9 +907,48 @@ export default {
     isAgentBriefingCapable(ag) {
       return Boolean(ag && ag.online && Array.isArray(ag.capabilities) && ag.capabilities.includes('cosmic_web_briefing'));
     },
-    onMediaError(url) {
-      if (!url) return;
-      this.failedMediaUrls = { ...this.failedMediaUrls, [url]: true };
+    onMediaError(mediaOrUrl) {
+      if (!mediaOrUrl) return;
+      const proxyUrl = typeof mediaOrUrl === 'string'
+        ? mediaOrUrl.trim()
+        : (typeof mediaOrUrl === 'object' && typeof mediaOrUrl.proxyUrl === 'string' ? mediaOrUrl.proxyUrl.trim() : '');
+      if (!proxyUrl) return;
+      // Track failures strictly by exact proxyUrl so an expired/failed signature falls through to a fresh replacement token.
+      const next = Object.create(null);
+      if (this.failedMediaUrls) Object.assign(next, this.failedMediaUrls);
+      next[proxyUrl] = true;
+      this.failedMediaUrls = next;
+    },
+    syncComposerHeight() {
+      const el = this.$refs.inlineDispatchInput;
+      if (!el || !el.style) return;
+      if (!this.composerInput) {
+        el.style.height = '';
+        if (this.agentPickerOpen) this.updateAgentPopoverPosition();
+        return;
+      }
+      el.style.height = 'auto';
+      const sh = Number(el.scrollHeight || 0);
+      if (sh > 0) {
+        const cssMax = typeof getComputedStyle === 'function' ? Number.parseFloat(getComputedStyle(el).maxHeight) : NaN;
+        const maxH = Number.isFinite(cssMax) && cssMax > 0 ? cssMax : 112;
+        el.style.height = `${Math.min(sh, maxH)}px`;
+      }
+      if (this.agentPickerOpen) this.updateAgentPopoverPosition();
+    },
+    resetComposerHeight() {
+      const el = this.$refs.inlineDispatchInput;
+      if (el && el.style) {
+        el.style.height = '';
+      }
+    },
+    onComposerInput() {
+      this.syncComposerHeight();
+    },
+    onComposerEnter(e) {
+      if (e.shiftKey || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      this.submitInlineFollowUp();
     },
     renderFollowUpHtml(text) {
       return text ? renderCosmicWebProse(String(text)) : '';
@@ -1204,6 +1330,7 @@ export default {
     selectAgent(agentId) {
       this.dispatchAgentId = agentId;
       this.agentPickerOpen = false;
+      this.$nextTick(() => this.$refs.inlineAgentTrigger?.focus?.());
     },
     async submitInlineFollowUp(explicitQuestion = null) {
       const q = String(explicitQuestion ?? this.composerInput ?? '').trim();
@@ -1212,13 +1339,34 @@ export default {
         this.$emit('toast', t('cosmos.web.report.upgradeAgentHint'));
         return;
       }
+      if (!explicitQuestion && q.length > COSMIC_WEB_FOLLOW_UP_MAX_LENGTH) {
+        this.webStore.followUpError = t('cosmos.web.report.followUpTooLong');
+        return;
+      }
+      const submittedClusterId = this.activeCluster.id;
+      const prevFail = this.webStore.lastFailedFollowUp;
       if (!explicitQuestion) {
         this.composerInput = '';
+        this.$nextTick(() => this.resetComposerHeight());
       }
-      await this.webStore.askFollowUp(this.activeCluster.id, q, {
+      const entry = await this.webStore.askFollowUp(submittedClusterId, q, {
         agentId: this.effectiveFollowUpAgentId,
         perspective: this.activePerspective,
       });
+      const failedMeta = this.webStore.lastFailedFollowUp;
+      if (
+        !entry
+        && !explicitQuestion
+        && failedMeta
+        && failedMeta !== prevFail
+        && failedMeta.clusterId === submittedClusterId
+        && failedMeta.question === q
+        && this.activeCluster?.id === submittedClusterId
+        && !this.composerInput.trim()
+      ) {
+        this.composerInput = q;
+        this.$nextTick(() => this.syncComposerHeight());
+      }
       this.$nextTick(() => {
         const scroller = this.$refs.readerScrollRef;
         if (scroller) {
@@ -1271,6 +1419,7 @@ export default {
         ? t('cosmos.web.dispatch.sentFly')
         : t('cosmos.web.dispatch.sentBackground'));
       this.composerInput = '';
+      this.$nextTick(() => this.resetComposerHeight());
     },
     formatTime(ts) {
       if (!ts) return '';
@@ -1317,6 +1466,7 @@ export default {
           e.preventDefault();
         } else if (this.agentPickerOpen) {
           this.agentPickerOpen = false;
+          this.$nextTick(() => this.$refs.inlineAgentTrigger?.focus?.());
           e.preventDefault();
         } else if (this.webStore.readerOpen) {
           this.webStore.closeClusterReader();
@@ -1882,19 +2032,19 @@ export default {
             </div>
           </div>
 
-          <!-- Graph Sync Error Strip inside Inline Reader (stays reachable on short-landscape & mobile sheets) -->
-          <div v-if="webStore.graphError && !webStore.graphLoading" class="cw-search-context is-error" role="status" aria-live="polite">
-            <span class="cw-search-context-text">{{ $t('cosmos.web.search.graphSyncFailed') }}</span>
-            <div class="cw-search-context-actions">
-              <button
-                type="button"
-                class="cw-text-btn cw-search-scope-btn cw-graph-retry-btn"
-                @click="webStore.retryCurrentScope()"
-              >{{ $t('cosmos.web.search.retryGraph') }}</button>
-            </div>
-          </div>
-
           <div ref="readerScrollRef" class="cw-drawer-scroll cw-report-body">
+            <!-- Graph Sync Error Strip inside scrollable body so short viewports never clip the footer composer -->
+            <div v-if="webStore.graphError && !webStore.graphLoading" class="cw-search-context cw-search-context-inline is-error" role="status" aria-live="polite">
+              <span class="cw-search-context-text">{{ $t('cosmos.web.search.graphSyncFailed') }}</span>
+              <div class="cw-search-context-actions">
+                <button
+                  type="button"
+                  class="cw-text-btn cw-search-scope-btn cw-graph-retry-btn"
+                  @click="webStore.retryCurrentScope()"
+                >{{ $t('cosmos.web.search.retryGraph') }}</button>
+              </div>
+            </div>
+
             <!-- Grounded Header & Source Footnotes (0ms Immediate) -->
             <div class="cw-report-meta-top">
               <span v-if="activeCluster?.domainId" class="cw-report-domain">
@@ -2034,7 +2184,7 @@ export default {
                       :alt="m.caption || activeCluster?.headline || ''"
                       loading="lazy"
                       class="cw-media-img"
-                      @error="onMediaError(m.proxyUrl)"
+                      @error="onMediaError(m)"
                     />
                     <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
                     <span v-if="m.caption" class="cw-media-caption">{{ m.caption }}</span>
@@ -2102,7 +2252,7 @@ export default {
                     :alt="m.caption || activeCluster?.headline || ''"
                     loading="lazy"
                     class="cw-media-img"
-                    @error="onMediaError(m.proxyUrl)"
+                    @error="onMediaError(m)"
                   />
                   <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
                 </button>
@@ -2132,11 +2282,10 @@ export default {
                 <ul v-if="fu.bullets && fu.bullets.length" class="cw-bullet-list">
                   <li v-for="(b, bIdx) in fu.bullets" :key="bIdx">{{ b }}</li>
                 </ul>
-                <div v-if="fu.media && fu.media.length" class="cw-media-strip cw-media-strip-sm">
+                <div v-if="(followUpMediaById[fu.id] || []).length" class="cw-media-strip cw-media-strip-sm">
                   <button
-                    v-for="(m, mIdx) in fu.media"
+                    v-for="(m, mIdx) in (followUpMediaById[fu.id] || [])"
                     :key="mIdx"
-                    v-show="m && m.proxyUrl && !failedMediaUrls[m.proxyUrl]"
                     type="button"
                     class="cw-media-tile"
                     @click="webStore.openLightbox(m)"
@@ -2146,7 +2295,7 @@ export default {
                       :alt="m.caption || ''"
                       loading="lazy"
                       class="cw-media-img"
-                      @error="onMediaError(m.proxyUrl)"
+                      @error="onMediaError(m)"
                     />
                   </button>
                 </div>
@@ -2198,82 +2347,85 @@ export default {
             </section>
           </div>
 
-          <!-- 7. Sleek Single-Surface Atmospheric Bottom Composer -->
+          <!-- 7. Sleek Two-Row Atmospheric Bottom Composer -->
           <div class="cw-drawer-footer">
-            <div class="cw-composer-bar">
-              <!-- Compact Planet Agent Selector Trigger + Upward Disclosure Popover -->
-              <div ref="agentPickerWrap" class="cw-agent-picker-wrap">
-                <button
-                  type="button"
-                  class="cw-agent-trigger"
-                  :aria-expanded="agentPickerOpen"
-                  :title="$t('cosmos.web.report.agentPickerTitle')"
-                  @click="toggleAgentPicker"
-                >
-                  <span class="cw-planet-orb" :class="agentPlanetClass(effectiveDispatchAgentId)"></span>
-                  <span class="cw-agent-trigger-name">
-                    {{ selectedAgentObj ? (selectedAgentObj.name || selectedAgentObj.id) : $t('cosmos.web.report.noAgentShort') }}
-                  </span>
-                  <span v-if="selectedAgentObj && !selectedAgentObj.online" class="cw-agent-offline-dot" :title="$t('cosmos.web.status.offline')"></span>
-                </button>
-
-                <div v-if="agentPickerOpen" class="cw-agent-popover" role="region" :aria-label="$t('cosmos.web.report.agentPickerTitle')">
-                  <div v-if="!availableAgents.length" class="cw-agent-popover-empty">
-                    {{ $t('cosmos.web.dispatch.noAgent') }}
-                  </div>
-                  <button
-                    v-for="ag in availableAgents"
-                    :key="ag.id"
-                    type="button"
-                    class="cw-agent-option"
-                    :class="{ 'is-selected': ag.id === effectiveDispatchAgentId }"
-                    :aria-pressed="ag.id === effectiveDispatchAgentId"
-                    @click="selectAgent(ag.id)"
-                  >
-                    <span class="cw-planet-orb" :class="agentPlanetClass(ag.id)"></span>
-                    <span class="cw-agent-option-name">{{ ag.name || ag.id }}</span>
-                    <span class="cw-status-dot" :class="{ 'is-online': ag.online }"></span>
-                    <span v-if="isAgentBriefingCapable(ag)" class="cw-agent-cap-tag">AI</span>
-                  </button>
-                </div>
-              </div>
-
-              <!-- Borderless Single-Line Input -->
-              <input
+            <div ref="inlineComposerBar" class="cw-composer-bar">
+              <!-- Auto-Growing Borderless Multi-Line Input -->
+              <textarea
                 ref="inlineDispatchInput"
                 v-model="composerInput"
-                type="text"
+                rows="1"
                 class="cw-composer-input"
                 :placeholder="$t('cosmos.web.report.composerPlaceholder')"
-                @keydown.enter.prevent="submitInlineFollowUp()"
-              />
+                :aria-label="$t('cosmos.web.report.composerPlaceholder')"
+                @input="onComposerInput"
+                @keydown.enter="onComposerEnter"
+                @keydown.escape="agentPickerOpen && (agentPickerOpen = false)"
+              ></textarea>
 
-              <!-- 3 Compact Luminous Controls -->
-              <div class="cw-composer-actions">
-                <button
-                  type="button"
-                  class="cw-composer-icon-btn"
-                  :disabled="!composerInput.trim() || webStore.followUpLoading || !canUseInlineFollowUp"
-                  :title="canUseInlineFollowUp ? $t('cosmos.web.report.askAiHint') : $t('cosmos.web.report.upgradeAgentHint')"
-                  :aria-label="canUseInlineFollowUp ? $t('cosmos.web.report.askAiHint') : $t('cosmos.web.report.upgradeAgentHint')"
-                  @click="submitInlineFollowUp()"
-                >✦</button>
-                <button
-                  type="button"
-                  class="cw-composer-icon-btn"
-                  :disabled="!effectiveDispatchAgentId"
-                  :title="$t('cosmos.web.report.bgDispatchShort')"
-                  :aria-label="$t('cosmos.web.report.bgDispatchShort')"
-                  @click="submitInlineDispatch('background')"
-                >⇢</button>
-                <button
-                  type="button"
-                  class="cw-send-orb"
-                  :disabled="!effectiveDispatchAgentId"
-                  :title="$t('cosmos.web.report.flyDispatchShort')"
-                  :aria-label="$t('cosmos.web.report.flyDispatchShort')"
-                  @click="submitInlineDispatch('fly')"
-                >↗</button>
+              <!-- Utility Row: Agent Picker on Left, Planet Dispatch + Primary Ask AI Send Orb on Right -->
+              <div class="cw-composer-toolbar">
+                <div ref="agentPickerWrap" class="cw-agent-picker-wrap">
+                  <button
+                    ref="inlineAgentTrigger"
+                    type="button"
+                    class="cw-agent-trigger"
+                    :aria-expanded="agentPickerOpen"
+                    :title="$t('cosmos.web.report.agentPickerTitle')"
+                    @click="toggleAgentPicker"
+                  >
+                    <span class="cw-planet-orb" :class="agentPlanetClass(effectiveDispatchAgentId)"></span>
+                    <span class="cw-agent-trigger-name">
+                      {{ selectedAgentObj ? (selectedAgentObj.name || selectedAgentObj.id) : $t('cosmos.web.report.noAgentShort') }}
+                    </span>
+                    <span v-if="selectedAgentObj && !selectedAgentObj.online" class="cw-agent-offline-dot" :title="$t('cosmos.web.status.offline')"></span>
+                    <svg class="cw-agent-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M3 4.75L6 7.75L9 4.75" />
+                    </svg>
+                  </button>
+                </div>
+
+                <div class="cw-composer-actions">
+                  <button
+                    type="button"
+                    class="cw-composer-icon-btn cw-composer-bg-btn"
+                    :disabled="!effectiveDispatchAgentId"
+                    :title="$t('cosmos.web.report.bgDispatchShort')"
+                    :aria-label="$t('cosmos.web.report.bgDispatchShort')"
+                    @click="submitInlineDispatch('background')"
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M2.5 8h8.25M7.75 4.75L11 8l-3.25 3.25M13.5 3.75v8.5" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    class="cw-composer-icon-btn cw-composer-fly-btn"
+                    :disabled="!effectiveDispatchAgentId"
+                    :title="$t('cosmos.web.report.flyDispatchShort')"
+                    :aria-label="$t('cosmos.web.report.flyDispatchShort')"
+                    @click="submitInlineDispatch('fly')"
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M4.5 11.5L11.5 4.5M6.25 4.5H11.5V9.75" />
+                    </svg>
+                  </button>
+                  <span class="cw-composer-divider" aria-hidden="true"></span>
+                  <button
+                    type="button"
+                    class="cw-send-orb cw-composer-ask-btn"
+                    :disabled="!composerInput.trim() || webStore.followUpLoading || !canUseInlineFollowUp"
+                    :aria-busy="webStore.followUpLoading ? 'true' : undefined"
+                    :title="canUseInlineFollowUp ? $t('cosmos.web.report.askAiHint') : $t('cosmos.web.report.upgradeAgentHint')"
+                    :aria-label="canUseInlineFollowUp ? $t('cosmos.web.report.askAiHint') : $t('cosmos.web.report.upgradeAgentHint')"
+                    @click="submitInlineFollowUp()"
+                  >
+                    <span v-if="webStore.followUpLoading" class="cw-spinner cw-spinner-xs" aria-hidden="true"></span>
+                    <svg v-else viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M8 12.25V3.75M4.5 7.25L8 3.75l3.5 3.5" />
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -2507,6 +2659,36 @@ export default {
         </template>
         </aside>
       </transition>
+
+      <!-- Viewport-Contained Inline Agent Picker Popover (outside .cw-drawer overflow clip) -->
+      <div
+        v-if="agentPickerOpen && inlineReaderActive && !webStore.drawerCollapsed && !isModalOpen && !globalModalOpen"
+        ref="inlineAgentPopover"
+        class="cw-agent-popover"
+        :style="agentPopoverStyle"
+        role="region"
+        :aria-label="$t('cosmos.web.report.agentPickerTitle')"
+        @pointerdown.stop
+        @wheel.stop
+      >
+        <div v-if="!availableAgents.length" class="cw-agent-popover-empty">
+          {{ $t('cosmos.web.dispatch.noAgent') }}
+        </div>
+        <button
+          v-for="ag in availableAgents"
+          :key="ag.id"
+          type="button"
+          class="cw-agent-option"
+          :class="{ 'is-selected': ag.id === effectiveDispatchAgentId }"
+          :aria-pressed="ag.id === effectiveDispatchAgentId"
+          @click="selectAgent(ag.id)"
+        >
+          <span class="cw-planet-orb" :class="agentPlanetClass(ag.id)"></span>
+          <span class="cw-agent-option-name">{{ ag.name || ag.id }}</span>
+          <span class="cw-status-dot" :class="{ 'is-online': ag.online }"></span>
+          <span v-if="isAgentBriefingCapable(ag)" class="cw-agent-cap-tag">AI</span>
+        </button>
+      </div>
 
       <!-- Full-Screen Centered Magazine Reader & Daily Briefing Modal -->
       <CosmosWebReaderModal

@@ -1576,6 +1576,73 @@ test.describe('Yeaft Cosmos UI', () => {
         await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(payload) });
         return;
       }
+      if (url.includes('/media-proxy')) {
+        // 1x1 transparent PNG so <img> loads cleanly with zero network errors
+        const png1x1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
+        await route.fulfill({ status: 200, contentType: 'image/png', body: png1x1 });
+        return;
+      }
+      if (url.includes('/clusters/cw-1/follow-up')) {
+        const body = route.request().postDataJSON() || {};
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            question: body.question || '',
+            answer: 'Germany and France accounted for the strongest BEV growth.',
+            bullets: ['Germany +28% YoY'],
+            media: [
+              { url: 'https://cdn.example/hero-ev.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fhero-ev.png&exp=2222&sig=rot2', kind: 'image', caption: 'Repeated Hero' },
+              { url: 'https://cdn.example/new-chart.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fnew-chart.png&exp=2222&sig=chart1', kind: 'image', caption: 'New Chart' },
+            ],
+            citations: [],
+            followUps: [],
+            researched: true,
+            searchCount: 1,
+            evidenceCount: 1,
+          }),
+        });
+        return;
+      }
+      if (url.includes('/clusters/cw-1/ai-brief')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            tldr: 'Open-weights reasoning model ships with 2x throughput.',
+            sections: [{ heading: 'Overview', body: 'Latency dropped across multi-turn coding workloads.' }],
+            bullets: ['2x throughput on long context'],
+            impact: 'Faster local agent loops.',
+            media: [{ url: 'https://cdn.example/hero-ev.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fhero-ev.png&exp=1111&sig=rot1', kind: 'image', caption: 'Hero EV' }],
+            communityHighlights: [],
+            citations: [],
+            followUps: ['Which GPUs benefit most?'],
+            researched: true,
+            searchCount: 1,
+            evidenceCount: 1,
+          }),
+        });
+        return;
+      }
+      if (url.includes('/clusters/cw-1/community')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ media: [], communityComments: [] }) });
+        return;
+      }
+      if (/\/clusters\/cw-1(\?|$)/.test(url)) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: 'cw-1',
+            domainId: 'ai',
+            headline: 'Open-weights reasoning model ships with 2x throughput',
+            summaryExcerpt: 'Benchmarks show sustained latency drops.',
+            media: [{ url: 'https://cdn.example/hero-ev.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fhero-ev.png&exp=1111&sig=rot1', kind: 'image', caption: 'Hero EV' }],
+            items: [{ id: 'it-1', sourceName: 'Hacker News', title: 'Open-weights reasoning model', url: 'https://hn.example/cw-1', summaryExcerpt: 'Benchmarks show sustained latency drops.' }],
+          }),
+        });
+        return;
+      }
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
     });
 
@@ -1734,6 +1801,152 @@ test.describe('Yeaft Cosmos UI', () => {
     expect(recordedGraphUrls.some((u) => u.includes('q=silicon+capex'))).toBe(true);
     await page.locator('.cw-search-clear').click();
     await expect(page.locator('.cw-search-context')).toHaveCount(0);
+    await expect(page.locator('.cw-feed-card')).toHaveCount(2);
+
+    // 1e. Story detail: redesigned multi-line composer (zero inner focus rectangle, primary Ask AI orb, Shift+Enter auto-grow)
+    //     and canonical follow-up media deduplication (never repeats story cover image across rotating signatures)
+    await page.evaluate((agentId) => {
+      const chat = window.Pinia.useChatStore();
+      const ag = (chat.agents || []).find((a) => a.id === agentId);
+      if (ag) {
+        ag.capabilities = [...new Set([...(ag.capabilities || []), 'cosmic_web_briefing', 'cosmic_web_research', 'cosmic_web_follow_up'])];
+      }
+    }, mockAgent.agentId);
+    await page.locator('.cw-feed-card').first().click();
+    const composerTextarea = page.locator('.cw-drawer-footer textarea.cw-composer-input');
+    await expect(composerTextarea).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('.cw-drawer-footer .cw-composer-ask-btn.cw-send-orb')).toBeVisible();
+    await expect(page.locator('.cw-drawer-footer .cw-composer-fly-btn.cw-composer-icon-btn')).toBeVisible();
+    await expect(page.locator('.cw-drawer-footer .cw-agent-chevron')).toBeVisible();
+
+    // Keyboard-focus textarea -> NO rectangular outline inside the rounded glass lens,
+    // while outer .cw-composer-bar shows visible focus-within styling (including Highlight outline under forced-colors)
+    const composerBar = page.locator('.cw-drawer-footer .cw-composer-bar');
+    const unfocusedShadow = await composerBar.evaluate((el) => getComputedStyle(el).boxShadow);
+    await composerTextarea.focus();
+    const innerOutline = await composerTextarea.evaluate((el) => getComputedStyle(el).outlineStyle);
+    expect(innerOutline).toBe('none');
+    const focusedShadow = await composerBar.evaluate((el) => getComputedStyle(el).boxShadow);
+    expect(focusedShadow).not.toBe(unfocusedShadow);
+    await page.emulateMedia({ forcedColors: 'active' });
+    const forcedOutline = await composerBar.evaluate((el) => getComputedStyle(el).outlineStyle);
+    expect(forcedOutline).toBe('solid');
+    await page.emulateMedia({ forcedColors: 'none' });
+
+    // Shift+Enter inserts newline & grows textarea height without submitting; Enter submits & collapses height
+    const singleLineHeight = await composerTextarea.evaluate((el) => el.getBoundingClientRect().height);
+    await composerTextarea.fill('Line one question');
+    await composerTextarea.press('Shift+Enter');
+    await composerTextarea.type('Line two detail');
+    const multiLineHeight = await composerTextarea.evaluate((el) => el.getBoundingClientRect().height);
+    expect(multiLineHeight).toBeGreaterThan(singleLineHeight + 8);
+    await composerTextarea.press('Enter');
+
+    // Follow-up #1 strips duplicated story hero image (even with rotated signature) & renders only the new chart
+    const followUpEntries = page.locator('.cw-followups-thread .cw-followup-entry');
+    await expect(followUpEntries).toHaveCount(1, { timeout: 5000 });
+    await expect(followUpEntries.nth(0).locator('.cw-media-tile')).toHaveCount(1);
+    await expect(followUpEntries.nth(0).locator('.cw-media-img')).toHaveAttribute('src', /new-chart\.png/);
+    await expect(composerTextarea).toHaveValue('');
+    const resetHeight = await composerTextarea.evaluate((el) => el.getBoundingClientRect().height);
+    expect(resetHeight).toBeLessThan(multiLineHeight);
+
+    // Follow-up #2 returning the same hero + same chart renders ZERO media strips
+    await composerTextarea.fill('Second follow-up check');
+    await composerTextarea.press('Enter');
+    await expect(followUpEntries).toHaveCount(2, { timeout: 5000 });
+    await expect(followUpEntries.nth(1).locator('.cw-media-strip')).toHaveCount(0);
+
+    // PR #2044 Review R2 Major #2: Modal Escape closes ONLY modal Agent picker (keeping modal open) & restores trigger focus;
+    // inline Agent picker dismisses when Preferences modal opens
+    await page.locator('.cw-drawer-head .cw-drawer-header-right .cw-text-btn').first().click();
+    await expect(page.locator('.cw-reader-modal')).toBeVisible({ timeout: 4000 });
+    const modalAgentTrigger = page.locator('.cw-reader-modal .cw-agent-trigger');
+    await modalAgentTrigger.click();
+    const modalAgentPopover = page.locator('.cw-agent-popover.is-modal-popover');
+    await expect(modalAgentPopover).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(modalAgentPopover).toHaveCount(0);
+    await expect(page.locator('.cw-reader-modal')).toBeVisible();
+    await expect(modalAgentTrigger).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.cw-reader-modal')).toHaveCount(0);
+
+    // Inline Agent picker open -> keyboard-triggering Preferences modal dismisses inline picker cleanly
+    await page.locator('.cw-drawer-footer .cw-agent-trigger').click();
+    await expect(page.locator('.cw-agent-popover')).toBeVisible();
+    const prefsBtn = page.locator('.cw-hud-controls button').last();
+    await prefsBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.cw-prefs-modal')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('.cw-agent-popover')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.cw-prefs-modal')).toHaveCount(0);
+
+    // PR #2044 Review Major #4 & R2 Major #3: On BOTH 320x460 AND extreme short 320x260 with 5-line draft & 8 Agents,
+    // composer & Agent trigger stay unclipped inside drawer, and viewport-contained Agent popover keeps first & last options clickable
+    await page.evaluate((primaryId) => {
+      const chat = window.Pinia.useChatStore();
+      const base = (chat.agents || []).find((a) => a.id === primaryId) || { id: primaryId, name: 'server', online: true };
+      const extra = Array.from({ length: 7 }, (_, i) => ({
+        id: `extra-ag-${i + 1}`,
+        name: `orbital-node-${i + 1}`,
+        online: true,
+        capabilities: ['cosmic_web_briefing', 'cosmic_web_follow_up'],
+      }));
+      chat.agents = [base, ...extra];
+    }, mockAgent.agentId);
+    for (const shortVp of [{ width: 320, height: 460 }, { width: 320, height: 260 }]) {
+      await page.setViewportSize(shortVp);
+      if (shortVp.height === 260) {
+        // R3 Major #1: Combine 320x260 short viewport + 5-line draft + active graphError strip simultaneously!
+        await page.evaluate(() => {
+          const cw = window.Pinia.useCosmicWebStore();
+          cw.graphError = 'Short-viewport combined graph error';
+          cw.graphLoading = false;
+        });
+      }
+      await composerTextarea.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5');
+      await composerTextarea.dispatchEvent('input');
+      const [drawerBox, triggerBox] = await Promise.all([
+        page.locator('.cw-drawer').boundingBox(),
+        page.locator('.cw-drawer-footer .cw-agent-trigger').boundingBox(),
+      ]);
+      expect(drawerBox && triggerBox).toBeTruthy();
+      expect(triggerBox.y).toBeGreaterThanOrEqual(drawerBox.y - 1);
+      expect(triggerBox.y + triggerBox.height).toBeLessThanOrEqual(drawerBox.y + drawerBox.height + 1);
+      expect(triggerBox.y + triggerBox.height).toBeLessThanOrEqual(shortVp.height);
+      if (shortVp.height === 260) {
+        await expect(page.locator('.cw-drawer .cw-graph-retry-btn')).toBeAttached();
+      }
+
+      await page.locator('.cw-drawer-footer .cw-agent-trigger').click();
+      const agentPopover = page.locator('.cw-agent-popover');
+      await expect(agentPopover).toBeVisible();
+      const popBox = await agentPopover.boundingBox();
+      expect(popBox).not.toBeNull();
+      expect(popBox.y).toBeGreaterThanOrEqual(4);
+      expect(popBox.y + popBox.height).toBeLessThanOrEqual(shortVp.height - 4);
+      const firstOpt = agentPopover.locator('.cw-agent-option').first();
+      const lastOpt = agentPopover.locator('.cw-agent-option').last();
+      await firstOpt.scrollIntoViewIfNeeded();
+      await expect(firstOpt).toBeVisible();
+      await lastOpt.scrollIntoViewIfNeeded();
+      await lastOpt.click();
+      await expect(agentPopover).toHaveCount(0);
+      await expect(page.locator('.cw-drawer-footer .cw-agent-trigger-name')).toContainText('orbital-node-7');
+      if (shortVp.height === 260) {
+        await page.evaluate(() => { window.Pinia.useCosmicWebStore().graphError = null; });
+      }
+    }
+    await page.evaluate((primaryId) => {
+      const chat = window.Pinia.useChatStore();
+      chat.agents = (chat.agents || []).filter((a) => a.id === primaryId);
+    }, mockAgent.agentId);
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Return to feed list for subsequent layout checks
+    await page.locator('.cw-drawer-head > .cw-text-btn').first().click();
     await expect(page.locator('.cw-feed-card')).toHaveCount(2);
 
     // 2. Clicking Signal Stream trigger with active unread notification opens docked popover with real card left of News drawer

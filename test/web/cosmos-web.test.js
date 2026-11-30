@@ -55,6 +55,16 @@ import {
   triggerCosmicWebPulse,
 } from '../../web/cosmos/web-graph.js';
 import { drawCosmosHud } from '../../web/cosmos/particle-hud.js';
+import {
+  buildVisibleFollowUpMediaMap,
+  canonicalCosmicWebMediaKey,
+  extractValidatedProxyTargetUrl,
+  mergeVerifiedMedia,
+} from '../../web/cosmos/web-media.js';
+import {
+  COSMIC_WEB_FOLLOW_UP_MAX_LENGTH,
+  computeAgentPopoverStyle,
+} from '../../web/cosmos/web-composer.js';
 
 import { BUILTIN_DOMAINS } from '../../server/cosmic-web/catalog.js';
 import { createI18n, setLocale } from '../../web/utils/i18n.js';
@@ -1954,7 +1964,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     // Loading state & composer disabled guard MUST stay preserved across the same-story reopen!
     expect(webStore.followUpLoading).toBe(true);
     expect(webStore.aiBriefLoading).toBe(true);
-    const modalAskIconBtn = wrapper.find('.cw-reader-modal .cw-composer-icon-btn');
+    const modalAskIconBtn = wrapper.find('.cw-reader-modal .cw-composer-ask-btn');
     expect(modalAskIconBtn.attributes('disabled')).toBeDefined();
     // Attempting to submit a second question while first is still deferred MUST be ignored (never drops the 1st)!
     await modalInput.setValue('Accidental second question');
@@ -2061,7 +2071,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     // AND followUpLoading MUST remain true so the composer stays disabled until the original question runs!
     expect(reopenDetailCallCount).toBe(2);
     expect(webStore.followUpLoading).toBe(true);
-    expect(wrapper.find('.cw-reader-modal .cw-composer-icon-btn').attributes('disabled')).toBeDefined();
+    expect(wrapper.find('.cw-reader-modal .cw-composer-ask-btn').attributes('disabled')).toBeDefined();
     await reopenInput.setValue('Should be rejected while first deferred question is pending');
     await reopenInput.trigger('keydown.enter');
     await flushPromises();
@@ -2135,7 +2145,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     await flushPromises();
     expect(inflightFollowUpAborted).toBe(false);
     expect(webStore.followUpLoading).toBe(true);
-    expect(wrapper.find('.cw-reader-modal .cw-composer-icon-btn').attributes('disabled')).toBeDefined();
+    expect(wrapper.find('.cw-reader-modal .cw-composer-ask-btn').attributes('disabled')).toBeDefined();
     // 3. In-flight follow-up POST resolves -> lands cleanly in followUpThread!
     resolveInflightFollowUp();
     await flushPromises();
@@ -3594,5 +3604,422 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(staleWrapper.vm.searchInputError).toBeTruthy();
 
     staleWrapper.unmount();
+  });
+
+  it('deduplicates follow-up media by canonical URL across rotating proxy signatures and renders redesigned multi-line atmospheric composer', async () => {
+    const heroSigA = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fid3.jpg&exp=1000&sig=aaa';
+    const heroSigB = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fid3.jpg&exp=2000&sig=bbb';
+    const chartSigA = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fchart.png&exp=1000&sig=ccc';
+    const chartSigB = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fchart.png&exp=3000&sig=ddd';
+
+    // 1. Pure helper unit checks: canonicalization ignores rotating HMAC exp/sig and #hash
+    expect(canonicalCosmicWebMediaKey({ proxyUrl: heroSigA })).toBe('https://cdn.example/id3.jpg');
+    expect(canonicalCosmicWebMediaKey({ proxyUrl: heroSigB })).toBe('https://cdn.example/id3.jpg');
+    expect(canonicalCosmicWebMediaKey({ url: 'https://cdn.example/id3.jpg#hero', proxyUrl: heroSigA })).toBe('https://cdn.example/id3.jpg');
+
+    const mergedPrimary = mergeVerifiedMedia(
+      [{ proxyUrl: heroSigA, kind: 'image', caption: 'VW ID.3' }],
+      [{ proxyUrl: heroSigB, kind: 'image', caption: 'VW ID.3 dup' }],
+      {},
+    );
+    expect(mergedPrimary).toHaveLength(1);
+    expect(mergedPrimary[0].proxyUrl).toBe(heroSigA);
+
+    const followUpMap = buildVisibleFollowUpMediaMap(
+      [
+        { id: 'fu-1', media: [{ proxyUrl: heroSigB, kind: 'image' }, { proxyUrl: chartSigA, kind: 'image', caption: 'EU Chart' }] },
+        { id: 'fu-2', media: [{ proxyUrl: heroSigB, kind: 'image' }, { proxyUrl: chartSigB, kind: 'image' }] },
+      ],
+      mergedPrimary,
+      {},
+    );
+    expect(followUpMap['fu-1']).toHaveLength(1);
+    expect(followUpMap['fu-1'][0].proxyUrl).toBe(chartSigA);
+    expect(followUpMap['fu-2']).toEqual([]);
+
+    // 2. Component integration check: duplicate hero image never renders in follow-ups; multi-line textarea composer
+    //    fixes focus hierarchy (Ask AI is primary .cw-send-orb, bg/fly are secondary icons), supports Shift+Enter & IME guard
+    const followUpRequests = [];
+    globalThis.fetch = vi.fn(async (url, opts) => {
+      const u = String(url);
+      const okJson = (body) => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => body,
+      });
+      if (u.includes('/follow-up')) {
+        const body = JSON.parse(opts.body);
+        followUpRequests.push(body);
+        return okJson({
+          question: body.question,
+          answer: 'BEV demand grew fastest in Germany.',
+          bullets: [],
+          media: followUpRequests.length === 1
+            ? [{ proxyUrl: heroSigB, kind: 'image' }, { proxyUrl: chartSigA, kind: 'image', caption: 'Chart' }]
+            : [{ proxyUrl: heroSigB, kind: 'image' }, { proxyUrl: chartSigB, kind: 'image', caption: 'Chart dup' }],
+          citations: [],
+          followUps: [],
+          researched: true,
+          searchCount: 1,
+          evidenceCount: 1,
+        });
+      }
+      return okJson({ ok: true });
+    });
+
+    const webStore = useCosmicWebStore();
+    webStore.bootstrapped = true;
+    webStore.prefs = { ...webStore.prefs, onboarded: true };
+    webStore.readerOpen = true;
+    webStore.readerClusterId = 'c-ev';
+    webStore.activeClusterDetail = {
+      id: 'c-ev',
+      domainId: 'tech',
+      headline: 'EU BEV sales overtake ICE',
+      summaryExcerpt: 'October EV registrations led the market.',
+      media: [{ proxyUrl: heroSigA, kind: 'image', caption: 'VW ID.3' }],
+      items: [{ id: 'it-ev', sourceName: 'IT之家', title: 'EU BEV', url: 'https://ithome.example/ev' }],
+    };
+    webStore.aiBriefData = {
+      tldr: 'BEV sales surpassed petrol+diesel combined.',
+      sections: [{ heading: 'Overview', body: 'Strong October surge.' }],
+      media: [{ proxyUrl: heroSigA, kind: 'image', caption: 'VW ID.3' }],
+      followUps: [],
+    };
+    webStore.followUpThread = [
+      { id: 'fu-1', question: 'Q1', answer: 'A1', bullets: [], citations: [], media: [{ proxyUrl: heroSigB, kind: 'image' }, { proxyUrl: chartSigA, kind: 'image', caption: 'New chart' }] },
+      { id: 'fu-2', question: 'Q2', answer: 'A2', bullets: [], citations: [], media: [{ proxyUrl: heroSigB, kind: 'image' }, { proxyUrl: chartSigB, kind: 'image', caption: 'Repeated chart' }] },
+    ];
+
+    const wrapper = mount(CosmosWebOverlay, {
+      props: {
+        visible: true,
+        agents: [
+          { id: 'agent-1', name: 'server', online: true, capabilities: ['cosmic_web_briefing', 'cosmic_web_research', 'cosmic_web_follow_up'] },
+        ],
+        agentsLive: true,
+        agentToPlanet: { 'agent-1': 'earth' },
+      },
+      global: { mocks: { $t: (k) => k } },
+    });
+    await flushPromises();
+
+    // Only follow-up #1 renders the genuinely new chart; follow-up #2 renders NO empty media strip at all
+    const followUpEntries = wrapper.findAll('.cw-followups-thread .cw-followup-entry');
+    expect(followUpEntries).toHaveLength(2);
+    expect(followUpEntries[0].findAll('.cw-media-tile')).toHaveLength(1);
+    expect(followUpEntries[0].find('.cw-media-img').attributes('src')).toBe(chartSigA);
+    expect(followUpEntries[1].find('.cw-media-strip').exists()).toBe(false);
+
+    // Composer uses <textarea>, renders Agent chevron, and makes Ask AI the primary .cw-send-orb
+    const textarea = wrapper.find('.cw-drawer-footer textarea.cw-composer-input');
+    expect(textarea.exists()).toBe(true);
+    expect(wrapper.find('.cw-drawer-footer .cw-agent-chevron').exists()).toBe(true);
+    const askBtn = wrapper.find('.cw-drawer-footer .cw-composer-ask-btn');
+    const bgBtn = wrapper.find('.cw-drawer-footer .cw-composer-bg-btn');
+    const flyBtn = wrapper.find('.cw-drawer-footer .cw-composer-fly-btn');
+    expect(askBtn.classes()).toContain('cw-send-orb');
+    expect(bgBtn.classes()).toContain('cw-composer-icon-btn');
+    expect(flyBtn.classes()).toContain('cw-composer-icon-btn');
+    expect(askBtn.attributes('disabled')).toBeDefined();
+
+    // Typing enables Ask AI; Shift+Enter and IME Enter do NOT submit; plain Enter submits once
+    await textarea.setValue('德国具体增速多少？');
+    expect(askBtn.attributes('disabled')).toBeUndefined();
+    await textarea.trigger('keydown', { key: 'Enter', shiftKey: true });
+    await textarea.trigger('keydown', { key: 'Enter', isComposing: true });
+    await textarea.trigger('keydown', { key: 'Enter', keyCode: 229 });
+    await flushPromises();
+    expect(followUpRequests).toHaveLength(0);
+
+    await textarea.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(followUpRequests).toHaveLength(1);
+    expect(followUpRequests[0].question).toBe('德国具体增速多少？');
+    expect(wrapper.vm.composerInput).toBe('');
+
+    // Verify Expanded Reader Modal mirrors the exact same composer hierarchy in Story mode AND flips primary orb to Fly in Daily Briefing mode
+    webStore.readerExpanded = true;
+    await flushPromises();
+    expect(wrapper.find('.cw-reader-modal textarea.cw-composer-input').exists()).toBe(true);
+    expect(wrapper.find('.cw-reader-modal .cw-composer-ask-btn').classes()).toContain('cw-send-orb');
+    expect(wrapper.find('.cw-reader-modal .cw-composer-fly-btn').classes()).toContain('cw-composer-icon-btn');
+
+    webStore.readerExpanded = false;
+    webStore.dailyBriefingOpen = true;
+    webStore.dailyBriefingData = { headline: 'Daily', overview: 'Today', sections: [], signalsToWatch: [], followUps: ['Daily suggestion?'] };
+    await flushPromises();
+    expect(wrapper.find('.cw-reader-modal .cw-composer-ask-btn').exists()).toBe(false);
+    expect(wrapper.find('.cw-reader-modal .cw-composer-fly-btn').classes()).toContain('cw-send-orb');
+    const dailyTa = wrapper.find('.cw-reader-modal textarea.cw-composer-input');
+    expect(dailyTa.attributes('placeholder')).toBe('cosmos.web.report.dailyComposerPlaceholder');
+
+    // PR #2044 Review Minor #5: Daily Briefing Enter & primary Fly button emit identical userNote payloads
+    await dailyTa.setValue('Focus on semiconductor capex');
+    await dailyTa.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    const enterPayload = wrapper.emitted('dispatch-to-planet').at(-1)[0];
+    expect(enterPayload).toMatchObject({ mode: 'fly', userNote: 'Focus on semiconductor capex', aiFollowUp: null });
+
+    webStore.dailyBriefingOpen = true;
+    await flushPromises();
+    await wrapper.find('.cw-reader-modal textarea.cw-composer-input').setValue('Focus on semiconductor capex');
+    await wrapper.find('.cw-reader-modal .cw-composer-fly-btn').trigger('click');
+    await flushPromises();
+    const clickPayload = wrapper.emitted('dispatch-to-planet').at(-1)[0];
+    expect(clickPayload).toEqual(enterPayload);
+
+    // Clicking a generated daily suggestion still emits aiFollowUp (not userNote)
+    webStore.dailyBriefingOpen = true;
+    await flushPromises();
+    await wrapper.find('.cw-reader-modal .cw-whisper-btn').trigger('click');
+    await flushPromises();
+    const suggestionPayload = wrapper.emitted('dispatch-to-planet').at(-1)[0];
+    expect(suggestionPayload).toMatchObject({ mode: 'fly', userNote: '', aiFollowUp: 'Daily suggestion?' });
+
+    wrapper.unmount();
+  });
+
+  it('closes PR #2044 review findings: expired-signature fallback, strict proxy validation, error-state follow-up media, popover viewport clamping, remount height restore, and draft preservation on validation/failure', async () => {
+    const expiredHero = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fid3.jpg%3Fw%3D800&exp=1000&sig=expired';
+    const freshHero = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fid3.jpg%3Fw%3D800&exp=9000&sig=fresh';
+    const badCrossOrigin = 'https://evil.example/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fx.png';
+    const badProtoRel = '//evil.example/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fx.png';
+    const badPath = '/other/path?url=https%3A%2F%2Fcdn.example%2Fx.png';
+
+    // Minor #2: Strict same-origin proxy validation + upstream query preservation + relative media.url cannot override proxy identity
+    expect(extractValidatedProxyTargetUrl(expiredHero)).toBe('https://cdn.example/id3.jpg?w=800');
+    expect(extractValidatedProxyTargetUrl(badCrossOrigin)).toBe('');
+    expect(extractValidatedProxyTargetUrl(badProtoRel)).toBe('');
+    expect(extractValidatedProxyTargetUrl(badPath)).toBe('');
+    expect(canonicalCosmicWebMediaKey({ url: '/relative/bogus.png', proxyUrl: freshHero })).toBe('https://cdn.example/id3.jpg?w=800');
+
+    // Major #3: Failed expired proxyUrl does NOT blacklist canonical URL -> fresh cluster proxyUrl immediately survives!
+    const failed = Object.create(null);
+    failed[expiredHero] = true;
+    const survived = mergeVerifiedMedia(
+      [{ proxyUrl: expiredHero, kind: 'image' }, { proxyUrl: badCrossOrigin, kind: 'image' }],
+      [{ proxyUrl: freshHero, kind: 'image', caption: 'Fresh Hero' }],
+      failed,
+    );
+    expect(survived).toHaveLength(1);
+    expect(survived[0].proxyUrl).toBe(freshHero);
+
+    // Major #4: computeAgentPopoverStyle clamps cleanly within short 320x460 and 320x260 viewports
+    const shortAnchor = { getBoundingClientRect: () => ({ left: 20, top: 96, bottom: 248, width: 280, height: 152 }) };
+    const tinyStyle = computeAgentPopoverStyle(shortAnchor, { viewportWidth: 320, viewportHeight: 260 });
+    expect(tinyStyle.position).toBe('fixed');
+    expect(parseInt(tinyStyle.maxHeight, 10)).toBeLessThanOrEqual(80);
+    expect(parseInt(tinyStyle.bottom, 10) + parseInt(tinyStyle.maxHeight, 10)).toBeLessThanOrEqual(252);
+
+    // Component checks: Minor #1 (brief error hides primary gallery -> follow-up media still renders),
+    // Major #3 (onMediaError on expired token promotes fresh token), Minor #4 (remount restores height), Minor #6 (>500 & error restore draft)
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/follow-up')) {
+        return { ok: false, status: 503, headers: { get: () => 'application/json' }, json: async () => ({ error: 'Agent offline' }) };
+      }
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ ok: true }) };
+    });
+
+    const webStore = useCosmicWebStore();
+    webStore.bootstrapped = true;
+    webStore.prefs = { ...webStore.prefs, onboarded: true };
+    webStore.readerOpen = true;
+    webStore.readerClusterId = 'c-r1';
+    webStore.activeClusterDetail = {
+      id: 'c-r1',
+      domainId: 'ai',
+      headline: 'Review test story',
+      summaryExcerpt: 'Summary',
+      media: [{ proxyUrl: freshHero, kind: 'image', caption: 'Fresh' }],
+      items: [{ id: 'it-r1', sourceName: 'HN', title: 'Story', url: 'https://hn.example/r1' }],
+    };
+    webStore.aiBriefData = {
+      tldr: 'Brief',
+      sections: [{ heading: 'S', body: 'B' }],
+      media: [{ proxyUrl: expiredHero, kind: 'image', caption: 'Expired' }],
+      followUps: [],
+    };
+    webStore.followUpThread = [
+      { id: 'fu-r1', question: 'Q', answer: 'A', bullets: [], citations: [], media: [{ proxyUrl: freshHero, kind: 'image', caption: 'Fresh' }] },
+    ];
+
+    const wrapper = mount(CosmosWebOverlay, {
+      props: {
+        visible: true,
+        agents: [{ id: 'a1', name: 'server', online: true, capabilities: ['cosmic_web_briefing', 'cosmic_web_follow_up'] }],
+        agentsLive: true,
+        agentToPlanet: { a1: 'earth' },
+      },
+      global: { mocks: { $t: (k) => k } },
+    });
+    await flushPromises();
+
+    // Trigger @error on expired hero -> fresh cluster hero immediately replaces it instead of vanishing!
+    expect(wrapper.find('.cw-media-img').attributes('src')).toBe(expiredHero);
+    await wrapper.find('.cw-media-img').trigger('error');
+    await flushPromises();
+    expect(wrapper.find('.cw-media-img').attributes('src')).toBe(freshHero);
+
+    // Minor #1: When aiBriefError hides the primary gallery, follow-up media is NOT suppressed by hidden primary media
+    webStore.aiBriefError = 'Brief failed';
+    await flushPromises();
+    expect(wrapper.findAll('.cw-followups-thread .cw-media-tile')).toHaveLength(1);
+    webStore.aiBriefError = null;
+    await flushPromises();
+
+    // Minor #6a: >500-char draft is rejected client-side for inline AI follow-up while preserving draft & keeping Planet dispatch enabled
+    const longDraft = 'x'.repeat(COSMIC_WEB_FOLLOW_UP_MAX_LENGTH + 15);
+    const ta = wrapper.find('.cw-drawer-footer textarea.cw-composer-input');
+    await ta.setValue(longDraft);
+    await ta.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(webStore.followUpError).toBe(cosmosZh['cosmos.web.report.followUpTooLong']);
+    expect(wrapper.vm.composerInput).toBe(longDraft);
+    expect(wrapper.find('.cw-drawer-footer .cw-composer-fly-btn').attributes('disabled')).toBeUndefined();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+
+    // Minor #6b: Failed follow-up request restores submitted draft cleanly when user hasn't typed newer text
+    await ta.setValue('Will this retry cleanly?');
+    await ta.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(webStore.followUpError).toBeTruthy();
+    expect(wrapper.vm.composerInput).toBe('Will this retry cleanly?');
+
+    // Minor #4: Collapsing & reopening drawer calls syncComposerHeight on remounted textarea
+    const syncSpy = vi.spyOn(wrapper.vm, 'syncComposerHeight');
+    webStore.drawerCollapsed = true;
+    await flushPromises();
+    webStore.drawerCollapsed = false;
+    await flushPromises();
+    expect(syncSpy).toHaveBeenCalled();
+
+    // PR #2044 Review R2 Major #2a: Inline Agent picker auto-dismisses when a modal opens (never floats over modal backdrop)
+    await wrapper.find('.cw-drawer-footer .cw-agent-trigger').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.cw-agent-popover').exists()).toBe(true);
+    webStore.prefsModalOpen = true;
+    await flushPromises();
+    expect(wrapper.vm.agentPickerOpen).toBe(false);
+    expect(wrapper.find('.cw-agent-popover').exists()).toBe(false);
+    webStore.prefsModalOpen = false;
+    await flushPromises();
+
+    // PR #2044 Review R2 Major #2b: Expanded Reader Modal Escape closes ONLY the modal Agent picker (keeping modal open!)
+    webStore.readerExpanded = true;
+    await flushPromises();
+    const modalTrigger = wrapper.find('.cw-reader-modal .cw-agent-trigger');
+    await modalTrigger.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.cw-agent-popover.is-modal-popover').exists()).toBe(true);
+    const escEv = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    wrapper.find('.cw-modal-backdrop').element.dispatchEvent(escEv);
+    await flushPromises();
+    expect(wrapper.find('.cw-agent-popover.is-modal-popover').exists()).toBe(false);
+    expect(webStore.readerExpanded).toBe(true);
+    webStore.readerExpanded = false;
+    await flushPromises();
+
+    // PR #2044 Review R2/R3 Minor #1: Real A->B same-reader reopen repin increments sourceSelectionRev WITHOUT
+    // incrementing explicitSourceSwitchRev, so:
+    //   (a) when composer stays empty, failed deferred Q1 is restored cleanly;
+    //   (b) when user types newer draft Q2 before repin resolves, Q2 survives the automatic repin AND is NOT overwritten by failed Q1!
+    let detailCallNum = 0;
+    let resolveReopenRepin;
+    globalThis.fetch = vi.fn((url) => {
+      const u = String(url);
+      if (u === '/api/cosmic-web/clusters/c-repin-fail') {
+        detailCallNum += 1;
+        if (detailCallNum === 1) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              id: 'c-repin-fail',
+              domainId: 'ai',
+              headline: 'Repin failure story',
+              items: [{ id: 'item-repin-a', sourceName: 'Wire A', title: 'A', url: 'https://wire.example/a' }],
+            }),
+          });
+        }
+        const nextPinId = detailCallNum === 2 ? 'item-repin-b' : 'item-repin-c';
+        return new Promise((resolve) => {
+          resolveReopenRepin = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              id: 'c-repin-fail',
+              domainId: 'ai',
+              headline: 'Repin failure story',
+              items: [{ id: nextPinId, sourceName: `Wire ${nextPinId}`, title: nextPinId, url: `https://wire.example/${nextPinId}` }],
+            }),
+          });
+        });
+      }
+      if (u.includes('/follow-up')) {
+        return Promise.resolve({
+          ok: false,
+          status: 503,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ error: 'Upstream timeout after repin' }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ tldr: 'Brief', sections: [{ heading: 'S', body: 'B' }], followUps: [] }),
+      });
+    });
+    webStore.feedItems = [
+      { id: 'c-repin-fail', domainId: 'ai', headline: 'Repin failure story', summaryExcerpt: 'Pending', sourceNames: ['Wire A'] },
+    ];
+    // Open initial cluster pinned to item-repin-a
+    await webStore.openClusterReader('c-repin-fail');
+    await flushPromises();
+    expect(webStore.resolvedSourceItemId).toBe('item-repin-a');
+
+    // (a) Same-reader reopen repins item-repin-a -> item-repin-b while composer stays empty -> failed Q1 restores!
+    const revBeforeA = webStore.sourceSelectionRev;
+    const explicitBeforeA = webStore.explicitSourceSwitchRev;
+    const reopenPromiseA = webStore.openClusterReader('c-repin-fail');
+    await flushPromises();
+    const repinTa = wrapper.find('.cw-drawer-footer textarea.cw-composer-input');
+    await repinTa.setValue('Deferred Q1 surviving repin?');
+    await repinTa.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(wrapper.vm.composerInput).toBe('');
+    resolveReopenRepin();
+    await reopenPromiseA;
+    await flushPromises();
+    expect(webStore.resolvedSourceItemId).toBe('item-repin-b');
+    expect(webStore.sourceSelectionRev).toBe(revBeforeA + 1);
+    expect(webStore.explicitSourceSwitchRev).toBe(explicitBeforeA);
+    expect(webStore.followUpError).toContain('Upstream timeout after repin');
+    expect(wrapper.vm.composerInput).toBe('Deferred Q1 surviving repin?');
+
+    // (b) Same-reader reopen repins item-repin-b -> item-repin-c while user types newer draft Q2 -> Q2 survives repin & failed Q1!
+    const revBeforeB = webStore.sourceSelectionRev;
+    const explicitBeforeB = webStore.explicitSourceSwitchRev;
+    const reopenPromiseB = webStore.openClusterReader('c-repin-fail');
+    await flushPromises();
+    await repinTa.setValue('Deferred Q1b');
+    await repinTa.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(wrapper.vm.composerInput).toBe('');
+    // User types newer draft Q2 BEFORE detail resolves and repins b -> c
+    await repinTa.setValue('Newer draft Q2 must never be lost');
+    resolveReopenRepin();
+    await reopenPromiseB;
+    await flushPromises();
+    expect(webStore.resolvedSourceItemId).toBe('item-repin-c');
+    expect(webStore.sourceSelectionRev).toBe(revBeforeB + 1);
+    expect(webStore.explicitSourceSwitchRev).toBe(explicitBeforeB);
+    expect(wrapper.vm.composerInput).toBe('Newer draft Q2 must never be lost');
+
+    wrapper.unmount();
   });
 });

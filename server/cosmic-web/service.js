@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { cleanText, normalizeMedia, parseTimestamp } from './rss-parser.js';
 import { stripPrivateUrls } from './private-redactor.js';
 import { extractCommunityEnrichment, verifyStoredCommunityMedia } from './community-extractor.js';
-import { toProxyMediaUrl } from './media-proxy.js';
+import { canonicalMediaUrl, toProxyMediaUrl } from './media-proxy.js';
 import { ARTICLE_EXTRACTOR_VERSION, extractCleanArticle } from './article-extractor.js';
 import { buildGraphProjection, canonicalizeUrl, CLUSTER_THRESHOLD, CLUSTER_WINDOW_MS, clusterSimilarity, computeHeatScore, extractTokens } from './clusterer.js';
 import { clearAllCosmicWebAiRequests, listCapableAgentsForUser, requestCosmicWebAi, validateCosmicWebAiResult } from './ai-bridge.js';
@@ -470,6 +470,35 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     enrichmentInflight.set(key, task);
     return task;
   }
+  function storyMediaUrlSet(c, enrichmentData = null, extraMediaUrls = null) {
+    const urls = new Set();
+    const add = m => {
+      const canonical = canonicalMediaUrl(typeof m === 'string' ? m : m?.url);
+      if (canonical) urls.add(canonical);
+    };
+    // Prioritize active brief media first, then enriched media, then cluster items so the 24-entry
+    // outbound Agent hint always retains the active brief's images even on media-heavy clusters.
+    for (const m of extraMediaUrls ?? []) add(m);
+    for (const m of enrichmentData?.media ?? []) add(m);
+    for (const item of c?.items ?? []) {
+      for (const m of item?.media ?? []) add(m);
+    }
+    return urls;
+  }
+  function filterExcludedMedia(list, excludeUrls = null) {
+    if (!Array.isArray(list) || !list.length) return [];
+    const seen = new Set();
+    const out = [];
+    for (const m of list) {
+      const rawUrl = typeof m === 'string' ? m : m?.url;
+      const canonical = canonicalMediaUrl(rawUrl);
+      if (!canonical || seen.has(canonical)) continue;
+      if (excludeUrls?.has(canonical)) continue;
+      seen.add(canonical);
+      out.push(m);
+    }
+    return out;
+  }
   function signMediaList(list, userId) {
     if (!Array.isArray(list) || !list.length) return [];
     const ts = now();
@@ -661,14 +690,27 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     return { perspective, language, explicitAgentId, agent };
   }
 
-  async function ai(userId, userRole, mode, body, payload, signal, options) {
+  async function ai(userId, userRole, mode, body, payload, signal, options, { resolveExcludeMediaUrls = null } = {}) {
     ensureRunning(signal);
     ensureActive(userId);
     const { perspective, language, explicitAgentId, agent } = options;
-    // Version the rendering and private-provenance contracts: old cached private responses may contain pre-upgrade excerpts or unredacted TLDRs.
-    const key = hash(payload.isPrivateSource ? 11 : 5, mode, perspective, language, explicitAgentId, payload);
+    const readExcludeSet = () => (typeof resolveExcludeMediaUrls === 'function' ? resolveExcludeMediaUrls() : null);
+    const projectFollowUpMedia = record => {
+      if (mode !== 'follow_up' || !record || !Array.isArray(record.media)) return record;
+      const rawMedia = payload.isPrivateSource ? [] : filterExcludedMedia(record.media, readExcludeSet());
+      return { ...record, media: signMediaList(rawMedia, userId) };
+    };
+    // Version the rendering and private-provenance contracts: old cached private responses may contain pre-upgrade excerpts or unredacted TLDRs,
+    // and follow-up cache keys are bumped so previously cached cover-photo echoes do not survive.
+    const cacheVersion = mode === 'follow_up'
+      ? (payload.isPrivateSource ? 12 : 6)
+      : (payload.isPrivateSource ? 11 : 5);
+    const key = hash(cacheVersion, mode, perspective, language, explicitAgentId, payload);
     const cached = db.getAiCache(userId, key, now());
     if (cached && body.force !== true) {
+      if (mode === 'follow_up') {
+        return { ...projectFollowUpMedia(cached), cached: true };
+      }
       const media = Array.isArray(cached.media) ? signMediaList(cached.media, userId) : cached.media;
       return { ...cached, ...(media ? { media } : {}), cached: true };
     }
@@ -681,13 +723,21 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       const onShutdown = () => taskController.abort();
       controller.signal.addEventListener('abort', onShutdown, { once: true });
       const waiters = new Set();
-      const promise = Promise.resolve(requestAi({ userId, userRole, agentId, mode, perspective, language, payload, signal: taskController.signal })).then(result => {
+      const initialExclude = mode === 'follow_up' && !payload.isPrivateSource ? readExcludeSet() : null;
+      const outboundPayload = initialExclude?.size
+        ? { ...payload, excludeMediaUrls: [...initialExclude].slice(0, 24) }
+        : payload;
+      const promise = Promise.resolve(requestAi({ userId, userRole, agentId, mode, perspective, language, payload: outboundPayload, signal: taskController.signal })).then(result => {
         ensureRunning(taskController.signal);
         ensureActive(userId);
         if (!validateCosmicWebAiResult(result, mode)) throw error(502, 'Agent returned an invalid briefing');
         const enriched = { ...result, agentId, agentName: agent.name, perspective, generatedAt: now() };
         if (mode === 'brief' || mode === 'synthesize' || mode === 'follow_up') {
-          const rawMedia = payload.isPrivateSource ? [] : (result.media?.length ? result.media : payload.media ?? []);
+          const rawMedia = payload.isPrivateSource
+            ? []
+            : (mode === 'follow_up'
+              ? filterExcludedMedia(result.media ?? [], readExcludeSet())
+              : (result.media?.length ? result.media : payload.media ?? []));
           enriched.media = signMediaList(rawMedia, userId);
           if (mode !== 'follow_up') enriched.communityHighlights = result.communityHighlights?.length ? result.communityHighlights : payload.communityComments ?? [];
         }
@@ -720,7 +770,12 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
         val => {
           signal.removeEventListener('abort', onCallerAbort);
           shared.waiters.delete(token);
-          if (!signal.aborted) resolve(val);
+          if (signal.aborted) return;
+          try {
+            resolve(mode === 'follow_up' ? projectFollowUpMedia(val) : val);
+          } catch (projErr) {
+            reject(projErr);
+          }
         },
         err => {
           signal.removeEventListener('abort', onCallerAbort);
@@ -837,6 +892,26 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     isPrivateSource
       ? hash(5, 'brief-context', PRIVATE_BRIEF_CONTEXT_VERSION, id, itemId, agentId)
       : hash(4, 'brief-context', id, itemId, agentId);
+  const briefMediaKey = (id, itemId) => hash(6, 'brief-media', id, itemId ?? '');
+  function rememberBriefMedia(userId, id, itemId, mediaList) {
+    if (!Array.isArray(mediaList) || !mediaList.length) return;
+    const key = briefMediaKey(id, itemId);
+    const existing = db.getAiCache(userId, key, now());
+    // Insert the newest brief's media URLs first (MRU order) so a full 24-entry history never drops active brief media.
+    const merged = new Set();
+    for (const m of mediaList) {
+      const canonical = canonicalMediaUrl(typeof m === 'string' ? m : m?.url);
+      if (canonical) merged.add(canonical);
+    }
+    if (Array.isArray(existing)) {
+      for (const u of existing) {
+        if (typeof u === 'string' && u) merged.add(u);
+      }
+    }
+    if (merged.size) {
+      db.setAiCache(userId, key, [...merged].slice(0, 24), now() + 6 * 60 * minute);
+    }
+  }
 
   function stats(userId, prefs, rows) {
     const states = db.listUserClusterStates(userId);
@@ -1050,6 +1125,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
         const { briefContextVersion: _omitUnverifiedVersion, ...uncertified } = result;
         return uncertified;
       }
+      rememberBriefMedia(userId, id, item.id, result.media);
       return result;
     },
     async followUp(userId, userRole, id, body = {}, reqSignal) {
@@ -1060,7 +1136,15 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       if (typeof body.question !== 'string' || !body.question.trim() || body.question.length > 500) fail('Question must be 1–500 characters');
       const c = visibleCluster(userId, id);
       const item = selectItem(c, body);
-      const context = c.isPrivateSource ? noEnrichment() : await briefingEnrichment(c, signal);
+      const cachedContext = c.isPrivateSource ? noEnrichment() : (cachedEnrichment(c) ?? noEnrichment());
+      const resolveExcludeMediaUrls = () => {
+        if (c.isPrivateSource) return new Set();
+        let currentCluster = c;
+        try { currentCluster = visibleCluster(userId, id); } catch { /* fall back to captured cluster */ }
+        const latestEnrichment = cachedEnrichment(currentCluster);
+        const briefMedia = db.getAiCache(userId, briefMediaKey(id, item.id), now());
+        return storyMediaUrlSet(currentCluster, latestEnrichment, Array.isArray(briefMedia) ? briefMedia : null);
+      };
       const cachedBriefContext = options.agent ? db.getAiCache(userId, briefKey(id, item.id, options.agent.id, c.isPrivateSource), now()) : undefined;
       const rawClientBriefContext = typeof body.briefContext === 'string' ? body.briefContext.trim() : '';
       // For private sources, never trust a plain client-supplied briefContext or version number; require server-owned cache
@@ -1082,12 +1166,15 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       const safeBriefContext = rawBriefContext
         ? (c.isPrivateSource ? (stripPrivateUrls(rawBriefContext, { maxOutputChars: 1500, failClosedTruncatedSchemeRelative: true }).trim() || undefined) : rawBriefContext.slice(0, 1500))
         : undefined;
+      const followUpSources = prioritizeSelectedSources(c.items, item, c.isPrivateSource, 12)
+        .map(({ media: _omitStoryMedia, ...src }) => src);
       return ai(userId, userRole, 'follow_up', body, {
         ...storyContext(c), headline: item.title, sourceUrl: item.url, summaryExcerpt: safeExcerpt,
         isPrivateSource: c.isPrivateSource,
         question: body.question.trim(), research: allowResearch, briefContext: safeBriefContext ?? undefined,
-        sources: prioritizeSelectedSources(c.items, item, c.isPrivateSource, 12), ...context,
-      }, signal, options);
+        sources: followUpSources,
+        ...(cachedContext.communityComments?.length ? { communityComments: cachedContext.communityComments } : {}),
+      }, signal, options, { resolveExcludeMediaUrls });
     },
     async radarScan(userId, userRole, domainId, body = {}, reqSignal) {
       const signal = combineSignals(reqSignal);

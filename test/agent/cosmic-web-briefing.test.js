@@ -906,3 +906,73 @@ it('runs the real WebSearch executor with a ledger isolated to each briefing and
   expect(performance.now() - t0).toBeLessThan(500);
   expect(bingRes).toMatchObject({ researched: true, searchCount: 1, evidenceCount: 1 });
 });
+
+it('follow_up never repeats original story media (fallback, echo, or search rediscovery) while keeping genuinely new researched media', async () => {
+  const storyImg = 'https://cdn.example.com/ev-cover.jpg';
+  const sourceImg = 'https://cdn.example.com/ev-source.png';
+  const newChartImg = 'https://cdn.example.com/q3-eu-chart.png';
+  const storyPayload = {
+    question: 'Which EU markets drove the BEV surge?',
+    sourceUrl: 'https://news.example.com/eu-bev',
+    media: [{ url: storyImg, kind: 'image', caption: 'VW ID.3' }],
+    sources: [{ url: 'https://news.example.com/eu-bev', title: 'EU BEV', media: [{ url: sourceImg, kind: 'image' }] }],
+  };
+
+  // 1. When follow_up model omits media, Agent returns [] (never falls back to news.media)
+  const omittedAdapter = stubAdapter({ answer: 'Germany and France led growth.' });
+  const omittedRes = await run({ mode: 'follow_up', payload: storyPayload, adapter: omittedAdapter });
+  expect(omittedRes.result.media).toEqual([]);
+  const promptText = omittedAdapter.call.mock.calls[0][0].messages[0].content;
+  expect(promptText).not.toContain(storyImg);
+  expect(promptText).not.toContain(sourceImg);
+
+  // 2. When follow_up model echoes story/source images without research, Agent strips them
+  const echoAdapter = stubAdapter({
+    answer: 'Still Germany and France.',
+    media: [{ url: storyImg, kind: 'image' }, { url: sourceImg, kind: 'image' }],
+  });
+  const echoRes = await run({ mode: 'follow_up', payload: storyPayload, adapter: echoAdapter });
+  expect(echoRes.result.media).toEqual([]);
+
+  // 3. When WebSearch returns BOTH the original story cover image AND a genuinely new chart image,
+  //    Agent drops the original story cover image and preserves only the new chart image
+  const WebSearch = vi.fn().mockResolvedValue({
+    results: [
+      { url: 'https://acea.example/oct-2026', title: 'ACEA October BEV Data', snippet: 'BEV +24%', image: storyImg },
+      { url: 'https://charts.example/eu-bev', title: 'EU Market Split', snippet: 'Chart', image: newChartImg },
+    ],
+  });
+  const researchAdapter = researchedAdapter([[search('eu-bev', 'ACEA October BEV breakdown')], []], {
+    answer: 'ACEA data shows BEV registrations rose 24%.',
+    media: [{ url: storyImg, kind: 'image' }, { url: newChartImg, kind: 'image', caption: 'EU BEV split' }],
+    citations: [{ url: 'https://acea.example/oct-2026', title: 'ACEA' }],
+  });
+  const researchRes = await run({
+    mode: 'follow_up',
+    payload: { ...storyPayload, research: true },
+    adapter: researchAdapter,
+    toolExecutors: { WebSearch },
+  });
+  expect(researchRes.result.media).toEqual([{ url: newChartImg, kind: 'image', caption: 'EU BEV split' }]);
+
+  // 4. Server-supplied excludeMediaUrls (e.g. brief-only researched image) is also excluded without entering prompt data
+  const briefOnlyImg = 'https://cdn.example.com/brief-only-chart.png';
+  const WebSearch2 = vi.fn().mockResolvedValue({
+    results: [
+      { url: 'https://acea.example/brief-chart', title: 'Brief Chart', snippet: 'Chart', image: briefOnlyImg },
+      { url: 'https://charts.example/fresh', title: 'Fresh Chart', snippet: 'Fresh', image: newChartImg },
+    ],
+  });
+  const briefExcludeAdapter = researchedAdapter([[search('eu-bev-2', 'EU BEV brief check')], []], {
+    answer: 'Updated with fresh chart.',
+    media: [{ url: briefOnlyImg, kind: 'image' }, { url: newChartImg, kind: 'image' }],
+  });
+  const briefExcludeRes = await run({
+    mode: 'follow_up',
+    payload: { question: 'Any fresh chart?', sourceUrl: 'https://news.example.com/eu-bev', research: true, excludeMediaUrls: [briefOnlyImg] },
+    adapter: briefExcludeAdapter,
+    toolExecutors: { WebSearch: WebSearch2 },
+  });
+  expect(briefExcludeAdapter.captureStream.mock.calls[0][0].messages[0].content).not.toContain(briefOnlyImg);
+  expect(briefExcludeRes.result.media).toEqual([{ url: newChartImg, kind: 'image' }]);
+});
