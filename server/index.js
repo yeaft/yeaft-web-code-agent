@@ -181,7 +181,7 @@ wss.on('connection', (ws, req) => {
   const clientType = url.searchParams.get('type');
 
   if (clientType === 'agent') {
-    handleAgentConnection(ws, url);
+    handleAgentConnection(ws, url, { maxPayload: WS_MAX_PAYLOAD_BYTES });
   } else if (clientType === 'web') {
     handleWebConnection(ws, url, req);
   } else {

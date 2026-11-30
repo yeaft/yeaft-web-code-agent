@@ -22,6 +22,8 @@ export function createAssetOutbox({
   mkdirSync(root, { recursive: true });
   let draining = null;
   let retryTimer = null;
+  let enqueueRevision = 0;
+  let closed = false;
 
   const itemPath = deliveryId => join(root, `${deliveryId}.json`);
   const list = () => readdirSync(root)
@@ -54,6 +56,7 @@ export function createAssetOutbox({
     const data = JSON.stringify(payload);
     enforceCapacity(Buffer.byteLength(data));
     writeAtomic(itemPath(deliveryId), data);
+    enqueueRevision++;
     return deliveryId;
   }
 
@@ -67,7 +70,7 @@ export function createAssetOutbox({
   }
 
   const scheduleRetry = () => {
-    if (retryTimer || list().length === 0) return;
+    if (closed || retryTimer || list().length === 0) return;
     retryTimer = setTimeout(() => {
       retryTimer = null;
       drain().catch(err => console.warn('[AssetOutbox] retry failed:', err?.message || err));
@@ -76,25 +79,39 @@ export function createAssetOutbox({
   };
 
   async function drain() {
-    if (draining) return draining;
+    if (closed || draining) return draining;
     if (retryTimer) {
       clearTimeout(retryTimer);
       retryTimer = null;
     }
+    const startRevision = enqueueRevision;
+    let blocked = false;
     draining = (async () => {
       for (const item of list()) {
+        if (closed) break;
         const payload = read(item.path);
         if (!payload || !safeDeliveryId(payload.deliveryId)) {
           rmSync(item.path, { force: true });
           continue;
         }
         let outcome;
-        try { outcome = await send(payload); } catch { outcome = 'dropped'; }
-        if (outcome !== 'sent') break;
+        const isPending = () => !closed && existsSync(item.path);
+        try { outcome = await send(payload, { isPending }); } catch { outcome = 'dropped'; }
+        if (!isPending()) continue; // A Session delete or ACK retired this item.
+        // An individually unsupported item stays durable for reconnect/upgrade.
+        // Unlike socket/backpressure failures it must not block later images.
+        if (outcome !== 'sent' && outcome !== 'deferred') {
+          blocked = true;
+          break;
+        }
       }
     })().finally(() => {
       draining = null;
-      scheduleRetry();
+      // Enqueues that arrived during this scan should not wait for the retry
+      // clock. A transport drop still backs off rather than spinning.
+      if (!closed && !blocked && enqueueRevision !== startRevision) {
+        drain().catch(err => console.warn('[AssetOutbox] drain failed:', err?.message || err));
+      } else scheduleRetry();
     });
     return draining;
   }
@@ -117,6 +134,7 @@ export function createAssetOutbox({
     removeSession,
     list,
     close() {
+      closed = true;
       if (retryTimer) clearTimeout(retryTimer);
       retryTimer = null;
     },

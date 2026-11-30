@@ -64,7 +64,7 @@ function bufferMessage(msg, reason) {
 }
 
 const CONNECTION_SCOPED_TYPES = new Set([
-  'file_content_chunk', 'video_chunk', 'yeaft_session_attachment_chunk', 'upgrade_agent_ack',
+  'file_content_chunk', 'video_chunk', 'yeaft_session_attachment_chunk', 'yeaft_asset_put', 'yeaft_asset_chunk', 'upgrade_agent_ack',
 ]);
 
 // Creation relays carry identity-scoped state, not replayable Session output.
@@ -92,10 +92,10 @@ function sendTransferChunk(socket, data) {
       if (error) reject(error);
       else resolve('sent');
     };
-    const onClose = () => finish(new Error('WebSocket closed during file chunk send'));
+    const onClose = () => finish(new Error('WebSocket closed during transfer send'));
     const onError = error => finish(error);
     const connectionChanged = () => socket !== ctx.ws || socket.readyState !== WebSocket.OPEN;
-    const timeout = setTimeout(() => finish(new Error('File chunk send timed out')), FILE_CHUNK_SEND_TIMEOUT_MS);
+    const timeout = setTimeout(() => finish(new Error('Transfer send timed out')), FILE_CHUNK_SEND_TIMEOUT_MS);
     // Replacing ctx.ws need not emit close on the old socket.
     const connectionCheck = setInterval(() => {
       if (connectionChanged()) onClose();

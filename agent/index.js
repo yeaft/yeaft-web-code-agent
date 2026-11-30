@@ -4,6 +4,7 @@ assertNodeVersion({ component: '@yeaft/webchat-agent' });
 import 'dotenv/config';
 import { homedir } from 'os';
 import { createAssetOutbox } from './yeaft/asset-outbox.js';
+import { sendAssetToServer } from './connection/asset-upload.js';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, cpSync, chmodSync, readdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -165,7 +166,7 @@ ctx.CONFIG = CONFIG;
 ctx.saveConfig = saveConfig;
 ctx.assetOutbox = createAssetOutbox({
   root: join(YEAFT_DIR, 'asset-outbox'),
-  send: message => ctx.sendToServer?.(message) || 'dropped',
+  send: sendAssetToServer,
 });
 
 // 初始加载 MCP servers（必须在 ctx.CONFIG 赋值之后）

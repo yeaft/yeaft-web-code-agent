@@ -175,6 +175,8 @@ Agent-local Session metadata, history, memory, tasks, and Work Center data live 
 
 Web Session 上传附件保存在 `<yeaftDir>/sessions/<sessionId>/attachments/`，transcript 仅保存轻量引用，不写入图片 base64。当前消息在预算内仍直接携带图片，无须 `ViewImage`。Engine 对 canonical history 和 `relatedHistoryTurns[].messages` 中的旧图只投影文件名与本 Session 内可重新读取的路径，不再自动读取或发送图片字节。需要对照时可以调用 `ViewImage` 重新打开原图；历史预览与模型读取仍拒绝跨 Session、跨实例、任意路径与符号链接；缺失或不可访问的图片会在模型上下文中明确提示重新上传。`legacyRoot` 指旧上传时的 Agent CWD（默认当前进程 CWD），仅兼容其下 `.claude-tmp-attachments/<sessionId>/` 的相对引用，不搜索项目 `workDir`。Session copy/fork 在历史前缀筛选后安全读取并复制可用附件至目标 Session，重映射引用；目标 Session 不能借原路径读取源 Session 图片。显式开启 DebugTrace 的全量诊断记录仍可能包含图片数据，不属于轻量 transcript 保证范围。
 
+`ViewImage` 的浏览器预览与模型读图是两条独立链路。浏览器只在 Server 完整收到并确认图片后显示，按原 Session、turn 和工具调用定位，不依赖模型先输出正文。较大的图片通过 Agent 本地持久待发队列分片传输，断线后从头重传；新版 Agent 连接旧 Server 时仍能发送小图，暂不能发送的大图留在本地，待兼容 Server 连接后补传，不阻塞小图。Server 未通告传输上限时，Agent 默认只发送不超过 256 KiB 的图片消息帧（包括 base64 与 JSON）；若旧 Server 的 `WS_MAX_PAYLOAD_BYTES` 更小，可在 Agent 设置 `YEAFT_LEGACY_ASSET_FRAME_BYTES` 为同值或更小。原图仍受 20 MiB 的展示资产限制，模型实际收到的图片另由模型协议和上下文预算决定。
+
 Older wire aliases, payload identifiers, and storage scope prefixes remain where changing them would break deployed clients or data. New code uses Session/Yeaft terminology and the canonical Session memory layout is `sessions/<id>`. Readers may still handle legacy `session/<id>` and `group/<id>` aliases during migration.
 
 ## Verification map

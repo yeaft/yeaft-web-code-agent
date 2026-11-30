@@ -53,6 +53,7 @@ export default {
   outboundSendQueueMaxBytes: 8 * 1024 * 1024,
   outboundSendQueueActive: false,
   assetOutbox: null,
+  assetUploadMaxFrameBytes: null,
   // 断连期间的消息缓冲队列（重连后 flush）
   messageBuffer: [],
   messageBufferBytes: 0,

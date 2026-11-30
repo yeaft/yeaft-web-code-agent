@@ -5,6 +5,7 @@ import { broadcastAgentList, broadcastSessionCatalog, forwardToClients, sendToAg
 import { advanceYeaftDebugRequestChunk, consumeYeaftDebugRequest, webClients, previewFiles } from '../context.js';
 import { CONFIG } from '../config.js';
 import { detectImageMime, yeaftAssetStore } from '../yeaft-asset-store.js';
+import { assetUploads } from '../asset-upload.js';
 import { sessionAttachmentUrl } from '../session-attachment-relay.js';
 import { cachePreviewFile } from '../preview-files.js';
 import { recordPerfTraceEvent } from '../perf-trace.js';
@@ -179,6 +180,7 @@ async function syncYeaftSessionMetadata(agentId, agent, event) {
   } catch (e) {
     console.warn('[Server] Yeaft Session metadata cleanup failed:', e?.message || e);
   }
+  assetUploads.clearSession(agent.ws, sessionId);
   try {
     yeaftAssetStore.deleteScope({ ownerId, agentId, sessionId });
   } catch (e) {
@@ -250,6 +252,71 @@ export function projectConfirmedAssetImages(messages, { ownerId, agentId, sessio
     ));
     return projectedImages.length > 0 ? { ...rest, images: projectedImages } : rest;
   });
+}
+
+async function storeYeaftAsset(agentId, agent, msg, data) {
+  let stored = false;
+  let error = null;
+  try {
+    if (!agent.ownerId || !msg.sessionId || !data) {
+      throw new Error('Incomplete Yeaft asset payload');
+    }
+    const legacy = msg.image;
+    const image = yeaftAssetStore.put({
+      ownerId: agent.ownerId, agentId, sessionId: msg.sessionId,
+      assetId: msg.metadata?.assetId || legacy?.assetId, data,
+      mimeType: msg.metadata?.mimeType || legacy?.mimeType || legacy?.previewData?.mimeType,
+      filename: msg.metadata?.filename || legacy?.filename || legacy?.previewData?.filename,
+      width: msg.metadata?.width ?? legacy?.width,
+      height: msg.metadata?.height ?? legacy?.height,
+      turnId: msg.turnId || null,
+      sourceToolCallId: msg.sourceToolCallId || null,
+      sourceImageIndex: msg.sourceImageIndex,
+      vpId: msg.vpId || null,
+      threadId: msg.threadId || null,
+    });
+    stored = true;
+    // conversationId tells the browser where to display the asset; it must
+    // not override the authenticated owner used for routing.
+    await forwardToClients(agentId, null, {
+      type: 'yeaft_asset_ready', conversationId: msg.conversationId,
+      agentId, sessionId: msg.sessionId,
+      ...(msg.vpId ? { vpId: msg.vpId } : {}),
+      ...(msg.turnId ? { turnId: msg.turnId } : {}),
+      ...(msg.threadId ? { threadId: msg.threadId } : {}),
+      image: msg.sourceToolCallId
+        ? { ...image, sourceToolCallId: msg.sourceToolCallId,
+          ...(Number.isInteger(msg.sourceImageIndex) && msg.sourceImageIndex >= 0 ? { sourceImageIndex: msg.sourceImageIndex } : {}) }
+        : image,
+      _requestUserId: agent.ownerId,
+    });
+  } catch (err) {
+    error = err?.message || String(err);
+    console.warn(`[Server] Failed to store Yeaft asset: ${error}`);
+  }
+  if (msg.deliveryId) {
+    await sendToAgent(agent, {
+      type: 'yeaft_asset_ack',
+      deliveryId: msg.deliveryId,
+      ok: stored,
+      ...(!stored && /quota exceeded|invalid|unsupported|MIME|must be between|does not match|incomplete/i.test(error || '') ? { permanent: true } : {}),
+      ...(error ? { error } : {}),
+    });
+  }
+}
+
+export async function handleAgentAssetChunk(agentId, agent, msg) {
+  // Match whole-asset ownership. Agents without an owner cannot publish assets.
+  if (!agent.ownerId || agent.encryptOutbound) return;
+  const result = assetUploads.append(agent.ws, msg);
+  if (result.status === 'complete') {
+    await storeYeaftAsset(agentId, agent, { ...result.asset, deliveryId: msg.deliveryId }, result.data);
+  } else if (result.status === 'invalid') {
+    await sendToAgent(agent, { type: 'yeaft_asset_ack', deliveryId: msg.deliveryId, ok: false,
+      permanent: true, error: 'Invalid Yeaft asset upload' });
+  }
+  // Busy, incomplete or expired uploads do not acknowledge durability. The
+  // Agent retries them from offset zero using the existing durable outbox.
 }
 
 /**
@@ -604,56 +671,9 @@ export async function handleAgentOutput(agentId, agent, msg) {
       break;
     }
 
-    case 'yeaft_asset_put': {
-      let ok = false;
-      let stored = false;
-      let error = null;
-      try {
-        if (!agent.ownerId || !msg.sessionId || !msg.image?.previewData?.data) {
-          throw new Error('Incomplete Yeaft asset payload');
-        }
-        const image = yeaftAssetStore.put({
-          ownerId: agent.ownerId, agentId, sessionId: msg.sessionId,
-          assetId: msg.metadata?.assetId || msg.image.assetId, data: msg.image.previewData.data,
-          mimeType: msg.metadata?.mimeType || msg.image.mimeType || msg.image.previewData.mimeType,
-          filename: msg.metadata?.filename || msg.image.filename || msg.image.previewData.filename,
-          width: msg.metadata?.width ?? msg.image.width,
-          height: msg.metadata?.height ?? msg.image.height,
-          turnId: msg.turnId || null,
-          sourceToolCallId: msg.sourceToolCallId || null,
-          sourceImageIndex: msg.sourceImageIndex,
-          vpId: msg.vpId || null,
-          threadId: msg.threadId || null,
-        });
-        stored = true;
-        await forwardToClients(agentId, msg.conversationId, {
-          type: 'yeaft_asset_ready', conversationId: msg.conversationId,
-          agentId, sessionId: msg.sessionId,
-          ...(msg.vpId ? { vpId: msg.vpId } : {}),
-          ...(msg.turnId ? { turnId: msg.turnId } : {}),
-          ...(msg.threadId ? { threadId: msg.threadId } : {}),
-          image: msg.sourceToolCallId
-            ? { ...image, sourceToolCallId: msg.sourceToolCallId,
-              ...(Number.isInteger(msg.sourceImageIndex) && msg.sourceImageIndex >= 0 ? { sourceImageIndex: msg.sourceImageIndex } : {}) }
-            : image,
-          _requestUserId: agent.ownerId,
-        });
-        ok = true;
-      } catch (err) {
-        error = err?.message || String(err);
-        console.warn(`[Server] Failed to store Yeaft asset: ${error}`);
-      }
-      if (msg.deliveryId) {
-        await sendToAgent(agent, {
-          type: 'yeaft_asset_ack',
-          deliveryId: msg.deliveryId,
-          ok: ok || stored,
-          ...(!stored && /quota exceeded|invalid|unsupported|MIME|must be between|does not match|incomplete/i.test(error || '') ? { permanent: true } : {}),
-          ...(error ? { error } : {}),
-        });
-      }
+    case 'yeaft_asset_put':
+      await storeYeaftAsset(agentId, agent, msg, msg.image?.previewData?.data);
       break;
-    }
 
     case 'yeaft_output':
     case 'yeaft_session_output':
