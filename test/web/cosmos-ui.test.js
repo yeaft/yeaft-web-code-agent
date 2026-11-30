@@ -6635,6 +6635,94 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       await listWrapper.setProps({ compactWaitingPhase: false });
       expect(listWrapper.find('.session-compact-waiting-phase').exists()).toBe(false);
 
+      // 3b. Parallel two-turn regression: Cosmos defaults (compactWaitingPhase=false, laneWaitingPhase=false)
+      //     must NOT leak waiting-phase text into visible lane headers while preserving nonvisual announcements;
+      //     Classic opt-in (laneWaitingPhase=true) renders per-lane waiting phases and STILL announces any
+      //     standalone execution without a matching lane via .session-waiting-stage-status.
+      const prevTurnsMap = chatStore.yeaftSessionTurnsBySession;
+      const prevSessionTurns = chatStore.yeaftSessionTurns;
+      const prevMessages = chatStore.messages;
+      const prevMessagesMap = chatStore.messagesMap;
+      const twoTurns = [
+        { userTurnId: 'ut-p1', userMessageId: 'um-1', state: 'running', startedAt: Date.now() - 2000, executions: [{ vpId: 'omni', turnId: 'et-p1', threadId: 't1', state: 'running' }] },
+        { userTurnId: 'ut-p2', userMessageId: 'um-2', state: 'running', startedAt: Date.now() - 1000, executions: [{ vpId: 'omni', turnId: 'et-p2', threadId: 't2', state: 'running' }] },
+      ];
+      chatStore.messages = [
+        { id: 'um-1', type: 'user', userTurnId: 'ut-p1', sessionId: 'sess-1', content: 'First task', timestamp: Date.now() - 2000 },
+        { id: 'um-2', type: 'user', userTurnId: 'ut-p2', sessionId: 'sess-1', content: 'Second task', timestamp: Date.now() - 1000 },
+      ];
+      chatStore.messagesMap = { 'conv-earth': chatStore.messages };
+      chatStore.yeaftSessionTurns = twoTurns;
+      chatStore.yeaftSessionTurnsBySession = {
+        'ag-earth\u001fsess-1': {
+          agentId: 'ag-earth',
+          conversationId: 'conv-earth',
+          sessionId: 'sess-1',
+          connectionGeneration: 1,
+          turns: twoTurns,
+        },
+      };
+      const parallelActivity = [
+        {
+          key: 'user:ut-p1', agentId: 'ag-earth', sessionId: 'sess-1', vpId: 'omni', userTurnId: 'ut-p1', label: 'First task',
+          status: 'running', startedAt: Date.now() - 2000,
+          observations: [{ turnId: 'et-p1', threadId: 't1', waitingStage: 'provider', revision: 1 }],
+          errors: [], liveExecutionKeys: [],
+        },
+        {
+          key: 'user:ut-p2', agentId: 'ag-earth', sessionId: 'sess-1', vpId: 'omni', userTurnId: 'ut-p2', label: 'Second task',
+          status: 'running', startedAt: Date.now() - 1000,
+          observations: [{ turnId: 'et-p2', threadId: 't2', waitingStage: 'retrying', revision: 1 }],
+          errors: [], liveExecutionKeys: [],
+        },
+        {
+          key: 'engine:bg-vp::bg-turn::main', agentId: 'ag-earth', sessionId: 'sess-1', vpId: 'bg-vp', turnId: 'bg-turn',
+          status: 'running', startedAt: Date.now() - 500,
+          observations: [{ turnId: 'bg-turn', threadId: 'main', waitingStage: 'background_task', revision: 1 }],
+          errors: [], liveExecutionKeys: [],
+        },
+      ];
+      const parallelList = mount(MessageList, {
+        props: {
+          toolsInStatus: true,
+          hideWaitingAnimation: true,
+          sessionActivity: parallelActivity,
+        },
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: {
+            AgentInstaller: true,
+            VirtualTranscript: { template: '<div class="vt-stub" />' },
+            SubAgentCard: true,
+            SessionLaneWait: true,
+          },
+        },
+      });
+      // Cosmos default (laneWaitingPhase=false): visible lane headers stay on generic 'chat.concurrent.running',
+      // zero visible waiting-phase text leaks, and nonvisual live region preserves all three phases.
+      const cosmosLaneStates = parallelList.findAll('.concurrent-turn-state').map(el => el.text());
+      expect(cosmosLaneStates).toEqual(['chat.concurrent.running', 'chat.concurrent.running']);
+      expect(parallelList.find('.session-compact-waiting-phase').exists()).toBe(false);
+      expect(parallelList.findAll('.session-response-status-line')).toHaveLength(0);
+      const cosmosSrText = parallelList.find('.session-waiting-stage-status').text();
+      expect(cosmosSrText).toContain('yeaft.vpTimeline.status.provider');
+      expect(cosmosSrText).toContain('yeaft.vpTimeline.status.retrying');
+      expect(cosmosSrText).toContain('yeaft.vpTimeline.status.background_task');
+      // Classic opt-in (laneWaitingPhase=true): lanes visibly show their own waiting phases, while the
+      // transcript live region suppresses lane-announced phases and STILL announces the standalone execution.
+      await parallelList.setProps({ laneWaitingPhase: true });
+      const classicLaneStates = parallelList.findAll('.concurrent-turn-state').map(el => el.text());
+      expect(classicLaneStates).toEqual(['yeaft.vpTimeline.status.provider', 'yeaft.vpTimeline.status.retrying']);
+      const classicSrText = parallelList.find('.session-waiting-stage-status').text();
+      expect(classicSrText).not.toContain('yeaft.vpTimeline.status.provider');
+      expect(classicSrText).not.toContain('yeaft.vpTimeline.status.retrying');
+      expect(classicSrText).toBe('yeaft.vpTimeline.status.background_task');
+      parallelList.unmount();
+      chatStore.yeaftSessionTurns = prevSessionTurns;
+      chatStore.yeaftSessionTurnsBySession = prevTurnsMap;
+      chatStore.messages = prevMessages;
+      chatStore.messagesMap = prevMessagesMap;
+
       const timelineWrapper = mount(VpTimelinePane, {
         props: {
           rows: [activeWaitingRow],

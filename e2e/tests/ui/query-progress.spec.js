@@ -87,6 +87,34 @@ test('response status follows the latest message and stays with its own turn whe
   await expect(pane(page, b).locator('.concurrent-turn-state')).toHaveRole('status');
   await expect(pane(page, b).locator('.concurrent-turn-state')).toHaveText('retrying request…');
   await expect(compactWait).toHaveCount(0);
+  // Lane-announced phases are not duplicated in the transcript live region, while a standalone
+  // live execution with no matching lane IS still announced via .session-waiting-stage-status.
+  await expect(waitingSr).toHaveText('');
+  wire.event({
+    type: 'vp_status_snapshot',
+    sessionId: SESSION,
+    statuses: [
+      {
+        sessionId: SESSION, vpId: a.executions[0].vpId, state: 'streaming', since: a.startedAt,
+        turnId: b.executions[0].turnId, runningThreadCount: 2,
+        threads: [
+          { ...a.executions[0], since: a.startedAt, updatedAt: a.startedAt },
+          { ...b.executions[0], since: b.startedAt, updatedAt: b.startedAt },
+        ],
+      },
+      {
+        sessionId: SESSION, vpId: 'standalone-vp', state: 'tool', since: Date.now(),
+        turnId: 'standalone-turn', runningThreadCount: 1,
+        threads: [{ turnId: 'standalone-turn', threadId: 'bg', state: 'tool', since: Date.now(), updatedAt: Date.now() }],
+      },
+    ],
+  });
+  wire.event({
+    type: 'query_progress', sessionId: SESSION, vpId: 'standalone-vp', turnId: 'standalone-turn',
+    threadId: 'bg', waitingStage: 'background_task', revision: 1,
+  });
+  await expect.poll(() => storedWait('standalone-turn')).toEqual({ hasWaitingStage: true, waitingStage: 'background_task', revision: 1 });
+  await expect(waitingSr).toHaveText('waiting for background task…');
   await statusToggle.click();
   await expect(page.locator('.yeaft-session-status-pane')).toBeVisible();
 

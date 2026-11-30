@@ -313,6 +313,7 @@ export default {
           :hide-speaker-identity="ordinarySession"
           :tools-in-status="ordinarySession && !!topbarGroup"
           :compact-waiting-phase="!showSessionStatus"
+          lane-waiting-phase
           :live-execution-keys="sessionLiveExecutionKeys"
           :session-activity="sessionActivity"
           :fork-from-turn-enabled="forkFromTurnEnabled"

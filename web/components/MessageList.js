@@ -114,7 +114,7 @@ export default {
       <div v-else class="messages" :class="{ 'has-concurrent-turns': splitActive }">
         <!-- A tool-only reply has no transcript row; parallel lanes already announce their state. -->
         <span v-if="toolsInStatus" class="response-sr-only session-tool-only-status" role="status">{{ !splitActive && turnProjection.hasToolOnlyResponse ? $t('chat.concurrent.running') : '' }}</span>
-        <span v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" class="response-sr-only session-waiting-stage-status" role="status">{{ !splitActive ? liveWaitingStatuses.map(item => item.label ? (item.label + ': ' + $t('yeaft.vpTimeline.status.' + item.stage)) : $t('yeaft.vpTimeline.status.' + item.stage)).join('; ') : '' }}</span>
+        <span v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" class="response-sr-only session-waiting-stage-status" role="status">{{ unannouncedWaitingStatuses.map(item => item.label ? (item.label + ': ' + $t('yeaft.vpTimeline.status.' + item.stage)) : $t('yeaft.vpTimeline.status.' + item.stage)).join('; ') }}</span>
         <!-- Connecting banner: non-Claude provider session booting in background -->
         <div v-if="store.isConversationConnecting(store.currentConversation)" class="typing-status-banner typing-status-banner-connecting">
           <span class="typing-status-text typing-status-compact">
@@ -297,6 +297,7 @@ export default {
   props: {
     toolsInStatus: { type: Boolean, default: false },
     compactWaitingPhase: { type: Boolean, default: false },
+    laneWaitingPhase: { type: Boolean, default: false },
     hideWaitingAnimation: { type: Boolean, default: false },
     liveExecutionKeys: { type: Set, default: () => new Set() },
     sessionActivity: { type: Array, default: () => [] },
@@ -981,9 +982,19 @@ export default {
     const splitProjection = Vue.computed(() => partitionUserTurnBlocks(messageBlocks.value, currentPendingTurns.value));
     const historyBlocks = Vue.computed(() => splitActive.value ? splitProjection.value.history : messageBlocks.value);
     const pendingTurns = Vue.computed(() => splitProjection.value.pending.map((turn) => {
+      if (!_props.laneWaitingPhase) return turn;
       const waitingStage = waitingStageByUserTurn.value.get(turn.userTurnId) || '';
       return waitingStage ? { ...turn, waitingStage } : turn;
     }));
+    const unannouncedWaitingStatuses = Vue.computed(() => {
+      if (!splitActive.value || !_props.laneWaitingPhase) return liveWaitingStatuses.value;
+      const laneAnnounced = new Set(
+        pendingTurns.value
+          .filter(turn => turn.waitingStage && turn.state !== 'cancelling')
+          .map(turn => turn.userTurnId),
+      );
+      return liveWaitingStatuses.value.filter(item => !item.userTurnId || !laneAnnounced.has(item.userTurnId));
+    });
     const stopUserTurn = (turn) => store.stopYeaftTurn?.({ userTurnId: turn.userTurnId });
 
     // PR-L: reflection cards grouped by anchor (the message id present at the
@@ -2049,7 +2060,7 @@ export default {
       initialMessagesLoadingText,
       previewShowTypingDots,
       isPreviewMode,
-      waitingStatus, responseStatus, liveWaitingStatuses,
+      waitingStatus, responseStatus, liveWaitingStatuses, unannouncedWaitingStatuses,
       retryableFailedTurns, failedTurnStatusText, failedTurnRelayErrorText, retryFailedTurn,
       animation,
       waitClockKey,
