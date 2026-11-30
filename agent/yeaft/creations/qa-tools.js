@@ -30,10 +30,51 @@ const BINARY_EXTS = new Set([
 ]);
 
 const fdPath = fd => `/proc/self/fd/${fd}`;
+const CHILD_OPEN_SKIP_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP']);
+
+class WorkspaceDriftError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'WorkspaceDriftError';
+  }
+}
 
 export function supportsPinnedQaWorkspace() {
   return Boolean(fsConstants.O_NOFOLLOW) && Boolean(fsConstants.O_DIRECTORY)
     && process.platform === 'linux' && fs.existsSync('/proc/self/fd');
+}
+
+/**
+ * Synchronously pin and capture the canonical root directory's `{ dev, ino }`
+ * identity at job-acceptance time, before any async adapter setup.
+ */
+export function capturePinnedWorkspaceBinding(binding) {
+  if (!binding?.rootDir || !supportsPinnedQaWorkspace()) return null;
+  const rootDir = binding.rootDir;
+  if (typeof rootDir !== 'string' || !path.isAbsolute(rootDir) || rootDir.includes('\0')) return null;
+  const dirFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY;
+  let fd;
+  try {
+    fd = fs.openSync(rootDir, dirFlags);
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isDirectory()) return null;
+    const real = fs.realpathSync(fdPath(fd));
+    if (real !== rootDir) return null;
+    const expected = binding.boundRootIdentity ?? null;
+    if (expected != null && (String(stat.dev) !== String(expected.dev) || String(stat.ino) !== String(expected.ino))) {
+      return null;
+    }
+    return {
+      rootDir: real,
+      boundRootIdentity: expected ?? { dev: String(stat.dev), ino: String(stat.ino) },
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
 }
 
 /**
@@ -427,11 +468,16 @@ async function withPinnedDirectory(binding, segments, use) {
   const dirFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY;
   const handles = [];
   const verify = ({ fd, canonical, stat }) => {
-    const real = fs.realpathSync(fdPath(fd));
-    if (real !== canonical) throw new Error('Workspace directory changed');
-    const current = fs.lstatSync(canonical, { bigint: true });
-    if (!current.isDirectory() || current.dev !== stat.dev || current.ino !== stat.ino) {
-      throw new Error('Workspace directory identity changed');
+    let real;
+    let current;
+    try {
+      real = fs.realpathSync(fdPath(fd));
+      current = fs.lstatSync(canonical, { bigint: true });
+    } catch {
+      throw new WorkspaceDriftError('Workspace directory changed');
+    }
+    if (real !== canonical || !current.isDirectory() || current.dev !== stat.dev || current.ino !== stat.ino) {
+      throw new WorkspaceDriftError('Workspace directory identity changed');
     }
   };
   const openStep = (anchor, canonical, isRoot) => {
@@ -653,7 +699,12 @@ async function grepWorkspaceLiteralPinned(binding, query, { relPath = '.', caseI
       let childFd;
       let pushed = false;
       try {
-        childFd = fs.openSync(`${fdPath(dirFd)}/${child.name}`, dirFlags);
+        try {
+          childFd = fs.openSync(`${fdPath(dirFd)}/${child.name}`, dirFlags);
+        } catch (openErr) {
+          if (CHILD_OPEN_SKIP_CODES.has(openErr?.code)) continue;
+          throw openErr;
+        }
         const childStat = fs.fstatSync(childFd, { bigint: true });
         if (!childStat.isDirectory()) continue;
         const childCanonical = path.join(canonicalDir, child.name);
@@ -662,9 +713,6 @@ async function grepWorkspaceLiteralPinned(binding, query, { relPath = '.', caseI
         activeStack.push(entry);
         pushed = true;
         await walkPinnedDir(childFd, childCanonical, child.rel, depth + 1, { verifyAncestors, verifyHandle, activeStack });
-      } catch (err) {
-        if (err?.message?.includes('Workspace directory')) throw err;
-        // Skip inaccessible/vanished child dirs
       } finally {
         if (pushed) activeStack.pop();
         if (childFd !== undefined) {
@@ -779,26 +827,9 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
     );
   }
 
-  let pinnedBinding = null;
-  if (workspaceBinding?.rootDir && supportsPinnedQaWorkspace()) {
-    const initialBinding = {
-      rootDir: workspaceBinding.rootDir,
-      boundRootIdentity: workspaceBinding.boundRootIdentity ?? workspaceBinding.workspaceIdentity ?? null,
-    };
-    try {
-      await withPinnedDirectory(initialBinding, [], async (_fd, canonicalRoot, { rootStat }) => {
-        pinnedBinding = {
-          rootDir: canonicalRoot,
-          boundRootIdentity: initialBinding.boundRootIdentity ?? {
-            dev: String(rootStat.dev),
-            ino: String(rootStat.ino),
-          },
-        };
-      });
-    } catch {
-      pinnedBinding = null;
-    }
-  }
+  const pinnedBinding = workspaceBinding?.rootDir && workspaceBinding?.boundRootIdentity
+    ? capturePinnedWorkspaceBinding(workspaceBinding)
+    : null;
 
   if (pinnedBinding) {
     hasLocalTools = true;

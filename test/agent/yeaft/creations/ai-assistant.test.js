@@ -688,4 +688,57 @@ describe('Creation AI assistant', () => {
     expect(r2Tools).toHaveLength(5);
     expect(r2Tools[4].isError).toBe(true);
   });
+
+  it('startReadingQa rejects empty end_turn after earlier narration and preserves providerState on non-streaming call fallback', async () => {
+    // 1. Empty end_turn after earlier narration must fail
+    let round = 0;
+    const stream = vi.fn().mockImplementation(async function* () {
+      round++;
+      if (round === 1) {
+        yield { type: 'text_delta', text: 'Checking...' };
+        yield { type: 'tool_call', id: 'tc1', name: 'WebSearch', input: { query: 'q' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else {
+        yield { type: 'text_delta', text: '   ' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      }
+    });
+    assistant = createCreationAiAssistant({
+      adapterFactory: async () => ({ adapter: { stream }, model: 'm', fastModel: 'fast' }),
+      qaToolsFactory: async () => ({
+        hasWebTools: true, hasLocalTools: false,
+        defs: [{ name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: async () => '{}' }],
+      }),
+    });
+    const { jobId: j1 } = assistant.startReadingQa({ scope: 'selection', selectedText: 'x', question: 'y' });
+    expect((await assistant.waitForJob(j1)).status).toBe('failed');
+
+    // 2. Non-streaming call() fallback preserves providerState across tool replay
+    const callParams = [];
+    let callTurn = 0;
+    const call = vi.fn().mockImplementation(async (params) => {
+      callParams.push({ ...params, messages: [...params.messages] });
+      callTurn++;
+      if (callTurn === 1) {
+        return {
+          text: '',
+          stopReason: 'tool_use',
+          providerState: { version: 1, protocol: 'gemini', items: [{ part: { thoughtSignature: 'sig-call' } }] },
+          toolCalls: [{ id: 'c1', name: 'WebSearch', input: { query: 'hello' } }],
+        };
+      }
+      return { text: 'Final call answer.', stopReason: 'end_turn' };
+    });
+    assistant = createCreationAiAssistant({
+      adapterFactory: async () => ({ adapter: { call }, model: 'm', fastModel: 'fast' }),
+      qaToolsFactory: async () => ({
+        hasWebTools: true, hasLocalTools: false,
+        defs: [{ name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: async () => '{}' }],
+      }),
+    });
+    const { jobId: j2 } = assistant.startReadingQa({ scope: 'selection', selectedText: 'x', question: 'y' });
+    expect(await assistant.waitForJob(j2)).toMatchObject({ status: 'completed', answer: 'Final call answer.' });
+    const replayed = callParams[1].messages.find(m => m.role === 'assistant');
+    expect(replayed.providerState).toMatchObject({ protocol: 'gemini' });
+  });
 });

@@ -9,7 +9,10 @@ import {
   inferCategoryFromKind, normalizeCategory, QUICK_EDIT_PRESETS,
   READING_QA_PRESETS, resolveReviewLenses,
 } from './categories.js';
-import { buildDefaultReadingQaTools, QA_TOOL_RESULT_MAX_BYTES, sanitizeQaToolInput } from './qa-tools.js';
+import {
+  buildDefaultReadingQaTools, capturePinnedWorkspaceBinding,
+  QA_TOOL_RESULT_MAX_BYTES, sanitizeQaToolInput,
+} from './qa-tools.js';
 import { parseDecisionJsonObject } from '../decision/prompts/shared.js';
 
 export const MAX_CONCURRENT_JOBS = 6;
@@ -404,6 +407,8 @@ async function runReadingQaModel(configured, options, prompts, history, toolBund
     if (!stream) {
       const response = await abortable(signal, () => adapter.call(params));
       stopReason = response?.stopReason ?? null;
+      if (response?.providerState) providerState = response.providerState;
+      if (Array.isArray(response?.thinkingBlocks)) thinkingBlocks.push(...response.thinkingBlocks);
       const text = typeof response === 'string' ? response : response?.text;
       if (typeof text === 'string' && text) appendDelta(text);
       if (Array.isArray(response?.toolCalls)) {
@@ -459,8 +464,8 @@ async function runReadingQaModel(configured, options, prompts, history, toolBund
       if (stopReason && !['end_turn', 'stop_sequence', 'stop', 'max_tokens', 'length', 'tool_use'].includes(stopReason)) {
         fail('INVALID_MODEL_RESPONSE', 'Model response did not finish normally');
       }
-      if ((stopReason === 'max_tokens' || stopReason === 'length') && !roundText.trim()) {
-        fail('INVALID_MODEL_RESPONSE', 'Model response was truncated before producing text');
+      if (!roundText.trim()) {
+        fail('INVALID_MODEL_RESPONSE', 'Model finished without returning a final answer');
       }
       return { answer, toolsUsed };
     }
@@ -650,9 +655,12 @@ export function createCreationAiAssistant({
         });
       }
       const contentLineOffset = optionalLine(payload.contentLineOffset, 'content line offset') ?? 1;
-      const workspaceBinding = options.creationId
+      const rawBinding = options.creationId
         ? (store?.resolveWorkspaceBinding?.(options.creationId) ?? null)
         : null;
+      // Pin and capture the verified root dev/ino synchronously at job acceptance time,
+      // before any deferred async adapter setup runs.
+      const workspaceBinding = rawBinding ? capturePinnedWorkspaceBinding(rawBinding) : null;
       // Only extract surrounding inline context when the selection has a verified source line
       // inside the supplied excerpt window; omit context rather than falling back to a wrong occurrence.
       const relativeLineStart = options.lineStart != null ? (options.lineStart - contentLineOffset + 1) : null;
