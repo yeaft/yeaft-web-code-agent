@@ -1029,6 +1029,10 @@ export default {
       const launcherWidth = Math.ceil(
         launcherRoot.value?.getBoundingClientRect?.().width || launcherRoot.value?.offsetWidth || 32,
       );
+      const tabListStyle = tabList.value && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+        ? window.getComputedStyle(tabList.value)
+        : null;
+      const tabGap = Math.max(0, Math.ceil(parseFloat(tabListStyle?.columnGap || tabListStyle?.gap || '0') || 0));
       const itemWidth = item => measuredTabWidths.get(item.id) || 96;
       const overflowTriggerExtent = Math.ceil(
         openItemsTrigger.value?.getBoundingClientRect?.().width
@@ -1037,7 +1041,8 @@ export default {
       ) + 6;
       const expandedRailWidth = railWidth + (openItemsTrigger.value ? overflowTriggerExtent : 0);
       const allTabsWidth = workbenchItems.value.reduce((total, item) => total + itemWidth(item), 0);
-      if (allTabsWidth + launcherWidth <= expandedRailWidth) {
+      const allGapsWidth = workbenchItems.value.length * tabGap;
+      if (allTabsWidth + allGapsWidth + launcherWidth <= expandedRailWidth) {
         hiddenWorkbenchItemIds.value = [];
         openItemsMenu.visible = false;
         return;
@@ -1053,14 +1058,14 @@ export default {
       const activeItem = workbenchItems.value.find(item => item.id === activeId);
       if (activeItem) {
         visibleIds.add(activeItem.id);
-        remainingWidth -= itemWidth(activeItem);
+        remainingWidth -= (itemWidth(activeItem) + tabGap);
       }
       for (const item of workbenchItems.value) {
         if (visibleIds.has(item.id)) continue;
-        const width = itemWidth(item);
-        if (width <= remainingWidth) {
+        const needed = itemWidth(item) + tabGap;
+        if (needed <= remainingWidth) {
           visibleIds.add(item.id);
-          remainingWidth -= width;
+          remainingWidth -= needed;
         }
       }
 

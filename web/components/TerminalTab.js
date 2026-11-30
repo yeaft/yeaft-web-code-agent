@@ -52,6 +52,7 @@ export default {
   setup(props) {
     const store = createRouteBoundWorkbenchStore(Vue.inject('workbench-store', null) || Pinia.useChatStore(), props);
     const t = Vue.inject('t');
+    const cosmosPlanetTheme = typeof Vue.inject === 'function' ? Vue.inject('cosmosSettingsPlanet', null) : null;
 
     const terminals = Vue.reactive({});
     const layoutTrees = Vue.reactive({});
@@ -131,9 +132,9 @@ export default {
           foreground: '#e8f1ff',
           cursor: accent,
           selectionBackground: 'rgba(110,196,255,0.22)',
-          black: '#23314a', red: '#ff8c96', green: '#6be4b8', yellow: '#f4c27a',
+          black: '#7e93ad', red: '#ff8c96', green: '#6be4b8', yellow: '#f4c27a',
           blue: '#6ec4ff', magenta: '#c89bff', cyan: '#74edf5', white: '#dbe8fa',
-          brightBlack: '#5a6e8c', brightRed: '#ffa3ab', brightGreen: '#8ef0cc', brightYellow: '#ffd79a',
+          brightBlack: '#9cb2cc', brightRed: '#ffa3ab', brightGreen: '#8ef0cc', brightYellow: '#ffd79a',
           brightBlue: '#95d5ff', brightMagenta: '#dcbaff', brightCyan: '#9cf5fb', brightWhite: '#f4f8ff'
         };
       }
@@ -563,6 +564,24 @@ export default {
     Vue.watch(() => store.currentConversation, () => {
       Vue.nextTick(() => fitAllPanes());
     });
+
+    if (cosmosPlanetTheme) {
+      Vue.watch(
+        () => (typeof cosmosPlanetTheme === 'object' && 'value' in cosmosPlanetTheme ? cosmosPlanetTheme.value : cosmosPlanetTheme),
+        () => {
+          Vue.nextTick(() => {
+            if (!terminalRoot.value?.closest?.('.cosmos-workbench-host')) return;
+            const nextTheme = getTermTheme();
+            for (const info of Object.values(terminals)) {
+              if (info?.terminal?.options) {
+                info.terminal.options.theme = nextTheme;
+              }
+            }
+          });
+        },
+        { flush: 'post' },
+      );
+    }
 
     let visibilityObserver = null;
     Vue.onMounted(() => {

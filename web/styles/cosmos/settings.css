@@ -184,6 +184,10 @@
   box-shadow: var(--modal-shadow);
 }
 
+.creation-create-select-menu.modern-select-menu.cosmos-settings-surface {
+  z-index: 1350;
+}
+
 .cosmos-settings-surface .folder-picker-dialog { color-scheme: dark; }
 .cosmos-settings-surface .app-dialog {
   display: flex;

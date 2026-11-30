@@ -6362,13 +6362,15 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     }
   });
 
-  it('unifies Cosmos Workbench & Creation glass styling, passes planetTheme to CreationCreateModal, and suppresses inline waiting text in MessageList', async () => {
+  it('unifies Cosmos Workbench & Creation glass styling, passes planetTheme across CreationCreateModal/TerminalTab, accounts for tab gap overflow, and suppresses inline waiting text in MessageList', async () => {
     const convCss = readFileSync(resolve(process.cwd(), 'web/styles/cosmos/conversation.css'), 'utf8');
     const settingsCss = readFileSync(resolve(process.cwd(), 'web/styles/cosmos/settings.css'), 'utf8');
     const termSrc = readFileSync(resolve(process.cwd(), 'web/components/TerminalTab.js'), 'utf8');
+    const fileEditorSrc = readFileSync(resolve(process.cwd(), 'web/components/files/fileEditor.js'), 'utf8');
 
-    // 1. Unified planetary glass split drawer + sheer Workbench host + Creations/Canvas Cosmos styling
+    // 1. Unified planetary glass split drawer + contain: layout + Creations/Canvas/CodeMirror Cosmos styling + z-index preservation
     expect(convCss).toMatch(/\.cosmos-drawer\.is-workbench-split\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-drawer-body\.is-workbench-split\s*>\s*\.cosmos-workbench-host\s*\{[\s\S]*?contain:\s*layout;/);
     expect(convCss).toMatch(/\.cosmos-drawer-body\.is-workbench-split\s*>\s*\.cosmos-workbench-host::before\s*\{/);
     expect(convCss).toMatch(/\.cosmos-workbench-host\s*\{[\s\S]*?--bg-main:\s*transparent;/);
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.creation-wb-topbar\s+\.creation-wb-tabs\s*\{/);
@@ -6376,10 +6378,35 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.canvas-segmented\s*\{/);
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.canvas-review-trigger\s*\{/);
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.markdown-body\s+code:not\(pre code\)\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.cm-s-material-darker\.CodeMirror\s*\{/);
     expect(settingsCss).toMatch(/\.creation-create-modal/);
+    expect(settingsCss).toMatch(/\.creation-create-select-menu\.modern-select-menu\.cosmos-settings-surface\s*\{[^}]*z-index:\s*1350/);
     expect(termSrc).toMatch(/closest\?\.\('\.cosmos-workbench-host'\)/);
+    expect(fileEditorSrc).toMatch(/closest\?\.\('\.cosmos-workbench-host'\)/);
 
-    // 2. CosmosConversationDrawer reactively provides cosmosSettingsPlanet so teleported CreationCreateModal adopts planetary glass
+    // Verify Cosmos terminal ANSI black/brightBlack clear >= 4.5:1 contrast on both Earth (#061122) and Venus (#140f07)
+    const relLum = (hex) => {
+      const [r, g, b] = [1, 3, 5].map((i) => {
+        const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrast = (fg, bg) => {
+      const [l1, l2] = [relLum(fg), relLum(bg)].sort((a, b) => b - a);
+      return (l1 + 0.05) / (l2 + 0.05);
+    };
+    const blackMatch = termSrc.match(/black:\s*'(#[0-9a-f]{6})'/i);
+    const brightBlackMatch = termSrc.match(/brightBlack:\s*'(#[0-9a-f]{6})'/i);
+    expect(blackMatch).not.toBeNull();
+    expect(brightBlackMatch).not.toBeNull();
+    for (const bg of ['#061122', '#140f07']) {
+      expect(contrast(blackMatch[1], bg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(brightBlackMatch[1], bg)).toBeGreaterThanOrEqual(4.5);
+    }
+
+    // 2. Mount real teleported CreationCreateModal inside CosmosConversationDrawer to verify planet reactivity + unmount cleanup
+    const { applyQueryProgress } = await import('../../web/stores/helpers/query-progress.js');
     const savedGlobalPinia = globalThis.Pinia;
     const savedWindowPinia = window.Pinia;
     vi.stubGlobal('Vue', Vue);
@@ -6389,24 +6416,41 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       currentConversation: 'conv-earth',
       activeConversationId: 'conv-earth',
       yeaftConversationId: 'conv-earth',
+      yeaftConversationIdsByAgent: { 'ag-earth': 'conv-earth' },
       isConversationConnecting: () => false,
       yeaftActiveSessionFilter: 'sess-1',
       activeSessionRoute: { runtimeProvider: 'yeaft', agentId: 'ag-earth', sessionId: 'sess-1' },
-      agents: [{ id: 'ag-earth', name: 'server', online: true, workDir: '/work', capabilities: ['creations', 'creation_workbench_files'] }],
+      agents: [{ id: 'ag-earth', name: 'server', online: true, workDir: '/work', capabilities: ['workbench_session_routes', 'creations', 'creation_workbench_files', 'terminal', 'file_editor'] }],
       messages: [],
       messagesMap: { 'conv-earth': [] },
       sessionProjects: [],
       workbenchExpanded: true,
       workbenchMaximized: false,
+      workbenchRouteProtocolSupported: true,
       connectionState: 'connected',
       chatHistoryConnectionGeneration: 1,
-      yeaftQueryProgressByTurn: {
+      activeVpTurns: {
         'ag-earth\u001fturn-wait-1': {
           agentId: 'ag-earth',
+          conversationId: 'conv-earth',
+          sessionId: 'sess-1',
+          vpId: 'omni',
+          turnId: 'turn-wait-1',
+          threadId: 'main',
           connectionGeneration: 1,
-          progress: { sessionId: 'sess-1', vpId: 'omni', turnId: 'turn-wait-1', threadId: 'main', revision: 1, waitingStage: 'tool' },
         },
       },
+      vpStatuses: {
+        'ag-earth:sess-1:omni': {
+          agentId: 'ag-earth',
+          sessionId: 'sess-1',
+          vpId: 'omni',
+          state: 'tool',
+          turnId: 'turn-wait-1',
+          threads: [{ turnId: 'turn-wait-1', threadId: 'main', state: 'tool' }],
+        },
+      },
+      yeaftQueryProgressByTurn: {},
       yeaftSessionTurnsBySession: {},
       yeaftRetryableTurnsBySession: {},
       yeaftAvailableModels: [],
@@ -6415,36 +6459,80 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       isProcessing: true,
       isYeaftSessionProcessing: () => true,
       isYeaftSessionUnread: () => false,
+      hasAgentCapability: (aid, cap) => aid === 'ag-earth' && ['workbench_session_routes', 'creations', 'creation_workbench_files', 'terminal', 'file_editor'].includes(cap),
+      sendWsMessage: vi.fn(() => true),
+      rememberWorkbenchPanelState: vi.fn(),
+      restoreWorkbenchPanelState: vi.fn(),
+      workbenchPanelWidthForRoute: () => null,
+      setWorkbenchPanelWidth: vi.fn(),
+      toggleWorkbench: vi.fn(),
+      toggleWorkbenchMaximized: vi.fn(),
     });
     const sessionsStore = Vue.reactive({
       activeSessionId: 'sess-1',
       sessionList: [{ id: 'sess-1', agentId: 'ag-earth', name: 'Study', roster: [{ id: 'omni' }] }],
       sessionById: (id, aid) => (id === 'sess-1' && (!aid || aid === 'ag-earth') ? { id: 'sess-1', agentId: 'ag-earth', name: 'Study', roster: [{ id: 'omni' }] } : null),
     });
+    const creationsStore = Vue.reactive({
+      byAgent: { 'ag-earth': { list: [] } },
+      pendingWorkbenchTarget: null,
+      creationsForAgent: () => [],
+    });
     const piniaShim = {
-      defineStore: () => () => ({}),
+      defineStore: () => () => creationsStore,
       useChatStore: () => chatStore,
       useSessionsStore: () => sessionsStore,
+      useCreationsStore: () => creationsStore,
       useVpStore: () => ({ vpLabel: (id) => id, vpTextColor: () => '' }),
     };
     globalThis.Pinia = piniaShim;
     window.Pinia = piniaShim;
 
+    // Seed waitingStage through real applyQueryProgress against the registered live execution owner
+    applyQueryProgress(chatStore, {
+      agentId: 'ag-earth',
+      conversationId: 'conv-earth',
+      event: {
+        type: 'query_progress',
+        sessionId: 'sess-1',
+        vpId: 'omni',
+        turnId: 'turn-wait-1',
+        threadId: 'main',
+        revision: 1,
+        waitingStage: 'tool',
+      },
+    });
+    const storedProgress = Object.values(chatStore.yeaftQueryProgressByTurn).find((e) => e.progress?.turnId === 'turn-wait-1');
+    expect(storedProgress?.progress?.waitingStage).toBe('tool');
+
+    // Confirm Cosmos Signal Stream projection still reads waitingStage from yeaftQueryProgressByTurn
+    const projected = projectAgentsForCosmos({
+      chatStore,
+      sessionsStore,
+      nowMs: Date.now(),
+      isEn: false,
+      t: (k) => k,
+    });
+    expect(projected['ag-earth']?.sessions?.[0]?.status).toBe('running');
+    expect(projected['ag-earth']?.sessions?.[0]?.runningStatusText).toBe('正在执行工具…');
+
     let drawerWrapper = null;
     let listWrapper = null;
+    let wbWrapper = null;
+    let termWrapper = null;
+    const savedTerminal = globalThis.Terminal;
+    const savedFitAddon = globalThis.FitAddon;
+    const savedGetComputedStyle = window.getComputedStyle;
     try {
-      let injectedPlanet = null;
-      const ProbeWorkbench = {
-        name: 'WorkbenchPanel',
-        template: '<div class="probe-wb">{{ planet }}</div>',
-        setup() {
-          const planet = Vue.inject('cosmosSettingsPlanet', null);
-          injectedPlanet = planet;
-          return { planet };
-        },
-      };
+      const { default: CreationCreateModal } = await import('../../web/components/workbench/CreationCreateModal.js');
       const { default: CosmosConversationDrawer } = await import('../../web/components/cosmos/CosmosConversationDrawer.js');
+      const ModalHostWorkbench = {
+        name: 'WorkbenchPanel',
+        components: { CreationCreateModal },
+        template: '<div class="modal-host-wb"><CreationCreateModal :visible="true" initial-agent-id="ag-earth" /></div>',
+      };
       drawerWrapper = mount(CosmosConversationDrawer, {
+        attachTo: document.body,
         props: {
           agent: { id: 'ag-earth', name: 'server', online: true, sessions: [{ id: 'sess-1', title: 'Study', runtimeProvider: 'yeaft', status: 'running' }] },
           planetId: 'saturn',
@@ -6458,15 +6546,27 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
             VpTimelinePane: true,
             ScheduledTaskBar: true,
             YeaftConversationOutline: true,
-            WorkbenchPanel: ProbeWorkbench,
+            FolderPickerDialog: true,
+            ModernSelect: true,
+            WorkbenchPanel: ModalHostWorkbench,
           },
         },
       });
-      expect(injectedPlanet?.value).toBe('saturn');
+      await flushPromises();
+      const overlay = document.body.querySelector('.creation-create-overlay');
+      expect(overlay).not.toBeNull();
+      expect(overlay.classList.contains('cosmos-settings-surface')).toBe(true);
+      expect(overlay.getAttribute('data-planet-theme')).toBe('saturn');
       await drawerWrapper.setProps({ planetId: 'mars' });
-      expect(injectedPlanet?.value).toBe('mars');
+      await flushPromises();
+      expect(overlay.getAttribute('data-planet-theme')).toBe('mars');
+      drawerWrapper.unmount();
+      drawerWrapper = null;
+      await flushPromises();
+      expect(document.body.querySelector('.creation-create-overlay')).toBeNull();
 
-      // 3. MessageList suppresses transient waitingStage notices while still surfacing real timeout failures
+      // 3. MessageList suppresses transient waitingStage notices even with a live stored progress entry,
+      //    while still surfacing real timeout failures
       const { default: MessageList } = await import('../../web/components/MessageList.js');
       listWrapper = mount(MessageList, {
         props: {
@@ -6499,7 +6599,122 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       const failureLines = listWrapper.findAll('.session-response-status-line.is-failure');
       expect(failureLines).toHaveLength(1);
       expect(failureLines[0].text()).toContain('yeaft.queryProgress.waiting.failedAfterRetry');
+
+      // 4. WorkbenchPanel tab overflow accounts for flex columnGap so the Add button is never clipped
+      const { default: WorkbenchPanel } = await import('../../web/components/WorkbenchPanel.js');
+      wbWrapper = mount(WorkbenchPanel, {
+        attachTo: document.body,
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: { WorkbenchCapabilityHost: true, BrowserPanel: true, NavigationIcon: true },
+        },
+      });
+      await flushPromises();
+      await wbWrapper.find('[data-workbench-capability="browser"]').trigger('click');
+      await wbWrapper.find('.workbench-add-btn').trigger('click');
+      await wbWrapper.find('.workbench-add-menu [data-workbench-capability="files"]').trigger('click');
+      await flushPromises();
+      expect(wbWrapper.findAll('.workbench-item-tab')).toHaveLength(2);
+      // 2 tabs @ 100px + launcher @ 28px = 228px without gap, but with 4px gap: 228 + 2*4 = 236px.
+      // Model real flex shrinkage of .workbench-tab-rail when .workbench-open-items-btn (32px + 6px gap) mounts.
+      let baseRailWidth = 232;
+      const railEl = wbWrapper.find('.workbench-tab-rail').element;
+      const listEl = wbWrapper.find('.workbench-tabs').element;
+      const launcherEl = wbWrapper.find('.workbench-add-wrap').element;
+      const currentRailWidth = () => (wbWrapper.find('.workbench-open-items-btn').exists() ? baseRailWidth - 38 : baseRailWidth);
+      Object.defineProperty(railEl, 'clientWidth', { configurable: true, get: currentRailWidth });
+      railEl.getBoundingClientRect = () => ({ width: currentRailWidth(), height: 40, left: 0, top: 0, right: currentRailWidth(), bottom: 40 });
+      launcherEl.getBoundingClientRect = () => ({ width: 28, height: 28, left: 0, top: 0, right: 28, bottom: 28 });
+      for (const tabEl of listEl.querySelectorAll('.workbench-item-tab')) {
+        tabEl.getBoundingClientRect = () => ({ width: 100, height: 28, left: 0, top: 0, right: 100, bottom: 28 });
+      }
+      window.getComputedStyle = (el) => {
+        if (el === listEl) return { columnGap: '4px', gap: '4px' };
+        return savedGetComputedStyle.call(window, el);
+      };
+      // At 232px (just below true all-fit boundary 236px), overflow MUST trigger so Add button is never clipped
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 35));
+      await flushPromises();
+      expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(true);
+      // At exact boundary 236px (2*100 + 2*4 + 28), all tabs + Add button fit cleanly without overflow
+      baseRailWidth = 236;
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 35));
+      await flushPromises();
+      expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(false);
+      window.getComputedStyle = savedGetComputedStyle;
+
+      // 5. TerminalTab updates existing open xterm panes live when cosmosSettingsPlanet changes without recreating them
+      const createdTerms = [];
+      globalThis.Terminal = {
+        Terminal: class MockXterm {
+          constructor(opts) {
+            this.options = { ...opts };
+            this.cols = 80;
+            this.rows = 24;
+            this.element = document.createElement('div');
+            createdTerms.push(this);
+          }
+          loadAddon() {}
+          attachCustomKeyEventHandler() {}
+          onData() {}
+          open(el) { el.appendChild(this.element); }
+          focus() {}
+          dispose() {}
+        },
+      };
+      globalThis.FitAddon = { FitAddon: class MockFit { fit() {} } };
+      const planetRef = Vue.ref('earth');
+      const { default: TerminalTab } = await import('../../web/components/TerminalTab.js');
+      const TermHost = {
+        components: { TerminalTab },
+        template: '<div class="cosmos-workbench-host" :data-planet-theme="planet"><TerminalTab route-key="yeaft:ag-earth:sess-1" runtime-provider="yeaft" agent-id="ag-earth" session-id="sess-1" conversation-id="conv-earth" workspace-generation="wg-1" /></div>',
+        setup() {
+          Vue.provide('cosmosSettingsPlanet', planetRef);
+          Vue.provide('t', (k) => k);
+          return { planet: planetRef };
+        },
+      };
+      window.getComputedStyle = (el) => {
+        if (el?.classList?.contains?.('cosmos-workbench-host')) {
+          const p = el.getAttribute('data-planet-theme');
+          return {
+            getPropertyValue: (prop) => {
+              if (prop === '--p-tint-rgb') return p === 'mars' ? '20, 9, 9' : '6, 17, 34';
+              if (prop === '--p-accent') return p === 'mars' ? '#f57a56' : '#68c8ff';
+              return '';
+            },
+          };
+        }
+        return savedGetComputedStyle.call(window, el);
+      };
+      termWrapper = mount(TermHost, {
+        attachTo: document.body,
+        global: { config: { globalProperties: { $t: (k) => k } } },
+      });
+      await flushPromises();
+      await termWrapper.find('.terminal-toolbar button').trigger('click');
+      await flushPromises();
+      expect(createdTerms.length).toBeGreaterThanOrEqual(2);
+      const countBeforePlanetSwitch = createdTerms.length;
+      for (const term of createdTerms) {
+        expect(term.options.theme.background).toBe('rgb(6, 17, 34)');
+        expect(term.options.theme.cursor).toBe('#68c8ff');
+      }
+      planetRef.value = 'mars';
+      await flushPromises();
+      expect(createdTerms).toHaveLength(countBeforePlanetSwitch); // Updated in place, NOT recreated
+      for (const term of createdTerms) {
+        expect(term.options.theme.background).toBe('rgb(20, 9, 9)');
+        expect(term.options.theme.cursor).toBe('#f57a56');
+      }
     } finally {
+      window.getComputedStyle = savedGetComputedStyle;
+      globalThis.Terminal = savedTerminal;
+      globalThis.FitAddon = savedFitAddon;
+      if (termWrapper) termWrapper.unmount();
+      if (wbWrapper) wbWrapper.unmount();
       if (drawerWrapper) drawerWrapper.unmount();
       if (listWrapper) listWrapper.unmount();
       globalThis.Pinia = savedGlobalPinia;

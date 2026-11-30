@@ -23,25 +23,68 @@ test('response status follows the latest message and stays with its own turn whe
     }).toBe(true);
   };
 
+  const storedWait = (turnId) => page.evaluate((id) => {
+    const entry = Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn || {})
+      .find(row => row?.progress?.turnId === id);
+    return entry ? { waitingStage: entry.progress.waitingStage ?? null, revision: entry.progress.revision } : null;
+  }, turnId);
+
   const a = await wire.send('Earlier request');
   sendWait(a, 'provider', 1);
+  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ waitingStage: 'provider', revision: 1 });
   await expect(footer).toBeEmpty();
   await expect(footer).toHaveCSS('position', 'absolute');
   wire.delta(a, 'First response update');
   sendWait(a, null, 2);
+  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ waitingStage: null, revision: 2 });
   await expect(footer).toBeEmpty();
   await expect(footer).toHaveCSS('position', 'absolute');
   sendWait(a, 'provider', 3);
+  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ waitingStage: 'provider', revision: 3 });
   await expect(footer).toBeEmpty();
   await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
 
   const b = await wire.send('Later request');
   wire.delta(b, 'Second response update');
   sendWait(b, 'retrying', 1);
+  await expect.poll(() => storedWait(b.executions[0].turnId)).toEqual({ waitingStage: 'retrying', revision: 1 });
   await expect(footer).toBeEmpty();
   await expect(note(a)).toBeEmpty();
   await expect(note(b)).toBeEmpty();
   await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
+
+  // While parallel lanes a and b stay open, a timed-out sibling execution on lane b renders its
+  // failure notice inside lane b without leaking to lane a or the transcript footer.
+  const bSiblingExec = {
+    vpId: 'sibling-vp', threadId: 'thread-b-sibling', turnId: 'engine-b-sibling', state: 'error',
+    since: Date.now(), settledTurnId: 'engine-b-sibling',
+    errorDetail: { code: 'provider_watchdog_timeout', retryAttempts: 0 },
+  };
+  b.executions.push({ vpId: bSiblingExec.vpId, threadId: bSiblingExec.threadId, turnId: bSiblingExec.turnId, state: 'errored' });
+  wire.event({ type: 'session_turns', sessionId: SESSION, turns: wire.turns });
+  wire.event({
+    type: 'vp_status_snapshot',
+    sessionId: SESSION,
+    statuses: [
+      {
+        sessionId: SESSION, vpId: a.executions[0].vpId, state: 'streaming', since: a.startedAt,
+        turnId: b.executions[0].turnId, runningThreadCount: 2,
+        threads: [
+          { ...a.executions[0], since: a.startedAt, updatedAt: a.startedAt },
+          { ...b.executions[0], since: b.startedAt, updatedAt: b.startedAt },
+        ],
+      },
+      {
+        sessionId: SESSION, vpId: bSiblingExec.vpId, state: 'error', since: bSiblingExec.since,
+        threads: [bSiblingExec],
+      },
+    ],
+  });
+  await expect(note(b).locator('.is-failure')).toContainText('The provider response timed out');
+  await expectBelow(note(b), pane(page, b).locator('.assistant-turn'));
+  await expect(note(a)).toBeEmpty();
+  await expect(footer).toBeEmpty();
+  b.executions.pop();
 
   wire.finish(a);
   await expect(messages.locator('.parallel-turn-region')).toHaveCount(0);
@@ -145,22 +188,35 @@ test('native Session progress is ephemeral, scoped and readable in light/dark at
   broker.broadcastSnapshot({ sessionId: session.id });
   // Transient waitingStage progress updates stay in the store for signal/phase projections
   // without rendering redundant inline waiting lines inside the conversation transcript.
+  const storedStage = () => page.evaluate((turnId) => {
+    const entry = Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn || {})
+      .find(row => row?.progress?.turnId === turnId);
+    return entry ? { waitingStage: entry.progress.waitingStage ?? null, revision: entry.progress.revision } : null;
+  }, event.turnId);
   const wait = { type: event.type, sessionId: event.sessionId, vpId: event.vpId, threadId: event.threadId,
     turnId: event.turnId, revision: event.revision++, waitingStage: 'provider' };
   broker.recordQueryProgress(wait);
   send(wait);
+  await expect.poll(storedStage).toEqual({ waitingStage: 'provider', revision: wait.revision });
   const waitStatus = page.locator('.messages > .session-response-status');
   await expect(waitStatus).toHaveRole('status');
   await expect(waitStatus).toBeEmpty();
   await expect(waitStatus).toHaveCSS('position', 'absolute');
   await expect(page.locator('.messages .typing-status-banner').filter({ hasText: 'still waiting for the model provider' })).toHaveCount(0);
-  send({ ...wait, revision: event.revision++, waitingStage: 'tool' });
+  const toolWait = { ...wait, revision: event.revision++, waitingStage: 'tool' };
+  send(toolWait);
+  await expect.poll(storedStage).toEqual({ waitingStage: 'tool', revision: toolWait.revision });
   await expect(waitStatus).toBeEmpty();
-  await expect.poll(() => page.evaluate(() => Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn).map(e => e.progress.waitingStage))).toContain('tool');
-  send({ ...wait, revision: event.revision++, waitingStage: null });
+  const clearedWait = { ...wait, revision: event.revision++, waitingStage: null };
+  send(clearedWait);
+  await expect.poll(storedStage).toEqual({ waitingStage: null, revision: clearedWait.revision });
   await expect(waitStatus).toBeEmpty();
   send(wait); // An out-of-order stage cannot resurrect a cleared waitingStage.
-  await expect.poll(() => page.evaluate(() => Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn).every(e => e.progress.waitingStage !== 'provider'))).toBe(true);
+  // Flush with an observable store update on the same wire before asserting the stale wait was ignored.
+  send({ type: 'vp_status_changed', sessionId: session.id, vpId: 'stale-wait-fence', state: 'idle' });
+  await expect.poll(() => page.evaluate(() => Object.values(window.Pinia.useChatStore().vpStatuses)
+    .some(status => status.vpId === 'stale-wait-fence'))).toBe(true);
+  await expect.poll(storedStage).toEqual({ waitingStage: null, revision: clearedWait.revision });
   const toolFrame = data => mockAgent.send({ type: 'yeaft_output', conversationId, sessionId: session.id,
     vpId: event.vpId, turnId: event.turnId, threadId: event.threadId, data });
   const startCall = (id, name, ts) => toolFrame({ type: 'assistant', ts,
