@@ -190,7 +190,7 @@ export function visibleQueryProgress(store, agentId, conversationId, execution) 
     ? entry.progress : null;
 }
 
-/** Conversation waiting banner; does not act as a runtime owner or Stop target. */
+/** Display-only response status; does not act as a runtime owner or Stop target. */
 export function visibleWaitingStages(store, { agentId, sessionId } = {}) {
   const conversationId = store.yeaftConversationIdsByAgent?.[agentId];
   if (!agentId || !sessionId || !conversationId || store.connectionState !== 'connected'

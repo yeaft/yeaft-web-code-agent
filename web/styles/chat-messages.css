@@ -302,7 +302,50 @@
 .typing-indicator.is-inline > .typing-status-text { margin-left: 44px; }
 .typing-indicator.is-stage > .typing-status-text { flex-basis: 100%; margin-left: 0; text-align: center; }
 
-/* Waiting status banner — shown at top of message area */
+/* Per-response progress follows the transcript rather than the Session header. */
+.session-response-status:not(:empty) {
+  display: grid;
+  gap: var(--space-1);
+  padding-block: var(--space-1);
+}
+
+/* Keep empty live regions mounted for announcements without adding a flex gap. */
+.session-response-status:empty {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.session-response-status-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.session-response-status-line::before {
+  content: '';
+  flex: 0 0 5px;
+  block-size: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  margin-block-end: 0.18em;
+}
+
+.session-response-status-line.is-failure {
+  color: var(--text-primary);
+}
+
+.session-response-status-line.is-failure::before {
+  background: var(--status-busy);
+}
+
+/* Connection and Session health banners */
 .typing-status-banner {
   display: flex;
   align-items: center;

@@ -11,6 +11,7 @@ import VirtualTranscript from './VirtualTranscript.js';
 import MessageBlock from './MessageBlock.js';
 import ConcurrentUserTurns from './ConcurrentUserTurns.js';
 import SessionLaneWait from './SessionLaneWait.js';
+import SessionResponseStatus from './SessionResponseStatus.js';
 import { visibleWaitingStages } from '../stores/helpers/query-progress.js';
 import { visibleYeaftRetryableTurns } from '../stores/helpers/yeaft-turn-retry.js';
 import { sessionExecutionKey } from '../stores/helpers/yeaft-session-identity.js';
@@ -61,7 +62,7 @@ const WELCOME_LOGO_URL = typeof BRAND_ICON_URL === 'undefined' ? 'assets/brand/i
 
 export default {
   name: 'MessageList',
-  components: { AgentInstaller, MessageItem, AssistantTurn, VpTurnBlock, VpSpeakerHeader, ReflectionCard, SubAgentCard, UserTurnBlock, VirtualTranscript, MessageBlock, ConcurrentUserTurns, SessionLaneWait },
+  components: { AgentInstaller, MessageItem, AssistantTurn, VpTurnBlock, VpSpeakerHeader, ReflectionCard, SubAgentCard, UserTurnBlock, VirtualTranscript, MessageBlock, ConcurrentUserTurns, SessionLaneWait, SessionResponseStatus },
   template: `
     <main class="chat-container virtual-transcript-scroller" ref="containerRef" tabindex="-1">
       <!-- Session Loading Overlay - only covers message area -->
@@ -120,8 +121,8 @@ export default {
             <span class="spinner-mini"></span> {{ $t('chat.connecting') }}
           </span>
         </div>
-        <!-- Waiting status banner (shown above messages, not overlapping cat animation) -->
-        <div v-if="waitingStatus && waitingStatus !== 'normal'" class="typing-status-banner" :class="'typing-status-banner-' + waitingStatus">
+        <!-- Connection and Session health notices are session-wide. -->
+        <div v-if="waitingStatus && waitingStatus !== 'normal' && waitingStatus !== 'thinking'" class="typing-status-banner" :class="'typing-status-banner-' + waitingStatus">
           <span v-if="waitingStatus === 'disconnected'" class="typing-status-text typing-status-error">
             {{ $t('chat.waiting.disconnected') }}
           </span>
@@ -138,14 +139,6 @@ export default {
           <span v-else-if="waitingStatus === 'cli-exited'" class="typing-status-text typing-status-warn">
             {{ $t('chat.waiting.cliExited') }}
           </span>
-        </div>
-        <div v-if="waitingStages.length || waitingFailures.length" class="yeaft-waiting-stages" role="status" aria-live="polite">
-          <div v-for="wait in waitingStages" :key="wait.turnId" class="typing-status-banner typing-status-banner-connecting">
-            <span class="typing-status-text">{{ $t('yeaft.queryProgress.waiting.' + wait.waitingStage, { name: wait.label }) }}</span>
-          </div>
-          <div v-for="failure in waitingFailures" :key="failure.turnId" class="typing-status-banner typing-status-banner-session-lost">
-            <span class="typing-status-text">{{ $t('yeaft.queryProgress.waiting.' + failure.kind) }}</span>
-          </div>
         </div>
         <!-- Load-more hint + spinner. Two parallel paths share one row:
              - Chat mode dispatches 'sync_messages' against the SQLite
@@ -177,6 +170,7 @@ export default {
             @edit-message-as-new="$emit('edit-message-as-new', $event)"
             @delete-turn="$emit('delete-turn', $event)"
             @fork-from-turn="$emit('fork-from-turn', $event)" />
+          <SessionResponseStatus v-if="responseStatus.byBlock.has(block.id)" :items="responseStatus.byBlock.get(block.id)" />
         </template>
         </VirtualTranscript>
         <ConcurrentUserTurns v-if="splitActive" ref="concurrentTurnsRef" :turns="pendingTurns" :messages="store.messages"
@@ -188,8 +182,9 @@ export default {
               @delete-turn="$emit('delete-turn', $event)"
               @fork-from-turn="$emit('fork-from-turn', $event)" />
           </template>
-          <template v-if="toolsInStatus && !hideWaitingAnimation" #after="{ turn }">
-            <SessionLaneWait v-if="laneWaiting(turn)"
+          <template #after="{ turn }">
+            <SessionResponseStatus :items="responseStatus.byUserTurn.get(turn.userTurnId)" />
+            <SessionLaneWait v-if="toolsInStatus && !hideWaitingAnimation && laneWaiting(turn)"
               :preference="store.waitingAnimation" :seed="turn.startedAt" :clock-key="waitClockKey + ':' + turn.userTurnId" :status="waitingStatus || ''" />
           </template>
         </ConcurrentUserTurns>
@@ -201,6 +196,7 @@ export default {
           :key="card.key"
           :card="card"
         />
+        <SessionResponseStatus v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" :items="responseStatus.transcript" />
         <div
           v-if="retryableFailedTurns.length"
           class="yeaft-failed-turn-status-bar"
@@ -1291,18 +1287,60 @@ export default {
       return null;
     });
 
-    const waitingStages = Vue.computed(() => {
+    const responseStatus = Vue.computed(() => {
+      const transcript = [];
+      const byUserTurn = new Map();
+      const byBlock = new Map();
+      const placement = { transcript, byUserTurn, byBlock };
       const route = store.activeSessionRoute;
-      if (route?.runtimeProvider !== 'yeaft') return [];
-      return visibleWaitingStages(store, route).map(wait => ({ ...wait,
-        label: vpStore?.vpLabel?.(wait.vpId, route.agentId) || wait.vpId,
-      }));
-    });
+      if (route?.runtimeProvider !== 'yeaft') return placement;
 
-    const waitingFailures = Vue.computed(() => _props.sessionActivity.flatMap(row => (row.errors || [])
-      .filter(error => error.turnId && (error.code === 'provider_watchdog_timeout' || ['stream_idle_timeout', 'response_headers_timeout', 'upstream_headers_timeout', 'request_retry_time_exhausted'].includes(error.reason)))
-      .map(error => ({ turnId: error.turnId, kind: error.reason === 'request_retry_time_exhausted' ? 'retryBudgetReached'
-        : error.retryAttempts > 0 ? 'failedAfterRetry' : 'failed' }))));
+      const waits = visibleWaitingStages(store, route);
+      const failures = _props.sessionActivity.flatMap(row => (row.errors || [])
+        .filter(error => error.turnId && (error.code === 'provider_watchdog_timeout' || ['stream_idle_timeout', 'response_headers_timeout', 'upstream_headers_timeout', 'request_retry_time_exhausted'].includes(error.reason)))
+        .map(error => ({ ...error, vpId: row.vpId, userTurnId: row.userTurnId })));
+      if (!waits.length && !failures.length) return placement;
+
+      const userTurnByExecution = new Map();
+      for (const turn of currentSessionTurns.value) {
+        for (const execution of turn.executions) {
+          if (execution.turnId) userTurnByExecution.set(sessionExecutionKey(execution), turn.userTurnId);
+        }
+      }
+      const laneIds = splitActive.value ? new Set(pendingTurns.value.map(turn => turn.userTurnId)) : new Set();
+      const latestBlock = historyBlocks.value.at(-1);
+      const add = (execution, status) => {
+        // A runtime execution ID isn't a user turn ID. Place only exact matches
+        // in a lane or an older block; reconnect/legacy events still get a footer.
+        const userTurnId = execution.userTurnId || userTurnByExecution.get(sessionExecutionKey(execution));
+        const item = { key: execution.turnId, ...status };
+        if (laneIds.has(userTurnId)) {
+          const items = byUserTurn.get(userTurnId) || [];
+          items.push(item);
+          byUserTurn.set(userTurnId, items);
+          return;
+        }
+        if (userTurnId && (splitActive.value || latestBlock?.userTurnId !== userTurnId)) {
+          const block = historyBlocks.value.findLast(block => block.userTurnId === userTurnId);
+          if (block) {
+            const items = byBlock.get(block.id) || [];
+            items.push(item);
+            byBlock.set(block.id, items);
+            return;
+          }
+        }
+        transcript.push(item);
+      };
+      for (const wait of waits) {
+        add(wait, { kind: wait.waitingStage, label: vpStore?.vpLabel?.(wait.vpId, route.agentId) || wait.vpId });
+      }
+      for (const failure of failures) {
+        add(failure, { key: 'failure:' + failure.turnId, failed: true,
+          kind: failure.reason === 'request_retry_time_exhausted' ? 'retryBudgetReached'
+            : failure.retryAttempts > 0 ? 'failedAfterRetry' : 'failed' });
+      }
+      return placement;
+    });
 
     const retryableFailedTurns = Vue.computed(() => visibleYeaftRetryableTurns(store, store.activeSessionRoute));
 
@@ -1980,7 +2018,7 @@ export default {
       initialMessagesLoadingText,
       previewShowTypingDots,
       isPreviewMode,
-      waitingStatus, waitingStages, waitingFailures,
+      waitingStatus, responseStatus,
       retryableFailedTurns, failedTurnStatusText, failedTurnRelayErrorText, retryFailedTurn,
       animation,
       waitClockKey,

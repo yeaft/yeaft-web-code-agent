@@ -2,8 +2,78 @@ import { randomUUID } from 'node:crypto';
 import { expect } from '@playwright/test';
 import { test } from '../../fixtures/test-server.js';
 import { createVpStatusBroker } from '../../../agent/yeaft/vp-status-broker.js';
+import { OTHER_SESSION, pane, SESSION, sessionTurnsFixture } from '../../helpers/session-turns.js';
 
 test.use({ serverEnv: { SERVE_DIST: 'true', YEAFT_LOCAL_RUN: 'true' } });
+test('response status follows the latest message and stays with its own turn when lanes split', async ({ chatPage: page, mockAgent }, info) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const wire = await sessionTurnsFixture(page, mockAgent);
+  const messages = page.locator('.yeaft-page .messages');
+  const footer = messages.locator(':scope > .session-response-status');
+  const note = turn => pane(page, turn).locator('.concurrent-turn-body > .session-response-status');
+  const sendWait = (turn, waitingStage, revision) => wire.event({
+    type: 'query_progress', sessionId: SESSION, ...turn.executions[0], waitingStage, revision,
+  });
+  const expectBelow = async (status, message) => {
+    await expect(status).toBeVisible();
+    await expect(message).toBeVisible();
+    await expect.poll(async () => {
+      const [noteBox, messageBox] = await Promise.all([status.boundingBox(), message.boundingBox()]);
+      return noteBox && messageBox && noteBox.y >= messageBox.y + messageBox.height - 1;
+    }).toBe(true);
+  };
+
+  const a = await wire.send('Earlier request');
+  sendWait(a, 'provider', 1);
+  await expect(footer).toContainText('still waiting for the model provider');
+  await expectBelow(footer, messages.locator('.message-user-block').filter({ hasText: 'Earlier request' }));
+  wire.delta(a, 'First response update');
+  sendWait(a, null, 2);
+  await expect(footer).toBeEmpty();
+  await expect(footer).toHaveCSS('position', 'absolute');
+  sendWait(a, 'provider', 3);
+  await expectBelow(footer, messages.locator('.assistant-turn').filter({ hasText: 'First response update' }));
+  await expect(footer).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(footer).toHaveCSS('position', 'static');
+
+  const b = await wire.send('Later request');
+  wire.delta(b, 'Second response update');
+  sendWait(b, 'retrying', 1);
+  await expect(footer).toBeEmpty();
+  await expect(note(a)).toContainText('still waiting for the model provider');
+  await expect(note(b)).toContainText('preparing to retry');
+  await expectBelow(note(a), pane(page, a).locator('.assistant-turn'));
+  await expectBelow(note(b), pane(page, b).locator('.assistant-turn'));
+  await expect(messages.locator('.session-response-status-line')).toHaveCount(2);
+
+  wire.finish(a);
+  await expect(messages.locator('.parallel-turn-region')).toHaveCount(0);
+  await expect(footer).toContainText('preparing to retry');
+  await expect(messages.locator('.session-response-status-line')).toHaveCount(1);
+
+  // A timeout replaces the live note, without moving the message to a banner.
+  const failure = { ...b.executions[0], state: 'error', since: Date.now(), settledTurnId: b.executions[0].turnId,
+    errorDetail: { code: 'provider_watchdog_timeout', retryAttempts: 1 } };
+  wire.finish(b, 'errored', { deferSnapshot: true });
+  wire.event({ type: 'vp_status_snapshot', sessionId: SESSION, statuses: [{
+    sessionId: SESSION, vpId: failure.vpId, state: 'error', since: failure.since, threads: [failure],
+  }] });
+  const errorNote = footer.locator('.is-failure');
+  await expect(errorNote).toContainText('timed out after retrying');
+  await expect(messages.locator('.session-response-status-line')).toHaveCount(1);
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = 'dark';
+    window.Pinia.useChatStore().changeLocale('zh-CN');
+  });
+  await expect(errorNote).toContainText('重试后模型服务响应仍然超时');
+  expect(await errorNote.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath('session-inline-timeout-dark-320.png'), animations: 'disabled' });
+
+  await wire.open(OTHER_SESSION);
+  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
+});
+
 test('native Session progress is ephemeral, scoped and readable in light/dark at 320px', async ({ chatPage: page, mockAgent }, info) => {
   test.setTimeout(60_000); // Includes three viewport/theme captures and two reconnects.
   await page.setViewportSize({ width: 1400, height: 900 });
@@ -41,13 +111,15 @@ test('native Session progress is ephemeral, scoped and readable in light/dark at
     turnId: event.turnId, revision: event.revision++, waitingStage: 'provider' };
   broker.recordQueryProgress(wait);
   send(wait);
-  const waitingBanner = page.locator('.messages .yeaft-waiting-stages');
-  await expect(waitingBanner).toContainText('still waiting for the model provider');
+  const waitStatus = page.locator('.messages > .session-response-status');
+  await expect(waitStatus).toHaveRole('status');
+  await expect(waitStatus).toContainText('still waiting for the model provider');
+  await expect(page.locator('.messages .typing-status-banner').filter({ hasText: 'still waiting for the model provider' })).toHaveCount(0);
   send({ ...wait, revision: event.revision++, waitingStage: 'tool' });
-  await expect(waitingBanner).toContainText('is running a tool');
+  await expect(waitStatus).toContainText('is running a tool');
   send({ ...wait, revision: event.revision++, waitingStage: null });
-  await expect(waitingBanner).toHaveCount(0);
-  send(wait); // An out-of-order stage cannot resurrect the banner.
+  await expect(waitStatus).toBeEmpty();
+  send(wait); // An out-of-order stage cannot resurrect the note.
   const toolFrame = data => mockAgent.send({ type: 'yeaft_output', conversationId, sessionId: session.id,
     vpId: event.vpId, turnId: event.turnId, threadId: event.threadId, data });
   const startCall = (id, name, ts) => toolFrame({ type: 'assistant', ts,
