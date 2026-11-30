@@ -62,6 +62,11 @@ import {
   mergeVerifiedMedia,
 } from '../../web/cosmos/web-media.js';
 import {
+  buildArticleFallbackMedia,
+  buildArticleRenderBlocks,
+  stripDuplicateLeadingHeading,
+} from '../../web/cosmos/web-article.js';
+import {
   COSMIC_WEB_FOLLOW_UP_MAX_LENGTH,
   computeAgentPopoverStyle,
 } from '../../web/cosmos/web-composer.js';
@@ -242,8 +247,9 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     });
   }
 
-  it('bootstraps, opens reader (marking read + auto-triggering AI web-researched report without raw /article scraping), and resets cleanly', async () => {
+  it('bootstraps, opens reader in Original Article mode first (fetching /article without auto-running AI), triggers AI Brief only on demand, and resets cleanly', async () => {
     let articleEndpointCalled = false;
+    let aiBriefCalled = false;
     mockApi([
       {
         match: (u) => u.startsWith('/api/cosmic-web/bootstrap'),
@@ -278,7 +284,16 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
         match: (u) => u.startsWith('/api/cosmic-web/clusters/c1/article'),
         body: () => {
           articleEndpointCalled = true;
-          return { title: '大模型架构新突破', markdown: '## 关键亮点\n\n性能翻倍。', quality: 'full', sourceUrl: 'https://example.com/ai-1' };
+          return {
+            title: '大模型架构新突破',
+            markdown: '## 关键亮点\n\n性能翻倍。',
+            blocks: [
+              { type: 'markdown', markdown: '## 关键亮点\n\n性能翻倍。' },
+              { type: 'image', url: 'https://cdn.example/arch.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Farch.png&exp=9999&sig=ok', kind: 'image', caption: '架构图' },
+            ],
+            quality: 'full',
+            sourceUrl: 'https://example.com/ai-1',
+          };
         },
       },
       {
@@ -287,16 +302,19 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
       },
       {
         match: (u, m) => u === '/api/cosmic-web/clusters/c1/ai-brief' && m === 'POST',
-        body: {
-          tldr: '新一代架构将推理成本减半。',
-          sections: [{ heading: '事件还原', body: '通过稀疏激活将推理延迟降低 50%。' }],
-          bullets: ['要点一', '要点二', '要点三'],
-          impact: '加速本地与端侧部署普及。',
-          followUps: ['对 Yeaft 引擎路由有何借鉴？', '对比现有模型吞吐如何？'],
-          searchCount: 2,
-          researched: true,
-          fullMarkdown: '新一代架构将推理成本减半。',
-          agentName: 'Workstation',
+        body: () => {
+          aiBriefCalled = true;
+          return {
+            tldr: '新一代架构将推理成本减半。',
+            sections: [{ heading: '事件还原', body: '通过稀疏激活将推理延迟降低 50%。' }],
+            bullets: ['要点一', '要点二', '要点三'],
+            impact: '加速本地与端侧部署普及。',
+            followUps: ['对 Yeaft 引擎路由有何借鉴？', '对比现有模型吞吐如何？'],
+            searchCount: 2,
+            researched: true,
+            fullMarkdown: '新一代架构将推理成本减半。',
+            agentName: 'Workstation',
+          };
         },
       },
     ]);
@@ -310,8 +328,18 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     await webStore.openClusterReader('c1', { expanded: false });
     await flushPromises();
     expect(webStore.readerOpen).toBe(true);
-    expect(articleEndpointCalled).toBe(false);
+    expect(webStore.readerTab).toBe('article');
+    expect(articleEndpointCalled).toBe(true);
+    expect(aiBriefCalled).toBe(false);
+    expect(webStore.aiBriefData).toBeNull();
+    expect(webStore.articleData?.blocks).toHaveLength(2);
     expect(webStore.feedItems[0].unread).toBe(false);
+
+    // Switching explicitly to AI Brief triggers POST /ai-brief on demand
+    await webStore.setReaderTab('ai');
+    await flushPromises();
+    expect(webStore.readerTab).toBe('ai');
+    expect(aiBriefCalled).toBe(true);
     expect(webStore.aiBriefData?.tldr).toContain('推理成本减半');
     expect(webStore.aiBriefData?.followUps).toHaveLength(2);
 
@@ -793,8 +821,8 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     webStore.feedLoaded = true;
     webStore.prefs.onboarded = true;
 
-    // (a) Completed AI brief for source A must clear immediately when switching to source B
-    await webStore.openClusterReader('c1', { itemId: 'src-a' });
+    // (a) Completed AI brief for source A must clear immediately when switching to source B (in AI tab)
+    await webStore.openClusterReader('c1', { itemId: 'src-a', tab: 'ai' });
     await flushPromises();
     expect(webStore.aiBriefData?.tldr).toBe('Completed Brief A');
 
@@ -1394,6 +1422,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     webStore.prefs.onboarded = true;
     webStore.readerOpen = true;
     webStore.readerClusterId = 'c-nba';
+    webStore.readerTab = 'ai';
     webStore.domains = [
       { id: 'sports', labelZh: '体育与赛事', labelEn: 'Sports & NBA', colorToken: 'coral', unreadCount: 1, itemCount: 1, sources: [] },
     ];
@@ -1665,12 +1694,12 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     webStore.prefs.onboarded = true;
 
     // Blocker #6: reopening same cluster with a different itemId clears previous source state & sends itemId on follow-up
-    await webStore.openClusterReader('c-multi', { itemId: 'item-1' });
+    await webStore.openClusterReader('c-multi', { itemId: 'item-1', tab: 'ai' });
     await flushPromises();
     expect(webStore.aiBriefData?.tldr).toBe('Brief for item-1');
     webStore.followUpThread = [{ id: 'old', question: 'Q', answer: 'A', citations: [], media: [] }];
 
-    await webStore.openClusterReader('c-multi', { itemId: 'item-2' });
+    await webStore.openClusterReader('c-multi', { itemId: 'item-2', tab: 'ai' });
     await flushPromises();
     expect(webStore.aiBriefData?.tldr).toBe('Brief for item-2');
     expect(webStore.followUpThread).toEqual([]);
@@ -1722,14 +1751,14 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(wrapper.find('.cw-reader-modal .cw-whisper-btn').attributes('disabled')).toBeDefined();
     expect(wrapper.find('.cw-reader-modal .cw-inline-hint').exists()).toBe(true);
 
-    // CW2-06: on-demand Clean Article toggle works independently of AI
-    await wrapper.find('.cw-reader-modal .cw-clean-article-toggle').trigger('click');
+    // CW2-06: Clean Article tab loads independently of AI
+    await wrapper.find('.cw-reader-modal .cw-reader-tab-article').trigger('click');
     await flushPromises();
-    expect(wrapper.find('.cw-reader-modal .cw-clean-article-panel').text()).toContain('Clean extracted article paragraph without AI.');
+    expect(wrapper.find('.cw-reader-modal .cw-article-flow').text()).toContain('Clean extracted article paragraph without AI.');
 
     // CW2-06 & Round 6 Blocker #2: resetting same cluster back to default keeps default intent (activeArticleItemId=null)
     // while pinning resolvedSourceItemId='item-1' across brief, Clean Article, and follow-up even if server promotes a newer default mid-session
-    await webStore.openClusterReader('c-multi', { expanded: true });
+    await webStore.openClusterReader('c-multi', { expanded: true, tab: 'ai' });
     await flushPromises();
     expect(webStore.activeArticleItemId).toBeNull();
     expect(webStore.resolvedSourceItemId).toBe('item-1');
@@ -1737,7 +1766,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
 
     // Round 3 Blocker #4 & Round 4 Nit 2: URL-only selection of source 2 aligns excerpt, active chip, Clean Article query, AI brief, AND follow-up
     const priorFollowUps = followUpBodies.length;
-    await webStore.openClusterReader('c-multi', { url: 'https://s2.example/b', expanded: true });
+    await webStore.openClusterReader('c-multi', { url: 'https://s2.example/b', expanded: true, tab: 'ai' });
     await flushPromises();
     expect(webStore.activeArticleItemId).toBe('item-2');
     expect(webStore.aiBriefData?.tldr).toBe('Brief for item-2');
@@ -1747,9 +1776,9 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(wrapper.find('.cw-reader-modal .cw-immediate-excerpt').text()).toContain('Excerpt 2');
     webStore.aiBriefLoading = false;
     await flushPromises();
-    await wrapper.find('.cw-reader-modal .cw-clean-article-toggle').trigger('click');
+    await wrapper.find('.cw-reader-modal .cw-reader-tab-article').trigger('click');
     await flushPromises();
-    expect(wrapper.find('.cw-reader-modal .cw-clean-article-panel').text()).toContain('Clean extracted article paragraph without AI.');
+    expect(wrapper.find('.cw-reader-modal .cw-article-flow').text()).toContain('Clean extracted article paragraph without AI.');
     await webStore.askFollowUp('c-multi', 'Source 2 detail?');
     expect(followUpBodies.length).toBe(priorFollowUps + 1);
     expect(followUpBodies.at(-1).itemId).toBe('item-2');
@@ -1759,18 +1788,21 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
       { id: 'item-1', sourceName: 'Source 1', title: 'S1', summaryExcerpt: 'Excerpt 1', url: 'https://s1.example/a' },
       { id: 'item-2-new', sourceName: 'Source 2 New', title: 'S2 New', summaryExcerpt: 'Excerpt 2 New', url: 'https://s2.example/b' },
     ];
-    await webStore.openClusterReader('c-multi', { url: 'https://s2.example/b', expanded: true });
+    webStore.cleanArticleOpen = true;
+    await webStore.openClusterReader('c-multi', { url: 'https://s2.example/b', expanded: true, tab: 'ai' });
     await flushPromises();
     expect(webStore.activeArticleItemId).toBe('item-2-new');
     expect(webStore.aiBriefData?.tldr).toBe('Brief for item-2-new');
     expect(webStore.followUpThread).toEqual([]);
-    expect(wrapper.find('.cw-reader-modal .cw-clean-article-panel').text()).toContain('Refreshed Source 2 clean paragraph.');
+    await wrapper.find('.cw-reader-modal .cw-reader-tab-article').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.cw-reader-modal .cw-article-flow').text()).toContain('Refreshed Source 2 clean paragraph.');
 
     // Round 5 & 6 Blocker #2 (default-source pinning & reopen drift):
     // 1. Open default -> pinned to item-1 (activeArticleItemId stays null).
     // 2. Server promotes item-0-new while reader stays open -> Clean Article & Follow-up STILL stay pinned to item-1 (no cross-source mismatch or activeArticleItemId mutation)!
     // 3. Reopening default fetches fresh detail -> detects drift item-1 -> item-0-new, invalidates all three, and regenerates for item-0-new!
-    await webStore.openClusterReader('c-multi', { expanded: true });
+    await webStore.openClusterReader('c-multi', { expanded: true, tab: 'ai' });
     await flushPromises();
     expect(webStore.activeArticleItemId).toBeNull();
     expect(webStore.resolvedSourceItemId).toBe('item-1');
@@ -1780,7 +1812,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
       { id: 'item-0-new', sourceName: 'Source 0 Breaking', title: 'S0', summaryExcerpt: 'Excerpt 0 Breaking', url: 'https://s0.example/breaking' },
       { id: 'item-1', sourceName: 'Source 1', title: 'S1', summaryExcerpt: 'Excerpt 1', url: 'https://s1.example/a' },
     ];
-    await wrapper.find('.cw-reader-modal .cw-clean-article-toggle').trigger('click');
+    await wrapper.find('.cw-reader-modal .cw-reader-tab-article').trigger('click');
     await flushPromises();
     expect(webStore.articleData?.itemId).toBe('item-1');
     expect(webStore.activeArticleItemId).toBeNull();
@@ -1789,7 +1821,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(followUpBodies.length).toBe(beforePinnedFu + 1);
     expect(followUpBodies.at(-1).itemId).toBe('item-1');
     // Now reopen default -> fresh detail promotes item-0-new -> invalidates brief, clean article & follow-up!
-    await webStore.openClusterReader('c-multi', { expanded: true });
+    await webStore.openClusterReader('c-multi', { expanded: true, tab: 'ai' });
     await flushPromises();
     expect(webStore.activeArticleItemId).toBeNull();
     expect(webStore.resolvedSourceItemId).toBe('item-0-new');
@@ -1942,7 +1974,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
       }
       return prevFetchFirst(url, opts);
     });
-    const firstOpenPromise1 = webStore.openClusterReader('c-first-open', { expanded: true });
+    const firstOpenPromise1 = webStore.openClusterReader('c-first-open', { expanded: true, tab: 'ai' });
     await flushPromises();
     expect(webStore.activeClusterDetail).toBeNull();
     // User interacts with real reader modal controls BEFORE first detail finishes loading:
@@ -1957,7 +1989,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     await flushPromises();
     expect(webStore.followUpLoading).toBe(true);
     // 3. Round 12 Blocker #2/#3: Reopen the SAME story BEFORE first detail response arrives (activeClusterDetail is STILL null)!
-    const firstOpenPromise2 = webStore.openClusterReader('c-first-open', { expanded: true });
+    const firstOpenPromise2 = webStore.openClusterReader('c-first-open', { expanded: true, tab: 'ai' });
     await firstOpenPromise1;
     await flushPromises();
     expect(firstDetailCallCount).toBe(2);
@@ -2054,7 +2086,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
       }
       return midFetch(url, opts);
     });
-    const reopenDriftPromise1 = webStore.openClusterReader('c-first-open', { expanded: true });
+    const reopenDriftPromise1 = webStore.openClusterReader('c-first-open', { expanded: true, tab: 'ai' });
     await flushPromises();
     // Click 'engineering' perspective pill (index 1) AND submit a follow-up while Reopen #1 is pending
     const reopenPerspBtns = wrapper.findAll('.cw-reader-modal .cw-persp-btn');
@@ -2064,7 +2096,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     await reopenInput.trigger('keydown.enter');
     await flushPromises();
     // Now Reopen #2 supersedes Reopen #1 BEFORE Reopen #1 resolves -> aborts Reopen #1!
-    const reopenDriftPromise2 = webStore.openClusterReader('c-first-open', { expanded: true });
+    const reopenDriftPromise2 = webStore.openClusterReader('c-first-open', { expanded: true, tab: 'ai' });
     await reopenDriftPromise1;
     await flushPromises();
     // CRITICAL: Neither brief nor follow-up may fire prematurely against stale 'item-b' when Reopen #1 aborts,
@@ -2247,7 +2279,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     }
 
     // CW2-06: stored excerpt displays immediately even while AI brief is loading
-    await webStore.openClusterReader('c-multi', { expanded: true });
+    await webStore.openClusterReader('c-multi', { expanded: true, tab: 'ai' });
     await flushPromises();
     webStore.aiBriefLoading = true;
     await flushPromises();
@@ -3827,6 +3859,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     webStore.prefs = { ...webStore.prefs, onboarded: true };
     webStore.readerOpen = true;
     webStore.readerClusterId = 'c-r1';
+    webStore.readerTab = 'ai';
     webStore.activeClusterDetail = {
       id: 'c-r1',
       domainId: 'ai',
@@ -4019,6 +4052,209 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(webStore.sourceSelectionRev).toBe(revBeforeB + 1);
     expect(webStore.explicitSourceSwitchRev).toBe(explicitBeforeB);
     expect(wrapper.vm.composerInput).toBe('Newer draft Q2 must never be lost');
+
+    wrapper.unmount();
+  });
+
+  it('defaults to Original Article text + inline proxied images without auto-triggering AI, handles source switch/fallbacks/dedup, and triggers AI Brief only on demand', async () => {
+    // 1. Unit tests for web-article helpers
+    expect(stripDuplicateLeadingHeading('# Open-Weights Launch!\n\nBody paragraph.', 'Open-Weights Launch')).toBe('Body paragraph.');
+    expect(stripDuplicateLeadingHeading('# Different Heading\n\nBody paragraph.', 'Open-Weights Launch')).toBe('# Different Heading\n\nBody paragraph.');
+
+    const img1Proxy = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Finline-1.jpg&exp=9999&sig=s1';
+    const img1Rotated = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Finline-1.jpg&exp=8888&sig=s2';
+    const img2Proxy = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fchart-2.png&exp=9999&sig=s3';
+    const parsed = buildArticleRenderBlocks({
+      blocks: [
+        { type: 'markdown', markdown: '# Battery Breakthrough\n\nFirst paragraph of the original report.' },
+        { type: 'image', url: 'https://evil.example/direct.jpg', proxyUrl: 'https://evil.example/direct.jpg', kind: 'image', caption: 'Must reject direct URL' },
+        { type: 'image', url: 'https://cdn.example/inline-1.jpg', proxyUrl: img1Proxy, kind: 'image', caption: 'Lab prototype cell' },
+        { type: 'image', url: 'https://cdn.example/inline-1.jpg', proxyUrl: img1Rotated, kind: 'image', caption: 'Duplicate inline' },
+        { type: 'markdown', markdown: 'Second paragraph explaining energy density.' },
+      ],
+    }, { headline: 'Battery Breakthrough', renderProse: (md) => `<p>${md}</p>` });
+    expect(parsed.blocks.map((b) => b.type)).toEqual(['markdown', 'image', 'markdown']);
+    expect(parsed.blocks[0].html).toBe('<p>First paragraph of the original report.</p>');
+    expect(parsed.blocks[1].proxyUrl).toBe(img1Proxy);
+    expect(parsed.inlineMedia).toHaveLength(1);
+    expect(buildArticleFallbackMedia({ media: [{ proxyUrl: img2Proxy }] }, [{ proxyUrl: img2Proxy }], parsed.inlineMedia, {})).toEqual([]);
+    expect(buildArticleFallbackMedia({ media: [{ proxyUrl: img2Proxy }] }, [], [], {})).toHaveLength(1);
+
+    // 2. End-to-end store + Overlay + ReaderModal behavior
+    let aiBriefCalls = 0;
+    const articleCalls = [];
+    mockApi([
+      {
+        match: (u, m) => u === '/api/cosmic-web/clusters/c-orig' && m === 'GET',
+        body: {
+          id: 'c-orig',
+          domainId: 'tech',
+          headline: 'Battery Breakthrough',
+          summaryExcerpt: 'Fallback excerpt text.',
+          media: [{ proxyUrl: img1Proxy, kind: 'image', caption: 'Cover photo' }],
+          items: [
+            { id: 'it-a', sourceName: 'TechWire', title: 'Battery Breakthrough', url: 'https://techwire.example/battery', summaryExcerpt: 'Excerpt A' },
+            { id: 'it-b', sourceName: 'SciencePost', title: 'Battery Breakthrough', url: 'https://sciencepost.example/battery', summaryExcerpt: 'Excerpt B' },
+          ],
+        },
+      },
+      {
+        match: (u, m) => u.startsWith('/api/cosmic-web/clusters/c-orig/article') && m === 'GET',
+        body: (u) => {
+          articleCalls.push(u);
+          if (u.includes('itemId=it-b')) {
+            return {
+              itemId: 'it-b',
+              title: 'Battery Breakthrough',
+              markdown: 'Second source full article text.',
+              blocks: [{ type: 'markdown', markdown: 'Second source full article text.' }],
+              media: [{ url: 'https://cdn.example/chart-2.png', proxyUrl: img2Proxy, kind: 'image', caption: 'Fallback lead chart' }],
+              quality: 'partial',
+            };
+          }
+          return {
+            itemId: 'it-a',
+            title: 'Battery Breakthrough',
+            markdown: '# Battery Breakthrough\n\nFirst paragraph of the original report.\n\nSecond paragraph explaining energy density.',
+            blocks: [
+              { type: 'markdown', markdown: '# Battery Breakthrough\n\nFirst paragraph of the original report.' },
+              { type: 'image', url: 'https://cdn.example/inline-1.jpg', proxyUrl: img1Proxy, kind: 'image', caption: 'Lab prototype cell' },
+              { type: 'markdown', markdown: 'Second paragraph explaining energy density.' },
+            ],
+            media: [{ url: 'https://cdn.example/inline-1.jpg', proxyUrl: img1Proxy, kind: 'image', caption: 'Lab prototype cell' }],
+            quality: 'full',
+          };
+        },
+      },
+      {
+        match: (u, m) => u === '/api/cosmic-web/clusters/c-orig/community' && m === 'GET',
+        body: { media: [], communityComments: [] },
+      },
+      {
+        match: (u, m) => u === '/api/cosmic-web/clusters/c-orig/state' && m === 'PATCH',
+        body: { unread: false, bookmarked: false, muted: false },
+      },
+      {
+        match: (u, m) => u === '/api/cosmic-web/clusters/c-orig/ai-brief' && m === 'POST',
+        body: () => {
+          aiBriefCalls += 1;
+          return {
+            tldr: 'On-demand AI synthesis ready.',
+            sections: [{ heading: 'Key Findings', body: 'AI analysis text.' }],
+            bullets: ['Point 1'],
+            media: [],
+            citations: [],
+            followUps: ['What about mass production?'],
+            researched: true,
+            evidenceCount: 2,
+          };
+        },
+      },
+      {
+        match: (u, m) => u === '/api/cosmic-web/clusters/c-orig/follow-up' && m === 'POST',
+        body: {
+          question: 'Compare with LFP?',
+          answer: 'Solid-state adds 40% gravimetric density.',
+          bullets: [],
+          media: [
+            { url: 'https://cdn.example/inline-1.jpg', proxyUrl: img1Rotated, kind: 'image', caption: 'Duplicate inline' },
+            { url: 'https://cdn.example/chart-2.png', proxyUrl: img2Proxy, kind: 'image', caption: 'Fresh comparison chart' },
+          ],
+          citations: [],
+          followUps: [],
+        },
+      },
+    ]);
+
+    const webStore = useCosmicWebStore();
+    webStore.bootstrapped = true;
+    webStore.prefs = { ...webStore.prefs, onboarded: true };
+
+    await webStore.openClusterReader('c-orig');
+    await flushPromises();
+    expect(webStore.readerTab).toBe('article');
+    expect(articleCalls).toHaveLength(1);
+    expect(aiBriefCalls).toBe(0);
+
+    const wrapper = mount(CosmosWebOverlay, {
+      props: {
+        visible: true,
+        agents: [{ id: 'a1', name: 'server', online: true, capabilities: ['cosmic_web_briefing', 'cosmic_web_follow_up'] }],
+        agentsLive: true,
+        agentToPlanet: { a1: 'earth' },
+      },
+      global: { mocks: { $t: (k, p) => String(cosmosZh[k] || k).replace(/\{(\w+)\}/g, (_, key) => String(p?.[key] ?? '')) } },
+    });
+    await flushPromises();
+
+    // Original article flow renders interleaved prose + proxied inline image + caption, zero AI perspective bar, zero duplicate top gallery
+    expect(wrapper.find('.cw-article-flow').exists()).toBe(true);
+    expect(wrapper.find('.cw-perspective-bar').exists()).toBe(false);
+    expect(wrapper.findAll('.cw-article-prose')).toHaveLength(2);
+    expect(wrapper.findAll('.cw-article-figure')).toHaveLength(1);
+    expect(wrapper.find('.cw-article-img').attributes('src')).toBe(img1Proxy);
+    expect(wrapper.find('.cw-article-figcaption').text()).toBe('Lab prototype cell');
+    expect(wrapper.find('.cw-article-flow .cw-media-section').exists()).toBe(false);
+
+    // Clicking inline image opens full-screen lightbox
+    await wrapper.find('.cw-article-figure-btn').trigger('click');
+    expect(webStore.lightboxMedia?.proxyUrl).toBe(img1Proxy);
+    webStore.closeLightbox();
+    await flushPromises();
+
+    // Direct follow-up after reading original article deduplicates inline article image (even with rotated signature)
+    await webStore.askFollowUp('c-orig', 'Compare with LFP?');
+    await flushPromises();
+    const fuImgs = wrapper.findAll('.cw-followups-thread .cw-media-img');
+    expect(fuImgs).toHaveLength(1);
+    expect(fuImgs[0].attributes('src')).toBe(img2Proxy);
+
+    // Switching sources in Article mode fetches the new source's article WITHOUT triggering AI Brief
+    await wrapper.findAll('.cw-footnote-switch')[1].trigger('click');
+    await flushPromises();
+    expect(articleCalls).toHaveLength(2);
+    expect(articleCalls[1]).toContain('itemId=it-b');
+    expect(aiBriefCalls).toBe(0);
+    // Source B has no inline images -> fallback lead media displays + partial notice appears
+    expect(wrapper.find('.cw-article-flow .cw-media-img').attributes('src')).toBe(img2Proxy);
+    expect(wrapper.find('.cw-article-notice').exists()).toBe(true);
+
+    // Search-only and blocked fallback states render clean CTAs without auto-running AI
+    webStore.articleData = { itemId: 'it-b', title: 'Hot Search', markdown: '', blocks: [], media: [], quality: 'search_only' };
+    await flushPromises();
+    expect(wrapper.find('.cw-article-fallback').text()).toContain(cosmosZh['cosmos.web.reader.searchOnlyTitle']);
+    expect(aiBriefCalls).toBe(0);
+
+    // Clicking the AI Brief tab triggers POST /ai-brief on demand
+    await wrapper.find('.cw-reader-tab-ai').trigger('click');
+    await flushPromises();
+    expect(webStore.readerTab).toBe('ai');
+    expect(aiBriefCalls).toBe(1);
+    expect(wrapper.find('.cw-perspective-bar').exists()).toBe(true);
+    expect(wrapper.find('.cw-pull-quote').text()).toContain('On-demand AI synthesis ready.');
+
+    // ReaderModal copyMarkdown copies original article Markdown in article tab, AI brief in ai tab
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    webStore.articleData = {
+      itemId: 'it-b',
+      title: 'Battery Breakthrough',
+      markdown: 'Pure original text body.',
+      blocks: [{ type: 'markdown', markdown: 'Pure original text body.' }],
+      media: [],
+      quality: 'full',
+    };
+    webStore.readerExpanded = true;
+    webStore.readerTab = 'article';
+    await flushPromises();
+    const modal = wrapper.findComponent(CosmosWebReaderModal);
+    expect(modal.exists()).toBe(true);
+    await modal.vm.copyMarkdown();
+    expect(writeText).toHaveBeenLastCalledWith('# Battery Breakthrough\n\nPure original text body.');
+    webStore.readerTab = 'ai';
+    await flushPromises();
+    await modal.vm.copyMarkdown();
+    expect(writeText.mock.calls.at(-1)[0]).toContain('On-demand AI synthesis ready.');
 
     wrapper.unmount();
   });

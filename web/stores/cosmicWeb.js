@@ -392,7 +392,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
 
     readerOpen: false,
     readerExpanded: false,
-    readerTab: 'ai', // 'ai' (default Cosmic Web 2.0 deep report)
+    readerTab: 'article', // 'article' (default clean original text + inline images) | 'ai' (on-demand AI deep brief)
 
     articleLoading: false,
     articleData: null,
@@ -904,7 +904,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       }
     },
 
-    async openClusterReader(clusterId, { expanded = false, itemId = null, url = null, debounceMs = 0 } = {}) {
+    async openClusterReader(clusterId, { expanded = false, itemId = null, url = null, tab = null, debounceMs = 0 } = {}) {
       if (!clusterId) return;
 
       // Determine session identity strictly from open story + source selection (NOT whether activeClusterDetail has loaded yet)
@@ -926,7 +926,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       // Immediately cancel any pending auto-brief timer and replace detail/community fetches.
       // Only abort source-scoped channels (article, aiBrief, followUp) and bump sourceSelectionRev
       // when actually switching story/source (or later inside reconcileTask if fresh detail confirms pin drift),
-      // so reselecting the SAME open story preserves an in-flight follow-up POST or brief for the same pin!
+      // so reselecting the SAME open story preserves an in-flight follow-up POST, article fetch, or brief for the same pin!
       clearAutoBriefTimer();
       invalidateChannel('detail');
       invalidateChannel('community');
@@ -940,6 +940,10 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         && activeReaderReconcile.session === readerSessionToken
         ? activeReaderReconcile
         : null;
+
+      const resolvedTab = tab === 'ai'
+        ? 'ai'
+        : (tab === 'article' ? 'article' : (isSameSessionReopen ? (this.readerTab || 'article') : 'article'));
 
       this.detailLoading = false;
       if (!isSameSessionReopen) {
@@ -958,7 +962,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.readerClusterId = clusterId;
       this.readerOpen = true;
       this.readerExpanded = Boolean(expanded);
-      this.readerTab = 'ai';
+      this.readerTab = resolvedTab;
       this.drawerCollapsed = false;
       this.lightboxMedia = null;
 
@@ -988,13 +992,19 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         this.lastFailedFollowUp = null;
       }
 
+      // Avoid flashing an empty-article fallback before detail reconciliation triggers `loadArticle`.
+      const primedArticleLoading = this.readerTab === 'article' && !this.articleData && !this.articleError;
+      if (primedArticleLoading) {
+        this.articleLoading = true;
+      }
+
       this.emitPulse({ clusterId, count: 10 });
 
       // Mark read optimistically
       this.markRead(clusterId, true);
 
       // Reconcile fresh detail + repin + stale invalidation as a single barrier (activeReaderReconcile)
-      // so implicit-source UI actions (perspective switches, follow-ups, clean article) during EITHER first-open
+      // so implicit-source UI actions (tab switches, perspective switches, follow-ups, clean article) during EITHER first-open
       // OR same-cluster reopen defer cleanly until repin & stale invalidation complete.
       let capturedRev = this.sourceSelectionRev;
       const reconcileEntry = {
@@ -1060,7 +1070,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           this.followUpError = null;
           this.lastFailedFollowUp = null;
           if (!reconcileEntry.hasDeferredFollowUp) this.followUpLoading = false;
-          if (this.cleanArticleOpen && !reconcileEntry.hasDeferredArticle) {
+          if ((this.readerTab === 'article' || this.cleanArticleOpen) && !reconcileEntry.hasDeferredArticle) {
             restartCleanArticle = true;
           }
         }
@@ -1074,18 +1084,52 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       activeReaderReconcile = reconcileEntry;
 
       const reconciled = await reconcileTask;
-      if (!reconciled?.ok) return;
+      if (!reconciled?.ok) {
+        if (
+          primedArticleLoading
+          && capturedGen === storeGeneration
+          && this.readerOpen
+          && this.readerClusterId === clusterId
+          && this.sourceSelectionRev === capturedRev
+          && !channelControllers.has('article')
+          && !reconcileEntry.hasDeferredArticle
+        ) {
+          this.articleLoading = false;
+        }
+        return;
+      }
       const { detail } = reconciled;
       capturedRev = reconciled.capturedRev;
+
+      if (!detail?.isPrivateSource && !(Array.isArray(detail?.communityComments) && detail.communityComments.length)) {
+        void this.loadClusterCommunity(clusterId, capturedRev);
+      }
+
+      if (this.readerTab === 'article') {
+        if (
+          !reconcileEntry.hasDeferredArticle
+          && (reconciled.restartCleanArticle || (!this.articleData && !channelControllers.has('article')))
+        ) {
+          void this.loadArticle(clusterId, {
+            itemId: this.activeArticleItemId || this.resolvedSourceItemId || undefined,
+            url: this.activeArticleUrl || undefined,
+          });
+        } else if (!channelControllers.has('article') && !reconcileEntry.hasDeferredArticle) {
+          this.articleLoading = false;
+        }
+        return;
+      }
+
+      // User switched to AI tab while detail was reconciling — clear primed article shimmer if no article fetch started.
+      if (primedArticleLoading && !channelControllers.has('article') && !reconcileEntry.hasDeferredArticle) {
+        this.articleLoading = false;
+      }
+
       if (reconciled.restartCleanArticle && this.cleanArticleOpen && !reconcileEntry.hasDeferredArticle) {
         void this.loadArticle(clusterId, {
           itemId: this.activeArticleItemId || this.resolvedSourceItemId || undefined,
           url: this.activeArticleUrl || undefined,
         });
-      }
-
-      if (!detail?.isPrivateSource && !(Array.isArray(detail?.communityComments) && detail.communityComments.length)) {
-        void this.loadClusterCommunity(clusterId, capturedRev);
       }
 
       if (!this.aiBriefData && !this.aiBriefLoading && !reconcileEntry.hasDeferredBrief) {
@@ -1096,6 +1140,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
             capturedGen !== storeGeneration
             || !this.readerOpen
             || this.readerClusterId !== clusterId
+            || this.readerTab !== 'ai'
             || this.sourceSelectionRev !== capturedRev
             || this.aiBriefData
             || this.aiBriefLoading
@@ -1112,6 +1157,39 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         } else {
           triggerBrief();
         }
+      }
+    },
+
+    async setReaderTab(tab, { agentId = null, perspective = null, mode = 'brief', force = false } = {}) {
+      const nextTab = tab === 'ai' ? 'ai' : 'article';
+      clearAutoBriefTimer();
+      this.readerTab = nextTab;
+      if (!this.readerOpen || !this.readerClusterId) return;
+      const clusterId = this.readerClusterId;
+      const itemId = this.activeArticleItemId || this.resolvedSourceItemId || undefined;
+      const url = this.activeArticleUrl || undefined;
+      if (nextTab === 'article') {
+        const alreadyDeferred = Boolean(
+          activeReaderReconcile
+          && activeReaderReconcile.clusterId === clusterId
+          && activeReaderReconcile.gen === storeGeneration
+          && activeReaderReconcile.hasDeferredArticle,
+        );
+        if (force || (!this.articleData && !channelControllers.has('article') && !alreadyDeferred)) {
+          return this.loadArticle(clusterId, { itemId, url, force });
+        }
+        return;
+      }
+      if (force || (!this.aiBriefData && !this.aiBriefLoading)) {
+        return this.generateAiBrief(clusterId, {
+          mode,
+          research: !this.activeClusterDetail?.isPrivateSource,
+          itemId,
+          url,
+          agentId: agentId || undefined,
+          perspective: perspective || undefined,
+          force,
+        });
       }
     },
 
@@ -1208,19 +1286,25 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.lastFailedFollowUp = null;
       this.followUpLoading = false;
 
-      if (this.cleanArticleOpen) {
-        void this.loadArticle(clusterId, {
+      if (this.readerTab === 'ai') {
+        if (this.cleanArticleOpen) {
+          void this.loadArticle(clusterId, {
+            itemId: this.activeArticleItemId || this.resolvedSourceItemId || undefined,
+            url: this.activeArticleUrl || undefined,
+          });
+        }
+        return this.generateAiBrief(clusterId, {
+          research: !this.activeClusterDetail?.isPrivateSource,
           itemId: this.activeArticleItemId || this.resolvedSourceItemId || undefined,
           url: this.activeArticleUrl || undefined,
+          perspective: perspective || undefined,
+          agentId: agentId || undefined,
         });
       }
 
-      return this.generateAiBrief(clusterId, {
-        research: !this.activeClusterDetail?.isPrivateSource,
+      return this.loadArticle(clusterId, {
         itemId: this.activeArticleItemId || this.resolvedSourceItemId || undefined,
         url: this.activeArticleUrl || undefined,
-        perspective: perspective || undefined,
-        agentId: agentId || undefined,
       });
     },
 
@@ -1244,6 +1328,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.lightboxMedia = null;
       this.readerOpen = false;
       this.readerExpanded = false;
+      this.readerTab = 'article';
       this.readerClusterId = null;
       this.readerItemId = null;
       this.readerSelectionMode = 'default';
@@ -2197,6 +2282,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.hoveredClusterId = null;
       this.readerOpen = false;
       this.readerExpanded = false;
+      this.readerTab = 'article';
       this.readerClusterId = null;
       this.readerItemId = null;
       this.activeArticleItemId = null;

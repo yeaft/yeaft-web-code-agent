@@ -3539,4 +3539,177 @@ describe('2.0 graph and AI contracts', () => {
     await dailySvc.dailyBriefing('alice', 'user', { force: true });
     expect(JSON.stringify(dailyCaptured.at(-1)?.payload || {})).toContain(sameExcerpt);
   });
+
+  it('extracts interleaved original article text & inline images, signs public proxy URLs, strips private feed media, decodes GBK, and deduplicates article images on follow-up', async () => {
+    // 1. Direct extractCleanArticle checks: interleaved blocks, lazy data-src, srcset selection, figcaption dedup, noise filtering, code figure preservation, og:image leadMedia
+    const richHtml = `<!doctype html>
+      <html>
+        <head>
+          <title>Solid-State Battery Report</title>
+          <meta property="og:image" content="https://cdn.example/og-cover.jpg">
+          <meta property="og:image:alt" content="OG Cover">
+        </head>
+        <body>
+          <nav><img src="https://cdn.example/nav-banner.jpg"><a href="/">Home</a></nav>
+          <article>
+            <h1>Solid-State Battery Report</h1>
+            <p>Researchers demonstrated a next-generation solid-state electrolyte delivering sustained cycling performance across wide temperatures and rapid charging conditions.</p>
+            <img class="author-avatar" src="https://cdn.example/author.jpg" width="32" height="32" alt="avatar">
+            <img src="https://cdn.example/spacer.gif" width="1" height="1">
+            <img src="https://cdn.example/badge.svg">
+            <figure>
+              <a href="https://cdn.example/full-cell.jpg">
+                <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" data-src="https://cdn.example/cell-photo.jpg" alt="Cell photo">
+              </a>
+              <figcaption>Prototype cell tested at 45C.</figcaption>
+            </figure>
+            <p>Second section compares thermal runaway thresholds against conventional liquid cells under puncture trials.</p>
+            <picture>
+              <source type="image/svg+xml" srcset="https://cdn.example/vector.svg">
+              <source srcset="https://cdn.example/c_fill,w_480/chart.webp 480w, https://cdn.example/c_fill,w_1200/chart.webp 1200w">
+              <img src="https://cdn.example/blank.gif" alt="Cycle life chart">
+            </picture>
+            <figure class="highlight"><pre><code>const densityWhKg = 450;</code></pre></figure>
+            <p>Final takeaway confirms pilot line readiness for 2027 commercial vehicles.</p>
+          </article>
+        </body>
+      </html>`;
+    const extracted = extractCleanArticle(richHtml, 'https://news.example/battery', 'Fallback');
+    expect(extracted.quality).toBe('full');
+    expect(extracted.extractorVersion).toBe(ARTICLE_EXTRACTOR_VERSION);
+    expect(extracted.blocks.map(b => b.type)).toEqual(['markdown', 'image', 'markdown', 'image', 'markdown']);
+    expect(extracted.blocks[1]).toEqual({
+      type: 'image',
+      url: 'https://cdn.example/cell-photo.jpg',
+      kind: 'image',
+      caption: 'Prototype cell tested at 45C.',
+    });
+    expect(extracted.blocks[3]).toEqual({
+      type: 'image',
+      url: 'https://cdn.example/c_fill,w_1200/chart.webp',
+      kind: 'image',
+      caption: 'Cycle life chart',
+    });
+    // Figcaption attached to image block does NOT repeat as duplicate prose in blocks
+    expect(extracted.blocks[0].markdown).not.toContain('Prototype cell tested at 45C.');
+    expect(extracted.blocks[2].markdown).not.toContain('Prototype cell tested at 45C.');
+    // Image-only <a><img></a> wrapper leaves no empty []() link in markdown, and code <figure> survives intact
+    expect(extracted.markdown).not.toContain('[](');
+    expect(extracted.blocks[4].markdown).toContain('const densityWhKg = 450;');
+    expect(extracted.media.map(m => m.url)).toEqual([
+      'https://cdn.example/cell-photo.jpg',
+      'https://cdn.example/c_fill,w_1200/chart.webp',
+    ]);
+    expect(extracted.leadMedia).toEqual([
+      { url: 'https://cdn.example/og-cover.jpg', kind: 'image', caption: 'OG Cover' },
+    ]);
+
+    // Login wall leaks ZERO images in blocks/media/leadMedia
+    const walled = extractCleanArticle(
+      '<head><title>Sign in to read</title><meta property="og:image" content="https://cdn.example/paywall.jpg"></head><article><p>Please sign in to read</p><img src="https://cdn.example/leak.jpg"></article>',
+      'https://news.example/walled',
+    );
+    expect(walled.quality).toBe('blocked');
+    expect(walled.blocks).toEqual([]);
+    expect(walled.media).toEqual([]);
+    expect(walled.leadMedia).toEqual([]);
+
+    // 2. Service integration: public signed proxy blocks, private RSS image stripping, GBK decoding, legacy public upgrade, and article-grounded follow-up dedup
+    const gbkBytes = Buffer.from([
+      0x3c, 0x6d, 0x65, 0x74, 0x61, 0x20, 0x63, 0x68, 0x61, 0x72, 0x73, 0x65, 0x74, 0x3d, 0x22, 0x67, 0x62, 0x6b, 0x22, 0x3e,
+      0x3c, 0x61, 0x72, 0x74, 0x69, 0x63, 0x6c, 0x65, 0x3e, 0x3c, 0x70, 0x3e,
+      // "中文科技新闻报道" in GBK repeated 20x (160 chars) to pass full length threshold
+      ...Array(20).fill([0xd6, 0xd0, 0xce, 0xc4, 0xbf, 0xc6, 0xbc, 0xbc, 0xd0, 0xc2, 0xce, 0xc5, 0xb1, 0xa8, 0xb5, 0xc0]).flat(),
+      0x3c, 0x2f, 0x70, 0x3e, 0x3c, 0x2f, 0x61, 0x72, 0x74, 0x69, 0x63, 0x6c, 0x65, 0x3e,
+    ]);
+    let pubHtmlFetchCount = 0;
+    let pubOriginOnline = true;
+    const followUpCaptured = [];
+    const articleSvc = makeService({
+      fetcher: async (u) => {
+        if (u === 'https://news.example/battery') {
+          pubHtmlFetchCount += 1;
+          if (!pubOriginOnline) throw new Error('origin offline');
+          return { status: 200, url: u, headers: { 'content-type': 'text/html; charset=utf-8' }, text: async () => richHtml };
+        }
+        if (u === 'https://news.example/gbk-story') {
+          return { status: 200, url: u, headers: { 'content-type': 'text/html' }, bodyBuffer: gbkBytes, text: async () => gbkBytes.toString('utf8') };
+        }
+        if (u === 'https://private.example/img-post') {
+          return { status: 200, url: u, headers: { 'content-type': 'text/html' }, text: async () => richHtml };
+        }
+        return { status: 404, url: u, headers: {}, text: async () => '' };
+      },
+      requestAi: async (req) => {
+        followUpCaptured.push(req);
+        return {
+          question: req.payload.question,
+          answer: 'Cell achieves 450 Wh/kg.',
+          bullets: ['450 Wh/kg'],
+          media: [
+            { url: 'https://cdn.example/cell-photo.jpg', kind: 'image', caption: 'Repeated article inline image' },
+            { url: 'https://cdn.example/new-benchmark.png', kind: 'image', caption: 'New follow-up benchmark' },
+          ],
+          citations: [],
+          followUps: [],
+          researched: true,
+          searchCount: 1,
+          evidenceCount: 1,
+        };
+      },
+    });
+    agent('ag-art', 'alice');
+
+    db.upsertSource({ id: 'src-art-pub', ownerUserId: null, domainId: 'tech', name: 'TechDaily', url: 'https://news.example/rss', kind: 'rss' });
+    db.upsertCluster({ id: 'c-art-pub', ownerUserId: null, headline: 'Solid-State Battery Report', summaryExcerpt: 'Short excerpt', keywords: ['battery'], publishedAt: NOW });
+    db.insertItem({ id: 'it-art-pub', ownerUserId: null, clusterId: 'c-art-pub', domainId: 'tech', sourceId: 'src-art-pub', url: 'https://news.example/battery', title: 'Solid-State Battery Report', summaryExcerpt: 'Short excerpt', publishedAt: NOW, hasHotMetric: false });
+
+    // Legacy public cache without blocks upgrades automatically when origin is live, but stays preserved when origin fails
+    db.setArticleCache('alice', 'it-art-pub', {
+      title: 'Legacy', markdown: 'Legacy cached body', quality: 'full', extractorVersion: 7, itemId: 'it-art-pub', clusterId: 'c-art-pub',
+    }, NOW + HOUR);
+    pubOriginOnline = false;
+    const preserved = await articleSvc.article('alice', 'c-art-pub');
+    expect(preserved.markdown).toBe('Legacy cached body');
+    expect(preserved.blocks).toEqual([{ type: 'markdown', markdown: 'Legacy cached body' }]);
+
+    pubOriginOnline = true;
+    const upgraded = await articleSvc.article('alice', 'c-art-pub');
+    expect(pubHtmlFetchCount).toBe(2);
+    expect(upgraded.aiMarkdown).toBeUndefined();
+    expect(upgraded.leadMedia).toBeUndefined();
+    expect(upgraded.blocks.filter(b => b.type === 'image')).toHaveLength(2);
+    expect(upgraded.blocks[1].proxyUrl).toBe(toProxyMediaUrl('https://cdn.example/cell-photo.jpg', 'alice', NOW));
+    expect(upgraded.media.map(m => m.proxyUrl)).toEqual([
+      toProxyMediaUrl('https://cdn.example/cell-photo.jpg', 'alice', NOW),
+      toProxyMediaUrl('https://cdn.example/c_fill,w_1200/chart.webp', 'alice', NOW),
+    ]);
+
+    // Direct follow-up after reading original article receives cached articleMarkdown AND strips duplicated inline article photo
+    const directFu = await articleSvc.followUp('alice', 'user', 'c-art-pub', { question: 'What density was reported?' });
+    expect(followUpCaptured.at(-1).payload.articleMarkdown).toContain('const densityWhKg = 450;');
+    expect(followUpCaptured.at(-1).payload.excludeMediaUrls).toContain('https://cdn.example/cell-photo.jpg');
+    expect(directFu.media.map(m => m.url)).toEqual(['https://cdn.example/new-benchmark.png']);
+
+    // GBK HTML decodes cleanly to UTF-8 Chinese prose
+    db.upsertCluster({ id: 'c-art-gbk', ownerUserId: null, headline: 'GBK News', summaryExcerpt: '', keywords: ['gbk'], publishedAt: NOW });
+    db.insertItem({ id: 'it-art-gbk', ownerUserId: null, clusterId: 'c-art-gbk', domainId: 'tech', sourceId: 'src-art-pub', url: 'https://news.example/gbk-story', title: 'GBK News', summaryExcerpt: '', publishedAt: NOW, hasHotMetric: false });
+    const gbkArt = await articleSvc.article('alice', 'c-art-gbk');
+    expect(gbkArt.quality).toBe('full');
+    expect(gbkArt.markdown).toContain('中文科技新闻报道');
+
+    // Private RSS source NEVER proxies or emits image blocks
+    await articleSvc.savePreferences('alice', {
+      enabledDomains: ['tech'],
+      customDomains: [{ id: 'priv-img', name: 'PrivateImg', colorToken: 'violet', keywords: [], rssUrls: ['https://private.example/feed.xml'], aiRadar: false }],
+    });
+    db.upsertSource({ id: 'src-art-priv', ownerUserId: 'alice', domainId: 'priv-img', name: 'PrivFeed', url: 'https://private.example/feed.xml', kind: 'rss' });
+    db.upsertCluster({ id: 'c-art-priv', ownerUserId: 'alice', headline: 'Private With Images', summaryExcerpt: 'Private', keywords: ['private'], publishedAt: NOW, excerptVersion: db.PRIVATE_EXCERPT_VERSION });
+    db.insertItem({ id: 'it-art-priv', ownerUserId: 'alice', clusterId: 'c-art-priv', domainId: 'priv-img', sourceId: 'src-art-priv', url: 'https://private.example/img-post', title: 'Private With Images', summaryExcerpt: 'Private', publishedAt: NOW, hasHotMetric: false, excerptVersion: db.PRIVATE_EXCERPT_VERSION });
+    const privArt = await articleSvc.article('alice', 'c-art-priv');
+    expect(privArt.quality).toBe('full');
+    expect(privArt.media).toEqual([]);
+    expect(privArt.blocks.some(b => b.type === 'image')).toBe(false);
+    expect(privArt.blocks.every(b => b.type === 'markdown')).toBe(true);
+  });
 });

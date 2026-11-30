@@ -12,6 +12,10 @@ import {
   mergeVerifiedMedia,
 } from '../../../cosmos/web-media.js';
 import {
+  buildArticleFallbackMedia,
+  buildArticleRenderBlocks,
+} from '../../../cosmos/web-article.js';
+import {
   COSMIC_WEB_FOLLOW_UP_MAX_LENGTH,
   computeAgentPopoverStyle,
 } from '../../../cosmos/web-composer.js';
@@ -142,6 +146,42 @@ export default {
       const n = Number(this.aiBrief.evidenceCount);
       return Number.isFinite(n) && n > 0 ? n : 0;
     },
+    isArticleTab() {
+      return this.webStore.readerTab !== 'ai';
+    },
+    isAiTab() {
+      return this.webStore.readerTab === 'ai';
+    },
+    articleRenderResult() {
+      return buildArticleRenderBlocks(this.webStore.articleData, {
+        headline: this.cluster?.headline || this.cluster?.title || '',
+        failedMediaUrls: this.failedMediaUrls,
+        renderProse: renderCosmicWebProse,
+      });
+    },
+    articleBlocks() {
+      return this.articleRenderResult.blocks;
+    },
+    articleFallbackMedia() {
+      return buildArticleFallbackMedia(
+        this.webStore.articleData,
+        this.cluster?.media,
+        this.articleRenderResult.inlineMedia,
+        this.failedMediaUrls,
+      );
+    },
+    articleQuality() {
+      return this.webStore.articleData?.quality || '';
+    },
+    articleUnavailable() {
+      if (this.webStore.articleLoading) return false;
+      return Boolean(
+        this.webStore.articleError
+        || this.articleQuality === 'search_only'
+        || this.articleQuality === 'blocked'
+        || !this.articleBlocks.length,
+      );
+    },
     renderedCleanArticleHtml() {
       const md = this.webStore.articleData?.markdown || this.webStore.articleData?.contentMd || '';
       return md ? renderCosmicWebProse(md) : '';
@@ -193,6 +233,12 @@ export default {
       );
     },
     renderedPrimaryMedia() {
+      if (this.isArticleTab) {
+        if (this.articleRenderResult.inlineMedia.length) {
+          return this.articleRenderResult.inlineMedia;
+        }
+        return this.articleFallbackMedia;
+      }
       if (this.webStore.aiBriefError) return [];
       if (!this.aiBrief && !this.webStore.aiBriefLoading) return [];
       return this.verifiedMedia;
@@ -583,6 +629,30 @@ export default {
     isSafeCitationUrl(url) {
       return isSafeHttpUrl(url);
     },
+    selectReaderTab(tab, options = {}) {
+      this.webStore.setReaderTab(tab, {
+        perspective: this.briefPerspective,
+        agentId: this.effectiveBriefingAgentId,
+        ...options,
+      });
+    },
+    onReaderTabKeydown(e, currentTab) {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const next = currentTab === 'article' ? 'ai' : 'article';
+      this.selectReaderTab(next);
+      this.$nextTick(() => {
+        const refName = next === 'article' ? 'modalTabArticleBtn' : 'modalTabAiBtn';
+        this.$refs[refName]?.focus?.();
+      });
+    },
+    retryLoadArticle() {
+      if (!this.cluster?.id) return;
+      this.webStore.loadArticle(this.cluster.id, { force: true });
+    },
+    openAiSynthesize() {
+      this.selectReaderTab('ai', { mode: 'synthesize', force: true });
+    },
     regenerateAiBrief() {
       if (!this.cluster?.id) return;
       this.webStore.generateAiBrief(this.cluster.id, {
@@ -722,19 +792,28 @@ export default {
     async copyMarkdown() {
       const parts = [];
       if (this.cluster?.headline) parts.push(`# ${this.cluster.headline}`);
-      if (this.aiBrief?.tldr) parts.push(`> ${this.aiBrief.tldr}`);
-      if (this.reportSections.length) {
-        for (const s of this.aiBrief.sections || []) {
-          if (s.heading) parts.push(`## ${s.heading}`);
-          if (s.body) parts.push(s.body);
-          if (Array.isArray(s.bullets) && s.bullets.length) {
-            parts.push(s.bullets.map((b) => `- ${b}`).join('\n'));
-          }
+      if (this.isArticleTab) {
+        const articleMd = String(this.webStore.articleData?.markdown || this.webStore.articleData?.contentMd || '').trim();
+        if (articleMd) {
+          parts.push(articleMd);
+        } else if (this.fallbackExcerpt) {
+          parts.push(this.fallbackExcerpt);
         }
-      } else if (this.aiBrief?.fullMarkdown || this.aiBrief?.markdown) {
-        parts.push(this.aiBrief.fullMarkdown || this.aiBrief.markdown);
-      } else if (Array.isArray(this.aiBrief?.bullets)) {
-        parts.push(this.aiBrief.bullets.map((b) => `- ${b}`).join('\n'));
+      } else {
+        if (this.aiBrief?.tldr) parts.push(`> ${this.aiBrief.tldr}`);
+        if (this.reportSections.length) {
+          for (const s of this.aiBrief.sections || []) {
+            if (s.heading) parts.push(`## ${s.heading}`);
+            if (s.body) parts.push(s.body);
+            if (Array.isArray(s.bullets) && s.bullets.length) {
+              parts.push(s.bullets.map((b) => `- ${b}`).join('\n'));
+            }
+          }
+        } else if (this.aiBrief?.fullMarkdown || this.aiBrief?.markdown) {
+          parts.push(this.aiBrief.fullMarkdown || this.aiBrief.markdown);
+        } else if (Array.isArray(this.aiBrief?.bullets)) {
+          parts.push(this.aiBrief.bullets.map((b) => `- ${b}`).join('\n'));
+        }
       }
       const text = parts.join('\n\n').trim();
       if (!text) return;
@@ -789,7 +868,7 @@ export default {
                 <span class="cw-dot" :class="'cw-dot-' + (cluster?.colorToken || 'cyan')"></span>
                 <span>{{ domainLabel(cluster.domainId) }}</span>
               </span>
-              <span class="cw-badge cw-badge-accent">{{ $t('cosmos.web.report.badge') }}</span>
+              <span class="cw-badge cw-badge-accent">{{ isAiTab ? $t('cosmos.web.report.badge') : $t('cosmos.web.reader.tabArticle') }}</span>
             </template>
           </div>
 
@@ -936,7 +1015,7 @@ export default {
             </div>
           </div>
 
-          <!-- MODE A: Expanded AI Web-Researched Magazine Deep Report -->
+          <!-- MODE A: Expanded Story Reader (Original Text + Images First, On-Demand AI Brief) -->
           <div v-else class="cw-reading-column">
             <h1 class="cw-article-headline">{{ cluster?.headline || cluster?.title || '' }}</h1>
 
@@ -948,7 +1027,7 @@ export default {
               <span v-if="cluster?.isPrivateSource" class="cw-verified-tag">
                 {{ $t('cosmos.web.report.privateLocalBadge') }}
               </span>
-              <span v-else-if="activeBriefEvidenceCount > 0" class="cw-verified-tag">
+              <span v-else-if="isAiTab && activeBriefEvidenceCount > 0" class="cw-verified-tag">
                 ✦ {{ $t('cosmos.web.report.webVerified', { count: activeBriefEvidenceCount }) }}
               </span>
             </div>
@@ -975,91 +1054,354 @@ export default {
                 >{{ sourceFootnotes.length > 1 ? '↗' : (src.name + ' ↗') }}</a>
                 <span v-if="idx < sourceFootnotes.length - 1" class="cw-footnote-dot" aria-hidden="true">·</span>
               </template>
-              <button
-                v-if="cluster?.id"
-                type="button"
-                class="cw-footnote-switch cw-clean-article-toggle"
-                :aria-expanded="webStore.cleanArticleOpen"
-                @click="webStore.toggleCleanArticle(cluster.id)"
-              >{{ webStore.cleanArticleOpen ? $t('cosmos.web.report.hideCleanArticle') : $t('cosmos.web.report.readCleanArticle') }}</button>
             </div>
 
-            <!-- Optional On-Demand Clean Extracted Article (Independent of AI / Offline Safe) -->
-            <section v-if="webStore.cleanArticleOpen" class="cw-clean-article-panel">
-              <div v-if="webStore.articleLoading" class="cw-shimmer-label" role="status" aria-live="polite">
-                <span class="cw-spinner cw-spinner-sm" aria-hidden="true"></span>
-                <span>{{ $t('cosmos.web.report.cleanArticleLoading') }}</span>
-              </div>
-              <p v-else-if="webStore.articleError" class="cw-inline-error">{{ webStore.articleError }}</p>
-              <div v-else-if="renderedCleanArticleHtml" class="cw-markdown-prose" v-html="renderedCleanArticleHtml"></div>
-              <p v-else-if="fallbackExcerpt" class="cw-markdown-prose">{{ fallbackExcerpt }}</p>
-            </section>
-
-            <!-- Perspective Switcher + Regenerate -->
-            <div class="cw-perspective-bar">
-              <div class="cw-perspective-pills" role="group" :aria-label="$t('cosmos.web.prefs.perspectiveLabel')">
+            <!-- Reader Mode Switcher: Original Text & Images (Default) vs On-Demand AI Brief -->
+            <div class="cw-reader-mode-bar">
+              <div class="cw-reader-tabs" role="tablist" :aria-label="$t('cosmos.web.reader.modeGroupLabel')">
                 <button
-                  v-for="opt in PERSPECTIVE_OPTIONS"
-                  :key="opt.id"
+                  ref="modalTabArticleBtn"
                   type="button"
-                  class="cw-persp-btn"
-                  :class="{ 'is-active': briefPerspective === opt.id }"
-                  :aria-pressed="briefPerspective === opt.id"
-                  @click="switchPerspective(opt.id)"
-                >{{ $t(opt.shortKey) }}</button>
+                  role="tab"
+                  class="cw-reader-tab cw-reader-tab-article"
+                  :class="{ 'is-active': isArticleTab }"
+                  :aria-selected="isArticleTab"
+                  @click="selectReaderTab('article')"
+                  @keydown="onReaderTabKeydown($event, 'article')"
+                >{{ $t('cosmos.web.reader.tabArticleShort') }}</button>
+                <button
+                  ref="modalTabAiBtn"
+                  type="button"
+                  role="tab"
+                  class="cw-reader-tab cw-reader-tab-ai"
+                  :class="{ 'is-active': isAiTab }"
+                  :aria-selected="isAiTab"
+                  @click="selectReaderTab('ai')"
+                  @keydown="onReaderTabKeydown($event, 'ai')"
+                >
+                  <span v-if="webStore.aiBriefLoading" class="cw-spinner cw-spinner-xs" aria-hidden="true"></span>
+                  <span v-else aria-hidden="true">✦</span>
+                  <span>{{ $t('cosmos.web.reader.tabAi') }}</span>
+                  <span v-if="!isAiTab && aiBrief && !webStore.aiBriefLoading" class="cw-tab-ready-dot" aria-hidden="true"></span>
+                </button>
               </div>
-              <button
-                type="button"
-                class="cw-text-btn cw-regen-btn"
-                :disabled="webStore.aiBriefLoading"
-                @click="regenerateAiBrief"
-              >↻ {{ $t('cosmos.web.ai.regenerate') }}</button>
+
+              <div class="cw-reader-mode-actions">
+                <a
+                  v-if="isArticleTab && primarySafeUrl"
+                  :href="primarySafeUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="cw-text-btn cw-open-origin-link"
+                >{{ $t('cosmos.web.reader.openOriginal') }} ↗</a>
+                <button
+                  v-if="isAiTab"
+                  type="button"
+                  class="cw-text-btn cw-regen-btn"
+                  :disabled="webStore.aiBriefLoading"
+                  @click="regenerateAiBrief"
+                >↻ {{ $t('cosmos.web.ai.regenerate') }}</button>
+              </div>
             </div>
 
-            <!-- Immediate 0ms Stored Excerpt (Shown while AI is loading or unavailable) -->
-            <blockquote
-              v-if="fallbackExcerpt && (webStore.aiBriefLoading || webStore.aiBriefError || !aiBrief)"
-              class="cw-pull-quote cw-immediate-excerpt"
-            >
-              <p>{{ fallbackExcerpt }}</p>
-            </blockquote>
+            <!-- PRIMARY VIEW: Clean Original Article (Text + Proxied Inline Images) -->
+            <template v-if="isArticleTab">
+              <template v-if="webStore.articleLoading">
+                <blockquote v-if="fallbackExcerpt" class="cw-pull-quote cw-immediate-excerpt">
+                  <p>{{ fallbackExcerpt }}</p>
+                </blockquote>
+                <section v-if="articleFallbackMedia.length" class="cw-media-section">
+                  <div class="cw-media-strip cw-media-strip-wide">
+                    <button
+                      v-for="(m, idx) in articleFallbackMedia"
+                      :key="m.proxyUrl + idx"
+                      type="button"
+                      class="cw-media-tile"
+                      @click="webStore.openLightbox(m)"
+                    >
+                      <img
+                        :src="m.proxyUrl"
+                        :alt="m.caption || cluster?.headline || ''"
+                        loading="lazy"
+                        class="cw-media-img"
+                        @error="onMediaError(m)"
+                      />
+                      <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
+                    </button>
+                  </div>
+                </section>
+                <div class="cw-shimmer-block" role="status" aria-live="polite">
+                  <p class="cw-shimmer-label">
+                    <span class="cw-spinner cw-spinner-sm" aria-hidden="true"></span>
+                    <span>{{ $t('cosmos.web.reader.loadingOriginal') }}</span>
+                  </p>
+                  <div class="cw-shimmer-line is-wide"></div>
+                  <div class="cw-shimmer-line is-mid"></div>
+                  <div class="cw-shimmer-line is-short"></div>
+                </div>
+              </template>
 
-            <!-- Loading Shimmer -->
-            <div v-if="webStore.aiBriefLoading" class="cw-shimmer-block" role="status" aria-live="polite">
-              <p class="cw-shimmer-label">
-                <span class="cw-spinner cw-spinner-sm" aria-hidden="true"></span>
-                <span>{{ $t('cosmos.web.report.researching') }}</span>
-              </p>
-              <div class="cw-shimmer-line is-wide"></div>
-              <div class="cw-shimmer-line is-mid"></div>
-              <div class="cw-shimmer-line is-short"></div>
-            </div>
+              <div v-else-if="!articleUnavailable" class="cw-article-flow cw-article-flow-wide">
+                <section v-if="articleFallbackMedia.length" class="cw-media-section">
+                  <div class="cw-media-strip cw-media-strip-wide">
+                    <button
+                      v-for="(m, idx) in articleFallbackMedia"
+                      :key="m.proxyUrl + idx"
+                      type="button"
+                      class="cw-media-tile"
+                      @click="webStore.openLightbox(m)"
+                    >
+                      <img
+                        :src="m.proxyUrl"
+                        :alt="m.caption || cluster?.headline || ''"
+                        loading="lazy"
+                        class="cw-media-img"
+                        @error="onMediaError(m)"
+                      />
+                      <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
+                      <span v-if="m.caption" class="cw-media-caption">{{ m.caption }}</span>
+                    </button>
+                  </div>
+                </section>
 
-            <!-- Graceful Non-AI Digest + Error / Retry -->
-            <div v-else-if="webStore.aiBriefError" class="cw-magazine-flow">
-              <div class="cw-state-box cw-state-error">
-                <p>{{ agentsLive && !briefingCapableAgents.length ? $t('cosmos.web.report.offlineHint') : webStore.aiBriefError }}</p>
-                <div class="cw-state-actions">
-                  <button type="button" class="cw-btn cw-btn-primary" @click="regenerateAiBrief">
-                    {{ $t('cosmos.web.action.retry') }}
-                  </button>
-                  <button
-                    v-if="cluster?.id && !webStore.cleanArticleOpen"
-                    type="button"
-                    class="cw-btn cw-btn-subtle"
-                    @click="webStore.toggleCleanArticle(cluster.id)"
-                  >{{ $t('cosmos.web.report.readCleanArticle') }}</button>
+                <template v-for="block in articleBlocks" :key="block.key">
+                  <div
+                    v-if="block.type === 'markdown'"
+                    class="cw-markdown-prose cw-article-prose"
+                    v-html="block.html"
+                  ></div>
+                  <figure v-else-if="block.type === 'image'" class="cw-article-figure">
+                    <button
+                      type="button"
+                      class="cw-article-figure-btn"
+                      :aria-label="block.caption || $t('cosmos.web.reader.enlargeImage')"
+                      @click="webStore.openLightbox(block)"
+                    >
+                      <img
+                        :src="block.proxyUrl"
+                        :alt="block.caption || cluster?.headline || ''"
+                        loading="lazy"
+                        class="cw-article-img"
+                        @error="onMediaError(block)"
+                      />
+                      <span v-if="block.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
+                    </button>
+                    <figcaption v-if="block.caption" class="cw-article-figcaption">{{ block.caption }}</figcaption>
+                  </figure>
+                </template>
+
+                <div v-if="articleQuality === 'partial' || webStore.articleData?.truncated" class="cw-article-notice">
+                  <p class="cw-article-notice-text">
+                    {{ articleQuality === 'partial' ? $t('cosmos.web.reader.partialNotice') : $t('cosmos.web.reader.truncatedNotice') }}
+                  </p>
+                  <div class="cw-article-notice-actions">
+                    <button type="button" class="cw-text-btn cw-notice-ai-btn" @click="selectReaderTab('ai')">
+                      ✦ {{ $t('cosmos.web.reader.openAiBriefCta') }}
+                    </button>
+                    <a
+                      v-if="primarySafeUrl"
+                      :href="primarySafeUrl"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="cw-text-btn"
+                    >{{ $t('cosmos.web.reader.openOriginal') }} ↗</a>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <!-- Magazine Editorial Flow -->
-            <div v-else-if="aiBrief" class="cw-magazine-flow">
-              <blockquote v-if="aiBrief.tldr" class="cw-pull-quote">
-                <p>{{ aiBrief.tldr }}</p>
+              <div v-else class="cw-article-flow cw-article-flow-wide">
+                <blockquote v-if="fallbackExcerpt" class="cw-pull-quote cw-immediate-excerpt">
+                  <p>{{ fallbackExcerpt }}</p>
+                </blockquote>
+                <section v-if="articleFallbackMedia.length" class="cw-media-section">
+                  <div class="cw-media-strip cw-media-strip-wide">
+                    <button
+                      v-for="(m, idx) in articleFallbackMedia"
+                      :key="m.proxyUrl + idx"
+                      type="button"
+                      class="cw-media-tile"
+                      @click="webStore.openLightbox(m)"
+                    >
+                      <img
+                        :src="m.proxyUrl"
+                        :alt="m.caption || cluster?.headline || ''"
+                        loading="lazy"
+                        class="cw-media-img"
+                        @error="onMediaError(m)"
+                      />
+                      <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
+                      <span v-if="m.caption" class="cw-media-caption">{{ m.caption }}</span>
+                    </button>
+                  </div>
+                </section>
+                <div class="cw-state-box cw-article-fallback">
+                  <p class="cw-fallback-title">
+                    {{ articleQuality === 'search_only' ? $t('cosmos.web.reader.searchOnlyTitle') : $t('cosmos.web.reader.blockedTitle') }}
+                  </p>
+                  <p class="cw-fallback-desc">
+                    {{ webStore.articleError || (articleQuality === 'search_only' ? $t('cosmos.web.reader.searchOnlyDesc') : $t('cosmos.web.reader.blockedDesc')) }}
+                  </p>
+                  <div class="cw-state-actions">
+                    <button
+                      v-if="articleQuality === 'search_only'"
+                      type="button"
+                      class="cw-btn cw-btn-primary"
+                      @click="openAiSynthesize"
+                    >✦ {{ $t('cosmos.web.reader.aiSynthesizeCta') }}</button>
+                    <template v-else>
+                      <button type="button" class="cw-btn cw-btn-primary" @click="selectReaderTab('ai')">
+                        ✦ {{ $t('cosmos.web.reader.openAiBriefCta') }}
+                      </button>
+                      <button type="button" class="cw-btn cw-btn-subtle" @click="retryLoadArticle">
+                        {{ $t('cosmos.web.reader.retryExtract') }}
+                      </button>
+                    </template>
+                    <a
+                      v-if="primarySafeUrl"
+                      :href="primarySafeUrl"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="cw-btn cw-btn-subtle cw-btn-link"
+                    >{{ $t('cosmos.web.reader.openOriginal') }} ↗</a>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- SECONDARY ON-DEMAND VIEW: AI Magazine Deep Report -->
+            <template v-else>
+              <!-- Perspective Switcher (Only in AI Mode) -->
+              <div class="cw-perspective-bar">
+                <div class="cw-perspective-pills" role="group" :aria-label="$t('cosmos.web.prefs.perspectiveLabel')">
+                  <button
+                    v-for="opt in PERSPECTIVE_OPTIONS"
+                    :key="opt.id"
+                    type="button"
+                    class="cw-persp-btn"
+                    :class="{ 'is-active': briefPerspective === opt.id }"
+                    :aria-pressed="briefPerspective === opt.id"
+                    @click="switchPerspective(opt.id)"
+                  >{{ $t(opt.shortKey) }}</button>
+                </div>
+              </div>
+
+              <!-- Immediate 0ms Stored Excerpt (Shown while AI is loading or unavailable) -->
+              <blockquote
+                v-if="fallbackExcerpt && (webStore.aiBriefLoading || webStore.aiBriefError || !aiBrief)"
+                class="cw-pull-quote cw-immediate-excerpt"
+              >
+                <p>{{ fallbackExcerpt }}</p>
               </blockquote>
 
-              <section v-if="verifiedMedia.length" class="cw-media-section">
+              <!-- Loading Shimmer -->
+              <div v-if="webStore.aiBriefLoading" class="cw-shimmer-block" role="status" aria-live="polite">
+                <p class="cw-shimmer-label">
+                  <span class="cw-spinner cw-spinner-sm" aria-hidden="true"></span>
+                  <span>{{ $t('cosmos.web.report.researching') }}</span>
+                </p>
+                <div class="cw-shimmer-line is-wide"></div>
+                <div class="cw-shimmer-line is-mid"></div>
+                <div class="cw-shimmer-line is-short"></div>
+              </div>
+
+              <!-- Graceful Non-AI Digest + Error / Retry -->
+              <div v-else-if="webStore.aiBriefError" class="cw-magazine-flow">
+                <div class="cw-state-box cw-state-error">
+                  <p>{{ agentsLive && !briefingCapableAgents.length ? $t('cosmos.web.report.offlineHint') : webStore.aiBriefError }}</p>
+                  <div class="cw-state-actions">
+                    <button type="button" class="cw-btn cw-btn-primary" @click="regenerateAiBrief">
+                      {{ $t('cosmos.web.action.retry') }}
+                    </button>
+                    <button
+                      type="button"
+                      class="cw-btn cw-btn-subtle"
+                      @click="selectReaderTab('article')"
+                    >{{ $t('cosmos.web.reader.tabArticle') }}</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Magazine Editorial Flow -->
+              <div v-else-if="aiBrief" class="cw-magazine-flow">
+                <blockquote v-if="aiBrief.tldr" class="cw-pull-quote">
+                  <p>{{ aiBrief.tldr }}</p>
+                </blockquote>
+
+                <section v-if="verifiedMedia.length" class="cw-media-section">
+                  <div class="cw-media-strip cw-media-strip-wide">
+                    <button
+                      v-for="(m, idx) in verifiedMedia"
+                      :key="m.proxyUrl + idx"
+                      type="button"
+                      class="cw-media-tile"
+                      @click="webStore.openLightbox(m)"
+                    >
+                      <img
+                        :src="m.proxyUrl"
+                        :alt="m.caption || cluster?.headline || ''"
+                        loading="lazy"
+                        class="cw-media-img"
+                        @error="onMediaError(m)"
+                      />
+                      <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
+                      <span v-if="m.caption" class="cw-media-caption">{{ m.caption }}</span>
+                    </button>
+                  </div>
+                </section>
+
+                <template v-if="reportSections.length">
+                  <section v-for="(sec, idx) in reportSections" :key="idx" class="cw-editorial-sec">
+                    <h3 v-if="sec.heading" class="cw-editorial-h">{{ sec.heading }}</h3>
+                    <div v-if="sec.html" class="cw-markdown-prose" v-html="sec.html"></div>
+                    <ul v-if="sec.bullets.length" class="cw-bullet-list">
+                      <li v-for="(b, bIdx) in sec.bullets" :key="bIdx">{{ b }}</li>
+                    </ul>
+                  </section>
+                </template>
+
+                <template v-else>
+                  <section v-if="Array.isArray(aiBrief.bullets) && aiBrief.bullets.length" class="cw-editorial-sec">
+                    <h3 class="cw-editorial-h">{{ $t('cosmos.web.ai.keyPoints') }}</h3>
+                    <ul class="cw-bullet-list">
+                      <li v-for="(b, idx) in aiBrief.bullets" :key="idx">{{ b }}</li>
+                    </ul>
+                  </section>
+                  <section v-if="aiBrief.impact" class="cw-editorial-sec">
+                    <h3 class="cw-editorial-h">{{ $t('cosmos.web.ai.impact') }}</h3>
+                    <p class="cw-editorial-p">{{ aiBrief.impact }}</p>
+                  </section>
+                  <div
+                    v-if="!aiBrief.tldr && renderedAiMarkdownHtml"
+                    class="cw-markdown-prose"
+                    v-html="renderedAiMarkdownHtml"
+                  ></div>
+                </template>
+
+                <div v-if="safeReportCitations.length" class="cw-source-footnotes cw-report-citations">
+                  <span class="cw-footnote-label">{{ $t('cosmos.web.report.sourcesLabel') }}</span>
+                  <template v-for="(cit, cIdx) in safeReportCitations" :key="cit.url">
+                    <a
+                      :href="cit.url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="cw-footnote-link"
+                    >{{ cit.label }} ↗</a>
+                    <span v-if="cIdx < safeReportCitations.length - 1" class="cw-footnote-dot" aria-hidden="true">·</span>
+                  </template>
+                </div>
+              </div>
+
+              <div v-else class="cw-state-box">
+                <p>{{ $t('cosmos.web.ai.empty') }}</p>
+                <div class="cw-state-actions">
+                  <button type="button" class="cw-btn cw-btn-primary" @click="regenerateAiBrief">
+                    ✦ {{ $t('cosmos.web.ai.generateNow') }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- Deterministic Media while AI loading -->
+              <section v-if="webStore.aiBriefLoading && verifiedMedia.length" class="cw-media-section">
                 <div class="cw-media-strip cw-media-strip-wide">
                   <button
                     v-for="(m, idx) in verifiedMedia"
@@ -1076,74 +1418,10 @@ export default {
                       @error="onMediaError(m)"
                     />
                     <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
-                    <span v-if="m.caption" class="cw-media-caption">{{ m.caption }}</span>
                   </button>
                 </div>
               </section>
-
-              <template v-if="reportSections.length">
-                <section v-for="(sec, idx) in reportSections" :key="idx" class="cw-editorial-sec">
-                  <h3 v-if="sec.heading" class="cw-editorial-h">{{ sec.heading }}</h3>
-                  <div v-if="sec.html" class="cw-markdown-prose" v-html="sec.html"></div>
-                  <ul v-if="sec.bullets.length" class="cw-bullet-list">
-                    <li v-for="(b, bIdx) in sec.bullets" :key="bIdx">{{ b }}</li>
-                  </ul>
-                </section>
-              </template>
-
-              <template v-else>
-                <section v-if="Array.isArray(aiBrief.bullets) && aiBrief.bullets.length" class="cw-editorial-sec">
-                  <h3 class="cw-editorial-h">{{ $t('cosmos.web.ai.keyPoints') }}</h3>
-                  <ul class="cw-bullet-list">
-                    <li v-for="(b, idx) in aiBrief.bullets" :key="idx">{{ b }}</li>
-                  </ul>
-                </section>
-                <section v-if="aiBrief.impact" class="cw-editorial-sec">
-                  <h3 class="cw-editorial-h">{{ $t('cosmos.web.ai.impact') }}</h3>
-                  <p class="cw-editorial-p">{{ aiBrief.impact }}</p>
-                </section>
-                <div
-                  v-if="!aiBrief.tldr && renderedAiMarkdownHtml"
-                  class="cw-markdown-prose"
-                  v-html="renderedAiMarkdownHtml"
-                ></div>
-              </template>
-
-              <div v-if="safeReportCitations.length" class="cw-source-footnotes cw-report-citations">
-                <span class="cw-footnote-label">{{ $t('cosmos.web.report.sourcesLabel') }}</span>
-                <template v-for="(cit, cIdx) in safeReportCitations" :key="cit.url">
-                  <a
-                    :href="cit.url"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="cw-footnote-link"
-                  >{{ cit.label }} ↗</a>
-                  <span v-if="cIdx < safeReportCitations.length - 1" class="cw-footnote-dot" aria-hidden="true">·</span>
-                </template>
-              </div>
-            </div>
-
-            <!-- Deterministic Media while AI loading -->
-            <section v-if="webStore.aiBriefLoading && verifiedMedia.length" class="cw-media-section">
-              <div class="cw-media-strip cw-media-strip-wide">
-                <button
-                  v-for="(m, idx) in verifiedMedia"
-                  :key="m.proxyUrl + idx"
-                  type="button"
-                  class="cw-media-tile"
-                  @click="webStore.openLightbox(m)"
-                >
-                  <img
-                    :src="m.proxyUrl"
-                    :alt="m.caption || cluster?.headline || ''"
-                    loading="lazy"
-                    class="cw-media-img"
-                    @error="onMediaError(m)"
-                  />
-                  <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
-                </button>
-              </div>
-            </section>
+            </template>
 
             <!-- Authentic Community Hot Comments -->
             <section v-if="communityComments.length" class="cw-comments-section">
@@ -1206,7 +1484,7 @@ export default {
             </section>
 
             <!-- Whispering Editorial Follow-Up Prompts -->
-            <section v-if="aiBrief && Array.isArray(aiBrief.followUps) && aiBrief.followUps.length" class="cw-whisper-section">
+            <section v-if="isAiTab && aiBrief && Array.isArray(aiBrief.followUps) && aiBrief.followUps.length" class="cw-whisper-section">
               <h4 class="cw-whisper-heading">{{ $t('cosmos.web.report.followUpTitle') }}</h4>
               <p v-if="agentsLive && !canUseInlineFollowUp" class="cw-inline-hint">{{ $t('cosmos.web.report.upgradeAgentHint') }}</p>
               <ul class="cw-whisper-prompts">
