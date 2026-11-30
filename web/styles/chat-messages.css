@@ -345,6 +345,24 @@
   background: var(--status-busy);
 }
 
+/* Compact phase label shown in Classic single-turn view only when Session Status is closed. */
+.session-compact-waiting-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
+}
+
+.session-compact-waiting-dot {
+  flex: 0 0 6px;
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  background: var(--status-busy);
+}
+
 /* Connection and Session health banners */
 .typing-status-banner {
   display: flex;

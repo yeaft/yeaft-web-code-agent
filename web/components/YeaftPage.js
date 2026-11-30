@@ -312,6 +312,7 @@ export default {
           v-if="!showSettings && !showOnboardingGuide && !waitingForLastViewedSession && (conversationInventoryReady || store.yeaftVisibleMessages.length > 0) && (!isActiveGroupEmpty || store.yeaftVisibleMessages.length > 0 || store.yeaftInitialHistoryLoading)"
           :hide-speaker-identity="ordinarySession"
           :tools-in-status="ordinarySession && !!topbarGroup"
+          :compact-waiting-phase="!showSessionStatus"
           :live-execution-keys="sessionLiveExecutionKeys"
           :session-activity="sessionActivity"
           :fork-from-turn-enabled="forkFromTurnEnabled"

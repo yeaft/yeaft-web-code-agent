@@ -35,6 +35,8 @@ test('response status follows the latest message and stays with its own turn whe
   }, turnId);
 
   const waitingSr = messages.locator('.session-waiting-stage-status');
+  const compactWait = messages.locator('.session-compact-waiting-phase');
+  const statusToggle = page.locator('.yeaft-session-status-toggle');
   const activityRowFor = (label) => page.locator('.yeaft-session-status-pane .yeaft-vp-timeline-row', { hasText: label });
 
   const a = await wire.send('Earlier request');
@@ -42,10 +44,19 @@ test('response status follows the latest message and stays with its own turn whe
   await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: 'provider', revision: 1 });
   await expect(footer).toBeEmpty();
   await expect(footer).toHaveCSS('position', 'absolute');
+  await expect(compactWait).toHaveCount(0); // Session Status pane is open on desktop
   await expect(waitingSr).toHaveRole('status');
   await expect(waitingSr).toHaveCSS('position', 'absolute');
   await expect(waitingSr).toContainText('waiting for model…');
   await expect(activityRowFor('Earlier request').locator('.yeaft-vp-timeline-row-status')).toHaveText('waiting for model…');
+  // Collapsing the Session Status pane reveals a compact single-line phase label without verbose prose
+  await statusToggle.click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeHidden();
+  await expect(compactWait).toBeVisible();
+  await expect(compactWait).toHaveText('waiting for model…');
+  await statusToggle.click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeVisible();
+  await expect(compactWait).toHaveCount(0);
   wire.delta(a, 'First response update');
   sendWait(a, null, 2);
   await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: null, revision: 2 });
@@ -68,8 +79,16 @@ test('response status follows the latest message and stays with its own turn whe
   await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
   await expect(activityRowFor('Earlier request').locator('.yeaft-vp-timeline-row-status')).toHaveText('waiting for model…');
   await expect(activityRowFor('Later request').locator('.yeaft-vp-timeline-row-status')).toHaveText('retrying request…');
-  await expect(waitingSr).toContainText('Earlier request: waiting for model…');
-  await expect(waitingSr).toContainText('Later request: retrying request…');
+  // Even with Session Status collapsed, parallel lane headers expose live per-turn waiting phases
+  await statusToggle.click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeHidden();
+  await expect(pane(page, a).locator('.concurrent-turn-state')).toHaveRole('status');
+  await expect(pane(page, a).locator('.concurrent-turn-state')).toHaveText('waiting for model…');
+  await expect(pane(page, b).locator('.concurrent-turn-state')).toHaveRole('status');
+  await expect(pane(page, b).locator('.concurrent-turn-state')).toHaveText('retrying request…');
+  await expect(compactWait).toHaveCount(0);
+  await statusToggle.click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeVisible();
 
   // While parallel lanes a and b stay open, a timed-out sibling execution on lane b renders its
   // failure notice inside lane b without leaking to lane a or the transcript footer.
@@ -223,6 +242,7 @@ test('native Session progress is ephemeral, scoped and readable in light/dark at
   await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: 'provider', revision: wait.revision });
   const waitStatus = page.locator('.messages > .session-response-status');
   const waitSr = page.locator('.messages .session-waiting-stage-status');
+  const compactPhase = page.locator('.messages .session-compact-waiting-phase');
   const rowStatus = page.locator('.yeaft-session-status-pane .yeaft-vp-timeline-row-status').first();
   await expect(waitStatus).toHaveRole('status');
   await expect(waitStatus).toBeEmpty();
@@ -231,6 +251,20 @@ test('native Session progress is ephemeral, scoped and readable in light/dark at
   await expect(waitSr).toHaveCSS('position', 'absolute');
   await expect(waitSr).toHaveText('waiting for model…');
   await expect(rowStatus).toHaveText('waiting for model…');
+  await expect(compactPhase).toHaveCount(0);
+  // With Session Status collapsed, Classic users can still distinguish waiting phases cleanly
+  await page.locator('.yeaft-session-status-toggle').click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeHidden();
+  await expect(compactPhase).toBeVisible();
+  await expect(compactPhase).toHaveText('waiting for model…');
+  const retryingWait = { ...wait, revision: event.revision++, waitingStage: 'retrying' };
+  send(retryingWait);
+  await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: 'retrying', revision: retryingWait.revision });
+  await expect(compactPhase).toHaveText('retrying request…');
+  await page.locator('.yeaft-session-status-toggle').click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeVisible();
+  await expect(compactPhase).toHaveCount(0);
+  await expect(rowStatus).toHaveText('retrying request…');
   await expect(page.locator('.messages .typing-status-banner').filter({ hasText: 'still waiting for the model provider' })).toHaveCount(0);
   const toolWait = { ...wait, revision: event.revision++, waitingStage: 'tool' };
   send(toolWait);

@@ -24,7 +24,7 @@ export default {
           :role="tabsVisible ? 'tabpanel' : 'region'" :aria-labelledby="tabsVisible ? panelId(turn) + '-tab' : null"
           :aria-label="tabsVisible ? null : (label(turn) || $t('chat.concurrent.turn'))">
           <header class="concurrent-turn-header">
-            <span class="concurrent-turn-state" role="status"><span class="concurrent-turn-dot" aria-hidden="true"></span>{{ $t('chat.concurrent.' + turn.state) }}</span>
+            <span class="concurrent-turn-state" role="status"><span class="concurrent-turn-dot" aria-hidden="true"></span>{{ turn.waitingStage && turn.state !== 'cancelling' ? $t('yeaft.vpTimeline.status.' + turn.waitingStage) : $t('chat.concurrent.' + turn.state) }}</span>
             <span v-if="label(turn)" class="concurrent-turn-title" :title="label(turn)">{{ label(turn) }}</span>
             <button type="button" class="btn-ghost concurrent-turn-stop" :disabled="stopDisabled || turn.disabled || turn.state === 'cancelling'" @click="$emit('stop', turn)">{{ $t('chat.concurrent.stop') }}</button>
           </header>

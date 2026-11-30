@@ -2774,12 +2774,17 @@ test.describe('Yeaft Cosmos UI', () => {
     await wbHost.locator('.workbench-add-btn').click();
     await wbHost.locator('.workbench-add-menu [data-workbench-capability="browser"]').click();
     await expect(wbHost.locator('.workbench-item-tab')).toHaveCount(3);
-    const { minFitWidth, naturalFitWidth } = await wbHost.evaluate((host) => {
+    // Activate the long-label file tab BEFORE shrinking so overflow keeps it visible & lets it expand!
+    const longFileTab = wbHost.locator('.workbench-item-tab', { hasText: sampleJsName });
+    await longFileTab.locator('.workbench-item-select').click();
+    await expect(longFileTab).toHaveClass(/active/);
+    const { minFitWidth, naturalFitWidth, filesMinWidth } = await wbHost.evaluate((host, fileName) => {
       const header = host.querySelector('.workbench-header');
       const tabsEl = host.querySelector('.workbench-tabs');
       const addWrap = host.querySelector('.workbench-add-wrap');
       const closeBtn = host.querySelector('.workbench-panel-close');
       const tabs = Array.from(host.querySelectorAll('.workbench-item-tab'));
+      const filesTab = tabs.find((t) => (t.textContent || '').includes(fileName));
       const hs = getComputedStyle(header);
       const ts = getComputedStyle(tabsEl);
       const padX = (parseFloat(hs.paddingLeft) || 0) + (parseFloat(hs.paddingRight) || 0);
@@ -2795,8 +2800,9 @@ test.describe('Yeaft Cosmos UI', () => {
       return {
         minFitWidth: Math.ceil(minTabsTotal + chrome),
         naturalFitWidth: Math.ceil(naturalTabsTotal + chrome),
+        filesMinWidth: Math.ceil(parseFloat(getComputedStyle(filesTab).minWidth) || 76),
       };
-    });
+    }, sampleJsName);
     const assertAddButtonUnclipped = async () => {
       const [railBox, addBox] = await Promise.all([
         wbHost.locator('.workbench-tab-rail').boundingBox(),
@@ -2809,15 +2815,19 @@ test.describe('Yeaft Cosmos UI', () => {
       expect(addBox.x + addBox.width).toBeLessThanOrEqual(railBox.x + railBox.width + 0.5);
     };
     // 1px below exact non-shrinkable all-fit boundary AND 320px narrow mobile:
-    // overflow trigger MUST stay active & Add button unclipped even while the long-label tab expands
+    // overflow trigger MUST stay active, active long-label file tab MUST stay visible and expand
+    // strictly wider than its CSS min-width, AND Add button MUST remain unclipped.
     for (const tightWidth of [...new Set([Math.max(320, minFitWidth - 1), 320])]) {
       await page.setViewportSize({ width: tightWidth, height: 568 });
       await expect(wbHost.locator('.workbench-open-items-btn')).toBeVisible({ timeout: 3000 });
+      await expect(longFileTab).toBeVisible();
+      const filesBox = await longFileTab.boundingBox();
+      expect(filesBox).not.toBeNull();
+      expect(filesBox.width).toBeGreaterThan(filesMinWidth + 8);
       await assertAddButtonUnclipped();
     }
-    // Verify the long-label Files tab is strictly wider than min-width (76px) while overflowed,
-    // THEN resize to just above minFitWidth (still well below naturalFitWidth!) and verify
-    // overflow recovers immediately with all 3 tabs visible & Add button unclipped.
+    // Now resize from overflow (where active Files tab expanded past min-width) to just above minFitWidth
+    // (still well below naturalFitWidth!) and verify overflow recovers immediately with all 3 tabs visible & Add unclipped.
     expect(naturalFitWidth).toBeGreaterThan(minFitWidth + 16);
     const recoverWidth = minFitWidth + 2;
     expect(recoverWidth).toBeLessThan(naturalFitWidth);

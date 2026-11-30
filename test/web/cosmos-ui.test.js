@@ -6624,10 +6624,16 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
         },
       });
       expect(listWrapper.findAll('.session-response-status-line')).toHaveLength(0);
+      expect(listWrapper.find('.session-compact-waiting-phase').exists()).toBe(false);
       const srWait = listWrapper.find('.session-waiting-stage-status');
       expect(srWait.exists()).toBe(true);
       expect(srWait.attributes('role')).toBe('status');
       expect(srWait.text()).toContain('yeaft.vpTimeline.status.background_task');
+      // When Classic Session Status pane is closed (compactWaitingPhase=true), show compact single-line phase label
+      await listWrapper.setProps({ compactWaitingPhase: true });
+      expect(listWrapper.find('.session-compact-waiting-phase').text()).toBe('yeaft.vpTimeline.status.background_task');
+      await listWrapper.setProps({ compactWaitingPhase: false });
+      expect(listWrapper.find('.session-compact-waiting-phase').exists()).toBe(false);
 
       const timelineWrapper = mount(VpTimelinePane, {
         props: {
@@ -6678,9 +6684,13 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       await wbWrapper.find('.workbench-add-btn').trigger('click');
       await wbWrapper.find('.workbench-add-menu [data-workbench-capability="terminal"]').trigger('click');
       await flushPromises();
+      // Make the long-label 'files' tab active BEFORE shrinking so overflow keeps 'files' visible
+      // and hides 'terminal', genuinely letting 'files' expand to 155px during overflow.
+      await wbWrapper.find('.workbench-item-tab[data-workbench-item-id="files"] .workbench-item-select').trigger('click');
+      await flushPromises();
       expect(wbWrapper.findAll('.workbench-item-tab')).toHaveLength(3);
-      // Cosmos 320px mobile geometry: 3 tabs with min-width 76px (where tab 2 has a long label that expands
-      // to 155px whenever the 3rd tab is hidden!) + 3*4px tabGap + 28px Add = 268px minimum all-fit need.
+      // Cosmos 320px mobile geometry: 3 tabs with min-width 76px (where active tab 'files' has a long label
+      // that expands to 155px whenever the 3rd tab is hidden!) + 3*4px tabGap + 28px Add = 268px minimum all-fit need.
       // Header padding 20px + close 28px + headerGap 5px leaves unmounted railWidth = 267px (1px short!).
       // Mounting the 28px overflow trigger + 5px headerGap shrinks the rail by 33px to 234px.
       let baseRailWidth = 267;
@@ -6715,17 +6725,22 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
         return savedGetComputedStyle.call(window, el);
       };
       // At 267px (1px below 268px minFitWidth): pass 1 mounts trigger -> rail shrinks to 234px,
-      // long tab expands to 155px -> pass 2 recomputes 234 + 28 + 5 = 267 < 268 and keeps overflow active.
+      // active 'files' tab stays visible and expands to 155px -> pass 2 recomputes 234 + 28 + 5 = 267 < 268.
       window.dispatchEvent(new Event('resize'));
       await new Promise((r) => setTimeout(r, 40));
       await flushPromises();
       stubTabRects();
       expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(true);
-      // Run a second resize pass while mounted & expanded to 155px to confirm zero flapping
+      const expandedFilesTab = wbWrapper.find('.workbench-item-tab[data-workbench-item-id="files"]');
+      expect(expandedFilesTab.exists()).toBe(true);
+      expect(expandedFilesTab.element.getBoundingClientRect().width).toBe(155);
+      // Run a second resize pass while mounted & expanded to 155px so updateTabOverflow actually measures 155px
+      // and clamps it via CSS min-width (76px), keeping overflow active at 267px without flapping.
       window.dispatchEvent(new Event('resize'));
       await new Promise((r) => setTimeout(r, 40));
       await flushPromises();
       expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(true);
+      expect(wbWrapper.find('.workbench-item-tab[data-workbench-item-id="files"]').exists()).toBe(true);
       // Widening to exact minFitWidth 268px (still far below 76 + 155 + 76 + 12 + 28 = 347px!)
       // MUST clear overflow immediately so the 3rd tab is never trapped by the expanded long tab!
       baseRailWidth = 268;
