@@ -354,8 +354,9 @@ export async function safePublicWebSearch(query, { limit = 4, config, signal, fe
     });
   }
 
-  if (config?.search?.searchApiUrl) {
-    const base = validatePublicHttpsUrl(config.search.searchApiUrl);
+  const searchApiUrl = config?.search?.searchApiUrl || config?.searchApiUrl;
+  if (searchApiUrl) {
+    const base = validatePublicHttpsUrl(searchApiUrl);
     base.searchParams.set('q', q);
     base.searchParams.set('limit', String(cappedLimit));
     const res = await safePublicRequest(base.toString(), {
@@ -462,7 +463,11 @@ async function withPinnedDirectory(binding, segments, use) {
       curFd = openStep(`${fdPath(curFd)}/${seg}`, curCanonical, false);
     }
     handles.forEach(verify);
-    return await use(curFd, curCanonical);
+    return await use(curFd, curCanonical, {
+      rootStat: handles[0].stat,
+      verifyAncestors: () => handles.forEach(verify),
+      verifyHandle: verify,
+    });
   } finally {
     for (const h of handles.reverse()) {
       try { fs.closeSync(h.fd); } catch { /* ignore */ }
@@ -560,12 +565,17 @@ async function grepWorkspaceLiteralPinned(binding, query, { relPath = '.', caseI
   const dirFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY;
   const fileFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0);
 
-  async function walkPinnedDir(dirFd, relPrefix, depth) {
+  async function walkPinnedDir(dirFd, canonicalDir, relPrefix, depth, { verifyAncestors, verifyHandle, activeStack }) {
     if (dirsVisited >= MAX_GREP_DIRS || entriesVisited >= MAX_GREP_ENTRIES
       || filesScanned >= MAX_GREP_FILES || matches.length >= MAX_GREP_MATCHES) {
       truncated = true;
       return;
     }
+    const checkAll = () => {
+      verifyAncestors();
+      activeStack.forEach(verifyHandle);
+    };
+    checkAll();
     dirsVisited++;
     const dir = fs.opendirSync(fdPath(dirFd));
     const childDirs = [];
@@ -578,6 +588,7 @@ async function grepWorkspaceLiteralPinned(binding, query, { relPath = '.', caseI
         if (entriesVisited % 64 === 0) {
           await setImmediate();
           signal?.throwIfAborted?.();
+          checkAll();
         }
         if (d.name.startsWith('.') || SKIP_DIRS.has(d.name) || d.isSymbolicLink()) continue;
         const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
@@ -638,22 +649,39 @@ async function grepWorkspaceLiteralPinned(binding, query, { relPath = '.', caseI
         break;
       }
       signal?.throwIfAborted?.();
+      checkAll();
       let childFd;
+      let pushed = false;
       try {
         childFd = fs.openSync(`${fdPath(dirFd)}/${child.name}`, dirFlags);
-        await walkPinnedDir(childFd, child.rel, depth + 1);
-      } catch {
+        const childStat = fs.fstatSync(childFd, { bigint: true });
+        if (!childStat.isDirectory()) continue;
+        const childCanonical = path.join(canonicalDir, child.name);
+        const entry = { fd: childFd, canonical: childCanonical, stat: childStat };
+        verifyHandle(entry);
+        activeStack.push(entry);
+        pushed = true;
+        await walkPinnedDir(childFd, childCanonical, child.rel, depth + 1, { verifyAncestors, verifyHandle, activeStack });
+      } catch (err) {
+        if (err?.message?.includes('Workspace directory')) throw err;
         // Skip inaccessible/vanished child dirs
       } finally {
+        if (pushed) activeStack.pop();
         if (childFd !== undefined) {
           try { fs.closeSync(childFd); } catch { /* ignore */ }
         }
       }
     }
+    checkAll();
   }
 
-  await withPinnedDirectory(binding, startSegments, async (startFd) => {
-    await walkPinnedDir(startFd, startSegments.join('/'), 0);
+  await withPinnedDirectory(binding, startSegments, async (startFd, startCanonical, helpers) => {
+    const activeStack = [];
+    await walkPinnedDir(startFd, startCanonical, startSegments.join('/'), 0, {
+      ...helpers,
+      activeStack,
+    });
+    helpers.verifyAncestors();
   });
 
   return JSON.stringify({
@@ -751,16 +779,28 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
     );
   }
 
-  let bindingValid = false;
+  let pinnedBinding = null;
   if (workspaceBinding?.rootDir && supportsPinnedQaWorkspace()) {
+    const initialBinding = {
+      rootDir: workspaceBinding.rootDir,
+      boundRootIdentity: workspaceBinding.boundRootIdentity ?? workspaceBinding.workspaceIdentity ?? null,
+    };
     try {
-      await withPinnedDirectory(workspaceBinding, [], async () => { bindingValid = true; });
+      await withPinnedDirectory(initialBinding, [], async (_fd, canonicalRoot, { rootStat }) => {
+        pinnedBinding = {
+          rootDir: canonicalRoot,
+          boundRootIdentity: initialBinding.boundRootIdentity ?? {
+            dev: String(rootStat.dev),
+            ino: String(rootStat.ino),
+          },
+        };
+      });
     } catch {
-      bindingValid = false;
+      pinnedBinding = null;
     }
   }
 
-  if (bindingValid) {
+  if (pinnedBinding) {
     hasLocalTools = true;
     defs.push(
       {
@@ -772,7 +812,7 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
             path: { type: 'string', description: 'Relative path inside the creation workspace (default ".")' },
           },
         },
-        execute: async (input) => listWorkspaceDirPinned(workspaceBinding, input.path),
+        execute: async (input) => listWorkspaceDirPinned(pinnedBinding, input.path),
       },
       {
         name: 'Grep',
@@ -786,7 +826,7 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
           },
           required: ['pattern'],
         },
-        execute: async (input, signal) => grepWorkspaceLiteralPinned(workspaceBinding, input.pattern, {
+        execute: async (input, signal) => grepWorkspaceLiteralPinned(pinnedBinding, input.pattern, {
           relPath: input.path,
           caseInsensitive: input.case_insensitive !== false,
           signal,
@@ -804,7 +844,7 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
           },
           required: ['file_path'],
         },
-        execute: async (input) => readWorkspaceFilePinned(workspaceBinding, input.file_path, {
+        execute: async (input) => readWorkspaceFilePinned(pinnedBinding, input.file_path, {
           offset: input.offset,
           limit: input.limit,
         }),

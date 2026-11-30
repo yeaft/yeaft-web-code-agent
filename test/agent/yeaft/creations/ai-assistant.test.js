@@ -645,4 +645,47 @@ describe('Creation AI assistant', () => {
     expect(replayedAssistant.providerState).toMatchObject({ protocol: 'gemini' });
     expect(replayedAssistant.toolCalls[0].input).toEqual({ query: 'test', extra: 'drop-me' });
   });
+
+  it('startReadingQa fails closed on tool-only final turn even after earlier narration and preserves oversized tool batch on replay', async () => {
+    const receivedParams = [];
+    let callIdx = 0;
+    const stream = vi.fn().mockImplementation(async function* (params) {
+      receivedParams.push({ ...params, messages: [...params.messages] });
+      callIdx++;
+      if (callIdx === 1) {
+        // 5 tool calls (>4 cap): all 5 must be preserved in replay, only first 4 executed
+        yield { type: 'text_delta', text: 'Let me check...' };
+        for (let i = 1; i <= 5; i++) {
+          yield { type: 'tool_call', id: `tc_${i}`, name: 'WebSearch', input: { query: `q${i}` } };
+        }
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else if (callIdx === 2) {
+        yield { type: 'tool_call', id: 'tc_r2', name: 'WebSearch', input: { query: 'q_r2' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else {
+        // Final round emits only a tool call with NO final-round text -> must fail!
+        yield { type: 'tool_call', id: 'tc_r3', name: 'WebSearch', input: { query: 'q_r3' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      }
+    });
+    const exec = vi.fn().mockResolvedValue('{"results":[]}');
+    assistant = createCreationAiAssistant({
+      adapterFactory: async () => ({ adapter: { stream }, model: 'm', fastModel: 'fast' }),
+      qaToolsFactory: async () => ({
+        hasWebTools: true,
+        hasLocalTools: false,
+        defs: [{ name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: exec }],
+      }),
+    });
+    const { jobId } = assistant.startReadingQa({ scope: 'selection', selectedText: 'x', question: 'y' });
+    const res = await assistant.waitForJob(jobId);
+    expect(res.status).toBe('failed');
+    expect(exec).toHaveBeenCalledTimes(5); // 4 from round 1 + 1 from round 2
+    // All 5 calls preserved in round 2 replay with 5 paired tool_results
+    const r2Assistant = receivedParams[1].messages.find(m => m.role === 'assistant');
+    const r2Tools = receivedParams[1].messages.filter(m => m.role === 'tool');
+    expect(r2Assistant.toolCalls).toHaveLength(5);
+    expect(r2Tools).toHaveLength(5);
+    expect(r2Tools[4].isError).toBe(true);
+  });
 });

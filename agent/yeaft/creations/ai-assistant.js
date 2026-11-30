@@ -406,8 +406,8 @@ async function runReadingQaModel(configured, options, prompts, history, toolBund
       stopReason = response?.stopReason ?? null;
       const text = typeof response === 'string' ? response : response?.text;
       if (typeof text === 'string' && text) appendDelta(text);
-      if (Array.isArray(response?.toolCalls) && allowTools) {
-        for (const tc of response.toolCalls.slice(0, READING_QA_MAX_TOOLS_PER_ROUND)) {
+      if (Array.isArray(response?.toolCalls)) {
+        for (const tc of response.toolCalls) {
           rawToolCalls.push({
             id: typeof tc?.id === 'string' && tc.id ? tc.id : `qa_tc_${round}_${rawToolCalls.length}`,
             name: String(tc?.name || ''),
@@ -429,13 +429,11 @@ async function runReadingQaModel(configured, options, prompts, history, toolBund
           else if (event?.type === 'provider_state' && event.providerState) providerState = event.providerState;
           else if (event?.type === 'thinking_block' && event.block) thinkingBlocks.push(event.block);
           else if (event?.type === 'tool_call') {
-            if (rawToolCalls.length < READING_QA_MAX_TOOLS_PER_ROUND) {
-              rawToolCalls.push({
-                id: typeof event.id === 'string' && event.id ? event.id : `qa_tc_${round}_${rawToolCalls.length}`,
-                name: String(event.name || ''),
-                rawInput: event.input ?? {},
-              });
-            }
+            rawToolCalls.push({
+              id: typeof event.id === 'string' && event.id ? event.id : `qa_tc_${round}_${rawToolCalls.length}`,
+              name: String(event.name || ''),
+              rawInput: event.input ?? {},
+            });
           } else if (event?.type === 'stop') {
             stopReason = event.stopReason ?? null;
           } else if (event?.type === 'error') {
@@ -451,38 +449,47 @@ async function runReadingQaModel(configured, options, prompts, history, toolBund
 
     signal.throwIfAborted();
     if (!allowTools || rawToolCalls.length === 0) {
-      if (rawToolCalls.length > 0 && !answer.trim()) {
+      // Require actual final-round answer text rather than earlier tool-round narration.
+      if (rawToolCalls.length > 0 && !roundText.trim()) {
         fail('INVALID_MODEL_RESPONSE', 'Model attempted tool call after tool budget was exhausted');
+      }
+      if (stopReason === 'tool_use' && !roundText.trim()) {
+        fail('INVALID_MODEL_RESPONSE', 'Model stopped for tool use without returning a final answer');
       }
       if (stopReason && !['end_turn', 'stop_sequence', 'stop', 'max_tokens', 'length', 'tool_use'].includes(stopReason)) {
         fail('INVALID_MODEL_RESPONSE', 'Model response did not finish normally');
       }
-      if ((stopReason === 'max_tokens' || stopReason === 'length') && !answer.trim()) {
+      if ((stopReason === 'max_tokens' || stopReason === 'length') && !roundText.trim()) {
         fail('INVALID_MODEL_RESPONSE', 'Model response was truncated before producing text');
       }
       return { answer, toolsUsed };
     }
 
-    // Validate execution inputs separately from provider-replayed raw arguments so
-    // signed providerState projections remain byte-exact on continuation rounds.
-    const validatedCalls = rawToolCalls.map(tc => {
+    // Preserve the complete signed tool-call batch for provider replay, while capping
+    // actual execution at READING_QA_MAX_TOOLS_PER_ROUND and returning bounded error
+    // results for any overflow calls so provider projections remain byte-exact.
+    const validatedCalls = rawToolCalls.map((tc, index) => {
+      const replay = { id: tc.id, name: tc.name, input: tc.rawInput };
+      if (index >= READING_QA_MAX_TOOLS_PER_ROUND) {
+        return {
+          replay, execInput: null, def: null, summary: '',
+          validationError: `Tool call skipped: per-round limit (${READING_QA_MAX_TOOLS_PER_ROUND}) exceeded`,
+        };
+      }
       const def = toolByName.get(tc.name);
       if (!def) {
         return {
-          replay: { id: tc.id, name: tc.name, input: tc.rawInput },
-          execInput: null, def: null, summary: '', validationError: `Unknown tool: ${tc.name}`,
+          replay, execInput: null, def: null, summary: '',
+          validationError: `Unknown tool: ${tc.name}`,
         };
       }
       try {
         const { sanitized, summary } = sanitizeQaToolInput(tc.name, tc.rawInput);
-        return {
-          replay: { id: tc.id, name: tc.name, input: tc.rawInput },
-          execInput: sanitized, def, summary, validationError: null,
-        };
+        return { replay, execInput: sanitized, def, summary, validationError: null };
       } catch (err) {
         return {
-          replay: { id: tc.id, name: tc.name, input: tc.rawInput },
-          execInput: null, def, summary: '', validationError: err?.message || 'Invalid tool arguments',
+          replay, execInput: null, def, summary: '',
+          validationError: err?.message || 'Invalid tool arguments',
         };
       }
     });
