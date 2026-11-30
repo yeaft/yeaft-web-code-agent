@@ -1,15 +1,29 @@
 import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { boundedText, fail, safeId } from './constants.js';
 import { bindingRevOf, normalizeDocFilePath } from './store.js';
 import { applyAnthropicThinking } from '../llm/anthropic.js';
 import { normalizeModelEntry } from '../llm/router.js';
-import { buildInlineEditPrompts, buildReviewPrompts, inferCategoryFromKind, normalizeCategory, QUICK_EDIT_PRESETS, resolveReviewLenses } from './categories.js';
+import {
+  buildInlineEditPrompts, buildReadingQaPrompts, buildReviewPrompts,
+  inferCategoryFromKind, normalizeCategory, QUICK_EDIT_PRESETS,
+  READING_QA_PRESETS, resolveReviewLenses,
+} from './categories.js';
 import { parseDecisionJsonObject } from '../decision/prompts/shared.js';
 
 export const MAX_CONCURRENT_JOBS = 6;
 const MAX_LENS_CONCURRENCY = 4;
 const MODEL_TIMEOUT_MS = 60_000;
+const READING_QA_TIMEOUT_MS = 45_000;
+const READING_QA_TOOL_TIMEOUT_MS = 15_000;
+const READING_QA_MAX_TOOL_ROUNDS = 2;
+const READING_QA_MAX_TOOLS_PER_ROUND = 4;
+const READING_QA_TOOL_RESULT_MAX_BYTES = 12 * 1024;
+const READING_QA_MAX_DOC_EXCERPT_CHARS = 16_000;
+const READING_QA_MAX_HISTORY_TURNS = 8;
+const READING_QA_MAX_HISTORY_ITEM_BYTES = 8 * 1024;
 const REVIEW_TIMEOUT_MS = 90_000;
 const MAX_DOCUMENT_CHARS = 48_000;
 const MAX_SELECTION_BYTES = 32 * 1024;
@@ -28,7 +42,13 @@ async function defaultAdapterFactory({ yeaftDir }) {
     const limit = value => Number.isFinite(value) && value > 0 ? value : MAX_OUTPUT_TOKENS;
     return Math.min(limit(config.maxOutputTokens), limit(entry?.maxOutput));
   };
-  return { adapter: await createLLMAdapter(config), model: config.model, maxOutputFor };
+  return {
+    adapter: await createLLMAdapter(config),
+    model: config.model,
+    fastModel: config.fastModel || config.model,
+    config,
+    maxOutputFor,
+  };
 }
 
 const optionalText = (value, limit, name, options) => value == null ? undefined : boundedText(value, limit, name, options);
@@ -309,7 +329,289 @@ const modelError = (error, signal) => signal.aborted
   ? (signal.reason?.name === 'TimeoutError' ? 'Model request timed out' : 'Job cancelled')
   : error?.code === 'INVALID_MODEL_RESPONSE' ? error.message : 'Model request failed';
 
-export function createCreationAiAssistant({ yeaftDir, store, emitEvent = () => {}, adapterFactory = defaultAdapterFactory } = {}) {
+function resolveSandboxedPath(realRoot, rawPath = '') {
+  if (!realRoot) throw new Error('Workspace root is not available');
+  const trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!trimmed || trimmed === '.') return realRoot;
+  if (trimmed.includes('\0')) throw new Error('Invalid path');
+  const candidate = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(realRoot, trimmed);
+  const rel = path.relative(realRoot, candidate);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Path escapes creation workspace');
+  }
+  const realCandidate = fs.realpathSync(candidate);
+  const realRel = path.relative(realRoot, realCandidate);
+  if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    throw new Error('Path resolves outside creation workspace');
+  }
+  return realCandidate;
+}
+
+function truncateToolOutput(text, maxBytes = READING_QA_TOOL_RESULT_MAX_BYTES) {
+  const raw = typeof text === 'string' ? text : JSON.stringify(text ?? '');
+  if (Buffer.byteLength(raw) <= maxBytes) return raw;
+  const sliced = compactText(raw, Math.max(256, maxBytes - 64));
+  return `${sliced}\n[Truncated for fast reading Q&A]`;
+}
+
+function toolCallSummary(name, input) {
+  if (!input || typeof input !== 'object') return '';
+  if (name === 'WebSearch') return safePrefix(String(input.query || ''), 120);
+  if (name === 'WebFetch') return safePrefix(String(input.url || ''), 120);
+  if (name === 'Grep') return safePrefix(String(input.pattern || ''), 120);
+  if (name === 'FileRead') return safePrefix(String(input.file_path || ''), 120);
+  if (name === 'ListDir') return safePrefix(String(input.path || '.'), 120);
+  return '';
+}
+
+async function buildDefaultReadingQaTools({ rootDir, config }) {
+  const [{ default: webSearchTool }, { default: webFetchTool }] = await Promise.all([
+    import('../tools/web-search.js'),
+    import('../tools/web-fetch.js'),
+  ]);
+  const defs = [
+    {
+      name: 'WebSearch',
+      description: 'Search the web for authoritative facts, definitions, or up-to-date information. Use 1-2 targeted queries max.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Focused search query' },
+          limit: { type: 'number', description: 'Max results (default 4, max 6)' },
+        },
+        required: ['query'],
+      },
+      execute: async (input, signal) => {
+        const limit = Number.isInteger(input?.limit) ? Math.min(Math.max(input.limit, 1), 6) : 4;
+        return webSearchTool.execute({ query: String(input?.query || ''), limit }, { config, signal });
+      },
+    },
+    {
+      name: 'WebFetch',
+      description: 'Fetch readable text from a specific https:// URL returned by WebSearch.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'Full https:// URL to fetch' },
+          max_length: { type: 'number', description: 'Max characters (default 8000, max 12000)' },
+        },
+        required: ['url'],
+      },
+      execute: async (input, signal) => {
+        const maxLength = Number.isInteger(input?.max_length) ? Math.min(Math.max(input.max_length, 1000), 12_000) : 8000;
+        return webFetchTool.execute({ url: String(input?.url || ''), max_length: maxLength }, { config, signal });
+      },
+    },
+  ];
+
+  let realRoot = null;
+  if (typeof rootDir === 'string' && rootDir.trim()) {
+    try {
+      const candidate = fs.realpathSync(rootDir);
+      if (fs.statSync(candidate).isDirectory()) realRoot = candidate;
+    } catch { /* workspace directory not accessible */ }
+  }
+
+  let hasLocalTools = false;
+  if (realRoot) {
+    const [{ default: listDirTool }, { default: grepTool }, { default: fileReadTool }] = await Promise.all([
+      import('../tools/list-dir.js'),
+      import('../tools/grep.js'),
+      import('../tools/file-read.js'),
+    ]);
+    hasLocalTools = true;
+    defs.push(
+      {
+        name: 'ListDir',
+        description: 'List files and folders inside the current creation workspace (e.g. "." or "sources"). Read-only.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative path inside the creation workspace (default ".")' },
+          },
+        },
+        execute: async (input, signal) => {
+          const target = resolveSandboxedPath(realRoot, input?.path || '.');
+          return listDirTool.execute({ path: target, show_hidden: false }, { cwd: realRoot, signal });
+        },
+      },
+      {
+        name: 'Grep',
+        description: 'Search text across files in the current creation workspace (including sources/ and sibling docs). Read-only.',
+        parameters: {
+          type: 'object',
+          properties: {
+            pattern: { type: 'string', description: 'Search pattern or keyword' },
+            path: { type: 'string', description: 'Optional relative subdirectory or file inside workspace' },
+            case_insensitive: { type: 'boolean', description: 'Case-insensitive search (default true)' },
+          },
+          required: ['pattern'],
+        },
+        execute: async (input, signal) => {
+          const target = resolveSandboxedPath(realRoot, input?.path || '.');
+          return grepTool.execute({
+            pattern: String(input?.pattern || ''),
+            path: target,
+            output_mode: 'content',
+            case_insensitive: input?.case_insensitive !== false,
+            head_limit: 30,
+          }, { cwd: realRoot, signal });
+        },
+      },
+      {
+        name: 'FileRead',
+        description: 'Read a text file inside the current creation workspace (e.g. a file in sources/ or docs/). Read-only.',
+        parameters: {
+          type: 'object',
+          properties: {
+            file_path: { type: 'string', description: 'Relative file path inside the creation workspace' },
+            offset: { type: 'number', description: 'Start line (0-based, default 0)' },
+            limit: { type: 'number', description: 'Max lines to read (default 200, max 400)' },
+          },
+          required: ['file_path'],
+        },
+        execute: async (input, signal) => {
+          const target = resolveSandboxedPath(realRoot, input?.file_path || '');
+          const offset = Number.isInteger(input?.offset) && input.offset >= 0 ? input.offset : 0;
+          const limit = Number.isInteger(input?.limit) ? Math.min(Math.max(input.limit, 1), 400) : 200;
+          return fileReadTool.execute({ file_path: target, offset, limit }, { cwd: realRoot, signal });
+        },
+      },
+    );
+  }
+
+  return { defs, hasWebTools: true, hasLocalTools };
+}
+
+async function runReadingQaModel(configured, options, prompts, history, toolBundle, signal, emit) {
+  const { adapter, maxOutputFor } = configured;
+  const model = options.model ?? configured.fastModel ?? configured.model;
+  const resolvedMaxOutput = maxOutputFor?.(model);
+  const maxTokens = resolvedMaxOutput > 0 ? Math.min(4096, resolvedMaxOutput) : 4096;
+  const toolDefs = toolBundle?.defs ?? [];
+  const toolByName = new Map(toolDefs.map(def => [def.name, def]));
+  const schemaTools = toolDefs.map(({ name, description, parameters }) => ({ name, description, parameters }));
+
+  const messages = [];
+  for (const turn of history) {
+    messages.push({ role: turn.role, content: turn.content });
+  }
+  messages.push({ role: 'user', content: prompts.user });
+
+  let answer = '';
+  let totalBytes = 0;
+  const toolsUsed = [];
+
+  for (let round = 0; round <= READING_QA_MAX_TOOL_ROUNDS; round++) {
+    signal.throwIfAborted();
+    const allowTools = round < READING_QA_MAX_TOOL_ROUNDS && schemaTools.length > 0;
+    const params = {
+      model,
+      system: prompts.system,
+      messages,
+      tools: allowTools ? schemaTools : [],
+      maxTokens,
+      signal,
+      ...boundedEffort(adapter, model, options.effort, maxTokens),
+    };
+
+    let roundText = '';
+    const toolCalls = [];
+    const appendDelta = delta => {
+      signal.throwIfAborted();
+      if (typeof delta !== 'string' || !delta) return;
+      totalBytes += Buffer.byteLength(delta);
+      if (totalBytes > 128 * 1024) fail('INVALID_MODEL_RESPONSE', 'Model response exceeded its size limit');
+      if (!roundText && answer) {
+        answer += '\n\n';
+        emit('reading_qa_delta', { delta: '\n\n' });
+      }
+      roundText += delta;
+      answer += delta;
+      emit('reading_qa_delta', { delta });
+    };
+
+    const stream = await abortable(signal, () => adapter.captureStream?.(params) || adapter.stream?.(params));
+    if (!stream) {
+      const response = await abortable(signal, () => adapter.call(params));
+      const text = typeof response === 'string' ? response : response?.text;
+      if (typeof text === 'string' && text) appendDelta(text);
+      if (Array.isArray(response?.toolCalls) && allowTools) {
+        for (const tc of response.toolCalls.slice(0, READING_QA_MAX_TOOLS_PER_ROUND)) {
+          toolCalls.push(tc);
+        }
+      }
+    } else {
+      const iterator = stream[Symbol.asyncIterator]?.() ?? stream[Symbol.iterator]?.();
+      let done = false;
+      try {
+        while (!done) {
+          const next = await abortable(signal, () => iterator.next());
+          done = next.done;
+          if (done) break;
+          const event = next.value;
+          if (typeof event === 'string') appendDelta(event);
+          else if (event?.type === 'text_delta') appendDelta(event.text ?? event.delta);
+          else if (event?.type === 'tool_call') {
+            if (allowTools && toolCalls.length < READING_QA_MAX_TOOLS_PER_ROUND) {
+              toolCalls.push({
+                id: event.id || `qa_tc_${round}_${toolCalls.length}`,
+                name: event.name,
+                input: event.input ?? {},
+              });
+            }
+          } else if (event?.type === 'error') {
+            throw new Error('Provider stream failed');
+          }
+        }
+      } finally {
+        if (!done) {
+          try { Promise.resolve(iterator?.return?.()).catch(() => {}); } catch { /* ignore cleanup */ }
+        }
+      }
+    }
+
+    signal.throwIfAborted();
+    if (!allowTools || toolCalls.length === 0) {
+      return { answer, toolsUsed };
+    }
+
+    messages.push({ role: 'assistant', content: roundText, toolCalls });
+
+    const results = await Promise.all(toolCalls.map(async tc => {
+      const def = toolByName.get(tc.name);
+      const summary = toolCallSummary(tc.name, tc.input);
+      toolsUsed.push({ name: tc.name, summary });
+      emit('reading_qa_tool', { toolName: tc.name, summary });
+      if (!def) {
+        return { toolCallId: tc.id, content: JSON.stringify({ error: `Unknown tool: ${tc.name}` }), isError: true };
+      }
+      const toolSignal = AbortSignal.any([signal, AbortSignal.timeout(READING_QA_TOOL_TIMEOUT_MS)]);
+      try {
+        const raw = await abortable(toolSignal, () => def.execute(tc.input, toolSignal));
+        return { toolCallId: tc.id, content: truncateToolOutput(raw), isError: false };
+      } catch (err) {
+        if (signal.aborted) throw err;
+        const msg = toolSignal.aborted ? 'Tool call timed out' : (err?.message || 'Tool execution failed');
+        return { toolCallId: tc.id, content: JSON.stringify({ error: msg }), isError: true };
+      }
+    }));
+
+    for (const r of results) {
+      messages.push({ role: 'tool', toolCallId: r.toolCallId, content: r.content, isError: r.isError });
+    }
+  }
+
+  return { answer, toolsUsed };
+}
+
+export function createCreationAiAssistant({
+  yeaftDir,
+  store,
+  emitEvent = () => {},
+  adapterFactory = defaultAdapterFactory,
+  qaToolsFactory = buildDefaultReadingQaTools,
+} = {}) {
   const activeJobs = new Map();
   const cancelledClients = new Map();
   const latestMockReviewAttempt = new Map();
@@ -381,6 +683,82 @@ export function createCreationAiAssistant({ yeaftDir, store, emitEvent = () => {
             revisedText: '', diffHunks: [], error: modelError(error, requestSignal) };
         }
         emit('inline_edit_complete', result);
+        return result;
+      });
+      return { jobId, status: 'running' };
+    },
+    startReadingQa(payload, meta = {}) {
+      assertCanStart(meta);
+      const options = commonOptions(payload, store);
+      const scope = payload.scope ?? 'selection';
+      if (!['selection', 'document'].includes(scope)) fail('INVALID_REQUEST', 'Invalid reading Q&A scope');
+      const selectedText = scope === 'selection'
+        ? boundedText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text', { required: true })
+        : optionalText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text');
+      const fullContent = optionalText(payload.fullContent, MAX_DOCUMENT_BYTES, 'full content');
+      const question = optionalText(payload.question, 4 * 1024, 'question');
+      const preset = payload.preset;
+      if (preset != null && (typeof preset !== 'string' || !Object.hasOwn(READING_QA_PRESETS, preset))) {
+        fail('INVALID_REQUEST', 'Invalid reading Q&A preset');
+      }
+      if (preset == null && !question?.trim()) {
+        fail('INVALID_REQUEST', 'A reading Q&A preset or question is required');
+      }
+      let history = [];
+      if (payload.history != null) {
+        if (!Array.isArray(payload.history) || payload.history.length > READING_QA_MAX_HISTORY_TURNS) {
+          fail('INVALID_REQUEST', 'Invalid reading Q&A history');
+        }
+        history = payload.history.map(item => {
+          if (!item || typeof item !== 'object' || !['user', 'assistant'].includes(item.role)) {
+            fail('INVALID_REQUEST', 'Invalid reading Q&A history entry');
+          }
+          return {
+            role: item.role,
+            content: boundedText(item.content, READING_QA_MAX_HISTORY_ITEM_BYTES, 'history content', { required: true }),
+          };
+        });
+      }
+      const rootDir = options.expectedRootDir
+        || (options.creationId ? store.resolveWorkspaceBinding?.(options.creationId)?.rootDir ?? null : null);
+      const ctxSlice = selectedText ? inlineContext(fullContent, selectedText, options.lineStart ?? 1) : {};
+      const documentExcerpt = fullContent
+        ? (selectedText ? undefined : safePrefix(fullContent, READING_QA_MAX_DOC_EXCERPT_CHARS))
+        : undefined;
+      const jobId = launch(options, meta, async ({ signal, emit }) => {
+        const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(READING_QA_TIMEOUT_MS)]);
+        let result;
+        try {
+          const configured = await abortable(requestSignal, () => adapterFactory({ yeaftDir }));
+          const toolBundle = await abortable(requestSignal, () => qaToolsFactory({
+            rootDir,
+            config: configured.config,
+            locale: options.locale,
+          }));
+          const prompts = buildReadingQaPrompts({
+            ...options,
+            preset,
+            question,
+            selectedText,
+            ...ctxSlice,
+            documentExcerpt,
+            hasWebTools: Boolean(toolBundle?.hasWebTools),
+            hasLocalTools: Boolean(toolBundle?.hasLocalTools),
+          });
+          const { answer, toolsUsed } = await runReadingQaModel(
+            configured, options, prompts, history, toolBundle, requestSignal, emit,
+          );
+          requestSignal.throwIfAborted();
+          result = { status: 'completed', answer, toolsUsed };
+        } catch (error) {
+          result = {
+            status: signal.aborted ? 'cancelled' : 'failed',
+            answer: '',
+            toolsUsed: [],
+            error: modelError(error, requestSignal),
+          };
+        }
+        emit('reading_qa_complete', result);
         return result;
       });
       return { jobId, status: 'running' };

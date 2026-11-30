@@ -11,7 +11,7 @@ const OPS = new Set([
   'add_sources', 'import_source_folder', 'get_source', 'delete_source', 'upsert_canon', 'get_canon', 'delete_canon',
   'create_node', 'get_node', 'update_node', 'reorder_nodes', 'delete_node', 'restore_revision',
   'list_proposals', 'get_proposal', 'resolve_proposal', 'get_thread', 'send_message', 'start_batch_run', 'control_run', 'export_creation',
-  'inline_edit', 'review_document', 'cancel_ai_job', 'get_doc_states', 'set_doc_state', 'get_doc_review', 'update_review_annotation',
+  'inline_edit', 'review_document', 'reading_qa', 'cancel_ai_job', 'get_doc_states', 'set_doc_state', 'get_doc_review', 'update_review_annotation',
 ]);
 const clientRelayIds = new WeakMap();
 export function getClientRelayId(client) {
@@ -22,7 +22,7 @@ export function getClientRelayId(client) {
 
 export const hasClientRelayId = (client, id) => typeof id === 'string' && id.length > 0 && clientRelayIds.get(client) === id;
 
-const AI_START_OPS = new Set(['inline_edit', 'review_document']);
+const AI_START_OPS = new Set(['inline_edit', 'review_document', 'reading_qa']);
 const UPLOAD_OPS = new Set(['create_creation', 'add_sources', 'send_message']);
 const MAX_PENDING_PER_CLIENT = 32;
 const MAX_PENDING = 1024;

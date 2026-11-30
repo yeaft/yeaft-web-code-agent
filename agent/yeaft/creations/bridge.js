@@ -202,7 +202,7 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
           if (cached) earlyCancelled = cached.runtime.aiAssistant?.cancelClientJobs?.(targetClientId)?.cancelledCount || 0;
         }
         const checkClient = () => {
-          if ((op === 'inline_edit' || op === 'review_document') && isClientCancelled(originSocket, ownerId, targetClientId)) {
+          if ((op === 'inline_edit' || op === 'review_document' || op === 'reading_qa') && isClientCancelled(originSocket, ownerId, targetClientId)) {
             fail('STALE', 'Client connection was cancelled');
           }
         };

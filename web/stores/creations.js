@@ -402,6 +402,7 @@ export const useCreationsStore = defineStore('creations', {
     refreshingReviewKeys: {},
     reviewRefreshErrorKeys: {},
     inlineEditJobs: {},
+    readingQaJobs: {},
     reviewJobs: {},
     activeCreation: null,
     inspectorTarget: null,
@@ -2605,7 +2606,9 @@ export const useCreationsStore = defineStore('creations', {
       const timer = setTimeout(() => {
         aiJobTimers.delete(jobId);
         if (generation !== storeGeneration) return;
-        const bucket = kind === 'inline_edit' ? this.inlineEditJobs : this.reviewJobs;
+        const bucket = kind === 'inline_edit'
+          ? this.inlineEditJobs
+          : (kind === 'reading_qa' ? this.readingQaJobs : this.reviewJobs);
         const job = bucket[jobId];
         if (!job || job.generation !== generation || job.status !== 'running') return;
         bucket[jobId] = {
@@ -2649,6 +2652,44 @@ export const useCreationsStore = defineStore('creations', {
         };
         if (status === 'running') {
           this._scheduleAiJobTimer('inline_edit', jobId, startGen, INLINE_EDIT_CLIENT_TIMEOUT_MS);
+        } else {
+          clearAiJobTimer(jobId);
+        }
+      }
+      return data;
+    },
+
+    async startReadingQa(agentId, payload = {}) {
+      const targetId = String(agentId || this.selectedAgentId || '').trim();
+      const startGen = storeGeneration;
+      const data = await this.request(targetId, 'reading_qa', payload);
+      const jobId = data?.jobId;
+      if (storeGeneration !== startGen) {
+        if (jobId && targetId) {
+          this.request(targetId, 'cancel_ai_job', { jobId }).catch(() => {});
+        }
+        return data;
+      }
+      if (jobId) {
+        const existing = this.readingQaJobs[jobId];
+        const sameGenExisting = existing && existing.generation === startGen ? existing : null;
+        const status = sameGenExisting && sameGenExisting.status !== 'running'
+          ? sameGenExisting.status
+          : (data.status || 'running');
+        this.readingQaJobs[jobId] = {
+          jobId,
+          agentId: targetId,
+          generation: startGen,
+          creationId: payload?.creationId || sameGenExisting?.creationId || '',
+          filePath: data?.filePath || payload?.filePath || sameGenExisting?.filePath || '',
+          status,
+          answer: sameGenExisting?.answer || '',
+          activeTool: sameGenExisting?.activeTool || null,
+          toolsUsed: Array.isArray(sameGenExisting?.toolsUsed) ? sameGenExisting.toolsUsed : [],
+          error: sameGenExisting?.error ?? null,
+        };
+        if (status === 'running') {
+          this._scheduleAiJobTimer('reading_qa', jobId, startGen, INLINE_EDIT_CLIENT_TIMEOUT_MS);
         } else {
           clearAiJobTimer(jobId);
         }
@@ -2710,6 +2751,9 @@ export const useCreationsStore = defineStore('creations', {
       if (this.inlineEditJobs[jobId]?.status === 'running') {
         this.inlineEditJobs[jobId] = { ...this.inlineEditJobs[jobId], status: 'cancelled' };
       }
+      if (this.readingQaJobs[jobId]?.status === 'running') {
+        this.readingQaJobs[jobId] = { ...this.readingQaJobs[jobId], status: 'cancelled', activeTool: null };
+      }
       if (this.reviewJobs[jobId]?.status === 'running') {
         this.reviewJobs[jobId] = { ...this.reviewJobs[jobId], status: 'cancelled' };
       }
@@ -2722,6 +2766,7 @@ export const useCreationsStore = defineStore('creations', {
       if (!jobId) return;
       clearAiJobTimer(jobId);
       delete this.inlineEditJobs[jobId];
+      delete this.readingQaJobs[jobId];
       delete this.reviewJobs[jobId];
     },
 
@@ -2735,6 +2780,18 @@ export const useCreationsStore = defineStore('creations', {
         this.inlineEditJobs[jobId] = {
           ...job,
           status: 'failed',
+          ...(resolvedCode ? { errorCode: resolvedCode } : {}),
+          error: reason,
+        };
+      }
+      for (const [jobId, job] of Object.entries(this.readingQaJobs)) {
+        if (!job || job.status !== 'running') continue;
+        if (filterAgentId && job.agentId !== filterAgentId) continue;
+        clearAiJobTimer(jobId);
+        this.readingQaJobs[jobId] = {
+          ...job,
+          status: 'failed',
+          activeTool: null,
           ...(resolvedCode ? { errorCode: resolvedCode } : {}),
           error: reason,
         };
@@ -3326,6 +3383,60 @@ export const useCreationsStore = defineStore('creations', {
           break;
         }
 
+        case 'reading_qa_tool': {
+          const jobId = payload.jobId || msg.jobId;
+          if (!jobId) return;
+          const prev = this.readingQaJobs[jobId];
+          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+            return;
+          }
+          const toolEntry = {
+            name: String(payload.toolName || ''),
+            summary: String(payload.summary || ''),
+          };
+          this.readingQaJobs[jobId] = {
+            ...prev,
+            activeTool: toolEntry,
+            toolsUsed: [...(prev.toolsUsed || []), toolEntry],
+          };
+          break;
+        }
+
+        case 'reading_qa_delta': {
+          const jobId = payload.jobId || msg.jobId;
+          if (!jobId) return;
+          const prev = this.readingQaJobs[jobId];
+          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+            return;
+          }
+          const delta = typeof payload.delta === 'string' ? payload.delta : '';
+          this.readingQaJobs[jobId] = {
+            ...prev,
+            activeTool: null,
+            answer: `${prev.answer || ''}${delta}`,
+          };
+          break;
+        }
+
+        case 'reading_qa_complete': {
+          const jobId = payload.jobId || msg.jobId;
+          if (!jobId) return;
+          const prev = this.readingQaJobs[jobId];
+          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+            return;
+          }
+          clearAiJobTimer(jobId);
+          this.readingQaJobs[jobId] = {
+            ...prev,
+            status: payload.status || (payload.error ? 'failed' : 'completed'),
+            activeTool: null,
+            answer: payload.answer !== undefined && payload.answer !== '' ? payload.answer : prev.answer,
+            toolsUsed: Array.isArray(payload.toolsUsed) ? payload.toolsUsed : prev.toolsUsed,
+            error: payload.error ?? null,
+          };
+          break;
+        }
+
         case 'review_lens_complete': {
           const jobId = payload.jobId || msg.jobId;
           if (!jobId) return;
@@ -3709,6 +3820,7 @@ export const useCreationsStore = defineStore('creations', {
       this.refreshingReviewKeys = {};
       this.reviewRefreshErrorKeys = {};
       this.inlineEditJobs = {};
+      this.readingQaJobs = {};
       this.reviewJobs = {};
       this.activeCreation = null;
       this.inspectorTarget = null;

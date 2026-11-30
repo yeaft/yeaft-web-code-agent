@@ -122,6 +122,7 @@ export function createCreationService({ yeaftDir, storageRoot, namespaceKey, nam
     },
     inline_edit: (id, p, meta) => aiAssistant.startInlineEdit({ ...p, creationId: id }, meta),
     review_document: (id, p, meta) => aiAssistant.startReview({ ...p, creationId: id }, meta),
+    reading_qa: (id, p, meta) => aiAssistant.startReadingQa({ ...p, creationId: id }, meta),
     cancel_ai_job: (_, p, meta) => aiAssistant.cancelJob(p.jobId, meta),
     cancel_client_ai_jobs: (_, p, meta) => aiAssistant.cancelClientJobs(meta?.targetClientId || p.targetClientId, meta),
     get_doc_states: id => ({ states: store.listDocStates(id) }),

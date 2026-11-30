@@ -3659,7 +3659,7 @@ describe('File Canvas and route-scoped composer references', () => {
 
   });
 
-  it.each(['[link](https://example.test\n"A B")', '<a title="A B">label</a>'])('R3-2: rejects hidden source matches in %s', async markup => {
+  it.each(['[link](https://example.test\n"A B")', '<a title="A B">label</a>'])('R3-2: rejects hidden source matches in %s while keeping Read-mode Q&A enabled', async markup => {
     const content = `${markup}\n\n**A** B`;
     const { wrapper, file, wire } = await canvasAiFixture(() => ({}), content);
     const paragraph = wrapper.get('.canvas-doc-content p:last-child');
@@ -3672,21 +3672,93 @@ describe('File Canvas and route-scoped composer references', () => {
     });
     try {
       await wrapper.get('.canvas-doc-page').trigger('mouseup');
-      const popover = wrapper.get('.canvas-inline-popover');
-      expect(popover.text()).toContain(t('creation.canvas.ambiguousSelection'));
-      expect(button(popover, t('creation.inlineEdit.polish')).element.disabled).toBe(true);
-      const quickReview = button(popover, `${t('creation.inlineEdit.quickReview')} ▾`);
-      expect(quickReview.element.disabled).toBe(true);
-      await quickReview.trigger('click');
-      expect(popover.find('[role="menu"]').exists()).toBe(false);
-      const inlinePopover = wrapper.findComponent({ name: 'CanvasInlineEditPopover' });
-      expect(inlinePopover.props()).toMatchObject({ rawStart: null, rawEnd: null, lineStart: undefined, lineEnd: undefined });
+      const popover = wrapper.get('.canvas-reading-qa-popover');
+      // Hidden markdown syntax still marks raw offsets unavailable (ambiguous), never targeting hidden syntax:
+      const qaPopover = wrapper.findAllComponents({ name: 'CanvasReadingQaPopover' }).find(c => c.props('scope') === 'selection');
+      expect(qaPopover.props()).toMatchObject({ selectedText: 'A B', lineStart: undefined, lineEnd: undefined });
+      // Yet in Read mode, quick Q&A buttons & question input stay enabled so the reader can always ask AI:
+      expect(button(popover, t('creation.readingQa.explain')).element.disabled).toBe(false);
+      expect(button(popover, t('creation.readingQa.example')).element.disabled).toBe(false);
+      expect(popover.get('.canvas-inline-input').element.disabled).toBe(false);
       expect(popover.get('.canvas-ref-btn').element.disabled).toBe(false);
       expect(file.content).toBe(content);
       expect(wire).not.toHaveBeenCalled();
     } finally {
       selection.mockRestore();
     }
+  });
+
+  it('Reading mode selection Q&A streams answers and Study AI menu launches whole-doc Q&A panel directly', async () => {
+    const content = '# 中医基础\n\n**辨证论治**是中医学的核心诊疗原则。';
+    const { wrapper, store: creationsStore, wire } = await canvasAiFixture((msg) => {
+      if (msg.op === 'reading_qa') {
+        return { jobId: `qa-${msg.payload?.preset || 'custom'}`, status: 'running' };
+      }
+      return {};
+    }, content, { category: 'study' });
+
+    // 1. Selecting formatted text in Read mode opens Reading Q&A and streams answer on quick button click
+    const paragraph = wrapper.get('.canvas-doc-content p');
+    const anchorNode = paragraph.get('strong').element.firstChild;
+    const selection = vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false, anchorNode, focusNode: anchorNode, toString: () => '辨证论治',
+      getRangeAt: () => ({ getBoundingClientRect: () => ({ top: 10, left: 10, width: 40 }) }),
+    });
+    try {
+      await wrapper.get('.canvas-doc-page').trigger('mouseup');
+      const popover = wrapper.get('.canvas-reading-qa-popover:not(.is-doc-panel)');
+      await button(popover, t('creation.readingQa.explain')).trigger('click');
+      await Vue.nextTick();
+      expect(wire).toHaveBeenCalledWith(expect.objectContaining({
+        op: 'reading_qa',
+        payload: expect.objectContaining({
+          scope: 'selection',
+          preset: 'explain',
+          selectedText: '辨证论治',
+        }),
+      }));
+      creationsStore.handleCreationEvent({
+        agentId: 'agent-a',
+        event: { type: 'reading_qa_tool', jobId: 'qa-explain', toolName: 'WebSearch', summary: '辨证论治' },
+      });
+      creationsStore.handleCreationEvent({
+        agentId: 'agent-a',
+        event: { type: 'reading_qa_delta', jobId: 'qa-explain', delta: '简单来说，就是先辨明证候再定治法。' },
+      });
+      creationsStore.handleCreationEvent({
+        agentId: 'agent-a',
+        event: { type: 'reading_qa_complete', jobId: 'qa-explain', status: 'completed', answer: '简单来说，就是先辨明证候再定治法。', toolsUsed: [{ name: 'WebSearch', summary: '辨证论治' }] },
+      });
+      await Vue.nextTick();
+      expect(popover.text()).toContain('简单来说，就是先辨明证候再定治法。');
+      expect(popover.text()).toContain(t('creation.readingQa.usedWeb'));
+    } finally {
+      selection.mockRestore();
+    }
+
+    // 2. Clicking an action in the Study AI toolbar menu immediately runs whole-document Q&A panel
+    await wrapper.get('.canvas-study-trigger').trigger('click');
+    const studyMenu = wrapper.get('.canvas-study-menu');
+    expect(studyMenu.text()).toContain(t('creation.study.action.qaDesc'));
+    const qaBtn = studyMenu.findAll('button').find(b => b.text().includes(t('creation.study.action.qa')));
+    expect(qaBtn).toBeDefined();
+    await qaBtn.trigger('click');
+    await Vue.nextTick();
+    expect(wire).toHaveBeenCalledWith(expect.objectContaining({
+      op: 'reading_qa',
+      payload: expect.objectContaining({
+        scope: 'document',
+        preset: 'study_qa',
+        category: 'study',
+      }),
+    }));
+    const docPanel = wrapper.get('.canvas-reading-qa-popover.is-doc-panel');
+    creationsStore.handleCreationEvent({
+      agentId: 'agent-a',
+      event: { type: 'reading_qa_complete', jobId: 'qa-study_qa', status: 'completed', answer: '1. 什么是辨证论治？', toolsUsed: [] },
+    });
+    await Vue.nextTick();
+    expect(docPanel.text()).toContain('什么是辨证论治？');
   });
 
   it('R3-2: checks repeated unclosed link candidates without rescanning suffixes', async () => {

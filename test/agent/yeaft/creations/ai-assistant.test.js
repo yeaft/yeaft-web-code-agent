@@ -437,4 +437,94 @@ describe('Creation AI assistant', () => {
       preset: 'polish',
     })).toThrow(errorCode('INVALID_REQUEST'));
   });
+
+  it('startReadingQa defaults to fastModel and streams single-turn answer without unnecessary tool calls', async () => {
+    const events = [];
+    const stream = vi.fn().mockImplementation(async function* (params) {
+      expect(params.model).toBe('fast-model');
+      yield { type: 'text_delta', text: '通俗来说，' };
+      yield { type: 'text_delta', text: '这就是核心概念。' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+    });
+    assistant = createCreationAiAssistant({
+      emitEvent: e => events.push(e),
+      adapterFactory: async () => ({ adapter: { stream }, model: 'primary-model', fastModel: 'fast-model' }),
+      qaToolsFactory: async () => ({ defs: [], hasWebTools: false, hasLocalTools: false }),
+    });
+    const { jobId } = assistant.startReadingQa({
+      scope: 'selection',
+      category: 'study',
+      selectedText: '辨证论治',
+      preset: 'explain',
+      locale: 'zh-CN',
+    });
+    const result = await assistant.waitForJob(jobId);
+    expect(result).toMatchObject({ status: 'completed', answer: '通俗来说，这就是核心概念。', toolsUsed: [] });
+    expect(stream).toHaveBeenCalledTimes(1);
+    expect(events.filter(e => e.type === 'reading_qa_delta').map(e => e.delta)).toEqual(['通俗来说，', '这就是核心概念。']);
+    expect(events.find(e => e.type === 'reading_qa_complete')).toMatchObject({ status: 'completed', answer: '通俗来说，这就是核心概念。' });
+  });
+
+  it('startReadingQa supports bounded web + local tool calls and caps rounds at 2 before forcing final answer', async () => {
+    const events = [];
+    const webExec = vi.fn().mockResolvedValue(JSON.stringify({ results: [{ title: 'TCM Ref', snippet: '权威解释' }] }));
+    const localExec = vi.fn().mockResolvedValue('1: 本地笔记内容');
+    let callIdx = 0;
+    const stream = vi.fn().mockImplementation(async function* (params) {
+      callIdx++;
+      if (callIdx === 1) {
+        expect(params.tools.map(t => t.name)).toEqual(['WebSearch', 'FileRead']);
+        yield { type: 'tool_call', id: 'tc1', name: 'WebSearch', input: { query: '辨证论治' } };
+        yield { type: 'tool_call', id: 'tc2', name: 'FileRead', input: { file_path: 'sources/notes.md' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else if (callIdx === 2) {
+        expect(params.tools.length).toBe(2);
+        yield { type: 'tool_call', id: 'tc3', name: 'WebSearch', input: { query: '更多细节' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else {
+        // Round 2 exhausted: tools MUST be empty to guarantee a fast final response
+        expect(params.tools).toEqual([]);
+        yield { type: 'text_delta', text: '结合联网与本地资料的最终解答。' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      }
+    });
+    assistant = createCreationAiAssistant({
+      emitEvent: e => events.push(e),
+      adapterFactory: async () => ({ adapter: { stream }, model: 'primary', fastModel: 'fast' }),
+      qaToolsFactory: async () => ({
+        hasWebTools: true,
+        hasLocalTools: true,
+        defs: [
+          { name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: webExec },
+          { name: 'FileRead', description: 'read', parameters: { type: 'object' }, execute: localExec },
+        ],
+      }),
+    });
+    const { jobId } = assistant.startReadingQa({
+      scope: 'document',
+      category: 'study',
+      fullContent: '# 中医基础\n辨证论治是核心。',
+      preset: 'study_deep_research',
+      locale: 'zh-CN',
+    });
+    const result = await assistant.waitForJob(jobId);
+    expect(result.status).toBe('completed');
+    expect(result.answer).toBe('结合联网与本地资料的最终解答。');
+    expect(stream).toHaveBeenCalledTimes(3);
+    expect(webExec).toHaveBeenCalledTimes(2);
+    expect(localExec).toHaveBeenCalledTimes(1);
+    expect(events.filter(e => e.type === 'reading_qa_tool').map(e => e.toolName)).toEqual(['WebSearch', 'FileRead', 'WebSearch']);
+  });
+
+  it('startReadingQa validates preset/question/history inputs', () => {
+    create({ call: vi.fn() });
+    expect(() => assistant.startReadingQa({ scope: 'selection', selectedText: 'text' }))
+      .toThrow(errorCode('INVALID_REQUEST'));
+    expect(() => assistant.startReadingQa({ scope: 'selection', selectedText: 'text', preset: 'unknown_preset' }))
+      .toThrow(errorCode('INVALID_REQUEST'));
+    expect(() => assistant.startReadingQa({
+      scope: 'selection', selectedText: 'text', question: 'why?',
+      history: [{ role: 'system', content: 'bad' }],
+    })).toThrow(errorCode('INVALID_REQUEST'));
+  });
 });

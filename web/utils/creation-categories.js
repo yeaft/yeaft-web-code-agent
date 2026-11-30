@@ -98,10 +98,17 @@ export const DEFAULT_STUDY_OPTIONS = Object.freeze({
 });
 
 export const STUDY_ASSISTANT_ACTIONS = Object.freeze([
-  Object.freeze({ id: 'deep_research', labelKey: 'creation.study.action.deepResearch' }),
-  Object.freeze({ id: 'framework', labelKey: 'creation.study.action.framework' }),
-  Object.freeze({ id: 'examples', labelKey: 'creation.study.action.examples' }),
-  Object.freeze({ id: 'qa', labelKey: 'creation.study.action.qa' }),
+  Object.freeze({ id: 'deep_research', qaPreset: 'study_deep_research', labelKey: 'creation.study.action.deepResearch', descKey: 'creation.study.action.deepResearchDesc' }),
+  Object.freeze({ id: 'framework', qaPreset: 'study_framework', labelKey: 'creation.study.action.framework', descKey: 'creation.study.action.frameworkDesc' }),
+  Object.freeze({ id: 'examples', qaPreset: 'study_examples', labelKey: 'creation.study.action.examples', descKey: 'creation.study.action.examplesDesc' }),
+  Object.freeze({ id: 'qa', qaPreset: 'study_qa', labelKey: 'creation.study.action.qa', descKey: 'creation.study.action.qaDesc' }),
+]);
+
+export const READING_QA_ACTIONS = Object.freeze([
+  Object.freeze({ id: 'explain', labelKey: 'creation.readingQa.explain' }),
+  Object.freeze({ id: 'example', labelKey: 'creation.readingQa.example' }),
+  Object.freeze({ id: 'details', labelKey: 'creation.readingQa.details' }),
+  Object.freeze({ id: 'quiz', labelKey: 'creation.readingQa.quiz' }),
 ]);
 
 /**
