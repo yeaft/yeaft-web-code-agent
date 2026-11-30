@@ -17,7 +17,6 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   # Person Recall uses CPU inference; do not download optional CUDA runtimes.
@@ -90,9 +89,55 @@ jobs:
       - name: Build frontend
         run: npm run build
 
-  publish-agent:
+  pack-agent:
     runs-on: ubuntu-latest
     needs: [validate-tag, test]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-tag.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Pack Agent from tag
+        working-directory: agent
+        env:
+          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
+        run: |
+          VERSION=${RELEASE_TAG#v}
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          mkdir -p "$RUNNER_TEMP/agent-package"
+          npm pack --pack-destination "$RUNNER_TEMP/agent-package"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-npm-package
+          path: ${{ runner.temp }}/agent-package/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish-agent:
+    name: Publish Agent (${{ matrix.registry-name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [validate-tag, pack-agent]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - registry-name: npmjs
+            registry-url: https://registry.npmjs.org/
+            token-secret: NPM_TOKEN
+          - registry-name: Yeaft
+            registry-url: https://pkg.yeaft.com/
+            token-secret: YEAFT_NPM_TOKEN
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,17 +146,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
+          registry-url: ${{ matrix.registry-url }}
+          scope: '@yeaft'
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Set version from tag
-        env:
-          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
-        run: |
-          VERSION=${RELEASE_TAG#v}
-          cd agent && npm version "$VERSION" --no-git-tag-version --allow-same-version
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-npm-package
+          path: ${{ runner.temp }}/agent-package
 
       - name: Revalidate authoritative release refs
         env:
@@ -119,14 +160,22 @@ jobs:
           RELEASE_COMMIT: ${{ needs.validate-tag.outputs.commit }}
         run: sh scripts/verify-dev-release.sh verify "$RELEASE_TAG" "$RELEASE_COMMIT"
 
-      - name: Publish to npm
-        run: cd agent && npm publish --access public --tag latest
+      - name: Publish shared tarball
+        working-directory: ${{ runner.temp }}/agent-package
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
+          NPM_REGISTRY: ${{ matrix.registry-url }}
+          NODE_AUTH_TOKEN: ${{ secrets[matrix.token-secret] }}
+        run: |
+          VERSION=${RELEASE_TAG#v}
+          sh "$GITHUB_WORKSPACE/scripts/publish-agent-npm.sh" "./yeaft-webchat-agent-${VERSION}.tgz" "$NPM_REGISTRY" "$VERSION"
 
   publish-docker:
     runs-on: ubuntu-latest
     needs: [validate-tag, test]
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
         with:
