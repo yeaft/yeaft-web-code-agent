@@ -249,13 +249,16 @@ export function validateAutoRouteSessionOutput(parsed, {
     .filter(Boolean));
 
   // Guard against hostile/malformed JSON values like {"toString": null} that
-  // would throw inside Number(value) and trigger runner fallback.
+  // would throw inside Number(value) and trigger runner fallback. Only truly
+  // omitted confidence keeps the legacy 0.8 default for non-busy matches;
+  // explicit null/non-numeric values evaluate to 0 without throwing.
   const rawConfidence = parsed.confidence;
   const hasExplicitConfidence = typeof rawConfidence === 'number' && Number.isFinite(rawConfidence);
-  const safeRawConfidence = (typeof rawConfidence === 'number' || typeof rawConfidence === 'string')
-    ? rawConfidence
-    : undefined;
-  const confidence = clampConfidence(safeRawConfidence, decision === 'match' ? 0.8 : 0);
+  const confidence = rawConfidence === undefined
+    ? (decision === 'match' ? 0.8 : 0)
+    : (typeof rawConfidence === 'number' || typeof rawConfidence === 'string')
+      ? clampConfidence(rawConfidence, 0)
+      : 0;
   const reason = boundedText(parsed.reason || '', 400);
 
   const effectiveMinConfidence = Number.isFinite(minConfidence)

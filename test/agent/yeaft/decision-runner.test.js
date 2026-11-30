@@ -518,6 +518,30 @@ describe('Decision model configuration & scenario-tailored runner', () => {
       confidence: 0.8,
     });
 
+    // Explicit null or hostile object confidence on an idle Session must NOT inherit the 0.8 omitted default.
+    for (const badIdlePayload of [
+      '{"decision":"match","sessionId":"sess_idle_1","confidence":null,"reason":"null confidence"}',
+      '{"decision":"match","sessionId":"sess_idle_1","confidence":{"toString":null},"reason":"hostile object on idle"}',
+    ]) {
+      const idleRejected = await runDecision({
+        scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+        config: { decisionModel: 'proxy/decision-fast' },
+        adapter: { async call() { return { text: badIdlePayload }; } },
+        input: {
+          newQuery: '继续刚才那个文档',
+          candidates: [{ sessionId: 'sess_idle_1', title: 'Docs', isRunning: false, state: 'idle', ageText: '5m ago' }],
+          allowedScenes: ['general', 'software'],
+          candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+        },
+      });
+      expect(idleRejected.meta.usedFallback).toBe(false);
+      expect(idleRejected.result).toMatchObject({
+        decision: 'create',
+        sessionId: null,
+        confidence: 0,
+      });
+    }
+
     // State-only waiting_input candidate (without pendingQuestions) is serialized as waiting_input and ordered first.
     let stateOnlyPromptPayload = null;
     const unifiedWaitingMidConf = await runDecision({
