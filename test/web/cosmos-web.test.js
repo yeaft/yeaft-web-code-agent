@@ -3895,6 +3895,85 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     await flushPromises();
     expect(syncSpy).toHaveBeenCalled();
 
+    // PR #2044 Review R2 Major #2a: Inline Agent picker auto-dismisses when a modal opens (never floats over modal backdrop)
+    await wrapper.find('.cw-drawer-footer .cw-agent-trigger').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.cw-agent-popover').exists()).toBe(true);
+    webStore.prefsModalOpen = true;
+    await flushPromises();
+    expect(wrapper.vm.agentPickerOpen).toBe(false);
+    expect(wrapper.find('.cw-agent-popover').exists()).toBe(false);
+    webStore.prefsModalOpen = false;
+    await flushPromises();
+
+    // PR #2044 Review R2 Major #2b: Expanded Reader Modal Escape closes ONLY the modal Agent picker (keeping modal open!)
+    webStore.readerExpanded = true;
+    await flushPromises();
+    const modalTrigger = wrapper.find('.cw-reader-modal .cw-agent-trigger');
+    await modalTrigger.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.cw-agent-popover.is-modal-popover').exists()).toBe(true);
+    const escEv = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    wrapper.find('.cw-modal-backdrop').element.dispatchEvent(escEv);
+    await flushPromises();
+    expect(wrapper.find('.cw-agent-popover.is-modal-popover').exists()).toBe(false);
+    expect(webStore.readerExpanded).toBe(true);
+    webStore.readerExpanded = false;
+    await flushPromises();
+
+    // PR #2044 Review R2 Minor #1: Deferred follow-up that fails AFTER a same-reader reopen repins sourceSelectionRev
+    // STILL restores the typed draft (while protecting newer edits)
+    let resolveRepinDetail;
+    globalThis.fetch = vi.fn((url) => {
+      const u = String(url);
+      if (u === '/api/cosmic-web/clusters/c-repin-fail') {
+        return new Promise((resolve) => {
+          resolveRepinDetail = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              id: 'c-repin-fail',
+              domainId: 'ai',
+              headline: 'Repin failure story',
+              items: [{ id: 'item-repin-b', sourceName: 'Wire B', title: 'B', url: 'https://wire.example/b' }],
+            }),
+          });
+        });
+      }
+      if (u.includes('/follow-up')) {
+        return Promise.resolve({
+          ok: false,
+          status: 503,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ error: 'Upstream timeout after repin' }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ tldr: 'Brief', sections: [{ heading: 'S', body: 'B' }], followUps: [] }),
+      });
+    });
+    webStore.feedItems = [
+      { id: 'c-repin-fail', domainId: 'ai', headline: 'Repin failure story', summaryExcerpt: 'Pending', sourceNames: ['Wire A'] },
+    ];
+    const openPromise = webStore.openClusterReader('c-repin-fail');
+    await flushPromises();
+    // Pre-populate a prior resolvedSourceItemId so reconciliation increments sourceSelectionRev on repin
+    webStore.resolvedSourceItemId = 'item-repin-a';
+    const repinTa = wrapper.find('.cw-drawer-footer textarea.cw-composer-input');
+    await repinTa.setValue('Deferred question surviving repin?');
+    await repinTa.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(wrapper.vm.composerInput).toBe('');
+    resolveRepinDetail();
+    await openPromise;
+    await flushPromises();
+    expect(webStore.followUpError).toContain('Upstream timeout after repin');
+    expect(wrapper.vm.composerInput).toBe('Deferred question surviving repin?');
+
     wrapper.unmount();
   });
 });

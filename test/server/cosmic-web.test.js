@@ -1024,6 +1024,60 @@ describe('2.0 graph and AI contracts', () => {
     for (const r of [r1, r2, r3]) {
       expect(r.media.map(m => m.url)).toEqual([freshFuUrl]);
     }
+
+    // PR #2044 Review R2 Major #1:
+    // (a) Full 24-URL brief media history + 25th brand-new brief image keeps the newest brief image (MRU) and excludes it in followUp
+    // (b) Media-heavy cluster (>24 stored item images across multiple sources; DB caps 3 media per item -> 9x3=27 images)
+    //     still prioritizes active brief image inside the 24-URL outbound wire budget while filtering all 27+ server-side
+    const heavyClusterItems = Array.from({ length: 9 }, (_, sIdx) => ({
+      ...item('Media heavy story', `https://heavy-${sIdx}.example/story`),
+      media: Array.from({ length: 3 }, (_, mIdx) => ({ url: `https://images.example/heavy-${sIdx}-${mIdx}.png`, kind: 'image' })),
+    }));
+    for (let sIdx = 0; sIdx < heavyClusterItems.length; sIdx++) {
+      ingestCosmicWebItems(source(`heavy-src-${sIdx}`), [heavyClusterItems[sIdx]], NOW + 6000 + sIdx);
+    }
+    const heavyId = svc.feed('alice').clusters.find(c => c.headline === 'Media heavy story').id;
+    const lastHeavyStoredUrl = 'https://images.example/heavy-8-2.png';
+    // Seed 24 old brief URLs across 4 briefs, then emit a 25th brand-new active brief image
+    for (let batch = 0; batch < 4; batch++) {
+      const sixUrls = Array.from({ length: 6 }, (_, k) => ({ url: `https://images.example/old-brief-${batch * 6 + k}.png`, kind: 'image' }));
+      requestAi.mockImplementationOnce(async () => ({ ...richResult, media: sixUrls }));
+      await raceSvc.aiBrief('alice', 'user', heavyId, { research: true, skipArticleFetch: true, force: true });
+    }
+    const latestBriefUrl = 'https://images.example/latest-brief-25.png';
+    requestAi.mockImplementationOnce(async () => ({ ...richResult, media: [{ url: latestBriefUrl, kind: 'image' }] }));
+    await raceSvc.aiBrief('alice', 'user', heavyId, { research: true, skipArticleFetch: true, force: true });
+    requestAi.mockImplementationOnce(async () => ({
+      ...followResult,
+      media: [{ url: latestBriefUrl, kind: 'image' }, { url: lastHeavyStoredUrl, kind: 'image' }, { url: freshFuUrl, kind: 'image' }],
+    }));
+    const heavyFollow = await raceSvc.followUp('alice', 'user', heavyId, { question: 'Heavy media check?' });
+    const heavyOutbound = requestAi.mock.lastCall[0].payload.excludeMediaUrls;
+    expect(heavyOutbound).toHaveLength(24);
+    expect(heavyOutbound[0]).toBe(latestBriefUrl);
+    expect(heavyFollow.media.map(m => m.url)).toEqual([freshFuUrl]);
+
+    // PR #2044 Review R2 Minor #2: Projection failure inside waiter settlement rejects the caller cleanly (never hangs)
+    let releaseProjErr;
+    requestAi.mockImplementationOnce(() => new Promise(resolve => {
+      releaseProjErr = () => resolve({ ...followResult, media: [{ url: freshFuUrl, kind: 'image' }] });
+    }));
+    const projPromise = raceSvc.followUp('alice', 'user', raceId, { question: 'Projection error test?' });
+    await Promise.resolve();
+    const origGetEnrichment = db.getEnrichmentCache;
+    let calls = 0;
+    const enrichSpy = vi.spyOn(db, 'getEnrichmentCache').mockImplementation((...args) => {
+      calls += 1;
+      // 1st call happens in shared.promise before setAiCache; 2nd call happens in waiter projection
+      if (calls >= 2) throw new Error('Simulated projection DB failure');
+      return origGetEnrichment(...args);
+    });
+    try {
+      releaseProjErr();
+      await expect(projPromise).rejects.toThrow('Simulated projection DB failure');
+    } finally {
+      enrichSpy.mockRestore();
+    }
     raceSvc.stopScheduler();
     await expect(svc.radarScan('alice', 'user', 'ai')).rejects.toMatchObject({ status: 404 });
     await request.post(`${api}/domains/space/radar-scan`).set('x-test-user', 'alice').set('Sec-Fetch-Site', 'cross-site').expect(403);

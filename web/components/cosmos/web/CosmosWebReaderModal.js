@@ -446,7 +446,9 @@ export default {
       el.style.height = 'auto';
       const sh = Number(el.scrollHeight || 0);
       if (sh > 0) {
-        el.style.height = `${Math.min(sh, 112)}px`;
+        const cssMax = typeof getComputedStyle === 'function' ? Number.parseFloat(getComputedStyle(el).maxHeight) : NaN;
+        const maxH = Number.isFinite(cssMax) && cssMax > 0 ? cssMax : 112;
+        el.style.height = `${Math.min(sh, maxH)}px`;
       }
       if (this.agentPickerOpen) this.updateAgentPopoverPosition();
     },
@@ -478,6 +480,11 @@ export default {
     },
     onBackdropEsc() {
       if (this.webStore.lightboxMedia) return;
+      if (this.agentPickerOpen) {
+        this.agentPickerOpen = false;
+        this.$nextTick(() => this.$refs.modalAgentTrigger?.focus?.());
+        return;
+      }
       this.closeModal();
     },
     attachFocusContainment() {
@@ -503,6 +510,7 @@ export default {
       if (e.key === 'Escape' && this.agentPickerOpen) {
         this.agentPickerOpen = false;
         e.preventDefault();
+        e.stopPropagation();
         this.$nextTick(() => this.$refs.modalAgentTrigger?.focus?.());
         return;
       }
@@ -618,7 +626,7 @@ export default {
         return;
       }
       const submittedClusterId = this.cluster.id;
-      const submittedSourceRev = this.webStore.sourceSelectionRev;
+      const prevFail = this.webStore.lastFailedFollowUp;
       if (!explicitQuestion) {
         this.composerInput = '';
         this.$nextTick(() => this.resetComposerHeight());
@@ -627,12 +635,15 @@ export default {
         agentId: this.effectiveFollowUpAgentId,
         perspective: this.briefPerspective,
       });
+      const failedMeta = this.webStore.lastFailedFollowUp;
       if (
         !entry
         && !explicitQuestion
-        && this.webStore.followUpError
+        && failedMeta
+        && failedMeta !== prevFail
+        && failedMeta.clusterId === submittedClusterId
+        && failedMeta.question === q
         && this.cluster?.id === submittedClusterId
-        && this.webStore.sourceSelectionRev === submittedSourceRev
         && !this.composerInput.trim()
       ) {
         this.composerInput = q;

@@ -411,6 +411,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
     followUpThread: [],
     followUpLoading: false,
     followUpError: null,
+    lastFailedFollowUp: null,
 
     lightboxMedia: null,
     radarScanningDomainId: null,
@@ -982,6 +983,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         this.aiBriefError = null;
         this.followUpThread = [];
         this.followUpError = null;
+        this.lastFailedFollowUp = null;
       }
 
       this.emitPulse({ clusterId, count: 10 });
@@ -1054,6 +1056,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
           if (!reconcileEntry.hasDeferredBrief) this.aiBriefLoading = false;
           this.followUpThread = [];
           this.followUpError = null;
+          this.lastFailedFollowUp = null;
           if (!reconcileEntry.hasDeferredFollowUp) this.followUpLoading = false;
           if (this.cleanArticleOpen && !reconcileEntry.hasDeferredArticle) {
             restartCleanArticle = true;
@@ -1199,6 +1202,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.aiBriefLoading = false;
       this.followUpThread = [];
       this.followUpError = null;
+      this.lastFailedFollowUp = null;
       this.followUpLoading = false;
 
       if (this.cleanArticleOpen) {
@@ -1232,6 +1236,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.aiBriefLoading = false;
       this.followUpLoading = false;
       this.followUpError = null;
+      this.lastFailedFollowUp = null;
       this.lightboxMedia = null;
       this.readerOpen = false;
       this.readerExpanded = false;
@@ -1430,6 +1435,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         const mySeq = ++deferredFollowUpSeq;
         this.followUpLoading = true;
         this.followUpError = null;
+        this.lastFailedFollowUp = null;
         while (
           activeReaderReconcile
           && activeReaderReconcile.clusterId === clusterId
@@ -1454,6 +1460,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       );
       this.followUpLoading = true;
       this.followUpError = null;
+      this.lastFailedFollowUp = null;
       try {
         const effectiveUrl = url || this.activeArticleUrl || undefined;
         const matchedByUrl = !itemId && !this.activeArticleItemId && !this.readerItemId && !this.resolvedSourceItemId && effectiveUrl
@@ -1508,6 +1515,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       } catch (err) {
         if (isAbortError(err) || !isCurrent()) return null;
         this.followUpError = err.message || 'Failed to answer follow-up';
+        this.lastFailedFollowUp = { clusterId, question: q, seq };
         return null;
       } finally {
         if (isCurrent()) {
@@ -2177,6 +2185,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.aiBriefLoading = false;
       this.followUpLoading = false;
       this.followUpError = null;
+      this.lastFailedFollowUp = null;
       this.lightboxMedia = null;
       this.radarScanningDomainId = null;
       this.dailyBriefingLoading = false;

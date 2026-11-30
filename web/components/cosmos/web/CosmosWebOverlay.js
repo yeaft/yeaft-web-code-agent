@@ -545,13 +545,22 @@ export default {
       },
     },
     isModalOpen(val) {
-      if (val) this.domainMenuOpen = false;
+      if (val) {
+        this.domainMenuOpen = false;
+        this.agentPickerOpen = false;
+      }
     },
     cornerPopoverOpen(val) {
-      if (val) this.domainMenuOpen = false;
+      if (val) {
+        this.domainMenuOpen = false;
+        this.agentPickerOpen = false;
+      }
     },
     globalModalOpen(val) {
-      if (val) this.domainMenuOpen = false;
+      if (val) {
+        this.domainMenuOpen = false;
+        this.agentPickerOpen = false;
+      }
     },
     'webStore.searchQuery'(val) {
       const next = String(val || '');
@@ -919,7 +928,9 @@ export default {
       el.style.height = 'auto';
       const sh = Number(el.scrollHeight || 0);
       if (sh > 0) {
-        el.style.height = `${Math.min(sh, 112)}px`;
+        const cssMax = typeof getComputedStyle === 'function' ? Number.parseFloat(getComputedStyle(el).maxHeight) : NaN;
+        const maxH = Number.isFinite(cssMax) && cssMax > 0 ? cssMax : 112;
+        el.style.height = `${Math.min(sh, maxH)}px`;
       }
       if (this.agentPickerOpen) this.updateAgentPopoverPosition();
     },
@@ -1331,7 +1342,7 @@ export default {
         return;
       }
       const submittedClusterId = this.activeCluster.id;
-      const submittedSourceRev = this.webStore.sourceSelectionRev;
+      const prevFail = this.webStore.lastFailedFollowUp;
       if (!explicitQuestion) {
         this.composerInput = '';
         this.$nextTick(() => this.resetComposerHeight());
@@ -1340,12 +1351,15 @@ export default {
         agentId: this.effectiveFollowUpAgentId,
         perspective: this.activePerspective,
       });
+      const failedMeta = this.webStore.lastFailedFollowUp;
       if (
         !entry
         && !explicitQuestion
-        && this.webStore.followUpError
+        && failedMeta
+        && failedMeta !== prevFail
+        && failedMeta.clusterId === submittedClusterId
+        && failedMeta.question === q
         && this.activeCluster?.id === submittedClusterId
-        && this.webStore.sourceSelectionRev === submittedSourceRev
         && !this.composerInput.trim()
       ) {
         this.composerInput = q;
@@ -2646,7 +2660,7 @@ export default {
 
       <!-- Viewport-Contained Inline Agent Picker Popover (outside .cw-drawer overflow clip) -->
       <div
-        v-if="agentPickerOpen && inlineReaderActive && !webStore.drawerCollapsed"
+        v-if="agentPickerOpen && inlineReaderActive && !webStore.drawerCollapsed && !isModalOpen && !globalModalOpen"
         ref="inlineAgentPopover"
         class="cw-agent-popover"
         :style="agentPopoverStyle"

@@ -476,11 +476,13 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       const canonical = canonicalMediaUrl(typeof m === 'string' ? m : m?.url);
       if (canonical) urls.add(canonical);
     };
+    // Prioritize active brief media first, then enriched media, then cluster items so the 24-entry
+    // outbound Agent hint always retains the active brief's images even on media-heavy clusters.
+    for (const m of extraMediaUrls ?? []) add(m);
+    for (const m of enrichmentData?.media ?? []) add(m);
     for (const item of c?.items ?? []) {
       for (const m of item?.media ?? []) add(m);
     }
-    for (const m of enrichmentData?.media ?? []) add(m);
-    for (const m of extraMediaUrls ?? []) add(m);
     return urls;
   }
   function filterExcludedMedia(list, excludeUrls = null) {
@@ -768,7 +770,12 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
         val => {
           signal.removeEventListener('abort', onCallerAbort);
           shared.waiters.delete(token);
-          if (!signal.aborted) resolve(mode === 'follow_up' ? projectFollowUpMedia(val) : val);
+          if (signal.aborted) return;
+          try {
+            resolve(mode === 'follow_up' ? projectFollowUpMedia(val) : val);
+          } catch (projErr) {
+            reject(projErr);
+          }
         },
         err => {
           signal.removeEventListener('abort', onCallerAbort);
@@ -890,10 +897,16 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     if (!Array.isArray(mediaList) || !mediaList.length) return;
     const key = briefMediaKey(id, itemId);
     const existing = db.getAiCache(userId, key, now());
-    const merged = new Set(Array.isArray(existing) ? existing.filter(u => typeof u === 'string') : []);
+    // Insert the newest brief's media URLs first (MRU order) so a full 24-entry history never drops active brief media.
+    const merged = new Set();
     for (const m of mediaList) {
       const canonical = canonicalMediaUrl(typeof m === 'string' ? m : m?.url);
       if (canonical) merged.add(canonical);
+    }
+    if (Array.isArray(existing)) {
+      for (const u of existing) {
+        if (typeof u === 'string' && u) merged.add(u);
+      }
     }
     if (merged.size) {
       db.setAiCache(userId, key, [...merged].slice(0, 24), now() + 6 * 60 * minute);

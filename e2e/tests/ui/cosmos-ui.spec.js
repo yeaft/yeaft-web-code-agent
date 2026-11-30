@@ -1857,9 +1857,34 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect(followUpEntries).toHaveCount(2, { timeout: 5000 });
     await expect(followUpEntries.nth(1).locator('.cw-media-strip')).toHaveCount(0);
 
-    // PR #2044 Review Major #4: On short mobile 320x460 with multiline draft & 8 Agents,
-    // viewport-contained Agent popover stays inside viewport and both first & last options are reachable & clickable
-    await page.setViewportSize({ width: 320, height: 460 });
+    // PR #2044 Review R2 Major #2: Modal Escape closes ONLY modal Agent picker (keeping modal open) & restores trigger focus;
+    // inline Agent picker dismisses when Preferences modal opens
+    await page.locator('.cw-drawer-head .cw-drawer-header-right .cw-text-btn').first().click();
+    await expect(page.locator('.cw-reader-modal')).toBeVisible({ timeout: 4000 });
+    const modalAgentTrigger = page.locator('.cw-reader-modal .cw-agent-trigger');
+    await modalAgentTrigger.click();
+    const modalAgentPopover = page.locator('.cw-agent-popover.is-modal-popover');
+    await expect(modalAgentPopover).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(modalAgentPopover).toHaveCount(0);
+    await expect(page.locator('.cw-reader-modal')).toBeVisible();
+    await expect(modalAgentTrigger).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.cw-reader-modal')).toHaveCount(0);
+
+    // Inline Agent picker open -> keyboard-triggering Preferences modal dismisses inline picker cleanly
+    await page.locator('.cw-drawer-footer .cw-agent-trigger').click();
+    await expect(page.locator('.cw-agent-popover')).toBeVisible();
+    const prefsBtn = page.locator('.cw-hud-controls button').last();
+    await prefsBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.cw-prefs-modal')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('.cw-agent-popover')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.cw-prefs-modal')).toHaveCount(0);
+
+    // PR #2044 Review Major #4 & R2 Major #3: On BOTH 320x460 AND extreme short 320x260 with 5-line draft & 8 Agents,
+    // composer & Agent trigger stay unclipped inside drawer, and viewport-contained Agent popover keeps first & last options clickable
     await page.evaluate((primaryId) => {
       const chat = window.Pinia.useChatStore();
       const base = (chat.agents || []).find((a) => a.id === primaryId) || { id: primaryId, name: 'server', online: true };
@@ -1871,23 +1896,35 @@ test.describe('Yeaft Cosmos UI', () => {
       }));
       chat.agents = [base, ...extra];
     }, mockAgent.agentId);
-    await composerTextarea.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5');
-    await composerTextarea.dispatchEvent('input');
-    await page.locator('.cw-drawer-footer .cw-agent-trigger').click();
-    const agentPopover = page.locator('.cw-agent-popover');
-    await expect(agentPopover).toBeVisible();
-    const popBox = await agentPopover.boundingBox();
-    expect(popBox).not.toBeNull();
-    expect(popBox.y).toBeGreaterThanOrEqual(4);
-    expect(popBox.y + popBox.height).toBeLessThanOrEqual(456);
-    const firstOpt = agentPopover.locator('.cw-agent-option').first();
-    const lastOpt = agentPopover.locator('.cw-agent-option').last();
-    await firstOpt.scrollIntoViewIfNeeded();
-    await expect(firstOpt).toBeVisible();
-    await lastOpt.scrollIntoViewIfNeeded();
-    await lastOpt.click();
-    await expect(agentPopover).toHaveCount(0);
-    await expect(page.locator('.cw-drawer-footer .cw-agent-trigger-name')).toContainText('orbital-node-7');
+    for (const shortVp of [{ width: 320, height: 460 }, { width: 320, height: 260 }]) {
+      await page.setViewportSize(shortVp);
+      await composerTextarea.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5');
+      await composerTextarea.dispatchEvent('input');
+      const [drawerBox, triggerBox] = await Promise.all([
+        page.locator('.cw-drawer').boundingBox(),
+        page.locator('.cw-drawer-footer .cw-agent-trigger').boundingBox(),
+      ]);
+      expect(drawerBox && triggerBox).toBeTruthy();
+      expect(triggerBox.y).toBeGreaterThanOrEqual(drawerBox.y - 1);
+      expect(triggerBox.y + triggerBox.height).toBeLessThanOrEqual(drawerBox.y + drawerBox.height + 1);
+      expect(triggerBox.y + triggerBox.height).toBeLessThanOrEqual(shortVp.height);
+
+      await page.locator('.cw-drawer-footer .cw-agent-trigger').click();
+      const agentPopover = page.locator('.cw-agent-popover');
+      await expect(agentPopover).toBeVisible();
+      const popBox = await agentPopover.boundingBox();
+      expect(popBox).not.toBeNull();
+      expect(popBox.y).toBeGreaterThanOrEqual(4);
+      expect(popBox.y + popBox.height).toBeLessThanOrEqual(shortVp.height - 4);
+      const firstOpt = agentPopover.locator('.cw-agent-option').first();
+      const lastOpt = agentPopover.locator('.cw-agent-option').last();
+      await firstOpt.scrollIntoViewIfNeeded();
+      await expect(firstOpt).toBeVisible();
+      await lastOpt.scrollIntoViewIfNeeded();
+      await lastOpt.click();
+      await expect(agentPopover).toHaveCount(0);
+      await expect(page.locator('.cw-drawer-footer .cw-agent-trigger-name')).toContainText('orbital-node-7');
+    }
     await page.evaluate((primaryId) => {
       const chat = window.Pinia.useChatStore();
       chat.agents = (chat.agents || []).filter((a) => a.id === primaryId);
