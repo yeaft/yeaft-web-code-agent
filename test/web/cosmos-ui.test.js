@@ -6588,14 +6588,29 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       await flushPromises();
       expect(document.body.querySelector('.creation-create-overlay')).toBeNull();
 
-      // 3. MessageList suppresses transient waitingStage notices even with a live stored progress entry,
-      //    while still surfacing real timeout failures
+      // 3. MessageList suppresses visible transient waitingStage lines while announcing per-turn waiting phases
+      //    via a visually hidden role="status" live region, VpTimelinePane displays per-turn waitingStage phases
+      //    in Session Activity (for Classic & Cosmos), and MessageList still surfaces real timeout failures.
       const { default: MessageList } = await import('../../web/components/MessageList.js');
+      const { default: VpTimelinePane } = await import('../../web/components/VpTimelinePane.js');
+      const activeWaitingRow = {
+        key: 'user:ut-wait-1',
+        agentId: 'ag-earth',
+        sessionId: 'sess-1',
+        vpId: 'omni',
+        userTurnId: 'ut-wait-1',
+        label: 'Study plan',
+        status: 'thinking',
+        startedAt: Date.now() - 1000,
+        observations: [{ turnId: 'turn-wait-1', threadId: 'main', waitingStage: 'background_task', revision: 1 }],
+        errors: [],
+        liveExecutionKeys: [],
+      };
       listWrapper = mount(MessageList, {
         props: {
           toolsInStatus: true,
           hideWaitingAnimation: false,
-          sessionActivity: [],
+          sessionActivity: [activeWaitingRow],
         },
         global: {
           config: { globalProperties: { $t: (k) => k } },
@@ -6609,6 +6624,27 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
         },
       });
       expect(listWrapper.findAll('.session-response-status-line')).toHaveLength(0);
+      const srWait = listWrapper.find('.session-waiting-stage-status');
+      expect(srWait.exists()).toBe(true);
+      expect(srWait.attributes('role')).toBe('status');
+      expect(srWait.text()).toContain('yeaft.vpTimeline.status.background_task');
+
+      const timelineWrapper = mount(VpTimelinePane, {
+        props: {
+          rows: [activeWaitingRow],
+          visible: true,
+        },
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: { TerminalOutput: true, SessionToolDetails: true },
+        },
+      });
+      expect(timelineWrapper.find('.yeaft-vp-timeline-row-status').text()).toBe('yeaft.vpTimeline.status.background_task');
+      await timelineWrapper.setProps({
+        rows: [{ ...activeWaitingRow, observations: [{ turnId: 'turn-wait-1', threadId: 'main', waitingStage: null, revision: 2 }] }],
+      });
+      expect(timelineWrapper.find('.yeaft-vp-timeline-row-status').text()).toBe('yeaft.vpTimeline.status.thinking');
+      timelineWrapper.unmount();
 
       await listWrapper.setProps({
         sessionActivity: [
@@ -6619,12 +6655,14 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
           },
         ],
       });
+      expect(listWrapper.find('.session-waiting-stage-status').text()).toBe('');
       const failureLines = listWrapper.findAll('.session-response-status-line.is-failure');
       expect(failureLines).toHaveLength(1);
       expect(failureLines[0].text()).toContain('yeaft.queryProgress.waiting.failedAfterRetry');
 
-      // 4. WorkbenchPanel tab overflow measures BOTH tabList flex gap (4px) AND header flex gap (5px in Cosmos)
-      //    so the Add button stays unclipped and overflow does not flap at exact 320px mobile boundaries.
+      // 4. WorkbenchPanel tab overflow measures BOTH tabList flex gap (4px) AND header flex gap (5px in Cosmos),
+      //    and uses minimum outer tab widths so a long tab expanding during overflow cannot trap hidden tabs
+      //    after widening just past minFitWidth.
       const { default: WorkbenchPanel } = await import('../../web/components/WorkbenchPanel.js');
       wbWrapper = mount(WorkbenchPanel, {
         attachTo: document.body,
@@ -6641,9 +6679,10 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       await wbWrapper.find('.workbench-add-menu [data-workbench-capability="terminal"]').trigger('click');
       await flushPromises();
       expect(wbWrapper.findAll('.workbench-item-tab')).toHaveLength(3);
-      // Cosmos 320px mobile geometry: 3 short tabs @ 76px + 3*4px tabGap + 28px Add = 268px needed.
+      // Cosmos 320px mobile geometry: 3 tabs with min-width 76px (where tab 2 has a long label that expands
+      // to 155px whenever the 3rd tab is hidden!) + 3*4px tabGap + 28px Add = 268px minimum all-fit need.
       // Header padding 20px + close 28px + headerGap 5px leaves unmounted railWidth = 267px (1px short!).
-      // Mounting the 28px overflow trigger + 5px headerGap shrinks the rail by 33px to 234px (NOT 34px).
+      // Mounting the 28px overflow trigger + 5px headerGap shrinks the rail by 33px to 234px.
       let baseRailWidth = 267;
       const headerEl = wbWrapper.find('.workbench-header').element;
       const railEl = wbWrapper.find('.workbench-tab-rail').element;
@@ -6660,31 +6699,41 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       Object.defineProperty(railEl, 'clientWidth', { configurable: true, get: currentRailWidth });
       railEl.getBoundingClientRect = () => ({ width: currentRailWidth(), height: 40, left: 0, top: 0, right: currentRailWidth(), bottom: 40 });
       launcherEl.getBoundingClientRect = () => ({ width: 28, height: 28, left: 0, top: 0, right: 28, bottom: 28 });
-      for (const tabEl of listEl.querySelectorAll('.workbench-item-tab')) {
-        tabEl.getBoundingClientRect = () => ({ width: 76, height: 28, left: 0, top: 0, right: 76, bottom: 28 });
-      }
+      const stubTabRects = () => {
+        const overflowed = wbWrapper.find('.workbench-open-items-btn').exists();
+        for (const tabEl of listEl.querySelectorAll('.workbench-item-tab')) {
+          const isLongTab = tabEl.dataset.workbenchItemId === 'files';
+          const w = isLongTab && overflowed ? 155 : 76;
+          tabEl.getBoundingClientRect = () => ({ width: w, height: 28, left: 0, top: 0, right: w, bottom: 28 });
+        }
+      };
+      stubTabRects();
       window.getComputedStyle = (el) => {
         if (el === listEl) return { columnGap: '4px', gap: '4px' };
         if (el === headerEl) return { columnGap: '5px', gap: '5px' };
+        if (el?.classList?.contains?.('workbench-item-tab')) return { minWidth: '76px', boxSizing: 'border-box' };
         return savedGetComputedStyle.call(window, el);
       };
-      // At 267px (1px below 268px need): pass 1 mounts trigger -> rail shrinks by 33px to 234px ->
-      // pass 2 recomputes 234 + 28 + 5 = 267 < 268 and MUST keep overflow active without flapping!
+      // At 267px (1px below 268px minFitWidth): pass 1 mounts trigger -> rail shrinks to 234px,
+      // long tab expands to 155px -> pass 2 recomputes 234 + 28 + 5 = 267 < 268 and keeps overflow active.
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 40));
+      await flushPromises();
+      stubTabRects();
+      expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(true);
+      // Run a second resize pass while mounted & expanded to 155px to confirm zero flapping
       window.dispatchEvent(new Event('resize'));
       await new Promise((r) => setTimeout(r, 40));
       await flushPromises();
       expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(true);
-      // Run a second resize pass while mounted to confirm zero oscillation/re-clearing
-      window.dispatchEvent(new Event('resize'));
-      await new Promise((r) => setTimeout(r, 40));
-      await flushPromises();
-      expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(true);
-      // At exact boundary 268px (3*76 + 3*4 + 28), all 3 tabs + Add button fit cleanly without overflow
+      // Widening to exact minFitWidth 268px (still far below 76 + 155 + 76 + 12 + 28 = 347px!)
+      // MUST clear overflow immediately so the 3rd tab is never trapped by the expanded long tab!
       baseRailWidth = 268;
       window.dispatchEvent(new Event('resize'));
       await new Promise((r) => setTimeout(r, 40));
       await flushPromises();
       expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(false);
+      expect(wbWrapper.findAll('.workbench-item-tab')).toHaveLength(3);
       window.getComputedStyle = savedGetComputedStyle;
 
       // 5. TerminalTab updates existing open xterm panes live when cosmosSettingsPlanet changes without recreating them

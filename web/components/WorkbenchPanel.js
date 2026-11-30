@@ -1014,14 +1014,33 @@ export default {
       const railWidth = Math.floor(rawRailWidth);
       if (railWidth <= 0) return;
 
+      const tabMinOuterWidth = (tab) => {
+        const measured = Math.ceil(tab.getBoundingClientRect?.().width || tab.offsetWidth || 0);
+        if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return measured;
+        const style = window.getComputedStyle(tab);
+        const parsedMin = parseFloat(style?.minWidth || '');
+        if (!Number.isFinite(parsedMin) || parsedMin <= 0) return measured;
+        const isBorderBox = style?.boxSizing === 'border-box';
+        const extra = isBorderBox
+          ? 0
+          : (parseFloat(style?.paddingLeft) || 0) + (parseFloat(style?.paddingRight) || 0)
+            + (parseFloat(style?.borderLeftWidth) || 0) + (parseFloat(style?.borderRightWidth) || 0);
+        const minOuter = Math.ceil(parsedMin + extra);
+        return measured > 0 ? Math.min(measured, minOuter) : minOuter;
+      };
+
       const currentIds = new Set(workbenchItems.value.map(item => item.id));
       for (const itemId of measuredTabWidths.keys()) {
         if (!currentIds.has(itemId)) measuredTabWidths.delete(itemId);
       }
+      let fallbackMinWidth = 0;
       for (const tab of tabList.value?.querySelectorAll('.workbench-item-tab') || []) {
-        const width = Math.ceil(tab.getBoundingClientRect?.().width || tab.offsetWidth || 0);
-        if (tab.dataset.workbenchItemId && width > 0) {
-          measuredTabWidths.set(tab.dataset.workbenchItemId, width);
+        const width = tabMinOuterWidth(tab);
+        if (width > 0) {
+          fallbackMinWidth = fallbackMinWidth > 0 ? Math.min(fallbackMinWidth, width) : width;
+          if (tab.dataset.workbenchItemId) {
+            measuredTabWidths.set(tab.dataset.workbenchItemId, width);
+          }
         }
       }
 
@@ -1039,7 +1058,7 @@ export default {
       );
       const tabGap = Math.ceil(readFlexGap(tabList.value, 0));
       const rawHeaderGap = readFlexGap(tabRail.value?.parentElement, 6);
-      const itemWidth = item => measuredTabWidths.get(item.id) || 96;
+      const itemWidth = item => measuredTabWidths.get(item.id) || fallbackMinWidth || 96;
       const rawTriggerWidth = openItemsTrigger.value?.getBoundingClientRect?.().width
         || openItemsTrigger.value?.offsetWidth
         || launcherWidth;

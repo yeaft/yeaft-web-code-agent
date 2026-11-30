@@ -2130,7 +2130,8 @@ test.describe('Yeaft Cosmos UI', () => {
 
     const creationRoot = '/tmp/test/tcm-study';
     const readmePath = `${creationRoot}/README.md`;
-    const sampleJsPath = `${creationRoot}/notes.js`;
+    const sampleJsName = 'cosmos-syntax-readability-check.js';
+    const sampleJsPath = `${creationRoot}/${sampleJsName}`;
     const sampleJsContent = '// Cosmos syntax readability check\nconst planet = "earth";\nexport default planet;\n';
     const readmeContent = [
       '# 中医学习',
@@ -2160,7 +2161,7 @@ test.describe('Yeaft Cosmos UI', () => {
           ? [
               { name: 'README.md', path: readmePath, type: 'file', size: readmeContent.length },
               { name: '00-学习框架与路线.md', path: `${creationRoot}/00-学习框架与路线.md`, type: 'file', size: 1200 },
-              { name: 'notes.js', path: sampleJsPath, type: 'file', size: sampleJsContent.length },
+              { name: sampleJsName, path: sampleJsPath, type: 'file', size: sampleJsContent.length },
               { name: 'fig-01.png', path: `${creationRoot}/fig-01.png`, type: 'file', size: 24000 },
               { name: 'fig-02.png', path: `${creationRoot}/fig-02.png`, type: 'file', size: 22000 },
             ]
@@ -2173,7 +2174,7 @@ test.describe('Yeaft Cosmos UI', () => {
           entries,
         });
       } else if (msg.type === 'read_file') {
-        const isJs = msg.filePath === sampleJsPath || String(msg.filePath || '').endsWith('/notes.js');
+        const isJs = msg.filePath === sampleJsPath || String(msg.filePath || '').endsWith(`/${sampleJsName}`);
         const content = isJs ? sampleJsContent : readmeContent;
         mockAgent.send({
           type: 'file_content',
@@ -2500,7 +2501,7 @@ test.describe('Yeaft Cosmos UI', () => {
     // CodeMirror stays material-darker on transparent glass with WCAG AA >= 4.5:1 comments & line numbers
     // (beats later-loaded vendor codemirror-material-darker.css in both source and dist builds).
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
-    await wbHost.locator('.file-col-tree .tree-item', { hasText: 'notes.js' }).click();
+    await wbHost.locator('.file-col-tree .tree-item', { hasText: sampleJsName }).click();
     const cmEditor = wbHost.locator('.cm-s-material-darker.CodeMirror');
     await expect(cmEditor).toBeVisible({ timeout: 5000 });
     await expect(cmEditor.locator('.cm-comment')).toBeVisible({ timeout: 5000 });
@@ -2673,18 +2674,22 @@ test.describe('Yeaft Cosmos UI', () => {
       expect(addBox.x + addBox.width).toBeLessThanOrEqual(railBox.x + railBox.width + 0.5);
     };
     // 1px below exact non-shrinkable all-fit boundary AND 320px narrow mobile:
-    // overflow trigger MUST stay active & Add button unclipped
+    // overflow trigger MUST stay active & Add button unclipped even while the long-label tab expands
     for (const tightWidth of [...new Set([Math.max(320, minFitWidth - 1), 320])]) {
       await page.setViewportSize({ width: tightWidth, height: 568 });
       await expect(wbHost.locator('.workbench-open-items-btn')).toBeVisible({ timeout: 3000 });
       await assertAddButtonUnclipped();
     }
-    // Just above natural all-fit boundary: overflow clears cleanly & Add button stays unclipped
-    if (naturalFitWidth + 2 <= 768) {
-      await page.setViewportSize({ width: naturalFitWidth + 2, height: 568 });
-      await expect(wbHost.locator('.workbench-open-items-btn')).toHaveCount(0, { timeout: 3000 });
-      await assertAddButtonUnclipped();
-    }
+    // Verify the long-label Files tab is strictly wider than min-width (76px) while overflowed,
+    // THEN resize to just above minFitWidth (still well below naturalFitWidth!) and verify
+    // overflow recovers immediately with all 3 tabs visible & Add button unclipped.
+    expect(naturalFitWidth).toBeGreaterThan(minFitWidth + 16);
+    const recoverWidth = minFitWidth + 2;
+    expect(recoverWidth).toBeLessThan(naturalFitWidth);
+    await page.setViewportSize({ width: recoverWidth, height: 568 });
+    await expect(wbHost.locator('.workbench-open-items-btn')).toHaveCount(0, { timeout: 3000 });
+    await expect(wbHost.locator('.workbench-item-tab')).toHaveCount(3);
+    await assertAddButtonUnclipped();
 
     expect(errors).toEqual([]);
   });

@@ -114,6 +114,7 @@ export default {
       <div v-else class="messages" :class="{ 'has-concurrent-turns': splitActive }">
         <!-- A tool-only reply has no transcript row; parallel lanes already announce their state. -->
         <span v-if="toolsInStatus" class="response-sr-only session-tool-only-status" role="status">{{ !splitActive && turnProjection.hasToolOnlyResponse ? $t('chat.concurrent.running') : '' }}</span>
+        <span v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" class="response-sr-only session-waiting-stage-status" role="status">{{ liveWaitingStatuses.map(item => item.label ? (item.label + ': ' + $t('yeaft.vpTimeline.status.' + item.stage)) : $t('yeaft.vpTimeline.status.' + item.stage)).join('; ') }}</span>
         <!-- Connecting banner: non-Claude provider session booting in background -->
         <div v-if="store.isConversationConnecting(store.currentConversation)" class="typing-status-banner typing-status-banner-connecting">
           <span class="typing-status-text typing-status-compact">
@@ -1331,6 +1332,20 @@ export default {
       return placement;
     });
 
+    const WAITING_STAGE_PRIORITY = ['retrying', 'tool', 'background_task', 'provider', 'preparing'];
+    const liveWaitingStatuses = Vue.computed(() => {
+      if (store.activeSessionRoute?.runtimeProvider !== 'yeaft') return [];
+      const items = [];
+      for (const row of _props.sessionActivity || []) {
+        if (row.isStopping || row.status === 'cancelling' || row.status === 'error' || row.status === 'idle') continue;
+        const stages = new Set((row.observations || []).map(progress => progress?.waitingStage).filter(Boolean));
+        const stage = WAITING_STAGE_PRIORITY.find(candidate => stages.has(candidate));
+        if (!stage) continue;
+        items.push({ label: row.label || '', stage });
+      }
+      return items;
+    });
+
     const retryableFailedTurns = Vue.computed(() => visibleYeaftRetryableTurns(store, store.activeSessionRoute));
 
     function failedTurnStatusText(item) {
@@ -2022,7 +2037,7 @@ export default {
       initialMessagesLoadingText,
       previewShowTypingDots,
       isPreviewMode,
-      waitingStatus, responseStatus,
+      waitingStatus, responseStatus, liveWaitingStatuses,
       retryableFailedTurns, failedTurnStatusText, failedTurnRelayErrorText, retryFailedTurn,
       animation,
       waitClockKey,

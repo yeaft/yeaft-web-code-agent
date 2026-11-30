@@ -540,11 +540,21 @@ export default {
     const taskDetailLines = (task) => createSubAgentTaskDetailLines(task, $t);
     const subAgentTaskStreamText = (task) => createSubAgentTaskStreamText(task, $t);
 
-    const statusLabel = row => row.isStopping || row.status === 'cancelling'
-      ? $t('chat.concurrent.cancelling')
-      : ['routing', 'queued', 'running', 'waiting'].includes(row.status)
+    const WAITING_STAGE_PRIORITY = ['retrying', 'tool', 'background_task', 'provider', 'preparing'];
+    const waitingStageOf = (row) => {
+      const stages = new Set((row.observations || []).map(progress => progress?.waitingStage).filter(Boolean));
+      return WAITING_STAGE_PRIORITY.find(stage => stages.has(stage)) || '';
+    };
+    const statusLabel = (row) => {
+      if (row.isStopping || row.status === 'cancelling') return $t('chat.concurrent.cancelling');
+      if (row.status !== 'error' && row.status !== 'idle') {
+        const stage = waitingStageOf(row);
+        if (stage) return $t('yeaft.vpTimeline.status.' + stage);
+      }
+      return ['routing', 'queued', 'running', 'waiting'].includes(row.status)
         ? $t('chat.concurrent.' + (row.status === 'routing' ? 'waiting' : row.status))
         : $t('yeaft.vpTimeline.status.' + row.status);
+    };
     const turnLabel = (row, index) => row.label || $t('yeaft.sessionStatus.turnNumber', { count: index + 1 });
     const canTime = row => row.startedAt > 0 && LIVE_SESSION_TURN_STATES.has(row.status);
     const now = Vue.ref(0);
