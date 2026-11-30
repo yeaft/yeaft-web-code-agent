@@ -88,6 +88,7 @@ test('Hovering a planet upgrades only its Agent and follows actual operation out
   await single.click();
   await confirmUpgrade(page).click();
   await expect.poll(() => wire.requests.length).toBe(1);
+  await tag.hover();
   await expect(single).toBeDisabled();
   await expect(card.getByText('Upgrade in progress…')).toBeVisible();
   wire.ack(wire.requests[0], { version: '2.0.0' });
@@ -142,13 +143,27 @@ test('Hovering a planet upgrades only its Agent and follows actual operation out
 
 test('The keyboard can open a planet preview, upgrade, and return focus', async ({ page, serverUrl }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
-  const wire = await openCosmos(page, serverUrl, [agent('alpha', 'Alpha')]);
+  const wire = await openCosmos(page, serverUrl, [agent('alpha', 'Alpha'), agent('beta', 'Beta')]);
   const tag = planetTag(page, 'Alpha');
+  const betaNode = planetTag(page, 'Beta').locator('..');
   const card = preview(page);
   const single = singleUpgrade(card);
   await tag.focus();
   await page.keyboard.press('Enter');
   await expect(card).toBeFocused();
+  // Layout-driven pointerenter without pointermove must not steal keyboard focus.
+  await betaNode.dispatchEvent('pointerenter', { pointerType: 'mouse', clientX: 100, clientY: 100 });
+  await expect(card).toHaveAccessibleName('Alpha');
+  await expect(card).toBeFocused();
+  // A 1px motion across a boundary still switches the focused card.
+  await page.mouse.move(99, 100);
+  await betaNode.dispatchEvent('pointerenter', { pointerType: 'mouse', clientX: 100, clientY: 100 });
+  await betaNode.dispatchEvent('pointermove', { bubbles: true, pointerType: 'mouse', clientX: 100, clientY: 100 });
+  await expect(card).toHaveAccessibleName('Beta');
+  await tag.focus();
+  await page.keyboard.press('Enter');
+  await expect(card).toBeFocused();
+  await expect(card).toHaveAccessibleName('Alpha');
   await page.setViewportSize({ width: 900, height: 240 });
   await expect(card).toBeInViewport({ ratio: 1 });
   await page.keyboard.press('Tab');
@@ -173,6 +188,12 @@ test('The keyboard can open a planet preview, upgrade, and return focus', async 
   await page.keyboard.press('Escape');
   await expect(card).toHaveCount(0);
   await expect(tag).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(card).toBeFocused();
+  await page.setViewportSize({ width: 650, height: 600 });
+  await expect(card).toHaveCount(0);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await expect(card).toHaveCount(0);
   expect(wire.requests).toHaveLength(1);
 });
 

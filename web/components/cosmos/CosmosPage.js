@@ -199,7 +199,8 @@ export default {
           }"
           :data-planet-id="p.id"
           style="display:none"
-          @pointerenter="onPlanetEnter(p.id, $event)"
+          @pointerenter="onPlanetHover(p.id, $event)"
+          @pointermove="onPlanetHover(p.id, $event)"
           @pointerleave="onPlanetLeave(p.id, $event)"
         >
           <div
@@ -1531,18 +1532,21 @@ export default {
 
     const hoverCardHasFocus = () => hoverCardRef.value?.contains(document.activeElement);
 
-    function onPlanetEnter(planetId, e) {
+    function onPlanetHover(planetId, e) {
       if (e?.pointerType === 'touch' || dialogState.open) return;
       if (anim.drag?.active || currentBand.value !== 'solar' || isObservingEvent.value || voyage.systemId !== 'sol' || voyage.soaring || voyage.warp) return;
-      if (hoverPlanetId.value !== planetId && hoverCardHasFocus()) {
-        // A moving planet can cross a stationary pointer. Only an intentional
-        // pointer move may replace the Agent under a focused action.
-        if (!e || Math.hypot(e.clientX - anim.mouseX, e.clientY - anim.mouseY) < 2) return;
+      const replacingFocusedPreview = hoverPlanetId.value !== planetId && hoverCardHasFocus();
+      if (e?.type === 'pointermove') {
+        // Unlike pointerenter, motion here can't be caused by an orbiting
+        // planet sliding under a stationary cursor. No minimum step needed.
+        if (!replacingFocusedPreview || e.buttons || (e.clientX === anim.mouseX && e.clientY === anim.mouseY)) return;
         document.activeElement.blur();
+      } else if (replacingFocusedPreview) {
+        return;
       }
       anim.hoverPlanetId = planetId;
       hoverEnterPointer = { x: e?.clientX ?? anim.mouseX, y: e?.clientY ?? anim.mouseY };
-      if (agentsByPlanet.value[planetId]) showPlanetPreview(planetId);
+      if (!isCompactViewport.value && agentsByPlanet.value[planetId]) showPlanetPreview(planetId);
       else hideHoverImmediate();
     }
 
@@ -3613,6 +3617,12 @@ export default {
       { immediate: true },
     );
 
+    Vue.watch(isCompactViewport, (compact) => {
+      if (compact) {
+        hideHoverImmediate();
+        anim.hoverPlanetId = null;
+      }
+    });
     Vue.watch([drawerOpen, isCompactViewport], () => {
       signalPopoverOpen.value = false;
     });
@@ -3744,7 +3754,7 @@ export default {
       onSetSoarSpeed, onToggleSoarAutoPilot, onClickSightseeingBody,
       focusPlanet, unfocusPlanet, setPlanetZoom, resetPlanetInspect, resetCanvasPan,
       planetTagClass, planetPipClass,
-      onCanvasPointerDown, onCanvasContextMenu, onCanvasDblClick, resetCamera, onPlanetPointerDown, onPlanetEnter, onPlanetLeave, onPlanetTagClick,
+      onCanvasPointerDown, onCanvasContextMenu, onCanvasDblClick, resetCamera, onPlanetPointerDown, onPlanetHover, onPlanetLeave, onPlanetTagClick,
       onClickGalaxyStar, onDblClickGalaxyStar, openGalaxyCreation,
       onHoverCardEnter, onHoverCardLeave, onHoverCardFocusOut, onStageWheel, jumpToScale,
       openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer, onReturnToGalaxy,
