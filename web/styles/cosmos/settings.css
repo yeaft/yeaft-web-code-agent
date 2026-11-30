@@ -18,9 +18,11 @@
   --border-light: var(--p-border);
   --accent: var(--p-accent);
   --accent-hover: color-mix(in srgb, var(--p-accent) 82%, white);
+  --accent-soft: rgba(var(--p-accent-rgb), .14);
   --accent-fg: var(--p-send-ink);
   --accent-blue: var(--p-accent);
   --accent-blue-hover: var(--accent-hover);
+  --focus-ring: rgba(var(--p-accent-rgb), .24);
   --focus-ring-color: var(--p-accent);
   --settings-control-active: var(--p-accent);
   --settings-switch-knob: white;
@@ -48,18 +50,26 @@
   --p-radius: 15px;
 }
 
-.cosmos-settings-surface:is(.group-settings-overlay, .app-dialog-overlay) {
+.cosmos-settings-surface:is(.group-settings-overlay, .app-dialog-overlay, .creation-create-overlay) {
   background: var(--modal-overlay-bg);
 }
 
 .cosmos-settings-surface :is(.settings-dialog, .agent-settings-dialog, .group-settings-modal,
-    .folder-picker-dialog, .app-dialog),
+    .folder-picker-dialog, .app-dialog, .creation-create-modal),
 .cosmos-settings-surface .llm-preset-modal {
   background: var(--settings-orbit-glow), var(--settings-glass);
   border: 1px solid var(--p-border-strong);
   border-radius: calc(var(--p-radius) + 4px);
   color: var(--text-primary);
   box-shadow: var(--modal-shadow);
+}
+
+.cosmos-settings-surface .creation-create-footer {
+  background: transparent;
+}
+
+.cosmos-settings-surface .creation-create-category-card:not(.active) {
+  border-color: var(--p-border);
 }
 
 .cosmos-settings-surface :is(.settings-nav, .agent-settings-nav, .group-settings-nav) {
@@ -172,6 +182,10 @@
   border: 1px solid var(--p-border-strong);
   border-radius: var(--p-radius);
   box-shadow: var(--modal-shadow);
+}
+
+.creation-create-select-menu.modern-select-menu.cosmos-settings-surface {
+  z-index: 1350;
 }
 
 .cosmos-settings-surface .folder-picker-dialog { color-scheme: dark; }

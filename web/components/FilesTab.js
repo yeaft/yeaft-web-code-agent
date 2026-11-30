@@ -1194,7 +1194,10 @@ export default {
 
     Vue.watch(() => store.theme, (newTheme) => {
       const file = tabs.activeFile.value;
-      if (file?.cmInstance) file.cmInstance.setOption('theme', newTheme === 'dark' ? 'material-darker' : 'default');
+      if (file?.cmInstance) {
+        const inCosmos = Boolean(file.cmInstance.getWrapperElement?.()?.closest?.('.cosmos-workbench-host'));
+        file.cmInstance.setOption('theme', (inCosmos || newTheme === 'dark') ? 'material-darker' : 'default');
+      }
     });
 
     Vue.watch(() => getEffectiveWorkDir(), (dir) => {

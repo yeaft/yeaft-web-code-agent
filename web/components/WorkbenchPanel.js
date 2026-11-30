@@ -1010,34 +1010,64 @@ export default {
     );
 
     const updateTabOverflow = () => {
-      const railWidth = Math.floor(
-        tabRail.value?.clientWidth || tabRail.value?.getBoundingClientRect?.().width || 0,
-      );
+      const rawRailWidth = tabRail.value?.getBoundingClientRect?.().width || tabRail.value?.clientWidth || 0;
+      const railWidth = Math.floor(rawRailWidth);
       if (railWidth <= 0) return;
+
+      const tabMinOuterWidth = (tab) => {
+        const measured = Math.ceil(tab.getBoundingClientRect?.().width || tab.offsetWidth || 0);
+        if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return measured;
+        const style = window.getComputedStyle(tab);
+        const parsedMin = parseFloat(style?.minWidth || '');
+        if (!Number.isFinite(parsedMin) || parsedMin <= 0) return measured;
+        const isBorderBox = style?.boxSizing === 'border-box';
+        const extra = isBorderBox
+          ? 0
+          : (parseFloat(style?.paddingLeft) || 0) + (parseFloat(style?.paddingRight) || 0)
+            + (parseFloat(style?.borderLeftWidth) || 0) + (parseFloat(style?.borderRightWidth) || 0);
+        const minOuter = Math.ceil(parsedMin + extra);
+        return measured > 0 ? Math.min(measured, minOuter) : minOuter;
+      };
 
       const currentIds = new Set(workbenchItems.value.map(item => item.id));
       for (const itemId of measuredTabWidths.keys()) {
         if (!currentIds.has(itemId)) measuredTabWidths.delete(itemId);
       }
+      let fallbackMinWidth = 0;
       for (const tab of tabList.value?.querySelectorAll('.workbench-item-tab') || []) {
-        const width = Math.ceil(tab.getBoundingClientRect?.().width || tab.offsetWidth || 0);
-        if (tab.dataset.workbenchItemId && width > 0) {
-          measuredTabWidths.set(tab.dataset.workbenchItemId, width);
+        const width = tabMinOuterWidth(tab);
+        if (width > 0) {
+          fallbackMinWidth = fallbackMinWidth > 0 ? Math.min(fallbackMinWidth, width) : width;
+          if (tab.dataset.workbenchItemId) {
+            measuredTabWidths.set(tab.dataset.workbenchItemId, width);
+          }
         }
       }
+
+      const readFlexGap = (el, fallback = 0) => {
+        if (!el || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+          return fallback;
+        }
+        const style = window.getComputedStyle(el);
+        const parsed = parseFloat(style?.columnGap || style?.gap || '');
+        return Number.isFinite(parsed) ? Math.max(0, parsed) : fallback;
+      };
 
       const launcherWidth = Math.ceil(
         launcherRoot.value?.getBoundingClientRect?.().width || launcherRoot.value?.offsetWidth || 32,
       );
-      const itemWidth = item => measuredTabWidths.get(item.id) || 96;
-      const overflowTriggerExtent = Math.ceil(
-        openItemsTrigger.value?.getBoundingClientRect?.().width
-          || openItemsTrigger.value?.offsetWidth
-          || 32,
-      ) + 6;
-      const expandedRailWidth = railWidth + (openItemsTrigger.value ? overflowTriggerExtent : 0);
+      const tabGap = Math.ceil(readFlexGap(tabList.value, 0));
+      const rawHeaderGap = readFlexGap(tabRail.value?.parentElement, 6);
+      const itemWidth = item => measuredTabWidths.get(item.id) || fallbackMinWidth || 96;
+      const rawTriggerWidth = openItemsTrigger.value?.getBoundingClientRect?.().width
+        || openItemsTrigger.value?.offsetWidth
+        || launcherWidth;
+      const expandedRailWidth = openItemsTrigger.value
+        ? Math.floor(rawRailWidth + rawTriggerWidth + rawHeaderGap)
+        : railWidth;
       const allTabsWidth = workbenchItems.value.reduce((total, item) => total + itemWidth(item), 0);
-      if (allTabsWidth + launcherWidth <= expandedRailWidth) {
+      const allGapsWidth = workbenchItems.value.length * tabGap;
+      if (allTabsWidth + allGapsWidth + launcherWidth <= expandedRailWidth) {
         hiddenWorkbenchItemIds.value = [];
         openItemsMenu.visible = false;
         return;
@@ -1045,7 +1075,9 @@ export default {
 
       const availableWidth = Math.max(
         0,
-        expandedRailWidth - launcherWidth - overflowTriggerExtent,
+        (openItemsTrigger.value
+          ? railWidth
+          : Math.floor(rawRailWidth - rawTriggerWidth - rawHeaderGap)) - launcherWidth,
       );
       const activeId = activeWorkbenchItemId.value;
       const visibleIds = new Set();
@@ -1053,14 +1085,14 @@ export default {
       const activeItem = workbenchItems.value.find(item => item.id === activeId);
       if (activeItem) {
         visibleIds.add(activeItem.id);
-        remainingWidth -= itemWidth(activeItem);
+        remainingWidth -= (itemWidth(activeItem) + tabGap);
       }
       for (const item of workbenchItems.value) {
         if (visibleIds.has(item.id)) continue;
-        const width = itemWidth(item);
-        if (width <= remainingWidth) {
+        const needed = itemWidth(item) + tabGap;
+        if (needed <= remainingWidth) {
           visibleIds.add(item.id);
-          remainingWidth -= width;
+          remainingWidth -= needed;
         }
       }
 

@@ -6361,4 +6361,559 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       globalThis.fetch = savedFetch;
     }
   });
+
+  it('unifies Cosmos Workbench & Creation glass styling, passes planetTheme across CreationCreateModal/TerminalTab, accounts for tab gap overflow, and suppresses inline waiting text in MessageList', async () => {
+    const convCss = readFileSync(resolve(process.cwd(), 'web/styles/cosmos/conversation.css'), 'utf8');
+    const settingsCss = readFileSync(resolve(process.cwd(), 'web/styles/cosmos/settings.css'), 'utf8');
+    const termSrc = readFileSync(resolve(process.cwd(), 'web/components/TerminalTab.js'), 'utf8');
+    const fileEditorSrc = readFileSync(resolve(process.cwd(), 'web/components/files/fileEditor.js'), 'utf8');
+
+    // 1. Unified planetary glass split drawer + contain: layout + Creations/Canvas/CodeMirror Cosmos styling + z-index preservation
+    expect(convCss).toMatch(/\.cosmos-drawer\.is-workbench-split\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-drawer-body\.is-workbench-split\s*>\s*\.cosmos-workbench-host\s*\{[\s\S]*?contain:\s*layout;/);
+    expect(convCss).toMatch(/\.cosmos-drawer-body\.is-workbench-split\s*>\s*\.cosmos-workbench-host::before\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s*\{[\s\S]*?--bg-main:\s*transparent;/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.creation-wb-topbar\s+\.creation-wb-tabs\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.creation-wb-tree-row\.is-active\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.canvas-segmented\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.canvas-review-trigger\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.markdown-body\s+code:not\(pre code\)\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.cm-s-material-darker\.CodeMirror\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.cm-s-material-darker\s+\.cm-comment\s*\{[^}]*color:\s*var\(--syntax-comment\)/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.cm-s-material-darker\s+\.CodeMirror-linenumber\s*\{[^}]*color:\s*#94acc9/i);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.quick-open-dialog/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.folder-picker-dialog/);
+    expect(settingsCss).toMatch(/\.creation-create-modal/);
+    expect(settingsCss).toMatch(/\.creation-create-select-menu\.modern-select-menu\.cosmos-settings-surface\s*\{[^}]*z-index:\s*1350/);
+    expect(termSrc).toMatch(/closest\?\.\('\.cosmos-workbench-host'\)/);
+    expect(fileEditorSrc).toMatch(/closest\?\.\('\.cosmos-workbench-host'\)/);
+
+    // Verify Cosmos terminal ANSI palette keeps explicit SGR 40 black background authentically dark
+    // (white/all non-black foregrounds >= 4.5:1 on both all 9 planet backgrounds AND explicit ANSI black bg),
+    // while delegating black-on-dark foreground legibility to xterm's per-cell minimumContrastRatio: 4.5.
+    const relLum = (hex) => {
+      const [r, g, b] = [1, 3, 5].map((i) => {
+        const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrast = (fg, bg) => {
+      const [l1, l2] = [relLum(fg), relLum(bg)].sort((a, b) => b - a);
+      return (l1 + 0.05) / (l2 + 0.05);
+    };
+    const cosmosBlockMatch = termSrc.match(/if \(cosmosHost\)[\s\S]*?return \{([\s\S]*?)\};/);
+    expect(cosmosBlockMatch).not.toBeNull();
+    const cosmosPaletteBlock = cosmosBlockMatch[1];
+    const readPaletteColor = (key) => cosmosPaletteBlock.match(new RegExp(`${key}:\\s*'(#[0-9a-f]{6})'`, 'i'))?.[1];
+    const ansiBlack = readPaletteColor('black');
+    const ansiWhite = readPaletteColor('white');
+    const ansiBrightBlack = readPaletteColor('brightBlack');
+    expect(ansiBlack).toBeTruthy();
+    expect(ansiWhite).toBeTruthy();
+    expect(ansiBrightBlack).toBeTruthy();
+    // Explicit ANSI black background (SGR 40) stays dark with high contrast for standard white
+    expect(relLum(ansiBlack)).toBeLessThan(0.03);
+    expect(contrast(ansiWhite, ansiBlack)).toBeGreaterThanOrEqual(10);
+    const allPlanetBgs = [
+      '#070f1e', '#061122', '#120e08', '#140b09', '#140909',
+      '#0c0e14', '#140f07', '#051116', '#050b1e',
+    ];
+    for (const key of ['foreground', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white', 'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite']) {
+      const color = readPaletteColor(key);
+      expect(color, `missing ${key}`).toBeTruthy();
+      expect(contrast(color, ansiBlack), `${key} on ANSI black`).toBeGreaterThanOrEqual(4.5);
+      for (const bg of allPlanetBgs) {
+        expect(contrast(color, bg), `${key} on ${bg}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+
+    // 2. Mount real teleported CreationCreateModal inside CosmosConversationDrawer to verify planet reactivity + unmount cleanup
+    const { applyQueryProgress } = await import('../../web/stores/helpers/query-progress.js');
+    const savedGlobalPinia = globalThis.Pinia;
+    const savedWindowPinia = window.Pinia;
+    vi.stubGlobal('Vue', Vue);
+    const chatStore = Vue.reactive({
+      currentView: 'yeaft',
+      currentAgent: 'ag-earth',
+      currentConversation: 'conv-earth',
+      activeConversationId: 'conv-earth',
+      yeaftConversationId: 'conv-earth',
+      yeaftConversationIdsByAgent: { 'ag-earth': 'conv-earth' },
+      isConversationConnecting: () => false,
+      yeaftActiveSessionFilter: 'sess-1',
+      activeSessionRoute: { runtimeProvider: 'yeaft', agentId: 'ag-earth', sessionId: 'sess-1' },
+      agents: [{ id: 'ag-earth', name: 'server', online: true, workDir: '/work', capabilities: ['workbench_session_routes', 'creations', 'creation_workbench_files', 'terminal', 'file_editor'] }],
+      messages: [],
+      messagesMap: { 'conv-earth': [] },
+      sessionProjects: [],
+      workbenchExpanded: true,
+      workbenchMaximized: false,
+      workbenchRouteProtocolSupported: true,
+      connectionState: 'connected',
+      chatHistoryConnectionGeneration: 1,
+      activeVpTurns: {
+        'ag-earth\u001fturn-wait-1': {
+          agentId: 'ag-earth',
+          conversationId: 'conv-earth',
+          sessionId: 'sess-1',
+          vpId: 'omni',
+          turnId: 'turn-wait-1',
+          threadId: 'main',
+          connectionGeneration: 1,
+        },
+      },
+      vpStatuses: {
+        'ag-earth:sess-1:omni': {
+          agentId: 'ag-earth',
+          sessionId: 'sess-1',
+          vpId: 'omni',
+          state: 'thinking',
+          turnId: 'turn-wait-1',
+          threads: [{ turnId: 'turn-wait-1', threadId: 'main', state: 'thinking' }],
+        },
+      },
+      yeaftQueryProgressByTurn: {},
+      yeaftSessionTurnsBySession: {},
+      yeaftRetryableTurnsBySession: {},
+      yeaftAvailableModels: [],
+      llmConfig: {},
+      waitingAnimation: 'cat',
+      isProcessing: true,
+      isYeaftSessionProcessing: () => true,
+      isYeaftSessionUnread: () => false,
+      hasAgentCapability: (aid, cap) => aid === 'ag-earth' && ['workbench_session_routes', 'creations', 'creation_workbench_files', 'terminal', 'file_editor'].includes(cap),
+      sendWsMessage: vi.fn(() => true),
+      rememberWorkbenchPanelState: vi.fn(),
+      restoreWorkbenchPanelState: vi.fn(),
+      workbenchPanelWidthForRoute: () => null,
+      setWorkbenchPanelWidth: vi.fn(),
+      toggleWorkbench: vi.fn(),
+      toggleWorkbenchMaximized: vi.fn(),
+    });
+    const sessionsStore = Vue.reactive({
+      activeSessionId: 'sess-1',
+      sessionList: [{ id: 'sess-1', agentId: 'ag-earth', name: 'Study', roster: [{ id: 'omni' }] }],
+      sessionById: (id, aid) => (id === 'sess-1' && (!aid || aid === 'ag-earth') ? { id: 'sess-1', agentId: 'ag-earth', name: 'Study', roster: [{ id: 'omni' }] } : null),
+    });
+    const creationsStore = Vue.reactive({
+      byAgent: { 'ag-earth': { list: [] } },
+      pendingWorkbenchTarget: null,
+      creationsForAgent: () => [],
+    });
+    const piniaShim = {
+      defineStore: () => () => creationsStore,
+      useChatStore: () => chatStore,
+      useSessionsStore: () => sessionsStore,
+      useCreationsStore: () => creationsStore,
+      useVpStore: () => ({ vpLabel: (id) => id, vpTextColor: () => '' }),
+    };
+    globalThis.Pinia = piniaShim;
+    window.Pinia = piniaShim;
+
+    // Seed a waitingStage ('background_task') distinct from broker state ('thinking') via real applyQueryProgress
+    applyQueryProgress(chatStore, {
+      agentId: 'ag-earth',
+      conversationId: 'conv-earth',
+      event: {
+        type: 'query_progress',
+        sessionId: 'sess-1',
+        vpId: 'omni',
+        turnId: 'turn-wait-1',
+        threadId: 'main',
+        revision: 1,
+        waitingStage: 'background_task',
+      },
+    });
+    const storedProgress = Object.values(chatStore.yeaftQueryProgressByTurn).find((e) => e.progress?.turnId === 'turn-wait-1');
+    expect(storedProgress?.progress?.waitingStage).toBe('background_task');
+
+    // Confirm Cosmos Signal Stream projection reads waitingStage ('background_task') rather than falling back to broker ('thinking')
+    const projected = projectAgentsForCosmos({
+      chatStore,
+      sessionsStore,
+      nowMs: Date.now(),
+      isEn: false,
+      t: (k) => k,
+    });
+    expect(projected['ag-earth']?.sessions?.[0]?.status).toBe('running');
+    expect(projected['ag-earth']?.sessions?.[0]?.runningStatusText).toBe('等待后台任务…');
+
+    let drawerWrapper = null;
+    let listWrapper = null;
+    let wbWrapper = null;
+    let termWrapper = null;
+    const savedTerminal = globalThis.Terminal;
+    const savedFitAddon = globalThis.FitAddon;
+    const savedGetComputedStyle = window.getComputedStyle;
+    try {
+      const { default: CreationCreateModal } = await import('../../web/components/workbench/CreationCreateModal.js');
+      const { default: CosmosConversationDrawer } = await import('../../web/components/cosmos/CosmosConversationDrawer.js');
+      const ModalHostWorkbench = {
+        name: 'WorkbenchPanel',
+        components: { CreationCreateModal },
+        template: '<div class="modal-host-wb"><CreationCreateModal :visible="true" initial-agent-id="ag-earth" /></div>',
+      };
+      drawerWrapper = mount(CosmosConversationDrawer, {
+        attachTo: document.body,
+        props: {
+          agent: { id: 'ag-earth', name: 'server', online: true, sessions: [{ id: 'sess-1', title: 'Study', runtimeProvider: 'yeaft', status: 'running' }] },
+          planetId: 'saturn',
+        },
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: {
+            MessageList: true,
+            ChatInput: true,
+            CosmosComposerTuning: true,
+            VpTimelinePane: true,
+            ScheduledTaskBar: true,
+            YeaftConversationOutline: true,
+            FolderPickerDialog: true,
+            ModernSelect: true,
+            WorkbenchPanel: ModalHostWorkbench,
+          },
+        },
+      });
+      await flushPromises();
+      const overlay = document.body.querySelector('.creation-create-overlay');
+      expect(overlay).not.toBeNull();
+      expect(overlay.classList.contains('cosmos-settings-surface')).toBe(true);
+      expect(overlay.getAttribute('data-planet-theme')).toBe('saturn');
+      await drawerWrapper.setProps({ planetId: 'mars' });
+      await flushPromises();
+      expect(overlay.getAttribute('data-planet-theme')).toBe('mars');
+      drawerWrapper.unmount();
+      drawerWrapper = null;
+      await flushPromises();
+      expect(document.body.querySelector('.creation-create-overlay')).toBeNull();
+
+      // 3. MessageList suppresses visible transient waitingStage lines while announcing per-turn waiting phases
+      //    via a visually hidden role="status" live region, VpTimelinePane displays per-turn waitingStage phases
+      //    in Session Activity (for Classic & Cosmos), and MessageList still surfaces real timeout failures.
+      const { default: MessageList } = await import('../../web/components/MessageList.js');
+      const { default: VpTimelinePane } = await import('../../web/components/VpTimelinePane.js');
+      const activeWaitingRow = {
+        key: 'user:ut-wait-1',
+        agentId: 'ag-earth',
+        sessionId: 'sess-1',
+        vpId: 'omni',
+        userTurnId: 'ut-wait-1',
+        label: 'Study plan',
+        status: 'thinking',
+        startedAt: Date.now() - 1000,
+        observations: [{ turnId: 'turn-wait-1', threadId: 'main', waitingStage: 'background_task', revision: 1 }],
+        errors: [],
+        liveExecutionKeys: [],
+      };
+      listWrapper = mount(MessageList, {
+        props: {
+          toolsInStatus: true,
+          hideWaitingAnimation: false,
+          sessionActivity: [activeWaitingRow],
+        },
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: {
+            AgentInstaller: true,
+            VirtualTranscript: { template: '<div class="vt-stub" />' },
+            ConcurrentUserTurns: true,
+            SubAgentCard: true,
+            SessionLaneWait: true,
+          },
+        },
+      });
+      expect(listWrapper.findAll('.session-response-status-line')).toHaveLength(0);
+      expect(listWrapper.find('.session-compact-waiting-phase').exists()).toBe(false);
+      const srWait = listWrapper.find('.session-waiting-stage-status');
+      expect(srWait.exists()).toBe(true);
+      expect(srWait.attributes('role')).toBe('status');
+      expect(srWait.text()).toContain('yeaft.vpTimeline.status.background_task');
+      // When Classic Session Status pane is closed (compactWaitingPhase=true), show compact single-line phase label
+      await listWrapper.setProps({ compactWaitingPhase: true });
+      expect(listWrapper.find('.session-compact-waiting-phase').text()).toBe('yeaft.vpTimeline.status.background_task');
+      await listWrapper.setProps({ compactWaitingPhase: false });
+      expect(listWrapper.find('.session-compact-waiting-phase').exists()).toBe(false);
+
+      // 3b. Parallel two-turn regression: Cosmos defaults (compactWaitingPhase=false, laneWaitingPhase=false)
+      //     must NOT leak waiting-phase text into visible lane headers while preserving nonvisual announcements;
+      //     Classic opt-in (laneWaitingPhase=true) renders per-lane waiting phases and STILL announces any
+      //     standalone execution without a matching lane via .session-waiting-stage-status.
+      const prevTurnsMap = chatStore.yeaftSessionTurnsBySession;
+      const prevSessionTurns = chatStore.yeaftSessionTurns;
+      const prevMessages = chatStore.messages;
+      const prevMessagesMap = chatStore.messagesMap;
+      const twoTurns = [
+        { userTurnId: 'ut-p1', userMessageId: 'um-1', state: 'running', startedAt: Date.now() - 2000, executions: [{ vpId: 'omni', turnId: 'et-p1', threadId: 't1', state: 'running' }] },
+        { userTurnId: 'ut-p2', userMessageId: 'um-2', state: 'running', startedAt: Date.now() - 1000, executions: [{ vpId: 'omni', turnId: 'et-p2', threadId: 't2', state: 'running' }] },
+      ];
+      chatStore.messages = [
+        { id: 'um-1', type: 'user', userTurnId: 'ut-p1', sessionId: 'sess-1', content: 'First task', timestamp: Date.now() - 2000 },
+        { id: 'um-2', type: 'user', userTurnId: 'ut-p2', sessionId: 'sess-1', content: 'Second task', timestamp: Date.now() - 1000 },
+      ];
+      chatStore.messagesMap = { 'conv-earth': chatStore.messages };
+      chatStore.yeaftSessionTurns = twoTurns;
+      chatStore.yeaftSessionTurnsBySession = {
+        'ag-earth\u001fsess-1': {
+          agentId: 'ag-earth',
+          conversationId: 'conv-earth',
+          sessionId: 'sess-1',
+          connectionGeneration: 1,
+          turns: twoTurns,
+        },
+      };
+      const parallelActivity = [
+        {
+          key: 'user:ut-p1', agentId: 'ag-earth', sessionId: 'sess-1', vpId: 'omni', userTurnId: 'ut-p1', label: 'First task',
+          status: 'running', startedAt: Date.now() - 2000,
+          observations: [{ turnId: 'et-p1', threadId: 't1', waitingStage: 'provider', revision: 1 }],
+          errors: [], liveExecutionKeys: [],
+        },
+        {
+          key: 'user:ut-p2', agentId: 'ag-earth', sessionId: 'sess-1', vpId: 'omni', userTurnId: 'ut-p2', label: 'Second task',
+          status: 'running', startedAt: Date.now() - 1000,
+          observations: [{ turnId: 'et-p2', threadId: 't2', waitingStage: 'retrying', revision: 1 }],
+          errors: [], liveExecutionKeys: [],
+        },
+        {
+          key: 'engine:bg-vp::bg-turn::main', agentId: 'ag-earth', sessionId: 'sess-1', vpId: 'bg-vp', turnId: 'bg-turn',
+          status: 'running', startedAt: Date.now() - 500,
+          observations: [{ turnId: 'bg-turn', threadId: 'main', waitingStage: 'background_task', revision: 1 }],
+          errors: [], liveExecutionKeys: [],
+        },
+      ];
+      const parallelList = mount(MessageList, {
+        props: {
+          toolsInStatus: true,
+          hideWaitingAnimation: true,
+          sessionActivity: parallelActivity,
+        },
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: {
+            AgentInstaller: true,
+            VirtualTranscript: { template: '<div class="vt-stub" />' },
+            SubAgentCard: true,
+            SessionLaneWait: true,
+          },
+        },
+      });
+      // Cosmos default (laneWaitingPhase=false): visible lane headers stay on generic 'chat.concurrent.running',
+      // zero visible waiting-phase text leaks, and nonvisual live region preserves all three phases.
+      const cosmosLaneStates = parallelList.findAll('.concurrent-turn-state').map(el => el.text());
+      expect(cosmosLaneStates).toEqual(['chat.concurrent.running', 'chat.concurrent.running']);
+      expect(parallelList.find('.session-compact-waiting-phase').exists()).toBe(false);
+      expect(parallelList.findAll('.session-response-status-line')).toHaveLength(0);
+      const cosmosSrText = parallelList.find('.session-waiting-stage-status').text();
+      expect(cosmosSrText).toContain('yeaft.vpTimeline.status.provider');
+      expect(cosmosSrText).toContain('yeaft.vpTimeline.status.retrying');
+      expect(cosmosSrText).toContain('yeaft.vpTimeline.status.background_task');
+      // Classic opt-in (laneWaitingPhase=true): lanes visibly show their own waiting phases, while the
+      // transcript live region suppresses lane-announced phases and STILL announces the standalone execution.
+      await parallelList.setProps({ laneWaitingPhase: true });
+      const classicLaneStates = parallelList.findAll('.concurrent-turn-state').map(el => el.text());
+      expect(classicLaneStates).toEqual(['yeaft.vpTimeline.status.provider', 'yeaft.vpTimeline.status.retrying']);
+      const classicSrText = parallelList.find('.session-waiting-stage-status').text();
+      expect(classicSrText).not.toContain('yeaft.vpTimeline.status.provider');
+      expect(classicSrText).not.toContain('yeaft.vpTimeline.status.retrying');
+      expect(classicSrText).toBe('yeaft.vpTimeline.status.background_task');
+      parallelList.unmount();
+      chatStore.yeaftSessionTurns = prevSessionTurns;
+      chatStore.yeaftSessionTurnsBySession = prevTurnsMap;
+      chatStore.messages = prevMessages;
+      chatStore.messagesMap = prevMessagesMap;
+
+      const timelineWrapper = mount(VpTimelinePane, {
+        props: {
+          rows: [activeWaitingRow],
+          visible: true,
+        },
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: { TerminalOutput: true, SessionToolDetails: true },
+        },
+      });
+      expect(timelineWrapper.find('.yeaft-vp-timeline-row-status').text()).toBe('yeaft.vpTimeline.status.background_task');
+      await timelineWrapper.setProps({
+        rows: [{ ...activeWaitingRow, observations: [{ turnId: 'turn-wait-1', threadId: 'main', waitingStage: null, revision: 2 }] }],
+      });
+      expect(timelineWrapper.find('.yeaft-vp-timeline-row-status').text()).toBe('yeaft.vpTimeline.status.thinking');
+      timelineWrapper.unmount();
+
+      await listWrapper.setProps({
+        sessionActivity: [
+          {
+            vpId: 'omni',
+            userTurnId: 'ut-1',
+            errors: [{ turnId: 'turn-timeout-1', code: 'provider_watchdog_timeout', retryAttempts: 1 }],
+          },
+        ],
+      });
+      expect(listWrapper.find('.session-waiting-stage-status').text()).toBe('');
+      const failureLines = listWrapper.findAll('.session-response-status-line.is-failure');
+      expect(failureLines).toHaveLength(1);
+      expect(failureLines[0].text()).toContain('yeaft.queryProgress.waiting.failedAfterRetry');
+
+      // 4. WorkbenchPanel tab overflow measures BOTH tabList flex gap (4px) AND header flex gap (5px in Cosmos),
+      //    and uses minimum outer tab widths so a long tab expanding during overflow cannot trap hidden tabs
+      //    after widening just past minFitWidth.
+      const { default: WorkbenchPanel } = await import('../../web/components/WorkbenchPanel.js');
+      wbWrapper = mount(WorkbenchPanel, {
+        attachTo: document.body,
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: { WorkbenchCapabilityHost: true, BrowserPanel: true, NavigationIcon: true },
+        },
+      });
+      await flushPromises();
+      await wbWrapper.find('[data-workbench-capability="browser"]').trigger('click');
+      await wbWrapper.find('.workbench-add-btn').trigger('click');
+      await wbWrapper.find('.workbench-add-menu [data-workbench-capability="files"]').trigger('click');
+      await wbWrapper.find('.workbench-add-btn').trigger('click');
+      await wbWrapper.find('.workbench-add-menu [data-workbench-capability="terminal"]').trigger('click');
+      await flushPromises();
+      // Make the long-label 'files' tab active BEFORE shrinking so overflow keeps 'files' visible
+      // and hides 'terminal', genuinely letting 'files' expand to 155px during overflow.
+      await wbWrapper.find('.workbench-item-tab[data-workbench-item-id="files"] .workbench-item-select').trigger('click');
+      await flushPromises();
+      expect(wbWrapper.findAll('.workbench-item-tab')).toHaveLength(3);
+      // Cosmos 320px mobile geometry: 3 tabs with min-width 76px (where active tab 'files' has a long label
+      // that expands to 155px whenever the 3rd tab is hidden!) + 3*4px tabGap + 28px Add = 268px minimum all-fit need.
+      // Header padding 20px + close 28px + headerGap 5px leaves unmounted railWidth = 267px (1px short!).
+      // Mounting the 28px overflow trigger + 5px headerGap shrinks the rail by 33px to 234px.
+      let baseRailWidth = 267;
+      const headerEl = wbWrapper.find('.workbench-header').element;
+      const railEl = wbWrapper.find('.workbench-tab-rail').element;
+      const listEl = wbWrapper.find('.workbench-tabs').element;
+      const launcherEl = wbWrapper.find('.workbench-add-wrap').element;
+      const currentRailWidth = () => {
+        const triggerBtn = wbWrapper.find('.workbench-open-items-btn');
+        if (triggerBtn.exists()) {
+          triggerBtn.element.getBoundingClientRect = () => ({ width: 28, height: 28, left: 0, top: 0, right: 28, bottom: 28 });
+          return baseRailWidth - 33; // 28px Cosmos trigger + 5px Cosmos header gap
+        }
+        return baseRailWidth;
+      };
+      Object.defineProperty(railEl, 'clientWidth', { configurable: true, get: currentRailWidth });
+      railEl.getBoundingClientRect = () => ({ width: currentRailWidth(), height: 40, left: 0, top: 0, right: currentRailWidth(), bottom: 40 });
+      launcherEl.getBoundingClientRect = () => ({ width: 28, height: 28, left: 0, top: 0, right: 28, bottom: 28 });
+      const stubTabRects = () => {
+        const overflowed = wbWrapper.find('.workbench-open-items-btn').exists();
+        for (const tabEl of listEl.querySelectorAll('.workbench-item-tab')) {
+          const isLongTab = tabEl.dataset.workbenchItemId === 'files';
+          const w = isLongTab && overflowed ? 155 : 76;
+          tabEl.getBoundingClientRect = () => ({ width: w, height: 28, left: 0, top: 0, right: w, bottom: 28 });
+        }
+      };
+      stubTabRects();
+      window.getComputedStyle = (el) => {
+        if (el === listEl) return { columnGap: '4px', gap: '4px' };
+        if (el === headerEl) return { columnGap: '5px', gap: '5px' };
+        if (el?.classList?.contains?.('workbench-item-tab')) return { minWidth: '76px', boxSizing: 'border-box' };
+        return savedGetComputedStyle.call(window, el);
+      };
+      // At 267px (1px below 268px minFitWidth): pass 1 mounts trigger -> rail shrinks to 234px,
+      // active 'files' tab stays visible and expands to 155px -> pass 2 recomputes 234 + 28 + 5 = 267 < 268.
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 40));
+      await flushPromises();
+      stubTabRects();
+      expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(true);
+      const expandedFilesTab = wbWrapper.find('.workbench-item-tab[data-workbench-item-id="files"]');
+      expect(expandedFilesTab.exists()).toBe(true);
+      expect(expandedFilesTab.element.getBoundingClientRect().width).toBe(155);
+      // Run a second resize pass while mounted & expanded to 155px so updateTabOverflow actually measures 155px
+      // and clamps it via CSS min-width (76px), keeping overflow active at 267px without flapping.
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 40));
+      await flushPromises();
+      expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(true);
+      expect(wbWrapper.find('.workbench-item-tab[data-workbench-item-id="files"]').exists()).toBe(true);
+      // Widening to exact minFitWidth 268px (still far below 76 + 155 + 76 + 12 + 28 = 347px!)
+      // MUST clear overflow immediately so the 3rd tab is never trapped by the expanded long tab!
+      baseRailWidth = 268;
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 40));
+      await flushPromises();
+      expect(wbWrapper.find('.workbench-open-items-btn').exists()).toBe(false);
+      expect(wbWrapper.findAll('.workbench-item-tab')).toHaveLength(3);
+      window.getComputedStyle = savedGetComputedStyle;
+
+      // 5. TerminalTab updates existing open xterm panes live when cosmosSettingsPlanet changes without recreating them
+      const createdTerms = [];
+      globalThis.Terminal = {
+        Terminal: class MockXterm {
+          constructor(opts) {
+            this.options = { ...opts };
+            this.cols = 80;
+            this.rows = 24;
+            this.element = document.createElement('div');
+            createdTerms.push(this);
+          }
+          loadAddon() {}
+          attachCustomKeyEventHandler() {}
+          onData() {}
+          open(el) { el.appendChild(this.element); }
+          focus() {}
+          dispose() {}
+        },
+      };
+      globalThis.FitAddon = { FitAddon: class MockFit { fit() {} } };
+      const planetRef = Vue.ref('earth');
+      const { default: TerminalTab } = await import('../../web/components/TerminalTab.js');
+      const TermHost = {
+        components: { TerminalTab },
+        template: '<div class="cosmos-workbench-host" :data-planet-theme="planet"><TerminalTab route-key="yeaft:ag-earth:sess-1" runtime-provider="yeaft" agent-id="ag-earth" session-id="sess-1" conversation-id="conv-earth" workspace-generation="wg-1" /></div>',
+        setup() {
+          Vue.provide('cosmosSettingsPlanet', planetRef);
+          Vue.provide('t', (k) => k);
+          return { planet: planetRef };
+        },
+      };
+      window.getComputedStyle = (el) => {
+        if (el?.classList?.contains?.('cosmos-workbench-host')) {
+          const p = el.getAttribute('data-planet-theme');
+          return {
+            getPropertyValue: (prop) => {
+              if (prop === '--p-tint-rgb') return p === 'mars' ? '20, 9, 9' : '6, 17, 34';
+              if (prop === '--p-accent') return p === 'mars' ? '#f57a56' : '#68c8ff';
+              return '';
+            },
+          };
+        }
+        return savedGetComputedStyle.call(window, el);
+      };
+      termWrapper = mount(TermHost, {
+        attachTo: document.body,
+        global: { config: { globalProperties: { $t: (k) => k } } },
+      });
+      await flushPromises();
+      await termWrapper.find('.terminal-toolbar button').trigger('click');
+      await flushPromises();
+      expect(createdTerms.length).toBeGreaterThanOrEqual(2);
+      const countBeforePlanetSwitch = createdTerms.length;
+      for (const term of createdTerms) {
+        expect(term.options.minimumContrastRatio).toBe(4.5);
+        expect(term.options.theme.background).toBe('rgb(6, 17, 34)');
+        expect(term.options.theme.cursor).toBe('#68c8ff');
+      }
+      planetRef.value = 'mars';
+      await flushPromises();
+      expect(createdTerms).toHaveLength(countBeforePlanetSwitch); // Updated in place, NOT recreated
+      for (const term of createdTerms) {
+        expect(term.options.theme.background).toBe('rgb(20, 9, 9)');
+        expect(term.options.theme.cursor).toBe('#f57a56');
+      }
+    } finally {
+      window.getComputedStyle = savedGetComputedStyle;
+      globalThis.Terminal = savedTerminal;
+      globalThis.FitAddon = savedFitAddon;
+      if (termWrapper) termWrapper.unmount();
+      if (wbWrapper) wbWrapper.unmount();
+      if (drawerWrapper) drawerWrapper.unmount();
+      if (listWrapper) listWrapper.unmount();
+      globalThis.Pinia = savedGlobalPinia;
+      window.Pinia = savedWindowPinia;
+    }
+  });
 });

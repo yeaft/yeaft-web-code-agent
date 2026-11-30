@@ -23,35 +23,140 @@ test('response status follows the latest message and stays with its own turn whe
     }).toBe(true);
   };
 
+  const storedWait = (turnId) => page.evaluate((id) => {
+    const entry = Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn || {})
+      .find(row => row?.progress?.turnId === id);
+    if (!entry) return null;
+    return {
+      hasWaitingStage: Object.hasOwn(entry.progress, 'waitingStage'),
+      waitingStage: entry.progress.waitingStage === undefined ? 'MISSING' : entry.progress.waitingStage,
+      revision: entry.progress.revision,
+    };
+  }, turnId);
+
+  const waitingSr = messages.locator('.session-waiting-stage-status');
+  const compactWait = messages.locator('.session-compact-waiting-phase');
+  const statusToggle = page.locator('.yeaft-session-status-toggle');
+  const activityRowFor = (label) => page.locator('.yeaft-session-status-pane .yeaft-vp-timeline-row', { hasText: label });
+
   const a = await wire.send('Earlier request');
   sendWait(a, 'provider', 1);
-  await expect(footer).toContainText('still waiting for the model provider');
-  await expectBelow(footer, messages.locator('.message-user-block').filter({ hasText: 'Earlier request' }));
-  wire.delta(a, 'First response update');
-  sendWait(a, null, 2);
+  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: 'provider', revision: 1 });
   await expect(footer).toBeEmpty();
   await expect(footer).toHaveCSS('position', 'absolute');
+  await expect(compactWait).toHaveCount(0); // Session Status pane is open on desktop
+  await expect(waitingSr).toHaveRole('status');
+  await expect(waitingSr).toHaveCSS('position', 'absolute');
+  await expect(waitingSr).toContainText('waiting for model…');
+  await expect(activityRowFor('Earlier request').locator('.yeaft-vp-timeline-row-status')).toHaveText('waiting for model…');
+  // Collapsing the Session Status pane reveals a compact single-line phase label without verbose prose
+  await statusToggle.click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeHidden();
+  await expect(compactWait).toBeVisible();
+  await expect(compactWait).toHaveText('waiting for model…');
+  await statusToggle.click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeVisible();
+  await expect(compactWait).toHaveCount(0);
+  wire.delta(a, 'First response update');
+  sendWait(a, null, 2);
+  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: null, revision: 2 });
+  await expect(footer).toBeEmpty();
+  await expect(footer).toHaveCSS('position', 'absolute');
+  await expect(waitingSr).toHaveText('');
+  await expect(activityRowFor('Earlier request').locator('.yeaft-vp-timeline-row-status')).not.toHaveText('waiting for model…');
   sendWait(a, 'provider', 3);
-  await expectBelow(footer, messages.locator('.assistant-turn').filter({ hasText: 'First response update' }));
-  await expect(footer).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
-  await expect(footer).toHaveCSS('position', 'static');
+  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: 'provider', revision: 3 });
+  await expect(footer).toBeEmpty();
+  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
 
   const b = await wire.send('Later request');
   wire.delta(b, 'Second response update');
   sendWait(b, 'retrying', 1);
+  await expect.poll(() => storedWait(b.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: 'retrying', revision: 1 });
   await expect(footer).toBeEmpty();
-  await expect(note(a)).toContainText('still waiting for the model provider');
-  await expect(note(b)).toContainText('preparing to retry');
-  await expectBelow(note(a), pane(page, a).locator('.assistant-turn'));
+  await expect(note(a)).toBeEmpty();
+  await expect(note(b)).toBeEmpty();
+  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
+  await expect(activityRowFor('Earlier request').locator('.yeaft-vp-timeline-row-status')).toHaveText('waiting for model…');
+  await expect(activityRowFor('Later request').locator('.yeaft-vp-timeline-row-status')).toHaveText('retrying request…');
+  // Even with Session Status collapsed, parallel lane headers expose live per-turn waiting phases
+  await statusToggle.click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeHidden();
+  await expect(pane(page, a).locator('.concurrent-turn-state')).toHaveRole('status');
+  await expect(pane(page, a).locator('.concurrent-turn-state')).toHaveText('waiting for model…');
+  await expect(pane(page, b).locator('.concurrent-turn-state')).toHaveRole('status');
+  await expect(pane(page, b).locator('.concurrent-turn-state')).toHaveText('retrying request…');
+  await expect(compactWait).toHaveCount(0);
+  // Lane-announced phases are not duplicated in the transcript live region, while a standalone
+  // live execution with no matching lane IS still announced via .session-waiting-stage-status.
+  await expect(waitingSr).toHaveText('');
+  wire.event({
+    type: 'vp_status_snapshot',
+    sessionId: SESSION,
+    statuses: [
+      {
+        sessionId: SESSION, vpId: a.executions[0].vpId, state: 'streaming', since: a.startedAt,
+        turnId: b.executions[0].turnId, runningThreadCount: 2,
+        threads: [
+          { ...a.executions[0], since: a.startedAt, updatedAt: a.startedAt },
+          { ...b.executions[0], since: b.startedAt, updatedAt: b.startedAt },
+        ],
+      },
+      {
+        sessionId: SESSION, vpId: 'standalone-vp', state: 'tool', since: Date.now(),
+        turnId: 'standalone-turn', runningThreadCount: 1,
+        threads: [{ turnId: 'standalone-turn', threadId: 'bg', state: 'tool', since: Date.now(), updatedAt: Date.now() }],
+      },
+    ],
+  });
+  wire.event({
+    type: 'query_progress', sessionId: SESSION, vpId: 'standalone-vp', turnId: 'standalone-turn',
+    threadId: 'bg', waitingStage: 'background_task', revision: 1,
+  });
+  await expect.poll(() => storedWait('standalone-turn')).toEqual({ hasWaitingStage: true, waitingStage: 'background_task', revision: 1 });
+  await expect(waitingSr).toHaveText('waiting for background task…');
+  await statusToggle.click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeVisible();
+
+  // While parallel lanes a and b stay open, a timed-out sibling execution on lane b renders its
+  // failure notice inside lane b without leaking to lane a or the transcript footer.
+  const bSiblingExec = {
+    vpId: 'sibling-vp', threadId: 'thread-b-sibling', turnId: 'engine-b-sibling', state: 'error',
+    since: Date.now(), settledTurnId: 'engine-b-sibling',
+    errorDetail: { code: 'provider_watchdog_timeout', retryAttempts: 0 },
+  };
+  b.executions.push({ vpId: bSiblingExec.vpId, threadId: bSiblingExec.threadId, turnId: bSiblingExec.turnId, state: 'errored' });
+  wire.event({ type: 'session_turns', sessionId: SESSION, turns: wire.turns });
+  wire.event({
+    type: 'vp_status_snapshot',
+    sessionId: SESSION,
+    statuses: [
+      {
+        sessionId: SESSION, vpId: a.executions[0].vpId, state: 'streaming', since: a.startedAt,
+        turnId: b.executions[0].turnId, runningThreadCount: 2,
+        threads: [
+          { ...a.executions[0], since: a.startedAt, updatedAt: a.startedAt },
+          { ...b.executions[0], since: b.startedAt, updatedAt: b.startedAt },
+        ],
+      },
+      {
+        sessionId: SESSION, vpId: bSiblingExec.vpId, state: 'error', since: bSiblingExec.since,
+        threads: [bSiblingExec],
+      },
+    ],
+  });
+  await expect(note(b).locator('.is-failure')).toContainText('The provider response timed out');
   await expectBelow(note(b), pane(page, b).locator('.assistant-turn'));
-  await expect(messages.locator('.session-response-status-line')).toHaveCount(2);
+  await expect(note(a)).toBeEmpty();
+  await expect(footer).toBeEmpty();
+  b.executions.pop();
 
   wire.finish(a);
   await expect(messages.locator('.parallel-turn-region')).toHaveCount(0);
-  await expect(footer).toContainText('preparing to retry');
-  await expect(messages.locator('.session-response-status-line')).toHaveCount(1);
+  await expect(footer).toBeEmpty();
+  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
 
-  // A timeout replaces the live note, without moving the message to a banner.
+  // A timeout still surfaces a failure notice below the latest message, without moving it to a banner.
   const failure = { ...b.executions[0], state: 'error', since: Date.now(), settledTurnId: b.executions[0].turnId,
     errorDetail: { code: 'provider_watchdog_timeout', retryAttempts: 1 } };
   wire.finish(b, 'errored', { deferSnapshot: true });
@@ -60,6 +165,9 @@ test('response status follows the latest message and stays with its own turn whe
   }] });
   const errorNote = footer.locator('.is-failure');
   await expect(errorNote).toContainText('timed out after retrying');
+  await expectBelow(footer, messages.locator('.assistant-turn').filter({ hasText: 'Second response update' }));
+  await expect(footer).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(footer).toHaveCSS('position', 'static');
   await expect(messages.locator('.session-response-status-line')).toHaveCount(1);
   await page.setViewportSize({ width: 320, height: 800 });
   await page.evaluate(() => {
@@ -143,21 +251,69 @@ test('native Session progress is ephemeral, scoped and readable in light/dark at
   // Open the Session in the middle of its turn: the tab never saw vp_turn_start.
   broker.transition({ sessionId: session.id, vpId: event.vpId, turnId: event.turnId, threadId: event.threadId, state: 'tool' });
   broker.broadcastSnapshot({ sessionId: session.id });
-  // A status-only event is visible in the conversation before any tool or
-  // assistant message, without opening the Session activity drawer.
+  // Transient waitingStage progress updates stay in the store for signal/phase projections
+  // without rendering redundant inline waiting lines inside the conversation transcript.
+  const storedStage = () => page.evaluate((turnId) => {
+    const entry = Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn || {})
+      .find(row => row?.progress?.turnId === turnId);
+    if (!entry) return null;
+    return {
+      hasWaitingStage: Object.hasOwn(entry.progress, 'waitingStage'),
+      waitingStage: entry.progress.waitingStage === undefined ? 'MISSING' : entry.progress.waitingStage,
+      revision: entry.progress.revision,
+    };
+  }, event.turnId);
   const wait = { type: event.type, sessionId: event.sessionId, vpId: event.vpId, threadId: event.threadId,
     turnId: event.turnId, revision: event.revision++, waitingStage: 'provider' };
   broker.recordQueryProgress(wait);
   send(wait);
+  await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: 'provider', revision: wait.revision });
   const waitStatus = page.locator('.messages > .session-response-status');
+  const waitSr = page.locator('.messages .session-waiting-stage-status');
+  const compactPhase = page.locator('.messages .session-compact-waiting-phase');
+  const rowStatus = page.locator('.yeaft-session-status-pane .yeaft-vp-timeline-row-status').first();
   await expect(waitStatus).toHaveRole('status');
-  await expect(waitStatus).toContainText('still waiting for the model provider');
-  await expect(page.locator('.messages .typing-status-banner').filter({ hasText: 'still waiting for the model provider' })).toHaveCount(0);
-  send({ ...wait, revision: event.revision++, waitingStage: 'tool' });
-  await expect(waitStatus).toContainText('is running a tool');
-  send({ ...wait, revision: event.revision++, waitingStage: null });
   await expect(waitStatus).toBeEmpty();
-  send(wait); // An out-of-order stage cannot resurrect the note.
+  await expect(waitStatus).toHaveCSS('position', 'absolute');
+  await expect(waitSr).toHaveRole('status');
+  await expect(waitSr).toHaveCSS('position', 'absolute');
+  await expect(waitSr).toHaveText('waiting for model…');
+  await expect(rowStatus).toHaveText('waiting for model…');
+  await expect(compactPhase).toHaveCount(0);
+  // With Session Status collapsed, Classic users can still distinguish waiting phases cleanly
+  await page.locator('.yeaft-session-status-toggle').click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeHidden();
+  await expect(compactPhase).toBeVisible();
+  await expect(compactPhase).toHaveText('waiting for model…');
+  const retryingWait = { ...wait, revision: event.revision++, waitingStage: 'retrying' };
+  send(retryingWait);
+  await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: 'retrying', revision: retryingWait.revision });
+  await expect(compactPhase).toHaveText('retrying request…');
+  await page.locator('.yeaft-session-status-toggle').click();
+  await expect(page.locator('.yeaft-session-status-pane')).toBeVisible();
+  await expect(compactPhase).toHaveCount(0);
+  await expect(rowStatus).toHaveText('retrying request…');
+  await expect(page.locator('.messages .typing-status-banner').filter({ hasText: 'still waiting for the model provider' })).toHaveCount(0);
+  const toolWait = { ...wait, revision: event.revision++, waitingStage: 'tool' };
+  send(toolWait);
+  await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: 'tool', revision: toolWait.revision });
+  await expect(waitStatus).toBeEmpty();
+  await expect(waitSr).toHaveText('using tool…');
+  await expect(rowStatus).toHaveText('using tool…');
+  const clearedWait = { ...wait, revision: event.revision++, waitingStage: null };
+  send(clearedWait);
+  await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: null, revision: clearedWait.revision });
+  await expect(waitStatus).toBeEmpty();
+  await expect(waitSr).toHaveText('');
+  await expect(rowStatus).toHaveText('using tool…');
+  send(wait); // An out-of-order stage cannot resurrect a cleared waitingStage.
+  // Flush with an observable store update on the same wire before asserting the stale wait was ignored.
+  send({ type: 'vp_status_changed', sessionId: session.id, vpId: 'stale-wait-fence', state: 'idle' });
+  await expect.poll(() => page.evaluate(() => Object.values(window.Pinia.useChatStore().vpStatuses)
+    .some(status => status.vpId === 'stale-wait-fence'))).toBe(true);
+  await expect.poll(storedStage).toEqual({ hasWaitingStage: true, waitingStage: null, revision: clearedWait.revision });
+  await expect(waitSr).toHaveText('');
+  await expect(rowStatus).toHaveText('using tool…');
   const toolFrame = data => mockAgent.send({ type: 'yeaft_output', conversationId, sessionId: session.id,
     vpId: event.vpId, turnId: event.turnId, threadId: event.threadId, data });
   const startCall = (id, name, ts) => toolFrame({ type: 'assistant', ts,

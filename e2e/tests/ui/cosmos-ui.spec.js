@@ -661,6 +661,7 @@ test.describe('Yeaft Cosmos UI', () => {
     // Verify conversation text is truly mouse-selectable & copyable (and dragging past left edge does NOT close drawer)
     const assistantMsg = page.locator('.cosmos-drawer').getByText('Procedural textures').first();
     await expect(assistantMsg).toBeVisible();
+    await assistantMsg.evaluate((el) => el.scrollIntoView({ block: 'center' }));
     const assistantUserSelect = await assistantMsg.evaluate((el) => getComputedStyle(el).userSelect);
     expect(assistantUserSelect).not.toBe('none');
     const textRangeBox = await assistantMsg.evaluate((el) => {
@@ -670,7 +671,7 @@ test.describe('Yeaft Cosmos UI', () => {
         if ((node.nodeValue || '').includes('Procedural textures')) {
           const r = document.createRange();
           r.selectNodeContents(node);
-          const rect = r.getBoundingClientRect();
+          const rect = r.getClientRects()[0] || r.getBoundingClientRect();
           return { left: rect.left, right: rect.right, top: rect.top, height: rect.height };
         }
       }
@@ -2253,6 +2254,587 @@ test.describe('Yeaft Cosmos UI', () => {
     }
     expect(reachedGalaxyFromSolar).toBe(true);
     await expect(page.locator('.creation-galaxy-overlay')).toBeVisible({ timeout: 5000 });
+
+    expect(errors).toEqual([]);
+  });
+
+  test('unifies split Workbench & Creation Canvas with Cosmos planetary glass across themes and suppresses inline waiting text', async ({ page, serverUrl, mockAgent }, info) => {
+    test.setTimeout(90000);
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+
+    const creationRoot = '/tmp/test/tcm-study';
+    const readmePath = `${creationRoot}/README.md`;
+    const sampleJsName = 'cosmos-syntax-readability-check.js';
+    const sampleJsPath = `${creationRoot}/${sampleJsName}`;
+    const sampleJsContent = '// Cosmos syntax readability check\nconst planet = "earth";\nexport default planet;\n';
+    const readmeContent = [
+      '# 中医学习',
+      '',
+      '请为「中医学习」在当前创作目录中构建系统、深入的学习资料体系。',
+      '',
+      '【产出要求】',
+      '',
+      '- 深入检索与交叉验证：结合已上传素材，主动进行深入搜索与调研，补充最新权威概念、底层原理、关键对比与常见误区。',
+      '- 完整学习框架与分章详讲：先生成总览文档（如 `00-学习框架与路线.md`），梳理前置知识、学习路径、知识图谱与章节规划；再按章节创建独立 Markdown 文档（如 `01-xxx.md`），展开核心原理、关键细节、边界条件与章节小结。',
+      '- 实战样例与拆解：为每个核心知识点配套具体、可复现的样例（代码、案例或步骤拆解）以及正反例对比，帮助从理解走向实战。',
+    ].join('\n');
+
+    mockAgent._messageHandlers.push((msg) => {
+      const routeEcho = {
+        ...(msg.conversationId ? { conversationId: msg.conversationId } : {}),
+        ...(msg.sessionRoute ? { sessionRoute: msg.sessionRoute } : {}),
+        ...(msg.runtimeProvider ? { runtimeProvider: msg.runtimeProvider } : {}),
+        ...(msg.sessionId ? { sessionId: msg.sessionId } : {}),
+        ...(msg._workbenchRequestId ? { _workbenchRequestId: msg._workbenchRequestId } : {}),
+        ...(msg._clientId ? { _clientId: msg._clientId } : {}),
+        ...(msg._requestUserId ? { _requestUserId: msg._requestUserId } : {}),
+      };
+      if (msg.type === 'list_directory') {
+        const dirPath = msg.dirPath || creationRoot;
+        const entries = dirPath === creationRoot
+          ? [
+              { name: 'README.md', path: readmePath, type: 'file', size: readmeContent.length },
+              { name: '00-学习框架与路线.md', path: `${creationRoot}/00-学习框架与路线.md`, type: 'file', size: 1200 },
+              { name: sampleJsName, path: sampleJsPath, type: 'file', size: sampleJsContent.length },
+              { name: 'fig-01.png', path: `${creationRoot}/fig-01.png`, type: 'file', size: 24000 },
+              { name: 'fig-02.png', path: `${creationRoot}/fig-02.png`, type: 'file', size: 22000 },
+            ]
+          : [];
+        mockAgent.send({
+          type: 'directory_listing',
+          requestId: msg.requestId,
+          ...routeEcho,
+          dirPath,
+          entries,
+        });
+      } else if (msg.type === 'read_file') {
+        const isJs = msg.filePath === sampleJsPath || String(msg.filePath || '').endsWith(`/${sampleJsName}`);
+        const content = isJs ? sampleJsContent : readmeContent;
+        mockAgent.send({
+          type: 'file_content',
+          requestId: msg.requestId,
+          ...routeEcho,
+          filePath: msg.filePath || readmePath,
+          content,
+          size: content.length,
+        });
+      } else if (msg.type === 'creation_request') {
+        const op = msg.op || msg.action;
+        const baseCreation = {
+          id: 'cr-tcm-1',
+          title: '中医学习',
+          kind: 'book',
+          category: 'study',
+          rootDir: creationRoot,
+          sessionId: 'sess-tcm-1',
+          status: 'active',
+          unitCount: 2,
+          sourceCount: 0,
+          updatedAt: Date.now(),
+        };
+        if (op === 'list') {
+          mockAgent.send({ type: 'creation_response', ...routeEcho, requestId: msg.requestId, op, ok: true, data: { creations: [baseCreation] } });
+        } else if (op === 'get' || op === 'resolve_session' || op === 'bind_folder') {
+          mockAgent.send({
+            type: 'creation_response',
+            ...routeEcho,
+            requestId: msg.requestId,
+            op,
+            ok: true,
+            data: {
+              creation: baseCreation,
+              sessionId: 'sess-tcm-1',
+              docStates: { 'README.md': { status: 'draft' } },
+            },
+          });
+        } else {
+          mockAgent.send({ type: 'creation_response', ...routeEcho, requestId: msg.requestId, op, ok: true, data: { creation: baseCreation } });
+        }
+      }
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(serverUrl);
+    await expect(page.locator('.cosmos-page')).toBeVisible({ timeout: 15000 });
+
+    mockAgent.send({
+      type: 'agent_capabilities_updated',
+      capabilities: [
+        'session_auto_route',
+        'session_scenes',
+        'workbench_session_routes',
+        'terminal',
+        'file_editor',
+        'creations',
+        'creation_workbench_files',
+        'plaintext-ok',
+      ],
+    });
+    mockAgent.send({
+      type: 'yeaft_output',
+      event: {
+        type: 'session_list_updated',
+        sessions: [
+          {
+            id: 'sess-tcm-1',
+            name: '中医学习',
+            workDir: creationRoot,
+            roster: ['omni'],
+            defaultVpId: 'omni',
+            sceneId: 'general',
+          },
+        ],
+      },
+    });
+    await page.waitForFunction((agentId) => {
+      const chat = window.Pinia?.useChatStore?.();
+      return Boolean(
+        chat
+        && (chat.agents || []).some(a => a.id === agentId && a.online && a.capabilities?.includes('creation_workbench_files'))
+        && (chat.sessionCatalog || []).some(r => r.routeRef?.agentId === agentId && r.routeRef?.sessionId === 'sess-tcm-1')
+      );
+    }, mockAgent.agentId, { timeout: 15000 });
+
+    // Force Light global theme to verify zero classic Light-theme bleed into Cosmos Split Workbench
+    await page.evaluate(async ({ agentId, readmeContent }) => {
+      document.documentElement.setAttribute('data-theme', 'light');
+      const chat = window.Pinia.useChatStore();
+      chat.changeLocale?.('zh-CN');
+      const now = Date.now();
+      const convId = `yeaft-e2e-${agentId}`;
+      chat.yeaftConversationIdsByAgent = { ...(chat.yeaftConversationIdsByAgent || {}), [agentId]: convId };
+      chat.messagesMap = {
+        ...(chat.messagesMap || {}),
+        [convId]: [
+          {
+            id: 'u-tcm-1',
+            type: 'user',
+            content: readmeContent.replace(/^# 中医学习\n\n/, ''),
+            timestamp: now - 30000,
+            sessionId: 'sess-tcm-1',
+            userTurnId: 'ut-tcm-1',
+          },
+        ],
+      };
+    }, { agentId: mockAgent.agentId, readmeContent });
+
+    // Open session drawer on Earth, then open Workbench -> Creation -> Widen into split mode
+    const earthTag = page.locator('.cosmos-planet-node[data-planet-id="earth"] .cosmos-planet-tag');
+    await expect(earthTag).toBeVisible({ timeout: 10000 });
+    await earthTag.hover();
+    await page.locator('.cosmos-hover-row').first().click();
+    const drawer = page.locator('.cosmos-drawer');
+    await expect(drawer).toBeVisible({ timeout: 8000 });
+
+    // Register a real live execution owner via wire events, deliver waitingStage='tool',
+    // verify the store accepted { waitingStage: 'tool', revision: 1 } AND Cosmos Signal Stream
+    // reflects the live running phase, while the conversation transcript renders ZERO inline waiting text.
+    const liveConvId = await page.evaluate((agentId) => window.Pinia.useChatStore().yeaftConversationIdsByAgent[agentId], mockAgent.agentId);
+    const waitTurnId = 'turn-tcm-wait';
+    mockAgent.send({
+      type: 'yeaft_output',
+      conversationId: liveConvId,
+      sessionId: 'sess-tcm-1',
+      event: { type: 'vp_turn_start', sessionId: 'sess-tcm-1', vpId: 'omni', turnId: waitTurnId, threadId: 'main' },
+    });
+    mockAgent.send({
+      type: 'yeaft_output',
+      conversationId: liveConvId,
+      sessionId: 'sess-tcm-1',
+      event: {
+        type: 'vp_status_snapshot',
+        sessionId: 'sess-tcm-1',
+        statuses: [{
+          sessionId: 'sess-tcm-1',
+          vpId: 'omni',
+          state: 'thinking',
+          turnId: waitTurnId,
+          since: Date.now(),
+          threads: [{ turnId: waitTurnId, threadId: 'main', state: 'thinking', since: Date.now() }],
+        }],
+      },
+    });
+    mockAgent.send({
+      type: 'yeaft_output',
+      conversationId: liveConvId,
+      sessionId: 'sess-tcm-1',
+      event: {
+        type: 'query_progress',
+        sessionId: 'sess-tcm-1',
+        vpId: 'omni',
+        turnId: waitTurnId,
+        threadId: 'main',
+        revision: 1,
+        waitingStage: 'background_task',
+      },
+    });
+    await expect.poll(() => page.evaluate((turnId) => {
+      const entry = Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn || {})
+        .find(row => row?.progress?.turnId === turnId);
+      if (!entry) return null;
+      return {
+        hasWaitingStage: Object.hasOwn(entry.progress, 'waitingStage'),
+        waitingStage: entry.progress.waitingStage === undefined ? 'MISSING' : entry.progress.waitingStage,
+        revision: entry.progress.revision,
+      };
+    }, waitTurnId)).toEqual({ hasWaitingStage: true, waitingStage: 'background_task', revision: 1 });
+    await expect(drawer.locator('.session-response-status')).toBeEmpty();
+    await expect(drawer.locator('.session-response-status-line')).toHaveCount(0);
+    // Verify Cosmos Signal trigger reads query_progress waitingStage ('background_task'),
+    // NOT the distinct broker state ('thinking') fallback.
+    await page.locator('.cosmos-signal-trigger').click();
+    const signalPopover = page.locator('.cosmos-signal-popover');
+    await expect(signalPopover).toBeVisible();
+    await expect(signalPopover.locator('.cosmos-signal-card.is-running').first()).toContainText(/等待后台任务|background task/i);
+    await page.locator('.cosmos-signal-trigger').click();
+    await expect(signalPopover).toHaveCount(0);
+
+    // Open Workbench and launch Creation tab, then deterministically wait for doc canvas or onboarding card
+    await drawer.locator('.cosmos-drawer-actions button[title*="工作台"], .cosmos-drawer-actions button[title*="Workbench"]').click();
+    const wbHost = drawer.locator('.cosmos-workbench-host');
+    await expect(wbHost).toBeVisible({ timeout: 5000 });
+    await wbHost.locator('.workbench-capability-card[data-workbench-capability="creation"]').click();
+    await expect(wbHost.locator('.creation-wb-root')).toBeVisible({ timeout: 5000 });
+
+    const docOrExisting = wbHost.locator('.canvas-doc-content, .creation-wb-existing-card').first();
+    await expect(docOrExisting).toBeVisible({ timeout: 8000 });
+    if (await wbHost.locator('.canvas-doc-content').count() === 0) {
+      await wbHost.locator('.creation-wb-existing-card').first().click();
+    }
+    await expect(wbHost.locator('.canvas-doc-content')).toContainText('中医学习', { timeout: 8000 });
+
+    // Click Widen button to enter split view (Chat left + Creation Workbench right)
+    await drawer.locator('.cosmos-drawer-widen-btn').click();
+    await expect(drawer).toHaveClass(/is-workbench-split/);
+
+    // In split view <= 900px pane width, open the collapsible doc tree drawer via toolbar toggle
+    const treeToggle = wbHost.locator('.canvas-doc-tree-toggle');
+    if (await wbHost.locator('.creation-wb-tree-row.is-active').count() === 0 && await treeToggle.isVisible()) {
+      await treeToggle.click();
+    }
+    await expect(wbHost.locator('.creation-wb-tree-row.is-active')).toBeVisible();
+
+    const readCosmosWorkbenchStyles = () => page.evaluate(() => {
+      const get = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        return {
+          bg: cs.backgroundColor,
+          bgImage: cs.backgroundImage,
+          color: cs.color,
+          radius: parseFloat(cs.borderTopLeftRadius) || 0,
+          borderRightWidth: parseFloat(cs.borderRightWidth) || 0,
+          backdropFilter: cs.backdropFilter,
+          contain: cs.contain,
+        };
+      };
+      return {
+        wbHost: get('.cosmos-workbench-host'),
+        creationRoot: get('.cosmos-workbench-host .creation-wb-root'),
+        canvasScroll: get('.cosmos-workbench-host .canvas-doc-scroll'),
+        docTree: get('.cosmos-workbench-host .creation-wb-doc-tree'),
+        activeTab: get('.cosmos-workbench-host .workbench-item-tab.active'),
+        activeTreeRow: get('.cosmos-workbench-host .creation-wb-tree-row.is-active'),
+        segmented: get('.cosmos-workbench-host .canvas-segmented'),
+        reviewTrigger: get('.cosmos-workbench-host .canvas-review-trigger'),
+        inlineCode: get('.cosmos-workbench-host .canvas-doc-content code'),
+      };
+    });
+
+    // Assert unified translucent Cosmos planetary glass & zero opaque wall / light-theme bleed
+    const lightStyles = await readCosmosWorkbenchStyles();
+    expect(lightStyles.creationRoot?.bg).toBe('rgba(0, 0, 0, 0)');
+    expect(lightStyles.canvasScroll?.bg).toBe('rgba(0, 0, 0, 0)');
+    expect(lightStyles.wbHost?.backdropFilter).toBe('none');
+    expect(lightStyles.wbHost?.contain).toContain('layout');
+    expect(lightStyles.activeTab?.radius).toBeGreaterThanOrEqual(6);
+    expect(lightStyles.activeTreeRow?.radius).toBeGreaterThanOrEqual(6);
+    expect(lightStyles.segmented?.radius).toBeGreaterThanOrEqual(16);
+    expect(lightStyles.reviewTrigger?.radius).toBeGreaterThanOrEqual(16);
+    expect(lightStyles.inlineCode).not.toBeNull();
+    expect(lightStyles.inlineCode.bg).not.toBe('rgba(0, 0, 0, 0.05)');
+    expect(lightStyles.inlineCode.bg).not.toBe('rgba(0, 0, 0, 0)');
+
+    // Doc tree header hairline aligns on the same horizontal line as Canvas toolbar hairline
+    const [treeHeadBox, canvasBarBox] = await Promise.all([
+      wbHost.locator('.creation-wb-doc-tree-head').boundingBox(),
+      wbHost.locator('.canvas-toolbar').boundingBox(),
+    ]);
+    expect(treeHeadBox).not.toBeNull();
+    expect(canvasBarBox).not.toBeNull();
+    expect(Math.abs((treeHeadBox.y + treeHeadBox.height) - (canvasBarBox.y + canvasBarBox.height))).toBeLessThanOrEqual(2);
+
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-split-with-tree-light.png') });
+
+    // Close overlay doc tree & verify floating TOC popover has frosted opaque-enough glass backdrop
+    if (await wbHost.locator('.creation-wb-doc-tree-backdrop').isVisible().catch(() => false)) {
+      await wbHost.locator('.creation-wb-doc-tree-backdrop').click();
+      await expect(wbHost.locator('.creation-wb-doc-tree')).toHaveCount(0);
+    }
+    await wbHost.locator('.canvas-toolbar button[title*="目录"], .canvas-toolbar button[title*="Outline"]').click();
+    const tocPopover = wbHost.locator('.canvas-toc-rail');
+    await expect(tocPopover).toBeVisible();
+    const tocBg = await tocPopover.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(tocBg).toMatch(/rgba\(\s*\d+,\s*\d+,\s*\d+,\s*0\.9\d?\s*\)/);
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-split-toc-light.png') });
+    await tocPopover.locator('.canvas-toc-close').click();
+    await expect(tocPopover).toHaveCount(0);
+
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-split-clean-light.png') });
+
+    // Verify Dark global theme has exact color parity with Light global theme inside Cosmos Workbench
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    const darkStyles = await readCosmosWorkbenchStyles();
+    expect(darkStyles.creationRoot?.bg).toBe(lightStyles.creationRoot?.bg);
+    expect(darkStyles.canvasScroll?.bg).toBe(lightStyles.canvasScroll?.bg);
+    expect(darkStyles.activeTab?.bg).toBe(lightStyles.activeTab?.bg);
+    expect(darkStyles.segmented?.bg).toBe(lightStyles.segmented?.bg);
+    expect(darkStyles.reviewTrigger?.bg).toBe(lightStyles.reviewTrigger?.bg);
+    expect(darkStyles.inlineCode?.bg).toBe(lightStyles.inlineCode?.bg);
+    expect(darkStyles.inlineCode?.color).toBe(lightStyles.inlineCode?.color);
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-split-dark-theme.png') });
+
+    // Verify Files Quick Open dialog stays strictly confined inside .cosmos-workbench-host
+    // in BOTH split mode (contain: layout) AND overlay mode (backdrop-filter)
+    await wbHost.locator('.workbench-add-btn').click();
+    await wbHost.locator('.workbench-add-menu [data-workbench-capability="files"]').click();
+    await expect(wbHost.locator('.workbench-item-tab[data-workbench-item-id="files"]')).toBeVisible();
+    await page.keyboard.press('Control+p');
+    const quickOpen = wbHost.locator('.quick-open-overlay');
+    const quickOpenDialog = wbHost.locator('.quick-open-dialog');
+    await expect(quickOpen).toBeVisible({ timeout: 4000 });
+    await expect(quickOpenDialog).toBeVisible({ timeout: 4000 });
+    const [splitHostBox, splitQoBox, splitDialogBox, splitChatBox, dialogSurface] = await Promise.all([
+      wbHost.boundingBox(),
+      quickOpen.boundingBox(),
+      quickOpenDialog.boundingBox(),
+      drawer.locator('.cosmos-drawer-chat').boundingBox(),
+      quickOpenDialog.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { bg: cs.backgroundColor, backdropFilter: cs.backdropFilter };
+      }),
+    ]);
+    expect(splitHostBox).not.toBeNull();
+    expect(splitQoBox).not.toBeNull();
+    expect(splitDialogBox).not.toBeNull();
+    expect(splitChatBox).not.toBeNull();
+    expect(splitQoBox.x).toBeGreaterThanOrEqual(splitHostBox.x - 1);
+    expect(splitQoBox.x + splitQoBox.width).toBeLessThanOrEqual(splitHostBox.x + splitHostBox.width + 1);
+    expect(splitQoBox.x).toBeGreaterThanOrEqual(splitChatBox.x + splitChatBox.width - 2);
+    expect(splitDialogBox.x).toBeGreaterThanOrEqual(splitHostBox.x - 1);
+    expect(splitDialogBox.x + splitDialogBox.width).toBeLessThanOrEqual(splitHostBox.x + splitHostBox.width + 1);
+    // Quick Open dialog must have an opaque-enough frosted Cosmos backing (>= 0.88 alpha + blur)
+    expect(dialogSurface.bg).toMatch(/rgba\(\s*\d+,\s*\d+,\s*\d+,\s*0\.9\d?\s*\)/);
+    expect(dialogSurface.backdropFilter).not.toBe('none');
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-quick-open-split.png') });
+    await page.keyboard.press('Escape');
+    await expect(quickOpen).toHaveCount(0);
+
+    // Open a syntax-highlighted JavaScript file inside FilesTab under global Light theme and verify
+    // CodeMirror stays material-darker on transparent glass with WCAG AA >= 4.5:1 comments & line numbers
+    // (beats later-loaded vendor codemirror-material-darker.css in both source and dist builds).
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await wbHost.locator('.file-col-tree .tree-item', { hasText: sampleJsName }).click();
+    const cmEditor = wbHost.locator('.cm-s-material-darker.CodeMirror');
+    await expect(cmEditor).toBeVisible({ timeout: 5000 });
+    await expect(cmEditor.locator('.cm-comment')).toBeVisible({ timeout: 5000 });
+    await expect(cmEditor.locator('.CodeMirror-code .CodeMirror-linenumber').first()).toBeVisible({ timeout: 5000 });
+    const cmContrast = await cmEditor.evaluate((el) => {
+      const parseRgba = (str) => {
+        const m = String(str || '').match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
+        if (!m) return null;
+        return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] == null ? 1 : Number(m[4]) };
+      };
+      const compositeOver = (fg, bg) => ({
+        r: fg.r * fg.a + bg.r * (1 - fg.a),
+        g: fg.g * fg.a + bg.g * (1 - fg.a),
+        b: fg.b * fg.a + bg.b * (1 - fg.a),
+      });
+      const relLum = ({ r, g, b }) => {
+        const [R, G, B] = [r, g, b].map((v) => {
+          const c = v / 255;
+          return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * R + 0.7152 * G + 0.0722 * B;
+      };
+      const ratio = (fgStr, bg) => {
+        const fg = parseRgba(fgStr);
+        if (!fg) return 0;
+        const [l1, l2] = [relLum(compositeOver(fg, bg)), relLum(bg)].sort((a, b) => b - a);
+        return (l1 + 0.05) / (l2 + 0.05);
+      };
+      const earthBg = { r: 6, g: 17, b: 34 };
+      const editorCs = getComputedStyle(el);
+      const commentCs = getComputedStyle(el.querySelector('.cm-comment'));
+      const lineNumCs = getComputedStyle(el.querySelector('.CodeMirror-code .CodeMirror-linenumber'));
+      return {
+        bg: editorCs.backgroundColor,
+        textColor: editorCs.color,
+        commentColor: commentCs.color,
+        lineNumColor: lineNumCs.color,
+        textContrast: ratio(editorCs.color, earthBg),
+        commentContrast: ratio(commentCs.color, earthBg),
+        lineNumContrast: ratio(lineNumCs.color, earthBg),
+      };
+    });
+    expect(cmContrast.bg).toBe('rgba(0, 0, 0, 0)');
+    expect(cmContrast.commentColor).not.toBe('rgb(84, 84, 84)');
+    expect(cmContrast.textContrast).toBeGreaterThanOrEqual(7);
+    expect(cmContrast.commentContrast).toBeGreaterThanOrEqual(4.5);
+    expect(cmContrast.lineNumContrast).toBeGreaterThanOrEqual(4.5);
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-files-editor-light-theme.png') });
+
+    // Toggle out of split into overlay mode and verify Quick Open still stays inside .cosmos-workbench-host
+    await drawer.locator('.cosmos-drawer-widen-btn').click();
+    await expect(drawer).not.toHaveClass(/is-workbench-split/);
+    await page.keyboard.press('Control+p');
+    await expect(quickOpen).toBeVisible({ timeout: 4000 });
+    const [overlayHostBox, overlayQoBox] = await Promise.all([wbHost.boundingBox(), quickOpen.boundingBox()]);
+    expect(overlayHostBox).not.toBeNull();
+    expect(overlayQoBox).not.toBeNull();
+    expect(overlayQoBox.x).toBeGreaterThanOrEqual(overlayHostBox.x - 1);
+    expect(overlayQoBox.x + overlayQoBox.width).toBeLessThanOrEqual(overlayHostBox.x + overlayHostBox.width + 1);
+    await page.keyboard.press('Escape');
+    await expect(quickOpen).toHaveCount(0);
+
+    // Switch back to Creation tab and re-widen into split view
+    await wbHost.locator('.workbench-item-tab[data-workbench-item-id="creation"] .workbench-item-select').click();
+    await drawer.locator('.cosmos-drawer-widen-btn').click();
+    await expect(drawer).toHaveClass(/is-workbench-split/);
+
+    // Verify CreationCreateModal opened from inside Cosmos CreationTab inherits .cosmos-settings-surface + planet theme,
+    // AND its teleported ModernSelect dropdown layers ABOVE the overlay (z-index 1350 > 1200) and is pointer-clickable!
+    await wbHost.locator('.creation-wb-title-trigger').click();
+    await expect(wbHost.locator('.creation-wb-action-card').first()).toBeVisible({ timeout: 4000 });
+    await wbHost.locator('.creation-wb-action-card').first().click();
+    const createOverlay = page.locator('.creation-create-overlay');
+    await expect(createOverlay).toBeVisible({ timeout: 4000 });
+    await expect(createOverlay).toHaveClass(/cosmos-settings-surface/);
+    await expect(createOverlay).toHaveAttribute('data-planet-theme', 'earth');
+    const modalSelectTrigger = createOverlay.locator('.modern-select-trigger').first();
+    if (!(await modalSelectTrigger.isVisible().catch(() => false))) {
+      await createOverlay.locator('.creation-create-settings-toggle').click();
+    }
+    await expect(modalSelectTrigger).toBeVisible({ timeout: 3000 });
+    await modalSelectTrigger.click();
+    const selectMenu = page.locator('.creation-create-select-menu.modern-select-menu');
+    await expect(selectMenu).toBeVisible({ timeout: 3000 });
+    const [overlayZ, menuZ] = await Promise.all([
+      createOverlay.evaluate((el) => Number(getComputedStyle(el).zIndex) || 0),
+      selectMenu.evaluate((el) => Number(getComputedStyle(el).zIndex) || 0),
+    ]);
+    expect(menuZ).toBeGreaterThan(overlayZ);
+    // Select an option by real pointer click (fails if obscured behind overlay)
+    await selectMenu.locator('.modern-select-option').first().click();
+    await expect(selectMenu).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath('cosmos-creation-create-modal.png') });
+    await page.keyboard.press('Escape');
+    await expect(createOverlay).toHaveCount(0);
+
+    // Return to creation workspace and verify 390x844 AND 320x568 mobile overlay layout + interactive tree & TOC
+    await wbHost.locator('.creation-wb-back-btn').click();
+    await expect(wbHost.locator('.canvas-doc-content')).toContainText('中医学习', { timeout: 5000 });
+    for (const vp of [{ width: 390, height: 844 }, { width: 320, height: 568 }]) {
+      await page.setViewportSize(vp);
+      await expect.poll(async () => {
+        const box = await drawer.boundingBox();
+        return Boolean(box && box.x >= -1 && box.width <= vp.width + 1 && box.x + box.width <= vp.width + 1);
+      }, { timeout: 3000 }).toBe(true);
+      // Exercise doc tree drawer at this mobile width
+      await wbHost.locator('.canvas-doc-tree-toggle').click();
+      const mobileTree = wbHost.locator('.creation-wb-doc-tree');
+      await expect(mobileTree).toBeVisible();
+      const treeBox = await mobileTree.boundingBox();
+      expect(treeBox).not.toBeNull();
+      expect(treeBox.x).toBeGreaterThanOrEqual(-1);
+      expect(treeBox.x + treeBox.width).toBeLessThanOrEqual(vp.width + 1);
+      await wbHost.locator('.creation-wb-doc-tree-backdrop').click({
+        position: { x: Math.max(vp.width - 14, Math.ceil(treeBox.width) + 8), y: 80 },
+      });
+      await expect(mobileTree).toHaveCount(0);
+      // Exercise floating TOC popover at this mobile width
+      await wbHost.locator('.canvas-toolbar button[title*="目录"], .canvas-toolbar button[title*="Outline"]').click();
+      await expect(tocPopover).toBeVisible();
+      const tocBox = await tocPopover.boundingBox();
+      expect(tocBox).not.toBeNull();
+      expect(tocBox.x).toBeGreaterThanOrEqual(-1);
+      expect(tocBox.x + tocBox.width).toBeLessThanOrEqual(vp.width + 1);
+      await tocPopover.locator('.canvas-toc-close').click();
+      await expect(tocPopover).toHaveCount(0);
+      if (vp.width === 390) {
+        await page.screenshot({ path: info.outputPath('cosmos-workbench-mobile-390.png') });
+      }
+    }
+
+    // Verify in real Chromium that opening a 3rd tab at exact tight mobile widths keeps
+    // the entire Add button strictly inside .workbench-tab-rail (never clipped by header/tab gaps).
+    await page.setViewportSize({ width: 520, height: 700 });
+    await wbHost.locator('.workbench-add-btn').click();
+    await wbHost.locator('.workbench-add-menu [data-workbench-capability="browser"]').click();
+    await expect(wbHost.locator('.workbench-item-tab')).toHaveCount(3);
+    // Activate the long-label file tab BEFORE shrinking so overflow keeps it visible & lets it expand!
+    const longFileTab = wbHost.locator('.workbench-item-tab', { hasText: sampleJsName });
+    await longFileTab.locator('.workbench-item-select').click();
+    await expect(longFileTab).toHaveClass(/active/);
+    const { minFitWidth, naturalFitWidth, filesMinWidth } = await wbHost.evaluate((host, fileName) => {
+      const header = host.querySelector('.workbench-header');
+      const tabsEl = host.querySelector('.workbench-tabs');
+      const addWrap = host.querySelector('.workbench-add-wrap');
+      const closeBtn = host.querySelector('.workbench-panel-close');
+      const tabs = Array.from(host.querySelectorAll('.workbench-item-tab'));
+      const filesTab = tabs.find((t) => (t.textContent || '').includes(fileName));
+      const hs = getComputedStyle(header);
+      const ts = getComputedStyle(tabsEl);
+      const padX = (parseFloat(hs.paddingLeft) || 0) + (parseFloat(hs.paddingRight) || 0);
+      const headerGap = parseFloat(hs.columnGap || hs.gap || '0') || 0;
+      const tabGap = parseFloat(ts.columnGap || ts.gap || '0') || 0;
+      const minTabsTotal = tabs.reduce((sum, t) => sum + Math.ceil(parseFloat(getComputedStyle(t).minWidth) || t.getBoundingClientRect().width), 0);
+      const naturalTabsTotal = tabs.reduce((sum, t) => sum + Math.ceil(t.getBoundingClientRect().width), 0);
+      const addW = Math.ceil(addWrap.getBoundingClientRect().width);
+      const closeW = Math.ceil(closeBtn.getBoundingClientRect().width);
+      // Mobile (<=768px) hides maximize button; exact all-fit header width is:
+      // padX + (tabsTotal + tabs.length * tabGap + addW) + headerGap + closeW
+      const chrome = padX + tabs.length * tabGap + addW + headerGap + closeW;
+      return {
+        minFitWidth: Math.ceil(minTabsTotal + chrome),
+        naturalFitWidth: Math.ceil(naturalTabsTotal + chrome),
+        filesMinWidth: Math.ceil(parseFloat(getComputedStyle(filesTab).minWidth) || 76),
+      };
+    }, sampleJsName);
+    const assertAddButtonUnclipped = async () => {
+      const [railBox, addBox] = await Promise.all([
+        wbHost.locator('.workbench-tab-rail').boundingBox(),
+        wbHost.locator('.workbench-add-btn').boundingBox(),
+      ]);
+      expect(railBox).not.toBeNull();
+      expect(addBox).not.toBeNull();
+      expect(addBox.width).toBeGreaterThanOrEqual(27);
+      expect(addBox.x).toBeGreaterThanOrEqual(railBox.x - 0.5);
+      expect(addBox.x + addBox.width).toBeLessThanOrEqual(railBox.x + railBox.width + 0.5);
+    };
+    // 1px below exact non-shrinkable all-fit boundary AND 320px narrow mobile:
+    // overflow trigger MUST stay active, active long-label file tab MUST stay visible and expand
+    // strictly wider than its CSS min-width, AND Add button MUST remain unclipped.
+    for (const tightWidth of [...new Set([Math.max(320, minFitWidth - 1), 320])]) {
+      await page.setViewportSize({ width: tightWidth, height: 568 });
+      await expect(wbHost.locator('.workbench-open-items-btn')).toBeVisible({ timeout: 3000 });
+      await expect(longFileTab).toBeVisible();
+      const filesBox = await longFileTab.boundingBox();
+      expect(filesBox).not.toBeNull();
+      expect(filesBox.width).toBeGreaterThan(filesMinWidth + 8);
+      await assertAddButtonUnclipped();
+    }
+    // Now resize from overflow (where active Files tab expanded past min-width) to just above minFitWidth
+    // (still well below naturalFitWidth!) and verify overflow recovers immediately with all 3 tabs visible & Add unclipped.
+    expect(naturalFitWidth).toBeGreaterThan(minFitWidth + 16);
+    const recoverWidth = minFitWidth + 2;
+    expect(recoverWidth).toBeLessThan(naturalFitWidth);
+    await page.setViewportSize({ width: recoverWidth, height: 568 });
+    await expect(wbHost.locator('.workbench-open-items-btn')).toHaveCount(0, { timeout: 3000 });
+    await expect(wbHost.locator('.workbench-item-tab')).toHaveCount(3);
+    await assertAddButtonUnclipped();
 
     expect(errors).toEqual([]);
   });

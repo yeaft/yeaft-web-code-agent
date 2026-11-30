@@ -130,7 +130,8 @@ export function createFileEditor(store, {
       return;
     }
 
-    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    const inCosmos = Boolean(editorContainer.value?.closest?.('.cosmos-workbench-host'));
+    const isDark = inCosmos || document.documentElement.getAttribute('data-theme') === 'dark';
     const theme = isDark ? 'material-darker' : 'default';
     try {
       const cm = CodeMirror(editorContainer.value, {

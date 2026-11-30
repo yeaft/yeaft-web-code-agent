@@ -189,17 +189,3 @@ export function visibleQueryProgress(store, agentId, conversationId, execution) 
   return belongsTo(entry, agentId, conversationId, generationOf(store)) && sameExecution(entry.progress, execution)
     ? entry.progress : null;
 }
-
-/** Display-only response status; does not act as a runtime owner or Stop target. */
-export function visibleWaitingStages(store, { agentId, sessionId } = {}) {
-  const conversationId = store.yeaftConversationIdsByAgent?.[agentId];
-  if (!agentId || !sessionId || !conversationId || store.connectionState !== 'connected'
-      || !isAgentOnline(store, agentId) || isRetiredYeaftConversation(store, agentId, conversationId)) return [];
-  const generation = generationOf(store);
-  return Object.values(store.yeaftQueryProgressByTurn || {})
-    .filter(entry => belongsTo(entry, agentId, conversationId, generation))
-    .map(entry => entry.progress)
-    .filter(progress => progress.sessionId === sessionId && progress.waitingStage
-      && !isQueryExecutionSettled(store, agentId, conversationId, progress.turnId)
-      && hasLiveOwner(store, agentId, conversationId, progress));
-}
