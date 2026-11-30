@@ -1524,6 +1524,8 @@ test.describe('Yeaft Cosmos UI', () => {
     page.on('pageerror', (err) => errors.push(err.message));
 
     const recordedGraphUrls = [];
+    let aiBriefRequestCount = 0;
+    let articleRequestCount = 0;
     // Stub Cosmic Web endpoints deterministically with real domain + multi-term search filtering
     await page.route('**/api/cosmic-web/**', async (route) => {
       const url = route.request().url();
@@ -1577,7 +1579,11 @@ test.describe('Yeaft Cosmos UI', () => {
         return;
       }
       if (url.includes('/media-proxy')) {
-        // 1x1 transparent PNG so <img> loads cleanly with zero network errors
+        if (url.includes('broken-inline')) {
+          await route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not Found' });
+          return;
+        }
+        // 1x1 transparent PNG so valid <img> loads cleanly with zero network errors
         const png1x1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
         await route.fulfill({ status: 200, contentType: 'image/png', body: png1x1 });
         return;
@@ -1604,7 +1610,74 @@ test.describe('Yeaft Cosmos UI', () => {
         });
         return;
       }
+      if (url.includes('/clusters/cw-1/article')) {
+        articleRequestCount += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            itemId: 'it-1',
+            clusterId: 'cw-1',
+            title: 'Open-weights reasoning model ships with 2x throughput',
+            sourceUrl: 'https://hn.example/cw-1',
+            markdown: '# Open-weights reasoning model ships with 2x throughput\n\nEngineers published full benchmark telemetry showing a 2.1x decode throughput jump on long-context multi-turn coding workloads.\n\n## Architecture Notes\n\nThe release uses speculative verification with KV-cache quantization and ships under an Apache 2.0 license.',
+            blocks: [
+              { type: 'markdown', markdown: '# Open-weights reasoning model ships with 2x throughput\n\nEngineers published full benchmark telemetry showing a 2.1x decode throughput jump on long-context multi-turn coding workloads.' },
+              { type: 'image', url: 'https://cdn.example/hero-ev.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fhero-ev.png&exp=1111&sig=rot1', kind: 'image', caption: 'Throughput comparison across 128k context windows telemetry_id_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+              { type: 'markdown', markdown: '## Architecture Notes\n\nThe release uses speculative verification with KV-cache quantization and ships under an Apache 2.0 license.' },
+            ],
+            media: [{ url: 'https://cdn.example/hero-ev.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fhero-ev.png&exp=1111&sig=rot1', kind: 'image', caption: 'Throughput comparison across 128k context windows telemetry_id_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }],
+            fallbackMedia: [{ url: 'https://cdn.example/og-backup.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fog-backup.png&exp=1111&sig=og1', kind: 'image', caption: 'OG Backup' }],
+            quality: 'full',
+            truncated: false,
+          }),
+        });
+        return;
+      }
+      if (url.includes('/clusters/cw-2/article')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            itemId: 'it-2',
+            clusterId: 'cw-2',
+            title: 'Semiconductor capex outlook',
+            sourceUrl: 'https://fin.example/cw-2',
+            markdown: 'Foundries expanded leading-edge wafer allocation across Q4.',
+            blocks: [
+              { type: 'markdown', markdown: 'Foundries expanded leading-edge wafer allocation across Q4.' },
+              { type: 'image', url: 'https://cdn.example/broken-inline.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fbroken-inline.png&exp=1111&sig=brk1', kind: 'image', caption: 'Broken inline photo' },
+            ],
+            media: [{ url: 'https://cdn.example/broken-inline.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fbroken-inline.png&exp=1111&sig=brk1', kind: 'image' }],
+            fallbackMedia: [{ url: 'https://cdn.example/og-backup.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fog-backup.png&exp=1111&sig=og2', kind: 'image', caption: 'Fallback OG Banner' }],
+            quality: 'full',
+            truncated: false,
+          }),
+        });
+        return;
+      }
+      if (url.includes('/clusters/cw-2/community')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ media: [], communityComments: [] }) });
+        return;
+      }
+      if (/\/clusters\/cw-2(\?|$)/.test(url)) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            cluster: {
+              id: 'cw-2', domainId: 'finance', domainIds: ['finance'], headline: 'Semiconductor capex outlook',
+              summaryExcerpt: 'Foundries raise Q4 guidance.', sourceNames: ['Reuters'], sourceCount: 1,
+              publishedAt: now - 3600_000, unread: true, bookmarked: false, muted: false, heatScore: 84,
+              primaryUrl: 'https://fin.example/cw-2', media: [],
+              items: [{ id: 'it-2', title: 'Semiconductor capex outlook', sourceName: 'Reuters', url: 'https://fin.example/cw-2', publishedAt: now - 3600_000 }],
+            },
+          }),
+        });
+        return;
+      }
       if (url.includes('/clusters/cw-1/ai-brief')) {
+        aiBriefRequestCount += 1;
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -1803,8 +1876,8 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect(page.locator('.cw-search-context')).toHaveCount(0);
     await expect(page.locator('.cw-feed-card')).toHaveCount(2);
 
-    // 1e. Story detail: redesigned multi-line composer (zero inner focus rectangle, primary Ask AI orb, Shift+Enter auto-grow)
-    //     and canonical follow-up media deduplication (never repeats story cover image across rotating signatures)
+    // 1e. Story detail opens Original Article (text + proxied inline images) FIRST without auto-triggering AI;
+    //     clicking inline image opens lightbox; follow-up deduplicates inline article image; AI Brief loads strictly on demand
     await page.evaluate((agentId) => {
       const chat = window.Pinia.useChatStore();
       const ag = (chat.agents || []).find((a) => a.id === agentId);
@@ -1815,6 +1888,23 @@ test.describe('Yeaft Cosmos UI', () => {
     await page.locator('.cw-feed-card').first().click();
     const composerTextarea = page.locator('.cw-drawer-footer textarea.cw-composer-input');
     await expect(composerTextarea).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('.cw-drawer .cw-reader-tab-article')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('.cw-drawer .cw-article-flow .cw-article-prose')).toHaveCount(2, { timeout: 5000 });
+    await expect(page.locator('.cw-drawer .cw-article-flow .cw-article-prose').first()).toContainText('2.1x decode throughput jump');
+    await expect(page.locator('.cw-drawer .cw-article-figure')).toHaveCount(1);
+    await expect(page.locator('.cw-drawer .cw-article-img')).toHaveAttribute('src', /\/api\/cosmic-web\/media-proxy\?url=.*hero-ev\.png/);
+    await expect(page.locator('.cw-drawer .cw-article-figcaption')).toContainText('128k context windows');
+    await expect(page.locator('.cw-drawer .cw-perspective-bar')).toHaveCount(0);
+    expect(articleRequestCount).toBeGreaterThanOrEqual(1);
+    expect(aiBriefRequestCount).toBe(0);
+
+    // Clicking inline article figure opens full-screen lightbox; Escape dismisses only the lightbox
+    await page.locator('.cw-drawer .cw-article-figure-btn').click();
+    await expect(page.locator('.cw-lightbox')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.cw-lightbox')).toHaveCount(0);
+    await expect(page.locator('.cw-drawer .cw-article-flow')).toBeVisible();
+
     await expect(page.locator('.cw-drawer-footer .cw-composer-ask-btn.cw-send-orb')).toBeVisible();
     await expect(page.locator('.cw-drawer-footer .cw-composer-fly-btn.cw-composer-icon-btn')).toBeVisible();
     await expect(page.locator('.cw-drawer-footer .cw-agent-chevron')).toBeVisible();
@@ -1857,10 +1947,43 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect(followUpEntries).toHaveCount(2, { timeout: 5000 });
     await expect(followUpEntries.nth(1).locator('.cw-media-strip')).toHaveCount(0);
 
-    // PR #2044 Review R2 Major #2: Modal Escape closes ONLY modal Agent picker (keeping modal open) & restores trigger focus;
-    // inline Agent picker dismisses when Preferences modal opens
+    // APG manual-activation keyboard check in Inline Drawer:
+    // ArrowRight moves focus to AI tab WITHOUT firing /ai-brief; roving tabindex & tabpanel semantics stay intact
+    const inlineArtTab = page.locator('#cw-inline-tab-article');
+    const inlineAiTab = page.locator('#cw-inline-tab-ai');
+    await expect(inlineArtTab).toHaveAttribute('aria-controls', 'cw-inline-panel-article');
+    await expect(inlineArtTab).toHaveAttribute('tabindex', '0');
+    await expect(inlineAiTab).toHaveAttribute('tabindex', '-1');
+    await expect(page.locator('#cw-inline-panel-article')).toHaveAttribute('role', 'tabpanel');
+    await inlineArtTab.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(inlineAiTab).toBeFocused();
+    await expect(inlineArtTab).toHaveAttribute('aria-selected', 'true');
+    expect(aiBriefRequestCount).toBe(0);
+
+    // PR #2044 Review R2 Major #2 + On-Demand AI Brief tab + APG manual keyboard activation inside expanded Reader Modal:
+    // Modal opens preserving Original Article tab (still 0 AI brief calls); ArrowRight moves focus only; Enter activates AI on demand;
+    // and Escape closes ONLY modal Agent picker (keeping modal open) & restores trigger focus
     await page.locator('.cw-drawer-head .cw-drawer-header-right .cw-text-btn').first().click();
     await expect(page.locator('.cw-reader-modal')).toBeVisible({ timeout: 4000 });
+    await expect(page.locator('.cw-reader-modal .cw-article-flow .cw-article-figure')).toHaveCount(1);
+    expect(aiBriefRequestCount).toBe(0);
+    const modalArtTab = page.locator('#cw-modal-tab-article');
+    const modalAiTab = page.locator('#cw-modal-tab-ai');
+    await expect(modalArtTab).toHaveAttribute('aria-controls', 'cw-modal-panel-article');
+    await expect(modalArtTab).toHaveAttribute('tabindex', '0');
+    await expect(modalAiTab).toHaveAttribute('tabindex', '-1');
+    await modalArtTab.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(modalAiTab).toBeFocused();
+    expect(aiBriefRequestCount).toBe(0);
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.cw-reader-modal .cw-pull-quote')).toContainText('2x throughput', { timeout: 5000 });
+    await expect(page.locator('.cw-reader-modal .cw-perspective-bar')).toBeVisible();
+    await expect(page.locator('#cw-modal-panel-ai')).toHaveAttribute('role', 'tabpanel');
+    expect(aiBriefRequestCount).toBe(1);
+    await page.locator('.cw-reader-modal .cw-reader-tab-article').click();
+    await expect(page.locator('.cw-reader-modal .cw-article-flow .cw-article-figure')).toHaveCount(1);
     const modalAgentTrigger = page.locator('.cw-reader-modal .cw-agent-trigger');
     await modalAgentTrigger.click();
     const modalAgentPopover = page.locator('.cw-agent-popover.is-modal-popover');
@@ -1898,6 +2021,11 @@ test.describe('Yeaft Cosmos UI', () => {
     }, mockAgent.agentId);
     for (const shortVp of [{ width: 320, height: 460 }, { width: 320, height: 260 }]) {
       await page.setViewportSize(shortVp);
+      if (shortVp.height === 460) {
+        // F10: Long unbroken figcaption token wraps cleanly at 320px width with zero horizontal overflow
+        const captionOverflow = await page.locator('.cw-drawer .cw-article-figcaption').evaluate((el) => el.scrollWidth - el.clientWidth);
+        expect(captionOverflow).toBeLessThanOrEqual(1);
+      }
       if (shortVp.height === 260) {
         // R3 Major #1: Combine 320x260 short viewport + 5-line draft + active graphError strip simultaneously!
         await page.evaluate(() => {
@@ -1945,7 +2073,14 @@ test.describe('Yeaft Cosmos UI', () => {
     }, mockAgent.agentId);
     await page.setViewportSize({ width: 1440, height: 900 });
 
-    // Return to feed list for subsequent layout checks
+    // Return to feed list, verify broken inline image (404) hides & recovers cleanly to signed fallback OG gallery, then return to feed
+    await page.locator('.cw-drawer-head > .cw-text-btn').first().click();
+    await expect(page.locator('.cw-feed-card')).toHaveCount(2);
+    await page.locator('.cw-feed-card').nth(1).click();
+    await expect(page.locator('.cw-drawer .cw-article-prose').first()).toContainText('Foundries expanded', { timeout: 5000 });
+    await expect(page.locator('.cw-drawer .cw-article-figure')).toHaveCount(0, { timeout: 5000 });
+    await expect(page.locator('.cw-drawer .cw-article-flow .cw-media-tile')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('.cw-drawer .cw-article-flow .cw-media-img')).toHaveAttribute('src', /og-backup\.png/);
     await page.locator('.cw-drawer-head > .cw-text-btn').first().click();
     await expect(page.locator('.cw-feed-card')).toHaveCount(2);
 
