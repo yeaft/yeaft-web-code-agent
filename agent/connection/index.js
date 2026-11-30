@@ -13,6 +13,7 @@ export function resetConnectionTransport() {
   ctx.sessionKey = null;
   ctx.serverEncryptionRequired = true;
   ctx.serverCapabilities = new Set();
+  ctx.assetUploadMaxFrameBytes = null;
   ctx.pendingAuthTempId = null;
 }
 

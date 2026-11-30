@@ -8,7 +8,7 @@ import { CONFIG } from './config.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = join(__dirname, '../data/yeaft-assets');
-const MAX_ASSET_BYTES = 20 * 1024 * 1024;
+export const MAX_ASSET_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MAX_SCOPE_BYTES = 512 * 1024 * 1024;
 const DEFAULT_MAX_OWNER_BYTES = 2 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_GLOBAL_BYTES = 20 * 1024 * 1024 * 1024;

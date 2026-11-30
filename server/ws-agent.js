@@ -11,7 +11,8 @@ import {
 } from './ws-utils.js';
 import { sendCliConversationStartRejection } from './handlers/cli-conversation-start.js';
 import { handleAgentConversation } from './handlers/agent-conversation.js';
-import { handleAgentOutput } from './handlers/agent-output.js';
+import { handleAgentOutput, handleAgentAssetChunk } from './handlers/agent-output.js';
+import { assetUploads, ASSET_CHUNK_FRAME_BYTES } from './asset-upload.js';
 import { handleAgentSessionTurnDelete } from './handlers/session-turn-delete.js';
 import { handleAgentSessionDiscovery } from './handlers/session-discovery.js';
 import { handleAgentCreation } from './handlers/agent-creation.js';
@@ -123,7 +124,7 @@ function persistAgentHeartbeat(agentId, agent, now = Date.now()) {
   }
 }
 
-export function handleAgentConnection(ws, url) {
+export function handleAgentConnection(ws, url, { maxPayload } = {}) {
   const clientAgentId = url.searchParams.get('id') || randomUUID();
   const agentName = url.searchParams.get('name') || `Agent-${clientAgentId.slice(0, 8)}`;
   const instanceId = url.searchParams.get('instanceId') || clientAgentId;
@@ -235,6 +236,7 @@ export function handleAgentConnection(ws, url) {
             agentVersion,
             registeredInstanceId,
             agentPlatform,
+            maxPayload,
           );
           pruneAgentConnectionGenerations();
         }
@@ -259,7 +261,7 @@ export function handleAgentConnection(ws, url) {
       persistAgentHeartbeat(resolvedAgentId, agent, now);
       const msg = await parseMessage(data, agent.sessionKey);
       if (msg) {
-        console.log(`[Agent] Received message from ${resolvedAgentId}: ${msg.type}`);
+        if (msg.type !== 'yeaft_asset_chunk') console.log(`[Agent] Received message from ${resolvedAgentId}: ${msg.type}`);
         if (msg.perfTraceId) {
           recordPerfTraceEvent({
             traceId: msg.perfTraceId,
@@ -275,7 +277,9 @@ export function handleAgentConnection(ws, url) {
             bytes: data.length || 0,
           });
         }
-        handleAgentMessage(resolvedAgentId, msg, ws);
+        void handleAgentMessage(resolvedAgentId, msg, ws, data.length).catch(error => {
+          console.error(`[Agent] Failed to handle ${msg.type}:`, error?.message || error);
+        });
       } else {
         console.error(`[Agent] Failed to parse message from ${resolvedAgentId}`);
       }
@@ -283,6 +287,7 @@ export function handleAgentConnection(ws, url) {
   });
 
   ws.on('close', () => {
+    assetUploads.clear(ws);
     const pending = pendingAgentConnections.get(tempId);
     if (pending) {
       clearTimeout(pending.timeout);
@@ -354,7 +359,7 @@ function handleAgentDisconnect(agentId, agentName, ws) {
   broadcastAgentList();
 }
 
-function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, capabilities = [], capabilityMetadataProvided = false, ownerId = null, ownerUsername = null, agentVersion = null, instanceId = null, agentPlatform = null) {
+function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, capabilities = [], capabilityMetadataProvided = false, ownerId = null, ownerUsername = null, agentVersion = null, instanceId = null, agentPlatform = null, maxPayload) {
   // 如果是重连，保留 conversations；否则（server 重启）创建空 Map
   const existingAgent = agents.get(agentId);
   const conversations = existingAgent?.conversations || new Map();
@@ -467,7 +472,9 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
     // unknown field. New agents flip `serverEncryptionRequired = false`
     // and stop calling encrypt() on the send path.
     acceptPlaintext: true,
-    serverCapabilities: ['workbench_file_content_chunks', 'yeaft_session_config_delta', 'yeaft_session_delete_turn', 'session_turn_retry', 'session_history_chunk_errors', 'session_send_error_relay', 'session_discovery', 'session_share_recall', 'session_shared_knowledge'],
+    serverCapabilities: ['workbench_file_content_chunks', 'yeaft_session_config_delta', 'yeaft_session_delete_turn', 'session_turn_retry', 'session_history_chunk_errors', 'session_send_error_relay', 'session_discovery', 'session_share_recall', 'session_shared_knowledge',
+      ...(!encryptOutbound && maxPayload >= ASSET_CHUNK_FRAME_BYTES ? ['yeaft_asset_chunks'] : [])],
+    ...(Number.isSafeInteger(maxPayload) && maxPayload > 0 ? { assetUploadMaxFrameBytes: maxPayload } : {}),
     ...(upgradeAvailable && { upgradeAvailable })
   }));
 
@@ -475,9 +482,14 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
   broadcastAgentList();
 }
 
-async function handleAgentMessage(agentId, msg, ws) {
+async function handleAgentMessage(agentId, msg, ws, frameBytes) {
   const agent = agents.get(agentId);
   if (!agent || agent.ws !== ws) return;
+  // Assemble in socket order before any asynchronous dispatch.
+  if (msg.type === 'yeaft_asset_chunk') {
+    if (frameBytes <= ASSET_CHUNK_FRAME_BYTES) await handleAgentAssetChunk(agentId, agent, msg);
+    return;
+  }
   // Consume the terminal handoff ACK on this socket before any other asynchronous dispatch.
   if (msg.type === 'upgrade_agent_ack') { await handleAgentSync(agentId, agent, msg); return; }
   if (handleSessionAttachmentChunk(agentId, agent, msg)) return;

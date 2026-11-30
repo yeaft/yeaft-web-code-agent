@@ -87,6 +87,8 @@ export async function applyLlmConfigUpdate(msg, dependencies = {}) {
 
 export function applyRegisteredTransport(msg) {
   ctx.serverCapabilities = new Set(Array.isArray(msg.serverCapabilities) ? msg.serverCapabilities : []);
+  ctx.assetUploadMaxFrameBytes = Number.isSafeInteger(msg.assetUploadMaxFrameBytes) && msg.assetUploadMaxFrameBytes > 0
+    ? msg.assetUploadMaxFrameBytes : null;
   if (msg.sessionKey) {
     ctx.sessionKey = decodeKey(msg.sessionKey);
     console.log('Encryption enabled');
@@ -172,7 +174,8 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
 
       // ★ Flush 断连期间缓冲的消息
       await flushMessageBuffer();
-      await ctx.assetOutbox?.drain();
+      // A recovered image backlog must not delay Agent registration.
+      ctx.assetOutbox?.drain().catch(err => console.warn('[AssetOutbox] drain failed:', err?.message || err));
 
       // ★ Phase 1: 通知 server 同步完成
       sendToServer({ type: 'agent_sync_complete', dreamEnabled: false });

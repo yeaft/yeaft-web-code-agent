@@ -87,6 +87,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/server/work-center-workbench-route.test.js",
   "test/server/workbench-preview.test.js",
   "test/server/yeaft-asset-store.test.js",
+  "test/agent/yeaft/asset-upload.test.js",
   "test/server/yeaft-history-search-relay.test.js",
   "test/server/yeaft-session-online-filter.test.js",
   "test/test-suite-gate.test.js",
@@ -115,6 +116,7 @@ export const CORE_TEST_FILES = Object.freeze([
 export const E2E_TEST_FILES = Object.freeze([
   "e2e/tests/auth/login.spec.js",
   "e2e/tests/chat/history-preservation.spec.js",
+  "e2e/tests/chat/tool-images.spec.js",
   "e2e/tests/chat/messaging.spec.js",
   "e2e/tests/resilience/server-restart.spec.js",
   "e2e/tests/ui/composer.spec.js",

@@ -642,9 +642,11 @@ export function handleMessage(store, msg) {
       break;
 
     case 'yeaft_asset_ready': {
-      const conversationId = msg.conversationId
-        || store.yeaftConversationIdsByAgent?.[msg.agentId]
-        || store.yeaftConversationId;
+      // A durable upload may still carry the conversation ID from before an
+      // Agent restart. The authenticated Agent, not that ID, owns the Session.
+      const conversationId = msg.agentId
+        ? store.yeaftConversationIdsByAgent?.[msg.agentId] || msg.conversationId
+        : msg.conversationId || store.yeaftConversationId;
       if (!conversationId || !msg.image) break;
       if (!store.messagesMap[conversationId]) store.messagesMap[conversationId] = [];
       const duplicate = store.messagesMap[conversationId].some(row =>
