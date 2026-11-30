@@ -195,7 +195,7 @@ export default {
           :key="card.key"
           :card="card"
         />
-        <SessionResponseStatus v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" :items="responseStatus.transcript" />
+        <SessionResponseStatus v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" ref="transcriptStatusRef" :items="responseStatus.transcript" />
         <div
           v-if="retryableFailedTurns.length"
           class="yeaft-failed-turn-status-bar"
@@ -310,6 +310,7 @@ export default {
     const t = Vue.inject('t', null);
     const containerRef = Vue.ref(null);
     const virtualTranscriptRef = Vue.ref(null);
+    const transcriptStatusRef = Vue.ref(null);
     const assistantTurnActionStates = Vue.reactive({});
     const toolExpandStates = Vue.reactive({});
     const messageTurnCollapseStates = Vue.reactive({});
@@ -1727,9 +1728,15 @@ export default {
         // Latest should include any status below the lanes, but it must not
         // resume automatic scrolling of the outer transcript in split mode.
         const scroller = containerRef.value;
-        const showTail = !!scroller && responseStatus.value.transcript.length > 0;
-        concurrentTurnsRef.value?.revealLatest?.({ revealTrack: !showTail });
-        if (showTail) scroller.scrollTop = scroller.scrollHeight;
+        const status = responseStatus.value.transcript.length && transcriptStatusRef.value?.$el;
+        concurrentTurnsRef.value?.revealLatest?.({ revealTrack: !scroller || !status });
+        if (scroller && status) {
+          const rect = status.getBoundingClientRect();
+          const viewportTop = scroller.getBoundingClientRect().top + scroller.clientTop;
+          // Align the status itself: retry controls below it can fill a screen.
+          const offset = Math.max(0, (scroller.clientHeight - rect.height) / 2);
+          scroller.scrollTop += rect.top - viewportTop - offset;
+        }
       });
     };
 
@@ -2008,6 +2015,7 @@ export default {
       containerRef,
       welcomeLogoUrl: WELCOME_LOGO_URL,
       virtualTranscriptRef,
+      transcriptStatusRef,
       flashMsgId,
       jumpToOrigin,
       hasStreamingMessage,

@@ -84,7 +84,11 @@ test('a timed-out parallel turn keeps a named status at the conversation tail af
   wire.finish(c, 'errored', { deferSnapshot: true });
   const error = { ...c.executions[0], state: 'error', since: Date.now(), settledTurnId: c.executions[0].turnId,
     errorDetail: { code: 'provider_watchdog_timeout' } };
-  wire.event({ type: 'session_turns', sessionId: SESSION, turns: wire.turns });
+  const retryableTurns = Array.from({ length: 14 }, (_, i) => ({
+    turnId: `older-timeout-${i}`, retryToken: `token-${i}`, vpId: error.vpId,
+    message: `Earlier request ${i + 1} also timed out and can be retried.`,
+  }));
+  wire.event({ type: 'session_turns', sessionId: SESSION, turns: wire.turns, retryableTurns });
   wire.event({ type: 'vp_status_snapshot', sessionId: SESSION, statuses: [{
     sessionId: SESSION, vpId: error.vpId, state: 'streaming', runningThreadCount: 2,
     threads: [a.executions[0], b.executions[0], error],
@@ -99,6 +103,9 @@ test('a timed-out parallel turn keeps a named status at the conversation tail af
   await expect(messages.locator('.session-response-status-line.is-failure')).toHaveCount(1);
 
   const scroller = page.locator('.yeaft-page .virtual-transcript-scroller');
+  const retryBar = messages.locator('.yeaft-failed-turn-status-bar');
+  await expect(retryBar.locator('.yeaft-failed-turn-banner')).toHaveCount(retryableTurns.length);
+  expect((await retryBar.boundingBox()).height).toBeGreaterThan(await scroller.evaluate(el => el.clientHeight));
   await scroller.press('Home');
   await expect(failure).not.toBeInViewport();
   await scroller.locator('.scroll-to-latest').click();
