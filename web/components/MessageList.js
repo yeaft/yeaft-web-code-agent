@@ -1720,8 +1720,16 @@ export default {
         pauseAutoFollow({ forSplit: true });
       } else resumeAutoFollow();
       Vue.nextTick(() => {
-        if (splitActive.value) concurrentTurnsRef.value?.revealLatest?.();
-        else scrollToBottom();
+        if (!splitActive.value) {
+          scrollToBottom();
+          return;
+        }
+        // Latest should include any status below the lanes, but it must not
+        // resume automatic scrolling of the outer transcript in split mode.
+        const scroller = containerRef.value;
+        const showTail = !!scroller && responseStatus.value.transcript.length > 0;
+        concurrentTurnsRef.value?.revealLatest?.({ revealTrack: !showTail });
+        if (showTail) scroller.scrollTop = scroller.scrollHeight;
       });
     };
 

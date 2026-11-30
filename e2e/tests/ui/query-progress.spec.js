@@ -79,7 +79,7 @@ test('a timed-out parallel turn keeps a named status at the conversation tail af
   const a = await wire.send('First running request');
   const b = await wire.send('Second running request');
   const c = await wire.send('Request that timed out');
-  wire.delta(c, 'Partial output before timeout');
+  wire.delta(c, Array.from({ length: 60 }, (_, i) => `Progress update ${i + 1} before timeout.`).join('\n\n'));
   await expect(pane(page, c)).toBeAttached();
   wire.finish(c, 'errored', { deferSnapshot: true });
   const error = { ...c.executions[0], state: 'error', since: Date.now(), settledTurnId: c.executions[0].turnId,
@@ -97,6 +97,12 @@ test('a timed-out parallel turn keeps a named status at the conversation tail af
   await expect(failure).toContainText('The provider response timed out');
   await expect(failure.locator('q')).toHaveText('Request that timed out');
   await expect(messages.locator('.session-response-status-line.is-failure')).toHaveCount(1);
+
+  const scroller = page.locator('.yeaft-page .virtual-transcript-scroller');
+  await scroller.press('Home');
+  await expect(failure).not.toBeInViewport();
+  await scroller.locator('.scroll-to-latest').click();
+  await expect(failure).toBeInViewport({ ratio: 0.99 });
 });
 
 test('native Session progress is ephemeral, scoped and readable in light/dark at 320px', async ({ chatPage: page, mockAgent }, info) => {
