@@ -437,4 +437,397 @@ describe('Creation AI assistant', () => {
       preset: 'polish',
     })).toThrow(errorCode('INVALID_REQUEST'));
   });
+
+  it('startReadingQa defaults to fastModel and streams single-turn answer without unnecessary tool calls', async () => {
+    const events = [];
+    const stream = vi.fn().mockImplementation(async function* (params) {
+      expect(params.model).toBe('fast-model');
+      yield { type: 'text_delta', text: '通俗来说，' };
+      yield { type: 'text_delta', text: '这就是核心概念。' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+    });
+    assistant = createCreationAiAssistant({
+      emitEvent: e => events.push(e),
+      adapterFactory: async () => ({ adapter: { stream }, model: 'primary-model', fastModel: 'fast-model' }),
+      qaToolsFactory: async () => ({ defs: [], hasWebTools: false, hasLocalTools: false }),
+    });
+    const { jobId } = assistant.startReadingQa({
+      scope: 'selection',
+      category: 'study',
+      selectedText: '辨证论治',
+      preset: 'explain',
+      locale: 'zh-CN',
+    });
+    const result = await assistant.waitForJob(jobId);
+    expect(result).toMatchObject({ status: 'completed', answer: '通俗来说，这就是核心概念。', toolsUsed: [] });
+    expect(stream).toHaveBeenCalledTimes(1);
+    expect(events.filter(e => e.type === 'reading_qa_delta').map(e => e.delta)).toEqual(['通俗来说，', '这就是核心概念。']);
+    expect(events.find(e => e.type === 'reading_qa_complete')).toMatchObject({ status: 'completed', answer: '通俗来说，这就是核心概念。' });
+  });
+
+  it('startReadingQa supports bounded web + local tool calls and caps rounds at 2 before forcing final answer', async () => {
+    const events = [];
+    const webExec = vi.fn().mockResolvedValue(JSON.stringify({ results: [{ title: 'TCM Ref', snippet: '权威解释' }] }));
+    const localExec = vi.fn().mockResolvedValue('1: 本地笔记内容');
+    let callIdx = 0;
+    const stream = vi.fn().mockImplementation(async function* (params) {
+      callIdx++;
+      if (callIdx === 1) {
+        expect(params.tools.map(t => t.name)).toEqual(['WebSearch', 'FileRead']);
+        yield { type: 'tool_call', id: 'tc1', name: 'WebSearch', input: { query: '辨证论治' } };
+        yield { type: 'tool_call', id: 'tc2', name: 'FileRead', input: { file_path: 'sources/notes.md' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else if (callIdx === 2) {
+        expect(params.tools.length).toBe(2);
+        yield { type: 'tool_call', id: 'tc3', name: 'WebSearch', input: { query: '更多细节' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else {
+        // Round 2 exhausted: signed tool prefix stays intact, final-answer reminder is appended
+        expect(params.tools.length).toBe(2);
+        expect(params.messages.at(-1)).toMatchObject({ role: 'user', content: expect.stringContaining('Tool budget reached') });
+        yield { type: 'text_delta', text: '结合联网与本地资料的最终解答。' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      }
+    });
+    assistant = createCreationAiAssistant({
+      emitEvent: e => events.push(e),
+      adapterFactory: async () => ({ adapter: { stream }, model: 'primary', fastModel: 'fast' }),
+      qaToolsFactory: async () => ({
+        hasWebTools: true,
+        hasLocalTools: true,
+        defs: [
+          { name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: webExec },
+          { name: 'FileRead', description: 'read', parameters: { type: 'object' }, execute: localExec },
+        ],
+      }),
+    });
+    const { jobId } = assistant.startReadingQa({
+      scope: 'document',
+      category: 'study',
+      fullContent: '# 中医基础\n辨证论治是核心。',
+      preset: 'study_deep_research',
+      locale: 'zh-CN',
+    });
+    const result = await assistant.waitForJob(jobId);
+    expect(result.status).toBe('completed');
+    expect(result.answer).toBe('结合联网与本地资料的最终解答。');
+    expect(stream).toHaveBeenCalledTimes(3);
+    expect(webExec).toHaveBeenCalledTimes(2);
+    expect(localExec).toHaveBeenCalledTimes(1);
+    expect(events.filter(e => e.type === 'reading_qa_tool').map(e => e.toolName)).toEqual(['WebSearch', 'FileRead', 'WebSearch']);
+  });
+
+  it('startReadingQa validates preset/question/history inputs', () => {
+    create({ call: vi.fn() });
+    expect(() => assistant.startReadingQa({ scope: 'selection', selectedText: 'text' }))
+      .toThrow(errorCode('INVALID_REQUEST'));
+    expect(() => assistant.startReadingQa({ scope: 'selection', selectedText: 'text', preset: 'unknown_preset' }))
+      .toThrow(errorCode('INVALID_REQUEST'));
+    expect(() => assistant.startReadingQa({
+      scope: 'selection', selectedText: 'text', question: 'why?',
+      history: [{ role: 'system', content: 'bad' }],
+    })).toThrow(errorCode('INVALID_REQUEST'));
+  });
+
+  it('qa-tools enforces public-egress URL/IP rules and pinned no-follow workspace sandboxing', async () => {
+    const fs = await import('node:fs');
+    const {
+      isPublicIp, validatePublicHttpsUrl, redactUrlForSummary,
+      buildDefaultReadingQaTools, sanitizeQaToolInput,
+    } = await import('../../../../agent/yeaft/creations/qa-tools.js');
+
+    // SSRF & credential rejection
+    for (const badIp of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '::1', 'fc00::1', 'fe80::1', '::ffff:127.0.0.1']) {
+      expect(isPublicIp(badIp), badIp).toBe(false);
+    }
+    expect(isPublicIp('93.184.216.34')).toBe(true);
+    expect(() => validatePublicHttpsUrl('http://example.com')).toThrow();
+    expect(() => validatePublicHttpsUrl('https://user:pass@example.com/path')).toThrow();
+    expect(() => validatePublicHttpsUrl('https://127.0.0.1/admin')).toThrow();
+    expect(() => validatePublicHttpsUrl('https://169.254.169.254/latest/meta-data')).toThrow();
+    expect(redactUrlForSummary('https://example.com/docs/a?token=secret#frag')).toBe('https://example.com/docs/a');
+
+    // Workspace sandboxing (symlinks, traversal, boundRootIdentity)
+    const testDir = fs.mkdtempSync(join(tmpdir(), 'qa-tools-'));
+    try {
+      const wsDir = join(testDir, 'qa-ws');
+      const outsideDir = join(testDir, 'outside');
+      mkdirSync(join(wsDir, 'sources'), { recursive: true });
+      mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(join(wsDir, 'sources', 'note.md'), '辨证论治是中医核心。\n第二行内容。');
+      fs.writeFileSync(join(outsideDir, 'secret.txt'), 'TOP_SECRET');
+      fs.symlinkSync(join(outsideDir, 'secret.txt'), join(wsDir, 'sources', 'escape.txt'));
+
+      const realWs = fs.realpathSync(wsDir);
+      const wsStat = fs.statSync(realWs, { bigint: true });
+      const bundle = await buildDefaultReadingQaTools({
+        workspaceBinding: { rootDir: realWs, boundRootIdentity: { dev: String(wsStat.dev), ino: String(wsStat.ino) } },
+        config: { search: { disableWebResearch: true } },
+      });
+      expect(bundle.hasWebTools).toBe(false);
+      expect(bundle.hasLocalTools).toBe(true);
+
+      const byName = new Map(bundle.defs.map(d => [d.name, d]));
+      const listOut = JSON.parse(await byName.get('ListDir').execute({ path: 'sources' }));
+      expect(listOut.entries).toEqual([{ path: 'sources/note.md', type: 'file' }]); // symlink omitted
+
+      const readOut = JSON.parse(await byName.get('FileRead').execute({ file_path: 'sources/note.md', offset: 0, limit: 10 }));
+      expect(readOut.content).toContain('辨证论治是中医核心');
+
+      await expect(byName.get('FileRead').execute({ file_path: 'sources/escape.txt', offset: 0, limit: 10 })).rejects.toThrow();
+      expect(() => sanitizeQaToolInput('FileRead', { file_path: '../outside/secret.txt' })).toThrow();
+
+      const grepOut = JSON.parse(await byName.get('Grep').execute({ pattern: '辨证论治', path: '.', case_insensitive: true }));
+      expect(grepOut.matches).toHaveLength(1);
+      expect(grepOut.matches[0].path).toBe('sources/note.md');
+
+      // Mismatched boundRootIdentity disables local tools
+      const badBundle = await buildDefaultReadingQaTools({
+        workspaceBinding: { rootDir: realWs, boundRootIdentity: { dev: '0', ino: '0' } },
+        config: { search: { disableWebResearch: true } },
+      });
+      expect(badBundle.hasLocalTools).toBe(false);
+    } finally {
+      fs.rmSync(testDir, { recursive: true, force: true });
+    }
+  });
+
+  it('startReadingQa passes real requestIdentity, preserves raw args for signed replay while executing sanitized args, and respects contentLineOffset', async () => {
+    const receivedParams = [];
+    const execCalls = [];
+    let turn = 0;
+    const stream = vi.fn().mockImplementation(async function* (params) {
+      receivedParams.push(params);
+      turn++;
+      if (turn === 1) {
+        yield { type: 'provider_state', providerState: { version: 1, protocol: 'gemini', items: [{ part: { thoughtSignature: 'sig' } }] } };
+        yield { type: 'tool_call', id: 'tc1', name: 'WebSearch', input: { query: 'test', extra: 'drop-me' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else {
+        yield { type: 'text_delta', text: 'Done.' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      }
+    });
+    assistant = createCreationAiAssistant({
+      yeaftDir: '/tmp/yeaft-test',
+      adapterFactory: async () => ({ adapter: { stream }, model: 'm', fastModel: 'fast' }),
+      qaToolsFactory: async () => ({
+        hasWebTools: true,
+        hasLocalTools: false,
+        defs: [{ name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: async (input) => { execCalls.push(input); return '{"results":[]}'; } }],
+      }),
+    });
+    const cropped = 'early repeated target\nlate context before\ntarget\nlate context after';
+    const { jobId } = assistant.startReadingQa({
+      scope: 'selection',
+      selectedText: 'target',
+      fullContent: cropped,
+      contentLineOffset: 100,
+      lineStart: 102, // line 3 in cropped (102 - 100 + 1 = 3)
+      question: 'what?',
+    }, { ownerId: 'user-1' });
+    const res = await assistant.waitForJob(jobId);
+    expect(res).toMatchObject({ status: 'completed', answer: 'Done.' });
+    expect(receivedParams[0].requestIdentity).toEqual({
+      instanceScope: '/tmp/yeaft-test',
+      ownerScope: 'user-1',
+      sessionId: `qa:${jobId}`,
+      vpId: 'reading-qa',
+      threadId: 'main',
+    });
+    // Cropped context uses relative line 3 ("late context before" / "late context after"), not line 1 ("early repeated")
+    const userPayload = JSON.parse(receivedParams[0].messages[0].content);
+    expect(userPayload.beforeContext).toContain('late context before');
+    expect(userPayload.afterContext).toContain('late context after');
+    // Executed with sanitized input (extra stripped, default limit added), replayed with exact raw input
+    expect(execCalls[0]).toEqual({ query: 'test', limit: 4 });
+    const replayedAssistant = receivedParams[1].messages.find(m => m.role === 'assistant');
+    expect(replayedAssistant.providerState).toMatchObject({ protocol: 'gemini' });
+    expect(replayedAssistant.toolCalls[0].input).toEqual({ query: 'test', extra: 'drop-me' });
+  });
+
+  it('startReadingQa fails closed on tool-only final turn even after earlier narration and preserves oversized tool batch on replay', async () => {
+    const receivedParams = [];
+    let callIdx = 0;
+    const stream = vi.fn().mockImplementation(async function* (params) {
+      receivedParams.push({ ...params, messages: [...params.messages] });
+      callIdx++;
+      if (callIdx === 1) {
+        // 5 tool calls (>4 cap): all 5 must be preserved in replay, only first 4 executed
+        yield { type: 'text_delta', text: 'Let me check...' };
+        for (let i = 1; i <= 5; i++) {
+          yield { type: 'tool_call', id: `tc_${i}`, name: 'WebSearch', input: { query: `q${i}` } };
+        }
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else if (callIdx === 2) {
+        yield { type: 'tool_call', id: 'tc_r2', name: 'WebSearch', input: { query: 'q_r2' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else {
+        // Final round emits narration + a tool call -> must still fail closed!
+        yield { type: 'text_delta', text: 'Let me search one more time...' };
+        yield { type: 'tool_call', id: 'tc_r3', name: 'WebSearch', input: { query: 'q_r3' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      }
+    });
+    const exec = vi.fn().mockResolvedValue('{"results":[]}');
+    assistant = createCreationAiAssistant({
+      adapterFactory: async () => ({ adapter: { stream }, model: 'm', fastModel: 'fast' }),
+      qaToolsFactory: async () => ({
+        hasWebTools: true,
+        hasLocalTools: false,
+        defs: [{ name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: exec }],
+      }),
+    });
+    const { jobId } = assistant.startReadingQa({ scope: 'selection', selectedText: 'x', question: 'y' });
+    const res = await assistant.waitForJob(jobId);
+    expect(res.status).toBe('failed');
+    expect(exec).toHaveBeenCalledTimes(5); // 4 from round 1 + 1 from round 2
+    // All 5 calls preserved in round 2 replay with 5 paired tool_results
+    const r2Assistant = receivedParams[1].messages.find(m => m.role === 'assistant');
+    const r2Tools = receivedParams[1].messages.filter(m => m.role === 'tool');
+    expect(r2Assistant.toolCalls).toHaveLength(5);
+    expect(r2Tools).toHaveLength(5);
+    expect(r2Tools[4].isError).toBe(true);
+  });
+
+  it('startReadingQa rejects empty end_turn after earlier narration and preserves providerState on non-streaming call fallback', async () => {
+    // 1. Empty end_turn after earlier narration must fail
+    let round = 0;
+    const stream = vi.fn().mockImplementation(async function* () {
+      round++;
+      if (round === 1) {
+        yield { type: 'text_delta', text: 'Checking...' };
+        yield { type: 'tool_call', id: 'tc1', name: 'WebSearch', input: { query: 'q' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else {
+        yield { type: 'text_delta', text: '   ' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      }
+    });
+    assistant = createCreationAiAssistant({
+      adapterFactory: async () => ({ adapter: { stream }, model: 'm', fastModel: 'fast' }),
+      qaToolsFactory: async () => ({
+        hasWebTools: true, hasLocalTools: false,
+        defs: [{ name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: async () => '{}' }],
+      }),
+    });
+    const { jobId: j1 } = assistant.startReadingQa({ scope: 'selection', selectedText: 'x', question: 'y' });
+    expect((await assistant.waitForJob(j1)).status).toBe('failed');
+
+    // 2. Non-streaming call() fallback preserves providerState across tool replay
+    const callParams = [];
+    let callTurn = 0;
+    const call = vi.fn().mockImplementation(async (params) => {
+      callParams.push({ ...params, messages: [...params.messages] });
+      callTurn++;
+      if (callTurn === 1) {
+        return {
+          text: '',
+          stopReason: 'tool_use',
+          providerState: { version: 1, protocol: 'gemini', items: [{ part: { thoughtSignature: 'sig-call' } }] },
+          toolCalls: [{ id: 'c1', name: 'WebSearch', input: { query: 'hello' } }],
+        };
+      }
+      return { text: 'Final call answer.', stopReason: 'end_turn' };
+    });
+    assistant = createCreationAiAssistant({
+      adapterFactory: async () => ({ adapter: { call }, model: 'm', fastModel: 'fast' }),
+      qaToolsFactory: async () => ({
+        hasWebTools: true, hasLocalTools: false,
+        defs: [{ name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: async () => '{}' }],
+      }),
+    });
+    const { jobId: j2 } = assistant.startReadingQa({ scope: 'selection', selectedText: 'x', question: 'y' });
+    expect(await assistant.waitForJob(j2)).toMatchObject({ status: 'completed', answer: 'Final call answer.' });
+    const replayed = callParams[1].messages.find(m => m.role === 'assistant');
+    expect(replayed.providerState).toMatchObject({ protocol: 'gemini' });
+  });
+
+  it('startReadingQa holds the job-owned rootFd open across deferred setup and successive real local tool calls, and closes it on completion and cancellation', async () => {
+    const fs = await import('node:fs');
+    const { buildDefaultReadingQaTools } = await import('../../../../agent/yeaft/creations/qa-tools.js');
+    if (process.platform !== 'linux' || !fs.existsSync('/proc/self/fd')) return;
+
+    const testDir = fs.mkdtempSync(join(tmpdir(), 'qa-rootfd-'));
+    try {
+      const wsDir = join(testDir, 'ws');
+      mkdirSync(join(wsDir, 'sources'), { recursive: true });
+      fs.writeFileSync(join(wsDir, 'sources', 'a.md'), 'alpha content');
+      const realWs = fs.realpathSync(wsDir);
+      const fakeStore = {
+        getCreation: () => ({ id: 'c1', category: 'study', rootDir: realWs, createdAt: 1 }),
+        resolveWorkspaceBinding: () => ({ rootDir: realWs, boundRootIdentity: null }),
+      };
+
+      // 1. Completion path: verify rootFd stays open through deferred setup + 2 real local tool calls, then closes
+      let observedBinding;
+      let turn = 0;
+      const stream = vi.fn().mockImplementation(async function* (params) {
+        turn++;
+        if (turn === 1) {
+          expect(observedBinding.isClosed()).toBe(false);
+          expect(fs.readlinkSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(realWs);
+          yield { type: 'tool_call', id: 't1', name: 'ListDir', input: { path: 'sources' } };
+          yield { type: 'stop', stopReason: 'tool_use' };
+        } else if (turn === 2) {
+          const listToolMsg = params.messages.find(m => m.role === 'tool' && m.toolCallId === 't1');
+          expect(listToolMsg?.isError).toBe(false);
+          expect(listToolMsg?.content).toContain('sources/a.md');
+          expect(observedBinding.isClosed()).toBe(false);
+          expect(fs.readlinkSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(realWs);
+          yield { type: 'tool_call', id: 't2', name: 'FileRead', input: { file_path: 'sources/a.md' } };
+          yield { type: 'stop', stopReason: 'tool_use' };
+        } else {
+          const readToolMsg = params.messages.find(m => m.role === 'tool' && m.toolCallId === 't2');
+          expect(readToolMsg?.isError).toBe(false);
+          expect(readToolMsg?.content).toContain('alpha content');
+          expect(observedBinding.isClosed()).toBe(false);
+          expect(fs.readlinkSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(realWs);
+          yield { type: 'text_delta', text: 'Read alpha content.' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        }
+      });
+      assistant = createCreationAiAssistant({
+        store: fakeStore,
+        adapterFactory: async () => ({ adapter: { stream }, model: 'm', fastModel: 'fast', config: { search: { disableWebResearch: true } } }),
+        qaToolsFactory: async (args) => {
+          observedBinding = args.workspaceBinding;
+          return buildDefaultReadingQaTools(args);
+        },
+      });
+      const { jobId } = assistant.startReadingQa({ creationId: 'c1', scope: 'selection', selectedText: 'alpha', question: 'explain' });
+      const res = await assistant.waitForJob(jobId);
+      expect(res).toMatchObject({ status: 'completed', answer: 'Read alpha content.' });
+      expect(observedBinding.isClosed()).toBe(true);
+      expect(fs.existsSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(false);
+
+      // 2. Cancellation path: identify the exact rootFd pointing to realWs and verify it closes on cancel
+      const findWsFds = () => fs.readdirSync('/proc/self/fd').filter((fdName) => {
+        try { return fs.readlinkSync(`/proc/self/fd/${fdName}`) === realWs; }
+        catch { return false; }
+      });
+      let cancelBinding;
+      let releaseAdapter;
+      assistant = createCreationAiAssistant({
+        store: fakeStore,
+        adapterFactory: () => new Promise((resolve) => { releaseAdapter = resolve; }),
+        qaToolsFactory: async (args) => {
+          cancelBinding = args.workspaceBinding;
+          return buildDefaultReadingQaTools(args);
+        },
+      });
+      const { jobId: cancelJobId } = assistant.startReadingQa({ creationId: 'c1', scope: 'selection', selectedText: 'alpha', question: 'cancel me' });
+      const done = assistant.waitForJob(cancelJobId);
+      await vi.waitFor(() => expect(releaseAdapter).toBeTypeOf('function'));
+      const pinnedFds = findWsFds();
+      expect(pinnedFds).toHaveLength(1);
+      assistant.cancelJob(cancelJobId);
+      const cancelRes = await done;
+      expect(cancelRes.status).toBe('cancelled');
+      expect(cancelBinding).toBeUndefined();
+      expect(findWsFds()).toEqual([]);
+    } finally {
+      fs.rmSync(testDir, { recursive: true, force: true });
+    }
+  });
 });

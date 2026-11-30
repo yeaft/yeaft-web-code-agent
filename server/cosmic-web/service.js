@@ -8,7 +8,7 @@ import { BUILTIN_DOMAINS, BUILTIN_SOURCES } from './catalog.js';
 import { fetchSource } from './sources.js';
 import { safeFetch, validateExternalUrl } from './safe-fetch.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { cleanText, normalizeMedia, parseTimestamp } from './rss-parser.js';
+import { cleanText, normalizeMedia, parseAttributesLinear, parseTimestamp, scanMarkup } from './rss-parser.js';
 import { stripPrivateUrls } from './private-redactor.js';
 import { extractCommunityEnrichment, verifyStoredCommunityMedia } from './community-extractor.js';
 import { canonicalMediaUrl, toProxyMediaUrl } from './media-proxy.js';
@@ -355,7 +355,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
   autoRefresh = () => process.env.NODE_ENV !== 'test' && process.env.COSMIC_WEB_DISABLE_SCHEDULER !== '1',
   isUserActive = id => (CONFIG.skipAuth && id === 'dev-user') || userDb.isActive(id),
   requestAi = requestCosmicWebAi } = {}) {
-  const inflight = new Map(), cooling = new Map(), articleInflight = new Map(), aiInflight = new Map();
+  const inflight = new Map(), cooling = new Map(), articleInflight = new Map(), articleUpgradeInflight = new Map(), articleUpgradeCooldown = new Map(), aiInflight = new Map();
   const radarCooling = new Map(), radarActive = new Set(), enrichmentInflight = new Map();
   let controller = new AbortController(), timer, initialTimer, schedulerRun;
   let stopping = false;
@@ -629,44 +629,367 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     return item;
   }
 
+  const ARTICLE_BROWSER_HEADERS = Object.freeze({
+    'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+  });
+
+  function hasTrustedPrivateArticle(rec) {
+    return Boolean(
+      rec
+      && rec.extractorVersion === ARTICLE_EXTRACTOR_VERSION
+      && typeof rec.truncated === 'boolean'
+      && typeof rec.aiMarkdown === 'string',
+    );
+  }
+
+  const ARTICLE_UPGRADE_COOLDOWN_MS = 5 * minute;
+  const META_RAW_TAGS = new Set(['script', 'style', 'iframe', 'noembed', 'noframes', 'xmp', 'textarea']);
+  const META_RCDATA_TAGS = new Set(['title']);
+  const META_SKIP_TAGS = new Set(['template', 'noscript']);
+  const GB_CHARSET_ALIASES = new Set(['gbk', 'gb2312', 'gb_2312', 'gb_2312-80', 'gb18030', 'x-gbk', 'csgb2312', 'chinese', 'csiso58gb231280', 'iso-ir-58']);
+
+  function parseCharsetParam(contentType, { allowBareParam = false } = {}) {
+    if (typeof contentType !== 'string' || !contentType) return '';
+    const parts = contentType.split(';');
+    const startIdx = allowBareParam ? 0 : 1;
+    for (let i = startIdx; i < parts.length; i++) {
+      const part = parts[i].trim();
+      const eq = part.indexOf('=');
+      if (eq === -1) continue;
+      const name = part.slice(0, eq).trim().toLowerCase();
+      if (name !== 'charset') continue;
+      let val = part.slice(eq + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1).trim();
+      } else if (val.startsWith('"') || val.startsWith("'")) {
+        const q = val[0];
+        const endQ = val.indexOf(q, 1);
+        val = (endQ === -1 ? val.slice(1) : val.slice(1, endQ)).trim();
+      }
+      const label = val.toLowerCase();
+      if (label) return label;
+    }
+    return '';
+  }
+
+  function sniffHtmlMetaCharset(headProbe) {
+    for (const token of scanMarkup(headProbe, { rawTags: META_RAW_TAGS, rcdataTags: META_RCDATA_TAGS, skipTags: META_SKIP_TAGS })) {
+      if (token.type !== 'tag') continue;
+      if (token.closing && token.name === 'head') break;
+      if (!token.closing && token.name === 'body') break;
+      if (token.closing || token.name !== 'meta') continue;
+      const attrs = parseAttributesLinear(token.attrsText);
+      if (typeof attrs.charset === 'string' && attrs.charset.trim()) {
+        return attrs.charset.trim().toLowerCase();
+      }
+      if (typeof attrs['http-equiv'] === 'string'
+        && attrs['http-equiv'].trim().toLowerCase() === 'content-type'
+        && typeof attrs.content === 'string') {
+        const fromContent = parseCharsetParam(attrs.content, { allowBareParam: true });
+        if (fromContent) return fromContent;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * Decode fetched article HTML with documented WHATWG/HTTP precedence:
+   * 1. Leading BOM (UTF-8 / UTF-16LE / UTF-16BE) takes highest precedence.
+   * 2. HTTP `Content-Type` `charset` parameter overrides HTML `<meta>`.
+   * 3. Bounded (2,048-byte) HTML5 `<meta charset>` / `<meta http-equiv="content-type">` scan
+   *    ignoring comments, scripts/templates, and non-declaration attributes (e.g. `data-charset`).
+   */
+  async function decodeArticleHtml(res) {
+    const buf = res?.bodyBuffer;
+    if (Buffer.isBuffer(buf) && buf.length) {
+      if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+        return new TextDecoder('utf-8', { fatal: false }).decode(buf);
+      }
+      if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+        return new TextDecoder('utf-16le', { fatal: false }).decode(buf);
+      }
+      if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+        return new TextDecoder('utf-16be', { fatal: false }).decode(buf);
+      }
+      const headerCharset = parseCharsetParam(String(res.headers?.['content-type'] ?? ''));
+      const charset = headerCharset || sniffHtmlMetaCharset(buf.subarray(0, 2048).toString('latin1'));
+      if (GB_CHARSET_ALIASES.has(charset)) {
+        try {
+          return new TextDecoder('gb18030', { fatal: false }).decode(buf);
+        } catch { /* fall back to default utf8 text() */ }
+      }
+    }
+    return await res.text();
+  }
+
+  function stripKnownImageLinks(markdown, imageUrlSet) {
+    if (typeof markdown !== 'string' || !markdown || !imageUrlSet || imageUrlSet.size === 0 || !markdown.includes('](')) {
+      return markdown;
+    }
+    let out = '';
+    let i = 0;
+    const len = markdown.length;
+    while (i < len) {
+      if (markdown[i] === '[') {
+        const closeBracket = markdown.indexOf(']', i + 1);
+        const nextOpen = markdown.indexOf('[', i + 1);
+        if (closeBracket !== -1
+          && (nextOpen === -1 || nextOpen > closeBracket)
+          && closeBracket - i <= 512
+          && markdown[closeBracket + 1] === '(') {
+          let j = closeBracket + 2;
+          const limit = Math.min(len, closeBracket + 2 + 2048);
+          let destStart = j;
+          let destEnd = -1;
+          let closeParen = -1;
+          if (markdown[j] === '<') {
+            destStart = j + 1;
+            const gt = markdown.indexOf('>', destStart);
+            if (gt !== -1 && gt < limit && markdown[gt + 1] === ')') {
+              destEnd = gt;
+              closeParen = gt + 1;
+            }
+          } else {
+            let depth = 1;
+            let k = j;
+            while (k < limit && depth > 0) {
+              if (markdown[k] === '(') depth++;
+              else if (markdown[k] === ')') depth--;
+              if (depth === 0) break;
+              k++;
+            }
+            if (depth === 0) {
+              destEnd = k;
+              closeParen = k;
+            }
+          }
+          if (destEnd !== -1 && closeParen !== -1) {
+            const destRaw = markdown.slice(destStart, destEnd).trim();
+            const canon = canonicalMediaUrl(destRaw) || destRaw;
+            if (imageUrlSet.has(canon) || imageUrlSet.has(destRaw)) {
+              out += markdown.slice(i + 1, closeBracket);
+              i = closeParen + 1;
+              continue;
+            }
+          }
+        }
+      }
+      out += markdown[i];
+      i++;
+    }
+    return out;
+  }
+
+  function projectArticleForUser(clusterObj, item, result, userId) {
+    const { aiMarkdown: _omitAiMarkdown, leadMedia: rawLeadMedia, ...rest } = result || {};
+    const rawBlocks = Array.isArray(result?.blocks) ? result.blocks : null;
+    const rawMarkdown = typeof result?.markdown === 'string' ? result.markdown : '';
+    const outBlocks = [];
+    const signedInlineMedia = [];
+    const allowMedia = !clusterObj?.isPrivateSource;
+
+    const privateImageUrlSet = !allowMedia ? new Set() : null;
+    if (privateImageUrlSet) {
+      const addPrivateImg = raw => {
+        const u = typeof raw === 'string' ? raw : raw?.url;
+        if (!u) return;
+        privateImageUrlSet.add(u);
+        const canon = canonicalMediaUrl(u);
+        if (canon) privateImageUrlSet.add(canon);
+      };
+      for (const b of rawBlocks || []) if (b?.type === 'image') addPrivateImg(b.url);
+      for (const m of Array.isArray(result?.media) ? result.media : []) addPrivateImg(m);
+      for (const m of Array.isArray(rawLeadMedia) ? rawLeadMedia : []) addPrivateImg(m);
+    }
+
+    const pushMarkdownBlock = md => {
+      const cleaned = privateImageUrlSet ? stripKnownImageLinks(md, privateImageUrlSet) : md;
+      const trimmed = typeof cleaned === 'string' ? cleaned.trim() : '';
+      if (!trimmed) return;
+      const prev = outBlocks.at(-1);
+      if (prev && prev.type === 'markdown') {
+        prev.markdown = `${prev.markdown}\n\n${trimmed}`;
+      } else {
+        outBlocks.push({ type: 'markdown', markdown: trimmed });
+      }
+    };
+    const ts = now();
+    if (rawBlocks && rawBlocks.length) {
+      for (const b of rawBlocks) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'markdown') {
+          pushMarkdownBlock(b.markdown);
+        } else if (b.type === 'image' && allowMedia) {
+          const proxyUrl = toProxyMediaUrl(b.url, userId, ts);
+          if (!proxyUrl) continue;
+          const imgObj = {
+            type: 'image',
+            url: b.url,
+            proxyUrl,
+            kind: b.kind === 'gif' ? 'gif' : 'image',
+            ...(b.caption ? { caption: b.caption } : {}),
+            ...(item?.sourceName ? { sourceName: item.sourceName } : {}),
+          };
+          outBlocks.push(imgObj);
+          signedInlineMedia.push({
+            url: imgObj.url,
+            proxyUrl: imgObj.proxyUrl,
+            kind: imgObj.kind,
+            ...(imgObj.caption ? { caption: imgObj.caption } : {}),
+            ...(imgObj.sourceName ? { sourceName: imgObj.sourceName } : {}),
+          });
+        } else if (b.type === 'image' && !allowMedia && typeof b.caption === 'string' && b.caption.trim()) {
+          // Legacy private cached row whose caption lived on an image block: preserve caption as prose without leaking image URLs.
+          pushMarkdownBlock(b.caption);
+        }
+      }
+    } else if (rawMarkdown) {
+      pushMarkdownBlock(rawMarkdown);
+    }
+
+    let fallbackMedia = [];
+    let media = [];
+    if (allowMedia) {
+      const fallbackCandidates = [];
+      const seen = new Set();
+      const addFallback = entry => {
+        const u = typeof entry === 'string' ? entry : entry?.url;
+        const canon = canonicalMediaUrl(u);
+        if (!canon || seen.has(canon)) return;
+        seen.add(canon);
+        fallbackCandidates.push({
+          url: canon,
+          kind: entry?.kind === 'gif' || /\.gif$/i.test(canon) ? 'gif' : 'image',
+          ...(entry?.caption ? { caption: entry.caption } : (entry?.alt ? { caption: entry.alt } : {})),
+          ...(item?.sourceName ? { sourceName: entry?.sourceName || item.sourceName } : {}),
+        });
+      };
+      // Never leak fetched-page OG/Twitter lead media when the page itself was classified `blocked`;
+      // trusted RSS feed cover media on `item.media` remains eligible.
+      if (result?.quality !== 'blocked') {
+        for (const m of Array.isArray(rawLeadMedia) ? rawLeadMedia : []) addFallback(m);
+      }
+      for (const m of Array.isArray(item?.media) ? item.media : []) addFallback(m);
+      fallbackMedia = signMediaList(fallbackCandidates.slice(0, 8), userId);
+      media = signedInlineMedia.length ? signedInlineMedia : fallbackMedia;
+    }
+
+    const projectedMarkdown = !allowMedia
+      ? outBlocks.filter(b => b.type === 'markdown').map(b => b.markdown).join('\n\n')
+      : rawMarkdown;
+
+    return {
+      ...rest,
+      markdown: projectedMarkdown,
+      blocks: outBlocks,
+      media,
+      fallbackMedia,
+      sourceUrl: item.url,
+      contentMd: projectedMarkdown,
+    };
+  }
+
+  function recordArticleUpgradeCooldown(itemId, until) {
+    const t = now();
+    if (articleUpgradeCooldown.size >= 500) {
+      for (const [k, exp] of articleUpgradeCooldown) {
+        if (exp <= t) articleUpgradeCooldown.delete(k);
+      }
+      if (articleUpgradeCooldown.size >= 500) {
+        const oldest = articleUpgradeCooldown.keys().next().value;
+        if (oldest !== undefined) articleUpgradeCooldown.delete(oldest);
+      }
+    }
+    articleUpgradeCooldown.set(itemId, until);
+  }
+
+  function fetchFreshArticle(item, clusterId, isPrivateSource) {
+    const { signal } = controller;
+    let task = articleInflight.get(item.id);
+    if (!task) {
+      task = limit(async () => {
+        ensureRunning(signal);
+        let value = extractCleanArticle(null, item.url, item.title, { isPrivateSource });
+        if (value.quality !== 'search_only') {
+          try {
+            const res = await fetcher(item.url, { dnsLookup, signal, headers: ARTICLE_BROWSER_HEADERS });
+            if (res.status >= 200 && res.status < 300) {
+              const html = await decodeArticleHtml(res);
+              value = extractCleanArticle(html, res.url ?? item.url, item.title, { isPrivateSource });
+            }
+          } catch { /* Use the blocked fallback and a short negative cache. */ }
+        }
+        ensureRunning(signal);
+        return { ...value, itemId: item.id, clusterId, summaryExcerpt: item.summaryExcerpt };
+      }).finally(() => { if (articleInflight.get(item.id) === task) articleInflight.delete(item.id); });
+      articleInflight.set(item.id, task);
+    }
+    return task;
+  }
+
   async function articleRecord(userId, id, options = {}) {
     const { signal } = controller;
     ensureRunning(signal);
     ensureActive(userId);
     const selection = typeof options === 'string' ? { itemId: options } : options;
-    const item = selectItem(visibleCluster(userId, id), selection);
+    const c = visibleCluster(userId, id);
+    const item = selectItem(c, selection);
     const { force, preserveCacheOnBlocked } = selection;
+    const isForced = force === true || force === '1';
     const cached = db.getArticleCache(userId, item.id, now());
-    if (cached && force !== true && force !== '1') return { item, result: cached };
-    let task = articleInflight.get(item.id);
-    if (!task) {
-      task = limit(async () => {
-        ensureRunning(signal);
-        let value = extractCleanArticle(null, item.url, item.title);
-        if (value.quality !== 'search_only') {
-          try {
-            const res = await fetcher(item.url, { dnsLookup, signal });
-            if (res.status >= 200 && res.status < 300) value = extractCleanArticle(await res.text(), res.url ?? item.url, item.title);
-          } catch { /* Use the blocked fallback and a short negative cache. */ }
+    const hasUsableCached = Boolean(cached && cached.quality !== 'blocked');
+    const needsPublicBlocksUpgrade = Boolean(
+      cached
+      && !c.isPrivateSource
+      && cached.quality !== 'search_only'
+      && (!Array.isArray(cached.blocks) || cached.extractorVersion !== ARTICLE_EXTRACTOR_VERSION),
+    );
+    if (cached && !isForced) {
+      if (!needsPublicBlocksUpgrade) {
+        return { cluster: c, item, result: cached };
+      }
+      if (hasUsableCached) {
+        // Serve usable cached text immediately while coalescing at most one background upgrade with a bounded retry cooldown.
+        const retryAfter = articleUpgradeCooldown.get(item.id) ?? 0;
+        if (retryAfter <= now() && !articleUpgradeInflight.has(item.id)) {
+          const upgradeTask = fetchFreshArticle(item, id, false).then(result => {
+            ensureRunning(signal);
+            if (result.quality === 'blocked') {
+              recordArticleUpgradeCooldown(item.id, now() + ARTICLE_UPGRADE_COOLDOWN_MS);
+              return;
+            }
+            articleUpgradeCooldown.delete(item.id);
+            db.setArticleCache(userId, item.id, result, now() + 24 * 60 * minute);
+          }).catch(() => {
+            if (!stopping && !controller.signal.aborted) {
+              recordArticleUpgradeCooldown(item.id, now() + ARTICLE_UPGRADE_COOLDOWN_MS);
+            }
+          }).finally(() => {
+            if (articleUpgradeInflight.get(item.id) === upgradeTask) articleUpgradeInflight.delete(item.id);
+          });
+          articleUpgradeInflight.set(item.id, upgradeTask);
         }
-        ensureRunning(signal);
-        return { ...value, itemId: item.id, clusterId: id, summaryExcerpt: item.summaryExcerpt };
-      }).finally(() => { if (articleInflight.get(item.id) === task) articleInflight.delete(item.id); });
-      articleInflight.set(item.id, task);
+        return { cluster: c, item, result: cached };
+      }
     }
-    const result = await task;
+    // Preserve any usable cached row if a forced or provenance refresh hits a transient origin failure.
+    const shouldPreserveOnBlocked = Boolean(preserveCacheOnBlocked || hasUsableCached);
+    const result = await fetchFreshArticle(item, id, Boolean(c.isPrivateSource));
     ensureRunning(signal);
     ensureActive(userId);
-    // Keep a working legacy display cache row intact if a background provenance upgrade hits a transient origin failure.
-    if (!preserveCacheOnBlocked || result.quality !== 'blocked' || !cached || cached.quality === 'blocked') {
-      db.setArticleCache(userId, item.id, result, now() + (result.quality === 'blocked' ? minute : 24 * 60 * minute));
+    if (shouldPreserveOnBlocked && result.quality === 'blocked' && cached && cached.quality !== 'blocked') {
+      if (!c.isPrivateSource) recordArticleUpgradeCooldown(item.id, now() + ARTICLE_UPGRADE_COOLDOWN_MS);
+      return { cluster: c, item, result: cached };
     }
-    return { item, result };
+    articleUpgradeCooldown.delete(item.id);
+    db.setArticleCache(userId, item.id, result, now() + (result.quality === 'blocked' ? minute : 24 * 60 * minute));
+    return { cluster: c, item, result };
   }
   async function article(userId, id, options = {}) {
-    const { item, result } = await articleRecord(userId, id, options);
-    const { aiMarkdown: _omitAiMarkdown, ...display } = result;
-    return { ...display, sourceUrl: item.url, contentMd: result.markdown };
+    const { cluster: c, item, result } = await articleRecord(userId, id, options);
+    return projectArticleForUser(c, item, result, userId);
   }
 
   function briefingOptions(userId, userRole, body, prefs = preferred(userId), mode = 'brief') {
@@ -701,10 +1024,10 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       return { ...record, media: signMediaList(rawMedia, userId) };
     };
     // Version the rendering and private-provenance contracts: old cached private responses may contain pre-upgrade excerpts or unredacted TLDRs,
-    // and follow-up cache keys are bumped so previously cached cover-photo echoes do not survive.
+    // and follow-up cache keys are bumped so previously cached cover-photo echoes or v8 figure-split redactions do not survive.
     const cacheVersion = mode === 'follow_up'
-      ? (payload.isPrivateSource ? 12 : 6)
-      : (payload.isPrivateSource ? 11 : 5);
+      ? (payload.isPrivateSource ? 13 : 6)
+      : (payload.isPrivateSource ? 12 : 5);
     const key = hash(cacheVersion, mode, perspective, language, explicitAgentId, payload);
     const cached = db.getAiCache(userId, key, now());
     if (cached && body.force !== true) {
@@ -973,7 +1296,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     initialTimer = timer = schedulerRun = undefined;
     controller.abort();
     for (const job of queue.splice(0)) job.reject(error(503, 'Cosmic Web is stopping'));
-    inflight.clear(); articleInflight.clear(); aiInflight.clear(); cooling.clear(); enrichmentInflight.clear(); radarCooling.clear(); radarActive.clear();
+    inflight.clear(); articleInflight.clear(); articleUpgradeInflight.clear(); articleUpgradeCooldown.clear(); aiInflight.clear(); cooling.clear(); enrichmentInflight.clear(); radarCooling.clear(); radarActive.clear();
   }
 
   function enrichedDomains(userId, prefs, clusters) {
@@ -1062,9 +1385,6 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       const options = briefingOptions(userId, userRole, body, preferred(userId), mode);
       const c = visibleCluster(userId, id);
       const item = selectItem(c, body);
-      const hasTrustedPrivateArticle = rec => rec?.extractorVersion === ARTICLE_EXTRACTOR_VERSION
-        && typeof rec?.truncated === 'boolean'
-        && typeof rec?.aiMarkdown === 'string';
       const cached = db.getArticleCache(userId, item.id, now());
       const hasTrustedCached = Boolean(cached && (!c.isPrivateSource || hasTrustedPrivateArticle(cached)));
       const articleTask = hasTrustedCached
@@ -1137,13 +1457,24 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       const c = visibleCluster(userId, id);
       const item = selectItem(c, body);
       const cachedContext = c.isPrivateSource ? noEnrichment() : (cachedEnrichment(c) ?? noEnrichment());
+      const cachedArticle = db.getArticleCache(userId, item.id, now());
       const resolveExcludeMediaUrls = () => {
         if (c.isPrivateSource) return new Set();
         let currentCluster = c;
         try { currentCluster = visibleCluster(userId, id); } catch { /* fall back to captured cluster */ }
         const latestEnrichment = cachedEnrichment(currentCluster);
         const briefMedia = db.getAiCache(userId, briefMediaKey(id, item.id), now());
-        return storyMediaUrlSet(currentCluster, latestEnrichment, Array.isArray(briefMedia) ? briefMedia : null);
+        const latestArticle = db.getArticleCache(userId, item.id, now());
+        // Only exclude media that was actually presented on the article surface:
+        // when inline article images exist, OG/Twitter leadMedia was NOT displayed by default.
+        const displayedArticleMedia = Array.isArray(latestArticle?.media) && latestArticle.media.length
+          ? latestArticle.media
+          : (latestArticle?.quality !== 'blocked' && Array.isArray(latestArticle?.leadMedia) ? latestArticle.leadMedia : []);
+        const extraMedia = [
+          ...(Array.isArray(briefMedia) ? briefMedia : []),
+          ...displayedArticleMedia,
+        ];
+        return storyMediaUrlSet(currentCluster, latestEnrichment, extraMedia.length ? extraMedia : null);
       };
       const cachedBriefContext = options.agent ? db.getAiCache(userId, briefKey(id, item.id, options.agent.id, c.isPrivateSource), now()) : undefined;
       const rawClientBriefContext = typeof body.briefContext === 'string' ? body.briefContext.trim() : '';
@@ -1166,12 +1497,27 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       const safeBriefContext = rawBriefContext
         ? (c.isPrivateSource ? (stripPrivateUrls(rawBriefContext, { maxOutputChars: 1500, failClosedTruncatedSchemeRelative: true }).trim() || undefined) : rawBriefContext.slice(0, 1500))
         : undefined;
+      // When the user asks a follow-up directly after reading the extracted article (without running AI Brief first),
+      // attach the cached article body safely so the follow-up stays grounded in the original text.
+      const trustedPrivateFollowUpArticle = hasTrustedPrivateArticle(cachedArticle);
+      const rawFollowUpArticleMd = c.isPrivateSource
+        ? (trustedPrivateFollowUpArticle ? cachedArticle.aiMarkdown : undefined)
+        : (typeof cachedArticle?.markdown === 'string' && cachedArticle.markdown.trim() ? cachedArticle.markdown : undefined);
+      const safeFollowUpArticleMd = rawFollowUpArticleMd
+        ? (c.isPrivateSource
+          ? (stripPrivateUrls(rawFollowUpArticleMd, {
+            maxOutputChars: 8_000,
+            failClosedTruncatedSchemeRelative: Boolean(cachedArticle?.truncated),
+          }).trim() || undefined)
+          : rawFollowUpArticleMd.slice(0, 8_000))
+        : undefined;
       const followUpSources = prioritizeSelectedSources(c.items, item, c.isPrivateSource, 12)
         .map(({ media: _omitStoryMedia, ...src }) => src);
       return ai(userId, userRole, 'follow_up', body, {
         ...storyContext(c), headline: item.title, sourceUrl: item.url, summaryExcerpt: safeExcerpt,
         isPrivateSource: c.isPrivateSource,
         question: body.question.trim(), research: allowResearch, briefContext: safeBriefContext ?? undefined,
+        ...(safeFollowUpArticleMd ? { articleMarkdown: safeFollowUpArticleMd } : {}),
         sources: followUpSources,
         ...(cachedContext.communityComments?.length ? { communityComments: cachedContext.communityComments } : {}),
       }, signal, options, { resolveExcludeMediaUrls });

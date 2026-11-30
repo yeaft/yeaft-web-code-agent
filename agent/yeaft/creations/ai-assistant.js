@@ -4,12 +4,27 @@ import { boundedText, fail, safeId } from './constants.js';
 import { bindingRevOf, normalizeDocFilePath } from './store.js';
 import { applyAnthropicThinking } from '../llm/anthropic.js';
 import { normalizeModelEntry } from '../llm/router.js';
-import { buildInlineEditPrompts, buildReviewPrompts, inferCategoryFromKind, normalizeCategory, QUICK_EDIT_PRESETS, resolveReviewLenses } from './categories.js';
+import {
+  buildInlineEditPrompts, buildReadingQaPrompts, buildReviewPrompts,
+  inferCategoryFromKind, normalizeCategory, QUICK_EDIT_PRESETS,
+  READING_QA_PRESETS, resolveReviewLenses,
+} from './categories.js';
+import {
+  buildDefaultReadingQaTools, capturePinnedWorkspaceBinding,
+  QA_TOOL_RESULT_MAX_BYTES, sanitizeQaToolInput,
+} from './qa-tools.js';
 import { parseDecisionJsonObject } from '../decision/prompts/shared.js';
 
 export const MAX_CONCURRENT_JOBS = 6;
 const MAX_LENS_CONCURRENCY = 4;
 const MODEL_TIMEOUT_MS = 60_000;
+const READING_QA_TIMEOUT_MS = 45_000;
+const READING_QA_TOOL_TIMEOUT_MS = 15_000;
+const READING_QA_MAX_TOOL_ROUNDS = 2;
+const READING_QA_MAX_TOOLS_PER_ROUND = 4;
+const READING_QA_MAX_DOC_EXCERPT_CHARS = 16_000;
+const READING_QA_MAX_HISTORY_TURNS = 8;
+const READING_QA_MAX_HISTORY_ITEM_BYTES = 8 * 1024;
 const REVIEW_TIMEOUT_MS = 90_000;
 const MAX_DOCUMENT_CHARS = 48_000;
 const MAX_SELECTION_BYTES = 32 * 1024;
@@ -28,7 +43,13 @@ async function defaultAdapterFactory({ yeaftDir }) {
     const limit = value => Number.isFinite(value) && value > 0 ? value : MAX_OUTPUT_TOKENS;
     return Math.min(limit(config.maxOutputTokens), limit(entry?.maxOutput));
   };
-  return { adapter: await createLLMAdapter(config), model: config.model, maxOutputFor };
+  return {
+    adapter: await createLLMAdapter(config),
+    model: config.model,
+    fastModel: config.fastModel || config.model,
+    config,
+    maxOutputFor,
+  };
 }
 
 const optionalText = (value, limit, name, options) => value == null ? undefined : boundedText(value, limit, name, options);
@@ -91,14 +112,14 @@ function lineOffsets(text) {
   return [0, ...Array.from(text.matchAll(/\r\n|\n|\r/g), match => match.index + match[0].length)];
 }
 
-function inlineContext(content, selection, startLine) {
+function inlineContext(content, selection, startLine, { strictLine = false } = {}) {
   if (!content) return {};
   const starts = lineOffsets(content);
   const start = starts[startLine - 1];
   const end = starts[startLine] ?? content.length;
   const atLine = start === undefined ? -1 : content.indexOf(selection, start);
-  const at = atLine >= 0 && atLine < end ? atLine : content.indexOf(selection);
-  if (at < 0 && start === undefined) return {};
+  const at = atLine >= 0 && atLine < end ? atLine : (strictLine ? -1 : content.indexOf(selection));
+  if (at < 0 && (strictLine || start === undefined)) return {};
   return {
     beforeContext: safeSuffix(content.slice(0, at < 0 ? start : at), 2000),
     afterContext: safePrefix(content.slice(at < 0 ? end : at + selection.length), 2000),
@@ -309,7 +330,223 @@ const modelError = (error, signal) => signal.aborted
   ? (signal.reason?.name === 'TimeoutError' ? 'Model request timed out' : 'Job cancelled')
   : error?.code === 'INVALID_MODEL_RESPONSE' ? error.message : 'Model request failed';
 
-export function createCreationAiAssistant({ yeaftDir, store, emitEvent = () => {}, adapterFactory = defaultAdapterFactory } = {}) {
+function truncateToolOutput(text, maxBytes = QA_TOOL_RESULT_MAX_BYTES) {
+  const raw = typeof text === 'string' ? text : JSON.stringify(text ?? '');
+  if (Buffer.byteLength(raw) <= maxBytes) return raw;
+  const sliced = compactText(raw, Math.max(256, maxBytes - 64));
+  return `${sliced}\n[Truncated for fast reading Q&A]`;
+}
+
+async function runReadingQaModel(configured, options, prompts, history, toolBundle, { jobId, ownerId, yeaftDir, signal, emit }) {
+  const { adapter, maxOutputFor } = configured;
+  const model = options.model ?? configured.fastModel ?? configured.model;
+  const resolvedMaxOutput = maxOutputFor?.(model);
+  const maxTokens = resolvedMaxOutput > 0 ? Math.min(4096, resolvedMaxOutput) : 4096;
+  const toolDefs = toolBundle?.defs ?? [];
+  const toolByName = new Map(toolDefs.map(def => [def.name, def]));
+  const schemaTools = toolDefs.map(({ name, description, parameters }) => ({ name, description, parameters }));
+  const requestIdentity = {
+    instanceScope: typeof yeaftDir === 'string' && yeaftDir ? yeaftDir : 'creations-qa',
+    ownerScope: typeof ownerId === 'string' && ownerId ? ownerId : 'local',
+    sessionId: `qa:${jobId}`,
+    vpId: 'reading-qa',
+    threadId: 'main',
+  };
+
+  const messages = [];
+  for (const turn of history) {
+    messages.push({ role: turn.role, content: turn.content });
+  }
+  messages.push({ role: 'user', content: prompts.user });
+
+  let answer = '';
+  let totalBytes = 0;
+  const toolsUsed = [];
+
+  for (let round = 0; round <= READING_QA_MAX_TOOL_ROUNDS; round++) {
+    signal.throwIfAborted();
+    const allowTools = round < READING_QA_MAX_TOOL_ROUNDS && schemaTools.length > 0;
+    if (round === READING_QA_MAX_TOOL_ROUNDS && schemaTools.length > 0) {
+      messages.push({
+        role: 'user',
+        content: 'Tool budget reached. Provide your final answer directly based on the gathered information without calling any more tools.',
+      });
+    }
+    // Keep `tools: schemaTools` stable across continuation rounds to preserve signed provider prefixes.
+    const params = {
+      model,
+      system: prompts.system,
+      messages,
+      tools: schemaTools,
+      maxTokens,
+      signal,
+      requestIdentity,
+      ...boundedEffort(adapter, model, options.effort, maxTokens),
+    };
+
+    let roundText = '';
+    let stopReason = null;
+    let providerState = null;
+    const thinkingBlocks = [];
+    const rawToolCalls = [];
+    const appendDelta = delta => {
+      signal.throwIfAborted();
+      if (typeof delta !== 'string' || !delta) return;
+      totalBytes += Buffer.byteLength(delta);
+      if (totalBytes > 128 * 1024) fail('INVALID_MODEL_RESPONSE', 'Model response exceeded its size limit');
+      if (!roundText && answer) {
+        answer += '\n\n';
+        emit('reading_qa_delta', { delta: '\n\n' });
+      }
+      roundText += delta;
+      answer += delta;
+      emit('reading_qa_delta', { delta });
+    };
+
+    const stream = await abortable(signal, () => adapter.captureStream?.(params) || adapter.stream?.(params));
+    if (!stream) {
+      const response = await abortable(signal, () => adapter.call(params));
+      stopReason = response?.stopReason ?? null;
+      if (response?.providerState) providerState = response.providerState;
+      if (Array.isArray(response?.thinkingBlocks)) thinkingBlocks.push(...response.thinkingBlocks);
+      const text = typeof response === 'string' ? response : response?.text;
+      if (typeof text === 'string' && text) appendDelta(text);
+      if (Array.isArray(response?.toolCalls)) {
+        for (const tc of response.toolCalls) {
+          rawToolCalls.push({
+            id: typeof tc?.id === 'string' && tc.id ? tc.id : `qa_tc_${round}_${rawToolCalls.length}`,
+            name: String(tc?.name || ''),
+            rawInput: tc?.input ?? {},
+          });
+        }
+      }
+    } else {
+      const iterator = stream[Symbol.asyncIterator]?.() ?? stream[Symbol.iterator]?.();
+      let done = false;
+      try {
+        while (!done) {
+          const next = await abortable(signal, () => iterator.next());
+          done = next.done;
+          if (done) break;
+          const event = next.value;
+          if (typeof event === 'string') appendDelta(event);
+          else if (event?.type === 'text_delta') appendDelta(event.text ?? event.delta);
+          else if (event?.type === 'provider_state' && event.providerState) providerState = event.providerState;
+          else if (event?.type === 'thinking_block' && event.block) thinkingBlocks.push(event.block);
+          else if (event?.type === 'tool_call') {
+            rawToolCalls.push({
+              id: typeof event.id === 'string' && event.id ? event.id : `qa_tc_${round}_${rawToolCalls.length}`,
+              name: String(event.name || ''),
+              rawInput: event.input ?? {},
+            });
+          } else if (event?.type === 'stop') {
+            stopReason = event.stopReason ?? null;
+          } else if (event?.type === 'error') {
+            throw new Error('Provider stream failed');
+          }
+        }
+      } finally {
+        if (!done) {
+          try { Promise.resolve(iterator?.return?.()).catch(() => {}); } catch { /* ignore cleanup */ }
+        }
+      }
+    }
+
+    signal.throwIfAborted();
+    if (!allowTools || rawToolCalls.length === 0) {
+      // Reject any terminal round that still requests tool execution, even if it emitted narration text.
+      if (rawToolCalls.length > 0) {
+        fail('INVALID_MODEL_RESPONSE', 'Model attempted tool call after tool budget was exhausted');
+      }
+      if (stopReason === 'tool_use') {
+        fail('INVALID_MODEL_RESPONSE', 'Model stopped for tool use without returning a final answer');
+      }
+      if (stopReason && !['end_turn', 'stop_sequence', 'stop', 'max_tokens', 'length'].includes(stopReason)) {
+        fail('INVALID_MODEL_RESPONSE', 'Model response did not finish normally');
+      }
+      if (!roundText.trim()) {
+        fail('INVALID_MODEL_RESPONSE', 'Model finished without returning a final answer');
+      }
+      return { answer, toolsUsed };
+    }
+
+    // Preserve the complete signed tool-call batch for provider replay, while capping
+    // actual execution at READING_QA_MAX_TOOLS_PER_ROUND and returning bounded error
+    // results for any overflow calls so provider projections remain byte-exact.
+    const validatedCalls = rawToolCalls.map((tc, index) => {
+      const replay = { id: tc.id, name: tc.name, input: tc.rawInput };
+      if (index >= READING_QA_MAX_TOOLS_PER_ROUND) {
+        return {
+          replay, execInput: null, def: null, summary: '',
+          validationError: `Tool call skipped: per-round limit (${READING_QA_MAX_TOOLS_PER_ROUND}) exceeded`,
+        };
+      }
+      const def = toolByName.get(tc.name);
+      if (!def) {
+        return {
+          replay, execInput: null, def: null, summary: '',
+          validationError: `Unknown tool: ${tc.name}`,
+        };
+      }
+      try {
+        const { sanitized, summary } = sanitizeQaToolInput(tc.name, tc.rawInput);
+        return { replay, execInput: sanitized, def, summary, validationError: null };
+      } catch (err) {
+        return {
+          replay, execInput: null, def, summary: '',
+          validationError: err?.message || 'Invalid tool arguments',
+        };
+      }
+    });
+
+    messages.push({
+      role: 'assistant',
+      content: roundText,
+      toolCalls: validatedCalls.map(v => v.replay),
+      ...(thinkingBlocks.length ? { thinkingBlocks } : {}),
+      ...(providerState ? { providerState } : {}),
+    });
+
+    const results = await Promise.all(validatedCalls.map(async ({ replay, execInput, def, summary, validationError }) => {
+      if (validationError || !def) {
+        return {
+          toolCallId: replay.id,
+          content: truncateToolOutput(JSON.stringify({ error: validationError || 'Unknown tool' })),
+          isError: true,
+        };
+      }
+      toolsUsed.push({ name: replay.name, summary });
+      emit('reading_qa_tool', { toolName: replay.name, summary });
+      const toolSignal = AbortSignal.any([signal, AbortSignal.timeout(READING_QA_TOOL_TIMEOUT_MS)]);
+      try {
+        const raw = await abortable(toolSignal, () => def.execute(execInput, toolSignal));
+        return { toolCallId: replay.id, content: truncateToolOutput(raw), isError: false };
+      } catch (err) {
+        if (signal.aborted) throw err;
+        const msg = toolSignal.aborted ? 'Tool call timed out' : (err?.message || 'Tool execution failed');
+        return {
+          toolCallId: replay.id,
+          content: truncateToolOutput(JSON.stringify({ error: safePrefix(String(msg), 240) })),
+          isError: true,
+        };
+      }
+    }));
+
+    for (const r of results) {
+      messages.push({ role: 'tool', toolCallId: r.toolCallId, content: r.content, isError: r.isError });
+    }
+  }
+
+  return { answer, toolsUsed };
+}
+
+export function createCreationAiAssistant({
+  yeaftDir,
+  store,
+  emitEvent = () => {},
+  adapterFactory = defaultAdapterFactory,
+  qaToolsFactory = buildDefaultReadingQaTools,
+} = {}) {
   const activeJobs = new Map();
   const cancelledClients = new Map();
   const latestMockReviewAttempt = new Map();
@@ -383,6 +620,101 @@ export function createCreationAiAssistant({ yeaftDir, store, emitEvent = () => {
         emit('inline_edit_complete', result);
         return result;
       });
+      return { jobId, status: 'running' };
+    },
+    startReadingQa(payload, meta = {}) {
+      assertCanStart(meta);
+      const options = commonOptions(payload, store);
+      const scope = payload.scope ?? 'selection';
+      if (!['selection', 'document'].includes(scope)) fail('INVALID_REQUEST', 'Invalid reading Q&A scope');
+      const selectedText = scope === 'selection'
+        ? boundedText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text', { required: true })
+        : optionalText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text');
+      const fullContent = optionalText(payload.fullContent, MAX_DOCUMENT_BYTES, 'full content');
+      const question = optionalText(payload.question, 4 * 1024, 'question');
+      const preset = payload.preset;
+      if (preset != null && (typeof preset !== 'string' || !Object.hasOwn(READING_QA_PRESETS, preset))) {
+        fail('INVALID_REQUEST', 'Invalid reading Q&A preset');
+      }
+      if (preset == null && !question?.trim()) {
+        fail('INVALID_REQUEST', 'A reading Q&A preset or question is required');
+      }
+      let history = [];
+      if (payload.history != null) {
+        if (!Array.isArray(payload.history) || payload.history.length > READING_QA_MAX_HISTORY_TURNS) {
+          fail('INVALID_REQUEST', 'Invalid reading Q&A history');
+        }
+        history = payload.history.map(item => {
+          if (!item || typeof item !== 'object' || !['user', 'assistant'].includes(item.role)) {
+            fail('INVALID_REQUEST', 'Invalid reading Q&A history entry');
+          }
+          return {
+            role: item.role,
+            content: boundedText(item.content, READING_QA_MAX_HISTORY_ITEM_BYTES, 'history content', { required: true }),
+          };
+        });
+      }
+      const contentLineOffset = optionalLine(payload.contentLineOffset, 'content line offset') ?? 1;
+      const rawBinding = options.creationId
+        ? (store?.resolveWorkspaceBinding?.(options.creationId) ?? null)
+        : null;
+      // Pin and capture the verified root dev/ino synchronously at job acceptance time,
+      // before any deferred async adapter setup runs.
+      const workspaceBinding = rawBinding ? capturePinnedWorkspaceBinding(rawBinding) : null;
+      // Only extract surrounding inline context when the selection has a verified source line
+      // inside the supplied excerpt window; omit context rather than falling back to a wrong occurrence.
+      const relativeLineStart = options.lineStart != null ? (options.lineStart - contentLineOffset + 1) : null;
+      const ctxSlice = selectedText && relativeLineStart != null && relativeLineStart >= 1
+        ? inlineContext(fullContent, selectedText, relativeLineStart, { strictLine: true })
+        : {};
+      const documentExcerpt = fullContent
+        ? (selectedText ? undefined : safePrefix(fullContent, READING_QA_MAX_DOC_EXCERPT_CHARS))
+        : undefined;
+      let jobId;
+      try {
+        jobId = launch(options, meta, async ({ jobId: activeJobId, signal, emit }) => {
+          const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(READING_QA_TIMEOUT_MS)]);
+          let result;
+          try {
+            const configured = await abortable(requestSignal, () => adapterFactory({ yeaftDir }));
+            const toolBundle = await abortable(requestSignal, () => qaToolsFactory({
+              workspaceBinding,
+              config: configured.config,
+              locale: options.locale,
+            }));
+            const prompts = buildReadingQaPrompts({
+              ...options,
+              preset,
+              question,
+              selectedText,
+              ...ctxSlice,
+              documentExcerpt,
+              hasWebTools: Boolean(toolBundle?.hasWebTools),
+              hasLocalTools: Boolean(toolBundle?.hasLocalTools),
+            });
+            const { answer, toolsUsed } = await runReadingQaModel(
+              configured, options, prompts, history, toolBundle,
+              { jobId: activeJobId, ownerId: meta.ownerId, yeaftDir, signal: requestSignal, emit },
+            );
+            requestSignal.throwIfAborted();
+            result = { status: 'completed', answer, toolsUsed };
+          } catch (error) {
+            result = {
+              status: signal.aborted ? 'cancelled' : 'failed',
+              answer: '',
+              toolsUsed: [],
+              error: modelError(error, requestSignal),
+            };
+          }
+          emit('reading_qa_complete', result);
+          return result;
+        }, () => {
+          workspaceBinding?.close?.();
+        });
+      } catch (err) {
+        workspaceBinding?.close?.();
+        throw err;
+      }
       return { jobId, status: 'running' };
     },
     startReview(payload, meta = {}) {
