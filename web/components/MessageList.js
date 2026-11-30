@@ -15,7 +15,7 @@ import SessionResponseStatus from './SessionResponseStatus.js';
 import { visibleWaitingStages } from '../stores/helpers/query-progress.js';
 import { visibleYeaftRetryableTurns } from '../stores/helpers/yeaft-turn-retry.js';
 import { sessionExecutionKey } from '../stores/helpers/yeaft-session-identity.js';
-import { orderUserTurnMessages, partitionUserTurnBlocks, isPendingUserTurn } from '../utils/concurrent-user-turns.js';
+import { orderUserTurnMessages, partitionUserTurnBlocks, isPendingUserTurn, userTurnExcerpt } from '../utils/concurrent-user-turns.js';
 import { readWaitClock } from '../utils/wait-clock.js';
 import { pickWaitingAnimation, waitingAnimation } from './waiting/index.js';
 import {
@@ -170,7 +170,6 @@ export default {
             @edit-message-as-new="$emit('edit-message-as-new', $event)"
             @delete-turn="$emit('delete-turn', $event)"
             @fork-from-turn="$emit('fork-from-turn', $event)" />
-          <SessionResponseStatus v-if="responseStatus.byBlock.has(block.id)" :items="responseStatus.byBlock.get(block.id)" />
         </template>
         </VirtualTranscript>
         <ConcurrentUserTurns v-if="splitActive" ref="concurrentTurnsRef" :turns="pendingTurns" :messages="store.messages"
@@ -1290,8 +1289,7 @@ export default {
     const responseStatus = Vue.computed(() => {
       const transcript = [];
       const byUserTurn = new Map();
-      const byBlock = new Map();
-      const placement = { transcript, byUserTurn, byBlock };
+      const placement = { transcript, byUserTurn };
       const route = store.activeSessionRoute;
       if (route?.runtimeProvider !== 'yeaft') return placement;
 
@@ -1307,11 +1305,10 @@ export default {
           if (execution.turnId) userTurnByExecution.set(sessionExecutionKey(execution), turn.userTurnId);
         }
       }
-      const laneIds = splitActive.value ? new Set(pendingTurns.value.map(turn => turn.userTurnId)) : new Set();
-      const latestBlock = historyBlocks.value.at(-1);
+      const laneIds = splitActive.value ? new Set(currentPendingTurns.value.map(turn => turn.userTurnId)) : new Set();
+      const latestUserTurnId = splitActive.value ? null : historyBlocks.value.at(-1)?.userTurnId;
       const add = (execution, status) => {
-        // A runtime execution ID isn't a user turn ID. Place only exact matches
-        // in a lane or an older block; reconnect/legacy events still get a footer.
+        // Only an exact execution match can place a status in a lane.
         const userTurnId = execution.userTurnId || userTurnByExecution.get(sessionExecutionKey(execution));
         const item = { key: execution.turnId, ...status };
         if (laneIds.has(userTurnId)) {
@@ -1320,14 +1317,10 @@ export default {
           byUserTurn.set(userTurnId, items);
           return;
         }
-        if (userTurnId && (splitActive.value || latestBlock?.userTurnId !== userTurnId)) {
-          const block = historyBlocks.value.findLast(block => block.userTurnId === userTurnId);
-          if (block) {
-            const items = byBlock.get(block.id) || [];
-            items.push(item);
-            byBlock.set(block.id, items);
-            return;
-          }
+        // Finished lanes may move into unmounted history. Keep their notices
+        // at the conversation tail, and name the prompt if it's not adjacent.
+        if (userTurnId && latestUserTurnId !== userTurnId) {
+          item.prompt = userTurnExcerpt(userTurnProjection.value.roots.get(userTurnId));
         }
         transcript.push(item);
       };

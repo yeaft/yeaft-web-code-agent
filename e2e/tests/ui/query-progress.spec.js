@@ -74,6 +74,31 @@ test('response status follows the latest message and stays with its own turn whe
   await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
 });
 
+test('a timed-out parallel turn keeps a named status at the conversation tail after its lane closes', async ({ chatPage: page, mockAgent }) => {
+  const wire = await sessionTurnsFixture(page, mockAgent);
+  const a = await wire.send('First running request');
+  const b = await wire.send('Second running request');
+  const c = await wire.send('Request that timed out');
+  wire.delta(c, 'Partial output before timeout');
+  await expect(pane(page, c)).toBeAttached();
+  wire.finish(c, 'errored', { deferSnapshot: true });
+  const error = { ...c.executions[0], state: 'error', since: Date.now(), settledTurnId: c.executions[0].turnId,
+    errorDetail: { code: 'provider_watchdog_timeout' } };
+  wire.event({ type: 'session_turns', sessionId: SESSION, turns: wire.turns });
+  wire.event({ type: 'vp_status_snapshot', sessionId: SESSION, statuses: [{
+    sessionId: SESSION, vpId: error.vpId, state: 'streaming', runningThreadCount: 2,
+    threads: [a.executions[0], b.executions[0], error],
+  }] });
+  await expect(pane(page, c)).toHaveCount(0);
+  await expect(pane(page, a)).toBeVisible();
+  await expect(pane(page, b)).toBeAttached();
+  const messages = page.locator('.yeaft-page .messages');
+  const failure = messages.locator(':scope > .session-response-status .is-failure');
+  await expect(failure).toContainText('The provider response timed out');
+  await expect(failure.locator('q')).toHaveText('Request that timed out');
+  await expect(messages.locator('.session-response-status-line.is-failure')).toHaveCount(1);
+});
+
 test('native Session progress is ephemeral, scoped and readable in light/dark at 320px', async ({ chatPage: page, mockAgent }, info) => {
   test.setTimeout(60_000); // Includes three viewport/theme captures and two reconnects.
   await page.setViewportSize({ width: 1400, height: 900 });
