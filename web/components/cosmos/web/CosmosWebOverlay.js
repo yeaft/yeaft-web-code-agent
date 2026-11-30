@@ -655,8 +655,10 @@ export default {
       }
     },
     'webStore.sourceSelectionRev'() {
-      this.composerInput = '';
       this.failedMediaUrls = {};
+    },
+    'webStore.explicitSourceSwitchRev'() {
+      this.composerInput = '';
       this.$nextTick(() => this.resetComposerHeight());
     },
     'webStore.lightboxMedia'(media, prev) {
@@ -2030,19 +2032,19 @@ export default {
             </div>
           </div>
 
-          <!-- Graph Sync Error Strip inside Inline Reader (stays reachable on short-landscape & mobile sheets) -->
-          <div v-if="webStore.graphError && !webStore.graphLoading" class="cw-search-context is-error" role="status" aria-live="polite">
-            <span class="cw-search-context-text">{{ $t('cosmos.web.search.graphSyncFailed') }}</span>
-            <div class="cw-search-context-actions">
-              <button
-                type="button"
-                class="cw-text-btn cw-search-scope-btn cw-graph-retry-btn"
-                @click="webStore.retryCurrentScope()"
-              >{{ $t('cosmos.web.search.retryGraph') }}</button>
-            </div>
-          </div>
-
           <div ref="readerScrollRef" class="cw-drawer-scroll cw-report-body">
+            <!-- Graph Sync Error Strip inside scrollable body so short viewports never clip the footer composer -->
+            <div v-if="webStore.graphError && !webStore.graphLoading" class="cw-search-context cw-search-context-inline is-error" role="status" aria-live="polite">
+              <span class="cw-search-context-text">{{ $t('cosmos.web.search.graphSyncFailed') }}</span>
+              <div class="cw-search-context-actions">
+                <button
+                  type="button"
+                  class="cw-text-btn cw-search-scope-btn cw-graph-retry-btn"
+                  @click="webStore.retryCurrentScope()"
+                >{{ $t('cosmos.web.search.retryGraph') }}</button>
+              </div>
+            </div>
+
             <!-- Grounded Header & Source Footnotes (0ms Immediate) -->
             <div class="cw-report-meta-top">
               <span v-if="activeCluster?.domainId" class="cw-report-domain">

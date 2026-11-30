@@ -3303,19 +3303,26 @@
   .cw-agent-trigger { max-width: 132px; }
 }
 
-/* Short viewports (e.g. 320x260, 667x375): tighten footer & textarea cap so the composer
-   and its Agent trigger never clip inside the bottom sheet drawer or expanded modal. */
+/* Short viewports (e.g. 320x260, 667x375): tighten header, scroll padding, footer & textarea cap
+   so the composer and its Agent trigger never clip inside the bottom sheet drawer or expanded modal. */
 @media (max-height: 420px) {
   .cw-drawer-head {
-    padding: 6px 12px;
+    padding: 5px 10px;
+  }
+  .cw-drawer-scroll {
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+  .cw-search-context.cw-search-context-inline {
+    margin: 0 0 6px;
   }
   .cw-drawer-footer,
   .cw-modal-footer {
-    padding: 6px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+    padding: 4px 10px calc(6px + env(safe-area-inset-bottom, 0px));
   }
   .cw-composer-bar {
-    gap: 4px;
-    padding: 6px 8px 6px 10px;
+    gap: 3px;
+    padding: 5px 8px 5px 10px;
   }
   .cw-composer-input {
     max-height: 36px;

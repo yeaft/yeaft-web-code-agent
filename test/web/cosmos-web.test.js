@@ -3921,14 +3921,18 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     webStore.readerExpanded = false;
     await flushPromises();
 
-    // PR #2044 Review R2 Minor #1: Deferred follow-up that fails AFTER a same-reader reopen repins sourceSelectionRev
-    // STILL restores the typed draft (while protecting newer edits)
-    let resolveRepinDetail;
+    // PR #2044 Review R2/R3 Minor #1: Real A->B same-reader reopen repin increments sourceSelectionRev WITHOUT
+    // incrementing explicitSourceSwitchRev, so:
+    //   (a) when composer stays empty, failed deferred Q1 is restored cleanly;
+    //   (b) when user types newer draft Q2 before repin resolves, Q2 survives the automatic repin AND is NOT overwritten by failed Q1!
+    let detailCallNum = 0;
+    let resolveReopenRepin;
     globalThis.fetch = vi.fn((url) => {
       const u = String(url);
       if (u === '/api/cosmic-web/clusters/c-repin-fail') {
-        return new Promise((resolve) => {
-          resolveRepinDetail = () => resolve({
+        detailCallNum += 1;
+        if (detailCallNum === 1) {
+          return Promise.resolve({
             ok: true,
             status: 200,
             headers: { get: () => 'application/json' },
@@ -3936,7 +3940,21 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
               id: 'c-repin-fail',
               domainId: 'ai',
               headline: 'Repin failure story',
-              items: [{ id: 'item-repin-b', sourceName: 'Wire B', title: 'B', url: 'https://wire.example/b' }],
+              items: [{ id: 'item-repin-a', sourceName: 'Wire A', title: 'A', url: 'https://wire.example/a' }],
+            }),
+          });
+        }
+        const nextPinId = detailCallNum === 2 ? 'item-repin-b' : 'item-repin-c';
+        return new Promise((resolve) => {
+          resolveReopenRepin = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              id: 'c-repin-fail',
+              domainId: 'ai',
+              headline: 'Repin failure story',
+              items: [{ id: nextPinId, sourceName: `Wire ${nextPinId}`, title: nextPinId, url: `https://wire.example/${nextPinId}` }],
             }),
           });
         });
@@ -3959,20 +3977,48 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     webStore.feedItems = [
       { id: 'c-repin-fail', domainId: 'ai', headline: 'Repin failure story', summaryExcerpt: 'Pending', sourceNames: ['Wire A'] },
     ];
-    const openPromise = webStore.openClusterReader('c-repin-fail');
+    // Open initial cluster pinned to item-repin-a
+    await webStore.openClusterReader('c-repin-fail');
     await flushPromises();
-    // Pre-populate a prior resolvedSourceItemId so reconciliation increments sourceSelectionRev on repin
-    webStore.resolvedSourceItemId = 'item-repin-a';
+    expect(webStore.resolvedSourceItemId).toBe('item-repin-a');
+
+    // (a) Same-reader reopen repins item-repin-a -> item-repin-b while composer stays empty -> failed Q1 restores!
+    const revBeforeA = webStore.sourceSelectionRev;
+    const explicitBeforeA = webStore.explicitSourceSwitchRev;
+    const reopenPromiseA = webStore.openClusterReader('c-repin-fail');
+    await flushPromises();
     const repinTa = wrapper.find('.cw-drawer-footer textarea.cw-composer-input');
-    await repinTa.setValue('Deferred question surviving repin?');
+    await repinTa.setValue('Deferred Q1 surviving repin?');
     await repinTa.trigger('keydown', { key: 'Enter' });
     await flushPromises();
     expect(wrapper.vm.composerInput).toBe('');
-    resolveRepinDetail();
-    await openPromise;
+    resolveReopenRepin();
+    await reopenPromiseA;
     await flushPromises();
+    expect(webStore.resolvedSourceItemId).toBe('item-repin-b');
+    expect(webStore.sourceSelectionRev).toBe(revBeforeA + 1);
+    expect(webStore.explicitSourceSwitchRev).toBe(explicitBeforeA);
     expect(webStore.followUpError).toContain('Upstream timeout after repin');
-    expect(wrapper.vm.composerInput).toBe('Deferred question surviving repin?');
+    expect(wrapper.vm.composerInput).toBe('Deferred Q1 surviving repin?');
+
+    // (b) Same-reader reopen repins item-repin-b -> item-repin-c while user types newer draft Q2 -> Q2 survives repin & failed Q1!
+    const revBeforeB = webStore.sourceSelectionRev;
+    const explicitBeforeB = webStore.explicitSourceSwitchRev;
+    const reopenPromiseB = webStore.openClusterReader('c-repin-fail');
+    await flushPromises();
+    await repinTa.setValue('Deferred Q1b');
+    await repinTa.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(wrapper.vm.composerInput).toBe('');
+    // User types newer draft Q2 BEFORE detail resolves and repins b -> c
+    await repinTa.setValue('Newer draft Q2 must never be lost');
+    resolveReopenRepin();
+    await reopenPromiseB;
+    await flushPromises();
+    expect(webStore.resolvedSourceItemId).toBe('item-repin-c');
+    expect(webStore.sourceSelectionRev).toBe(revBeforeB + 1);
+    expect(webStore.explicitSourceSwitchRev).toBe(explicitBeforeB);
+    expect(wrapper.vm.composerInput).toBe('Newer draft Q2 must never be lost');
 
     wrapper.unmount();
   });

@@ -1898,6 +1898,14 @@ test.describe('Yeaft Cosmos UI', () => {
     }, mockAgent.agentId);
     for (const shortVp of [{ width: 320, height: 460 }, { width: 320, height: 260 }]) {
       await page.setViewportSize(shortVp);
+      if (shortVp.height === 260) {
+        // R3 Major #1: Combine 320x260 short viewport + 5-line draft + active graphError strip simultaneously!
+        await page.evaluate(() => {
+          const cw = window.Pinia.useCosmicWebStore();
+          cw.graphError = 'Short-viewport combined graph error';
+          cw.graphLoading = false;
+        });
+      }
       await composerTextarea.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5');
       await composerTextarea.dispatchEvent('input');
       const [drawerBox, triggerBox] = await Promise.all([
@@ -1908,6 +1916,9 @@ test.describe('Yeaft Cosmos UI', () => {
       expect(triggerBox.y).toBeGreaterThanOrEqual(drawerBox.y - 1);
       expect(triggerBox.y + triggerBox.height).toBeLessThanOrEqual(drawerBox.y + drawerBox.height + 1);
       expect(triggerBox.y + triggerBox.height).toBeLessThanOrEqual(shortVp.height);
+      if (shortVp.height === 260) {
+        await expect(page.locator('.cw-drawer .cw-graph-retry-btn')).toBeAttached();
+      }
 
       await page.locator('.cw-drawer-footer .cw-agent-trigger').click();
       const agentPopover = page.locator('.cw-agent-popover');
@@ -1924,6 +1935,9 @@ test.describe('Yeaft Cosmos UI', () => {
       await lastOpt.click();
       await expect(agentPopover).toHaveCount(0);
       await expect(page.locator('.cw-drawer-footer .cw-agent-trigger-name')).toContainText('orbital-node-7');
+      if (shortVp.height === 260) {
+        await page.evaluate(() => { window.Pinia.useCosmicWebStore().graphError = null; });
+      }
     }
     await page.evaluate((primaryId) => {
       const chat = window.Pinia.useChatStore();

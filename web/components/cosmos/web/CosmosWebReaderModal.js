@@ -350,8 +350,10 @@ export default {
       this.$nextTick(() => this.resetComposerHeight());
     },
     'webStore.sourceSelectionRev'() {
-      this.composerInput = '';
       this.failedMediaUrls = {};
+    },
+    'webStore.explicitSourceSwitchRev'() {
+      this.composerInput = '';
       this.$nextTick(() => this.resetComposerHeight());
     },
   },

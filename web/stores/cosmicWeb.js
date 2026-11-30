@@ -384,6 +384,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
     readerClusterId: null,
     readerItemId: null,
     sourceSelectionRev: 0,
+    explicitSourceSwitchRev: 0,
     focusedDomainId: null,
 
     activeClusterDetail: null,
@@ -943,6 +944,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.detailLoading = false;
       if (!isSameSessionReopen) {
         this.sourceSelectionRev += 1;
+        this.explicitSourceSwitchRev += 1;
         invalidateChannel('article');
         invalidateChannel('aiBrief');
         invalidateChannel('followUp');
@@ -1183,6 +1185,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       clearAutoBriefTimer();
       readerSessionToken += 1;
       this.sourceSelectionRev += 1;
+      this.explicitSourceSwitchRev += 1;
       this.readerSelectionMode = nextMode;
       this.readerItemId = resolvedItemId;
       this.activeArticleItemId = resolvedItemId;
@@ -1225,6 +1228,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       clearAutoBriefTimer();
       readerSessionToken += 1;
       this.sourceSelectionRev += 1;
+      this.explicitSourceSwitchRev += 1;
       invalidateChannel('detail');
       invalidateChannel('community');
       invalidateChannel('article');
@@ -2169,6 +2173,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       }
       bandSessionSeq += 1;
       this.sourceSelectionRev += 1;
+      this.explicitSourceSwitchRev += 1;
       this.activeInWebBand = false;
       readerSessionToken += 1;
       bootstrapInflight = null;
