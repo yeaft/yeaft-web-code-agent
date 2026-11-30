@@ -742,4 +742,82 @@ describe('Creation AI assistant', () => {
     const replayed = callParams[1].messages.find(m => m.role === 'assistant');
     expect(replayed.providerState).toMatchObject({ protocol: 'gemini' });
   });
+
+  it('startReadingQa holds the job-owned rootFd open across deferred setup and successive real local tool calls, and closes it on completion and cancellation', async () => {
+    const fs = await import('node:fs');
+    const { buildDefaultReadingQaTools } = await import('../../../../agent/yeaft/creations/qa-tools.js');
+    if (process.platform !== 'linux' || !fs.existsSync('/proc/self/fd')) return;
+
+    const testDir = fs.mkdtempSync(join(tmpdir(), 'qa-rootfd-'));
+    try {
+      const wsDir = join(testDir, 'ws');
+      mkdirSync(join(wsDir, 'sources'), { recursive: true });
+      fs.writeFileSync(join(wsDir, 'sources', 'a.md'), 'alpha content');
+      const realWs = fs.realpathSync(wsDir);
+      const fakeStore = {
+        getCreation: () => ({ id: 'c1', category: 'study', rootDir: realWs, createdAt: 1 }),
+        resolveWorkspaceBinding: () => ({ rootDir: realWs, boundRootIdentity: null }),
+      };
+
+      // 1. Completion path: verify rootFd stays open through deferred setup + 2 real local tool calls, then closes
+      let observedBinding;
+      let turn = 0;
+      const stream = vi.fn().mockImplementation(async function* () {
+        turn++;
+        if (turn === 1) {
+          expect(observedBinding.isClosed()).toBe(false);
+          expect(fs.existsSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(true);
+          yield { type: 'tool_call', id: 't1', name: 'ListDir', input: { path: 'sources' } };
+          yield { type: 'stop', stopReason: 'tool_use' };
+        } else if (turn === 2) {
+          expect(observedBinding.isClosed()).toBe(false);
+          expect(fs.existsSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(true);
+          yield { type: 'tool_call', id: 't2', name: 'FileRead', input: { file_path: 'sources/a.md' } };
+          yield { type: 'stop', stopReason: 'tool_use' };
+        } else {
+          expect(observedBinding.isClosed()).toBe(false);
+          yield { type: 'text_delta', text: 'Read alpha content.' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        }
+      });
+      assistant = createCreationAiAssistant({
+        store: fakeStore,
+        adapterFactory: async () => ({ adapter: { stream }, model: 'm', fastModel: 'fast', config: { search: { disableWebResearch: true } } }),
+        qaToolsFactory: async (args) => {
+          observedBinding = args.workspaceBinding;
+          return buildDefaultReadingQaTools(args);
+        },
+      });
+      const { jobId } = assistant.startReadingQa({ creationId: 'c1', scope: 'selection', selectedText: 'alpha', question: 'explain' });
+      const res = await assistant.waitForJob(jobId);
+      expect(res).toMatchObject({ status: 'completed', answer: 'Read alpha content.' });
+      expect(observedBinding.isClosed()).toBe(true);
+      expect(fs.existsSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(false);
+
+      // 2. Cancellation path: verify rootFd closes cleanly when cancelled mid-setup
+      let cancelBinding;
+      let releaseAdapter;
+      assistant = createCreationAiAssistant({
+        store: fakeStore,
+        adapterFactory: () => new Promise((resolve) => { releaseAdapter = resolve; }),
+        qaToolsFactory: async (args) => {
+          cancelBinding = args.workspaceBinding;
+          return buildDefaultReadingQaTools(args);
+        },
+      });
+      // Spy via startReadingQa's internal binding by cancelling immediately during deferred adapterFactory
+      const { jobId: cancelJobId } = assistant.startReadingQa({ creationId: 'c1', scope: 'selection', selectedText: 'alpha', question: 'cancel me' });
+      const done = assistant.waitForJob(cancelJobId);
+      await vi.waitFor(() => expect(releaseAdapter).toBeTypeOf('function'));
+      const openFdsBefore = fs.readdirSync('/proc/self/fd').length;
+      assistant.cancelJob(cancelJobId);
+      const cancelRes = await done;
+      expect(cancelRes.status).toBe('cancelled');
+      expect(cancelBinding).toBeUndefined();
+      // Descriptor count decreased (the job-owned rootFd was closed in onSettled)
+      expect(fs.readdirSync('/proc/self/fd').length).toBeLessThan(openFdsBefore);
+    } finally {
+      fs.rmSync(testDir, { recursive: true, force: true });
+    }
+  });
 });
