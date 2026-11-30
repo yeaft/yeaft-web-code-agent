@@ -432,10 +432,15 @@ describe('Creation WebSocket relay', () => {
     const token = issueSessionToken('alice');
     clock.mockReturnValue(now + 240_000);
     const ws = socket();
+    // Drain the connection's delayed Agent-list broadcast in this fixture.
+    // With real timers it can fire against the next test's replacement clients.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     handleWebConnection(ws, new URL('https://example.test/ws'), { headers: { cookie: `yeaft_session=${token}` } });
     const connected = [...state.webClients.values()].find(c => c.ws === ws);
     expect(connected.authToken).toBe(token);
     connected.encryptOutbound = false;
+    await vi.advanceTimersByTimeAsync(100);
+    vi.useRealTimers();
     ws.send.mockClear();
     if (kind === 'response') await relay.request(connected, msg());
     const requestId = kind === 'response' ? frame(agent).requestId : null;
