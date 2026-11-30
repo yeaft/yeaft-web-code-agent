@@ -45,8 +45,9 @@ export function supportsPinnedQaWorkspace() {
 }
 
 /**
- * Synchronously pin and capture the canonical root directory's `{ dev, ino }`
- * identity at job-acceptance time, before any async adapter setup.
+ * Synchronously open and pin the canonical workspace root directory descriptor
+ * at job-acceptance time, keeping `rootFd` held open until `close()` is called
+ * on job settlement so the OS cannot reuse the inode while the job is active.
  */
 export function capturePinnedWorkspaceBinding(binding) {
   if (!binding?.rootDir || !supportsPinnedQaWorkspace()) return null;
@@ -57,23 +58,40 @@ export function capturePinnedWorkspaceBinding(binding) {
   try {
     fd = fs.openSync(rootDir, dirFlags);
     const stat = fs.fstatSync(fd, { bigint: true });
-    if (!stat.isDirectory()) return null;
-    const real = fs.realpathSync(fdPath(fd));
-    if (real !== rootDir) return null;
-    const expected = binding.boundRootIdentity ?? null;
-    if (expected != null && (String(stat.dev) !== String(expected.dev) || String(stat.ino) !== String(expected.ino))) {
+    if (!stat.isDirectory()) {
+      fs.closeSync(fd);
       return null;
     }
+    const real = fs.realpathSync(fdPath(fd));
+    if (real !== rootDir) {
+      fs.closeSync(fd);
+      return null;
+    }
+    const expected = binding.boundRootIdentity ?? null;
+    if (expected != null && (String(stat.dev) !== String(expected.dev) || String(stat.ino) !== String(expected.ino))) {
+      fs.closeSync(fd);
+      return null;
+    }
+    let closed = false;
+    const pinnedFd = fd;
+    fd = undefined;
     return {
       rootDir: real,
       boundRootIdentity: expected ?? { dev: String(stat.dev), ino: String(stat.ino) },
+      rootFd: pinnedFd,
+      rootStat: stat,
+      isClosed: () => closed,
+      close: () => {
+        if (closed) return;
+        closed = true;
+        try { fs.closeSync(pinnedFd); } catch { /* ignore */ }
+      },
     };
   } catch {
-    return null;
-  } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch { /* ignore */ }
     }
+    return null;
   }
 }
 
@@ -502,7 +520,23 @@ async function withPinnedDirectory(binding, segments, use) {
 
   try {
     let curCanonical = rootDir;
-    let curFd = openStep(rootDir, curCanonical, true);
+    let curFd;
+    const ownsRootFd = !(typeof binding.rootFd === 'number' && !binding.isClosed?.());
+    if (!ownsRootFd) {
+      const rootStat = binding.rootStat ?? fs.fstatSync(binding.rootFd, { bigint: true });
+      if (binding.boundRootIdentity != null) {
+        if (String(rootStat.dev) !== String(binding.boundRootIdentity.dev)
+          || String(rootStat.ino) !== String(binding.boundRootIdentity.ino)) {
+          throw new WorkspaceDriftError('Bound workspace root identity mismatch');
+        }
+      }
+      const rootEntry = { fd: binding.rootFd, canonical: curCanonical, stat: rootStat, borrowed: true };
+      verify(rootEntry);
+      handles.push(rootEntry);
+      curFd = binding.rootFd;
+    } else {
+      curFd = openStep(rootDir, curCanonical, true);
+    }
     for (const seg of segments) {
       handles.forEach(verify);
       curCanonical = path.join(curCanonical, seg);
@@ -516,6 +550,7 @@ async function withPinnedDirectory(binding, segments, use) {
     });
   } finally {
     for (const h of handles.reverse()) {
+      if (h.borrowed) continue;
       try { fs.closeSync(h.fd); } catch { /* ignore */ }
     }
   }
@@ -827,9 +862,22 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
     );
   }
 
-  const pinnedBinding = workspaceBinding?.rootDir && workspaceBinding?.boundRootIdentity
-    ? capturePinnedWorkspaceBinding(workspaceBinding)
-    : null;
+  let pinnedBinding = null;
+  if (typeof workspaceBinding?.rootFd === 'number' && !workspaceBinding.isClosed?.()) {
+    try {
+      await withPinnedDirectory(workspaceBinding, [], async () => { pinnedBinding = workspaceBinding; });
+    } catch {
+      pinnedBinding = null;
+    }
+  } else if (workspaceBinding?.rootDir && workspaceBinding?.boundRootIdentity) {
+    const captured = capturePinnedWorkspaceBinding(workspaceBinding);
+    if (captured) {
+      // Standalone callers (e.g. unit tests) that pass a plain binding without a job-owned fd
+      // get a validated identity snapshot; close the temporary descriptor after validation.
+      captured.close();
+      pinnedBinding = { rootDir: captured.rootDir, boundRootIdentity: captured.boundRootIdentity };
+    }
+  }
 
   if (pinnedBinding) {
     hasLocalTools = true;

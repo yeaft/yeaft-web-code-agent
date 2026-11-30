@@ -663,7 +663,8 @@ describe('Creation AI assistant', () => {
         yield { type: 'tool_call', id: 'tc_r2', name: 'WebSearch', input: { query: 'q_r2' } };
         yield { type: 'stop', stopReason: 'tool_use' };
       } else {
-        // Final round emits only a tool call with NO final-round text -> must fail!
+        // Final round emits narration + a tool call -> must still fail closed!
+        yield { type: 'text_delta', text: 'Let me search one more time...' };
         yield { type: 'tool_call', id: 'tc_r3', name: 'WebSearch', input: { query: 'q_r3' } };
         yield { type: 'stop', stopReason: 'tool_use' };
       }

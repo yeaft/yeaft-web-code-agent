@@ -454,14 +454,14 @@ async function runReadingQaModel(configured, options, prompts, history, toolBund
 
     signal.throwIfAborted();
     if (!allowTools || rawToolCalls.length === 0) {
-      // Require actual final-round answer text rather than earlier tool-round narration.
-      if (rawToolCalls.length > 0 && !roundText.trim()) {
+      // Reject any terminal round that still requests tool execution, even if it emitted narration text.
+      if (rawToolCalls.length > 0) {
         fail('INVALID_MODEL_RESPONSE', 'Model attempted tool call after tool budget was exhausted');
       }
-      if (stopReason === 'tool_use' && !roundText.trim()) {
+      if (stopReason === 'tool_use') {
         fail('INVALID_MODEL_RESPONSE', 'Model stopped for tool use without returning a final answer');
       }
-      if (stopReason && !['end_turn', 'stop_sequence', 'stop', 'max_tokens', 'length', 'tool_use'].includes(stopReason)) {
+      if (stopReason && !['end_turn', 'stop_sequence', 'stop', 'max_tokens', 'length'].includes(stopReason)) {
         fail('INVALID_MODEL_RESPONSE', 'Model response did not finish normally');
       }
       if (!roundText.trim()) {
@@ -670,43 +670,51 @@ export function createCreationAiAssistant({
       const documentExcerpt = fullContent
         ? (selectedText ? undefined : safePrefix(fullContent, READING_QA_MAX_DOC_EXCERPT_CHARS))
         : undefined;
-      const jobId = launch(options, meta, async ({ jobId: activeJobId, signal, emit }) => {
-        const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(READING_QA_TIMEOUT_MS)]);
-        let result;
-        try {
-          const configured = await abortable(requestSignal, () => adapterFactory({ yeaftDir }));
-          const toolBundle = await abortable(requestSignal, () => qaToolsFactory({
-            workspaceBinding,
-            config: configured.config,
-            locale: options.locale,
-          }));
-          const prompts = buildReadingQaPrompts({
-            ...options,
-            preset,
-            question,
-            selectedText,
-            ...ctxSlice,
-            documentExcerpt,
-            hasWebTools: Boolean(toolBundle?.hasWebTools),
-            hasLocalTools: Boolean(toolBundle?.hasLocalTools),
-          });
-          const { answer, toolsUsed } = await runReadingQaModel(
-            configured, options, prompts, history, toolBundle,
-            { jobId: activeJobId, ownerId: meta.ownerId, yeaftDir, signal: requestSignal, emit },
-          );
-          requestSignal.throwIfAborted();
-          result = { status: 'completed', answer, toolsUsed };
-        } catch (error) {
-          result = {
-            status: signal.aborted ? 'cancelled' : 'failed',
-            answer: '',
-            toolsUsed: [],
-            error: modelError(error, requestSignal),
-          };
-        }
-        emit('reading_qa_complete', result);
-        return result;
-      });
+      let jobId;
+      try {
+        jobId = launch(options, meta, async ({ jobId: activeJobId, signal, emit }) => {
+          const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(READING_QA_TIMEOUT_MS)]);
+          let result;
+          try {
+            const configured = await abortable(requestSignal, () => adapterFactory({ yeaftDir }));
+            const toolBundle = await abortable(requestSignal, () => qaToolsFactory({
+              workspaceBinding,
+              config: configured.config,
+              locale: options.locale,
+            }));
+            const prompts = buildReadingQaPrompts({
+              ...options,
+              preset,
+              question,
+              selectedText,
+              ...ctxSlice,
+              documentExcerpt,
+              hasWebTools: Boolean(toolBundle?.hasWebTools),
+              hasLocalTools: Boolean(toolBundle?.hasLocalTools),
+            });
+            const { answer, toolsUsed } = await runReadingQaModel(
+              configured, options, prompts, history, toolBundle,
+              { jobId: activeJobId, ownerId: meta.ownerId, yeaftDir, signal: requestSignal, emit },
+            );
+            requestSignal.throwIfAborted();
+            result = { status: 'completed', answer, toolsUsed };
+          } catch (error) {
+            result = {
+              status: signal.aborted ? 'cancelled' : 'failed',
+              answer: '',
+              toolsUsed: [],
+              error: modelError(error, requestSignal),
+            };
+          }
+          emit('reading_qa_complete', result);
+          return result;
+        }, () => {
+          workspaceBinding?.close?.();
+        });
+      } catch (err) {
+        workspaceBinding?.close?.();
+        throw err;
+      }
       return { jobId, status: 'running' };
     },
     startReview(payload, meta = {}) {
