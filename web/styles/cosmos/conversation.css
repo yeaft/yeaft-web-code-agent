@@ -6,6 +6,7 @@
 .cosmos-drawer {
   /* Map Yeaft global tokens inside drawer so MessageList, ChatInput & Workbench inherit planetary skin
      regardless of light/dark classic theme setting (all color tokens strictly rgba, never gradient). */
+  color-scheme: dark;
   --bg-main: transparent;
   --bg-primary: rgba(var(--p-tint-rgb), 0.34);
   --bg-secondary: var(--p-surface);
@@ -19,8 +20,8 @@
   --bg-user-msg-subtle: var(--p-user-bg);
   --surface-2: rgba(var(--p-accent-rgb), 0.10);
   --bg-subtle: rgba(var(--p-accent-rgb), 0.06);
-  --bg-workbench: rgba(var(--p-tint-rgb), 0.78);
-  --bg-elevated: rgba(var(--p-tint-rgb), 0.88);
+  --bg-workbench: rgba(var(--p-tint-rgb), 0.14);
+  --bg-elevated: rgba(var(--p-tint-rgb), 0.90);
   --sidebar-hover: rgba(var(--p-accent-rgb), 0.12);
   --session-active: rgba(var(--p-accent-rgb), 0.20);
   --elevated-hover: rgba(var(--p-accent-rgb), 0.15);
@@ -34,11 +35,26 @@
   --border-subtle: rgba(var(--p-accent-rgb), 0.12);
   --accent-color: var(--p-accent);
   --accent: var(--p-accent);
+  --accent-hover: color-mix(in srgb, var(--p-accent) 84%, white);
+  --accent-soft: rgba(var(--p-accent-rgb), 0.14);
+  --accent-bg: rgba(var(--p-accent-rgb), 0.14);
   --accent-blue: var(--p-accent);
+  --accent-blue-hover: color-mix(in srgb, var(--p-accent) 84%, white);
   --accent-fg: var(--p-send-ink);
+  --focus-ring: rgba(var(--p-accent-rgb), 0.24);
+  --focus-ring-color: var(--p-accent);
+  --inline-code-bg: rgba(255, 255, 255, 0.065);
   --code-bg: rgba(2, 6, 16, 0.68);
   --code-header-bg: rgba(var(--p-tint-rgb), 0.72);
   --code-text: var(--p-ink);
+  --syntax-comment: #8ea4c2;
+  --syntax-keyword: #d6b2f2;
+  --syntax-string: #f2be88;
+  --syntax-number: #7fe0d0;
+  --syntax-title: #f0cf88;
+  --syntax-variable: #9fd0ff;
+  --syntax-attribute: #b6cef0;
+  --syntax-meta: #b8c4d8;
   --diff-add-bg: rgba(96, 198, 134, 0.12);
   --diff-add-border: rgba(96, 198, 134, 0.30);
   --diff-add-text: #9ee0b4;
@@ -46,11 +62,28 @@
   --diff-del-border: rgba(232, 110, 122, 0.30);
   --diff-del-text: #f2a6ae;
   --diff-line-num: rgba(168, 192, 224, 0.48);
+  --diff-header-bg: rgba(var(--p-tint-rgb), 0.56);
+  --creation-diff-add-bg: rgba(96, 198, 134, 0.14);
+  --creation-diff-add-text: #9ee0b4;
+  --creation-diff-del-bg: rgba(232, 110, 122, 0.14);
+  --creation-diff-del-text: #f2a6ae;
+  --creation-status-generating: #ffbe5c;
+  --creation-status-attention: #ff8c96;
+  --creation-status-ready: #6be4b8;
+  --success: #6be4b8;
+  --warn-text: #ffd080;
+  --warn-bg: rgba(255, 190, 92, 0.13);
+  --tag-low-bg: rgba(107, 228, 184, 0.14);
+  --tag-low-fg: #7ef0c7;
   --error: #ff8c96;
   --error-text: #ff8c96;
   --error-bg: rgba(255, 118, 128, 0.15);
   --status-busy: var(--p-accent);
   --tool-bg: rgba(255, 255, 255, 0.055);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.24);
+  --shadow-md: 0 8px 26px rgba(0, 0, 0, 0.40);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.56);
+  --select-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath fill='%23c6d6ee' d='M5.25 7.5l4.75 4.75L14.75 7.5z'/%3E%3C/svg%3E");
   --session-content-width: 100%;
   --c-drawer-gutter: clamp(18px, calc(var(--c-panel-w, 460px) * 0.024), 30px);
 
@@ -79,6 +112,22 @@
   overflow: hidden;
   animation: cosmos-drawer-in 260ms var(--c-ease);
   transition: width 220ms var(--c-ease), background 320ms ease;
+}
+
+/* Unified continuous planetary glass canvas when Chat + Workbench are split side-by-side:
+   keeps Earth/planet glow softly breathing across both panes without washing out chat
+   or cutting a pitch-black opaque wall down the middle. */
+.cosmos-drawer.is-workbench-split {
+  background: linear-gradient(
+    90deg,
+    rgba(var(--p-tint-rgb), 0.0) 0%,
+    rgba(var(--p-tint-rgb), 0.28) 10px,
+    rgba(var(--p-tint-rgb), 0.50) 28px,
+    rgba(var(--p-tint-rgb), 0.62) 52%,
+    rgba(var(--p-tint-rgb), 0.68) 100%
+  );
+  backdrop-filter: blur(22px) saturate(138%);
+  -webkit-backdrop-filter: blur(22px) saturate(138%);
 }
 
 .cosmos-drawer.is-resizing {
@@ -780,7 +829,7 @@
 .cosmos-drawer-body.is-workbench-split > .cosmos-drawer-chat {
   flex: 0 0 42%;
   min-width: 340px;
-  border-right: 1px solid rgba(var(--p-accent-rgb), 0.14);
+  border-right: 0;
 }
 
 .cosmos-drawer-body.is-workbench-split > .cosmos-workbench-host {
@@ -789,6 +838,31 @@
   z-index: 2;
   flex: 1;
   min-width: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(var(--p-tint-rgb), 0.08) 0%,
+    rgba(2, 6, 15, 0.16) 100%
+  );
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.cosmos-drawer-body.is-workbench-split > .cosmos-workbench-host::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 4%;
+  bottom: 4%;
+  width: 1px;
+  pointer-events: none;
+  z-index: 4;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(var(--p-accent-rgb), 0.22) 22%,
+    rgba(var(--p-accent-rgb), 0.16) 78%,
+    transparent 100%
+  );
 }
 
 .cosmos-drawer-body.is-overlay-open > .cosmos-drawer-chat {
@@ -1194,16 +1268,21 @@
   border: 1px solid rgba(255, 255, 255, 0.07);
 }
 
-/* ── Embedded Real Workbench Overlay Inside Planetary Drawer ── */
+/* ── Embedded Real Workbench Inside Planetary Drawer (Unified Cosmos Glass) ── */
 .cosmos-workbench-host {
-  /* Restore solid dark-glass surface tokens for Workbench, Files, Git Diff, Terminal & Browser
-     so Light global theme never leaks white backgrounds behind light planetary text. */
-  --bg-main: rgba(var(--p-tint-rgb), 0.88);
-  --bg-workbench: rgba(var(--p-tint-rgb), 0.78);
-  --bg-sidebar: rgba(var(--p-tint-rgb), 0.84);
-  --bg-input: rgba(4, 10, 22, 0.70);
-  --bg-input-wrapper: rgba(4, 10, 22, 0.70);
-  --bg-elevated: rgba(var(--p-tint-rgb), 0.94);
+  /* Sheer planetary glass tokens so Workbench, Creations, Canvas, Files, Git & Terminal
+     share the exact same translucent cosmic design language as the left conversation pane
+     while staying fully isolated from Light global theme leaks. */
+  --bg-main: transparent;
+  --bg-workbench: rgba(var(--p-tint-rgb), 0.10);
+  --bg-sidebar: rgba(var(--p-tint-rgb), 0.14);
+  --bg-input: rgba(255, 255, 255, 0.055);
+  --bg-input-wrapper: rgba(255, 255, 255, 0.055);
+  --bg-elevated: rgba(var(--p-tint-rgb), 0.90);
+  --border-color: rgba(var(--p-accent-rgb), 0.16);
+  --border-light: rgba(var(--p-accent-rgb), 0.10);
+  --sidebar-hover: rgba(var(--p-accent-rgb), 0.12);
+  --session-active: rgba(var(--p-accent-rgb), 0.18);
 
   position: absolute;
   inset: 0;
@@ -1212,11 +1291,11 @@
   flex-direction: column;
   background: linear-gradient(
     180deg,
-    rgba(var(--p-tint-rgb), 0.94),
-    rgba(var(--p-tint-rgb), 0.97)
+    rgba(var(--p-tint-rgb), 0.36) 0%,
+    rgba(2, 6, 15, 0.52) 100%
   );
-  backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
+  backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
 }
 
 .cosmos-workbench-host .workbench-panel,
@@ -1239,10 +1318,511 @@
   display: none !important;
 }
 
-.cosmos-workbench-host .ctx-menu {
-  background: rgba(6, 13, 28, 0.96);
+/* Workbench tab bar: floating Cosmos glass pills matching .cosmos-drawer-head */
+.cosmos-workbench-host .workbench-header {
+  height: 40px;
+  padding: 0 10px;
+  gap: 5px;
+  background: linear-gradient(
+    180deg,
+    rgba(2, 5, 14, 0.22) 0%,
+    transparent 100%
+  );
+  border-bottom: 1px solid rgba(var(--p-accent-rgb), 0.10);
+}
+
+.cosmos-workbench-host .workbench-tabs {
+  align-items: center;
+  gap: 4px;
+}
+
+.cosmos-workbench-host .workbench-item-tab {
+  height: 28px;
+  min-width: 76px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--p-radius) * 0.62);
+  background: transparent;
+  color: var(--p-muted);
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.cosmos-workbench-host .workbench-item-tab:hover {
+  background: rgba(var(--p-accent-rgb), 0.10);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .workbench-item-tab.active {
+  background: rgba(var(--p-accent-rgb), 0.16);
   border-color: rgba(var(--p-accent-rgb), 0.28);
   color: var(--p-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.cosmos-workbench-host .workbench-item-select {
+  padding: 0 4px 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.cosmos-workbench-host .workbench-item-close {
+  width: 18px;
+  height: 18px;
+  margin: 0 5px 0 auto;
+  border-radius: 999px;
+  font-size: 14px;
+  color: var(--p-faint);
+}
+
+.cosmos-workbench-host .workbench-item-close:hover,
+.cosmos-workbench-host .workbench-item-close:focus-visible {
+  background: rgba(var(--p-accent-rgb), 0.20);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .workbench-add-wrap {
+  flex: 0 0 28px;
+  height: 28px;
+}
+
+.cosmos-workbench-host .workbench-header-action {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  color: var(--p-muted);
+}
+
+.cosmos-workbench-host .workbench-header-action:hover {
+  background: rgba(var(--p-accent-rgb), 0.15);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .workbench-header-action:focus-visible {
+  outline: 1.5px solid rgba(var(--p-accent-rgb), 0.78);
+  outline-offset: 2px;
+}
+
+/* Workbench launcher & capability cards */
+.cosmos-workbench-host .workbench-capability-card {
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(var(--p-accent-rgb), 0.14);
+  border-radius: var(--p-radius);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.cosmos-workbench-host .workbench-capability-card:hover {
+  background: rgba(var(--p-accent-rgb), 0.13);
+  border-color: rgba(var(--p-accent-rgb), 0.30);
+}
+
+.cosmos-workbench-host .workbench-capability-card.unavailable {
+  background: rgba(255, 255, 255, 0.025);
+  opacity: 0.76;
+}
+
+.cosmos-workbench-host .workbench-capability-icon {
+  background: rgba(var(--p-accent-rgb), 0.15);
+  color: var(--p-accent);
+  border-radius: calc(var(--p-radius) * 0.58);
+}
+
+/* Creation Workspace: single atmospheric sheet + Cosmos pills & inset active rows */
+.cosmos-workbench-host .creation-wb-root,
+.cosmos-workbench-host .creation-wb-doc-canvas,
+.cosmos-workbench-host .creation-wb-media-pane,
+.cosmos-workbench-host .file-canvas-view,
+.cosmos-workbench-host .canvas-doc-scroll,
+.cosmos-workbench-host .canvas-image-stage,
+.cosmos-workbench-host .canvas-video-stage,
+.cosmos-workbench-host .browser-panel,
+.cosmos-workbench-host .browser-stage {
+  background: transparent;
+}
+
+.cosmos-workbench-host .creation-wb-topbar,
+.cosmos-workbench-host .creation-wb-header,
+.cosmos-workbench-host .creation-wb-media-bar,
+.cosmos-workbench-host .creation-wb-docs-bar {
+  background: rgba(255, 255, 255, 0.014);
+  border-bottom-color: rgba(var(--p-accent-rgb), 0.10);
+}
+
+.cosmos-workbench-host .creation-wb-topbar {
+  min-height: 38px;
+  padding: 4px 12px;
+}
+
+.cosmos-workbench-host .creation-wb-title-trigger {
+  border-radius: 999px;
+  padding: 0 10px 0 8px;
+}
+
+.cosmos-workbench-host .creation-wb-title-trigger:hover {
+  background: rgba(var(--p-accent-rgb), 0.13);
+}
+
+.cosmos-workbench-host .creation-wb-topbar .creation-wb-tabs {
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(var(--p-accent-rgb), 0.14);
+}
+
+.cosmos-workbench-host .creation-wb-topbar .creation-wb-tab {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  color: var(--p-muted);
+}
+
+.cosmos-workbench-host .creation-wb-topbar .creation-wb-tab:hover {
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .creation-wb-topbar .creation-wb-tab.active {
+  background: rgba(var(--p-accent-rgb), 0.18);
+  color: var(--p-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+
+.cosmos-workbench-host .creation-wb-tab-count {
+  background: rgba(255, 255, 255, 0.075);
+  color: var(--p-faint);
+}
+
+.cosmos-workbench-host .creation-wb-tab.active .creation-wb-tab-count {
+  background: rgba(var(--p-accent-rgb), 0.24);
+  color: var(--p-accent);
+}
+
+.cosmos-workbench-host .creation-wb-icon-btn,
+.cosmos-workbench-host .creation-wb-text-btn {
+  border-radius: 999px;
+  color: var(--p-muted);
+}
+
+.cosmos-workbench-host .creation-wb-icon-btn:hover:not(:disabled),
+.cosmos-workbench-host .creation-wb-text-btn:hover:not(:disabled) {
+  background: rgba(var(--p-accent-rgb), 0.14);
+  color: var(--p-ink);
+}
+
+/* Creation Document Tree & File Tree: sheer sidebar + rounded Cosmos rows */
+.cosmos-workbench-host .creation-wb-doc-tree,
+.cosmos-workbench-host .creation-wb-tree-rail,
+.cosmos-workbench-host .file-tree-panel {
+  background: rgba(var(--p-tint-rgb), 0.14);
+  border-right-color: rgba(var(--p-accent-rgb), 0.10);
+}
+
+.cosmos-workbench-host .creation-wb-doc-tree-backdrop {
+  background: rgba(2, 6, 15, 0.42);
+}
+
+.cosmos-workbench-host .creation-wb-doc-tree-head {
+  height: 41px;
+  min-height: 41px;
+  padding: 0 8px 0 14px;
+  border-bottom-color: rgba(var(--p-accent-rgb), 0.09);
+}
+
+.cosmos-workbench-host .creation-wb-doc-tree-list {
+  padding: 6px;
+}
+
+.cosmos-workbench-host .creation-wb-tree-row {
+  border-radius: calc(var(--p-radius) * 0.52);
+  border: 1px solid transparent;
+  margin-bottom: 2px;
+  color: var(--p-muted);
+}
+
+.cosmos-workbench-host .creation-wb-tree-row:hover {
+  background: rgba(var(--p-accent-rgb), 0.10);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .creation-wb-tree-row.is-active {
+  background: rgba(var(--p-accent-rgb), 0.17);
+  border-color: rgba(var(--p-accent-rgb), 0.30);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .creation-wb-docs-pane.is-narrow .creation-wb-doc-tree {
+  background: rgba(var(--p-tint-rgb), 0.92);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  border-right-color: rgba(var(--p-accent-rgb), 0.22);
+  box-shadow: 12px 0 38px rgba(0, 0, 0, 0.50);
+}
+
+@container creation-wb (max-width: 900px) {
+  .cosmos-workbench-host .creation-wb-doc-tree {
+    background: rgba(var(--p-tint-rgb), 0.92);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    border-right-color: rgba(var(--p-accent-rgb), 0.22);
+    box-shadow: 12px 0 38px rgba(0, 0, 0, 0.50);
+  }
+}
+
+/* Canvas Toolbar & Pill Controls */
+.cosmos-workbench-host .canvas-toolbar {
+  min-height: 41px;
+  padding: 6px 12px;
+  background: transparent;
+  border-bottom-color: rgba(var(--p-accent-rgb), 0.09);
+}
+
+.cosmos-workbench-host .canvas-segmented {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(var(--p-accent-rgb), 0.14);
+}
+
+.cosmos-workbench-host .canvas-seg-btn {
+  border-radius: 999px;
+  color: var(--p-muted);
+}
+
+.cosmos-workbench-host .canvas-seg-btn:hover {
+  background: rgba(var(--p-accent-rgb), 0.10);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .canvas-seg-btn.active {
+  background: rgba(var(--p-accent-rgb), 0.18);
+  color: var(--p-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+
+.cosmos-workbench-host .canvas-tool-btn {
+  border-radius: 999px;
+  color: var(--p-muted);
+}
+
+.cosmos-workbench-host .canvas-tool-btn:hover:not(:disabled) {
+  background: rgba(var(--p-accent-rgb), 0.13);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .canvas-tool-btn.active {
+  background: rgba(var(--p-accent-rgb), 0.17);
+  border-color: rgba(var(--p-accent-rgb), 0.28);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .canvas-badge {
+  background: rgba(255, 255, 255, 0.075);
+  color: var(--p-faint);
+}
+
+.cosmos-workbench-host .canvas-status-pill {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: rgba(var(--p-accent-rgb), 0.16);
+  color: var(--p-muted);
+}
+
+.cosmos-workbench-host .canvas-status-pill:hover {
+  background: rgba(var(--p-accent-rgb), 0.13);
+  border-color: rgba(var(--p-accent-rgb), 0.28);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .canvas-status-pill.is-draft {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: rgba(var(--p-accent-rgb), 0.16);
+  color: var(--p-muted);
+}
+
+.cosmos-workbench-host .canvas-status-pill.is-review {
+  background: rgba(255, 190, 92, 0.14);
+  border-color: rgba(255, 190, 92, 0.34);
+  color: #ffd588;
+}
+
+.cosmos-workbench-host .canvas-status-pill.is-final {
+  background: rgba(107, 228, 184, 0.14);
+  border-color: rgba(107, 228, 184, 0.34);
+  color: #8df0cb;
+}
+
+.cosmos-workbench-host .canvas-review-trigger {
+  border-radius: 999px;
+  padding: 0 10px;
+  background: rgba(var(--p-accent-rgb), 0.12);
+  border: 1px solid rgba(var(--p-accent-rgb), 0.28);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .canvas-review-trigger:hover:not(:disabled) {
+  background: rgba(var(--p-accent-rgb), 0.20);
+  border-color: rgba(var(--p-accent-rgb), 0.46);
+}
+
+.cosmos-workbench-host .canvas-review-trigger.active {
+  background: rgba(var(--p-accent-rgb), 0.24);
+  border-color: rgba(var(--p-accent-rgb), 0.54);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .canvas-ref-btn {
+  border-radius: 999px;
+  background: rgba(var(--p-accent-rgb), 0.12);
+  border-color: rgba(var(--p-accent-rgb), 0.28);
+  color: var(--p-accent);
+}
+
+.cosmos-workbench-host .canvas-ref-btn:hover:not(:disabled) {
+  background: rgba(var(--p-accent-rgb), 0.20);
+  border-color: rgba(var(--p-accent-rgb), 0.44);
+}
+
+.cosmos-workbench-host .canvas-save-btn {
+  border-radius: 999px;
+  background: var(--p-accent);
+  color: var(--p-send-ink);
+  border-color: transparent;
+  box-shadow: 0 0 14px rgba(var(--p-accent-rgb), 0.30);
+}
+
+.cosmos-workbench-host .btn-secondary {
+  border-radius: 999px;
+  background: rgba(var(--p-accent-rgb), 0.12);
+  border-color: rgba(var(--p-accent-rgb), 0.28);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .btn-secondary:hover:not(:disabled) {
+  background: rgba(var(--p-accent-rgb), 0.20);
+  border-color: rgba(var(--p-accent-rgb), 0.44);
+}
+
+.cosmos-workbench-host .btn-primary {
+  border-radius: 999px;
+  background: var(--p-accent);
+  border-color: transparent;
+  color: var(--p-send-ink);
+  box-shadow: 0 0 14px rgba(var(--p-accent-rgb), 0.28);
+}
+
+/* Match Cosmos editorial Markdown typography inside Creations & File Canvas */
+.cosmos-workbench-host .markdown-body {
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .markdown-body a {
+  color: var(--p-accent);
+  text-decoration-color: rgba(var(--p-accent-rgb), 0.36);
+}
+
+.cosmos-workbench-host .markdown-body blockquote {
+  border-left: 2px solid rgba(var(--p-accent-rgb), 0.34);
+  color: var(--p-muted);
+  background: transparent;
+}
+
+.cosmos-workbench-host .markdown-body hr {
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.cosmos-workbench-host .markdown-body code:not(pre code) {
+  background: rgba(255, 255, 255, 0.065);
+  color: var(--p-code-ink);
+  border: 1px solid rgba(var(--p-accent-rgb), 0.14);
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-size: 0.87em;
+}
+
+.cosmos-workbench-host .markdown-body pre {
+  background: rgba(2, 5, 14, 0.54);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: calc(var(--p-radius) * 0.72);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Creation cards, review pane & translucent glass surfaces */
+.cosmos-workbench-host .creation-wb-action-card,
+.cosmos-workbench-host .creation-wb-existing-card,
+.cosmos-workbench-host .creation-wb-image-card,
+.cosmos-workbench-host .creation-wb-video-card,
+.cosmos-workbench-host .canvas-review-card,
+.cosmos-workbench-host .canvas-binary-notice {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: rgba(var(--p-accent-rgb), 0.14);
+  border-radius: var(--p-radius);
+}
+
+.cosmos-workbench-host .creation-wb-action-card:hover:not(:disabled),
+.cosmos-workbench-host .creation-wb-existing-card:hover,
+.cosmos-workbench-host .creation-wb-image-card:hover,
+.cosmos-workbench-host .creation-wb-video-card:hover {
+  background: rgba(var(--p-accent-rgb), 0.12);
+  border-color: rgba(var(--p-accent-rgb), 0.30);
+}
+
+.cosmos-workbench-host .canvas-review-panel {
+  background: rgba(var(--p-tint-rgb), 0.18);
+  border-left-color: rgba(var(--p-accent-rgb), 0.12);
+}
+
+.cosmos-workbench-host .canvas-review-header,
+.cosmos-workbench-host .canvas-review-bulk-bar {
+  background: rgba(255, 255, 255, 0.02);
+  border-color: rgba(var(--p-accent-rgb), 0.10);
+}
+
+.cosmos-workbench-host .canvas-review-lens-chip,
+.cosmos-workbench-host .canvas-inline-preset-btn {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(var(--p-accent-rgb), 0.16);
+  color: var(--p-muted);
+}
+
+.cosmos-workbench-host .canvas-review-lens-chip.active,
+.cosmos-workbench-host .canvas-inline-preset-btn.active {
+  background: rgba(var(--p-accent-rgb), 0.18);
+  border-color: rgba(var(--p-accent-rgb), 0.40);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .canvas-undo-toast,
+.cosmos-workbench-host .creation-wb-mini-dialog {
+  background: rgba(var(--p-tint-rgb), 0.62);
+  border-bottom-color: rgba(var(--p-accent-rgb), 0.16);
+}
+
+/* Floating menus, popovers, floating TOC & sticky table/diff headers keep crisp frosted backing */
+.cosmos-workbench-host .ctx-menu,
+.cosmos-workbench-host .canvas-toc-rail,
+.cosmos-workbench-host .canvas-selection-bar,
+.cosmos-workbench-host .canvas-inline-popover,
+.cosmos-workbench-host .canvas-typography-popover,
+.cosmos-workbench-host .canvas-more-menu,
+.cosmos-workbench-host .canvas-media-loading-overlay {
+  background: rgba(var(--p-tint-rgb), 0.92);
+  border-color: rgba(var(--p-accent-rgb), 0.24);
+  color: var(--p-ink);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.52);
+}
+
+.cosmos-workbench-host .canvas-toc-head {
+  border-bottom-color: rgba(var(--p-accent-rgb), 0.12);
+}
+
+.cosmos-workbench-host .canvas-toc-item {
+  border-radius: calc(var(--p-radius) * 0.5);
+  color: var(--p-muted);
+}
+
+.cosmos-workbench-host .canvas-toc-item:hover {
+  background: rgba(var(--p-accent-rgb), 0.14);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .ctx-menu {
   max-width: min(320px, calc(100% - 16px));
   max-height: calc(100% - 16px);
   overflow-y: auto;
@@ -1250,6 +1830,39 @@
 
 .cosmos-workbench-host .workbench-add-menu {
   width: min(196px, calc(100% - 16px));
+}
+
+.cosmos-workbench-host .csv-preview-table thead th,
+.cosmos-workbench-host .csv-preview-table .csv-row-number,
+.cosmos-workbench-host .explorer-diff-panel .diff-header,
+.cosmos-workbench-host .git-col-diff .diff-header {
+  background: rgba(var(--p-tint-rgb), 0.92);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+/* Sleek planetary scrollbars inside Workbench & Creations */
+.cosmos-workbench-host :is(.canvas-doc-scroll, .creation-wb-doc-tree-list, .creation-wb-media-grid-wrap, .creation-wb-onboarding, .canvas-review-body, .canvas-toc-list, .workbench-launcher, .file-tree-panel, .explorer-diff-panel, .git-col-diff) {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(var(--p-accent-rgb), 0.22) transparent;
+}
+
+.cosmos-workbench-host :is(.canvas-doc-scroll, .creation-wb-doc-tree-list, .creation-wb-media-grid-wrap, .creation-wb-onboarding, .canvas-review-body, .canvas-toc-list, .workbench-launcher, .file-tree-panel, .explorer-diff-panel, .git-col-diff)::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.cosmos-workbench-host :is(.canvas-doc-scroll, .creation-wb-doc-tree-list, .creation-wb-media-grid-wrap, .creation-wb-onboarding, .canvas-review-body, .canvas-toc-list, .workbench-launcher, .file-tree-panel, .explorer-diff-panel, .git-col-diff)::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.cosmos-workbench-host :is(.canvas-doc-scroll, .creation-wb-doc-tree-list, .creation-wb-media-grid-wrap, .creation-wb-onboarding, .canvas-review-body, .canvas-toc-list, .workbench-launcher, .file-tree-panel, .explorer-diff-panel, .git-col-diff)::-webkit-scrollbar-thumb {
+  background: rgba(var(--p-accent-rgb), 0.20);
+  border-radius: 999px;
+}
+
+.cosmos-workbench-host :is(.canvas-doc-scroll, .creation-wb-doc-tree-list, .creation-wb-media-grid-wrap, .creation-wb-onboarding, .canvas-review-body, .canvas-toc-list, .workbench-launcher, .file-tree-panel, .explorer-diff-panel, .git-col-diff)::-webkit-scrollbar-thumb:hover {
+  background: rgba(var(--p-accent-rgb), 0.40);
 }
 
 /* ── Conversation Outline Search inside Cosmos Drawer ── */

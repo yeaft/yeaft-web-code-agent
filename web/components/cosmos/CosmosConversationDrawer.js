@@ -528,6 +528,9 @@ export default {
     const sessionsStore = Pinia.useSessionsStore ? Pinia.useSessionsStore() : null;
     const { proxy } = Vue.getCurrentInstance();
     const $t = (k, p) => (proxy?.$t ? proxy.$t(k, p) : k);
+    if (typeof Vue.provide === 'function') {
+      Vue.provide('cosmosSettingsPlanet', Vue.computed(() => props.planetId || 'earth'));
+    }
 
     const DEFAULT_HISTORY_SENDER = 'user';
     const SESSION_SEARCH_DEBOUNCE_MS = 220;

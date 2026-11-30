@@ -86,6 +86,8 @@ export default {
       <div
         v-if="visible"
         class="modal-overlay creation-create-overlay"
+        :class="{ 'cosmos-settings-surface': Boolean(planetTheme) }"
+        :data-planet-theme="planetTheme || undefined"
         role="dialog"
         aria-modal="true"
         :aria-label="tr('creation.create.modalTitle', 'New Creation')"
@@ -514,6 +516,9 @@ export default {
     const sessionsStore = useSessionsStore();
     const creationsStore = useCreationsStore();
     const instance = Vue.getCurrentInstance();
+    const planetTheme = typeof Vue.inject === 'function'
+      ? Vue.inject('cosmosSettingsPlanet', null)
+      : null;
 
     const tr = (key, fallback, params) => {
       const translated = instance?.proxy?.$t?.(key, params);
@@ -1261,6 +1266,7 @@ export default {
     };
 
     return {
+      planetTheme,
       kinds: CREATION_KINDS,
       categories: CREATION_CATEGORIES,
       modalEl,

@@ -12,7 +12,6 @@ import MessageBlock from './MessageBlock.js';
 import ConcurrentUserTurns from './ConcurrentUserTurns.js';
 import SessionLaneWait from './SessionLaneWait.js';
 import SessionResponseStatus from './SessionResponseStatus.js';
-import { visibleWaitingStages } from '../stores/helpers/query-progress.js';
 import { visibleYeaftRetryableTurns } from '../stores/helpers/yeaft-turn-retry.js';
 import { sessionExecutionKey } from '../stores/helpers/yeaft-session-identity.js';
 import { orderUserTurnMessages, partitionUserTurnBlocks, isPendingUserTurn, userTurnExcerpt } from '../utils/concurrent-user-turns.js';
@@ -1294,11 +1293,10 @@ export default {
       const route = store.activeSessionRoute;
       if (route?.runtimeProvider !== 'yeaft') return placement;
 
-      const waits = visibleWaitingStages(store, route);
       const failures = _props.sessionActivity.flatMap(row => (row.errors || [])
         .filter(error => error.turnId && (error.code === 'provider_watchdog_timeout' || ['stream_idle_timeout', 'response_headers_timeout', 'upstream_headers_timeout', 'request_retry_time_exhausted'].includes(error.reason)))
         .map(error => ({ ...error, vpId: row.vpId, userTurnId: row.userTurnId })));
-      if (!waits.length && !failures.length) return placement;
+      if (!failures.length) return placement;
 
       const userTurnByExecution = new Map();
       for (const turn of currentSessionTurns.value) {
@@ -1325,9 +1323,6 @@ export default {
         }
         transcript.push(item);
       };
-      for (const wait of waits) {
-        add(wait, { kind: wait.waitingStage, label: vpStore?.vpLabel?.(wait.vpId, route.agentId) || wait.vpId });
-      }
       for (const failure of failures) {
         add(failure, { key: 'failure:' + failure.turnId, failed: true,
           kind: failure.reason === 'request_retry_time_exhausted' ? 'retryBudgetReached'

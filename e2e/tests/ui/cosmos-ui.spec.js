@@ -2121,4 +2121,305 @@ test.describe('Yeaft Cosmos UI', () => {
 
     expect(errors).toEqual([]);
   });
+
+  test('unifies split Workbench & Creation Canvas with Cosmos planetary glass across themes and suppresses inline waiting text', async ({ page, serverUrl, mockAgent }, info) => {
+    test.setTimeout(90000);
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+
+    const creationRoot = '/tmp/test/tcm-study';
+    const readmePath = `${creationRoot}/README.md`;
+    const readmeContent = [
+      '# 中医学习',
+      '',
+      '请为「中医学习」在当前创作目录中构建系统、深入的学习资料体系。',
+      '',
+      '【产出要求】',
+      '',
+      '- 深入检索与交叉验证：结合已上传素材，主动进行深入搜索与调研，补充最新权威概念、底层原理、关键对比与常见误区。',
+      '- 完整学习框架与分章详讲：先生成总览文档（如 `00-学习框架与路线.md`），梳理前置知识、学习路径、知识图谱与章节规划；再按章节创建独立 Markdown 文档（如 `01-xxx.md`），展开核心原理、关键细节、边界条件与章节小结。',
+      '- 实战样例与拆解：为每个核心知识点配套具体、可复现的样例（代码、案例或步骤拆解）以及正反例对比，帮助从理解走向实战。',
+    ].join('\n');
+
+    mockAgent._messageHandlers.push((msg) => {
+      const routeEcho = {
+        ...(msg.conversationId ? { conversationId: msg.conversationId } : {}),
+        ...(msg.sessionRoute ? { sessionRoute: msg.sessionRoute } : {}),
+        ...(msg.runtimeProvider ? { runtimeProvider: msg.runtimeProvider } : {}),
+        ...(msg.sessionId ? { sessionId: msg.sessionId } : {}),
+        ...(msg._workbenchRequestId ? { _workbenchRequestId: msg._workbenchRequestId } : {}),
+        ...(msg._clientId ? { _clientId: msg._clientId } : {}),
+        ...(msg._requestUserId ? { _requestUserId: msg._requestUserId } : {}),
+      };
+      if (msg.type === 'list_directory') {
+        const dirPath = msg.dirPath || creationRoot;
+        const entries = dirPath === creationRoot
+          ? [
+              { name: 'README.md', path: readmePath, type: 'file', size: readmeContent.length },
+              { name: '00-学习框架与路线.md', path: `${creationRoot}/00-学习框架与路线.md`, type: 'file', size: 1200 },
+              { name: 'fig-01.png', path: `${creationRoot}/fig-01.png`, type: 'file', size: 24000 },
+              { name: 'fig-02.png', path: `${creationRoot}/fig-02.png`, type: 'file', size: 22000 },
+            ]
+          : [];
+        mockAgent.send({
+          type: 'directory_listing',
+          requestId: msg.requestId,
+          ...routeEcho,
+          dirPath,
+          entries,
+        });
+      } else if (msg.type === 'read_file') {
+        mockAgent.send({
+          type: 'file_content',
+          requestId: msg.requestId,
+          ...routeEcho,
+          filePath: msg.filePath || readmePath,
+          content: readmeContent,
+          size: readmeContent.length,
+        });
+      } else if (msg.type === 'creation_request') {
+        const op = msg.op || msg.action;
+        const baseCreation = {
+          id: 'cr-tcm-1',
+          title: '中医学习',
+          kind: 'book',
+          category: 'study',
+          rootDir: creationRoot,
+          sessionId: 'sess-tcm-1',
+          status: 'active',
+          unitCount: 2,
+          sourceCount: 0,
+          updatedAt: Date.now(),
+        };
+        if (op === 'list') {
+          mockAgent.send({ type: 'creation_response', ...routeEcho, requestId: msg.requestId, op, ok: true, data: { creations: [baseCreation] } });
+        } else if (op === 'get' || op === 'resolve_session' || op === 'bind_folder') {
+          mockAgent.send({
+            type: 'creation_response',
+            ...routeEcho,
+            requestId: msg.requestId,
+            op,
+            ok: true,
+            data: {
+              creation: baseCreation,
+              sessionId: 'sess-tcm-1',
+              docStates: { 'README.md': { status: 'draft' } },
+            },
+          });
+        } else {
+          mockAgent.send({ type: 'creation_response', ...routeEcho, requestId: msg.requestId, op, ok: true, data: { creation: baseCreation } });
+        }
+      }
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(serverUrl);
+    await expect(page.locator('.cosmos-page')).toBeVisible({ timeout: 15000 });
+
+    mockAgent.send({
+      type: 'agent_capabilities_updated',
+      capabilities: [
+        'session_auto_route',
+        'session_scenes',
+        'workbench_session_routes',
+        'terminal',
+        'file_editor',
+        'creations',
+        'creation_workbench_files',
+        'plaintext-ok',
+      ],
+    });
+    mockAgent.send({
+      type: 'yeaft_output',
+      event: {
+        type: 'session_list_updated',
+        sessions: [
+          {
+            id: 'sess-tcm-1',
+            name: '中医学习',
+            workDir: creationRoot,
+            roster: ['omni'],
+            defaultVpId: 'omni',
+            sceneId: 'general',
+          },
+        ],
+      },
+    });
+    await page.waitForFunction((agentId) => {
+      const chat = window.Pinia?.useChatStore?.();
+      return Boolean(
+        chat
+        && (chat.agents || []).some(a => a.id === agentId && a.online && a.capabilities?.includes('creation_workbench_files'))
+        && (chat.sessionCatalog || []).some(r => r.routeRef?.agentId === agentId && r.routeRef?.sessionId === 'sess-tcm-1')
+      );
+    }, mockAgent.agentId, { timeout: 15000 });
+
+    // Force Light global theme to verify zero classic Light-theme bleed into Cosmos Split Workbench
+    await page.evaluate(async ({ agentId, readmeContent }) => {
+      document.documentElement.setAttribute('data-theme', 'light');
+      const chat = window.Pinia.useChatStore();
+      chat.changeLocale?.('zh-CN');
+      const now = Date.now();
+      const convId = `yeaft-e2e-${agentId}`;
+      chat.yeaftConversationIdsByAgent = { ...(chat.yeaftConversationIdsByAgent || {}), [agentId]: convId };
+      chat.messagesMap = {
+        ...(chat.messagesMap || {}),
+        [convId]: [
+          {
+            id: 'u-tcm-1',
+            type: 'user',
+            content: readmeContent.replace(/^# 中医学习\n\n/, ''),
+            timestamp: now - 30000,
+            sessionId: 'sess-tcm-1',
+            userTurnId: 'ut-tcm-1',
+          },
+        ],
+      };
+    }, { agentId: mockAgent.agentId, readmeContent });
+
+    // Open session drawer on Earth, then open Workbench -> Creation -> Widen into split mode
+    const earthTag = page.locator('.cosmos-planet-node[data-planet-id="earth"] .cosmos-planet-tag');
+    await expect(earthTag).toBeVisible({ timeout: 10000 });
+    await earthTag.hover();
+    await page.locator('.cosmos-hover-row').first().click();
+    const drawer = page.locator('.cosmos-drawer');
+    await expect(drawer).toBeVisible({ timeout: 8000 });
+
+    // Verify transient query_progress waitingStage does NOT render inline waiting text inside Cosmos transcript
+    await page.evaluate((agentId) => {
+      const chat = window.Pinia.useChatStore();
+      chat.handleYeaftOutput?.({
+        conversationId: chat.yeaftConversationIdsByAgent[agentId],
+        sessionId: 'sess-tcm-1',
+        agentId,
+        event: {
+          type: 'query_progress',
+          sessionId: 'sess-tcm-1',
+          vpId: 'omni',
+          turnId: 'turn-tcm-wait',
+          threadId: 'main',
+          revision: 1,
+          waitingStage: 'tool',
+        },
+      });
+    }, mockAgent.agentId);
+    await expect(drawer.locator('.session-response-status-line')).toHaveCount(0);
+
+    // Open Workbench and launch Creation tab, then widen into split view
+    await drawer.locator('.cosmos-drawer-actions button[title*="工作台"], .cosmos-drawer-actions button[title*="Workbench"]').click();
+    const wbHost = drawer.locator('.cosmos-workbench-host');
+    await expect(wbHost).toBeVisible({ timeout: 5000 });
+    await wbHost.locator('.workbench-capability-card[data-workbench-capability="creation"]').click();
+    await expect(wbHost.locator('.creation-wb-root')).toBeVisible({ timeout: 5000 });
+
+    // If CreationTab opens onboarding/switcher first, click existing creation card
+    const existingCard = wbHost.locator('.creation-wb-existing-card').first();
+    if (await existingCard.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await existingCard.click();
+    }
+    await expect(wbHost.locator('.canvas-doc-content')).toContainText('中医学习', { timeout: 8000 });
+
+    // Click Widen button to enter split view (Chat left + Creation Workbench right)
+    await drawer.locator('.cosmos-drawer-widen-btn').click();
+    await expect(drawer).toHaveClass(/is-workbench-split/);
+
+    // In split view <= 900px pane width, open the collapsible doc tree drawer via toolbar toggle
+    const treeToggle = wbHost.locator('.canvas-doc-tree-toggle');
+    if (await wbHost.locator('.creation-wb-tree-row.is-active').count() === 0 && await treeToggle.isVisible()) {
+      await treeToggle.click();
+    }
+    await expect(wbHost.locator('.creation-wb-tree-row.is-active')).toBeVisible();
+
+    // Assert unified translucent Cosmos planetary glass & zero opaque wall / light-theme bleed
+    const styles = await page.evaluate(() => {
+      const get = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        return {
+          bg: cs.backgroundColor,
+          bgImage: cs.backgroundImage,
+          color: cs.color,
+          radius: parseFloat(cs.borderTopLeftRadius) || 0,
+          borderRightWidth: parseFloat(cs.borderRightWidth) || 0,
+          backdropFilter: cs.backdropFilter,
+        };
+      };
+      return {
+        wbHost: get('.cosmos-workbench-host'),
+        creationRoot: get('.cosmos-workbench-host .creation-wb-root'),
+        canvasScroll: get('.cosmos-workbench-host .canvas-doc-scroll'),
+        docTree: get('.cosmos-workbench-host .creation-wb-doc-tree'),
+        activeTab: get('.cosmos-workbench-host .workbench-item-tab.active'),
+        activeTreeRow: get('.cosmos-workbench-host .creation-wb-tree-row.is-active'),
+        segmented: get('.cosmos-workbench-host .canvas-segmented'),
+        reviewTrigger: get('.cosmos-workbench-host .canvas-review-trigger'),
+        inlineCode: get('.cosmos-workbench-host .canvas-doc-content code'),
+      };
+    });
+
+    expect(styles.creationRoot?.bg).toBe('rgba(0, 0, 0, 0)');
+    expect(styles.canvasScroll?.bg).toBe('rgba(0, 0, 0, 0)');
+    expect(styles.wbHost?.backdropFilter).toBe('none');
+    expect(styles.activeTab?.radius).toBeGreaterThanOrEqual(6);
+    expect(styles.activeTreeRow?.radius).toBeGreaterThanOrEqual(6);
+    expect(styles.segmented?.radius).toBeGreaterThanOrEqual(16);
+    expect(styles.reviewTrigger?.radius).toBeGreaterThanOrEqual(16);
+    expect(styles.inlineCode?.bg).not.toBe('rgba(0, 0, 0, 0.05)');
+
+    // Doc tree header hairline aligns on the same horizontal line as Canvas toolbar hairline
+    const [treeHeadBox, canvasBarBox] = await Promise.all([
+      wbHost.locator('.creation-wb-doc-tree-head').boundingBox(),
+      wbHost.locator('.canvas-toolbar').boundingBox(),
+    ]);
+    expect(treeHeadBox).not.toBeNull();
+    expect(canvasBarBox).not.toBeNull();
+    expect(Math.abs((treeHeadBox.y + treeHeadBox.height) - (canvasBarBox.y + canvasBarBox.height))).toBeLessThanOrEqual(2);
+
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-split-with-tree-light.png') });
+
+    // Close overlay doc tree & verify floating TOC popover has frosted opaque-enough glass backdrop
+    if (await wbHost.locator('.creation-wb-doc-tree-backdrop').isVisible().catch(() => false)) {
+      await wbHost.locator('.creation-wb-doc-tree-backdrop').click();
+      await expect(wbHost.locator('.creation-wb-doc-tree')).toHaveCount(0);
+    }
+    await wbHost.locator('.canvas-toolbar button[title*="目录"], .canvas-toolbar button[title*="Outline"]').click();
+    const tocPopover = wbHost.locator('.canvas-toc-rail');
+    await expect(tocPopover).toBeVisible();
+    const tocBg = await tocPopover.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(tocBg).toMatch(/rgba\(\s*\d+,\s*\d+,\s*\d+,\s*0\.9\d?\s*\)/);
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-split-toc-light.png') });
+    await tocPopover.locator('.canvas-toc-close').click();
+    await expect(tocPopover).toHaveCount(0);
+
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-split-clean-light.png') });
+
+    // Verify Dark global theme stays identical and cohesive
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-split-dark-theme.png') });
+
+    // Verify CreationCreateModal opened from inside Cosmos CreationTab inherits .cosmos-settings-surface + planet theme
+    await wbHost.locator('.creation-wb-title-trigger').click();
+    await expect(wbHost.locator('.creation-wb-action-card').first()).toBeVisible({ timeout: 4000 });
+    await wbHost.locator('.creation-wb-action-card').first().click();
+    const createOverlay = page.locator('.creation-create-overlay');
+    await expect(createOverlay).toBeVisible({ timeout: 4000 });
+    await expect(createOverlay).toHaveClass(/cosmos-settings-surface/);
+    await expect(createOverlay).toHaveAttribute('data-planet-theme', 'earth');
+    await page.screenshot({ path: info.outputPath('cosmos-creation-create-modal.png') });
+    await page.keyboard.press('Escape');
+    await expect(createOverlay).toHaveCount(0);
+
+    // Return to creation workspace and verify 390x844 mobile overlay layout fits viewport cleanly
+    await wbHost.locator('.creation-wb-back-btn').click();
+    await expect(wbHost.locator('.canvas-doc-content')).toContainText('中医学习', { timeout: 5000 });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect.poll(async () => {
+      const box = await drawer.boundingBox();
+      return Boolean(box && box.x >= -1 && box.width <= 391 && box.x + box.width <= 391);
+    }, { timeout: 3000 }).toBe(true);
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-mobile-390.png') });
+
+    expect(errors).toEqual([]);
+  });
 });

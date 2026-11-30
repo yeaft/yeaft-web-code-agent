@@ -25,33 +25,30 @@ test('response status follows the latest message and stays with its own turn whe
 
   const a = await wire.send('Earlier request');
   sendWait(a, 'provider', 1);
-  await expect(footer).toContainText('still waiting for the model provider');
-  await expectBelow(footer, messages.locator('.message-user-block').filter({ hasText: 'Earlier request' }));
+  await expect(footer).toBeEmpty();
+  await expect(footer).toHaveCSS('position', 'absolute');
   wire.delta(a, 'First response update');
   sendWait(a, null, 2);
   await expect(footer).toBeEmpty();
   await expect(footer).toHaveCSS('position', 'absolute');
   sendWait(a, 'provider', 3);
-  await expectBelow(footer, messages.locator('.assistant-turn').filter({ hasText: 'First response update' }));
-  await expect(footer).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
-  await expect(footer).toHaveCSS('position', 'static');
+  await expect(footer).toBeEmpty();
+  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
 
   const b = await wire.send('Later request');
   wire.delta(b, 'Second response update');
   sendWait(b, 'retrying', 1);
   await expect(footer).toBeEmpty();
-  await expect(note(a)).toContainText('still waiting for the model provider');
-  await expect(note(b)).toContainText('preparing to retry');
-  await expectBelow(note(a), pane(page, a).locator('.assistant-turn'));
-  await expectBelow(note(b), pane(page, b).locator('.assistant-turn'));
-  await expect(messages.locator('.session-response-status-line')).toHaveCount(2);
+  await expect(note(a)).toBeEmpty();
+  await expect(note(b)).toBeEmpty();
+  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
 
   wire.finish(a);
   await expect(messages.locator('.parallel-turn-region')).toHaveCount(0);
-  await expect(footer).toContainText('preparing to retry');
-  await expect(messages.locator('.session-response-status-line')).toHaveCount(1);
+  await expect(footer).toBeEmpty();
+  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
 
-  // A timeout replaces the live note, without moving the message to a banner.
+  // A timeout still surfaces a failure notice below the latest message, without moving it to a banner.
   const failure = { ...b.executions[0], state: 'error', since: Date.now(), settledTurnId: b.executions[0].turnId,
     errorDetail: { code: 'provider_watchdog_timeout', retryAttempts: 1 } };
   wire.finish(b, 'errored', { deferSnapshot: true });
@@ -60,6 +57,9 @@ test('response status follows the latest message and stays with its own turn whe
   }] });
   const errorNote = footer.locator('.is-failure');
   await expect(errorNote).toContainText('timed out after retrying');
+  await expectBelow(footer, messages.locator('.assistant-turn').filter({ hasText: 'Second response update' }));
+  await expect(footer).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(footer).toHaveCSS('position', 'static');
   await expect(messages.locator('.session-response-status-line')).toHaveCount(1);
   await page.setViewportSize({ width: 320, height: 800 });
   await page.evaluate(() => {
@@ -143,21 +143,24 @@ test('native Session progress is ephemeral, scoped and readable in light/dark at
   // Open the Session in the middle of its turn: the tab never saw vp_turn_start.
   broker.transition({ sessionId: session.id, vpId: event.vpId, turnId: event.turnId, threadId: event.threadId, state: 'tool' });
   broker.broadcastSnapshot({ sessionId: session.id });
-  // A status-only event is visible in the conversation before any tool or
-  // assistant message, without opening the Session activity drawer.
+  // Transient waitingStage progress updates stay in the store for signal/phase projections
+  // without rendering redundant inline waiting lines inside the conversation transcript.
   const wait = { type: event.type, sessionId: event.sessionId, vpId: event.vpId, threadId: event.threadId,
     turnId: event.turnId, revision: event.revision++, waitingStage: 'provider' };
   broker.recordQueryProgress(wait);
   send(wait);
   const waitStatus = page.locator('.messages > .session-response-status');
   await expect(waitStatus).toHaveRole('status');
-  await expect(waitStatus).toContainText('still waiting for the model provider');
+  await expect(waitStatus).toBeEmpty();
+  await expect(waitStatus).toHaveCSS('position', 'absolute');
   await expect(page.locator('.messages .typing-status-banner').filter({ hasText: 'still waiting for the model provider' })).toHaveCount(0);
   send({ ...wait, revision: event.revision++, waitingStage: 'tool' });
-  await expect(waitStatus).toContainText('is running a tool');
+  await expect(waitStatus).toBeEmpty();
+  await expect.poll(() => page.evaluate(() => Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn).map(e => e.progress.waitingStage))).toContain('tool');
   send({ ...wait, revision: event.revision++, waitingStage: null });
   await expect(waitStatus).toBeEmpty();
-  send(wait); // An out-of-order stage cannot resurrect the note.
+  send(wait); // An out-of-order stage cannot resurrect a cleared waitingStage.
+  await expect.poll(() => page.evaluate(() => Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn).every(e => e.progress.waitingStage !== 'provider'))).toBe(true);
   const toolFrame = data => mockAgent.send({ type: 'yeaft_output', conversationId, sessionId: session.id,
     vpId: event.vpId, turnId: event.turnId, threadId: event.threadId, data });
   const startCall = (id, name, ts) => toolFrame({ type: 'assistant', ts,

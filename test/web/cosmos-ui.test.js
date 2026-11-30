@@ -6361,4 +6361,149 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       globalThis.fetch = savedFetch;
     }
   });
+
+  it('unifies Cosmos Workbench & Creation glass styling, passes planetTheme to CreationCreateModal, and suppresses inline waiting text in MessageList', async () => {
+    const convCss = readFileSync(resolve(process.cwd(), 'web/styles/cosmos/conversation.css'), 'utf8');
+    const settingsCss = readFileSync(resolve(process.cwd(), 'web/styles/cosmos/settings.css'), 'utf8');
+    const termSrc = readFileSync(resolve(process.cwd(), 'web/components/TerminalTab.js'), 'utf8');
+
+    // 1. Unified planetary glass split drawer + sheer Workbench host + Creations/Canvas Cosmos styling
+    expect(convCss).toMatch(/\.cosmos-drawer\.is-workbench-split\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-drawer-body\.is-workbench-split\s*>\s*\.cosmos-workbench-host::before\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s*\{[\s\S]*?--bg-main:\s*transparent;/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.creation-wb-topbar\s+\.creation-wb-tabs\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.creation-wb-tree-row\.is-active\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.canvas-segmented\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.canvas-review-trigger\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.markdown-body\s+code:not\(pre code\)\s*\{/);
+    expect(settingsCss).toMatch(/\.creation-create-modal/);
+    expect(termSrc).toMatch(/closest\?\.\('\.cosmos-workbench-host'\)/);
+
+    // 2. CosmosConversationDrawer reactively provides cosmosSettingsPlanet so teleported CreationCreateModal adopts planetary glass
+    const savedGlobalPinia = globalThis.Pinia;
+    const savedWindowPinia = window.Pinia;
+    vi.stubGlobal('Vue', Vue);
+    const chatStore = Vue.reactive({
+      currentView: 'yeaft',
+      currentAgent: 'ag-earth',
+      currentConversation: 'conv-earth',
+      activeConversationId: 'conv-earth',
+      yeaftConversationId: 'conv-earth',
+      isConversationConnecting: () => false,
+      yeaftActiveSessionFilter: 'sess-1',
+      activeSessionRoute: { runtimeProvider: 'yeaft', agentId: 'ag-earth', sessionId: 'sess-1' },
+      agents: [{ id: 'ag-earth', name: 'server', online: true, workDir: '/work', capabilities: ['creations', 'creation_workbench_files'] }],
+      messages: [],
+      messagesMap: { 'conv-earth': [] },
+      sessionProjects: [],
+      workbenchExpanded: true,
+      workbenchMaximized: false,
+      connectionState: 'connected',
+      chatHistoryConnectionGeneration: 1,
+      yeaftQueryProgressByTurn: {
+        'ag-earth\u001fturn-wait-1': {
+          agentId: 'ag-earth',
+          connectionGeneration: 1,
+          progress: { sessionId: 'sess-1', vpId: 'omni', turnId: 'turn-wait-1', threadId: 'main', revision: 1, waitingStage: 'tool' },
+        },
+      },
+      yeaftSessionTurnsBySession: {},
+      yeaftRetryableTurnsBySession: {},
+      yeaftAvailableModels: [],
+      llmConfig: {},
+      waitingAnimation: 'cat',
+      isProcessing: true,
+      isYeaftSessionProcessing: () => true,
+      isYeaftSessionUnread: () => false,
+    });
+    const sessionsStore = Vue.reactive({
+      activeSessionId: 'sess-1',
+      sessionList: [{ id: 'sess-1', agentId: 'ag-earth', name: 'Study', roster: [{ id: 'omni' }] }],
+      sessionById: (id, aid) => (id === 'sess-1' && (!aid || aid === 'ag-earth') ? { id: 'sess-1', agentId: 'ag-earth', name: 'Study', roster: [{ id: 'omni' }] } : null),
+    });
+    const piniaShim = {
+      defineStore: () => () => ({}),
+      useChatStore: () => chatStore,
+      useSessionsStore: () => sessionsStore,
+      useVpStore: () => ({ vpLabel: (id) => id, vpTextColor: () => '' }),
+    };
+    globalThis.Pinia = piniaShim;
+    window.Pinia = piniaShim;
+
+    let drawerWrapper = null;
+    let listWrapper = null;
+    try {
+      let injectedPlanet = null;
+      const ProbeWorkbench = {
+        name: 'WorkbenchPanel',
+        template: '<div class="probe-wb">{{ planet }}</div>',
+        setup() {
+          const planet = Vue.inject('cosmosSettingsPlanet', null);
+          injectedPlanet = planet;
+          return { planet };
+        },
+      };
+      const { default: CosmosConversationDrawer } = await import('../../web/components/cosmos/CosmosConversationDrawer.js');
+      drawerWrapper = mount(CosmosConversationDrawer, {
+        props: {
+          agent: { id: 'ag-earth', name: 'server', online: true, sessions: [{ id: 'sess-1', title: 'Study', runtimeProvider: 'yeaft', status: 'running' }] },
+          planetId: 'saturn',
+        },
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: {
+            MessageList: true,
+            ChatInput: true,
+            CosmosComposerTuning: true,
+            VpTimelinePane: true,
+            ScheduledTaskBar: true,
+            YeaftConversationOutline: true,
+            WorkbenchPanel: ProbeWorkbench,
+          },
+        },
+      });
+      expect(injectedPlanet?.value).toBe('saturn');
+      await drawerWrapper.setProps({ planetId: 'mars' });
+      expect(injectedPlanet?.value).toBe('mars');
+
+      // 3. MessageList suppresses transient waitingStage notices while still surfacing real timeout failures
+      const { default: MessageList } = await import('../../web/components/MessageList.js');
+      listWrapper = mount(MessageList, {
+        props: {
+          toolsInStatus: true,
+          hideWaitingAnimation: false,
+          sessionActivity: [],
+        },
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: {
+            AgentInstaller: true,
+            VirtualTranscript: { template: '<div class="vt-stub" />' },
+            ConcurrentUserTurns: true,
+            SubAgentCard: true,
+            SessionLaneWait: true,
+          },
+        },
+      });
+      expect(listWrapper.findAll('.session-response-status-line')).toHaveLength(0);
+
+      await listWrapper.setProps({
+        sessionActivity: [
+          {
+            vpId: 'omni',
+            userTurnId: 'ut-1',
+            errors: [{ turnId: 'turn-timeout-1', code: 'provider_watchdog_timeout', retryAttempts: 1 }],
+          },
+        ],
+      });
+      const failureLines = listWrapper.findAll('.session-response-status-line.is-failure');
+      expect(failureLines).toHaveLength(1);
+      expect(failureLines[0].text()).toContain('yeaft.queryProgress.waiting.failedAfterRetry');
+    } finally {
+      if (drawerWrapper) drawerWrapper.unmount();
+      if (listWrapper) listWrapper.unmount();
+      globalThis.Pinia = savedGlobalPinia;
+      window.Pinia = savedWindowPinia;
+    }
+  });
 });

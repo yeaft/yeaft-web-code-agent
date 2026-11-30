@@ -120,6 +120,23 @@ export default {
     }
 
     function getTermTheme() {
+      const cosmosHost = terminalRoot.value?.closest?.('.cosmos-workbench-host');
+      if (cosmosHost) {
+        const cs = getComputedStyle(cosmosHost);
+        const tintRgb = cs.getPropertyValue('--p-tint-rgb').trim();
+        const accent = cs.getPropertyValue('--p-accent').trim() || '#6ec4ff';
+        const cosmosBg = tintRgb ? `rgb(${tintRgb})` : '#061122';
+        return {
+          background: cosmosBg,
+          foreground: '#e8f1ff',
+          cursor: accent,
+          selectionBackground: 'rgba(110,196,255,0.22)',
+          black: '#23314a', red: '#ff8c96', green: '#6be4b8', yellow: '#f4c27a',
+          blue: '#6ec4ff', magenta: '#c89bff', cyan: '#74edf5', white: '#dbe8fa',
+          brightBlack: '#5a6e8c', brightRed: '#ffa3ab', brightGreen: '#8ef0cc', brightYellow: '#ffd79a',
+          brightBlue: '#95d5ff', brightMagenta: '#dcbaff', brightCyan: '#9cf5fb', brightWhite: '#f4f8ff'
+        };
+      }
       const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
       const s = getComputedStyle(document.documentElement);
       const bgMain = s.getPropertyValue('--bg-main').trim() || (isDark ? '#212121' : '#ffffff');
