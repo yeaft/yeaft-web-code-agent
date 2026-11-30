@@ -59,5 +59,6 @@ data/
 # Retired legacy Crew local state
 .crew/
 
-# Yeaft local state
+# Yeaft local state and legacy local Git worktrees
 .yeaft/
+/.worktrees/
