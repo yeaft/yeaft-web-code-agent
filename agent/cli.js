@@ -46,6 +46,7 @@ import {
   buildUpgradeMetadataUrl,
   buildUpgradeVersionCommand,
   CONTAINER_IMAGE_UPGRADE_REASON,
+  DEFAULT_UPGRADE_REGISTRY,
   isContainerAgentRuntime,
   createWindowsUpgradeRun,
   launchWindowsUpgradeScript,
@@ -592,7 +593,7 @@ async function upgrade(args = []) {
     return;
   }
   console.log(`Current version: ${pkg.version}`);
-  console.log('Checking for updates...');
+  console.log(`Checking for updates at ${DEFAULT_UPGRADE_REGISTRY}...`);
 
   try {
     const latest = execSync(buildUpgradeVersionCommand(`${pkg.name}@latest`), { encoding: 'utf-8' }).trim();

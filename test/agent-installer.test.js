@@ -22,7 +22,7 @@ function nodeScript(compatible) {
 }
 function npmScript() {
   return `if [ "\${1:-}" = --version ]; then echo 11.0.0; exit 0; fi
-printf '%s\\n' "$*" > "$FIXTURE_NPM_LOG"
+printf '%s\\n' "$*" >> "$FIXTURE_NPM_LOG"
 printf '%s' "\${ONNXRUNTIME_NODE_INSTALL_CUDA:-}" > "$FIXTURE_NPM_LOG.cuda"
 [ "\${FIXTURE_NPM_FAIL:-0}" = 0 ] || exit 2
 [ "$1" = --prefix ] || exit 3
@@ -69,7 +69,9 @@ describe('isolated POSIX Agent installer (no live services or downloads)', () =>
     expect(prefix).toMatch(/test_host-\d{4}$/);
     expect(statSync(prefix).mode & 0o777).toBe(0o700);
     expect(existsSync(join(prefix, '.complete'))).toBe(true);
-    expect(readFileSync(f.npmLog, 'utf8')).toContain('--global install @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/');
+    const npm = readFileSync(f.npmLog, 'utf8').trim();
+    expect(npm).toContain('--global install @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/');
+    expect(npm).toContain('--prefer-online --prefer-offline=false --offline=false');
     const call = JSON.parse(readFileSync(f.log, 'utf8'));
     expect(call.secret).toBe(secret);
     expect(call.args).not.toContain(secret);
@@ -83,4 +85,13 @@ describe('isolated POSIX Agent installer (no live services or downloads)', () =>
     expect(r.stdout + r.stderr).not.toContain(secret);
   });
 
+  it('fails with the Yeaft registry error without retrying another registry or starting a service', () => {
+    const f = fixture();
+    const r = run(f, undefined, { FIXTURE_NPM_FAIL: '1' });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('npm could not install the Yeaft Agent from https://pkg.yeaft.com/');
+    expect(readFileSync(f.npmLog, 'utf8').trim().split('\n')).toHaveLength(1);
+    expect(existsSync(f.log)).toBe(false);
+    expect(prefixes(f)).toEqual([]);
+  });
 });

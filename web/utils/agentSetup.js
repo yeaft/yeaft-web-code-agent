@@ -43,7 +43,7 @@ export function getAgentInstallerCommand({
 }
 
 export function getAgentInstallCommand() {
-  return 'npm install -g @yeaft/webchat-agent';
+  return 'npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/';
 }
 
 export function getAgentLlmCommand() {

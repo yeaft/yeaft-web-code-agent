@@ -78,7 +78,7 @@ Markdown 消息通过本地 KaTeX 渲染 LaTeX 公式：行内使用 `$E=mc^2$` 
 先安装发布的 Agent 包，再在 loopback 上启动内置 Web UI、Server 和 Agent。Linux / macOS（POSIX shell）：
 
 ```bash
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent
+ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 ```
 
 Windows PowerShell 使用临时环境变量（安装后恢复原值）：
@@ -87,7 +87,7 @@ Windows PowerShell 使用临时环境变量（安装后恢复原值）：
 $previousCuda = $env:ONNXRUNTIME_NODE_INSTALL_CUDA
 try {
   $env:ONNXRUNTIME_NODE_INSTALL_CUDA = 'skip'
-  npm install -g @yeaft/webchat-agent
+  npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 } finally {
   $env:ONNXRUNTIME_NODE_INSTALL_CUDA = $previousCuda
 }
@@ -129,7 +129,7 @@ Claude Code 和 Copilot CLI conversation 仍需要分别安装并登录对应 CL
 手动安装方式（Linux / macOS；PowerShell 安装使用上文的临时环境变量方式）：
 
 ```bash
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent
+ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 yeaft-agent --server wss://your-server.example --name my-worker --secret your-agent-secret
 ```
 

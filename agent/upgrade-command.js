@@ -32,7 +32,10 @@ export function buildContainerImageUpgradeMessage(version = null) {
 
 const WINDOWS_UPGRADE_LOCK_NAME = 'active.lock';
 
-const ONLINE_METADATA_FLAGS = [
+// A scoped npmrc entry wins over --registry alone. Set both only for this invocation.
+const ONLINE_YEAFT_REGISTRY_FLAGS = [
+  `--registry=${DEFAULT_UPGRADE_REGISTRY}`,
+  `--@yeaft:registry=${DEFAULT_UPGRADE_REGISTRY}`,
   '--prefer-online',
   '--prefer-offline=false',
   '--offline=false',
@@ -44,8 +47,7 @@ export function buildUpgradeMetadataArgs(packageSpec, field) {
     'view',
     packageSpec,
     field,
-    `--registry=${DEFAULT_UPGRADE_REGISTRY}`,
-    ...ONLINE_METADATA_FLAGS,
+    ...ONLINE_YEAFT_REGISTRY_FLAGS,
   ];
 }
 
@@ -55,7 +57,7 @@ export function buildUpgradeInstallArgs(packageSpec, { global = true, quiet = fa
     'install',
     ...(global ? ['-g'] : []),
     packageSpec,
-    `--registry=${DEFAULT_UPGRADE_REGISTRY}`,
+    ...ONLINE_YEAFT_REGISTRY_FLAGS,
     ...(quiet ? ['--no-audit', '--no-fund', '--loglevel=error'] : []),
   ];
 }

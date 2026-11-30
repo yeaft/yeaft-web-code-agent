@@ -7,6 +7,7 @@
 import { execSync } from 'child_process';
 import { existsSync, readFileSync, statSync } from 'fs';
 import { platform, homedir } from 'os';
+import { buildUpgradeInstallCommand } from '../upgrade-command.js';
 import { getNodePath, resolveServiceInstanceId } from './config.js';
 import { getLaunchdPlistPath, getMacServiceStatus } from './macos.js';
 import { getSystemdServicePath, getLinuxServiceStatus } from './linux.js';
@@ -209,7 +210,7 @@ export function doctor(args = []) {
   console.log('');
   if (hasErrors) {
     console.log('Fix: Run the following commands:');
-    console.log('  npm install -g @yeaft/webchat-agent');
+    console.log(`  ${buildUpgradeInstallCommand('@yeaft/webchat-agent@latest')}`);
     console.log('  yeaft-agent install --server <your-server-url> --secret <your-secret>');
   } else {
     console.log('All checks passed.');

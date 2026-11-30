@@ -31,7 +31,7 @@ Installs a new, independently named Yeaft Agent in
 $HOME\.yeaft\installations\<hostname>-NNNN. It never elevates privileges,
 changes global PATH or npm configuration, or modifies an existing Agent. Node
 24 is downloaded from nodejs.org only when installed Node/npm cannot satisfy
-Node >=22.5.0.
+Node >=22.5.0. Installs the Agent from https://pkg.yeaft.com/; no npmjs fallback.
 '@
 }
 function Stop-Install([string]$Message) { throw $Message }
@@ -170,8 +170,9 @@ try {
   $OriginalCuda = Get-Item -LiteralPath 'Env:ONNXRUNTIME_NODE_INSTALL_CUDA' -ErrorAction SilentlyContinue
   try {
     if (-not $env:ONNXRUNTIME_NODE_INSTALL_CUDA) { $env:ONNXRUNTIME_NODE_INSTALL_CUDA = 'skip' }
-    & $Node $NpmCli --prefix $Prefix --global=false install $Package pm2 --registry=$Registry --no-audit --no-fund --loglevel=error
-    if ($LASTEXITCODE -ne 0) { Stop-Install 'npm could not install the Yeaft Agent' }
+    Write-Host "Installing the Yeaft Agent in $Prefix from $Registry..."
+    & $Node $NpmCli --prefix $Prefix --global=false install $Package pm2 "--registry=$Registry" "--@yeaft:registry=$Registry" --prefer-online --prefer-offline=false --offline=false --no-audit --no-fund --loglevel=error
+    if ($LASTEXITCODE -ne 0) { Stop-Install "npm could not install the Yeaft Agent from $Registry" }
   } finally {
     if ($null -ne $OriginalCuda) {
       Set-Item -LiteralPath 'Env:ONNXRUNTIME_NODE_INSTALL_CUDA' -Value $OriginalCuda.Value
@@ -258,7 +259,7 @@ exit `$code
     'could not restrict installation directory permissions',
     'no supported Node.js archive was listed by nodejs.org','Node.js checksum verification failed',
     'could not unpack Node.js','downloaded Node.js does not meet the minimum version',
-    'npm could not install the Yeaft Agent','the selected Node.js does not provide a working npm',
+    "npm could not install the Yeaft Agent from $Registry",'the selected Node.js does not provide a working npm',
     'the installed package did not provide the required CLI and PM2 runtime',
     'the Agent service could not be installed','the Agent startup file was not created'
   )

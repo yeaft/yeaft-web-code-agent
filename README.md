@@ -78,7 +78,7 @@ Markdown messages render LaTeX formulas locally with KaTeX: use `$E=mc^2$` or `\
 Install the published Agent package, then start its bundled local Web UI, Server, and Agent on loopback. On Linux / macOS (POSIX shell):
 
 ```bash
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent
+ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 ```
 
 On Windows PowerShell, use a temporary environment variable and restore it after installation:
@@ -87,7 +87,7 @@ On Windows PowerShell, use a temporary environment variable and restore it after
 $previousCuda = $env:ONNXRUNTIME_NODE_INSTALL_CUDA
 try {
   $env:ONNXRUNTIME_NODE_INSTALL_CUDA = 'skip'
-  npm install -g @yeaft/webchat-agent
+  npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 } finally {
   $env:ONNXRUNTIME_NODE_INSTALL_CUDA = $previousCuda
 }
@@ -129,7 +129,7 @@ Recommended: open **Settings → Security**, choose **Linux / macOS** or **Windo
 Manual alternative (Linux / macOS; for PowerShell, use the temporary environment variable above):
 
 ```bash
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent
+ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 yeaft-agent --server wss://your-server.example --name my-worker --secret your-agent-secret
 ```
 

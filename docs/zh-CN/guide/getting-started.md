@@ -16,7 +16,7 @@ Yeaft 包含 browser/server control plane 和一台或多台 Agent。Agent 运�
 Local mode 在 `127.0.0.1` 启动内置 Web UI、Server 和 Agent：
 
 ```bash
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent
+ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 yeaft-agent local --name local
 ```
 
@@ -60,7 +60,7 @@ yeaft-agent llm use github-copilot --config "$YEAFT_CONFIG" \
 ## 连接已有 Server
 
 ```bash
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent
+ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 yeaft-agent --server wss://your-server.example --name my-worker --secret your-agent-secret
 ```
 
