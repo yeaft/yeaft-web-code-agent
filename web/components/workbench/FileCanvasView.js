@@ -176,6 +176,14 @@ function rewriteRelativeMarkdownNodes(cleanHtml, baseFilePath, resolveMediaUrl) 
     link.removeAttribute('rel');
   }
 
+  for (const table of Array.from(doc.body.querySelectorAll('table'))) {
+    if (table.parentElement?.classList?.contains('table-scroll-wrapper')) continue;
+    const wrapper = doc.createElement('div');
+    wrapper.setAttribute('class', 'table-scroll-wrapper');
+    table.replaceWith(wrapper);
+    wrapper.appendChild(table);
+  }
+
   return doc.body.innerHTML;
 }
 
@@ -544,6 +552,8 @@ export default {
     category: { type: String, default: 'book' },
     docStatus: { type: String, default: 'draft' },
     mediaNav: { type: Object, default: null },
+    showDocTreeToggle: { type: Boolean, default: false },
+    docTreeOpen: { type: Boolean, default: false },
   },
   emits: [
     'update:content',
@@ -561,6 +571,7 @@ export default {
     'media-back',
     'media-prev',
     'media-next',
+    'toggle-doc-tree',
   ],
   template: `
     <div class="file-canvas-view" :class="'canvas-kind-' + (canvasKind || 'unknown')">
@@ -604,6 +615,22 @@ export default {
 
         <div v-if="showHeader" class="canvas-toolbar" role="toolbar">
           <div class="canvas-toolbar-group">
+            <button
+              v-if="showDocTreeToggle"
+              type="button"
+              class="canvas-tool-btn canvas-tool-icon canvas-doc-tree-toggle"
+              :class="{ active: docTreeOpen }"
+              :aria-pressed="docTreeOpen"
+              :title="docTreeOpen ? $t('files.hideTree') : $t('files.showTree')"
+              :aria-label="docTreeOpen ? $t('files.hideTree') : $t('files.showTree')"
+              @click.stop="$emit('toggle-doc-tree')"
+            >
+              <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                <rect x="2.5" y="3.5" width="15" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.5" />
+                <line x1="7.5" y1="3.5" x2="7.5" y2="16.5" stroke="currentColor" stroke-width="1.5" />
+              </svg>
+            </button>
+
             <div class="canvas-segmented" role="group">
               <button
                 type="button"
@@ -627,7 +654,7 @@ export default {
               class="canvas-tool-btn"
               :class="{ active: tocOpen }"
               :aria-pressed="tocOpen"
-              @click="tocOpen = !tocOpen"
+              @click.stop="toggleTocMenu"
               :title="$t('creation.canvas.toc')"
             >
               <span>{{ $t('creation.canvas.toc') }}</span>
@@ -658,6 +685,14 @@ export default {
                 >{{ docStatusLabel(st) }}</button>
               </div>
             </div>
+
+            <span
+              v-if="showDocTreeToggle && !docTreeOpen && file?.name"
+              class="canvas-toolbar-doc-name"
+              :title="file.relPath || file.name"
+            >
+              {{ file.name }}<span v-if="file.isDirty" class="creation-wb-dirty-dot" aria-hidden="true"> ●</span>
+            </span>
           </div>
 
           <div class="canvas-toolbar-group canvas-toolbar-right">
@@ -726,7 +761,7 @@ export default {
                   <button
                     type="button"
                     class="canvas-tool-btn canvas-tool-compact"
-                    :disabled="docFontSize <= 14"
+                    :disabled="docFontSize <= 12"
                     @click="adjustFontSize(-1)"
                     :title="$t('git.zoomOut')"
                   >A−</button>
@@ -734,7 +769,7 @@ export default {
                   <button
                     type="button"
                     class="canvas-tool-btn canvas-tool-compact"
-                    :disabled="docFontSize >= 22"
+                    :disabled="docFontSize >= 24"
                     @click="adjustFontSize(1)"
                     :title="$t('git.zoomIn')"
                   >A+</button>
@@ -815,8 +850,22 @@ export default {
         </div>
 
         <div class="canvas-doc-layout">
-          <aside v-if="isMarkdown && tocOpen && headings.length > 0" class="canvas-toc-rail" :aria-label="$t('creation.canvas.toc')">
-            <div class="canvas-toc-title">{{ $t('creation.canvas.toc') }}</div>
+          <aside
+            v-if="isMarkdown && tocOpen && headings.length > 0"
+            class="canvas-toc-rail"
+            :aria-label="$t('creation.canvas.toc')"
+            @click.stop
+          >
+            <div class="canvas-toc-head">
+              <div class="canvas-toc-title">{{ $t('creation.canvas.toc') }}</div>
+              <button
+                type="button"
+                class="canvas-tool-btn canvas-tool-icon canvas-toc-close"
+                :title="$t('common.close')"
+                :aria-label="$t('common.close')"
+                @click="tocOpen = false"
+              >×</button>
+            </div>
             <nav class="canvas-toc-list">
               <button
                 v-for="h in headings"
@@ -861,7 +910,7 @@ export default {
             <article
               v-if="docMode === 'read'"
               class="canvas-doc-page"
-              :style="{ fontSize: docFontSize + 'px' }"
+              :style="{ fontSize: docFontSize + 'px', '--canvas-doc-font-size': docFontSize + 'px' }"
               @mouseup="onReaderSelectionChange"
               @keyup="onReaderSelectionChange"
             >
@@ -869,6 +918,7 @@ export default {
                 ref="readerContentRef"
                 class="canvas-doc-content"
                 :class="{ 'markdown-body': isMarkdown, 'canvas-markdown-body': isMarkdown, 'canvas-txt-content': !isMarkdown }"
+                :style="{ fontSize: docFontSize + 'px' }"
                 v-html="sanitizedDocHtml"
                 @click="onMarkdownClick"
               ></div>
@@ -1265,12 +1315,20 @@ export default {
     const typographyOpen = Vue.ref(false);
     const moreMenuOpen = Vue.ref(false);
     const studyMenuOpen = Vue.ref(false);
+    const tocOpen = Vue.ref(false);
 
     const closeAllMenus = () => {
       statusMenuOpen.value = false;
       typographyOpen.value = false;
       moreMenuOpen.value = false;
       studyMenuOpen.value = false;
+      tocOpen.value = false;
+    };
+
+    const toggleTocMenu = () => {
+      const next = !tocOpen.value;
+      closeAllMenus();
+      tocOpen.value = next;
     };
 
     const toggleStudyMenu = () => {
@@ -1338,7 +1396,6 @@ export default {
 
     // --- Document state ---
     const docMode = Vue.ref('read');
-    const tocOpen = Vue.ref(false);
     const reviewOpen = Vue.ref(false);
     const quickReviewRequest = Vue.ref(null);
     const undoSnapshot = Vue.ref(null);
@@ -1347,7 +1404,21 @@ export default {
     const applyConflictNotice = Vue.ref('');
     const reopenedAnnotation = Vue.ref(null);
     const popoverLocked = Vue.ref(false);
-    const docFontSize = Vue.ref(16);
+    const DOC_FONT_SIZE_KEY = 'yeaft.canvas.docFontSize';
+    const DOC_FONT_MIN = 12;
+    const DOC_FONT_MAX = 24;
+    const loadInitialFontSize = () => {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          const saved = Number(localStorage.getItem(DOC_FONT_SIZE_KEY));
+          if (Number.isFinite(saved) && saved >= DOC_FONT_MIN && saved <= DOC_FONT_MAX) {
+            return Math.round(saved);
+          }
+        }
+      } catch { /* ignore storage errors */ }
+      return 16;
+    };
+    const docFontSize = Vue.ref(loadInitialFontSize());
     const docScrollRef = Vue.ref(null);
     const readerContentRef = Vue.ref(null);
     const editorRef = Vue.ref(null);
@@ -1494,10 +1565,17 @@ export default {
     };
 
     const adjustFontSize = (delta) => {
-      docFontSize.value = Math.max(14, Math.min(22, docFontSize.value + delta));
+      const next = Math.max(DOC_FONT_MIN, Math.min(DOC_FONT_MAX, docFontSize.value + delta));
+      docFontSize.value = next;
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(DOC_FONT_SIZE_KEY, String(next));
+        }
+      } catch { /* ignore storage errors */ }
     };
 
     const jumpToHeading = (heading) => {
+      tocOpen.value = false;
       if (docMode.value === 'read') {
         const container = readerContentRef.value;
         if (!container) return;
@@ -2364,6 +2442,7 @@ export default {
       studyMenuOpen,
       studyAssistantActions: STUDY_ASSISTANT_ACTIONS,
       closeAllMenus,
+      toggleTocMenu,
       toggleStatusMenu,
       toggleTypographyMenu,
       toggleMoreMenu,

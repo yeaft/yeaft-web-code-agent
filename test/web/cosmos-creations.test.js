@@ -3120,6 +3120,47 @@ describe('File Canvas and route-scoped composer references', () => {
     expect(wrapper.emitted('update:doc-status')).toEqual([['review']]);
     await wrapper.setProps({ docStatus: 'review' });
     expect(status.classes()).toContain('is-review');
+    localStorage.removeItem('yeaft.canvas.docFontSize');
+  });
+
+  it('applies typography font size directly to reader content, persists preference, wraps tables, and auto-closes floating TOC on jump', async () => {
+    localStorage.removeItem('yeaft.canvas.docFontSize');
+    try {
+      const file = {
+        name: 'study.md',
+        path: '/atlas/study.md',
+        content: '# Chapter 1\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n## Section 1.1\n\nBody text.',
+      };
+      const wrapper = render(FileCanvasView, { translate: interpolateTranslation, props: { file, routeKey, showDocTreeToggle: true, docTreeOpen: false } });
+      const reader = wrapper.get('.canvas-doc-content');
+      expect(reader.element.style.fontSize).toBe('16px');
+      expect(wrapper.get('.canvas-doc-page').element.style.fontSize).toBe('16px');
+      expect(wrapper.find('.canvas-doc-content .table-scroll-wrapper table').exists()).toBe(true);
+      expect(wrapper.get('.canvas-toolbar-doc-name').text()).toContain('study.md');
+
+      await wrapper.get('.canvas-doc-tree-toggle').trigger('click');
+      expect(wrapper.emitted('toggle-doc-tree')).toEqual([[]]);
+
+      await button(wrapper.get('.canvas-toolbar'), 'Aa').trigger('click');
+      const typography = wrapper.get('.canvas-typography-popover');
+      await typography.get(`[title="${t('git.zoomIn')}"]`).trigger('click');
+      await typography.get(`[title="${t('git.zoomIn')}"]`).trigger('click');
+      expect(reader.element.style.fontSize).toBe('18px');
+      expect(wrapper.get('.canvas-doc-page').element.style.fontSize).toBe('18px');
+      expect(localStorage.getItem('yeaft.canvas.docFontSize')).toBe('18');
+
+      // Re-mount inherits persisted font size
+      const wrapper2 = render(FileCanvasView, { translate: interpolateTranslation, props: { file, routeKey } });
+      expect(wrapper2.get('.canvas-doc-content').element.style.fontSize).toBe('18px');
+
+      // Floating TOC opens and auto-closes after jumping to a heading
+      await wrapper.get(`button[title="${t('creation.canvas.toc')}"]`).trigger('click');
+      expect(wrapper.find('.canvas-toc-rail').exists()).toBe(true);
+      await wrapper.findAll('.canvas-toc-item')[1].trigger('click');
+      expect(wrapper.find('.canvas-toc-rail').exists()).toBe(false);
+    } finally {
+      localStorage.removeItem('yeaft.canvas.docFontSize');
+    }
   });
 
   it('streams a category-aware quick edit, applies and undoes the diff, and cancels without sending a Session message', async () => {
@@ -4487,6 +4528,21 @@ describe('Folder Creation and Files in Workbench', () => {
     }) }));
     await more().trigger('click');
     expect(categories().get('[aria-checked="true"]').text()).toBe(t('creation.category.office_doc'));
+  });
+
+  it('toggles the document tree from the Canvas toolbar without rendering a collapsed side rail', async () => {
+    creations.byAgent[route.agentId].list = [{ id: 'atlas', title: 'Atlas', category: 'study', rootDir, sessionId: route.sessionId }];
+    mockWorkbenchFiles(chat, { [rootDir]: [{ name: 'guide.md', type: 'file' }] }, { [`${rootDir}/guide.md`]: '# Guide\n\nHello' });
+    const wrapper = render(CreationTab, { props: routeProps });
+    await flushPromises();
+    expect(wrapper.find('.creation-wb-doc-tree').exists()).toBe(true);
+    expect(wrapper.find('.creation-wb-tree-rail').exists()).toBe(false);
+    await wrapper.get('.canvas-doc-tree-toggle').trigger('click');
+    expect(wrapper.find('.creation-wb-doc-tree').exists()).toBe(false);
+    expect(wrapper.find('.creation-wb-tree-rail').exists()).toBe(false);
+    expect(wrapper.get('.canvas-toolbar-doc-name').text()).toContain('guide.md');
+    await wrapper.get('.canvas-doc-tree-toggle').trigger('click');
+    expect(wrapper.find('.creation-wb-doc-tree').exists()).toBe(true);
   });
 
   it('renders only the Canvas toolbar on both image and video detail', async () => {

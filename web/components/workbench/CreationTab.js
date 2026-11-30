@@ -568,43 +568,21 @@ export default {
         </div>
 
         <!-- ==================== DOCUMENTS PANE ==================== -->
-        <div v-show="activeModality === 'docs'" class="creation-wb-docs-pane" :class="{ 'is-tree-open': docTreeOpen }" role="tabpanel">
-          <!-- Narrow-container collapsible top bar -->
-          <div class="creation-wb-docs-bar">
-            <button
-              type="button"
-              class="creation-wb-text-btn creation-wb-docs-bar-toggle"
-              :aria-expanded="docTreeOpen"
-              :title="docTreeOpen ? tr('files.hideTree', 'Hide tree') : tr('files.showTree', 'Show tree')"
-              @click="docTreeOpen = !docTreeOpen"
-            >
-              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-                <path fill="currentColor" d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2zm10 14H4V8h16v10z" />
-              </svg>
-              <span>{{ tr('creation.workbench.docs', 'Documents') }}</span>
-            </button>
-            <span v-if="activeDocFile" class="creation-wb-docs-bar-name" :title="activeDocFile.relPath">
-              {{ activeDocFile.name }}<span v-if="activeDocFile.isDirty" class="creation-wb-dirty-dot" aria-hidden="true"> ●</span>
-            </span>
-          </div>
-
-          <!-- Collapsed tree rail (wide container) -->
-          <div v-if="!docTreeOpen" class="creation-wb-tree-rail">
-            <button
-              type="button"
-              class="creation-wb-icon-btn"
-              :title="tr('files.showTree', 'Show tree')"
-              :aria-label="tr('files.showTree', 'Show tree')"
-              @click="docTreeOpen = true"
-            >
-              <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
-                <path fill="currentColor" d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2zm10 14H4V8h16v10z" />
-              </svg>
-            </button>
-          </div>
+        <div
+          v-show="activeModality === 'docs'"
+          class="creation-wb-docs-pane"
+          :class="{ 'is-tree-open': docTreeOpen, 'is-narrow': isNarrowContainer }"
+          role="tabpanel"
+        >
+          <!-- Backdrop when overlay drawer is open in compact/split container -->
+          <div
+            v-if="docTreeOpen && isNarrowContainer"
+            class="creation-wb-doc-tree-backdrop"
+            @click="docTreeOpen = false"
+          ></div>
 
           <!-- Collapsible Documents Directory Tree -->
-          <aside v-else class="creation-wb-doc-tree">
+          <aside v-if="docTreeOpen" class="creation-wb-doc-tree" @click.stop>
             <div class="creation-wb-doc-tree-head">
               <span class="creation-wb-doc-tree-label">{{ tr('creation.workbench.docs', 'Documents') }}</span>
               <div class="creation-wb-doc-tree-actions">
@@ -690,8 +668,11 @@ export default {
               :show-header="true"
               :show-open-in-files="false"
               :show-promote-folder="false"
+              :show-doc-tree-toggle="true"
+              :doc-tree-open="docTreeOpen"
               :resolve-media-url="resolveCreationRelativeMediaUrl"
               :media-url-version="mediaPreviewVersion"
+              @toggle-doc-tree="docTreeOpen = !docTreeOpen"
               @update:content="onDocContentUpdate"
               @update:doc-status="onDocStatusChange"
               @save="saveDoc()"
@@ -703,9 +684,19 @@ export default {
             />
             <div v-else class="creation-wb-canvas-empty">
               <p>{{ tr('creation.workbench.selectOrCreateDoc', 'Select a document from the tree or create a new one.') }}</p>
-              <button type="button" class="btn-secondary" @click="openMiniDialog('doc')">
-                + {{ tr('creation.workbench.newDoc', 'New Document') }}
-              </button>
+              <div class="creation-wb-empty-actions">
+                <button
+                  v-if="!docTreeOpen && docFiles.length > 0"
+                  type="button"
+                  class="btn-secondary"
+                  @click="docTreeOpen = true"
+                >
+                  {{ tr('files.showTree', 'Show tree') }}
+                </button>
+                <button type="button" class="btn-secondary" @click="openMiniDialog('doc')">
+                  + {{ tr('creation.workbench.newDoc', 'New Document') }}
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -2839,7 +2830,7 @@ export default {
 
     const syncContainerNarrowState = (width) => {
       if (!width || width <= 0) return;
-      const narrow = width <= 680;
+      const narrow = width <= 900;
       if (narrow !== isNarrowContainer.value) {
         isNarrowContainer.value = narrow;
         docTreeOpen.value = !narrow;
