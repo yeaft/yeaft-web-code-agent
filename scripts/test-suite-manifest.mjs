@@ -8,6 +8,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/agent/file-reference-resolver.test.js",
   "test/agent/cosmic-web-briefing.test.js",
   "test/agent/unix-upgrade.test.js",
+  "test/agent/upgrade-registry.test.js",
   "test/agent/upgrade-idle.test.js",
   "test/agent/retired-features.test.js",
   "test/agent/sub-agent/execution-control.test.js",

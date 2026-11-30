@@ -60,12 +60,7 @@ Agent 和会话设置使用目标行星的配色，下拉菜单和目录选择�
 - **重置 key** — 生成新 key（**会导致所有现有 Agent 断线**，需要用新 key 重新连）
 
 ### 安装命令（Agent 端）
-显示完整的两行命令：
-```bash
-npm install -g @yeaft/webchat-agent
-yeaft-agent install --server <你的服务器URL> --secret <你的 Agent Key>
-```
-点 **复制** 复制完整命令到剪贴板，可直接粘贴到 Agent 机器跑。
+选择 Linux / macOS 或 Windows PowerShell，复制一键安装命令并在 Agent 机器上运行。脚本从 `https://pkg.yeaft.com/` 安装 Agent 包。详情见[部署 Agent](../deploy-agent.md)。
 
 ### 修改密码
 - 输入当前密码 + 新密码（≥6 字符）+ 确认新密码

@@ -16,7 +16,7 @@ The install commands below use a POSIX shell and explicitly skip extra ONNX Runt
 Local mode starts the bundled Web UI, Server, and Agent on `127.0.0.1`:
 
 ```bash
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent
+ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 yeaft-agent local --name local
 ```
 
@@ -44,7 +44,7 @@ The native credential provider uses the local device/`gh auth` credential flow a
 ## Connect to an existing server
 
 ```bash
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent
+ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 yeaft-agent --server wss://your-server.example --name my-worker --secret your-agent-secret
 ```
 

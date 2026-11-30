@@ -18,6 +18,7 @@ Usage: install.sh --server <ws:// or wss:// URL> --secret <agent secret>
 Installs a new Yeaft Agent in ~/.yeaft/installations/<hostname>-NNNN.
 Requires a Linux systemd user session or macOS launchd login session.
 Reuses Node >=22.5.0 with npm, or downloads a private Node 24 runtime.
+Installs the Agent from https://pkg.yeaft.com/; no npmjs fallback.
 No sudo, system PATH changes, or upgrades/restarts of existing Agents.
 EOF
 }
@@ -123,11 +124,12 @@ fi
 
 YEAFT_INSTALL_SERVER="$SERVER" "$NODE" -e 'try {const u=new URL(process.env.YEAFT_INSTALL_SERVER);if(!["ws:","wss:"].includes(u.protocol)||!u.hostname||u.username||u.password)process.exit(1)}catch{process.exit(1)}' >/dev/null 2>&1 || fail 'invalid server URL'
 NODE_DIR=$(dirname "$NODE")
-printf 'Installing the Yeaft Agent in %s...\n' "$PREFIX"
+printf 'Installing the Yeaft Agent in %s from %s...\n' "$PREFIX" "$REGISTRY"
 # Default to CPU native dependencies; scope the policy to npm, not the Agent service.
 ONNXRUNTIME_NODE_INSTALL_CUDA="${ONNXRUNTIME_NODE_INSTALL_CUDA:-skip}" \
   PATH="$NODE_DIR:$PREFIX/bin:$PATH" "$NPM" --prefix "$PREFIX" --global install "$PACKAGE" \
-  --registry="$REGISTRY" --no-audit --no-fund --loglevel=error || fail 'npm could not install the Yeaft Agent'
+  --registry="$REGISTRY" --@yeaft:registry="$REGISTRY" --prefer-online --prefer-offline=false --offline=false \
+  --no-audit --no-fund --loglevel=error || fail "npm could not install the Yeaft Agent from $REGISTRY"
 CLI_JS=$PREFIX/lib/node_modules/@yeaft/webchat-agent/cli.js
 [ -f "$CLI_JS" ] || fail 'the installed package did not provide yeaft-agent'
 

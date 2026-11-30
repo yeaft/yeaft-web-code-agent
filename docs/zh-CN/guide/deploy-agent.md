@@ -37,7 +37,7 @@ Windows PowerShell 5.1+ 示例：
 安装行为：
 
 - 合格的现有 Node.js/npm 会被复用；否则从 `nodejs.org` 下载 Node 24，并在解压前校验官方 SHA-256。不会通过 `sudo`、Homebrew 或系统安装器替换已有 Node，不修改系统 PATH 或 npm 全局配置。
-- 安装实际 npm 包 `@yeaft/webchat-agent`，使用独立的用户级目录 `~/.yeaft/installations/<机器名-四位随机数>/`。同一条命令重复运行会新增实例，而不是升级或重启已有 Agent。
+- 从 `https://pkg.yeaft.com/` 安装 `@yeaft/webchat-agent`，使用独立的用户级目录 `~/.yeaft/installations/<机器名-四位随机数>/`。同一条命令重复运行会新增实例，而不是升级或重启已有 Agent。
 - npm 新装默认使用 `ONNXRUNTIME_NODE_INSTALL_CUDA=skip` 跳过额外 CUDA 包，保留调用者非空覆盖；默认值只作用于 npm，不写入 Agent 服务环境。
 - 自动运行 `yeaft-agent install`，注册并启动当前用户的后台服务。Linux 需要可用的 systemd 用户会话；macOS 使用 launchd；Windows 使用 PM2 并在登录时恢复。Linux 退出登录后继续运行仍可能需要管理员启用 linger，脚本不会自行提权。
 - 命令参数中的 Secret 不会放入脚本下载 URL，也不会作为安装进度输出。**命令本身包含凭据**，可能留在剪贴板、终端历史或进程参数中；不要分享，泄露后请在设置中重置。
@@ -53,10 +53,12 @@ Web UI 升级会先启动独立的 systemd 用户级升级服务，确认升级�
 
 ## 手动 npm 安装
 
+一键安装、`yeaft-agent upgrade` 和 Web UI 的 Agent 升级都通过 `https://pkg.yeaft.com/` 获取 Agent 包，不回退到 npmjs。下面的作用域参数会覆盖现有的 `@yeaft:registry` 设置，不改写 npm 配置。尚未缓存的第三方依赖仍可能需要镜像访问 npmjs 上游。
+
 Linux / macOS（POSIX shell）：
 
 ```sh
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent
+ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 ```
 
 Windows PowerShell（无论成功失败都恢复原值）：
@@ -65,7 +67,7 @@ Windows PowerShell（无论成功失败都恢复原值）：
 $previousCuda = $env:ONNXRUNTIME_NODE_INSTALL_CUDA
 try {
   $env:ONNXRUNTIME_NODE_INSTALL_CUDA = 'skip'
-  npm install -g @yeaft/webchat-agent
+  npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 } finally {
   $env:ONNXRUNTIME_NODE_INSTALL_CUDA = $previousCuda
 }

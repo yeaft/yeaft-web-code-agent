@@ -49,12 +49,7 @@ The width is saved in this browser and shared by Chat and Sessions. Folder expan
 - **Reset key** — generate a new one (**will disconnect all existing Agents** until they re-connect with the new key)
 
 ### Install commands (Agent side)
-Renders the full two-line command:
-```bash
-npm install -g @yeaft/webchat-agent
-yeaft-agent install --server <your-server-url> --secret <your-agent-key>
-```
-Click **Copy** to copy the whole command and paste it on the Agent machine.
+Choose Linux / macOS or Windows PowerShell, copy the one-line command, and run it on the Agent machine. The installer uses `https://pkg.yeaft.com/` for the Agent package. See [Deploy an Agent](../deploy-agent.md) for details.
 
 ### Change password
 - Enter current password + new password (≥6 chars) + confirm new password

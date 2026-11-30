@@ -66,7 +66,7 @@ describe('Unix remote upgrade ownership and handoff', () => {
     const release = join(f.root, 'release');
     const commands = join(f.root, 'commands');
     executable(join(f.bin, 'systemctl'), `echo "$*" >> ${shellQuote(commands)}`);
-    executable(join(f.bin, 'npm'), `echo install >> ${shellQuote(commands)}; touch ${shellQuote(entered)}; while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done`);
+    executable(join(f.bin, 'npm'), `printf '%s\\n' "$*" >> ${shellQuote(commands)}; touch ${shellQuote(entered)}; while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done`);
     const first = startScript(f);
     await until(() => existsSync(entered));
     const secondConfig = join(f.root, 'second config');
@@ -80,7 +80,8 @@ describe('Unix remote upgrade ownership and handoff', () => {
     expect(existsSync(secondRun.readyPath)).toBe(false);
     writeFileSync(release, 'release');
     expect(await first.finished).toBe(0);
-    expect(readFileSync(commands, 'utf8').match(/^install$/gm)).toHaveLength(1);
+    const installs = readFileSync(commands, 'utf8').split('\n').filter(line => line.startsWith('install '));
+    expect(installs).toEqual(['install @yeaft/webchat-agent@1.0.900 --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/ --prefer-online --prefer-offline=false --offline=false']);
     expect(readFileSync(commands, 'utf8')).toContain('--user start yeaft-agent@server-2');
     expect(readFileSync(commands, 'utf8')).not.toContain('daisy');
     const lockPath = getUnixUpgradeLockPath(f.installDir, join(f.root, 'locks'));

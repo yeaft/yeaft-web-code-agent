@@ -37,7 +37,7 @@ Both commands download the complete script before executing it. You can also dow
 Installation behavior:
 
 - Reuses compatible Node.js/npm; otherwise downloads Node 24 from `nodejs.org` and checks the official SHA-256 before extraction. It does not replace your Node through `sudo`, Homebrew or a system installer, or change system PATH/global npm configuration.
-- Installs the actual npm package, `@yeaft/webchat-agent`, in a private user directory, `~/.yeaft/installations/<hostname-four-random-digits>/`. Re-running the command creates a new instance, not an upgrade or restart of an existing Agent.
+- Installs `@yeaft/webchat-agent` from `https://pkg.yeaft.com/` in a private user directory, `~/.yeaft/installations/<hostname-four-random-digits>/`. Re-running the command creates a new instance, not an upgrade or restart of an existing Agent.
 - Defaults to CPU-only ONNX Runtime installation by setting `ONNXRUNTIME_NODE_INSTALL_CUDA=skip` only for npm installation. A nonempty caller-provided value is respected; deliberately opting into CUDA artifacts does not change Recall CPU inference. The script does not persist this default into your shell or Agent service.
 - Runs `yeaft-agent install` to register and start a current-user background service. Linux requires a working systemd user session; macOS uses launchd; Windows uses PM2 with restoration at login. Linux may still require an administrator to enable linger for running after logout; the script does not elevate privileges.
 - The Secret is a script argument, never part of the download URL or installer progress output. **The command contains credentials** and may remain in your clipboard, shell history or process arguments. Do not share it; reset the key in Settings if exposed.
@@ -53,10 +53,12 @@ Logs are in `~/.config/yeaft-agent/instances/<instance>/logs/upgrade.log` (or `~
 
 ## Manual npm installation
 
+The one-line installer, `yeaft-agent upgrade`, and Web UI Agent upgrades use `https://pkg.yeaft.com/` for the Agent package with no npmjs fallback. The scoped option below also overrides an existing `@yeaft:registry` setting without modifying npm configuration. Uncached third-party dependencies may still need the registry's npmjs upstream.
+
 Linux / macOS (POSIX shell):
 
 ```sh
-ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent
+ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 ```
 
 Windows PowerShell (restore the previous setting even if installation fails):
@@ -65,7 +67,7 @@ Windows PowerShell (restore the previous setting even if installation fails):
 $previousCuda = $env:ONNXRUNTIME_NODE_INSTALL_CUDA
 try {
   $env:ONNXRUNTIME_NODE_INSTALL_CUDA = 'skip'
-  npm install -g @yeaft/webchat-agent
+  npm install -g @yeaft/webchat-agent@latest --registry=https://pkg.yeaft.com/ --@yeaft:registry=https://pkg.yeaft.com/
 } finally {
   $env:ONNXRUNTIME_NODE_INSTALL_CUDA = $previousCuda
 }
