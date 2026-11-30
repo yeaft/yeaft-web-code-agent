@@ -762,20 +762,27 @@ describe('Creation AI assistant', () => {
       // 1. Completion path: verify rootFd stays open through deferred setup + 2 real local tool calls, then closes
       let observedBinding;
       let turn = 0;
-      const stream = vi.fn().mockImplementation(async function* () {
+      const stream = vi.fn().mockImplementation(async function* (params) {
         turn++;
         if (turn === 1) {
           expect(observedBinding.isClosed()).toBe(false);
-          expect(fs.existsSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(true);
+          expect(fs.readlinkSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(realWs);
           yield { type: 'tool_call', id: 't1', name: 'ListDir', input: { path: 'sources' } };
           yield { type: 'stop', stopReason: 'tool_use' };
         } else if (turn === 2) {
+          const listToolMsg = params.messages.find(m => m.role === 'tool' && m.toolCallId === 't1');
+          expect(listToolMsg?.isError).toBe(false);
+          expect(listToolMsg?.content).toContain('sources/a.md');
           expect(observedBinding.isClosed()).toBe(false);
-          expect(fs.existsSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(true);
+          expect(fs.readlinkSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(realWs);
           yield { type: 'tool_call', id: 't2', name: 'FileRead', input: { file_path: 'sources/a.md' } };
           yield { type: 'stop', stopReason: 'tool_use' };
         } else {
+          const readToolMsg = params.messages.find(m => m.role === 'tool' && m.toolCallId === 't2');
+          expect(readToolMsg?.isError).toBe(false);
+          expect(readToolMsg?.content).toContain('alpha content');
           expect(observedBinding.isClosed()).toBe(false);
+          expect(fs.readlinkSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(realWs);
           yield { type: 'text_delta', text: 'Read alpha content.' };
           yield { type: 'stop', stopReason: 'end_turn' };
         }
@@ -794,7 +801,11 @@ describe('Creation AI assistant', () => {
       expect(observedBinding.isClosed()).toBe(true);
       expect(fs.existsSync(`/proc/self/fd/${observedBinding.rootFd}`)).toBe(false);
 
-      // 2. Cancellation path: verify rootFd closes cleanly when cancelled mid-setup
+      // 2. Cancellation path: identify the exact rootFd pointing to realWs and verify it closes on cancel
+      const findWsFds = () => fs.readdirSync('/proc/self/fd').filter((fdName) => {
+        try { return fs.readlinkSync(`/proc/self/fd/${fdName}`) === realWs; }
+        catch { return false; }
+      });
       let cancelBinding;
       let releaseAdapter;
       assistant = createCreationAiAssistant({
@@ -805,17 +816,16 @@ describe('Creation AI assistant', () => {
           return buildDefaultReadingQaTools(args);
         },
       });
-      // Spy via startReadingQa's internal binding by cancelling immediately during deferred adapterFactory
       const { jobId: cancelJobId } = assistant.startReadingQa({ creationId: 'c1', scope: 'selection', selectedText: 'alpha', question: 'cancel me' });
       const done = assistant.waitForJob(cancelJobId);
       await vi.waitFor(() => expect(releaseAdapter).toBeTypeOf('function'));
-      const openFdsBefore = fs.readdirSync('/proc/self/fd').length;
+      const pinnedFds = findWsFds();
+      expect(pinnedFds).toHaveLength(1);
       assistant.cancelJob(cancelJobId);
       const cancelRes = await done;
       expect(cancelRes.status).toBe('cancelled');
       expect(cancelBinding).toBeUndefined();
-      // Descriptor count decreased (the job-owned rootFd was closed in onSettled)
-      expect(fs.readdirSync('/proc/self/fd').length).toBeLessThan(openFdsBefore);
+      expect(findWsFds()).toEqual([]);
     } finally {
       fs.rmSync(testDir, { recursive: true, force: true });
     }
