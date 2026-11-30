@@ -448,12 +448,12 @@ describe('Decision model configuration & scenario-tailored runner', () => {
       sessionId: null,
     });
 
-    const unifiedRunningHighConf = await runDecision({
+    const unifiedRunningBoundaryPass = await runDecision({
       scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
       config: { decisionModel: 'proxy/decision-fast' },
       adapter: {
         async call() {
-          return { text: '{"decision":"match","sessionId":"sess_run_1","confidence":0.86,"reason":"direct supplement to active task"}' };
+          return { text: '{"decision":"match","sessionId":"sess_run_1","confidence":0.8,"reason":"exact boundary match"}' };
         },
       },
       input: {
@@ -463,33 +463,87 @@ describe('Decision model configuration & scenario-tailored runner', () => {
         candidateFolders: [{ path: '/workspace/app', name: 'app' }],
       },
     });
-    expect(unifiedRunningHighConf.result).toMatchObject({
+    expect(unifiedRunningBoundaryPass.result).toMatchObject({
       decision: 'match',
       sessionId: 'sess_run_1',
-      confidence: 0.86,
+      confidence: 0.8,
     });
 
-    const unifiedWaitingMidConf = await runDecision({
+    // Missing, malformed, or 0.79 confidence must NOT bypass the busy running Session gate.
+    for (const badPayload of [
+      '{"decision":"match","sessionId":"sess_run_1","reason":"missing confidence"}',
+      '{"decision":"match","sessionId":"sess_run_1","confidence":"high","reason":"malformed confidence"}',
+      '{"decision":"match","sessionId":"sess_run_1","confidence":0.79,"reason":"below floor"}',
+    ]) {
+      const rejected = await runDecision({
+        scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+        config: { decisionModel: 'proxy/decision-fast' },
+        adapter: { async call() { return { text: badPayload }; } },
+        input: {
+          newQuery: '顺便看下另一个接口',
+          candidates: [{ sessionId: 'sess_run_1', title: 'DB-Migration', isRunning: true, state: 'running', ageText: 'just now' }],
+          allowedScenes: ['general', 'software'],
+          candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+        },
+      });
+      expect(rejected.result).toMatchObject({
+        decision: 'create',
+        sessionId: null,
+      });
+    }
+
+    // Idle Session keeps backward-compatible default confidence (0.8) when confidence is omitted.
+    const unifiedIdleOmittedConf = await runDecision({
       scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
       config: { decisionModel: 'proxy/decision-fast' },
       adapter: {
         async call() {
+          return { text: '{"decision":"match","sessionId":"sess_idle_1","reason":"omitted confidence on idle"}' };
+        },
+      },
+      input: {
+        newQuery: '继续刚才那个文档',
+        candidates: [{ sessionId: 'sess_idle_1', title: 'Docs', isRunning: false, state: 'idle', ageText: '5m ago' }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+      },
+    });
+    expect(unifiedIdleOmittedConf.result).toMatchObject({
+      decision: 'match',
+      sessionId: 'sess_idle_1',
+      confidence: 0.8,
+    });
+
+    // State-only waiting_input candidate (without pendingQuestions) is serialized as waiting_input and ordered first.
+    let stateOnlyPromptPayload = null;
+    const unifiedWaitingMidConf = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call(params) {
+          stateOnlyPromptPayload = JSON.parse(params.messages[0].content);
           return { text: '{"decision":"match","sessionId":"sess_wait_1","answeredRequestId":"req_q1","confidence":0.68,"reason":"answers pending AskUser"}' };
         },
       },
       input: {
         newQuery: '用 staging 环境',
-        candidates: [{
-          sessionId: 'sess_wait_1',
-          title: 'Deploy',
-          isRunning: true,
-          state: 'waiting_input',
-          pendingQuestions: [{ requestId: 'req_q1', question: '部署到哪个环境？', options: ['staging', 'prod'] }],
-        }],
+        candidates: [
+          { sessionId: 'sess_run_busy', title: 'Busy', isRunning: true, state: 'running', ageText: 'just now' },
+          { sessionId: 'sess_wait_state_only', title: 'StateOnlyWait', isRunning: false, state: 'waiting_input', ageText: '1m ago' },
+          {
+            sessionId: 'sess_wait_1',
+            title: 'Deploy',
+            isRunning: true,
+            state: 'waiting_input',
+            pendingQuestions: [{ requestId: 'req_q1', question: '部署到哪个环境？', options: ['staging', 'prod'] }],
+          },
+        ],
         allowedScenes: ['general', 'software'],
         candidateFolders: [{ path: '/workspace/app', name: 'app' }],
       },
     });
+    expect(stateOnlyPromptPayload.candidates.find(c => c.id === 'sess_wait_state_only')?.status).toBe('waiting_input');
+    expect(stateOnlyPromptPayload.candidates.at(-1)?.id).toBe('sess_run_busy');
     expect(unifiedWaitingMidConf.result).toMatchObject({
       decision: 'match',
       sessionId: 'sess_wait_1',

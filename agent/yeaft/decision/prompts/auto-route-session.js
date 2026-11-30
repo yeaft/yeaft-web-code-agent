@@ -4,6 +4,7 @@ import {
   compactMessageExcerpt,
   formatRelativeAge,
   isBusyRunningCandidate,
+  isWaitingInputCandidate,
 } from '../../session-discovery/route-scorer.js';
 import {
   boundedText,
@@ -109,10 +110,9 @@ export function describeRouteCandidate(item, now = Date.now()) {
     if (msgs[i].role === 'assistant' && lastReplyIdx < 0) lastReplyIdx = i;
   }
   const pendingQuestions = normalizePendingQuestions(item);
-  const running = item?.isRunning === true || item?.state === 'running' || item?.state === 'waiting_input';
   let status = 'replied';
-  if (pendingQuestions.length) status = 'waiting_input';
-  else if (running) status = 'running';
+  if (isWaitingInputCandidate(item)) status = 'waiting_input';
+  else if (isBusyRunningCandidate(item)) status = 'running';
   else if (lastUserIdx > lastReplyIdx) status = 'interrupted';
 
   const ageOf = message => {
@@ -149,7 +149,7 @@ function candidateActiveAt(item) {
 }
 
 function candidateOrderBucket(item) {
-  if (normalizePendingQuestions(item).length > 0 || item?.state === 'waiting_input') return 0;
+  if (isWaitingInputCandidate(item)) return 0;
   if (isBusyRunningCandidate(item)) return 2;
   return 1;
 }
@@ -248,6 +248,7 @@ export function validateAutoRouteSessionOutput(parsed, {
     .map(f => (typeof f === 'string' ? f : f?.path || '').trim())
     .filter(Boolean));
 
+  const hasExplicitConfidence = typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence);
   const confidence = clampConfidence(parsed.confidence, decision === 'match' ? 0.8 : 0);
   const reason = boundedText(parsed.reason || '', 400);
 
@@ -258,7 +259,7 @@ export function validateAutoRouteSessionOutput(parsed, {
     ? runningMinConfidence
     : Math.max(effectiveMinConfidence, DEFAULT_AUTO_ROUTE_RUNNING_MATCH_MIN_CONFIDENCE);
 
-  const buildCreate = (fallbackReason = '') => {
+  const buildCreate = (fallbackReason = '', overrideConfidence = confidence) => {
     const rawScene = typeof parsed.sceneId === 'string' ? parsed.sceneId.trim() : '';
     const sceneId = (preferredSceneId && sceneSet.has(preferredSceneId))
       ? preferredSceneId
@@ -275,7 +276,7 @@ export function validateAutoRouteSessionOutput(parsed, {
       decision: 'create',
       sessionId: null,
       answeredRequestId: null,
-      confidence,
+      confidence: overrideConfidence,
       sceneId,
       workDir,
       title,
@@ -289,11 +290,15 @@ export function validateAutoRouteSessionOutput(parsed, {
       return buildCreate(reason || 'invalid_session_id');
     }
     const candidateInfo = sessionMap.get(sessionId);
-    const requiredConfidence = candidateInfo.isBusyRunning
-      ? effectiveRunningMinConfidence
-      : effectiveMinConfidence;
-    if (confidence < requiredConfidence) {
-      return buildCreate(reason || (candidateInfo.isBusyRunning ? 'running_session_low_confidence' : 'low_confidence'));
+    if (candidateInfo.isBusyRunning) {
+      if (!hasExplicitConfidence) {
+        return buildCreate(reason || 'running_session_missing_confidence', 0);
+      }
+      if (confidence < effectiveRunningMinConfidence) {
+        return buildCreate(reason || 'running_session_low_confidence');
+      }
+    } else if (confidence < effectiveMinConfidence) {
+      return buildCreate(reason || 'low_confidence');
     }
     const rawReqId = boundedText(parsed.answeredRequestId || '', 160);
     const answeredRequestId = rawReqId && candidateInfo.reqIds.has(rawReqId) ? rawReqId : null;

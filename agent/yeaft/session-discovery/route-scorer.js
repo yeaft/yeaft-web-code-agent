@@ -216,14 +216,21 @@ function getPendingQuestions(candidate) {
 }
 
 /**
+ * Return true when a candidate Session is paused on a pending AskUser prompt.
+ */
+export function isWaitingInputCandidate(candidate) {
+  if (!candidate || typeof candidate !== 'object') return false;
+  return getPendingQuestions(candidate).length > 0 || candidate.state === 'waiting_input';
+}
+
+/**
  * Return true when a candidate Session is actively generating/executing a turn
  * (busy) rather than idle (`replied` / `interrupted`) or paused on an AskUser
  * prompt (`waiting_input`).
  */
 export function isBusyRunningCandidate(candidate) {
   if (!candidate || typeof candidate !== 'object') return false;
-  if (getPendingQuestions(candidate).length > 0) return false;
-  if (candidate.state === 'waiting_input') return false;
+  if (isWaitingInputCandidate(candidate)) return false;
   return candidate.isRunning === true || candidate.state === 'running';
 }
 
@@ -264,10 +271,44 @@ export function scoreRouteCandidates({
     const olderMsgs = messages.slice(-40, -8).filter(m => !m?.createdAt || (now - m.createdAt) <= windowMs);
 
     const recentTerms = new Map();
+    const activeTurnTerms = new Map();
     const olderTerms = new Map();
     const projectName = cand?.workDir ? basename(cand.workDir) : '';
     const titleTerms = extractRoutingTerms(`${cand?.title || ''} ${projectName}`);
     const userExactSet = new Set();
+    let activeTurnUserExact = '';
+
+    // Identify the latest active turn (last user message + any assistant reply after it)
+    // so degraded fallback can verify whether a busy running Session's *in-flight* turn
+    // matches rather than matching stale earlier turns.
+    let lastUserIdx = -1;
+    let lastReplyIdx = -1;
+    for (let i = messages.length - 1; i >= 0 && (lastUserIdx < 0 || lastReplyIdx < 0); i -= 1) {
+      const m = messages[i];
+      const text = String(m?.text ?? m?.content ?? '').trim();
+      if (!text) continue;
+      if (m?.role === 'user' && lastUserIdx < 0) lastUserIdx = i;
+      if (m?.role === 'assistant' && lastReplyIdx < 0) lastReplyIdx = i;
+    }
+    const activeTurnMessages = [];
+    if (lastUserIdx >= 0) {
+      activeTurnMessages.push(messages[lastUserIdx]);
+      if (lastReplyIdx > lastUserIdx) activeTurnMessages.push(messages[lastReplyIdx]);
+    } else if (lastReplyIdx >= 0) {
+      activeTurnMessages.push(messages[lastReplyIdx]);
+    }
+    for (const m of activeTurnMessages) {
+      const text = String(m?.text ?? m?.content ?? '');
+      if (!text) continue;
+      const roleW = m?.role === 'user' ? 1.25 : 0.85;
+      for (const [term, count] of extractRoutingTerms(text.slice(0, 1800))) {
+        activeTurnTerms.set(term, (activeTurnTerms.get(term) || 0) + Math.min(count, 3) * roleW);
+      }
+      if (m?.role === 'user') {
+        const normExact = normalizeForExactUtterance(text);
+        if (normExact.length >= 6) activeTurnUserExact = normExact;
+      }
+    }
 
     recentMsgs.forEach((m, i) => {
       const text = String(m?.text ?? m?.content ?? '');
@@ -318,9 +359,11 @@ export function scoreRouteCandidates({
     for (const term of docTermSet) df.set(term, (df.get(term) || 0) + 1);
     perCandidate.set(cand.sessionId, {
       recentTerms,
+      activeTurnTerms,
       olderTerms,
       titleTerms,
       userExactSet,
+      activeTurnUserExact,
       bestOlderSnippet,
       bestOlderHitScore,
     });
@@ -335,14 +378,27 @@ export function scoreRouteCandidates({
     const info = perCandidate.get(cand.sessionId);
     const isMetaTarget = metaExcluded.has(cand.sessionId);
 
+    const matchesExactText = (prev) => {
+      if (!prev) return false;
+      if (prev === qNormExact) return true;
+      if (qNormExact.length >= 16 && prev.length >= 16) {
+        const qHead = qNormExact.slice(0, 20);
+        if (prev.includes(qHead) || qNormExact.includes(prev.slice(0, 20))) return true;
+      }
+      return false;
+    };
+
     let exactUtteranceMatch = false;
+    let activeTurnExactMatch = false;
     if (qNormExact.length >= 6 && !isMetaTarget) {
-      if (info.userExactSet.has(qNormExact)) {
+      if (matchesExactText(info.activeTurnUserExact)) {
+        activeTurnExactMatch = true;
+        exactUtteranceMatch = true;
+      } else if (info.userExactSet.has(qNormExact)) {
         exactUtteranceMatch = true;
       } else if (qNormExact.length >= 16) {
-        const qHead = qNormExact.slice(0, 20);
         for (const prev of info.userExactSet) {
-          if (prev.length >= 16 && (prev.includes(qHead) || qNormExact.includes(prev.slice(0, 20)))) {
+          if (matchesExactText(prev)) {
             exactUtteranceMatch = true;
             break;
           }
@@ -354,6 +410,10 @@ export function scoreRouteCandidates({
     let matchedQueryWeight = 0;
     let distinctiveHits = 0;
     let uniqueHits = 0;
+    let activeTurnLexScore = 0;
+    let activeTurnMatchedQueryWeight = 0;
+    let activeTurnDistinctiveHits = 0;
+    let activeTurnUniqueHits = 0;
     const matchedTerms = [];
 
     for (const [term, qw] of qTerms) {
@@ -363,6 +423,7 @@ export function scoreRouteCandidates({
       // Scale-invariant normalized IDF in (0, 1.0]: independent of pool size N.
       const relIdf = rawIdf / Math.max(1, maxIdf);
       const rTf = info.recentTerms.get(term) || 0;
+      const aTf = info.activeTurnTerms.get(term) || 0;
       const oTf = info.olderTerms.get(term) || 0;
       const tTf = isMetaTarget ? 0 : (info.titleTerms.get(term) || 0);
       const tf = Math.log1p(rTf) * 1.4 + Math.log1p(oTf) * 0.55 + Math.log1p(tTf) * 0.6;
@@ -374,13 +435,25 @@ export function scoreRouteCandidates({
         if (dFreq === 1 && (rTf > 0 || oTf > 0)) uniqueHits += 1;
         matchedTerms.push({ term, contrib });
       }
+      if (aTf > 0) {
+        const activeTf = Math.log1p(aTf) * 1.4;
+        activeTurnLexScore += qw * (relIdf * 2.0) * activeTf;
+        activeTurnMatchedQueryWeight += qw;
+        if (relIdf >= 0.58) activeTurnDistinctiveHits += 1;
+        if (dFreq === 1) activeTurnUniqueHits += 1;
+      }
     }
 
-    if (isMetaTarget) lexScore *= 0.15;
+    if (isMetaTarget) {
+      lexScore *= 0.15;
+      activeTurnLexScore *= 0.15;
+    }
 
     const normFactor = Math.sqrt(Math.max(3, qTerms.size));
     const normLex = lexScore / normFactor;
     const queryCoverage = totalQueryWeight > 0 ? matchedQueryWeight / totalQueryWeight : 0;
+    const activeTurnNormLex = activeTurnLexScore / normFactor;
+    const activeTurnQueryCoverage = totalQueryWeight > 0 ? activeTurnMatchedQueryWeight / totalQueryWeight : 0;
 
     const activeAt = Number.isFinite(cand?.activeAt) && cand.activeAt > 0
       ? cand.activeAt
@@ -417,11 +490,16 @@ export function scoreRouteCandidates({
       ageMin: Number.isFinite(ageMin) ? Math.round(ageMin) : 999_999,
       ageText: activeAt > 0 ? formatRelativeAge(ageMs) : 'unknown',
       exactUtteranceMatch,
+      activeTurnExactMatch,
       isMetaTarget,
       normLex: Math.round(normLex * 100) / 100,
       queryCoverage: Math.round(queryCoverage * 100) / 100,
       distinctiveHits,
       uniqueHits,
+      activeTurnNormLex: Math.round(activeTurnNormLex * 100) / 100,
+      activeTurnQueryCoverage: Math.round(activeTurnQueryCoverage * 100) / 100,
+      activeTurnDistinctiveHits,
+      activeTurnUniqueHits,
       unmatchedTermCount,
       hasNovelIdentifier,
       totalScore: Math.round(totalScore * 100) / 100,
@@ -527,7 +605,7 @@ export function tryLocalFallbackRoute({
   const cleanQuery = String(query || '').trim();
   if (!cleanQuery) return null;
   // Never guess an AskUser answer, an explicit new topic, or a meta-diagnostic target.
-  if (scoredCandidates.some(c => getPendingQuestions(c).length > 0)) return null;
+  if (scoredCandidates.some(c => isWaitingInputCandidate(c))) return null;
   if (isExplicitNewSessionIntent(cleanQuery) || metaExcluded.size > 0) return null;
 
   const top1 = scoredCandidates[0];
@@ -536,19 +614,31 @@ export function tryLocalFallbackRoute({
     confidence, rule, detail, routeSource: 'fallback',
   });
 
-  // Rule 1: Exact / near-exact repeated user utterance in one unique Session.
-  if (top1.exactUtteranceMatch && (!top2 || !top2.exactUtteranceMatch)) {
-    return hit(top1, 0.9, 'exact_utterance');
-  }
-
   const top1Busy = isBusyRunningCandidate(top1);
   const idleCandidates = scoredCandidates.filter(c => !isBusyRunningCandidate(c));
   const bestIdle = idleCandidates[0] || null;
   const secondIdle = idleCandidates[1] || null;
 
+  // Rule 1: Exact / near-exact repeated user utterance in one unique Session.
+  // For a busy running Session, only an exact match against its *current* active
+  // turn qualifies so repeating an older completed request never interrupts active work.
+  if (!top1Busy) {
+    if (top1.exactUtteranceMatch && (!top2 || !top2.exactUtteranceMatch)) {
+      return hit(top1, 0.9, 'exact_utterance');
+    }
+  } else {
+    if (top1.activeTurnExactMatch && (!top2 || !top2.exactUtteranceMatch)) {
+      return hit(top1, 0.9, 'exact_utterance');
+    }
+    if (bestIdle && bestIdle.exactUtteranceMatch && (!secondIdle || !secondIdle.exactUtteranceMatch)) {
+      return hit(bestIdle, 0.9, 'exact_utterance');
+    }
+  }
+
   // Rule 2: Strong scale-invariant lexical match with clear margin in a fresh (<24h) Session.
-  // Busy running Sessions require an overwhelming lexical lead so degraded fallback
-  // does not interrupt active work on loose overlap; prefer an equally strong idle Session.
+  // Busy running Sessions require an overwhelming *active-turn* lexical lead so degraded
+  // fallback does not interrupt active work on stale history or loose overlap; prefer an
+  // equally strong idle Session.
   const lexRatio = top2 ? (top1.normLex / Math.max(0.15, top2.normLex)) : 10;
   const sameWorkDir = Boolean(top2 && top1.workDir && top1.workDir === top2.workDir);
   if (!top1Busy) {
@@ -562,11 +652,16 @@ export function tryLocalFallbackRoute({
       return hit(top1, 0.8, 'strong_lexical', top1.matchedTerms.join(','));
     }
   } else {
+    const activeNormLex = Number.isFinite(top1.activeTurnNormLex) ? top1.activeTurnNormLex : 0;
+    const activeDistinctiveHits = Number.isFinite(top1.activeTurnDistinctiveHits) ? top1.activeTurnDistinctiveHits : 0;
+    const activeCoverage = Number.isFinite(top1.activeTurnQueryCoverage) ? top1.activeTurnQueryCoverage : 0;
+    const activeLexRatio = top2 ? (activeNormLex / Math.max(0.15, top2.normLex)) : 10;
     if (
-      top1.normLex >= 4.0
-      && top1.distinctiveHits >= 3
-      && top1.queryCoverage >= 0.4
-      && lexRatio >= 3.0
+      top1.ageMin <= 24 * 60
+      && activeNormLex >= 4.0
+      && activeDistinctiveHits >= 3
+      && activeCoverage >= 0.4
+      && activeLexRatio >= 3.0
     ) {
       return hit(top1, 0.85, 'strong_lexical', top1.matchedTerms.join(','));
     }
@@ -587,6 +682,7 @@ export function tryLocalFallbackRoute({
   }
 
   // Rule 3: Multiple unique-term hits in a recently active (<2h) Session.
+  // Busy running Sessions must satisfy this from their active turn as well.
   if (!top1Busy) {
     if (
       top1.ageMin <= 120
@@ -597,13 +693,19 @@ export function tryLocalFallbackRoute({
     ) {
       return hit(top1, 0.8, 'unique_recent', top1.matchedTerms.join(','));
     }
-  } else if (
-    top1.normLex >= 3.2
-    && top1.uniqueHits >= 3
-    && top1.queryCoverage >= 0.35
-    && (!top2 || top1.normLex >= top2.normLex * 3.0)
-  ) {
-    return hit(top1, 0.85, 'unique_recent', top1.matchedTerms.join(','));
+  } else {
+    const activeNormLex = Number.isFinite(top1.activeTurnNormLex) ? top1.activeTurnNormLex : 0;
+    const activeUniqueHits = Number.isFinite(top1.activeTurnUniqueHits) ? top1.activeTurnUniqueHits : 0;
+    const activeCoverage = Number.isFinite(top1.activeTurnQueryCoverage) ? top1.activeTurnQueryCoverage : 0;
+    if (
+      top1.ageMin <= 120
+      && activeNormLex >= 3.2
+      && activeUniqueHits >= 3
+      && activeCoverage >= 0.35
+      && (!top2 || activeNormLex >= top2.normLex * 3.0)
+    ) {
+      return hit(top1, 0.85, 'unique_recent', top1.matchedTerms.join(','));
+    }
   }
 
   // Rule 4: Short/anaphoric continuation when ONLY ONE Session was active
@@ -648,26 +750,42 @@ export function selectCandidatesForLlm({
   // 1. All waiting_input Sessions (pending AskUser prompts must remain visible).
   for (const c of scoredCandidates) {
     if (chosen.length >= limit) break;
-    if (c.isRunning && !isBusyRunningCandidate(c) && !seen.has(c.sessionId)) {
+    if (isWaitingInputCandidate(c) && !seen.has(c.sessionId)) {
       chosen.push(c);
       seen.add(c.sessionId);
     }
   }
 
   // 2. Reserve slots for non-running (idle) Sessions so busy running Sessions
-  // cannot starve the arbiter of idle candidates.
-  const idlePool = scoredCandidates.filter(c => !c.isRunning && !seen.has(c.sessionId));
+  // cannot starve the arbiter of idle candidates. When waiting_input Sessions
+  // saturate most slots, still allow one clearly anchored busy candidate to
+  // compete as long as at least one idle slot remains.
+  const idlePool = scoredCandidates.filter(
+    c => !isWaitingInputCandidate(c) && !isBusyRunningCandidate(c) && !seen.has(c.sessionId),
+  );
+  const busyPool = scoredCandidates.filter(c => isBusyRunningCandidate(c) && !seen.has(c.sessionId));
   const remainingSlots = Math.max(0, limit - chosen.length);
-  const reservedIdleSlots = Math.min(
+  let reservedIdleSlots = Math.min(
     idlePool.length,
     Math.min(remainingSlots, Math.max(2, Math.ceil(remainingSlots / 2))),
   );
+  const topBusy = busyPool[0] || null;
+  const topBusyAnchored = Boolean(
+    topBusy && (
+      topBusy.activeTurnExactMatch
+      || topBusy.exactUtteranceMatch
+      || (topBusy.normLex >= 1.5 && (topBusy.distinctiveHits >= 1 || topBusy.uniqueHits >= 1))
+    ),
+  );
+  if (topBusyAnchored && remainingSlots >= 2 && remainingSlots - reservedIdleSlots === 0) {
+    reservedIdleSlots = Math.max(1, remainingSlots - 1);
+  }
   const busyRunningCap = Math.max(0, remainingSlots - reservedIdleSlots);
 
   let busyAdded = 0;
-  for (const c of scoredCandidates) {
+  for (const c of busyPool) {
     if (busyAdded >= busyRunningCap || chosen.length >= limit) break;
-    if (isBusyRunningCandidate(c) && !seen.has(c.sessionId)) {
+    if (!seen.has(c.sessionId)) {
       chosen.push(c);
       seen.add(c.sessionId);
       busyAdded += 1;

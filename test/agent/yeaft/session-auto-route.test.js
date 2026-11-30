@@ -21,6 +21,7 @@ import { listActiveSessionCards, openDiscoveryStore, searchDiscovery, searchDisc
 import { decideSessionAutoRoute, collectRecentIdleCandidates } from '../../../agent/yeaft/session-discovery/auto-route.js';
 import {
   isBusyRunningCandidate,
+  isWaitingInputCandidate,
   scoreRouteCandidates,
   selectCandidatesForLlm,
   tryFastPathRoute,
@@ -1076,6 +1077,85 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
       tier: 'running',
       fastPathRule: 'sole_recent_continuation',
     });
+
+    // 5. Degraded local fallback: repeating an *earlier* turn of a busy running Session must NOT
+    // interrupt its unrelated in-flight turn, whereas repeating its *current* active turn still matches.
+    const busyMultiTurn = {
+      sessionId: 's_busy_multi',
+      title: 'Multi-Task',
+      workDir: '/tmp/app',
+      isRunning: true,
+      state: 'running',
+      activeAt: now,
+      windowMessages: [
+        { role: 'user', text: '把 invoice-pdf-exporter 的字体加载超时改成 30 秒', createdAt: now - 30 * 60_000 },
+        { role: 'assistant', text: '已将 invoice-pdf-exporter 字体加载超时调整为 30 秒。', createdAt: now - 25 * 60_000 },
+        { role: 'user', text: '现在帮我重写 oauth-pkce-verifier 的 PKCE 校验逻辑', createdAt: now - 60_000 },
+        { role: 'assistant', text: '正在修改 oauth-pkce-verifier 的 PKCE 校验逻辑…', createdAt: now - 5_000 },
+      ],
+    };
+    const { scored: oldTurnExactScored } = scoreRouteCandidates({
+      query: '把 invoice-pdf-exporter 的字体加载超时改成 30 秒',
+      candidates: [busyMultiTurn, distractor],
+      now,
+    });
+    expect(oldTurnExactScored[0].exactUtteranceMatch).toBe(true);
+    expect(oldTurnExactScored[0].activeTurnExactMatch).toBe(false);
+    expect(tryLocalFallbackRoute({
+      query: '把 invoice-pdf-exporter 的字体加载超时改成 30 秒',
+      scoredCandidates: oldTurnExactScored,
+    })).toBeNull();
+
+    const { scored: activeTurnExactScored } = scoreRouteCandidates({
+      query: '现在帮我重写 oauth-pkce-verifier 的 PKCE 校验逻辑',
+      candidates: [busyMultiTurn, distractor],
+      now,
+    });
+    expect(activeTurnExactScored[0].activeTurnExactMatch).toBe(true);
+    expect(tryLocalFallbackRoute({
+      query: '现在帮我重写 oauth-pkce-verifier 的 PKCE 校验逻辑',
+      scoredCandidates: activeTurnExactScored,
+    })).toMatchObject({
+      sessionId: 's_busy_multi',
+      fastPathRule: 'exact_utterance',
+    });
+
+    // 6. Saturated waiting_input list (limit=8, 6 waiting + 2 idle + 1 explicitly anchored busy):
+    // waiting_input (including state-only and legacy pendingQuestion) keep priority, idle keeps >=1 slot,
+    // and the explicitly anchored busy candidate is NOT starved out.
+    expect(isWaitingInputCandidate({ sessionId: 'w_state', isRunning: false, state: 'waiting_input' })).toBe(true);
+    expect(isWaitingInputCandidate({ sessionId: 'w_legacy', isRunning: false, pendingQuestion: { requestId: 'q_old', question: '确认？' } })).toBe(true);
+    const saturatedScored = [
+      {
+        sessionId: 's_busy_anchor',
+        isRunning: true,
+        state: 'running',
+        ageMs: 1000,
+        normLex: 4.5,
+        distinctiveHits: 3,
+        uniqueHits: 2,
+        totalScore: 15,
+      },
+      ...Array.from({ length: 4 }, (_, i) => ({
+        sessionId: `s_wait_${i}`,
+        isRunning: true,
+        state: 'waiting_input',
+        pendingQuestions: [{ requestId: `q_${i}`, question: `问题 ${i}` }],
+        ageMs: (i + 1) * 5000,
+        totalScore: 2,
+      })),
+      { sessionId: 's_wait_state_only', isRunning: false, state: 'waiting_input', ageMs: 30_000, totalScore: 1.5 },
+      { sessionId: 's_wait_legacy', isRunning: false, pendingQuestion: { requestId: 'q_leg', question: '旧格式问题？' }, ageMs: 35_000, totalScore: 1.2 },
+      { sessionId: 's_idle_top', isRunning: false, state: 'idle', ageMs: 60_000, totalScore: 3 },
+      { sessionId: 's_idle_second', isRunning: false, state: 'idle', ageMs: 120_000, totalScore: 1 },
+    ];
+    const saturatedSelected = selectCandidatesForLlm({ scoredCandidates: saturatedScored, maxTotal: 8 });
+    const saturatedIds = saturatedSelected.map(c => c.sessionId);
+    expect(saturatedSelected).toHaveLength(8);
+    expect(saturatedIds).toContain('s_wait_state_only');
+    expect(saturatedIds).toContain('s_wait_legacy');
+    expect(saturatedIds).toContain('s_busy_anchor');
+    expect(saturatedIds).toContain('s_idle_top');
   });
 
   it('isolates per-session scan budgets in runDailySessionIndex and supports fast multi-segment incremental refresh', () => {
