@@ -6379,6 +6379,8 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.canvas-review-trigger\s*\{/);
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.markdown-body\s+code:not\(pre code\)\s*\{/);
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.cm-s-material-darker\.CodeMirror\s*\{/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.cm-s-material-darker\s+\.cm-comment\s*\{[^}]*color:\s*var\(--syntax-comment\)/);
+    expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.cm-s-material-darker\s+\.CodeMirror-linenumber\s*\{[^}]*color:\s*#94acc9/i);
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.quick-open-dialog/);
     expect(convCss).toMatch(/\.cosmos-workbench-host\s+\.folder-picker-dialog/);
     expect(settingsCss).toMatch(/\.creation-create-modal/);

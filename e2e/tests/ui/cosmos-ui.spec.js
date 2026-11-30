@@ -2130,6 +2130,8 @@ test.describe('Yeaft Cosmos UI', () => {
 
     const creationRoot = '/tmp/test/tcm-study';
     const readmePath = `${creationRoot}/README.md`;
+    const sampleJsPath = `${creationRoot}/notes.js`;
+    const sampleJsContent = '// Cosmos syntax readability check\nconst planet = "earth";\nexport default planet;\n';
     const readmeContent = [
       '# 中医学习',
       '',
@@ -2158,6 +2160,7 @@ test.describe('Yeaft Cosmos UI', () => {
           ? [
               { name: 'README.md', path: readmePath, type: 'file', size: readmeContent.length },
               { name: '00-学习框架与路线.md', path: `${creationRoot}/00-学习框架与路线.md`, type: 'file', size: 1200 },
+              { name: 'notes.js', path: sampleJsPath, type: 'file', size: sampleJsContent.length },
               { name: 'fig-01.png', path: `${creationRoot}/fig-01.png`, type: 'file', size: 24000 },
               { name: 'fig-02.png', path: `${creationRoot}/fig-02.png`, type: 'file', size: 22000 },
             ]
@@ -2170,13 +2173,15 @@ test.describe('Yeaft Cosmos UI', () => {
           entries,
         });
       } else if (msg.type === 'read_file') {
+        const isJs = msg.filePath === sampleJsPath || String(msg.filePath || '').endsWith('/notes.js');
+        const content = isJs ? sampleJsContent : readmeContent;
         mockAgent.send({
           type: 'file_content',
           requestId: msg.requestId,
           ...routeEcho,
           filePath: msg.filePath || readmePath,
-          content: readmeContent,
-          size: readmeContent.length,
+          content,
+          size: content.length,
         });
       } else if (msg.type === 'creation_request') {
         const op = msg.op || msg.action;
@@ -2491,6 +2496,60 @@ test.describe('Yeaft Cosmos UI', () => {
     await page.keyboard.press('Escape');
     await expect(quickOpen).toHaveCount(0);
 
+    // Open a syntax-highlighted JavaScript file inside FilesTab under global Light theme and verify
+    // CodeMirror stays material-darker on transparent glass with WCAG AA >= 4.5:1 comments & line numbers
+    // (beats later-loaded vendor codemirror-material-darker.css in both source and dist builds).
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await wbHost.locator('.file-col-tree .tree-item', { hasText: 'notes.js' }).click();
+    const cmEditor = wbHost.locator('.cm-s-material-darker.CodeMirror');
+    await expect(cmEditor).toBeVisible({ timeout: 5000 });
+    await expect(cmEditor.locator('.cm-comment')).toBeVisible({ timeout: 5000 });
+    await expect(cmEditor.locator('.CodeMirror-code .CodeMirror-linenumber').first()).toBeVisible({ timeout: 5000 });
+    const cmContrast = await cmEditor.evaluate((el) => {
+      const parseRgba = (str) => {
+        const m = String(str || '').match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
+        if (!m) return null;
+        return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] == null ? 1 : Number(m[4]) };
+      };
+      const compositeOver = (fg, bg) => ({
+        r: fg.r * fg.a + bg.r * (1 - fg.a),
+        g: fg.g * fg.a + bg.g * (1 - fg.a),
+        b: fg.b * fg.a + bg.b * (1 - fg.a),
+      });
+      const relLum = ({ r, g, b }) => {
+        const [R, G, B] = [r, g, b].map((v) => {
+          const c = v / 255;
+          return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * R + 0.7152 * G + 0.0722 * B;
+      };
+      const ratio = (fgStr, bg) => {
+        const fg = parseRgba(fgStr);
+        if (!fg) return 0;
+        const [l1, l2] = [relLum(compositeOver(fg, bg)), relLum(bg)].sort((a, b) => b - a);
+        return (l1 + 0.05) / (l2 + 0.05);
+      };
+      const earthBg = { r: 6, g: 17, b: 34 };
+      const editorCs = getComputedStyle(el);
+      const commentCs = getComputedStyle(el.querySelector('.cm-comment'));
+      const lineNumCs = getComputedStyle(el.querySelector('.CodeMirror-code .CodeMirror-linenumber'));
+      return {
+        bg: editorCs.backgroundColor,
+        textColor: editorCs.color,
+        commentColor: commentCs.color,
+        lineNumColor: lineNumCs.color,
+        textContrast: ratio(editorCs.color, earthBg),
+        commentContrast: ratio(commentCs.color, earthBg),
+        lineNumContrast: ratio(lineNumCs.color, earthBg),
+      };
+    });
+    expect(cmContrast.bg).toBe('rgba(0, 0, 0, 0)');
+    expect(cmContrast.commentColor).not.toBe('rgb(84, 84, 84)');
+    expect(cmContrast.textContrast).toBeGreaterThanOrEqual(7);
+    expect(cmContrast.commentContrast).toBeGreaterThanOrEqual(4.5);
+    expect(cmContrast.lineNumContrast).toBeGreaterThanOrEqual(4.5);
+    await page.screenshot({ path: info.outputPath('cosmos-workbench-files-editor-light-theme.png') });
+
     // Toggle out of split into overlay mode and verify Quick Open still stays inside .cosmos-workbench-host
     await drawer.locator('.cosmos-drawer-widen-btn').click();
     await expect(drawer).not.toHaveClass(/is-workbench-split/);
@@ -2579,7 +2638,7 @@ test.describe('Yeaft Cosmos UI', () => {
     await wbHost.locator('.workbench-add-btn').click();
     await wbHost.locator('.workbench-add-menu [data-workbench-capability="browser"]').click();
     await expect(wbHost.locator('.workbench-item-tab')).toHaveCount(3);
-    const exactBoundaryWidth = await wbHost.evaluate((host) => {
+    const { minFitWidth, naturalFitWidth } = await wbHost.evaluate((host) => {
       const header = host.querySelector('.workbench-header');
       const tabsEl = host.querySelector('.workbench-tabs');
       const addWrap = host.querySelector('.workbench-add-wrap');
@@ -2590,12 +2649,17 @@ test.describe('Yeaft Cosmos UI', () => {
       const padX = (parseFloat(hs.paddingLeft) || 0) + (parseFloat(hs.paddingRight) || 0);
       const headerGap = parseFloat(hs.columnGap || hs.gap || '0') || 0;
       const tabGap = parseFloat(ts.columnGap || ts.gap || '0') || 0;
-      const tabsTotal = tabs.reduce((sum, t) => sum + Math.ceil(t.getBoundingClientRect().width), 0);
+      const minTabsTotal = tabs.reduce((sum, t) => sum + Math.ceil(parseFloat(getComputedStyle(t).minWidth) || t.getBoundingClientRect().width), 0);
+      const naturalTabsTotal = tabs.reduce((sum, t) => sum + Math.ceil(t.getBoundingClientRect().width), 0);
       const addW = Math.ceil(addWrap.getBoundingClientRect().width);
       const closeW = Math.ceil(closeBtn.getBoundingClientRect().width);
       // Mobile (<=768px) hides maximize button; exact all-fit header width is:
       // padX + (tabsTotal + tabs.length * tabGap + addW) + headerGap + closeW
-      return Math.ceil(padX + tabsTotal + tabs.length * tabGap + addW + headerGap + closeW);
+      const chrome = padX + tabs.length * tabGap + addW + headerGap + closeW;
+      return {
+        minFitWidth: Math.ceil(minTabsTotal + chrome),
+        naturalFitWidth: Math.ceil(naturalTabsTotal + chrome),
+      };
     });
     const assertAddButtonUnclipped = async () => {
       const [railBox, addBox] = await Promise.all([
@@ -2608,15 +2672,16 @@ test.describe('Yeaft Cosmos UI', () => {
       expect(addBox.x).toBeGreaterThanOrEqual(railBox.x - 0.5);
       expect(addBox.x + addBox.width).toBeLessThanOrEqual(railBox.x + railBox.width + 0.5);
     };
-    // 1px below exact all-fit boundary AND 320px narrow mobile: overflow trigger MUST stay active & Add button unclipped
-    for (const tightWidth of [Math.max(320, exactBoundaryWidth - 1), 320]) {
+    // 1px below exact non-shrinkable all-fit boundary AND 320px narrow mobile:
+    // overflow trigger MUST stay active & Add button unclipped
+    for (const tightWidth of [...new Set([Math.max(320, minFitWidth - 1), 320])]) {
       await page.setViewportSize({ width: tightWidth, height: 568 });
       await expect(wbHost.locator('.workbench-open-items-btn')).toBeVisible({ timeout: 3000 });
       await assertAddButtonUnclipped();
     }
-    // Just above exact all-fit boundary: overflow clears cleanly & Add button stays unclipped
-    if (exactBoundaryWidth + 2 <= 768) {
-      await page.setViewportSize({ width: exactBoundaryWidth + 2, height: 568 });
+    // Just above natural all-fit boundary: overflow clears cleanly & Add button stays unclipped
+    if (naturalFitWidth + 2 <= 768) {
+      await page.setViewportSize({ width: naturalFitWidth + 2, height: 568 });
       await expect(wbHost.locator('.workbench-open-items-btn')).toHaveCount(0, { timeout: 3000 });
       await assertAddButtonUnclipped();
     }

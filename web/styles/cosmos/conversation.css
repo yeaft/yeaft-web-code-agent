@@ -47,7 +47,7 @@
   --code-bg: rgba(2, 6, 16, 0.68);
   --code-header-bg: rgba(var(--p-tint-rgb), 0.72);
   --code-text: var(--p-ink);
-  --syntax-comment: #8ea4c2;
+  --syntax-comment: #9ab0cc;
   --syntax-keyword: #d6b2f2;
   --syntax-string: #f2be88;
   --syntax-number: #7fe0d0;
@@ -1859,7 +1859,9 @@
   -webkit-backdrop-filter: blur(12px);
 }
 
-/* CodeMirror editor inside Cosmos Workbench inherits transparent planetary glass */
+/* CodeMirror editor inside Cosmos Workbench inherits transparent planetary glass
+   with explicit high-contrast comments & gutter numbers (higher specificity than
+   later-loaded vendor codemirror-material-darker.css in both source & dist builds). */
 .cosmos-workbench-host .cm-s-material-darker.CodeMirror {
   background-color: transparent;
   color: var(--p-ink);
@@ -1868,18 +1870,25 @@
 .cosmos-workbench-host .cm-s-material-darker .CodeMirror-gutters {
   background: rgba(var(--p-tint-rgb), 0.16);
   border-right: 1px solid rgba(var(--p-accent-rgb), 0.10);
-  color: var(--p-faint);
+  color: #94acc9;
 }
 
+.cosmos-workbench-host .cm-s-material-darker .CodeMirror-guttermarker,
+.cosmos-workbench-host .cm-s-material-darker .CodeMirror-guttermarker-subtle,
 .cosmos-workbench-host .cm-s-material-darker .CodeMirror-linenumber {
-  color: var(--p-faint);
+  color: #94acc9;
+}
+
+.cosmos-workbench-host .cm-s-material-darker .cm-comment {
+  color: var(--syntax-comment);
 }
 
 .cosmos-workbench-host .cm-s-material-darker .CodeMirror-cursor {
   border-left-color: var(--p-accent);
 }
 
-.cosmos-workbench-host .cm-s-material-darker div.CodeMirror-selected {
+.cosmos-workbench-host .cm-s-material-darker div.CodeMirror-selected,
+.cosmos-workbench-host .cm-s-material-darker.CodeMirror-focused div.CodeMirror-selected {
   background: rgba(var(--p-accent-rgb), 0.24);
 }
 

@@ -26,28 +26,33 @@ test('response status follows the latest message and stays with its own turn whe
   const storedWait = (turnId) => page.evaluate((id) => {
     const entry = Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn || {})
       .find(row => row?.progress?.turnId === id);
-    return entry ? { waitingStage: entry.progress.waitingStage ?? null, revision: entry.progress.revision } : null;
+    if (!entry) return null;
+    return {
+      hasWaitingStage: Object.hasOwn(entry.progress, 'waitingStage'),
+      waitingStage: entry.progress.waitingStage === undefined ? 'MISSING' : entry.progress.waitingStage,
+      revision: entry.progress.revision,
+    };
   }, turnId);
 
   const a = await wire.send('Earlier request');
   sendWait(a, 'provider', 1);
-  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ waitingStage: 'provider', revision: 1 });
+  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: 'provider', revision: 1 });
   await expect(footer).toBeEmpty();
   await expect(footer).toHaveCSS('position', 'absolute');
   wire.delta(a, 'First response update');
   sendWait(a, null, 2);
-  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ waitingStage: null, revision: 2 });
+  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: null, revision: 2 });
   await expect(footer).toBeEmpty();
   await expect(footer).toHaveCSS('position', 'absolute');
   sendWait(a, 'provider', 3);
-  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ waitingStage: 'provider', revision: 3 });
+  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: 'provider', revision: 3 });
   await expect(footer).toBeEmpty();
   await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
 
   const b = await wire.send('Later request');
   wire.delta(b, 'Second response update');
   sendWait(b, 'retrying', 1);
-  await expect.poll(() => storedWait(b.executions[0].turnId)).toEqual({ waitingStage: 'retrying', revision: 1 });
+  await expect.poll(() => storedWait(b.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: 'retrying', revision: 1 });
   await expect(footer).toBeEmpty();
   await expect(note(a)).toBeEmpty();
   await expect(note(b)).toBeEmpty();
