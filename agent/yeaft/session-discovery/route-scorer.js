@@ -216,6 +216,18 @@ function getPendingQuestions(candidate) {
 }
 
 /**
+ * Return true when a candidate Session is actively generating/executing a turn
+ * (busy) rather than idle (`replied` / `interrupted`) or paused on an AskUser
+ * prompt (`waiting_input`).
+ */
+export function isBusyRunningCandidate(candidate) {
+  if (!candidate || typeof candidate !== 'object') return false;
+  if (getPendingQuestions(candidate).length > 0) return false;
+  if (candidate.state === 'waiting_input') return false;
+  return candidate.isRunning === true || candidate.state === 'running';
+}
+
+/**
  * Score all candidate Sessions (running + idle) against an incoming query using
  * scale-invariant IDF, recency-weighted TF, exact utterance matching, and
  * older-turn snippet extraction.
@@ -381,9 +393,11 @@ export function scoreRouteCandidates({
       : ageMin <= 720 ? 0.4
       : 0.15;
 
+    const busyRunning = isBusyRunningCandidate(cand);
+    const effectiveRecency = busyRunning ? recencyScore * 0.3 : recencyScore;
     const totalScore = (exactUtteranceMatch ? 20 : 0)
       + normLex * 2.5
-      + (normLex > 0.3 ? recencyScore : recencyScore * 0.2);
+      + (normLex > 0.3 ? effectiveRecency : effectiveRecency * 0.2);
 
     matchedTerms.sort((a, b) => b.contrib - a.contrib);
     const matchedTermSet = new Set(matchedTerms.map(x => x.term));
@@ -420,7 +434,12 @@ export function scoreRouteCandidates({
     });
   }
 
-  scored.sort((a, b) => b.totalScore - a.totalScore || a.ageMs - b.ageMs || a.sessionId.localeCompare(b.sessionId));
+  scored.sort((a, b) => (
+    b.totalScore - a.totalScore
+    || Number(isBusyRunningCandidate(a)) - Number(isBusyRunningCandidate(b))
+    || a.ageMs - b.ageMs
+    || a.sessionId.localeCompare(b.sessionId)
+  ));
   return { scored, metaExcluded, queryTerms: qTerms };
 }
 
@@ -522,32 +541,75 @@ export function tryLocalFallbackRoute({
     return hit(top1, 0.9, 'exact_utterance');
   }
 
+  const top1Busy = isBusyRunningCandidate(top1);
+  const idleCandidates = scoredCandidates.filter(c => !isBusyRunningCandidate(c));
+  const bestIdle = idleCandidates[0] || null;
+  const secondIdle = idleCandidates[1] || null;
+
   // Rule 2: Strong scale-invariant lexical match with clear margin in a fresh (<24h) Session.
+  // Busy running Sessions require an overwhelming lexical lead so degraded fallback
+  // does not interrupt active work on loose overlap; prefer an equally strong idle Session.
   const lexRatio = top2 ? (top1.normLex / Math.max(0.15, top2.normLex)) : 10;
   const sameWorkDir = Boolean(top2 && top1.workDir && top1.workDir === top2.workDir);
-  if (
-    top1.ageMin <= 24 * 60
-    && top1.normLex >= 2.8
-    && top1.distinctiveHits >= 2
-    && top1.queryCoverage >= 0.25
-    && (lexRatio >= 2.0 || (sameWorkDir && lexRatio >= 1.3 && top1.ageMin <= 60))
-  ) {
-    return hit(top1, 0.8, 'strong_lexical', top1.matchedTerms.join(','));
+  if (!top1Busy) {
+    if (
+      top1.ageMin <= 24 * 60
+      && top1.normLex >= 2.8
+      && top1.distinctiveHits >= 2
+      && top1.queryCoverage >= 0.25
+      && (lexRatio >= 2.0 || (sameWorkDir && lexRatio >= 1.3 && top1.ageMin <= 60))
+    ) {
+      return hit(top1, 0.8, 'strong_lexical', top1.matchedTerms.join(','));
+    }
+  } else {
+    if (
+      top1.normLex >= 4.0
+      && top1.distinctiveHits >= 3
+      && top1.queryCoverage >= 0.4
+      && lexRatio >= 3.0
+    ) {
+      return hit(top1, 0.85, 'strong_lexical', top1.matchedTerms.join(','));
+    }
+    if (bestIdle) {
+      const idleRatio = secondIdle ? (bestIdle.normLex / Math.max(0.15, secondIdle.normLex)) : 10;
+      const idleSameWorkDir = Boolean(secondIdle && bestIdle.workDir && bestIdle.workDir === secondIdle.workDir);
+      if (
+        bestIdle.ageMin <= 24 * 60
+        && bestIdle.normLex >= 2.8
+        && bestIdle.normLex >= top1.normLex * 0.75
+        && bestIdle.distinctiveHits >= 2
+        && bestIdle.queryCoverage >= 0.25
+        && (idleRatio >= 2.0 || (idleSameWorkDir && idleRatio >= 1.3 && bestIdle.ageMin <= 60))
+      ) {
+        return hit(bestIdle, 0.8, 'strong_lexical', bestIdle.matchedTerms.join(','));
+      }
+    }
   }
 
   // Rule 3: Multiple unique-term hits in a recently active (<2h) Session.
-  if (
-    top1.ageMin <= 120
-    && top1.normLex >= 2.0
-    && top1.uniqueHits >= 2
-    && top1.queryCoverage >= 0.22
-    && (!top2 || top1.normLex >= top2.normLex * 2.2)
+  if (!top1Busy) {
+    if (
+      top1.ageMin <= 120
+      && top1.normLex >= 2.0
+      && top1.uniqueHits >= 2
+      && top1.queryCoverage >= 0.22
+      && (!top2 || top1.normLex >= top2.normLex * 2.2)
+    ) {
+      return hit(top1, 0.8, 'unique_recent', top1.matchedTerms.join(','));
+    }
+  } else if (
+    top1.normLex >= 3.2
+    && top1.uniqueHits >= 3
+    && top1.queryCoverage >= 0.35
+    && (!top2 || top1.normLex >= top2.normLex * 3.0)
   ) {
-    return hit(top1, 0.8, 'unique_recent', top1.matchedTerms.join(','));
+    return hit(top1, 0.85, 'unique_recent', top1.matchedTerms.join(','));
   }
 
   // Rule 4: Short/anaphoric continuation when ONLY ONE Session was active
   // within 30 minutes and no other Session was active within 3 hours.
+  // For a busy running Session, only pure standalone continuations ("继续", "好了吗")
+  // qualify in degraded mode.
   const byAge = [...scoredCandidates].sort((a, b) => a.ageMs - b.ageMs);
   const soleRecent = byAge[0];
   const isPureStandalone = STANDALONE_SHORT_CONTINUATION_RE.test(normalizeRouteText(cleanQuery));
@@ -557,6 +619,7 @@ export function tryLocalFallbackRoute({
   if (
     isShortContinuationQuery(cleanQuery)
     && noNovelDomainShift
+    && (!isBusyRunningCandidate(soleRecent) || isPureStandalone)
     && soleRecent.ageMin <= 30
     && (!byAge[1] || byAge[1].ageMin >= 180)
   ) {
@@ -568,9 +631,11 @@ export function tryLocalFallbackRoute({
 
 /**
  * Select the compact bounded candidate list for Stage 1 LLM routing:
- *   - All currently running Sessions
- *   - Top scored (lexical + recency) idle Sessions
- *   - Top 2 most-recently-active idle Sessions (so short continuations never drop out)
+ *   - All waiting_input (pending AskUser) Sessions first
+ *   - Reserve at least half of remaining slots for non-running (idle) Sessions so
+ *     many concurrent running Sessions never crowd out idle candidates
+ *   - Top relevance-scored running Sessions within the remaining budget
+ *   - Top relevance-scored + top 2 most-recently-active idle Sessions
  */
 export function selectCandidatesForLlm({
   scoredCandidates = [],
@@ -580,26 +645,47 @@ export function selectCandidatesForLlm({
   const chosen = [];
   const seen = new Set();
 
-  // 1. All running Sessions (highest visibility, never omitted).
+  // 1. All waiting_input Sessions (pending AskUser prompts must remain visible).
   for (const c of scoredCandidates) {
-    if (c.isRunning && !seen.has(c.sessionId)) {
+    if (chosen.length >= limit) break;
+    if (c.isRunning && !isBusyRunningCandidate(c) && !seen.has(c.sessionId)) {
       chosen.push(c);
       seen.add(c.sessionId);
     }
   }
 
-  // 2. Top relevance-scored idle Sessions (leave up to 2 slots for most-recent idle).
-  const relevanceCap = Math.max(chosen.length, limit - 2);
+  // 2. Reserve slots for non-running (idle) Sessions so busy running Sessions
+  // cannot starve the arbiter of idle candidates.
+  const idlePool = scoredCandidates.filter(c => !c.isRunning && !seen.has(c.sessionId));
+  const remainingSlots = Math.max(0, limit - chosen.length);
+  const reservedIdleSlots = Math.min(
+    idlePool.length,
+    Math.min(remainingSlots, Math.max(2, Math.ceil(remainingSlots / 2))),
+  );
+  const busyRunningCap = Math.max(0, remainingSlots - reservedIdleSlots);
+
+  let busyAdded = 0;
   for (const c of scoredCandidates) {
+    if (busyAdded >= busyRunningCap || chosen.length >= limit) break;
+    if (isBusyRunningCandidate(c) && !seen.has(c.sessionId)) {
+      chosen.push(c);
+      seen.add(c.sessionId);
+      busyAdded += 1;
+    }
+  }
+
+  // 3. Top relevance-scored idle Sessions (leave up to 2 slots for most-recent idle).
+  const relevanceCap = Math.max(chosen.length, limit - 2);
+  for (const c of idlePool) {
     if (chosen.length >= relevanceCap) break;
     if (seen.has(c.sessionId)) continue;
     chosen.push(c);
     seen.add(c.sessionId);
   }
 
-  // 3. Top 2 most-recently-active idle Sessions.
-  const byRecency = scoredCandidates
-    .filter(c => !c.isRunning && !seen.has(c.sessionId))
+  // 4. Top 2 most-recently-active idle Sessions.
+  const byRecency = idlePool
+    .filter(c => !seen.has(c.sessionId))
     .sort((a, b) => a.ageMs - b.ageMs);
   for (const c of byRecency) {
     if (chosen.length >= limit) break;
@@ -607,7 +693,13 @@ export function selectCandidatesForLlm({
     seen.add(c.sessionId);
   }
 
-  // 4. Fill any remaining slots from relevance order.
+  // 5. Fill any remaining slots (prefer remaining idle, then remaining running).
+  for (const c of idlePool) {
+    if (chosen.length >= limit) break;
+    if (seen.has(c.sessionId)) continue;
+    chosen.push(c);
+    seen.add(c.sessionId);
+  }
   for (const c of scoredCandidates) {
     if (chosen.length >= limit) break;
     if (seen.has(c.sessionId)) continue;

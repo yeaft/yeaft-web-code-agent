@@ -1,6 +1,10 @@
 import { basename } from 'node:path';
 import { SESSION_SCENE_IDS } from '../../sessions/scene-ids.js';
-import { compactMessageExcerpt, formatRelativeAge } from '../../session-discovery/route-scorer.js';
+import {
+  compactMessageExcerpt,
+  formatRelativeAge,
+  isBusyRunningCandidate,
+} from '../../session-discovery/route-scorer.js';
 import {
   boundedText,
   clampConfidence,
@@ -14,6 +18,10 @@ export const AUTO_ROUTE_SESSION_SCENARIO_ID = 'auto-route-session';
 // scored 0.5-0.7 are right far more often than the "create" they used to be
 // downgraded to (a create always loses the conversation the user is continuing).
 export const DEFAULT_AUTO_ROUTE_MATCH_MIN_CONFIDENCE = 0.5;
+// Busy `running` Sessions (actively replying/executing without a pending AskUser)
+// require explicit, high-confidence contextual relevance so unrelated or loose
+// tasks go to an idle Session or a new Session instead of interrupting active work.
+export const DEFAULT_AUTO_ROUTE_RUNNING_MATCH_MIN_CONFIDENCE = 0.8;
 /** @deprecated Short continuations share DEFAULT_AUTO_ROUTE_MATCH_MIN_CONFIDENCE; kept for existing importers. */
 export const DEFAULT_AUTO_ROUTE_SHORT_CONT_MIN_CONFIDENCE = DEFAULT_AUTO_ROUTE_MATCH_MIN_CONFIDENCE;
 
@@ -26,7 +34,12 @@ const MAX_PROMPT_CANDIDATES = 10;
 
 export const AUTO_ROUTE_SESSION_PROMPT = composeDecisionSystemPrompt(`Route ONE new user message, typed into a global input box without choosing a Session, to the existing Session the user means, or create a new Session.
 
-The user runs several Sessions in parallel, often on the same repository, and usually types right after reading one Session's latest reply. Candidates are ordered most recently active first. Each candidate has: status (replied | running | waiting_input | interrupted = its last request got no final reply), age, lastUser (the user's latest request there), lastReply (the latest assistant message, which the user may be reacting to), earlier turns, optional olderMatch (an older message similar to the new one) and pendingQuestions.
+The user runs several Sessions in parallel, often on the same repository, and usually types right after reading one Session's latest reply. Candidates are ordered waiting_input first, then non-running (replied / interrupted) most recently active first, then busy running Sessions last. Each candidate has: status (replied | running | waiting_input | interrupted = its last request got no final reply), age, lastUser (the user's latest request there), lastReply (the latest assistant message, which the user may be reacting to), earlier turns, optional olderMatch (an older message similar to the new one) and pendingQuestions.
+
+Core principle — protect busy running Sessions:
+- Prefer non-running Sessions (replied / interrupted) or "create" over status="running" Sessions.
+- A status="running" Session is actively generating a reply or running tools; injecting an unrelated, new, or ambiguous task into it disrupts ongoing work.
+- Match a status="running" Session ONLY when the message is clearly and specifically tied to that Session's in-flight conversation/task (a direct supplement, constraint, correction, explicit anchor to what it is currently doing, or a status nudge clearly aimed at it). Never route general project work, a new task, or a low-confidence guess into a status="running" Session just because it is active or shares the same repository.
 
 Return JSON only (reason <= 15 words):
 - Match: {"decision":"match","sessionId":"<exact id>","answeredRequestId":null,"confidence":0.0-1.0,"reason":"..."}
@@ -35,14 +48,14 @@ Return JSON only (reason <= 15 words):
 Decide in this order:
 1. Pending question: if the message answers a candidate's pendingQuestion (one of its options or a direct reply to it), match that Session and set answeredRequestId to that question's requestId. Otherwise answeredRequestId is null.
 2. Explicit anchor: the message names something only one candidate is working on (Session title, PR/issue/build number, branch, file, service, port, URL, error text, person or entity), so match that candidate.
-3. Meta-diagnostics: if the message asks why another Session X failed, stopped, hung or gave no reply, never route into X; route to the candidate that has been diagnosing Sessions/agent problems, else create.
-4. Reaction to a reply: acknowledgments, approvals, follow-up questions, corrections and short commands ("很好/可以/行，去做吧", "去merge吧", "这个是什么意思？", "现在怎么样了？", "继续") continue the Session whose lastReply they respond to, i.e. the reply offered, proposed, asked or reported exactly that. Judge by content first; only when content fits several replies equally, prefer the most recent reply. "继续/请继续/怎么停了" also fit an interrupted or running Session.
-5. Topic continuation: the same task as a candidate's current work (same feature, PR, document, bug or artifact) continues the candidate whose CURRENT work it is, not merely one on the same repository.
-6. New work on a project: if exactly one candidate is that project's own Session (its title or project is the repository/product itself and it handles assorted work there), continue it so the project context carries over. If the project's candidates are each dedicated to other specific features or tasks (titles like "X - Design", "X - PR", "Daily-Limitation"), a new feature, requirement or goal gets a new Session.
-7. Create when the message explicitly asks for a new topic/session ("新开…", "这个session是用来做…", "我现在要做一个新feature…"), starts work no candidate is doing per rule 6, or is an unrelated domain/standalone question.
-Twins: if two candidates show identical history, pick the most recently active one.
+3. Meta-diagnostics: if the message asks why another Session X failed, stopped, hung or gave no reply, never route into X; route to the non-running candidate that has been diagnosing Sessions/agent problems, else create.
+4. Reaction to a reply: acknowledgments, approvals, follow-up questions, corrections and short commands ("很好/可以/行，去做吧", "去merge吧", "这个是什么意思？", "现在怎么样了？", "继续") continue the Session whose lastReply they respond to, i.e. the reply offered, proposed, asked or reported exactly that. Judge by content first; when content fits several replies equally, prefer a non-running (replied / interrupted) most-recent reply over a busy running one. "继续/请继续/怎么停了" fit an interrupted Session, or a running Session only when clearly aimed at its current turn.
+5. Topic continuation: the same task as a candidate's current work (same feature, PR, document, bug or artifact) continues the candidate whose CURRENT work it is, not merely one on the same repository. If that candidate is status="running", match it only when the message explicitly supplements, constrains, or corrects its in-flight work.
+6. New work on a project: if exactly one NON-RUNNING (replied / interrupted) candidate is that project's own Session (its title or project is the repository/product itself and it handles assorted work there), continue it so the project context carries over. Do NOT dump new project work into a status="running" Session; if the project's general Session is currently running, or if the project's candidates are each dedicated to other specific features or tasks (titles like "X - Design", "X - PR", "Daily-Limitation"), a new feature, requirement or goal gets a new Session ("create").
+7. Create when the message explicitly asks for a new topic/session ("新开…", "这个session是用来做…", "我现在要做一个新feature…"), starts work no non-running candidate is doing per rule 6, or is an unrelated domain/standalone question.
+Twins: if two candidates show identical history, prefer a non-running one first, then the most recently active one.
 
-Confidence: 0.9+ for an answer or explicit anchor, 0.7-0.9 for a clear content fit, 0.5-0.7 for the best guess among similar Sessions. When the message continues existing work, return your best match rather than create.
+Confidence: 0.9+ for an answer or explicit anchor, 0.8+ for an unmistakable supplement/correction to a status="running" Session's active context, 0.7-0.9 for a clear content fit on a non-running Session, 0.5-0.7 for the best guess among similar non-running Sessions. Never use 0.5-0.7 to guess into a status="running" Session—pick a non-running Session or "create" instead. When the message continues an existing non-running Session, return your best match rather than create.
 
 When "create":
 - sceneId MUST be in allowedScenes: general (everyday/travel/networking/lifestyle/cross-domain), software (backend/CLI/DevOps/scripts/DB), frontend (UI/CSS/layout/animation), writing (articles/editing/copy/changelog/emails), short-video (short-video scripts/hooks), video-editing (FFmpeg/cutting/captions), primary-education (K-6 tutoring), investment (stocks/funds/valuation/macro).
@@ -135,6 +148,12 @@ function candidateActiveAt(item) {
   return Number.isFinite(ts) && ts > 0 ? ts : (item?.isRunning ? Number.MAX_SAFE_INTEGER : 0);
 }
 
+function candidateOrderBucket(item) {
+  if (normalizePendingQuestions(item).length > 0 || item?.state === 'waiting_input') return 0;
+  if (isBusyRunningCandidate(item)) return 2;
+  return 1;
+}
+
 export function buildAutoRouteSessionUserPrompt({
   candidates = [],
   allowedScenes = SESSION_SCENE_IDS,
@@ -143,12 +162,17 @@ export function buildAutoRouteSessionUserPrompt({
   now = Date.now(),
 } = {}) {
   const scenes = resolveAllowedScenes(allowedScenes);
-  // Most recently active first: matches the "reacting to the latest reply" prior
-  // and keeps the model's positional bias aligned with recency.
+  // Put waiting_input first, then non-running (replied/interrupted) most recently
+  // active first, and busy running Sessions last so positional bias favors idle
+  // Sessions unless the message explicitly targets an in-flight turn.
   const ordered = (candidates || [])
     .slice(0, MAX_PROMPT_CANDIDATES)
     .map((item, index) => ({ item, index }))
-    .sort((a, b) => candidateActiveAt(b.item) - candidateActiveAt(a.item) || a.index - b.index)
+    .sort((a, b) => (
+      candidateOrderBucket(a.item) - candidateOrderBucket(b.item)
+      || candidateActiveAt(b.item) - candidateActiveAt(a.item)
+      || a.index - b.index
+    ))
     .map(({ item }) => item);
   const payload = {
     candidates: ordered.map(item => describeRouteCandidate(item, now)).filter(Boolean),
@@ -201,6 +225,7 @@ export function validateAutoRouteSessionOutput(parsed, {
   preferredSceneId = null,
   preferredWorkDir = null,
   minConfidence,
+  runningMinConfidence,
 } = {}) {
   if (!parsed) return null;
   const decision = VALID_DECISIONS.has(parsed.decision) ? parsed.decision : null;
@@ -211,7 +236,10 @@ export function validateAutoRouteSessionOutput(parsed, {
     const sid = boundedText(s?.sessionId || '', 160);
     if (!sid) continue;
     const reqIds = new Set(normalizePendingQuestions(s).map(q => q.requestId).filter(Boolean));
-    sessionMap.set(sid, reqIds);
+    sessionMap.set(sid, {
+      reqIds,
+      isBusyRunning: isBusyRunningCandidate(s),
+    });
   }
 
   const scenes = resolveAllowedScenes(allowedScenes);
@@ -226,6 +254,9 @@ export function validateAutoRouteSessionOutput(parsed, {
   const effectiveMinConfidence = Number.isFinite(minConfidence)
     ? minConfidence
     : DEFAULT_AUTO_ROUTE_MATCH_MIN_CONFIDENCE;
+  const effectiveRunningMinConfidence = Number.isFinite(runningMinConfidence)
+    ? runningMinConfidence
+    : Math.max(effectiveMinConfidence, DEFAULT_AUTO_ROUTE_RUNNING_MATCH_MIN_CONFIDENCE);
 
   const buildCreate = (fallbackReason = '') => {
     const rawScene = typeof parsed.sceneId === 'string' ? parsed.sceneId.trim() : '';
@@ -257,12 +288,15 @@ export function validateAutoRouteSessionOutput(parsed, {
     if (!sessionId || !sessionMap.has(sessionId)) {
       return buildCreate(reason || 'invalid_session_id');
     }
-    if (confidence < effectiveMinConfidence) {
-      return buildCreate(reason || 'low_confidence');
+    const candidateInfo = sessionMap.get(sessionId);
+    const requiredConfidence = candidateInfo.isBusyRunning
+      ? effectiveRunningMinConfidence
+      : effectiveMinConfidence;
+    if (confidence < requiredConfidence) {
+      return buildCreate(reason || (candidateInfo.isBusyRunning ? 'running_session_low_confidence' : 'low_confidence'));
     }
     const rawReqId = boundedText(parsed.answeredRequestId || '', 160);
-    const validReqIds = sessionMap.get(sessionId);
-    const answeredRequestId = rawReqId && validReqIds.has(rawReqId) ? rawReqId : null;
+    const answeredRequestId = rawReqId && candidateInfo.reqIds.has(rawReqId) ? rawReqId : null;
     return {
       decision: 'match',
       sessionId,

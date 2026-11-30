@@ -12,6 +12,7 @@ import {
   AUTO_ROUTE_SESSION_PROMPT,
   AUTO_ROUTE_SESSION_SCENARIO_ID,
   DEFAULT_AUTO_ROUTE_MATCH_MIN_CONFIDENCE,
+  DEFAULT_AUTO_ROUTE_RUNNING_MATCH_MIN_CONFIDENCE,
   PLAN_NEW_SESSION_PROMPT,
   PLAN_NEW_SESSION_SCENARIO_ID,
   ROUTE_RECENT_SESSION_PROMPT,
@@ -423,6 +424,77 @@ describe('Decision model configuration & scenario-tailored runner', () => {
       sceneId: 'writing',
       workDir: '',
       title: '写产品文档',
+    });
+
+    // 3c. Busy running Sessions require a higher confidence floor (0.8) than idle/waiting_input Sessions (0.5).
+    expect(DEFAULT_AUTO_ROUTE_RUNNING_MATCH_MIN_CONFIDENCE).toBe(0.8);
+    const unifiedRunningMidConf = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return { text: '{"decision":"match","sessionId":"sess_run_1","confidence":0.68,"reason":"loose repo overlap"}' };
+        },
+      },
+      input: {
+        newQuery: '帮我查一下另一个接口的超时配置',
+        candidates: [{ sessionId: 'sess_run_1', title: 'Repo-Main', isRunning: true, state: 'running', ageText: 'just now' }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+      },
+    });
+    expect(unifiedRunningMidConf.result).toMatchObject({
+      decision: 'create',
+      sessionId: null,
+    });
+
+    const unifiedRunningHighConf = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return { text: '{"decision":"match","sessionId":"sess_run_1","confidence":0.86,"reason":"direct supplement to active task"}' };
+        },
+      },
+      input: {
+        newQuery: '顺便把刚才那个迁移脚本加上回滚 SQL',
+        candidates: [{ sessionId: 'sess_run_1', title: 'DB-Migration', isRunning: true, state: 'running', ageText: 'just now' }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+      },
+    });
+    expect(unifiedRunningHighConf.result).toMatchObject({
+      decision: 'match',
+      sessionId: 'sess_run_1',
+      confidence: 0.86,
+    });
+
+    const unifiedWaitingMidConf = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return { text: '{"decision":"match","sessionId":"sess_wait_1","answeredRequestId":"req_q1","confidence":0.68,"reason":"answers pending AskUser"}' };
+        },
+      },
+      input: {
+        newQuery: '用 staging 环境',
+        candidates: [{
+          sessionId: 'sess_wait_1',
+          title: 'Deploy',
+          isRunning: true,
+          state: 'waiting_input',
+          pendingQuestions: [{ requestId: 'req_q1', question: '部署到哪个环境？', options: ['staging', 'prod'] }],
+        }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/app', name: 'app' }],
+      },
+    });
+    expect(unifiedWaitingMidConf.result).toMatchObject({
+      decision: 'match',
+      sessionId: 'sess_wait_1',
+      answeredRequestId: 'req_q1',
+      confidence: 0.68,
     });
 
     // 4. Legacy thread-classifier delegates through Decision runner and honors config.decisionModel.
