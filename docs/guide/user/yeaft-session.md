@@ -15,6 +15,8 @@ A Session stores and exposes:
 
 Session metadata and history live under the owning Agent's Yeaft directory. `workDir` is execution context and the root for project-tier instructions, Skills, and MCP discovery; it is not the Session data directory.
 
+Model waits, tool runs, and automatic retries appear as short status notes below the latest message in the current turn. Parallel turns show these notes in their own lanes. The notes update in place and clear when the wait ends; they are not saved as chat messages. Connection and Session health notices are separate.
+
 ## Sidebar display preferences
 
 Folders, including subfolders, remember their expanded or collapsed state per user on the Server, alongside the shortcut layout. Reloading, signing in again, focusing the window, or making the page visible reads the latest preferences; changes are not pushed live to other windows. Folders are saved separately by stable Project ID, so renaming a folder does not reset it and changes to different folders on separate clients do not overwrite each other. Failed saves show a message and restore confirmed state rather than appearing synchronized. When a page opens, the list shows its loading row until the saved state arrives, so folders appear open or closed as saved instead of opening and then closing. If that state has not arrived within 5 seconds, folders show expanded with a **Retry** message.

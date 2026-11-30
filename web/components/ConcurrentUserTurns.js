@@ -196,13 +196,13 @@ export default {
       return transcripts.get(id)?.scrollToKey?.(blockId, options) || false;
     };
     const anchorRow = (id, blockId, row, options) => transcripts.get(id)?.anchorTarget?.(blockId, row, options);
-    // The global Latest action resumes all live panes, not just the outer page.
-    const revealLatest = () => {
+    // Latest resumes all live panes. A parent with a transcript footer can reveal it instead of the track.
+    const revealLatest = ({ revealTrack = true } = {}) => {
       for (const turn of props.turns) {
         followPane(turn.userTurnId, true);
         transcripts.get(turn.userTurnId)?.scrollToBottom?.();
       }
-      trackRef.value?.scrollIntoView?.({ block: 'end', inline: 'nearest' });
+      if (revealTrack) trackRef.value?.scrollIntoView?.({ block: 'end', inline: 'nearest' });
     };
     expose({ revealBlock, anchorRow, revealLatest, pausedPaneBody });
     return { trackRef, tabsRef, tabsVisible, selectedId, onTrackScroll, onPaneWheel, onPanePointer, touchStart, touchMove, onPaneKey, setTranscript, panelId, label, scrollToTurn, onTabKey };

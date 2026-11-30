@@ -11,10 +11,11 @@ import VirtualTranscript from './VirtualTranscript.js';
 import MessageBlock from './MessageBlock.js';
 import ConcurrentUserTurns from './ConcurrentUserTurns.js';
 import SessionLaneWait from './SessionLaneWait.js';
+import SessionResponseStatus from './SessionResponseStatus.js';
 import { visibleWaitingStages } from '../stores/helpers/query-progress.js';
 import { visibleYeaftRetryableTurns } from '../stores/helpers/yeaft-turn-retry.js';
 import { sessionExecutionKey } from '../stores/helpers/yeaft-session-identity.js';
-import { orderUserTurnMessages, partitionUserTurnBlocks, isPendingUserTurn } from '../utils/concurrent-user-turns.js';
+import { orderUserTurnMessages, partitionUserTurnBlocks, isPendingUserTurn, userTurnExcerpt } from '../utils/concurrent-user-turns.js';
 import { readWaitClock } from '../utils/wait-clock.js';
 import { pickWaitingAnimation, waitingAnimation } from './waiting/index.js';
 import {
@@ -61,7 +62,7 @@ const WELCOME_LOGO_URL = typeof BRAND_ICON_URL === 'undefined' ? 'assets/brand/i
 
 export default {
   name: 'MessageList',
-  components: { AgentInstaller, MessageItem, AssistantTurn, VpTurnBlock, VpSpeakerHeader, ReflectionCard, SubAgentCard, UserTurnBlock, VirtualTranscript, MessageBlock, ConcurrentUserTurns, SessionLaneWait },
+  components: { AgentInstaller, MessageItem, AssistantTurn, VpTurnBlock, VpSpeakerHeader, ReflectionCard, SubAgentCard, UserTurnBlock, VirtualTranscript, MessageBlock, ConcurrentUserTurns, SessionLaneWait, SessionResponseStatus },
   template: `
     <main class="chat-container virtual-transcript-scroller" ref="containerRef" tabindex="-1">
       <!-- Session Loading Overlay - only covers message area -->
@@ -120,8 +121,8 @@ export default {
             <span class="spinner-mini"></span> {{ $t('chat.connecting') }}
           </span>
         </div>
-        <!-- Waiting status banner (shown above messages, not overlapping cat animation) -->
-        <div v-if="waitingStatus && waitingStatus !== 'normal'" class="typing-status-banner" :class="'typing-status-banner-' + waitingStatus">
+        <!-- Connection and Session health notices are session-wide. -->
+        <div v-if="waitingStatus && waitingStatus !== 'normal' && waitingStatus !== 'thinking'" class="typing-status-banner" :class="'typing-status-banner-' + waitingStatus">
           <span v-if="waitingStatus === 'disconnected'" class="typing-status-text typing-status-error">
             {{ $t('chat.waiting.disconnected') }}
           </span>
@@ -138,14 +139,6 @@ export default {
           <span v-else-if="waitingStatus === 'cli-exited'" class="typing-status-text typing-status-warn">
             {{ $t('chat.waiting.cliExited') }}
           </span>
-        </div>
-        <div v-if="waitingStages.length || waitingFailures.length" class="yeaft-waiting-stages" role="status" aria-live="polite">
-          <div v-for="wait in waitingStages" :key="wait.turnId" class="typing-status-banner typing-status-banner-connecting">
-            <span class="typing-status-text">{{ $t('yeaft.queryProgress.waiting.' + wait.waitingStage, { name: wait.label }) }}</span>
-          </div>
-          <div v-for="failure in waitingFailures" :key="failure.turnId" class="typing-status-banner typing-status-banner-session-lost">
-            <span class="typing-status-text">{{ $t('yeaft.queryProgress.waiting.' + failure.kind) }}</span>
-          </div>
         </div>
         <!-- Load-more hint + spinner. Two parallel paths share one row:
              - Chat mode dispatches 'sync_messages' against the SQLite
@@ -188,8 +181,9 @@ export default {
               @delete-turn="$emit('delete-turn', $event)"
               @fork-from-turn="$emit('fork-from-turn', $event)" />
           </template>
-          <template v-if="toolsInStatus && !hideWaitingAnimation" #after="{ turn }">
-            <SessionLaneWait v-if="laneWaiting(turn)"
+          <template #after="{ turn }">
+            <SessionResponseStatus :items="responseStatus.byUserTurn.get(turn.userTurnId)" />
+            <SessionLaneWait v-if="toolsInStatus && !hideWaitingAnimation && laneWaiting(turn)"
               :preference="store.waitingAnimation" :seed="turn.startedAt" :clock-key="waitClockKey + ':' + turn.userTurnId" :status="waitingStatus || ''" />
           </template>
         </ConcurrentUserTurns>
@@ -201,6 +195,7 @@ export default {
           :key="card.key"
           :card="card"
         />
+        <SessionResponseStatus v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" ref="transcriptStatusRef" :items="responseStatus.transcript" />
         <div
           v-if="retryableFailedTurns.length"
           class="yeaft-failed-turn-status-bar"
@@ -315,6 +310,7 @@ export default {
     const t = Vue.inject('t', null);
     const containerRef = Vue.ref(null);
     const virtualTranscriptRef = Vue.ref(null);
+    const transcriptStatusRef = Vue.ref(null);
     const assistantTurnActionStates = Vue.reactive({});
     const toolExpandStates = Vue.reactive({});
     const messageTurnCollapseStates = Vue.reactive({});
@@ -1291,18 +1287,54 @@ export default {
       return null;
     });
 
-    const waitingStages = Vue.computed(() => {
+    const responseStatus = Vue.computed(() => {
+      const transcript = [];
+      const byUserTurn = new Map();
+      const placement = { transcript, byUserTurn };
       const route = store.activeSessionRoute;
-      if (route?.runtimeProvider !== 'yeaft') return [];
-      return visibleWaitingStages(store, route).map(wait => ({ ...wait,
-        label: vpStore?.vpLabel?.(wait.vpId, route.agentId) || wait.vpId,
-      }));
-    });
+      if (route?.runtimeProvider !== 'yeaft') return placement;
 
-    const waitingFailures = Vue.computed(() => _props.sessionActivity.flatMap(row => (row.errors || [])
-      .filter(error => error.turnId && (error.code === 'provider_watchdog_timeout' || ['stream_idle_timeout', 'response_headers_timeout', 'upstream_headers_timeout', 'request_retry_time_exhausted'].includes(error.reason)))
-      .map(error => ({ turnId: error.turnId, kind: error.reason === 'request_retry_time_exhausted' ? 'retryBudgetReached'
-        : error.retryAttempts > 0 ? 'failedAfterRetry' : 'failed' }))));
+      const waits = visibleWaitingStages(store, route);
+      const failures = _props.sessionActivity.flatMap(row => (row.errors || [])
+        .filter(error => error.turnId && (error.code === 'provider_watchdog_timeout' || ['stream_idle_timeout', 'response_headers_timeout', 'upstream_headers_timeout', 'request_retry_time_exhausted'].includes(error.reason)))
+        .map(error => ({ ...error, vpId: row.vpId, userTurnId: row.userTurnId })));
+      if (!waits.length && !failures.length) return placement;
+
+      const userTurnByExecution = new Map();
+      for (const turn of currentSessionTurns.value) {
+        for (const execution of turn.executions) {
+          if (execution.turnId) userTurnByExecution.set(sessionExecutionKey(execution), turn.userTurnId);
+        }
+      }
+      const laneIds = splitActive.value ? new Set(currentPendingTurns.value.map(turn => turn.userTurnId)) : new Set();
+      const latestUserTurnId = splitActive.value ? null : historyBlocks.value.at(-1)?.userTurnId;
+      const add = (execution, status) => {
+        // Only an exact execution match can place a status in a lane.
+        const userTurnId = execution.userTurnId || userTurnByExecution.get(sessionExecutionKey(execution));
+        const item = { key: execution.turnId, ...status };
+        if (laneIds.has(userTurnId)) {
+          const items = byUserTurn.get(userTurnId) || [];
+          items.push(item);
+          byUserTurn.set(userTurnId, items);
+          return;
+        }
+        // Finished lanes may move into unmounted history. Keep their notices
+        // at the conversation tail, and name the prompt if it's not adjacent.
+        if (userTurnId && latestUserTurnId !== userTurnId) {
+          item.prompt = userTurnExcerpt(userTurnProjection.value.roots.get(userTurnId));
+        }
+        transcript.push(item);
+      };
+      for (const wait of waits) {
+        add(wait, { kind: wait.waitingStage, label: vpStore?.vpLabel?.(wait.vpId, route.agentId) || wait.vpId });
+      }
+      for (const failure of failures) {
+        add(failure, { key: 'failure:' + failure.turnId, failed: true,
+          kind: failure.reason === 'request_retry_time_exhausted' ? 'retryBudgetReached'
+            : failure.retryAttempts > 0 ? 'failedAfterRetry' : 'failed' });
+      }
+      return placement;
+    });
 
     const retryableFailedTurns = Vue.computed(() => visibleYeaftRetryableTurns(store, store.activeSessionRoute));
 
@@ -1689,8 +1721,22 @@ export default {
         pauseAutoFollow({ forSplit: true });
       } else resumeAutoFollow();
       Vue.nextTick(() => {
-        if (splitActive.value) concurrentTurnsRef.value?.revealLatest?.();
-        else scrollToBottom();
+        if (!splitActive.value) {
+          scrollToBottom();
+          return;
+        }
+        // Latest should include any status below the lanes, but it must not
+        // resume automatic scrolling of the outer transcript in split mode.
+        const scroller = containerRef.value;
+        const status = responseStatus.value.transcript.length && transcriptStatusRef.value?.$el;
+        concurrentTurnsRef.value?.revealLatest?.({ revealTrack: !scroller || !status });
+        if (scroller && status) {
+          const rect = status.getBoundingClientRect();
+          const viewportTop = scroller.getBoundingClientRect().top + scroller.clientTop;
+          // Align the status itself: retry controls below it can fill a screen.
+          const offset = Math.max(0, (scroller.clientHeight - rect.height) / 2);
+          scroller.scrollTop += rect.top - viewportTop - offset;
+        }
       });
     };
 
@@ -1969,6 +2015,7 @@ export default {
       containerRef,
       welcomeLogoUrl: WELCOME_LOGO_URL,
       virtualTranscriptRef,
+      transcriptStatusRef,
       flashMsgId,
       jumpToOrigin,
       hasStreamingMessage,
@@ -1980,7 +2027,7 @@ export default {
       initialMessagesLoadingText,
       previewShowTypingDots,
       isPreviewMode,
-      waitingStatus, waitingStages, waitingFailures,
+      waitingStatus, responseStatus,
       retryableFailedTurns, failedTurnStatusText, failedTurnRelayErrorText, retryFailedTurn,
       animation,
       waitClockKey,
