@@ -14,6 +14,7 @@ import {
 import {
   buildArticleFallbackMedia,
   buildArticleRenderBlocks,
+  stripDuplicateLeadingHeading,
 } from '../../../cosmos/web-article.js';
 import {
   COSMIC_WEB_FOLLOW_UP_MAX_LENGTH,
@@ -636,22 +637,40 @@ export default {
         ...options,
       });
     },
-    onReaderTabKeydown(e, currentTab) {
-      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      e.preventDefault();
-      const next = currentTab === 'article' ? 'ai' : 'article';
-      this.selectReaderTab(next);
+    activateAiFromArticleCta(options = {}) {
+      this.selectReaderTab('ai', options);
       this.$nextTick(() => {
-        const refName = next === 'article' ? 'modalTabArticleBtn' : 'modalTabAiBtn';
-        this.$refs[refName]?.focus?.();
+        this.$refs.modalAiPanel?.focus?.();
       });
+    },
+    onReaderTabKeydown(e, currentTab) {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const target = currentTab === 'article' ? 'modalTabAiBtn' : 'modalTabArticleBtn';
+        this.$refs[target]?.focus?.();
+        return;
+      }
+      if (e.key === 'Home') {
+        e.preventDefault();
+        this.$refs.modalTabArticleBtn?.focus?.();
+        return;
+      }
+      if (e.key === 'End') {
+        e.preventDefault();
+        this.$refs.modalTabAiBtn?.focus?.();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        this.selectReaderTab(currentTab);
+      }
     },
     retryLoadArticle() {
       if (!this.cluster?.id) return;
       this.webStore.loadArticle(this.cluster.id, { force: true });
     },
     openAiSynthesize() {
-      this.selectReaderTab('ai', { mode: 'synthesize', force: true });
+      this.activateAiFromArticleCta({ mode: 'synthesize', force: true });
     },
     regenerateAiBrief() {
       if (!this.cluster?.id) return;
@@ -793,7 +812,8 @@ export default {
       const parts = [];
       if (this.cluster?.headline) parts.push(`# ${this.cluster.headline}`);
       if (this.isArticleTab) {
-        const articleMd = String(this.webStore.articleData?.markdown || this.webStore.articleData?.contentMd || '').trim();
+        const rawArticleMd = String(this.webStore.articleData?.markdown || this.webStore.articleData?.contentMd || '').trim();
+        const articleMd = stripDuplicateLeadingHeading(rawArticleMd, this.cluster?.headline || '');
         if (articleMd) {
           parts.push(articleMd);
         } else if (this.fallbackExcerpt) {
@@ -1060,9 +1080,12 @@ export default {
             <div class="cw-reader-mode-bar">
               <div class="cw-reader-tabs" role="tablist" :aria-label="$t('cosmos.web.reader.modeGroupLabel')">
                 <button
+                  id="cw-modal-tab-article"
                   ref="modalTabArticleBtn"
                   type="button"
                   role="tab"
+                  aria-controls="cw-modal-panel-article"
+                  :tabindex="isArticleTab ? 0 : -1"
                   class="cw-reader-tab cw-reader-tab-article"
                   :class="{ 'is-active': isArticleTab }"
                   :aria-selected="isArticleTab"
@@ -1070,9 +1093,12 @@ export default {
                   @keydown="onReaderTabKeydown($event, 'article')"
                 >{{ $t('cosmos.web.reader.tabArticleShort') }}</button>
                 <button
+                  id="cw-modal-tab-ai"
                   ref="modalTabAiBtn"
                   type="button"
                   role="tab"
+                  aria-controls="cw-modal-panel-ai"
+                  :tabindex="isAiTab ? 0 : -1"
                   class="cw-reader-tab cw-reader-tab-ai"
                   :class="{ 'is-active': isAiTab }"
                   :aria-selected="isAiTab"
@@ -1105,7 +1131,15 @@ export default {
             </div>
 
             <!-- PRIMARY VIEW: Clean Original Article (Text + Proxied Inline Images) -->
-            <template v-if="isArticleTab">
+            <div
+              v-if="isArticleTab"
+              id="cw-modal-panel-article"
+              ref="modalArticlePanel"
+              role="tabpanel"
+              aria-labelledby="cw-modal-tab-article"
+              tabindex="-1"
+              class="cw-reader-tabpanel"
+            >
               <template v-if="webStore.articleLoading">
                 <blockquote v-if="fallbackExcerpt" class="cw-pull-quote cw-immediate-excerpt">
                   <p>{{ fallbackExcerpt }}</p>
@@ -1195,7 +1229,7 @@ export default {
                     {{ articleQuality === 'partial' ? $t('cosmos.web.reader.partialNotice') : $t('cosmos.web.reader.truncatedNotice') }}
                   </p>
                   <div class="cw-article-notice-actions">
-                    <button type="button" class="cw-text-btn cw-notice-ai-btn" @click="selectReaderTab('ai')">
+                    <button type="button" class="cw-text-btn cw-notice-ai-btn" @click="activateAiFromArticleCta()">
                       ✦ {{ $t('cosmos.web.reader.openAiBriefCta') }}
                     </button>
                     <a
@@ -1249,7 +1283,7 @@ export default {
                       @click="openAiSynthesize"
                     >✦ {{ $t('cosmos.web.reader.aiSynthesizeCta') }}</button>
                     <template v-else>
-                      <button type="button" class="cw-btn cw-btn-primary" @click="selectReaderTab('ai')">
+                      <button type="button" class="cw-btn cw-btn-primary" @click="activateAiFromArticleCta()">
                         ✦ {{ $t('cosmos.web.reader.openAiBriefCta') }}
                       </button>
                       <button type="button" class="cw-btn cw-btn-subtle" @click="retryLoadArticle">
@@ -1266,10 +1300,18 @@ export default {
                   </div>
                 </div>
               </div>
-            </template>
+            </div>
 
             <!-- SECONDARY ON-DEMAND VIEW: AI Magazine Deep Report -->
-            <template v-else>
+            <div
+              v-else
+              id="cw-modal-panel-ai"
+              ref="modalAiPanel"
+              role="tabpanel"
+              aria-labelledby="cw-modal-tab-ai"
+              tabindex="-1"
+              class="cw-reader-tabpanel"
+            >
               <!-- Perspective Switcher (Only in AI Mode) -->
               <div class="cw-perspective-bar">
                 <div class="cw-perspective-pills" role="group" :aria-label="$t('cosmos.web.prefs.perspectiveLabel')">
@@ -1421,7 +1463,7 @@ export default {
                   </button>
                 </div>
               </section>
-            </template>
+            </div>
 
             <!-- Authentic Community Hot Comments -->
             <section v-if="communityComments.length" class="cw-comments-section">

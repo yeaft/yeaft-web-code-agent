@@ -1323,22 +1323,40 @@ export default {
         ...options,
       });
     },
-    onReaderTabKeydown(e, currentTab) {
-      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      e.preventDefault();
-      const next = currentTab === 'article' ? 'ai' : 'article';
-      this.selectReaderTab(next);
+    activateAiFromArticleCta(options = {}) {
+      this.selectReaderTab('ai', options);
       this.$nextTick(() => {
-        const refName = next === 'article' ? 'inlineTabArticleBtn' : 'inlineTabAiBtn';
-        this.$refs[refName]?.focus?.();
+        this.$refs.inlineAiPanel?.focus?.();
       });
+    },
+    onReaderTabKeydown(e, currentTab) {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const target = currentTab === 'article' ? 'inlineTabAiBtn' : 'inlineTabArticleBtn';
+        this.$refs[target]?.focus?.();
+        return;
+      }
+      if (e.key === 'Home') {
+        e.preventDefault();
+        this.$refs.inlineTabArticleBtn?.focus?.();
+        return;
+      }
+      if (e.key === 'End') {
+        e.preventDefault();
+        this.$refs.inlineTabAiBtn?.focus?.();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        this.selectReaderTab(currentTab);
+      }
     },
     retryLoadArticle() {
       if (!this.activeCluster?.id) return;
       this.webStore.loadArticle(this.activeCluster.id, { force: true });
     },
     openAiSynthesize() {
-      this.selectReaderTab('ai', { mode: 'synthesize', force: true });
+      this.activateAiFromArticleCta({ mode: 'synthesize', force: true });
     },
     selectStorySource(src) {
       if (!this.activeCluster?.id || !src?.id) return;
@@ -2160,9 +2178,12 @@ export default {
             <div class="cw-reader-mode-bar">
               <div class="cw-reader-tabs" role="tablist" :aria-label="$t('cosmos.web.reader.modeGroupLabel')">
                 <button
+                  id="cw-inline-tab-article"
                   ref="inlineTabArticleBtn"
                   type="button"
                   role="tab"
+                  aria-controls="cw-inline-panel-article"
+                  :tabindex="isArticleTab ? 0 : -1"
                   class="cw-reader-tab cw-reader-tab-article"
                   :class="{ 'is-active': isArticleTab }"
                   :aria-selected="isArticleTab"
@@ -2170,9 +2191,12 @@ export default {
                   @keydown="onReaderTabKeydown($event, 'article')"
                 >{{ $t('cosmos.web.reader.tabArticleShort') }}</button>
                 <button
+                  id="cw-inline-tab-ai"
                   ref="inlineTabAiBtn"
                   type="button"
                   role="tab"
+                  aria-controls="cw-inline-panel-ai"
+                  :tabindex="isAiTab ? 0 : -1"
                   class="cw-reader-tab cw-reader-tab-ai"
                   :class="{ 'is-active': isAiTab }"
                   :aria-selected="isAiTab"
@@ -2205,7 +2229,15 @@ export default {
             </div>
 
             <!-- PRIMARY VIEW: Clean Original Article (Text + Proxied Inline Images, Never Loads Source Website) -->
-            <template v-if="isArticleTab">
+            <div
+              v-if="isArticleTab"
+              id="cw-inline-panel-article"
+              ref="inlineArticlePanel"
+              role="tabpanel"
+              aria-labelledby="cw-inline-tab-article"
+              tabindex="-1"
+              class="cw-reader-tabpanel"
+            >
               <template v-if="webStore.articleLoading">
                 <blockquote v-if="fallbackExcerpt" class="cw-pull-quote cw-immediate-excerpt">
                   <p>{{ fallbackExcerpt }}</p>
@@ -2298,7 +2330,7 @@ export default {
                     {{ articleQuality === 'partial' ? $t('cosmos.web.reader.partialNotice') : $t('cosmos.web.reader.truncatedNotice') }}
                   </p>
                   <div class="cw-article-notice-actions">
-                    <button type="button" class="cw-text-btn cw-notice-ai-btn" @click="selectReaderTab('ai')">
+                    <button type="button" class="cw-text-btn cw-notice-ai-btn" @click="activateAiFromArticleCta()">
                       ✦ {{ $t('cosmos.web.reader.openAiBriefCta') }}
                     </button>
                     <a
@@ -2353,7 +2385,7 @@ export default {
                       @click="openAiSynthesize"
                     >✦ {{ $t('cosmos.web.reader.aiSynthesizeCta') }}</button>
                     <template v-else>
-                      <button type="button" class="cw-btn cw-btn-primary" @click="selectReaderTab('ai')">
+                      <button type="button" class="cw-btn cw-btn-primary" @click="activateAiFromArticleCta()">
                         ✦ {{ $t('cosmos.web.reader.openAiBriefCta') }}
                       </button>
                       <button type="button" class="cw-btn cw-btn-subtle" @click="retryLoadArticle">
@@ -2370,10 +2402,18 @@ export default {
                   </div>
                 </div>
               </div>
-            </template>
+            </div>
 
             <!-- SECONDARY ON-DEMAND VIEW: AI Magazine Deep Report -->
-            <template v-else>
+            <div
+              v-else
+              id="cw-inline-panel-ai"
+              ref="inlineAiPanel"
+              role="tabpanel"
+              aria-labelledby="cw-inline-tab-ai"
+              tabindex="-1"
+              class="cw-reader-tabpanel"
+            >
               <!-- Perspective Switcher (Only in AI Mode) -->
               <div class="cw-perspective-bar">
                 <div class="cw-perspective-pills" role="group" :aria-label="$t('cosmos.web.prefs.perspectiveLabel')">
@@ -2531,7 +2571,7 @@ export default {
                   </button>
                 </div>
               </section>
-            </template>
+            </div>
 
             <!-- 4. Authentic Community Hot Comments (ONLY when real comments exist) -->
             <section v-if="communityComments.length" class="cw-comments-section">

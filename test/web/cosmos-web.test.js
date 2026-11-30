@@ -4219,11 +4219,38 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(wrapper.find('.cw-article-flow .cw-media-img').attributes('src')).toBe(img2Proxy);
     expect(wrapper.find('.cw-article-notice').exists()).toBe(true);
 
-    // Search-only and blocked fallback states render clean CTAs without auto-running AI
+    // Search-only, blocked, truncated, and articleError + retry states render clean CTAs without auto-running AI
     webStore.articleData = { itemId: 'it-b', title: 'Hot Search', markdown: '', blocks: [], media: [], quality: 'search_only' };
     await flushPromises();
     expect(wrapper.find('.cw-article-fallback').text()).toContain(cosmosZh['cosmos.web.reader.searchOnlyTitle']);
     expect(aiBriefCalls).toBe(0);
+
+    webStore.articleData = { itemId: 'it-b', title: 'Paywalled', markdown: '', blocks: [], media: [], quality: 'blocked' };
+    await flushPromises();
+    expect(wrapper.find('.cw-article-fallback').text()).toContain(cosmosZh['cosmos.web.reader.blockedTitle']);
+    expect(aiBriefCalls).toBe(0);
+
+    webStore.articleData = null;
+    webStore.articleError = 'Origin timed out';
+    await flushPromises();
+    expect(wrapper.find('.cw-article-fallback').text()).toContain('Origin timed out');
+    await wrapper.find('.cw-article-fallback .cw-btn-subtle').trigger('click');
+    await flushPromises();
+    expect(articleCalls.at(-1)).toContain('force=1');
+    expect(aiBriefCalls).toBe(0);
+
+    webStore.articleData = {
+      itemId: 'it-b',
+      title: 'Long Article',
+      markdown: 'Long excerpt body.',
+      blocks: [{ type: 'markdown', markdown: 'Long excerpt body.' }],
+      media: [],
+      quality: 'full',
+      truncated: true,
+    };
+    webStore.articleError = null;
+    await flushPromises();
+    expect(wrapper.find('.cw-article-notice').text()).toContain(cosmosZh['cosmos.web.reader.truncatedNotice']);
 
     // Clicking the AI Brief tab triggers POST /ai-brief on demand
     await wrapper.find('.cw-reader-tab-ai').trigger('click');
@@ -4233,14 +4260,14 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(wrapper.find('.cw-perspective-bar').exists()).toBe(true);
     expect(wrapper.find('.cw-pull-quote').text()).toContain('On-demand AI synthesis ready.');
 
-    // ReaderModal copyMarkdown copies original article Markdown in article tab, AI brief in ai tab
+    // ReaderModal copyMarkdown strips duplicate leading # H1 in article tab and copies AI brief in ai tab
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     webStore.articleData = {
       itemId: 'it-b',
       title: 'Battery Breakthrough',
-      markdown: 'Pure original text body.',
-      blocks: [{ type: 'markdown', markdown: 'Pure original text body.' }],
+      markdown: '# Battery Breakthrough\n\nPure original text body.',
+      blocks: [{ type: 'markdown', markdown: '# Battery Breakthrough\n\nPure original text body.' }],
       media: [],
       quality: 'full',
     };
@@ -4257,5 +4284,269 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(writeText.mock.calls.at(-1)[0]).toContain('On-demand AI synthesis ready.');
 
     wrapper.unmount();
+  });
+
+  it('fixes F3 tab reconciliation deferral, F6 loading ownership & controller release, F7 failed inline -> OG fallback, and F9 APG manual tablist keyboard & focus transfer', async () => {
+    const createDeferred = () => {
+      let resolve;
+      const promise = new Promise((res) => { resolve = res; });
+      return { promise, resolve };
+    };
+    let detailCallIdx = 0;
+    let detailGates = [];
+    let articleGate = null;
+    const aiBriefPayloads = [];
+    const articleReqs = [];
+    const inlineProxy = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Finline-a.jpg&sig=s1';
+    const ogProxy = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fog-fallback.jpg&sig=s2';
+    const clusterProxy = '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fog-fallback.jpg&sig=s3';
+
+    globalThis.fetch = vi.fn(async (rawUrl, opts = {}) => {
+      const url = String(rawUrl);
+      if (url.endsWith('/api/cosmic-web/clusters/c-race') && (!opts.method || opts.method === 'GET')) {
+        const idx = detailCallIdx++;
+        const gate = detailGates[idx];
+        if (gate) {
+          const detailData = await gate.promise;
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => detailData };
+        }
+        return {
+          ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            cluster: {
+              id: 'c-race', headline: 'Race Test Story', summaryExcerpt: 'Excerpt', primaryUrl: 'https://news.example/a',
+              items: [{ id: 'src-A', title: 'Race Test Story', sourceName: 'SrcA', url: 'https://news.example/a' }],
+            },
+          }),
+        };
+      }
+      if (url.includes('/api/cosmic-web/clusters/c-race/community')) {
+        return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ media: [], communityComments: [] }) };
+      }
+      if (url.includes('/api/cosmic-web/clusters/c-race/article')) {
+        articleReqs.push(url);
+        if (articleGate) await articleGate.promise;
+        return {
+          ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            article: {
+              itemId: url.includes('src-B') ? 'src-B' : 'src-A',
+              title: 'Race Test Story',
+              markdown: 'Body prose.',
+              blocks: [
+                { type: 'markdown', markdown: 'Body prose.' },
+                { type: 'image', url: 'https://cdn.example/inline-a.jpg', proxyUrl: inlineProxy, kind: 'image', caption: 'Inline A' },
+              ],
+              media: [{ url: 'https://cdn.example/inline-a.jpg', proxyUrl: inlineProxy, kind: 'image' }],
+              fallbackMedia: [{ url: 'https://cdn.example/og-fallback.jpg', proxyUrl: ogProxy, kind: 'image', caption: 'OG Backup' }],
+              quality: 'full',
+            },
+          }),
+        };
+      }
+      if (url.includes('/api/cosmic-web/clusters/c-race/ai-brief')) {
+        const body = JSON.parse(opts.body || '{}');
+        aiBriefPayloads.push(body);
+        return {
+          ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({
+            brief: { tldr: `Brief for ${body.itemId}`, sections: [{ heading: 'Summary', body: 'Details.' }], bullets: ['Point'], impact: 'High', followUps: [] },
+          }),
+        };
+      }
+      if (url.includes('/state')) {
+        return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ state: { unread: false } }) };
+      }
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({}) };
+    });
+
+    const webStore = useCosmicWebStore();
+    webStore.prefs = { ...webStore.prefs, onboarded: true };
+
+    // --- F3 (a): Same-story reopen with retained pin A -> click AI with custom agent/perspective/mode -> detail promotes B ---
+    await webStore.openClusterReader('c-race');
+    await flushPromises();
+    expect(webStore.resolvedSourceItemId).toBe('src-A');
+    expect(webStore.readerTab).toBe('article');
+    expect(aiBriefPayloads).toHaveLength(0);
+
+    const reopenGate = createDeferred();
+    detailGates[detailCallIdx] = reopenGate;
+    const reopenPromise = webStore.openClusterReader('c-race');
+    await flushPromises();
+    const tabPromise = webStore.setReaderTab('ai', { agentId: 'ag-custom', perspective: 'engineering', mode: 'synthesize' });
+    // Before detail returns, NO /ai-brief request should fire for retained pin A
+    expect(aiBriefPayloads).toHaveLength(0);
+
+    reopenGate.resolve({
+      cluster: {
+        id: 'c-race', headline: 'Race Test Story', summaryExcerpt: 'Excerpt', primaryUrl: 'https://news.example/b',
+        items: [
+          { id: 'src-B', title: 'Race Test Story', sourceName: 'SrcB', url: 'https://news.example/b' },
+          { id: 'src-A', title: 'Race Test Story', sourceName: 'SrcA', url: 'https://news.example/a' },
+        ],
+      },
+    });
+    await Promise.all([reopenPromise, tabPromise]);
+    await flushPromises();
+    expect(aiBriefPayloads).toHaveLength(1);
+    expect(aiBriefPayloads[0]).toMatchObject({
+      itemId: 'src-B',
+      agentId: 'ag-custom',
+      perspective: 'engineering',
+      mode: 'synthesize',
+    });
+
+    // --- F3 (b): First-open without pin -> click AI -> return to Original BEFORE detail returns -> ZERO /ai-brief requests ---
+    webStore.closeClusterReader();
+    aiBriefPayloads.length = 0;
+    const firstOpenGate = createDeferred();
+    detailGates[detailCallIdx] = firstOpenGate;
+    const firstOpenPromise = webStore.openClusterReader('c-race');
+    await flushPromises();
+    const queuedAi = webStore.setReaderTab('ai', { agentId: 'ag-custom', perspective: 'investing' });
+    const backToOrig = webStore.setReaderTab('article');
+    firstOpenGate.resolve({
+      cluster: {
+        id: 'c-race', headline: 'Race Test Story', summaryExcerpt: 'Excerpt', primaryUrl: 'https://news.example/b',
+        items: [{ id: 'src-B', title: 'Race Test Story', sourceName: 'SrcB', url: 'https://news.example/b' }],
+      },
+    });
+    await Promise.all([firstOpenPromise, queuedAi, backToOrig]);
+    await flushPromises();
+    expect(webStore.readerTab).toBe('article');
+    expect(aiBriefPayloads).toHaveLength(0);
+    expect(webStore.articleData?.itemId).toBe('src-B');
+
+    // --- F6: Superseded same-session reopen preserves articleLoading shimmer (never clears newer reopen's loading state) ---
+    webStore.closeClusterReader();
+    const g1 = createDeferred();
+    const g2 = createDeferred();
+    detailGates[detailCallIdx] = g1;
+    detailGates[detailCallIdx + 1] = g2;
+    articleGate = createDeferred();
+    const open1 = webStore.openClusterReader('c-race');
+    const open2 = webStore.openClusterReader('c-race');
+    // Resolve first (aborted) detail while second is still pending: articleLoading MUST remain true!
+    g1.resolve({ cluster: { id: 'c-race', headline: 'Race Test Story', items: [{ id: 'src-A', url: 'https://news.example/a' }] } });
+    await open1;
+    await flushPromises();
+    expect(webStore.articleLoading).toBe(true);
+
+    g2.resolve({ cluster: { id: 'c-race', headline: 'Race Test Story', items: [{ id: 'src-A', url: 'https://news.example/a' }] } });
+    await open2;
+    await flushPromises();
+    expect(webStore.articleLoading).toBe(true);
+    articleGate.resolve();
+    articleGate = null;
+    await flushPromises();
+    expect(webStore.articleLoading).toBe(false);
+
+    // Leaving Web band while article is pending clears loading and ignores late response
+    articleGate = createDeferred();
+    const pendingArt = webStore.loadArticle('c-race', { force: true });
+    expect(webStore.articleLoading).toBe(true);
+    webStore.leaveWebBand();
+    expect(webStore.articleLoading).toBe(false);
+    expect(webStore.readerOpen).toBe(false);
+    articleGate.resolve();
+    articleGate = null;
+    await pendingArt;
+    expect(webStore.articleLoading).toBe(false);
+
+    // --- F7: Failed inline image falls back to signed OG fallbackMedia & deduplicates against clusterMedia ---
+    await webStore.openClusterReader('c-race');
+    await flushPromises();
+    webStore.activeClusterDetail = {
+      ...webStore.activeClusterDetail,
+      media: [{ url: 'https://cdn.example/og-fallback.jpg', proxyUrl: clusterProxy, kind: 'image' }],
+    };
+    const mountHost = document.createElement('div');
+    document.body.appendChild(mountHost);
+    const wrapper = mount(CosmosWebOverlay, {
+      attachTo: mountHost,
+      props: {
+        visible: true,
+        agents: [{ id: 'a1', name: 'server', online: true, capabilities: ['cosmic_web_briefing', 'cosmic_web_follow_up'] }],
+        agentsLive: true,
+        agentToPlanet: { a1: 'earth' },
+      },
+      global: { mocks: { $t: (k) => cosmosZh[k] || k } },
+    });
+    await flushPromises();
+
+    // Initially inline image shows and fallback gallery is hidden
+    expect(wrapper.findAll('.cw-article-figure')).toHaveLength(1);
+    expect(wrapper.find('.cw-article-flow .cw-media-section').exists()).toBe(false);
+    // Simulate inline image @error -> inline figure hides and signed OG fallback gallery appears (deduped to 1 tile!)
+    await wrapper.find('.cw-article-img').trigger('error');
+    await flushPromises();
+    expect(wrapper.findAll('.cw-article-figure')).toHaveLength(0);
+    expect(wrapper.findAll('.cw-article-flow .cw-media-tile')).toHaveLength(1);
+    expect(wrapper.find('.cw-article-flow .cw-media-img').attributes('src')).toBe(ogProxy);
+
+    // --- F9: APG Tablist (aria-controls, labelled tabpanel, roving tabindex, manual activation, CTA focus transfer) in BOTH readers ---
+    aiBriefPayloads.length = 0;
+    const inlineArtTab = wrapper.find('#cw-inline-tab-article');
+    const inlineAiTab = wrapper.find('#cw-inline-tab-ai');
+    expect(inlineArtTab.attributes('aria-controls')).toBe('cw-inline-panel-article');
+    expect(inlineArtTab.attributes('tabindex')).toBe('0');
+    expect(inlineAiTab.attributes('aria-controls')).toBe('cw-inline-panel-ai');
+    expect(inlineAiTab.attributes('tabindex')).toBe('-1');
+    const inlineArtPanel = wrapper.find('#cw-inline-panel-article');
+    expect(inlineArtPanel.attributes('role')).toBe('tabpanel');
+    expect(inlineArtPanel.attributes('aria-labelledby')).toBe('cw-inline-tab-article');
+
+    // ArrowRight moves focus to AI tab WITHOUT firing /ai-brief (manual activation!)
+    inlineArtTab.element.focus();
+    await inlineArtTab.trigger('keydown', { key: 'ArrowRight' });
+    await flushPromises();
+    expect(document.activeElement).toBe(inlineAiTab.element);
+    expect(webStore.readerTab).toBe('article');
+    expect(aiBriefPayloads).toHaveLength(0);
+
+    // Pressing Enter on the focused AI tab activates it and dispatches /ai-brief
+    await inlineAiTab.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(webStore.readerTab).toBe('ai');
+    expect(aiBriefPayloads).toHaveLength(1);
+    expect(wrapper.find('#cw-inline-panel-ai').attributes('role')).toBe('tabpanel');
+    expect(wrapper.find('#cw-inline-panel-ai').attributes('aria-labelledby')).toBe('cw-inline-tab-ai');
+
+    // Fallback CTA in blocked article view moves focus deliberately to the newly mounted AI tabpanel
+    webStore.readerTab = 'article';
+    webStore.articleData = { itemId: 'src-A', title: 'Blocked', markdown: '', blocks: [], media: [], quality: 'blocked' };
+    await flushPromises();
+    await wrapper.find('.cw-article-fallback .cw-btn-primary').trigger('click');
+    await flushPromises();
+    expect(document.activeElement).toBe(wrapper.find('#cw-inline-panel-ai').element);
+
+    // Same APG contract in centered CosmosWebReaderModal
+    webStore.readerTab = 'article';
+    webStore.aiBriefData = null;
+    aiBriefPayloads.length = 0;
+    webStore.readerExpanded = true;
+    await flushPromises();
+    const modal = wrapper.findComponent(CosmosWebReaderModal);
+    const modalArtTab = modal.find('#cw-modal-tab-article');
+    const modalAiTab = modal.find('#cw-modal-tab-ai');
+    expect(modalArtTab.attributes('aria-controls')).toBe('cw-modal-panel-article');
+    expect(modalArtTab.attributes('tabindex')).toBe('0');
+    expect(modalAiTab.attributes('tabindex')).toBe('-1');
+    expect(modal.find('#cw-modal-panel-article').attributes('aria-labelledby')).toBe('cw-modal-tab-article');
+    modalArtTab.element.focus();
+    await modalArtTab.trigger('keydown', { key: 'ArrowRight' });
+    await flushPromises();
+    expect(document.activeElement).toBe(modalAiTab.element);
+    expect(webStore.readerTab).toBe('article');
+    expect(aiBriefPayloads).toHaveLength(0);
+    await modalAiTab.trigger('keydown', { key: ' ' });
+    await flushPromises();
+    expect(webStore.readerTab).toBe('ai');
+    expect(aiBriefPayloads).toHaveLength(1);
+    expect(modal.find('#cw-modal-panel-ai').attributes('aria-labelledby')).toBe('cw-modal-tab-ai');
+
+    wrapper.unmount();
+    mountHost.remove();
   });
 });

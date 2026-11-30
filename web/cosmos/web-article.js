@@ -114,9 +114,14 @@ export function buildArticleRenderBlocks(articleData, { headline = '', failedMed
 
 /**
  * Fallback media gallery shown at the top of the article reader ONLY when the extracted
- * article body itself did not render any inline images (e.g., og:image or stored feed media).
+ * article body itself did not render any inline images (including when all inline images
+ * fail to load in the browser — falling back seamlessly to signed `fallbackMedia` / OG / feed cover).
  */
 export function buildArticleFallbackMedia(articleData, clusterMedia, inlineMedia, failedMediaUrls) {
   if (Array.isArray(inlineMedia) && inlineMedia.length > 0) return [];
-  return mergeVerifiedMedia(articleData?.media, clusterMedia, failedMediaUrls);
+  const articleCandidates = [
+    ...(Array.isArray(articleData?.fallbackMedia) ? articleData.fallbackMedia : []),
+    ...(Array.isArray(articleData?.media) ? articleData.media : []),
+  ];
+  return mergeVerifiedMedia(articleCandidates, clusterMedia, failedMediaUrls);
 }
