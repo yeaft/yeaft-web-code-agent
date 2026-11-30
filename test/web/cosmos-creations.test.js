@@ -3774,15 +3774,17 @@ describe('File Canvas and route-scoped composer references', () => {
       return {};
     }, content, { category: 'study' });
 
-    // 1. Completion-before-ACK: event arrives BEFORE startReadingQa resolves
+    // 1. Completion-before-ACK even after >128 progress deltas overflow the progress buffer
     const qaPromise = creationsStore.startReadingQa('agent-a', {
       scope: 'selection', preset: 'explain', selectedText: 'Alpha',
     });
     await vi.waitFor(() => expect(resolveStart).toBeTypeOf('function'));
-    creationsStore.handleCreationEvent({
-      agentId: 'agent-a',
-      event: { type: 'reading_qa_delta', jobId: 'qa-early', delta: 'Early answer ' },
-    });
+    for (let i = 0; i < 135; i++) {
+      creationsStore.handleCreationEvent({
+        agentId: 'agent-a',
+        event: { type: 'reading_qa_delta', jobId: 'qa-early', delta: '.' },
+      });
+    }
     creationsStore.handleCreationEvent({
       agentId: 'agent-a',
       event: { type: 'reading_qa_complete', jobId: 'qa-early', status: 'completed', answer: 'Early answer ![pixel](https://evil.test/p.png)', toolsUsed: [] },

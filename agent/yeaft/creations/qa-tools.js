@@ -10,8 +10,11 @@ export const QA_TOOL_RESULT_MAX_BYTES = 12 * 1024;
 const MAX_FETCH_RAW_BYTES = 64 * 1024;
 const MAX_FETCH_REDIRECTS = 3;
 const MAX_LIST_ENTRIES = 200;
+const MAX_LIST_SCAN_ENTRIES = 1000;
 const MAX_READ_BYTES = 64 * 1024;
 const MAX_READ_LINES = 200;
+const MAX_GREP_DIRS = 128;
+const MAX_GREP_ENTRIES = 2000;
 const MAX_GREP_FILES = 200;
 const MAX_GREP_FILE_BYTES = 128 * 1024;
 const MAX_GREP_MATCHES = 30;
@@ -26,6 +29,13 @@ const BINARY_EXTS = new Set([
   '.woff', '.woff2', '.ttf', '.otf', '.eot', '.sqlite', '.db',
 ]);
 
+const fdPath = fd => `/proc/self/fd/${fd}`;
+
+export function supportsPinnedQaWorkspace() {
+  return Boolean(fsConstants.O_NOFOLLOW) && Boolean(fsConstants.O_DIRECTORY)
+    && process.platform === 'linux' && fs.existsSync('/proc/self/fd');
+}
+
 /**
  * Determine whether an IPv4 or IPv6 address is strictly public (non-private,
  * non-loopback, non-link-local, non-CGNAT, non-multicast, non-reserved).
@@ -36,7 +46,6 @@ export function isPublicIp(rawIp) {
   const zoneIdx = ip.indexOf('%');
   if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
 
-  // Unwrap IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
   if (ip.startsWith('::ffff:')) {
     const rest = ip.slice(7);
     if (net.isIPv4(rest)) {
@@ -55,34 +64,32 @@ export function isPublicIp(rawIp) {
 
   if (net.isIPv4(ip)) {
     const [a, b, c] = ip.split('.').map(Number);
-    if (a === 0) return false;                              // 0.0.0.0/8
-    if (a === 10) return false;                             // 10.0.0.0/8
-    if (a === 100 && b >= 64 && b <= 127) return false;     // 100.64.0.0/10 (CGNAT)
-    if (a === 127) return false;                            // 127.0.0.0/8 (loopback)
-    if (a === 169 && b === 254) return false;               // 169.254.0.0/16 (link-local / metadata)
-    if (a === 172 && b >= 16 && b <= 31) return false;      // 172.16.0.0/12
-    if (a === 192 && b === 0 && c === 0) return false;      // 192.0.0.0/24
-    if (a === 192 && b === 0 && c === 2) return false;      // TEST-NET-1
-    if (a === 192 && b === 168) return false;               // 192.168.0.0/16
-    if (a === 198 && (b === 18 || b === 19)) return false;  // 198.18.0.0/15
-    if (a === 198 && b === 51 && c === 100) return false;   // TEST-NET-2
-    if (a === 203 && b === 0 && c === 113) return false;    // TEST-NET-3
-    if (a >= 224) return false;                             // multicast & reserved
+    if (a === 0) return false;
+    if (a === 10) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+    if (a === 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 0 && c === 0) return false;
+    if (a === 192 && b === 0 && c === 2) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 198 && (b === 18 || b === 19)) return false;
+    if (a === 198 && b === 51 && c === 100) return false;
+    if (a === 203 && b === 0 && c === 113) return false;
+    if (a >= 224) return false;
     return true;
   }
 
   if (net.isIPv6(ip)) {
     if (ip === '::' || ip === '::1') return false;
-    // Expand first hextet
     const first = ip.split(':')[0] || '0';
     const val = parseInt(first, 16);
     if (!Number.isFinite(val)) return false;
-    if ((val & 0xfe00) === 0xfc00) return false; // fc00::/7 (ULA)
-    if ((val & 0xffc0) === 0xfe80) return false; // fe80::/10 (link-local)
-    if ((val & 0xffc0) === 0xfec0) return false; // fec0::/10 (site-local)
-    if ((val & 0xff00) === 0xff00) return false; // ff00::/8 (multicast)
-    if (ip.startsWith('2001:db8:')) return false; // documentation
-    // Only allow global unicast (2000::/3)
+    if ((val & 0xfe00) === 0xfc00) return false;
+    if ((val & 0xffc0) === 0xfe80) return false;
+    if ((val & 0xffc0) === 0xfec0) return false;
+    if ((val & 0xff00) === 0xff00) return false;
+    if (ip.startsWith('2001:db8:')) return false;
     if ((val & 0xe000) !== 0x2000) return false;
     return true;
   }
@@ -141,11 +148,20 @@ function stripHtmlToText(html) {
 }
 
 /**
- * Public-egress-only HTTPS fetch with DNS-rebinding defense (custom lookup
- * checking every resolved IP on the actual socket connect), manual redirect
- * re-validation, and a hard raw-byte streaming cap.
+ * Shared public-egress HTTPS transport: validates URL + DNS + actual socket
+ * connect IP, enforces manual redirects with per-hop re-validation (never
+ * forwarding Authorization/Cookie across redirects, and disabling redirects on
+ * credential-bearing POSTs), and caps streamed response bytes before decoding.
  */
-export async function safePublicFetch(rawUrl, { maxLength = 8000, signal, fetchImpl = globalThis.fetch } = {}) {
+async function safePublicRequest(rawUrl, {
+  method = 'GET',
+  headers = {},
+  body = undefined,
+  allowRedirects = true,
+  maxBytes = MAX_FETCH_RAW_BYTES,
+  signal,
+  fetchImpl = globalThis.fetch,
+} = {}) {
   let current = validatePublicHttpsUrl(rawUrl);
 
   const publicLookup = (hostname, options, cb) => {
@@ -173,9 +189,10 @@ export async function safePublicFetch(rawUrl, { maxLength = 8000, signal, fetchI
   });
 
   try {
-    for (let hop = 0; hop <= MAX_FETCH_REDIRECTS; hop++) {
+    let activeHeaders = { 'User-Agent': 'YeaftReadingQA/1.0', ...headers };
+    const maxHops = allowRedirects ? MAX_FETCH_REDIRECTS : 0;
+    for (let hop = 0; hop <= maxHops; hop++) {
       signal?.throwIfAborted?.();
-      // Pre-validate DNS even when fetchImpl is mocked in tests
       if (!net.isIP(current.hostname)) {
         const records = await dns.lookup(current.hostname, { all: true, verbatim: true });
         if (!records.length || records.some(r => !isPublicIp(r.address))) {
@@ -183,12 +200,10 @@ export async function safePublicFetch(rawUrl, { maxLength = 8000, signal, fetchI
         }
       }
       const res = await fetchImpl(current.toString(), {
-        method: 'GET',
+        method,
         redirect: 'manual',
-        headers: {
-          'User-Agent': 'YeaftReadingQA/1.0',
-          'Accept': 'text/html,text/plain,application/json;q=0.9,*/*;q=0.1',
-        },
+        headers: activeHeaders,
+        ...(body !== undefined ? { body } : {}),
         dispatcher,
         signal,
       });
@@ -196,10 +211,18 @@ export async function safePublicFetch(rawUrl, { maxLength = 8000, signal, fetchI
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers?.get?.('location');
         await res.body?.cancel?.().catch?.(() => {});
-        if (!location || hop === MAX_FETCH_REDIRECTS) {
-          throw new Error('Too many redirects or missing redirect target');
+        if (!allowRedirects || !location || hop === maxHops) {
+          throw new Error('Redirects are not allowed or redirect limit exceeded');
         }
-        current = validatePublicHttpsUrl(new URL(location, current).toString());
+        const nextUrl = validatePublicHttpsUrl(new URL(location, current).toString());
+        if (nextUrl.origin !== current.origin) {
+          const stripped = {};
+          for (const [k, v] of Object.entries(activeHeaders)) {
+            if (!['authorization', 'cookie', 'x-api-key'].includes(k.toLowerCase())) stripped[k] = v;
+          }
+          activeHeaders = stripped;
+        }
+        current = nextUrl;
         continue;
       }
 
@@ -219,12 +242,12 @@ export async function safePublicFetch(rawUrl, { maxLength = 8000, signal, fetchI
       if (res.body && typeof res.body.getReader === 'function') {
         const reader = res.body.getReader();
         try {
-          while (total < MAX_FETCH_RAW_BYTES) {
+          while (total < maxBytes) {
             signal?.throwIfAborted?.();
             const { done, value } = await reader.read();
             if (done) break;
             if (!value) continue;
-            const remaining = MAX_FETCH_RAW_BYTES - total;
+            const remaining = maxBytes - total;
             chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value);
             total += Math.min(value.byteLength, remaining);
           }
@@ -233,17 +256,15 @@ export async function safePublicFetch(rawUrl, { maxLength = 8000, signal, fetchI
         }
       } else {
         const text = await res.text();
-        chunks.push(Buffer.from(text, 'utf8').subarray(0, MAX_FETCH_RAW_BYTES));
+        chunks.push(Buffer.from(text, 'utf8').subarray(0, maxBytes));
       }
 
-      const decoded = Buffer.concat(chunks).toString('utf8');
-      const cleaned = contentType.includes('html') ? stripHtmlToText(decoded) : decoded;
-      const limit = Math.min(Math.max(Number(maxLength) || 8000, 500), 12_000);
-      return JSON.stringify({
-        url: redactUrlForSummary(current.toString()),
-        content: cleaned.slice(0, limit),
-        truncated: cleaned.length > limit || total >= MAX_FETCH_RAW_BYTES,
-      });
+      return {
+        url: current.toString(),
+        contentType,
+        text: Buffer.concat(chunks).toString('utf8'),
+        truncated: total >= maxBytes,
+      };
     }
     throw new Error('Redirect limit exceeded');
   } finally {
@@ -251,34 +272,126 @@ export async function safePublicFetch(rawUrl, { maxLength = 8000, signal, fetchI
   }
 }
 
-/**
- * Verify that `rootDir` matches `boundRootIdentity` (if recorded) and has no
- * symlinks in its canonical path.
- */
-function verifyPinnedRoot(rootDir, boundRootIdentity) {
-  if (typeof rootDir !== 'string' || !rootDir.trim() || !path.isAbsolute(rootDir) || rootDir.includes('\0')) {
-    return null;
+export async function safePublicFetch(rawUrl, { maxLength = 8000, signal, fetchImpl = globalThis.fetch } = {}) {
+  const res = await safePublicRequest(rawUrl, {
+    method: 'GET',
+    headers: { Accept: 'text/html,text/plain,application/json;q=0.9,*/*;q=0.1' },
+    allowRedirects: true,
+    signal,
+    fetchImpl,
+  });
+  const cleaned = res.contentType.includes('html') ? stripHtmlToText(res.text) : res.text;
+  const limit = Math.min(Math.max(Number(maxLength) || 8000, 500), 12_000);
+  return JSON.stringify({
+    url: redactUrlForSummary(res.url),
+    content: cleaned.slice(0, limit),
+    truncated: cleaned.length > limit || res.truncated,
+  });
+}
+
+function parseDdgHtmlResults(html, limit) {
+  const results = [];
+  const linkRe = /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const snippetRe = /<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>|<div[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/div>/gi;
+  const snippets = [];
+  let sm;
+  while ((sm = snippetRe.exec(html)) !== null) {
+    snippets.push(stripHtmlToText(sm[1] || sm[2] || '').slice(0, 320));
   }
-  try {
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
-    const fd = fs.openSync(rootDir, flags);
+  let m;
+  let idx = 0;
+  while ((m = linkRe.exec(html)) !== null && results.length < limit) {
+    let href = m[1].replace(/&amp;/g, '&');
     try {
-      const st = fs.fstatSync(fd, { bigint: true });
-      if (!st.isDirectory()) return null;
-      const real = fs.realpathSync(rootDir);
-      if (real !== rootDir) return null;
-      if (boundRootIdentity != null) {
-        if (String(st.dev) !== String(boundRootIdentity.dev) || String(st.ino) !== String(boundRootIdentity.ino)) {
-          return null;
-        }
-      }
-      return { rootDir: real, dev: st.dev, ino: st.ino };
-    } finally {
-      fs.closeSync(fd);
+      const u = new URL(href, 'https://html.duckduckgo.com');
+      const uddg = u.searchParams.get('uddg');
+      if (uddg) href = uddg;
+      validatePublicHttpsUrl(href);
+    } catch {
+      idx++;
+      continue;
     }
-  } catch {
-    return null;
+    results.push({
+      title: stripHtmlToText(m[2]).slice(0, 200),
+      url: redactUrlForSummary(href),
+      snippet: snippets[idx] || '',
+    });
+    idx++;
   }
+  return results;
+}
+
+export async function safePublicWebSearch(query, { limit = 4, config, signal, fetchImpl = globalThis.fetch } = {}) {
+  const q = String(query || '').trim().slice(0, 300);
+  if (!q) throw new Error('Search query is required');
+  const cappedLimit = Math.min(Math.max(Number(limit) || 4, 1), 6);
+
+  if (config?.search?.tavilyApiKey) {
+    const res = await safePublicRequest('https://api.tavily.com/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        api_key: config.search.tavilyApiKey,
+        query: q,
+        max_results: cappedLimit,
+        include_answer: true,
+      }),
+      allowRedirects: false,
+      signal,
+      fetchImpl,
+    });
+    const parsed = JSON.parse(res.text);
+    const items = Array.isArray(parsed?.results) ? parsed.results.slice(0, cappedLimit).map(r => ({
+      title: String(r?.title || '').slice(0, 200),
+      url: redactUrlForSummary(r?.url || ''),
+      snippet: String(r?.content || r?.snippet || '').slice(0, 400),
+    })) : [];
+    return JSON.stringify({
+      provider: 'tavily',
+      query: q,
+      ...(typeof parsed?.answer === 'string' && parsed.answer ? { answer: parsed.answer.slice(0, 1200) } : {}),
+      results: items,
+    });
+  }
+
+  if (config?.search?.searchApiUrl) {
+    const base = validatePublicHttpsUrl(config.search.searchApiUrl);
+    base.searchParams.set('q', q);
+    base.searchParams.set('limit', String(cappedLimit));
+    const res = await safePublicRequest(base.toString(), {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      allowRedirects: false,
+      signal,
+      fetchImpl,
+    });
+    const parsed = JSON.parse(res.text);
+    const rawList = Array.isArray(parsed?.results) ? parsed.results : (Array.isArray(parsed) ? parsed : []);
+    const items = rawList.slice(0, cappedLimit).map(r => ({
+      title: String(r?.title || '').slice(0, 200),
+      url: redactUrlForSummary(r?.url || ''),
+      snippet: String(r?.snippet || r?.content || '').slice(0, 400),
+    }));
+    return JSON.stringify({ provider: 'search_api', query: q, results: items });
+  }
+
+  if (config?.search?.disableHtmlFallback === true) {
+    throw new Error('Web search is not configured');
+  }
+
+  const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`;
+  const res = await safePublicRequest(ddgUrl, {
+    method: 'GET',
+    headers: { Accept: 'text/html' },
+    allowRedirects: true,
+    signal,
+    fetchImpl,
+  });
+  return JSON.stringify({
+    provider: 'duckduckgo',
+    query: q,
+    results: parseDdgHtmlResults(res.text, cappedLimit),
+  });
 }
 
 function splitRelativeSegments(rawPath = '.') {
@@ -298,170 +411,250 @@ function splitRelativeSegments(rawPath = '.') {
 }
 
 /**
- * Walk segments from a verified workspace root, rejecting any symlink or
- * directory identity drift along the way.
+ * Open a pinned descriptor chain from `binding.rootDir` through `segments`,
+ * verifying `boundRootIdentity` (dev/ino) and canonical path on every handle,
+ * keeping all directory descriptors open for the duration of `use(leafFd)`.
  */
-function walkVerifiedDir(pinned, segments) {
-  const rootCheck = verifyPinnedRoot(pinned.rootDir, { dev: pinned.dev, ino: pinned.ino });
-  if (!rootCheck) throw new Error('Workspace root is no longer valid');
-  let cur = pinned.rootDir;
-  for (const seg of segments) {
-    cur = path.join(cur, seg);
-    const st = fs.lstatSync(cur);
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new Error('Target is not a regular directory in workspace');
+async function withPinnedDirectory(binding, segments, use) {
+  if (!supportsPinnedQaWorkspace()) {
+    throw new Error('Pinned workspace access is not supported on this platform');
+  }
+  const rootDir = binding?.rootDir;
+  if (typeof rootDir !== 'string' || !path.isAbsolute(rootDir) || rootDir.includes('\0')) {
+    throw new Error('Invalid workspace root');
+  }
+  const dirFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY;
+  const handles = [];
+  const verify = ({ fd, canonical, stat }) => {
+    const real = fs.realpathSync(fdPath(fd));
+    if (real !== canonical) throw new Error('Workspace directory changed');
+    const current = fs.lstatSync(canonical, { bigint: true });
+    if (!current.isDirectory() || current.dev !== stat.dev || current.ino !== stat.ino) {
+      throw new Error('Workspace directory identity changed');
+    }
+  };
+  const openStep = (anchor, canonical, isRoot) => {
+    const fd = fs.openSync(anchor, dirFlags);
+    try {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!stat.isDirectory()) throw new Error('Target is not a directory');
+      if (isRoot && binding.boundRootIdentity != null) {
+        if (String(stat.dev) !== String(binding.boundRootIdentity.dev)
+          || String(stat.ino) !== String(binding.boundRootIdentity.ino)) {
+          throw new Error('Bound workspace root identity mismatch');
+        }
+      }
+      verify({ fd, canonical, stat });
+      handles.push({ fd, canonical, stat });
+      return fd;
+    } catch (err) {
+      fs.closeSync(fd);
+      throw err;
+    }
+  };
+
+  try {
+    let curCanonical = rootDir;
+    let curFd = openStep(rootDir, curCanonical, true);
+    for (const seg of segments) {
+      handles.forEach(verify);
+      curCanonical = path.join(curCanonical, seg);
+      curFd = openStep(`${fdPath(curFd)}/${seg}`, curCanonical, false);
+    }
+    handles.forEach(verify);
+    return await use(curFd, curCanonical);
+  } finally {
+    for (const h of handles.reverse()) {
+      try { fs.closeSync(h.fd); } catch { /* ignore */ }
     }
   }
-  return cur;
 }
 
-function listWorkspaceDir(pinned, rawRelPath = '.') {
+async function listWorkspaceDirPinned(binding, rawRelPath = '.') {
   const segments = splitRelativeSegments(rawRelPath);
-  const targetDir = walkVerifiedDir(pinned, segments);
-  const dirents = fs.readdirSync(targetDir, { withFileTypes: true });
-  const entries = [];
-  let truncated = false;
-  for (const d of dirents) {
-    if (d.name.startsWith('.') || SKIP_DIRS.has(d.name)) continue;
-    // Never follow symlinks or stat symlink targets
-    if (d.isSymbolicLink()) continue;
-    if (entries.length >= MAX_LIST_ENTRIES) {
-      truncated = true;
-      break;
+  return withPinnedDirectory(binding, segments, async (dirFd) => {
+    const dir = fs.opendirSync(fdPath(dirFd));
+    const entries = [];
+    let scanned = 0;
+    let truncated = false;
+    try {
+      while (scanned < MAX_LIST_SCAN_ENTRIES) {
+        const d = dir.readSync();
+        if (!d) break;
+        scanned++;
+        if (d.name.startsWith('.') || SKIP_DIRS.has(d.name) || d.isSymbolicLink()) continue;
+        if (entries.length >= MAX_LIST_ENTRIES) {
+          truncated = true;
+          break;
+        }
+        const rel = segments.length ? `${segments.join('/')}/${d.name}` : d.name;
+        if (d.isDirectory()) entries.push({ path: `${rel}/`, type: 'dir' });
+        else if (d.isFile()) entries.push({ path: rel, type: 'file' });
+      }
+      if (scanned >= MAX_LIST_SCAN_ENTRIES) truncated = true;
+    } finally {
+      dir.closeSync();
     }
-    const rel = segments.length ? `${segments.join('/')}/${d.name}` : d.name;
-    if (d.isDirectory()) entries.push({ path: `${rel}/`, type: 'dir' });
-    else if (d.isFile()) entries.push({ path: rel, type: 'file' });
-  }
-  entries.sort((a, b) => (a.type === b.type ? a.path.localeCompare(b.path) : (a.type === 'dir' ? -1 : 1)));
-  return JSON.stringify({
-    path: segments.length ? segments.join('/') : '.',
-    entries,
-    ...(truncated ? { truncated: true } : {}),
+    entries.sort((a, b) => (a.type === b.type ? a.path.localeCompare(b.path) : (a.type === 'dir' ? -1 : 1)));
+    return JSON.stringify({
+      path: segments.length ? segments.join('/') : '.',
+      entries,
+      ...(truncated ? { truncated: true } : {}),
+    });
   });
 }
 
-function readWorkspaceFile(pinned, rawRelPath, { offset = 0, limit = MAX_READ_LINES } = {}) {
+async function readWorkspaceFilePinned(binding, rawRelPath, { offset = 0, limit = MAX_READ_LINES } = {}) {
   const segments = splitRelativeSegments(rawRelPath);
   if (segments.length === 0) throw new Error('File path is required');
   const fileName = segments[segments.length - 1];
   if (BINARY_EXTS.has(path.extname(fileName).toLowerCase())) {
     throw new Error('Binary files cannot be read as text');
   }
-  const parentDir = walkVerifiedDir(pinned, segments.slice(0, -1));
-  const targetFile = path.join(parentDir, fileName);
-  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-  const fd = fs.openSync(targetFile, flags);
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile()) {
-      throw new Error('Target is not a regular file');
+  return withPinnedDirectory(binding, segments.slice(0, -1), async (parentFd) => {
+    const flags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0);
+    const fd = fs.openSync(`${fdPath(parentFd)}/${fileName}`, flags);
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) throw new Error('Target is not a regular file');
+      const buf = Buffer.allocUnsafe(Math.min(st.size || MAX_READ_BYTES, MAX_READ_BYTES));
+      let bytesRead = 0;
+      while (bytesRead < buf.length) {
+        const n = fs.readSync(fd, buf, bytesRead, buf.length - bytesRead, bytesRead);
+        if (n <= 0) break;
+        bytesRead += n;
+      }
+      const slice = buf.subarray(0, bytesRead);
+      if (slice.includes(0)) throw new Error('Binary files cannot be read as text');
+      const text = slice.toString('utf8');
+      const allLines = text.split(/\r\n|\n|\r/);
+      const start = Math.max(0, Math.min(offset, allLines.length));
+      const maxLines = Math.min(Math.max(limit, 1), MAX_READ_LINES);
+      const selected = allLines.slice(start, start + maxLines);
+      const numbered = selected.map((line, i) => `${start + i + 1}: ${line}`).join('\n');
+      return JSON.stringify({
+        path: segments.join('/'),
+        startLine: start + 1,
+        endLine: start + selected.length,
+        totalLines: allLines.length,
+        truncated: st.size > MAX_READ_BYTES || start + selected.length < allLines.length,
+        content: numbered,
+      });
+    } finally {
+      fs.closeSync(fd);
     }
-    const buf = Buffer.allocUnsafe(Math.min(st.size || MAX_READ_BYTES, MAX_READ_BYTES));
-    let bytesRead = 0;
-    while (bytesRead < buf.length) {
-      const n = fs.readSync(fd, buf, bytesRead, buf.length - bytesRead, bytesRead);
-      if (n <= 0) break;
-      bytesRead += n;
-    }
-    const slice = buf.subarray(0, bytesRead);
-    if (slice.includes(0)) throw new Error('Binary files cannot be read as text');
-    const text = slice.toString('utf8');
-    const allLines = text.split(/\r\n|\n|\r/);
-    const start = Math.max(0, Math.min(offset, allLines.length));
-    const maxLines = Math.min(Math.max(limit, 1), MAX_READ_LINES);
-    const selected = allLines.slice(start, start + maxLines);
-    const numbered = selected.map((line, i) => `${start + i + 1}: ${line}`).join('\n');
-    return JSON.stringify({
-      path: segments.join('/'),
-      startLine: start + 1,
-      endLine: start + selected.length,
-      totalLines: allLines.length,
-      truncated: st.size > MAX_READ_BYTES || start + selected.length < allLines.length,
-      content: numbered,
-    });
-  } finally {
-    fs.closeSync(fd);
-  }
+  });
 }
 
-async function grepWorkspaceLiteral(pinned, query, { relPath = '.', caseInsensitive = true, signal } = {}) {
+async function grepWorkspaceLiteralPinned(binding, query, { relPath = '.', caseInsensitive = true, signal } = {}) {
   const needleRaw = String(query || '').trim();
   if (!needleRaw || needleRaw.length > 200) throw new Error('Search keyword must be 1-200 characters');
   const needle = caseInsensitive ? needleRaw.toLowerCase() : needleRaw;
   const startSegments = splitRelativeSegments(relPath);
-  const startDir = walkVerifiedDir(pinned, startSegments);
 
   const matches = [];
+  let dirsVisited = 0;
+  let entriesVisited = 0;
   let filesScanned = 0;
   let truncated = false;
-  const queue = [{ dir: startDir, relPrefix: startSegments.join('/'), depth: 0 }];
+  const dirFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY;
+  const fileFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0);
 
-  while (queue.length > 0 && matches.length < MAX_GREP_MATCHES && filesScanned < MAX_GREP_FILES) {
-    signal?.throwIfAborted?.();
-    const { dir, relPrefix, depth } = queue.shift();
-    let dirents;
-    try {
-      dirents = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
+  async function walkPinnedDir(dirFd, relPrefix, depth) {
+    if (dirsVisited >= MAX_GREP_DIRS || entriesVisited >= MAX_GREP_ENTRIES
+      || filesScanned >= MAX_GREP_FILES || matches.length >= MAX_GREP_MATCHES) {
+      truncated = true;
+      return;
     }
-    for (const d of dirents) {
-      if (matches.length >= MAX_GREP_MATCHES || filesScanned >= MAX_GREP_FILES) {
+    dirsVisited++;
+    const dir = fs.opendirSync(fdPath(dirFd));
+    const childDirs = [];
+    try {
+      while (entriesVisited < MAX_GREP_ENTRIES && filesScanned < MAX_GREP_FILES && matches.length < MAX_GREP_MATCHES) {
+        signal?.throwIfAborted?.();
+        const d = dir.readSync();
+        if (!d) break;
+        entriesVisited++;
+        if (entriesVisited % 64 === 0) {
+          await setImmediate();
+          signal?.throwIfAborted?.();
+        }
+        if (d.name.startsWith('.') || SKIP_DIRS.has(d.name) || d.isSymbolicLink()) continue;
+        const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+        if (d.isDirectory()) {
+          if (depth < MAX_GREP_DEPTH && dirsVisited + childDirs.length < MAX_GREP_DIRS) {
+            childDirs.push({ name: d.name, rel });
+          } else {
+            truncated = true;
+          }
+          continue;
+        }
+        if (!d.isFile() || BINARY_EXTS.has(path.extname(d.name).toLowerCase())) continue;
+
+        filesScanned++;
+        let fd;
+        try {
+          fd = fs.openSync(`${fdPath(dirFd)}/${d.name}`, fileFlags);
+          const st = fs.fstatSync(fd);
+          if (!st.isFile() || st.size === 0 || st.size > MAX_GREP_FILE_BYTES) continue;
+          const buf = Buffer.allocUnsafe(st.size);
+          let readTotal = 0;
+          while (readTotal < st.size) {
+            const n = fs.readSync(fd, buf, readTotal, st.size - readTotal, readTotal);
+            if (n <= 0) break;
+            readTotal += n;
+          }
+          const slice = buf.subarray(0, readTotal);
+          if (slice.includes(0)) continue;
+          const lines = slice.toString('utf8').split(/\r\n|\n|\r/);
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const hay = caseInsensitive ? line.toLowerCase() : line;
+            if (hay.includes(needle)) {
+              matches.push({ path: rel, line: i + 1, text: line.slice(0, 240) });
+              if (matches.length >= MAX_GREP_MATCHES) {
+                truncated = true;
+                break;
+              }
+            }
+          }
+        } catch {
+          // Skip unreadable or vanished files
+        } finally {
+          if (fd !== undefined) {
+            try { fs.closeSync(fd); } catch { /* ignore */ }
+          }
+        }
+      }
+      if (entriesVisited >= MAX_GREP_ENTRIES || filesScanned >= MAX_GREP_FILES) truncated = true;
+    } finally {
+      dir.closeSync();
+    }
+
+    for (const child of childDirs) {
+      if (dirsVisited >= MAX_GREP_DIRS || entriesVisited >= MAX_GREP_ENTRIES
+        || filesScanned >= MAX_GREP_FILES || matches.length >= MAX_GREP_MATCHES) {
         truncated = true;
         break;
       }
-      if (d.name.startsWith('.') || SKIP_DIRS.has(d.name) || d.isSymbolicLink()) continue;
-      const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
-      const full = path.join(dir, d.name);
-      if (d.isDirectory()) {
-        if (depth < MAX_GREP_DEPTH) queue.push({ dir: full, relPrefix: rel, depth: depth + 1 });
-        continue;
-      }
-      if (!d.isFile() || BINARY_EXTS.has(path.extname(d.name).toLowerCase())) continue;
-
-      filesScanned++;
-      if (filesScanned % 16 === 0) {
-        await setImmediate();
-        signal?.throwIfAborted?.();
-      }
-
-      let fd;
+      signal?.throwIfAborted?.();
+      let childFd;
       try {
-        const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-        fd = fs.openSync(full, flags);
-        const st = fs.fstatSync(fd);
-        if (!st.isFile() || st.size === 0 || st.size > MAX_GREP_FILE_BYTES) continue;
-        const buf = Buffer.allocUnsafe(st.size);
-        let readTotal = 0;
-        while (readTotal < st.size) {
-          const n = fs.readSync(fd, buf, readTotal, st.size - readTotal, readTotal);
-          if (n <= 0) break;
-          readTotal += n;
-        }
-        const slice = buf.subarray(0, readTotal);
-        if (slice.includes(0)) continue;
-        const lines = slice.toString('utf8').split(/\r\n|\n|\r/);
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i];
-          const hay = caseInsensitive ? line.toLowerCase() : line;
-          if (hay.includes(needle)) {
-            matches.push({ path: rel, line: i + 1, text: line.slice(0, 240) });
-            if (matches.length >= MAX_GREP_MATCHES) {
-              truncated = true;
-              break;
-            }
-          }
-        }
+        childFd = fs.openSync(`${fdPath(dirFd)}/${child.name}`, dirFlags);
+        await walkPinnedDir(childFd, child.rel, depth + 1);
       } catch {
-        // Skip unreadable or vanished files safely
+        // Skip inaccessible/vanished child dirs
       } finally {
-        if (fd !== undefined) {
-          try { fs.closeSync(fd); } catch { /* ignore */ }
+        if (childFd !== undefined) {
+          try { fs.closeSync(childFd); } catch { /* ignore */ }
         }
       }
     }
   }
+
+  await withPinnedDirectory(binding, startSegments, async (startFd) => {
+    await walkPinnedDir(startFd, startSegments.join('/'), 0);
+  });
 
   return JSON.stringify({
     query: needleRaw,
@@ -471,10 +664,6 @@ async function grepWorkspaceLiteral(pinned, query, { relPath = '.', caseInsensit
   });
 }
 
-/**
- * Validate and sanitize a model tool call before emitting progress, executing,
- * or replaying to the provider.
- */
 export function sanitizeQaToolInput(name, rawInput) {
   const input = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {};
   switch (name) {
@@ -522,7 +711,6 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
   let hasLocalTools = false;
 
   if (config?.search?.disableWebResearch !== true) {
-    const { default: webSearchTool } = await import('../tools/web-search.js');
     hasWebTools = true;
     defs.push(
       {
@@ -536,10 +724,12 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
           },
           required: ['query'],
         },
-        execute: async (input, signal) => webSearchTool.execute(
-          { query: input.query, limit: input.limit },
-          { config, signal },
-        ),
+        execute: async (input, signal) => safePublicWebSearch(input.query, {
+          limit: input.limit,
+          config,
+          signal,
+          fetchImpl,
+        }),
       },
       {
         name: 'WebFetch',
@@ -561,11 +751,16 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
     );
   }
 
-  const pinned = workspaceBinding?.rootDir
-    ? verifyPinnedRoot(workspaceBinding.rootDir, workspaceBinding.boundRootIdentity)
-    : null;
+  let bindingValid = false;
+  if (workspaceBinding?.rootDir && supportsPinnedQaWorkspace()) {
+    try {
+      await withPinnedDirectory(workspaceBinding, [], async () => { bindingValid = true; });
+    } catch {
+      bindingValid = false;
+    }
+  }
 
-  if (pinned) {
+  if (bindingValid) {
     hasLocalTools = true;
     defs.push(
       {
@@ -577,7 +772,7 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
             path: { type: 'string', description: 'Relative path inside the creation workspace (default ".")' },
           },
         },
-        execute: async (input) => listWorkspaceDir(pinned, input.path),
+        execute: async (input) => listWorkspaceDirPinned(workspaceBinding, input.path),
       },
       {
         name: 'Grep',
@@ -591,7 +786,7 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
           },
           required: ['pattern'],
         },
-        execute: async (input, signal) => grepWorkspaceLiteral(pinned, input.pattern, {
+        execute: async (input, signal) => grepWorkspaceLiteralPinned(workspaceBinding, input.pattern, {
           relPath: input.path,
           caseInsensitive: input.case_insensitive !== false,
           signal,
@@ -609,7 +804,7 @@ export async function buildDefaultReadingQaTools({ workspaceBinding, config, fet
           },
           required: ['file_path'],
         },
-        execute: async (input) => readWorkspaceFile(pinned, input.file_path, {
+        execute: async (input) => readWorkspaceFilePinned(workspaceBinding, input.file_path, {
           offset: input.offset,
           limit: input.limit,
         }),

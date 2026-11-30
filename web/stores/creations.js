@@ -53,10 +53,13 @@ function bufferEarlyReadingQaEvent(agentId, jobId, eventType, payload) {
     if (earlyReadingQaEvents.size >= MAX_EARLY_QA_JOBS) {
       earlyReadingQaEvents.delete(earlyReadingQaEvents.keys().next().value);
     }
-    entry = { generation: storeGeneration, createdAt: Date.now(), events: [] };
+    entry = { generation: storeGeneration, createdAt: Date.now(), events: [], terminal: null };
     earlyReadingQaEvents.set(key, entry);
   }
-  if (entry.events.length < MAX_EARLY_QA_EVENTS_PER_JOB) {
+  if (eventType === 'reading_qa_complete') {
+    // Always preserve the terminal completion event independently of the progress budget.
+    entry.terminal = { type: eventType, payload };
+  } else if (entry.events.length < MAX_EARLY_QA_EVENTS_PER_JOB) {
     entry.events.push({ type: eventType, payload });
   }
 }
@@ -2735,9 +2738,17 @@ export const useCreationsStore = defineStore('creations', {
           clearAiJobTimer(jobId);
         }
         // Reconcile any events that overtook the start ACK over the relay.
-        if (buffered && buffered.generation === startGen && Array.isArray(buffered.events)) {
-          for (const ev of buffered.events) {
-            this.handleCreationEvent({ agentId: targetId, event: { ...ev.payload, type: ev.type, jobId } });
+        if (buffered && buffered.generation === startGen) {
+          if (Array.isArray(buffered.events)) {
+            for (const ev of buffered.events) {
+              this.handleCreationEvent({ agentId: targetId, event: { ...ev.payload, type: ev.type, jobId } });
+            }
+          }
+          if (buffered.terminal) {
+            this.handleCreationEvent({
+              agentId: targetId,
+              event: { ...buffered.terminal.payload, type: buffered.terminal.type, jobId },
+            });
           }
         }
       }

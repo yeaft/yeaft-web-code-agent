@@ -482,8 +482,9 @@ describe('Creation AI assistant', () => {
         yield { type: 'tool_call', id: 'tc3', name: 'WebSearch', input: { query: '更多细节' } };
         yield { type: 'stop', stopReason: 'tool_use' };
       } else {
-        // Round 2 exhausted: tools MUST be empty to guarantee a fast final response
-        expect(params.tools).toEqual([]);
+        // Round 2 exhausted: signed tool prefix stays intact, final-answer reminder is appended
+        expect(params.tools.length).toBe(2);
+        expect(params.messages.at(-1)).toMatchObject({ role: 'user', content: expect.stringContaining('Tool budget reached') });
         yield { type: 'text_delta', text: '结合联网与本地资料的最终解答。' };
         yield { type: 'stop', stopReason: 'end_turn' };
       }
@@ -591,8 +592,9 @@ describe('Creation AI assistant', () => {
     }
   });
 
-  it('startReadingQa passes job-scoped identity, replays providerState, and rejects abnormal stopReason', async () => {
+  it('startReadingQa passes real requestIdentity, preserves raw args for signed replay while executing sanitized args, and respects contentLineOffset', async () => {
     const receivedParams = [];
+    const execCalls = [];
     let turn = 0;
     const stream = vi.fn().mockImplementation(async function* (params) {
       receivedParams.push(params);
@@ -607,21 +609,40 @@ describe('Creation AI assistant', () => {
       }
     });
     assistant = createCreationAiAssistant({
+      yeaftDir: '/tmp/yeaft-test',
       adapterFactory: async () => ({ adapter: { stream }, model: 'm', fastModel: 'fast' }),
       qaToolsFactory: async () => ({
         hasWebTools: true,
         hasLocalTools: false,
-        defs: [{ name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: async () => '{"results":[]}' }],
+        defs: [{ name: 'WebSearch', description: 'search', parameters: { type: 'object' }, execute: async (input) => { execCalls.push(input); return '{"results":[]}'; } }],
       }),
     });
+    const cropped = 'early repeated target\nlate context before\ntarget\nlate context after';
     const { jobId } = assistant.startReadingQa({
-      scope: 'selection', selectedText: 'hello', question: 'what?',
+      scope: 'selection',
+      selectedText: 'target',
+      fullContent: cropped,
+      contentLineOffset: 100,
+      lineStart: 102, // line 3 in cropped (102 - 100 + 1 = 3)
+      question: 'what?',
     }, { ownerId: 'user-1' });
     const res = await assistant.waitForJob(jobId);
     expect(res).toMatchObject({ status: 'completed', answer: 'Done.' });
-    expect(receivedParams[0].identity).toMatchObject({ ownerId: 'user-1', sessionId: `qa:${jobId}` });
+    expect(receivedParams[0].requestIdentity).toEqual({
+      instanceScope: '/tmp/yeaft-test',
+      ownerScope: 'user-1',
+      sessionId: `qa:${jobId}`,
+      vpId: 'reading-qa',
+      threadId: 'main',
+    });
+    // Cropped context uses relative line 3 ("late context before" / "late context after"), not line 1 ("early repeated")
+    const userPayload = JSON.parse(receivedParams[0].messages[0].content);
+    expect(userPayload.beforeContext).toContain('late context before');
+    expect(userPayload.afterContext).toContain('late context after');
+    // Executed with sanitized input (extra stripped, default limit added), replayed with exact raw input
+    expect(execCalls[0]).toEqual({ query: 'test', limit: 4 });
     const replayedAssistant = receivedParams[1].messages.find(m => m.role === 'assistant');
     expect(replayedAssistant.providerState).toMatchObject({ protocol: 'gemini' });
-    expect(replayedAssistant.toolCalls[0].input).toEqual({ query: 'test', limit: 4 }); // extra stripped
+    expect(replayedAssistant.toolCalls[0].input).toEqual({ query: 'test', extra: 'drop-me' });
   });
 });

@@ -64,15 +64,23 @@ function sliceUtf8Bytes(text, maxBytes, suffix = '…') {
 
 function buildBoundedContentPayload(fullContent, scope, lineStart) {
   const raw = String(fullContent || '');
-  if (!raw) return undefined;
-  if (utf8ByteLength(raw) <= MAX_QA_CONTENT_BYTES) return raw;
+  if (!raw) return { fullContent: undefined, contentLineOffset: undefined };
+  if (utf8ByteLength(raw) <= MAX_QA_CONTENT_BYTES) {
+    return { fullContent: raw, contentLineOffset: 1 };
+  }
   if (scope === 'selection' && Number.isInteger(lineStart) && lineStart > 0) {
     const lines = raw.split(/\r\n|\n|\r/);
     const startIdx = Math.max(0, lineStart - 40);
     const endIdx = Math.min(lines.length, lineStart + 60);
-    return sliceUtf8Bytes(lines.slice(startIdx, endIdx).join('\n'), MAX_QA_CONTENT_BYTES, '\n…');
+    return {
+      fullContent: sliceUtf8Bytes(lines.slice(startIdx, endIdx).join('\n'), MAX_QA_CONTENT_BYTES, '\n…'),
+      contentLineOffset: startIdx + 1,
+    };
   }
-  return sliceUtf8Bytes(raw, MAX_QA_CONTENT_BYTES, '\n…');
+  return {
+    fullContent: sliceUtf8Bytes(raw, MAX_QA_CONTENT_BYTES, '\n…'),
+    contentLineOffset: 1,
+  };
 }
 
 function escapeHtml(text) {
@@ -493,6 +501,7 @@ export default {
 
       try {
         const history = buildHistoryPayload();
+        const boundedDoc = buildBoundedContentPayload(props.fullContent, reqScope, reqLineStart);
         const payload = {
           ...(reqCreationId ? { creationId: reqCreationId } : {}),
           scope: reqScope,
@@ -500,7 +509,8 @@ export default {
           filePath: reqFilePath,
           fileName: reqFileName,
           selectedText: reqSelectedText,
-          fullContent: buildBoundedContentPayload(props.fullContent, reqScope, reqLineStart),
+          fullContent: boundedDoc.fullContent,
+          ...(boundedDoc.contentLineOffset ? { contentLineOffset: boundedDoc.contentLineOffset } : {}),
           lineStart: reqLineStart,
           lineEnd: reqLineEnd,
           locale: typeof getLocale === 'function' ? getLocale() : 'zh-CN',
