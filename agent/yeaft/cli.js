@@ -32,7 +32,7 @@ import { join } from 'path';
 import { loadConfig } from './config.js';
 import { DebugTrace } from './debug-trace.js';
 import { loadSession } from './session.js';
-import { listModels, resolveModel, parseModelRef, resolveContextWindow, resolveMaxOutputTokens } from './models.js';
+import { listModels, normalizeEffort, resolveModel, parseModelRef, resolveContextWindow, resolveMaxOutputTokens } from './models.js';
 import { buildSystemPrompt } from './prompts.js';
 import { searchMessages } from './conversation/search.js';
 import { ConversationStore } from './conversation/persist.js';
@@ -114,7 +114,7 @@ export function parseArgs(argv) {
         break;
       case '--effort':
       case '--model-effort':
-        args.modelEffort = rest[++i] || null;
+        args.modelEffort = rest[++i] ?? '';
         break;
       case '--session-id':
       case '--resume':
@@ -266,6 +266,7 @@ function handleDryRun(args, config) {
   console.log();
   console.log('--- Config ---');
   console.log(`  Model:    ${config.model}`);
+  console.log(`  Effort:   ${config.modelEffort || 'auto'}`);
   console.log(`  Adapter:  ${config.adapter || 'auto'}`);
   console.log(`  Debug:    ${config.debug}`);
   console.log();
@@ -364,15 +365,23 @@ async function runREPL(config, args) {
   const workDir = resolve(args.workDir || process.cwd());
   const persisted = args.sessionId ? loadSessionConfig(config.dir, args.sessionId) : {};
   const effectiveConfig = resolveSessionConfig(config, persisted);
+  if (args.model) {
+    effectiveConfig.model = args.model;
+    effectiveConfig.primaryModel = args.model;
+  }
+  if (args.modelEffort) effectiveConfig.modelEffort = args.modelEffort;
   const session = await loadSession({
     dir: config.dir,
     workDir,
-    model: args.model || effectiveConfig.model,
+    model: effectiveConfig.model,
     language: args.language || effectiveConfig.language,
     debug: args.debug || effectiveConfig.debug,
     skipMCP: args.skipMCP,
     skipSkills: args.skipSkills,
-    configOverrides: effectiveConfig,
+    configOverrides: {
+      ...effectiveConfig,
+      ...(effectiveConfig.modelEffort ? { modelEffort: effectiveConfig.modelEffort } : {}),
+    },
     managedCliReady: args.managedCliReady,
   });
 
@@ -733,7 +742,7 @@ async function runREPL(config, args) {
       let responseText = '';
       if (sessionRunner) {
         const outcome = await sessionRunner.run(input, {
-          modelEffort: args.modelEffort || session.config.modelEffort || null,
+          modelEffort: args.modelEffort || null,
           onEvent: ({ vpId, event, sceneId }) => {
             const speaker = sceneId ? '' : `[${vpId}] `;
             if (event.type === 'text_delta') {
@@ -758,6 +767,7 @@ async function runREPL(config, args) {
       for await (const event of engine.query({
         prompt: input,
         messages: conversationMessages,
+        userEffort: args.modelEffort || null,
       })) {
         switch (event.type) {
           case 'text_delta':
@@ -971,6 +981,7 @@ async function runStreamJson(config, args) {
         workDir,
         model: loaded.config.model,
         modelEffort: loaded.config.modelEffort || null,
+        userEffort: args.modelEffort || null,
         input,
         write,
         taskId,
@@ -1187,6 +1198,7 @@ async function runStreamJson(config, args) {
       workDir,
       model: loaded.config.model,
       modelEffort: loaded.config.modelEffort || null,
+      userEffort: args.modelEffort || null,
       input,
       write,
       getCurrentTodos: () => todoState.value.slice(),
@@ -1252,15 +1264,23 @@ async function runOnce(config, args) {
   const workDir = resolve(args.workDir || process.cwd());
   const persisted = args.sessionId ? loadSessionConfig(config.dir, args.sessionId) : {};
   const effectiveConfig = resolveSessionConfig(config, persisted);
+  if (args.model) {
+    effectiveConfig.model = args.model;
+    effectiveConfig.primaryModel = args.model;
+  }
+  if (args.modelEffort) effectiveConfig.modelEffort = args.modelEffort;
   const session = await loadSession({
     dir: config.dir,
     workDir,
-    model: args.model || effectiveConfig.model,
+    model: effectiveConfig.model,
     language: args.language || effectiveConfig.language,
     debug: args.debug || effectiveConfig.debug,
     skipMCP: args.skipMCP,
     skipSkills: args.skipSkills,
-    configOverrides: effectiveConfig,
+    configOverrides: {
+      ...effectiveConfig,
+      ...(effectiveConfig.modelEffort ? { modelEffort: effectiveConfig.modelEffort } : {}),
+    },
     managedCliReady: args.managedCliReady,
   });
 
@@ -1275,7 +1295,7 @@ async function runOnce(config, args) {
     }
     if (sessionRunner) {
       const outcome = await sessionRunner.run(args.prompt, {
-        modelEffort: args.modelEffort || session.config.modelEffort || null,
+        modelEffort: args.modelEffort || null,
         onEvent: ({ vpId, event, sceneId }) => {
           const speaker = sceneId ? '' : `[${vpId}] `;
           if (event.type === 'text_delta') process.stdout.write(`\n${speaker}${event.text || ''}`);
@@ -1304,6 +1324,7 @@ async function runOnce(config, args) {
     for await (const event of engine.query({
       prompt: args.prompt,
       messages: priorMessages,
+      userEffort: args.modelEffort || null,
     })) {
       switch (event.type) {
         case 'text_delta':
@@ -1403,6 +1424,15 @@ export async function pruneDeletedSessionTurnsOffline(yeaftDir, sessionId) {
 
 async function main() {
   const args = parseArgs(process.argv);
+  if (args.modelEffort !== null) {
+    const normalizedEffort = normalizeEffort(String(args.modelEffort).trim(), true);
+    if (!normalizedEffort) {
+      throw new Error(
+        `Invalid --effort value "${args.modelEffort}". Expected one of: minimal, low, medium, high, xhigh, max, ultra`,
+      );
+    }
+    args.modelEffort = normalizedEffort;
+  }
   if (args.pruneDeletedSessionTurnsOffline !== null) {
     const count = await pruneDeletedSessionTurnsOffline(loadConfig().dir, args.pruneDeletedSessionTurnsOffline);
     console.log(`Pruned stored records for ${count} deleted Session turn(s).`);
@@ -1425,6 +1455,7 @@ async function main() {
   // Load config with CLI overrides (for --trace queries and dry-run, no session needed)
   const config = loadConfig({
     model: args.model,
+    modelEffort: args.modelEffort || undefined,
     language: args.language,
     debug: args.debug || undefined,
   });
@@ -1528,7 +1559,7 @@ async function main() {
   console.log('  --session-id <id>     Persist and resume a Yeaft Session');
   console.log('  --cwd <dir>           Set the working directory');
   console.log('  --model <name>         Override model');
-  console.log('  --effort <level>       Override model effort');
+  console.log('  --effort <level>       Override model effort (minimal|low|medium|high|xhigh|max|ultra)');
   console.log('  --input-format <fmt>   text or stream-json');
   console.log('  --output-format <fmt>  text or stream-json');
   console.log('  --language <code>      Language: en, zh (default: en)');

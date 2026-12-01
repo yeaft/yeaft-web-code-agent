@@ -481,6 +481,7 @@ export async function runStreamTurn({
   workDir = process.cwd(),
   model = null,
   modelEffort = null,
+  userEffort = undefined,
   input = null,
   write,
   getCurrentTodos = null,
@@ -495,6 +496,7 @@ export async function runStreamTurn({
   vpTurnId = null,
   userAlreadyPersisted = false,
 }) {
+  const effectiveUserEffort = userEffort !== undefined ? userEffort : modelEffort;
   const vpId = typeof vpPersona?.vpId === 'string' ? vpPersona.vpId : null;
   const projector = createStreamProjector({
     sessionId, write, workDir, model, modelEffort, defaultVpId: vpId, defaultThreadId: threadId,
@@ -515,7 +517,7 @@ export async function runStreamTurn({
       messages,
       sessionId,
       workDir,
-      userEffort: modelEffort,
+      userEffort: effectiveUserEffort,
       askUser,
       getCurrentTodos,
       setCurrentTodos,
@@ -565,6 +567,7 @@ export async function runStreamSessionTurn({
   workDir = process.cwd(),
   model = null,
   modelEffort = null,
+  userEffort = undefined,
   input = null,
   write,
   routingIntent = null,
@@ -573,6 +576,7 @@ export async function runStreamSessionTurn({
   taskId = null,
   meta = null,
 }) {
+  const effectiveUserEffort = userEffort !== undefined ? userEffort : modelEffort;
   const projector = createStreamProjector({ sessionId, write, workDir, model, modelEffort });
   const askUser = async ({ question, options }, vpId = null, turnId = projector.clientTurnId, threadId = 'main') => {
     const requestId = randomUUID();
@@ -590,7 +594,7 @@ export async function runStreamSessionTurn({
   let outcome = { report: { dispatched: [] }, results: [] };
   try {
     outcome = await runner.run(prompt, {
-      modelEffort,
+      modelEffort: effectiveUserEffort,
       routingIntent,
       internal,
       sceneId,
