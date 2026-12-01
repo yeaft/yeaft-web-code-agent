@@ -205,27 +205,27 @@
 
 .cosmos-hover-id {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
   flex: 1 1 9.5em;
   min-width: min(9.5em, 100%);
   max-width: 100%;
-  overflow: hidden;
   font-size: 0.75rem;
   font-weight: 500;
   color: var(--c-ink);
 }
 
 .cosmos-hover-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   min-width: 0;
+  max-width: calc(100% - 12px);
+  overflow-wrap: anywhere;
 }
 
 .cosmos-hover-planet {
   flex-shrink: 0;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-size: 0.65625rem;
   color: var(--c-faint);
   font-weight: 400;

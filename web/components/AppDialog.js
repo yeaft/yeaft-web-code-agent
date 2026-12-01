@@ -17,29 +17,53 @@ export default {
     const input = Vue.ref(null);
     let previousFocus = null;
     let previousFocusContainer = null;
+    let hasSavedFocus = false;
     let backgroundElements = [];
 
     const canRestoreFocus = element => Boolean(
       element?.isConnected
       && !element.disabled
-      && !element.closest?.('[inert], [hidden]')
+      && !element.matches?.(':disabled')
+      && !element.closest?.('[inert], [hidden], [aria-hidden="true"]')
     );
 
+    const tryFocus = element => {
+      if (!canRestoreFocus(element)) return false;
+      element.focus?.();
+      return document.activeElement === element;
+    };
+
     const restoreFocus = (target, container) => {
-      if (canRestoreFocus(target)) {
-        target.focus?.();
-        if (document.activeElement === target) return;
+      if (tryFocus(target)) return;
+      if (!canRestoreFocus(container)) return;
+      for (const candidate of container.querySelectorAll?.(FOCUSABLE_SELECTOR) || []) {
+        if (tryFocus(candidate)) return;
       }
-      if (!container?.isConnected) return;
-      const fallback = container.querySelector(FOCUSABLE_SELECTOR)
-        || (container.tabIndex >= 0 ? container : null);
-      fallback?.focus?.();
+      if (container.tabIndex >= 0 || container.hasAttribute?.('tabindex')) {
+        tryFocus(container);
+      }
+    };
+
+    const clearSavedFocus = () => {
+      previousFocus = null;
+      previousFocusContainer = null;
+      hasSavedFocus = false;
+    };
+
+    const saveFocusOrigin = () => {
+      if (hasSavedFocus) return;
+      previousFocus = document.activeElement;
+      previousFocusContainer = previousFocus?.closest?.('[role="dialog"], .cosmos-hover-card, .modal, .settings-dialog, .agent-settings-dialog') || null;
+      hasSavedFocus = true;
     };
 
     const setBackgroundInert = inert => {
       if (inert) {
+        const overlay = dialog.value?.closest('.app-dialog-overlay');
+        if (!overlay) return;
+        backgroundElements.forEach(element => { element.inert = false; });
         backgroundElements = Array.from(document.body.children).filter(element => (
-          element !== dialog.value?.closest('.app-dialog-overlay')
+          element !== overlay
           && !element.classList.contains('app-dialog-overlay')
         ));
         backgroundElements.forEach(element => { element.inert = true; });
@@ -51,6 +75,7 @@ export default {
 
     const focusPrimaryControl = () => {
       Vue.nextTick(() => {
+        if (!state.open) return;
         if (state.type === 'prompt') input.value?.focus?.();
         else dialog.value?.querySelector('.app-dialog-confirm')?.focus?.();
       });
@@ -58,17 +83,19 @@ export default {
 
     Vue.watch(() => state.open, (open, wasOpen) => {
       if (open && !wasOpen) {
-        previousFocus = document.activeElement;
-        previousFocusContainer = previousFocus?.closest?.('[role="dialog"], .cosmos-hover-card, .modal, .settings-dialog, .agent-settings-dialog') || null;
-        Vue.nextTick(() => setBackgroundInert(true));
+        saveFocusOrigin();
+        Vue.nextTick(() => {
+          if (state.open) setBackgroundInert(true);
+        });
       } else if (!open && wasOpen) {
         setBackgroundInert(false);
-        const target = previousFocus;
-        const container = previousFocusContainer;
-        previousFocus = null;
-        previousFocusContainer = null;
         Vue.nextTick(() => {
-          if (!state.open) restoreFocus(target, container);
+          // Keep the original opener/container intact if another dialog opened in the chain.
+          if (state.open || !hasSavedFocus) return;
+          const target = previousFocus;
+          const container = previousFocusContainer;
+          clearSavedFocus();
+          restoreFocus(target, container);
         });
       }
     });
@@ -113,6 +140,7 @@ export default {
     Vue.onBeforeUnmount(() => {
       document.removeEventListener('keydown', onDocumentKeydown);
       setBackgroundInert(false);
+      clearSavedFocus();
     });
 
     return { state, dialog, input, cancel, confirm, onKeydown };

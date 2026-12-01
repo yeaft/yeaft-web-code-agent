@@ -6994,4 +6994,119 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       window.Pinia = savedWindowPinia;
     }
   });
+
+  it('restores AppDialog focus across queued/chained dialogs and unmounted openers in focusable containers', async () => {
+    const savedGlobalVue = globalThis.Vue;
+    const savedWindowVue = window.Vue;
+    globalThis.Vue = Vue;
+    window.Vue = Vue;
+    let dialogWrapper = null;
+    const hosts = [];
+    const { alertDialog, confirmDialog, resolveDialog, useDialogState } = await import('../../web/utils/dialog.js');
+    const { default: AppDialog } = await import('../../web/components/AppDialog.js');
+
+    try {
+      dialogWrapper = mount(AppDialog, {
+        attachTo: document.body,
+        global: { mocks: { $t: (k) => k } },
+      });
+
+      const makeHost = (html) => {
+        const container = document.createElement('div');
+        container.innerHTML = html;
+        const root = container.firstElementChild;
+        document.body.appendChild(root);
+        hosts.push(root);
+        return root;
+      };
+
+      // 1. Queued dialogs retain the original opener until the final dialog closes.
+      const popover = makeHost('<section role="dialog"><button id="opener-q" type="button">Upgrade</button><button id="reset-q" type="button">Reset</button></section>');
+      const openerQ = popover.querySelector('#opener-q');
+      openerQ.focus();
+      expect(document.activeElement).toBe(openerQ);
+      const p1 = alertDialog('First notice');
+      const p2 = alertDialog('Second notice');
+      await flushPromises();
+      expect(useDialogState().open).toBe(true);
+      expect(useDialogState().message).toBe('First notice');
+      resolveDialog(true);
+      await p1;
+      await flushPromises();
+      expect(useDialogState().open).toBe(true);
+      expect(useDialogState().message).toBe('Second notice');
+      resolveDialog(true);
+      await p2;
+      await flushPromises();
+      expect(useDialogState().open).toBe(false);
+      expect(document.activeElement).toBe(openerQ);
+
+      // 2. An immediately chained follow-up dialog after confirmDialog preserves the original opener.
+      openerQ.focus();
+      const chained = (async () => {
+        if (await confirmDialog('Confirm batch?')) {
+          await alertDialog('No upgrade requests were sent');
+        }
+      })();
+      await flushPromises();
+      expect(useDialogState().message).toBe('Confirm batch?');
+      resolveDialog(true);
+      await flushPromises();
+      expect(useDialogState().open).toBe(true);
+      expect(useDialogState().message).toBe('No upgrade requests were sent');
+      resolveDialog(true);
+      await chained;
+      await flushPromises();
+      expect(useDialogState().open).toBe(false);
+      expect(document.activeElement).toBe(openerQ);
+
+      // 3. Container fallback skips unfocusable/hidden descendants until focus moves to a viable one.
+      const hiddenFirstDialog = makeHost(
+        '<section role="dialog">'
+        + '<button id="hidden-btn" type="button" hidden>Hidden</button>'
+        + '<button id="opener-rm" type="button">Upgrade</button>'
+        + '<button id="visible-fallback" type="button">Reset</button>'
+        + '</section>'
+      );
+      const openerRm = hiddenFirstDialog.querySelector('#opener-rm');
+      const visibleFallback = hiddenFirstDialog.querySelector('#visible-fallback');
+      openerRm.focus();
+      const p3 = alertDialog('Single notice');
+      await flushPromises();
+      openerRm.remove();
+      resolveDialog(true);
+      await p3;
+      await flushPromises();
+      expect(document.activeElement).toBe(visibleFallback);
+
+      // 4. Empty hover preview with tabindex="-1" receives fallback focus after opener unmounts,
+      //    both for a single dialog and for an immediately chained follow-up dialog.
+      const emptyCard = makeHost('<div class="cosmos-hover-card" role="group" tabindex="-1"><button id="single-up" type="button">Upgrade Agent</button><div class="cosmos-hover-empty">No sessions</div></div>');
+      const singleUp = emptyCard.querySelector('#single-up');
+      singleUp.focus();
+      const chainedEmpty = (async () => {
+        if (await confirmDialog('Upgrade Agent?')) {
+          await alertDialog('Agent completed the upgrade');
+        }
+      })();
+      await flushPromises();
+      singleUp.remove();
+      resolveDialog(true);
+      await flushPromises();
+      expect(useDialogState().message).toBe('Agent completed the upgrade');
+      resolveDialog(true);
+      await chainedEmpty;
+      await flushPromises();
+      expect(document.activeElement).toBe(emptyCard);
+    } finally {
+      while (useDialogState().open) {
+        resolveDialog(false);
+        await flushPromises();
+      }
+      dialogWrapper?.unmount();
+      for (const el of hosts) el.remove();
+      globalThis.Vue = savedGlobalVue;
+      window.Vue = savedWindowVue;
+    }
+  });
 });

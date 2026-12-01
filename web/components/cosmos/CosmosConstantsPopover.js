@@ -311,7 +311,7 @@ export default {
     Vue.watch(showBulkBtn, (visible) => {
       if (!visible && bulkBtnRef.value && document.activeElement === bulkBtnRef.value) {
         Vue.nextTick(() => {
-          if (document.activeElement === document.body) resetBtnRef.value?.focus?.();
+          if (document.activeElement === document.body && !document.querySelector('.app-dialog-overlay')) resetBtnRef.value?.focus?.();
         });
       }
     }, { flush: 'pre' });

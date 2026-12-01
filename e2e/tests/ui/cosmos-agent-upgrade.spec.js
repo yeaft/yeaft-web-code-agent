@@ -209,6 +209,26 @@ test('The keyboard can open a planet preview, upgrade, and return focus', async 
   await expect(result(page)).toContainText('already at the latest version');
   await page.keyboard.press('Escape');
   await expect(single).toBeFocused();
+
+  // Successful single-Agent upgrade + reconnect removes the button; an empty preview
+  // (no session rows) must fall back to the focusable hover card rather than body.
+  await page.keyboard.press('Enter');
+  await expect(confirmUpgrade(page)).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => wire.requests.length).toBe(2);
+  await expect(single).toBeDisabled();
+  await expect(single).toBeFocused();
+  wire.ack(wire.requests[1], { version: '2.0.0' });
+  wire.list([agent('alpha', 'Alpha', { online: false }), agent('beta', 'Beta')]);
+  await page.waitForFunction(() => !window.Pinia.useChatStore().agents[0]?.online);
+  wire.list([agent('alpha', 'Alpha', { version: '2.0.0', upgradeAvailable: null, upToDate: true }), agent('beta', 'Beta')]);
+  await expect(result(page)).toContainText('Alpha completed the upgrade and reconnected');
+  await page.keyboard.press('Escape');
+  await expect(single).toHaveCount(0);
+  await expect(card).toBeFocused();
+  await page.waitForTimeout(400);
+  await expect(card).toBeVisible();
+  await expect(card).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(card).toHaveCount(0);
   await expect(tag).toBeFocused();
@@ -218,7 +238,7 @@ test('The keyboard can open a planet preview, upgrade, and return focus', async 
   await expect(card).toHaveCount(0);
   await page.setViewportSize({ width: 1280, height: 720 });
   await expect(card).toHaveCount(0);
-  expect(wire.requests).toHaveLength(1);
+  expect(wire.requests).toHaveLength(2);
 });
 
 test.describe('compact touch layout', () => {
@@ -320,12 +340,13 @@ test.describe('compact touch layout', () => {
 test('Headers reflow cleanly at 200% text-only zoom without overlap or title truncation', async ({ page, serverUrl }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await openCosmos(page, serverUrl, [agent('alpha', 'Alpha'), agent('beta', 'Beta')]);
+  const longHost = 'prod-west-us-worker-node-042.internal';
+  await openCosmos(page, serverUrl, [agent('alpha', longHost), agent('beta', 'Beta')]);
   const constantsBtn = page.getByRole('button', { name: 'Cosmic Constants' });
   await constantsBtn.click();
   const controls = page.locator('.cosmos-constants-popover');
-  // Bind Alpha to Neptune (longest English planet name) to stress-test the hover card header.
-  await controls.locator('.cosmos-binding-row', { hasText: 'Alpha' }).locator('select').selectOption('neptune');
+  // Bind long unbroken hostname to Neptune (longest English planet name) to stress-test the hover card header.
+  await controls.locator('.cosmos-binding-row', { hasText: longHost }).locator('select').selectOption('neptune');
 
   // Apply 200% text-only zoom (root font-size 200%, container px widths unchanged).
   await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
@@ -358,20 +379,28 @@ test('Headers reflow cleanly at 200% text-only zoom without overlap or title tru
   await controls.screenshot({ path: testInfo.outputPath('cosmos-constants-zoom-200.png') });
   await page.keyboard.press('Escape');
 
-  await planetTag(page, 'Alpha').hover();
+  await planetTag(page, longHost).hover();
   const card = preview(page);
   await expect(card).toContainText('Neptune');
+  await expect(card.locator('.cosmos-hover-name')).toHaveText(longHost);
   const hoverZoom = await card.evaluate((el) => {
     const id = el.querySelector('.cosmos-hover-id');
+    const pip = el.querySelector('.cosmos-hover-id .cosmos-status-pip');
+    const name = el.querySelector('.cosmos-hover-name');
     const planet = el.querySelector('.cosmos-hover-planet');
     const btn = el.querySelector('.cosmos-upgrade-inline-btn');
     const rCard = el.getBoundingClientRect();
     const rId = id.getBoundingClientRect();
+    const rPip = pip.getBoundingClientRect();
+    const rName = name.getBoundingClientRect();
     const rPlanet = planet.getBoundingClientRect();
     const rBtn = btn.getBoundingClientRect();
     const overlaps = (a, b) => a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
     return {
       noHorizontalOverflow: el.scrollWidth <= el.clientWidth + 1,
+      nameNotClipped: name.scrollWidth <= name.clientWidth + 1 && getComputedStyle(name).textOverflow !== 'ellipsis',
+      nameInsideCard: rName.right <= rCard.right + 1,
+      nameInlineWithPip: rName.top <= rPip.bottom + 1,
       btnWrappedBelowId: rBtn.top >= rId.bottom - 1,
       planetInsideCard: rPlanet.right <= rCard.right + 1,
       idBtnNoOverlap: !overlaps(rId, rBtn),
@@ -380,6 +409,9 @@ test('Headers reflow cleanly at 200% text-only zoom without overlap or title tru
   });
   expect(hoverZoom).toEqual({
     noHorizontalOverflow: true,
+    nameNotClipped: true,
+    nameInsideCard: true,
+    nameInlineWithPip: true,
     btnWrappedBelowId: true,
     planetInsideCard: true,
     idBtnNoOverlap: true,
@@ -444,6 +476,21 @@ test('Keyboard batch upgrade retains focus for both single-Agent and multi-Agent
   await page.keyboard.press('Escape');
   await expect(bulk).toBeEnabled();
   await expect(bulk).toBeFocused();
+
+  // 3. Stale-snapshot confirm immediately chains a result dialog; dismissing it must return focus to Bulk Upgrade.
+  await page.keyboard.press('Enter');
+  await expect(confirmUpgrade(page)).toBeFocused();
+  wire.list([
+    { ...nextAlpha, upgradeAvailable: '3.1.0' },
+    { ...nextBeta, upgradeAvailable: '3.1.0' },
+  ]);
+  await page.waitForFunction(() => window.Pinia.useChatStore().agents[0]?.upgradeAvailable === '3.1.0');
+  await page.keyboard.press('Enter');
+  await expect(result(page)).toContainText('No upgrade requests were sent');
+  await page.keyboard.press('Escape');
+  await expect(bulk).toBeEnabled();
+  await expect(bulk).toBeFocused();
+  expect(wire.requests).toHaveLength(3);
 });
 
 test('Bulk includes unbound Agents, revalidates the confirmed snapshot, and summarizes mixed outcomes', async ({ page, serverUrl }) => {
