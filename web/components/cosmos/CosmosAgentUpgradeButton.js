@@ -11,13 +11,19 @@ export default {
     return { statusId: `cosmos-upgrade-status-${Vue.useId()}` };
   },
   template: `
-    <div v-if="reason !== 'current' && reason !== 'versionUnknown'" class="cosmos-upgrade-row">
+    <template v-if="reason !== 'current' && reason !== 'versionUnknown'">
       <!-- Keep the dialog opener focusable when confirmation changes eligibility. -->
-      <button type="button" class="cosmos-upgrade-button" :aria-disabled="Boolean(reason)" :aria-describedby="reason ? statusId : null" @click="!reason && $emit('upgrade')">
+      <button
+        type="button"
+        class="cosmos-upgrade-button cosmos-upgrade-inline-btn"
+        :aria-disabled="Boolean(reason)"
+        :aria-describedby="reason ? statusId : null"
+        @click="!reason && $emit('upgrade')"
+      >
         <CosmosUpgradeIcon />
         <span>{{ $t('cosmos.upgrade.single') }}</span>
       </button>
-      <span v-if="reason" :id="statusId" class="cosmos-upgrade-status" role="status">{{ $t('cosmos.upgrade.' + reason) }}</span>
-    </div>
+      <span v-if="reason" :id="statusId" class="cosmos-upgrade-status cosmos-hover-upgrade-status" role="status">{{ $t('cosmos.upgrade.' + reason) }}</span>
+    </template>
   `,
 };

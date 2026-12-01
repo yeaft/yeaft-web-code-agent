@@ -61,21 +61,37 @@ const confirmUpgrade = (page) => page.locator('.app-dialog').getByRole('button',
 const result = (page) => page.getByRole('dialog', { name: 'Agent upgrade result' });
 const dismissResult = (page) => result(page).locator('.app-dialog-confirm').click();
 
-test('Hovering a planet upgrades only its Agent and follows actual operation outcomes', async ({ page, serverUrl }) => {
+test('Hovering a planet upgrades only its Agent and follows actual operation outcomes', async ({ page, serverUrl }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  const alpha = agent('alpha', 'Alpha');
+  const alpha = agent('alpha', 'Alpha', { workDir: '/home/user/.yeaft/instances/server-2' });
   const beta = agent('beta', 'Beta');
   const wire = await openCosmos(page, serverUrl, [alpha, beta]);
   const tag = planetTag(page, 'Alpha');
   const planetTheme = await tag.locator('..').getAttribute('data-planet-id');
   const card = preview(page);
-  const single = singleUpgrade(card);
+  const head = card.locator('.cosmos-hover-head');
+  const single = singleUpgrade(head);
   await expect(single).toHaveCount(0);
   await tag.hover();
   await expect(card).toHaveAttribute('data-planet-theme', planetTheme);
   await expect(card).toContainText('Alpha');
+  await expect(card.locator('.cosmos-hover-path')).toHaveCount(0);
+  await expect(card).not.toContainText('instances/server-2');
   await expect(single).toBeInViewport({ ratio: 1 });
+  const headerGeometry = await head.evaluate((el) => {
+    const idRect = el.querySelector('.cosmos-hover-id').getBoundingClientRect();
+    const btn = el.querySelector('.cosmos-upgrade-button');
+    const btnRect = btn.getBoundingClientRect();
+    const cs = getComputedStyle(btn);
+    return {
+      sameRow: Math.abs(idRect.top - btnRect.top) < 8 && btnRect.left >= idRect.right - 1,
+      borders: [cs.borderTopWidth, cs.borderRightWidth, cs.borderBottomWidth, cs.borderLeftWidth],
+    };
+  });
+  expect(headerGeometry.sameRow).toBe(true);
+  expect(headerGeometry.borders).toEqual(['0px', '0px', '0px', '0px']);
+  await card.screenshot({ path: testInfo.outputPath('cosmos-hover-card-upgrade.png') });
 
   await single.click();
   await expect(page.locator('.app-dialog')).toContainText('Upgrade Agent "Alpha"');
@@ -220,8 +236,8 @@ test.describe('compact touch layout', () => {
     await drawer.getByRole('button', { name: 'Close panel', exact: true }).tap();
     await page.getByRole('button', { name: 'Cosmic Constants' }).tap();
     const constants = page.getByRole('dialog', { name: 'Cosmic Constants' });
-    await expect(constants.getByRole('button', { name: /Upgrade Agents/ })).toBeInViewport({ ratio: 1 });
-    await constants.getByRole('button', { name: /Agents & Operations/ }).tap();
+    await expect(constants.locator('.cosmos-const-head').getByRole('button', { name: /Upgrade Agents/ })).toBeInViewport({ ratio: 1 });
+    await constants.getByRole('button', { name: 'Agent settings', exact: true }).tap();
     const operations = page.getByRole('dialog', { name: 'Agent settings' });
     await operations.getByRole('button', { name: 'Upgrade', exact: true }).tap();
     await expect(page.locator('.app-dialog')).toContainText('Upgrade Agent "Alpha"');
@@ -338,8 +354,39 @@ test('Screenshot fleet has no upgrade controls when current; unknown is not a ne
   // Publishing a newer package updates the same connected browser.
   const newer = fleet.map(a => ({ ...a, upgradeAvailable: '1.0.837', upToDate: false }));
   wire.list(newer);
+  await expect(controls.locator('.cosmos-const-head').getByRole('button', { name: /Upgrade Agents/ })).toBeVisible();
   await expect(bulk.locator('.cosmos-upgrade-count')).toHaveText('2');
+  const constantsLayout = await controls.evaluate((el) => {
+    const bulkBtn = el.querySelector('.cosmos-const-head .cosmos-upgrade-icon-btn');
+    const resetBtn = el.querySelector('.cosmos-const-reset-btn');
+    const cfgItems = Array.from(el.querySelectorAll('.cosmos-cfg-item'));
+    const sliders = el.querySelectorAll('.cosmos-const-slider');
+    const lastSliderRect = sliders[sliders.length - 1].getBoundingClientRect();
+    const firstCfgRect = cfgItems[0].getBoundingClientRect();
+    const borderWidths = (node) => {
+      const cs = getComputedStyle(node);
+      return [cs.borderTopWidth, cs.borderRightWidth, cs.borderBottomWidth, cs.borderLeftWidth];
+    };
+    return {
+      noHorizontalOverflow: el.scrollWidth <= el.clientWidth + 1,
+      bulkBorders: borderWidths(bulkBtn),
+      resetBorders: borderWidths(resetBtn),
+      cfgCount: cfgItems.length,
+      cfgLabels: cfgItems.map((item) => item.textContent.replace('›', '').trim()),
+      cfgBorders: cfgItems.map(borderWidths),
+      cfgBelowSliders: firstCfgRect.top >= lastSliderRect.bottom,
+    };
+  });
+  expect(constantsLayout.noHorizontalOverflow).toBe(true);
+  expect(constantsLayout.bulkBorders).toEqual(['0px', '0px', '0px', '0px']);
+  expect(constantsLayout.resetBorders).toEqual(['0px', '0px', '0px', '0px']);
+  expect(constantsLayout.cfgCount).toBe(2);
+  expect(constantsLayout.cfgLabels).toEqual(['Settings', 'Agent settings']);
+  expect(constantsLayout.cfgBorders).toEqual([['0px', '0px', '0px', '0px'], ['0px', '0px', '0px', '0px']]);
+  expect(constantsLayout.cfgBelowSliders).toBe(true);
   await controls.screenshot({ path: testInfo.outputPath('cosmos-constants-upgrade.png') });
+  await controls.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await controls.screenshot({ path: testInfo.outputPath('cosmos-constants-bottom.png') });
   await bulk.click();
   await expect(page.locator('.app-dialog')).toContainText('C1 — This Agent does not support idle-guarded upgrades');
   await page.locator('.app-dialog').screenshot({ path: testInfo.outputPath('cosmos-upgrade-confirm.png') });

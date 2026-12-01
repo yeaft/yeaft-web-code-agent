@@ -129,7 +129,8 @@ test('System settings, Agent operations and teleported Session settings retain t
   await global.getByRole('button', { name: 'Close settings' }).click();
   await expect(constants).toBeFocused();
   await constants.click();
-  await page.locator('.cosmos-cfg-item').filter({ hasText: 'Agents & Operations' }).click();
+  await expect(page.locator('.cosmos-cfg-item')).toHaveCount(2);
+  await page.locator('.cosmos-cfg-agent-settings').click();
   const operation = settingsFor(page);
   await expect(operation).toBeVisible();
   const upgrade = operation.getByRole('button', { name: 'Upgrade', exact: true });

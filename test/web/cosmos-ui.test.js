@@ -6020,16 +6020,18 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     const focusedAt18 = computeEventFrame(eventSim, 1280, 720, 0, null, 1, null, null, 1.0, 1.8);
     expect(focusedAt18.eventRadiusPx).toBeCloseTo(focusedAt1.eventRadiusPx, 4);
 
-    // 4. CosmosConstantsPopover renders accessible new sliders + reset button and emits events
+    // 4. CosmosConstantsPopover renders accessible sliders, header bulk upgrade icon, reset button & deduplicated bottom settings
+    const { default: CosmosAgentUpgradeButton } = await import('../../web/components/cosmos/CosmosAgentUpgradeButton.js');
     const wrapper = mount(CosmosConstantsPopover, {
       props: {
         constants: { ...DEFAULT_COSMOS_CONSTANTS },
         agents: [],
         agentToPlanet: {},
         rendererMode: 'webgl2',
+        upgradeCount: 2,
       },
       global: {
-        mocks: { $t: (k) => k },
+        mocks: { $t: (k, params) => (params?.count != null ? `${k}:${params.count}` : k) },
       },
     });
     expect(wrapper.text()).toContain('cosmos.constants.spinSpeed');
@@ -6039,9 +6041,47 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     expect(spinInput.exists()).toBe(true);
     await spinInput.setValue('1.25');
     expect(wrapper.emitted('update-constant')?.[0]?.[0]).toEqual({ key: 'spinSpeed', value: 1.25 });
+    const bulkBtn = wrapper.find('.cosmos-const-head .cosmos-upgrade-icon-btn');
+    expect(bulkBtn.exists()).toBe(true);
+    expect(bulkBtn.attributes('aria-label')).toBe('cosmos.upgrade.bulkTitle:2');
+    expect(bulkBtn.find('.cosmos-upgrade-count').text()).toBe('2');
+    await bulkBtn.trigger('click');
+    expect(wrapper.emitted('upgrade-agents')).toHaveLength(1);
+    await wrapper.setProps({ upgradeProgress: 'batchPending' });
+    expect(wrapper.find('.cosmos-upgrade-icon-btn').attributes('disabled')).toBeDefined();
+    expect(wrapper.find('.cosmos-upgrade-notice').text()).toBe('cosmos.upgrade.batchPending');
+    await wrapper.setProps({ upgradeCount: 0, upgradeProgress: '', upgradeUnavailable: 'serverUnsupported' });
+    expect(wrapper.find('.cosmos-upgrade-icon-btn').exists()).toBe(false);
+    expect(wrapper.find('.cosmos-upgrade-notice').text()).toBe('cosmos.upgrade.serverUnsupported');
+    const cfgButtons = wrapper.findAll('.cosmos-cfg-item');
+    expect(cfgButtons).toHaveLength(2);
+    expect(cfgButtons[0].text()).toContain('chat.sidebar.settings');
+    expect(cfgButtons[1].text()).toContain('agentSettings.title');
+    await cfgButtons[0].trigger('click');
+    expect(wrapper.emitted('open-settings')?.[0]?.[0]).toEqual({});
+    await cfgButtons[1].trigger('click');
+    expect(wrapper.emitted('open-agent-settings')?.[0]?.[0]).toEqual({ category: 'operations' });
     await wrapper.find('.cosmos-const-reset-btn').trigger('click');
     expect(wrapper.emitted('reset-constants')).toHaveLength(1);
     wrapper.unmount();
+
+    // 5. CosmosAgentUpgradeButton renders inline header button without wrapper row and preserves disabled status semantics
+    const upgradeWrapper = mount(CosmosAgentUpgradeButton, {
+      props: { reason: '' },
+      global: { mocks: { $t: (k) => k } },
+    });
+    expect(upgradeWrapper.find('.cosmos-upgrade-row').exists()).toBe(false);
+    expect(upgradeWrapper.find('.cosmos-upgrade-inline-btn').exists()).toBe(true);
+    await upgradeWrapper.find('.cosmos-upgrade-inline-btn').trigger('click');
+    expect(upgradeWrapper.emitted('upgrade')).toHaveLength(1);
+    await upgradeWrapper.setProps({ reason: 'active' });
+    expect(upgradeWrapper.find('.cosmos-upgrade-inline-btn').attributes('aria-disabled')).toBe('true');
+    expect(upgradeWrapper.find('.cosmos-hover-upgrade-status').text()).toBe('cosmos.upgrade.active');
+    await upgradeWrapper.find('.cosmos-upgrade-inline-btn').trigger('click');
+    expect(upgradeWrapper.emitted('upgrade')).toHaveLength(1);
+    await upgradeWrapper.setProps({ reason: 'current' });
+    expect(upgradeWrapper.find('button').exists()).toBe(false);
+    upgradeWrapper.unmount();
   });
 
   it('docks corner notifications/constants beside Cosmic Web drawer without collision and supports seamless zoom-to-Milky-Way transitions', async () => {

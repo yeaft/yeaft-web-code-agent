@@ -388,16 +388,14 @@ export default {
         <div class="cosmos-hover-head">
           <span class="cosmos-hover-id">
             <span class="cosmos-status-pip" :class="hoverCardAgent.status"></span>
-            <span>{{ hoverCardAgent.name }}</span>
+            <span class="cosmos-hover-name">{{ hoverCardAgent.name }}</span>
             <span class="cosmos-hover-planet">· {{ $t('cosmos.planets.' + hoverPlanetId + '.name') }}</span>
           </span>
-          <span class="cosmos-hover-path" v-if="hoverCardAgent.folder">{{ hoverCardAgent.folder }}</span>
+          <CosmosAgentUpgradeButton
+            :reason="upgradeReasons[hoverCardAgent.id]"
+            @upgrade="upgradeOne(hoverCardAgent.id, hoverPlanetId)"
+          />
         </div>
-
-        <CosmosAgentUpgradeButton
-          :reason="upgradeReasons[hoverCardAgent.id]"
-          @upgrade="upgradeOne(hoverCardAgent.id, hoverPlanetId)"
-        />
 
         <div class="cosmos-hover-list">
           <button

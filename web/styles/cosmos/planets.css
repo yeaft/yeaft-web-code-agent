@@ -193,9 +193,11 @@
 
 .cosmos-hover-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
+  min-height: 24px;
   padding-bottom: 7px;
   border-bottom: 1px solid rgba(186, 214, 255, 0.09);
   margin-bottom: 7px;
@@ -205,26 +207,26 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: 1 1 0;
   min-width: 0;
   font-size: 12px;
   font-weight: 500;
   color: var(--c-ink);
 }
 
-.cosmos-hover-planet {
-  font-size: 10.5px;
-  color: var(--c-faint);
-  font-weight: 400;
-}
-
-.cosmos-hover-path {
-  font-family: var(--font-mono, monospace);
-  font-size: 10px;
-  color: var(--c-faint);
+.cosmos-hover-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 112px;
+  min-width: 0;
+}
+
+.cosmos-hover-planet {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--c-faint);
+  font-weight: 400;
 }
 
 .cosmos-hover-list {
