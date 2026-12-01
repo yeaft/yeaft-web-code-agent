@@ -145,8 +145,11 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  # Temporarily disabled: npmjs publishing is failing (404 / permission) while
+  # pkg.yeaft.com remains the active Agent npm registry. Remove `if: false` to re-enable.
   publish-agent-npmjs:
     name: Publish Agent (npmjs)
+    if: false
     needs: [validate-tag, pack-agent]
     permissions:
       contents: read
