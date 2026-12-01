@@ -234,6 +234,97 @@ function flattenDocTree(nodes, expandedSet, depth = 0, out = []) {
   return out;
 }
 
+/**
+ * Build a nested tree of everything under `<rootDir>/sources/`, preserving both
+ * uploaded files (any extension) and imported subdirectories (including empty folders).
+ * @param {Array<{path:string, name:string, relPath:string, sourceRelPath:string, size?:number, ext?:string}>} sourceFiles
+ * @param {Array<{path:string, name:string, relPath:string, sourceRelPath:string}>} sourceDirs
+ * @param {string} rootDir
+ * @returns {Array<object>}
+ */
+export function buildSourceTree(sourceFiles, sourceDirs, rootDir) {
+  const rootChildren = [];
+  const folderMap = new Map();
+
+  const ensureFolder = (sourceRelDir) => {
+    if (!sourceRelDir) return rootChildren;
+    if (folderMap.has(sourceRelDir)) return folderMap.get(sourceRelDir).children;
+    const parts = sourceRelDir.split('/').filter(Boolean);
+    let currentChildren = rootChildren;
+    let accum = '';
+    for (const part of parts) {
+      accum = accum ? `${accum}/${part}` : part;
+      let node = folderMap.get(accum);
+      if (!node) {
+        const relPath = `sources/${accum}`;
+        node = {
+          type: 'folder',
+          name: part,
+          relPath,
+          sourceRelPath: accum,
+          path: joinPath(rootDir, relPath),
+          children: [],
+          fileCount: 0,
+          totalSize: 0,
+        };
+        folderMap.set(accum, node);
+        currentChildren.push(node);
+      }
+      currentChildren = node.children;
+    }
+    return currentChildren;
+  };
+
+  for (const dir of sourceDirs || []) {
+    if (dir?.sourceRelPath) ensureFolder(dir.sourceRelPath);
+  }
+
+  for (const file of sourceFiles || []) {
+    const srcRel = file.sourceRelPath || (file.relPath?.startsWith('sources/') ? file.relPath.slice('sources/'.length) : file.name);
+    const slashIdx = srcRel.lastIndexOf('/');
+    const parentDir = slashIdx > 0 ? srcRel.slice(0, slashIdx) : '';
+    const container = ensureFolder(parentDir);
+    container.push({
+      type: 'file',
+      name: file.name,
+      relPath: file.relPath || `sources/${srcRel}`,
+      sourceRelPath: srcRel,
+      path: file.path,
+      size: Number(file.size) || 0,
+      ext: file.ext || getExt(file.name),
+    });
+  }
+
+  const finalizeNodes = (nodes) => {
+    let totalFiles = 0;
+    let totalSize = 0;
+    nodes.sort((a, b) => {
+      if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const n of nodes) {
+      if (n.type === 'folder') {
+        const stats = finalizeNodes(n.children);
+        n.fileCount = stats.fileCount;
+        n.totalSize = stats.totalSize;
+        totalFiles += stats.fileCount;
+        totalSize += stats.totalSize;
+      } else {
+        totalFiles += 1;
+        totalSize += Number(n.size) || 0;
+      }
+    }
+    return { fileCount: totalFiles, totalSize };
+  };
+  finalizeNodes(rootChildren);
+  return rootChildren;
+}
+
+function sourceExtLabel(ext) {
+  const clean = String(ext || '').replace(/^\./, '').toUpperCase();
+  return clean ? clean.slice(0, 4) : 'FILE';
+}
+
 function kindSwatchClass(kind) {
   if (kind === 'deck') return 'is-deck';
   if (kind === 'gallery') return 'is-gallery';
@@ -412,6 +503,17 @@ export default {
               <span>{{ tr('creation.workbench.videos', 'Videos') }}</span>
               <span v-if="videoFiles.length > 0" class="creation-wb-tab-count">{{ videoFiles.length }}</span>
             </button>
+            <button
+              type="button"
+              role="tab"
+              class="creation-wb-tab"
+              :class="{ active: activeModality === 'sources' }"
+              :aria-selected="activeModality === 'sources'"
+              @click="activeModality = 'sources'"
+            >
+              <span>{{ tr('creation.workbench.sources', 'Sources') }}</span>
+              <span v-if="sourceFiles.length > 0" class="creation-wb-tab-count">{{ sourceFiles.length }}</span>
+            </button>
           </div>
 
           <div class="creation-wb-header-actions">
@@ -437,6 +539,9 @@ export default {
                 </button>
                 <button type="button" class="ctx-menu-item" role="menuitem" @click="triggerMediaUpload('auto')">
                   {{ tr('creation.workbench.uploadMedia', 'Upload Media') }}
+                </button>
+                <button type="button" class="ctx-menu-item" role="menuitem" :disabled="uploading" @click="triggerMediaUpload('sources')">
+                  {{ tr('creation.workbench.uploadSources', 'Upload files to sources/') }}
                 </button>
                 <button
                   type="button"
@@ -855,6 +960,150 @@ export default {
             </div>
           </div>
         </div>
+
+        <!-- ==================== SOURCES PANE ==================== -->
+        <div v-show="activeModality === 'sources'" class="creation-wb-media-pane" role="tabpanel">
+          <div class="creation-wb-media-grid-wrap">
+            <div class="creation-wb-media-toolbar">
+              <span class="creation-wb-media-summary">
+                {{ tr('creation.workbench.sourcesSummary', 'sources/ · {count} files', { count: sourceFiles.length }) }}
+              </span>
+              <div class="creation-wb-sources-actions">
+                <button
+                  type="button"
+                  class="btn-secondary creation-wb-upload-btn"
+                  :disabled="uploading"
+                  @click="triggerMediaUpload('sources')"
+                >
+                  {{ uploading ? tr('creation.workbench.uploading', 'Uploading…') : tr('creation.workbench.uploadSourceFiles', 'Upload files') }}
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary creation-wb-upload-btn"
+                  :disabled="importingFolder || !canImportSourceFolder"
+                  @click="openSourceFolderPicker"
+                >
+                  {{ importingFolder
+                    ? tr('creation.workbench.importingFolder', 'Importing folder…')
+                    : tr('creation.workbench.importSourceFolder', 'Import local folder to sources/') }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="flattenedSourceTree.length === 0" class="creation-wb-canvas-empty">
+              <p>{{ tr('creation.workbench.noSources', 'No reference files in sources/ yet. Upload files or import a local folder for AI to reference.') }}</p>
+              <div class="creation-wb-empty-actions">
+                <button
+                  type="button"
+                  class="btn-secondary"
+                  :disabled="uploading"
+                  @click="triggerMediaUpload('sources')"
+                >
+                  {{ tr('creation.workbench.uploadSourceFiles', 'Upload files') }}
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary"
+                  :disabled="importingFolder || !canImportSourceFolder"
+                  @click="openSourceFolderPicker"
+                >
+                  {{ tr('creation.workbench.importSourceFolder', 'Import local folder to sources/') }}
+                </button>
+              </div>
+            </div>
+
+            <div v-else class="creation-wb-sources-list">
+              <div
+                v-for="node in flattenedSourceTree"
+                :key="node.type + ':' + node.relPath"
+                class="creation-wb-source-row"
+                :class="{ 'is-folder': node.type === 'folder', 'is-confirming': pendingDeleteSourcePath === node.path }"
+                :style="{ paddingLeft: (10 + node.depth * 18) + 'px' }"
+              >
+                <button
+                  type="button"
+                  class="creation-wb-source-main"
+                  :title="node.relPath"
+                  @click="onSourceRowClick(node)"
+                >
+                  <span v-if="node.type === 'folder'" class="creation-wb-source-caret" aria-hidden="true">
+                    <svg v-if="expandedSourceFolders.has(node.relPath)" viewBox="0 0 16 16" width="11" height="11"><path fill="currentColor" d="M3.5 5.5L8 10l4.5-4.5z" /></svg>
+                    <svg v-else viewBox="0 0 16 16" width="11" height="11"><path fill="currentColor" d="M5.5 3.5L10 8l-4.5 4.5z" /></svg>
+                  </span>
+                  <span v-else class="creation-wb-source-caret" aria-hidden="true"></span>
+
+                  <span v-if="node.type === 'folder'" class="creation-wb-source-icon is-folder" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="14" height="14">
+                      <path fill="currentColor" d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
+                    </svg>
+                  </span>
+                  <span v-else class="creation-wb-source-icon" aria-hidden="true">{{ sourceExtLabel(node.ext) }}</span>
+
+                  <span class="creation-wb-source-info">
+                    <span class="creation-wb-source-name">{{ node.name }}</span>
+                    <span class="creation-wb-source-meta">
+                      <template v-if="node.type === 'folder'">
+                        {{ tr('creation.workbench.sourceFolderFiles', '{count} files', { count: node.fileCount }) }}<template v-if="node.totalSize"> · {{ formatSize(node.totalSize) }}</template>
+                      </template>
+                      <template v-else>
+                        {{ node.sourceRelPath }}<template v-if="node.size"> · {{ formatSize(node.size) }}</template>
+                      </template>
+                    </span>
+                  </span>
+                </button>
+
+                <div class="creation-wb-source-row-actions">
+                  <template v-if="pendingDeleteSourcePath === node.path">
+                    <button
+                      type="button"
+                      class="creation-wb-source-confirm-btn"
+                      :disabled="deletingSourcePath === node.path"
+                      @click.stop="confirmDeleteSource(node)"
+                    >
+                      {{ deletingSourcePath === node.path
+                        ? tr('creation.workbench.deleting', 'Deleting…')
+                        : tr('creation.workbench.confirmDelete', 'Confirm delete') }}
+                    </button>
+                    <button
+                      type="button"
+                      class="creation-wb-source-cancel-btn"
+                      :disabled="deletingSourcePath === node.path"
+                      @click.stop="cancelDeleteSource"
+                    >
+                      {{ tr('common.cancel', 'Cancel') }}
+                    </button>
+                  </template>
+                  <template v-else>
+                    <button
+                      v-if="node.type === 'file'"
+                      type="button"
+                      class="creation-wb-icon-btn is-sm"
+                      :title="tr('creation.workbench.downloadSource', 'Download')"
+                      :aria-label="tr('creation.workbench.downloadSource', 'Download')"
+                      @click.stop="downloadFile(node)"
+                    >
+                      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                        <path fill="currentColor" d="M5 20h14v-2H5v2zm7-18v12.17l3.59-3.58L17 12l-5 5-5-5 1.41-1.41L11 14.17V2h1z" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      class="creation-wb-icon-btn is-sm creation-wb-source-delete-btn"
+                      :title="tr('creation.workbench.deleteSource', 'Delete source')"
+                      :aria-label="tr('creation.workbench.deleteSource', 'Delete source')"
+                      :disabled="Boolean(deletingSourcePath)"
+                      @click.stop="requestDeleteSource(node)"
+                    >
+                      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                        <path fill="currentColor" d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z" />
+                      </svg>
+                    </button>
+                  </template>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- Shared CreationCreateModal -->
@@ -1108,7 +1357,12 @@ export default {
     const docFiles = Vue.ref([]);
     const imageFiles = Vue.ref([]);
     const videoFiles = Vue.ref([]);
+    const sourceFiles = Vue.ref([]);
+    const sourceDirs = Vue.ref([]);
     const expandedDocFolders = Vue.reactive(new Set());
+    const expandedSourceFolders = Vue.reactive(new Set());
+    const pendingDeleteSourcePath = Vue.ref('');
+    const deletingSourcePath = Vue.ref('');
     const probedPathsThisVisit = new Set();
     const pendingLocalReprobes = new Set();
     let visitEpoch = 0;
@@ -1403,6 +1657,8 @@ export default {
 
     const docTree = Vue.computed(() => buildDocTree(docFiles.value, activeRootDir.value));
     const flattenedDocTree = Vue.computed(() => flattenDocTree(docTree.value, expandedDocFolders));
+    const sourceTree = Vue.computed(() => buildSourceTree(sourceFiles.value, sourceDirs.value, activeRootDir.value));
+    const flattenedSourceTree = Vue.computed(() => flattenDocTree(sourceTree.value, expandedSourceFolders));
 
     const activeDocDraft = Vue.computed(() => {
       if (!activeRootDir.value || !activeDocPath.value) return null;
@@ -1459,6 +1715,7 @@ export default {
     const uploadAccept = Vue.computed(() => {
       if (uploadTargetSubdir.value === 'images') return 'image/*';
       if (uploadTargetSubdir.value === 'videos') return 'video/*';
+      if (uploadTargetSubdir.value === 'sources') return '';
       return 'image/*,video/*,.md,.txt';
     });
 
@@ -1689,6 +1946,8 @@ export default {
       const foundDocs = [];
       const foundImages = [];
       const foundVideos = [];
+      const foundSourceFiles = [];
+      const foundSourceDirs = [];
       const prevImageByPath = new Map(imageFiles.value.map(item => [item.path, item]));
       const prevVideoByPath = new Map(videoFiles.value.map(item => [item.path, item]));
       let invalidatedSelectedImage = null;
@@ -1734,6 +1993,14 @@ export default {
             const rel = relativePath(fullPath, rootDir);
 
             if (entry.type === 'directory') {
+              if (rel.startsWith('sources/')) {
+                foundSourceDirs.push({
+                  path: fullPath,
+                  name: entry.name,
+                  relPath: rel,
+                  sourceRelPath: rel.slice('sources/'.length),
+                });
+              }
               if (depth < SCAN_MAX_DEPTH) {
                 queue.push({ dirPath: fullPath, depth: depth + 1 });
               } else {
@@ -1745,6 +2012,18 @@ export default {
             const ext = getExt(entry.name);
             const entrySize = Number(entry.size) || 0;
             const entryMtimeMs = entry.mtimeMs ?? entry.mtime ?? entry.modified ?? 0;
+
+            if (rel.startsWith('sources/')) {
+              foundSourceFiles.push({
+                path: fullPath,
+                name: entry.name,
+                relPath: rel,
+                sourceRelPath: rel.slice('sources/'.length),
+                size: entrySize,
+                mtimeMs: entryMtimeMs,
+                ext,
+              });
+            }
 
             if (DOC_EXTS.has(ext)) {
               foundDocs.push({
@@ -1875,10 +2154,14 @@ export default {
         foundDocs.sort((a, b) => a.relPath.localeCompare(b.relPath));
         foundImages.sort((a, b) => a.relPath.localeCompare(b.relPath));
         foundVideos.sort((a, b) => a.relPath.localeCompare(b.relPath));
+        foundSourceFiles.sort((a, b) => a.sourceRelPath.localeCompare(b.sourceRelPath));
+        foundSourceDirs.sort((a, b) => a.sourceRelPath.localeCompare(b.sourceRelPath));
 
         docFiles.value = foundDocs;
         imageFiles.value = foundImages;
         videoFiles.value = foundVideos;
+        sourceFiles.value = foundSourceFiles;
+        sourceDirs.value = foundSourceDirs;
 
         // Auto-expand top-level folders in Documents tree
         for (const node of docTree.value) {
@@ -2247,14 +2530,102 @@ export default {
 
     const triggerMediaUpload = (target) => {
       addMenuOpen.value = false;
-      if (target === 'images' || target === 'videos') {
+      if (target === 'images' || target === 'videos' || target === 'sources') {
         uploadTargetSubdir.value = target;
+      } else if (activeModality.value === 'sources') {
+        uploadTargetSubdir.value = 'sources';
       } else {
         uploadTargetSubdir.value = activeModality.value === 'videos' ? 'videos' : 'images';
       }
       const opCtx = captureOp(joinPath(activeRootDir.value, uploadTargetSubdir.value));
       uploadPickerContext = opCtx;
       Vue.nextTick(() => { if (isOpCurrent(opCtx)) uploadInputRef.value?.click(); });
+    };
+
+    const onSourceRowClick = (node) => {
+      if (!node) return;
+      if (node.type === 'folder') {
+        if (expandedSourceFolders.has(node.relPath)) expandedSourceFolders.delete(node.relPath);
+        else expandedSourceFolders.add(node.relPath);
+        return;
+      }
+      const ext = node.ext || getExt(node.name);
+      if (DOC_EXTS.has(ext)) {
+        const doc = docFiles.value.find(d => d.path === node.path) || node;
+        activeModality.value = 'docs';
+        void openDocFile(doc);
+        return;
+      }
+      if (IMAGE_EXTS.has(ext)) {
+        const idx = imageFiles.value.findIndex(i => i.path === node.path);
+        if (idx >= 0) {
+          activeModality.value = 'images';
+          void selectImageAt(idx);
+          return;
+        }
+      }
+      if (VIDEO_EXTS.has(ext)) {
+        const idx = videoFiles.value.findIndex(v => v.path === node.path);
+        if (idx >= 0) {
+          activeModality.value = 'videos';
+          void selectVideoAt(idx);
+          return;
+        }
+      }
+      void downloadFile(node);
+    };
+
+    const requestDeleteSource = (node) => {
+      if (!node?.path || deletingSourcePath.value) return;
+      pendingDeleteSourcePath.value = node.path;
+    };
+
+    const cancelDeleteSource = () => {
+      if (deletingSourcePath.value) return;
+      pendingDeleteSourcePath.value = '';
+    };
+
+    const confirmDeleteSource = async (node) => {
+      if (!node?.path || deletingSourcePath.value) return;
+      const opCtx = captureOp(node.path);
+      if (!opCtx.rootDir || !opCtx.creationId || !isOpCurrent(opCtx)) return;
+      const sourcesRoot = joinPath(opCtx.rootDir, 'sources');
+      if (!isPathInsideRoot(node.path, opCtx.rootDir) || !isPathInsideRoot(node.path, sourcesRoot)) {
+        pendingDeleteSourcePath.value = '';
+        showFeedback(false, tr('creation.workbench.invalidPath', 'Invalid source path'));
+        return;
+      }
+
+      deletingSourcePath.value = node.path;
+      try {
+        const msg = await sendCorrelatedRequest({
+          type: 'delete_files',
+          paths: [node.path],
+        }, { timeoutMs: 20000, opCtx });
+        if (!isOpCurrent(opCtx)) return;
+        if (msg.success === false || msg.error || (msg.errorCount > 0 && !msg.deletedCount)) {
+          showFeedback(false, msg.error || msg.message || tr('creation.workbench.deleteSourceFailed', 'Failed to delete'));
+          return;
+        }
+        pendingDeleteSourcePath.value = '';
+        if (node.type === 'folder') {
+          expandedSourceFolders.delete(node.relPath);
+        }
+        if (selectedImagePath.value && (selectedImagePath.value === node.path || isPathInsideRoot(selectedImagePath.value, node.path))) {
+          selectedImagePath.value = '';
+        }
+        if (selectedVideoPath.value && (selectedVideoPath.value === node.path || isPathInsideRoot(selectedVideoPath.value, node.path))) {
+          selectedVideoPath.value = '';
+        }
+        showFeedback(true, tr('creation.workbench.deletedSource', 'Deleted {name}', { name: node.name }));
+        await scanWorkspace({ opCtx });
+      } catch (err) {
+        if (isOpCurrent(opCtx)) {
+          showFeedback(false, err?.message || tr('creation.workbench.deleteSourceFailed', 'Failed to delete'));
+        }
+      } finally {
+        if (isOpCurrent(opCtx)) deletingSourcePath.value = '';
+      }
     };
 
     const onUploadInputChange = async (event) => {
@@ -2621,12 +2992,17 @@ export default {
       docFiles.value = [];
       imageFiles.value = [];
       videoFiles.value = [];
+      sourceFiles.value = [];
+      sourceDirs.value = [];
       scanning.value = false;
       uploading.value = false;
+      pendingDeleteSourcePath.value = '';
+      deletingSourcePath.value = '';
       miniDialog.visible = false;
       miniDialog.submitting = false;
       feedback.value = null;
       expandedDocFolders.clear();
+      expandedSourceFolders.clear();
       revokeAllLocalBlobUrls();
     };
 
@@ -2743,6 +3119,14 @@ export default {
     };
 
     const onRootKeydown = (event) => {
+      if (!event.defaultPrevented && event.key === 'Escape') {
+        if (addMenuOpen.value) addMenuOpen.value = false;
+        if (moreMenuOpen.value) moreMenuOpen.value = false;
+        if (pendingDeleteSourcePath.value && !deletingSourcePath.value) {
+          pendingDeleteSourcePath.value = '';
+        }
+        return;
+      }
       if (!event.defaultPrevented && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         if (activeModality.value === 'docs' && activeDocFile.value?.isDirty) {
           event.preventDefault();
@@ -2806,6 +3190,9 @@ export default {
 
     // Watch active modality to lazily pump thumbnails when switching to Images
     Vue.watch(activeModality, (mod) => {
+      if (mod !== 'sources' && !deletingSourcePath.value) {
+        pendingDeleteSourcePath.value = '';
+      }
       if (mod === 'images' && imageFiles.value.length > 0) {
         void pumpImageThumbnails(imageFiles.value, scanGeneration);
       }
@@ -2956,8 +3343,19 @@ export default {
       docFiles,
       imageFiles,
       videoFiles,
+      sourceFiles,
+      sourceDirs,
       expandedDocFolders,
+      expandedSourceFolders,
       flattenedDocTree,
+      flattenedSourceTree,
+      pendingDeleteSourcePath,
+      deletingSourcePath,
+      sourceExtLabel,
+      onSourceRowClick,
+      requestDeleteSource,
+      cancelDeleteSource,
+      confirmDeleteSource,
       docDrafts,
       activeDocPath,
       activeDocFile,
