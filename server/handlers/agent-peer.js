@@ -55,6 +55,7 @@ export function canAgentsCommunicate(sourceAgent, targetAgent) {
 function serializePeerSummary(peerId, peer) {
   return {
     agentId: peerId,
+    ownerId: peer.ownerId || null,
     name: peer.name || peerId,
     instanceId: peer.instanceId || peerId,
     workDir: peer.workDir || '',
@@ -68,12 +69,15 @@ function serializePeerSummary(peerId, peer) {
 }
 
 /**
- * Notify same-owner live peers when an Agent disconnects so in-flight peer
- * requests can fail fast instead of waiting for a timeout.
+ * Notify same-owner live peers when an Agent disconnects or its socket is
+ * superseded by a replacement connection so in-flight peer requests and
+ * paused decodes bound to the retired connection are invalidated.
+ *
  * @param {string} disconnectedAgentId
  * @param {object} disconnectedAgent
+ * @param {{ supersededConnectionId?: string|null }} [opts]
  */
-export function notifyPeersOfDisconnect(disconnectedAgentId, disconnectedAgent) {
+export function notifyPeersOfDisconnect(disconnectedAgentId, disconnectedAgent, { supersededConnectionId = null } = {}) {
   if (!disconnectedAgentId || !disconnectedAgent) return;
   for (const [peerId, peer] of agents.entries()) {
     if (peerId === disconnectedAgentId) continue;
@@ -86,6 +90,9 @@ export function notifyPeersOfDisconnect(disconnectedAgentId, disconnectedAgent) 
       type: 'peer_offline',
       agentId: disconnectedAgentId,
       name: disconnectedAgent.name || disconnectedAgentId,
+      ...(supersededConnectionId
+        ? { supersededConnectionId }
+        : (disconnectedAgent.peerConnectionId ? { connectionId: disconnectedAgent.peerConnectionId } : {})),
     });
   }
 }
@@ -214,6 +221,8 @@ export async function handleAgentPeer(agentId, agent, msg) {
         requestId,
         kind: typeof msg.kind === 'string' ? msg.kind : 'peer_message',
         fromAgentId: agentId,
+        fromOwnerId: agent.ownerId || null,
+        fromConnectionId: agent.peerConnectionId || null,
         fromAgentName: agent.name || agentId,
         fromInstanceId: agent.instanceId || agentId,
         fromPlatform: agent.platform || null,

@@ -33,6 +33,7 @@ import {
 } from './crypto.js';
 import {
   normalizeConversationTopic,
+  resolveConversationTopic,
   buildLocalPeerSessionId,
   appendPeerSessionEntry,
   runPeerAgentTurn,
@@ -88,6 +89,8 @@ export class PeerService {
     this.transportGeneration = 0;
     /** @type {Map<string, number>} Per-peer connection generation incremented on peer_offline */
     this.peerGenerations = new Map();
+    /** @type {Set<string>} Bounded invalidated `${agentId}::${connectionId}` entries from superseded sockets */
+    this.invalidatedConnections = new Set();
     /** @type {Map<string, number>} Bounded authenticated cancellation records: `${fromAgentId}::${targetRequestId}` -> ts */
     this.cancelledRequests = new Map();
 
@@ -115,6 +118,7 @@ export class PeerService {
     this.replayGuard.clear();
     this.requestDeduplicator.clear();
     this.cancelledRequests.clear();
+    this.invalidatedConnections.clear();
     return this.keyPair.publicKeyBase64;
   }
 
@@ -137,6 +141,7 @@ export class PeerService {
   handleTransportDisconnect(reason = 'Agent disconnected from server') {
     this.transportGeneration += 1;
     this.cancelledRequests.clear();
+    this.invalidatedConnections.clear();
     for (const [reqId, pending] of this.pendingListRequests) {
       clearTimeout(pending.timer);
       this.pendingListRequests.delete(reqId);
@@ -256,13 +261,13 @@ export class PeerService {
       throw new Error(`Peer call loop detected: "${peer.name || peer.agentId}" is already in the active call chain (${nextHopChain.join(' -> ')}).`);
     }
 
-    const topic = normalizeConversationTopic(conversationTopic || peerSessionId);
+    const yeaftDir = this.getYeaftDir();
+    const topic = resolveConversationTopic(yeaftDir, peer, { conversationTopic, peerSessionId });
     const localPeerSessionId = buildLocalPeerSessionId(peer, topic);
     const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || DEFAULT_ASK_TIMEOUT_MS, 1000), MAX_ASK_TIMEOUT_MS);
     const requestId = `peer-ask-${randomUUID()}`;
     const startedAt = Date.now();
 
-    const yeaftDir = this.getYeaftDir();
     if (yeaftDir) {
       appendPeerSessionEntry(
         yeaftDir,
@@ -375,7 +380,7 @@ export class PeerService {
 
     const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || DEFAULT_EXEC_TIMEOUT_MS, 1000), MAX_EXEC_TIMEOUT_MS);
     const requestId = `peer-exec-${randomUUID()}`;
-    const topic = normalizeConversationTopic(conversationTopic || peerSessionId);
+    const topic = resolveConversationTopic(this.getYeaftDir(), peer, { conversationTopic, peerSessionId });
     const localPeerSessionId = buildLocalPeerSessionId(peer, topic);
     const startedAt = Date.now();
 
@@ -471,7 +476,8 @@ export class PeerService {
       peer = await this.resolvePeer(target);
     }
 
-    const topic = normalizeConversationTopic(conversationTopic || peerSessionId);
+    const yeaftDir = this.getYeaftDir();
+    const topic = resolveConversationTopic(yeaftDir, peer, { conversationTopic, peerSessionId });
     const localPeerSessionId = buildLocalPeerSessionId(peer, topic);
     const envelopeRequestId = requestId || `peer-msg-${randomUUID()}`;
     const now = Date.now();
@@ -502,15 +508,22 @@ export class PeerService {
     }));
     const accepted = transportResult !== false && transportResult?.dropped !== true;
 
-    const yeaftDir = this.getYeaftDir();
     if (yeaftDir && accepted) {
+      // A standalone PeerSendMessage (without an active turn's requestId) may
+      // be the very first entry in the Peer Session; persist it as an attributed
+      // turn-opening `user` row so ConversationStore.loadProviderHistoryBySession
+      // never discards it as an orphan `assistant` row. Reserve `assistant` for
+      // mid-turn replies attached to an existing inbound turn.
+      const isTurnReply = Boolean(requestId);
       appendPeerSessionEntry(
         yeaftDir,
         peer,
         {
           from: 'local-agent',
-          role: 'assistant',
-          text: String(text),
+          role: isTurnReply ? 'assistant' : 'user',
+          text: isTurnReply
+            ? String(text)
+            : `[Peer message sent to ${peer.name || peer.agentId}] ${String(text)}`,
           meta: {
             peerDirection: 'outbound',
             peerAgentId: peer.agentId,
@@ -576,6 +589,24 @@ export class PeerService {
       case 'peer_offline': {
         const offlineId = msg.agentId;
         if (offlineId) {
+          const supersededConnId = typeof msg.supersededConnectionId === 'string' && msg.supersededConnectionId
+            ? msg.supersededConnectionId
+            : null;
+          if (supersededConnId) {
+            // Only invalidate & abort work bound to the retired socket so a
+            // newly registered replacement socket is never falsely aborted.
+            this.#recordInvalidatedConnection(offlineId, supersededConnId);
+            for (const active of this.activeInboundRequests.values()) {
+              if (active.fromAgentId === offlineId && active.fromConnectionId === supersededConnId) {
+                try { active.controller.abort(new Error(`Calling peer "${offlineId}" connection was superseded.`)); } catch { /* ignore */ }
+              }
+            }
+            return true;
+          }
+
+          if (typeof msg.connectionId === 'string' && msg.connectionId) {
+            this.#recordInvalidatedConnection(offlineId, msg.connectionId);
+          }
           this.peerGenerations.set(offlineId, (this.peerGenerations.get(offlineId) || 0) + 1);
           this.peerCache.delete(offlineId);
           for (const [reqId, pending] of this.pendingPeerRequests) {
@@ -710,14 +741,21 @@ export class PeerService {
 
   async #handlePeerEnvelope(envelope) {
     // Capture transport and sender connection generations BEFORE awaiting
-    // decryption/decompression so requests decoded across a disconnect or
-    // peer_offline boundary are never admitted.
+    // decryption/decompression so requests decoded across a disconnect,
+    // peer_offline, or socket-supersession boundary are never admitted.
     const transportGenAtArrival = this.transportGeneration;
     const keyPairAtArrival = this.keyPair;
     const senderIdAtArrival = envelope.fromAgentId;
+    const senderConnectionId = typeof envelope.fromConnectionId === 'string' && envelope.fromConnectionId
+      ? envelope.fromConnectionId
+      : null;
     const senderGenAtArrival = senderIdAtArrival
       ? (this.peerGenerations.get(senderIdAtArrival) || 0)
       : 0;
+
+    if (senderIdAtArrival && senderConnectionId && this.#isConnectionInvalidated(senderIdAtArrival, senderConnectionId)) {
+      return;
+    }
 
     // 1. Cryptographically authenticate & decrypt FIRST before touching replay state.
     const decrypted = await this.openPeerPayloadImpl(
@@ -730,11 +768,14 @@ export class PeerService {
       return;
     }
 
-    // 1b. Recheck transport & sender generations after async decode/gunzip.
+    // 1b. Recheck transport, sender generation, and socket-supersession fences after async decode/gunzip.
     if (this.transportGeneration !== transportGenAtArrival || this.keyPair !== keyPairAtArrival) {
       return;
     }
     if (senderIdAtArrival && (this.peerGenerations.get(senderIdAtArrival) || 0) !== senderGenAtArrival) {
+      return;
+    }
+    if (senderIdAtArrival && senderConnectionId && this.#isConnectionInvalidated(senderIdAtArrival, senderConnectionId)) {
       return;
     }
 
@@ -774,6 +815,8 @@ export class PeerService {
 
     const peerInfo = {
       agentId: envelope.fromAgentId,
+      ownerId: envelope.fromOwnerId || null,
+      connectionId: senderConnectionId,
       name: envelope.fromAgentName || envelope.fromAgentId,
       instanceId: envelope.fromInstanceId || envelope.fromAgentId,
       platform: envelope.fromPlatform || null,
@@ -884,6 +927,22 @@ export class PeerService {
     }
   }
 
+  #recordInvalidatedConnection(agentId, connectionId) {
+    if (!agentId || !connectionId) return;
+    const key = `${agentId}::${connectionId}`;
+    this.invalidatedConnections.add(key);
+    while (this.invalidatedConnections.size > MAX_CANCELLED_RECORDS) {
+      const oldest = this.invalidatedConnections.values().next().value;
+      if (oldest === undefined) break;
+      this.invalidatedConnections.delete(oldest);
+    }
+  }
+
+  #isConnectionInvalidated(agentId, connectionId) {
+    if (!agentId || !connectionId) return false;
+    return this.invalidatedConnections.has(`${agentId}::${connectionId}`);
+  }
+
   #pruneCancelledRecords(now = Date.now()) {
     for (const [key, ts] of this.cancelledRequests) {
       if (now - ts > CANCELLED_RECORD_TTL_MS) {
@@ -974,7 +1033,10 @@ export class PeerService {
     return null;
   }
 
-  #tryAcquireInboundSlot(fromAgentId, requestId) {
+  #tryAcquireInboundSlot(fromAgentId, requestId, fromConnectionId = null) {
+    if (fromConnectionId && this.#isConnectionInvalidated(fromAgentId, fromConnectionId)) {
+      return { ok: false, cancelled: true, error: `Peer request "${requestId}" came from a superseded connection.` };
+    }
     if (this.#isRequestCancelled(fromAgentId, requestId)) {
       return { ok: false, cancelled: true, error: `Peer request "${requestId}" was cancelled before execution started.` };
     }
@@ -993,7 +1055,7 @@ export class PeerService {
     }
     const controller = new AbortController();
     const key = `${fromAgentId}::${requestId}`;
-    const entry = { fromAgentId, controller };
+    const entry = { fromAgentId, fromConnectionId, controller };
     this.activeInboundRequests.set(key, entry);
     return {
       ok: true,
@@ -1023,7 +1085,7 @@ export class PeerService {
       return;
     }
 
-    const slot = this.#tryAcquireInboundSlot(peerInfo.agentId, requestId);
+    const slot = this.#tryAcquireInboundSlot(peerInfo.agentId, requestId, peerInfo.connectionId || null);
     if (!slot.ok) {
       await this.#sendEncryptedResponse(peerInfo, requestId, {
         ok: false,
@@ -1120,7 +1182,7 @@ export class PeerService {
       return;
     }
 
-    const slot = this.#tryAcquireInboundSlot(peerInfo.agentId, requestId);
+    const slot = this.#tryAcquireInboundSlot(peerInfo.agentId, requestId, peerInfo.connectionId || null);
     if (!slot.ok) {
       await this.#sendEncryptedResponse(peerInfo, requestId, {
         ok: false,

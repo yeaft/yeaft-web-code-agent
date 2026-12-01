@@ -385,6 +385,7 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
     version: agentVersion,
     platform: agentPlatform,
     peerPublicKey,
+    peerConnectionId: randomUUID(),
     encryptOutbound
   });
 
@@ -418,6 +419,9 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
     closeCreationMediaReads(agentId, existingAgent);
     clearCreationRequestsForAgent(agentId, existingAgent);
     clearBrowserRuntimeForAgent(agentId);
+    notifyPeersOfDisconnect(agentId, existingAgent, {
+      supersededConnectionId: existingAgent.peerConnectionId || null,
+    });
     existingAgent.ws.close(1008, 'Superseded by a newer Agent connection');
   }
 

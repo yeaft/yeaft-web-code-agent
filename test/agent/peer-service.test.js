@@ -54,6 +54,7 @@ function registerPeerAgent({
   yeaftDir,
   workDir,
   ownerId = 'owner-42',
+  peerConnectionId = `conn-${id}-${Math.random().toString(36).slice(2, 8)}`,
   runPeerTurnImpl,
   openPeerPayloadImpl,
   maxConcurrentInbound,
@@ -89,6 +90,7 @@ function registerPeerAgent({
     status: 'ready',
     capabilities: ['peer_agent_collab', 'plaintext-ok'],
     ownerId,
+    peerConnectionId,
     peerPublicKey: service.getPublicKeyBase64(),
     encryptOutbound: false,
     ws: {
@@ -248,7 +250,7 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
       { peerService: serviceB },
     ));
     expect(resB1.ok).toBe(true);
-    expect(resB1.peerSessionId).toBe(buildLocalPeerSessionId({ instanceId: 'mac-a' }));
+    expect(resB1.peerSessionId).toBe(buildLocalPeerSessionId({ ownerId: 'owner-42', agentId: 'u1:agent-a', instanceId: 'mac-a' }));
     expect(resB1.reply).toContain('historyCount=0');
     expect(resB1.messagesFromPeer).toHaveLength(1);
     expect(resB1.messagesFromPeer[0].text).toContain('Mid-turn progress for LinuxBox-B');
@@ -262,8 +264,8 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
     expect(resC1.reply).toContain('historyCount=0');
 
     // Verify A created two completely isolated peer sessions
-    const sidAForB = buildLocalPeerSessionId({ instanceId: 'linux-b' });
-    const sidAForC = buildLocalPeerSessionId({ instanceId: 'dev-c' });
+    const sidAForB = buildLocalPeerSessionId({ ownerId: 'owner-42', agentId: 'u1:agent-b', instanceId: 'linux-b' });
+    const sidAForC = buildLocalPeerSessionId({ ownerId: 'owner-42', agentId: 'u1:agent-c', instanceId: 'dev-c' });
     expect(sidAForB).not.toBe(sidAForC);
     const metaAForB = JSON.parse(readFileSync(join(yeaftDirA, 'sessions', sidAForB, 'session.json'), 'utf8'));
     const metaAForC = JSON.parse(readFileSync(join(yeaftDirA, 'sessions', sidAForC, 'session.json'), 'utf8'));
@@ -335,14 +337,209 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
     }
   });
 
-  it('maps distinct valid peer instanceIds like qa.box and qa-box to distinct isolated Peer Sessions', () => {
-    const sidDot = buildLocalPeerSessionId({ instanceId: 'qa.box', agentId: 'u1:qa.box', name: 'QA Dot' });
-    const sidDash = buildLocalPeerSessionId({ instanceId: 'qa-box', agentId: 'u1:qa-box', name: 'QA Dash' });
+  it('maps distinct valid peer instanceIds and distinct owner-scoped agentIds to distinct isolated Peer Sessions', () => {
+    const sidDot = buildLocalPeerSessionId({ ownerId: 'owner-1', instanceId: 'qa.box', agentId: 'u1:qa.box', name: 'QA Dot' });
+    const sidDash = buildLocalPeerSessionId({ ownerId: 'owner-1', instanceId: 'qa-box', agentId: 'u1:qa-box', name: 'QA Dash' });
     expect(sidDot).not.toBe(sidDash);
 
-    const topicDot = buildLocalPeerSessionId({ instanceId: 'qa.box' }, 'release.1');
-    const topicDash = buildLocalPeerSessionId({ instanceId: 'qa.box' }, 'release-1');
+    const topicDot = buildLocalPeerSessionId({ ownerId: 'owner-1', agentId: 'u1:qa.box', instanceId: 'qa.box' }, 'release.1');
+    const topicDash = buildLocalPeerSessionId({ ownerId: 'owner-1', agentId: 'u1:qa.box', instanceId: 'qa.box' }, 'release-1');
     expect(topicDot).not.toBe(topicDash);
+
+    // Same bare instanceId under different owners / owner-scoped agentIds must NEVER collide
+    const owner1Peer = buildLocalPeerSessionId({ ownerId: 'owner-1', agentId: 'owner-1:shared-box', instanceId: 'shared-box' });
+    const owner2Peer = buildLocalPeerSessionId({ ownerId: 'owner-2', agentId: 'owner-2:shared-box', instanceId: 'shared-box' });
+    expect(owner1Peer).not.toBe(owner2Peer);
+  });
+
+  it('resumes the exact same Peer Session when the returned peerSessionId is passed back to PeerAgentAsk', async () => {
+    const wireLog = [];
+    const providerCallsA = [];
+
+    const loadSessionA = createRealEngineSessionLoader({
+      yeaftDir: yeaftDirA,
+      onStreamCall: (params) => providerCallsA.push(params),
+      replyFactory: async (params) => `Ack-${params.messages.length}`,
+    });
+
+    registerPeerAgent({
+      id: 'u1:agent-a',
+      name: 'MacStudio-A',
+      instanceId: 'mac-a',
+      yeaftDir: yeaftDirA,
+      workDir: tmpRoot,
+      wireLog,
+      runPeerTurnImpl: (args) => runPeerAgentTurn({ ...args, loadSessionImpl: loadSessionA }),
+    });
+    const serviceB = registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'LinuxBox-B',
+      instanceId: 'linux-b',
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
+    });
+
+    // First ask with a custom logical topic returns an opaque local peerSessionId
+    const res1 = JSON.parse(await peerAgentAskTool.execute(
+      { target: 'MacStudio-A', message: 'Topic start SECRET_RESUME_1', peerSessionId: 'deploy-plan' },
+      { peerService: serviceB },
+    ));
+    expect(res1.ok).toBe(true);
+    expect(res1.conversationTopic).toBe('deploy-plan');
+
+    // Passing the returned opaque `res1.peerSessionId` back must resume the EXACT same session
+    const res2 = JSON.parse(await peerAgentAskTool.execute(
+      { target: 'MacStudio-A', message: 'Follow-up on same session', peerSessionId: res1.peerSessionId },
+      { peerService: serviceB },
+    ));
+    expect(res2.ok).toBe(true);
+    expect(res2.peerSessionId).toBe(res1.peerSessionId);
+    expect(res2.conversationTopic).toBe('deploy-plan');
+    const secondCallHistory = providerCallsA[1].messages.map(m => m.content).join('\n');
+    expect(secondCallHistory).toContain('Topic start SECRET_RESUME_1');
+  });
+
+  it('preserves a first standalone PeerSendMessage in the sender provider history on a subsequent reverse Ask', async () => {
+    const wireLog = [];
+    const providerCallsA = [];
+
+    const loadSessionA = createRealEngineSessionLoader({
+      yeaftDir: yeaftDirA,
+      onStreamCall: (params) => providerCallsA.push(params),
+      replyFactory: async () => 'A saw standalone send',
+    });
+
+    const serviceA = registerPeerAgent({
+      id: 'u1:agent-a',
+      name: 'MacStudio-A',
+      instanceId: 'mac-a',
+      yeaftDir: yeaftDirA,
+      workDir: tmpRoot,
+      wireLog,
+      runPeerTurnImpl: (args) => runPeerAgentTurn({ ...args, loadSessionImpl: loadSessionA }),
+    });
+    const serviceB = registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'LinuxBox-B',
+      instanceId: 'linux-b',
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
+    });
+
+    // Very first exchange is a standalone PeerSendMessage from A -> B (no prior ask/turn)
+    const sent = JSON.parse(await peerSendMessageTool.execute(
+      { target: 'LinuxBox-B', text: 'Standalone notice STANDALONE_FIRST_777', kind: 'info' },
+      { peerService: serviceA },
+    ));
+    expect(sent.ok).toBe(true);
+    await new Promise(r => setTimeout(r, 30));
+
+    // Now B asks A: A's REAL production Engine must see A's standalone message in provider history
+    const res = JSON.parse(await peerAgentAskTool.execute(
+      { target: 'MacStudio-A', message: 'What notice did you just send me?' },
+      { peerService: serviceB },
+    ));
+    expect(res.ok).toBe(true);
+    expect(providerCallsA).toHaveLength(1);
+    const aHistoryText = providerCallsA[0].messages.map(m => m.content).join('\n');
+    expect(aHistoryText).toContain('STANDALONE_FIRST_777');
+  });
+
+  it('invalidates paused decodes and aborts active work on caller socket supersession without affecting the replacement socket', async () => {
+    const wireLog = [];
+    let activeAborted = false;
+    let pausedWorkStarted = false;
+    let releasePausedDecode;
+    let pausedDecodeHit;
+    const pausedDecodeHitPromise = new Promise(r => { pausedDecodeHit = r; });
+    const releasePausedDecodePromise = new Promise(r => { releasePausedDecode = r; });
+
+    let activeStarted;
+    const activeStartedPromise = new Promise(r => { activeStarted = r; });
+
+    const serviceA = registerPeerAgent({
+      id: 'u1:agent-a',
+      name: 'Target-A',
+      instanceId: 'target-a',
+      yeaftDir: yeaftDirA,
+      workDir: tmpRoot,
+      wireLog,
+      openPeerPayloadImpl: async (sealed, peerPub, selfSec) => {
+        const result = await openPeerPayload(sealed, peerPub, selfSec);
+        if (result?.kind === 'peer_ask' && result.message === 'paused-from-old-socket') {
+          pausedDecodeHit();
+          await releasePausedDecodePromise;
+        }
+        return result;
+      },
+      runPeerTurnImpl: async ({ message, signal }) => {
+        if (message === 'paused-from-old-socket') {
+          pausedWorkStarted = true;
+          return { reply: 'should never start' };
+        }
+        if (message === 'active-from-old-socket') {
+          activeStarted();
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              activeAborted = true;
+              reject(new Error('superseded active work aborted'));
+            });
+          });
+        }
+        return { reply: `handled:${message}` };
+      },
+    });
+
+    const oldConnId = 'conn-b-old-1';
+    const serviceBOld = registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'Caller-B',
+      instanceId: 'caller-b',
+      peerConnectionId: oldConnId,
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
+    });
+    const oldAgentRecord = agents.get('u1:agent-b');
+
+    // Start 1 active request and 1 paused-decode request on the old socket
+    const oldActiveAsk = serviceBOld.askPeer({ target: 'Target-A', message: 'active-from-old-socket' });
+    await activeStartedPromise;
+    const oldPausedAsk = serviceBOld.askPeer({ target: 'Target-A', message: 'paused-from-old-socket' });
+    await pausedDecodeHitPromise;
+
+    // Supersede B's socket with a brand new connectionId and notify peers (as server/ws-agent.js does)
+    const serviceBNew = registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'Caller-B',
+      instanceId: 'caller-b',
+      peerConnectionId: 'conn-b-new-2',
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
+    });
+    notifyPeersOfDisconnect('u1:agent-b', oldAgentRecord, { supersededConnectionId: oldConnId });
+    await new Promise(r => setTimeout(r, 30));
+
+    // Old active work must have been aborted
+    expect(activeAborted).toBe(true);
+
+    // Release the old paused decode: it must be dropped and never executed
+    releasePausedDecode();
+    await new Promise(r => setTimeout(r, 30));
+    expect(pausedWorkStarted).toBe(false);
+
+    // Meanwhile, a fresh request from the replacement socket must succeed cleanly
+    const newRes = await serviceBNew.askPeer({ target: 'Target-A', message: 'fresh-from-new-socket' });
+    expect(newRes.ok).toBe(true);
+    expect(newRes.reply).toBe('handled:fresh-from-new-socket');
+
+    // Clean up old client promises
+    serviceBOld.handleTransportDisconnect('old socket closed');
+    await expect(oldActiveAsk).rejects.toThrow();
+    await expect(oldPausedAsk).rejects.toThrow();
   });
 
   it('prevents execution when peer_cancel or disconnect arrives while request decoding is paused', async () => {

@@ -50,12 +50,16 @@ function shortDigest(value, len) {
 
 /**
  * Canonical peer identity used for collision-free storage derivation and
- * ownership verification. Includes ownerId when present.
- * @param {{ ownerId?: string, instanceId?: string, agentId?: string, name?: string }} peerInfo
+ * ownership verification. Always prefers the server-authoritative,
+ * owner-scoped `agentId` (with `ownerId` prefixed when present) over bare
+ * `instanceId` so reusing a data directory across accounts can never attach
+ * one account's peer to another account's transcript.
+ *
+ * @param {{ ownerId?: string, agentId?: string, instanceId?: string, name?: string }} peerInfo
  * @returns {string}
  */
 export function getCanonicalPeerKey(peerInfo = {}) {
-  const peerId = String(peerInfo.instanceId || peerInfo.agentId || peerInfo.name || 'remote').trim() || 'remote';
+  const peerId = String(peerInfo.agentId || peerInfo.instanceId || peerInfo.name || 'remote').trim() || 'remote';
   const ownerId = typeof peerInfo.ownerId === 'string' && peerInfo.ownerId.trim()
     ? peerInfo.ownerId.trim()
     : '';
@@ -71,11 +75,7 @@ export function getCanonicalPeerKey(peerInfo = {}) {
  */
 export function normalizeConversationTopic(rawTopic) {
   if (typeof rawTopic !== 'string' || !rawTopic.trim()) return DEFAULT_TOPIC;
-  let cleaned = rawTopic.trim();
-  if (cleaned.startsWith(PEER_SESSION_PREFIX)) {
-    cleaned = cleaned.slice(PEER_SESSION_PREFIX.length).trim();
-  }
-  return cleaned || DEFAULT_TOPIC;
+  return rawTopic.trim() || DEFAULT_TOPIC;
 }
 
 /**
@@ -101,6 +101,64 @@ export function buildLocalPeerSessionId(peerInfo = {}, topic = DEFAULT_TOPIC) {
   const topicSlug = sanitizeSlug(canonicalTopic, MAX_TOPIC_SLUG_LEN) || 'topic';
   const topicHash = shortDigest(canonicalTopic, TOPIC_HASH_LEN);
   return `${PEER_SESSION_PREFIX}${peerSlug}-${peerHash}--${topicSlug}-${topicHash}`;
+}
+
+/**
+ * Resolve the canonical wire `conversationTopic` from an explicit
+ * `conversationTopic` or a previously returned local opaque `peerSessionId`.
+ *
+ * Keeps opaque local session IDs strictly separate from wire topics:
+ *   - If `peerSessionId` matches the pair's default session ID, returns `'default'`.
+ *   - If `peerSessionId` exists on disk, verifies `kind === 'peer'` and exact
+ *     owner-scoped `peerCanonicalKey` match, then reuses its stored topic.
+ *   - Rejects a `peerSessionId` belonging to another peer or a non-existent
+ *     `peer-*` opaque ID rather than silently deriving a nested new directory.
+ *   - Plain logical topic names (not starting with `peer-`) are normalized directly.
+ *
+ * @param {string} yeaftDir
+ * @param {object} peerInfo
+ * @param {{ conversationTopic?: string|null, peerSessionId?: string|null }} [opts]
+ * @returns {string}
+ */
+export function resolveConversationTopic(yeaftDir, peerInfo = {}, { conversationTopic = null, peerSessionId = null } = {}) {
+  if (typeof conversationTopic === 'string' && conversationTopic.trim()) {
+    return normalizeConversationTopic(conversationTopic);
+  }
+  if (typeof peerSessionId !== 'string' || !peerSessionId.trim()) {
+    return DEFAULT_TOPIC;
+  }
+
+  const candidate = peerSessionId.trim();
+  const canonicalPeerKey = getCanonicalPeerKey(peerInfo);
+  const defaultLocalId = buildLocalPeerSessionId(peerInfo, DEFAULT_TOPIC);
+  if (candidate === defaultLocalId) {
+    return DEFAULT_TOPIC;
+  }
+
+  if (yeaftDir) {
+    const sessionsRoot = join(yeaftDir, 'sessions');
+    const handle = openSession(sessionsRoot, candidate);
+    try {
+      const meta = handle.getMeta();
+      if (meta) {
+        if (meta.kind !== 'peer') {
+          throw new Error(`Session "${candidate}" is not a peer session.`);
+        }
+        const storedKey = String(meta.peerMeta?.peerCanonicalKey || meta.peerMeta?.peerAgentId || '');
+        if (!storedKey || storedKey !== canonicalPeerKey) {
+          throw new Error(`Peer session "${candidate}" does not belong to peer "${canonicalPeerKey}".`);
+        }
+        return normalizeConversationTopic(meta.peerMeta?.conversationTopic);
+      }
+    } finally {
+      handle.close();
+    }
+  }
+
+  if (candidate.startsWith(PEER_SESSION_PREFIX)) {
+    throw new Error(`Peer session "${candidate}" not found for peer "${peerInfo.name || peerInfo.agentId || 'remote'}".`);
+  }
+  return normalizeConversationTopic(candidate);
 }
 
 /**
@@ -154,13 +212,12 @@ export function ensurePeerSession(sessionsRoot, peerInfo = {}, topic = DEFAULT_T
   }
   const storedCanonicalKey = String(
     existing.peerMeta?.peerCanonicalKey
-      || existing.peerMeta?.peerInstanceId
       || existing.peerMeta?.peerAgentId
       || '',
   );
-  if (storedCanonicalKey && storedCanonicalKey !== canonicalPeerKey) {
+  if (!storedCanonicalKey || storedCanonicalKey !== canonicalPeerKey) {
     handle.close();
-    throw new Error(`Peer session "${localSessionId}" belongs to "${storedCanonicalKey}", not "${canonicalPeerKey}".`);
+    throw new Error(`Peer session "${localSessionId}" belongs to "${storedCanonicalKey || 'unknown'}", not "${canonicalPeerKey}".`);
   }
   const storedTopic = existing.peerMeta?.conversationTopic;
   if (typeof storedTopic === 'string' && storedTopic && storedTopic !== canonicalTopic) {
@@ -226,11 +283,10 @@ export function loadPeerSessionHistory(yeaftDir, peerInfo, { topic = DEFAULT_TOP
     if (!meta || meta.kind !== 'peer') return [];
     const storedCanonicalKey = String(
       meta.peerMeta?.peerCanonicalKey
-        || meta.peerMeta?.peerInstanceId
         || meta.peerMeta?.peerAgentId
         || '',
     );
-    if (storedCanonicalKey && storedCanonicalKey !== canonicalPeerKey) {
+    if (!storedCanonicalKey || storedCanonicalKey !== canonicalPeerKey) {
       return [];
     }
     if (typeof meta.peerMeta?.conversationTopic === 'string' && meta.peerMeta.conversationTopic !== canonicalTopic) {

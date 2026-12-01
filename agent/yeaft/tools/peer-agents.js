@@ -122,7 +122,7 @@ or perform multi-step tasks on its machine.`,
     const result = await service.askPeer({
       target: input.target,
       message: input.message,
-      conversationTopic: input.peerSessionId || null,
+      peerSessionId: input.peerSessionId || null,
       cwd: input.cwd || '',
       timeoutMs: input.timeout_ms,
       hopChain: ctx?.peerTurnContext?.hopChain || [],
