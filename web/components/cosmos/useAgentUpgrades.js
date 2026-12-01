@@ -29,12 +29,15 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
 
   function reason(agent) {
     if (store.agentOperations?.[agent.id]?.upgrade?.pending) return 'upgrading';
+    if (agent.raw?.upToDate) return 'current';
+    if (!agent.raw?.upgradeAvailable) return 'versionUnknown';
     if (!connectionReady()) return 'disconnected';
     if (!agent.online) return 'offline';
     if (!store.idleAgentUpgradeSupported) return 'serverUnsupported';
     if (agent.raw?.status === 'syncing') return 'syncing';
     if (agent.capabilities.includes('container_agent')) return 'container';
-    if (!agent.capabilities.includes('remote_upgrade_safe') || !agent.capabilities.includes('remote_upgrade_idle')) return 'unsupported';
+    if (!agent.capabilities.includes('remote_upgrade_safe')) return 'unsupported';
+    if (!agent.capabilities.includes('remote_upgrade_idle')) return 'idleUnsupported';
     if (store.agentOperations?.[agent.id]?.restart?.pending) return 'restarting';
     if (activeAgentIds.value.has(agent.id) || agent.liveSessions.length || agent.raw?.status === 'busy'
         || agent.raw?.conversations?.some(conv => conv.processing || store.processingConversations?.[conv.id])) return 'active';
@@ -51,7 +54,7 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
   function failureMessage(name, detail) {
     if (detail.reason === 'agent_busy') return `${name}\n${t('cosmos.upgrade.active')}`;
     if (detail.reason === 'agent_syncing') return `${name}\n${t('cosmos.upgrade.syncing')}`;
-    if (detail.reason === 'idle_upgrade_unsupported') return `${name}\n${t('cosmos.upgrade.unsupported')}`;
+    if (detail.reason === 'idle_upgrade_unsupported') return `${name}\n${t('cosmos.upgrade.idleUnsupported')}`;
     if (detail.reason === 'node_incompatible') {
       return `${name}\n${t('chat.agent.nodeIncompatible', {
         current: detail.currentNode || '?', required: detail.requiredNode || '?', version: detail.version || '',
@@ -115,10 +118,11 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
     if (!agent || confirming.value || batchPending.value || singleRequests.size) return;
     confirming.value = true;
     try {
+      const version = agent.raw.upgradeAvailable;
       if (!await confirmDialog(t('chat.agent.upgradeConfirm', { name: agent.name }), {
         ...dialogOptions('single', planetTheme), confirmLabel: t('cosmos.upgrade.confirm'),
       }) || disposed) return;
-      if (!candidates.value.some(item => item.id === agentId) || !store.upgradeAgent(agentId, null, { requireIdle: true })) {
+      if (!candidates.value.some(item => item.id === agentId && item.raw.upgradeAvailable === version) || !store.upgradeAgent(agentId, null, { requireIdle: true })) {
         result(t('cosmos.upgrade.notStarted'), planetTheme);
         return;
       }
@@ -134,31 +138,44 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
 
   async function upgradeBulk() {
     if (confirming.value || batchPending.value || singleRequests.size || !candidates.value.length) return;
-    const snapshot = candidates.value.map(agent => ({ id: agent.id, name: agent.name }));
-    const skipped = projectedAgents.value.length - snapshot.length;
+    const snapshot = candidates.value.map(agent => ({ id: agent.id, name: agent.name, version: agent.raw.upgradeAvailable }));
+    // Current and unknown versions are not upgrade targets, not 'skipped' upgrades.
+    const skipped = projectedAgents.value.filter(agent => agent.raw?.upgradeAvailable && reasons.value[agent.id])
+      .map(agent => ({ name: agent.name, reason: reasons.value[agent.id] }));
     confirming.value = true;
     try {
-      const message = t('chat.agent.upgradeAllConfirm', { count: snapshot.length, skipped });
-      if (!await confirmDialog(`${message}\n\n${snapshot.map(agent => `• ${agent.name}`).join('\n')}`, {
+      const message = t('cosmos.upgrade.bulkConfirm', { count: snapshot.length });
+      const targets = snapshot.map(agent => `• ${agent.name}  ·  v${agent.version}`);
+      const exclusions = skipped.length ? [t('cosmos.upgrade.skippedHeading'), ...skipped.map(agent => (
+        `• ${agent.name} — ${t(`cosmos.upgrade.${agent.reason}`)}`
+      ))] : [];
+      if (!await confirmDialog([message, targets.join('\n'), exclusions.join('\n')].filter(Boolean).join('\n\n'), {
         ...dialogOptions('bulk', 'system'), confirmLabel: t('cosmos.upgrade.confirm'),
       }) || disposed) return;
-      const eligible = new Set(candidates.value.map(agent => agent.id));
-      const ids = snapshot.map(agent => agent.id).filter(id => eligible.has(id));
-      const started = ids.length && store.upgradeAllAgents(ids, {
-        canStart: id => !disposed && reasons.value[id] === '',
-      });
+      const confirmedVersions = new Map(snapshot.map(({ id, version }) => [id, version]));
+      const canStart = id => !disposed && candidates.value.some(agent => (
+        agent.id === id && agent.raw.upgradeAvailable === confirmedVersions.get(id)
+      ));
+      const ids = snapshot.map(agent => agent.id).filter(canStart);
+      const started = ids.length && store.upgradeAllAgents(ids, { canStart });
       if (!started) {
         result(t('cosmos.upgrade.notStarted'));
         return;
       }
-      ownBatch.value = { id: store.agentUpgradeBatch.id, skipped: skipped + snapshot.length - started, names: new Map(snapshot.map(({ id, name }) => [id, name])) };
+      ownBatch.value = { id: store.agentUpgradeBatch.id, skipped: skipped.length + snapshot.length - started, names: new Map(snapshot.map(({ id, name }) => [id, name])) };
     } finally {
       confirming.value = false;
     }
   }
 
   const upgrading = Vue.computed(() => batchPending.value ? 'batchPending' : singleRequests.size ? 'anotherPending' : '');
-  const bulkUnavailable = Vue.computed(() => connectionReady() && !store.idleAgentUpgradeSupported ? 'serverUnsupported' : 'noneEligible');
+  const bulkUnavailable = Vue.computed(() => {
+    if (!connectionReady() || !projectedAgents.value.some(agent => agent.online)) return '';
+    if (!store.idleAgentUpgradeSupported) return 'serverUnsupported';
+    const outdated = projectedAgents.value.filter(agent => agent.raw?.upgradeAvailable);
+    if (outdated.length === 1) return reasons.value[outdated[0].id];
+    return outdated.length > 1 ? 'noneEligible' : '';
+  });
   const buttonReasons = Vue.computed(() => upgrading.value
     ? Object.fromEntries(Object.entries(reasons.value).map(([id, value]) => [id, value || upgrading.value]))
     : reasons.value);

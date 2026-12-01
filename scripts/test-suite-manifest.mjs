@@ -73,6 +73,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/agent/yeaft/work-center/transaction.test.js",
   "test/server/agent-access-error.test.js",
   "test/server/agent-upgrade-idle.test.js",
+  "test/server/agent-registry-version.test.js",
   "test/server/cli-conversation-start.test.js",
   "test/server/session-discovery.test.js",
   "test/server/shared-knowledge-relay.test.js",

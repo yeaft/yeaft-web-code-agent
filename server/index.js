@@ -17,7 +17,8 @@ import { registerInstallerRoutes } from './routes/installer-routes.js';
 import { registerProxyRoutes, handleProxyWebSocketUpgrade } from './proxy.js';
 import { handleAgentConnection } from './ws-agent.js';
 import { handleWebConnection } from './ws-client.js';
-import { sendToWebClient } from './ws-utils.js';
+import { broadcastAgentList, sendToWebClient } from './ws-utils.js';
+import { AGENT_VERSION_REFRESH_MS, agentRegistryVersion } from './agent-registry-version.js';
 import {
   markAgentHeartbeatPing, markAgentHeartbeatStall, shouldTerminateAgentHeartbeat,
   shouldPingWebClient, WEB_HEARTBEAT_INTERVAL_MS,
@@ -246,6 +247,12 @@ const accountDeletionTimer = setInterval(reconcileAccountDeletions, ACCOUNT_DELE
 accountDeletionTimer.unref?.();
 reconcileAccountDeletions();
 
+let agentVersionTimer;
+async function refreshAgentVersions() {
+  // One bounded, process-wide registry lookup; never block Agent registration.
+  if (await agentRegistryVersion.refresh() && !shuttingDown) await broadcastAgentList();
+}
+
 async function startServers() {
   await new Promise((resolve, reject) => {
     const onError = (err) => {
@@ -267,7 +274,15 @@ async function startServers() {
     console.log(`Users configured: ${CONFIG.users.length}`);
     console.log(`Email verification: ${isEmailConfigured() ? 'ENABLED' : 'DISABLED'}`);
   }
-  if (!shuttingDown) startCosmicWebScheduler();
+  if (!shuttingDown) {
+    startCosmicWebScheduler();
+    if (process.env.NODE_ENV !== 'test') {
+      const refresh = () => void refreshAgentVersions().catch(error => console.warn('[Agent versions] Broadcast failed:', error.message));
+      refresh();
+      agentVersionTimer = setInterval(refresh, AGENT_VERSION_REFRESH_MS);
+      agentVersionTimer.unref();
+    }
+  }
 }
 
 startServers().catch(err => {
@@ -283,6 +298,7 @@ async function gracefulShutdown(signal) {
   shuttingDown = true;
   console.log(`\n[Shutdown] Received ${signal}, starting graceful shutdown...`);
   clearInterval(accountDeletionTimer);
+  clearInterval(agentVersionTimer);
   stopCosmicWebScheduler();
 
   // Stop HTTP admission immediately; existing requests and WebSockets can drain.

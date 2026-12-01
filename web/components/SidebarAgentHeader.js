@@ -81,6 +81,7 @@ export default {
             </span>
             <span v-if="showAgentActions" class="agent-dropdown-actions">
               <button
+                v-if="agent.upgradeAvailable || upgradingAgents[agent.id]"
                 type="button"
                 class="agent-dropdown-action-btn agent-dropdown-upgrade-btn"
                 :class="{ 'update-available': agent.upgradeAvailable }"
@@ -116,12 +117,14 @@ export default {
             {{ tr('agentSettings.open', 'Agent settings') }}
           </button>
           <button
+            v-if="canUpgradeAll || upgradingAll"
             type="button"
             class="agent-dropdown-settings-option agent-dropdown-upgrade-all-option"
             @click.stop="$emit('upgrade-all-agents')"
             :disabled="!canUpgradeAll || upgradingAll"
           >
             <span v-if="upgradingAll" class="agent-dropdown-upgrade-all-spinner" aria-hidden="true"></span>
+            <svg v-else viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4m-4.5 4.5L12 4l4.5 4.5M5 16v3a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3"/></svg>
             <span>{{ upgradingAll ? tr('chat.agent.upgradingAll', 'Upgrading all…') : tr('chat.agent.upgradeAll', 'Upgrade all') }}</span>
           </button>
         </div>

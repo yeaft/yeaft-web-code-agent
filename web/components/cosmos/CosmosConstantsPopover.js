@@ -1,10 +1,12 @@
 /**
  * Yeaft Cosmos — Cosmic Constants Popover, Planet Bindings & Authentic Yeaft Settings Launchers
  */
+import CosmosUpgradeIcon from './CosmosUpgradeIcon.js';
 import { PLANETS } from '../../cosmos/constants.js';
 
 export default {
   name: 'CosmosConstantsPopover',
+  components: { CosmosUpgradeIcon },
   props: {
     constants: { type: Object, required: true },
     agents: { type: Array, default: () => [] },
@@ -12,7 +14,7 @@ export default {
     rendererMode: { type: String, default: 'webgl2' },
     upgradeCount: { type: Number, default: 0 },
     upgradeProgress: { type: String, default: '' },
-    upgradeUnavailable: { type: String, default: 'noneEligible' },
+    upgradeUnavailable: { type: String, default: '' },
   },
   emits: ['update-constant', 'reset-constants', 'assign-planet', 'open-settings', 'open-agent-settings', 'upgrade-agents'],
   template: `
@@ -36,11 +38,13 @@ export default {
         </span>
       </div>
 
-      <div class="cosmos-upgrade-bulk">
-        <button type="button" class="cosmos-upgrade-button" :disabled="!upgradeCount || !!upgradeProgress" @click="$emit('upgrade-agents')">
-          {{ $t('cosmos.upgrade.bulk') }} <span v-if="upgradeCount">{{ upgradeCount }}</span>
+      <div v-if="upgradeCount || upgradeProgress || upgradeUnavailable" class="cosmos-upgrade-bulk">
+        <button v-if="upgradeCount" type="button" class="cosmos-upgrade-button" :disabled="!!upgradeProgress" @click="$emit('upgrade-agents')">
+          <CosmosUpgradeIcon />
+          <span class="cosmos-upgrade-label">{{ $t('cosmos.upgrade.bulk') }}</span>
+          <span class="cosmos-upgrade-count">{{ upgradeCount }}</span>
         </button>
-        <span v-if="upgradeProgress || !upgradeCount" class="cosmos-upgrade-status" role="status">
+        <span v-if="upgradeProgress || (!upgradeCount && upgradeUnavailable)" class="cosmos-upgrade-status" role="status">
           {{ $t('cosmos.upgrade.' + (upgradeProgress || upgradeUnavailable)) }}
         </span>
       </div>

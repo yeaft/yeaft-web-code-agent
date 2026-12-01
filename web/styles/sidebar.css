@@ -457,8 +457,14 @@
   justify-content: center;
   gap: 6px;
   width: auto;
-  padding-left: 10px;
+  padding-inline: 10px;
+  background: var(--accent-bg);
+  color: var(--accent-blue);
   white-space: nowrap;
+}
+
+.agent-dropdown-upgrade-all-option:hover:not(:disabled) {
+  color: var(--accent-blue);
 }
 
 .agent-dropdown-upgrade-all-spinner {

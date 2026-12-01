@@ -131,4 +131,4 @@ yeaft-agent restart --name worker-a
 yeaft-agent --auto-upgrade --server wss://...
 ```
 
-服务器也可通过 `AGENT_LATEST_VERSION` 环境变量给 Agent 推升级通知。
+Web 页面使用 `pkg.yeaft.com` 的最新版信息，只在有新版时提供升级入口。宇宙中的升级会逐台执行，目前只支持空闲的 Linux systemd Agent。支持远程升级的 Windows Agent 可以在会话结束后，通过经典界面单独升级。可选的 `AGENT_LATEST_VERSION` 只在 Agent 连接时给命令行推送提示。
