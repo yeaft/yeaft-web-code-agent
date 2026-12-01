@@ -55,6 +55,10 @@ export const CONDITIONAL_BUILTIN_TOOL_NAMES = new Set([
   'CloseAgent',
   'ListAgents',
   'RouteForward',
+  'PeerAgentList',
+  'PeerAgentAsk',
+  'PeerAgentExec',
+  'PeerSendMessage',
   'JsRepl',
   'NotebookEdit',
   'ImageGeneration',
@@ -69,6 +73,7 @@ const SUB_AGENT_INTENT_RE = /(?:\bsub[ -]?agent\b|\bagent(?:s)?\b|\bparallel(?:i
 const REPL_INTENT_RE = /(?:\bjs ?repl\b|\bjavascript (?:calculation|experiment|evaluation)\b|\bcalculate\b|\bdata transform\b|JavaScript (?:计算|实验|求值)|数据转换|快速计算)/iu;
 const NOTEBOOK_INTENT_RE = /(?:\.ipynb\b|\bjupyter\b|\bnotebook (?:cell|file)\b|Jupyter|笔记本单元格)/iu;
 const IMAGE_GENERATION_INTENT_RE = /(?:\b(?:generate|make|design|draw) (?:me |us )?(?:an? |the )?(?:image|picture|logo|icon|illustration|graphic)\b|\bcreate (?:me |us )?(?:an? |the )?(?:illustration|image|picture|logo|icon|graphic)\b|生成(?:一张)?(?:图片|图像|标志|图标|插图)|创建(?:一张)?(?:插图|图片|图像|标志|图标)|画(?:一张)?(?:图|图片|图标))/iu;
+const PEER_AGENT_INTENT_RE = /(?:\bpeer[ -]?agent\b|\bremote[ -]?agent\b|\bother[ -]?agent\b|\banother[ -]?agent\b|\bpeer[ -]?session\b|\bremote[ -]?(?:exec|shell|command|machine|host)\b|\bssh\b|另一个 ?agent|其他 ?agent|远程 ?agent|对端 ?agent|跨 ?agent|两个 ?agent|远程(?:执行|命令|终端|机器|主机|shell)|同步(?:配置|数据)到另一个|从另一个 ?agent)/iu;
 const MCP_INTENT_RE = /(?:\bmcp\b|model context protocol|模型上下文协议)/iu;
 
 function messageText(message) {
@@ -136,6 +141,7 @@ export function resolveActiveToolNames({
   subAgentToolsActivated = false,
   imageGenerationConfigured = false,
   gitReadAlwaysVisible = false,
+  peerTurnActive = false,
 } = {}) {
   const registered = new Set(Array.isArray(toolNames) ? toolNames : []);
   const active = new Set(ALWAYS_VISIBLE_TOOL_NAMES.filter(name => registered.has(name)));
@@ -159,6 +165,16 @@ export function resolveActiveToolNames({
   }
 
   if (collabToolPolicy === COLLAB_TOOL_POLICY.MULTI_VP) active.add('RouteForward');
+  if (PEER_AGENT_INTENT_RE.test(intentText)) {
+    active.add('PeerAgentList');
+    active.add('PeerAgentAsk');
+    active.add('PeerAgentExec');
+    active.add('PeerSendMessage');
+  }
+  if (peerTurnActive) {
+    active.add('PeerSendMessage');
+    active.add('PeerAgentList');
+  }
   if (REPL_INTENT_RE.test(intentText)) active.add('JsRepl');
   if (NOTEBOOK_INTENT_RE.test(intentText)) active.add('NotebookEdit');
   if (imageGenerationConfigured && IMAGE_GENERATION_INTENT_RE.test(intentText)) active.add('ImageGeneration');

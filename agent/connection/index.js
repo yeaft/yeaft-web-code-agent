@@ -62,6 +62,7 @@ export function connect(WebSocketImpl = WebSocket) {
       console.log(`[PTY] Closed ${closedTerminals} terminal(s) before Agent transport replacement`);
     }
     void ctx.browserRuntime?.handleTransportDisconnect?.();
+    ctx.peerService?.handleTransportDisconnect?.('Agent transport replaced');
   }
   ctx.ws = socket;
 
@@ -84,6 +85,7 @@ export function connect(WebSocketImpl = WebSocket) {
       if (msg.type === 'auth_required' && msg.tempId) {
         console.log('Received auth challenge, sending credentials...');
         ctx.pendingAuthTempId = msg.tempId;
+        const peerPublicKey = ctx.peerService?.rotateKeyPair?.() || null;
         // Send the ordinary Agent credential via WebSocket (not URL).
         socket.send(JSON.stringify({
           type: 'auth',
@@ -91,7 +93,8 @@ export function connect(WebSocketImpl = WebSocket) {
           secret: ctx.CONFIG.agentSecret,
           capabilities: ctx.agentCapabilities,
           version: ctx.agentVersion,
-          platform: process.platform
+          platform: process.platform,
+          ...(peerPublicKey ? { peerPublicKey } : {}),
         }));
         return;
       }
@@ -123,6 +126,7 @@ export function connect(WebSocketImpl = WebSocket) {
       console.log(`[PTY] Closed ${closedTerminals} terminal(s) after Agent transport disconnect`);
     }
     void ctx.browserRuntime?.handleTransportDisconnect?.();
+    ctx.peerService?.handleTransportDisconnect?.('Agent disconnected from server');
 
     if (code === 1008) {
       console.error('Authentication failed. Check AGENT_SECRET configuration.');

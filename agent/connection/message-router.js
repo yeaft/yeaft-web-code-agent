@@ -125,6 +125,7 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
     || (typeof msg.workbenchRouteKey === 'string' && msg.workbenchRouteKey.startsWith('work-center:'))
     || (typeof msg.conversationId === 'string' && msg.conversationId.startsWith('_workbench:work-center:')))) return;
   if (await handleBrowserRuntimeMessage(msg)) return;
+  if (await ctx.peerService?.handleIncomingMessage?.(msg)) return;
   switch (msg.type) {
     case 'registered':
       invalidateYeaftProjectContexts();
@@ -142,6 +143,7 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
       });
       ctx.AGENT_ID = msg.agentId;
       ctx.agentId = msg.agentId;
+      ctx.peerService?.announcePublicKey?.();
       console.log(`Registered as agent: ${msg.agentId} (name: ${ctx.CONFIG.agentName})`);
 
       // Check server-pushed upgrade notification
