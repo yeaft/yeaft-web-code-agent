@@ -6020,28 +6020,106 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     const focusedAt18 = computeEventFrame(eventSim, 1280, 720, 0, null, 1, null, null, 1.0, 1.8);
     expect(focusedAt18.eventRadiusPx).toBeCloseTo(focusedAt1.eventRadiusPx, 4);
 
-    // 4. CosmosConstantsPopover renders accessible new sliders + reset button and emits events
-    const wrapper = mount(CosmosConstantsPopover, {
-      props: {
-        constants: { ...DEFAULT_COSMOS_CONSTANTS },
-        agents: [],
-        agentToPlanet: {},
-        rendererMode: 'webgl2',
-      },
-      global: {
-        mocks: { $t: (k) => k },
-      },
-    });
-    expect(wrapper.text()).toContain('cosmos.constants.spinSpeed');
-    expect(wrapper.text()).toContain('cosmos.constants.planetScale');
-    expect(wrapper.text()).toContain('cosmos.constants.eventScale');
-    const spinInput = wrapper.find('input[aria-label="cosmos.constants.spinSpeed"]');
-    expect(spinInput.exists()).toBe(true);
-    await spinInput.setValue('1.25');
-    expect(wrapper.emitted('update-constant')?.[0]?.[0]).toEqual({ key: 'spinSpeed', value: 1.25 });
-    await wrapper.find('.cosmos-const-reset-btn').trigger('click');
-    expect(wrapper.emitted('reset-constants')).toHaveLength(1);
-    wrapper.unmount();
+    // 4. CosmosConstantsPopover renders accessible sliders, visible header bulk upgrade button, reset button & deduplicated bottom settings
+    const { default: CosmosAgentUpgradeButton } = await import('../../web/components/cosmos/CosmosAgentUpgradeButton.js');
+    const savedGlobalVue = globalThis.Vue;
+    const savedWindowVue = window.Vue;
+    globalThis.Vue = Vue;
+    window.Vue = Vue;
+    let popoverWrapper = null;
+    let upgradeWrapper = null;
+    try {
+      popoverWrapper = mount(CosmosConstantsPopover, {
+        attachTo: document.body,
+        props: {
+          constants: { ...DEFAULT_COSMOS_CONSTANTS },
+          agents: [],
+          agentToPlanet: {},
+          rendererMode: 'webgl2',
+          upgradeCount: 2,
+        },
+        global: {
+          mocks: { $t: (k, params) => (params?.count != null ? `${k}:${params.count}` : k) },
+        },
+      });
+      expect(popoverWrapper.text()).toContain('cosmos.constants.spinSpeed');
+      expect(popoverWrapper.text()).toContain('cosmos.constants.planetScale');
+      expect(popoverWrapper.text()).toContain('cosmos.constants.eventScale');
+      const spinInput = popoverWrapper.find('input[aria-label="cosmos.constants.spinSpeed"]');
+      expect(spinInput.exists()).toBe(true);
+      await spinInput.setValue('1.25');
+      expect(popoverWrapper.emitted('update-constant')?.[0]?.[0]).toEqual({ key: 'spinSpeed', value: 1.25 });
+
+      const bulkBtn = popoverWrapper.find('.cosmos-const-head .cosmos-upgrade-icon-btn');
+      expect(bulkBtn.exists()).toBe(true);
+      expect(bulkBtn.attributes('aria-label')).toBe('cosmos.upgrade.bulkTitle:2');
+      expect(bulkBtn.find('.cosmos-upgrade-label').text()).toBe('cosmos.upgrade.bulkShort');
+      expect(bulkBtn.find('.cosmos-upgrade-count').text()).toBe('2');
+      await bulkBtn.trigger('click');
+      expect(popoverWrapper.emitted('upgrade-agents')).toHaveLength(1);
+
+      await popoverWrapper.setProps({ upgradeCount: 1 });
+      expect(popoverWrapper.find('.cosmos-upgrade-icon-btn').attributes('aria-label')).toBe('cosmos.upgrade.bulkTitleOne');
+
+      // Pending batch keeps the button focusable via aria-disabled (both nonzero and zero remaining counts)
+      await popoverWrapper.setProps({ upgradeCount: 2, upgradeProgress: 'batchPending' });
+      const pendingBtn = popoverWrapper.find('.cosmos-upgrade-icon-btn');
+      expect(pendingBtn.attributes('disabled')).toBeUndefined();
+      expect(pendingBtn.attributes('aria-disabled')).toBe('true');
+      const notice = popoverWrapper.find('.cosmos-upgrade-notice');
+      expect(notice.text()).toBe('cosmos.upgrade.batchPending');
+      expect(pendingBtn.attributes('aria-describedby')).toBe(notice.attributes('id'));
+      await pendingBtn.trigger('click');
+      expect(popoverWrapper.emitted('upgrade-agents')).toHaveLength(1);
+
+      await popoverWrapper.setProps({ upgradeCount: 0, upgradeProgress: 'batchPending' });
+      const zeroRemainingBtn = popoverWrapper.find('.cosmos-upgrade-icon-btn');
+      expect(zeroRemainingBtn.exists()).toBe(true);
+      expect(zeroRemainingBtn.attributes('aria-disabled')).toBe('true');
+      expect(zeroRemainingBtn.find('.cosmos-upgrade-count').exists()).toBe(false);
+      zeroRemainingBtn.element.focus();
+      expect(document.activeElement).toBe(zeroRemainingBtn.element);
+
+      // When batch finishes with no eligible Agents left, button unmounts and focus falls back to Reset
+      await popoverWrapper.setProps({ upgradeCount: 0, upgradeProgress: '', upgradeUnavailable: 'serverUnsupported' });
+      await Vue.nextTick();
+      expect(popoverWrapper.find('.cosmos-upgrade-icon-btn').exists()).toBe(false);
+      expect(document.activeElement).toBe(popoverWrapper.find('.cosmos-const-reset-btn').element);
+      expect(popoverWrapper.find('.cosmos-upgrade-notice').text()).toBe('cosmos.upgrade.serverUnsupported');
+
+      const cfgButtons = popoverWrapper.findAll('.cosmos-cfg-item');
+      expect(cfgButtons).toHaveLength(2);
+      expect(cfgButtons[0].text()).toContain('chat.sidebar.settings');
+      expect(cfgButtons[1].text()).toContain('agentSettings.title');
+      await cfgButtons[0].trigger('click');
+      expect(popoverWrapper.emitted('open-settings')?.[0]?.[0]).toEqual({});
+      await cfgButtons[1].trigger('click');
+      expect(popoverWrapper.emitted('open-agent-settings')?.[0]?.[0]).toEqual({ category: 'operations' });
+      await popoverWrapper.find('.cosmos-const-reset-btn').trigger('click');
+      expect(popoverWrapper.emitted('reset-constants')).toHaveLength(1);
+
+      // 5. CosmosAgentUpgradeButton renders inline header button without wrapper row and preserves disabled status semantics
+      upgradeWrapper = mount(CosmosAgentUpgradeButton, {
+        props: { reason: '' },
+        global: { mocks: { $t: (k) => k } },
+      });
+      expect(upgradeWrapper.find('.cosmos-upgrade-row').exists()).toBe(false);
+      expect(upgradeWrapper.find('.cosmos-upgrade-inline-btn').exists()).toBe(true);
+      await upgradeWrapper.find('.cosmos-upgrade-inline-btn').trigger('click');
+      expect(upgradeWrapper.emitted('upgrade')).toHaveLength(1);
+      await upgradeWrapper.setProps({ reason: 'active' });
+      expect(upgradeWrapper.find('.cosmos-upgrade-inline-btn').attributes('aria-disabled')).toBe('true');
+      expect(upgradeWrapper.find('.cosmos-hover-upgrade-status').text()).toBe('cosmos.upgrade.active');
+      await upgradeWrapper.find('.cosmos-upgrade-inline-btn').trigger('click');
+      expect(upgradeWrapper.emitted('upgrade')).toHaveLength(1);
+      await upgradeWrapper.setProps({ reason: 'current' });
+      expect(upgradeWrapper.find('button').exists()).toBe(false);
+    } finally {
+      upgradeWrapper?.unmount();
+      popoverWrapper?.unmount();
+      globalThis.Vue = savedGlobalVue;
+      window.Vue = savedWindowVue;
+    }
   });
 
   it('docks corner notifications/constants beside Cosmic Web drawer without collision and supports seamless zoom-to-Milky-Way transitions', async () => {
@@ -6914,6 +6992,172 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       if (listWrapper) listWrapper.unmount();
       globalThis.Pinia = savedGlobalPinia;
       window.Pinia = savedWindowPinia;
+    }
+  });
+
+  it('restores AppDialog focus across queued/chained dialogs and unmounted openers in focusable containers', async () => {
+    const savedGlobalVue = globalThis.Vue;
+    const savedWindowVue = window.Vue;
+    globalThis.Vue = Vue;
+    window.Vue = Vue;
+    let dialogWrapper = null;
+    const hosts = [];
+    const { alertDialog, confirmDialog, resolveDialog, useDialogState } = await import('../../web/utils/dialog.js');
+    const { default: AppDialog } = await import('../../web/components/AppDialog.js');
+
+    try {
+      dialogWrapper = mount(AppDialog, {
+        attachTo: document.body,
+        global: { mocks: { $t: (k) => k } },
+      });
+
+      const makeHost = (html) => {
+        const container = document.createElement('div');
+        container.innerHTML = html;
+        const root = container.firstElementChild;
+        document.body.appendChild(root);
+        hosts.push(root);
+        return root;
+      };
+
+      // 1. Queued dialogs retain the original opener until the final dialog closes.
+      const popover = makeHost('<section role="dialog"><button id="opener-q" type="button">Upgrade</button><button id="reset-q" type="button">Reset</button></section>');
+      const openerQ = popover.querySelector('#opener-q');
+      openerQ.focus();
+      expect(document.activeElement).toBe(openerQ);
+      const p1 = alertDialog('First notice');
+      const p2 = alertDialog('Second notice');
+      await flushPromises();
+      expect(useDialogState().open).toBe(true);
+      expect(useDialogState().message).toBe('First notice');
+      resolveDialog(true);
+      await p1;
+      await flushPromises();
+      expect(useDialogState().open).toBe(true);
+      expect(useDialogState().message).toBe('Second notice');
+      resolveDialog(true);
+      await p2;
+      await flushPromises();
+      expect(useDialogState().open).toBe(false);
+      expect(document.activeElement).toBe(openerQ);
+
+      // 2. An immediately chained follow-up dialog after confirmDialog preserves the original opener.
+      openerQ.focus();
+      const chained = (async () => {
+        if (await confirmDialog('Confirm batch?')) {
+          await alertDialog('No upgrade requests were sent');
+        }
+      })();
+      await flushPromises();
+      expect(useDialogState().message).toBe('Confirm batch?');
+      resolveDialog(true);
+      await flushPromises();
+      expect(useDialogState().open).toBe(true);
+      expect(useDialogState().message).toBe('No upgrade requests were sent');
+      resolveDialog(true);
+      await chained;
+      await flushPromises();
+      expect(useDialogState().open).toBe(false);
+      expect(document.activeElement).toBe(openerQ);
+
+      // 3. Container fallback skips unfocusable/hidden descendants until focus moves to a viable one.
+      const hiddenFirstDialog = makeHost(
+        '<section role="dialog">'
+        + '<button id="hidden-btn" type="button" hidden>Hidden</button>'
+        + '<button id="opener-rm" type="button">Upgrade</button>'
+        + '<button id="visible-fallback" type="button">Reset</button>'
+        + '</section>'
+      );
+      const openerRm = hiddenFirstDialog.querySelector('#opener-rm');
+      const visibleFallback = hiddenFirstDialog.querySelector('#visible-fallback');
+      openerRm.focus();
+      const p3 = alertDialog('Single notice');
+      await flushPromises();
+      openerRm.remove();
+      resolveDialog(true);
+      await p3;
+      await flushPromises();
+      expect(document.activeElement).toBe(visibleFallback);
+
+      // 4. Empty hover preview with tabindex="-1" receives fallback focus after opener unmounts,
+      //    both for a single dialog and for an immediately chained follow-up dialog.
+      const emptyCard = makeHost('<div class="cosmos-hover-card" role="group" tabindex="-1"><button id="single-up" type="button">Upgrade Agent</button><div class="cosmos-hover-empty">No sessions</div></div>');
+      const singleUp = emptyCard.querySelector('#single-up');
+      singleUp.focus();
+      const chainedEmpty = (async () => {
+        if (await confirmDialog('Upgrade Agent?')) {
+          await alertDialog('Agent completed the upgrade');
+        }
+      })();
+      await flushPromises();
+      singleUp.remove();
+      resolveDialog(true);
+      await flushPromises();
+      expect(useDialogState().message).toBe('Agent completed the upgrade');
+      resolveDialog(true);
+      await chainedEmpty;
+      await flushPromises();
+      expect(document.activeElement).toBe(emptyCard);
+
+      // 5. Logical fallbackFocus recovers when both opener and container unmount (e.g. Server disconnect),
+      //    skipping hidden candidates to focus the first visible control.
+      const logicalHost = makeHost(
+        '<div>'
+        + '<div class="cosmos-hover-card" role="group" tabindex="-1"><button id="disconnect-up" type="button">Upgrade Agent</button></div>'
+        + '<button id="hidden-tag" type="button" hidden>Alpha</button>'
+        + '<button id="constants-trigger" type="button">Cosmic Constants</button>'
+        + '</div>'
+      );
+      const disconnectCard = logicalHost.querySelector('.cosmos-hover-card');
+      const disconnectUp = logicalHost.querySelector('#disconnect-up');
+      const hiddenTag = logicalHost.querySelector('#hidden-tag');
+      const constantsTrigger = logicalHost.querySelector('#constants-trigger');
+      disconnectUp.focus();
+      const pDisconnect = confirmDialog('Upgrade Alpha?', {
+        fallbackFocus: () => [hiddenTag, constantsTrigger],
+      });
+      await flushPromises();
+      disconnectCard.remove();
+      resolveDialog(false);
+      await pDisconnect;
+      await flushPromises();
+      expect(document.activeElement).toBe(constantsTrigger);
+
+      // 6. preferFallbackFocus redirects parked focus to the returning Agent tag, while respecting
+      //    intentional user focus elsewhere when preferFallbackFocus is false.
+      const parkedTag = makeHost('<button id="parked-tag" type="button">Earth</button>');
+      const returningTag = makeHost('<button id="returning-tag" type="button">Alpha</button>');
+      const otherBtn = makeHost('<button id="other-btn" type="button">Beta</button>');
+      parkedTag.focus();
+      const pReconnect = alertDialog('Alpha completed the upgrade', {
+        fallbackFocus: () => [returningTag, constantsTrigger],
+        preferFallbackFocus: true,
+      });
+      await flushPromises();
+      resolveDialog(true);
+      await pReconnect;
+      await flushPromises();
+      expect(document.activeElement).toBe(returningTag);
+
+      otherBtn.focus();
+      const pUserMoved = alertDialog('Alpha completed the upgrade', {
+        fallbackFocus: () => [returningTag, constantsTrigger],
+        preferFallbackFocus: false,
+      });
+      await flushPromises();
+      resolveDialog(true);
+      await pUserMoved;
+      await flushPromises();
+      expect(document.activeElement).toBe(otherBtn);
+    } finally {
+      while (useDialogState().open) {
+        resolveDialog(false);
+        await flushPromises();
+      }
+      dialogWrapper?.unmount();
+      for (const el of hosts) el.remove();
+      globalThis.Vue = savedGlobalVue;
+      window.Vue = savedWindowVue;
     }
   });
 });

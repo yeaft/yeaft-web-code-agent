@@ -16,12 +16,74 @@ export default {
     const dialog = Vue.ref(null);
     const input = Vue.ref(null);
     let previousFocus = null;
+    let previousFocusContainer = null;
+    let previousFallbackFocus = null;
+    let previousPreferFallbackFocus = false;
+    let hasSavedFocus = false;
     let backgroundElements = [];
+
+    const canRestoreFocus = element => Boolean(
+      element?.isConnected
+      && !element.disabled
+      && !element.matches?.(':disabled')
+      && !element.closest?.('[inert], [hidden], [aria-hidden="true"]')
+    );
+
+    const tryFocus = element => {
+      if (!canRestoreFocus(element)) return false;
+      element.focus?.();
+      return document.activeElement === element;
+    };
+
+    const restoreFocus = (target, container, fallbackFocus, preferFallback = false) => {
+      const hasRealTarget = Boolean(target && target !== document.body && target !== document.documentElement);
+      if (!preferFallback && hasRealTarget && tryFocus(target)) return;
+      if (!preferFallback && canRestoreFocus(container)) {
+        for (const candidate of container.querySelectorAll?.(FOCUSABLE_SELECTOR) || []) {
+          if (tryFocus(candidate)) return;
+        }
+        if (container.tabIndex >= 0 || container.hasAttribute?.('tabindex')) {
+          if (tryFocus(container)) return;
+        }
+      }
+      if (typeof fallbackFocus === 'function') {
+        const resolved = fallbackFocus();
+        const candidates = Array.isArray(resolved) ? resolved : [resolved];
+        for (const candidate of candidates) {
+          if (tryFocus(candidate)) return;
+        }
+      }
+    };
+
+    const clearSavedFocus = () => {
+      previousFocus = null;
+      previousFocusContainer = null;
+      previousFallbackFocus = null;
+      previousPreferFallbackFocus = false;
+      hasSavedFocus = false;
+    };
+
+    const saveFocusOrigin = () => {
+      if (hasSavedFocus) {
+        if (!previousFallbackFocus && typeof state.fallbackFocus === 'function') {
+          previousFallbackFocus = state.fallbackFocus;
+        }
+        return;
+      }
+      previousFocus = document.activeElement;
+      previousFocusContainer = previousFocus?.closest?.('[role="dialog"], .cosmos-hover-card, .modal, .settings-dialog, .agent-settings-dialog') || null;
+      previousFallbackFocus = typeof state.fallbackFocus === 'function' ? state.fallbackFocus : null;
+      previousPreferFallbackFocus = state.preferFallbackFocus === true;
+      hasSavedFocus = true;
+    };
 
     const setBackgroundInert = inert => {
       if (inert) {
+        const overlay = dialog.value?.closest('.app-dialog-overlay');
+        if (!overlay) return;
+        backgroundElements.forEach(element => { element.inert = false; });
         backgroundElements = Array.from(document.body.children).filter(element => (
-          element !== dialog.value?.closest('.app-dialog-overlay')
+          element !== overlay
           && !element.classList.contains('app-dialog-overlay')
         ));
         backgroundElements.forEach(element => { element.inert = true; });
@@ -33,6 +95,7 @@ export default {
 
     const focusPrimaryControl = () => {
       Vue.nextTick(() => {
+        if (!state.open) return;
         if (state.type === 'prompt') input.value?.focus?.();
         else dialog.value?.querySelector('.app-dialog-confirm')?.focus?.();
       });
@@ -40,13 +103,21 @@ export default {
 
     Vue.watch(() => state.open, (open, wasOpen) => {
       if (open && !wasOpen) {
-        previousFocus = document.activeElement;
-        Vue.nextTick(() => setBackgroundInert(true));
+        saveFocusOrigin();
+        Vue.nextTick(() => {
+          if (state.open) setBackgroundInert(true);
+        });
       } else if (!open && wasOpen) {
         setBackgroundInert(false);
         Vue.nextTick(() => {
-          if (previousFocus?.isConnected) previousFocus.focus?.();
-          previousFocus = null;
+          // Keep the original opener/container intact if another dialog opened in the chain.
+          if (state.open || !hasSavedFocus) return;
+          const target = previousFocus;
+          const container = previousFocusContainer;
+          const fallbackFocus = previousFallbackFocus;
+          const preferFallback = previousPreferFallbackFocus;
+          clearSavedFocus();
+          restoreFocus(target, container, fallbackFocus, preferFallback);
         });
       }
     });
@@ -91,6 +162,7 @@ export default {
     Vue.onBeforeUnmount(() => {
       document.removeEventListener('keydown', onDocumentKeydown);
       setBackgroundInert(false);
+      clearSavedFocus();
     });
 
     return { state, dialog, input, cancel, confirm, onKeydown };

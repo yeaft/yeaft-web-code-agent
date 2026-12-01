@@ -37,38 +37,44 @@
 
 .cosmos-const-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 6px 8px;
   padding-bottom: 8px;
   margin-bottom: 8px;
   border-bottom: 1px solid rgba(186, 214, 255, 0.12);
 }
 
 .cosmos-const-title {
-  font-size: 12px;
+  flex: 0 0 auto;
+  max-width: 100%;
+  font-size: 0.75rem;
   font-weight: 500;
   color: var(--c-ink);
+  overflow-wrap: break-word;
 }
 
 .cosmos-const-sym {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  max-width: 100%;
+  gap: 4px;
   font-family: var(--font-mono, monospace);
-  font-size: 10.5px;
+  font-size: 0.65625rem;
   color: var(--c-cyan);
   letter-spacing: 0.08em;
 }
 
 .cosmos-const-engine-badge {
   font-family: var(--font-sans, inherit);
-  font-size: 9.5px;
+  font-size: 0.59375rem;
   letter-spacing: 0.02em;
-  padding: 1px 6px;
+  padding: 2px 6px;
   border-radius: 999px;
-  background: rgba(124, 196, 255, 0.12);
-  border: 1px solid rgba(124, 196, 255, 0.28);
-  color: rgba(214, 236, 255, 0.90);
+  background: rgba(124, 196, 255, 0.10);
+  color: rgba(214, 236, 255, 0.86);
 }
 
 .cosmos-const-reset-btn {
@@ -76,30 +82,29 @@
   align-items: center;
   justify-content: center;
   min-height: 24px;
+  max-width: 100%;
   font-family: var(--font-sans, inherit);
-  font-size: 10px;
+  font-size: 0.65625rem;
   letter-spacing: 0.02em;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(186, 214, 255, 0.20);
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: transparent;
+  border: 0;
   color: var(--c-muted);
   cursor: pointer;
-  transition: color 140ms ease, border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+  transition: color 140ms ease, background 140ms ease;
 }
 
 .cosmos-const-reset-btn:hover {
   color: var(--c-ink);
-  border-color: rgba(124, 196, 255, 0.48);
   background: rgba(124, 196, 255, 0.14);
 }
 
 .cosmos-const-reset-btn:focus-visible {
   color: var(--c-ink);
-  border-color: rgba(124, 196, 255, 0.72);
   background: rgba(124, 196, 255, 0.16);
-  outline: none;
-  box-shadow: 0 0 0 2px rgba(124, 196, 255, 0.45);
+  outline: 2px solid var(--c-cyan);
+  outline-offset: 1px;
 }
 
 .cosmos-const-slider {
@@ -222,10 +227,10 @@
   white-space: nowrap;
 }
 
-.cosmos-cfg-grid {
+.cosmos-cfg-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
 
 .cosmos-cfg-item {
@@ -234,50 +239,39 @@
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  padding: 7px 9px;
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(186, 214, 255, 0.10);
+  min-height: 34px;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
   color: var(--c-ink);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease;
-}
-
-.cosmos-cfg-settings {
-  min-height: 44px;
-  margin-bottom: 12px;
-  font-weight: 500;
+  transition: background 140ms ease, color 140ms ease;
 }
 
 .cosmos-cfg-item:hover {
-  background: rgba(124, 196, 255, 0.13);
-  border-color: rgba(124, 196, 255, 0.30);
+  background: rgba(124, 196, 255, 0.12);
 }
 
-.cosmos-cfg-item-copy {
-  min-width: 0;
-}
-
-.cosmos-cfg-item-name {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--c-ink);
-}
-
-.cosmos-cfg-item-desc {
-  font-size: 10px;
-  color: var(--c-faint);
-  margin-top: 1px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.cosmos-cfg-item:focus-visible {
+  outline: 2px solid var(--c-cyan);
+  outline-offset: -1px;
 }
 
 .cosmos-cfg-chevron {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--c-faint);
   flex-shrink: 0;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .cosmos-cfg-item {
+    min-height: 40px;
+  }
 }
 
 /* Ensure real Yeaft Settings/Create modals render above the Cosmos stage */

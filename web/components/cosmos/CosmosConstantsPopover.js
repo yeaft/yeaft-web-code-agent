@@ -29,7 +29,24 @@ export default {
         <span class="cosmos-const-title">{{ $t('cosmos.constants.title') }}</span>
         <span class="cosmos-const-sym">
           <span class="cosmos-const-engine-badge">{{ rendererMode === '2d' ? $t('cosmos.constants.renderer2D') : $t('cosmos.constants.rendererWebGL') }}</span>
+          <!-- Keep the dialog opener focusable while a batch is pending. -->
           <button
+            v-if="showBulkBtn"
+            ref="bulkBtnRef"
+            type="button"
+            class="cosmos-upgrade-button cosmos-upgrade-icon-btn"
+            :aria-disabled="bulkDisabled"
+            :aria-describedby="noticeKey ? noticeId : null"
+            :title="bulkLabel"
+            :aria-label="bulkLabel"
+            @click="!bulkDisabled && $emit('upgrade-agents')"
+          >
+            <CosmosUpgradeIcon />
+            <span class="cosmos-upgrade-label">{{ $t('cosmos.upgrade.bulkShort') }}</span>
+            <span v-if="upgradeCount" class="cosmos-upgrade-count">{{ upgradeCount }}</span>
+          </button>
+          <button
+            ref="resetBtnRef"
             type="button"
             class="cosmos-const-reset-btn"
             :title="$t('cosmos.constants.resetTitle')"
@@ -38,22 +55,9 @@ export default {
         </span>
       </div>
 
-      <div v-if="upgradeCount || upgradeProgress || upgradeUnavailable" class="cosmos-upgrade-bulk">
-        <button v-if="upgradeCount" type="button" class="cosmos-upgrade-button" :disabled="!!upgradeProgress" @click="$emit('upgrade-agents')">
-          <CosmosUpgradeIcon />
-          <span class="cosmos-upgrade-label">{{ $t('cosmos.upgrade.bulk') }}</span>
-          <span class="cosmos-upgrade-count">{{ upgradeCount }}</span>
-        </button>
-        <span v-if="upgradeProgress || (!upgradeCount && upgradeUnavailable)" class="cosmos-upgrade-status" role="status">
-          {{ $t('cosmos.upgrade.' + (upgradeProgress || upgradeUnavailable)) }}
-        </span>
+      <div v-if="noticeKey" :id="noticeId" class="cosmos-upgrade-status cosmos-upgrade-notice" role="status">
+        {{ $t('cosmos.upgrade.' + noticeKey) }}
       </div>
-
-      <button type="button" class="cosmos-cfg-item cosmos-cfg-settings"
-        @click="$emit('open-settings', {})">
-        {{ $t('chat.sidebar.settings') }}
-        <span class="cosmos-cfg-chevron" aria-hidden="true">›</span>
-      </button>
 
       <div class="cosmos-const-slider">
         <div class="cosmos-const-slider-top">
@@ -267,62 +271,51 @@ export default {
         </div>
       </div>
 
-      <!-- Authentic Yeaft System Configuration Entrypoints -->
-      <div class="cosmos-const-section">
-        <div class="cosmos-const-section-title">{{ $t('cosmos.constants.yeaftConfig') }}</div>
-        <div class="cosmos-cfg-grid">
-          <button type="button" class="cosmos-cfg-item" @click="$emit('open-settings', { tab: 'general' })">
-            <div class="cosmos-cfg-item-copy">
-              <div class="cosmos-cfg-item-name">{{ $t('cosmos.constants.cfgGeneral') }}</div>
-              <div class="cosmos-cfg-item-desc">{{ $t('cosmos.constants.cfgGeneralDesc') }}</div>
-            </div>
-            <span class="cosmos-cfg-chevron" aria-hidden="true">›</span>
-          </button>
+      <!-- Authentic Yeaft Settings Entrypoints -->
+      <div class="cosmos-const-section cosmos-cfg-list">
+        <button
+          type="button"
+          class="cosmos-cfg-item cosmos-cfg-settings"
+          @click="$emit('open-settings', {})"
+        >
+          <span>{{ $t('chat.sidebar.settings') }}</span>
+          <span class="cosmos-cfg-chevron" aria-hidden="true">›</span>
+        </button>
 
-          <button type="button" class="cosmos-cfg-item" @click="$emit('open-agent-settings', { category: 'llm' })">
-            <div class="cosmos-cfg-item-copy">
-              <div class="cosmos-cfg-item-name">{{ $t('cosmos.constants.cfgLlm') }}</div>
-              <div class="cosmos-cfg-item-desc">{{ $t('cosmos.constants.cfgLlmDesc') }}</div>
-            </div>
-            <span class="cosmos-cfg-chevron" aria-hidden="true">›</span>
-          </button>
-
-          <button type="button" class="cosmos-cfg-item" @click="$emit('open-settings', { tab: 'yeaft', subTab: 'vp' })">
-            <div class="cosmos-cfg-item-copy">
-              <div class="cosmos-cfg-item-name">{{ $t('cosmos.constants.cfgEngine') }}</div>
-              <div class="cosmos-cfg-item-desc">{{ $t('cosmos.constants.cfgEngineDesc') }}</div>
-            </div>
-            <span class="cosmos-cfg-chevron" aria-hidden="true">›</span>
-          </button>
-
-          <button type="button" class="cosmos-cfg-item" @click="$emit('open-agent-settings', { category: 'operations' })">
-            <div class="cosmos-cfg-item-copy">
-              <div class="cosmos-cfg-item-name">{{ $t('cosmos.constants.cfgAgent') }}</div>
-              <div class="cosmos-cfg-item-desc">{{ $t('cosmos.constants.cfgAgentDesc') }}</div>
-            </div>
-            <span class="cosmos-cfg-chevron" aria-hidden="true">›</span>
-          </button>
-
-          <button type="button" class="cosmos-cfg-item" @click="$emit('open-settings', { tab: 'security' })">
-            <div class="cosmos-cfg-item-copy">
-              <div class="cosmos-cfg-item-name">{{ $t('cosmos.constants.cfgSecurity') }}</div>
-              <div class="cosmos-cfg-item-desc">{{ $t('cosmos.constants.cfgSecurityDesc') }}</div>
-            </div>
-            <span class="cosmos-cfg-chevron" aria-hidden="true">›</span>
-          </button>
-
-          <button type="button" class="cosmos-cfg-item" @click="$emit('open-settings', { tab: 'account' })">
-            <div class="cosmos-cfg-item-copy">
-              <div class="cosmos-cfg-item-name">{{ $t('cosmos.constants.cfgAccount') }}</div>
-              <div class="cosmos-cfg-item-desc">{{ $t('cosmos.constants.cfgAccountDesc') }}</div>
-            </div>
-            <span class="cosmos-cfg-chevron" aria-hidden="true">›</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          class="cosmos-cfg-item cosmos-cfg-agent-settings"
+          @click="$emit('open-agent-settings', { category: 'operations' })"
+        >
+          <span>{{ $t('agentSettings.title') }}</span>
+          <span class="cosmos-cfg-chevron" aria-hidden="true">›</span>
+        </button>
       </div>
     </section>
   `,
-  setup() {
-    return { planets: PLANETS };
+  computed: {
+    bulkLabel() {
+      if (this.upgradeCount === 1) return this.$t('cosmos.upgrade.bulkTitleOne');
+      if (this.upgradeCount > 1) return this.$t('cosmos.upgrade.bulkTitle', { count: this.upgradeCount });
+      return this.$t('cosmos.upgrade.bulk');
+    },
+  },
+  setup(props) {
+    const bulkBtnRef = Vue.ref(null);
+    const resetBtnRef = Vue.ref(null);
+    const noticeId = `cosmos-upgrade-notice-${Vue.useId()}`;
+    const showBulkBtn = Vue.computed(() => Boolean(props.upgradeCount || props.upgradeProgress === 'batchPending'));
+    const bulkDisabled = Vue.computed(() => Boolean(props.upgradeProgress) || !props.upgradeCount);
+    const noticeKey = Vue.computed(() => props.upgradeProgress || (!props.upgradeCount ? props.upgradeUnavailable : ''));
+
+    Vue.watch(showBulkBtn, (visible) => {
+      if (!visible && bulkBtnRef.value && document.activeElement === bulkBtnRef.value) {
+        Vue.nextTick(() => {
+          if (document.activeElement === document.body && !document.querySelector('.app-dialog-overlay')) resetBtnRef.value?.focus?.();
+        });
+      }
+    }, { flush: 'pre' });
+
+    return { planets: PLANETS, bulkBtnRef, resetBtnRef, noticeId, showBulkBtn, bulkDisabled, noticeKey };
   },
 };

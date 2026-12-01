@@ -388,16 +388,14 @@ export default {
         <div class="cosmos-hover-head">
           <span class="cosmos-hover-id">
             <span class="cosmos-status-pip" :class="hoverCardAgent.status"></span>
-            <span>{{ hoverCardAgent.name }}</span>
+            <span class="cosmos-hover-name">{{ hoverCardAgent.name }}</span>
             <span class="cosmos-hover-planet">· {{ $t('cosmos.planets.' + hoverPlanetId + '.name') }}</span>
           </span>
-          <span class="cosmos-hover-path" v-if="hoverCardAgent.folder">{{ hoverCardAgent.folder }}</span>
+          <CosmosAgentUpgradeButton
+            :reason="upgradeReasons[hoverCardAgent.id]"
+            @upgrade="upgradeOne(hoverCardAgent.id, hoverPlanetId)"
+          />
         </div>
-
-        <CosmosAgentUpgradeButton
-          :reason="upgradeReasons[hoverCardAgent.id]"
-          @upgrade="upgradeOne(hoverCardAgent.id, hoverPlanetId)"
-        />
 
         <div class="cosmos-hover-list">
           <button
@@ -1595,11 +1593,63 @@ export default {
       hoverPlanetId.value = null;
     }
 
+    let parkedUpgradeFocus = null;
+
     // A teleported dialog temporarily moves focus off the preview. Keep its
     // trigger mounted for focus restoration, then resume normal dismissal.
     Vue.watch(() => dialogState.open, (open) => {
       if (!open && hoverPlanetId.value) scheduleHideHover(320);
     });
+
+    // When a restarting Agent leaves the Server inventory (or another Agent takes its planet),
+    // clear the stale preview, park keyboard focus on Cosmic Constants, and remember the Agent ID
+    // so the reconnect result dialog returns focus to the returning Agent (or Cosmic Constants).
+    Vue.watch(hoverCardAgent, (nextAgent, prevAgent) => {
+      if (prevAgent && nextAgent?.id !== prevAgent.id && hoverCardHasFocus()) {
+        const upgradingAgentId = store.agentOperations?.[prevAgent.id]?.upgrade?.pending ? prevAgent.id : null;
+        hideHoverImmediate();
+        Vue.nextTick(() => {
+          if (document.activeElement !== document.body || dialogState.open) return;
+          const el = constantsTriggerRef.value;
+          if (!el?.isConnected || el.disabled || el.closest?.('[inert], [hidden]')) return;
+          el.focus?.({ preventScroll: true });
+          if (document.activeElement === el && upgradingAgentId) {
+            parkedUpgradeFocus = { agentId: upgradingAgentId, element: el };
+          }
+        });
+      }
+    }, { flush: 'pre' });
+
+    function resolveUpgradeFocusTargets(agentId) {
+      const targets = [];
+      if (agentId) {
+        if (hoverCardRef.value && hoverCardAgent.value?.id === agentId) {
+          targets.push(hoverCardRef.value);
+        }
+        const planetId = assignments.value.agentToPlanet[agentId];
+        if (planetId && agentsByPlanet.value[planetId]?.id === agentId && domRefs.tags[planetId]) {
+          targets.push(domRefs.tags[planetId]);
+        }
+      }
+      if (constantsTriggerRef.value) targets.push(constantsTriggerRef.value);
+      return targets;
+    }
+
+    function upgradeDialogFocusOptions(agentId = null, { consumeParked = false } = {}) {
+      let preferFallbackFocus = false;
+      if (consumeParked && parkedUpgradeFocus && (!agentId || parkedUpgradeFocus.agentId === agentId)) {
+        preferFallbackFocus = document.activeElement === parkedUpgradeFocus.element
+          || document.activeElement === document.body
+          || document.activeElement === document.documentElement;
+        parkedUpgradeFocus = null;
+      } else if (!consumeParked && agentId && parkedUpgradeFocus?.agentId === agentId) {
+        parkedUpgradeFocus = null;
+      }
+      return {
+        fallbackFocus: () => resolveUpgradeFocusTargets(agentId),
+        preferFallbackFocus,
+      };
+    }
 
     function jumpToScale(targetLog) {
       resetZoomOverscrolls();
@@ -1762,7 +1812,7 @@ export default {
     ));
 
     const { reasons: upgradeReasons, count: upgradeCount, bulkUnavailable: upgradeUnavailable, upgrading: upgradeProgress, upgradeOne, upgradeBulk } =
-      useAgentUpgrades(store, projectedAgentList, agentsLiveForCosmos, $t, agentId => assignments.value.agentToPlanet[agentId]);
+      useAgentUpgrades(store, projectedAgentList, agentsLiveForCosmos, $t, agentId => assignments.value.agentToPlanet[agentId], upgradeDialogFocusOptions);
 
     const isWebModalBlocking = Vue.computed(() => Boolean(
       cosmicWebStore.readerExpanded

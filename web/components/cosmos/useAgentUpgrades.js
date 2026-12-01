@@ -4,10 +4,16 @@ import { YEAFT_RUNNING_VP_STATES } from '../../stores/helpers/yeaft-runtime-stat
 import { parseYeaftSessionIdentity } from '../../stores/helpers/yeaft-session-identity.js';
 
 // Cosmos adds a session-activity guard to the shared upgrade capability/operation contract.
-export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetForAgent) {
+export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetForAgent, getDialogFocusOptions = null) {
   const confirming = Vue.ref(false);
-  const dialogOptions = (key, planetTheme) => ({ planetTheme, title: t(`cosmos.upgrade.${key}`) });
-  const result = (message, planetTheme = 'system') => alertDialog(message, dialogOptions('resultTitle', planetTheme));
+  const dialogOptions = (key, planetTheme, agentId = null, focusOpts = undefined) => ({
+    planetTheme,
+    title: t(`cosmos.upgrade.${key}`),
+    ...(getDialogFocusOptions ? getDialogFocusOptions(agentId, focusOpts) : null),
+  });
+  const result = (message, planetTheme = 'system', agentId = null) => (
+    alertDialog(message, dialogOptions('resultTitle', planetTheme, agentId, { consumeParked: true }))
+  );
   const connectionReady = () => agentsLive.value && !store.wsVerifying && !store.networkOffline
     && navigator.onLine !== false && store.ws?.readyState === WebSocket.OPEN;
 
@@ -73,7 +79,7 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
     singleRequests.delete(detail.agentId);
     result(detail.success
       ? `${request.name}\n${t('chat.agent.alreadyLatest', { version: detail.version || '?' })}`
-      : failureMessage(request.name, detail), request.planetTheme);
+      : failureMessage(request.name, detail), request.planetTheme, detail.agentId);
   }
 
   Vue.watch(() => store.agentOperations, (operations) => {
@@ -82,7 +88,7 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
       if (operation?.requestId !== request.id || operation.pending) continue;
       singleRequests.delete(agentId);
       const key = operation.error === 'version_unconfirmed' ? 'versionUnconfirmed' : (operation.error ? 'timeout' : 'completed');
-      result(t(`cosmos.upgrade.${key}`, { name: request.name, version: operation.targetVersion || '—' }), request.planetTheme);
+      result(t(`cosmos.upgrade.${key}`, { name: request.name, version: operation.targetVersion || '—' }), request.planetTheme, agentId);
     }
   });
   Vue.watch([() => store.agentUpgradeBatch, ownBatch], ([batch, own]) => {
@@ -120,10 +126,10 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
     try {
       const version = agent.raw.upgradeAvailable;
       if (!await confirmDialog(t('chat.agent.upgradeConfirm', { name: agent.name }), {
-        ...dialogOptions('single', planetTheme), confirmLabel: t('cosmos.upgrade.confirm'),
+        ...dialogOptions('single', planetTheme, agentId), confirmLabel: t('cosmos.upgrade.confirm'),
       }) || disposed) return;
       if (!candidates.value.some(item => item.id === agentId && item.raw.upgradeAvailable === version) || !store.upgradeAgent(agentId, null, { requireIdle: true })) {
-        result(t('cosmos.upgrade.notStarted'), planetTheme);
+        result(t('cosmos.upgrade.notStarted'), planetTheme, agentId);
         return;
       }
       singleRequests.set(agentId, {
