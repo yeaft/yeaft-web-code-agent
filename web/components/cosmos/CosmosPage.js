@@ -1601,24 +1601,20 @@ export default {
       if (!open && hoverPlanetId.value) scheduleHideHover(320);
     });
 
-    // When a restarting Agent leaves the Server inventory, its hover preview unmounts.
-    // Rescue keyboard focus immediately and remember the Agent ID so the reconnect result
-    // dialog can return focus to the returning Agent (or Cosmic Constants if absent).
+    // When a restarting Agent leaves the Server inventory (or another Agent takes its planet),
+    // clear the stale preview, park keyboard focus on Cosmic Constants, and remember the Agent ID
+    // so the reconnect result dialog returns focus to the returning Agent (or Cosmic Constants).
     Vue.watch(hoverCardAgent, (nextAgent, prevAgent) => {
-      if (!nextAgent && prevAgent && hoverCardHasFocus()) {
-        const lostPlanetId = hoverPlanetId.value;
+      if (prevAgent && nextAgent?.id !== prevAgent.id && hoverCardHasFocus()) {
         const upgradingAgentId = store.agentOperations?.[prevAgent.id]?.upgrade?.pending ? prevAgent.id : null;
         hideHoverImmediate();
         Vue.nextTick(() => {
           if (document.activeElement !== document.body || dialogState.open) return;
-          const candidates = [lostPlanetId ? domRefs.tags[lostPlanetId] : null, constantsTriggerRef.value];
-          for (const el of candidates) {
-            if (!el?.isConnected || el.disabled || el.closest?.('[inert], [hidden]')) continue;
-            el.focus?.({ preventScroll: true });
-            if (document.activeElement === el) {
-              if (upgradingAgentId) parkedUpgradeFocus = { agentId: upgradingAgentId, element: el };
-              return;
-            }
+          const el = constantsTriggerRef.value;
+          if (!el?.isConnected || el.disabled || el.closest?.('[inert], [hidden]')) return;
+          el.focus?.({ preventScroll: true });
+          if (document.activeElement === el && upgradingAgentId) {
+            parkedUpgradeFocus = { agentId: upgradingAgentId, element: el };
           }
         });
       }

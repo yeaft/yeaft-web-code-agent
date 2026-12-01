@@ -219,8 +219,6 @@ test('The keyboard can open a planet preview, upgrade, and return focus', async 
   await expect(single).toBeDisabled();
   await expect(single).toBeFocused();
   wire.ack(wire.requests[1], { version: '2.0.0' });
-  wire.list([agent('alpha', 'Alpha', { online: false }), agent('beta', 'Beta')]);
-  await page.waitForFunction(() => !window.Pinia.useChatStore().agents[0]?.online);
   wire.list([agent('alpha', 'Alpha', { version: '2.0.0', upgradeAvailable: null, upToDate: true }), agent('beta', 'Beta')]);
   await expect(result(page)).toContainText('Alpha completed the upgrade and reconnected');
   await page.keyboard.press('Escape');
@@ -264,7 +262,7 @@ test('One-Agent upgrade restores keyboard focus across real Server disconnect an
   wire.ack(wire.requests[0], { version: '2.0.0' });
   wire.list([]);
   await expect(card).toHaveCount(0);
-  await expect.poll(() => page.evaluate(() => document.activeElement !== document.body)).toBe(true);
+  await expect(constantsBtn).toBeFocused();
 
   // Reconnect Alpha as current: dismissing the result returns focus to Alpha's planet tag.
   wire.list([agent('alpha', 'Alpha', { version: '2.0.0', upgradeAvailable: null, upToDate: true })]);
@@ -272,9 +270,9 @@ test('One-Agent upgrade restores keyboard focus across real Server disconnect an
   await page.keyboard.press('Escape');
   await expect(planetTag(page, 'Alpha')).toBeFocused();
 
-  // 2. If Alpha disappears permanently while confirming (no visible tag left), dismissing the
-  //    chained "No upgrade requests were sent" dialog falls back to Cosmic Constants.
-  wire.list([agent('alpha', 'Alpha', { version: '2.0.0', upgradeAvailable: '3.0.0', upToDate: false })]);
+  // 2. If another Agent inherits Alpha's planet when Alpha disconnects, Beta must not hijack focus.
+  const beta = agent('beta', 'Beta');
+  wire.list([agent('alpha', 'Alpha', { version: '2.0.0', upgradeAvailable: '3.0.0', upToDate: false }), beta]);
   await expect(planetTag(page, 'Alpha')).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(card).toBeFocused();
@@ -282,13 +280,18 @@ test('One-Agent upgrade restores keyboard focus across real Server disconnect an
   await expect(single).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(confirmUpgrade(page)).toBeFocused();
-  wire.list([]);
-  await expect(card).toHaveCount(0);
   await page.keyboard.press('Enter');
-  await expect(result(page)).toContainText('No upgrade requests were sent');
+  await expect.poll(() => wire.requests.length).toBe(2);
+  wire.ack(wire.requests[1], { version: '3.0.0' });
+  wire.list([beta]);
+  await expect(card).toHaveCount(0);
+  await expect(constantsBtn).toBeFocused();
+  // Simulate timeout while Alpha is still absent: dismissing returns to Cosmic Constants, not Beta.
+  await page.evaluate(() => window.Pinia.useChatStore().finishAgentOperation('alpha', 'upgrade', 'timeout'));
+  await expect(result(page)).toContainText('before the timeout');
   await page.keyboard.press('Escape');
   await expect(constantsBtn).toBeFocused();
-  expect(wire.requests).toHaveLength(1);
+  expect(wire.requests).toHaveLength(2);
 });
 
 test.describe('compact touch layout', () => {
