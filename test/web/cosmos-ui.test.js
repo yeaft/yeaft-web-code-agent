@@ -6020,68 +6020,106 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     const focusedAt18 = computeEventFrame(eventSim, 1280, 720, 0, null, 1, null, null, 1.0, 1.8);
     expect(focusedAt18.eventRadiusPx).toBeCloseTo(focusedAt1.eventRadiusPx, 4);
 
-    // 4. CosmosConstantsPopover renders accessible sliders, header bulk upgrade icon, reset button & deduplicated bottom settings
+    // 4. CosmosConstantsPopover renders accessible sliders, visible header bulk upgrade button, reset button & deduplicated bottom settings
     const { default: CosmosAgentUpgradeButton } = await import('../../web/components/cosmos/CosmosAgentUpgradeButton.js');
-    const wrapper = mount(CosmosConstantsPopover, {
-      props: {
-        constants: { ...DEFAULT_COSMOS_CONSTANTS },
-        agents: [],
-        agentToPlanet: {},
-        rendererMode: 'webgl2',
-        upgradeCount: 2,
-      },
-      global: {
-        mocks: { $t: (k, params) => (params?.count != null ? `${k}:${params.count}` : k) },
-      },
-    });
-    expect(wrapper.text()).toContain('cosmos.constants.spinSpeed');
-    expect(wrapper.text()).toContain('cosmos.constants.planetScale');
-    expect(wrapper.text()).toContain('cosmos.constants.eventScale');
-    const spinInput = wrapper.find('input[aria-label="cosmos.constants.spinSpeed"]');
-    expect(spinInput.exists()).toBe(true);
-    await spinInput.setValue('1.25');
-    expect(wrapper.emitted('update-constant')?.[0]?.[0]).toEqual({ key: 'spinSpeed', value: 1.25 });
-    const bulkBtn = wrapper.find('.cosmos-const-head .cosmos-upgrade-icon-btn');
-    expect(bulkBtn.exists()).toBe(true);
-    expect(bulkBtn.attributes('aria-label')).toBe('cosmos.upgrade.bulkTitle:2');
-    expect(bulkBtn.find('.cosmos-upgrade-count').text()).toBe('2');
-    await bulkBtn.trigger('click');
-    expect(wrapper.emitted('upgrade-agents')).toHaveLength(1);
-    await wrapper.setProps({ upgradeProgress: 'batchPending' });
-    expect(wrapper.find('.cosmos-upgrade-icon-btn').attributes('disabled')).toBeDefined();
-    expect(wrapper.find('.cosmos-upgrade-notice').text()).toBe('cosmos.upgrade.batchPending');
-    await wrapper.setProps({ upgradeCount: 0, upgradeProgress: '', upgradeUnavailable: 'serverUnsupported' });
-    expect(wrapper.find('.cosmos-upgrade-icon-btn').exists()).toBe(false);
-    expect(wrapper.find('.cosmos-upgrade-notice').text()).toBe('cosmos.upgrade.serverUnsupported');
-    const cfgButtons = wrapper.findAll('.cosmos-cfg-item');
-    expect(cfgButtons).toHaveLength(2);
-    expect(cfgButtons[0].text()).toContain('chat.sidebar.settings');
-    expect(cfgButtons[1].text()).toContain('agentSettings.title');
-    await cfgButtons[0].trigger('click');
-    expect(wrapper.emitted('open-settings')?.[0]?.[0]).toEqual({});
-    await cfgButtons[1].trigger('click');
-    expect(wrapper.emitted('open-agent-settings')?.[0]?.[0]).toEqual({ category: 'operations' });
-    await wrapper.find('.cosmos-const-reset-btn').trigger('click');
-    expect(wrapper.emitted('reset-constants')).toHaveLength(1);
-    wrapper.unmount();
+    const savedGlobalVue = globalThis.Vue;
+    const savedWindowVue = window.Vue;
+    globalThis.Vue = Vue;
+    window.Vue = Vue;
+    let popoverWrapper = null;
+    let upgradeWrapper = null;
+    try {
+      popoverWrapper = mount(CosmosConstantsPopover, {
+        attachTo: document.body,
+        props: {
+          constants: { ...DEFAULT_COSMOS_CONSTANTS },
+          agents: [],
+          agentToPlanet: {},
+          rendererMode: 'webgl2',
+          upgradeCount: 2,
+        },
+        global: {
+          mocks: { $t: (k, params) => (params?.count != null ? `${k}:${params.count}` : k) },
+        },
+      });
+      expect(popoverWrapper.text()).toContain('cosmos.constants.spinSpeed');
+      expect(popoverWrapper.text()).toContain('cosmos.constants.planetScale');
+      expect(popoverWrapper.text()).toContain('cosmos.constants.eventScale');
+      const spinInput = popoverWrapper.find('input[aria-label="cosmos.constants.spinSpeed"]');
+      expect(spinInput.exists()).toBe(true);
+      await spinInput.setValue('1.25');
+      expect(popoverWrapper.emitted('update-constant')?.[0]?.[0]).toEqual({ key: 'spinSpeed', value: 1.25 });
 
-    // 5. CosmosAgentUpgradeButton renders inline header button without wrapper row and preserves disabled status semantics
-    const upgradeWrapper = mount(CosmosAgentUpgradeButton, {
-      props: { reason: '' },
-      global: { mocks: { $t: (k) => k } },
-    });
-    expect(upgradeWrapper.find('.cosmos-upgrade-row').exists()).toBe(false);
-    expect(upgradeWrapper.find('.cosmos-upgrade-inline-btn').exists()).toBe(true);
-    await upgradeWrapper.find('.cosmos-upgrade-inline-btn').trigger('click');
-    expect(upgradeWrapper.emitted('upgrade')).toHaveLength(1);
-    await upgradeWrapper.setProps({ reason: 'active' });
-    expect(upgradeWrapper.find('.cosmos-upgrade-inline-btn').attributes('aria-disabled')).toBe('true');
-    expect(upgradeWrapper.find('.cosmos-hover-upgrade-status').text()).toBe('cosmos.upgrade.active');
-    await upgradeWrapper.find('.cosmos-upgrade-inline-btn').trigger('click');
-    expect(upgradeWrapper.emitted('upgrade')).toHaveLength(1);
-    await upgradeWrapper.setProps({ reason: 'current' });
-    expect(upgradeWrapper.find('button').exists()).toBe(false);
-    upgradeWrapper.unmount();
+      const bulkBtn = popoverWrapper.find('.cosmos-const-head .cosmos-upgrade-icon-btn');
+      expect(bulkBtn.exists()).toBe(true);
+      expect(bulkBtn.attributes('aria-label')).toBe('cosmos.upgrade.bulkTitle:2');
+      expect(bulkBtn.find('.cosmos-upgrade-label').text()).toBe('cosmos.upgrade.bulkShort');
+      expect(bulkBtn.find('.cosmos-upgrade-count').text()).toBe('2');
+      await bulkBtn.trigger('click');
+      expect(popoverWrapper.emitted('upgrade-agents')).toHaveLength(1);
+
+      await popoverWrapper.setProps({ upgradeCount: 1 });
+      expect(popoverWrapper.find('.cosmos-upgrade-icon-btn').attributes('aria-label')).toBe('cosmos.upgrade.bulkTitleOne');
+
+      // Pending batch keeps the button focusable via aria-disabled (both nonzero and zero remaining counts)
+      await popoverWrapper.setProps({ upgradeCount: 2, upgradeProgress: 'batchPending' });
+      const pendingBtn = popoverWrapper.find('.cosmos-upgrade-icon-btn');
+      expect(pendingBtn.attributes('disabled')).toBeUndefined();
+      expect(pendingBtn.attributes('aria-disabled')).toBe('true');
+      const notice = popoverWrapper.find('.cosmos-upgrade-notice');
+      expect(notice.text()).toBe('cosmos.upgrade.batchPending');
+      expect(pendingBtn.attributes('aria-describedby')).toBe(notice.attributes('id'));
+      await pendingBtn.trigger('click');
+      expect(popoverWrapper.emitted('upgrade-agents')).toHaveLength(1);
+
+      await popoverWrapper.setProps({ upgradeCount: 0, upgradeProgress: 'batchPending' });
+      const zeroRemainingBtn = popoverWrapper.find('.cosmos-upgrade-icon-btn');
+      expect(zeroRemainingBtn.exists()).toBe(true);
+      expect(zeroRemainingBtn.attributes('aria-disabled')).toBe('true');
+      expect(zeroRemainingBtn.find('.cosmos-upgrade-count').exists()).toBe(false);
+      zeroRemainingBtn.element.focus();
+      expect(document.activeElement).toBe(zeroRemainingBtn.element);
+
+      // When batch finishes with no eligible Agents left, button unmounts and focus falls back to Reset
+      await popoverWrapper.setProps({ upgradeCount: 0, upgradeProgress: '', upgradeUnavailable: 'serverUnsupported' });
+      await Vue.nextTick();
+      expect(popoverWrapper.find('.cosmos-upgrade-icon-btn').exists()).toBe(false);
+      expect(document.activeElement).toBe(popoverWrapper.find('.cosmos-const-reset-btn').element);
+      expect(popoverWrapper.find('.cosmos-upgrade-notice').text()).toBe('cosmos.upgrade.serverUnsupported');
+
+      const cfgButtons = popoverWrapper.findAll('.cosmos-cfg-item');
+      expect(cfgButtons).toHaveLength(2);
+      expect(cfgButtons[0].text()).toContain('chat.sidebar.settings');
+      expect(cfgButtons[1].text()).toContain('agentSettings.title');
+      await cfgButtons[0].trigger('click');
+      expect(popoverWrapper.emitted('open-settings')?.[0]?.[0]).toEqual({});
+      await cfgButtons[1].trigger('click');
+      expect(popoverWrapper.emitted('open-agent-settings')?.[0]?.[0]).toEqual({ category: 'operations' });
+      await popoverWrapper.find('.cosmos-const-reset-btn').trigger('click');
+      expect(popoverWrapper.emitted('reset-constants')).toHaveLength(1);
+
+      // 5. CosmosAgentUpgradeButton renders inline header button without wrapper row and preserves disabled status semantics
+      upgradeWrapper = mount(CosmosAgentUpgradeButton, {
+        props: { reason: '' },
+        global: { mocks: { $t: (k) => k } },
+      });
+      expect(upgradeWrapper.find('.cosmos-upgrade-row').exists()).toBe(false);
+      expect(upgradeWrapper.find('.cosmos-upgrade-inline-btn').exists()).toBe(true);
+      await upgradeWrapper.find('.cosmos-upgrade-inline-btn').trigger('click');
+      expect(upgradeWrapper.emitted('upgrade')).toHaveLength(1);
+      await upgradeWrapper.setProps({ reason: 'active' });
+      expect(upgradeWrapper.find('.cosmos-upgrade-inline-btn').attributes('aria-disabled')).toBe('true');
+      expect(upgradeWrapper.find('.cosmos-hover-upgrade-status').text()).toBe('cosmos.upgrade.active');
+      await upgradeWrapper.find('.cosmos-upgrade-inline-btn').trigger('click');
+      expect(upgradeWrapper.emitted('upgrade')).toHaveLength(1);
+      await upgradeWrapper.setProps({ reason: 'current' });
+      expect(upgradeWrapper.find('button').exists()).toBe(false);
+    } finally {
+      upgradeWrapper?.unmount();
+      popoverWrapper?.unmount();
+      globalThis.Vue = savedGlobalVue;
+      window.Vue = savedWindowVue;
+    }
   });
 
   it('docks corner notifications/constants beside Cosmic Web drawer without collision and supports seamless zoom-to-Milky-Way transitions', async () => {

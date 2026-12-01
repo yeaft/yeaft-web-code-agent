@@ -4,7 +4,9 @@
 export const zhCN = {
   'cosmos.upgrade.single': '升级 Agent',
   'cosmos.upgrade.bulk': '批量升级 Agent',
-  'cosmos.upgrade.bulkTitle': '批量升级 {count} 台 Agent',
+  'cosmos.upgrade.bulkShort': '升级',
+  'cosmos.upgrade.bulkTitle': '升级 {count} 台 Agent',
+  'cosmos.upgrade.bulkTitleOne': '升级 1 台 Agent',
   'cosmos.upgrade.bulkConfirm': '将以下 {count} 台 Agent 逐台升级到最新版？安装后会自动重启。',
   'cosmos.upgrade.skippedHeading': '有新版，但本次不参与：',
   'cosmos.upgrade.idleUnsupported': '此实例不支持 Cosmos 的空闲保护升级。请在无任务运行时通过经典界面单独升级。',
@@ -588,7 +590,9 @@ export const zhCN = {
 export const en = {
   'cosmos.upgrade.single': 'Upgrade Agent',
   'cosmos.upgrade.bulk': 'Upgrade Agents',
-  'cosmos.upgrade.bulkTitle': 'Upgrade Agents ({count})',
+  'cosmos.upgrade.bulkShort': 'Upgrade',
+  'cosmos.upgrade.bulkTitle': 'Upgrade {count} Agents',
+  'cosmos.upgrade.bulkTitleOne': 'Upgrade 1 Agent',
   'cosmos.upgrade.bulkConfirm': 'Upgrade the following {count} Agent(s) to the latest version? They will be upgraded one at a time and restart after installation.',
   'cosmos.upgrade.skippedHeading': 'Update available, but not included:',
   'cosmos.upgrade.idleUnsupported': 'This Agent does not support idle-guarded upgrades. Use the Classic single-Agent upgrade when no work is running.',

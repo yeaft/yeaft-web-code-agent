@@ -9,14 +9,14 @@ const agent = (id, name, overrides = {}) => ({
   id, name, online: true, status: 'ready', version: '1.0.0', upgradeAvailable: '2.0.0', capabilities: [safe, idle], conversations: [], ...overrides,
 });
 
-async function openCosmos(page, serverUrl, initialAgents, { legacyServer = false, classic = false } = {}) {
+async function openCosmos(page, serverUrl, initialAgents, { legacyServer = false, classic = false, locale = 'en' } = {}) {
   const serverOrigin = new URL(serverUrl).origin;
   const socketHost = new URL(serverUrl).host;
   await page.route(/.*/, route => new URL(route.request().url()).origin === serverOrigin ? route.continue() : route.abort());
-  await page.addInitScript(classic => {
-    localStorage.setItem('locale', 'en');
+  await page.addInitScript(({ classic, locale }) => {
+    localStorage.setItem('locale', locale);
     if (classic) localStorage.setItem('yeaft-ui-mode', 'classic');
-  }, classic);
+  }, { classic, locale });
   let agents = initialAgents;
   let send;
   const requests = [];
@@ -57,6 +57,7 @@ async function openCosmos(page, serverUrl, initialAgents, { legacyServer = false
 const planetTag = (page, name) => page.locator('.cosmos-planet-tag').filter({ hasText: name });
 const preview = (page) => page.locator('.cosmos-hover-card');
 const singleUpgrade = (scope) => scope.getByRole('button', { name: 'Upgrade Agent', exact: true });
+const bulkUpgrade = (scope) => scope.getByRole('button', { name: /^Upgrade (\d+ )?Agents?$/ });
 const confirmUpgrade = (page) => page.locator('.app-dialog').getByRole('button', { name: 'Upgrade', exact: true });
 const result = (page) => page.getByRole('dialog', { name: 'Agent upgrade result' });
 const dismissResult = (page) => result(page).locator('.app-dialog-confirm').click();
@@ -223,7 +224,7 @@ test('The keyboard can open a planet preview, upgrade, and return focus', async 
 test.describe('compact touch layout', () => {
   test.use({ viewport: { width: 320, height: 720 }, hasTouch: true, isMobile: true });
 
-  test('Conversation surfaces have no upgrade row; Agent operations and batch remain reachable', async ({ page, serverUrl }) => {
+  test('Conversation surfaces have no upgrade row; Agent operations and batch remain visible and tappable', async ({ page, serverUrl }, testInfo) => {
     const wire = await openCosmos(page, serverUrl, [agent('alpha', 'Alpha')]);
     await planetTag(page, 'Alpha').tap();
     const composer = page.locator('.cosmos-quick-composer');
@@ -236,7 +237,38 @@ test.describe('compact touch layout', () => {
     await drawer.getByRole('button', { name: 'Close panel', exact: true }).tap();
     await page.getByRole('button', { name: 'Cosmic Constants' }).tap();
     const constants = page.getByRole('dialog', { name: 'Cosmic Constants' });
-    await expect(constants.locator('.cosmos-const-head').getByRole('button', { name: /Upgrade Agents/ })).toBeInViewport({ ratio: 1 });
+    const bulk = bulkUpgrade(constants.locator('.cosmos-const-head'));
+    await expect(bulk).toBeInViewport({ ratio: 1 });
+    await expect(bulk.locator('.cosmos-upgrade-label')).toHaveText('Upgrade');
+    await expect(bulk.locator('.cosmos-upgrade-count')).toHaveText('1');
+    const headLayout = await constants.evaluate((el) => {
+      const title = el.querySelector('.cosmos-const-title');
+      const sym = el.querySelector('.cosmos-const-sym');
+      const bulkBtn = el.querySelector('.cosmos-upgrade-icon-btn');
+      const resetBtn = el.querySelector('.cosmos-const-reset-btn');
+      const rTitle = title.getBoundingClientRect();
+      const rSym = sym.getBoundingClientRect();
+      const rBulk = bulkBtn.getBoundingClientRect();
+      const rReset = resetBtn.getBoundingClientRect();
+      const overlaps = (a, b) => a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+      return {
+        noHorizontalOverflow: el.scrollWidth <= el.clientWidth + 1,
+        titleNotEllipsized: title.scrollWidth <= title.clientWidth + 1,
+        titleSymNoOverlap: !overlaps(rTitle, rSym),
+        bulkResetNoOverlap: !overlaps(rBulk, rReset),
+      };
+    });
+    expect(headLayout).toEqual({
+      noHorizontalOverflow: true,
+      titleNotEllipsized: true,
+      titleSymNoOverlap: true,
+      bulkResetNoOverlap: true,
+    });
+    await constants.screenshot({ path: testInfo.outputPath('cosmos-constants-320-en.png') });
+    await bulk.tap();
+    await expect(page.locator('.app-dialog')).toContainText('Upgrade the following 1 Agent(s)');
+    await page.locator('.app-dialog').getByRole('button', { name: 'Cancel', exact: true }).tap();
+    await expect(page.locator('.app-dialog')).toHaveCount(0);
     await constants.getByRole('button', { name: 'Agent settings', exact: true }).tap();
     const operations = page.getByRole('dialog', { name: 'Agent settings' });
     await operations.getByRole('button', { name: 'Upgrade', exact: true }).tap();
@@ -246,6 +278,172 @@ test.describe('compact touch layout', () => {
     wire.ack(wire.requests[0], { alreadyLatest: true, version: '1.0.0' });
     await expect(result(page)).toContainText('already at the latest version');
   });
+
+  test('zh-CN 320px header keeps visible localized upgrade cue without truncation or overflow', async ({ page, serverUrl }, testInfo) => {
+    await openCosmos(page, serverUrl, [agent('alpha', 'Alpha')], { locale: 'zh-CN' });
+    await page.getByRole('button', { name: '宇宙常数调整' }).tap();
+    const constants = page.getByRole('dialog', { name: '宇宙常数调整' });
+    const bulk = constants.locator('.cosmos-const-head').getByRole('button', { name: '升级 1 台 Agent', exact: true });
+    await expect(bulk).toBeInViewport({ ratio: 1 });
+    await expect(bulk.locator('.cosmos-upgrade-label')).toHaveText('升级');
+    await expect(bulk.locator('.cosmos-upgrade-count')).toHaveText('1');
+    const headLayout = await constants.evaluate((el) => {
+      const title = el.querySelector('.cosmos-const-title');
+      const sym = el.querySelector('.cosmos-const-sym');
+      const bulkBtn = el.querySelector('.cosmos-upgrade-icon-btn');
+      const resetBtn = el.querySelector('.cosmos-const-reset-btn');
+      const rTitle = title.getBoundingClientRect();
+      const rSym = sym.getBoundingClientRect();
+      const rBulk = bulkBtn.getBoundingClientRect();
+      const rReset = resetBtn.getBoundingClientRect();
+      const overlaps = (a, b) => a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+      return {
+        noHorizontalOverflow: el.scrollWidth <= el.clientWidth + 1,
+        titleNotEllipsized: title.scrollWidth <= title.clientWidth + 1,
+        titleSymNoOverlap: !overlaps(rTitle, rSym),
+        bulkResetNoOverlap: !overlaps(rBulk, rReset),
+      };
+    });
+    expect(headLayout).toEqual({
+      noHorizontalOverflow: true,
+      titleNotEllipsized: true,
+      titleSymNoOverlap: true,
+      bulkResetNoOverlap: true,
+    });
+    await constants.screenshot({ path: testInfo.outputPath('cosmos-constants-320-zh.png') });
+    await bulk.tap();
+    await expect(page.locator('.app-dialog')).toContainText('将以下 1 台 Agent 逐台升级');
+    await page.locator('.app-dialog').getByRole('button', { name: '取消', exact: true }).tap();
+  });
+});
+
+test('Headers reflow cleanly at 200% text-only zoom without overlap or title truncation', async ({ page, serverUrl }, testInfo) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await openCosmos(page, serverUrl, [agent('alpha', 'Alpha'), agent('beta', 'Beta')]);
+  const constantsBtn = page.getByRole('button', { name: 'Cosmic Constants' });
+  await constantsBtn.click();
+  const controls = page.locator('.cosmos-constants-popover');
+  // Bind Alpha to Neptune (longest English planet name) to stress-test the hover card header.
+  await controls.locator('.cosmos-binding-row', { hasText: 'Alpha' }).locator('select').selectOption('neptune');
+
+  // Apply 200% text-only zoom (root font-size 200%, container px widths unchanged).
+  await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+
+  const constantsZoom = await controls.evaluate((el) => {
+    const title = el.querySelector('.cosmos-const-title');
+    const sym = el.querySelector('.cosmos-const-sym');
+    const bulkBtn = el.querySelector('.cosmos-upgrade-icon-btn');
+    const resetBtn = el.querySelector('.cosmos-const-reset-btn');
+    const rTitle = title.getBoundingClientRect();
+    const rSym = sym.getBoundingClientRect();
+    const rBulk = bulkBtn.getBoundingClientRect();
+    const rReset = resetBtn.getBoundingClientRect();
+    const overlaps = (a, b) => a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+    return {
+      noHorizontalOverflow: el.scrollWidth <= el.clientWidth + 1,
+      titleNotEllipsized: title.scrollWidth <= title.clientWidth + 1,
+      symWrappedBelowTitle: rSym.top >= rTitle.bottom - 1,
+      titleSymNoOverlap: !overlaps(rTitle, rSym),
+      bulkResetNoOverlap: !overlaps(rBulk, rReset),
+    };
+  });
+  expect(constantsZoom).toEqual({
+    noHorizontalOverflow: true,
+    titleNotEllipsized: true,
+    symWrappedBelowTitle: true,
+    titleSymNoOverlap: true,
+    bulkResetNoOverlap: true,
+  });
+  await controls.screenshot({ path: testInfo.outputPath('cosmos-constants-zoom-200.png') });
+  await page.keyboard.press('Escape');
+
+  await planetTag(page, 'Alpha').hover();
+  const card = preview(page);
+  await expect(card).toContainText('Neptune');
+  const hoverZoom = await card.evaluate((el) => {
+    const id = el.querySelector('.cosmos-hover-id');
+    const planet = el.querySelector('.cosmos-hover-planet');
+    const btn = el.querySelector('.cosmos-upgrade-inline-btn');
+    const rCard = el.getBoundingClientRect();
+    const rId = id.getBoundingClientRect();
+    const rPlanet = planet.getBoundingClientRect();
+    const rBtn = btn.getBoundingClientRect();
+    const overlaps = (a, b) => a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+    return {
+      noHorizontalOverflow: el.scrollWidth <= el.clientWidth + 1,
+      btnWrappedBelowId: rBtn.top >= rId.bottom - 1,
+      planetInsideCard: rPlanet.right <= rCard.right + 1,
+      idBtnNoOverlap: !overlaps(rId, rBtn),
+      planetBtnNoOverlap: !overlaps(rPlanet, rBtn),
+    };
+  });
+  expect(hoverZoom).toEqual({
+    noHorizontalOverflow: true,
+    btnWrappedBelowId: true,
+    planetInsideCard: true,
+    idBtnNoOverlap: true,
+    planetBtnNoOverlap: true,
+  });
+  await card.screenshot({ path: testInfo.outputPath('cosmos-hover-card-zoom-200.png') });
+});
+
+test('Keyboard batch upgrade retains focus for both single-Agent and multi-Agent batches', async ({ page, serverUrl }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const alpha = agent('alpha', 'Alpha');
+  const beta = agent('beta', 'Beta');
+  const wire = await openCosmos(page, serverUrl, [alpha]);
+  await page.getByRole('button', { name: 'Cosmic Constants' }).click();
+  const controls = page.locator('.cosmos-constants-popover');
+  const bulk = bulkUpgrade(controls);
+  const reset = controls.locator('.cosmos-const-reset-btn');
+
+  // 1. One-Agent batch: count drops to 0 during batchPending, opener stays focusable, then falls back to Reset on completion.
+  await expect(bulk).toHaveAccessibleName('Upgrade 1 Agent');
+  await bulk.focus();
+  await page.keyboard.press('Enter');
+  await expect(confirmUpgrade(page)).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(bulk).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(confirmUpgrade(page)).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => wire.requests.length).toBe(1);
+  await expect(bulk).toBeDisabled();
+  await expect(bulk).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.app-dialog')).toHaveCount(0);
+  wire.ack(wire.requests[0], { version: '2.0.0' });
+  wire.list([{ ...alpha, online: false }]);
+  await page.waitForFunction(() => !window.Pinia.useChatStore().agents[0]?.online);
+  wire.list([{ ...alpha, version: '2.0.0', upgradeAvailable: null, upToDate: true }]);
+  await expect(result(page)).toContainText('1 upgraded');
+  await page.keyboard.press('Escape');
+  await expect(bulk).toHaveCount(0);
+  await expect(reset).toBeFocused();
+
+  // 2. Multi-Agent batch leaving a nonzero eligible count: opener stays aria-disabled and focused while pending.
+  const nextAlpha = { ...alpha, version: '2.0.0', upgradeAvailable: '3.0.0', upToDate: false };
+  const nextBeta = { ...beta, version: '2.0.0', upgradeAvailable: '3.0.0', upToDate: false };
+  wire.list([nextAlpha, nextBeta]);
+  await expect(bulk).toHaveAccessibleName('Upgrade 2 Agents');
+  await bulk.focus();
+  await page.keyboard.press('Enter');
+  await expect(confirmUpgrade(page)).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => wire.requests.length).toBe(2);
+  await expect(bulk).toBeDisabled();
+  await expect(bulk).toBeFocused();
+  await expect(bulk.locator('.cosmos-upgrade-count')).toHaveText('1');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.app-dialog')).toHaveCount(0);
+  wire.ack(wire.requests[1], { alreadyLatest: true, version: '2.0.0' });
+  await expect.poll(() => wire.requests.length).toBe(3);
+  wire.ack(wire.requests[2], { alreadyLatest: true, version: '2.0.0' });
+  await expect(result(page)).toContainText('2 already current');
+  await page.keyboard.press('Escape');
+  await expect(bulk).toBeEnabled();
+  await expect(bulk).toBeFocused();
 });
 
 test('Bulk includes unbound Agents, revalidates the confirmed snapshot, and summarizes mixed outcomes', async ({ page, serverUrl }) => {
@@ -260,8 +458,9 @@ test('Bulk includes unbound Agents, revalidates the confirmed snapshot, and summ
   const wire = await openCosmos(page, serverUrl, [...eligible, ...excluded]);
   await page.getByRole('button', { name: 'Cosmic Constants' }).click();
   const controls = page.locator('.cosmos-constants-popover');
-  const bulk = controls.getByRole('button', { name: /Upgrade Agents/ });
-  await expect(bulk).toContainText('9');
+  const bulk = bulkUpgrade(controls);
+  await expect(bulk.locator('.cosmos-upgrade-label')).toHaveText('Upgrade');
+  await expect(bulk.locator('.cosmos-upgrade-count')).toHaveText('9');
   await expect(page.locator('.cosmos-planet-tag').filter({ hasText: 'Agent 8' })).toHaveCount(0);
   await bulk.click();
   const confirmation = page.locator('.app-dialog-overlay');
@@ -314,7 +513,7 @@ test('Never falls back to Classic against an older Server even if the Agent adve
   const wire = await openCosmos(page, serverUrl, [agent('alpha', 'Alpha')], { legacyServer: true });
   await page.getByRole('button', { name: 'Cosmic Constants' }).click();
   const controls = page.locator('.cosmos-constants-popover');
-  await expect(controls.getByRole('button', { name: /Upgrade Agents/ })).toHaveCount(0);
+  await expect(bulkUpgrade(controls)).toHaveCount(0);
   await expect(controls.getByText('This Server does not support Cosmos upgrades yet.')).toBeVisible();
   await page.keyboard.press('Escape');
   await planetTag(page, 'Alpha').hover();
@@ -334,7 +533,7 @@ test('Screenshot fleet has no upgrade controls when current; unknown is not a ne
   const wire = await openCosmos(page, serverUrl, fleet);
   const constants = page.getByRole('button', { name: 'Cosmic Constants' });
   const controls = page.locator('.cosmos-constants-popover');
-  const bulk = controls.getByRole('button', { name: /Upgrade Agents/ });
+  const bulk = bulkUpgrade(controls);
   await constants.click();
   await expect(controls).toBeVisible();
   await expect(bulk).toHaveCount(0);
@@ -354,21 +553,28 @@ test('Screenshot fleet has no upgrade controls when current; unknown is not a ne
   // Publishing a newer package updates the same connected browser.
   const newer = fleet.map(a => ({ ...a, upgradeAvailable: '1.0.837', upToDate: false }));
   wire.list(newer);
-  await expect(controls.locator('.cosmos-const-head').getByRole('button', { name: /Upgrade Agents/ })).toBeVisible();
+  await expect(bulkUpgrade(controls.locator('.cosmos-const-head'))).toBeVisible();
+  await expect(bulk.locator('.cosmos-upgrade-label')).toHaveText('Upgrade');
   await expect(bulk.locator('.cosmos-upgrade-count')).toHaveText('2');
   const constantsLayout = await controls.evaluate((el) => {
+    const title = el.querySelector('.cosmos-const-title');
+    const sym = el.querySelector('.cosmos-const-sym');
     const bulkBtn = el.querySelector('.cosmos-const-head .cosmos-upgrade-icon-btn');
     const resetBtn = el.querySelector('.cosmos-const-reset-btn');
     const cfgItems = Array.from(el.querySelectorAll('.cosmos-cfg-item'));
     const sliders = el.querySelectorAll('.cosmos-const-slider');
     const lastSliderRect = sliders[sliders.length - 1].getBoundingClientRect();
     const firstCfgRect = cfgItems[0].getBoundingClientRect();
+    const rTitle = title.getBoundingClientRect();
+    const rSym = sym.getBoundingClientRect();
     const borderWidths = (node) => {
       const cs = getComputedStyle(node);
       return [cs.borderTopWidth, cs.borderRightWidth, cs.borderBottomWidth, cs.borderLeftWidth];
     };
     return {
       noHorizontalOverflow: el.scrollWidth <= el.clientWidth + 1,
+      headerSameRow: Math.abs(rTitle.top - rSym.top) < 8 && rSym.left >= rTitle.right - 1,
+      titleNotEllipsized: title.scrollWidth <= title.clientWidth + 1,
       bulkBorders: borderWidths(bulkBtn),
       resetBorders: borderWidths(resetBtn),
       cfgCount: cfgItems.length,
@@ -378,6 +584,8 @@ test('Screenshot fleet has no upgrade controls when current; unknown is not a ne
     };
   });
   expect(constantsLayout.noHorizontalOverflow).toBe(true);
+  expect(constantsLayout.headerSameRow).toBe(true);
+  expect(constantsLayout.titleNotEllipsized).toBe(true);
   expect(constantsLayout.bulkBorders).toEqual(['0px', '0px', '0px', '0px']);
   expect(constantsLayout.resetBorders).toEqual(['0px', '0px', '0px', '0px']);
   expect(constantsLayout.cfgCount).toBe(2);

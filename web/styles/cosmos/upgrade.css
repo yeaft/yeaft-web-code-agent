@@ -5,16 +5,17 @@
   justify-content: center;
   gap: 4px;
   min-height: 24px;
+  max-width: 100%;
   padding: 3px 6px;
   border: 0;
   border-radius: 7px;
   background: transparent;
   color: var(--upgrade-accent);
   font-family: var(--font-sans, inherit);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
+  line-height: 1.2;
+  white-space: normal;
   cursor: pointer;
   transition: background 140ms ease, color 140ms ease, opacity 140ms ease;
 }
@@ -38,8 +39,12 @@
   height: 14px;
 }
 
+.cosmos-upgrade-label {
+  line-height: 1.2;
+}
+
 .cosmos-upgrade-count {
-  font-size: 10.5px;
+  font-size: 0.65625rem;
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
@@ -63,7 +68,7 @@
 
 .cosmos-upgrade-status {
   color: var(--p-muted, var(--c-muted));
-  font-size: 10.5px;
+  font-size: 0.65625rem;
   line-height: 1.4;
   overflow-wrap: anywhere;
 }

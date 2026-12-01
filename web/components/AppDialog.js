@@ -16,7 +16,25 @@ export default {
     const dialog = Vue.ref(null);
     const input = Vue.ref(null);
     let previousFocus = null;
+    let previousFocusContainer = null;
     let backgroundElements = [];
+
+    const canRestoreFocus = element => Boolean(
+      element?.isConnected
+      && !element.disabled
+      && !element.closest?.('[inert], [hidden]')
+    );
+
+    const restoreFocus = (target, container) => {
+      if (canRestoreFocus(target)) {
+        target.focus?.();
+        if (document.activeElement === target) return;
+      }
+      if (!container?.isConnected) return;
+      const fallback = container.querySelector(FOCUSABLE_SELECTOR)
+        || (container.tabIndex >= 0 ? container : null);
+      fallback?.focus?.();
+    };
 
     const setBackgroundInert = inert => {
       if (inert) {
@@ -41,12 +59,16 @@ export default {
     Vue.watch(() => state.open, (open, wasOpen) => {
       if (open && !wasOpen) {
         previousFocus = document.activeElement;
+        previousFocusContainer = previousFocus?.closest?.('[role="dialog"], .cosmos-hover-card, .modal, .settings-dialog, .agent-settings-dialog') || null;
         Vue.nextTick(() => setBackgroundInert(true));
       } else if (!open && wasOpen) {
         setBackgroundInert(false);
+        const target = previousFocus;
+        const container = previousFocusContainer;
+        previousFocus = null;
+        previousFocusContainer = null;
         Vue.nextTick(() => {
-          if (previousFocus?.isConnected) previousFocus.focus?.();
-          previousFocus = null;
+          if (!state.open) restoreFocus(target, container);
         });
       }
     });

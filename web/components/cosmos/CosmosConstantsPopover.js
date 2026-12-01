@@ -29,19 +29,24 @@ export default {
         <span class="cosmos-const-title">{{ $t('cosmos.constants.title') }}</span>
         <span class="cosmos-const-sym">
           <span class="cosmos-const-engine-badge">{{ rendererMode === '2d' ? $t('cosmos.constants.renderer2D') : $t('cosmos.constants.rendererWebGL') }}</span>
+          <!-- Keep the dialog opener focusable while a batch is pending. -->
           <button
-            v-if="upgradeCount"
+            v-if="showBulkBtn"
+            ref="bulkBtnRef"
             type="button"
             class="cosmos-upgrade-button cosmos-upgrade-icon-btn"
-            :disabled="!!upgradeProgress"
-            :title="$t('cosmos.upgrade.bulkTitle', { count: upgradeCount })"
-            :aria-label="$t('cosmos.upgrade.bulkTitle', { count: upgradeCount })"
-            @click="$emit('upgrade-agents')"
+            :aria-disabled="bulkDisabled"
+            :aria-describedby="noticeKey ? noticeId : null"
+            :title="bulkLabel"
+            :aria-label="bulkLabel"
+            @click="!bulkDisabled && $emit('upgrade-agents')"
           >
             <CosmosUpgradeIcon />
-            <span class="cosmos-upgrade-count">{{ upgradeCount }}</span>
+            <span class="cosmos-upgrade-label">{{ $t('cosmos.upgrade.bulkShort') }}</span>
+            <span v-if="upgradeCount" class="cosmos-upgrade-count">{{ upgradeCount }}</span>
           </button>
           <button
+            ref="resetBtnRef"
             type="button"
             class="cosmos-const-reset-btn"
             :title="$t('cosmos.constants.resetTitle')"
@@ -50,8 +55,8 @@ export default {
         </span>
       </div>
 
-      <div v-if="upgradeProgress || (!upgradeCount && upgradeUnavailable)" class="cosmos-upgrade-status cosmos-upgrade-notice" role="status">
-        {{ $t('cosmos.upgrade.' + (upgradeProgress || upgradeUnavailable)) }}
+      <div v-if="noticeKey" :id="noticeId" class="cosmos-upgrade-status cosmos-upgrade-notice" role="status">
+        {{ $t('cosmos.upgrade.' + noticeKey) }}
       </div>
 
       <div class="cosmos-const-slider">
@@ -288,7 +293,29 @@ export default {
       </div>
     </section>
   `,
-  setup() {
-    return { planets: PLANETS };
+  computed: {
+    bulkLabel() {
+      if (this.upgradeCount === 1) return this.$t('cosmos.upgrade.bulkTitleOne');
+      if (this.upgradeCount > 1) return this.$t('cosmos.upgrade.bulkTitle', { count: this.upgradeCount });
+      return this.$t('cosmos.upgrade.bulk');
+    },
+  },
+  setup(props) {
+    const bulkBtnRef = Vue.ref(null);
+    const resetBtnRef = Vue.ref(null);
+    const noticeId = `cosmos-upgrade-notice-${Vue.useId()}`;
+    const showBulkBtn = Vue.computed(() => Boolean(props.upgradeCount || props.upgradeProgress === 'batchPending'));
+    const bulkDisabled = Vue.computed(() => Boolean(props.upgradeProgress) || !props.upgradeCount);
+    const noticeKey = Vue.computed(() => props.upgradeProgress || (!props.upgradeCount ? props.upgradeUnavailable : ''));
+
+    Vue.watch(showBulkBtn, (visible) => {
+      if (!visible && bulkBtnRef.value && document.activeElement === bulkBtnRef.value) {
+        Vue.nextTick(() => {
+          if (document.activeElement === document.body) resetBtnRef.value?.focus?.();
+        });
+      }
+    }, { flush: 'pre' });
+
+    return { planets: PLANETS, bulkBtnRef, resetBtnRef, noticeId, showBulkBtn, bulkDisabled, noticeKey };
   },
 };

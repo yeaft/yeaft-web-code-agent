@@ -207,9 +207,11 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex: 1 1 0;
-  min-width: 0;
-  font-size: 12px;
+  flex: 1 1 9.5em;
+  min-width: min(9.5em, 100%);
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 0.75rem;
   font-weight: 500;
   color: var(--c-ink);
 }
@@ -224,7 +226,7 @@
 .cosmos-hover-planet {
   flex-shrink: 0;
   white-space: nowrap;
-  font-size: 10.5px;
+  font-size: 0.65625rem;
   color: var(--c-faint);
   font-weight: 400;
 }
