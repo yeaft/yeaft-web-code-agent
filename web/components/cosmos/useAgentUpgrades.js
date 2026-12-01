@@ -29,11 +29,11 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
 
   function reason(agent) {
     if (store.agentOperations?.[agent.id]?.upgrade?.pending) return 'upgrading';
+    if (agent.raw?.upToDate) return 'current';
+    if (!agent.raw?.upgradeAvailable) return 'versionUnknown';
     if (!connectionReady()) return 'disconnected';
     if (!agent.online) return 'offline';
     if (!store.idleAgentUpgradeSupported) return 'serverUnsupported';
-    if (agent.raw?.upToDate) return 'current';
-    if (!agent.raw?.upgradeAvailable) return 'versionUnknown';
     if (agent.raw?.status === 'syncing') return 'syncing';
     if (agent.capabilities.includes('container_agent')) return 'container';
     if (!agent.capabilities.includes('remote_upgrade_safe')) return 'unsupported';
@@ -119,7 +119,7 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
     confirming.value = true;
     try {
       const version = agent.raw.upgradeAvailable;
-      if (!await confirmDialog(t('cosmos.upgrade.singleConfirm', { name: agent.name, version }), {
+      if (!await confirmDialog(t('chat.agent.upgradeConfirm', { name: agent.name }), {
         ...dialogOptions('single', planetTheme), confirmLabel: t('cosmos.upgrade.confirm'),
       }) || disposed) return;
       if (!candidates.value.some(item => item.id === agentId && item.raw.upgradeAvailable === version) || !store.upgradeAgent(agentId, null, { requireIdle: true })) {
@@ -172,8 +172,9 @@ export function useAgentUpgrades(store, projectedAgents, agentsLive, t, planetFo
   const bulkUnavailable = Vue.computed(() => {
     if (!connectionReady() || !projectedAgents.value.some(agent => agent.online)) return '';
     if (!store.idleAgentUpgradeSupported) return 'serverUnsupported';
-    if (projectedAgents.value.some(agent => agent.raw?.upgradeAvailable)) return 'noneEligible';
-    return '';
+    const outdated = projectedAgents.value.filter(agent => agent.raw?.upgradeAvailable);
+    if (outdated.length === 1) return reasons.value[outdated[0].id];
+    return outdated.length > 1 ? 'noneEligible' : '';
   });
   const buttonReasons = Vue.computed(() => upgrading.value
     ? Object.fromEntries(Object.entries(reasons.value).map(([id, value]) => [id, value || upgrading.value]))

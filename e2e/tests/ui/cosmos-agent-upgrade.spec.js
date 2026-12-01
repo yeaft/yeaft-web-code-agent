@@ -326,7 +326,14 @@ test('Screenshot fleet has no upgrade controls when current; unknown is not a ne
   await planetTag(page, 'C1').hover();
   await expect(preview(page)).toHaveAccessibleName('C1');
   await expect(singleUpgrade(preview(page))).toHaveCount(0);
+  await page.evaluate(() => { window.Pinia.useChatStore().wsVerifying = true; });
+  await expect(singleUpgrade(preview(page))).toHaveCount(0);
+  await page.evaluate(() => { window.Pinia.useChatStore().wsVerifying = false; });
   await constants.click();
+  // A Windows-only update has no guarded batch, but the reason remains visible.
+  wire.list([...fleet.slice(0, 2), { ...fleet[2], upgradeAvailable: '1.0.837', upToDate: false }]);
+  await expect(controls.getByText('This Agent does not support idle-guarded upgrades.', { exact: false })).toBeVisible();
+  await expect(bulk).toHaveCount(0);
 
   // Publishing a newer package updates the same connected browser.
   const newer = fleet.map(a => ({ ...a, upgradeAvailable: '1.0.837', upToDate: false }));
