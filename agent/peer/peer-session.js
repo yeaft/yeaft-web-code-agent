@@ -18,9 +18,9 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync } from 'fs';
-import { join, resolve } from 'path';
-import { openSession, createSession } from '../yeaft/sessions/session-store.js';
+import { existsSync, lstatSync, realpathSync } from 'fs';
+import { join, resolve, sep } from 'path';
+import { openSession, createSession, loadSessionMeta } from '../yeaft/sessions/session-store.js';
 import { ConversationStore } from '../yeaft/conversation/persist.js';
 
 const PEER_SESSION_PREFIX = 'peer-';
@@ -30,6 +30,7 @@ const PEER_HASH_LEN = 12;
 const TOPIC_HASH_LEN = 8;
 const DEFAULT_TOPIC = 'default';
 const DEFAULT_HISTORY_LIMIT = 24;
+const GENERATED_PEER_SESSION_ID_RE = /^peer-[a-z0-9][a-z0-9_-]*-[0-9a-f]{12}(?:--[a-z0-9][a-z0-9_-]*-[0-9a-f]{8})?$/;
 
 /** Per-session serialization queues keyed by `${yeaftDir}::${localSessionId}` */
 const sessionTurnQueues = new Map();
@@ -129,6 +130,19 @@ export function resolveConversationTopic(yeaftDir, peerInfo = {}, { conversation
   }
 
   const candidate = peerSessionId.trim();
+
+  // Plain logical topics (not starting with `peer-`) are handled purely as
+  // strings and never touch the filesystem.
+  if (!candidate.startsWith(PEER_SESSION_PREFIX)) {
+    return normalizeConversationTopic(candidate);
+  }
+
+  // Validate opaque local Peer Session ID strictly against the generated ID
+  // format to block path traversal (`..`, `/`, `\`) before any filesystem read.
+  if (!GENERATED_PEER_SESSION_ID_RE.test(candidate)) {
+    throw new Error(`Invalid peerSessionId format "${candidate}".`);
+  }
+
   const canonicalPeerKey = getCanonicalPeerKey(peerInfo);
   const defaultLocalId = buildLocalPeerSessionId(peerInfo, DEFAULT_TOPIC);
   if (candidate === defaultLocalId) {
@@ -137,28 +151,42 @@ export function resolveConversationTopic(yeaftDir, peerInfo = {}, { conversation
 
   if (yeaftDir) {
     const sessionsRoot = join(yeaftDir, 'sessions');
-    const handle = openSession(sessionsRoot, candidate);
-    try {
-      const meta = handle.getMeta();
-      if (meta) {
-        if (meta.kind !== 'peer') {
-          throw new Error(`Session "${candidate}" is not a peer session.`);
-        }
-        const storedKey = String(meta.peerMeta?.peerCanonicalKey || meta.peerMeta?.peerAgentId || '');
-        if (!storedKey || storedKey !== canonicalPeerKey) {
-          throw new Error(`Peer session "${candidate}" does not belong to peer "${canonicalPeerKey}".`);
-        }
-        return normalizeConversationTopic(meta.peerMeta?.conversationTopic);
+    if (existsSync(sessionsRoot)) {
+      const rootReal = realpathSync(sessionsRoot);
+      const sessionDir = resolve(rootReal, candidate);
+      if (!sessionDir.startsWith(`${rootReal}${sep}`)) {
+        throw new Error(`Invalid peerSessionId "${candidate}" outside session root.`);
       }
-    } finally {
-      handle.close();
+      if (existsSync(sessionDir)) {
+        const stat = lstatSync(sessionDir);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          throw new Error(`Peer session "${candidate}" is not a valid session directory.`);
+        }
+        const dirReal = realpathSync(sessionDir);
+        if (!dirReal.startsWith(`${rootReal}${sep}`)) {
+          throw new Error(`Peer session "${candidate}" escapes session root.`);
+        }
+        // Read-only metadata lookup — never creates directories or logs on disk.
+        const meta = loadSessionMeta(dirReal);
+        if (meta) {
+          if (meta.kind !== 'peer') {
+            throw new Error(`Session "${candidate}" is not a peer session.`);
+          }
+          const storedKey = String(meta.peerMeta?.peerCanonicalKey || meta.peerMeta?.peerAgentId || '');
+          if (!storedKey || storedKey !== canonicalPeerKey) {
+            throw new Error(`Peer session "${candidate}" does not belong to peer "${canonicalPeerKey}".`);
+          }
+          const storedTopic = normalizeConversationTopic(meta.peerMeta?.conversationTopic);
+          if (buildLocalPeerSessionId(peerInfo, storedTopic) !== candidate) {
+            throw new Error(`Peer session "${candidate}" metadata topic does not match its derived session ID.`);
+          }
+          return storedTopic;
+        }
+      }
     }
   }
 
-  if (candidate.startsWith(PEER_SESSION_PREFIX)) {
-    throw new Error(`Peer session "${candidate}" not found for peer "${peerInfo.name || peerInfo.agentId || 'remote'}".`);
-  }
-  return normalizeConversationTopic(candidate);
+  throw new Error(`Peer session "${candidate}" not found for peer "${peerInfo.name || peerInfo.agentId || 'remote'}".`);
 }
 
 /**

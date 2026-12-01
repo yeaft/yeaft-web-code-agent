@@ -593,9 +593,14 @@ export class PeerService {
             ? msg.supersededConnectionId
             : null;
           if (supersededConnId) {
-            // Only invalidate & abort work bound to the retired socket so a
-            // newly registered replacement socket is never falsely aborted.
+            // Invalidate the retired socket, evict any cached public key bound
+            // to it so subsequent standalone sends re-discover the rotated key,
+            // and abort only workers bound to the retired socket.
             this.#recordInvalidatedConnection(offlineId, supersededConnId);
+            const cached = this.peerCache.get(offlineId);
+            if (cached && (!cached.connectionId || cached.connectionId === supersededConnId)) {
+              this.peerCache.delete(offlineId);
+            }
             for (const active of this.activeInboundRequests.values()) {
               if (active.fromAgentId === offlineId && active.fromConnectionId === supersededConnId) {
                 try { active.controller.abort(new Error(`Calling peer "${offlineId}" connection was superseded.`)); } catch { /* ignore */ }

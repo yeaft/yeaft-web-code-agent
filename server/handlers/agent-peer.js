@@ -56,6 +56,7 @@ function serializePeerSummary(peerId, peer) {
   return {
     agentId: peerId,
     ownerId: peer.ownerId || null,
+    connectionId: peer.peerConnectionId || null,
     name: peer.name || peerId,
     instanceId: peer.instanceId || peerId,
     workDir: peer.workDir || '',

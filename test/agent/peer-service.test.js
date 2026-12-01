@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, readFileSync } from 'fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { WebSocket } from 'ws';
@@ -8,7 +8,7 @@ import { CONFIG } from '../../server/config.js';
 import { handleAgentPeer, notifyPeersOfDisconnect } from '../../server/handlers/agent-peer.js';
 import { PeerService, PEER_PROTOCOL_VERSION } from '../../agent/peer/service.js';
 import { sealPeerPayload, openPeerPayload } from '../../agent/peer/crypto.js';
-import { runPeerAgentTurn, buildLocalPeerSessionId } from '../../agent/peer/peer-session.js';
+import { runPeerAgentTurn, buildLocalPeerSessionId, resolveConversationTopic, loadPeerSessionHistory } from '../../agent/peer/peer-session.js';
 import { Engine } from '../../agent/yeaft/engine.js';
 import { ConversationStore } from '../../agent/yeaft/conversation/persist.js';
 import { NullTrace } from '../../agent/yeaft/debug-trace.js';
@@ -540,6 +540,78 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
     serviceBOld.handleTransportDisconnect('old socket closed');
     await expect(oldActiveAsk).rejects.toThrow();
     await expect(oldPausedAsk).rejects.toThrow();
+  });
+
+  it('rejects path-traversal peerSessionId without creating directories or files outside the session root', () => {
+    const escapeTarget = join(tmpRoot, 'escaped-outside-root');
+    expect(() =>
+      resolveConversationTopic(
+        yeaftDirA,
+        { ownerId: 'owner-42', agentId: 'u1:agent-b', instanceId: 'linux-b' },
+        { peerSessionId: 'peer-../../escaped-outside-root' },
+      ),
+    ).toThrow(/Invalid peerSessionId format/i);
+    expect(existsSync(escapeTarget)).toBe(false);
+    expect(existsSync(join(yeaftDirA, 'sessions'))).toBe(false);
+  });
+
+  it('evicts cached recipient key on supersession so standalone PeerSendMessage reaches the replacement socket without manual listPeers', async () => {
+    const wireLog = [];
+    const serviceA = registerPeerAgent({
+      id: 'u1:agent-a',
+      name: 'Sender-A',
+      instanceId: 'sender-a',
+      yeaftDir: yeaftDirA,
+      workDir: tmpRoot,
+      wireLog,
+    });
+    const oldConnId = 'conn-b-recip-old';
+    registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'Recipient-B',
+      instanceId: 'recip-b',
+      peerConnectionId: oldConnId,
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
+    });
+    const oldAgentB = agents.get('u1:agent-b');
+
+    // Warm A's peerCache with B's exact agentId and old public key
+    const firstSend = await serviceA.sendPeerMessage({
+      target: 'u1:agent-b',
+      text: 'message before supersession',
+    });
+    expect(firstSend.ok).toBe(true);
+    expect(serviceA.peerCache.has('u1:agent-b')).toBe(true);
+
+    // Supersede B with a fresh PeerService (rotated keypair) & notify peers
+    registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'Recipient-B',
+      instanceId: 'recip-b',
+      peerConnectionId: 'conn-b-recip-new',
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
+    });
+    notifyPeersOfDisconnect('u1:agent-b', oldAgentB, { supersededConnectionId: oldConnId });
+    await new Promise(r => setTimeout(r, 30));
+
+    // Without calling listPeers(), A sends a standalone message by exact agentId
+    const secondSend = await serviceA.sendPeerMessage({
+      target: 'u1:agent-b',
+      text: 'AFTER_SUPERSESSION_DELIVERED_555',
+    });
+    expect(secondSend.ok).toBe(true);
+    await new Promise(r => setTimeout(r, 40));
+
+    // Verify replacement B successfully decrypted and persisted the standalone message
+    const historyOnB = loadPeerSessionHistory(
+      yeaftDirB,
+      { ownerId: 'owner-42', agentId: 'u1:agent-a', instanceId: 'sender-a' },
+    );
+    expect(historyOnB.some(m => m.content.includes('AFTER_SUPERSESSION_DELIVERED_555'))).toBe(true);
   });
 
   it('prevents execution when peer_cancel or disconnect arrives while request decoding is paused', async () => {
