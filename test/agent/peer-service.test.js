@@ -7,10 +7,7 @@ import { agents } from '../../server/context.js';
 import { CONFIG } from '../../server/config.js';
 import { handleAgentPeer, notifyPeersOfDisconnect } from '../../server/handlers/agent-peer.js';
 import { PeerService } from '../../agent/peer/service.js';
-import {
-  appendPeerSessionEntry,
-  loadPeerSessionHistory,
-} from '../../agent/peer/peer-session.js';
+import { runPeerAgentTurn } from '../../agent/peer/peer-session.js';
 import {
   peerAgentListTool,
   peerAgentAskTool,
@@ -19,79 +16,46 @@ import {
 } from '../../agent/yeaft/tools/peer-agents.js';
 import { resolveActiveToolNames } from '../../agent/yeaft/tools/activation.js';
 
-function wireTwoAgentsWithServer({ yeaftDirA, yeaftDirB, workDirA, workDirB, runPeerTurnA }) {
-  const wireLog = [];
-  let serviceA;
-  let serviceB;
-
-  const makeRelaySender = (fromId) => (msg) => {
-    wireLog.push({ from: fromId, msg });
-    const agentRecord = agents.get(fromId);
-    queueMicrotask(() => {
-      void handleAgentPeer(fromId, agentRecord, msg);
-    });
-  };
-
-  serviceA = new PeerService({
-    sendToServer: makeRelaySender('u1:agent-a'),
-    getSelfAgentId: () => 'u1:agent-a',
-    getSelfAgentName: () => 'MacStudio-A',
-    getYeaftDir: () => yeaftDirA,
-    getWorkDir: () => workDirA,
-    runPeerTurnImpl: runPeerTurnA,
+function registerPeerAgent({ id, name, instanceId, yeaftDir, workDir, ownerId = 'owner-42', runPeerTurnImpl, wireLog }) {
+  let service;
+  service = new PeerService({
+    sendToServer: (msg) => {
+      wireLog.push({ from: id, msg });
+      const agentRecord = agents.get(id);
+      queueMicrotask(() => {
+        void handleAgentPeer(id, agentRecord, msg);
+      });
+      return true;
+    },
+    getSelfAgentId: () => id,
+    getSelfAgentName: () => name,
+    getYeaftDir: () => yeaftDir,
+    getWorkDir: () => workDir,
+    runPeerTurnImpl,
   });
 
-  serviceB = new PeerService({
-    sendToServer: makeRelaySender('u1:agent-b'),
-    getSelfAgentId: () => 'u1:agent-b',
-    getSelfAgentName: () => 'LinuxBox-B',
-    getYeaftDir: () => yeaftDirB,
-    getWorkDir: () => workDirB,
-  });
-
-  agents.set('u1:agent-a', {
-    name: 'MacStudio-A',
-    instanceId: 'mac-a',
-    workDir: workDirA,
+  agents.set(id, {
+    name,
+    instanceId,
+    workDir,
     platform: process.platform,
     version: '1.0.0',
     status: 'ready',
     capabilities: ['peer_agent_collab', 'plaintext-ok'],
-    ownerId: 'owner-42',
-    peerPublicKey: serviceA.getPublicKeyBase64(),
+    ownerId,
+    peerPublicKey: service.getPublicKeyBase64(),
     encryptOutbound: false,
     ws: {
       readyState: WebSocket.OPEN,
       send(raw) {
         const parsed = JSON.parse(raw);
-        wireLog.push({ to: 'u1:agent-a', msg: parsed });
-        void serviceA.handleIncomingMessage(parsed);
+        wireLog.push({ to: id, msg: parsed });
+        void service.handleIncomingMessage(parsed);
       },
     },
   });
 
-  agents.set('u1:agent-b', {
-    name: 'LinuxBox-B',
-    instanceId: 'linux-b',
-    workDir: workDirB,
-    platform: process.platform,
-    version: '1.0.0',
-    status: 'ready',
-    capabilities: ['peer_agent_collab', 'plaintext-ok'],
-    ownerId: 'owner-42',
-    peerPublicKey: serviceB.getPublicKeyBase64(),
-    encryptOutbound: false,
-    ws: {
-      readyState: WebSocket.OPEN,
-      send(raw) {
-        const parsed = JSON.parse(raw);
-        wireLog.push({ to: 'u1:agent-b', msg: parsed });
-        void serviceB.handleIncomingMessage(parsed);
-      },
-    },
-  });
-
-  return { serviceA, serviceB, wireLog };
+  return service;
 }
 
 describe('Agent-to-Agent E2E Peer Collaboration', () => {
@@ -99,6 +63,7 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
   let tmpRoot;
   let yeaftDirA;
   let yeaftDirB;
+  let yeaftDirC;
 
   beforeEach(() => {
     agents.clear();
@@ -106,6 +71,7 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
     tmpRoot = mkdtempSync(join(tmpdir(), 'yeaft-peer-test-'));
     yeaftDirA = join(tmpRoot, 'yeaft-a');
     yeaftDirB = join(tmpRoot, 'yeaft-b');
+    yeaftDirC = join(tmpRoot, 'yeaft-c');
   });
 
   afterEach(() => {
@@ -115,11 +81,22 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
   });
 
   it('discovers peers and runs E2E-encrypted remote shell commands via PeerAgentExec', async () => {
-    const { serviceB, wireLog } = wireTwoAgentsWithServer({
-      yeaftDirA,
-      yeaftDirB,
-      workDirA: tmpRoot,
-      workDirB: tmpRoot,
+    const wireLog = [];
+    registerPeerAgent({
+      id: 'u1:agent-a',
+      name: 'MacStudio-A',
+      instanceId: 'mac-a',
+      yeaftDir: yeaftDirA,
+      workDir: tmpRoot,
+      wireLog,
+    });
+    const serviceB = registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'LinuxBox-B',
+      instanceId: 'linux-b',
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
     });
 
     const listRaw = await peerAgentListTool.execute({}, { peerService: serviceB });
@@ -141,7 +118,6 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
     expect(execRes.exitCode).toBe(0);
     expect(execRes.stdout).toContain(secretMarker);
 
-    // Verify Server relay never saw plaintext command or output on the wire
     const envelopeFrames = wireLog.filter(entry => entry.msg?.type === 'peer_envelope');
     expect(envelopeFrames.length).toBeGreaterThanOrEqual(2);
     for (const frame of envelopeFrames) {
@@ -151,110 +127,176 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
     }
   });
 
-  it('runs multi-turn PeerAgentAsk in a dedicated Peer Session with bidirectional PeerSendMessage', async () => {
-    const seenHistoryLengths = [];
-    const { serviceB } = wireTwoAgentsWithServer({
-      yeaftDirA,
-      yeaftDirB,
-      workDirA: tmpRoot,
-      workDirB: tmpRoot,
-      runPeerTurnA: async ({ yeaftDir, peerSessionId, peerInfo, message, requestId, sendPeerMessage }) => {
-        const sessionsRoot = join(yeaftDir, 'sessions');
-        const history = loadPeerSessionHistory(sessionsRoot, peerSessionId);
-        seenHistoryLengths.push(history.length);
+  it('runs production runPeerAgentTurn with isolated per-pair Peer Sessions, bidirectional PeerSendMessage, and guaranteed shutdown()', async () => {
+    const wireLog = [];
+    const loadSessionCalls = [];
+    let shutdownCount = 0;
 
-        appendPeerSessionEntry(sessionsRoot, peerSessionId, peerInfo, {
-          from: `peer:${peerInfo.agentId}`,
-          role: 'user',
-          text: message,
-          meta: { peerDirection: 'inbound', requestId, kind: 'peer_ask' },
-        });
-
-        // Responder proactively sends an intermediate message back to initiator via PeerSendMessage tool
-        await peerSendMessageTool.execute(
-          { text: `Progress from A: received "${message}"`, kind: 'progress' },
-          {
-            peerTurnContext: {
-              peerAgentId: peerInfo.agentId,
-              peerSessionId,
-              requestId,
-              sendMessage: sendPeerMessage,
-            },
+    // Exercise the REAL runPeerAgentTurn with a stubbed loadSessionImpl (no real LLM API key needed)
+    const stubLoadSession = async (opts) => {
+      loadSessionCalls.push(opts);
+      return {
+        engine: {
+          async *query({ prompt, messages, peerTurnContext }) {
+            // Responder sends a mid-turn bidirectional message via PeerSendMessage tool
+            await peerSendMessageTool.execute(
+              { text: `Mid-turn progress for ${peerTurnContext.peerAgentName}`, kind: 'progress' },
+              { peerTurnContext },
+            );
+            yield {
+              type: 'text_delta',
+              text: `Handled by A (prior=${messages.length}, workDir=${opts.workDir}): ${prompt.split('\n').pop()}`,
+            };
           },
-        );
+        },
+        async shutdown() {
+          shutdownCount += 1;
+        },
+      };
+    };
 
-        const reply = `Reply from A (prior messages=${history.length}): handled "${message}"`;
-        appendPeerSessionEntry(sessionsRoot, peerSessionId, peerInfo, {
-          from: 'local-agent',
-          role: 'assistant',
-          text: reply,
-          meta: { peerDirection: 'outbound', requestId, kind: 'peer_reply' },
-        });
-        return { reply, peerSessionId };
-      },
+    registerPeerAgent({
+      id: 'u1:agent-a',
+      name: 'MacStudio-A',
+      instanceId: 'mac-a',
+      yeaftDir: yeaftDirA,
+      workDir: tmpRoot,
+      wireLog,
+      runPeerTurnImpl: (args) => runPeerAgentTurn({ ...args, loadSessionImpl: stubLoadSession }),
+    });
+    const serviceB = registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'LinuxBox-B',
+      instanceId: 'linux-b',
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
+    });
+    const serviceC = registerPeerAgent({
+      id: 'u1:agent-c',
+      name: 'DevBox-C',
+      instanceId: 'dev-c',
+      yeaftDir: yeaftDirC,
+      workDir: tmpRoot,
+      wireLog,
     });
 
-    // Turn 1
-    const raw1 = await peerAgentAskTool.execute(
-      { target: 'MacStudio-A', message: 'Export your MCP config summary' },
+    // Turn 1 from B -> A
+    const resB1 = JSON.parse(await peerAgentAskTool.execute(
+      { target: 'MacStudio-A', message: 'Export MCP config' },
       { peerService: serviceB },
-    );
-    const res1 = JSON.parse(raw1);
-    expect(res1.ok).toBe(true);
-    expect(res1.peerSessionId).toBe('peer-mac-a');
-    expect(res1.reply).toContain('prior messages=0');
-    expect(res1.messagesFromPeer).toHaveLength(1);
-    expect(res1.messagesFromPeer[0].text).toContain('Progress from A: received "Export your MCP config summary"');
+    ));
+    expect(resB1.ok).toBe(true);
+    expect(resB1.peerSessionId).toBe('peer-mac-a');
+    expect(resB1.reply).toContain('prior=0');
+    expect(resB1.messagesFromPeer).toHaveLength(1);
+    expect(resB1.messagesFromPeer[0].text).toContain('Mid-turn progress for LinuxBox-B');
 
-    // Verify dedicated Peer Session metadata on both Agents
-    const metaB = JSON.parse(readFileSync(join(yeaftDirB, 'sessions', 'peer-mac-a', 'session.json'), 'utf8'));
-    expect(metaB.kind).toBe('peer');
-    expect(metaB.peerMeta.peerAgentName).toBe('MacStudio-A');
+    // Turn 1 from C -> A must land in a SEPARATE local peer session on A (peer-dev-c, NOT peer-linux-b!)
+    const resC1 = JSON.parse(await peerAgentAskTool.execute(
+      { target: 'MacStudio-A', message: 'Check disk space' },
+      { peerService: serviceC },
+    ));
+    expect(resC1.ok).toBe(true);
+    expect(resC1.reply).toContain('prior=0');
 
-    const metaA = JSON.parse(readFileSync(join(yeaftDirA, 'sessions', 'peer-mac-a', 'session.json'), 'utf8'));
-    expect(metaA.kind).toBe('peer');
-    expect(metaA.peerMeta.peerAgentName).toBe('LinuxBox-B');
+    // Verify A created two completely isolated peer sessions: peer-linux-b and peer-dev-c
+    const metaAForB = JSON.parse(readFileSync(join(yeaftDirA, 'sessions', 'peer-linux-b', 'session.json'), 'utf8'));
+    const metaAForC = JSON.parse(readFileSync(join(yeaftDirA, 'sessions', 'peer-dev-c', 'session.json'), 'utf8'));
+    expect(metaAForB.kind).toBe('peer');
+    expect(metaAForB.peerMeta.peerInstanceId).toBe('linux-b');
+    expect(metaAForC.kind).toBe('peer');
+    expect(metaAForC.peerMeta.peerInstanceId).toBe('dev-c');
 
-    // Turn 2 reuses the same Peer Session and sees Turn 1 history
-    const raw2 = await peerAgentAskTool.execute(
-      { target: 'MacStudio-A', message: 'Now include the skills list too' },
+    // Turn 2 from B -> A sees B's prior messages (not C's)
+    const resB2 = JSON.parse(await peerAgentAskTool.execute(
+      { target: 'MacStudio-A', message: 'Also list skills' },
       { peerService: serviceB },
-    );
-    const res2 = JSON.parse(raw2);
-    expect(res2.ok).toBe(true);
-    expect(seenHistoryLengths).toEqual([0, 3]); // user + mid-turn peer_message + assistant reply
-    expect(res2.reply).toContain('prior messages=3');
+    ));
+    expect(resB2.ok).toBe(true);
+    expect(resB2.reply).toContain('prior=3');
+
+    // Verify loadSession received `workDir` (not `cwd`) and shutdown() ran every time
+    expect(loadSessionCalls).toHaveLength(3);
+    expect(loadSessionCalls[0].workDir).toBe(tmpRoot);
+    expect(shutdownCount).toBe(3);
   });
 
-  it('prevents infinite peer call loops via hopChain and fails fast on peer disconnect', async () => {
-    const { serviceB } = wireTwoAgentsWithServer({
-      yeaftDirA,
-      yeaftDirB,
-      workDirA: tmpRoot,
-      workDirB: tmpRoot,
-      runPeerTurnA: () => new Promise(() => {}), // never resolves
+  it('rejects ambiguous display names, prevents loops, propagates caller abort to remote, and fails fast on disconnect', async () => {
+    const wireLog = [];
+    let remoteAborted = false;
+
+    registerPeerAgent({
+      id: 'u1:agent-a1',
+      name: 'DuplicateName',
+      instanceId: 'inst-a1',
+      yeaftDir: yeaftDirA,
+      workDir: tmpRoot,
+      wireLog,
+      runPeerTurnImpl: ({ signal }) => new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          remoteAborted = true;
+          reject(new Error('remote aborted'));
+        });
+      }),
     });
+    registerPeerAgent({
+      id: 'u1:agent-a2',
+      name: 'DuplicateName',
+      instanceId: 'inst-a2',
+      yeaftDir: yeaftDirC,
+      workDir: tmpRoot,
+      wireLog,
+    });
+    const serviceB = registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'Caller-B',
+      instanceId: 'inst-b',
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
+    });
+
+    // Ambiguous name must be rejected
+    await expect(serviceB.resolvePeer('DuplicateName')).rejects.toThrow(/ambiguous peer target/i);
+
+    // Exact instanceId resolves uniquely
+    const resolved = await serviceB.resolvePeer('inst-a1');
+    expect(resolved.agentId).toBe('u1:agent-a1');
 
     // Loop prevention
     await expect(
       serviceB.askPeer({
-        target: 'MacStudio-A',
+        target: 'inst-a1',
         message: 'loop test',
-        hopChain: ['u1:agent-a'],
+        hopChain: ['u1:agent-a1'],
       }),
     ).rejects.toThrow(/loop detected/i);
 
+    // Caller abort propagates authenticated peer_cancel and aborts remote signal
+    const ac = new AbortController();
+    const abortedAsk = serviceB.askPeer({
+      target: 'inst-a1',
+      message: 'long running task',
+      timeoutMs: 30_000,
+      signal: ac.signal,
+    });
+    await new Promise(r => setTimeout(r, 30));
+    ac.abort();
+    await expect(abortedAsk).rejects.toThrow(/aborted/i);
+    await new Promise(r => setTimeout(r, 40));
+    expect(remoteAborted).toBe(true);
+
     // Fail-fast on disconnect
     const pendingAsk = serviceB.askPeer({
-      target: 'MacStudio-A',
-      message: 'long running task',
+      target: 'inst-a1',
+      message: 'disconnect test',
       timeoutMs: 30_000,
     });
     await new Promise(r => setTimeout(r, 20));
-    const agentA = agents.get('u1:agent-a');
-    agents.delete('u1:agent-a');
-    notifyPeersOfDisconnect('u1:agent-a', agentA);
-
+    const agentA1 = agents.get('u1:agent-a1');
+    agents.delete('u1:agent-a1');
+    notifyPeersOfDisconnect('u1:agent-a1', agentA1);
     await expect(pendingAsk).rejects.toThrow(/disconnected/i);
   });
 

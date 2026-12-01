@@ -1,14 +1,23 @@
 /**
  * agent/peer/service.js — Agent-to-Agent E2E encrypted collaboration service.
  *
- * Manages:
- *   - Ephemeral Curve25519 keypair per connection (forward secrecy)
- *   - Peer discovery & target resolution (by agentId, instanceId, or name)
- *   - End-to-end encrypted `peer_ask` (dedicated Peer Session multi-turn dialogue)
- *   - End-to-end encrypted `peer_exec` (remote shell command execution, SSH-like
- *     without needing SSH ports or key setup)
- *   - Bidirectional `peer_message` (responder -> initiator mid-turn messages)
- *   - Loop prevention (`hopChain`), replay protection, and disconnect cleanup
+ * Security & reliability invariants:
+ *   - Ephemeral Curve25519 keypair per connection (forward secrecy) with
+ *     low-order key rejection (in crypto.js).
+ *   - Authenticated metadata binding inside ciphertext: `protocolVersion`,
+ *     `fromAgentId`, `toAgentId`, `kind`, `requestId`, `ts`.
+ *   - Cryptographic verification happens BEFORE replay-state mutation; replay
+ *     freshness uses the authenticated inner `ts` and per-peer non-evicting
+ *     buckets.
+ *   - Atomic request-ID deduplication prevents duplicate execution of inbound
+ *     `peer_ask` / `peer_exec` requests.
+ *   - Pending outbound RPCs bind `peer_response` and `peer_message` to the
+ *     exact target `agentId` AND `peerPublicKey`.
+ *   - Ambiguous target names are rejected instead of picking the first match.
+ *   - Caller abort/timeout sends an authenticated `peer_cancel` to abort the
+ *     remote Engine or shell process; disconnect aborts all active inbound and
+ *     outbound work.
+ *   - Bounded inbound concurrency (global + per-peer).
  */
 
 import { randomUUID } from 'crypto';
@@ -20,18 +29,25 @@ import {
   sealPeerPayload,
   openPeerPayload,
   PeerReplayGuard,
+  PeerRequestDeduplicator,
 } from './crypto.js';
 import {
-  normalizePeerSessionId,
+  normalizeConversationTopic,
+  buildLocalPeerSessionId,
   appendPeerSessionEntry,
   runPeerAgentTurn,
 } from './peer-session.js';
 import { runShellCommand } from '../yeaft/tools/bash.js';
 import { getRuntimePlatformInfo } from '../yeaft/runtime-platform.js';
 
+export const PEER_PROTOCOL_VERSION = 1;
 export const MAX_PEER_HOPS = 4;
+export const MAX_CONCURRENT_INBOUND = 8;
+export const MAX_CONCURRENT_PER_PEER = 4;
+
 const DEFAULT_LIST_TIMEOUT_MS = 15_000;
 const DEFAULT_ASK_TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_ASK_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_EXEC_TIMEOUT_MS = 120_000;
 const MAX_EXEC_TIMEOUT_MS = 600_000;
 
@@ -45,6 +61,8 @@ export class PeerService {
    *   getWorkDir?: () => string,
    *   runPeerTurnImpl?: typeof runPeerAgentTurn,
    *   runShellCommandImpl?: typeof runShellCommand,
+   *   maxConcurrentInbound?: number,
+   *   maxConcurrentPerPeer?: number,
    * }} deps
    */
   constructor(deps = {}) {
@@ -55,16 +73,21 @@ export class PeerService {
     this.getWorkDir = deps.getWorkDir || (() => process.cwd());
     this.runPeerTurnImpl = deps.runPeerTurnImpl || runPeerAgentTurn;
     this.runShellCommandImpl = deps.runShellCommandImpl || runShellCommand;
+    this.maxConcurrentInbound = deps.maxConcurrentInbound || MAX_CONCURRENT_INBOUND;
+    this.maxConcurrentPerPeer = deps.maxConcurrentPerPeer || MAX_CONCURRENT_PER_PEER;
 
     this.keyPair = generatePeerKeyPair();
     this.replayGuard = new PeerReplayGuard();
+    this.requestDeduplicator = new PeerRequestDeduplicator();
 
     /** @type {Map<string, object>} Cached peer summaries by agentId */
     this.peerCache = new Map();
     /** @type {Map<string, { resolve: Function, reject: Function, timer: any }>} */
     this.pendingListRequests = new Map();
-    /** @type {Map<string, { toAgentId: string, kind: string, peerSessionId?: string, messagesFromPeer: object[], resolve: Function, reject: Function, timer: any }>} */
+    /** @type {Map<string, { toAgentId: string, toPublicKey: string, kind: string, conversationTopic: string, localPeerSessionId: string, messagesFromPeer: object[], resolve: Function, reject: Function, timer: any, cleanupAbort?: Function }>} */
     this.pendingPeerRequests = new Map();
+    /** @type {Map<string, { fromAgentId: string, controller: AbortController }>} Keyed by `${fromAgentId}::${requestId}` */
+    this.activeInboundRequests = new Map();
   }
 
   getPublicKeyBase64() {
@@ -78,6 +101,7 @@ export class PeerService {
   rotateKeyPair() {
     this.keyPair = generatePeerKeyPair();
     this.replayGuard.clear();
+    this.requestDeduplicator.clear();
     return this.keyPair.publicKeyBase64;
   }
 
@@ -93,7 +117,8 @@ export class PeerService {
   }
 
   /**
-   * Fail fast all pending peer RPCs when the Server WebSocket disconnects.
+   * Fail fast all pending outbound RPCs and abort all active inbound peer tasks
+   * when the Server WebSocket disconnects.
    */
   handleTransportDisconnect(reason = 'Agent disconnected from server') {
     for (const [reqId, pending] of this.pendingListRequests) {
@@ -103,8 +128,13 @@ export class PeerService {
     }
     for (const [reqId, pending] of this.pendingPeerRequests) {
       clearTimeout(pending.timer);
+      pending.cleanupAbort?.();
       this.pendingPeerRequests.delete(reqId);
       pending.reject(new Error(reason));
+    }
+    for (const [key, active] of this.activeInboundRequests) {
+      this.activeInboundRequests.delete(key);
+      try { active.controller.abort(new Error(reason)); } catch { /* ignore */ }
     }
     this.peerCache.clear();
   }
@@ -139,8 +169,9 @@ export class PeerService {
   }
 
   /**
-   * Resolve a target identifier (agentId, instanceId, or name) to a live peer.
-   * Refreshes the peer list from Server when needed.
+   * Resolve a target identifier (agentId, instanceId, or name) to a unique live peer.
+   * Exact agentId/instanceId match wins; ambiguous aliases are rejected with
+   * the list of matching IDs so commands can never hit the wrong host.
    *
    * @param {string} target
    * @returns {Promise<object>}
@@ -149,17 +180,27 @@ export class PeerService {
     const query = String(target || '').trim();
     if (!query) throw new Error('target Agent identifier (agentId, instanceId, or name) is required.');
 
-    const matchFromList = (list) => {
-      const lower = query.toLowerCase();
-      return list.find(p => p.agentId === query)
-        || list.find(p => p.instanceId === query)
-        || list.find(p => String(p.name || '').toLowerCase() === lower)
-        || list.find(p => String(p.instanceId || '').toLowerCase() === lower)
-        || null;
+    const peers = await this.listPeers();
+
+    const pickUnique = (matches, label) => {
+      if (matches.length === 1) return matches[0];
+      if (matches.length > 1) {
+        const candidates = matches
+          .map(p => `${p.name} (instanceId=${p.instanceId || p.agentId}, agentId=${p.agentId})`)
+          .join('; ');
+        throw new Error(
+          `Ambiguous peer target "${query}" matched ${matches.length} online Agents by ${label}: ${candidates}. Specify the exact agentId or instanceId.`,
+        );
+      }
+      return null;
     };
 
-    const peers = await this.listPeers();
-    const found = matchFromList(peers);
+    const lower = query.toLowerCase();
+    const found = pickUnique(peers.filter(p => p.agentId === query), 'agentId')
+      || pickUnique(peers.filter(p => p.instanceId === query), 'instanceId')
+      || pickUnique(peers.filter(p => String(p.name || '').toLowerCase() === lower), 'name')
+      || pickUnique(peers.filter(p => String(p.instanceId || '').toLowerCase() === lower), 'instanceId');
+
     if (!found) {
       const available = peers.map(p => `${p.name} (${p.instanceId || p.agentId})`).join(', ');
       throw new Error(
@@ -176,18 +217,22 @@ export class PeerService {
 
   /**
    * Ask a peer Agent to collaborate inside a dedicated Peer Session.
-   * Supports multi-turn context and collects bidirectional mid-turn messages.
    */
   async askPeer({
     target,
     message,
+    conversationTopic = null,
     peerSessionId = null,
     cwd = '',
     timeoutMs = DEFAULT_ASK_TIMEOUT_MS,
     hopChain = [],
+    signal = null,
   }) {
     if (!message || !String(message).trim()) {
       throw new Error('message is required for PeerAgentAsk.');
+    }
+    if (signal?.aborted) {
+      throw new Error('PeerAgentAsk aborted before dispatch.');
     }
     const selfId = this.getSelfAgentId();
     const nextHopChain = this.#buildNextHopChain(hopChain, selfId);
@@ -196,7 +241,9 @@ export class PeerService {
       throw new Error(`Peer call loop detected: "${peer.name || peer.agentId}" is already in the active call chain (${nextHopChain.join(' -> ')}).`);
     }
 
-    const normalizedSessionId = normalizePeerSessionId(peerSessionId, peer);
+    const topic = normalizeConversationTopic(conversationTopic || peerSessionId);
+    const localPeerSessionId = buildLocalPeerSessionId(peer, topic);
+    const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || DEFAULT_ASK_TIMEOUT_MS, 1000), MAX_ASK_TIMEOUT_MS);
     const requestId = `peer-ask-${randomUUID()}`;
     const startedAt = Date.now();
 
@@ -204,7 +251,6 @@ export class PeerService {
     if (yeaftDir) {
       appendPeerSessionEntry(
         join(yeaftDir, 'sessions'),
-        normalizedSessionId,
         peer,
         {
           from: 'local-agent',
@@ -218,16 +264,21 @@ export class PeerService {
             kind: 'peer_ask',
           },
         },
-        this.getWorkDir(),
+        { topic, workDir: this.getWorkDir() },
       );
     }
 
     const payload = {
+      protocolVersion: PEER_PROTOCOL_VERSION,
+      fromAgentId: selfId,
+      toAgentId: peer.agentId,
       kind: 'peer_ask',
       requestId,
-      peerSessionId: normalizedSessionId,
+      ts: Date.now(),
+      conversationTopic: topic,
       message: String(message),
       cwd: typeof cwd === 'string' ? cwd.trim() : '',
+      timeoutMs: clampedTimeout,
       hopChain: nextHopChain,
     };
 
@@ -236,14 +287,15 @@ export class PeerService {
       requestId,
       kind: 'peer_ask',
       payload,
-      timeoutMs,
-      peerSessionId: normalizedSessionId,
+      timeoutMs: clampedTimeout,
+      conversationTopic: topic,
+      localPeerSessionId,
+      signal,
     });
 
     if (yeaftDir && response?.reply) {
       appendPeerSessionEntry(
         join(yeaftDir, 'sessions'),
-        normalizedSessionId,
         peer,
         {
           from: `peer:${peer.agentId}`,
@@ -257,7 +309,7 @@ export class PeerService {
             kind: 'peer_reply',
           },
         },
-        this.getWorkDir(),
+        { topic, workDir: this.getWorkDir() },
       );
     }
 
@@ -270,7 +322,8 @@ export class PeerService {
         platform: peer.platform,
         workDir: peer.workDir,
       },
-      peerSessionId: response?.peerSessionId || normalizedSessionId,
+      peerSessionId: localPeerSessionId,
+      conversationTopic: topic,
       reply: response?.reply ?? '',
       messagesFromPeer: response?.messagesFromPeer || [],
       error: response?.error || null,
@@ -288,10 +341,15 @@ export class PeerService {
     cwd = '',
     timeoutMs = DEFAULT_EXEC_TIMEOUT_MS,
     hopChain = [],
+    conversationTopic = null,
     peerSessionId = null,
+    signal = null,
   }) {
     if (!command || !String(command).trim()) {
       throw new Error('command is required for PeerAgentExec.');
+    }
+    if (signal?.aborted) {
+      throw new Error('PeerAgentExec aborted before dispatch.');
     }
     const selfId = this.getSelfAgentId();
     const nextHopChain = this.#buildNextHopChain(hopChain, selfId);
@@ -302,34 +360,39 @@ export class PeerService {
 
     const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || DEFAULT_EXEC_TIMEOUT_MS, 1000), MAX_EXEC_TIMEOUT_MS);
     const requestId = `peer-exec-${randomUUID()}`;
-    const normalizedSessionId = normalizePeerSessionId(peerSessionId, peer);
+    const topic = normalizeConversationTopic(conversationTopic || peerSessionId);
+    const localPeerSessionId = buildLocalPeerSessionId(peer, topic);
     const startedAt = Date.now();
 
     const payload = {
+      protocolVersion: PEER_PROTOCOL_VERSION,
+      fromAgentId: selfId,
+      toAgentId: peer.agentId,
       kind: 'peer_exec',
       requestId,
-      peerSessionId: normalizedSessionId,
+      ts: Date.now(),
+      conversationTopic: topic,
       command: String(command),
       cwd: typeof cwd === 'string' ? cwd.trim() : '',
       timeoutMs: clampedTimeout,
       hopChain: nextHopChain,
     };
 
-    // Give transport slightly more headroom than the remote command timeout.
     const response = await this.#sendEncryptedRequest({
       peer,
       requestId,
       kind: 'peer_exec',
       payload,
       timeoutMs: clampedTimeout + 15_000,
-      peerSessionId: normalizedSessionId,
+      conversationTopic: topic,
+      localPeerSessionId,
+      signal,
     });
 
     const yeaftDir = this.getYeaftDir();
     if (yeaftDir) {
       appendPeerSessionEntry(
         join(yeaftDir, 'sessions'),
-        normalizedSessionId,
         peer,
         {
           from: 'local-agent',
@@ -344,7 +407,7 @@ export class PeerService {
             exitCode: response?.exitCode ?? null,
           },
         },
-        this.getWorkDir(),
+        { topic, workDir: this.getWorkDir() },
       );
     }
 
@@ -356,7 +419,7 @@ export class PeerService {
         instanceId: peer.instanceId,
         platform: response?.platform || peer.platform,
       },
-      peerSessionId: normalizedSessionId,
+      peerSessionId: localPeerSessionId,
       command: String(command),
       cwd: response?.cwd || cwd || peer.workDir || '',
       stdout: response?.stdout ?? '',
@@ -376,6 +439,7 @@ export class PeerService {
   async sendPeerMessage({
     target,
     peerPublicKey = null,
+    conversationTopic = null,
     peerSessionId = null,
     requestId = null,
     text,
@@ -386,40 +450,47 @@ export class PeerService {
     }
     let peer = this.peerCache.get(target) || null;
     if (!peer && peerPublicKey && isValidPeerPublicKey(peerPublicKey)) {
-      peer = { agentId: target, name: target, peerPublicKey };
+      peer = { agentId: target, name: target, instanceId: target, peerPublicKey };
     }
     if (!peer) {
       peer = await this.resolvePeer(target);
     }
 
-    const normalizedSessionId = normalizePeerSessionId(peerSessionId, peer);
+    const topic = normalizeConversationTopic(conversationTopic || peerSessionId);
+    const localPeerSessionId = buildLocalPeerSessionId(peer, topic);
+    const envelopeRequestId = requestId || `peer-msg-${randomUUID()}`;
+    const now = Date.now();
     const sealed = await sealPeerPayload(
       {
+        protocolVersion: PEER_PROTOCOL_VERSION,
+        fromAgentId: this.getSelfAgentId(),
+        toAgentId: peer.agentId,
         kind: 'peer_message',
-        requestId: requestId || null,
-        peerSessionId: normalizedSessionId,
+        requestId: envelopeRequestId,
+        correlationRequestId: requestId || null,
+        conversationTopic: topic,
         messageKind: kind || 'info',
         text: String(text),
-        ts: Date.now(),
+        ts: now,
       },
       peer.peerPublicKey,
       this.keyPair.secretKey,
     );
 
-    this.sendToServer({
+    const transportResult = await Promise.resolve(this.sendToServer({
       type: 'peer_envelope',
       kind: 'peer_message',
-      requestId: requestId || `peer-msg-${randomUUID()}`,
+      requestId: envelopeRequestId,
       toAgentId: peer.agentId,
-      ts: Date.now(),
+      ts: now,
       ...sealed,
-    });
+    }));
+    const accepted = transportResult !== false && transportResult?.dropped !== true;
 
     const yeaftDir = this.getYeaftDir();
-    if (yeaftDir) {
+    if (yeaftDir && accepted) {
       appendPeerSessionEntry(
         join(yeaftDir, 'sessions'),
-        normalizedSessionId,
         peer,
         {
           from: 'local-agent',
@@ -434,14 +505,15 @@ export class PeerService {
             messageKind: kind || 'info',
           },
         },
-        this.getWorkDir(),
+        { topic, workDir: this.getWorkDir() },
       );
     }
 
     return {
-      ok: true,
+      ok: accepted,
+      queued: accepted,
       toAgentId: peer.agentId,
-      peerSessionId: normalizedSessionId,
+      peerSessionId: localPeerSessionId,
     };
   }
 
@@ -473,6 +545,7 @@ export class PeerService {
         if (msg.requestId && this.pendingPeerRequests.has(msg.requestId)) {
           const pending = this.pendingPeerRequests.get(msg.requestId);
           clearTimeout(pending.timer);
+          pending.cleanupAbort?.();
           this.pendingPeerRequests.delete(msg.requestId);
           pending.reject(new Error(msg.error || `Peer request failed (${msg.code || 'unknown'}).`));
         }
@@ -492,8 +565,16 @@ export class PeerService {
           for (const [reqId, pending] of this.pendingPeerRequests) {
             if (pending.toAgentId === offlineId) {
               clearTimeout(pending.timer);
+              pending.cleanupAbort?.();
               this.pendingPeerRequests.delete(reqId);
               pending.reject(new Error(`Peer Agent "${msg.name || offlineId}" disconnected before completing the request.`));
+            }
+          }
+          // Abort any inbound work started by the now-offline caller.
+          for (const [key, active] of this.activeInboundRequests) {
+            if (active.fromAgentId === offlineId) {
+              this.activeInboundRequests.delete(key);
+              try { active.controller.abort(new Error(`Calling peer "${offlineId}" went offline.`)); } catch { /* ignore */ }
             }
           }
         }
@@ -521,26 +602,83 @@ export class PeerService {
     return chain;
   }
 
-  async #sendEncryptedRequest({ peer, requestId, kind, payload, timeoutMs, peerSessionId }) {
+  async #sendCancelEnvelope(peer, targetRequestId) {
+    if (typeof this.sendToServer !== 'function') return;
+    try {
+      const cancelRequestId = `peer-cancel-${randomUUID()}`;
+      const now = Date.now();
+      const sealed = await sealPeerPayload(
+        {
+          protocolVersion: PEER_PROTOCOL_VERSION,
+          fromAgentId: this.getSelfAgentId(),
+          toAgentId: peer.agentId,
+          kind: 'peer_cancel',
+          requestId: cancelRequestId,
+          targetRequestId,
+          ts: now,
+        },
+        peer.peerPublicKey,
+        this.keyPair.secretKey,
+      );
+      this.sendToServer({
+        type: 'peer_envelope',
+        kind: 'peer_cancel',
+        requestId: cancelRequestId,
+        toAgentId: peer.agentId,
+        ts: now,
+        ...sealed,
+      });
+    } catch {
+      // Best-effort cancellation notice
+    }
+  }
+
+  async #sendEncryptedRequest({ peer, requestId, kind, payload, timeoutMs, conversationTopic, localPeerSessionId, signal }) {
     if (typeof this.sendToServer !== 'function') {
       throw new Error('Peer service is not connected to server.');
     }
     const sealed = await sealPeerPayload(payload, peer.peerPublicKey, this.keyPair.secretKey);
 
     return new Promise((resolvePromise, rejectPromise) => {
-      const timer = setTimeout(() => {
+      const failAndCancel = (err) => {
+        const current = this.pendingPeerRequests.get(requestId);
+        if (!current) return;
+        clearTimeout(current.timer);
+        current.cleanupAbort?.();
         this.pendingPeerRequests.delete(requestId);
-        rejectPromise(new Error(`Peer ${kind} to "${peer.name || peer.agentId}" timed out after ${timeoutMs}ms.`));
+        void this.#sendCancelEnvelope(peer, requestId);
+        rejectPromise(err);
+      };
+
+      const timer = setTimeout(() => {
+        failAndCancel(new Error(`Peer ${kind} to "${peer.name || peer.agentId}" timed out after ${timeoutMs}ms (cancellation sent; remote outcome unconfirmed).`));
       }, timeoutMs);
+
+      let cleanupAbort = null;
+      if (signal) {
+        const onAbort = () => {
+          failAndCancel(new Error(`Peer ${kind} to "${peer.name || peer.agentId}" was aborted (cancellation sent).`));
+        };
+        if (signal.aborted) {
+          clearTimeout(timer);
+          rejectPromise(new Error(`Peer ${kind} aborted before send.`));
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+        cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+      }
 
       this.pendingPeerRequests.set(requestId, {
         toAgentId: peer.agentId,
+        toPublicKey: peer.peerPublicKey,
         kind,
-        peerSessionId,
+        conversationTopic,
+        localPeerSessionId,
         messagesFromPeer: [],
         resolve: resolvePromise,
         reject: rejectPromise,
         timer,
+        cleanupAbort,
       });
 
       this.sendToServer({
@@ -548,23 +686,14 @@ export class PeerService {
         kind,
         requestId,
         toAgentId: peer.agentId,
-        ts: Date.now(),
+        ts: payload.ts,
         ...sealed,
       });
     });
   }
 
   async #handlePeerEnvelope(envelope) {
-    const replayVerdict = this.replayGuard.checkAndRecord(
-      envelope.fromAgentId,
-      envelope.nonce,
-      envelope.ts,
-    );
-    if (!replayVerdict.ok) {
-      console.warn(`[Peer] Rejected envelope from ${envelope.fromAgentId}: ${replayVerdict.reason}`);
-      return;
-    }
-
+    // 1. Cryptographically authenticate & decrypt FIRST before touching replay state.
     const decrypted = await openPeerPayload(
       { nonce: envelope.nonce, box: envelope.box, z: envelope.z },
       envelope.fromPublicKey,
@@ -572,6 +701,40 @@ export class PeerService {
     );
     if (!decrypted || typeof decrypted !== 'object') {
       console.warn(`[Peer] Failed to authenticate/decrypt envelope from ${envelope.fromAgentId}`);
+      return;
+    }
+
+    // 2. Verify authenticated metadata bindings inside the ciphertext.
+    if (decrypted.protocolVersion !== PEER_PROTOCOL_VERSION) {
+      console.warn(`[Peer] Unsupported peer protocol version from ${envelope.fromAgentId}`);
+      return;
+    }
+    if (decrypted.fromAgentId && envelope.fromAgentId && decrypted.fromAgentId !== envelope.fromAgentId) {
+      console.warn(`[Peer] Sender mismatch between envelope (${envelope.fromAgentId}) and ciphertext (${decrypted.fromAgentId})`);
+      return;
+    }
+    const selfId = this.getSelfAgentId();
+    if (selfId && decrypted.toAgentId && decrypted.toAgentId !== selfId) {
+      console.warn(`[Peer] Recipient mismatch: expected ${selfId}, got ${decrypted.toAgentId}`);
+      return;
+    }
+    if (envelope.kind && decrypted.kind && decrypted.kind !== envelope.kind) {
+      console.warn(`[Peer] Kind mismatch between envelope (${envelope.kind}) and ciphertext (${decrypted.kind})`);
+      return;
+    }
+    if (envelope.requestId && decrypted.requestId && decrypted.requestId !== envelope.requestId) {
+      console.warn(`[Peer] RequestId mismatch between envelope and ciphertext`);
+      return;
+    }
+
+    // 3. Replay check using the AUTHENTICATED inner timestamp after decryption succeeds.
+    const replayVerdict = this.replayGuard.checkAndRecord(
+      envelope.fromAgentId,
+      envelope.nonce,
+      decrypted.ts,
+    );
+    if (!replayVerdict.ok) {
+      console.warn(`[Peer] Rejected authenticated envelope from ${envelope.fromAgentId}: ${replayVerdict.reason}`);
       return;
     }
 
@@ -587,13 +750,19 @@ export class PeerService {
       this.peerCache.set(peerInfo.agentId, peerInfo);
     }
 
-    const kind = decrypted.kind || envelope.kind;
+    const kind = decrypted.kind;
     switch (kind) {
       case 'peer_response': {
-        const reqId = decrypted.requestId || envelope.requestId;
+        const reqId = decrypted.correlationRequestId || decrypted.requestId;
         const pending = this.pendingPeerRequests.get(reqId);
         if (!pending) return;
+        // Strict binding: only the intended target Agent with the exact key may resolve this RPC.
+        if (peerInfo.agentId !== pending.toAgentId || peerInfo.peerPublicKey !== pending.toPublicKey) {
+          console.warn(`[Peer] Ignored peer_response from unexpected sender ${peerInfo.agentId} for ${reqId}`);
+          return;
+        }
         clearTimeout(pending.timer);
+        pending.cleanupAbort?.();
         this.pendingPeerRequests.delete(reqId);
         pending.resolve({
           ...decrypted,
@@ -603,7 +772,7 @@ export class PeerService {
       }
 
       case 'peer_message': {
-        const reqId = decrypted.requestId || envelope.requestId;
+        const corrId = decrypted.correlationRequestId || null;
         const entry = {
           fromAgentId: peerInfo.agentId,
           fromAgentName: peerInfo.name,
@@ -611,19 +780,15 @@ export class PeerService {
           text: String(decrypted.text ?? ''),
           ts: decrypted.ts || Date.now(),
         };
-        const pending = reqId ? this.pendingPeerRequests.get(reqId) : null;
-        if (pending) {
+        const pending = corrId ? this.pendingPeerRequests.get(corrId) : null;
+        if (pending && peerInfo.agentId === pending.toAgentId && peerInfo.peerPublicKey === pending.toPublicKey) {
           pending.messagesFromPeer.push(entry);
         }
         const yeaftDir = this.getYeaftDir();
         if (yeaftDir) {
-          const sessionId = normalizePeerSessionId(
-            decrypted.peerSessionId || pending?.peerSessionId,
-            peerInfo,
-          );
+          const topic = normalizeConversationTopic(decrypted.conversationTopic || pending?.conversationTopic);
           appendPeerSessionEntry(
             join(yeaftDir, 'sessions'),
-            sessionId,
             peerInfo,
             {
               from: `peer:${peerInfo.agentId}`,
@@ -633,24 +798,38 @@ export class PeerService {
                 peerDirection: 'inbound',
                 peerAgentId: peerInfo.agentId,
                 peerAgentName: peerInfo.name,
-                requestId: reqId || null,
+                requestId: corrId,
                 kind: 'peer_message',
                 messageKind: entry.kind,
               },
             },
-            this.getWorkDir(),
+            { topic, workDir: this.getWorkDir() },
           );
         }
         return;
       }
 
+      case 'peer_cancel': {
+        const targetReqId = decrypted.targetRequestId;
+        if (!targetReqId) return;
+        const key = `${peerInfo.agentId}::${targetReqId}`;
+        const active = this.activeInboundRequests.get(key);
+        if (active) {
+          this.activeInboundRequests.delete(key);
+          try {
+            active.controller.abort(new Error(`Cancelled by calling peer ${peerInfo.agentId}`));
+          } catch { /* ignore */ }
+        }
+        return;
+      }
+
       case 'peer_exec': {
-        await this.#executeInboundExec(peerInfo, decrypted, envelope.requestId);
+        await this.#executeInboundExec(peerInfo, decrypted);
         return;
       }
 
       case 'peer_ask': {
-        await this.#executeInboundAsk(peerInfo, decrypted, envelope.requestId);
+        await this.#executeInboundAsk(peerInfo, decrypted);
         return;
       }
 
@@ -659,11 +838,17 @@ export class PeerService {
     }
   }
 
-  async #sendEncryptedResponse(peerInfo, requestId, responsePayload) {
+  async #sendEncryptedResponse(peerInfo, correlationRequestId, responsePayload) {
+    const now = Date.now();
     const sealed = await sealPeerPayload(
       {
+        protocolVersion: PEER_PROTOCOL_VERSION,
+        fromAgentId: this.getSelfAgentId(),
+        toAgentId: peerInfo.agentId,
         kind: 'peer_response',
-        requestId,
+        requestId: correlationRequestId,
+        correlationRequestId,
+        ts: now,
         ...responsePayload,
       },
       peerInfo.peerPublicKey,
@@ -672,21 +857,63 @@ export class PeerService {
     this.sendToServer({
       type: 'peer_envelope',
       kind: 'peer_response',
-      requestId,
+      requestId: correlationRequestId,
       toAgentId: peerInfo.agentId,
-      ts: Date.now(),
+      ts: now,
       ...sealed,
     });
   }
 
-  async #executeInboundExec(peerInfo, payload, envelopeRequestId) {
-    const requestId = payload.requestId || envelopeRequestId;
+  #tryAcquireInboundSlot(fromAgentId, requestId) {
+    if (!this.requestDeduplicator.claim(fromAgentId, requestId)) {
+      return { ok: false, error: `Duplicate peer requestId "${requestId}" rejected.` };
+    }
+    if (this.activeInboundRequests.size >= this.maxConcurrentInbound) {
+      return { ok: false, error: 'Destination Agent is busy (max concurrent peer requests reached).' };
+    }
+    let peerCount = 0;
+    for (const active of this.activeInboundRequests.values()) {
+      if (active.fromAgentId === fromAgentId) peerCount += 1;
+    }
+    if (peerCount >= this.maxConcurrentPerPeer) {
+      return { ok: false, error: 'Too many concurrent peer requests from the same calling Agent.' };
+    }
+    const controller = new AbortController();
+    const key = `${fromAgentId}::${requestId}`;
+    this.activeInboundRequests.set(key, { fromAgentId, controller });
+    return {
+      ok: true,
+      signal: controller.signal,
+      controller,
+      release: () => {
+        this.activeInboundRequests.delete(key);
+      },
+    };
+  }
+
+  async #executeInboundExec(peerInfo, payload) {
+    const requestId = payload.requestId;
+    const slot = this.#tryAcquireInboundSlot(peerInfo.agentId, requestId);
+    if (!slot.ok) {
+      await this.#sendEncryptedResponse(peerInfo, requestId, {
+        ok: false,
+        stdout: '',
+        stderr: '',
+        exitCode: null,
+        timedOut: false,
+        terminationConfirmed: true,
+        error: slot.error,
+      });
+      return;
+    }
+
     const baseWorkDir = this.getWorkDir() || process.cwd();
     const effectiveCwd = payload.cwd
       ? resolve(baseWorkDir, payload.cwd)
       : resolve(baseWorkDir);
     const platformInfo = getRuntimePlatformInfo();
     const timeout = Math.min(Math.max(Number(payload.timeoutMs) || DEFAULT_EXEC_TIMEOUT_MS, 1000), MAX_EXEC_TIMEOUT_MS);
+    const topic = normalizeConversationTopic(payload.conversationTopic);
 
     try {
       if (!existsSync(effectiveCwd)) {
@@ -695,16 +922,15 @@ export class PeerService {
       const result = await this.runShellCommandImpl(payload.command, {
         cwd: effectiveCwd,
         timeout,
+        signal: slot.signal,
         runtimePlatform: platformInfo,
       });
       const terminationConfirmed = !result.terminationError && Number.isInteger(result.exitCode);
 
       const yeaftDir = this.getYeaftDir();
       if (yeaftDir) {
-        const sessionId = normalizePeerSessionId(payload.peerSessionId, peerInfo);
         appendPeerSessionEntry(
           join(yeaftDir, 'sessions'),
-          sessionId,
           peerInfo,
           {
             from: `peer:${peerInfo.agentId}`,
@@ -719,7 +945,7 @@ export class PeerService {
               exitCode: result.exitCode ?? null,
             },
           },
-          effectiveCwd,
+          { topic, workDir: effectiveCwd },
         );
       }
 
@@ -746,23 +972,39 @@ export class PeerService {
         platform: platformInfo.platform,
         error: err?.message || String(err),
       });
+    } finally {
+      slot.release();
     }
   }
 
-  async #executeInboundAsk(peerInfo, payload, envelopeRequestId) {
-    const requestId = payload.requestId || envelopeRequestId;
+  async #executeInboundAsk(peerInfo, payload) {
+    const requestId = payload.requestId;
+    const slot = this.#tryAcquireInboundSlot(peerInfo.agentId, requestId);
+    if (!slot.ok) {
+      await this.#sendEncryptedResponse(peerInfo, requestId, {
+        ok: false,
+        reply: '',
+        error: slot.error,
+      });
+      return;
+    }
+
     const selfId = this.getSelfAgentId();
     const hopChain = Array.isArray(payload.hopChain) ? payload.hopChain.slice() : [];
     if (selfId && !hopChain.includes(selfId)) hopChain.push(selfId);
 
-    const peerSessionId = normalizePeerSessionId(payload.peerSessionId, peerInfo);
+    const topic = normalizeConversationTopic(payload.conversationTopic);
     const baseWorkDir = this.getWorkDir() || process.cwd();
     const effectiveWorkDir = payload.cwd ? resolve(baseWorkDir, payload.cwd) : resolve(baseWorkDir);
+    const deadlineMs = Math.min(Math.max(Number(payload.timeoutMs) || DEFAULT_ASK_TIMEOUT_MS, 1000), MAX_ASK_TIMEOUT_MS);
+    const deadlineTimer = setTimeout(() => {
+      try { slot.controller.abort(new Error(`Peer ask exceeded destination deadline (${deadlineMs}ms).`)); } catch { /* ignore */ }
+    }, deadlineMs);
 
     const sendBackMessage = (text, messageKind = 'info') => this.sendPeerMessage({
       target: peerInfo.agentId,
       peerPublicKey: peerInfo.peerPublicKey,
-      peerSessionId,
+      conversationTopic: topic,
       requestId,
       text,
       kind: messageKind,
@@ -772,26 +1014,31 @@ export class PeerService {
       const result = await this.runPeerTurnImpl({
         yeaftDir: this.getYeaftDir(),
         workDir: effectiveWorkDir,
-        peerSessionId,
+        conversationTopic: topic,
         peerInfo,
         message: payload.message,
         requestId,
         hopChain,
         sendPeerMessage: sendBackMessage,
+        signal: slot.signal,
       });
 
       await this.#sendEncryptedResponse(peerInfo, requestId, {
         ok: true,
-        peerSessionId: result?.peerSessionId || peerSessionId,
+        conversationTopic: topic,
+        peerSessionId: result?.peerSessionId || buildLocalPeerSessionId(peerInfo, topic),
         reply: result?.reply ?? '',
       });
     } catch (err) {
       await this.#sendEncryptedResponse(peerInfo, requestId, {
         ok: false,
-        peerSessionId,
+        conversationTopic: topic,
         reply: '',
         error: err?.message || String(err),
       });
+    } finally {
+      clearTimeout(deadlineTimer);
+      slot.release();
     }
   }
 }

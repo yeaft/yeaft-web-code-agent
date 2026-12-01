@@ -5,6 +5,7 @@ import { CONFIG } from '../../server/config.js';
 import {
   handleAgentPeer,
   notifyPeersOfDisconnect,
+  MAX_PEER_ENVELOPE_BOX_CHARS,
 } from '../../server/handlers/agent-peer.js';
 import { generatePeerKeyPair } from '../../agent/peer/crypto.js';
 
@@ -146,5 +147,23 @@ describe('server/handlers/agent-peer', () => {
     agents.delete('agent-b');
     notifyPeersOfDisconnect('agent-b', b.agent);
     expect(a.sent.some(m => m.type === 'peer_offline' && m.agentId === 'agent-b')).toBe(true);
+  });
+
+  it('rejects oversized peer_envelope frames', async () => {
+    const keyA = generatePeerKeyPair().publicKeyBase64;
+    const keyB = generatePeerKeyPair().publicKeyBase64;
+
+    const a = createMockAgent({ id: 'u1:agent-a', name: 'AgentA', ownerId: 'user-1', peerPublicKey: keyA });
+    const b = createMockAgent({ id: 'u1:agent-b', name: 'AgentB', ownerId: 'user-1', peerPublicKey: keyB });
+
+    await handleAgentPeer('u1:agent-a', a.agent, {
+      type: 'peer_envelope',
+      requestId: 'req-huge',
+      toAgentId: 'u1:agent-b',
+      nonce: 'n1',
+      box: 'x'.repeat(MAX_PEER_ENVELOPE_BOX_CHARS + 1),
+    });
+    expect(b.sent).toHaveLength(0);
+    expect(a.sent[0]).toMatchObject({ type: 'peer_error', requestId: 'req-huge', code: 'payload_too_large' });
   });
 });

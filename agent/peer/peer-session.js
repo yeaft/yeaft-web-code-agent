@@ -1,14 +1,20 @@
 /**
  * agent/peer/peer-session.js — Dedicated Agent-to-Agent Peer Session store & turn runner.
  *
- * Each Agent-to-Agent collaboration pair owns a dedicated Yeaft Session stored
- * under `<yeaftDir>/sessions/<peerSessionId>/` with `kind: 'peer'` and `peerMeta`.
- *
- * Why a dedicated Peer Session?
- *   - Multi-turn context between Agent A and Agent B persists across calls.
- *   - Both initiator and responder keep an auditable bidirectional transcript
- *     (requests, mid-turn peer messages, final replies, remote exec summaries).
- *   - Peer traffic stays cleanly separated from normal user chat sessions.
+ * Security & isolation invariants:
+ *   1. Each local Peer Session storage key is ALWAYS derived from the verified
+ *      remote peer identity + logical conversation topic:
+ *        `peer-<slug(remotePeerId)>` or `peer-<slug(remotePeerId)>--<slug(topic)>`
+ *      Two different initiators calling the same destination therefore ALWAYS
+ *      land in distinct local directories and can never share or overwrite each
+ *      other's transcript or `peerMeta`.
+ *   2. `ensurePeerSession` verifies that any existing session at that path has
+ *      `kind === 'peer'` and matching remote peer identity before reading or
+ *      appending.
+ *   3. Turns within a local Peer Session are serialized via a per-session queue.
+ *   4. `runPeerAgentTurn` uses `loadSession({ dir, workDir })`'s fully initialized
+ *      `session.engine` (with trace, stores, tools) and ALWAYS calls
+ *      `await session.shutdown()` in `finally` to prevent MCP/trace leaks.
  */
 
 import { existsSync } from 'fs';
@@ -16,80 +22,86 @@ import { join, resolve } from 'path';
 import { openSession, createSession } from '../yeaft/sessions/session-store.js';
 
 const PEER_SESSION_PREFIX = 'peer-';
-const MAX_SLUG_LENGTH = 56;
+const MAX_PEER_SLUG_LEN = 36;
+const MAX_TOPIC_SLUG_LEN = 24;
+const DEFAULT_TOPIC = 'default';
 const DEFAULT_HISTORY_LIMIT = 24;
 
-/**
- * Sanitize an arbitrary identifier into a filesystem-safe slug.
- * @param {string} raw
- * @returns {string}
- */
-function sanitizePeerSlug(raw) {
+/** Per-session serialization queues keyed by `${sessionsRoot}::${localSessionId}` */
+const sessionTurnQueues = new Map();
+
+function sanitizeSlug(raw, maxLen) {
   const cleaned = String(raw || '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, MAX_SLUG_LENGTH);
-  return cleaned || 'remote';
+    .slice(0, maxLen);
+  return cleaned;
 }
 
 /**
- * Build the default deterministic peer session ID for a remote Agent.
- * @param {{ instanceId?: string, agentId?: string, name?: string }} peerInfo
+ * Normalize an optional logical conversation topic shared between a peer pair.
+ * @param {string|null|undefined} rawTopic
  * @returns {string}
  */
-export function buildDefaultPeerSessionId(peerInfo = {}) {
-  const identity = peerInfo.instanceId || peerInfo.agentId || peerInfo.name || 'remote';
-  return `${PEER_SESSION_PREFIX}${sanitizePeerSlug(identity)}`;
-}
-
-/**
- * Normalize a caller-provided or default peer session ID.
- * Guarantees a safe single path segment with `peer-` prefix.
- *
- * @param {string|null|undefined} rawSessionId
- * @param {{ instanceId?: string, agentId?: string, name?: string }} peerInfo
- * @returns {string}
- */
-export function normalizePeerSessionId(rawSessionId, peerInfo = {}) {
-  if (typeof rawSessionId === 'string' && rawSessionId.trim()) {
-    const trimmed = rawSessionId.trim();
-    const withoutPrefix = trimmed.startsWith(PEER_SESSION_PREFIX)
-      ? trimmed.slice(PEER_SESSION_PREFIX.length)
-      : trimmed;
-    return `${PEER_SESSION_PREFIX}${sanitizePeerSlug(withoutPrefix)}`;
+export function normalizeConversationTopic(rawTopic) {
+  if (typeof rawTopic !== 'string' || !rawTopic.trim()) return DEFAULT_TOPIC;
+  let cleaned = rawTopic.trim();
+  if (cleaned.startsWith(PEER_SESSION_PREFIX)) {
+    cleaned = cleaned.slice(PEER_SESSION_PREFIX.length);
   }
-  return buildDefaultPeerSessionId(peerInfo);
+  return sanitizeSlug(cleaned, MAX_TOPIC_SLUG_LEN) || DEFAULT_TOPIC;
 }
 
 /**
- * Ensure a dedicated Peer Session exists on disk and update its peer metadata.
+ * Derive the local filesystem-safe Peer Session ID from the verified remote
+ * peer identity and logical conversation topic.
+ *
+ * @param {{ instanceId?: string, agentId?: string, name?: string }} peerInfo
+ * @param {string|null|undefined} [topic]
+ * @returns {string}
+ */
+export function buildLocalPeerSessionId(peerInfo = {}, topic = DEFAULT_TOPIC) {
+  const remoteIdentity = peerInfo.instanceId || peerInfo.agentId || peerInfo.name || 'remote';
+  const peerSlug = sanitizeSlug(remoteIdentity, MAX_PEER_SLUG_LEN) || 'remote';
+  const normalizedTopic = normalizeConversationTopic(topic);
+  if (normalizedTopic === DEFAULT_TOPIC) {
+    return `${PEER_SESSION_PREFIX}${peerSlug}`;
+  }
+  return `${PEER_SESSION_PREFIX}${peerSlug}--${normalizedTopic}`;
+}
+
+/**
+ * Ensure a dedicated Peer Session exists on disk for the verified `peerInfo`
+ * and verify ownership/kind invariants before returning the handle.
  *
  * @param {string} sessionsRoot
- * @param {string} peerSessionId
  * @param {object} peerInfo
+ * @param {string} [topic]
  * @param {string} [workDir]
- * @returns {import('../yeaft/sessions/session-store.js').SessionHandle}
+ * @returns {{ handle: import('../yeaft/sessions/session-store.js').SessionHandle, localSessionId: string }}
  */
-export function ensurePeerSession(sessionsRoot, peerSessionId, peerInfo = {}, workDir = '') {
-  const sessionId = normalizePeerSessionId(peerSessionId, peerInfo);
+export function ensurePeerSession(sessionsRoot, peerInfo = {}, topic = DEFAULT_TOPIC, workDir = '') {
+  const localSessionId = buildLocalPeerSessionId(peerInfo, topic);
   const now = new Date().toISOString();
+  const expectedPeerKey = String(peerInfo.instanceId || peerInfo.agentId || '');
   const nextPeerMeta = {
     peerAgentId: peerInfo.agentId || null,
     peerAgentName: peerInfo.name || peerInfo.agentId || 'peer',
     peerInstanceId: peerInfo.instanceId || peerInfo.agentId || null,
     peerPlatform: peerInfo.platform || null,
     peerWorkDir: peerInfo.workDir || '',
+    conversationTopic: normalizeConversationTopic(topic),
     lastActiveAt: now,
   };
 
-  let handle = openSession(sessionsRoot, sessionId);
+  let handle = openSession(sessionsRoot, localSessionId);
   const existing = handle.getMeta();
   if (!existing) {
     handle.close();
     handle = createSession(sessionsRoot, {
-      id: sessionId,
+      id: localSessionId,
       kind: 'peer',
       name: `Peer: ${nextPeerMeta.peerAgentName}`,
       roster: [],
@@ -97,7 +109,18 @@ export function ensurePeerSession(sessionsRoot, peerSessionId, peerInfo = {}, wo
       workDir: typeof workDir === 'string' ? workDir : '',
       peerMeta: nextPeerMeta,
     });
-    return handle;
+    return { handle, localSessionId };
+  }
+
+  // Ownership & kind fence: never overwrite a non-peer session or another peer's transcript.
+  if (existing.kind !== 'peer') {
+    handle.close();
+    throw new Error(`Session "${localSessionId}" is not a peer session (kind=${existing.kind || 'standard'}).`);
+  }
+  const storedPeerKey = String(existing.peerMeta?.peerInstanceId || existing.peerMeta?.peerAgentId || '');
+  if (storedPeerKey && expectedPeerKey && storedPeerKey !== expectedPeerKey) {
+    handle.close();
+    throw new Error(`Peer session "${localSessionId}" belongs to "${storedPeerKey}", not "${expectedPeerKey}".`);
   }
 
   handle.saveMeta({
@@ -109,44 +132,41 @@ export function ensurePeerSession(sessionsRoot, peerSessionId, peerInfo = {}, wo
     },
     metadataUpdatedAt: now,
   });
-  return handle;
+  return { handle, localSessionId };
 }
 
 /**
- * Append a message record to a Peer Session and close the log handle.
- *
- * @param {string} sessionsRoot
- * @param {string} peerSessionId
- * @param {object} peerInfo
- * @param {{ from: string, role?: 'user'|'assistant', text: string, meta?: object }} record
- * @param {string} [workDir]
+ * Append a message record to the peer pair's dedicated local Peer Session.
  */
-export function appendPeerSessionEntry(sessionsRoot, peerSessionId, peerInfo, record, workDir = '') {
-  const handle = ensurePeerSession(sessionsRoot, peerSessionId, peerInfo, workDir);
+export function appendPeerSessionEntry(sessionsRoot, peerInfo, record, { topic = DEFAULT_TOPIC, workDir = '' } = {}) {
+  const { handle, localSessionId } = ensurePeerSession(sessionsRoot, peerInfo, topic, workDir);
   try {
-    return handle.appendMessage({
+    const stored = handle.appendMessage({
       from: record.from || 'peer',
       role: record.role || 'user',
       text: String(record.text ?? ''),
       meta: record.meta && typeof record.meta === 'object' ? record.meta : {},
     });
+    return { stored, localSessionId };
   } finally {
     handle.close();
   }
 }
 
 /**
- * Load recent conversation turns from a Peer Session as model history messages.
- *
- * @param {string} sessionsRoot
- * @param {string} peerSessionId
- * @param {number} [maxMessages]
- * @returns {Array<{ role: 'user'|'assistant', content: string }>}
+ * Load recent conversation turns from the peer pair's local Peer Session.
  */
-export function loadPeerSessionHistory(sessionsRoot, peerSessionId, maxMessages = DEFAULT_HISTORY_LIMIT) {
-  const handle = openSession(sessionsRoot, peerSessionId);
+export function loadPeerSessionHistory(sessionsRoot, peerInfo, { topic = DEFAULT_TOPIC, maxMessages = DEFAULT_HISTORY_LIMIT } = {}) {
+  const localSessionId = buildLocalPeerSessionId(peerInfo, topic);
+  const handle = openSession(sessionsRoot, localSessionId);
   try {
-    if (!handle.getMeta()) return [];
+    const meta = handle.getMeta();
+    if (!meta || meta.kind !== 'peer') return [];
+    const expectedPeerKey = String(peerInfo.instanceId || peerInfo.agentId || '');
+    const storedPeerKey = String(meta.peerMeta?.peerInstanceId || meta.peerMeta?.peerAgentId || '');
+    if (storedPeerKey && expectedPeerKey && storedPeerKey !== expectedPeerKey) {
+      return [];
+    }
     const all = [];
     for (const msg of handle.streamMessages()) {
       if (!msg || typeof msg.text !== 'string' || !msg.text.trim()) continue;
@@ -159,17 +179,25 @@ export function loadPeerSessionHistory(sessionsRoot, peerSessionId, maxMessages 
   }
 }
 
-/**
- * Build a concise system-context preamble explaining the Peer Session turn to
- * the responder Agent's LLM.
- */
-function buildPeerTurnPrompt(message, peerInfo, peerSessionId) {
+function enqueueSessionTurn(queueKey, fn) {
+  const prev = sessionTurnQueues.get(queueKey) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tracked = next.finally(() => {
+    if (sessionTurnQueues.get(queueKey) === tracked) {
+      sessionTurnQueues.delete(queueKey);
+    }
+  });
+  sessionTurnQueues.set(queueKey, tracked);
+  return next;
+}
+
+function buildPeerTurnPrompt(message, peerInfo, localSessionId) {
   const peerLabel = peerInfo.name || peerInfo.agentId || 'peer-agent';
   const peerMetaParts = [
     `fromAgent=${peerLabel}`,
     peerInfo.instanceId ? `instanceId=${peerInfo.instanceId}` : null,
     peerInfo.platform ? `platform=${peerInfo.platform}` : null,
-    `peerSessionId=${peerSessionId}`,
+    `peerSessionId=${localSessionId}`,
   ].filter(Boolean);
   return [
     `[Agent-to-Agent Peer Session Request | ${peerMetaParts.join(', ')}]`,
@@ -182,129 +210,135 @@ function buildPeerTurnPrompt(message, peerInfo, peerSessionId) {
 }
 
 /**
- * Execute one responder turn inside the dedicated Peer Session using the local
- * Yeaft Engine.
+ * Execute one responder turn inside the dedicated local Peer Session using
+ * `loadSession({ dir, workDir })`'s fully initialized `Engine`, serialized per
+ * peer session and guaranteed to `shutdown()` on all exit paths.
  *
  * @param {{
  *   yeaftDir: string,
  *   workDir?: string,
- *   peerSessionId: string,
+ *   conversationTopic?: string,
  *   peerInfo: object,
  *   message: string,
  *   requestId: string,
  *   hopChain: string[],
  *   sendPeerMessage: (text: string, kind?: string) => Promise<any>,
  *   signal?: AbortSignal,
+ *   loadSessionImpl?: Function,
  * }} opts
- * @returns {Promise<{ reply: string, peerSessionId: string }>}
  */
 export async function runPeerAgentTurn({
   yeaftDir,
   workDir = '',
-  peerSessionId,
+  conversationTopic = DEFAULT_TOPIC,
   peerInfo = {},
   message,
   requestId,
   hopChain = [],
   sendPeerMessage,
   signal,
+  loadSessionImpl = null,
 }) {
   const sessionsRoot = join(yeaftDir, 'sessions');
-  const normalizedSessionId = normalizePeerSessionId(peerSessionId, peerInfo);
-  const resolvedWorkDir = workDir && existsSync(resolve(workDir))
-    ? resolve(workDir)
-    : process.cwd();
+  const topic = normalizeConversationTopic(conversationTopic);
+  const localSessionId = buildLocalPeerSessionId(peerInfo, topic);
+  const queueKey = `${sessionsRoot}::${localSessionId}`;
 
-  const priorMessages = loadPeerSessionHistory(sessionsRoot, normalizedSessionId);
-
-  // Record incoming peer request in the dedicated Peer Session.
-  appendPeerSessionEntry(
-    sessionsRoot,
-    normalizedSessionId,
-    peerInfo,
-    {
-      from: `peer:${peerInfo.agentId || peerInfo.name || 'remote'}`,
-      role: 'user',
-      text: String(message || ''),
-      meta: {
-        peerDirection: 'inbound',
-        peerAgentId: peerInfo.agentId || null,
-        peerAgentName: peerInfo.name || null,
-        requestId,
-        kind: 'peer_ask',
-      },
-    },
-    resolvedWorkDir,
-  );
-
-  const [{ loadSession }, { Engine }] = await Promise.all([
-    import('../yeaft/session.js'),
-    import('../yeaft/engine.js'),
-  ]);
-  const session = await loadSession({
-    dir: yeaftDir,
-    cwd: resolvedWorkDir,
-  });
-
-  const engine = new Engine({
-    adapter: session.adapter,
-    toolRegistry: session.toolRegistry,
-    config: session.config,
-    yeaftDir,
-    sessionId: normalizedSessionId,
-    mcpManager: session.mcpManager,
-    skillManager: session.skillManager,
-  });
-
-  const prompt = buildPeerTurnPrompt(message, peerInfo, normalizedSessionId);
-  const peerTurnContext = {
-    peerAgentId: peerInfo.agentId || null,
-    peerAgentName: peerInfo.name || peerInfo.agentId || 'peer',
-    peerInstanceId: peerInfo.instanceId || null,
-    peerSessionId: normalizedSessionId,
-    requestId,
-    hopChain: Array.isArray(hopChain) ? hopChain.slice() : [],
-    sendMessage: sendPeerMessage,
-  };
-
-  let reply = '';
-  for await (const event of engine.query({
-    prompt,
-    messages: priorMessages,
-    sessionId: normalizedSessionId,
-    workDir: resolvedWorkDir,
-    peerTurnContext,
-    signal,
-  })) {
-    if (event?.type === 'text_delta' && typeof event.text === 'string') {
-      reply += event.text;
-    } else if (event?.type === 'error' && !reply) {
-      throw new Error(event.error?.message || String(event.error || 'Peer engine query failed'));
+  return enqueueSessionTurn(queueKey, async () => {
+    if (signal?.aborted) {
+      throw new Error('Peer turn aborted before starting.');
     }
-  }
 
-  const finalReply = reply.trim();
-  appendPeerSessionEntry(
-    sessionsRoot,
-    normalizedSessionId,
-    peerInfo,
-    {
-      from: 'local-agent',
-      role: 'assistant',
-      text: finalReply || '(empty reply)',
-      meta: {
-        peerDirection: 'outbound',
-        peerAgentId: peerInfo.agentId || null,
-        peerAgentName: peerInfo.name || null,
-        requestId,
-        kind: 'peer_reply',
+    const resolvedWorkDir = workDir && existsSync(resolve(workDir))
+      ? resolve(workDir)
+      : process.cwd();
+
+    const priorMessages = loadPeerSessionHistory(sessionsRoot, peerInfo, { topic });
+
+    appendPeerSessionEntry(
+      sessionsRoot,
+      peerInfo,
+      {
+        from: `peer:${peerInfo.agentId || peerInfo.name || 'remote'}`,
+        role: 'user',
+        text: String(message || ''),
+        meta: {
+          peerDirection: 'inbound',
+          peerAgentId: peerInfo.agentId || null,
+          peerAgentName: peerInfo.name || null,
+          requestId,
+          kind: 'peer_ask',
+        },
       },
-    },
-    resolvedWorkDir,
-  );
+      { topic, workDir: resolvedWorkDir },
+    );
 
-  return {
-    reply: finalReply,
-    peerSessionId: normalizedSessionId,
-  };
+    const loader = loadSessionImpl || (await import('../yeaft/session.js')).loadSession;
+    const session = await loader({
+      dir: yeaftDir,
+      workDir: resolvedWorkDir,
+      skipMCP: false,
+    });
+
+    try {
+      const prompt = buildPeerTurnPrompt(message, peerInfo, localSessionId);
+      const peerTurnContext = {
+        peerAgentId: peerInfo.agentId || null,
+        peerAgentName: peerInfo.name || peerInfo.agentId || 'peer',
+        peerInstanceId: peerInfo.instanceId || null,
+        peerSessionId: localSessionId,
+        conversationTopic: topic,
+        requestId,
+        hopChain: Array.isArray(hopChain) ? hopChain.slice() : [],
+        sendMessage: sendPeerMessage,
+      };
+
+      let reply = '';
+      for await (const event of session.engine.query({
+        prompt,
+        messages: priorMessages,
+        sessionId: localSessionId,
+        workDir: resolvedWorkDir,
+        peerTurnContext,
+        signal,
+      })) {
+        if (event?.type === 'text_delta' && typeof event.text === 'string') {
+          reply += event.text;
+        } else if (event?.type === 'error' && !reply) {
+          throw new Error(event.error?.message || String(event.error || 'Peer engine query failed'));
+        }
+      }
+
+      const finalReply = reply.trim();
+      appendPeerSessionEntry(
+        sessionsRoot,
+        peerInfo,
+        {
+          from: 'local-agent',
+          role: 'assistant',
+          text: finalReply || '(empty reply)',
+          meta: {
+            peerDirection: 'outbound',
+            peerAgentId: peerInfo.agentId || null,
+            peerAgentName: peerInfo.name || null,
+            requestId,
+            kind: 'peer_reply',
+          },
+        },
+        { topic, workDir: resolvedWorkDir },
+      );
+
+      return {
+        reply: finalReply,
+        peerSessionId: localSessionId,
+        conversationTopic: topic,
+      };
+    } finally {
+      try {
+        await session?.shutdown?.();
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+  });
 }

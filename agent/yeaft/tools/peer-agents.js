@@ -122,10 +122,11 @@ or perform multi-step tasks on its machine.`,
     const result = await service.askPeer({
       target: input.target,
       message: input.message,
-      peerSessionId: input.peerSessionId || null,
+      conversationTopic: input.peerSessionId || null,
       cwd: input.cwd || '',
       timeoutMs: input.timeout_ms,
       hopChain: ctx?.peerTurnContext?.hopChain || [],
+      signal: ctx?.signal,
     });
     return JSON.stringify(result, null, 2);
   },
@@ -188,6 +189,7 @@ Returns stdout, stderr, exitCode, timedOut, cwd, and platform.`,
       cwd: input.cwd || '',
       timeoutMs: input.timeout_ms,
       hopChain: ctx?.peerTurnContext?.hopChain || [],
+      signal: ctx?.signal,
     });
     return JSON.stringify(result, null, 2);
   },
@@ -245,11 +247,12 @@ finishing your final reply.`,
     if (!target) {
       throw new Error('target is required when not inside an active Peer Session turn.');
     }
+    const isSameOriginPeer = Boolean(peerTurn?.peerAgentId && target === peerTurn.peerAgentId);
     const service = getPeerService(ctx);
     const res = await service.sendPeerMessage({
       target,
-      peerSessionId: peerTurn?.peerSessionId || null,
-      requestId: peerTurn?.requestId || null,
+      conversationTopic: isSameOriginPeer ? (peerTurn?.conversationTopic || null) : null,
+      requestId: isSameOriginPeer ? (peerTurn?.requestId || null) : null,
       text: input.text,
       kind: input.kind || 'info',
     });

@@ -18,6 +18,8 @@ import { agents } from '../context.js';
 import { sendToAgent } from '../ws-utils.js';
 
 const PEER_PUBLIC_KEY_BYTES = 32;
+export const MAX_PEER_ENVELOPE_BOX_CHARS = 2 * 1024 * 1024; // 2 MiB base64 ciphertext cap
+const MAX_PEER_NONCE_CHARS = 64;
 
 /**
  * Validate a base64-encoded 32-byte Curve25519 public key.
@@ -140,6 +142,16 @@ export async function handleAgentPeer(agentId, agent, msg) {
           toAgentId: toAgentId || null,
           code: 'malformed_envelope',
           error: 'peer_envelope requires toAgentId, nonce, and box.',
+        });
+        return true;
+      }
+      if (msg.nonce.length > MAX_PEER_NONCE_CHARS || msg.box.length > MAX_PEER_ENVELOPE_BOX_CHARS) {
+        await sendToAgent(agent, {
+          type: 'peer_error',
+          requestId,
+          toAgentId,
+          code: 'payload_too_large',
+          error: `peer_envelope exceeds maximum allowed size (${MAX_PEER_ENVELOPE_BOX_CHARS} chars).`,
         });
         return true;
       }
