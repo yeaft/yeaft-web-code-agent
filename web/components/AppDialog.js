@@ -17,6 +17,8 @@ export default {
     const input = Vue.ref(null);
     let previousFocus = null;
     let previousFocusContainer = null;
+    let previousFallbackFocus = null;
+    let previousPreferFallbackFocus = false;
     let hasSavedFocus = false;
     let backgroundElements = [];
 
@@ -33,27 +35,45 @@ export default {
       return document.activeElement === element;
     };
 
-    const restoreFocus = (target, container) => {
-      if (tryFocus(target)) return;
-      if (!canRestoreFocus(container)) return;
-      for (const candidate of container.querySelectorAll?.(FOCUSABLE_SELECTOR) || []) {
-        if (tryFocus(candidate)) return;
+    const restoreFocus = (target, container, fallbackFocus, preferFallback = false) => {
+      const hasRealTarget = Boolean(target && target !== document.body && target !== document.documentElement);
+      if (!preferFallback && hasRealTarget && tryFocus(target)) return;
+      if (!preferFallback && canRestoreFocus(container)) {
+        for (const candidate of container.querySelectorAll?.(FOCUSABLE_SELECTOR) || []) {
+          if (tryFocus(candidate)) return;
+        }
+        if (container.tabIndex >= 0 || container.hasAttribute?.('tabindex')) {
+          if (tryFocus(container)) return;
+        }
       }
-      if (container.tabIndex >= 0 || container.hasAttribute?.('tabindex')) {
-        tryFocus(container);
+      if (typeof fallbackFocus === 'function') {
+        const resolved = fallbackFocus();
+        const candidates = Array.isArray(resolved) ? resolved : [resolved];
+        for (const candidate of candidates) {
+          if (tryFocus(candidate)) return;
+        }
       }
     };
 
     const clearSavedFocus = () => {
       previousFocus = null;
       previousFocusContainer = null;
+      previousFallbackFocus = null;
+      previousPreferFallbackFocus = false;
       hasSavedFocus = false;
     };
 
     const saveFocusOrigin = () => {
-      if (hasSavedFocus) return;
+      if (hasSavedFocus) {
+        if (!previousFallbackFocus && typeof state.fallbackFocus === 'function') {
+          previousFallbackFocus = state.fallbackFocus;
+        }
+        return;
+      }
       previousFocus = document.activeElement;
       previousFocusContainer = previousFocus?.closest?.('[role="dialog"], .cosmos-hover-card, .modal, .settings-dialog, .agent-settings-dialog') || null;
+      previousFallbackFocus = typeof state.fallbackFocus === 'function' ? state.fallbackFocus : null;
+      previousPreferFallbackFocus = state.preferFallbackFocus === true;
       hasSavedFocus = true;
     };
 
@@ -94,8 +114,10 @@ export default {
           if (state.open || !hasSavedFocus) return;
           const target = previousFocus;
           const container = previousFocusContainer;
+          const fallbackFocus = previousFallbackFocus;
+          const preferFallback = previousPreferFallbackFocus;
           clearSavedFocus();
-          restoreFocus(target, container);
+          restoreFocus(target, container, fallbackFocus, preferFallback);
         });
       }
     });

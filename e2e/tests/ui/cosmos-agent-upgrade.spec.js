@@ -241,6 +241,56 @@ test('The keyboard can open a planet preview, upgrade, and return focus', async 
   expect(wire.requests).toHaveLength(2);
 });
 
+test('One-Agent upgrade restores keyboard focus across real Server disconnect and reconnect', async ({ page, serverUrl }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const wire = await openCosmos(page, serverUrl, [agent('alpha', 'Alpha')]);
+  const tag = planetTag(page, 'Alpha');
+  const card = preview(page);
+  const single = singleUpgrade(card);
+  const constantsBtn = page.getByRole('button', { name: 'Cosmic Constants' });
+
+  // 1. Real Server disconnect removes Alpha from agent_list (empty array), unmounting the preview.
+  await tag.focus();
+  await page.keyboard.press('Enter');
+  await expect(card).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(single).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(confirmUpgrade(page)).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => wire.requests.length).toBe(1);
+  await expect(single).toBeDisabled();
+  await expect(single).toBeFocused();
+  wire.ack(wire.requests[0], { version: '2.0.0' });
+  wire.list([]);
+  await expect(card).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => document.activeElement !== document.body)).toBe(true);
+
+  // Reconnect Alpha as current: dismissing the result returns focus to Alpha's planet tag.
+  wire.list([agent('alpha', 'Alpha', { version: '2.0.0', upgradeAvailable: null, upToDate: true })]);
+  await expect(result(page)).toContainText('Alpha completed the upgrade and reconnected');
+  await page.keyboard.press('Escape');
+  await expect(planetTag(page, 'Alpha')).toBeFocused();
+
+  // 2. If Alpha disappears permanently while confirming (no visible tag left), dismissing the
+  //    chained "No upgrade requests were sent" dialog falls back to Cosmic Constants.
+  wire.list([agent('alpha', 'Alpha', { version: '2.0.0', upgradeAvailable: '3.0.0', upToDate: false })]);
+  await expect(planetTag(page, 'Alpha')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(card).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(single).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(confirmUpgrade(page)).toBeFocused();
+  wire.list([]);
+  await expect(card).toHaveCount(0);
+  await page.keyboard.press('Enter');
+  await expect(result(page)).toContainText('No upgrade requests were sent');
+  await page.keyboard.press('Escape');
+  await expect(constantsBtn).toBeFocused();
+  expect(wire.requests).toHaveLength(1);
+});
+
 test.describe('compact touch layout', () => {
   test.use({ viewport: { width: 320, height: 720 }, hasTouch: true, isMobile: true });
 
@@ -340,7 +390,7 @@ test.describe('compact touch layout', () => {
 test('Headers reflow cleanly at 200% text-only zoom without overlap or title truncation', async ({ page, serverUrl }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  const longHost = 'prod-west-us-worker-node-042.internal';
+  const longHost = 'prodwestusworkernode042longunbrokenlabel.internal';
   await openCosmos(page, serverUrl, [agent('alpha', longHost), agent('beta', 'Beta')]);
   const constantsBtn = page.getByRole('button', { name: 'Cosmic Constants' });
   await constantsBtn.click();

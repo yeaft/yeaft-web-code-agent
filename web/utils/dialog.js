@@ -17,6 +17,8 @@ function getState() {
       cancelLabel: '',
       destructive: false,
       planetTheme: null,
+      fallbackFocus: null,
+      preferFallbackFocus: false,
     });
   }
   return state;
@@ -36,6 +38,8 @@ function showNext() {
     cancelLabel: activeRequest.options.cancelLabel || '',
     destructive: activeRequest.options.destructive === true,
     planetTheme: activeRequest.options.planetTheme || null,
+    fallbackFocus: typeof activeRequest.options.fallbackFocus === 'function' ? activeRequest.options.fallbackFocus : null,
+    preferFallbackFocus: activeRequest.options.preferFallbackFocus === true,
   });
 }
 
@@ -73,7 +77,10 @@ export function resolveDialog(confirmed, value = '') {
   if (!activeRequest) return;
   const current = activeRequest;
   activeRequest = null;
-  getState().open = false;
+  const dialogState = getState();
+  dialogState.open = false;
+  dialogState.fallbackFocus = null;
+  dialogState.preferFallbackFocus = false;
   if (current.type === 'alert') current.resolve(undefined);
   else if (current.type === 'confirm') current.resolve(confirmed === true);
   else current.resolve(confirmed ? value : null);

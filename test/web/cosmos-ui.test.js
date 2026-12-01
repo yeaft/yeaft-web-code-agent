@@ -7098,6 +7098,57 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       await chainedEmpty;
       await flushPromises();
       expect(document.activeElement).toBe(emptyCard);
+
+      // 5. Logical fallbackFocus recovers when both opener and container unmount (e.g. Server disconnect),
+      //    skipping hidden candidates to focus the first visible control.
+      const logicalHost = makeHost(
+        '<div>'
+        + '<div class="cosmos-hover-card" role="group" tabindex="-1"><button id="disconnect-up" type="button">Upgrade Agent</button></div>'
+        + '<button id="hidden-tag" type="button" hidden>Alpha</button>'
+        + '<button id="constants-trigger" type="button">Cosmic Constants</button>'
+        + '</div>'
+      );
+      const disconnectCard = logicalHost.querySelector('.cosmos-hover-card');
+      const disconnectUp = logicalHost.querySelector('#disconnect-up');
+      const hiddenTag = logicalHost.querySelector('#hidden-tag');
+      const constantsTrigger = logicalHost.querySelector('#constants-trigger');
+      disconnectUp.focus();
+      const pDisconnect = confirmDialog('Upgrade Alpha?', {
+        fallbackFocus: () => [hiddenTag, constantsTrigger],
+      });
+      await flushPromises();
+      disconnectCard.remove();
+      resolveDialog(false);
+      await pDisconnect;
+      await flushPromises();
+      expect(document.activeElement).toBe(constantsTrigger);
+
+      // 6. preferFallbackFocus redirects parked focus to the returning Agent tag, while respecting
+      //    intentional user focus elsewhere when preferFallbackFocus is false.
+      const parkedTag = makeHost('<button id="parked-tag" type="button">Earth</button>');
+      const returningTag = makeHost('<button id="returning-tag" type="button">Alpha</button>');
+      const otherBtn = makeHost('<button id="other-btn" type="button">Beta</button>');
+      parkedTag.focus();
+      const pReconnect = alertDialog('Alpha completed the upgrade', {
+        fallbackFocus: () => [returningTag, constantsTrigger],
+        preferFallbackFocus: true,
+      });
+      await flushPromises();
+      resolveDialog(true);
+      await pReconnect;
+      await flushPromises();
+      expect(document.activeElement).toBe(returningTag);
+
+      otherBtn.focus();
+      const pUserMoved = alertDialog('Alpha completed the upgrade', {
+        fallbackFocus: () => [returningTag, constantsTrigger],
+        preferFallbackFocus: false,
+      });
+      await flushPromises();
+      resolveDialog(true);
+      await pUserMoved;
+      await flushPromises();
+      expect(document.activeElement).toBe(otherBtn);
     } finally {
       while (useDialogState().open) {
         resolveDialog(false);
