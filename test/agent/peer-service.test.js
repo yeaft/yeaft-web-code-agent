@@ -6,8 +6,12 @@ import { WebSocket } from 'ws';
 import { agents } from '../../server/context.js';
 import { CONFIG } from '../../server/config.js';
 import { handleAgentPeer, notifyPeersOfDisconnect } from '../../server/handlers/agent-peer.js';
-import { PeerService } from '../../agent/peer/service.js';
-import { runPeerAgentTurn } from '../../agent/peer/peer-session.js';
+import { PeerService, PEER_PROTOCOL_VERSION } from '../../agent/peer/service.js';
+import { sealPeerPayload, openPeerPayload } from '../../agent/peer/crypto.js';
+import { runPeerAgentTurn, buildLocalPeerSessionId } from '../../agent/peer/peer-session.js';
+import { Engine } from '../../agent/yeaft/engine.js';
+import { ConversationStore } from '../../agent/yeaft/conversation/persist.js';
+import { NullTrace } from '../../agent/yeaft/debug-trace.js';
 import {
   peerAgentListTool,
   peerAgentAskTool,
@@ -16,7 +20,46 @@ import {
 } from '../../agent/yeaft/tools/peer-agents.js';
 import { resolveActiveToolNames } from '../../agent/yeaft/tools/activation.js';
 
-function registerPeerAgent({ id, name, instanceId, yeaftDir, workDir, ownerId = 'owner-42', runPeerTurnImpl, wireLog }) {
+function createRealEngineSessionLoader({ yeaftDir, onStreamCall, replyFactory }) {
+  return async (opts) => {
+    const conversationStore = new ConversationStore(yeaftDir);
+    const adapter = {
+      async *stream(params) {
+        onStreamCall?.(params);
+        const text = await replyFactory(params, opts);
+        yield { type: 'text_delta', text };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+    const engine = new Engine({
+      adapter,
+      trace: new NullTrace(),
+      config: { model: 'test-peer-model', yeaft: {} },
+      conversationStore,
+      yeaftDir,
+    });
+    return {
+      engine,
+      async shutdown() {
+        opts._onShutdown?.();
+      },
+    };
+  };
+}
+
+function registerPeerAgent({
+  id,
+  name,
+  instanceId,
+  yeaftDir,
+  workDir,
+  ownerId = 'owner-42',
+  runPeerTurnImpl,
+  openPeerPayloadImpl,
+  maxConcurrentInbound,
+  maxConcurrentPerPeer,
+  wireLog,
+}) {
   let service;
   service = new PeerService({
     sendToServer: (msg) => {
@@ -32,6 +75,9 @@ function registerPeerAgent({ id, name, instanceId, yeaftDir, workDir, ownerId = 
     getYeaftDir: () => yeaftDir,
     getWorkDir: () => workDir,
     runPeerTurnImpl,
+    openPeerPayloadImpl,
+    maxConcurrentInbound,
+    maxConcurrentPerPeer,
   });
 
   agents.set(id, {
@@ -127,42 +173,53 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
     }
   });
 
-  it('runs production runPeerAgentTurn with isolated per-pair Peer Sessions, bidirectional PeerSendMessage, and guaranteed shutdown()', async () => {
+  it('preserves bidirectional Peer Session history in the REAL production Engine across role reversals and isolates per-pair sessions', async () => {
     const wireLog = [];
     const loadSessionCalls = [];
+    const providerCallsA = [];
+    const providerCallsB = [];
     let shutdownCount = 0;
 
-    // Exercise the REAL runPeerAgentTurn with a stubbed loadSessionImpl (no real LLM API key needed)
-    const stubLoadSession = async (opts) => {
-      loadSessionCalls.push(opts);
-      return {
-        engine: {
-          async *query({ prompt, messages, peerTurnContext }) {
-            // Responder sends a mid-turn bidirectional message via PeerSendMessage tool
-            await peerSendMessageTool.execute(
-              { text: `Mid-turn progress for ${peerTurnContext.peerAgentName}`, kind: 'progress' },
-              { peerTurnContext },
-            );
-            yield {
-              type: 'text_delta',
-              text: `Handled by A (prior=${messages.length}, workDir=${opts.workDir}): ${prompt.split('\n').pop()}`,
-            };
-          },
-        },
-        async shutdown() {
-          shutdownCount += 1;
-        },
-      };
-    };
+    // Exercise the REAL runPeerAgentTurn + REAL production Engine + REAL ConversationStore
+    const loadSessionA = createRealEngineSessionLoader({
+      yeaftDir: yeaftDirA,
+      onStreamCall: (params) => providerCallsA.push(params),
+      replyFactory: async (params, opts) => {
+        loadSessionCalls.push(opts);
+        const lastMsg = params.messages[params.messages.length - 1]?.content || '';
+        return `Reply-from-A (historyCount=${params.messages.length - 1}, workDir=${opts.workDir}): ${String(lastMsg).split('\n').pop()}`;
+      },
+    });
+    const loadSessionB = createRealEngineSessionLoader({
+      yeaftDir: yeaftDirB,
+      onStreamCall: (params) => providerCallsB.push(params),
+      replyFactory: async (params) => {
+        const lastMsg = params.messages[params.messages.length - 1]?.content || '';
+        return `Reply-from-B (historyCount=${params.messages.length - 1}): ${String(lastMsg).split('\n').pop()}`;
+      },
+    });
 
-    registerPeerAgent({
+    const serviceA = registerPeerAgent({
       id: 'u1:agent-a',
       name: 'MacStudio-A',
       instanceId: 'mac-a',
       yeaftDir: yeaftDirA,
       workDir: tmpRoot,
       wireLog,
-      runPeerTurnImpl: (args) => runPeerAgentTurn({ ...args, loadSessionImpl: stubLoadSession }),
+      runPeerTurnImpl: async (args) => {
+        // Send a mid-turn bidirectional PeerSendMessage back to the caller
+        await peerSendMessageTool.execute(
+          { text: `Mid-turn progress for ${args.peerInfo.name}`, kind: 'progress' },
+          { peerTurnContext: { peerAgentId: args.peerInfo.agentId, sendMessage: args.sendPeerMessage } },
+        );
+        return runPeerAgentTurn({
+          ...args,
+          loadSessionImpl: async (opts) => {
+            const session = await loadSessionA({ ...opts, _onShutdown: () => { shutdownCount += 1; } });
+            return session;
+          },
+        });
+      },
     });
     const serviceB = registerPeerAgent({
       id: 'u1:agent-b',
@@ -171,6 +228,10 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
       yeaftDir: yeaftDirB,
       workDir: tmpRoot,
       wireLog,
+      runPeerTurnImpl: (args) => runPeerAgentTurn({
+        ...args,
+        loadSessionImpl: async (opts) => loadSessionB({ ...opts, _onShutdown: () => { shutdownCount += 1; } }),
+      }),
     });
     const serviceC = registerPeerAgent({
       id: 'u1:agent-c',
@@ -181,45 +242,289 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
       wireLog,
     });
 
-    // Turn 1 from B -> A
+    // Turn 1: B -> A
     const resB1 = JSON.parse(await peerAgentAskTool.execute(
-      { target: 'MacStudio-A', message: 'Export MCP config' },
+      { target: 'MacStudio-A', message: 'Export MCP config ALPHA_123' },
       { peerService: serviceB },
     ));
     expect(resB1.ok).toBe(true);
-    expect(resB1.peerSessionId).toBe('peer-mac-a');
-    expect(resB1.reply).toContain('prior=0');
+    expect(resB1.peerSessionId).toBe(buildLocalPeerSessionId({ instanceId: 'mac-a' }));
+    expect(resB1.reply).toContain('historyCount=0');
     expect(resB1.messagesFromPeer).toHaveLength(1);
     expect(resB1.messagesFromPeer[0].text).toContain('Mid-turn progress for LinuxBox-B');
 
-    // Turn 1 from C -> A must land in a SEPARATE local peer session on A (peer-dev-c, NOT peer-linux-b!)
+    // Turn 1 from C -> A lands in a SEPARATE local peer session on A (isolated from B)
     const resC1 = JSON.parse(await peerAgentAskTool.execute(
-      { target: 'MacStudio-A', message: 'Check disk space' },
+      { target: 'MacStudio-A', message: 'Check disk space CHARLIE_999' },
       { peerService: serviceC },
     ));
     expect(resC1.ok).toBe(true);
-    expect(resC1.reply).toContain('prior=0');
+    expect(resC1.reply).toContain('historyCount=0');
 
-    // Verify A created two completely isolated peer sessions: peer-linux-b and peer-dev-c
-    const metaAForB = JSON.parse(readFileSync(join(yeaftDirA, 'sessions', 'peer-linux-b', 'session.json'), 'utf8'));
-    const metaAForC = JSON.parse(readFileSync(join(yeaftDirA, 'sessions', 'peer-dev-c', 'session.json'), 'utf8'));
+    // Verify A created two completely isolated peer sessions
+    const sidAForB = buildLocalPeerSessionId({ instanceId: 'linux-b' });
+    const sidAForC = buildLocalPeerSessionId({ instanceId: 'dev-c' });
+    expect(sidAForB).not.toBe(sidAForC);
+    const metaAForB = JSON.parse(readFileSync(join(yeaftDirA, 'sessions', sidAForB, 'session.json'), 'utf8'));
+    const metaAForC = JSON.parse(readFileSync(join(yeaftDirA, 'sessions', sidAForC, 'session.json'), 'utf8'));
     expect(metaAForB.kind).toBe('peer');
     expect(metaAForB.peerMeta.peerInstanceId).toBe('linux-b');
     expect(metaAForC.kind).toBe('peer');
     expect(metaAForC.peerMeta.peerInstanceId).toBe('dev-c');
 
-    // Turn 2 from B -> A sees B's prior messages (not C's)
+    // Turn 2: ROLE REVERSAL A -> B!
+    // B's REAL production Engine must receive B's prior outbound ask, A's PeerSendMessage, and A's reply!
+    const resAtoB = JSON.parse(await peerAgentAskTool.execute(
+      { target: 'LinuxBox-B', message: 'Now confirm you got ALPHA_123' },
+      { peerService: serviceA },
+    ));
+    expect(resAtoB.ok).toBe(true);
+    expect(providerCallsB).toHaveLength(1);
+    const bProviderHistoryText = providerCallsB[0].messages.map(m => m.content).join('\n');
+    expect(bProviderHistoryText).toContain('Export MCP config ALPHA_123');
+    expect(bProviderHistoryText).toContain('Mid-turn progress for LinuxBox-B');
+    expect(bProviderHistoryText).toContain('Reply-from-A');
+    expect(bProviderHistoryText).not.toContain('CHARLIE_999');
+
+    // Turn 3: B -> A again. A's REAL production Engine sees B's Turn 1 + A's Turn 2 (not C's)
     const resB2 = JSON.parse(await peerAgentAskTool.execute(
       { target: 'MacStudio-A', message: 'Also list skills' },
       { peerService: serviceB },
     ));
     expect(resB2.ok).toBe(true);
-    expect(resB2.reply).toContain('prior=3');
+    const aLastCallText = providerCallsA[providerCallsA.length - 1].messages.map(m => m.content).join('\n');
+    expect(aLastCallText).toContain('Export MCP config ALPHA_123');
+    expect(aLastCallText).toContain('Now confirm you got ALPHA_123');
+    expect(aLastCallText).not.toContain('CHARLIE_999');
 
-    // Verify loadSession received `workDir` (not `cwd`) and shutdown() ran every time
-    expect(loadSessionCalls).toHaveLength(3);
+    // Verify loadSession received `workDir` and shutdown() ran every time
     expect(loadSessionCalls[0].workDir).toBe(tmpRoot);
-    expect(shutdownCount).toBe(3);
+    expect(shutdownCount).toBe(4);
+  });
+
+  it('does not trigger unhandledRejection when a single Peer Ask turn fails with no subsequent waiter', async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await expect(
+        runPeerAgentTurn({
+          yeaftDir: yeaftDirA,
+          workDir: tmpRoot,
+          peerInfo: { agentId: 'u1:caller', instanceId: 'caller-1', name: 'Caller' },
+          message: 'trigger failure',
+          requestId: 'req-fail-once',
+          hopChain: ['u1:caller'],
+          sendPeerMessage: async () => {},
+          loadSessionImpl: async () => ({
+            engine: {
+              async *query() {
+                yield { type: 'error', error: new Error('Simulated provider failure') };
+              },
+            },
+            async shutdown() {},
+          }),
+        }),
+      ).rejects.toThrow(/Simulated provider failure/);
+
+      // Wait a full macrotask tick to surface any unhandled rejection from the queue tail
+      await new Promise(r => setTimeout(r, 30));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('maps distinct valid peer instanceIds like qa.box and qa-box to distinct isolated Peer Sessions', () => {
+    const sidDot = buildLocalPeerSessionId({ instanceId: 'qa.box', agentId: 'u1:qa.box', name: 'QA Dot' });
+    const sidDash = buildLocalPeerSessionId({ instanceId: 'qa-box', agentId: 'u1:qa-box', name: 'QA Dash' });
+    expect(sidDot).not.toBe(sidDash);
+
+    const topicDot = buildLocalPeerSessionId({ instanceId: 'qa.box' }, 'release.1');
+    const topicDash = buildLocalPeerSessionId({ instanceId: 'qa.box' }, 'release-1');
+    expect(topicDot).not.toBe(topicDash);
+  });
+
+  it('prevents execution when peer_cancel or disconnect arrives while request decoding is paused', async () => {
+    const wireLog = [];
+    let turnInvokedCount = 0;
+
+    // Pause decoding of the first peer_ask envelope until released
+    let releaseDecode;
+    let decodePaused;
+    const decodePausedPromise = new Promise(r => { decodePaused = r; });
+    const releaseDecodePromise = new Promise(r => { releaseDecode = r; });
+    let pausedOnce = false;
+
+    const serviceA = registerPeerAgent({
+      id: 'u1:agent-a',
+      name: 'Target-A',
+      instanceId: 'target-a',
+      yeaftDir: yeaftDirA,
+      workDir: tmpRoot,
+      wireLog,
+      openPeerPayloadImpl: async (sealed, peerPub, selfSec) => {
+        const result = await openPeerPayload(sealed, peerPub, selfSec);
+        if (!pausedOnce && result?.kind === 'peer_ask') {
+          pausedOnce = true;
+          decodePaused();
+          await releaseDecodePromise;
+        }
+        return result;
+      },
+      runPeerTurnImpl: async () => {
+        turnInvokedCount += 1;
+        return { reply: 'should never run' };
+      },
+    });
+    const serviceB = registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'Caller-B',
+      instanceId: 'caller-b',
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
+    });
+
+    const ac = new AbortController();
+    const askPromise = serviceB.askPeer({
+      target: 'Target-A',
+      message: 'cancel me during decode',
+      signal: ac.signal,
+    });
+
+    // Wait until A is paused mid-decode, then abort B (which sends authenticated peer_cancel)
+    await decodePausedPromise;
+    ac.abort();
+    await expect(askPromise).rejects.toThrow(/aborted/i);
+    // Give peer_cancel time to be decrypted and recorded on A
+    await new Promise(r => setTimeout(r, 30));
+
+    // Now let the original peer_ask finish decoding
+    releaseDecode();
+    await new Promise(r => setTimeout(r, 30));
+    expect(turnInvokedCount).toBe(0);
+    expect(serviceA.activeInboundRequests.size).toBe(0);
+
+    // Second scenario: transport disconnect during paused decode
+    let releaseDecode2;
+    let decodePaused2;
+    const decodePaused2Promise = new Promise(r => { decodePaused2 = r; });
+    const releaseDecode2Promise = new Promise(r => { releaseDecode2 = r; });
+    serviceA.openPeerPayloadImpl = async (sealed, peerPub, selfSec) => {
+      const result = await openPeerPayload(sealed, peerPub, selfSec);
+      if (result?.kind === 'peer_ask') {
+        decodePaused2();
+        await releaseDecode2Promise;
+      }
+      return result;
+    };
+
+    const askPromise2 = serviceB.askPeer({
+      target: 'Target-A',
+      message: 'disconnect during decode',
+    });
+    await decodePaused2Promise;
+    serviceA.handleTransportDisconnect('simulated disconnect');
+    releaseDecode2();
+    await new Promise(r => setTimeout(r, 30));
+    expect(turnInvokedCount).toBe(0);
+    expect(serviceA.activeInboundRequests.size).toBe(0);
+    serviceB.handleTransportDisconnect('cleanup');
+    await expect(askPromise2).rejects.toThrow(/cleanup/);
+  });
+
+  it('enforces inbound slot accounting: validates bad cwd without leaking slots and holds aborted slots until worker settles', async () => {
+    const wireLog = [];
+    let releaseSlowWorker;
+    let slowWorkerStarted;
+    const slowWorkerStartedPromise = new Promise(r => { slowWorkerStarted = r; });
+    const slowWorkerGate = new Promise(r => { releaseSlowWorker = r; });
+
+    const serviceA = registerPeerAgent({
+      id: 'u1:agent-a',
+      name: 'Target-A',
+      instanceId: 'target-a',
+      yeaftDir: yeaftDirA,
+      workDir: tmpRoot,
+      wireLog,
+      maxConcurrentInbound: 2,
+      maxConcurrentPerPeer: 1,
+      runPeerTurnImpl: async ({ signal }) => {
+        slowWorkerStarted();
+        // Deliberately wait for gate even after abort so we can verify slot stays occupied until settle
+        await slowWorkerGate;
+        if (signal?.aborted) throw new Error('aborted after settle');
+        return { reply: 'ok' };
+      },
+    });
+    const serviceB = registerPeerAgent({
+      id: 'u1:agent-b',
+      name: 'Caller-B',
+      instanceId: 'caller-b',
+      yeaftDir: yeaftDirB,
+      workDir: tmpRoot,
+      wireLog,
+    });
+
+    // 1. Malformed non-string cwd must be rejected before slot acquisition (zero slot leak)
+    const badReqId = 'req-bad-cwd-1';
+    const sealedBad = await sealPeerPayload(
+      {
+        protocolVersion: PEER_PROTOCOL_VERSION,
+        fromAgentId: 'u1:agent-b',
+        toAgentId: 'u1:agent-a',
+        kind: 'peer_exec',
+        requestId: badReqId,
+        ts: Date.now(),
+        command: 'echo hi',
+        cwd: { invalid: true },
+      },
+      serviceA.getPublicKeyBase64(),
+      serviceB.keyPair.secretKey,
+    );
+    await serviceA.handleIncomingMessage({
+      type: 'peer_envelope',
+      kind: 'peer_exec',
+      requestId: badReqId,
+      fromAgentId: 'u1:agent-b',
+      fromAgentName: 'Caller-B',
+      fromInstanceId: 'caller-b',
+      fromPublicKey: serviceB.getPublicKeyBase64(),
+      toAgentId: 'u1:agent-a',
+      ts: Date.now(),
+      ...sealedBad,
+    });
+    expect(serviceA.activeInboundRequests.size).toBe(0);
+
+    // 2. Aborted worker must retain its slot until it actually settles
+    const ac = new AbortController();
+    const firstAsk = serviceB.askPeer({
+      target: 'Target-A',
+      message: 'slow work',
+      signal: ac.signal,
+    });
+    await slowWorkerStartedPromise;
+    expect(serviceA.activeInboundRequests.size).toBe(1);
+
+    // Abort first ask; peer_cancel aborts the signal, but slowWorkerGate has NOT resolved yet
+    ac.abort();
+    await expect(firstAsk).rejects.toThrow(/aborted/i);
+    await new Promise(r => setTimeout(r, 30));
+    expect(serviceA.activeInboundRequests.size).toBe(1);
+
+    // A second concurrent request from the same peer must be rejected while the aborted worker is still settling
+    const secondAskRes = await serviceB.askPeer({
+      target: 'Target-A',
+      message: 'second concurrent work',
+    });
+    expect(secondAskRes.ok).toBe(false);
+    expect(secondAskRes.error).toMatch(/too many concurrent/i);
+
+    // Once the first worker settles, the slot is released cleanly
+    releaseSlowWorker();
+    await new Promise(r => setTimeout(r, 30));
+    expect(serviceA.activeInboundRequests.size).toBe(0);
   });
 
   it('rejects ambiguous display names, prevents loops, propagates caller abort to remote, and fails fast on disconnect', async () => {

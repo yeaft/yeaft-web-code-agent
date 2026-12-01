@@ -17,17 +17,21 @@
  *      `await session.shutdown()` in `finally` to prevent MCP/trace leaks.
  */
 
+import { createHash } from 'crypto';
 import { existsSync } from 'fs';
 import { join, resolve } from 'path';
 import { openSession, createSession } from '../yeaft/sessions/session-store.js';
+import { ConversationStore } from '../yeaft/conversation/persist.js';
 
 const PEER_SESSION_PREFIX = 'peer-';
-const MAX_PEER_SLUG_LEN = 36;
-const MAX_TOPIC_SLUG_LEN = 24;
+const MAX_PEER_SLUG_LEN = 24;
+const MAX_TOPIC_SLUG_LEN = 16;
+const PEER_HASH_LEN = 12;
+const TOPIC_HASH_LEN = 8;
 const DEFAULT_TOPIC = 'default';
 const DEFAULT_HISTORY_LIMIT = 24;
 
-/** Per-session serialization queues keyed by `${sessionsRoot}::${localSessionId}` */
+/** Per-session serialization queues keyed by `${yeaftDir}::${localSessionId}` */
 const sessionTurnQueues = new Map();
 
 function sanitizeSlug(raw, maxLen) {
@@ -40,8 +44,28 @@ function sanitizeSlug(raw, maxLen) {
   return cleaned;
 }
 
+function shortDigest(value, len) {
+  return createHash('sha256').update(String(value)).digest('hex').slice(0, len);
+}
+
+/**
+ * Canonical peer identity used for collision-free storage derivation and
+ * ownership verification. Includes ownerId when present.
+ * @param {{ ownerId?: string, instanceId?: string, agentId?: string, name?: string }} peerInfo
+ * @returns {string}
+ */
+export function getCanonicalPeerKey(peerInfo = {}) {
+  const peerId = String(peerInfo.instanceId || peerInfo.agentId || peerInfo.name || 'remote').trim() || 'remote';
+  const ownerId = typeof peerInfo.ownerId === 'string' && peerInfo.ownerId.trim()
+    ? peerInfo.ownerId.trim()
+    : '';
+  return ownerId ? `${ownerId}::${peerId}` : peerId;
+}
+
 /**
  * Normalize an optional logical conversation topic shared between a peer pair.
+ * Preserves full canonical topic semantics (does not lossily collapse
+ * distinct characters like `.` vs `-`).
  * @param {string|null|undefined} rawTopic
  * @returns {string}
  */
@@ -49,32 +73,40 @@ export function normalizeConversationTopic(rawTopic) {
   if (typeof rawTopic !== 'string' || !rawTopic.trim()) return DEFAULT_TOPIC;
   let cleaned = rawTopic.trim();
   if (cleaned.startsWith(PEER_SESSION_PREFIX)) {
-    cleaned = cleaned.slice(PEER_SESSION_PREFIX.length);
+    cleaned = cleaned.slice(PEER_SESSION_PREFIX.length).trim();
   }
-  return sanitizeSlug(cleaned, MAX_TOPIC_SLUG_LEN) || DEFAULT_TOPIC;
+  return cleaned || DEFAULT_TOPIC;
 }
 
 /**
- * Derive the local filesystem-safe Peer Session ID from the verified remote
- * peer identity and logical conversation topic.
+ * Derive a collision-free, filesystem-safe local Peer Session ID from the
+ * verified remote peer identity and canonical conversation topic.
  *
- * @param {{ instanceId?: string, agentId?: string, name?: string }} peerInfo
+ * Distinct valid instance IDs such as `qa.box` and `qa-box` always map to
+ * distinct directories via the cryptographic digest suffix.
+ *
+ * @param {{ ownerId?: string, instanceId?: string, agentId?: string, name?: string }} peerInfo
  * @param {string|null|undefined} [topic]
  * @returns {string}
  */
 export function buildLocalPeerSessionId(peerInfo = {}, topic = DEFAULT_TOPIC) {
-  const remoteIdentity = peerInfo.instanceId || peerInfo.agentId || peerInfo.name || 'remote';
-  const peerSlug = sanitizeSlug(remoteIdentity, MAX_PEER_SLUG_LEN) || 'remote';
-  const normalizedTopic = normalizeConversationTopic(topic);
-  if (normalizedTopic === DEFAULT_TOPIC) {
-    return `${PEER_SESSION_PREFIX}${peerSlug}`;
+  const canonicalPeerKey = getCanonicalPeerKey(peerInfo);
+  const displayId = peerInfo.instanceId || peerInfo.agentId || peerInfo.name || 'remote';
+  const peerSlug = sanitizeSlug(displayId, MAX_PEER_SLUG_LEN) || 'remote';
+  const peerHash = shortDigest(canonicalPeerKey, PEER_HASH_LEN);
+  const canonicalTopic = normalizeConversationTopic(topic);
+  if (canonicalTopic === DEFAULT_TOPIC) {
+    return `${PEER_SESSION_PREFIX}${peerSlug}-${peerHash}`;
   }
-  return `${PEER_SESSION_PREFIX}${peerSlug}--${normalizedTopic}`;
+  const topicSlug = sanitizeSlug(canonicalTopic, MAX_TOPIC_SLUG_LEN) || 'topic';
+  const topicHash = shortDigest(canonicalTopic, TOPIC_HASH_LEN);
+  return `${PEER_SESSION_PREFIX}${peerSlug}-${peerHash}--${topicSlug}-${topicHash}`;
 }
 
 /**
  * Ensure a dedicated Peer Session exists on disk for the verified `peerInfo`
- * and verify ownership/kind invariants before returning the handle.
+ * and verify exact `(peerCanonicalKey, conversationTopic)` ownership and
+ * `kind === 'peer'` invariants before returning the handle.
  *
  * @param {string} sessionsRoot
  * @param {object} peerInfo
@@ -83,16 +115,19 @@ export function buildLocalPeerSessionId(peerInfo = {}, topic = DEFAULT_TOPIC) {
  * @returns {{ handle: import('../yeaft/sessions/session-store.js').SessionHandle, localSessionId: string }}
  */
 export function ensurePeerSession(sessionsRoot, peerInfo = {}, topic = DEFAULT_TOPIC, workDir = '') {
-  const localSessionId = buildLocalPeerSessionId(peerInfo, topic);
+  const canonicalTopic = normalizeConversationTopic(topic);
+  const canonicalPeerKey = getCanonicalPeerKey(peerInfo);
+  const localSessionId = buildLocalPeerSessionId(peerInfo, canonicalTopic);
   const now = new Date().toISOString();
-  const expectedPeerKey = String(peerInfo.instanceId || peerInfo.agentId || '');
   const nextPeerMeta = {
+    peerCanonicalKey: canonicalPeerKey,
+    peerOwnerId: peerInfo.ownerId || null,
     peerAgentId: peerInfo.agentId || null,
     peerAgentName: peerInfo.name || peerInfo.agentId || 'peer',
     peerInstanceId: peerInfo.instanceId || peerInfo.agentId || null,
     peerPlatform: peerInfo.platform || null,
     peerWorkDir: peerInfo.workDir || '',
-    conversationTopic: normalizeConversationTopic(topic),
+    conversationTopic: canonicalTopic,
     lastActiveAt: now,
   };
 
@@ -112,15 +147,25 @@ export function ensurePeerSession(sessionsRoot, peerInfo = {}, topic = DEFAULT_T
     return { handle, localSessionId };
   }
 
-  // Ownership & kind fence: never overwrite a non-peer session or another peer's transcript.
+  // Ownership & kind fence: never overwrite a non-peer session or another peer/topic's transcript.
   if (existing.kind !== 'peer') {
     handle.close();
     throw new Error(`Session "${localSessionId}" is not a peer session (kind=${existing.kind || 'standard'}).`);
   }
-  const storedPeerKey = String(existing.peerMeta?.peerInstanceId || existing.peerMeta?.peerAgentId || '');
-  if (storedPeerKey && expectedPeerKey && storedPeerKey !== expectedPeerKey) {
+  const storedCanonicalKey = String(
+    existing.peerMeta?.peerCanonicalKey
+      || existing.peerMeta?.peerInstanceId
+      || existing.peerMeta?.peerAgentId
+      || '',
+  );
+  if (storedCanonicalKey && storedCanonicalKey !== canonicalPeerKey) {
     handle.close();
-    throw new Error(`Peer session "${localSessionId}" belongs to "${storedPeerKey}", not "${expectedPeerKey}".`);
+    throw new Error(`Peer session "${localSessionId}" belongs to "${storedCanonicalKey}", not "${canonicalPeerKey}".`);
+  }
+  const storedTopic = existing.peerMeta?.conversationTopic;
+  if (typeof storedTopic === 'string' && storedTopic && storedTopic !== canonicalTopic) {
+    handle.close();
+    throw new Error(`Peer session "${localSessionId}" belongs to topic "${storedTopic}", not "${canonicalTopic}".`);
   }
 
   handle.saveMeta({
@@ -136,59 +181,94 @@ export function ensurePeerSession(sessionsRoot, peerInfo = {}, topic = DEFAULT_T
 }
 
 /**
- * Append a message record to the peer pair's dedicated local Peer Session.
+ * Append a message record to the peer pair's authoritative ConversationStore
+ * transcript (the exact transcript read by the production Yeaft Engine).
+ *
+ * @param {string} yeaftDir
+ * @param {object} peerInfo
+ * @param {{ role?: 'user'|'assistant', text: string, from?: string, meta?: object }} record
+ * @param {{ topic?: string, workDir?: string }} [opts]
  */
-export function appendPeerSessionEntry(sessionsRoot, peerInfo, record, { topic = DEFAULT_TOPIC, workDir = '' } = {}) {
+export function appendPeerSessionEntry(yeaftDir, peerInfo, record, { topic = DEFAULT_TOPIC, workDir = '' } = {}) {
+  const sessionsRoot = join(yeaftDir, 'sessions');
   const { handle, localSessionId } = ensurePeerSession(sessionsRoot, peerInfo, topic, workDir);
-  try {
-    const stored = handle.appendMessage({
-      from: record.from || 'peer',
-      role: record.role || 'user',
-      text: String(record.text ?? ''),
-      meta: record.meta && typeof record.meta === 'object' ? record.meta : {},
-    });
-    return { stored, localSessionId };
-  } finally {
-    handle.close();
-  }
+  handle.close();
+
+  const store = new ConversationStore(yeaftDir);
+  const role = record.role === 'assistant' ? 'assistant' : 'user';
+  const stored = store.append({
+    sessionId: localSessionId,
+    role,
+    content: String(record.text ?? ''),
+    ...(role === 'user' ? { userAuthored: true } : {}),
+    ...(record.from ? { peerFrom: record.from } : {}),
+    ...(record.meta && typeof record.meta === 'object' ? { peerMeta: record.meta } : {}),
+  });
+  return { stored, localSessionId };
 }
 
 /**
- * Load recent conversation turns from the peer pair's local Peer Session.
+ * Load recent conversation turns from the peer pair's authoritative
+ * ConversationStore transcript.
+ *
+ * @param {string} yeaftDir
+ * @param {object} peerInfo
+ * @param {{ topic?: string, maxMessages?: number }} [opts]
  */
-export function loadPeerSessionHistory(sessionsRoot, peerInfo, { topic = DEFAULT_TOPIC, maxMessages = DEFAULT_HISTORY_LIMIT } = {}) {
-  const localSessionId = buildLocalPeerSessionId(peerInfo, topic);
+export function loadPeerSessionHistory(yeaftDir, peerInfo, { topic = DEFAULT_TOPIC, maxMessages = DEFAULT_HISTORY_LIMIT } = {}) {
+  const sessionsRoot = join(yeaftDir, 'sessions');
+  const canonicalTopic = normalizeConversationTopic(topic);
+  const canonicalPeerKey = getCanonicalPeerKey(peerInfo);
+  const localSessionId = buildLocalPeerSessionId(peerInfo, canonicalTopic);
   const handle = openSession(sessionsRoot, localSessionId);
   try {
     const meta = handle.getMeta();
     if (!meta || meta.kind !== 'peer') return [];
-    const expectedPeerKey = String(peerInfo.instanceId || peerInfo.agentId || '');
-    const storedPeerKey = String(meta.peerMeta?.peerInstanceId || meta.peerMeta?.peerAgentId || '');
-    if (storedPeerKey && expectedPeerKey && storedPeerKey !== expectedPeerKey) {
+    const storedCanonicalKey = String(
+      meta.peerMeta?.peerCanonicalKey
+        || meta.peerMeta?.peerInstanceId
+        || meta.peerMeta?.peerAgentId
+        || '',
+    );
+    if (storedCanonicalKey && storedCanonicalKey !== canonicalPeerKey) {
       return [];
     }
-    const all = [];
-    for (const msg of handle.streamMessages()) {
-      if (!msg || typeof msg.text !== 'string' || !msg.text.trim()) continue;
-      const role = msg.role === 'assistant' ? 'assistant' : 'user';
-      all.push({ role, content: msg.text });
+    if (typeof meta.peerMeta?.conversationTopic === 'string' && meta.peerMeta.conversationTopic !== canonicalTopic) {
+      return [];
     }
-    return all.slice(-maxMessages);
   } finally {
     handle.close();
   }
+
+  const store = new ConversationStore(yeaftDir);
+  const rows = store.loadRecentBySession(localSessionId, maxMessages);
+  const all = [];
+  for (const msg of rows) {
+    const text = typeof msg?.content === 'string' ? msg.content : '';
+    if (!text.trim()) continue;
+    const role = msg.role === 'assistant' ? 'assistant' : 'user';
+    all.push({ role, content: text });
+  }
+  return all.slice(-maxMessages);
 }
 
+/**
+ * Serialize per-session turns without creating an unobserved rejecting
+ * cleanup promise (which would trigger `unhandledRejection` on a single
+ * failed turn with no subsequent waiter).
+ */
 function enqueueSessionTurn(queueKey, fn) {
   const prev = sessionTurnQueues.get(queueKey) || Promise.resolve();
-  const next = prev.catch(() => {}).then(fn);
-  const tracked = next.finally(() => {
-    if (sessionTurnQueues.get(queueKey) === tracked) {
-      sessionTurnQueues.delete(queueKey);
-    }
-  });
-  sessionTurnQueues.set(queueKey, tracked);
-  return next;
+  const result = prev.then(fn);
+  const tail = result
+    .catch(() => {})
+    .finally(() => {
+      if (sessionTurnQueues.get(queueKey) === tail) {
+        sessionTurnQueues.delete(queueKey);
+      }
+    });
+  sessionTurnQueues.set(queueKey, tail);
+  return result;
 }
 
 function buildPeerTurnPrompt(message, peerInfo, localSessionId) {
@@ -242,7 +322,7 @@ export async function runPeerAgentTurn({
   const sessionsRoot = join(yeaftDir, 'sessions');
   const topic = normalizeConversationTopic(conversationTopic);
   const localSessionId = buildLocalPeerSessionId(peerInfo, topic);
-  const queueKey = `${sessionsRoot}::${localSessionId}`;
+  const queueKey = `${yeaftDir}::${localSessionId}`;
 
   return enqueueSessionTurn(queueKey, async () => {
     if (signal?.aborted) {
@@ -253,25 +333,13 @@ export async function runPeerAgentTurn({
       ? resolve(workDir)
       : process.cwd();
 
-    const priorMessages = loadPeerSessionHistory(sessionsRoot, peerInfo, { topic });
+    // Ensure session.json exists with `kind: 'peer'` and verify exact peer/topic ownership.
+    const { handle } = ensurePeerSession(sessionsRoot, peerInfo, topic, resolvedWorkDir);
+    handle.close();
 
-    appendPeerSessionEntry(
-      sessionsRoot,
-      peerInfo,
-      {
-        from: `peer:${peerInfo.agentId || peerInfo.name || 'remote'}`,
-        role: 'user',
-        text: String(message || ''),
-        meta: {
-          peerDirection: 'inbound',
-          peerAgentId: peerInfo.agentId || null,
-          peerAgentName: peerInfo.name || null,
-          requestId,
-          kind: 'peer_ask',
-        },
-      },
-      { topic, workDir: resolvedWorkDir },
-    );
+    // Read the single authoritative ConversationStore transcript (which the
+    // production Engine also reads and appends to for this `localSessionId`).
+    const priorMessages = loadPeerSessionHistory(yeaftDir, peerInfo, { topic });
 
     const loader = loadSessionImpl || (await import('../yeaft/session.js')).loadSession;
     const session = await loader({
@@ -310,24 +378,6 @@ export async function runPeerAgentTurn({
       }
 
       const finalReply = reply.trim();
-      appendPeerSessionEntry(
-        sessionsRoot,
-        peerInfo,
-        {
-          from: 'local-agent',
-          role: 'assistant',
-          text: finalReply || '(empty reply)',
-          meta: {
-            peerDirection: 'outbound',
-            peerAgentId: peerInfo.agentId || null,
-            peerAgentName: peerInfo.name || null,
-            requestId,
-            kind: 'peer_reply',
-          },
-        },
-        { topic, workDir: resolvedWorkDir },
-      );
-
       return {
         reply: finalReply,
         peerSessionId: localSessionId,

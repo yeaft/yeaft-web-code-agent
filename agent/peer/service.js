@@ -22,7 +22,7 @@
 
 import { randomUUID } from 'crypto';
 import { existsSync } from 'fs';
-import { join, resolve } from 'path';
+import { resolve } from 'path';
 import {
   generatePeerKeyPair,
   isValidPeerPublicKey,
@@ -50,6 +50,8 @@ const DEFAULT_ASK_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_ASK_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_EXEC_TIMEOUT_MS = 120_000;
 const MAX_EXEC_TIMEOUT_MS = 600_000;
+const CANCELLED_RECORD_TTL_MS = 10 * 60 * 1000;
+const MAX_CANCELLED_RECORDS = 4096;
 
 export class PeerService {
   /**
@@ -61,6 +63,7 @@ export class PeerService {
    *   getWorkDir?: () => string,
    *   runPeerTurnImpl?: typeof runPeerAgentTurn,
    *   runShellCommandImpl?: typeof runShellCommand,
+   *   openPeerPayloadImpl?: typeof openPeerPayload,
    *   maxConcurrentInbound?: number,
    *   maxConcurrentPerPeer?: number,
    * }} deps
@@ -73,12 +76,20 @@ export class PeerService {
     this.getWorkDir = deps.getWorkDir || (() => process.cwd());
     this.runPeerTurnImpl = deps.runPeerTurnImpl || runPeerAgentTurn;
     this.runShellCommandImpl = deps.runShellCommandImpl || runShellCommand;
+    this.openPeerPayloadImpl = deps.openPeerPayloadImpl || openPeerPayload;
     this.maxConcurrentInbound = deps.maxConcurrentInbound || MAX_CONCURRENT_INBOUND;
     this.maxConcurrentPerPeer = deps.maxConcurrentPerPeer || MAX_CONCURRENT_PER_PEER;
 
     this.keyPair = generatePeerKeyPair();
     this.replayGuard = new PeerReplayGuard();
     this.requestDeduplicator = new PeerRequestDeduplicator();
+
+    /** Monotonic transport generation incremented on disconnect / key rotation */
+    this.transportGeneration = 0;
+    /** @type {Map<string, number>} Per-peer connection generation incremented on peer_offline */
+    this.peerGenerations = new Map();
+    /** @type {Map<string, number>} Bounded authenticated cancellation records: `${fromAgentId}::${targetRequestId}` -> ts */
+    this.cancelledRequests = new Map();
 
     /** @type {Map<string, object>} Cached peer summaries by agentId */
     this.peerCache = new Map();
@@ -99,9 +110,11 @@ export class PeerService {
    * @returns {string} New base64 public key
    */
   rotateKeyPair() {
+    this.transportGeneration += 1;
     this.keyPair = generatePeerKeyPair();
     this.replayGuard.clear();
     this.requestDeduplicator.clear();
+    this.cancelledRequests.clear();
     return this.keyPair.publicKeyBase64;
   }
 
@@ -118,9 +131,12 @@ export class PeerService {
 
   /**
    * Fail fast all pending outbound RPCs and abort all active inbound peer tasks
-   * when the Server WebSocket disconnects.
+   * when the Server WebSocket disconnects. Inbound slots remain held until
+   * their respective workers settle in `finally`.
    */
   handleTransportDisconnect(reason = 'Agent disconnected from server') {
+    this.transportGeneration += 1;
+    this.cancelledRequests.clear();
     for (const [reqId, pending] of this.pendingListRequests) {
       clearTimeout(pending.timer);
       this.pendingListRequests.delete(reqId);
@@ -132,8 +148,7 @@ export class PeerService {
       this.pendingPeerRequests.delete(reqId);
       pending.reject(new Error(reason));
     }
-    for (const [key, active] of this.activeInboundRequests) {
-      this.activeInboundRequests.delete(key);
+    for (const active of this.activeInboundRequests.values()) {
       try { active.controller.abort(new Error(reason)); } catch { /* ignore */ }
     }
     this.peerCache.clear();
@@ -250,7 +265,7 @@ export class PeerService {
     const yeaftDir = this.getYeaftDir();
     if (yeaftDir) {
       appendPeerSessionEntry(
-        join(yeaftDir, 'sessions'),
+        yeaftDir,
         peer,
         {
           from: 'local-agent',
@@ -295,7 +310,7 @@ export class PeerService {
 
     if (yeaftDir && response?.reply) {
       appendPeerSessionEntry(
-        join(yeaftDir, 'sessions'),
+        yeaftDir,
         peer,
         {
           from: `peer:${peer.agentId}`,
@@ -392,11 +407,11 @@ export class PeerService {
     const yeaftDir = this.getYeaftDir();
     if (yeaftDir) {
       appendPeerSessionEntry(
-        join(yeaftDir, 'sessions'),
+        yeaftDir,
         peer,
         {
           from: 'local-agent',
-          role: 'assistant',
+          role: 'user',
           text: `[peer_exec] $ ${command}\nexitCode=${response?.exitCode ?? 'unknown'}${response?.timedOut ? ' (timedOut)' : ''}`,
           meta: {
             peerDirection: 'outbound',
@@ -490,7 +505,7 @@ export class PeerService {
     const yeaftDir = this.getYeaftDir();
     if (yeaftDir && accepted) {
       appendPeerSessionEntry(
-        join(yeaftDir, 'sessions'),
+        yeaftDir,
         peer,
         {
           from: 'local-agent',
@@ -561,6 +576,7 @@ export class PeerService {
       case 'peer_offline': {
         const offlineId = msg.agentId;
         if (offlineId) {
+          this.peerGenerations.set(offlineId, (this.peerGenerations.get(offlineId) || 0) + 1);
           this.peerCache.delete(offlineId);
           for (const [reqId, pending] of this.pendingPeerRequests) {
             if (pending.toAgentId === offlineId) {
@@ -571,9 +587,9 @@ export class PeerService {
             }
           }
           // Abort any inbound work started by the now-offline caller.
-          for (const [key, active] of this.activeInboundRequests) {
+          // Slots remain occupied until each worker settles in `finally`.
+          for (const active of this.activeInboundRequests.values()) {
             if (active.fromAgentId === offlineId) {
-              this.activeInboundRequests.delete(key);
               try { active.controller.abort(new Error(`Calling peer "${offlineId}" went offline.`)); } catch { /* ignore */ }
             }
           }
@@ -693,14 +709,32 @@ export class PeerService {
   }
 
   async #handlePeerEnvelope(envelope) {
+    // Capture transport and sender connection generations BEFORE awaiting
+    // decryption/decompression so requests decoded across a disconnect or
+    // peer_offline boundary are never admitted.
+    const transportGenAtArrival = this.transportGeneration;
+    const keyPairAtArrival = this.keyPair;
+    const senderIdAtArrival = envelope.fromAgentId;
+    const senderGenAtArrival = senderIdAtArrival
+      ? (this.peerGenerations.get(senderIdAtArrival) || 0)
+      : 0;
+
     // 1. Cryptographically authenticate & decrypt FIRST before touching replay state.
-    const decrypted = await openPeerPayload(
+    const decrypted = await this.openPeerPayloadImpl(
       { nonce: envelope.nonce, box: envelope.box, z: envelope.z },
       envelope.fromPublicKey,
-      this.keyPair.secretKey,
+      keyPairAtArrival.secretKey,
     );
     if (!decrypted || typeof decrypted !== 'object') {
       console.warn(`[Peer] Failed to authenticate/decrypt envelope from ${envelope.fromAgentId}`);
+      return;
+    }
+
+    // 1b. Recheck transport & sender generations after async decode/gunzip.
+    if (this.transportGeneration !== transportGenAtArrival || this.keyPair !== keyPairAtArrival) {
+      return;
+    }
+    if (senderIdAtArrival && (this.peerGenerations.get(senderIdAtArrival) || 0) !== senderGenAtArrival) {
       return;
     }
 
@@ -787,12 +821,20 @@ export class PeerService {
         const yeaftDir = this.getYeaftDir();
         if (yeaftDir) {
           const topic = normalizeConversationTopic(decrypted.conversationTopic || pending?.conversationTopic);
+          const isLinkedToPendingAsk = !!(
+            pending
+            && peerInfo.agentId === pending.toAgentId
+            && peerInfo.peerPublicKey === pending.toPublicKey
+          );
           appendPeerSessionEntry(
-            join(yeaftDir, 'sessions'),
+            yeaftDir,
             peerInfo,
             {
               from: `peer:${peerInfo.agentId}`,
-              role: 'assistant',
+              // Standalone peer_message has no preceding local user row, so
+              // record it as `user` so ConversationStore.loadProviderHistoryBySession
+              // never drops it as an orphan assistant message.
+              role: isLinkedToPendingAsk ? 'assistant' : 'user',
               text: entry.text,
               meta: {
                 peerDirection: 'inbound',
@@ -811,11 +853,15 @@ export class PeerService {
 
       case 'peer_cancel': {
         const targetReqId = decrypted.targetRequestId;
-        if (!targetReqId) return;
+        if (!targetReqId || typeof targetReqId !== 'string') return;
+        // Record the authenticated cancellation even if the target request is
+        // still being decoded/gunzipped and has not acquired an active slot yet.
+        this.#recordCancellation(peerInfo.agentId, targetReqId);
         const key = `${peerInfo.agentId}::${targetReqId}`;
         const active = this.activeInboundRequests.get(key);
         if (active) {
-          this.activeInboundRequests.delete(key);
+          // Do NOT delete the slot here; the worker's `finally` releases it
+          // once the aborted Engine/shell process actually settles.
           try {
             active.controller.abort(new Error(`Cancelled by calling peer ${peerInfo.agentId}`));
           } catch { /* ignore */ }
@@ -836,6 +882,37 @@ export class PeerService {
       default:
         console.warn(`[Peer] Unknown decrypted peer envelope kind: ${kind}`);
     }
+  }
+
+  #pruneCancelledRecords(now = Date.now()) {
+    for (const [key, ts] of this.cancelledRequests) {
+      if (now - ts > CANCELLED_RECORD_TTL_MS) {
+        this.cancelledRequests.delete(key);
+      }
+    }
+    while (this.cancelledRequests.size > MAX_CANCELLED_RECORDS) {
+      const oldestKey = this.cancelledRequests.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.cancelledRequests.delete(oldestKey);
+    }
+  }
+
+  #recordCancellation(fromAgentId, targetRequestId) {
+    const now = Date.now();
+    this.#pruneCancelledRecords(now);
+    const key = `${fromAgentId}::${targetRequestId}`;
+    this.cancelledRequests.set(key, now);
+  }
+
+  #isRequestCancelled(fromAgentId, requestId) {
+    const key = `${fromAgentId}::${requestId}`;
+    const ts = this.cancelledRequests.get(key);
+    if (ts === undefined) return false;
+    if (Date.now() - ts > CANCELLED_RECORD_TTL_MS) {
+      this.cancelledRequests.delete(key);
+      return false;
+    }
+    return true;
   }
 
   async #sendEncryptedResponse(peerInfo, correlationRequestId, responsePayload) {
@@ -864,7 +941,43 @@ export class PeerService {
     });
   }
 
+  #validateOptionalStringField(value, fieldName) {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'string') {
+      return `Invalid peer request: "${fieldName}" must be a string.`;
+    }
+    return null;
+  }
+
+  #validateInboundExecPayload(payload) {
+    if (typeof payload.command !== 'string' || !payload.command.trim()) {
+      return 'Invalid peer_exec request: "command" must be a non-empty string.';
+    }
+    const cwdErr = this.#validateOptionalStringField(payload.cwd, 'cwd');
+    if (cwdErr) return cwdErr;
+    const topicErr = this.#validateOptionalStringField(payload.conversationTopic, 'conversationTopic');
+    if (topicErr) return topicErr;
+    return null;
+  }
+
+  #validateInboundAskPayload(payload) {
+    if (typeof payload.message !== 'string' || !payload.message.trim()) {
+      return 'Invalid peer_ask request: "message" must be a non-empty string.';
+    }
+    const cwdErr = this.#validateOptionalStringField(payload.cwd, 'cwd');
+    if (cwdErr) return cwdErr;
+    const topicErr = this.#validateOptionalStringField(payload.conversationTopic, 'conversationTopic');
+    if (topicErr) return topicErr;
+    if (payload.hopChain !== undefined && !Array.isArray(payload.hopChain)) {
+      return 'Invalid peer_ask request: "hopChain" must be an array.';
+    }
+    return null;
+  }
+
   #tryAcquireInboundSlot(fromAgentId, requestId) {
+    if (this.#isRequestCancelled(fromAgentId, requestId)) {
+      return { ok: false, cancelled: true, error: `Peer request "${requestId}" was cancelled before execution started.` };
+    }
     if (!this.requestDeduplicator.claim(fromAgentId, requestId)) {
       return { ok: false, error: `Duplicate peer requestId "${requestId}" rejected.` };
     }
@@ -880,19 +993,36 @@ export class PeerService {
     }
     const controller = new AbortController();
     const key = `${fromAgentId}::${requestId}`;
-    this.activeInboundRequests.set(key, { fromAgentId, controller });
+    const entry = { fromAgentId, controller };
+    this.activeInboundRequests.set(key, entry);
     return {
       ok: true,
       signal: controller.signal,
       controller,
       release: () => {
-        this.activeInboundRequests.delete(key);
+        if (this.activeInboundRequests.get(key) === entry) {
+          this.activeInboundRequests.delete(key);
+        }
       },
     };
   }
 
   async #executeInboundExec(peerInfo, payload) {
     const requestId = payload.requestId;
+    const validationError = this.#validateInboundExecPayload(payload);
+    if (validationError) {
+      await this.#sendEncryptedResponse(peerInfo, requestId, {
+        ok: false,
+        stdout: '',
+        stderr: '',
+        exitCode: null,
+        timedOut: false,
+        terminationConfirmed: true,
+        error: validationError,
+      });
+      return;
+    }
+
     const slot = this.#tryAcquireInboundSlot(peerInfo.agentId, requestId);
     if (!slot.ok) {
       await this.#sendEncryptedResponse(peerInfo, requestId, {
@@ -907,15 +1037,16 @@ export class PeerService {
       return;
     }
 
-    const baseWorkDir = this.getWorkDir() || process.cwd();
-    const effectiveCwd = payload.cwd
-      ? resolve(baseWorkDir, payload.cwd)
-      : resolve(baseWorkDir);
     const platformInfo = getRuntimePlatformInfo();
-    const timeout = Math.min(Math.max(Number(payload.timeoutMs) || DEFAULT_EXEC_TIMEOUT_MS, 1000), MAX_EXEC_TIMEOUT_MS);
-    const topic = normalizeConversationTopic(payload.conversationTopic);
-
+    let effectiveCwd = '';
     try {
+      const baseWorkDir = this.getWorkDir() || process.cwd();
+      effectiveCwd = payload.cwd
+        ? resolve(baseWorkDir, payload.cwd)
+        : resolve(baseWorkDir);
+      const timeout = Math.min(Math.max(Number(payload.timeoutMs) || DEFAULT_EXEC_TIMEOUT_MS, 1000), MAX_EXEC_TIMEOUT_MS);
+      const topic = normalizeConversationTopic(payload.conversationTopic);
+
       if (!existsSync(effectiveCwd)) {
         throw new Error(`Working directory does not exist: ${effectiveCwd}`);
       }
@@ -930,7 +1061,7 @@ export class PeerService {
       const yeaftDir = this.getYeaftDir();
       if (yeaftDir) {
         appendPeerSessionEntry(
-          join(yeaftDir, 'sessions'),
+          yeaftDir,
           peerInfo,
           {
             from: `peer:${peerInfo.agentId}`,
@@ -979,6 +1110,16 @@ export class PeerService {
 
   async #executeInboundAsk(peerInfo, payload) {
     const requestId = payload.requestId;
+    const validationError = this.#validateInboundAskPayload(payload);
+    if (validationError) {
+      await this.#sendEncryptedResponse(peerInfo, requestId, {
+        ok: false,
+        reply: '',
+        error: validationError,
+      });
+      return;
+    }
+
     const slot = this.#tryAcquireInboundSlot(peerInfo.agentId, requestId);
     if (!slot.ok) {
       await this.#sendEncryptedResponse(peerInfo, requestId, {
@@ -989,28 +1130,29 @@ export class PeerService {
       return;
     }
 
-    const selfId = this.getSelfAgentId();
-    const hopChain = Array.isArray(payload.hopChain) ? payload.hopChain.slice() : [];
-    if (selfId && !hopChain.includes(selfId)) hopChain.push(selfId);
-
-    const topic = normalizeConversationTopic(payload.conversationTopic);
-    const baseWorkDir = this.getWorkDir() || process.cwd();
-    const effectiveWorkDir = payload.cwd ? resolve(baseWorkDir, payload.cwd) : resolve(baseWorkDir);
-    const deadlineMs = Math.min(Math.max(Number(payload.timeoutMs) || DEFAULT_ASK_TIMEOUT_MS, 1000), MAX_ASK_TIMEOUT_MS);
-    const deadlineTimer = setTimeout(() => {
-      try { slot.controller.abort(new Error(`Peer ask exceeded destination deadline (${deadlineMs}ms).`)); } catch { /* ignore */ }
-    }, deadlineMs);
-
-    const sendBackMessage = (text, messageKind = 'info') => this.sendPeerMessage({
-      target: peerInfo.agentId,
-      peerPublicKey: peerInfo.peerPublicKey,
-      conversationTopic: topic,
-      requestId,
-      text,
-      kind: messageKind,
-    });
-
+    let deadlineTimer = null;
+    let topic = normalizeConversationTopic(payload.conversationTopic);
     try {
+      const selfId = this.getSelfAgentId();
+      const hopChain = Array.isArray(payload.hopChain) ? payload.hopChain.slice() : [];
+      if (selfId && !hopChain.includes(selfId)) hopChain.push(selfId);
+
+      const baseWorkDir = this.getWorkDir() || process.cwd();
+      const effectiveWorkDir = payload.cwd ? resolve(baseWorkDir, payload.cwd) : resolve(baseWorkDir);
+      const deadlineMs = Math.min(Math.max(Number(payload.timeoutMs) || DEFAULT_ASK_TIMEOUT_MS, 1000), MAX_ASK_TIMEOUT_MS);
+      deadlineTimer = setTimeout(() => {
+        try { slot.controller.abort(new Error(`Peer ask exceeded destination deadline (${deadlineMs}ms).`)); } catch { /* ignore */ }
+      }, deadlineMs);
+
+      const sendBackMessage = (text, messageKind = 'info') => this.sendPeerMessage({
+        target: peerInfo.agentId,
+        peerPublicKey: peerInfo.peerPublicKey,
+        conversationTopic: topic,
+        requestId,
+        text,
+        kind: messageKind,
+      });
+
       const result = await this.runPeerTurnImpl({
         yeaftDir: this.getYeaftDir(),
         workDir: effectiveWorkDir,
@@ -1037,7 +1179,7 @@ export class PeerService {
         error: err?.message || String(err),
       });
     } finally {
-      clearTimeout(deadlineTimer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
       slot.release();
     }
   }
