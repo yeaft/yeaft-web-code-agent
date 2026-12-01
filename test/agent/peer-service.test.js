@@ -398,6 +398,30 @@ describe('Agent-to-Agent E2E Peer Collaboration', () => {
     expect(res2.conversationTopic).toBe('deploy-plan');
     const secondCallHistory = providerCallsA[1].messages.map(m => m.content).join('\n');
     expect(secondCallHistory).toContain('Topic start SECRET_RESUME_1');
+
+    // Also verify underscore-prefixed peer instanceId and logical topic round-trip cleanly
+    registerPeerAgent({
+      id: 'u1:_build',
+      name: '_BuildBox',
+      instanceId: '_build',
+      yeaftDir: yeaftDirC,
+      workDir: tmpRoot,
+      wireLog,
+      runPeerTurnImpl: async () => ({ reply: 'underscore-ok' }),
+    });
+    const underRes1 = JSON.parse(await peerAgentAskTool.execute(
+      { target: '_BuildBox', message: 'start underscore topic', peerSessionId: '_deploy' },
+      { peerService: serviceB },
+    ));
+    expect(underRes1.ok).toBe(true);
+    expect(underRes1.conversationTopic).toBe('_deploy');
+    const underRes2 = JSON.parse(await peerAgentAskTool.execute(
+      { target: '_BuildBox', message: 'resume underscore topic', peerSessionId: underRes1.peerSessionId },
+      { peerService: serviceB },
+    ));
+    expect(underRes2.ok).toBe(true);
+    expect(underRes2.peerSessionId).toBe(underRes1.peerSessionId);
+    expect(underRes2.conversationTopic).toBe('_deploy');
   });
 
   it('preserves a first standalone PeerSendMessage in the sender provider history on a subsequent reverse Ask', async () => {

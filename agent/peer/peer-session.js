@@ -30,7 +30,7 @@ const PEER_HASH_LEN = 12;
 const TOPIC_HASH_LEN = 8;
 const DEFAULT_TOPIC = 'default';
 const DEFAULT_HISTORY_LIMIT = 24;
-const GENERATED_PEER_SESSION_ID_RE = /^peer-[a-z0-9][a-z0-9_-]*-[0-9a-f]{12}(?:--[a-z0-9][a-z0-9_-]*-[0-9a-f]{8})?$/;
+const GENERATED_PEER_SESSION_ID_RE = /^peer-[a-z0-9_][a-z0-9_-]*-[0-9a-f]{12}(?:--[a-z0-9_][a-z0-9_-]*-[0-9a-f]{8})?$/;
 
 /** Per-session serialization queues keyed by `${yeaftDir}::${localSessionId}` */
 const sessionTurnQueues = new Map();
