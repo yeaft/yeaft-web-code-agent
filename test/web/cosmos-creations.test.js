@@ -1632,7 +1632,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
       await flushPromises();
       expect(wrapper.vm.activeCreation.id).toBe(id);
       const tabs = wrapper.findAll('.creation-wb-tab');
-      expect(tabs.map(tab => tab.get('.creation-wb-tab-count').text())).toEqual(['4', '1', '1']);
+      expect(tabs.slice(0, 3).map(tab => tab.get('.creation-wb-tab-count').text())).toEqual(['4', '1', '1']);
       for (const [name, heading, body] of [
         ['Slides', 'Slide 1: Launch', 'Legacy talking point'],
         ['Gallery', 'Cover frame', 'Legacy caption'],
@@ -4650,7 +4650,10 @@ describe('Folder Creation and Files in Workbench', () => {
     const topbar = () => wrapper.get('.creation-wb-topbar');
     expect(topbar().get('.creation-wb-title-trigger').text()).toBe('Atlas');
     expect(topbar().findAll('[role="tab"]').map(tab => tab.text())).toEqual([
-      t('creation.workbench.docs'), t('creation.workbench.images'), t('creation.workbench.videos'),
+      t('creation.workbench.docs'),
+      t('creation.workbench.images'),
+      t('creation.workbench.videos'),
+      t('creation.workbench.sources'),
     ]);
     expect(topbar().findAll('.creation-wb-tab-count')).toHaveLength(0);
     expect(wrapper.get('.creation-wb-doc-tree-head').findAll('button').map(item => item.attributes('aria-label')))
@@ -4664,6 +4667,7 @@ describe('Folder Creation and Files in Workbench', () => {
       t('creation.workbench.newDoc'),
       t('creation.workbench.newFolder'),
       t('creation.workbench.uploadMedia'),
+      t('creation.workbench.uploadSources'),
       t('creation.workbench.importSourceFolder'),
     ]);
     await button(add, t('creation.workbench.newDoc'), '[role="menuitem"]').trigger('click');
@@ -4718,6 +4722,107 @@ describe('Folder Creation and Files in Workbench', () => {
       expect(detail.findAll('.canvas-toolbar')).toHaveLength(1);
       expect(detail.get(`.canvas-${kind}-stage`).exists()).toBe(true);
     }
+  });
+
+  it('keeps Cosmos Creation topbar dropdown menus unclipped and above the canvas toolbar', () => {
+    const cosmosCss = readFileSync('web/styles/cosmos/conversation.css', 'utf8');
+    const wbCss = readFileSync('web/styles/creation-workbench.css', 'utf8');
+    const ctxBlock = cosmosCss.match(/\.cosmos-workbench-host \.ctx-menu\s*\{[^}]*\}/)?.[0] || '';
+    expect(ctxBlock).toBeTruthy();
+    expect(ctxBlock).not.toMatch(/max-height\s*:\s*calc\(100%/);
+    expect(ctxBlock).not.toMatch(/max-width\s*:\s*min\([^,]+,\s*calc\(100%/);
+    expect(ctxBlock).toMatch(/100vh/);
+    expect(wbCss).toMatch(/\.creation-wb-topbar\s*\{[^}]*position\s*:\s*relative;[^}]*z-index\s*:\s*40;/s);
+  });
+
+  it('lists uploaded source files and imported folders under Sources tab and deletes them with inline confirmation', async () => {
+    creations.byAgent[route.agentId].list = [{ id: 'atlas', title: 'Atlas', category: 'study', rootDir, sessionId: route.sessionId }];
+    const dirs = {
+      [rootDir]: [
+        { name: 'README.md', type: 'file', size: 120 },
+        { name: 'sources', type: 'directory' },
+      ],
+      [`${rootDir}/sources`]: [
+        { name: 'syllabus.pdf', type: 'file', size: 2048 },
+        { name: 'textbook', type: 'directory' },
+      ],
+      [`${rootDir}/sources/textbook`]: [
+        { name: 'ch1.md', type: 'file', size: 512 },
+      ],
+    };
+    const deletedPaths = [];
+    const send = mockWorkbenchFiles(chat, dirs, { [`${rootDir}/README.md`]: '# Atlas' }, (request) => {
+      if (request.type === 'delete_files') {
+        deletedPaths.push(...(request.paths || []));
+        for (const p of request.paths || []) {
+          if (p === `${rootDir}/sources/syllabus.pdf`) {
+            dirs[`${rootDir}/sources`] = dirs[`${rootDir}/sources`].filter((e) => e.name !== 'syllabus.pdf');
+          } else if (p === `${rootDir}/sources/textbook`) {
+            dirs[`${rootDir}/sources`] = dirs[`${rootDir}/sources`].filter((e) => e.name !== 'textbook');
+            delete dirs[`${rootDir}/sources/textbook`];
+          }
+        }
+        return {
+          type: 'file_op_result',
+          operation: 'delete',
+          success: true,
+          deletedCount: (request.paths || []).length,
+          errorCount: 0,
+        };
+      }
+    });
+
+    const wrapper = render(CreationTab, { props: routeProps });
+    await flushPromises();
+
+    // Sources tab shows count of all files under sources/ (including non-md PDFs)
+    const sourcesTab = wrapper.findAll('.creation-wb-tab')[3];
+    expect(sourcesTab.get('span').text()).toBe(t('creation.workbench.sources'));
+    expect(sourcesTab.get('.creation-wb-tab-count').text()).toBe('2');
+
+    await sourcesTab.trigger('click');
+    await Vue.nextTick();
+
+    // Shows top-level folder and file; expanding folder reveals nested file
+    let rows = wrapper.findAll('.creation-wb-source-row');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].text()).toContain('textbook');
+    expect(rows[1].text()).toContain('syllabus.pdf');
+
+    await rows[0].get('.creation-wb-source-main').trigger('click');
+    await Vue.nextTick();
+    rows = wrapper.findAll('.creation-wb-source-row');
+    expect(rows).toHaveLength(3);
+    expect(rows[1].text()).toContain('ch1.md');
+
+    // Guard refuses deleting paths outside sources/
+    await wrapper.vm.confirmDeleteSource({ path: `${rootDir}/README.md`, name: 'README.md', type: 'file' });
+    expect(deletedPaths).toHaveLength(0);
+
+    // Inline confirmation deletes a single uploaded file
+    await rows[2].get('.creation-wb-source-delete-btn').trigger('click');
+    await Vue.nextTick();
+    expect(rows[2].find('.creation-wb-source-confirm-btn').exists()).toBe(true);
+    await rows[2].get('.creation-wb-source-confirm-btn').trigger('click');
+    await flushPromises();
+
+    expect(deletedPaths).toEqual([`${rootDir}/sources/syllabus.pdf`]);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'delete_files',
+      creationId: 'atlas',
+      paths: [`${rootDir}/sources/syllabus.pdf`],
+    }));
+    expect(wrapper.findAll('.creation-wb-source-row').map((r) => r.text()).join(' ')).not.toContain('syllabus.pdf');
+
+    // Inline confirmation deletes an entire imported folder
+    const folderRow = wrapper.findAll('.creation-wb-source-row')[0];
+    await folderRow.get('.creation-wb-source-delete-btn').trigger('click');
+    await Vue.nextTick();
+    await folderRow.get('.creation-wb-source-confirm-btn').trigger('click');
+    await flushPromises();
+
+    expect(deletedPaths).toEqual([`${rootDir}/sources/syllabus.pdf`, `${rootDir}/sources/textbook`]);
+    expect(wrapper.findAll('.creation-wb-source-row')).toHaveLength(0);
   });
 
   it.each(['eligible', 'offline', 'prefilled folder'])('shows eight category cards and the expected settings disclosure (%s)', async mode => {
@@ -6178,9 +6283,12 @@ describe('Folder Creation and Files in Workbench', () => {
       .toEqual([rootDir, `${rootDir}/chapters`, `${rootDir}/chapters/part-1`]);
     const tabs = wrapper.findAll('.creation-wb-tab');
     expect(tabs.map(tab => tab.get('span').text())).toEqual([
-      t('creation.workbench.docs'), t('creation.workbench.images'), t('creation.workbench.videos'),
+      t('creation.workbench.docs'),
+      t('creation.workbench.images'),
+      t('creation.workbench.videos'),
+      t('creation.workbench.sources'),
     ]);
-    expect(tabs.map(tab => tab.get('.creation-wb-tab-count').text())).toEqual(['2', '1', '1']);
+    expect(tabs.slice(0, 3).map(tab => tab.get('.creation-wb-tab-count').text())).toEqual(['2', '1', '1']);
     await tabs[1].trigger('click');
     expect(tabs[1].attributes('aria-selected')).toBe('true');
     expect(wrapper.get('.creation-wb-image-card').text()).toContain('cover.png');

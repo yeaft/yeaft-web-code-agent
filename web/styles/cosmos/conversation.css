@@ -1841,8 +1841,8 @@
 }
 
 .cosmos-workbench-host .ctx-menu {
-  max-width: min(320px, calc(100% - 16px));
-  max-height: calc(100% - 16px);
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: min(70vh, calc(100vh - 80px));
   overflow-y: auto;
 }
 

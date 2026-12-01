@@ -369,8 +369,10 @@
   right: 0;
   left: auto;
   bottom: auto;
-  min-width: 164px;
-  z-index: 60;
+  min-width: 196px;
+  max-height: min(70vh, calc(100vh - 96px));
+  overflow-y: auto;
+  z-index: 120;
 }
 
 .creation-wb-icon-btn,
@@ -1458,6 +1460,8 @@
 
 /* ==================== Unified 40px Workspace Topbar ==================== */
 .creation-wb-topbar {
+  position: relative;
+  z-index: 40;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1508,8 +1512,10 @@
   left: auto;
   bottom: auto;
   min-width: 224px;
+  max-height: min(70vh, calc(100vh - 96px));
+  overflow-y: auto;
   padding: var(--space-1);
-  z-index: 60;
+  z-index: 120;
 }
 
 .creation-wb-more-section {
@@ -1938,6 +1944,177 @@
   padding: var(--space-3);
   border-top: 1px solid var(--border-light);
   background: var(--bg-elevated);
+}
+
+/* ==================== Sources Management Pane ==================== */
+.creation-wb-sources-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.creation-wb-sources-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-2-5) var(--space-3) var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.creation-wb-source-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 36px;
+  padding: var(--space-1-5) var(--space-2-5);
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  transition: background var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out);
+}
+
+.creation-wb-source-row:hover {
+  background: var(--sidebar-hover);
+  border-color: var(--border-light);
+}
+
+.creation-wb-source-row.is-confirming {
+  border-color: var(--error);
+  background: var(--bg-sidebar);
+}
+
+.creation-wb-source-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.creation-wb-source-main:focus-visible {
+  outline: var(--focus-ring-width) solid var(--accent-blue);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+.creation-wb-source-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.creation-wb-source-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-sidebar);
+  color: var(--text-secondary);
+  font-size: var(--font-size-2xs);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.creation-wb-source-icon.is-folder {
+  background: var(--accent-soft);
+  color: var(--accent-blue);
+}
+
+.creation-wb-source-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.creation-wb-source-name {
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.creation-wb-source-meta {
+  font-size: var(--font-size-2xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.creation-wb-source-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+
+.creation-wb-source-delete-btn {
+  color: var(--text-muted);
+}
+
+.creation-wb-source-delete-btn:hover:not(:disabled) {
+  color: var(--error);
+  background: var(--sidebar-hover);
+}
+
+.creation-wb-source-confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--error);
+  background: var(--error-bg);
+  color: var(--error-text);
+  font-size: var(--font-size-2xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.creation-wb-source-confirm-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.creation-wb-source-cancel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-2xs);
+  cursor: pointer;
+}
+
+.creation-wb-source-cancel-btn:hover:not(:disabled) {
+  background: var(--sidebar-hover);
+  color: var(--text-primary);
 }
 
 /* ==================== Compact Split Container Responsive (<= 900px) ==================== */
