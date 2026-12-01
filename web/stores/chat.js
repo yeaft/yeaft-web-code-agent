@@ -7953,6 +7953,7 @@ export const useChatStore = defineStore('chat', {
       const selected = agentIds === null ? null : new Set(agentIds);
       return (this.agents || []).filter(agent => (
         agent?.online
+        && agent.upgradeAvailable
         && (!selected || selected.has(agent.id))
         && Array.isArray(agent.capabilities)
         && agent.capabilities.includes('remote_upgrade_safe')
@@ -7972,7 +7973,7 @@ export const useChatStore = defineStore('chat', {
         pending: true,
         startedAt: Date.now(),
         agentIds: candidates.map(agent => agent.id),
-        skippedCount: Math.max(0, (this.agents || []).length - candidates.length),
+        skippedCount: (this.agents || []).filter(agent => agent.upgradeAvailable).length - candidates.length,
         results: {},
       };
       this.agentUpgradeBatch = batch;

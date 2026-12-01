@@ -100,6 +100,7 @@ export default {
                     <dd>
                       <strong>{{ selectedAgent.version ? 'v' + selectedAgent.version : '—' }}</strong>
                       <small v-if="selectedAgent.upgradeAvailable">{{ $t('agentSettings.runtime.updateAvailable', { version: selectedAgent.upgradeAvailable }) }}</small>
+                      <small v-else-if="selectedAgent.upToDate">{{ $t('agentSettings.runtime.upToDate') }}</small>
                       <small v-else>{{ $t('agentSettings.runtime.updateUnknown') }}</small>
                     </dd>
                   </div>
@@ -165,14 +166,14 @@ export default {
                 <div class="agent-settings-maintenance">
                   <p>{{ $t('agentSettings.maintenance.description') }}</p>
                   <div class="agent-settings-actions">
-                    <button class="btn-secondary" type="button" :disabled="busy || !selectedAgent.online || !!upgradeReason" @click="upgradeAgent">
+                    <button v-if="selectedAgent.upgradeAvailable || upgrading" class="btn-secondary" type="button" :disabled="busy || !selectedAgent.online || !!upgradeReason" @click="upgradeAgent">
                       {{ upgrading ? $t('chat.agent.upgrading') : $t('chat.agent.upgrade') }}
                     </button>
                     <button class="agent-settings-danger-button" type="button" :disabled="busy || !selectedAgent.online" @click="restartAgent">
                       {{ restarting ? $t('chat.agent.restarting') : $t('chat.agent.restart') }}
                     </button>
                   </div>
-                  <p v-if="upgradeReason && !upgrading" class="agent-settings-upgrade-note">{{ $t('cosmos.upgrade.' + upgradeReason) }}</p>
+                  <p v-if="selectedAgent.upgradeAvailable && upgradeReason && !upgrading" class="agent-settings-upgrade-note">{{ $t('cosmos.upgrade.' + upgradeReason) }}</p>
                 </div>
               </section>
             </template>
@@ -507,8 +508,8 @@ export default {
         if (agent && !this.upgradeReason) this.$emit('upgrade-agent', agent.id);
         return;
       }
-      if (!agent || !await confirmDialog(this.$t('chat.agent.upgradeConfirm', { name: agent.name || agent.id }))) return;
-      this.store.upgradeAgent(agent.id);
+      if (!agent?.upgradeAvailable || !await confirmDialog(this.$t('chat.agent.upgradeConfirm', { name: agent.name || agent.id }))) return;
+      if (this.store.agents.some(item => item.id === agent.id && item.online && item.upgradeAvailable)) this.store.upgradeAgent(agent.id);
     },
   },
 };

@@ -28,6 +28,7 @@ import { closeSessionAttachmentReads, handleSessionAttachmentChunk } from './ses
 import { handleAgentBrowser } from './handlers/agent-browser.js';
 import { handleCosmicWebAiResponse, clearCosmicWebAiRequestsForAgent } from './cosmic-web/ai-bridge.js';
 import { markAgentHeartbeatSeen } from './heartbeat-policy.js';
+import { isNewerAgentVersion } from './agent-registry-version.js';
 
 /**
  * Build the internal Map key for an agent.
@@ -37,40 +38,6 @@ import { markAgentHeartbeatSeen } from './heartbeat-policy.js';
 function buildAgentMapKey(ownerId, agentName) {
   const prefix = ownerId || 'global';
   return `${prefix}:${agentName}`;
-}
-
-function parseSemver(version) {
-  const match = String(version || '').trim().match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
-  if (!match) return null;
-  return {
-    core: match.slice(1, 4).map(Number),
-    prerelease: match[4] ? match[4].split('.') : [],
-  };
-}
-
-export function isNewerAgentVersion(candidate, current) {
-  const next = parseSemver(candidate);
-  const installed = parseSemver(current);
-  if (!next || !installed) return false;
-  for (let index = 0; index < 3; index += 1) {
-    if (next.core[index] !== installed.core[index]) return next.core[index] > installed.core[index];
-  }
-  if (next.prerelease.length === 0 || installed.prerelease.length === 0) {
-    return next.prerelease.length === 0 && installed.prerelease.length > 0;
-  }
-  const length = Math.max(next.prerelease.length, installed.prerelease.length);
-  for (let index = 0; index < length; index += 1) {
-    const left = next.prerelease[index];
-    const right = installed.prerelease[index];
-    if (left === right) continue;
-    if (left === undefined || right === undefined) return right === undefined;
-    const leftNumeric = /^\d+$/.test(left);
-    const rightNumeric = /^\d+$/.test(right);
-    if (leftNumeric && rightNumeric) return Number(left) > Number(right);
-    if (leftNumeric !== rightNumeric) return !leftNumeric;
-    return left > right;
-  }
-  return false;
 }
 
 let nextAgentConnectionGeneration = 0;
@@ -410,7 +377,6 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
     ownerId,
     ownerUsername,
     version: agentVersion,
-    upgradeAvailable,
     platform: agentPlatform,
     encryptOutbound
   });

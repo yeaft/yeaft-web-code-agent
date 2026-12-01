@@ -1,4 +1,5 @@
 import { WebSocket } from 'ws';
+import { agentRegistryVersion, projectAgentUpgradeVersion } from './agent-registry-version.js';
 import { withoutRetiredCapabilities } from './retired-features.js';
 import { CONFIG } from './config.js';
 import { isClientSessionValid } from './auth/client-session.js';
@@ -157,6 +158,7 @@ export async function broadcastSessionCatalog(userId) {
 export async function broadcastAgentList() {
   for (const [, client] of webClients) {
     if (client.authenticated) {
+      const latestVersion = agentRegistryVersion.current();
       // 按 owner 过滤：只显示属于该用户的 agent，或 ownerId=null 的全局 agent（仅 admin 可见）
       const agentList = Array.from(agents.entries())
         .filter(([, agent]) =>
@@ -175,7 +177,7 @@ export async function broadcastAgentList() {
           capabilities: withoutRetiredCapabilities(agent.capabilities || ['terminal', 'file_editor', 'background_tasks']),
           ...(agent.capabilityMetadataProvided === true ? { capabilityMetadataProvided: true } : {}),
           version: agent.version || null,
-          upgradeAvailable: agent.upgradeAvailable || null,
+          ...projectAgentUpgradeVersion(latestVersion, agent.version),
           dreamEnabled: agent.dreamEnabled === true,
           yeaftStatus: agent.yeaftStatus || null,
           proxyPorts: agent.proxyPorts || [],

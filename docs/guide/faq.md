@@ -131,4 +131,4 @@ yeaft-agent restart --name worker-a
 yeaft-agent --auto-upgrade --server wss://...
 ```
 
-The server can also push an upgrade notification via `AGENT_LATEST_VERSION` env var.
+The web UI checks `pkg.yeaft.com` for the latest Agent version and offers an upgrade only when there is a newer package. Cosmos upgrades run one Agent at a time and require an idle Linux systemd Agent. For a Windows Agent that supports remote upgrades, use the Classic single-Agent action after its sessions finish. The optional `AGENT_LATEST_VERSION` server setting is only a connection-time hint for the Agent console.

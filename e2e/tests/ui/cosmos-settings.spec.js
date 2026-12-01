@@ -4,7 +4,7 @@ import { test } from '../../fixtures/test-server.js';
 test.use({ serverEnv: { YEAFT_LOCAL_RUN: 'true', SERVE_DIST: process.env.SERVE_DIST || 'false' }, uiMode: null });
 
 const agents = ['alpha', 'beta'].map(id => ({
-  id, name: id === 'alpha' ? 'Alpha' : 'Beta', online: true, status: 'ready', version: '1.0.0',
+  id, name: id === 'alpha' ? 'Alpha' : 'Beta', online: true, status: 'ready', version: '1.0.0', upgradeAvailable: '2.0.0',
   capabilities: ['remote_upgrade_safe', 'remote_upgrade_idle', 'session_auto_route'], workDir: '/fixture', conversations: [],
 }));
 const config = id => ({ providers: Array.from({ length: 3 }, (_, i) => ({

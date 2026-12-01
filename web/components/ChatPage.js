@@ -853,16 +853,17 @@ export default {
     },
     async upgradeAgent(agentId) {
       const agent = this.store.agents.find(a => a.id === agentId);
-      const name = agent?.name || agentId;
+      if (!agent?.upgradeAvailable) return;
+      const name = agent.name || agentId;
       if (!await confirmDialog(this.$t('chat.agent.upgradeConfirm', { name }))) return;
-      this.store.upgradeAgent(agentId);
+      if (this.store.agents?.some(item => item.id === agentId && item.online && item.upgradeAvailable)) this.store.upgradeAgent(agentId);
     },
     async upgradeAllAgents() {
       const candidates = this.bulkUpgradableAgents;
       if (candidates.length === 0) return;
-      const skipped = Math.max(0, (this.store.agents || []).length - candidates.length);
+      const skipped = Math.max(0, (this.store.agents || []).filter(agent => agent.upgradeAvailable).length - candidates.length);
       if (!await confirmDialog(this.$t('chat.agent.upgradeAllConfirm', { count: candidates.length, skipped }))) return;
-      this.store.upgradeAllAgents();
+      this.store.upgradeAllAgents(candidates.map(agent => agent.id));
     },
     showAgentUpgradeBatchSummary(batch) {
       const results = Object.values(batch?.results || {});
