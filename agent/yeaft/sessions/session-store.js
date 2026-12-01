@@ -211,6 +211,8 @@ export function createSession(sessionsRoot, spec) {
   const meta = {
     id: spec.id,
     ...(task ? { task } : {}),
+    ...(typeof spec.kind === 'string' && spec.kind.trim() ? { kind: spec.kind.trim() } : {}),
+    ...(spec.peerMeta && typeof spec.peerMeta === 'object' ? { peerMeta: structuredClone(spec.peerMeta) } : {}),
     name: spec.name || spec.id,
     roster,
     defaultVpId: spec.defaultVpId || null,
@@ -292,6 +294,12 @@ function validateMeta(meta) {
   }
   if (meta.workDir != null && typeof meta.workDir !== 'string') {
     throw new Error('session.workDir must be string');
+  }
+  if (meta.kind != null && typeof meta.kind !== 'string') {
+    throw new Error('session.kind must be string');
+  }
+  if (meta.peerMeta != null && (typeof meta.peerMeta !== 'object' || Array.isArray(meta.peerMeta))) {
+    throw new Error('session.peerMeta must be object');
   }
 }
 

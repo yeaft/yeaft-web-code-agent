@@ -19,7 +19,7 @@ import {
 } from '../systemd-scope.js';
 import { runProcess } from './process-runner.js';
 
-export { buildShellInvocation };
+export { buildShellInvocation, runCommand as runShellCommand };
 
 /** Max output size in bytes before truncation (256 KB). */
 const MAX_OUTPUT = 256 * 1024;

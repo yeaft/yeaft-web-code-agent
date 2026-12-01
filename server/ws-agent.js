@@ -26,6 +26,7 @@ import { clearCreationRequestsForAgent } from './handlers/client-creation.js';
 import { closeCreationMediaReads } from './creation-media-relay.js';
 import { closeSessionAttachmentReads, handleSessionAttachmentChunk } from './session-attachment-relay.js';
 import { handleAgentBrowser } from './handlers/agent-browser.js';
+import { handleAgentPeer, isValidPeerPublicKey, notifyPeersOfDisconnect } from './handlers/agent-peer.js';
 import { handleCosmicWebAiResponse, clearCosmicWebAiRequestsForAgent } from './cosmic-web/ai-bridge.js';
 import { markAgentHeartbeatSeen } from './heartbeat-policy.js';
 import { isNewerAgentVersion } from './agent-registry-version.js';
@@ -170,6 +171,9 @@ export function handleAgentConnection(ws, url, { maxPayload } = {}) {
           const agentPlatform = typeof msg.platform === 'string' && msg.platform
             ? msg.platform
             : urlPlatform;
+          const peerPublicKey = isValidPeerPublicKey(msg.peerPublicKey)
+            ? msg.peerPublicKey.trim()
+            : null;
           // Local no-auth mode still has one durable browser owner. This makes
           // the server-side Session catalog persistent without changing generic
           // development-server behavior, which remains ownerless.
@@ -204,6 +208,7 @@ export function handleAgentConnection(ws, url, { maxPayload } = {}) {
             registeredInstanceId,
             agentPlatform,
             maxPayload,
+            peerPublicKey,
           );
           pruneAgentConnectionGenerations();
         }
@@ -321,12 +326,13 @@ function handleAgentDisconnect(agentId, agentName, ws) {
   }
   // Remove agent entirely — eliminates zombie agents from broadcastAgentList
   agents.delete(agentId);
+  notifyPeersOfDisconnect(agentId, agent);
   pruneAgentConnectionGenerations();
   console.log(`Agent disconnected: ${agentName}`);
   broadcastAgentList();
 }
 
-function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, capabilities = [], capabilityMetadataProvided = false, ownerId = null, ownerUsername = null, agentVersion = null, instanceId = null, agentPlatform = null, maxPayload) {
+function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, capabilities = [], capabilityMetadataProvided = false, ownerId = null, ownerUsername = null, agentVersion = null, instanceId = null, agentPlatform = null, maxPayload, peerPublicKey = null) {
   // 如果是重连，保留 conversations；否则（server 重启）创建空 Map
   const existingAgent = agents.get(agentId);
   const conversations = existingAgent?.conversations || new Map();
@@ -378,6 +384,8 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
     ownerUsername,
     version: agentVersion,
     platform: agentPlatform,
+    peerPublicKey,
+    peerConnectionId: randomUUID(),
     encryptOutbound
   });
 
@@ -411,6 +419,9 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
     closeCreationMediaReads(agentId, existingAgent);
     clearCreationRequestsForAgent(agentId, existingAgent);
     clearBrowserRuntimeForAgent(agentId);
+    notifyPeersOfDisconnect(agentId, existingAgent, {
+      supersededConnectionId: existingAgent.peerConnectionId || null,
+    });
     existingAgent.ws.close(1008, 'Superseded by a newer Agent connection');
   }
 
@@ -484,7 +495,8 @@ async function handleAgentMessage(agentId, msg, ws, frameBytes) {
     'terminal_created', 'terminal_output', 'terminal_closed', 'terminal_error',
     'agent_capabilities_updated', 'browser_runtime_status_result', 'browser_runtime_install_progress', 'browser_runtime_error',
     'browser_session_created', 'browser_session_error', 'browser_session_snapshot', 'browser_session_list_result',
-    'browser_peer_prepared', 'browser_peer_offer', 'browser_peer_ice_candidate', 'browser_peer_state', 'browser_peer_error'
+    'browser_peer_prepared', 'browser_peer_offer', 'browser_peer_ice_candidate', 'browser_peer_state', 'browser_peer_error',
+    'peer_key_announce', 'peer_list_request', 'peer_envelope'
   ]);
   if (msg.conversationId && !CONV_EXEMPT_TYPES.has(msg.type)) {
     if (!agent.conversations.has(msg.conversationId)) {
@@ -494,6 +506,7 @@ async function handleAgentMessage(agentId, msg, ws, frameBytes) {
   }
 
   // Dispatch to handler sub-modules
+  if (await handleAgentPeer(agentId, agent, msg)) return;
   if (await handleAgentConversation(agentId, agent, msg)) return;
   if (await handleAgentBrowser(agentId, agent, msg)) return;
   if (await handleAgentOutput(agentId, agent, msg)) return;
