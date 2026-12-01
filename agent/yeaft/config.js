@@ -23,7 +23,7 @@ import { existsSync, readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { DEFAULT_YEAFT_DIR } from './init.js';
-import { geminiEffortCatalog, getModelEffortOptions, getThinkingCapability, modelSupportsEffort, resolveModel, parseModelRef, normalizeProviderModels, resolveContextWindow, resolveMaxOutputTokens, DEFAULT_CONTEXT_WINDOW } from './models.js';
+import { geminiEffortCatalog, getModelEffortOptions, getThinkingCapability, modelSupportsEffort, normalizeEffort, resolveModel, parseModelRef, normalizeProviderModels, resolveContextWindow, resolveMaxOutputTokens, DEFAULT_CONTEXT_WINDOW } from './models.js';
 import { inferProtocolFromModelId, normalizeProtocolName } from './llm/router.js';
 import { MAX_STREAM_IDLE_TIMEOUT_MS } from './llm/adapter.js';
 import { withGeminiDefault } from './llm/gemini-endpoint.js';
@@ -372,6 +372,11 @@ export function normaliseTelemetrySection(raw) {
   return out;
 }
 
+function resolveModelEffort(overrideValue, fallbackValue) {
+  const raw = overrideValue !== undefined ? overrideValue : fallbackValue;
+  return typeof raw === 'string' ? normalizeEffort(raw.trim(), true) : null;
+}
+
 /**
  * Build config from legacy config.md + .env + env vars.
  * @deprecated — used only when config.json doesn't exist.
@@ -383,6 +388,7 @@ function loadLegacyConfig(dir, overrides) {
 
   const config = {
     model: overrides.model || env.YEAFT_MODEL || fileConfig.model || 'claude-sonnet-4-20250514',
+    modelEffort: resolveModelEffort(overrides.modelEffort, fileConfig.modelEffort),
     fallbackModel: overrides.fallbackModel || env.YEAFT_FALLBACK_MODEL || fileConfig.fallbackModel || null,
     llmRetry: normalizeLlmRetry(fileConfig.llmRetry, overrides.llmRetry),
     language: overrides.language || env.YEAFT_LANGUAGE || fileConfig.language || DEFAULTS.language,
@@ -538,10 +544,13 @@ export function loadConfig(overrides = {}) {
     pluginConfigError = err?.message || String(err);
   }
 
+  const modelEffort = resolveModelEffort(overrides.modelEffort, jsonConfig.modelEffort);
+
   const config = {
     // Model
     model: overrides.model || model,
     primaryModel: overrides.primaryModel || primaryModel,
+    modelEffort,
     fastModel,
     fastModelId,
     subAgentSceneModels: normalizeSubAgentSceneModels(jsonConfig.subAgentSceneModels),

@@ -17,6 +17,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/agent/yeaft/conversation/persist.test.js",
   "test/agent/yeaft/conversation/session-history.test.js",
   "test/agent/yeaft/anthropic-protocol.test.js",
+  "test/agent/yeaft/cli-model-effort.test.js",
   "test/agent/yeaft/decision-runner.test.js",
   "test/agent/yeaft/engine.test.js",
   "test/agent/yeaft/context-rollover.test.js",
