@@ -120,6 +120,7 @@ export async function loadSession(options = {}) {
     skipMCP = false,
     skipSkills = false,
     extraTools = [],
+    excludeTools = [],
     configOverrides = {},
     serverMode = false,
     managedCliReady = null,
@@ -344,6 +345,11 @@ export async function loadSession(options = {}) {
   // ─── 8. Build tool registry ────────────────────────────
   const taskManager = new TaskManager({ yeaftDir });
   const toolRegistry = createFullRegistry();
+  if (Array.isArray(excludeTools) && excludeTools.length > 0) {
+    for (const toolName of excludeTools) {
+      if (typeof toolName === 'string' && toolName) toolRegistry.unregister(toolName);
+    }
+  }
 
   // Register any extra tools from caller
   for (const tool of extraTools) {
