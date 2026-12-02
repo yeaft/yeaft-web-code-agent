@@ -80,7 +80,12 @@ import { resolveThinking } from './router/thinking.js';
 import { findEffortModelEntry, normalizeRoutedEffort } from './sessions/session-config.js';
 import { approxTokens, computeBudget } from './memory/budget.js';
 import { COLLAB_TOOL_POLICY, isToolErrorOutput, toolValidationError, localizeVisibleText, normalizeToolOutput, truncateToolResultIfNeeded } from './tools/registry.js';
-import { CONDITIONAL_BUILTIN_TOOL_NAMES, resolveActiveToolNames } from './tools/activation.js';
+import {
+  BACKGROUND_TASK_TOOL_NAMES,
+  CONDITIONAL_BUILTIN_TOOL_NAMES,
+  SUB_AGENT_MANAGEMENT_TOOL_NAMES,
+  resolveActiveToolNames,
+} from './tools/activation.js';
 import { discoverToolCapabilities } from './tools/discover-tools.js';
 import { agentBelongsToScope, getAgentRegistry } from './tools/agent.js';
 import { formatSubAgentModelCatalogNotice } from './sub-agent/selection.js';
@@ -2646,7 +2651,50 @@ export class Engine {
         if (this.#toolRegistry?.has(name)) discoveredToolNames.add(name);
       }
     };
-    let activeToolNames = resolveCurrentActiveToolNames();
+    const initialActiveToolNames = resolveCurrentActiveToolNames();
+    // Freeze intent-based tool activation for the duration of this query turn
+    // and make runtime additions (background tasks, sub-agents, DiscoverTools)
+    // monotonic within the turn. Re-running sliding-window regexes or removing
+    // task tools once a background command completes mutates the tool schema
+    // list mid-turn and invalidates the provider KV prompt cache.
+    const stickyActiveToolNames = new Set(resume?.stickyActiveToolNames ?? initialActiveToolNames);
+    if (resume?.stickyActiveToolNames) {
+      for (const name of initialActiveToolNames) stickyActiveToolNames.add(name);
+    }
+    const syncTurnActiveToolNames = () => {
+      if (this.#toolRegistry) {
+        if (activeTaskSnapshots.length > 0) {
+          for (const name of BACKGROUND_TASK_TOOL_NAMES) {
+            if (registeredToolNameSet.has(name)) stickyActiveToolNames.add(name);
+          }
+        }
+        if (this.#hasScopedSubAgents({
+          sessionId: runtimeSessionId,
+          parentVpId: queryVpId,
+          parentThreadId: runtimeThreadId,
+        })) {
+          if (registeredToolNameSet.has('SpawnAgent')) stickyActiveToolNames.add('SpawnAgent');
+          for (const name of SUB_AGENT_MANAGEMENT_TOOL_NAMES) {
+            if (registeredToolNameSet.has(name)) stickyActiveToolNames.add(name);
+          }
+        }
+      }
+      for (const name of [...discoveredToolNames]) {
+        if (this.#toolRegistry?.has(name) && registeredToolNameSet.has(name)) {
+          stickyActiveToolNames.add(name);
+        } else {
+          discoveredToolNames.delete(name);
+        }
+      }
+      const next = new Set();
+      for (const name of stickyActiveToolNames) {
+        if (!registeredToolNameSet.has(name)) continue;
+        if (this.#toolRegistry && !this.#toolRegistry.has(name)) continue;
+        next.add(name);
+      }
+      return next;
+    };
+    let activeToolNames = syncTurnActiveToolNames();
     let { resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
       skillManager: this.#skillManager,
       prompt,
@@ -3166,16 +3214,13 @@ export class Engine {
 
       // Tool availability depends on live Session state. A Bash call can start a
       // background task (or a sub-agent can appear) during the prior loop, so
-      // recompute the schemas and matching guidance before every provider call.
+      // monotonically absorb newly required schemas before the next provider
+      // call without revoking schemas mid-turn (which would bust prompt cache).
       activeTaskSnapshots = this.#taskManager
         && typeof this.#taskManager.listActiveTasks === 'function'
         ? this.#taskManager.listActiveTasks(runtimeSessionId)
         : [];
-      activeToolNames = resolveCurrentActiveToolNames();
-      for (const name of [...discoveredToolNames]) {
-        if (this.#toolRegistry?.has(name)) activeToolNames?.add(name);
-        else discoveredToolNames.delete(name);
-      }
+      activeToolNames = syncTurnActiveToolNames();
       toolDefs = this.#getToolDefs(effectiveCollabToolPolicy, activeToolNames);
       // Only a child registry supplies this policy. Budget exhaustion closes
       // investigation, not the evidence-bearing conversation: reserve one
@@ -4825,7 +4870,7 @@ export class Engine {
             conversationMessages, turnStartIdx, relatedHistoryTurns, queryStartedAt,
             deletionGeneration: postCompactState.deletionGeneration, readOnlyToolReuseDisabled,
             queryProgress, queryNumber, queryToolCount, completedMutationKeys, queryDuplicateCounts, queryDuplicateSuppressions,
-            queryValidationFailures, duplicateReminderAwaitingResponse, discoveredToolNames, discoveryTraversals,
+            queryValidationFailures, duplicateReminderAwaitingResponse, discoveredToolNames, stickyActiveToolNames, discoveryTraversals,
             projectDocLoadedPathHints, projectDocScopes: [...projectDocContext.selectedScopes],
             signedAnthropicPrefix, rolloverSeed, rolloverSummary, rolloverCursor, rolloverCount,
             rolloverUserRequests, successfulRequestsSinceRollover, compactedToolCallIds,
