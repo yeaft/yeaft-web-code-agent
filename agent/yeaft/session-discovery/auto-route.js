@@ -456,12 +456,10 @@ export async function decideSessionAutoRoute({
   const configuredSharedWorkspace = typeof config?.defaultWorkspaceDir === 'string'
     ? config.defaultWorkspaceDir
     : '';
-  const normAgentWorkDir = normalizeWorkspaceFolderPath(agentWorkDir);
   const tagSharedWorkspace = candidate => {
     const normWd = normalizeWorkspaceFolderPath(candidate?.workDir);
     const isShared = Boolean(
       normWd
-      && normWd !== normAgentWorkDir
       && isDefaultSharedWorkspacePath(normWd, yeaftDir, { configuredPath: configuredSharedWorkspace }),
     );
     return isShared ? { ...candidate, isSharedWorkspace: true } : candidate;

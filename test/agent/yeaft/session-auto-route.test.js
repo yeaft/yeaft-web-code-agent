@@ -1427,6 +1427,7 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     });
     const candidates = selectCandidateWorkspaceFolders(yeaftDir, {
       query: 'workspace billing',
+      agentWorkDir: defaultShared,
       defaultWorkspaceDir: customSharedDir,
       allowedSessionIds: [sharedHist.id],
       limit: 10,

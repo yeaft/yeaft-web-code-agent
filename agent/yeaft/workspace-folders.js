@@ -501,8 +501,7 @@ export function selectCandidateWorkspaceFolders(yeaftDir, {
   const byPath = new Map();
   const normAgentWork = normalizePath(agentWorkDir);
   const isExcludedShared = norm => (
-    norm !== normAgentWork
-    && isDefaultSharedWorkspacePath(norm, yeaftDir, { configuredPath: defaultWorkspaceDir })
+    isDefaultSharedWorkspacePath(norm, yeaftDir, { configuredPath: defaultWorkspaceDir })
   );
 
   for (const folder of snapshot.folders || []) {
@@ -549,7 +548,7 @@ export function selectCandidateWorkspaceFolders(yeaftDir, {
     });
   } catch { /* best-effort session scan */ }
 
-  if (normAgentWork && safeStatDirectory(normAgentWork) && !byPath.has(normAgentWork)) {
+  if (normAgentWork && safeStatDirectory(normAgentWork) && !isExcludedShared(normAgentWork) && !byPath.has(normAgentWork)) {
     const info = inspectDirectory(normAgentWork) || { markers: [], label: '' };
     byPath.set(normAgentWork, {
       path: normAgentWork,
