@@ -5543,8 +5543,9 @@ export class Engine {
               availableReadOnlyTools: JS_REPL_READ_ONLY_TOOLS.filter(
                 name => toolAllowedForRequest({ name }) && isConcurrencySafeTool(this, name, {}),
               ),
-              invokeReadOnlyTool: async (name, rawInput = {}) => {
-                if (signal?.aborted || this.#currentQueryTurnId !== queryTurnId) {
+              invokeReadOnlyTool: async (name, rawInput = {}, opts = {}) => {
+                const nestedSignal = opts?.signal || signal;
+                if (signal?.aborted || nestedSignal?.aborted || this.#currentQueryTurnId !== queryTurnId) {
                   throw new Error('JsRepl read-only tool invocation aborted.');
                 }
                 const safeInput = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
@@ -5557,6 +5558,7 @@ export class Engine {
                 }
                 const readOnlySubCtx = {
                   ...toolCtx,
+                  signal: nestedSignal,
                   fileReadObservations,
                   publishResponse: null,
                   askUser: undefined,
