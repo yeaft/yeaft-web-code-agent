@@ -140,13 +140,14 @@ export function validatePlanNewSessionOutput(parsed, {
     : workDir;
 
   const boundedProjects = boundCandidateProjects(candidateProjects, MAX_PROMPT_PROJECTS);
+  const allNormalizedProjects = boundCandidateProjects(candidateProjects, Number.MAX_SAFE_INTEGER);
   const projectsById = new Map(boundedProjects.map(project => [project.id, project]));
   const rawProjectId = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
   const matchedProject = rawProjectId ? projectsById.get(rawProjectId) : null;
   const projectId = (matchedProject
     && isProjectAssignmentGrounded({
       project: matchedProject,
-      allProjects: boundedProjects,
+      allProjects: allNormalizedProjects,
       newQuery,
       workDir: effectiveWorkDir,
       hasExplicitWorkDir: hasExplicitWorkDir && Boolean(effectiveWorkDir),

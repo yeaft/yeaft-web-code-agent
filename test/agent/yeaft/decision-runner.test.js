@@ -872,6 +872,32 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     });
     expect(planDistinctExplicitDir.result).toMatchObject({ projectId: 'project-ns-pay' });
 
+    // Tied peer at position 21 (beyond the 20-item prompt cap) MUST still block ambiguous assignment
+    const twentyOneWithTie = [
+      { id: 'project-ns-pay', name: 'Northstar / Payments', workDirs: ['/workspace/northstar-payments'] },
+      ...Array.from({ length: 19 }, (_, idx) => ({ id: `project-filler-${idx}`, name: `Filler${idx}` })),
+      { id: 'project-eg-pay', name: 'Evergreen / Payments', workDirs: ['/workspace/evergreen-payments'] },
+    ];
+    const autoPos21Tie = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.95,"sceneId":"software","workDir":"/workspace/northstar-payments","projectId":"project-ns-pay","title":"Fix Payments build","reason":"matched northstar"}',
+          };
+        },
+      },
+      input: {
+        newQuery: 'Fix the Payments build',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: distinctCheckoutFolders,
+        candidateProjects: twentyOneWithTie,
+      },
+    });
+    expect(autoPos21Tie.result).toMatchObject({ decision: 'create', projectId: null });
+
     // Conflicting workDir (different repo) rejects Project assignment even when LLM suggests it
     const autoProjectConflictDir = await runDecision({
       scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,

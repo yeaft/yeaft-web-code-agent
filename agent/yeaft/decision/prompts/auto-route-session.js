@@ -258,6 +258,7 @@ export function validateAutoRouteSessionOutput(parsed, {
     .map(f => (typeof f === 'string' ? f : f?.path || '').trim())
     .filter(Boolean));
   const boundedProjects = boundCandidateProjects(candidateProjects, MAX_PROMPT_PROJECTS);
+  const allNormalizedProjects = boundCandidateProjects(candidateProjects, Number.MAX_SAFE_INTEGER);
   const projectsById = new Map(boundedProjects.map(project => [project.id, project]));
 
   // Guard against hostile/malformed JSON values like {"toString": null} that
@@ -299,7 +300,7 @@ export function validateAutoRouteSessionOutput(parsed, {
       && confidenceAllowsProject
       && isProjectAssignmentGrounded({
         project: matchedProject,
-        allProjects: boundedProjects,
+        allProjects: allNormalizedProjects,
         newQuery,
         workDir,
         hasExplicitWorkDir: hasExplicitWorkDir && Boolean(workDir),
