@@ -2243,14 +2243,37 @@
   border-bottom-color: rgba(var(--p-accent-rgb), 0.12);
 }
 
+.cosmos-workbench-host .canvas-toc-title {
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .canvas-toc-count {
+  background: rgba(var(--p-accent-rgb), 0.14);
+  color: var(--p-muted);
+}
+
 .cosmos-workbench-host .canvas-toc-item {
   border-radius: calc(var(--p-radius) * 0.5);
   color: var(--p-muted);
 }
 
+.cosmos-workbench-host .canvas-toc-level-1,
+.cosmos-workbench-host .canvas-toc-level-2 {
+  color: var(--p-ink);
+}
+
 .cosmos-workbench-host .canvas-toc-item:hover {
   background: rgba(var(--p-accent-rgb), 0.14);
   color: var(--p-ink);
+}
+
+.cosmos-workbench-host .canvas-toc-item.active {
+  background: rgba(var(--p-accent-rgb), 0.18);
+  color: var(--p-ink);
+}
+
+.cosmos-workbench-host .canvas-toc-item.active::before {
+  background: rgb(var(--p-accent-rgb));
 }
 
 .cosmos-workbench-host .ctx-menu {

@@ -153,7 +153,12 @@ describe('Cosmos Creations — i18n, styles & celestial HUD', () => {
     const workbench = readFileSync('web/styles/creation-workbench.css', 'utf8');
     expect(workbench).toMatch(/\.ctx-menu\.creation-wb-add-menu\s*\{[^}]*\bposition:\s*absolute\s*;/);
     expect(workbench).toMatch(/\.ctx-menu\.creation-wb-more-menu\s*\{[^}]*\bposition:\s*absolute\s*;/);
-    expect(readFileSync('web/styles/canvas.css', 'utf8')).toMatch(/\.canvas-review-body\s*\{[^}]*\boverflow-y:\s*auto\s*;/);
+    const canvasCss = readFileSync('web/styles/canvas.css', 'utf8');
+    expect(canvasCss).toMatch(/\.canvas-review-body\s*\{[^}]*\boverflow-y:\s*auto\s*;/);
+    // Floating TOC items must not flex-shrink inside the scrollable column container
+    expect(canvasCss).toMatch(/\.canvas-toc-list\s*\{[^}]*\boverflow-y:\s*auto\s*;/);
+    expect(canvasCss).toMatch(/\.canvas-toc-item\s*\{[^}]*\bflex:\s*0\s+0\s+auto\s*;/);
+    expect(canvasCss).toMatch(/\.canvas-toc-item-text\s*\{[^}]*-webkit-line-clamp:\s*2\s*;/);
   });
 
   it.each([1, 150])('M7/M8: reconstructs both sides of an inline diff with mixed separators (%i lines)', async count => {
@@ -3153,10 +3158,17 @@ describe('File Canvas and route-scoped composer references', () => {
       const wrapper2 = render(FileCanvasView, { translate: interpolateTranslation, props: { file, routeKey } });
       expect(wrapper2.get('.canvas-doc-content').element.style.fontSize).toBe('18px');
 
-      // Floating TOC opens and auto-closes after jumping to a heading
+      // Floating TOC opens, renders count & inner text spans, tracks active heading, and auto-closes after jump
       await wrapper.get(`button[title="${t('creation.canvas.toc')}"]`).trigger('click');
       expect(wrapper.find('.canvas-toc-rail').exists()).toBe(true);
-      await wrapper.findAll('.canvas-toc-item')[1].trigger('click');
+      expect(wrapper.get('.canvas-toc-count').text()).toBe('2');
+      const tocItems = wrapper.findAll('.canvas-toc-item');
+      expect(tocItems.every(item => item.find('.canvas-toc-item-text').exists())).toBe(true);
+      await tocItems[1].trigger('click');
+      expect(wrapper.find('.canvas-toc-rail').exists()).toBe(false);
+      await wrapper.get(`button[title="${t('creation.canvas.toc')}"]`).trigger('click');
+      expect(wrapper.findAll('.canvas-toc-item')[1].classes()).toContain('active');
+      await wrapper.get('.canvas-toc-close').trigger('click');
       expect(wrapper.find('.canvas-toc-rail').exists()).toBe(false);
     } finally {
       localStorage.removeItem('yeaft.canvas.docFontSize');
