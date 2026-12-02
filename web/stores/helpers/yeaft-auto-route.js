@@ -222,6 +222,7 @@ export function handleYeaftSessionRouted(store, msg, sessionIdentityKeyFn) {
     title: typeof msg.title === 'string' ? msg.title : null,
     sceneId: typeof msg.sceneId === 'string' ? msg.sceneId : null,
     workDir: typeof msg.workDir === 'string' ? msg.workDir : '',
+    projectId: typeof msg.projectId === 'string' && msg.projectId ? msg.projectId : null,
     confidence: Number.isFinite(msg.confidence) ? msg.confidence : null,
     reason: typeof msg.reason === 'string' ? msg.reason : '',
     decisionModel: typeof msg.decisionModel === 'string' ? msg.decisionModel : null,

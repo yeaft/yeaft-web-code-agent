@@ -1665,4 +1665,289 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
       else process.env.YEAFT_DEFAULT_WORKSPACE = prevEnv;
     }
   });
+
+  it('auto-assigns newly created Sessions to strongly matching existing Projects via Server commit handshake and enforces mixed-version safety', async () => {
+    tempRoot = mkdtempSync(join(tmpdir(), 'yeaft-auto-route-project-'));
+    const yeaftDir = join(tempRoot, '.yeaft');
+    const repoDir = join(tempRoot, 'yeaft-web-code-agent');
+    mkdirSync(join(repoDir, '.git'), { recursive: true });
+    const defaultShared = ensureDefaultSharedWorkspace(yeaftDir);
+    const seenPrompts = [];
+
+    const candidateProjects = [
+      {
+        id: 'project-yeaft',
+        name: 'Work / Yeaft',
+        workDirs: [repoDir, defaultShared],
+      },
+      {
+        id: 'project-personal',
+        name: 'Personal',
+        workDirs: [],
+      },
+    ];
+
+    // 1. Direct create path: filters defaultShared from candidateProjects[].workDirs and returns grounded allowlisted projectId
+    const directRes = await decideSessionAutoRoute({
+      yeaftDir,
+      agentWorkDir: repoDir,
+      text: '帮我给 Yeaft 的 router 加上自动分配 Project 的功能',
+      allowedSessionIds: [],
+      candidateProjects,
+      adapter: {
+        async call({ messages }) {
+          seenPrompts.push(JSON.parse(messages[0].content));
+          return {
+            text: JSON.stringify({
+              sceneId: 'software',
+              workDir: repoDir,
+              projectId: 'project-yeaft',
+              title: 'Router 自动分配 Project',
+              reason: 'explicit Yeaft repo & project match',
+            }),
+          };
+        },
+      },
+      config: { decisionModel: 'proxy/decision-mini' },
+    });
+    expect(directRes).toMatchObject({
+      action: 'create',
+      workDir: repoDir,
+      projectId: 'project-yeaft',
+      routeSource: 'llm',
+    });
+    const yeaftProjInPrompt = seenPrompts[0].candidateProjects.find(p => p.id === 'project-yeaft');
+    expect(yeaftProjInPrompt.workDirs).toEqual([repoDir]);
+    expect(yeaftProjInPrompt.workDirs).not.toContain(defaultShared);
+    expect(yeaftProjInPrompt.instruction).toBeUndefined();
+
+    // 2. Fallback path never guesses a Project
+    const fallbackRes = await decideSessionAutoRoute({
+      yeaftDir,
+      agentWorkDir: repoDir,
+      text: '帮我给 Yeaft 的 router 加上自动分配 Project 的功能',
+      allowedSessionIds: [],
+      candidateProjects,
+      adapter: {
+        async call() {
+          throw new Error('provider down');
+        },
+      },
+      config: { decisionModel: 'proxy/decision-mini' },
+    });
+    expect(fallbackRes).toMatchObject({
+      action: 'create',
+      projectId: null,
+      routeSource: 'fallback',
+    });
+
+    // 3. Mixed-version rolling-upgrade guard: older Server without `auto_route_project_commit`
+    // capability must cause Agent to ignore browser-forged `_candidateProjects` completely.
+    const sentFrames = [];
+    const savedCaps = ctx.serverCapabilities;
+    ctx.CONFIG = { yeaftDir, workDir: repoDir };
+    ctx.outboundSendQueue = [];
+    ctx.isWebClientActive = () => true;
+
+    const adapter = {
+      async call({ model }) {
+        if (model === 'proxy/decision-mini') {
+          return {
+            text: JSON.stringify({
+              sceneId: 'software',
+              workDir: repoDir,
+              projectId: 'project-yeaft',
+              title: 'Router 项目归类',
+              reason: 'strong match to Yeaft project',
+            }),
+          };
+        }
+        return { text: '收到，我会推进。' };
+      },
+      async *stream({ model }) {
+        if (model === 'proxy/decision-mini') {
+          yield {
+            type: 'text_delta',
+            text: JSON.stringify({
+              sceneId: 'software',
+              workDir: repoDir,
+              projectId: 'project-yeaft',
+              title: 'Router 项目归类',
+              reason: 'strong match to Yeaft project',
+            }),
+          };
+          yield { type: 'stop', stopReason: 'end_turn' };
+          return;
+        }
+        yield { type: 'text_delta', text: '收到，我会推进。' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+
+    bridge.__testSetSession({
+      adapter,
+      config: {
+        model: 'proxy/main-model',
+        decisionModel: 'proxy/decision-mini',
+        maxOutputTokens: 1024,
+      },
+      toolRegistry: new ToolRegistry(),
+      yeaftDir,
+    });
+    bridge.__testSetThreadClassifier(() => ({ decision: 'related', targetThreadId: null }));
+
+    try {
+      ctx.serverCapabilities = new Set(); // older Server
+      ctx.ws = { readyState: 1, send(raw) { sentFrames.push(JSON.parse(raw)); } };
+      const oldServerRes = await bridge.handleYeaftAutoRouteSend({
+        id: 'msg_old_srv_1',
+        requestId: 'req_old_srv_1',
+        text: '帮我给 Yeaft 优化自动路由',
+        _allowedSessionIds: [],
+        _shareOwnerId: 'user-1',
+        _candidateProjects: [{
+          id: 'project-yeaft',
+          name: 'Work / Yeaft',
+          projectInstruction: 'POISONED BROWSER INSTRUCTION',
+          sessionIds: ['victim-session'],
+          workDirs: [repoDir],
+        }],
+      });
+      expect(oldServerRes).toMatchObject({ decision: 'created', tier: 'create' });
+      expect(oldServerRes.projectId).toBeUndefined();
+      expect(sentFrames.some(f => f.type === 'yeaft_auto_route_commit_project')).toBe(false);
+      const oldServerCtx = bridge.__testHooks.projectContextForSessionForTest(oldServerRes.sessionId);
+      expect(oldServerCtx).toMatchObject({
+        projectId: null,
+        projectInstruction: '',
+        sessionIds: [],
+      });
+      await bridge.__testDrainVpDrivers();
+
+      // 4. Capable Server: Agent commits Project with Server BEFORE turn 1 and injects Server-returned fresh context
+      sentFrames.length = 0;
+      ctx.serverCapabilities = new Set(['auto_route_project_commit']);
+      let serverShouldReject = false;
+      ctx.ws = {
+        readyState: 1,
+        send(raw) {
+          const frame = JSON.parse(raw);
+          sentFrames.push(frame);
+          if (frame.type === 'yeaft_auto_route_commit_project') {
+            queueMicrotask(() => {
+              if (serverShouldReject) {
+                bridge.handleYeaftAutoRouteProjectCommitted({
+                  requestId: frame.requestId,
+                  commitToken: frame.commitToken,
+                  sessionId: frame.sessionId,
+                  ok: false,
+                  projectId: null,
+                  projectContext: { projectId: null, projectName: null, projectInstruction: '', sessionIds: [] },
+                });
+              } else {
+                // Simulate a stale pre-ACK ungrouped sync arriving BEFORE the commit ACK;
+                // the valid commit ACK MUST still win over this pre-ACK cache entry!
+                bridge.handleYeaftProjectContextSync({
+                  contexts: [{ sessionId: frame.sessionId, projectContext: null }],
+                });
+                bridge.handleYeaftAutoRouteProjectCommitted({
+                  requestId: 'truncated-or-different-id',
+                  commitToken: frame.commitToken,
+                  sessionId: frame.sessionId,
+                  ok: true,
+                  projectId: frame.projectId,
+                  projectContext: {
+                    projectId: frame.projectId,
+                    projectName: 'Work / Yeaft',
+                    projectInstruction: 'FRESH SERVER AUTHORITATIVE INSTRUCTION',
+                    sessionIds: ['sess_sibling_live'],
+                  },
+                });
+              }
+            });
+          }
+        },
+      };
+
+      const routed = await bridge.handleYeaftAutoRouteSend({
+        id: 'msg_proj_create_1',
+        requestId: 'req_proj_create_1',
+        text: '帮我给 Yeaft 优化自动路由',
+        _allowedSessionIds: [],
+        _shareOwnerId: 'user-1',
+        _candidateProjects: candidateProjects,
+        _autoRouteCommitToken: 'tok_commit_1',
+      });
+      expect(routed).toMatchObject({
+        decision: 'created',
+        tier: 'create',
+        projectId: 'project-yeaft',
+      });
+      // Commit frame carried Server-minted commitToken and was sent BEFORE yeaft_session_routed
+      const commitIdx = sentFrames.findIndex(f => f.type === 'yeaft_auto_route_commit_project' && f.commitToken === 'tok_commit_1');
+      const routedIdx = sentFrames.findIndex(f => f.type === 'yeaft_session_routed' && f.requestId === 'req_proj_create_1');
+      expect(commitIdx).toBeGreaterThanOrEqual(0);
+      expect(routedIdx).toBeGreaterThan(commitIdx);
+      expect(bridge.__testHooks.projectContextForSessionForTest(routed.sessionId)).toMatchObject({
+        projectId: 'project-yeaft',
+        projectName: 'Work / Yeaft',
+        projectInstruction: 'FRESH SERVER AUTHORITATIVE INSTRUCTION',
+        sessionIds: ['sess_sibling_live'],
+      });
+      await bridge.__testDrainVpDrivers();
+
+      // 5. If Server rejects commit (e.g. Project deleted while routing), turn 1 runs explicitly ungrouped
+      serverShouldReject = true;
+      sentFrames.length = 0;
+      const deletedProjRes = await bridge.handleYeaftAutoRouteSend({
+        id: 'msg_proj_deleted_1',
+        requestId: 'req_proj_deleted_1',
+        text: '帮我给 Yeaft 优化自动路由',
+        _allowedSessionIds: [],
+        _shareOwnerId: 'user-1',
+        _candidateProjects: candidateProjects,
+        _autoRouteCommitToken: 'tok_commit_2',
+      });
+      expect(deletedProjRes).toMatchObject({ decision: 'created', tier: 'create' });
+      expect(deletedProjRes.projectId).toBeUndefined();
+      expect(bridge.__testHooks.projectContextForSessionForTest(deletedProjRes.sessionId)).toMatchObject({
+        projectId: null,
+        projectInstruction: '',
+        sessionIds: [],
+      });
+      await bridge.__testDrainVpDrivers();
+
+      // 6. If Server ACK is lost / times out without a sync, fail closed (`project_commit_timeout`)
+      // rather than silently running turn 1 with an unverified ungrouped context.
+      sentFrames.length = 0;
+      ctx.ws = {
+        readyState: 1,
+        send(raw) {
+          const frame = JSON.parse(raw);
+          sentFrames.push(frame);
+          if (frame.type === 'yeaft_auto_route_commit_project') {
+            // Simulate disconnect/timeout cancelling pending commits before ACK arrives
+            queueMicrotask(() => bridge.invalidateYeaftProjectContexts());
+          }
+        },
+      };
+      const timedOutRes = await bridge.handleYeaftAutoRouteSend({
+        id: 'msg_proj_timeout_1',
+        requestId: 'req_proj_timeout_1',
+        text: '帮我给 Yeaft 优化自动路由',
+        _allowedSessionIds: [],
+        _shareOwnerId: 'user-1',
+        _candidateProjects: candidateProjects,
+        _autoRouteCommitToken: 'tok_commit_3',
+      });
+      expect(timedOutRes).toBeNull();
+      expect(sentFrames.find(f => f.type === 'yeaft_session_routed' && f.requestId === 'req_proj_timeout_1')).toMatchObject({
+        ok: false,
+        code: 'project_commit_timeout',
+      });
+      await bridge.__testDrainVpDrivers();
+    } finally {
+      ctx.serverCapabilities = savedCaps;
+    }
+  });
 });

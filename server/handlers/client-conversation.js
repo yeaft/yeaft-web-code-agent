@@ -130,6 +130,62 @@ async function sendVpSnapshotError(client, msg, error) {
   });
 }
 
+const AUTO_ROUTE_DISPATCH_TTL_MS = 120_000;
+const AUTO_ROUTE_DISPATCH_MAX_ENTRIES = 2000;
+const pendingAutoRouteDispatches = new Map();
+
+function autoRouteDispatchKey(agentId, commitToken) {
+  return `${agentId}\u001f${commitToken}`;
+}
+
+function pruneExpiredAutoRouteDispatches(now = Date.now()) {
+  for (const [key, entry] of pendingAutoRouteDispatches) {
+    if (!entry || now - entry.createdAt > AUTO_ROUTE_DISPATCH_TTL_MS) {
+      pendingAutoRouteDispatches.delete(key);
+    }
+  }
+  while (pendingAutoRouteDispatches.size > AUTO_ROUTE_DISPATCH_MAX_ENTRIES) {
+    const oldestKey = pendingAutoRouteDispatches.keys().next().value;
+    if (oldestKey === undefined) break;
+    pendingAutoRouteDispatches.delete(oldestKey);
+  }
+}
+
+function registerPendingAutoRouteDispatch({ agentId, commitToken, ownerId, allowedProjectIds }) {
+  if (!agentId || !commitToken || !ownerId) return null;
+  const now = Date.now();
+  pruneExpiredAutoRouteDispatches(now);
+  const key = autoRouteDispatchKey(agentId, commitToken);
+  pendingAutoRouteDispatches.set(key, {
+    agentId,
+    commitToken,
+    ownerId,
+    allowedProjectIds: new Set(allowedProjectIds || []),
+    createdAt: now,
+  });
+  return key;
+}
+
+/**
+ * Atomically consume a pending auto-route dispatch bound to `(agentId, commitToken)`.
+ * Uses a fixed-size Server-minted UUID token so browser-controlled fields cannot
+ * inflate retained memory. Single-use: any replay or unsolicited commit returns `null`.
+ */
+export function consumePendingAutoRouteProjectDispatch(agentId, commitToken) {
+  if (typeof agentId !== 'string' || !agentId || typeof commitToken !== 'string' || !commitToken) return null;
+  const key = autoRouteDispatchKey(agentId, commitToken);
+  const entry = pendingAutoRouteDispatches.get(key);
+  if (!entry) return null;
+  pendingAutoRouteDispatches.delete(key);
+  if (Date.now() - entry.createdAt > AUTO_ROUTE_DISPATCH_TTL_MS) return null;
+  return entry;
+}
+
+export function discardPendingAutoRouteProjectDispatch(agentId, commitToken) {
+  if (typeof agentId !== 'string' || !agentId || typeof commitToken !== 'string' || !commitToken) return;
+  pendingAutoRouteDispatches.delete(autoRouteDispatchKey(agentId, commitToken));
+}
+
 export async function syncProjectContextsToAgents(userId, targetAgentId = null) {
   try {
     const sessionsByAgent = groupOnlineYeaftSessions(yeaftSessionDb.getByUser(userId)
@@ -1795,7 +1851,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         const relayAgentId = msg.agentId || client.currentAgent;
         // Internal authority messages are generated from Server SQLite only.
         // Generic relay must not turn a browser assertion into trusted context.
-        if (relayType === 'yeaft_project_context_sync') {
+        if (relayType === 'yeaft_project_context_sync' || relayType === 'yeaft_auto_route_project_committed') {
           await sendToWebClient(client, {
             type: 'error', code: 'server_only_message', message: 'Project context synchronization is Server-only.',
             requestId: msg.requestId ?? null, agentId: relayAgentId || null,
@@ -1933,6 +1989,8 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           _agentSessionIds: _untrustedIds,
           _allowedSessionIds: _untrustedAllowedIds,
           _projectContextsBySession: _untrustedProjectContexts,
+          _candidateProjects: _untrustedCandidateProjects,
+          _autoRouteCommitToken: _untrustedCommitToken,
           _shareOwnerId: _untrustedShareOwner,
           _knowledgeSessionIds: _untrustedKnowledgeIds,
           _requestClientId: _untrustedRequestClientId,
@@ -1943,6 +2001,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         const wantsKnowledge = cosmosDelivery === true && client.authenticated && client.userId
           && (!relayAgent?.ownerId || relayAgent.ownerId === client.userId)
           && relayAgent?.capabilities?.includes('session_shared_knowledge');
+        let pendingAutoRouteRegistration = null;
         if (isAutoRouteSend) {
           rest._requestClientId = clientId;
           trackUserTurn(client.userId, Buffer.byteLength(JSON.stringify(msg)));
@@ -1965,8 +2024,34 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
               if (ctxObj) contextsBySession[sid] = ctxObj;
             }
             rest._projectContextsBySession = contextsBySession;
+            const sessionWorkDirsById = new Map();
+            for (const row of yeaftSessionDb.getByUser(client.userId)) {
+              if (row.agentId !== relayAgentId || row.isArchived) continue;
+              const wd = typeof row.workDir === 'string' ? row.workDir.trim() : '';
+              if (wd) {
+                sessionWorkDirsById.set(row.id, {
+                  workDir: wd,
+                  updatedAt: Number(row.updatedAt) || 0,
+                });
+              }
+            }
+            const candidateProjects = yeaftProjectDb.listAutoRouteCandidates(
+              client.userId,
+              relayAgentId,
+              { sessionWorkDirsById },
+            );
+            rest._candidateProjects = candidateProjects;
+            if (candidateProjects.length > 0) {
+              pendingAutoRouteRegistration = {
+                agentId: relayAgentId,
+                commitToken: randomUUID(),
+                ownerId: client.userId,
+                allowedProjectIds: candidateProjects.map(p => p.id),
+              };
+            }
           } else {
             rest._allowedSessionIds = [];
+            rest._candidateProjects = [];
           }
         }
         if (relayType === 'yeaft_ask_user_answer') {
@@ -2076,11 +2161,18 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           });
         }
         if (isSessionSend) {
+          if (pendingAutoRouteRegistration) {
+            rest._autoRouteCommitToken = pendingAutoRouteRegistration.commitToken;
+            registerPendingAutoRouteDispatch(pendingAutoRouteRegistration);
+          }
           let dispatched = false;
           try {
             dispatched = await forwardToAgent(relayAgentId, rest);
           } catch { /* Preserve uploads and report a correlated failure below. */ }
           if (!dispatched) {
+            if (pendingAutoRouteRegistration) {
+              discardPendingAutoRouteProjectDispatch(relayAgentId, pendingAutoRouteRegistration.commitToken);
+            }
             await sendYeaftSessionSendError(client, msg, relayAgentId);
           } else {
             for (const fileId of sessionFileIds) pendingFiles.delete(fileId);

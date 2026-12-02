@@ -114,3 +114,166 @@ export function clampConfidence(value, fallback = 0) {
   if (!Number.isFinite(num)) return fallback;
   return Math.min(1, Math.max(0, num));
 }
+
+const GENERIC_PROJECT_TOKENS = new Set([
+  'work', 'project', 'projects', 'default', 'general', 'personal', 'misc', 'other',
+  'test', 'tests', 'app', 'apps', 'code', 'dev', 'src', 'repo', 'repos', 'main',
+  'workspace', 'workspaces', 'home', 'docs', 'notes', 'temp', 'tmp',
+  '工作', '项目', '默认', '其他', '个人', '通用', '测试', '笔记',
+]);
+
+function normalizePathForCompare(dir) {
+  if (typeof dir !== 'string') return '';
+  const trimmed = dir.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return trimmed || '';
+}
+
+function isSameOrSubdir(chosenDir, projectDir) {
+  const chosen = normalizePathForCompare(chosenDir);
+  const proj = normalizePathForCompare(projectDir);
+  if (!chosen || !proj) return false;
+  if (chosen === proj) return true;
+  return chosen.startsWith(`${proj}/`);
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function queryMatchesToken(queryLower, rawToken) {
+  const token = String(rawToken || '').trim().toLowerCase();
+  if (!token || GENERIC_PROJECT_TOKENS.has(token)) return false;
+  if (/[^\x00-\x7F]/.test(token)) {
+    return token.length >= 2 && queryLower.includes(token);
+  }
+  if (token.length < 3) return false;
+  const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(token)}(?:$|[^a-z0-9])`, 'i');
+  return re.test(queryLower);
+}
+
+/**
+ * Normalize and bound candidate Projects into the exact minimal set shared by
+ * both prompt serialization and output validation (no instructions or sibling IDs).
+ */
+export function boundCandidateProjects(candidateProjects, maxItems = 20, { maxNameChars = 120 } = {}) {
+  if (!Array.isArray(candidateProjects) || candidateProjects.length === 0) return [];
+  const limit = Math.max(1, Number(maxItems) || 20);
+  const nameLimit = Math.max(120, Number(maxNameChars) || 120);
+  const seen = new Set();
+  const out = [];
+  for (const project of candidateProjects) {
+    if (out.length >= limit) break;
+    if (!project || typeof project !== 'object') continue;
+    const id = boundedText(project.id || project.projectId || '', 120);
+    const name = boundedText(project.name || project.projectName || '', nameLimit);
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    const workDirs = Array.isArray(project.workDirs)
+      ? project.workDirs
+        .map(dir => boundedText(typeof dir === 'string' ? dir : '', 260))
+        .filter(Boolean)
+        .slice(0, 3)
+      : [];
+    out.push({
+      id,
+      name,
+      ...(workDirs.length ? { workDirs } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Compute grounding specificity for one candidate Project:
+ *   0 = not grounded or has a workspace conflict
+ *   1 = grounded by non-leaf ancestor segment, repo basename, or caller explicit workDir
+ *   2 = grounded by explicit mention of the Project's own leaf name (most specific)
+ *
+ * Projects without `workDirs` (e.g. non-repo / writing / planning Projects)
+ * never trigger a workspace conflict.
+ */
+function projectGroundingSpecificity({
+  project,
+  newQuery = '',
+  workDir = '',
+  hasExplicitWorkDir = false,
+} = {}) {
+  if (!project || typeof project !== 'object') return 0;
+  const projectDirs = Array.isArray(project.workDirs)
+    ? project.workDirs.map(normalizePathForCompare).filter(Boolean)
+    : [];
+  const chosenDir = normalizePathForCompare(workDir);
+
+  let explicitDirGrounded = false;
+  if (projectDirs.length > 0 && chosenDir) {
+    const matchesProjectDir = projectDirs.some(dir => isSameOrSubdir(chosenDir, dir));
+    // Hard conflict guard: explicit different repo or ambiguous parent folder is rejected.
+    if (!matchesProjectDir) return 0;
+    if (hasExplicitWorkDir) explicitDirGrounded = true;
+  }
+
+  const queryLower = String(newQuery || '').trim().toLowerCase();
+  const segments = String(project.name || '')
+    .split('/')
+    .map(s => s.trim())
+    .filter(Boolean);
+  const leafSegment = segments.length > 0 ? segments[segments.length - 1] : '';
+  const ancestorSegments = segments.slice(0, -1);
+
+  if (queryLower && leafSegment && queryMatchesToken(queryLower, leafSegment)) {
+    return 2;
+  }
+  if (explicitDirGrounded) return 1;
+  if (!queryLower) return 0;
+
+  for (const segment of ancestorSegments) {
+    if (queryMatchesToken(queryLower, segment)) return 1;
+  }
+  for (const dir of projectDirs) {
+    const base = dir.split('/').filter(Boolean).pop() || '';
+    if (queryMatchesToken(queryLower, base)) return 1;
+  }
+  return 0;
+}
+
+/**
+ * Independent grounding, workspace-conflict, and ambiguity/tie guard for
+ * auto-route Project assignment.
+ *
+ * Returns `true` ONLY when `project` is grounded AND strictly distinguishes
+ * itself from every other viable candidate in `allProjects` (ties such as
+ * sibling subfolders sharing a parent name or monorepo `workDir` degrade to
+ * ungrouped rather than guessing).
+ */
+export function isProjectAssignmentGrounded({
+  project,
+  allProjects = [],
+  newQuery = '',
+  workDir = '',
+  hasExplicitWorkDir = false,
+} = {}) {
+  const targetScore = projectGroundingSpecificity({
+    project,
+    newQuery,
+    workDir,
+    hasExplicitWorkDir,
+  });
+  if (targetScore <= 0) return false;
+
+  const peers = Array.isArray(allProjects) ? allProjects : [];
+  // Keep workspace-conflict enforcement on the model-selected Project above,
+  // but only allow a CALLER-supplied explicit workDir to eliminate peers.
+  // A model-proposed workDir must never eliminate an equally grounded peer.
+  const peerWorkDir = hasExplicitWorkDir ? workDir : '';
+  for (const other of peers) {
+    if (!other || other.id === project.id) continue;
+    const otherScore = projectGroundingSpecificity({
+      project: other,
+      newQuery,
+      workDir: peerWorkDir,
+      hasExplicitWorkDir,
+    });
+    if (otherScore >= targetScore) return false;
+  }
+  return true;
+}
