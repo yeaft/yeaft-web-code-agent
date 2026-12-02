@@ -9,7 +9,7 @@
  */
 
 import { defineTool } from './types.js';
-import { existsSync } from 'fs';
+import { existsSync, statSync } from 'fs';
 import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { buildShellInvocation, getRuntimePlatformInfo } from '../runtime-platform.js';
@@ -35,12 +35,87 @@ const LINUX_NAMESPACE_HELPER = resolve(
   'linux-process-namespace.js',
 );
 const RUN_PROCESS_OVERRIDE = Symbol('runProcessOverride');
+const linuxNamespaceSupportCache = new Map();
+const UNSHARE_PROBE_TIMEOUT_MS = 3000;
+const UNCONTAINED_LINUX_CLEANUP_WARNING =
+  'Foreground Bash ran without Linux systemd or PID-namespace containment; detached descendants may still be running.';
+
+function getExecutableCacheKey(filePath) {
+  try {
+    const stat = statSync(filePath);
+    return `${filePath}:${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Asynchronously probe whether unprivileged user+PID namespaces via
+ * linux-process-namespace.js work in the current environment (e.g. Docker
+ * default seccomp and restricted AppArmor profiles block unshare(2) even when
+ * /usr/bin/unshare exists).
+ *
+ * Honors `signal` cancellation without poisoning the cache and bounds hangs
+ * via detached process-group teardown.
+ *
+ * @param {{ env?: NodeJS.ProcessEnv, unsharePath?: string, signal?: AbortSignal, timeoutMs?: number }} [options]
+ * @returns {Promise<boolean>}
+ */
+export async function canUseLinuxProcessNamespace({
+  env = process.env,
+  unsharePath = env.YEAFT_UNSHARE_PATH || '/usr/bin/unshare',
+  signal,
+  timeoutMs = UNSHARE_PROBE_TIMEOUT_MS,
+} = {}) {
+  if (signal?.aborted) {
+    const err = new Error(
+      signal.reason instanceof Error ? signal.reason.message : 'The operation was aborted',
+    );
+    err.name = 'AbortError';
+    throw err;
+  }
+  if (env.YEAFT_DISABLE_UNSHARE === '1') return false;
+  if (!unsharePath) return false;
+  const cacheKey = getExecutableCacheKey(unsharePath);
+  if (!cacheKey) return false;
+  if (linuxNamespaceSupportCache.has(cacheKey)) {
+    return linuxNamespaceSupportCache.get(cacheKey);
+  }
+  let supported = false;
+  let timedOut = false;
+  try {
+    const probeTimeout = Math.max(200, Math.min(timeoutMs || UNSHARE_PROBE_TIMEOUT_MS, UNSHARE_PROBE_TIMEOUT_MS));
+    const result = await runProcess(
+      process.execPath,
+      [LINUX_NAMESPACE_HELPER, '--', 'sh', '-c', 'true'],
+      {
+        env: { ...env, YEAFT_UNSHARE_PATH: unsharePath },
+        signal,
+        timeoutMs: probeTimeout,
+        maxBytes: 1024,
+        requireExitConfirmation: false,
+        platform: 'linux',
+      },
+    );
+    timedOut = result.timedOut === true;
+    supported = !timedOut && result.code === 0;
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) throw err;
+    supported = false;
+  }
+  // Avoid caching transient probe timeouts indefinitely; definite success or
+  // fast kernel/permission denial (e.g. EPERM) is cached per binary identity.
+  if (!timedOut) {
+    linuxNamespaceSupportCache.set(cacheKey, supported);
+  }
+  return supported;
+}
 
 /**
  * Run a command in a child process.
- * @returns {Promise<{ stdout: string, stderr: string, exitCode: number, timedOut: boolean, terminationError: string | null }>}
+ * @returns {Promise<{ stdout: string, stderr: string, exitCode: number, timedOut: boolean, truncated?: boolean, terminationError: string | null }>}
  */
-function runCommand(command, { cwd, timeout, signal, runtimePlatform, runProcessImpl = runProcess }) {
+async function runCommand(command, { cwd, timeout, signal, runtimePlatform, runProcessImpl = runProcess }) {
   const platform = runtimePlatform || getRuntimePlatformInfo();
   const env = { ...process.env, TERM: 'dumb', FORCE_COLOR: '0' };
   const baseInvocation = buildShellInvocation(command, { runtimePlatform: platform });
@@ -57,39 +132,68 @@ function runCommand(command, { cwd, timeout, signal, runtimePlatform, runProcess
       unitId: `foreground-${Date.now()}-${process.pid}`,
     });
   }
+  let linuxProcessTreeContained = !platform.isLinux || Boolean(invocation.systemdControl);
   if (platform.isLinux && !invocation.systemdControl) {
     const unsharePath = env.YEAFT_UNSHARE_PATH || '/usr/bin/unshare';
-    if (!existsSync(unsharePath)) {
-      throw new Error(
-        'Foreground Bash requires systemd-run or unshare on Linux so timeout can guarantee complete process-tree cleanup. Use background=true or install util-linux.',
-      );
+    if (await canUseLinuxProcessNamespace({ env, unsharePath, signal, timeoutMs: timeout })) {
+      invocation = {
+        command: process.execPath,
+        args: [LINUX_NAMESPACE_HELPER, '--', baseInvocation.command, ...(baseInvocation.args || [])],
+        family: baseInvocation.family,
+        systemdControl: null,
+      };
+      linuxProcessTreeContained = true;
     }
-    invocation = {
-      command: process.execPath,
-      args: [LINUX_NAMESPACE_HELPER, '--', baseInvocation.command, ...(baseInvocation.args || [])],
-      family: baseInvocation.family,
-      systemdControl: null,
-    };
   }
-  return runProcessImpl(invocation.command, invocation.args, {
-    cwd,
-    env,
-    signal,
-    timeoutMs: timeout,
-    maxBytes: MAX_OUTPUT,
-    outputLimitAction: 'head-tail',
-    requireExitConfirmation: true,
-    systemdScope: invocation.systemdControl,
-    onSettled: invocation.cleanup || null,
-    platform: platform.platform,
-  }).then(result => ({
+  let result;
+  if (signal?.aborted) {
+    try { invocation.cleanup?.(); } catch {}
+    const err = new Error(
+      signal.reason instanceof Error ? signal.reason.message : 'The operation was aborted',
+      signal.reason !== undefined ? { cause: signal.reason } : undefined,
+    );
+    err.name = 'AbortError';
+    throw err;
+  }
+  try {
+    result = await runProcessImpl(invocation.command, invocation.args, {
+      cwd,
+      env,
+      signal,
+      timeoutMs: timeout,
+      maxBytes: MAX_OUTPUT,
+      outputLimitAction: 'head-tail',
+      requireExitConfirmation: true,
+      systemdScope: invocation.systemdControl,
+      onSettled: invocation.cleanup || null,
+      platform: platform.platform,
+    });
+  } catch (err) {
+    if (!linuxProcessTreeContained && (err?.name === 'AbortError' || signal?.aborted)) {
+      const baseMsg = typeof err?.message === 'string' && err.message
+        ? err.message
+        : 'The operation was aborted';
+      const wrappedMsg = baseMsg.includes(UNCONTAINED_LINUX_CLEANUP_WARNING)
+        ? baseMsg
+        : `${baseMsg} (${UNCONTAINED_LINUX_CLEANUP_WARNING})`;
+      const abortErr = new Error(wrappedMsg, { cause: err });
+      abortErr.name = 'AbortError';
+      abortErr.terminationConfirmed = false;
+      abortErr.terminationError = UNCONTAINED_LINUX_CLEANUP_WARNING;
+      throw abortErr;
+    }
+    throw err;
+  }
+  const terminationError = result.terminationError
+    || (result.timedOut && !linuxProcessTreeContained ? UNCONTAINED_LINUX_CLEANUP_WARNING : null);
+  return {
     stdout: result.stdout,
     stderr: result.stderr,
     exitCode: result.code,
     timedOut: result.timedOut,
     truncated: result.truncated,
-    terminationError: result.terminationError || null,
-  }));
+    terminationError,
+  };
 }
 
 const bashTool = defineTool({
@@ -291,9 +395,19 @@ Guidelines:
       } catch { /* ordinary command output */ }
       return successfulOutput;
     } catch (err) {
-      err.message = `${err.message} (working directory: ${cwd})`;
-      if (err?.name === 'ProcessTerminationError') err.fatalToolTimeout = true;
-      throw err;
+      const msg = `${err?.message || String(err)} (working directory: ${cwd})`;
+      let outErr = err;
+      try {
+        err.message = msg;
+      } catch {
+        // DOMException (e.g. from bare AbortController.abort()) has a read-only message getter.
+        outErr = new Error(msg, { cause: err });
+        if (err?.name) outErr.name = err.name;
+        if (err?.terminationConfirmed !== undefined) outErr.terminationConfirmed = err.terminationConfirmed;
+        if (err?.terminationError !== undefined) outErr.terminationError = err.terminationError;
+      }
+      if (outErr?.name === 'ProcessTerminationError') outErr.fatalToolTimeout = true;
+      throw outErr;
     }
   },
 });
