@@ -74,7 +74,6 @@ const REPL_INTENT_RE = /(?:\bjs ?repl\b|\bjavascript (?:calculation|experiment|e
 const NOTEBOOK_INTENT_RE = /(?:\.ipynb\b|\bjupyter\b|\bnotebook (?:cell|file)\b|Jupyter|笔记本单元格)/iu;
 const IMAGE_GENERATION_INTENT_RE = /(?:\b(?:generate|make|design|draw) (?:me |us )?(?:an? |the )?(?:image|picture|logo|icon|illustration|graphic)\b|\bcreate (?:me |us )?(?:an? |the )?(?:illustration|image|picture|logo|icon|graphic)\b|生成(?:一张)?(?:图片|图像|标志|图标|插图)|创建(?:一张)?(?:插图|图片|图像|标志|图标)|画(?:一张)?(?:图|图片|图标))/iu;
 const PEER_AGENT_INTENT_RE = /(?:\bpeer[ -]?agent\b|\bremote[ -]?agent\b|\bother[ -]?agent\b|\banother[ -]?agent\b|\bpeer[ -]?session\b|\bremote[ -]?(?:exec|shell|command|machine|host)\b|\bssh\b|另一个 ?agent|其他 ?agent|远程 ?agent|对端 ?agent|跨 ?agent|两个 ?agent|远程(?:执行|命令|终端|机器|主机|shell)|同步(?:配置|数据)到另一个|从另一个 ?agent)/iu;
-const MCP_INTENT_RE = /(?:\bmcp\b|model context protocol|模型上下文协议)/iu;
 
 function messageText(message) {
   const content = message?.content;
@@ -86,14 +85,30 @@ function messageText(message) {
     .join('\n');
 }
 
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasBoundedToken(text, token) {
+  if (!token) return false;
+  const escaped = escapeRegex(token.toLowerCase());
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}_-])${escaped}(?=$|[^\\p{L}\\p{N}_-])`, 'u').test(text);
+}
+
 /**
  * Build a bounded intent window from the current request and recent context.
  * A short "continue" / "yes" turn can therefore retain a conditional tool
  * selected by the immediately preceding discussion without making every old
  * topic permanently activate tools.
+ *
+ * Raw tool outputs (`role: 'tool'`) are excluded: file contents, diffs, and
+ * shell logs frequently mention words like "MCP" or "patch" without reflecting
+ * user intent.
  */
 export function buildToolIntentText(prompt, messages = []) {
-  const recent = Array.isArray(messages) ? messages.slice(-6) : [];
+  const recent = Array.isArray(messages)
+    ? messages.filter(message => message?.role !== 'tool').slice(-6)
+    : [];
   const pieces = [...recent.map(messageText), typeof prompt === 'string' ? prompt : '']
     .filter(Boolean);
   return pieces.join('\n').slice(-12_000);
@@ -101,17 +116,20 @@ export function buildToolIntentText(prompt, messages = []) {
 
 function matchedMcpTools(intentText, toolNames) {
   const mcpTools = toolNames.filter(name => name.startsWith('mcp__'));
+  if (mcpTools.length === 0 || !intentText) return [];
   const normalized = intentText.toLowerCase();
-  const explicitMatches = mcpTools.filter(name => {
-    if (normalized.includes(name.toLowerCase())) return true;
-    const [, server = '', tool = ''] = name.split('__');
-    if (tool && normalized.includes(tool.toLowerCase())) return true;
-    return server && tool
-      && normalized.includes(server.toLowerCase())
-      && normalized.includes(tool.toLowerCase());
+  // Activate MCP tools only on an explicit canonical tool reference or a
+  // bounded server+tool mention. Broad "MCP" wording must never dump every
+  // registered MCP schema into the request — the model can use DiscoverTools
+  // to page and activate specific MCP tools on demand.
+  return mcpTools.filter(name => {
+    if (hasBoundedToken(normalized, name)) return true;
+    const [, server = '', ...rest] = name.split('__');
+    const tool = rest.join('__');
+    return Boolean(server && tool
+      && hasBoundedToken(normalized, server)
+      && hasBoundedToken(normalized, tool));
   });
-  if (explicitMatches.length > 0) return explicitMatches;
-  return MCP_INTENT_RE.test(intentText) ? mcpTools : [];
 }
 
 /**

@@ -24,7 +24,7 @@ import { promises as fsp } from 'fs';
 import { join, resolve as resolvePath } from 'path';
 import { buildSystemPrompt, buildWorkerPrompt } from './prompts.js';
 import { getRuntimePlatformInfo } from './runtime-platform.js';
-import { LLMAbortError, LLMAuthError, LLMContextError, LLMHeadersTimeoutError, LLMPolicyError, LLMRateLimitError, LLMRequestTooLargeError, LLMServerError, LLMStreamIdleTimeoutError, LLMToolInputError, isContentFilterStopDetails } from './llm/adapter.js';
+import { LLMAbortError, LLMAuthError, LLMContextError, LLMHeadersTimeoutError, LLMInvalidRequestError, LLMPolicyError, LLMRateLimitError, LLMRequestTooLargeError, LLMServerError, LLMStreamIdleTimeoutError, LLMToolInputError, isContentFilterStopDetails } from './llm/adapter.js';
 import { runMemoryPreflow, buildRelevantScopes, memoryScopeLabel } from './sessions/pre-flow.js';
 import {
   readProjectDoc,
@@ -212,6 +212,7 @@ class LLMFailedResponseError extends LLMServerError {
 function isReplayableProviderFailure(err) {
   if (!err || typeof err !== 'object' || err.replayUnsafe === true) return false;
   if (err instanceof LLMContextError || err instanceof LLMRequestTooLargeError || err instanceof LLMImageLimitError
+    || err instanceof LLMInvalidRequestError
     || err instanceof ProviderStateError || (err instanceof LLMAuthError && err.temporary === true)) return false;
   return err instanceof LLMRateLimitError || err instanceof LLMServerError || err.providerFailure === true;
 }
@@ -4649,8 +4650,9 @@ export class Engine {
         }
 
         const earlyFallbackModel = requestConfig.fallbackModel;
+        const fallbackEligible = retryEligible || err instanceof LLMInvalidRequestError;
         if (earlyFallbackModel && earlyFallbackModel !== currentModel
-          && retryEligible && canReplayProviderRequest) {
+          && fallbackEligible && canReplayProviderRequest) {
           endAttemptTrace('fallback_retry');
           prepareRetryContinuation();
           yield { type: 'fallback', from: currentModel, to: earlyFallbackModel, reason: err.message };
@@ -4689,6 +4691,7 @@ export class Engine {
           && err.code !== 'refusal' && !err.stop?.stopDetails
           && (retryEligible || err instanceof LLMAuthError || err instanceof LLMContextError
             || err instanceof LLMRequestTooLargeError || err instanceof LLMImageLimitError
+            || err instanceof LLMInvalidRequestError
             || err instanceof ProviderStateError || err instanceof ProviderContextBudgetError
             || err.code === 'CONTEXT_COMPACTION_FAILED');
         const persistedErrorPartial = persistIncompleteAssistantOnce('error');

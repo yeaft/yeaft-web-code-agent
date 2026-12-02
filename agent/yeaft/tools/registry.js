@@ -371,12 +371,21 @@ export function normalizePluginToolPolicy(plugins) {
 /**
  * Check a canonical ToolDef against the Agent-level plugin selection. MCP
  * tools are controlled by server name; built-ins use their canonical name.
+ *
+ * When a plugin policy restricts built-in `tools` while the registry still has
+ * at least one MCP tool allowed by the effective `mcpServers` policy (including
+ * when `mcpServers` is omitted/inherited and `tools: []`), `DiscoverTools`
+ * remains accessible as a read-only schema-activation mechanism so allowed MCP
+ * tools stay reachable without dumping every MCP schema into unrelated turns.
  */
-export function isToolHiddenByPluginPolicy(tool, plugins) {
+export function isToolHiddenByPluginPolicy(tool, plugins, { hasAllowedMcpTools = false } = {}) {
   if (!tool) return true;
   const policy = normalizePluginToolPolicy(plugins);
   if (tool.mcpServer) {
     return policy.mcpServers !== null && !policy.mcpServers.has(tool.mcpServer);
+  }
+  if (tool.name === 'DiscoverTools' && policy.tools !== null && !policy.tools.has(tool.name) && hasAllowedMcpTools) {
+    return false;
   }
   return policy.tools !== null && !policy.tools.has(tool.name);
 }
@@ -477,16 +486,23 @@ export class ToolRegistry {
    * @param {{ collabToolPolicy?: string, plugins?: object, activeToolNames?: Set<string>|string[] }} [opts]
    * @returns {{ name: string, description: string, parameters: object }[]}
    */
+  #hasAllowedMcpTools(plugins, collabToolPolicy) {
+    return this.getAllTools().some(t => Boolean(t.mcpServer)
+      && !isToolHiddenByCollabPolicy(t.name, collabToolPolicy)
+      && !isToolHiddenByPluginPolicy(t, plugins));
+  }
+
   getToolDefs(language = 'en', opts = {}) {
     const lang = normalizeLanguage(language);
     const collabToolPolicy = normalizeCollabToolPolicy(opts?.collabToolPolicy);
     const activeToolNames = opts?.activeToolNames instanceof Set
       ? opts.activeToolNames
       : (Array.isArray(opts?.activeToolNames) ? new Set(opts.activeToolNames) : null);
+    const hasAllowedMcpTools = this.#hasAllowedMcpTools(opts?.plugins, collabToolPolicy);
     return this.getAllTools()
       .filter(t => !activeToolNames || activeToolNames.has(t.name))
       .filter(t => !isToolHiddenByCollabPolicy(t.name, collabToolPolicy))
-      .filter(t => !isToolHiddenByPluginPolicy(t, opts?.plugins))
+      .filter(t => !isToolHiddenByPluginPolicy(t, opts?.plugins, { hasAllowedMcpTools }))
       .map(t => {
         return {
           name: t.name,
@@ -515,8 +531,11 @@ export class ToolRegistry {
       ? opts.activeToolNames
       : (Array.isArray(opts?.activeToolNames) ? new Set(opts.activeToolNames) : null);
     if (activeToolNames && !activeToolNames.has(tool.name)) return false;
-    return !isToolHiddenByCollabPolicy(tool.name, opts?.collabToolPolicy)
-      && !isToolHiddenByPluginPolicy(tool, opts?.plugins);
+    const collabToolPolicy = normalizeCollabToolPolicy(opts?.collabToolPolicy);
+    const hasAllowedMcpTools = tool.name === 'DiscoverTools'
+      && this.#hasAllowedMcpTools(opts?.plugins, collabToolPolicy);
+    return !isToolHiddenByCollabPolicy(tool.name, collabToolPolicy)
+      && !isToolHiddenByPluginPolicy(tool, opts?.plugins, { hasAllowedMcpTools });
   }
 
   /**
@@ -530,10 +549,11 @@ export class ToolRegistry {
     const activeToolNames = opts?.activeToolNames instanceof Set
       ? opts.activeToolNames
       : (Array.isArray(opts?.activeToolNames) ? new Set(opts.activeToolNames) : null);
+    const hasAllowedMcpTools = this.#hasAllowedMcpTools(opts?.plugins, collabToolPolicy);
     return this.getAllTools()
       .filter(t => !activeToolNames || activeToolNames.has(t.name))
       .filter(t => !isToolHiddenByCollabPolicy(t.name, collabToolPolicy))
-      .filter(t => !isToolHiddenByPluginPolicy(t, opts?.plugins))
+      .filter(t => !isToolHiddenByPluginPolicy(t, opts?.plugins, { hasAllowedMcpTools }))
       .map(t => t.name);
   }
 

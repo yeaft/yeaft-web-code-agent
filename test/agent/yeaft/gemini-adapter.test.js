@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GeminiAdapter } from '../../../agent/yeaft/llm/gemini.js';
-import { createLLMAdapter, LLMToolInputError } from '../../../agent/yeaft/llm/adapter.js';
+import { createLLMAdapter, LLMAuthError, LLMContextError, LLMInvalidRequestError, LLMToolInputError } from '../../../agent/yeaft/llm/adapter.js';
 import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
 import { loadConfig } from '../../../agent/yeaft/config.js';
 import { buildModelSelectionRows, getSessionEffortDisplay } from '../../../web/utils/modelRefs.js';
@@ -310,6 +310,45 @@ describe('native Gemini adapter', () => {
     const contents = JSON.parse(global.fetch.mock.calls[0][1].body).contents;
     expect(contents.filter(row => row.role === 'model').map(row => row.parts)).toEqual([parts, parts]);
     expect(contents.filter(row => row.role === 'user').flatMap(row => row.parts).filter(part => part.functionResponse).map(part => part.functionResponse.response.output)).toEqual(['result-0', 'result-1']);
+  });
+
+  it('preserves HTTP status and classifies 400 INVALID_ARGUMENT without leaking raw body or swallowing auth/context errors', async () => {
+    const secret = 'TOP_SECRET_SIGNED_URL_TOKEN_98765';
+    global.fetch = vi.fn(async () => new Response(JSON.stringify({
+      error: { code: 400, status: 'INVALID_ARGUMENT', message: `Too many function declarations near ${secret}` },
+    }), { status: 400, headers: { 'content-type': 'application/json' } }));
+    for (const run of [() => adapter().call(params), () => collect(adapter().stream(params))]) {
+      await expect(run()).rejects.toSatisfy(err => err instanceof LLMInvalidRequestError
+        && err.statusCode === 400
+        && err.providerStatus === 'INVALID_ARGUMENT'
+        && err.reasonCode === 'invalid_argument'
+        && err.message === 'Gemini API error (HTTP 400 INVALID_ARGUMENT)'
+        && !err.message.includes(secret));
+    }
+
+    // Plain-text / non-JSON 400 body and non-allowlisted provider codes must never echo into the public message.
+    global.fetch = vi.fn(async () => new Response(`secret=${secret}`, { status: 400 }));
+    await expect(collect(adapter().stream(params))).rejects.toSatisfy(err => err instanceof LLMInvalidRequestError
+      && err.statusCode === 400
+      && err.reasonCode === 'invalid_request'
+      && err.message === 'Gemini API error (HTTP 400)'
+      && !err.message.includes(secret));
+
+    // Empty/proxy-stripped 400 body still produces LLMInvalidRequestError with statusCode 400.
+    global.fetch = vi.fn(async () => new Response('', { status: 400 }));
+    await expect(collect(adapter().stream(params))).rejects.toSatisfy(err => err instanceof LLMInvalidRequestError
+      && err.statusCode === 400
+      && err.reasonCode === 'invalid_request');
+
+    // Specialized 400 errors keep their existing classes.
+    global.fetch = vi.fn(async () => new Response(JSON.stringify({ error: { message: 'API_KEY_INVALID' } }), { status: 400 }));
+    await expect(adapter().call(params)).rejects.toBeInstanceOf(LLMAuthError);
+    global.fetch = vi.fn(async () => new Response(JSON.stringify({ error: { message: 'input token limit exceeded' } }), { status: 400 }));
+    await expect(adapter().call(params)).rejects.toBeInstanceOf(LLMContextError);
+
+    // Other non-400 4xx responses retain statusCode on the thrown error.
+    global.fetch = vi.fn(async () => new Response('not found', { status: 404 }));
+    await expect(adapter().call(params)).rejects.toMatchObject({ statusCode: 404 });
   });
 
 });

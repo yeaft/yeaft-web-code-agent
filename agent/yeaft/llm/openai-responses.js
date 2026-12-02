@@ -32,6 +32,7 @@ import {
   LLMRateLimitError,
   LLMAuthError,
   classifyAuthError,
+  classifyInvalidRequestError,
   classifyPolicyError,
   LLMContextError,
   LLMServerError, classifyUpstreamHeadersTimeout, classifyUpstreamStreamError,
@@ -361,10 +362,17 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     if (body.includes('context_length_exceeded') || body.includes('maximum context length')) {
       return new LLMContextError(`Context too long: ${body}`);
     }
+    const invalidRequest = classifyInvalidRequestError(status, body, {
+      prefix: 'API error',
+      fallbackMessage: `API error ${status}: ${body}`,
+    });
+    if (invalidRequest) return invalidRequest;
     if (status >= 500) {
       return classifyUpstreamHeadersTimeout(status, body) || new LLMServerError(`Server error: ${body}`, status);
     }
-    return new Error(`API error ${status}: ${body}`);
+    const err = new Error(`API error ${status}: ${body}`);
+    if (Number.isInteger(status) && status > 0) err.statusCode = status;
+    return err;
   }
 
   // ─── Stop reason mapping ────────────────────────────────

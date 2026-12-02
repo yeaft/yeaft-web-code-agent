@@ -238,6 +238,89 @@ export function serializeModelRequestBody(payload, limitBytes) {
   return { body, requestBytes };
 }
 
+/**
+ * Deterministic HTTP 400 request rejection (invalid argument, malformed schema,
+ * unknown parameter, etc.) not handled by a specialized recovery class such as
+ * LLMContextError, LLMAuthError, LLMImageLimitError or LLMPolicyError.
+ *
+ * Replaying the identical request cannot succeed, so the engine must not burn
+ * retry attempts on it.
+ */
+export class LLMInvalidRequestError extends Error {
+  constructor(message, statusCode = 400, details = {}) {
+    super(message);
+    this.name = 'LLMInvalidRequestError';
+    this.statusCode = statusCode;
+    this.reasonCode = details.reasonCode || 'invalid_request';
+    if (details.providerStatus) this.providerStatus = details.providerStatus;
+    if (details.providerCode) this.providerCode = details.providerCode;
+  }
+}
+
+const INVALID_REQUEST_TOKEN_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/;
+const KNOWN_INVALID_REQUEST_CODES = new Set([
+  'INVALID_ARGUMENT',
+  'FAILED_PRECONDITION',
+  'OUT_OF_RANGE',
+  'UNIMPLEMENTED',
+  'invalid_request_error',
+  'invalid_request',
+  'invalid_argument',
+  'invalid_value',
+  'invalid_type',
+  'invalid_message_role',
+  'invalid_reasoning_effort',
+  'invalid_schema',
+  'bad_request',
+  'missing_required_parameter',
+  'unknown_parameter',
+]);
+
+/**
+ * Classify an HTTP 400 provider error that was not already matched by auth,
+ * context-overflow, policy or image-limit rules into an LLMInvalidRequestError
+ * carrying the HTTP status and a safe public summary.
+ *
+ * Raw provider error text is deliberately excluded from `message` by default
+ * (matching `classifyAuthError` and `LLMPolicyError`) so echoed prompt text,
+ * signed URLs, or credentials never leak into normal Session error / fallback
+ * events; full response bodies remain in the bounded debug-only raw exchange.
+ * Callers that historically include provider body text in their own message
+ * (Anthropic/OpenAI) may supply `fallbackMessage`.
+ *
+ * @param {number} statusCode
+ * @param {string|object} [responseBody]
+ * @param {{ provider?: string, prefix?: string, fallbackMessage?: string }} [details]
+ * @returns {LLMInvalidRequestError | null}
+ */
+export function classifyInvalidRequestError(statusCode, responseBody = '', details = {}) {
+  const status = Number(statusCode) || 0;
+  if (status !== 400) return null;
+  const parsed = parseProviderErrorBody(responseBody);
+  const error = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+  const pickKnownToken = (values) => {
+    for (const value of values) {
+      if (typeof value !== 'string') continue;
+      const trimmed = value.trim();
+      if (!INVALID_REQUEST_TOKEN_RE.test(trimmed)) continue;
+      if (KNOWN_INVALID_REQUEST_CODES.has(trimmed)) return trimmed;
+      const lower = trimmed.toLowerCase();
+      if (KNOWN_INVALID_REQUEST_CODES.has(lower)) return trimmed;
+    }
+    return null;
+  };
+  const rawStatus = pickKnownToken([error?.status, parsed?.status]);
+  const rawCode = pickKnownToken([error?.code, error?.type, error?.reason, parsed?.code, parsed?.type]);
+  const label = details.prefix || (details.provider ? `${details.provider} API error` : 'LLM API error');
+  const tag = rawStatus || rawCode;
+  const message = details.fallbackMessage || `${label} (HTTP ${status}${tag ? ` ${tag}` : ''})`;
+  return new LLMInvalidRequestError(message, status, {
+    reasonCode: (rawStatus || rawCode || 'invalid_request').toLowerCase(),
+    providerStatus: rawStatus,
+    providerCode: rawCode,
+  });
+}
+
 /** Server error (500, 502, 503) — retryable. */
 export class LLMServerError extends Error {
   constructor(message, statusCode, retryAfterMs = null) {
@@ -773,6 +856,7 @@ export function classifyFetchError(err, opts = {}) {
     || err instanceof LLMAuthError
     || err instanceof LLMContextError
     || err instanceof LLMRequestTooLargeError
+    || err instanceof LLMInvalidRequestError
     || err instanceof LLMServerError
     || err instanceof LLMAbortError) {
     return err;
