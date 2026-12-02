@@ -163,10 +163,11 @@ describe('custom openai-responses gateway nativeReasoningState', () => {
     expect(JSON.parse(invalid400Fetch.mock.calls[1][1].body).include).toEqual(['file_search_call.results']);
     expect(events.some(e => e.type === 'text_delta' && e.text === 'stream-ok')).toBe(true);
 
-    // 2b. Prefix-colliding caller values ('reasoning.encrypted_content_v2' and unquoted 'reasoning.encrypted_content.v2') must NOT trigger a retry
+    // 2b. Prefix-colliding caller values ('reasoning.encrypted_content_v2', '.v2', ':v2') must NOT trigger a retry
     for (const [badValue, badMessage] of [
       ['reasoning.encrypted_content_v2', "Invalid value: 'reasoning.encrypted_content_v2'"],
       ['reasoning.encrypted_content.v2', 'Invalid value: reasoning.encrypted_content.v2'],
+      ['reasoning.encrypted_content:v2', 'Invalid value: reasoning.encrypted_content:v2'],
     ]) {
       const prefixCollisionFetch = vi.fn().mockResolvedValueOnce(jsonResponse({
         error: {
