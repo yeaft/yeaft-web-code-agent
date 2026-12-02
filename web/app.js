@@ -61,6 +61,7 @@ const App = {
   `,
   setup() {
     const chatStore = useChatStore();
+    const sessionsStore = useSessionsStore();
     const authStore = useAuthStore();
     const userPreferences = useUserPreferences();
     const creationsStore = useCreationsStore();
@@ -71,6 +72,7 @@ const App = {
     const bossKeyCovered = Vue.ref(false);
     Vue.watch(() => chatStore.uiMode, () => { initialCosmosSession.value = null; }, { flush: 'sync' });
     Vue.watch(bossKeyOwner, owner => {
+      sessionsStore.keepEmptySelection = false;
       initialCosmosSession.value = null;
       bossKeyCovered.value = bossKeyCoverStorage(owner);
     }, { immediate: true, flush: 'sync' });

@@ -154,7 +154,7 @@ function forgetSavedSessionKey(key) {
 function reconcileRetiredBareActiveSession(state) {
   const sessionId = state._retiredBareActiveSessionId;
   if (!sessionId) return false;
-  if (state.suppressAutoSelectDepth > 0) {
+  if (state.suppressAutoSelectDepth > 0 || state.keepEmptySelection) {
     state._deferredFallbackReconcile = true;
     return true;
   }
@@ -197,6 +197,9 @@ function reconcileInventorySelection(state, { suppressFallback = false } = {}) {
     }
     return;
   }
+  // The dialog owns first-session navigation once it starts a native
+  // create or restore. Inventory remains current, including after dismissal.
+  if (state.keepEmptySelection && !state.activeSession) return;
   if (!suppress && !state._preferredExactSessionIdentity && !state._retiredBareActiveSessionId && !state.activeSession) {
     const saved = readLastViewedYeaftSession();
     if (saved.agentId && saved.sessionId) {
@@ -321,6 +324,7 @@ export const useSessionsStore = defineStore('sessions', {
     authoritativeSnapshotAgents: {},
     confirmedDeletedSessionKeys: {},
     suppressAutoSelectDepth: 0,
+    keepEmptySelection: false,
     _deferredFallbackReconcile: false,
     /**
      * Most recent CRUD result for the UI to surface as toast/modal error.
@@ -824,6 +828,7 @@ export const useSessionsStore = defineStore('sessions', {
     rememberSessionSelection(sessionId, agentId, activeKey) {
       const key = activeKey || (agentId && storeKeyFor(agentId, sessionId));
       if (!key) return;
+      this.keepEmptySelection = false;
       this._preferredExactSessionIdentity = null;
       this._preferredIdentityIsSavedFallback = false;
       this._retiredBareActiveSessionId = null;

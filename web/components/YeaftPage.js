@@ -287,6 +287,10 @@ export default {
           <button type="button" class="btn-secondary" @click="retryConversationInventory">{{ $t('yeaft.sessionInventory.retry') }}</button>
         </div>
 
+        <p v-if="!showSettings && !showOnboardingGuide && showSessionChoice" class="yeaft-history-load-error" role="status">
+          {{ $t('yeaft.sessionInventory.chooseSession') }}
+        </p>
+
         <!-- Messages Area — reuse standard MessageList for identical rendering -->
         <!-- task-fix-empty-group: hero state replaces MessageList when the
              active group has no roster — gives the user a single, clear
@@ -309,7 +313,7 @@ export default {
         </div>
         <MessageList
           ref="messageListRef"
-          v-if="!showSettings && !showOnboardingGuide && !waitingForLastViewedSession && (conversationInventoryReady || store.yeaftVisibleMessages.length > 0) && (!isActiveGroupEmpty || store.yeaftVisibleMessages.length > 0 || store.yeaftInitialHistoryLoading)"
+          v-if="!showSettings && !showOnboardingGuide && !waitingForLastViewedSession && !showSessionChoice && (conversationInventoryReady || store.yeaftVisibleMessages.length > 0) && (!isActiveGroupEmpty || store.yeaftVisibleMessages.length > 0 || store.yeaftInitialHistoryLoading)"
           :hide-speaker-identity="ordinarySession"
           :tools-in-status="ordinarySession && !!topbarGroup"
           :compact-waiting-phase="!showSessionStatus"
@@ -329,7 +333,7 @@ export default {
 
         <!-- Input Area -->
         <ChatInput
-          v-if="!showSettings && !showOnboardingGuide && !waitingForLastViewedSession"
+          v-if="!showSettings && !showOnboardingGuide && !waitingForLastViewedSession && !showSessionChoice"
           ref="chatInputRef"
           class="yeaft-session-input"
           :conversation-id="store.yeaftConversationId"
@@ -1474,6 +1478,7 @@ export default {
         && !!(gs && gs.hasLoadedSnapshot);
     });
     const waitingForLastViewedSession = Vue.computed(() => !!sessionsStore()?.waitingForLastViewedSession);
+    const showSessionChoice = Vue.computed(() => Boolean(sessionsStore()?.keepEmptySelection && !store.activeSessionRoute));
     const showOnboardingGuide = Vue.computed(() => {
       if (waitingForLastViewedSession.value || store.yeaftActiveSessionFilter) return false;
       const gs = sessionsStore();
@@ -1738,6 +1743,7 @@ export default {
       isActiveGroupEmpty,
       conversationInventoryReady,
       waitingForLastViewedSession,
+      showSessionChoice,
       showOnboardingGuide,
       agentSecret,
       agentSecretLoading,

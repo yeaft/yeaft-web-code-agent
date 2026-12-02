@@ -1044,7 +1044,7 @@ export default {
         this.restoreError = this.$t('yeaft.restore.modal.restoreError', { message: 'no agent selected' });
         return;
       }
-      const navigation = chat.sessionBranchFence?.();
+      const navigation = this.beginSessionNavigation(chat);
       this.restoring = session.id;
       this.restoreError = '';
       try {
@@ -1134,6 +1134,15 @@ export default {
       const options = { provider: this.form.provider };
       if (this.form.provider === 'copilot') options.providerOptions = { allowAllTools: true };
       return options;
+    },
+    beginSessionNavigation(chat) {
+      const sessions = this.sessionsStore;
+      if (sessions && chat.currentView === 'yeaft' && !chat.activeSessionRoute) {
+        // Do not let a snapshot (before or after the receipt) implicitly open
+        // the first Session. Successful navigation clears this in the store.
+        sessions.keepEmptySelection = true;
+      }
+      return chat.sessionBranchFence?.();
     },
     ownsSessionNavigation(chat, fence) {
       // The CRUD result updates inventory in the store even if its modal has
@@ -1241,7 +1250,7 @@ export default {
           || getLastPathSegment(this.form.workDir.trim())
           || this.$t('yeaft.session.create.untitled');
         const chat = this.chat;
-        const navigation = chat.sessionBranchFence?.();
+        const navigation = this.beginSessionNavigation(chat);
         const res = await chat.createYeaftSession({
           ...(this.taskMode ? {
             vpIds: [...this.form.vpIds],

@@ -18,26 +18,26 @@ const agents = [
   { id: 'beta', name: 'Beta', online: true, conversations: [{ id: 'cli', provider: 'copilot', title: cli.title, workDir: '/fixture' }] },
 ];
 
-async function open(page, url, { mode = 'classic', targets, binding = 'Alt+Q', previousCli = false, holdNativeCreate = false } = {}) {
+async function open(page, url, { mode = 'classic', targets, binding = 'Alt+Q', previousCli = false, startEmpty = false, holdNativeCreate = false, diskSession = null } = {}) {
   const origin = new URL(url).origin;
   const host = new URL(url).host;
   const sent = [];
   let push;
   let snapshotRaw;
-  let catalog = [privateSession, alpha, beta, cli];
+  let catalog = startEmpty ? [] : [privateSession, alpha, beta, cli];
   let currentAgents = previousCli ? [{ ...agents[0], conversations: [oldCli] }, agents[1]] : agents;
   await page.route(/.*/, route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-  await page.addInitScript(({ mode, targets, binding, previousCli }) => {
+  await page.addInitScript(({ mode, targets, binding, previousCli, startEmpty }) => {
     localStorage.setItem('locale', 'en');
     if (!localStorage.getItem('yeaft-ui-mode')) localStorage.setItem('yeaft-ui-mode', mode);
+    if (previousCli || startEmpty) localStorage.setItem('yeaft-preferred-conversation-view', 'yeaft');
     if (previousCli) {
-      localStorage.setItem('yeaft-preferred-conversation-view', 'yeaft');
       localStorage.setItem('lastViewedConversation', 'old-cli');
     }
     if (targets && !localStorage.getItem('yeaft:user-shortcuts:v2:skip-auth')) {
       localStorage.setItem('yeaft:user-shortcuts:v2:skip-auth', JSON.stringify({ bindings: { bossKey: binding }, bossKeyTargets: targets }));
     }
-  }, { mode, targets, binding, previousCli });
+  }, { mode, targets, binding, previousCli, startEmpty });
   await page.routeWebSocket(/.*/, route => {
     if (new URL(route.url()).host !== host) return route.close();
     const upstream = route.connectToServer();
@@ -57,7 +57,11 @@ async function open(page, url, { mode = 'classic', targets, binding = 'Alt+Q', p
         const agent = currentAgents.find(candidate => candidate.id === msg.agentId);
         if (agent) push({ type: 'agent_selected', agentId: agent.id, agentName: agent.name, requestId: msg.requestId,
           workDir: '/fixture', conversations: agent.conversations });
-      } else if (!(holdNativeCreate && msg.type === 'yeaft_create_session')) upstream.send(raw);
+      } else if (diskSession && msg.type === 'yeaft_scan_workdir_sessions') {
+        push({ type: 'yeaft_output', agentId: msg.agentId, event: { type: 'session_crud_result',
+          op: 'scan_workdir', requestId: msg.requestId, ok: true, sessions: [diskSession] } });
+      } else if (!(holdNativeCreate && msg.type === 'yeaft_create_session')
+          && !(diskSession && msg.type === 'yeaft_restore_session')) upstream.send(raw);
     });
   });
   await page.goto(url);
@@ -182,7 +186,6 @@ test('Galaxy jumps between planets; the miss screen stays usable at 320px and re
   await expect(page.locator('.cosmos-drawer-titles')).toContainText(alpha.title);
 });
 
-
 test('Hotkey from cold Yeaft opens the chosen CLI session without resuming the previous CLI session', async ({ page, serverUrl }) => {
   const wire = await open(page, serverUrl, { targets: [cli.routeRef], previousCli: true });
   await expect(page.locator('.yeaft-page')).toBeVisible();
@@ -213,4 +216,55 @@ test('A native Create that finishes after the boss key updates inventory without
     ok: true, session: { id: 'delayed-native', name: 'Delayed native session', workDir: '/fixture' } } });
   await page.waitForFunction(agentId => !!window.Pinia.useSessionsStore().sessionById('delayed-native', agentId), agentId);
   await route(page).toEqual(alpha.routeRef);
+});
+
+test('Closing restore on an empty page keeps the restored session in the list without opening its history', async ({ page, serverUrl }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const diskSession = { id: 'disk', name: 'Session on disk', workDir: '/fixture', legacyImport: true };
+  const wire = await open(page, serverUrl, { startEmpty: true, diskSession });
+  await route(page).toBeNull();
+  await sidebar(page).getByRole('button', { name: 'New chat', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'New session' });
+  await dialog.locator('.workdir-input-group input').fill('/fixture');
+  await dialog.getByRole('button', { name: /Session on disk/ }).click();
+  const request = () => wire.sent.find(frame => frame.type === 'yeaft_restore_session');
+  await expect.poll(() => !!request()).toBe(true);
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+
+  const { agentId, requestId } = request();
+  const created = { ...diskSession, legacyImport: false };
+  wire.push({ type: 'yeaft_output', agentId, event: { type: 'session_crud_result', op: 'restore', requestId, ok: true, session: created } });
+  wire.push({ type: 'yeaft_output', agentId, event: { type: 'session_list_updated', sessions: [created] } });
+  const row = session(agentId, created.id, created.name);
+  wire.snapshot([row]);
+  const pick = sidebar(page).getByRole('button', { name: /Session on disk/ });
+  await expect(pick).toBeVisible();
+  await route(page).toBeNull();
+  await expect(page.getByText('Choose a Session from the sidebar.')).toBeVisible();
+  expect(wire.sent.some(frame => frame.type === 'yeaft_load_history' && frame.sessionId === created.id)).toBe(false);
+  await pick.click();
+  await route(page).toEqual(row.routeRef);
+});
+
+test('First native Create opens the new session when the modal still owns navigation', async ({ page, serverUrl }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const wire = await open(page, serverUrl, { startEmpty: true, holdNativeCreate: true });
+  await route(page).toBeNull();
+  await sidebar(page).getByRole('button', { name: 'New chat', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'New session' });
+  await dialog.getByPlaceholder('Session name (optional)').fill('First session');
+  await dialog.getByRole('button', { name: 'Create', exact: true }).click();
+  const request = () => wire.sent.find(frame => frame.type === 'yeaft_create_session');
+  await expect.poll(() => !!request()).toBe(true);
+
+  const { agentId, requestId } = request();
+  const created = { id: 'first-native', name: 'First session', workDir: '/fixture' };
+  // Inventory can reach the tab before the correlated receipt.
+  wire.push({ type: 'yeaft_output', agentId, event: { type: 'session_list_updated', sessions: [created] } });
+  await page.waitForFunction(agentId => !!window.Pinia.useSessionsStore().sessionById('first-native', agentId), agentId);
+  await route(page).toBeNull();
+  wire.push({ type: 'yeaft_output', agentId, event: { type: 'session_crud_result', op: 'create', requestId, ok: true, session: created } });
+  await expect(dialog).toHaveCount(0);
+  await route(page).toEqual({ agentId, sessionId: created.id, runtimeProvider: 'yeaft' });
 });
