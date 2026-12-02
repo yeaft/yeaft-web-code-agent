@@ -886,7 +886,10 @@ export default {
             @click.stop
           >
             <div class="canvas-toc-head">
-              <div class="canvas-toc-title">{{ $t('creation.canvas.toc') }}</div>
+              <div class="canvas-toc-title-wrap">
+                <div class="canvas-toc-title">{{ $t('creation.canvas.toc') }}</div>
+                <span class="canvas-toc-count">{{ headings.length }}</span>
+              </div>
               <button
                 type="button"
                 class="canvas-tool-btn canvas-tool-icon canvas-toc-close"
@@ -895,16 +898,16 @@ export default {
                 @click="tocOpen = false"
               >×</button>
             </div>
-            <nav class="canvas-toc-list">
+            <nav class="canvas-toc-list" ref="tocListRef">
               <button
                 v-for="h in headings"
                 :key="h.index"
                 type="button"
                 class="canvas-toc-item"
-                :class="'canvas-toc-level-' + h.level"
+                :class="['canvas-toc-level-' + h.level, { active: activeHeadingIndex === h.index }]"
                 :title="h.text"
                 @click="jumpToHeading(h)"
-              >{{ h.text }}</button>
+              ><span class="canvas-toc-item-text">{{ h.text }}</span></button>
             </nav>
           </aside>
 
@@ -1368,6 +1371,8 @@ export default {
     const moreMenuOpen = Vue.ref(false);
     const studyMenuOpen = Vue.ref(false);
     const tocOpen = Vue.ref(false);
+    const activeHeadingIndex = Vue.ref(0);
+    const tocListRef = Vue.ref(null);
 
     const closeAllMenus = () => {
       statusMenuOpen.value = false;
@@ -1377,10 +1382,37 @@ export default {
       tocOpen.value = false;
     };
 
+    const updateActiveHeading = () => {
+      if (docMode.value !== 'read') return;
+      const scrollEl = docScrollRef.value;
+      const container = readerContentRef.value;
+      if (!scrollEl || !container || !scrollEl.clientHeight || headings.value.length === 0) return;
+      const nodes = container.querySelectorAll('h1, h2, h3, h4');
+      if (!nodes.length) return;
+      const scrollTop = scrollEl.getBoundingClientRect().top;
+      let current = 0;
+      for (let i = 0; i < nodes.length; i += 1) {
+        const rect = nodes[i].getBoundingClientRect();
+        if (rect.top - scrollTop <= 48) {
+          current = i;
+        } else {
+          break;
+        }
+      }
+      activeHeadingIndex.value = Math.min(current, headings.value.length - 1);
+    };
+
     const toggleTocMenu = () => {
       const next = !tocOpen.value;
       closeAllMenus();
       tocOpen.value = next;
+      if (next) {
+        updateActiveHeading();
+        Vue.nextTick(() => {
+          const activeEl = tocListRef.value?.querySelector?.('.canvas-toc-item.active');
+          activeEl?.scrollIntoView?.({ block: 'nearest' });
+        });
+      }
     };
 
     const toggleStudyMenu = () => {
@@ -1682,6 +1714,9 @@ export default {
       if (docMode.value === 'read' && !popoverLocked.value) {
         hideSelectionBar();
       }
+      if (tocOpen.value) {
+        updateActiveHeading();
+      }
     };
 
     const setDocMode = (mode) => {
@@ -1705,6 +1740,7 @@ export default {
     };
 
     const jumpToHeading = (heading) => {
+      activeHeadingIndex.value = heading.index;
       tocOpen.value = false;
       if (docMode.value === 'read') {
         const container = readerContentRef.value;
@@ -2527,6 +2563,7 @@ export default {
     // Reset per-file ephemeral UI state when switching files
     Vue.watch(() => props.file?.path, () => {
       closeAllMenus();
+      activeHeadingIndex.value = 0;
       closeStudyQaPanel();
       popoverLocked.value = false;
       hideSelectionBar();
@@ -2590,6 +2627,8 @@ export default {
       // Document
       docMode,
       tocOpen,
+      activeHeadingIndex,
+      tocListRef,
       reviewOpen,
       reviewFilePath,
       persistedDocKey,
