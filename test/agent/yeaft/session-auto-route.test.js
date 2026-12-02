@@ -1665,4 +1665,168 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
       else process.env.YEAFT_DEFAULT_WORKSPACE = prevEnv;
     }
   });
+
+  it('auto-assigns newly created Sessions to strongly matching existing Projects and injects first-turn projectContext', async () => {
+    tempRoot = mkdtempSync(join(tmpdir(), 'yeaft-auto-route-project-'));
+    const yeaftDir = join(tempRoot, '.yeaft');
+    const repoDir = join(tempRoot, 'yeaft-web-code-agent');
+    mkdirSync(join(repoDir, '.git'), { recursive: true });
+    const defaultShared = ensureDefaultSharedWorkspace(yeaftDir);
+    const seenPrompts = [];
+
+    const candidateProjects = [
+      {
+        projectId: 'project-yeaft',
+        projectName: 'Work / Yeaft',
+        projectInstruction: 'Always open PR, run independent review, merge and tag.',
+        sessionIds: ['sess_sibling_1', 'sess_sibling_2'],
+        workDirs: [repoDir, defaultShared],
+      },
+      {
+        projectId: 'project-personal',
+        projectName: 'Personal',
+        projectInstruction: 'Keep notes brief.',
+        sessionIds: [],
+        workDirs: [],
+      },
+    ];
+
+    // 1. Direct create path: filters defaultShared from candidateProjects[].workDirs and returns allowlisted projectId
+    const directRes = await decideSessionAutoRoute({
+      yeaftDir,
+      agentWorkDir: repoDir,
+      text: '帮我给 Yeaft 的 router 加上自动分配 Project 的功能',
+      allowedSessionIds: [],
+      candidateProjects,
+      adapter: {
+        async call({ messages }) {
+          seenPrompts.push(JSON.parse(messages[0].content));
+          return {
+            text: JSON.stringify({
+              sceneId: 'software',
+              workDir: repoDir,
+              projectId: 'project-yeaft',
+              title: 'Router 自动分配 Project',
+              reason: 'explicit Yeaft repo & project match',
+            }),
+          };
+        },
+      },
+      config: { decisionModel: 'proxy/decision-mini' },
+    });
+    expect(directRes).toMatchObject({
+      action: 'create',
+      workDir: repoDir,
+      projectId: 'project-yeaft',
+      routeSource: 'llm',
+    });
+    const yeaftProjInPrompt = seenPrompts[0].candidateProjects.find(p => p.id === 'project-yeaft');
+    expect(yeaftProjInPrompt.workDirs).toEqual([repoDir]);
+    expect(yeaftProjInPrompt.workDirs).not.toContain(defaultShared);
+
+    // 2. Fallback path never guesses a Project
+    const fallbackRes = await decideSessionAutoRoute({
+      yeaftDir,
+      agentWorkDir: repoDir,
+      text: '帮我给 Yeaft 的 router 加上自动分配 Project 的功能',
+      allowedSessionIds: [],
+      candidateProjects,
+      adapter: {
+        async call() {
+          throw new Error('provider down');
+        },
+      },
+      config: { decisionModel: 'proxy/decision-mini' },
+    });
+    expect(fallbackRes).toMatchObject({
+      action: 'create',
+      projectId: null,
+      routeSource: 'fallback',
+    });
+
+    // 3. End-to-end handleYeaftAutoRouteSend injects first-turn projectContext and emits projectId in receipt
+    const sentFrames = [];
+    ctx.CONFIG = { yeaftDir, workDir: repoDir };
+    ctx.ws = { readyState: 1, send(raw) { sentFrames.push(JSON.parse(raw)); } };
+    ctx.outboundSendQueue = [];
+    ctx.isWebClientActive = () => true;
+
+    const adapter = {
+      async call({ messages, model }) {
+        if (model === 'proxy/decision-mini') {
+          return {
+            text: JSON.stringify({
+              sceneId: 'software',
+              workDir: repoDir,
+              projectId: 'project-yeaft',
+              title: 'Router 项目归类',
+              reason: 'strong match to Yeaft project',
+            }),
+          };
+        }
+        return { text: '收到，我会按照 Yeaft Project 规范推进。' };
+      },
+      async *stream({ model }) {
+        if (model === 'proxy/decision-mini') {
+          yield {
+            type: 'text_delta',
+            text: JSON.stringify({
+              sceneId: 'software',
+              workDir: repoDir,
+              projectId: 'project-yeaft',
+              title: 'Router 项目归类',
+              reason: 'strong match to Yeaft project',
+            }),
+          };
+          yield { type: 'stop', stopReason: 'end_turn' };
+          return;
+        }
+        yield { type: 'text_delta', text: '收到，我会按照 Yeaft Project 规范推进。' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+
+    bridge.__testSetSession({
+      adapter,
+      config: {
+        model: 'proxy/main-model',
+        decisionModel: 'proxy/decision-mini',
+        maxOutputTokens: 1024,
+      },
+      toolRegistry: new ToolRegistry(),
+      yeaftDir,
+    });
+    bridge.__testSetThreadClassifier(() => ({ decision: 'related', targetThreadId: null }));
+
+    const routed = await bridge.handleYeaftAutoRouteSend({
+      id: 'msg_proj_create_1',
+      requestId: 'req_proj_create_1',
+      text: '帮我给 Yeaft 优化自动路由',
+      _allowedSessionIds: [],
+      _shareOwnerId: 'user-1',
+      _candidateProjects: candidateProjects,
+    });
+    expect(routed).toMatchObject({
+      decision: 'created',
+      tier: 'create',
+      projectId: 'project-yeaft',
+    });
+    const receiptFrame = [...sentFrames, ...ctx.outboundSendQueue.map(x => x.msg)]
+      .find(f => f.type === 'yeaft_session_routed' && f.requestId === 'req_proj_create_1');
+    expect(receiptFrame).toMatchObject({
+      ok: true,
+      decision: 'created',
+      sessionId: routed.sessionId,
+      projectId: 'project-yeaft',
+    });
+    // First turn immediately received the authoritative Project context
+    const storedProjectCtx = bridge.__testHooks.projectContextForSessionForTest(routed.sessionId);
+    expect(storedProjectCtx).toMatchObject({
+      projectId: 'project-yeaft',
+      projectName: 'Work / Yeaft',
+      projectInstruction: 'Always open PR, run independent review, merge and tag.',
+      sessionIds: ['sess_sibling_1', 'sess_sibling_2'],
+    });
+    await bridge.__testDrainVpDrivers();
+  });
 });

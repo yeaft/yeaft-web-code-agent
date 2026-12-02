@@ -44,7 +44,7 @@ Core principle — protect busy running Sessions:
 
 Return JSON only (reason <= 15 words):
 - Match: {"decision":"match","sessionId":"<exact id>","answeredRequestId":null,"confidence":0.0-1.0,"reason":"..."}
-- Create: {"decision":"create","sessionId":null,"answeredRequestId":null,"confidence":0.0-1.0,"sceneId":"general","workDir":"","title":"short title","reason":"..."}
+- Create: {"decision":"create","sessionId":null,"answeredRequestId":null,"confidence":0.0-1.0,"sceneId":"general","workDir":"","projectId":null,"title":"short title","reason":"..."}
 
 Decide in this order:
 1. Pending question: if the message answers a candidate's pendingQuestion (one of its options or a direct reply to it), match that Session and set answeredRequestId to that question's requestId. Otherwise answeredRequestId is null.
@@ -60,7 +60,8 @@ Confidence: 0.9+ for an answer or explicit anchor, 0.8+ for an unmistakable supp
 
 When "create":
 - sceneId MUST be in allowedScenes: general (everyday/travel/networking/lifestyle/cross-domain), software (backend/CLI/DevOps/scripts/DB), frontend (UI/CSS/layout/animation), writing (articles/editing/copy/changelog/emails), short-video (short-video scripts/hooks), video-editing (FFmpeg/cutting/captions), primary-education (K-6 tutoring), investment (stocks/funds/valuation/macro).
-- workDir: "" (non-repo/standalone/general questions) OR an EXACT path copied verbatim from candidateFolders[].path when clearly tied to that repo.
+- workDir: "" (non-repo/standalone/general questions) OR an EXACT path copied verbatim from candidateFolders[].path when clearly tied to that repo. When a candidate Project clearly matches and its workDirs appear in candidateFolders, that path is a strong hint.
+- projectId: null OR an EXACT id copied verbatim from candidateProjects[].id. Prefer null over guessing—assign a Project ONLY when the new Session clearly and specifically belongs to that Project (strong match on its name/hierarchy, instruction scope, or member workDirs). Never assign a Project for standalone/general requests or when multiple Projects could fit.
 - title: concise 4-18 Chinese chars or 2-7 English words in the user's language.`);
 
 function resolveAllowedScenes(allowedScenes) {
@@ -154,10 +155,32 @@ function candidateOrderBucket(item) {
   return 1;
 }
 
+function formatCandidateProjectsForPrompt(candidateProjects, maxItems = 20) {
+  return (candidateProjects || []).slice(0, maxItems).map(project => {
+    const id = boundedText(project?.id || project?.projectId || '', 120);
+    const name = boundedText(project?.name || project?.projectName || '', 120);
+    if (!id || !name) return null;
+    const instruction = boundedText(project?.instruction || project?.projectInstruction || '', 200);
+    const workDirs = Array.isArray(project?.workDirs)
+      ? project.workDirs
+        .map(dir => boundedText(typeof dir === 'string' ? dir : '', 260))
+        .filter(Boolean)
+        .slice(0, 3)
+      : [];
+    return {
+      id,
+      name,
+      ...(instruction ? { instruction } : {}),
+      ...(workDirs.length ? { workDirs } : {}),
+    };
+  }).filter(Boolean);
+}
+
 export function buildAutoRouteSessionUserPrompt({
   candidates = [],
   allowedScenes = SESSION_SCENE_IDS,
   candidateFolders = [],
+  candidateProjects = [],
   newQuery = '',
   now = Date.now(),
 } = {}) {
@@ -174,6 +197,7 @@ export function buildAutoRouteSessionUserPrompt({
       || a.index - b.index
     ))
     .map(({ item }) => item);
+  const formattedProjects = formatCandidateProjectsForPrompt(candidateProjects, 20);
   const payload = {
     candidates: ordered.map(item => describeRouteCandidate(item, now)).filter(Boolean),
     allowedScenes: scenes,
@@ -185,6 +209,7 @@ export function buildAutoRouteSessionUserPrompt({
         ...(folder?.label ? { label: boundedText(folder.label, 50) } : {}),
       };
     }).filter(f => f.path),
+    ...(formattedProjects.length ? { candidateProjects: formattedProjects } : {}),
     newQuery: boundedText(newQuery, 1000),
   };
   return JSON.stringify(payload);
@@ -212,6 +237,7 @@ export function fallbackAutoRouteSession({
     confidence: 0,
     sceneId,
     workDir,
+    projectId: null,
     title: fallbackShortTitle(newQuery, '新对话'),
     reason,
   };
@@ -222,6 +248,7 @@ export function validateAutoRouteSessionOutput(parsed, {
   newQuery = '',
   allowedScenes = SESSION_SCENE_IDS,
   candidateFolders = [],
+  candidateProjects = [],
   preferredSceneId = null,
   preferredWorkDir = null,
   minConfidence,
@@ -247,6 +274,9 @@ export function validateAutoRouteSessionOutput(parsed, {
   const allowedPaths = new Set((candidateFolders || [])
     .map(f => (typeof f === 'string' ? f : f?.path || '').trim())
     .filter(Boolean));
+  const allowedProjectIds = new Set((candidateProjects || [])
+    .map(p => (typeof p === 'string' ? p : (p?.id || p?.projectId || '')).trim())
+    .filter(Boolean));
 
   // Guard against hostile/malformed JSON values like {"toString": null} that
   // would throw inside Number(value) and trigger runner fallback. Only truly
@@ -268,7 +298,7 @@ export function validateAutoRouteSessionOutput(parsed, {
     ? runningMinConfidence
     : Math.max(effectiveMinConfidence, DEFAULT_AUTO_ROUTE_RUNNING_MATCH_MIN_CONFIDENCE);
 
-  const buildCreate = (fallbackReason = '', overrideConfidence = confidence) => {
+  const buildCreate = (fallbackReason = '', overrideConfidence = confidence, { allowProject = false } = {}) => {
     const rawScene = typeof parsed.sceneId === 'string' ? parsed.sceneId.trim() : '';
     const sceneId = (preferredSceneId && sceneSet.has(preferredSceneId))
       ? preferredSceneId
@@ -278,6 +308,10 @@ export function validateAutoRouteSessionOutput(parsed, {
     const workDir = hasExplicitWorkDir
       ? (preferredWorkDir && allowedPaths.has(preferredWorkDir) ? preferredWorkDir : '')
       : (rawWorkDir && allowedPaths.has(rawWorkDir) ? rawWorkDir : '');
+    const rawProjectId = allowProject && typeof parsed.projectId === 'string'
+      ? parsed.projectId.trim()
+      : '';
+    const projectId = rawProjectId && allowedProjectIds.has(rawProjectId) ? rawProjectId : null;
     const title = typeof parsed.title === 'string' && parsed.title.trim()
       ? boundedText(parsed.title, 80)
       : fallbackShortTitle(newQuery, '新对话');
@@ -288,6 +322,7 @@ export function validateAutoRouteSessionOutput(parsed, {
       confidence: overrideConfidence,
       sceneId,
       workDir,
+      projectId,
       title,
       reason: fallbackReason || reason,
     };
@@ -318,12 +353,13 @@ export function validateAutoRouteSessionOutput(parsed, {
       confidence,
       sceneId: null,
       workDir: '',
+      projectId: null,
       title: '',
       reason,
     };
   }
 
-  return buildCreate();
+  return buildCreate('', confidence, { allowProject: true });
 }
 
 export const autoRouteSessionScenario = Object.freeze({

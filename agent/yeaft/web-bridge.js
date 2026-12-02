@@ -8250,6 +8250,35 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
       const allowedSessionIds = Array.isArray(msg._allowedSessionIds)
         ? msg._allowedSessionIds.filter(id => typeof id === 'string' && id.trim())
         : [];
+      const candidateProjectsById = new Map();
+      const candidateProjects = [];
+      if (Array.isArray(msg._candidateProjects)) {
+        for (const row of msg._candidateProjects) {
+          if (!row || typeof row !== 'object') continue;
+          const projectId = typeof row.projectId === 'string'
+            ? row.projectId.trim()
+            : (typeof row.id === 'string' ? row.id.trim() : '');
+          const projectName = typeof row.projectName === 'string'
+            ? row.projectName.trim()
+            : (typeof row.name === 'string' ? row.name.trim() : '');
+          if (!projectId || !projectName || candidateProjectsById.has(projectId)) continue;
+          const normalized = {
+            projectId,
+            projectName,
+            projectInstruction: typeof row.projectInstruction === 'string'
+              ? row.projectInstruction
+              : (typeof row.instruction === 'string' ? row.instruction : ''),
+            sessionIds: Array.isArray(row.sessionIds)
+              ? [...new Set(row.sessionIds.filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()))]
+              : [],
+            workDirs: Array.isArray(row.workDirs)
+              ? row.workDirs.filter(dir => typeof dir === 'string' && dir.trim()).map(dir => dir.trim())
+              : [],
+          };
+          candidateProjectsById.set(projectId, normalized);
+          candidateProjects.push(normalized);
+        }
+      }
       const runningSessions = collectLiveRunningSessionsForAutoRoute(yeaftDir, allowedSessionIds);
 
       const effectiveConfig = session?.config || loadConfig({ dir: yeaftDir });
@@ -8259,6 +8288,7 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
         text: text.trim() || '(attached files)',
         allowedSessionIds,
         runningSessions,
+        candidateProjects,
         forceNew: msg.forceNew === true,
         preferredSceneId: typeof msg.preferredSceneId === 'string' ? msg.preferredSceneId : null,
         preferredWorkDir: typeof msg.preferredWorkDir === 'string' ? msg.preferredWorkDir : null,
@@ -8272,6 +8302,7 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
 
       let targetSessionId = decision.sessionId;
       let createdSession = null;
+      let assignedProject = null;
       if (decision.action === 'create' || !targetSessionId) {
         const resolvedWorkDir = decision.workDir
           || ensureDefaultSharedWorkspace(yeaftDir, {
@@ -8288,6 +8319,9 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
         recordAgentSessionCreated();
         createdSession.config = loadSessionConfig(yeaftDir, createdSession.id);
         targetSessionId = createdSession.id;
+        if (typeof decision.projectId === 'string' && candidateProjectsById.has(decision.projectId)) {
+          assignedProject = candidateProjectsById.get(decision.projectId);
+        }
         sendSessionCrudResult({ op: 'create', requestId, ok: true, session: createdSession });
         sendSessionSnapshotBroadcast();
       }
@@ -8344,7 +8378,14 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
             && (createdSession || msg._knowledgeSessionIds.includes(targetSessionId))
             ? { _knowledgeSessionIds: msg._knowledgeSessionIds } : {}),
           ...(typeof msg._shareOwnerId === 'string' ? { _shareOwnerId: msg._shareOwnerId } : {}),
-          projectContext: (!createdSession && msg._projectContextsBySession && msg._projectContextsBySession[targetSessionId])
+          projectContext: (createdSession && assignedProject
+            ? {
+              projectId: assignedProject.projectId,
+              projectName: assignedProject.projectName,
+              projectInstruction: assignedProject.projectInstruction,
+              sessionIds: assignedProject.sessionIds.filter(id => id !== targetSessionId),
+            }
+            : (!createdSession && msg._projectContextsBySession && msg._projectContextsBySession[targetSessionId]))
             || {
               projectId: null,
               projectName: null,
@@ -8357,7 +8398,13 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
       const decisionType = createdSession ? 'created' : 'matched';
       const tier = createdSession ? 'create' : decision.tier;
       if (answeredAskUser || delivery.ok) {
-        result = { sessionId: targetSessionId, decision: decisionType, tier, ...(answeredAskUser ? { answeredAskUser: true } : {}) };
+        result = {
+          sessionId: targetSessionId,
+          decision: decisionType,
+          tier,
+          ...(createdSession && assignedProject ? { projectId: assignedProject.projectId } : {}),
+          ...(answeredAskUser ? { answeredAskUser: true } : {}),
+        };
         receipt = {
           ok: true,
           ...result,

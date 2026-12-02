@@ -394,6 +394,42 @@ function resolveCreateWorkDir({
   return ensureDefaultSharedWorkspace(yeaftDir, { configuredPath });
 }
 
+function normalizeCandidateProjects(candidateProjects, yeaftDir, { configuredPath = '' } = {}) {
+  if (!Array.isArray(candidateProjects) || candidateProjects.length === 0) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of candidateProjects) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string'
+      ? item.id.trim()
+      : (typeof item.projectId === 'string' ? item.projectId.trim() : '');
+    const name = typeof item.name === 'string'
+      ? item.name.trim()
+      : (typeof item.projectName === 'string' ? item.projectName.trim() : '');
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    const instruction = typeof item.instruction === 'string'
+      ? item.instruction.trim()
+      : (typeof item.projectInstruction === 'string' ? item.projectInstruction.trim() : '');
+    const rawDirs = Array.isArray(item.workDirs) ? item.workDirs : [];
+    const workDirs = [];
+    for (const dir of rawDirs) {
+      const norm = normalizeWorkspaceFolderPath(dir);
+      if (!norm) continue;
+      if (isDefaultSharedWorkspacePath(norm, yeaftDir, { configuredPath })) continue;
+      if (!workDirs.includes(norm)) workDirs.push(norm);
+      if (workDirs.length >= 3) break;
+    }
+    out.push({
+      id,
+      name,
+      ...(instruction ? { instruction } : {}),
+      ...(workDirs.length ? { workDirs } : {}),
+    });
+  }
+  return out;
+}
+
 /**
  * Decide whether an incoming Sessionless message routes to:
  *   - Stage 0 zero-LLM AskUser option fast-path (`routeSource: 'fast_path'`, `tier: 'running'`)
@@ -407,6 +443,7 @@ export async function decideSessionAutoRoute({
   text = '',
   allowedSessionIds = [],
   runningSessions = [],
+  candidateProjects = [],
   forceNew = false,
   fastPath = true,
   preferredSceneId = null,
@@ -456,6 +493,12 @@ export async function decideSessionAutoRoute({
   const configuredSharedWorkspace = typeof config?.defaultWorkspaceDir === 'string'
     ? config.defaultWorkspaceDir
     : '';
+  const normalizedCandidateProjects = normalizeCandidateProjects(
+    candidateProjects,
+    yeaftDir,
+    { configuredPath: configuredSharedWorkspace },
+  );
+  const allowedProjectIdSet = new Set(normalizedCandidateProjects.map(p => p.id));
   const tagSharedWorkspace = candidate => {
     const normWd = normalizeWorkspaceFolderPath(candidate?.workDir);
     const isShared = Boolean(
@@ -512,6 +555,7 @@ export async function decideSessionAutoRoute({
         candidates: llmCandidates,
         allowedScenes,
         candidateFolders,
+        candidateProjects: normalizedCandidateProjects,
         newQuery: cleanQuery,
         preferredSceneId: explicitSceneId,
         preferredWorkDir: explicitWorkDir,
@@ -562,6 +606,11 @@ export async function decideSessionAutoRoute({
       allowedFolderPaths,
       configuredPath: configuredSharedWorkspace,
     });
+    const finalProjectId = !routeMeta.usedFallback
+      && typeof routed.projectId === 'string'
+      && allowedProjectIdSet.has(routed.projectId)
+      ? routed.projectId
+      : null;
     const finalTitle = routed.title || fallbackShortTitle(cleanQuery, '新对话');
 
     return {
@@ -571,6 +620,7 @@ export async function decideSessionAutoRoute({
       title: finalTitle,
       sceneId: finalSceneId,
       workDir: finalWorkDir,
+      projectId: finalProjectId,
       historicalHints: [],
       reason: routed.reason || 'planned_new_session',
       decisionModel: routeMeta.model,
@@ -601,6 +651,7 @@ export async function decideSessionAutoRoute({
       newQuery: cleanQuery,
       allowedScenes,
       candidateFolders,
+      candidateProjects: normalizedCandidateProjects,
       historicalHints,
       preferredSceneId: explicitSceneId,
       preferredWorkDir: explicitWorkDir || '',
@@ -620,6 +671,11 @@ export async function decideSessionAutoRoute({
     allowedFolderPaths,
     configuredPath: configuredSharedWorkspace,
   });
+  const finalProjectId = !planMeta.usedFallback
+    && typeof planned.projectId === 'string'
+    && allowedProjectIdSet.has(planned.projectId)
+    ? planned.projectId
+    : null;
   const finalTitle = planned.title || fallbackShortTitle(cleanQuery, '新对话');
 
   return {
@@ -629,6 +685,7 @@ export async function decideSessionAutoRoute({
     title: finalTitle,
     sceneId: finalSceneId,
     workDir: finalWorkDir,
+    projectId: finalProjectId,
     historicalHints,
     reason: planned.reason || 'planned_new_session',
     decisionModel: planMeta.model,

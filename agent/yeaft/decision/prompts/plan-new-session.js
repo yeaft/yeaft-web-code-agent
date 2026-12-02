@@ -18,10 +18,10 @@ const SCENE_DESCRIPTIONS = Object.freeze({
   investment: 'Stocks, funds, financial statements, valuation, quant research, portfolio & risk analysis',
 });
 
-export const PLAN_NEW_SESSION_PROMPT = composeDecisionSystemPrompt(`You choose the initial metadata (sceneId, workDir, title) when creating a new Session from a user's first message.
+export const PLAN_NEW_SESSION_PROMPT = composeDecisionSystemPrompt(`You choose the initial metadata (sceneId, workDir, projectId, title) when creating a new Session from a user's first message.
 
 Return JSON only:
-{"sceneId":"string","workDir":"string","title":"short title","reason":"brief debug reason"}
+{"sceneId":"string","workDir":"string","projectId":null,"title":"short title","reason":"brief debug reason"}
 
 Selection rules:
 1. sceneId:
@@ -31,9 +31,13 @@ Selection rules:
 2. workDir (workspace folder):
    - Must be EITHER "" (empty string — no folder bound) OR an EXACT path string copied verbatim from candidateFolders[].path. Never invent, shorten, or modify a path.
    - For non-workspace questions (general chat, writing prose, investment Q&A without local repo work, tutoring, conceptual coding questions not tied to a local project), return "".
-   - When the user mentions a project/repo/directory name, file context, or historical clue that clearly matches one entry in candidateFolders, select that folder's exact path.
+   - When the user mentions a project/repo/directory name, file context, or historical clue that clearly matches one entry in candidateFolders, select that folder's exact path. When a candidate Project clearly matches and its workDirs appear in candidateFolders, that path is also a strong hint.
    - If multiple folders could apply and the user message gives no signal which project they mean, return "" rather than guessing the wrong repository.
-3. title:
+3. projectId (existing Project folder):
+   - Must be EITHER null OR an EXACT id copied verbatim from candidateProjects[].id. Never invent an id.
+   - Prefer null over guessing: assign a Project ONLY when the request clearly and specifically belongs to that Project (strong match on its name/hierarchy, instruction scope, or member workDirs).
+   - Assigning the wrong Project injects unrelated instructions and memories, so return null for standalone/general requests, ambiguous matches, or when candidateProjects is absent/empty.
+4. title:
    - Concise Session title in the user's language: 4-18 Chinese characters or 2-7 English words summarizing the topic.`);
 
 function resolveAllowedScenes(allowedScenes) {
@@ -43,13 +47,36 @@ function resolveAllowedScenes(allowedScenes) {
   return list.length > 0 ? [...new Set(list)] : ['general'];
 }
 
+function formatCandidateProjectsForPrompt(candidateProjects, maxItems = 25) {
+  return (candidateProjects || []).slice(0, maxItems).map(project => {
+    const id = boundedText(project?.id || project?.projectId || '', 120);
+    const name = boundedText(project?.name || project?.projectName || '', 120);
+    if (!id || !name) return null;
+    const instruction = boundedText(project?.instruction || project?.projectInstruction || '', 240);
+    const workDirs = Array.isArray(project?.workDirs)
+      ? project.workDirs
+        .map(dir => boundedText(typeof dir === 'string' ? dir : '', 260))
+        .filter(Boolean)
+        .slice(0, 3)
+      : [];
+    return {
+      id,
+      name,
+      ...(instruction ? { instruction } : {}),
+      ...(workDirs.length ? { workDirs } : {}),
+    };
+  }).filter(Boolean);
+}
+
 export function buildPlanNewSessionUserPrompt({
   newQuery = '',
   allowedScenes = SESSION_SCENE_IDS,
   candidateFolders = [],
+  candidateProjects = [],
   historicalHints = [],
 } = {}) {
   const scenes = resolveAllowedScenes(allowedScenes);
+  const formattedProjects = formatCandidateProjectsForPrompt(candidateProjects, 25);
   const payload = {
     allowedScenes: scenes.map(id => ({
       id,
@@ -67,6 +94,7 @@ export function buildPlanNewSessionUserPrompt({
         ...(folder?.recent === true ? { recent: true } : {}),
       };
     }).filter(item => item.path),
+    ...(formattedProjects.length ? { candidateProjects: formattedProjects } : {}),
     ...(Array.isArray(historicalHints) && historicalHints.length > 0 ? {
       historicalHints: historicalHints.slice(0, 3).map(hint => ({
         title: boundedText(hint?.title || '', 160),
@@ -97,6 +125,7 @@ export function fallbackPlanNewSession({
   return {
     sceneId,
     workDir,
+    projectId: null,
     title: fallbackShortTitle(newQuery, '新对话'),
     reason,
   };
@@ -106,6 +135,7 @@ export function validatePlanNewSessionOutput(parsed, {
   newQuery = '',
   allowedScenes = SESSION_SCENE_IDS,
   candidateFolders = [],
+  candidateProjects = [],
 } = {}) {
   if (!parsed) return null;
   const scenes = resolveAllowedScenes(allowedScenes);
@@ -122,6 +152,12 @@ export function validatePlanNewSessionOutput(parsed, {
   // Strict allowlist: never accept a path outside candidateFolders.
   const workDir = rawWorkDir && allowedPaths.has(rawWorkDir) ? rawWorkDir : '';
 
+  const allowedProjectIds = new Set((candidateProjects || [])
+    .map(p => (typeof p === 'string' ? p : (p?.id || p?.projectId || '')).trim())
+    .filter(Boolean));
+  const rawProjectId = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+  const projectId = rawProjectId && allowedProjectIds.has(rawProjectId) ? rawProjectId : null;
+
   const title = typeof parsed.title === 'string' && parsed.title.trim()
     ? boundedText(parsed.title, 80)
     : fallbackShortTitle(newQuery, '新对话');
@@ -130,6 +166,7 @@ export function validatePlanNewSessionOutput(parsed, {
   return {
     sceneId,
     workDir,
+    projectId,
     title,
     reason: rawWorkDir && !workDir ? (reason || 'rejected_unlisted_workdir') : reason,
   };

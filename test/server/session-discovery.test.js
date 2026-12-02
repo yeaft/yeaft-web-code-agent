@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { expect, it, vi } from 'vitest';
 import { CONFIG } from '../../server/config.js';
 import { agents, webClients } from '../../server/context.js';
-import { userDb, yeaftSessionDb, sessionUiMetadataDb } from '../../server/database.js';
+import { userDb, yeaftProjectDb, yeaftSessionDb, sessionUiMetadataDb } from '../../server/database.js';
 import { handleClientConversation } from '../../server/handlers/client-conversation.js';
 import { handleAgentOutput } from '../../server/handlers/agent-output.js';
 import { clearSessionDiscoveryRequests, handleAgentSessionDiscovery, handleClientSessionDiscovery } from '../../server/handlers/session-discovery.js';
@@ -468,5 +468,170 @@ it('serves full incremental FTS results, 5-day active cards and durable Share en
     CONFIG.skipAuth = savedSkipAuth;
     vi.restoreAllMocks();
     rmSync(root, { force: true, recursive: true });
+  }
+});
+
+it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persists validated Project assignment on yeaft_session_routed', async () => {
+  const savedSkipAuth = CONFIG.skipAuth;
+  CONFIG.skipAuth = false;
+  const aliceUser = userDb.getOrCreate(`alice-proj-${Date.now()}`);
+  const bobUser = userDb.getOrCreate(`bob-proj-${Date.now()}`);
+  const ownerId = aliceUser.id;
+  const otherOwnerId = bobUser.id;
+  const agentId = `agent-proj-${Date.now()}`;
+  const agent = createMockAgent({
+    ownerId,
+    capabilities: ['session_discovery', 'session_auto_route'],
+    encryptOutbound: false,
+  });
+  const alice = createMockWebClient({ userId: ownerId, role: 'user', encryptOutbound: false });
+  agents.set(agentId, agent);
+  webClients.set('client-alice-proj', alice);
+  vi.spyOn(userDb, 'isActive').mockReturnValue(true);
+
+  const createdProjectIds = [];
+  try {
+    // Seed a nested Project hierarchy (Work / Yeaft) + sibling Session with workDir, plus another user's Project
+    const parentProj = yeaftProjectDb.create(ownerId, 'Work');
+    createdProjectIds.push([ownerId, parentProj.id]);
+    yeaftProjectDb.updateInstruction(ownerId, parentProj.id, 'Use conventional commits.');
+    const childProj = yeaftProjectDb.create(ownerId, 'Yeaft', parentProj.id);
+    createdProjectIds.push([ownerId, childProj.id]);
+    yeaftProjectDb.updateInstruction(ownerId, childProj.id, 'Always open PR and run review.');
+    const otherProj = yeaftProjectDb.create(otherOwnerId, 'Bob Secret');
+    createdProjectIds.push([otherOwnerId, otherProj.id]);
+
+    yeaftSessionDb.upsertFromSnapshot(ownerId, agentId, {
+      id: 'sess_existing_yeaft',
+      name: 'Existing Yeaft Work',
+      workDir: '/repo/yeaft',
+      createdAt: new Date().toISOString(),
+    });
+    yeaftProjectDb.moveSession(ownerId, {
+      agentId,
+      sessionId: 'sess_existing_yeaft',
+      projectId: childProj.id,
+    });
+
+    // 1. Client attempts to forge `_candidateProjects`; Server strips it and stamps authoritative candidates from SQLite
+    await handleClientConversation('client-alice-proj', alice, {
+      type: 'yeaft_auto_route_send',
+      agentId,
+      id: 'auto_proj_1',
+      text: '帮我给 Yeaft 优化路由',
+      _candidateProjects: [{ projectId: otherProj.id, projectName: 'FORGED' }],
+    }, async () => true);
+
+    const forwarded = agent.ws.getLastMessage();
+    expect(forwarded.type).toBe('yeaft_auto_route_send');
+    expect(Array.isArray(forwarded._candidateProjects)).toBe(true);
+    expect(forwarded._candidateProjects.some(p => p.projectId === otherProj.id)).toBe(false);
+    const yeaftCand = forwarded._candidateProjects.find(p => p.projectId === childProj.id);
+    expect(yeaftCand).toMatchObject({
+      projectId: childProj.id,
+      projectName: 'Work / Yeaft',
+      sessionIds: ['sess_existing_yeaft'],
+      workDirs: ['/repo/yeaft'],
+    });
+    expect(yeaftCand.projectInstruction).toContain('Use conventional commits.');
+    expect(yeaftCand.projectInstruction).toContain('Always open PR and run review.');
+
+    // 2. Agent returns `yeaft_session_routed` with `decision: 'created'` and `projectId: childProj.id`
+    agent.ws.sentMessages.length = 0;
+    alice.ws.sentMessages.length = 0;
+    await handleAgentOutput(agentId, agent, {
+      type: 'yeaft_session_routed',
+      ok: true,
+      requestId: 'req_proj_ok',
+      clientMessageId: 'auto_proj_1',
+      _requestClientId: 'client-alice-proj',
+      sessionId: 'sess_new_routed_1',
+      decision: 'created',
+      tier: 'create',
+      title: 'Yeaft 路由优化',
+      sceneId: 'software',
+      workDir: '/repo/yeaft',
+      projectId: childProj.id,
+      session: {
+        id: 'sess_new_routed_1',
+        name: 'Yeaft 路由优化',
+        workDir: '/repo/yeaft',
+        createdAt: new Date().toISOString(),
+      },
+    });
+
+    // Membership persisted in SQLite, synced to Agent, and reported to browser
+    const ctxAfter = yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_new_routed_1');
+    expect(ctxAfter).toMatchObject({
+      projectId: childProj.id,
+      projectName: 'Work / Yeaft',
+      sessionIds: ['sess_existing_yeaft'],
+    });
+    const agentMsgs = agent.ws.getSentMessages();
+    const syncMsg = agentMsgs.find(m => m.type === 'yeaft_project_context_sync');
+    expect(syncMsg?.contexts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        sessionId: 'sess_new_routed_1',
+        projectContext: expect.objectContaining({ projectId: childProj.id }),
+      }),
+    ]));
+    const aliceMsgs = alice.ws.getSentMessages();
+    const routedMsg = aliceMsgs.find(m => m.type === 'yeaft_session_routed' && m.requestId === 'req_proj_ok');
+    expect(routedMsg).toMatchObject({
+      ok: true,
+      sessionId: 'sess_new_routed_1',
+      projectId: childProj.id,
+    });
+    const catalogMsg = aliceMsgs.find(m => m.type === 'session_catalog_snapshot');
+    expect(catalogMsg?.projects?.find(p => p.id === childProj.id)?.members).toEqual(
+      expect.arrayContaining([{ agentId, sessionId: 'sess_new_routed_1' }]),
+    );
+
+    // 3. Replayed receipt with another Project must NOT overwrite existing membership
+    await handleAgentOutput(agentId, agent, {
+      type: 'yeaft_session_routed',
+      ok: true,
+      requestId: 'req_proj_replay',
+      clientMessageId: 'auto_proj_1',
+      _requestClientId: 'client-alice-proj',
+      sessionId: 'sess_new_routed_1',
+      decision: 'created',
+      tier: 'create',
+      projectId: parentProj.id,
+      session: { id: 'sess_new_routed_1', name: 'Yeaft 路由优化', workDir: '/repo/yeaft', createdAt: new Date().toISOString() },
+    });
+    expect(yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_new_routed_1')?.projectId).toBe(childProj.id);
+
+    // 4. Cross-owner or deleted Project degrades gracefully to ungrouped (`projectId: null`) without blocking creation
+    alice.ws.sentMessages.length = 0;
+    await handleAgentOutput(agentId, agent, {
+      type: 'yeaft_session_routed',
+      ok: true,
+      requestId: 'req_proj_invalid',
+      clientMessageId: 'auto_proj_2',
+      _requestClientId: 'client-alice-proj',
+      sessionId: 'sess_new_routed_2',
+      decision: 'created',
+      tier: 'create',
+      projectId: otherProj.id, // belongs to bob, not alice
+      session: { id: 'sess_new_routed_2', name: 'Ungrouped', workDir: '/repo/other', createdAt: new Date().toISOString() },
+    });
+    expect(yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_new_routed_2')).toBeNull();
+    expect(alice.ws.getSentMessages().find(m => m.type === 'yeaft_session_routed' && m.requestId === 'req_proj_invalid')).toMatchObject({
+      ok: true,
+      sessionId: 'sess_new_routed_2',
+      projectId: null,
+    });
+  } finally {
+    webClients.delete('client-alice-proj');
+    agents.delete(agentId);
+    CONFIG.skipAuth = savedSkipAuth;
+    try { yeaftSessionDb.deleteForAgent(ownerId, agentId, 'sess_existing_yeaft'); } catch { /* ignore */ }
+    try { yeaftSessionDb.deleteForAgent(ownerId, agentId, 'sess_new_routed_1'); } catch { /* ignore */ }
+    try { yeaftSessionDb.deleteForAgent(ownerId, agentId, 'sess_new_routed_2'); } catch { /* ignore */ }
+    for (const [uid, pid] of createdProjectIds.reverse()) {
+      try { yeaftProjectDb.delete(uid, pid); } catch { /* ignore */ }
+    }
+    vi.restoreAllMocks();
   }
 });

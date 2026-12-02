@@ -136,6 +136,32 @@ function requireProject(userId, projectId) {
   return row;
 }
 
+function buildProjectContext(ownerId, targetAgentId, tree, projectId, excludeSessionId = null) {
+  const chain = tree.pathOf(projectId);
+  if (!chain.length) return null;
+  const labels = chain.map((_, index) => chain.slice(0, index + 1).map(row => row.name).join(' / '));
+  const instructions = chain
+    .map((row, index) => ({
+      label: labels[index],
+      text: typeof row.instruction === 'string' ? row.instruction.trim() : '',
+    }))
+    .filter(item => item.text);
+  const sessionIds = new Set();
+  for (const folderId of tree.subtreeIds(chain[0].id)) {
+    for (const row of stmts.getYeaftProjectMembersForAgent.all(ownerId, folderId, targetAgentId)) {
+      if (row.session_id && row.session_id !== excludeSessionId) sessionIds.add(row.session_id);
+    }
+  }
+  return {
+    projectId,
+    projectName: labels.at(-1),
+    projectInstruction: instructions.length === 1
+      ? instructions[0].text
+      : instructions.map(item => `[${item.label}]\n${item.text}`).join('\n\n'),
+    sessionIds: [...sessionIds],
+  };
+}
+
 export const yeaftProjectDb = {
   list(userId) {
     const ownerId = requireUserId(userId);
@@ -431,6 +457,88 @@ export const yeaftProjectDb = {
   },
 
   /**
+   * Assign a newly auto-routed Session to an existing owner-scoped Project.
+   * Safe against races and replays:
+   * - Returns null if the Project no longer exists for `userId`.
+   * - Never overwrites an existing Project membership (e.g. if the user
+   *   already moved the Session or a receipt is replayed).
+   */
+  assignNewSessionProject(userId, agentId, sessionId, projectId) {
+    const ownerId = requireUserId(userId);
+    const targetAgentId = requireId(agentId, 'invalid_agent_id', 'Agent id');
+    const targetSessionId = requireId(sessionId, 'invalid_session_id', 'Session id');
+    const targetProjectId = projectId == null || projectId === ''
+      ? null
+      : requireId(projectId, 'invalid_project_id', 'Project id');
+    if (!targetProjectId) return null;
+    return transaction(() => {
+      const project = stmts.getYeaftProjectForUser.get(ownerId, targetProjectId);
+      if (!project) return null;
+      const existing = stmts.getYeaftProjectForSession.get(ownerId, targetAgentId, targetSessionId);
+      if (existing) return { projectId: existing.id, assigned: false };
+      stmts.insertYeaftProjectSessionMembership.run(
+        ownerId,
+        project.id,
+        targetAgentId,
+        targetSessionId,
+        Date.now(),
+      );
+      return { projectId: project.id, assigned: true };
+    })();
+  },
+
+  /**
+   * Authoritative Project candidates for `yeaft_auto_route_send`.
+   * Includes full inherited context (for immediate first-turn delivery when
+   * selected) plus up to 3 most common non-empty member `workDirs` on this Agent
+   * as routing clues.
+   */
+  listAutoRouteCandidates(userId, agentId, { sessionWorkDirsById = null, maxProjects = 30 } = {}) {
+    const ownerId = requireUserId(userId);
+    const targetAgentId = requireId(agentId, 'invalid_agent_id', 'Agent id');
+    const rows = stmts.getYeaftProjectsByUser.all(ownerId);
+    if (!rows.length) return [];
+    const tree = projectTree(rows);
+    const limit = Math.max(1, Math.min(50, Number(maxProjects) || 30));
+    const lookupSession = (sid) => {
+      if (!sessionWorkDirsById) return null;
+      if (sessionWorkDirsById instanceof Map) return sessionWorkDirsById.get(sid) || null;
+      if (typeof sessionWorkDirsById === 'object') return sessionWorkDirsById[sid] || null;
+      return null;
+    };
+    const out = [];
+    for (const row of rows.slice(0, limit)) {
+      const ctx = buildProjectContext(ownerId, targetAgentId, tree, row.id, null);
+      if (!ctx) continue;
+      const dirStats = new Map();
+      for (const member of stmts.getYeaftProjectMembersForAgent.all(ownerId, row.id, targetAgentId)) {
+        const info = lookupSession(member.session_id);
+        const wd = typeof info === 'string'
+          ? info.trim()
+          : (typeof info?.workDir === 'string' ? info.workDir.trim() : '');
+        if (!wd) continue;
+        const updatedAt = Number(info?.updatedAt) || 0;
+        const prev = dirStats.get(wd);
+        if (prev) {
+          prev.count += 1;
+          if (updatedAt > prev.updatedAt) prev.updatedAt = updatedAt;
+        } else {
+          dirStats.set(wd, { workDir: wd, count: 1, updatedAt });
+        }
+      }
+      const workDirs = [...dirStats.values()]
+        .sort((a, b) => b.count - a.count || b.updatedAt - a.updatedAt)
+        .slice(0, 3)
+        .map(item => item.workDir);
+      out.push({
+        ...ctx,
+        workDirs,
+      });
+    }
+    return out;
+  },
+
+  /**
    * The Agent-facing Project context of one Session. Nested folders keep the
    * Agent contract a single Project:
    * - projectName is the folder path ("Outer / Inner");
@@ -446,27 +554,6 @@ export const yeaftProjectDb = {
     const project = stmts.getYeaftProjectForSession.get(ownerId, targetAgentId, targetSessionId);
     if (!project) return null;
     const tree = projectTree(stmts.getYeaftProjectsByUser.all(ownerId));
-    const chain = tree.pathOf(project.id);
-    const labels = chain.map((_, index) => chain.slice(0, index + 1).map(row => row.name).join(' / '));
-    const instructions = chain
-      .map((row, index) => ({
-        label: labels[index],
-        text: typeof row.instruction === 'string' ? row.instruction.trim() : '',
-      }))
-      .filter(item => item.text);
-    const sessionIds = new Set();
-    for (const folderId of tree.subtreeIds(chain[0].id)) {
-      for (const row of stmts.getYeaftProjectMembersForAgent.all(ownerId, folderId, targetAgentId)) {
-        if (row.session_id && row.session_id !== targetSessionId) sessionIds.add(row.session_id);
-      }
-    }
-    return {
-      projectId: project.id,
-      projectName: labels.at(-1),
-      projectInstruction: instructions.length === 1
-        ? instructions[0].text
-        : instructions.map(item => `[${item.label}]\n${item.text}`).join('\n\n'),
-      sessionIds: [...sessionIds],
-    };
+    return buildProjectContext(ownerId, targetAgentId, tree, project.id, targetSessionId);
   },
 };

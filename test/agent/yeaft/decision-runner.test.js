@@ -339,6 +339,7 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     expect(plannedBlockedFolder.result).toEqual({
       sceneId: 'general',
       workDir: '',
+      projectId: null,
       title: '修复前端样式',
       reason: 'invented path',
     });
@@ -362,6 +363,7 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     expect(plannedValid.result).toEqual({
       sceneId: 'frontend',
       workDir: '/workspace/yeaft-web-code-agent',
+      projectId: null,
       title: '调整按钮圆角',
       reason: 'matched repo',
     });
@@ -625,6 +627,128 @@ describe('Decision model configuration & scenario-tailored runner', () => {
       },
     });
     expect(trimmedMatch.result).toMatchObject({ decision: 'match', sessionId: 'sess_padded' });
+
+    // 6b. candidateProjects allowlist enforcement in auto-route-session and plan-new-session:
+    // valid create projectId is preserved, unlisted/forged projectId is rejected, downgraded match
+    // never carries a stale projectId, and prompts omit candidateProjects when none are supplied.
+    const projectPromptSeen = [];
+    const autoProjectValid = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call({ messages }) {
+          projectPromptSeen.push(JSON.parse(messages[0].content));
+          return {
+            text: '{"decision":"create","sessionId":null,"answeredRequestId":null,"confidence":0.9,"sceneId":"software","workDir":"/workspace/yeaft","projectId":"project-yeaft","title":"优化自动路由","reason":"strong Yeaft project match"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '帮我优化 Yeaft 的 session router',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/yeaft', name: 'yeaft' }],
+        candidateProjects: [{
+          id: 'project-yeaft',
+          name: 'Work / Yeaft',
+          instruction: 'PR + review + merge + tag',
+          workDirs: ['/workspace/yeaft'],
+        }],
+      },
+    });
+    expect(autoProjectValid.result).toMatchObject({
+      decision: 'create',
+      projectId: 'project-yeaft',
+      workDir: '/workspace/yeaft',
+    });
+    expect(projectPromptSeen[0].candidateProjects).toEqual([{
+      id: 'project-yeaft',
+      name: 'Work / Yeaft',
+      instruction: 'PR + review + merge + tag',
+      workDirs: ['/workspace/yeaft'],
+    }]);
+
+    // Unlisted projectId is rejected to null
+    const autoProjectForged = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"sceneId":"software","workDir":"","projectId":"project-evil","title":"Forged","reason":"hallucinated"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '新开一个任务',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateProjects: [{ id: 'project-yeaft', name: 'Yeaft' }],
+      },
+    });
+    expect(autoProjectForged.result).toMatchObject({ decision: 'create', projectId: null });
+
+    // Downgraded match (e.g. busy running low confidence) must NEVER inherit a stray projectId
+    const downgradedMatchWithProject = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"match","sessionId":"sess_run_1","confidence":0.6,"projectId":"project-yeaft","reason":"low conf busy"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '顺便帮我查个东西',
+        candidates: [{ sessionId: 'sess_run_1', title: 'Yeaft-Dev', isRunning: true, state: 'running' }],
+        allowedScenes: ['general', 'software'],
+        candidateProjects: [{ id: 'project-yeaft', name: 'Yeaft' }],
+      },
+    });
+    expect(downgradedMatchWithProject.result).toMatchObject({ decision: 'create', projectId: null });
+
+    // plan-new-session: valid projectId accepted, forged rejected, empty candidateProjects omitted from prompt
+    const planPrompts = [];
+    const planValid = await runDecision({
+      scenario: PLAN_NEW_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call({ messages }) {
+          planPrompts.push(JSON.parse(messages[0].content));
+          return {
+            text: '{"sceneId":"software","workDir":"/workspace/yeaft","projectId":"project-yeaft","title":"Yeaft 路由","reason":"direct match"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '给 Yeaft 增加项目自动归类',
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/yeaft', name: 'yeaft' }],
+        candidateProjects: [{ id: 'project-yeaft', name: 'Yeaft', workDirs: ['/workspace/yeaft'] }],
+      },
+    });
+    expect(planValid.result).toMatchObject({ projectId: 'project-yeaft', workDir: '/workspace/yeaft' });
+    expect(planPrompts[0].candidateProjects).toHaveLength(1);
+
+    const planNoProjects = await runDecision({
+      scenario: PLAN_NEW_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call({ messages }) {
+          planPrompts.push(JSON.parse(messages[0].content));
+          return {
+            text: '{"sceneId":"general","workDir":"","projectId":"project-yeaft","title":"闲聊","reason":"none"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '周末去哪玩',
+        allowedScenes: ['general'],
+      },
+    });
+    expect(planNoProjects.result).toMatchObject({ projectId: null });
+    expect(planPrompts[1].candidateProjects).toBeUndefined();
 
     // 7. Wire check through real AdapterRouter + OpenAIResponsesAdapter with YEAFT_THINKING_V1=1:
     // runDecision must NOT inject reasoning.effort on tight 220-256 token classification calls.

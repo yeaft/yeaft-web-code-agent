@@ -1933,6 +1933,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           _agentSessionIds: _untrustedIds,
           _allowedSessionIds: _untrustedAllowedIds,
           _projectContextsBySession: _untrustedProjectContexts,
+          _candidateProjects: _untrustedCandidateProjects,
           _shareOwnerId: _untrustedShareOwner,
           _knowledgeSessionIds: _untrustedKnowledgeIds,
           _requestClientId: _untrustedRequestClientId,
@@ -1965,8 +1966,25 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
               if (ctxObj) contextsBySession[sid] = ctxObj;
             }
             rest._projectContextsBySession = contextsBySession;
+            const sessionWorkDirsById = new Map();
+            for (const row of yeaftSessionDb.getByUser(client.userId)) {
+              if (row.agentId !== relayAgentId || row.isArchived) continue;
+              const wd = typeof row.workDir === 'string' ? row.workDir.trim() : '';
+              if (wd) {
+                sessionWorkDirsById.set(row.id, {
+                  workDir: wd,
+                  updatedAt: Number(row.updatedAt) || 0,
+                });
+              }
+            }
+            rest._candidateProjects = yeaftProjectDb.listAutoRouteCandidates(
+              client.userId,
+              relayAgentId,
+              { sessionWorkDirsById },
+            );
           } else {
             rest._allowedSessionIds = [];
+            rest._candidateProjects = [];
           }
         }
         if (relayType === 'yeaft_ask_user_answer') {

@@ -848,12 +848,35 @@ export async function handleAgentOutput(agentId, agent, msg) {
         || (targetClient?.authenticated && verifyAgentOwnership(agentId, targetClient.userId, targetClient.role)
           ? targetClient.userId
           : null);
+      let assignedProjectId = null;
       if (msg.ok && effectiveOwnerId && msg.decision === 'created' && msg.session?.id) {
         try {
           const existing = yeaftSessionDb.getForAgent(effectiveOwnerId, agentId, msg.session.id);
-          yeaftSessionDb.upsertFromSnapshot(effectiveOwnerId, agentId, { ...existing, ...msg.session });
+          const mergedSession = { ...existing, ...msg.session };
+          yeaftSessionDb.upsertFromSnapshot(effectiveOwnerId, agentId, mergedSession);
           agent.yeaftSessions ??= new Map();
-          agent.yeaftSessions.set(msg.session.id, { ...existing, ...msg.session });
+          agent.yeaftSessions.set(msg.session.id, mergedSession);
+          const requestedProjectId = typeof msg.projectId === 'string' ? msg.projectId.trim() : '';
+          let projectMembershipChanged = false;
+          if (requestedProjectId && !existing?.isArchived && !msg.session?.isArchived) {
+            try {
+              const assignment = yeaftProjectDb.assignNewSessionProject(
+                effectiveOwnerId,
+                agentId,
+                msg.session.id,
+                requestedProjectId,
+              );
+              if (assignment?.projectId) {
+                assignedProjectId = assignment.projectId;
+                projectMembershipChanged = assignment.assigned === true;
+              }
+            } catch (projErr) {
+              console.warn(`[Server] Failed to assign auto-routed Session ${msg.session.id} to Project ${requestedProjectId}:`, projErr?.message || projErr);
+            }
+          }
+          if (projectMembershipChanged) {
+            await syncProjectContextsToAgents(effectiveOwnerId, agentId);
+          }
           await broadcastSessionCatalog(effectiveOwnerId);
         } catch (err) {
           console.warn(`[Server] Failed to persist auto-routed Session ${msg.session.id}:`, err?.message || err);
@@ -875,6 +898,7 @@ export async function handleAgentOutput(agentId, agent, msg) {
           title: typeof msg.title === 'string' ? msg.title.slice(0, 240) : null,
           sceneId: typeof msg.sceneId === 'string' ? msg.sceneId.slice(0, 64) : null,
           workDir: typeof msg.workDir === 'string' ? msg.workDir.slice(0, 512) : '',
+          projectId: assignedProjectId,
           confidence: Number.isFinite(msg.confidence) ? msg.confidence : null,
           reason: typeof msg.reason === 'string' ? msg.reason.slice(0, 400) : '',
           decisionModel: typeof msg.decisionModel === 'string' ? msg.decisionModel.slice(0, 160) : null,
