@@ -802,6 +802,76 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     });
     expect(uniquelyDistinguishedChild.result).toMatchObject({ decision: 'create', projectId: 'project-be' });
 
+    // Distinct-checkout peers with the same leaf name: a model-proposed workDir MUST NOT
+    // eliminate an equally grounded peer in either auto-route-session or plan-new-session;
+    // only a caller-supplied preferredWorkDir disambiguates them.
+    const distinctCheckoutPeers = [
+      { id: 'project-ns-pay', name: 'Northstar / Payments', workDirs: ['/workspace/northstar-payments'] },
+      { id: 'project-eg-pay', name: 'Evergreen / Payments', workDirs: ['/workspace/evergreen-payments'] },
+    ];
+    const distinctCheckoutFolders = [
+      { path: '/workspace/northstar-payments', name: 'northstar-payments' },
+      { path: '/workspace/evergreen-payments', name: 'evergreen-payments' },
+    ];
+    const autoDistinctTie = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.95,"sceneId":"software","workDir":"/workspace/northstar-payments","projectId":"project-ns-pay","title":"Fix Payments build","reason":"model picked northstar"}',
+          };
+        },
+      },
+      input: {
+        newQuery: 'Fix the Payments build',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: distinctCheckoutFolders,
+        candidateProjects: distinctCheckoutPeers,
+      },
+    });
+    expect(autoDistinctTie.result).toMatchObject({ decision: 'create', projectId: null });
+
+    const planDistinctTie = await runDecision({
+      scenario: PLAN_NEW_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"sceneId":"software","workDir":"/workspace/northstar-payments","projectId":"project-ns-pay","title":"Fix Payments build","reason":"model picked northstar"}',
+          };
+        },
+      },
+      input: {
+        newQuery: 'Fix the Payments build',
+        allowedScenes: ['general', 'software'],
+        candidateFolders: distinctCheckoutFolders,
+        candidateProjects: distinctCheckoutPeers,
+      },
+    });
+    expect(planDistinctTie.result).toMatchObject({ projectId: null });
+
+    const planDistinctExplicitDir = await runDecision({
+      scenario: PLAN_NEW_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"sceneId":"software","workDir":"/workspace/northstar-payments","projectId":"project-ns-pay","title":"Fix Payments build","reason":"explicit dir"}',
+          };
+        },
+      },
+      input: {
+        newQuery: 'Fix the Payments build',
+        allowedScenes: ['general', 'software'],
+        candidateFolders: distinctCheckoutFolders,
+        candidateProjects: distinctCheckoutPeers,
+        preferredWorkDir: '/workspace/northstar-payments',
+      },
+    });
+    expect(planDistinctExplicitDir.result).toMatchObject({ projectId: 'project-ns-pay' });
+
     // Conflicting workDir (different repo) rejects Project assignment even when LLM suggests it
     const autoProjectConflictDir = await runDecision({
       scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,

@@ -260,12 +260,16 @@ export function isProjectAssignmentGrounded({
   if (targetScore <= 0) return false;
 
   const peers = Array.isArray(allProjects) ? allProjects : [];
+  // Keep workspace-conflict enforcement on the model-selected Project above,
+  // but only allow a CALLER-supplied explicit workDir to eliminate peers.
+  // A model-proposed workDir must never eliminate an equally grounded peer.
+  const peerWorkDir = hasExplicitWorkDir ? workDir : '';
   for (const other of peers) {
     if (!other || other.id === project.id) continue;
     const otherScore = projectGroundingSpecificity({
       project: other,
       newQuery,
-      workDir,
+      workDir: peerWorkDir,
       hasExplicitWorkDir,
     });
     if (otherScore >= targetScore) return false;

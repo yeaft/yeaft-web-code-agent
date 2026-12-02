@@ -1044,17 +1044,13 @@ function clearPendingAutoRouteProjectCommits() {
 export function handleYeaftAutoRouteProjectCommitted(msg = {}) {
   if (!msg || typeof msg !== 'object') return false;
   const commitToken = typeof msg.commitToken === 'string' ? msg.commitToken.trim() : '';
-  const fallbackKey = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
-  const key = (commitToken && pendingAutoRouteProjectCommits.has(commitToken))
-    ? commitToken
-    : fallbackKey;
-  if (!key) return false;
-  const pending = pendingAutoRouteProjectCommits.get(key);
+  if (!commitToken) return false;
+  const pending = pendingAutoRouteProjectCommits.get(commitToken);
   if (!pending) return false;
   if (typeof msg.sessionId === 'string' && msg.sessionId.trim() && msg.sessionId.trim() !== pending.sessionId) {
     return false;
   }
-  pendingAutoRouteProjectCommits.delete(key);
+  pendingAutoRouteProjectCommits.delete(commitToken);
   clearTimeout(pending.timer);
   const ackSyncSeq = projectContextSyncSeq;
   const normalized = msg.ok === true
