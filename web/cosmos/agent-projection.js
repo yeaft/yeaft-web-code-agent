@@ -540,8 +540,29 @@ function buildSessionProjectLookup(projects) {
   return { tree, bySessionKey };
 }
 
+const SESSION_STATUS_RANK = Object.freeze({ waiting: 0, running: 1, done: 2 });
+
 /**
- * Flatten a planet's sessions into a collapsible Project folder tree + ungrouped sessions.
+ * Deterministic ordering for single-Agent or merged cross-Agent session lists:
+ * waiting (AskUser) -> running -> done, then most recently updated first.
+ */
+export function sortCosmosSessions(sessions) {
+  const list = Array.isArray(sessions) ? sessions.slice() : [];
+  list.sort((a, b) => {
+    const ra = SESSION_STATUS_RANK[a?.status] ?? 2;
+    const rb = SESSION_STATUS_RANK[b?.status] ?? 2;
+    if (ra !== rb) return ra - rb;
+    const dt = (b?.updatedAt || 0) - (a?.updatedAt || 0);
+    if (dt !== 0) return dt;
+    const ka = a?.catalogKey || `${a?.agentId || ''}\u001f${a?.runtimeProvider || 'yeaft'}\u001f${a?.id || ''}`;
+    const kb = b?.catalogKey || `${b?.agentId || ''}\u001f${b?.runtimeProvider || 'yeaft'}\u001f${b?.id || ''}`;
+    return ka.localeCompare(kb);
+  });
+  return list;
+}
+
+/**
+ * Flatten one or more Agents' sessions into a collapsible Project folder tree + ungrouped sessions.
  */
 export function buildCosmosProjectSessionTree(projects, sessions, collapsedIds = new Set()) {
   const list = Array.isArray(sessions) ? sessions : [];
@@ -568,19 +589,27 @@ export function buildCosmosProjectSessionTree(projects, sessions, collapsedIds =
     let count = direct.length;
     let hasWaiting = direct.some((s) => s.status === 'waiting');
     let hasRunning = direct.some((s) => s.status === 'running');
+    const agentIdSet = new Set();
+    for (const s of direct) {
+      if (s?.agentId) agentIdSet.add(s.agentId);
+    }
     for (const child of tree.childrenOf(projectId)) {
       const cs = computeStats(child.id);
       count += cs.count;
       hasWaiting = hasWaiting || cs.hasWaiting;
       hasRunning = hasRunning || cs.hasRunning;
+      for (const aid of cs.agentIds) agentIdSet.add(aid);
     }
-    const stat = { count, hasWaiting, hasRunning };
+    const stat = { count, hasWaiting, hasRunning, agentIds: Array.from(agentIdSet) };
     subtreeStats.set(projectId, stat);
     return stat;
   };
   for (const root of tree.childrenOf(null)) computeStats(root.id);
 
   const items = [];
+  const sessionKeyOf = (session) => (
+    session?.catalogKey || `${session?.agentId || ''}\u001f${session?.runtimeProvider || 'yeaft'}\u001f${session?.id || ''}`
+  );
   const visit = (parentId, depth) => {
     for (const project of tree.childrenOf(parentId)) {
       const stats = subtreeStats.get(project.id);
@@ -594,6 +623,7 @@ export function buildCosmosProjectSessionTree(projects, sessions, collapsedIds =
         depth,
         collapsed,
         count: stats.count,
+        agentIds: stats.agentIds,
         status: stats.hasWaiting ? 'waiting' : (stats.hasRunning ? 'running' : 'done'),
       });
       if (collapsed) continue;
@@ -601,7 +631,7 @@ export function buildCosmosProjectSessionTree(projects, sessions, collapsedIds =
       for (const session of (rowsByProject.get(project.id) || [])) {
         items.push({
           kind: 'session',
-          key: session.catalogKey || `${session.agentId}:${session.id}`,
+          key: sessionKeyOf(session),
           session,
           project,
           depth: depth + 1,
@@ -615,7 +645,7 @@ export function buildCosmosProjectSessionTree(projects, sessions, collapsedIds =
   ungrouped.forEach((session, idx) => {
     items.push({
       kind: 'session',
-      key: session.catalogKey || `${session.agentId}:${session.id}`,
+      key: sessionKeyOf(session),
       session,
       project: null,
       depth: 0,

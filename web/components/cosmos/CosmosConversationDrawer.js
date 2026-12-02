@@ -39,7 +39,12 @@ import { alertDialog } from '../../utils/dialog.js';
 import {
   buildCosmosProjectSessionTree,
   filterCosmosSessions,
+  sortCosmosSessions,
 } from '../../cosmos/agent-projection.js';
+import {
+  DEFAULT_PLANET_ORDER,
+  PLANET_MAP,
+} from '../../cosmos/constants.js';
 import {
   requestSessionDiscovery,
   supportsSessionDiscovery,
@@ -113,6 +118,7 @@ export default {
       class="cosmos-drawer"
       :class="{
         'is-resizing': resizing || isDraggingResize,
+        'is-planet-shifting': planetShifting,
         'has-docked-status': sessionStatusOpen && sessionStatusDocked,
         'is-workbench-split': workbenchSplit,
       }"
@@ -158,6 +164,7 @@ export default {
           </button>
 
           <button
+            ref="historyToggleRef"
             type="button"
             class="cosmos-icon-btn"
             :class="{ 'is-active': historyOpen }"
@@ -268,53 +275,133 @@ export default {
         </div>
       </header>
 
-      <!-- Sidebar History, Project Tree & Session Search Switcher (opened via ☰) -->
-      <div v-if="historyOpen" class="cosmos-history-drawer" @keydown.esc.stop.prevent="closeHistoryDrawer">
-        <form
-          class="cosmos-history-search"
-          role="search"
-          :aria-label="$t('cosmos.panel.searchSessions')"
-          @submit.prevent="submitSessionSearch"
-        >
-          <svg class="cosmos-history-search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input
-            ref="sessionSearchInputRef"
-            v-model="sessionSearchQuery"
-            type="search"
-            autocomplete="off"
-            maxlength="160"
-            class="cosmos-history-search-input"
-            :placeholder="$t('cosmos.panel.searchSessionsPlaceholder')"
+      <!-- Sidebar History, Cross-Agent Planetary Switcher, Project Tree & Session Search (opened via ☰) -->
+      <div v-if="historyOpen" class="cosmos-history-drawer" @keydown.esc.stop.prevent="closeHistoryDrawer({ restoreFocus: true })">
+        <div class="cosmos-history-top">
+          <form
+            class="cosmos-history-search"
+            role="search"
             :aria-label="$t('cosmos.panel.searchSessions')"
-            @keydown.esc.stop.prevent="onSessionSearchEsc"
-          />
-          <button
-            v-if="sessionSearchQuery"
-            type="button"
-            class="cosmos-history-search-clear"
-            :title="$t('cosmos.panel.searchSessionsClear')"
-            :aria-label="$t('cosmos.panel.searchSessionsClear')"
-            @click="clearSessionSearch"
-          >×</button>
-        </form>
+            @submit.prevent="submitSessionSearch"
+          >
+            <svg class="cosmos-history-search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input
+              ref="sessionSearchInputRef"
+              v-model="sessionSearchQuery"
+              type="search"
+              autocomplete="off"
+              maxlength="160"
+              class="cosmos-history-search-input"
+              :placeholder="sessionSearchPlaceholder"
+              :aria-label="$t('cosmos.panel.searchSessions')"
+              @keydown.esc.stop.prevent="onSessionSearchEsc"
+            />
+            <button
+              v-if="sessionSearchQuery"
+              type="button"
+              class="cosmos-history-search-clear"
+              :title="$t('cosmos.panel.searchSessionsClear')"
+              :aria-label="$t('cosmos.panel.searchSessionsClear')"
+              @click="clearSessionSearch"
+            >×</button>
+          </form>
+
+          <!-- Planetary Agent Quick-Filter Strip (shown when 2+ Agents exist) -->
+          <div
+            v-if="showAgentScopeBar"
+            ref="scopeBarRef"
+            class="cosmos-history-scope-bar"
+            :class="{
+              'is-fade-left': scopeFadeLeft,
+              'is-fade-right': scopeFadeRight,
+            }"
+            role="group"
+            :aria-label="$t('cosmos.panel.filterByPlanet')"
+            @scroll="syncScopeBarFade"
+          >
+            <button
+              type="button"
+              class="cosmos-history-scope-pill is-all"
+              :class="{ 'is-active': effectiveAgentFilter === 'all' }"
+              :aria-pressed="effectiveAgentFilter === 'all' ? 'true' : 'false'"
+              @click="selectAgentFilter('all')"
+            >
+              <svg class="cosmos-history-scope-all-icon" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 1.2 9.5 6.5 14.8 8 9.5 9.5 8 14.8 6.5 9.5 1.2 8 6.5 6.5Z" />
+              </svg>
+              <span>{{ $t('cosmos.panel.filterAll') }}</span>
+              <span class="cosmos-history-scope-count">{{ totalSessionCount }}</span>
+            </button>
+
+            <button
+              v-for="chip in scopeAgentChips"
+              :key="chip.id"
+              type="button"
+              class="cosmos-history-scope-pill"
+              :class="{
+                'is-active': effectiveAgentFilter === chip.id,
+                'is-offline': !chip.online,
+              }"
+              :data-planet-orb="chip.planetOrb"
+              :aria-pressed="effectiveAgentFilter === chip.id ? 'true' : 'false'"
+              :title="chip.title"
+              @click="selectAgentFilter(chip.id)"
+            >
+              <span
+                class="cosmos-mini-planet is-scope"
+                :class="{ 'is-offline': !chip.online }"
+                :data-planet-orb="chip.planetOrb"
+                aria-hidden="true"
+              >
+                <span class="cosmos-mini-planet-sphere"></span>
+                <span v-if="chip.badgeStatus" class="cosmos-mini-planet-badge" :class="chip.badgeStatus"></span>
+              </span>
+              <span class="cosmos-history-scope-name">{{ chip.name }}</span>
+            </button>
+          </div>
+        </div>
 
         <div class="cosmos-history-scroll">
-          <!-- Filtered + Full-Text Discovery Results (Current Planet / Agent Only) -->
+          <!-- Filtered + Full-Text Discovery Results (All Planets or Filtered Planet) -->
           <template v-if="sessionSearchText">
             <button
               v-for="hit in mergedSessionSearchResults"
               :key="hit.key"
               type="button"
               class="cosmos-history-row cosmos-history-search-hit"
-              :class="{ 'is-active': isSessionSelected(hit.session) }"
-              @click="pickSession(agent.id, hit.session)"
+              :class="{
+                'is-active': isSessionSelected(hit.session),
+                'is-cross-agent': hit.agent.id !== agent.id,
+              }"
+              :data-planet-orb="planetOrbForAgent(hit.agent.id)"
+              :aria-current="isSessionSelected(hit.session) ? 'true' : undefined"
+              :title="sessionRowTooltip(hit.agent.id, hit.session)"
+              @click="pickSession(hit.agent.id, hit.session)"
             >
               <div class="cosmos-history-hit-top">
                 <span class="cosmos-history-row-left">
-                  <span class="cosmos-status-pip" :class="hit.session.status"></span>
+                  <span
+                    class="cosmos-mini-planet"
+                    :class="{ 'is-offline': !isAgentOnline(hit.agent.id) }"
+                    :data-planet-orb="planetOrbForAgent(hit.agent.id)"
+                    aria-hidden="true"
+                  >
+                    <span class="cosmos-mini-planet-sphere"></span>
+                    <span
+                      v-if="sessionBadgeStatus(hit.session)"
+                      class="cosmos-mini-planet-badge"
+                      :class="sessionBadgeStatus(hit.session)"
+                    ></span>
+                  </span>
                   <span class="cosmos-history-row-title">{{ hit.session.title }}</span>
                 </span>
-                <span class="cosmos-history-row-meta">{{ hit.session.updatedLabel }}</span>
+                <span class="cosmos-history-row-meta">
+                  <template v-if="showRowAgentMeta(hit.session, hit.agent.id)">
+                    <span class="cosmos-history-row-agent">{{ agentShortName(hit.agent.id) }}</span>
+                    <span v-if="hit.session.updatedLabel" class="cosmos-history-meta-sep" aria-hidden="true">·</span>
+                  </template>
+                  <span v-if="hit.session.updatedLabel" class="cosmos-history-row-time">{{ hit.session.updatedLabel }}</span>
+                </span>
               </div>
               <div v-if="hit.session.projectPath" class="cosmos-history-hit-tags">
                 <span class="cosmos-history-project-pill">
@@ -333,9 +420,12 @@ export default {
             </div>
           </template>
 
-          <!-- Current Planet Project Folder Tree + Ungrouped Sessions -->
+          <!-- Cross-Agent Project Folder Tree + Ungrouped Sessions -->
           <template v-else>
-            <div class="cosmos-history-group-label">{{ $t('cosmos.panel.allSessions') }}</div>
+            <div class="cosmos-history-group-label">
+              <span>{{ historyScopeHeading }}</span>
+              <span class="cosmos-history-group-count">{{ scopedSessions.length }}</span>
+            </div>
 
             <template v-for="item in currentProjectTree.items" :key="item.key">
               <button
@@ -350,31 +440,75 @@ export default {
                 <svg class="cosmos-history-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
                 <svg class="cosmos-history-folder-icon" viewBox="0 0 20 24" aria-hidden="true"><path d="M2.5 7.5a2 2 0 0 1 2-2h4l1.8 2H15.5a2 2 0 0 1 2 2V18h-15z"/></svg>
                 <span class="cosmos-history-folder-name" :title="item.pathLabel">{{ item.project.name }}</span>
+                <span v-if="folderOrbItems(item.agentIds).length > 1" class="cosmos-folder-orb-stack" aria-hidden="true">
+                  <span
+                    v-for="orbItem in folderOrbItems(item.agentIds)"
+                    :key="orbItem.agentId"
+                    class="cosmos-folder-orb cosmos-mini-planet-sphere"
+                    :class="{ 'is-offline': orbItem.offline }"
+                    :data-planet-orb="orbItem.orb"
+                  ></span>
+                </span>
                 <span v-if="item.status === 'waiting' || item.status === 'running'" class="cosmos-status-pip" :class="item.status"></span>
                 <span class="cosmos-history-folder-count">{{ item.count }}</span>
               </button>
 
               <template v-else>
                 <div v-if="item.groupStart" class="cosmos-history-group-label cosmos-history-ungrouped-label">
-                  {{ $t('cosmos.panel.ungroupedSessions') }}
+                  <span>{{ $t('cosmos.panel.ungroupedSessions') }}</span>
                 </div>
                 <button
                   type="button"
                   class="cosmos-history-row"
-                  :class="{ 'is-active': isSessionSelected(item.session), 'is-nested': item.depth > 0 }"
+                  :class="{
+                    'is-active': isSessionSelected(item.session),
+                    'is-nested': item.depth > 0,
+                    'is-cross-agent': (item.session.agentId || agent.id) !== agent.id,
+                  }"
                   :style="{ '--tree-depth': item.depth }"
-                  @click="pickSession(agent.id, item.session)"
+                  :data-planet-orb="planetOrbForAgent(item.session.agentId || agent.id)"
+                  :aria-current="isSessionSelected(item.session) ? 'true' : undefined"
+                  :title="sessionRowTooltip(item.session.agentId || agent.id, item.session)"
+                  @click="pickSession(item.session.agentId || agent.id, item.session)"
                 >
                   <span class="cosmos-history-row-left">
-                    <span class="cosmos-status-pip" :class="item.session.status"></span>
+                    <span
+                      class="cosmos-mini-planet"
+                      :class="{ 'is-offline': !isAgentOnline(item.session.agentId || agent.id) }"
+                      :data-planet-orb="planetOrbForAgent(item.session.agentId || agent.id)"
+                      aria-hidden="true"
+                    >
+                      <span class="cosmos-mini-planet-sphere"></span>
+                      <span
+                        v-if="sessionBadgeStatus(item.session)"
+                        class="cosmos-mini-planet-badge"
+                        :class="sessionBadgeStatus(item.session)"
+                      ></span>
+                    </span>
                     <span class="cosmos-history-row-title">{{ item.session.title }}</span>
                   </span>
-                  <span class="cosmos-history-row-meta">{{ item.session.updatedLabel }}</span>
+                  <span class="cosmos-history-row-meta">
+                    <template v-if="showRowAgentMeta(item.session)">
+                      <span class="cosmos-history-row-agent">{{ agentShortName(item.session.agentId) }}</span>
+                      <span v-if="item.session.updatedLabel" class="cosmos-history-meta-sep" aria-hidden="true">·</span>
+                    </template>
+                    <span v-if="item.session.updatedLabel" class="cosmos-history-row-time">{{ item.session.updatedLabel }}</span>
+                  </span>
                 </button>
               </template>
             </template>
 
-            <div v-if="!agent.sessions.length" class="cosmos-hover-empty">{{ $t('cosmos.agent.noSessions') }}</div>
+            <div v-if="!scopedSessions.length" class="cosmos-history-empty-box">
+              <div class="cosmos-hover-empty">
+                {{ effectiveAgentFilter === 'all' ? $t('cosmos.agent.noSessions') : $t('cosmos.panel.planetEmpty', { name: filteredAgentDisplayName }) }}
+              </div>
+              <button
+                v-if="effectiveAgentFilter !== 'all' && totalSessionCount > 0"
+                type="button"
+                class="cosmos-history-reset-btn"
+                @click="selectAgentFilter('all')"
+              >{{ $t('cosmos.panel.showAllPlanets') }}</button>
+            </div>
           </template>
         </div>
       </div>
@@ -530,6 +664,12 @@ export default {
     const DEFAULT_HISTORY_SENDER = 'user';
     const SESSION_SEARCH_DEBOUNCE_MS = 220;
     const historyOpen = Vue.ref(false);
+    const historyToggleRef = Vue.ref(null);
+    const scopeBarRef = Vue.ref(null);
+    const scopeFadeLeft = Vue.ref(false);
+    const scopeFadeRight = Vue.ref(false);
+    let scopeBarResizeObserver = null;
+    const selectedAgentFilter = Vue.ref('all');
     const sessionSearchQuery = Vue.ref('');
     const sessionSearchInputRef = Vue.ref(null);
     const sessionSearchPending = Vue.ref(false);
@@ -538,6 +678,10 @@ export default {
     let sessionSearchTimer = null;
     let sessionSearchController = null;
     let sessionDiscoveryGeneration = 0;
+
+    const planetShifting = Vue.ref(false);
+    let planetShiftTimer = null;
+    let planetShiftRaf = null;
 
     const drawerRootRef = Vue.ref(null);
     const resizeHandleRef = Vue.ref(null);
@@ -597,10 +741,175 @@ export default {
       (props.agent?.sessions || []).find((s) => isSessionSelected(s)) || null
     ));
 
+    const availableAgents = Vue.computed(() => {
+      const seen = new Set();
+      const list = [];
+      for (const ag of (Array.isArray(props.allAgents) ? props.allAgents : [])) {
+        if (!ag?.id || seen.has(ag.id)) continue;
+        seen.add(ag.id);
+        list.push(ag);
+      }
+      if (props.agent?.id && !seen.has(props.agent.id)) {
+        list.unshift(props.agent);
+      }
+      return list;
+    });
+
+    const availableAgentsById = Vue.computed(() => {
+      const map = new Map();
+      for (const ag of availableAgents.value) map.set(ag.id, ag);
+      return map;
+    });
+
+    const effectiveAgentFilter = Vue.computed(() => {
+      const raw = selectedAgentFilter.value;
+      if (!raw || raw === 'all') return 'all';
+      return availableAgentsById.value.has(raw) ? raw : 'all';
+    });
+
+    const showAgentScopeBar = Vue.computed(() => availableAgents.value.length > 1);
+
+    function planetOrbForAgent(agentId) {
+      if (!agentId) return 'unassigned';
+      const assigned = props.agentToPlanet?.[agentId];
+      if (assigned && PLANET_MAP[assigned]) return assigned;
+      if (agentId === props.agent?.id && props.planetId && PLANET_MAP[props.planetId]) {
+        return props.planetId;
+      }
+      return 'unassigned';
+    }
+
+    function planetNameForOrb(orb) {
+      if (orb && PLANET_MAP[orb]) return $t(`cosmos.planets.${orb}.name`);
+      return $t('cosmos.panel.unassignedPlanet');
+    }
+
+    function isAgentOnline(agentId) {
+      const ag = availableAgentsById.value.get(agentId);
+      return ag ? ag.online !== false : true;
+    }
+
+    function agentShortName(agentId) {
+      const ag = availableAgentsById.value.get(agentId);
+      return formatAgentDisplayName(ag || agentId || '');
+    }
+
+    function sessionBadgeStatus(session) {
+      if (!session) return '';
+      if (session.status === 'waiting') return 'waiting';
+      if (session.status === 'running') return 'running';
+      if (session.unread) return 'unread';
+      return '';
+    }
+
+    function sessionRowTooltip(agentId, session) {
+      const title = session?.title || '';
+      const name = agentShortName(agentId);
+      const orb = planetOrbForAgent(agentId);
+      const planetName = planetNameForOrb(orb);
+      if (!name) return title;
+      return `${title} · ${name} (${planetName})`;
+    }
+
+    function showRowAgentMeta(session, explicitAgentId = null) {
+      const aid = explicitAgentId || session?.agentId || '';
+      return Boolean(
+        effectiveAgentFilter.value === 'all'
+        && availableAgents.value.length > 1
+        && aid
+        && aid !== props.agent?.id,
+      );
+    }
+
+    function folderOrbItems(agentIds) {
+      if (effectiveAgentFilter.value !== 'all' || !Array.isArray(agentIds) || agentIds.length <= 1) return [];
+      return agentIds.slice(0, 3).map((aid) => ({
+        agentId: aid,
+        orb: planetOrbForAgent(aid),
+        offline: !isAgentOnline(aid),
+      }));
+    }
+
+    const scopeAgentChips = Vue.computed(() => {
+      const currentId = props.agent?.id || '';
+      const planetRank = (orb) => {
+        const idx = DEFAULT_PLANET_ORDER.indexOf(orb);
+        return idx >= 0 ? idx : DEFAULT_PLANET_ORDER.length;
+      };
+      return availableAgents.value
+        .map((ag) => {
+          const orb = planetOrbForAgent(ag.id);
+          const name = formatAgentDisplayName(ag);
+          const planetName = planetNameForOrb(orb);
+          const sessions = Array.isArray(ag.sessions) ? ag.sessions : [];
+          let badgeStatus = '';
+          if (sessions.some((s) => s?.status === 'waiting')) badgeStatus = 'waiting';
+          else if (sessions.some((s) => s?.status === 'running')) badgeStatus = 'running';
+          else if (sessions.some((s) => s?.unread)) badgeStatus = 'unread';
+          return {
+            id: ag.id,
+            name,
+            planetOrb: orb,
+            planetName,
+            title: `${name} · ${planetName}`,
+            online: ag.online !== false,
+            sessionCount: sessions.length,
+            badgeStatus,
+            isCurrent: ag.id === currentId,
+            planetOrder: planetRank(orb),
+          };
+        })
+        .sort((a, b) => (
+          Number(b.isCurrent) - Number(a.isCurrent)
+          || Number(b.online) - Number(a.online)
+          || a.planetOrder - b.planetOrder
+          || a.name.localeCompare(b.name)
+        ));
+    });
+
+    const totalSessionCount = Vue.computed(() => (
+      availableAgents.value.reduce((sum, ag) => sum + (Array.isArray(ag.sessions) ? ag.sessions.length : 0), 0)
+    ));
+
+    const scopedAgents = Vue.computed(() => {
+      if (effectiveAgentFilter.value === 'all') return availableAgents.value;
+      const single = availableAgentsById.value.get(effectiveAgentFilter.value);
+      return single ? [single] : availableAgents.value;
+    });
+
+    const scopedSessions = Vue.computed(() => {
+      const rows = [];
+      for (const ag of scopedAgents.value) {
+        for (const s of (Array.isArray(ag.sessions) ? ag.sessions : [])) {
+          if (!s) continue;
+          rows.push(s.agentId ? s : { ...s, agentId: ag.id });
+        }
+      }
+      return scopedAgents.value.length > 1 ? sortCosmosSessions(rows) : rows;
+    });
+
+    const filteredAgentDisplayName = Vue.computed(() => {
+      if (effectiveAgentFilter.value === 'all') return '';
+      return agentShortName(effectiveAgentFilter.value);
+    });
+
+    const sessionSearchPlaceholder = Vue.computed(() => (
+      effectiveAgentFilter.value === 'all'
+        ? $t('cosmos.panel.searchSessionsPlaceholder')
+        : $t('cosmos.panel.searchPlanetPlaceholder', { name: filteredAgentDisplayName.value })
+    ));
+
+    const historyScopeHeading = Vue.computed(() => {
+      if (effectiveAgentFilter.value === 'all') return $t('cosmos.panel.allSessions');
+      const orb = planetOrbForAgent(effectiveAgentFilter.value);
+      const planetName = planetNameForOrb(orb);
+      return `${filteredAgentDisplayName.value} · ${planetName}`;
+    });
+
     const currentProjectTree = Vue.computed(() => (
       buildCosmosProjectSessionTree(
         store.sessionProjects || [],
-        props.agent?.sessions || [],
+        scopedSessions.value,
         collapsedProjectIds.value,
       )
     ));
@@ -836,34 +1145,45 @@ export default {
       sceneErrorKey.value ? $t(`yeaft.session.scene.${sceneErrorKey.value}`) : ''
     ));
 
-    // Strictly scoped to the active planet's Agent (never cross-planet)
-    const currentAgentScope = Vue.computed(() => (props.agent ? [props.agent] : []));
-
+    // Scoped to all planets by default, or to the selected planetary filter chip
     const planetLabelByAgentId = Vue.computed(() => {
-      if (!props.agent?.id) return {};
-      const pid = props.agentToPlanet?.[props.agent.id] || props.planetId || '';
-      return pid ? { [props.agent.id]: $t(`cosmos.planets.${pid}.name`) } : {};
+      const out = {};
+      for (const ag of scopedAgents.value) {
+        if (!ag?.id) continue;
+        const orb = planetOrbForAgent(ag.id);
+        out[ag.id] = planetNameForOrb(orb);
+      }
+      return out;
     });
 
     const sessionSearchText = Vue.computed(() => (
       historyOpen.value ? sessionSearchQuery.value.trim() : ''
     ));
 
-    const discoveryAgentId = Vue.computed(() => {
-      const aid = props.agent?.id;
-      if (!aid || store.sessionDiscoverySupported !== true || store.connectionState !== 'connected') return null;
+    const discoveryAgentIds = Vue.computed(() => {
+      if (store.sessionDiscoverySupported !== true || store.connectionState !== 'connected') return [];
       const rawAgents = Array.isArray(store.agents) ? store.agents : [];
-      const match = rawAgents.find((a) => a?.id === aid && a.online && supportsSessionDiscovery(a));
-      return match ? aid : null;
+      const liveDiscoverySet = new Set();
+      for (const a of rawAgents) {
+        if (a?.id && a.online && supportsSessionDiscovery(a)) liveDiscoverySet.add(a.id);
+      }
+      const ids = [];
+      for (const ag of scopedAgents.value) {
+        if (ag?.id && liveDiscoverySet.has(ag.id)) ids.push(ag.id);
+      }
+      return ids;
     });
+
+    const discoveryAgentIdsKey = Vue.computed(() => discoveryAgentIds.value.join('\u001f'));
 
     const agentDeletionEpochKey = Vue.computed(() => {
       const map = store.yeaftTurnDeleteHistoryBySession;
-      const aid = props.agent?.id;
-      if (!map || !aid) return '';
+      if (!map) return '';
+      const scopedSet = new Set(scopedAgents.value.map((ag) => ag.id));
+      if (!scopedSet.size) return '';
       const parts = [];
       for (const [key, deletion] of Object.entries(map)) {
-        if (deletion?.agentId === aid) {
+        if (deletion?.agentId && scopedSet.has(deletion.agentId)) {
           parts.push(`${key}:${deletion.epoch ?? 0}`);
         }
       }
@@ -872,7 +1192,7 @@ export default {
     });
 
     const localSessionSearchHits = Vue.computed(() => (
-      filterCosmosSessions(currentAgentScope.value, sessionSearchText.value, {
+      filterCosmosSessions(scopedAgents.value, sessionSearchText.value, {
         planetLabelByAgentId: planetLabelByAgentId.value,
       })
     ));
@@ -883,22 +1203,28 @@ export default {
     );
 
     const mergedSessionSearchResults = Vue.computed(() => {
-      if (!sessionSearchText.value || !props.agent?.id) return [];
-      const currentAgentId = props.agent.id;
+      if (!sessionSearchText.value) return [];
+      const scopedById = new Map();
+      // FTS session_discovery returns native Yeaft sessions only; never join onto CLI rows or across Agents.
+      const nativeYeaftByAgentAndSessionId = new Map();
+      for (const ag of scopedAgents.value) {
+        if (!ag?.id) continue;
+        scopedById.set(ag.id, ag);
+        for (const s of (Array.isArray(ag.sessions) ? ag.sessions : [])) {
+          if (s?.runtimeProvider === 'yeaft' && s.id) {
+            nativeYeaftByAgentAndSessionId.set(`${ag.id}\u001f${s.id}`, s);
+          }
+        }
+      }
+      if (!scopedById.size) return [];
+
       const byKey = new Map();
       const ordered = [];
 
-      // FTS session_discovery returns native Yeaft sessions only; never join onto CLI rows.
-      const nativeYeaftBySessionId = new Map();
-      for (const s of (props.agent.sessions || [])) {
-        if (s?.runtimeProvider === 'yeaft' && s.id) {
-          nativeYeaftBySessionId.set(s.id, s);
-        }
-      }
-
       for (const hit of localSessionSearchHits.value) {
-        if (hit.agent.id !== currentAgentId) continue;
-        const k = canonicalSessionKey(currentAgentId, hit.session);
+        const aid = hit?.agent?.id;
+        if (!aid || !scopedById.has(aid)) continue;
+        const k = canonicalSessionKey(aid, hit.session);
         if (byKey.has(k)) continue;
         const entry = {
           key: k,
@@ -912,13 +1238,15 @@ export default {
 
       const ftsRows = [];
       for (const resp of sessionDiscoveryResponses.value) {
-        if (resp?.agentId !== currentAgentId) continue;
+        const respAgentId = resp?.agentId;
+        const respAgent = respAgentId ? scopedById.get(respAgentId) : null;
+        if (!respAgent) continue;
         const results = Array.isArray(resp.results) ? resp.results : [];
         results.forEach((hit, rank) => {
           if (!hit?.sessionId) return;
-          const nativeSession = nativeYeaftBySessionId.get(hit.sessionId);
+          const nativeSession = nativeYeaftByAgentAndSessionId.get(`${respAgentId}\u001f${hit.sessionId}`);
           if (!nativeSession) return;
-          const k = canonicalSessionKey(currentAgentId, nativeSession);
+          const k = canonicalSessionKey(respAgentId, nativeSession);
           const snippet = typeof hit.snippet === 'string' ? hit.snippet.trim() : '';
           if (byKey.has(k)) {
             const existing = byKey.get(k);
@@ -931,7 +1259,7 @@ export default {
             updatedAt: nativeSession.updatedAt || 0,
             entry: {
               key: k,
-              agent: props.agent,
+              agent: respAgent,
               session: nativeSession,
               snippet,
             },
@@ -963,32 +1291,37 @@ export default {
 
     async function runSessionDiscoverySearch(generation) {
       const query = sessionSearchText.value;
-      const agentId = discoveryAgentId.value;
-      if (!query || !agentId || generation !== sessionDiscoveryGeneration) {
+      const targetIds = discoveryAgentIds.value.slice();
+      if (!query || !targetIds.length || generation !== sessionDiscoveryGeneration) {
         if (generation === sessionDiscoveryGeneration) sessionSearchPending.value = false;
         return;
       }
       const controller = new AbortController();
       const { signal } = controller;
       sessionSearchController = controller;
-      try {
-        const data = await requestSessionDiscovery(store, agentId, 'search', { query }, signal);
-        if (!signal.aborted && generation === sessionDiscoveryGeneration
-            && props.agent?.id === agentId && Array.isArray(data?.results)) {
-          sessionDiscoveryResponses.value = [{ agentId, results: data.results }];
+      const tasks = targetIds.map(async (agentId) => {
+        try {
+          const data = await requestSessionDiscovery(store, agentId, 'search', { query }, signal);
+          if (!signal.aborted && generation === sessionDiscoveryGeneration
+              && discoveryAgentIds.value.includes(agentId)
+              && Array.isArray(data?.results)) {
+            const next = sessionDiscoveryResponses.value.filter((r) => r?.agentId !== agentId);
+            next.push({ agentId, results: data.results });
+            sessionDiscoveryResponses.value = next;
+          }
+        } catch {
+          // Local title/project hits remain visible even if FTS is unavailable or aborted.
         }
-      } catch {
-        // Local title/project hits remain visible even if FTS is unavailable or aborted.
-      } finally {
-        if (!signal.aborted && generation === sessionDiscoveryGeneration) {
-          sessionSearchPending.value = false;
-        }
+      });
+      await Promise.allSettled(tasks);
+      if (!signal.aborted && generation === sessionDiscoveryGeneration) {
+        sessionSearchPending.value = false;
       }
     }
 
     function queueSessionDiscoverySearch(delay = SESSION_SEARCH_DEBOUNCE_MS) {
       cancelSessionDiscoverySearch();
-      if (!sessionSearchText.value || !discoveryAgentId.value) return;
+      if (!sessionSearchText.value || !discoveryAgentIds.value.length) return;
       const generation = sessionDiscoveryGeneration;
       sessionSearchPending.value = true;
       sessionSearchTimer = setTimeout(() => {
@@ -998,7 +1331,7 @@ export default {
     }
 
     Vue.watch(
-      () => [sessionSearchText.value, discoveryAgentId.value, store.ws],
+      () => [sessionSearchText.value, discoveryAgentIdsKey.value, store.ws],
       () => {
         queueSessionDiscoverySearch();
       },
@@ -1017,9 +1350,52 @@ export default {
       (next, prev) => {
         if (next === prev) return;
         sessionSearchQuery.value = '';
+        selectedAgentFilter.value = 'all';
         cancelSessionDiscoverySearch();
       },
     );
+
+    function clearPlanetShiftTimers() {
+      if (planetShiftTimer) {
+        clearTimeout(planetShiftTimer);
+        planetShiftTimer = null;
+      }
+      if (planetShiftRaf && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(planetShiftRaf);
+        planetShiftRaf = null;
+      }
+    }
+
+    Vue.watch(
+      () => props.planetId,
+      (next, prev) => {
+        if (!prev || !next || next === prev) return;
+        clearPlanetShiftTimers();
+        planetShifting.value = false;
+        const trigger = () => {
+          planetShiftRaf = null;
+          planetShifting.value = true;
+          planetShiftTimer = setTimeout(() => {
+            planetShifting.value = false;
+            planetShiftTimer = null;
+          }, 390);
+        };
+        if (typeof requestAnimationFrame === 'function') {
+          planetShiftRaf = requestAnimationFrame(trigger);
+        } else {
+          Vue.nextTick(trigger);
+        }
+      },
+    );
+
+    function selectAgentFilter(agentId) {
+      if (!agentId || agentId === 'all') {
+        selectedAgentFilter.value = 'all';
+      } else {
+        selectedAgentFilter.value = effectiveAgentFilter.value === agentId ? 'all' : agentId;
+      }
+      if (!sessionSearchText.value) expandActiveProjectAncestors();
+    }
 
     function expandActiveProjectAncestors() {
       const pid = activeProjectedSession.value?.projectId;
@@ -1042,10 +1418,14 @@ export default {
       collapsedProjectIds.value = next;
     }
 
-    function closeHistoryDrawer() {
+    function closeHistoryDrawer({ restoreFocus = false } = {}) {
       historyOpen.value = false;
       sessionSearchQuery.value = '';
+      selectedAgentFilter.value = 'all';
       cancelSessionDiscoverySearch();
+      if (restoreFocus) {
+        Vue.nextTick(() => historyToggleRef.value?.focus?.());
+      }
     }
 
     function toggleHistoryDrawer() {
@@ -1054,6 +1434,7 @@ export default {
         return;
       }
       if (sessionStatusOpen.value && !sessionStatusDocked.value) sessionStatusOpen.value = false;
+      selectedAgentFilter.value = 'all';
       historyOpen.value = true;
       expandActiveProjectAncestors();
       Vue.nextTick(() => sessionSearchInputRef.value?.focus?.());
@@ -1069,7 +1450,7 @@ export default {
       if (sessionSearchQuery.value) {
         clearSessionSearch();
       } else {
-        closeHistoryDrawer();
+        closeHistoryDrawer({ restoreFocus: true });
       }
     }
 
@@ -1086,9 +1467,12 @@ export default {
       if (!s) return false;
       if (s.runtimeProvider === 'yeaft') {
         const sid = store.yeaftActiveSessionFilter || sessionsStore?.activeSessionId;
-        return isYeaftView.value && s.id === sid && s.agentId === store.currentAgent;
+        const activeAgentId = store.currentAgent || props.agent?.id;
+        return isYeaftView.value && s.id === sid && s.agentId === activeAgentId;
       }
-      return !isYeaftView.value && s.id === store.currentConversation;
+      return !isYeaftView.value
+        && s.id === store.currentConversation
+        && (!s.agentId || !store.currentAgent || s.agentId === store.currentAgent);
     }
 
     function pickSession(agentId, session) {
@@ -1561,22 +1945,70 @@ export default {
       chatInputRef.value?.replaceDraft?.(text || '');
     }
 
+    function disconnectScopeBarObserver() {
+      if (scopeBarResizeObserver) {
+        scopeBarResizeObserver.disconnect();
+        scopeBarResizeObserver = null;
+      }
+    }
+
+    function syncScopeBarFade() {
+      const el = scopeBarRef.value;
+      if (!el) {
+        scopeFadeLeft.value = false;
+        scopeFadeRight.value = false;
+        return;
+      }
+      const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+      scopeFadeLeft.value = maxScroll > 2 && el.scrollLeft > 2;
+      scopeFadeRight.value = maxScroll > 2 && el.scrollLeft < maxScroll - 2;
+    }
+
+    Vue.watch(
+      scopeBarRef,
+      (el) => {
+        disconnectScopeBarObserver();
+        if (!el) {
+          scopeFadeLeft.value = false;
+          scopeFadeRight.value = false;
+          return;
+        }
+        Vue.nextTick(syncScopeBarFade);
+        if (typeof ResizeObserver === 'function') {
+          scopeBarResizeObserver = new ResizeObserver(() => syncScopeBarFade());
+          scopeBarResizeObserver.observe(el);
+        }
+      },
+      { flush: 'post' },
+    );
+
+    Vue.watch(
+      () => [historyOpen.value, scopeAgentChips.value.length, props.drawerWidth, props.viewportWidth],
+      () => {
+        if (historyOpen.value) Vue.nextTick(syncScopeBarFade);
+      },
+      { flush: 'post' },
+    );
+
     Vue.onBeforeUnmount(() => {
       window.removeEventListener('blur', onWindowBlurResize);
       endDrawerResize();
       clearSearchTimers();
+      clearPlanetShiftTimers();
+      disconnectScopeBarObserver();
       cancelSessionDiscoverySearch();
     });
 
     expose({
       openSessionSwitcher({ focusSearch = true } = {}) {
         if (sessionStatusOpen.value && !sessionStatusDocked.value) sessionStatusOpen.value = false;
+        selectedAgentFilter.value = 'all';
         historyOpen.value = true;
         expandActiveProjectAncestors();
         if (focusSearch) Vue.nextTick(() => sessionSearchInputRef.value?.focus?.());
       },
-      closeSessionSwitcher() {
-        closeHistoryDrawer();
+      closeSessionSwitcher(opts) {
+        closeHistoryDrawer(opts);
       },
       isHistoryOpen() {
         return historyOpen.value;
@@ -1603,9 +2035,24 @@ export default {
       drawerRootRef,
       resizeHandleRef,
       isDraggingResize,
+      planetShifting,
       ariaMaxDrawerWidth,
       ariaCurrentDrawerWidth,
       historyOpen,
+      historyToggleRef,
+      scopeBarRef,
+      scopeFadeLeft,
+      scopeFadeRight,
+      syncScopeBarFade,
+      selectedAgentFilter,
+      effectiveAgentFilter,
+      showAgentScopeBar,
+      scopeAgentChips,
+      totalSessionCount,
+      scopedSessions,
+      filteredAgentDisplayName,
+      sessionSearchPlaceholder,
+      historyScopeHeading,
       sessionSearchQuery,
       sessionSearchInputRef,
       sessionSearchText,
@@ -1613,6 +2060,14 @@ export default {
       currentProjectTree,
       mergedSessionSearchResults,
       activeSessionProjectPath,
+      planetOrbForAgent,
+      isAgentOnline,
+      agentShortName,
+      sessionBadgeStatus,
+      sessionRowTooltip,
+      showRowAgentMeta,
+      folderOrbItems,
+      selectAgentFilter,
       sessionStatusOpen,
       sessionStatusDocked,
       sessionStatusToggleRef,

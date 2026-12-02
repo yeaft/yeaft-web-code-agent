@@ -3375,7 +3375,10 @@ export default {
       if (currentBand.value === 'galaxy' && creationsStore.igniteDraft?.open) { creationsStore.igniteDraft.open = false; return; }
       if (bookCreateOpen.value) { bookCreateOpen.value = false; return; }
       if (eventSim.active?.observing) { onReturnFromEvent(); return; }
-      if (drawerOpen.value && drawerRef.value?.isHistoryOpen?.()) { drawerRef.value.closeSessionSwitcher?.(); return; }
+      if (drawerOpen.value && drawerRef.value?.isHistoryOpen?.()) {
+        drawerRef.value.closeSessionSwitcher?.({ restoreFocus: true });
+        return;
+      }
       if (drawerOpen.value && drawerRef.value?.isSearchOpen?.()) { drawerRef.value.closeSearch?.(); return; }
       if (store.workbenchExpanded && drawerOpen.value) { collapseOpenWorkbench(); return; }
       if (drawerOpen.value && drawerRef.value?.isSessionStatusOpen?.()) {
