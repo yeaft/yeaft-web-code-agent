@@ -76,6 +76,9 @@ const App = {
     }, { immediate: true, flush: 'sync' });
 
     function closeOldSurfaces() {
+      // An explicit jump (including to the current route or to Loading)
+      // supersedes any deferred create/restore/fork navigation.
+      chatStore.sessionBranchNavigationGeneration++;
       invalidateCliConversationStartNavigation(chatStore);
       dismissDialogs();
       dismissImagePreviews();
