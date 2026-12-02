@@ -39,13 +39,13 @@ function findRejectedOptionalFields(status, raw, activeFields, body) {
   const matchers = activeFields.map(field => {
     const info = fieldPathRegex(field, body);
     if (info.isInclude) {
-      const valueToken = `(?:'reasoning\\.encrypted_content'|"reasoning\\.encrypted_content"|\`reasoning\\.encrypted_content\`|reasoning\\.encrypted_content(?=$|[\\s.,;:)\\]]))`;
+      const valueToken = `(?:'reasoning\\.encrypted_content'|"reasoning\\.encrypted_content"|\`reasoning\\.encrypted_content\`|reasoning\\.encrypted_content(?=$|[\\s,;:)\\]]|\\.(?:\\s|$)))`;
       const wholeToken = `['"\x60]?(?:body\\.)?include['"\x60]?`;
       const idxToken = info.autoIdx >= 0
         ? `['"\x60]?(?:body\\.)?include(?:\\.${info.autoIdx}|\\[${info.autoIdx}\\])['"\x60]?`
         : null;
       const wholeMessageMatch = new RegExp(`^(?:${unsupported} (?:request )?(?:parameter|field|argument|name)(?: supplied)?\\s*:?\\s*${wholeToken}(?: is not supported(?: (?:with|by|for) this model)?)?|${wholeToken}\\s*:\\s*${extra})\\.?$`, 'i');
-      const valueMessageMatch = new RegExp(`^(?:${invalidOrUnsupported} (?:request )?(?:parameter|field|argument|name|value)(?: supplied)?\\s*:?\\s*${valueToken}(?:(?:\\.|\\s|$)[^\\n]*)?|${valueToken}\\s*(?::|is)\\s*(?:not supported|invalid|unsupported)[^\\n]*)\\.?$`, 'i');
+      const valueMessageMatch = new RegExp(`^(?:${invalidOrUnsupported} (?:request )?(?:parameter|field|argument|name|value)(?: supplied)?\\s*:?\\s*${valueToken}(?:(?:\\.(?:\\s|$)|[\\s,;:)\\]]|$)[^\\n]*)?|${valueToken}\\s*(?::|is)\\s*(?:not supported|invalid|unsupported)[^\\n]*)\\.?$`, 'i');
       const idxMessageMatch = idxToken
         ? new RegExp(`^(?:${invalidOrUnsupported} (?:request )?(?:parameter|field|argument|name|value)(?: supplied)?\\s*:?\\s*${idxToken}(?:(?:\\.|\\s|$)[^\\n]*)?)\\.?$`, 'i')
         : null;
