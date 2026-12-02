@@ -312,18 +312,27 @@ describe('native Gemini adapter', () => {
     expect(contents.filter(row => row.role === 'user').flatMap(row => row.parts).filter(part => part.functionResponse).map(part => part.functionResponse.response.output)).toEqual(['result-0', 'result-1']);
   });
 
-  it('preserves HTTP status and classifies 400 INVALID_ARGUMENT without swallowing auth or context errors', async () => {
+  it('preserves HTTP status and classifies 400 INVALID_ARGUMENT without leaking raw body or swallowing auth/context errors', async () => {
+    const secret = 'TOP_SECRET_SIGNED_URL_TOKEN_98765';
     global.fetch = vi.fn(async () => new Response(JSON.stringify({
-      error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Too many function declarations (171)' },
+      error: { code: 400, status: 'INVALID_ARGUMENT', message: `Too many function declarations near ${secret}` },
     }), { status: 400, headers: { 'content-type': 'application/json' } }));
     for (const run of [() => adapter().call(params), () => collect(adapter().stream(params))]) {
       await expect(run()).rejects.toSatisfy(err => err instanceof LLMInvalidRequestError
         && err.statusCode === 400
         && err.providerStatus === 'INVALID_ARGUMENT'
         && err.reasonCode === 'invalid_argument'
-        && /HTTP 400 INVALID_ARGUMENT/.test(err.message)
-        && /Too many function declarations/.test(err.message));
+        && err.message === 'Gemini API error (HTTP 400 INVALID_ARGUMENT)'
+        && !err.message.includes(secret));
     }
+
+    // Plain-text / non-JSON 400 body and non-allowlisted provider codes must never echo into the public message.
+    global.fetch = vi.fn(async () => new Response(`secret=${secret}`, { status: 400 }));
+    await expect(collect(adapter().stream(params))).rejects.toSatisfy(err => err instanceof LLMInvalidRequestError
+      && err.statusCode === 400
+      && err.reasonCode === 'invalid_request'
+      && err.message === 'Gemini API error (HTTP 400)'
+      && !err.message.includes(secret));
 
     // Empty/proxy-stripped 400 body still produces LLMInvalidRequestError with statusCode 400.
     global.fetch = vi.fn(async () => new Response('', { status: 400 }));

@@ -368,7 +368,10 @@ export class AnthropicAdapter extends LLMAdapter {
     if (body.includes('prompt is too long') || body.includes('max_tokens')) {
       return new LLMContextError(`Anthropic context error (${authHint}): ${body}`);
     }
-    const invalidRequest = classifyInvalidRequestError(status, body, { prefix: `Anthropic API error (${authHint})` });
+    const invalidRequest = classifyInvalidRequestError(status, body, {
+      prefix: `Anthropic API error (${authHint})`,
+      fallbackMessage: `Anthropic API error ${status} (${authHint}): ${body}`,
+    });
     if (invalidRequest) return invalidRequest;
     if (status >= 500) {
       return classifyUpstreamHeadersTimeout(status, body) || new LLMServerError(`Anthropic server error (${authHint}): ${body}`, status);

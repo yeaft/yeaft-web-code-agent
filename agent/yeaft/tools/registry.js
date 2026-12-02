@@ -371,12 +371,24 @@ export function normalizePluginToolPolicy(plugins) {
 /**
  * Check a canonical ToolDef against the Agent-level plugin selection. MCP
  * tools are controlled by server name; built-ins use their canonical name.
+ *
+ * When a plugin policy restricts built-in `tools` while explicitly allowing
+ * one or more MCP servers, `DiscoverTools` remains accessible as a read-only
+ * schema-activation mechanism so allowed MCP tools stay reachable without
+ * dumping every MCP schema into unrelated requests.
  */
 export function isToolHiddenByPluginPolicy(tool, plugins) {
   if (!tool) return true;
   const policy = normalizePluginToolPolicy(plugins);
   if (tool.mcpServer) {
     return policy.mcpServers !== null && !policy.mcpServers.has(tool.mcpServer);
+  }
+  if (tool.name === 'DiscoverTools' && policy.tools !== null && !policy.tools.has(tool.name)) {
+    // Only keep DiscoverTools implicitly available when the policy leaves MCP
+    // enabled (or omits mcpServers) and does NOT explicitly zero out every
+    // category (`tools: [], mcpServers: []`).
+    const allowsMcp = policy.mcpServers === null ? policy.tools.size > 0 : policy.mcpServers.size > 0;
+    if (allowsMcp) return false;
   }
   return policy.tools !== null && !policy.tools.has(tool.name);
 }

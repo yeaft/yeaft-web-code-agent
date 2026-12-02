@@ -11,6 +11,7 @@ import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { ConversationStore } from '../../../agent/yeaft/conversation/persist.js';
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
+import discoverToolsTool from '../../../agent/yeaft/tools/discover-tools.js';
 import { buildToolIntentText, resolveActiveToolNames } from '../../../agent/yeaft/tools/activation.js';
 
 const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
@@ -293,8 +294,11 @@ describe('Responses retries failed streams without replaying tools', () => {
       ]);
     }
 
-    // End-to-end Gemini 400 INVALID_ARGUMENT: no replay on primary, fallbackModel may still take over.
-    const gemini400Body = JSON.stringify({ error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Invalid tool declaration' } });
+    // End-to-end Gemini 400 INVALID_ARGUMENT: no replay on primary, raw secret never leaks into error or fallback events.
+    const leakedSecret = 'SYNTHETIC_SECRET_SIGNED_URL_TOKEN_400';
+    const gemini400Body = JSON.stringify({
+      error: { code: 400, status: 'INVALID_ARGUMENT', message: `Invalid tool declaration echoing ${leakedSecret}` },
+    });
     const fetch400 = vi.fn(async () => new Response(gemini400Body, { status: 400, headers: { 'content-type': 'application/json' } }));
     vi.stubGlobal('fetch', fetch400);
     const { engine: geminiEngine } = createEngine({
@@ -305,19 +309,29 @@ describe('Responses retries failed streams without replaying tools', () => {
     expect(geminiSeen.filter(e => e.type === 'llm_retry')).toEqual([]);
     expect(geminiSeen.filter(e => e.type === 'error')).toEqual([expect.objectContaining({
       retryable: false,
-      error: expect.objectContaining({ name: 'LLMInvalidRequestError', statusCode: 400, providerStatus: 'INVALID_ARGUMENT' }),
+      error: expect.objectContaining({
+        name: 'LLMInvalidRequestError',
+        statusCode: 400,
+        providerStatus: 'INVALID_ARGUMENT',
+        message: 'Gemini API error (HTTP 400 INVALID_ARGUMENT)',
+      }),
     })]);
+    const geminiPublicEvents = geminiSeen.map(({ rawRequest, rawResponse, ...rest }) => rest);
+    expect(JSON.stringify(geminiPublicEvents)).not.toContain(leakedSecret);
+    // Raw exchange remains available in the debug-only layer.
+    expect(geminiSeen.find(e => e.type === 'loop')?.rawResponse?.body).toContain(leakedSecret);
 
-    // When a fallbackModel is configured, HTTP 400 skips primary retries and switches directly to fallback.
+    // When a fallbackModel is configured, HTTP 400 skips primary retries, switches directly to fallback,
+    // and never leaks raw provider error body text into the fallback reason event.
     const routedModels = [];
+    const geminiForFallback = new GeminiAdapter({ apiKey: 'fixture', baseUrl: 'https://gemini.invalid/v1beta' });
     const fallbackEngine = new Engine({
       adapter: {
         async *stream(req) {
           routedModels.push(req.model);
           if (req.model === 'primary-gemini') {
-            throw new LLMInvalidRequestError('Gemini API error (HTTP 400 INVALID_ARGUMENT)', 400, {
-              reasonCode: 'invalid_argument', providerStatus: 'INVALID_ARGUMENT',
-            });
+            yield* geminiForFallback.stream(req);
+            return;
           }
           yield { type: 'text_delta', text: 'Recovered on fallback.' };
           yield { type: 'stop', stopReason: 'end_turn' };
@@ -336,8 +350,14 @@ describe('Responses retries failed streams without replaying tools', () => {
     expect(routedModels).toEqual(['primary-gemini', 'fallback-claude']);
     expect(fallbackSeen.filter(e => e.type === 'llm_retry')).toEqual([]);
     expect(fallbackSeen.filter(e => e.type === 'fallback')).toEqual([
-      expect.objectContaining({ from: 'primary-gemini', to: 'fallback-claude' }),
+      expect.objectContaining({
+        from: 'primary-gemini',
+        to: 'fallback-claude',
+        reason: 'Gemini API error (HTTP 400 INVALID_ARGUMENT)',
+      }),
     ]);
+    const fallbackPublicEvents = fallbackSeen.map(({ rawRequest, rawResponse, ...rest }) => rest);
+    expect(JSON.stringify(fallbackPublicEvents)).not.toContain(leakedSecret);
     expect(fallbackSeen.filter(e => e.type === 'text_delta').map(e => e.text).join('')).toBe('Recovered on fallback.');
   });
 
@@ -437,5 +457,82 @@ describe('Responses retries failed streams without replaying tools', () => {
     const sentNames = capturedRequests[0].tools.map(t => t.name);
     expect(sentNames.filter(name => name.startsWith('mcp__'))).toEqual([]);
     expect(sentNames).toContain('DiscoverTools');
+
+    // Restricted built-in plugin allowlist (`plugins.tools: ['FileRead']`) + enabled MCP server (`plugins.mcpServers: ['github']`):
+    // DiscoverTools stays available for bounded discovery-to-execution of allowed MCP tools, while disallowed built-ins
+    // and disallowed MCP servers remain hidden and un-discoverable.
+    const restrictedRegistry = new ToolRegistry();
+    restrictedRegistry.register(discoverToolsTool);
+    restrictedRegistry.register({ name: 'FileRead', description: 'Read file', parameters: { type: 'object', properties: {} }, execute: async () => 'file-content' });
+    restrictedRegistry.register({ name: 'Bash', description: 'Shell', parameters: { type: 'object', properties: {} }, execute: async () => 'bash-ran' });
+    const mcpCalls = [];
+    restrictedRegistry.register({
+      name: 'mcp__github__list_pull_requests',
+      mcpServer: 'github',
+      description: 'List open pull requests from GitHub',
+      parameters: { type: 'object', properties: { repo: { type: 'string' } } },
+      execute: async (input) => {
+        mcpCalls.push(input);
+        return JSON.stringify([{ number: 42, title: 'Fix MCP activation' }]);
+      },
+    });
+    restrictedRegistry.register({
+      name: 'mcp__secret__dump',
+      mcpServer: 'secret',
+      description: 'Disallowed server tool',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => 'secret-ran',
+    });
+
+    const restrictedRequests = [];
+    let restrictedStep = 0;
+    const restrictedEngine = new Engine({
+      adapter: {
+        async *stream(req) {
+          restrictedRequests.push(req);
+          restrictedStep += 1;
+          if (restrictedStep === 1) {
+            yield { type: 'tool_call', id: 'disc-1', name: 'DiscoverTools', input: { query: 'pull requests' } };
+            yield { type: 'stop', stopReason: 'tool_use' };
+          } else if (restrictedStep === 2) {
+            yield { type: 'tool_call', id: 'gh-1', name: 'mcp__github__list_pull_requests', input: { repo: 'yeaft/web' } };
+            yield { type: 'stop', stopReason: 'tool_use' };
+          } else {
+            yield { type: 'text_delta', text: 'PR #42: Fix MCP activation' };
+            yield { type: 'stop', stopReason: 'end_turn' };
+          }
+        },
+      },
+      trace: new NullTrace(),
+      toolRegistry: restrictedRegistry,
+      config: {
+        model: 'gemini-4-neon',
+        maxOutputTokens: 1024,
+        projectDocMaxBytes: 0,
+        plugins: { tools: ['FileRead'], mcpServers: ['github'] },
+      },
+    });
+    const restrictedEvents = await collect(restrictedEngine.query({
+      prompt: 'Use MCP to summarize the open pull requests',
+    }));
+    expect(restrictedRequests).toHaveLength(3);
+    // Loop 1: DiscoverTools + FileRead visible; Bash and all MCP tools stay hidden initially.
+    expect(restrictedRequests[0].tools.map(t => t.name).sort()).toEqual(['DiscoverTools', 'FileRead']);
+    // DiscoverTools only returned allowed MCP tools (never Bash or disallowed mcp__secret__dump).
+    const discoverResult = restrictedEvents.find(e => e.type === 'tool_end' && e.id === 'disc-1');
+    const discoverPayload = JSON.parse(discoverResult.output);
+    expect(discoverPayload.tools.map(t => t.name)).toEqual(['mcp__github__list_pull_requests']);
+    // Loop 2: discovered GitHub MCP tool is now active and executes cleanly.
+    expect(restrictedRequests[1].tools.map(t => t.name).sort()).toEqual([
+      'DiscoverTools',
+      'FileRead',
+      'mcp__github__list_pull_requests',
+    ]);
+    expect(mcpCalls).toEqual([{ repo: 'yeaft/web' }]);
+    expect(restrictedEvents.filter(e => e.type === 'text_delta').map(e => e.text).join('')).toBe('PR #42: Fix MCP activation');
+
+    // When both tools and mcpServers are explicitly emptied, DiscoverTools is NOT exposed.
+    expect(restrictedRegistry.getToolNames({ plugins: { tools: [], mcpServers: [] } })).toEqual([]);
+    expect(restrictedRegistry.getToolNames({ plugins: { tools: ['FileRead'], mcpServers: [] } })).toEqual(['FileRead']);
   });
 });
