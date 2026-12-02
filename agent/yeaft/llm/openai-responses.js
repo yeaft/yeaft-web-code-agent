@@ -335,18 +335,25 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     return input;
   }
 
-  #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, context, onProviderDiagnostics, onRequestStart, maxRequestBodyBytes }) {
+  async #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, onRequestStart, maxRequestBodyBytes }) {
     let promptCachingStatus = cacheKeySent ? 'sent-unverified' : 'not-sent';
     let nativeReasoningActive = Boolean(requestBody.include?.includes('reasoning.encrypted_content'));
-    return fetchWithPromptCacheFallback({ url, headers, body: requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, providerLabel: 'OpenAI', field: 'prompt_cache_key',
+    let includeFallbackTriggered = false;
+    const result = await fetchWithPromptCacheFallback({ url, headers, body: requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, providerLabel: 'OpenAI', field: 'prompt_cache_key',
       maxRequestBodyBytes,
       withoutCache: cacheKeySent ? ({ prompt_cache_key, ...uncached }) => uncached : undefined,
       withoutParallelToolCalls: autoParallelToolCallsSent ? ({ parallel_tool_calls, ...withoutParallel }) => withoutParallel : undefined,
       withoutInclude: autoReasoningIncludeSent ? payload => {
-        if (!Array.isArray(payload.include)) return payload;
-        const remaining = payload.include.filter(item => item !== 'reasoning.encrypted_content');
-        const { include, ...rest } = payload;
-        return remaining.length > 0 ? { ...rest, include: remaining } : rest;
+        const next = { ...payload };
+        if (Array.isArray(next.include)) {
+          const remaining = next.include.filter(item => item !== 'reasoning.encrypted_content');
+          if (remaining.length > 0) next.include = remaining;
+          else delete next.include;
+        }
+        if (typeof buildFallbackInput === 'function') {
+          next.input = toWellFormedJson(buildFallbackInput());
+        }
+        return next;
       } : undefined,
       onRequestStart,
       onCacheFallback: () => {
@@ -355,11 +362,16 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
           nativeReasoningState: nativeReasoningActive, promptCaching: promptCachingStatus });
       },
       onIncludeFallback: () => {
+        includeFallbackTriggered = true;
         nativeReasoningActive = false;
         onProviderDiagnostics?.({ ...context.diagnostics,
           nativeReasoningState: false, promptCaching: promptCachingStatus });
       },
     });
+    const effectiveContext = includeFallbackTriggered
+      ? { ...context, capabilities: { ...context.capabilities, nativeReasoningState: false } }
+      : context;
+    return { ...result, effectiveContext };
   }
 
   // ─── Error classification ───────────────────────────────
@@ -495,8 +507,14 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       'Authorization': `Bearer ${this.#apiKey}`,
     };
 
-    const { response, errorBody, body: wireBody } = await this.#dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
-      cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, context, onProviderDiagnostics,
+    const buildFallbackInput = () => this.#translateInput(
+      messages,
+      { ...context, capabilities: { ...context.capabilities, nativeReasoningState: false } },
+      requestIdentity,
+      codecs,
+    );
+    const { response, errorBody, body: wireBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
+      cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics,
       onRequestStart: headersTimeoutMs => onRequestStart?.({ effort: effortDecision.effective, streamIdleTimeoutMs: idleMs, headersTimeoutMs }) });
     const rawRequest = redactRawRequest({ url, method: 'POST', headers, body: wireBody });
 
@@ -549,7 +567,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       for (const call of calls) yield call;
       // Filtered items (possibly marked incomplete) are never native replay state; run calls replay from history.
       if (!filtered && ['completed', 'incomplete'].includes(result.status)) {
-        const state = createProviderState({ context, identity: requestIdentity, items, responseId: result.id, responsesArguments: responsesArgumentProjection(items, codecs) });
+        const state = createProviderState({ context: effectiveContext, identity: requestIdentity, items, responseId: result.id, responsesArguments: responsesArgumentProjection(items, codecs) });
         if (state) yield { type: 'provider_state', providerState: state, providerStateBytes: providerStateBytes(state) };
       }
       const usage = result.usage || {};
@@ -820,7 +838,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
               return;
             }
             const state = outputArr.filter(item => item?.type === 'function_call').length === completedToolCalls.size
-              ? createProviderState({ context, identity: requestIdentity, items: outputArr, responseId: respObj.id,
+              ? createProviderState({ context: effectiveContext, identity: requestIdentity, items: outputArr, responseId: respObj.id,
                 responsesArguments: responsesArgumentProjection(outputArr, codecs) }) : null;
             // Completion events may arrive out of order; dispatch in model output order.
             for (const [, call] of [...completedToolCalls].sort(([a], [b]) => a - b)) {
@@ -957,8 +975,14 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
 
     const url = `${this.#baseUrl}/responses`;
     const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.#apiKey}` };
-    const { response, errorBody } = await this.#dispatch({ url, headers, requestBody, signal, maxRequestBodyBytes,
-      cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, context, onProviderDiagnostics, onRequestStart });
+    const buildFallbackInput = () => this.#translateInput(
+      messages,
+      { ...context, capabilities: { ...context.capabilities, nativeReasoningState: false } },
+      requestIdentity,
+      codecs,
+    );
+    const { response, errorBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, maxRequestBodyBytes,
+      cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, onRequestStart });
     if (!response.ok) throw this.#classifyError(response.status, errorBody, response);
 
     const result = await response.json();
@@ -987,7 +1011,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     return {
       text,
       providerState: !filtered && ['completed', 'incomplete'].includes(result.status)
-        ? createProviderState({ context, identity: requestIdentity, items, responseId: result.id,
+        ? createProviderState({ context: effectiveContext, identity: requestIdentity, items, responseId: result.id,
           responsesArguments: responsesArgumentProjection(items, codecs) }) : null,
       stopReason: this.#mapStopReason(result, false),
       usage: {

@@ -252,6 +252,14 @@ export function createProviderState({ context, identity, items, responseId, requ
     return null;
   }
   if (!Array.isArray(items) || !items.length) return null;
+  // On unverified custom Responses gateways, only persist native replay state
+  // when the gateway actually returned a validated encrypted reasoning item.
+  // Gateways that omit encrypted reasoning keep legacy function_call replay.
+  if (context.protocol === 'openai-responses'
+    && context.diagnostics?.capabilitySource === 'custom-endpoint-protocol'
+    && !items.some(item => item?.type === 'reasoning' && nonempty(item.encrypted_content))) {
+    return null;
+  }
   const state = { version: 1, protocol: context.protocol, origin: clone(context.origin), owner: requestOwner(identity),
     ...(nonempty(responseId) ? { responseId } : {}), items: clone(items) };
   if (!PROTOCOLS.has(state.protocol)) return null;

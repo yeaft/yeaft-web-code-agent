@@ -926,7 +926,7 @@ async function runStreamJson(config, args) {
 
   const streamExcludeTools = args.inputFormat === 'stream-json'
     ? CLI_PEER_TOOL_NAMES
-    : [...CLI_PEER_TOOL_NAMES, ...CLI_NON_INTERACTIVE_UI_TOOL_NAMES];
+    : [...CLI_PEER_TOOL_NAMES, 'AskUser'];
   const loaded = await loadSession({
     dir: config.dir,
     workDir,
