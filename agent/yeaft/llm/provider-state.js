@@ -92,7 +92,7 @@ export function createProviderContext({ protocol, baseUrl, providerId, credentia
     capabilities: {
       nativeReasoningState: enabled('nativeReasoningState'),
       promptCaching: Boolean(endpoint) && capabilities.translation !== true && (capabilities.promptCaching ?? true) === true,
-      parallelToolCalls: enabled('parallelToolCalls'),
+      parallelToolCalls: Boolean(endpoint) && capabilities.translation !== true && (capabilities.parallelToolCalls ?? true) === true,
       eagerInputStreaming: protocol === 'anthropic' && enabled('eagerInputStreaming'),
     },
     diagnostics: { capabilitySource: capabilities.translation ? 'translation-disabled' : native ? 'native-endpoint' : 'custom-endpoint-protocol' },

@@ -18,6 +18,7 @@ import {
   wrapInvocationInSystemdUserService,
 } from '../systemd-scope.js';
 import { runProcess } from './process-runner.js';
+import { isSafeReadOnlyBashCommand } from './bash-readonly.js';
 
 export { buildShellInvocation, runCommand as runShellCommand };
 
@@ -275,7 +276,10 @@ Guidelines:
   // machine. A second ToolRegistry timer can preempt that cleanup and turn an
   // owned exit 124 into a fatal orphan, so it must stay disabled for this tool.
   timeoutMs: 0,
-  isConcurrencySafe: () => false,
+  isConcurrencySafe: (input) => process.platform !== 'win32'
+    && input?.background !== true
+    && isSafeReadOnlyBashCommand(input?.command),
+  parallelExecutionPolicy: 'read-only-verified',
   isReadOnly: () => false,
   // A detached shell task can write after this tool has returned. Once one is
   // launched, same-query filesystem reads must execute instead of reusing a
