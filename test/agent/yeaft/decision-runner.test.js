@@ -754,6 +754,54 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     });
     expect(autoParentDirRejected.result).toMatchObject({ decision: 'create', projectId: null });
 
+    // Ambiguous sibling Projects sharing parent name or monorepo workDir MUST degrade to ungrouped
+    // unless the query uniquely distinguishes one child's leaf name.
+    const monorepoProjects = [
+      { id: 'project-be', name: 'Aurora / Backend', workDirs: ['/workspace/aurora'] },
+      { id: 'project-fe', name: 'Aurora / Frontend', workDirs: ['/workspace/aurora'] },
+    ];
+    const tieByParentName = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.95,"sceneId":"software","workDir":"/workspace/aurora","projectId":"project-be","title":"Aurora 任务","reason":"guessed child"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '帮我排查一下 Aurora 的问题',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/aurora', name: 'aurora' }],
+        candidateProjects: monorepoProjects,
+        preferredWorkDir: '/workspace/aurora',
+      },
+    });
+    expect(tieByParentName.result).toMatchObject({ decision: 'create', projectId: null });
+
+    const uniquelyDistinguishedChild = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.95,"sceneId":"software","workDir":"/workspace/aurora","projectId":"project-be","title":"Aurora Backend","reason":"leaf matched"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '帮我排查一下 Aurora Backend 的接口超时',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/aurora', name: 'aurora' }],
+        candidateProjects: monorepoProjects,
+        preferredWorkDir: '/workspace/aurora',
+      },
+    });
+    expect(uniquelyDistinguishedChild.result).toMatchObject({ decision: 'create', projectId: 'project-be' });
+
     // Conflicting workDir (different repo) rejects Project assignment even when LLM suggests it
     const autoProjectConflictDir = await runDecision({
       scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,

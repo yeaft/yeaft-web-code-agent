@@ -146,6 +146,7 @@ export function validatePlanNewSessionOutput(parsed, {
   const projectId = (matchedProject
     && isProjectAssignmentGrounded({
       project: matchedProject,
+      allProjects: boundedProjects,
       newQuery,
       workDir: effectiveWorkDir,
       hasExplicitWorkDir: hasExplicitWorkDir && Boolean(effectiveWorkDir),

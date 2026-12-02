@@ -299,6 +299,7 @@ export function validateAutoRouteSessionOutput(parsed, {
       && confidenceAllowsProject
       && isProjectAssignmentGrounded({
         project: matchedProject,
+        allProjects: boundedProjects,
         newQuery,
         workDir,
         hasExplicitWorkDir: hasExplicitWorkDir && Boolean(workDir),

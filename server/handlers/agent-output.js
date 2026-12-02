@@ -860,11 +860,12 @@ export async function handleAgentOutput(agentId, agent, msg) {
         sessionIds: [],
       };
       const respondCommit = async (ok, projectContext = null) => {
-        if (!requestId) return;
+        if (!commitToken && !requestId) return;
         const resolved = projectContext && typeof projectContext === 'object' ? projectContext : emptyContext;
         await sendToAgent(agent, {
           type: 'yeaft_auto_route_project_committed',
-          requestId,
+          requestId: requestId || null,
+          commitToken: commitToken || null,
           sessionId: sessionId || null,
           ok: ok === true,
           projectId: resolved.projectId || null,

@@ -1027,35 +1027,43 @@ const vpCurrentTodos = new Map();
 const sessionContexts = new Map();
 /** Latest server-authoritative Project identity and same-Agent siblings per Session. */
 const projectContextBySession = new Map();
+const projectContextSeqBySession = new Map();
+let projectContextSyncSeq = 0;
 const pendingAutoRouteProjectCommits = new Map();
 const AUTO_ROUTE_PROJECT_COMMIT_TIMEOUT_MS = 3000;
 
 function clearPendingAutoRouteProjectCommits() {
   for (const [, pending] of pendingAutoRouteProjectCommits) {
     clearTimeout(pending.timer);
-    try { pending.resolve({ status: 'timeout', context: null }); } catch { /* ignore */ }
+    try { pending.resolve({ status: 'timeout', context: null, ackSyncSeq: projectContextSyncSeq }); } catch { /* ignore */ }
   }
   pendingAutoRouteProjectCommits.clear();
+  projectContextSeqBySession.clear();
 }
 
 export function handleYeaftAutoRouteProjectCommitted(msg = {}) {
   if (!msg || typeof msg !== 'object') return false;
-  const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
-  if (!requestId) return false;
-  const pending = pendingAutoRouteProjectCommits.get(requestId);
+  const commitToken = typeof msg.commitToken === 'string' ? msg.commitToken.trim() : '';
+  const fallbackKey = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+  const key = (commitToken && pendingAutoRouteProjectCommits.has(commitToken))
+    ? commitToken
+    : fallbackKey;
+  if (!key) return false;
+  const pending = pendingAutoRouteProjectCommits.get(key);
   if (!pending) return false;
   if (typeof msg.sessionId === 'string' && msg.sessionId.trim() && msg.sessionId.trim() !== pending.sessionId) {
     return false;
   }
-  pendingAutoRouteProjectCommits.delete(requestId);
+  pendingAutoRouteProjectCommits.delete(key);
   clearTimeout(pending.timer);
+  const ackSyncSeq = projectContextSyncSeq;
   const normalized = msg.ok === true
     ? normalizeProjectContext(msg.projectContext, pending.sessionId)
     : null;
   if (normalized?.projectId) {
-    pending.resolve({ status: 'committed', context: normalized });
+    pending.resolve({ status: 'committed', context: normalized, ackSyncSeq });
   } else {
-    pending.resolve({ status: 'rejected', context: null });
+    pending.resolve({ status: 'rejected', context: null, ackSyncSeq });
   }
   return true;
 }
@@ -1068,37 +1076,37 @@ async function commitAutoRouteProjectWithServer({
   session: sessionSnapshot,
   timeoutMs = AUTO_ROUTE_PROJECT_COMMIT_TIMEOUT_MS,
 }) {
-  if (!requestId || !commitToken || !sessionId || !projectId) {
-    return { status: 'skipped', context: null };
+  if (!commitToken || !sessionId || !projectId) {
+    return { status: 'skipped', context: null, ackSyncSeq: projectContextSyncSeq };
   }
   if (!ctx.serverCapabilities?.has?.('auto_route_project_commit')) {
-    return { status: 'skipped', context: null };
+    return { status: 'skipped', context: null, ackSyncSeq: projectContextSyncSeq };
   }
   return new Promise((resolve) => {
-    const prev = pendingAutoRouteProjectCommits.get(requestId);
+    const prev = pendingAutoRouteProjectCommits.get(commitToken);
     if (prev) {
       clearTimeout(prev.timer);
-      try { prev.resolve({ status: 'timeout', context: null }); } catch { /* ignore */ }
+      try { prev.resolve({ status: 'timeout', context: null, ackSyncSeq: projectContextSyncSeq }); } catch { /* ignore */ }
     }
     const timer = setTimeout(() => {
-      if (pendingAutoRouteProjectCommits.get(requestId)?.resolve === resolve) {
-        pendingAutoRouteProjectCommits.delete(requestId);
+      if (pendingAutoRouteProjectCommits.get(commitToken)?.resolve === resolve) {
+        pendingAutoRouteProjectCommits.delete(commitToken);
       }
-      resolve({ status: 'timeout', context: null });
+      resolve({ status: 'timeout', context: null, ackSyncSeq: projectContextSyncSeq });
     }, timeoutMs);
-    pendingAutoRouteProjectCommits.set(requestId, { sessionId, resolve, timer });
+    pendingAutoRouteProjectCommits.set(commitToken, { sessionId, resolve, timer });
     Promise.resolve(sendToServer({
       type: 'yeaft_auto_route_commit_project',
-      requestId,
+      requestId: requestId || null,
       commitToken,
       sessionId,
       projectId,
       session: sessionSnapshot,
     })).catch(() => {
-      if (pendingAutoRouteProjectCommits.get(requestId)?.resolve === resolve) {
-        pendingAutoRouteProjectCommits.delete(requestId);
+      if (pendingAutoRouteProjectCommits.get(commitToken)?.resolve === resolve) {
+        pendingAutoRouteProjectCommits.delete(commitToken);
         clearTimeout(timer);
-        resolve({ status: 'timeout', context: null });
+        resolve({ status: 'timeout', context: null, ackSyncSeq: projectContextSyncSeq });
       }
     });
   });
@@ -4518,6 +4526,8 @@ export function handleYeaftProjectContextSync(msg) {
       projectInstruction: '',
       sessionIds: [],
     });
+    projectContextSyncSeq += 1;
+    projectContextSeqBySession.set(sessionId, projectContextSyncSeq);
   }
 }
 
@@ -8402,6 +8412,7 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
         if (supportsProjectCommit
             && typeof decision.projectId === 'string'
             && allowedCandidateProjectIds.has(decision.projectId)) {
+          const preCommitSyncSeq = projectContextSyncSeq;
           const commitResult = await commitAutoRouteProjectWithServer({
             requestId,
             commitToken,
@@ -8409,14 +8420,18 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
             projectId: decision.projectId,
             session: createdSession,
           });
+          const latestSessionSyncSeq = projectContextSeqBySession.get(targetSessionId) || 0;
           if (commitResult.status === 'committed') {
-            // Prefer any newer Server sync that arrived after the commit ACK.
-            committedProjectContext = projectContextBySession.get(targetSessionId) || commitResult.context;
+            // Only prefer cached sync if it strictly arrived AFTER the commit ACK;
+            // a pre-ACK cached ungrouped snapshot must NEVER override a valid commit ACK.
+            committedProjectContext = latestSessionSyncSeq > commitResult.ackSyncSeq
+              ? projectContextBySession.get(targetSessionId)
+              : commitResult.context;
           } else if (commitResult.status === 'timeout') {
-            // Reconcile against any authoritative sync that landed before timeout;
+            // Reconcile only against an authoritative sync that arrived AFTER commit was sent;
             // if membership is still unknown, fail closed rather than running turn 1
             // with an unverified ungrouped context.
-            if (projectContextBySession.has(targetSessionId)) {
+            if (latestSessionSyncSeq > preCommitSyncSeq && projectContextBySession.has(targetSessionId)) {
               committedProjectContext = projectContextBySession.get(targetSessionId);
             } else {
               commitTimedOut = true;

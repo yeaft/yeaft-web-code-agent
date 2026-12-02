@@ -1838,14 +1838,21 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
               if (serverShouldReject) {
                 bridge.handleYeaftAutoRouteProjectCommitted({
                   requestId: frame.requestId,
+                  commitToken: frame.commitToken,
                   sessionId: frame.sessionId,
                   ok: false,
                   projectId: null,
                   projectContext: { projectId: null, projectName: null, projectInstruction: '', sessionIds: [] },
                 });
               } else {
+                // Simulate a stale pre-ACK ungrouped sync arriving BEFORE the commit ACK;
+                // the valid commit ACK MUST still win over this pre-ACK cache entry!
+                bridge.handleYeaftProjectContextSync({
+                  contexts: [{ sessionId: frame.sessionId, projectContext: null }],
+                });
                 bridge.handleYeaftAutoRouteProjectCommitted({
-                  requestId: frame.requestId,
+                  requestId: 'truncated-or-different-id',
+                  commitToken: frame.commitToken,
                   sessionId: frame.sessionId,
                   ok: true,
                   projectId: frame.projectId,

@@ -183,57 +183,92 @@ export function boundCandidateProjects(candidateProjects, maxItems = 20) {
 }
 
 /**
- * Independent grounding and workspace-conflict guard for auto-route Project
- * assignment. Treats the LLM's `projectId` as a suggestion that must be backed
- * by evidence independent of the model's own proposed `(workDir, projectId)` pair:
- *   1. Workspace conflict check: if the Project has member `workDirs` and the
- *      Session has a concrete `workDir`, the Session's `workDir` MUST equal or
- *      be nested inside one of the Project's `workDirs` (never a parent folder
- *      or a different repo).
- *   2. Independent grounding:
- *      - Caller-supplied explicit `workDir` (`hasExplicitWorkDir: true`) matching
- *        the Project's `workDirs` is sufficient independent evidence; OR
- *      - `newQuery` explicitly references the Project's name/hierarchy segment
- *        or one of its member repo basenames.
+ * Compute grounding specificity for one candidate Project:
+ *   0 = not grounded or has a workspace conflict
+ *   1 = grounded by non-leaf ancestor segment, repo basename, or caller explicit workDir
+ *   2 = grounded by explicit mention of the Project's own leaf name (most specific)
  *
  * Projects without `workDirs` (e.g. non-repo / writing / planning Projects)
  * never trigger a workspace conflict.
  */
-export function isProjectAssignmentGrounded({
+function projectGroundingSpecificity({
   project,
   newQuery = '',
   workDir = '',
   hasExplicitWorkDir = false,
 } = {}) {
-  if (!project || typeof project !== 'object') return false;
+  if (!project || typeof project !== 'object') return 0;
   const projectDirs = Array.isArray(project.workDirs)
     ? project.workDirs.map(normalizePathForCompare).filter(Boolean)
     : [];
   const chosenDir = normalizePathForCompare(workDir);
 
-  let matchesProjectDir = false;
+  let explicitDirGrounded = false;
   if (projectDirs.length > 0 && chosenDir) {
-    matchesProjectDir = projectDirs.some(dir => isSameOrSubdir(chosenDir, dir));
+    const matchesProjectDir = projectDirs.some(dir => isSameOrSubdir(chosenDir, dir));
     // Hard conflict guard: explicit different repo or ambiguous parent folder is rejected.
-    if (!matchesProjectDir) return false;
-    // Only a CALLER-supplied explicit workDir counts as independent workspace grounding.
-    // A model-proposed workDir cannot self-justify its own projectId without query grounding.
-    if (hasExplicitWorkDir) return true;
+    if (!matchesProjectDir) return 0;
+    if (hasExplicitWorkDir) explicitDirGrounded = true;
   }
 
   const queryLower = String(newQuery || '').trim().toLowerCase();
-  if (!queryLower) return false;
-
   const segments = String(project.name || '')
     .split('/')
     .map(s => s.trim())
     .filter(Boolean);
-  for (const segment of segments) {
-    if (queryMatchesToken(queryLower, segment)) return true;
+  const leafSegment = segments.length > 0 ? segments[segments.length - 1] : '';
+  const ancestorSegments = segments.slice(0, -1);
+
+  if (queryLower && leafSegment && queryMatchesToken(queryLower, leafSegment)) {
+    return 2;
+  }
+  if (explicitDirGrounded) return 1;
+  if (!queryLower) return 0;
+
+  for (const segment of ancestorSegments) {
+    if (queryMatchesToken(queryLower, segment)) return 1;
   }
   for (const dir of projectDirs) {
     const base = dir.split('/').filter(Boolean).pop() || '';
-    if (queryMatchesToken(queryLower, base)) return true;
+    if (queryMatchesToken(queryLower, base)) return 1;
   }
-  return false;
+  return 0;
+}
+
+/**
+ * Independent grounding, workspace-conflict, and ambiguity/tie guard for
+ * auto-route Project assignment.
+ *
+ * Returns `true` ONLY when `project` is grounded AND strictly distinguishes
+ * itself from every other viable candidate in `allProjects` (ties such as
+ * sibling subfolders sharing a parent name or monorepo `workDir` degrade to
+ * ungrouped rather than guessing).
+ */
+export function isProjectAssignmentGrounded({
+  project,
+  allProjects = [],
+  newQuery = '',
+  workDir = '',
+  hasExplicitWorkDir = false,
+} = {}) {
+  const targetScore = projectGroundingSpecificity({
+    project,
+    newQuery,
+    workDir,
+    hasExplicitWorkDir,
+  });
+  if (targetScore <= 0) return false;
+
+  const peers = Array.isArray(allProjects) ? allProjects : [];
+  for (const other of peers) {
+    if (!other || other.id === project.id) continue;
+    const otherScore = projectGroundingSpecificity({
+      project: other,
+      newQuery,
+      workDir,
+      hasExplicitWorkDir,
+    });
+    if (otherScore >= targetScore) return false;
+  }
+  return true;
 }
