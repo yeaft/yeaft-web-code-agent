@@ -491,14 +491,20 @@ export const yeaftProjectDb = {
    * Projects never disclose member instructions or history scope to the
    * decision provider; authoritative context is fetched only after Server-side
    * commit of a selected Project.
+   *
+   * Returns all owner Projects (up to `maxProjects`, default 200) so the Agent
+   * validator can detect ambiguous/tied peers across the complete Project set.
+   * If an owner exceeds `maxProjects`, returns `[]` rather than forwarding a
+   * truncated list that could hide a tied peer.
    */
-  listAutoRouteCandidates(userId, agentId, { sessionWorkDirsById = null, maxProjects = 25 } = {}) {
+  listAutoRouteCandidates(userId, agentId, { sessionWorkDirsById = null, maxProjects = 200 } = {}) {
     const ownerId = requireUserId(userId);
     const targetAgentId = requireId(agentId, 'invalid_agent_id', 'Agent id');
     const rows = stmts.getYeaftProjectsByUser.all(ownerId);
     if (!rows.length) return [];
+    const limit = Math.max(1, Math.min(500, Number(maxProjects) || 200));
+    if (rows.length > limit) return [];
     const tree = projectTree(rows);
-    const limit = Math.max(1, Math.min(25, Number(maxProjects) || 25));
     const lookupSession = (sid) => {
       if (!sessionWorkDirsById) return null;
       if (sessionWorkDirsById instanceof Map) return sessionWorkDirsById.get(sid) || null;
@@ -506,7 +512,7 @@ export const yeaftProjectDb = {
       return null;
     };
     const out = [];
-    for (const row of rows.slice(0, limit)) {
+    for (const row of rows) {
       const chain = tree.pathOf(row.id);
       if (!chain.length) continue;
       const name = chain.map(item => item.name).join(' / ');

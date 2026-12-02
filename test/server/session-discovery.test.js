@@ -726,6 +726,20 @@ it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persist
       projectId: null,
     });
     expect(yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_unsolicited')).toBeNull();
+
+    // 7. Server forwards all owner Projects past position 25 so Agent ambiguity checks see tied peers,
+    // and fails closed (`[]`) if the list would be truncated beyond `maxProjects`.
+    const extraProjects = [];
+    for (let i = 0; i < 26; i += 1) {
+      const p = yeaftProjectDb.create(ownerId, i === 25 ? 'Evergreen / Payments' : `ExtraProj${i}`);
+      createdProjectIds.push([ownerId, p.id]);
+      extraProjects.push(p);
+    }
+    const allCands = yeaftProjectDb.listAutoRouteCandidates(ownerId, agentId);
+    expect(allCands.length).toBeGreaterThanOrEqual(28);
+    expect(allCands.some(p => p.id === extraProjects[25].id)).toBe(true);
+    // Truncated list (> maxProjects) returns [] rather than hiding a tied peer
+    expect(yeaftProjectDb.listAutoRouteCandidates(ownerId, agentId, { maxProjects: 25 })).toEqual([]);
   } finally {
     webClients.delete('client-alice-proj');
     agents.delete(agentId);
