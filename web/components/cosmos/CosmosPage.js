@@ -148,6 +148,8 @@ export function buildCosmicWebDispatchMessage(
 
 export default {
   name: 'CosmosPage',
+  props: { initialSession: { type: Object, default: null } },
+  emits: ['initial-session-opened'],
   components: {
     CosmosQuickComposer,
     CosmosConversationDrawer,
@@ -665,6 +667,7 @@ export default {
       <CosmosConversationDrawer
         v-if="drawerOpen && drawerAgent"
         ref="drawerRef"
+        :key="bossKeyDrawerEpoch"
         :agent="drawerAgent"
         :planet-id="assignments.agentToPlanet[drawerAgent.id] || 'earth'"
         :all-agents="projectedAgentList"
@@ -789,7 +792,7 @@ export default {
       />
     </div>
   `,
-  setup() {
+  setup(props, { emit }) {
     const store = Pinia.useChatStore();
     const sessionsStore = Pinia.useSessionsStore ? Pinia.useSessionsStore() : null;
     const creationsStore = useCreationsStore();
@@ -802,6 +805,7 @@ export default {
     const hoverCardRef = Vue.ref(null);
     const dialogState = useDialogState();
     const drawerRef = Vue.ref(null);
+    const bossKeyDrawerEpoch = Vue.ref(0);
     const galaxyOverlayRef = Vue.ref(null);
     const webOverlayRef = Vue.ref(null);
     const signalTriggerRef = Vue.ref(null);
@@ -2011,6 +2015,7 @@ export default {
       url = null,
       summary = '',
     } = {}) {
+      const drawerEpoch = bossKeyDrawerEpoch.value;
       const targetAgentId = agentId || projectedAgentList.value.find((a) => a.online)?.id;
       if (!targetAgentId) {
         showToast($t('cosmos.web.dispatch.noAgent'));
@@ -2044,6 +2049,7 @@ export default {
           text: wrappedText,
           cosmosDelivery: true,
         });
+        if (unmounted || drawerEpoch !== bossKeyDrawerEpoch.value) return;
         if (!res?.ok) {
           const errMsg = res?.code === 'session_auto_route_unsupported'
             ? $t('cosmos.quick.unsupported', { name: targetAgent?.name || targetAgentId })
@@ -2072,7 +2078,9 @@ export default {
           } : {});
         }
       } catch (err) {
-        showToast(err?.message || $t('cosmos.quick.routeFailed', { error: 'unknown' }));
+        if (!unmounted && drawerEpoch === bossKeyDrawerEpoch.value) {
+          showToast(err?.message || $t('cosmos.quick.routeFailed', { error: 'unknown' }));
+        }
       }
     }
 
@@ -2775,7 +2783,7 @@ export default {
       if (restoreFocus) focusSignalTrigger();
     }
 
-    function openSessionInDrawer(agentId, session, { keepBand = false, creationOpen = false } = {}) {
+    function openSessionInDrawer(agentId, session, { keepBand = false, creationOpen = false, alreadySelected = false } = {}) {
       if (!creationOpen) creationsStore.cancelPendingWorkspaceOpen?.();
       hideHoverImmediate();
       signalPopoverOpen.value = false;
@@ -2801,7 +2809,7 @@ export default {
       drawerAgentId.value = agentId;
       drawerOpen.value = true;
       if (session?.descriptor) {
-        store.openCatalogSession?.(session.descriptor);
+        if (!alreadySelected) store.openCatalogSession?.(session.descriptor);
       } else if (session?.id) {
         store.enterYeaft?.(agentId, { deferBootstrap: true });
         store.setActiveSessionFilter?.(session.id, { agentId, force: creationOpen });
@@ -2814,6 +2822,33 @@ export default {
         store.acknowledgeYeaftSessionSignals?.(session.id, agentId, { sessionRead: true });
       }
       return true;
+    }
+
+    function openBossKeySession(descriptor, { alreadySelected = false } = {}) {
+      const ref = descriptor.routeRef;
+      if (!projectedAgentsMap.value[ref.agentId]) return false;
+      bossKeyDrawerEpoch.value++;
+      clearTimeout(waitJumpTimer);
+      waitJumpTimer = null;
+      clearTimeout(toastTimer);
+      toast.value = null;
+      settingsModal.open = false;
+      settingsOpenedFromConstants = false;
+      agentSettingsModal.open = false;
+      agentSettingsOpenedFromConstants = false;
+      closeSessionSettings();
+      constantsOpen.value = false;
+      emptyPlanetMenu.value = null;
+      voyageOverlayRef.value?.closeAtlas?.();
+      cancelActiveDrags();
+      collapseOpenWorkbench();
+      workbenchWidened.value = false;
+      // Do not wait for the Galaxy/Web zoom animation to remove sensitive chrome.
+      jumpToScale(13.0);
+      anim.scaleLog = 13.0;
+      currentBand.value = 'solar';
+      cosmicWebStore.leaveWebBand?.();
+      return openSessionInDrawer(ref.agentId, { id: ref.sessionId, runtimeProvider: ref.runtimeProvider, descriptor }, { alreadySelected });
     }
 
     function onToggleConstants() {
@@ -3693,6 +3728,10 @@ export default {
 
     Vue.onMounted(() => {
       unmounted = false;
+      if (props.initialSession) {
+        openBossKeySession(props.initialSession, { alreadySelected: true });
+        emit('initial-session-opened');
+      }
       viewportWidth.value = window.innerWidth || 1280;
       Vue.nextTick(() => {
         if (unmounted) return;
@@ -3762,7 +3801,7 @@ export default {
     });
 
     return {
-      glCanvasRef, hudCanvasRef, hoverCardRef, drawerRef, galaxyOverlayRef, webOverlayRef, signalTriggerRef, cornerActionsRef, constantsTriggerRef, voyageOverlayRef, domRefs, setMapRef, canvasEpoch, rendererMode,
+      glCanvasRef, hudCanvasRef, hoverCardRef, drawerRef, bossKeyDrawerEpoch, galaxyOverlayRef, webOverlayRef, signalTriggerRef, cornerActionsRef, constantsTriggerRef, voyageOverlayRef, domRefs, setMapRef, canvasEpoch, rendererMode,
       voyageBarWidth, cornerActionsWidth, onWebHudMenuOpen,
       creationsStore, activeGalaxyStars, cosmicWebStore, agentsLiveForCosmos, isWebModalBlocking, activeWebDomNodes, activeWebSatellites, failedSatMediaUrls, onSatMediaError,
       webCameraZoomRef, webLodTierRef, webDrawerWidth, webDrawerMaxWidth, webDrawerDocked, webDrawerResizing,
@@ -3807,7 +3846,7 @@ export default {
       onCanvasPointerDown, onCanvasContextMenu, onCanvasDblClick, resetCamera, onPlanetPointerDown, onPlanetHover, onPlanetLeave, onPlanetTagClick,
       onClickGalaxyStar, onDblClickGalaxyStar, openGalaxyCreation,
       onHoverCardEnter, onHoverCardLeave, onHoverCardFocusOut, onStageWheel, jumpToScale,
-      openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer, onReturnToGalaxy,
+      openBossKeySession, openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer, onReturnToGalaxy,
       onToggleConstants, onToggleSignalTrigger, focusSignalTrigger, closeSignalPopover, onOpenSignal, onDismissSignal, onMarkAllSignalsRead,
       openQuickComposerFromDrawer, onDrawerResizeStart, onDrawerResize, onDrawerResizeEnd, onDrawerResizeReset,
       emitTelemetryBeam, onAutoRouted, jumpToWaitingAgent, assignFromMenu,

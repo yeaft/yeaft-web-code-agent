@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createConversation, resumeConversation } from '../../web/stores/helpers/conversation.js';
-import { autoRestoreConversation, clearSessionLoading, finishCliConversationStartSuccess, handleCliConversationStartRejection, setSessionLoading } from '../../web/stores/helpers/session.js';
+import { autoRestoreConversation, clearSessionLoading, finishCliConversationStartSuccess, handleCliConversationStartRejection, invalidateCliConversationStartNavigation, setSessionLoading } from '../../web/stores/helpers/session.js';
 import { alertDialog } from '../../web/utils/dialog.js';
 
 vi.mock('../../web/utils/dialog.js', () => ({ alertDialog: vi.fn() }));
@@ -70,4 +70,21 @@ it('clears loading for the successful Classic response without request correlati
   finishCliConversationStartSuccess(s, { agentId, conversationId }, type);
   expect(s.sessionLoading).toBe(false);
   expect(alertDialog).not.toHaveBeenCalled();
+});
+
+
+it('takes late and cross-tab CLI start receipts as inventory only after explicit navigation', () => {
+  vi.useFakeTimers();
+  const s = store();
+  createConversation(s);
+  const [command] = s.sendWsMessage.mock.lastCall;
+  invalidateCliConversationStartNavigation(s);
+  expect(s.sessionLoading).toBe(false);
+  expect(finishCliConversationStartSuccess(s, { ...command, requestCorrelated: true }, command.type)).toBe(false);
+  resumeConversation(s, 'cli');
+  const [resumed] = s.sendWsMessage.mock.lastCall;
+  expect(finishCliConversationStartSuccess(s, { ...resumed, requestId: undefined, requestCorrelated: true }, resumed.type)).toBe(false);
+  expect(s.sessionLoading).toBe(true);
+  expect(finishCliConversationStartSuccess(s, { ...resumed, requestCorrelated: true }, resumed.type)).toBe(true);
+  expect(s.sessionLoading).toBe(false);
 });

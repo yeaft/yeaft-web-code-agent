@@ -1,8 +1,9 @@
 import { useAuthStore } from '../stores/auth.js';
+import { normalizeBossKeyTargets } from './boss-key.js';
 
 export const SHORTCUT_ACTIONS = Object.freeze([
   'terminal', 'files', 'git', 'newSession', 'closeWorkbench',
-  'quickSend1', 'quickSend2', 'quickSend3', 'quickSend4', 'quickSend5',
+  'quickSend1', 'quickSend2', 'quickSend3', 'quickSend4', 'quickSend5', 'bossKey',
 ]);
 const STORAGE_PREFIX = 'yeaft:user-shortcuts:v2:';
 const LEGACY_STORAGE_PREFIX = 'yeaft:user-shortcuts:v1:';
@@ -10,7 +11,7 @@ const MODIFIERS = ['Ctrl', 'Meta', 'Alt', 'Shift'];
 const instances = new WeakMap();
 const DEFAULT_BINDINGS = Object.freeze({
   terminal: 'Alt+T', files: 'Alt+O', git: 'Alt+G', newSession: 'Alt+N', closeWorkbench: 'Alt+W',
-  quickSend1: 'Alt+1', quickSend2: 'Alt+2', quickSend3: 'Alt+3', quickSend4: 'Alt+4', quickSend5: 'Alt+5',
+  quickSend1: 'Alt+1', quickSend2: 'Alt+2', quickSend3: 'Alt+3', quickSend4: 'Alt+4', quickSend5: 'Alt+5', bossKey: 'Alt+Q',
 });
 const LEGACY_RECOMMENDED_BINDINGS = Object.freeze({
   terminal: ['Ctrl+Shift+Y', 'Meta+Shift+Y'],
@@ -22,7 +23,7 @@ const LEGACY_RECOMMENDED_BINDINGS = Object.freeze({
 });
 
 export function defaultUserShortcuts() {
-  return { bindings: { ...DEFAULT_BINDINGS } };
+  return { bindings: { ...DEFAULT_BINDINGS }, bossKeyTargets: [] };
 }
 
 /** Bindings are explicit modifiers plus a physical letter/digit key, e.g. Ctrl+Shift+Y. */
@@ -88,6 +89,7 @@ export function matchShortcut(event, binding) {
 function sanitizePreferences(value, { migrateLegacy = false } = {}) {
   const result = defaultUserShortcuts();
   if (!value || typeof value !== 'object') return result;
+  result.bossKeyTargets = normalizeBossKeyTargets(value.bossKeyTargets);
   const inputBindings = value.bindings && typeof value.bindings === 'object' ? value.bindings : {};
   const explicitBindings = new Set(Object.values(inputBindings).map(normalizeShortcut).filter(Boolean));
   for (const action of SHORTCUT_ACTIONS) {
@@ -144,6 +146,7 @@ export function createUserShortcutsState(auth, { storage = () => globalThis.loca
     if (!ownerId.value) return { ok: false, error: 'unauthenticated' };
     const next = {
       bindings: { ...preferences.value.bindings, ...update?.bindings },
+      bossKeyTargets: update?.bossKeyTargets ?? preferences.value.bossKeyTargets,
     };
     for (const action of SHORTCUT_ACTIONS) {
       const validation = validateShortcut(next.bindings[action], next.bindings, action);
@@ -161,7 +164,7 @@ export function createUserShortcutsState(auth, { storage = () => globalThis.loca
   };
   return {
     preferences: Vue.readonly(preferences), ownerId: Vue.readonly(ownerId), save,
-    reset: () => save(defaultUserShortcuts()),
+    reset: () => save({ bindings: DEFAULT_BINDINGS }),
     dispose: () => scope.stop(),
   };
 }

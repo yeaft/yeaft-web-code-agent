@@ -87,6 +87,14 @@ export function resolveDialog(confirmed, value = '') {
   Vue.nextTick(showNext);
 }
 
+/** Cancel modal decisions before swapping surfaces; never confirm a pending action. */
+export function dismissDialogs() {
+  for (const pending of queue.splice(0)) {
+    pending.resolve(pending.type === 'alert' ? undefined : pending.type === 'confirm' ? false : null);
+  }
+  resolveDialog(false);
+}
+
 export function useDialogState() {
   return getState();
 }

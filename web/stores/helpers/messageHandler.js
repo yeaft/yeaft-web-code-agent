@@ -565,18 +565,8 @@ export function handleMessage(store, msg) {
       break;
 
     case 'conversation_selected':
-      if (store.currentConversation === msg.conversationId) {
-        return;
-      }
-      store.activeConversations = [msg.conversationId];
-      {
-        const conv = store.conversations.find(c => c.id === msg.conversationId);
-        if (conv) {
-          store.currentWorkDir = conv.workDir;
-        }
-      }
-      store.messagesMap[msg.conversationId] = [];
-      store.saveOpenSessions();
+      // Receipt only: every select_conversation sender commits the selection
+      // locally before the reply. A late reply must not reopen an old Session.
       break;
 
     case 'conversation_settings_updated': {

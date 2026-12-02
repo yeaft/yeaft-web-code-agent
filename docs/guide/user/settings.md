@@ -27,6 +27,8 @@ When enabled, native Yeaft Session Composers add a small mode selector beside th
 
 Defaults: terminal `Alt/Option+T`, files `Alt/Option+O`, Git workbench `Alt/Option+G`, new Session `Alt/Option+N`, close an open workbench `Alt/Option+W`, and quick-send slots `Alt/Option+1…5`. Known browser/application conflicts such as `Ctrl+T` and `Ctrl+F` are rejected; operating systems and extensions may reserve additional combinations. Global actions stay available while the message Composer is focused, and avoid editors, terminals, dialogs and other text fields. Quick-send bindings only operate in the Composer and ignore IME composition and key repeat.
 
+**Boss key (`Alt/Option+Q`).** In **General → Keyboard shortcuts**, choose one existing Session per Agent. Targets are tried from top to bottom; use ↑ and ↓ to change priority. An offline Agent or a missing Session is skipped. If no target can open, the current conversation is hidden and the page shows Loading until you explicitly pick a Session from the list. Repeating the shortcut or reconnecting does not dismiss Loading. The binding and targets belong to the signed-in user in this browser; this is a Web-page shortcut, not an operating-system hotkey.
+
 ### Sidebar layout
 
 The Session list is a single folder tree without a separate Projects / Recents split, so it scrolls as one list. On desktop, drag the sidebar's right edge to set its width (220–480px). With the edge focused, arrow keys adjust it by 16px and Shift + arrow keys by 64px; Home or a double-click restores the default 260px. When the window narrows, the sidebar gives way so the content keeps at least 480px, and returns to your width when there is room again.

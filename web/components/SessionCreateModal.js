@@ -427,6 +427,7 @@ export default {
       },
       busy: false,
       submitError: '',
+      navigationClosed: false,
       // Folder picker state — extracted to a shared mixin (originally
       // so SessionRestoreModal could reuse it; that modal has been
       // folded back in, but the mixin shape is preserved for future
@@ -798,6 +799,7 @@ export default {
     },
   },
   beforeUnmount() {
+    this.navigationClosed = true;
     window.removeEventListener('keydown', this.onEsc);
     window.removeEventListener('resize', this.scheduleVpRosterLayout);
     window.visualViewport?.removeEventListener('resize', this.scheduleVpRosterLayout);
@@ -1042,6 +1044,7 @@ export default {
         this.restoreError = this.$t('yeaft.restore.modal.restoreError', { message: 'no agent selected' });
         return;
       }
+      const navigation = this.beginSessionNavigation(chat);
       this.restoring = session.id;
       this.restoreError = '';
       try {
@@ -1050,6 +1053,7 @@ export default {
           { sessionId: session.id, workDir: (this.form.workDir || '').trim() },
           { agentId },
         );
+        if (!this.ownsSessionNavigation(chat, navigation)) return;
         if (res && res.ok) {
           const restored = res.session || res.group || session;
           const owner = restored?.agentId || session.agentId || agentId;
@@ -1131,6 +1135,20 @@ export default {
       if (this.form.provider === 'copilot') options.providerOptions = { allowAllTools: true };
       return options;
     },
+    beginSessionNavigation(chat) {
+      const sessions = this.sessionsStore;
+      if (sessions && chat.currentView === 'yeaft' && !chat.activeSessionRoute) {
+        // Do not let a snapshot (before or after the receipt) implicitly open
+        // the first Session. Successful navigation clears this in the store.
+        sessions.keepEmptySelection = true;
+      }
+      return chat.sessionBranchFence?.();
+    },
+    ownsSessionNavigation(chat, fence) {
+      // The CRUD result updates inventory in the store even if its modal has
+      // been dismissed, but only the original view may take focus.
+      return !this.navigationClosed && (!fence || chat.isSessionBranchFenceCurrent(fence));
+    },
     activateNativeSession(sessionId, owner) {
       const chat = this.chat;
       if (!sessionId || !chat) return;
@@ -1184,7 +1202,7 @@ export default {
       if (!this.busy) this.requestClose();
     },
     onOverlayClick() { if (!this.busy) this.requestClose(); },
-    requestClose() { this.$emit('close'); },
+    requestClose() { this.navigationClosed = true; this.$emit('close'); },
     // Folder picker glue — see mixins/folder-picker-mixin.js for the
     // shared behavior. The two hooks below let the mixin's open/confirm
     // flow plug into this modal's local state (`form.workDir`).
@@ -1231,7 +1249,9 @@ export default {
         const derivedName = trimmedName
           || getLastPathSegment(this.form.workDir.trim())
           || this.$t('yeaft.session.create.untitled');
-        const res = await this.chat.createYeaftSession({
+        const chat = this.chat;
+        const navigation = this.beginSessionNavigation(chat);
+        const res = await chat.createYeaftSession({
           ...(this.taskMode ? {
             vpIds: [...this.form.vpIds],
             defaultVpId: this.form.defaultVpId || this.form.vpIds[0],
@@ -1242,6 +1262,7 @@ export default {
           workDir: this.form.workDir.trim(),
           agentId: this.form.agentId || null,
         });
+        if (!this.ownsSessionNavigation(chat, navigation)) return;
         if (res && res.ok) {
           const created = res.session || res.group || null;
           this.activateNativeSession(created?.id, created?.agentId || this.form.agentId || null);

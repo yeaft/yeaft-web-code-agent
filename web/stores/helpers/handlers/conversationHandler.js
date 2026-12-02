@@ -251,7 +251,7 @@ export function markAllToolsCompleted(store, convId, scope = null) {
 }
 
 export function handleConversationCreated(store, msg) {
-  finishCliConversationStartSuccess(store, msg, 'create_conversation');
+  const activate = finishCliConversationStartSuccess(store, msg, 'create_conversation');
   const createdAgent = store.agents.find(a => a.id === msg.agentId);
   store.conversations = store.conversations.filter(c => c.id !== msg.conversationId);
   // Non-Claude providers (e.g. Copilot) boot their backend session in the
@@ -273,6 +273,7 @@ export function handleConversationCreated(store, msg) {
     capabilities: msg.capabilities || null,
     disallowedTools: msg.disallowedTools ?? null
   });
+  if (!activate) return;
   store.currentAgent = msg.agentId;
   store.currentAgentInfo = createdAgent;
   // In split mode, assign new conversation to the requesting pane (via _pendingPaneId)
@@ -307,7 +308,7 @@ export function handleConversationCreated(store, msg) {
 }
 
 export function handleConversationResumed(store, msg) {
-  finishCliConversationStartSuccess(store, msg, 'resume_conversation');
+  const activate = finishCliConversationStartSuccess(store, msg, 'resume_conversation');
   const resumedAgent = store.agents.find(a => a.id === msg.agentId);
   store.conversations = store.conversations.filter(c =>
     c.id !== msg.conversationId &&
@@ -329,6 +330,7 @@ export function handleConversationResumed(store, msg) {
     capabilities: msg.capabilities || null,
     disallowedTools: msg.disallowedTools ?? null
   });
+  if (!activate) return;
   store.currentAgent = msg.agentId;
   store.currentAgentInfo = resumedAgent;
   // In split mode, assign resumed conversation to the requesting pane (via _pendingPaneId)

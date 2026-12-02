@@ -1,4 +1,14 @@
 export const en = {
+  'userShortcuts.action.bossKey': 'Boss key',
+  'userShortcuts.bossKey.description': 'Set one destination per Agent. The first available Session in this order opens. If none are available, the conversation stays hidden until you select a Session from the list.',
+  'userShortcuts.bossKey.empty': 'No Agents or Sessions to configure yet.',
+  'userShortcuts.bossKey.priority': 'Priority (highest first)',
+  'userShortcuts.bossKey.target': 'Boss key Session for {agent}',
+  'userShortcuts.bossKey.unavailable': 'Saved Session unavailable',
+  'userShortcuts.bossKey.none': 'Choose a Session',
+  'userShortcuts.bossKey.up': 'Move {agent} up',
+  'userShortcuts.bossKey.down': 'Move {agent} down',
+  'userShortcuts.bossKey.clear': 'Clear Boss key Session for {agent}',
   'userShortcuts.title': 'Keyboard shortcuts',
   'userShortcuts.suggestion': 'Suggestion: {binding}',
   'userShortcuts.recording': 'Press a shortcut…',
@@ -24,6 +34,16 @@ export const en = {
 };
 
 export const zhCN = {
+  'userShortcuts.action.bossKey': '老板键',
+  'userShortcuts.bossKey.description': '每个 Agent 可设置一个目标会话，按顺序打开第一个可用的会话。如果都不可用，将隐藏当前对话，直到你从列表里选择一个会话。',
+  'userShortcuts.bossKey.empty': '暂无可配置的 Agent 或会话。',
+  'userShortcuts.bossKey.priority': '优先级（从高到低）',
+  'userShortcuts.bossKey.target': '{agent} 的老板键目标会话',
+  'userShortcuts.bossKey.unavailable': '已保存的会话不可用',
+  'userShortcuts.bossKey.none': '选择一个会话',
+  'userShortcuts.bossKey.up': '上移 {agent}',
+  'userShortcuts.bossKey.down': '下移 {agent}',
+  'userShortcuts.bossKey.clear': '清除 {agent} 的老板键目标会话',
   'userShortcuts.title': '键盘快捷键',
   'userShortcuts.suggestion': '推荐：{binding}',
   'userShortcuts.recording': '请按下组合键…',

@@ -167,6 +167,7 @@ export default {
   emits: ['select', 'create', 'create-task', 'create-in-project', 'action', 'project-action', 'close-work-center'],
   props: {
     sessions: { type: Array, default: () => [] },
+    selectOnly: { type: Boolean, default: false },
     // Keep the final navigation mounted while its owner-scoped inventory loads.
     loading: { type: Boolean, default: false },
     projectStore: { type: Object, default: null },
@@ -665,12 +666,12 @@ export default {
       return this.isAgentOnline(row?.routeRef?.agentId);
     },
     canEditProject(project) {
-      if (this.loading) return false;
+      if (this.selectOnly || this.loading) return false;
       if (!project?.id) return false;
       return !project.legacyAgentId || this.isAgentOnline(project.legacyAgentId);
     },
     canEditRow(row) {
-      if (this.loading) return false;
+      if (this.selectOnly || this.loading) return false;
       if (!row?.routeRef?.agentId || row.availability !== 'online') return false;
       return this.isAgentOnline(row.routeRef.agentId);
     },
@@ -980,7 +981,7 @@ export default {
       return this.projectBySessionKey.get(key) || null;
     },
     canDragProject(project) {
-      return !!project?.id
+      return !this.selectOnly && !!project?.id
         && !project.legacyProjectId
         && this.projectRows.length > 1
         && this.projectRows.every(row => row?.id && !row.legacyProjectId)
@@ -1325,7 +1326,7 @@ export default {
   },
   template: `
     <nav class="sidebar-navigation" :aria-busy="loading || preferencesPending" :aria-label="$t('sidebar.surface.sessions')">
-      <div class="sidebar-primary-actions" :class="{ 'is-compact': actionsCompact }">
+      <div v-if="!selectOnly" class="sidebar-primary-actions" :class="{ 'is-compact': actionsCompact }">
         <button type="button" class="btn-ghost sidebar-primary-action sidebar-chat-create" :disabled="loading" @click="createSession" :title="$t('sidebar.sessions.newChat')" :aria-label="$t('sidebar.sessions.newChat')">
           <svg class="sidebar-primary-action-icon" viewBox="0 0 24 24" aria-hidden="true">
             <path class="sidebar-primary-action-frame" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>

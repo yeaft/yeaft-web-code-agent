@@ -57,9 +57,18 @@ function finishCliConversationStart(store, msg, operation, allowLegacy = false) 
 }
 
 export function finishCliConversationStartSuccess(store, msg, operation) {
-  if (!finishCliConversationStart(store, msg, operation, true) && !pendingConversationStarts.has(store) && !msg.requestId) {
-    clearSessionLoading(store);
-  }
+  // All tabs receive inventory updates, but only the tab with the matching
+  // outstanding Start request may activate the resulting conversation.
+  return finishCliConversationStart(store, msg, operation, true);
+}
+
+export function invalidateCliConversationStartNavigation(store) {
+  const pending = pendingConversationStarts.get(store);
+  if (!pending) return;
+  pendingConversationStarts.delete(store);
+  if (loadingStates.get(store)?.request === pending) clearSessionLoading(store);
+  store._pendingPaneId = null;
+  store._pendingSessionTitle = null;
 }
 
 export function handleCliConversationStartRejection(store, msg) {

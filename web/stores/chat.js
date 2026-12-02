@@ -1866,13 +1866,13 @@ export const useChatStore = defineStore('chat', {
     /**
      * Activate the Chat surface and finish any suspended Yeaft-to-Chat
      * transition. Cold Yeaft restores carry a pending Chat conversation rather
-     * than a live snapshot; consume it here so every route to Chat restores the
-     * same workDir, history and server-side conversation selection.
+     * than a live snapshot. Restore it only on an ordinary return to Chat,
+     * not when an explicit catalog destination is already being selected.
      *
-     * @param {{ persistPreference?: boolean }} options
+     * @param {{ persistPreference?: boolean, restoreColdSelection?: boolean }} options
      */
-    activateChatView({ persistPreference = false } = {}) {
-      const pendingChatRestoreConversationId = this._pendingChatRestoreConversationId;
+    activateChatView({ persistPreference = false, restoreColdSelection = true } = {}) {
+      const pendingChatRestoreConversationId = restoreColdSelection ? this._pendingChatRestoreConversationId : null;
       this._pendingChatRestoreConversationId = null;
       const pendingChatConversation = pendingChatRestoreConversationId
         ? this.conversations.find(conversation => conversation.id === pendingChatRestoreConversationId)
@@ -8727,6 +8727,7 @@ export const useChatStore = defineStore('chat', {
       if (!descriptor?.catalogKey || !descriptor.routeRef) return false;
       const { runtimeProvider, agentId, sessionId } = descriptor.routeRef;
       if (!['yeaft', 'claude-code', 'copilot'].includes(runtimeProvider)) return false;
+      sessionHelpers.invalidateCliConversationStartNavigation(this);
       // Leave auxiliary surfaces before provider navigation can short-circuit
       // for an already-active Session (including CLI split panes).
       this.leaveDigitalPerson();
@@ -8743,7 +8744,7 @@ export const useChatStore = defineStore('chat', {
         if (!wasSyncing) this.reloadYeaftMessages();
         return true;
       }
-      if (this.currentView === 'yeaft') this.leaveYeaft();
+      if (this.currentView === 'yeaft') this.activateChatView({ persistPreference: true, restoreColdSelection: false });
       this.selectConversation(sessionId, agentId, { refresh: true });
       return true;
     },
