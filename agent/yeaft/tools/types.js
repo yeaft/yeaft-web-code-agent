@@ -74,7 +74,6 @@
  * @property {object} parameters — JSON Schema for input
  * @property {(input: object, ctx?: ToolContext) => Promise<string>} execute — execution function
  * @property {(input?: object) => boolean} [isConcurrencySafe] — can run in parallel?
- * @property {'read-only-verified' | null} [parallelExecutionPolicy] — explicit parallel lane opt-in when isReadOnly() stays false for security/policy gates
  * @property {(input?: object) => boolean} [isReadOnly] — read-only operation?
  * @property {boolean | ((input?: object) => boolean)} [cacheWithinQuery] — explicitly safe to reuse for identical calls in one query
  * @property {boolean | ((input?: object) => boolean)} [mayMutateWorkspaceAfterReturn] — may keep changing the workspace after execute() resolves; disables same-query read reuse
@@ -116,7 +115,6 @@ export function defineTool({
   parameters,
   execute,
   isConcurrencySafe = () => false,
-  parallelExecutionPolicy = null,
   isReadOnly = () => false,
   cacheWithinQuery = false,
   mayMutateWorkspaceAfterReturn = false,
@@ -136,7 +134,6 @@ export function defineTool({
     parameters: parameters || { type: 'object', properties: {} },
     execute,
     isConcurrencySafe,
-    parallelExecutionPolicy,
     isReadOnly,
     cacheWithinQuery,
     mayMutateWorkspaceAfterReturn,

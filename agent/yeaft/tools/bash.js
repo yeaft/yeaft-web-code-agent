@@ -18,7 +18,6 @@ import {
   wrapInvocationInSystemdUserService,
 } from '../systemd-scope.js';
 import { runProcess } from './process-runner.js';
-import { isSafeReadOnlyBashCommand } from './bash-readonly.js';
 
 export { buildShellInvocation, runCommand as runShellCommand };
 
@@ -112,6 +111,13 @@ export async function canUseLinuxProcessNamespace({
   return supported;
 }
 
+let foregroundRunSeq = 0;
+
+function nextForegroundUnitId() {
+  foregroundRunSeq += 1;
+  return `foreground-${Date.now()}-${process.pid}-${foregroundRunSeq}`;
+}
+
 /**
  * Run a command in a child process.
  * @returns {Promise<{ stdout: string, stderr: string, exitCode: number, timedOut: boolean, truncated?: boolean, terminationError: string | null }>}
@@ -120,17 +126,18 @@ async function runCommand(command, { cwd, timeout, signal, runtimePlatform, runP
   const platform = runtimePlatform || getRuntimePlatformInfo();
   const env = { ...process.env, TERM: 'dumb', FORCE_COLOR: '0' };
   const baseInvocation = buildShellInvocation(command, { runtimePlatform: platform });
+  const unitId = nextForegroundUnitId();
   let invocation = wrapInvocationInSystemdUserScope(baseInvocation, {
     runtimePlatform: platform,
     env,
-    scopeId: `foreground-${Date.now()}-${process.pid}`,
+    scopeId: unitId,
   });
   if (platform.isLinux && !invocation.systemdControl) {
     invocation = wrapInvocationInSystemdUserService(baseInvocation, {
       runtimePlatform: platform,
       env,
       cwd,
-      unitId: `foreground-${Date.now()}-${process.pid}`,
+      unitId,
     });
   }
   let linuxProcessTreeContained = !platform.isLinux || Boolean(invocation.systemdControl);
@@ -276,10 +283,7 @@ Guidelines:
   // machine. A second ToolRegistry timer can preempt that cleanup and turn an
   // owned exit 124 into a fatal orphan, so it must stay disabled for this tool.
   timeoutMs: 0,
-  isConcurrencySafe: (input) => process.platform !== 'win32'
-    && input?.background !== true
-    && isSafeReadOnlyBashCommand(input?.command),
-  parallelExecutionPolicy: 'read-only-verified',
+  isConcurrencySafe: () => false,
   isReadOnly: () => false,
   // A detached shell task can write after this tool has returned. Once one is
   // launched, same-query filesystem reads must execute instead of reusing a
@@ -297,6 +301,9 @@ Guidelines:
   async execute(input, ctx) {
     const { command, cwd: inputCwd, timeout_ms, background = false, taskTitle } = input;
     if (!command) throw new Error('command is required');
+    if (typeof background !== 'boolean') {
+      throw new Error('background must be a boolean');
+    }
 
     // Resolve working directory
     const cwd = resolve(ctx?.cwd || process.cwd(), inputCwd || '.');

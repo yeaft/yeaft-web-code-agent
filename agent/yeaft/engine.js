@@ -312,8 +312,8 @@ function isReadOnlyTool(engine, name, input) {
 function isConcurrencySafeTool(engine, name, input) {
   try {
     const tool = toolDefinitionFor(engine, name);
-    return tool?.isConcurrencySafe?.(input) === true
-      && (tool?.isReadOnly?.(input) === true || tool?.parallelExecutionPolicy === 'read-only-verified');
+    return tool?.isReadOnly?.(input) === true
+      && tool?.isConcurrencySafe?.(input) === true;
   } catch {
     return false;
   }
@@ -5523,25 +5523,6 @@ export class Engine {
         };
       };
 
-      const wouldTriggerProjectDocReload = (call) => {
-        const callReadOnly = isReadOnlyTool(this, call.name, call.input);
-        if (!projectDocToolCallNeedsWriteReview(call.name, call.input, callReadOnly)) return false;
-        const callHints = projectDocPathHintsFromToolCall(call.name, call.input);
-        const missingScopes = projectDocWriteScopesNeedingReload(
-          projectDocContext,
-          call.name === 'Bash' ? [] : callHints,
-        );
-        const freshSource = this.#getProjectDocBlock(workDir);
-        if (missingScopes.size === 0 && freshSource === projectDocSource) return false;
-        const nextHints = [...new Set([...projectDocLoadedPathHints, ...callHints])];
-        const reloaded = selectProjectDocContext(freshSource, {
-          prompt, messages, pathHints: nextHints,
-          language: this.#config.language || 'en',
-          forcedScopes: [...projectDocContext.selectedScopes, ...missingScopes],
-        });
-        return reloaded.text !== projectDocContext.text;
-      };
-
       for (let toolCallIndex = 0; toolCallIndex < toolCalls.length; toolCallIndex += 1) {
         const tc = toolCalls[toolCallIndex];
         const preparedParallelExecution = parallelToolExecutions.get(tc.id) || null;
@@ -5554,7 +5535,6 @@ export class Engine {
         if (!preparedParallelExecution && !toolBatchBarrier && !signal?.aborted
             && !queryProgress.blocked(tc)
             && toolAllowedForRequest(tc) && isConcurrencySafeTool(this, tc.name, tc.input)
-            && !wouldTriggerProjectDocReload(tc)
             && duplicatePolicyForCall(tc) !== 'suppress'
             && !mayMutateWorkspaceAfterReturn(this, tc.name, tc.input)) {
           const parallelCalls = [];
@@ -5564,7 +5544,6 @@ export class Engine {
             const candidate = toolCalls[candidateIndex];
             if (queryProgress.blocked(candidate) || !toolAllowedForRequest(candidate)
                 || !isConcurrencySafeTool(this, candidate.name, candidate.input)
-                || wouldTriggerProjectDocReload(candidate)
                 || duplicatePolicyForCall(candidate) === 'suppress'
                 || mayMutateWorkspaceAfterReturn(this, candidate.name, candidate.input)) break;
             const candidateKey = `${candidate.name}\u001f${argsHashOf(candidate.input)}`;
