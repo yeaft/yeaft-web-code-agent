@@ -41,15 +41,15 @@ export function taskWaitResult(result) {
 export default defineTool({
   name: 'WaitTask',
   description: {
-    en: 'Wait for one background task by taskId, up to a bounded timeout. Set include_log to receive status and a bounded log excerpt in one call; otherwise returns status and a log reference only. Use offset for unread output or omit it for the tail. This does not cancel or retry the task; child outcomes still require WaitAgent.',
-    zh: '按 taskId 有界等待一个后台任务。include_log 可一次取得状态和有界日志片段；否则只返回状态和日志引用。用 offset 读取未读输出，省略则取末尾；不会取消或重试任务，子 Agent 结果仍须用 WaitAgent 收集。',
+    en: 'Wait for one background task by taskId, up to a bounded timeout. Set include_log to receive status and a bounded log excerpt in one call; otherwise returns status and a log reference only. For builds, installs, tests, or server startup, use a generous bounded timeout (e.g. 15000-60000 ms or omit to use the 120000 ms default) instead of rapid 1-second polling. Use offset for unread output or omit it for the tail. This does not cancel or retry the task; child outcomes still require WaitAgent.',
+    zh: '按 taskId 有界等待一个后台任务。include_log 可一次取得状态和有界日志片段；否则只返回状态和日志引用。等待构建、安装、测试或服务启动时，请使用较长有界超时（如 15000–60000 ms 或省略使用默认 120000 ms）并配合 include_log，避免 1 秒短超时高频轮询。用 offset 读取未读输出，省略则取末尾；不会取消或重试任务，子 Agent 结果仍须用 WaitAgent 收集。',
   },
   parameters: {
     type: 'object',
     properties: {
       taskId: { type: 'string', description: { en: 'Task id', zh: '任务 ID' } },
       sessionId: { type: 'string', description: { en: 'Session id (defaults to current Session)', zh: 'Session ID（默认当前 Session）' } },
-      timeout_ms: { type: 'number', description: { en: `Wait timeout in milliseconds (default ${DEFAULT_TIMEOUT_MS}, max ${MAX_TIMEOUT_MS})`, zh: `等待超时毫秒数（默认 ${DEFAULT_TIMEOUT_MS}，最大 ${MAX_TIMEOUT_MS}）` } },
+      timeout_ms: { type: 'number', description: { en: `Wait timeout in milliseconds (default ${DEFAULT_TIMEOUT_MS}, max ${MAX_TIMEOUT_MS}). Prefer 15000-60000 ms or the default for long-running commands rather than short 1000 ms polling loops.`, zh: `等待超时毫秒数（默认 ${DEFAULT_TIMEOUT_MS}，最大 ${MAX_TIMEOUT_MS}）。长耗时命令优先使用 15000–60000 ms 或默认值，避免 1000 ms 短轮询。` } },
       include_log: { type: 'boolean', description: { en: 'Return a bounded log excerpt after waiting (default false)', zh: '等待后附带有界日志片段（默认 false）' } },
       offset: { type: 'integer', minimum: 0, description: { en: 'Last read nextOffset; omit for the log tail', zh: '上次已读的 nextOffset；省略则取日志末尾' } },
       maxBytes: { type: 'integer', minimum: 1, maximum: MAX_LOG_BYTES, description: { en: `Maximum excerpt bytes (default and max ${MAX_LOG_BYTES}); use ReadTaskLog for more`, zh: `日志片段字节上限（默认及最大 ${MAX_LOG_BYTES}）；更多内容用 ReadTaskLog` } },
