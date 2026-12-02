@@ -114,6 +114,52 @@ describe('provider-state parallelToolCalls default on custom gateways', () => {
     expect(JSON.parse(chatFetch.mock.calls[0][1].body).parallel_tool_calls).toBe(true);
     expect(JSON.parse(chatFetch.mock.calls[1][1].body).parallel_tool_calls).toBeUndefined();
   });
+
+  it('strips both prompt_cache_key and parallel_tool_calls in one retry on combined 422 extra_forbidden, but does not retry unrelated fields', async () => {
+    const tools = [{ name: 'FileRead', description: 'Read file', parameters: { type: 'object', properties: {} } }];
+    const messages = [{ role: 'user', content: 'hello' }];
+    const requestIdentity = {
+      instanceScope: '/synthetic/instance',
+      ownerScope: 'owner',
+      sessionId: 'session_1',
+      vpId: 'vp',
+      threadId: 'main',
+    };
+
+    const combined422 = () => jsonResponse({
+      detail: [
+        { type: 'extra_forbidden', loc: ['body', 'prompt_cache_key'] },
+        { type: 'extra_forbidden', loc: ['body', 'parallel_tool_calls'] },
+      ],
+    }, 422);
+
+    const okResponsesFetch = vi.fn()
+      .mockResolvedValueOnce(combined422())
+      .mockResolvedValueOnce(jsonResponse({ id: 'resp_2', status: 'completed', output_text: 'ok', output: [] }));
+    vi.stubGlobal('fetch', okResponsesFetch);
+    const adapter = new OpenAIResponsesAdapter({ apiKey: 'test-key', baseUrl: 'https://gateway.invalid/v1' });
+    await adapter.call({ model: 'gpt-5', system: 'sys', messages, tools, requestIdentity });
+    expect(okResponsesFetch).toHaveBeenCalledTimes(2);
+    const firstBody = JSON.parse(okResponsesFetch.mock.calls[0][1].body);
+    const retryBody = JSON.parse(okResponsesFetch.mock.calls[1][1].body);
+    expect(firstBody.prompt_cache_key).toMatch(/^yeaft:/);
+    expect(firstBody.parallel_tool_calls).toBe(true);
+    expect(retryBody.prompt_cache_key).toBeUndefined();
+    expect(retryBody.parallel_tool_calls).toBeUndefined();
+
+    // Unrelated extra_forbidden field must NOT trigger a retry.
+    const unrelated422Fetch = vi.fn().mockResolvedValueOnce(jsonResponse({
+      detail: [
+        { type: 'extra_forbidden', loc: ['body', 'parallel_tool_calls'] },
+        { type: 'extra_forbidden', loc: ['body', 'temperature'] },
+      ],
+    }, 422));
+    vi.stubGlobal('fetch', unrelated422Fetch);
+    await expect(
+      adapter.call({ model: 'gpt-5', system: 'sys', messages, tools, requestIdentity }),
+    ).rejects.toThrow();
+    expect(unrelated422Fetch).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('Bash concurrent foreground safety invariants', () => {
