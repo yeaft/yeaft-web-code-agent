@@ -128,12 +128,12 @@ function normalizePathForCompare(dir) {
   return trimmed || '';
 }
 
-function pathsMatchOrNest(a, b) {
-  const na = normalizePathForCompare(a);
-  const nb = normalizePathForCompare(b);
-  if (!na || !nb) return false;
-  if (na === nb) return true;
-  return na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+function isSameOrSubdir(chosenDir, projectDir) {
+  const chosen = normalizePathForCompare(chosenDir);
+  const proj = normalizePathForCompare(projectDir);
+  if (!chosen || !proj) return false;
+  if (chosen === proj) return true;
+  return chosen.startsWith(`${proj}/`);
 }
 
 function escapeRegExp(str) {
@@ -185,25 +185,40 @@ export function boundCandidateProjects(candidateProjects, maxItems = 20) {
 /**
  * Independent grounding and workspace-conflict guard for auto-route Project
  * assignment. Treats the LLM's `projectId` as a suggestion that must be backed
- * by either:
- *   1. A verified workspace match against the Project's member `workDirs`, OR
- *   2. An explicit mention of the Project's name/hierarchy/repo segment in
- *      `newQuery` (with NO conflicting `workDir`).
+ * by evidence independent of the model's own proposed `(workDir, projectId)` pair:
+ *   1. Workspace conflict check: if the Project has member `workDirs` and the
+ *      Session has a concrete `workDir`, the Session's `workDir` MUST equal or
+ *      be nested inside one of the Project's `workDirs` (never a parent folder
+ *      or a different repo).
+ *   2. Independent grounding:
+ *      - Caller-supplied explicit `workDir` (`hasExplicitWorkDir: true`) matching
+ *        the Project's `workDirs` is sufficient independent evidence; OR
+ *      - `newQuery` explicitly references the Project's name/hierarchy segment
+ *        or one of its member repo basenames.
  *
  * Projects without `workDirs` (e.g. non-repo / writing / planning Projects)
  * never trigger a workspace conflict.
  */
-export function isProjectAssignmentGrounded({ project, newQuery = '', workDir = '' } = {}) {
+export function isProjectAssignmentGrounded({
+  project,
+  newQuery = '',
+  workDir = '',
+  hasExplicitWorkDir = false,
+} = {}) {
   if (!project || typeof project !== 'object') return false;
   const projectDirs = Array.isArray(project.workDirs)
     ? project.workDirs.map(normalizePathForCompare).filter(Boolean)
     : [];
   const chosenDir = normalizePathForCompare(workDir);
 
+  let matchesProjectDir = false;
   if (projectDirs.length > 0 && chosenDir) {
-    const matchesProjectDir = projectDirs.some(dir => pathsMatchOrNest(chosenDir, dir));
-    // Strong match on member workspace -> grounded; explicit different repo -> conflict!
-    return matchesProjectDir;
+    matchesProjectDir = projectDirs.some(dir => isSameOrSubdir(chosenDir, dir));
+    // Hard conflict guard: explicit different repo or ambiguous parent folder is rejected.
+    if (!matchesProjectDir) return false;
+    // Only a CALLER-supplied explicit workDir counts as independent workspace grounding.
+    // A model-proposed workDir cannot self-justify its own projectId without query grounding.
+    if (hasExplicitWorkDir) return true;
   }
 
   const queryLower = String(newQuery || '').trim().toLowerCase();

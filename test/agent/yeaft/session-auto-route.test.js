@@ -1869,14 +1869,15 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
         _allowedSessionIds: [],
         _shareOwnerId: 'user-1',
         _candidateProjects: candidateProjects,
+        _autoRouteCommitToken: 'tok_commit_1',
       });
       expect(routed).toMatchObject({
         decision: 'created',
         tier: 'create',
         projectId: 'project-yeaft',
       });
-      // Commit frame was sent BEFORE session_crud_result / yeaft_session_routed
-      const commitIdx = sentFrames.findIndex(f => f.type === 'yeaft_auto_route_commit_project');
+      // Commit frame carried Server-minted commitToken and was sent BEFORE yeaft_session_routed
+      const commitIdx = sentFrames.findIndex(f => f.type === 'yeaft_auto_route_commit_project' && f.commitToken === 'tok_commit_1');
       const routedIdx = sentFrames.findIndex(f => f.type === 'yeaft_session_routed' && f.requestId === 'req_proj_create_1');
       expect(commitIdx).toBeGreaterThanOrEqual(0);
       expect(routedIdx).toBeGreaterThan(commitIdx);
@@ -1898,6 +1899,7 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
         _allowedSessionIds: [],
         _shareOwnerId: 'user-1',
         _candidateProjects: candidateProjects,
+        _autoRouteCommitToken: 'tok_commit_2',
       });
       expect(deletedProjRes).toMatchObject({ decision: 'created', tier: 'create' });
       expect(deletedProjRes.projectId).toBeUndefined();
@@ -1905,6 +1907,36 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
         projectId: null,
         projectInstruction: '',
         sessionIds: [],
+      });
+      await bridge.__testDrainVpDrivers();
+
+      // 6. If Server ACK is lost / times out without a sync, fail closed (`project_commit_timeout`)
+      // rather than silently running turn 1 with an unverified ungrouped context.
+      sentFrames.length = 0;
+      ctx.ws = {
+        readyState: 1,
+        send(raw) {
+          const frame = JSON.parse(raw);
+          sentFrames.push(frame);
+          if (frame.type === 'yeaft_auto_route_commit_project') {
+            // Simulate disconnect/timeout cancelling pending commits before ACK arrives
+            queueMicrotask(() => bridge.invalidateYeaftProjectContexts());
+          }
+        },
+      };
+      const timedOutRes = await bridge.handleYeaftAutoRouteSend({
+        id: 'msg_proj_timeout_1',
+        requestId: 'req_proj_timeout_1',
+        text: '帮我给 Yeaft 优化自动路由',
+        _allowedSessionIds: [],
+        _shareOwnerId: 'user-1',
+        _candidateProjects: candidateProjects,
+        _autoRouteCommitToken: 'tok_commit_3',
+      });
+      expect(timedOutRes).toBeNull();
+      expect(sentFrames.find(f => f.type === 'yeaft_session_routed' && f.requestId === 'req_proj_timeout_1')).toMatchObject({
+        ok: false,
+        code: 'project_commit_timeout',
       });
       await bridge.__testDrainVpDrivers();
     } finally {

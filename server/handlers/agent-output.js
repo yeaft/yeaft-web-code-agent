@@ -847,7 +847,8 @@ export async function handleAgentOutput(agentId, agent, msg) {
     }
 
     case 'yeaft_auto_route_commit_project': {
-      const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+      const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim().slice(0, 160) : '';
+      const commitToken = typeof msg.commitToken === 'string' ? msg.commitToken.trim() : '';
       const sessionId = typeof msg.sessionId === 'string' && msg.sessionId.trim()
         ? msg.sessionId.trim()
         : (typeof msg.session?.id === 'string' ? msg.session.id.trim() : '');
@@ -871,7 +872,7 @@ export async function handleAgentOutput(agentId, agent, msg) {
         });
       };
 
-      const dispatch = consumePendingAutoRouteProjectDispatch(agentId, requestId);
+      const dispatch = consumePendingAutoRouteProjectDispatch(agentId, commitToken);
       if (!dispatch || !sessionId || !requestedProjectId) {
         await respondCommit(false, emptyContext);
         break;
@@ -916,15 +917,18 @@ export async function handleAgentOutput(agentId, agent, msg) {
           agent.yeaftSessions ??= new Map();
           agent.yeaftSessions.set(sessionId, result.sessionSnapshot);
         }
-        if (assigned) {
-          await syncProjectContextsToAgents(ownerId, agentId);
-          await broadcastSessionCatalog(ownerId);
-        }
       } catch (err) {
         console.warn(`[Server] Failed to commit auto-routed Session ${sessionId} to Project ${requestedProjectId}:`, err?.message || err);
         freshContext = null;
       }
+      // Acknowledge immediately with the committed SQLite snapshot BEFORE
+      // fan-out broadcasts so a concurrent mutation during catalog/sync fan-out
+      // cannot delay or make this ACK stale relative to subsequent sync frames.
       await respondCommit(Boolean(freshContext?.projectId), freshContext || emptyContext);
+      if (assigned) {
+        await syncProjectContextsToAgents(ownerId, agentId);
+        await broadcastSessionCatalog(ownerId);
+      }
       break;
     }
 
@@ -934,8 +938,8 @@ export async function handleAgentOutput(agentId, agent, msg) {
         || (targetClient?.authenticated && verifyAgentOwnership(agentId, targetClient.userId, targetClient.role)
           ? targetClient.userId
           : null);
-      if (typeof msg.requestId === 'string' && msg.requestId.trim()) {
-        discardPendingAutoRouteProjectDispatch(agentId, msg.requestId.trim());
+      if (typeof msg._autoRouteCommitToken === 'string' && msg._autoRouteCommitToken.trim()) {
+        discardPendingAutoRouteProjectDispatch(agentId, msg._autoRouteCommitToken.trim());
       }
       let assignedProjectId = null;
       if (msg.ok && effectiveOwnerId && msg.decision === 'created' && msg.session?.id) {

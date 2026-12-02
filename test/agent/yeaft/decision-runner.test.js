@@ -670,26 +670,89 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     }]);
     expect(projectPromptSeen[0].candidateProjects[0].instruction).toBeUndefined();
 
-    // Explicit confidence: 0 or below 0.7 must NOT assign a Project even if allowlisted
-    const autoProjectLowConf = await runDecision({
+    // Explicit confidence: 0, below 0.7, or omitted must NOT assign a Project even if allowlisted
+    for (const confPayload of [
+      '{"decision":"create","sessionId":null,"confidence":0,"sceneId":"software","workDir":"/workspace/yeaft","projectId":"project-yeaft","title":"Yeaft 任务","reason":"uncertain"}',
+      '{"decision":"create","sessionId":null,"sceneId":"software","workDir":"/workspace/yeaft","projectId":"project-yeaft","title":"Yeaft 任务","reason":"omitted confidence"}',
+    ]) {
+      const autoProjectLowConf = await runDecision({
+        scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+        config: { decisionModel: 'proxy/decision-fast' },
+        adapter: { async call() { return { text: confPayload }; } },
+        input: {
+          newQuery: '帮我看看 Yeaft',
+          candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+          allowedScenes: ['general', 'software'],
+          candidateFolders: [{ path: '/workspace/yeaft', name: 'yeaft' }],
+          candidateProjects: [{ id: 'project-yeaft', name: 'Work / Yeaft', workDirs: ['/workspace/yeaft'] }],
+        },
+      });
+      expect(autoProjectLowConf.result).toMatchObject({ decision: 'create', projectId: null });
+    }
+
+    // Model cannot self-justify projectId by proposing a matching workDir on an unrelated standalone query
+    const autoProjectSelfJustified = await runDecision({
       scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
       config: { decisionModel: 'proxy/decision-fast' },
       adapter: {
         async call() {
           return {
-            text: '{"decision":"create","sessionId":null,"confidence":0,"sceneId":"software","workDir":"/workspace/yeaft","projectId":"project-yeaft","title":"Yeaft 任务","reason":"uncertain"}',
+            text: '{"decision":"create","sessionId":null,"confidence":0.95,"sceneId":"general","workDir":"/workspace/yeaft","projectId":"project-yeaft","title":"天气查询","reason":"model paired workDir+projectId"}',
           };
         },
       },
       input: {
-        newQuery: '帮我看看 Yeaft',
+        newQuery: '明天北京天气怎么样？',
         candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
         allowedScenes: ['general', 'software'],
         candidateFolders: [{ path: '/workspace/yeaft', name: 'yeaft' }],
         candidateProjects: [{ id: 'project-yeaft', name: 'Work / Yeaft', workDirs: ['/workspace/yeaft'] }],
       },
     });
-    expect(autoProjectLowConf.result).toMatchObject({ decision: 'create', projectId: null });
+    expect(autoProjectSelfJustified.result).toMatchObject({ decision: 'create', projectId: null });
+
+    // Caller-supplied explicit preferredWorkDir IS independent grounding, whereas a parent folder is NOT
+    const autoExplicitDirGrounded = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.9,"sceneId":"software","workDir":"/workspace/yeaft","projectId":"project-yeaft","title":"修个 bug","reason":"explicit workDir"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '帮我修一下启动报错',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/yeaft', name: 'yeaft' }],
+        candidateProjects: [{ id: 'project-yeaft', name: 'Work / Yeaft', workDirs: ['/workspace/yeaft'] }],
+        preferredWorkDir: '/workspace/yeaft',
+      },
+    });
+    expect(autoExplicitDirGrounded.result).toMatchObject({ decision: 'create', projectId: 'project-yeaft' });
+
+    const autoParentDirRejected = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.95,"sceneId":"software","workDir":"/workspace","projectId":"project-yeaft","title":"修个 bug","reason":"parent dir"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '帮我看看 Yeaft 的启动报错',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace', name: 'workspace' }, { path: '/workspace/yeaft', name: 'yeaft' }],
+        candidateProjects: [{ id: 'project-yeaft', name: 'Work / Yeaft', workDirs: ['/workspace/yeaft'] }],
+        preferredWorkDir: '/workspace',
+      },
+    });
+    expect(autoParentDirRejected.result).toMatchObject({ decision: 'create', projectId: null });
 
     // Conflicting workDir (different repo) rejects Project assignment even when LLM suggests it
     const autoProjectConflictDir = await runDecision({

@@ -134,8 +134,8 @@ const AUTO_ROUTE_DISPATCH_TTL_MS = 120_000;
 const AUTO_ROUTE_DISPATCH_MAX_ENTRIES = 2000;
 const pendingAutoRouteDispatches = new Map();
 
-function autoRouteDispatchKey(agentId, requestId) {
-  return `${agentId}\u001f${requestId}`;
+function autoRouteDispatchKey(agentId, commitToken) {
+  return `${agentId}\u001f${commitToken}`;
 }
 
 function pruneExpiredAutoRouteDispatches(now = Date.now()) {
@@ -151,14 +151,14 @@ function pruneExpiredAutoRouteDispatches(now = Date.now()) {
   }
 }
 
-function registerPendingAutoRouteDispatch({ agentId, requestId, ownerId, allowedProjectIds }) {
-  if (!agentId || !requestId || !ownerId) return null;
+function registerPendingAutoRouteDispatch({ agentId, commitToken, ownerId, allowedProjectIds }) {
+  if (!agentId || !commitToken || !ownerId) return null;
   const now = Date.now();
   pruneExpiredAutoRouteDispatches(now);
-  const key = autoRouteDispatchKey(agentId, requestId);
+  const key = autoRouteDispatchKey(agentId, commitToken);
   pendingAutoRouteDispatches.set(key, {
     agentId,
-    requestId,
+    commitToken,
     ownerId,
     allowedProjectIds: new Set(allowedProjectIds || []),
     createdAt: now,
@@ -167,12 +167,13 @@ function registerPendingAutoRouteDispatch({ agentId, requestId, ownerId, allowed
 }
 
 /**
- * Atomically consume a pending auto-route dispatch bound to `(agentId, requestId)`.
- * Single-use: a replay or unsolicited Agent commit request always returns `null`.
+ * Atomically consume a pending auto-route dispatch bound to `(agentId, commitToken)`.
+ * Uses a fixed-size Server-minted UUID token so browser-controlled fields cannot
+ * inflate retained memory. Single-use: any replay or unsolicited commit returns `null`.
  */
-export function consumePendingAutoRouteProjectDispatch(agentId, requestId) {
-  if (typeof agentId !== 'string' || !agentId || typeof requestId !== 'string' || !requestId) return null;
-  const key = autoRouteDispatchKey(agentId, requestId);
+export function consumePendingAutoRouteProjectDispatch(agentId, commitToken) {
+  if (typeof agentId !== 'string' || !agentId || typeof commitToken !== 'string' || !commitToken) return null;
+  const key = autoRouteDispatchKey(agentId, commitToken);
   const entry = pendingAutoRouteDispatches.get(key);
   if (!entry) return null;
   pendingAutoRouteDispatches.delete(key);
@@ -180,9 +181,9 @@ export function consumePendingAutoRouteProjectDispatch(agentId, requestId) {
   return entry;
 }
 
-export function discardPendingAutoRouteProjectDispatch(agentId, requestId) {
-  if (typeof agentId !== 'string' || !agentId || typeof requestId !== 'string' || !requestId) return;
-  pendingAutoRouteDispatches.delete(autoRouteDispatchKey(agentId, requestId));
+export function discardPendingAutoRouteProjectDispatch(agentId, commitToken) {
+  if (typeof agentId !== 'string' || !agentId || typeof commitToken !== 'string' || !commitToken) return;
+  pendingAutoRouteDispatches.delete(autoRouteDispatchKey(agentId, commitToken));
 }
 
 export async function syncProjectContextsToAgents(userId, targetAgentId = null) {
@@ -1989,6 +1990,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           _allowedSessionIds: _untrustedAllowedIds,
           _projectContextsBySession: _untrustedProjectContexts,
           _candidateProjects: _untrustedCandidateProjects,
+          _autoRouteCommitToken: _untrustedCommitToken,
           _shareOwnerId: _untrustedShareOwner,
           _knowledgeSessionIds: _untrustedKnowledgeIds,
           _requestClientId: _untrustedRequestClientId,
@@ -1999,13 +2001,9 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         const wantsKnowledge = cosmosDelivery === true && client.authenticated && client.userId
           && (!relayAgent?.ownerId || relayAgent.ownerId === client.userId)
           && relayAgent?.capabilities?.includes('session_shared_knowledge');
-        let autoRoutePendingRequestId = null;
+        let pendingAutoRouteRegistration = null;
         if (isAutoRouteSend) {
           rest._requestClientId = clientId;
-          const effectiveRequestId = (typeof rest.requestId === 'string' && rest.requestId.trim())
-            ? rest.requestId.trim()
-            : ((typeof rest.id === 'string' && rest.id.trim()) ? rest.id.trim() : randomUUID());
-          rest.requestId = effectiveRequestId;
           trackUserTurn(client.userId, Buffer.byteLength(JSON.stringify(msg)));
           if (client.userId) {
             const visibleIds = buildSessionCatalog(client.userId, client.role)
@@ -2044,13 +2042,12 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
             );
             rest._candidateProjects = candidateProjects;
             if (candidateProjects.length > 0) {
-              registerPendingAutoRouteDispatch({
+              pendingAutoRouteRegistration = {
                 agentId: relayAgentId,
-                requestId: effectiveRequestId,
+                commitToken: randomUUID(),
                 ownerId: client.userId,
                 allowedProjectIds: candidateProjects.map(p => p.id),
-              });
-              autoRoutePendingRequestId = effectiveRequestId;
+              };
             }
           } else {
             rest._allowedSessionIds = [];
@@ -2164,13 +2161,17 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           });
         }
         if (isSessionSend) {
+          if (pendingAutoRouteRegistration) {
+            rest._autoRouteCommitToken = pendingAutoRouteRegistration.commitToken;
+            registerPendingAutoRouteDispatch(pendingAutoRouteRegistration);
+          }
           let dispatched = false;
           try {
             dispatched = await forwardToAgent(relayAgentId, rest);
           } catch { /* Preserve uploads and report a correlated failure below. */ }
           if (!dispatched) {
-            if (autoRoutePendingRequestId) {
-              discardPendingAutoRouteProjectDispatch(relayAgentId, autoRoutePendingRequestId);
+            if (pendingAutoRouteRegistration) {
+              discardPendingAutoRouteProjectDispatch(relayAgentId, pendingAutoRouteRegistration.commitToken);
             }
             await sendYeaftSessionSendError(client, msg, relayAgentId);
           } else {

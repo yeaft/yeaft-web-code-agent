@@ -1033,7 +1033,7 @@ const AUTO_ROUTE_PROJECT_COMMIT_TIMEOUT_MS = 3000;
 function clearPendingAutoRouteProjectCommits() {
   for (const [, pending] of pendingAutoRouteProjectCommits) {
     clearTimeout(pending.timer);
-    try { pending.resolve(null); } catch { /* ignore */ }
+    try { pending.resolve({ status: 'timeout', context: null }); } catch { /* ignore */ }
   }
   pendingAutoRouteProjectCommits.clear();
 }
@@ -1052,35 +1052,45 @@ export function handleYeaftAutoRouteProjectCommitted(msg = {}) {
   const normalized = msg.ok === true
     ? normalizeProjectContext(msg.projectContext, pending.sessionId)
     : null;
-  pending.resolve(normalized?.projectId ? normalized : null);
+  if (normalized?.projectId) {
+    pending.resolve({ status: 'committed', context: normalized });
+  } else {
+    pending.resolve({ status: 'rejected', context: null });
+  }
   return true;
 }
 
 async function commitAutoRouteProjectWithServer({
   requestId,
+  commitToken,
   sessionId,
   projectId,
   session: sessionSnapshot,
   timeoutMs = AUTO_ROUTE_PROJECT_COMMIT_TIMEOUT_MS,
 }) {
-  if (!requestId || !sessionId || !projectId) return null;
-  if (!ctx.serverCapabilities?.has?.('auto_route_project_commit')) return null;
+  if (!requestId || !commitToken || !sessionId || !projectId) {
+    return { status: 'skipped', context: null };
+  }
+  if (!ctx.serverCapabilities?.has?.('auto_route_project_commit')) {
+    return { status: 'skipped', context: null };
+  }
   return new Promise((resolve) => {
     const prev = pendingAutoRouteProjectCommits.get(requestId);
     if (prev) {
       clearTimeout(prev.timer);
-      try { prev.resolve(null); } catch { /* ignore */ }
+      try { prev.resolve({ status: 'timeout', context: null }); } catch { /* ignore */ }
     }
     const timer = setTimeout(() => {
       if (pendingAutoRouteProjectCommits.get(requestId)?.resolve === resolve) {
         pendingAutoRouteProjectCommits.delete(requestId);
       }
-      resolve(null);
+      resolve({ status: 'timeout', context: null });
     }, timeoutMs);
     pendingAutoRouteProjectCommits.set(requestId, { sessionId, resolve, timer });
     Promise.resolve(sendToServer({
       type: 'yeaft_auto_route_commit_project',
       requestId,
+      commitToken,
       sessionId,
       projectId,
       session: sessionSnapshot,
@@ -1088,7 +1098,7 @@ async function commitAutoRouteProjectWithServer({
       if (pendingAutoRouteProjectCommits.get(requestId)?.resolve === resolve) {
         pendingAutoRouteProjectCommits.delete(requestId);
         clearTimeout(timer);
-        resolve(null);
+        resolve({ status: 'timeout', context: null });
       }
     });
   });
@@ -8318,7 +8328,10 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
       const allowedSessionIds = Array.isArray(msg._allowedSessionIds)
         ? msg._allowedSessionIds.filter(id => typeof id === 'string' && id.trim())
         : [];
-      const supportsProjectCommit = Boolean(ctx.serverCapabilities?.has?.('auto_route_project_commit'));
+      const commitToken = typeof msg._autoRouteCommitToken === 'string' ? msg._autoRouteCommitToken.trim() : '';
+      const supportsProjectCommit = Boolean(
+        ctx.serverCapabilities?.has?.('auto_route_project_commit') && commitToken,
+      );
       const candidateProjects = [];
       const allowedCandidateProjectIds = new Set();
       if (supportsProjectCommit && Array.isArray(msg._candidateProjects)) {
@@ -8385,18 +8398,43 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
         // Authorize and commit Project membership with Server BEFORE announcing
         // the Session or starting turn 1 so first-turn instructions/history scope
         // always come from fresh, Server-verified SQLite state.
+        let commitTimedOut = false;
         if (supportsProjectCommit
             && typeof decision.projectId === 'string'
             && allowedCandidateProjectIds.has(decision.projectId)) {
-          committedProjectContext = await commitAutoRouteProjectWithServer({
+          const commitResult = await commitAutoRouteProjectWithServer({
             requestId,
+            commitToken,
             sessionId: targetSessionId,
             projectId: decision.projectId,
             session: createdSession,
           });
+          if (commitResult.status === 'committed') {
+            // Prefer any newer Server sync that arrived after the commit ACK.
+            committedProjectContext = projectContextBySession.get(targetSessionId) || commitResult.context;
+          } else if (commitResult.status === 'timeout') {
+            // Reconcile against any authoritative sync that landed before timeout;
+            // if membership is still unknown, fail closed rather than running turn 1
+            // with an unverified ungrouped context.
+            if (projectContextBySession.has(targetSessionId)) {
+              committedProjectContext = projectContextBySession.get(targetSessionId);
+            } else {
+              commitTimedOut = true;
+            }
+          }
         }
         sendSessionCrudResult({ op: 'create', requestId, ok: true, session: createdSession });
         sendSessionSnapshotBroadcast();
+        if (commitTimedOut) {
+          receipt = {
+            ok: false,
+            code: 'project_commit_timeout',
+            error: 'Timed out waiting for Server to confirm Project assignment.',
+            ...(commitToken ? { _autoRouteCommitToken: commitToken } : {}),
+          };
+          await reply(receipt);
+          return null;
+        }
       }
 
       const targetMeta = createdSession || loadSessionMeta(join(sessionsRoot(yeaftDir), targetSessionId));
@@ -8485,6 +8523,7 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
           ...(decision.routeSource ? { routeSource: decision.routeSource } : {}),
           ...(delivery.ok ? { delivery: delivery.delivery } : {}),
           ...(createdSession ? { session: createdSession } : {}),
+          ...(commitToken ? { _autoRouteCommitToken: commitToken } : {}),
         };
       } else {
         receipt = delivery;

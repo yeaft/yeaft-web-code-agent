@@ -134,8 +134,9 @@ export function validatePlanNewSessionOutput(parsed, {
   const rawWorkDir = typeof parsed.workDir === 'string' ? parsed.workDir.trim() : '';
   // Strict allowlist: never accept a path outside candidateFolders.
   const workDir = rawWorkDir && allowedPaths.has(rawWorkDir) ? rawWorkDir : '';
-  const effectiveWorkDir = (typeof preferredWorkDir === 'string' && preferredWorkDir.trim())
-    ? preferredWorkDir.trim()
+  const hasExplicitWorkDir = typeof preferredWorkDir === 'string' && Boolean(preferredWorkDir.trim());
+  const effectiveWorkDir = hasExplicitWorkDir
+    ? (allowedPaths.has(preferredWorkDir.trim()) ? preferredWorkDir.trim() : '')
     : workDir;
 
   const boundedProjects = boundCandidateProjects(candidateProjects, MAX_PROMPT_PROJECTS);
@@ -143,7 +144,12 @@ export function validatePlanNewSessionOutput(parsed, {
   const rawProjectId = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
   const matchedProject = rawProjectId ? projectsById.get(rawProjectId) : null;
   const projectId = (matchedProject
-    && isProjectAssignmentGrounded({ project: matchedProject, newQuery, workDir: effectiveWorkDir }))
+    && isProjectAssignmentGrounded({
+      project: matchedProject,
+      newQuery,
+      workDir: effectiveWorkDir,
+      hasExplicitWorkDir: hasExplicitWorkDir && Boolean(effectiveWorkDir),
+    }))
     ? matchedProject.id
     : null;
 

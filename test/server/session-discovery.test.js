@@ -531,11 +531,16 @@ it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persist
       requestId: 'req_proj_ok',
       text: '帮我给 Yeaft 优化路由',
       _candidateProjects: [{ id: otherProj.id, name: 'FORGED', projectInstruction: 'EVIL' }],
+      _autoRouteCommitToken: 'forged-browser-token',
     }, async () => true);
 
     const forwarded = agent.ws.getLastMessage();
     expect(forwarded.type).toBe('yeaft_auto_route_send');
     expect(forwarded.requestId).toBe('req_proj_ok');
+    expect(typeof forwarded._autoRouteCommitToken).toBe('string');
+    expect(forwarded._autoRouteCommitToken).not.toBe('forged-browser-token');
+    expect(forwarded._autoRouteCommitToken.length).toBe(36);
+    const commitToken1 = forwarded._autoRouteCommitToken;
     expect(Array.isArray(forwarded._candidateProjects)).toBe(true);
     expect(forwarded._candidateProjects.some(p => p.id === otherProj.id)).toBe(false);
     const yeaftCand = forwarded._candidateProjects.find(p => p.id === childProj.id);
@@ -557,6 +562,7 @@ it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persist
     await handleAgentOutput(agentId, agent, {
       type: 'yeaft_auto_route_commit_project',
       requestId: 'req_proj_ok',
+      commitToken: commitToken1,
       sessionId: 'sess_new_routed_1',
       projectId: childProj.id,
       session: {
@@ -568,7 +574,12 @@ it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persist
     });
 
     const agentMsgs = agent.ws.getSentMessages();
-    const committedMsg = agentMsgs.find(m => m.type === 'yeaft_auto_route_project_committed' && m.requestId === 'req_proj_ok');
+    const committedIdx = agentMsgs.findIndex(m => m.type === 'yeaft_auto_route_project_committed' && m.requestId === 'req_proj_ok');
+    const syncIdx = agentMsgs.findIndex(m => m.type === 'yeaft_project_context_sync');
+    // ACK must be emitted BEFORE fan-out sync so subsequent sync frames strictly follow ACK
+    expect(committedIdx).toBeGreaterThanOrEqual(0);
+    expect(syncIdx).toBeGreaterThan(committedIdx);
+    const committedMsg = agentMsgs[committedIdx];
     expect(committedMsg).toMatchObject({
       ok: true,
       requestId: 'req_proj_ok',
@@ -583,7 +594,7 @@ it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persist
     expect(committedMsg.projectContext.projectInstruction).toContain('Use conventional commits.');
     expect(committedMsg.projectContext.projectInstruction).toContain('UPDATED LIVE INSTRUCTION.');
 
-    const syncMsg = agentMsgs.find(m => m.type === 'yeaft_project_context_sync');
+    const syncMsg = agentMsgs[syncIdx];
     expect(syncMsg?.contexts).toEqual(expect.arrayContaining([
       expect.objectContaining({
         sessionId: 'sess_new_routed_1',
@@ -631,6 +642,7 @@ it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persist
     await handleAgentOutput(agentId, agent, {
       type: 'yeaft_auto_route_commit_project',
       requestId: 'req_proj_ok',
+      commitToken: commitToken1,
       sessionId: 'sess_new_routed_1',
       projectId: childProj.id,
       session: { id: 'sess_new_routed_1', name: 'Yeaft 路由优化', workDir: '/repo/yeaft', createdAt: new Date().toISOString() },
@@ -665,12 +677,14 @@ it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persist
       requestId: 'req_proj_del',
       text: 'Ephemeral task',
     }, async () => true);
+    const commitTokenDel = agent.ws.getLastMessage()._autoRouteCommitToken;
     yeaftProjectDb.delete(ownerId, tempProj.id);
 
     agent.ws.sentMessages.length = 0;
     await handleAgentOutput(agentId, agent, {
       type: 'yeaft_auto_route_commit_project',
       requestId: 'req_proj_del',
+      commitToken: commitTokenDel,
       sessionId: 'sess_new_routed_2',
       projectId: tempProj.id,
       session: { id: 'sess_new_routed_2', name: 'Ungrouped', workDir: '/repo/other', createdAt: new Date().toISOString() },
@@ -683,11 +697,25 @@ it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persist
     });
     expect(yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_new_routed_2')).toBeNull();
 
-    // 5. Unsolicited commit (never dispatched by Server) and cross-owner projectId are rejected
+    // 5. Rejected attachment validation must NOT register a pending commit token
+    agent.ws.sentMessages.length = 0;
+    await handleClientConversation('client-alice-proj', alice, {
+      type: 'yeaft_auto_route_send',
+      agentId,
+      id: 'auto_proj_bad_att',
+      requestId: 'req_bad_att',
+      text: 'bad attachment',
+      attachments: [{ fileId: 'nonexistent-file-id' }],
+    }, async () => true);
+    expect(agent.ws.getSentMessages()).toHaveLength(0);
+    expect(alice.ws.getLastMessage()).toMatchObject({ type: 'error', code: 'invalid_attachment' });
+
+    // 6. Unsolicited commit (never dispatched by Server) and cross-owner projectId are rejected
     agent.ws.sentMessages.length = 0;
     await handleAgentOutput(agentId, agent, {
       type: 'yeaft_auto_route_commit_project',
       requestId: 'req_unsolicited',
+      commitToken: 'not-a-real-token',
       sessionId: 'sess_unsolicited',
       projectId: otherProj.id,
       session: { id: 'sess_unsolicited', name: 'Unsolicited', createdAt: new Date().toISOString() },

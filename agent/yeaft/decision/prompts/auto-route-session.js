@@ -294,12 +294,15 @@ export function validateAutoRouteSessionOutput(parsed, {
       ? parsed.projectId.trim()
       : '';
     const matchedProject = rawProjectId ? projectsById.get(rawProjectId) : null;
-    const confidenceAllowsProject = rawConfidence === undefined
-      ? true
-      : (hasExplicitConfidence && confidence >= DEFAULT_AUTO_ROUTE_PROJECT_MIN_CONFIDENCE);
+    const confidenceAllowsProject = hasExplicitConfidence && confidence >= DEFAULT_AUTO_ROUTE_PROJECT_MIN_CONFIDENCE;
     const projectId = (matchedProject
       && confidenceAllowsProject
-      && isProjectAssignmentGrounded({ project: matchedProject, newQuery, workDir }))
+      && isProjectAssignmentGrounded({
+        project: matchedProject,
+        newQuery,
+        workDir,
+        hasExplicitWorkDir: hasExplicitWorkDir && Boolean(workDir),
+      }))
       ? matchedProject.id
       : null;
     const title = typeof parsed.title === 'string' && parsed.title.trim()
