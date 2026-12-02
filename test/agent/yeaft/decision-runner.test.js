@@ -898,6 +898,53 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     });
     expect(autoPos21Tie.result).toMatchObject({ decision: 'create', projectId: null });
 
+    // Long nested hierarchy (>120 chars) must retain its full leaf name for peer tie detection
+    // in both auto-route-session and plan-new-session.
+    const longPrefix = `${'DivisionAlpha'.repeat(4)} / ${'SubdivisionBeta'.repeat(4)} / ${'DepartmentGamma'.repeat(3)}`;
+    expect(longPrefix.length).toBeGreaterThan(120);
+    const longHierarchyPeers = [
+      { id: 'project-ns-pay', name: 'Northstar / Payments', workDirs: ['/workspace/northstar-payments'] },
+      { id: 'project-long-pay', name: `${longPrefix} / Payments`, workDirs: ['/workspace/evergreen-payments'] },
+    ];
+    const autoLongTie = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.95,"sceneId":"software","workDir":"/workspace/northstar-payments","projectId":"project-ns-pay","title":"Fix Payments build","reason":"matched"}',
+          };
+        },
+      },
+      input: {
+        newQuery: 'Fix the Payments build',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: distinctCheckoutFolders,
+        candidateProjects: longHierarchyPeers,
+      },
+    });
+    expect(autoLongTie.result).toMatchObject({ decision: 'create', projectId: null });
+
+    const planLongTie = await runDecision({
+      scenario: PLAN_NEW_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"sceneId":"software","workDir":"/workspace/northstar-payments","projectId":"project-ns-pay","title":"Fix Payments build","reason":"matched"}',
+          };
+        },
+      },
+      input: {
+        newQuery: 'Fix the Payments build',
+        allowedScenes: ['general', 'software'],
+        candidateFolders: distinctCheckoutFolders,
+        candidateProjects: longHierarchyPeers,
+      },
+    });
+    expect(planLongTie.result).toMatchObject({ projectId: null });
+
     // Conflicting workDir (different repo) rejects Project assignment even when LLM suggests it
     const autoProjectConflictDir = await runDecision({
       scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,

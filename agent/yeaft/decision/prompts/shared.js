@@ -155,16 +155,17 @@ function queryMatchesToken(queryLower, rawToken) {
  * Normalize and bound candidate Projects into the exact minimal set shared by
  * both prompt serialization and output validation (no instructions or sibling IDs).
  */
-export function boundCandidateProjects(candidateProjects, maxItems = 20) {
+export function boundCandidateProjects(candidateProjects, maxItems = 20, { maxNameChars = 120 } = {}) {
   if (!Array.isArray(candidateProjects) || candidateProjects.length === 0) return [];
   const limit = Math.max(1, Number(maxItems) || 20);
+  const nameLimit = Math.max(120, Number(maxNameChars) || 120);
   const seen = new Set();
   const out = [];
   for (const project of candidateProjects) {
     if (out.length >= limit) break;
     if (!project || typeof project !== 'object') continue;
     const id = boundedText(project.id || project.projectId || '', 120);
-    const name = boundedText(project.name || project.projectName || '', 120);
+    const name = boundedText(project.name || project.projectName || '', nameLimit);
     if (!id || !name || seen.has(id)) continue;
     seen.add(id);
     const workDirs = Array.isArray(project.workDirs)

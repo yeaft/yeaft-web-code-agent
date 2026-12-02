@@ -258,8 +258,13 @@ export function validateAutoRouteSessionOutput(parsed, {
     .map(f => (typeof f === 'string' ? f : f?.path || '').trim())
     .filter(Boolean));
   const boundedProjects = boundCandidateProjects(candidateProjects, MAX_PROMPT_PROJECTS);
-  const allNormalizedProjects = boundCandidateProjects(candidateProjects, Number.MAX_SAFE_INTEGER);
-  const projectsById = new Map(boundedProjects.map(project => [project.id, project]));
+  const allowedProjectIds = new Set(boundedProjects.map(project => project.id));
+  const allNormalizedProjects = boundCandidateProjects(
+    candidateProjects,
+    Number.MAX_SAFE_INTEGER,
+    { maxNameChars: 1000 },
+  );
+  const fullProjectsById = new Map(allNormalizedProjects.map(project => [project.id, project]));
 
   // Guard against hostile/malformed JSON values like {"toString": null} that
   // would throw inside Number(value) and trigger runner fallback. Only truly
@@ -294,7 +299,9 @@ export function validateAutoRouteSessionOutput(parsed, {
     const rawProjectId = allowProject && typeof parsed.projectId === 'string'
       ? parsed.projectId.trim()
       : '';
-    const matchedProject = rawProjectId ? projectsById.get(rawProjectId) : null;
+    const matchedProject = rawProjectId && allowedProjectIds.has(rawProjectId)
+      ? fullProjectsById.get(rawProjectId)
+      : null;
     const confidenceAllowsProject = hasExplicitConfidence && confidence >= DEFAULT_AUTO_ROUTE_PROJECT_MIN_CONFIDENCE;
     const projectId = (matchedProject
       && confidenceAllowsProject
