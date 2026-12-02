@@ -119,6 +119,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/web/cosmos-ui.test.js",
   "test/web/cosmos-creations.test.js",
   "test/web/cosmos-web.test.js",
+  "test/web/boss-key.test.js",
   "test/web/brand-icons.test.js"
 ]);
 
@@ -129,6 +130,7 @@ export const E2E_TEST_FILES = Object.freeze([
   "e2e/tests/chat/messaging.spec.js",
   "e2e/tests/resilience/server-restart.spec.js",
   "e2e/tests/ui/composer.spec.js",
+  "e2e/tests/ui/boss-key.spec.js",
   "e2e/tests/ui/llm-routing-settings.spec.js",
   "e2e/tests/ui/mobile-settings.spec.js",
   "e2e/tests/gemini-api.spec.js",

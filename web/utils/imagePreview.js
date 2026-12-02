@@ -12,6 +12,11 @@ function normalizeGalleryEntry(entry, fallbackAlt) {
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 4;
 const ZOOM_STEP = 0.25;
+const openPreviews = new Set();
+
+export function dismissImagePreviews() {
+  for (const dispose of openPreviews) dispose();
+}
 
 /**
  * Opens a full-screen image preview overlay.
@@ -189,6 +194,7 @@ export function openImagePreview(src, {
   let closing = false;
   let fallbackTimer = null;
   const remove = () => {
+    openPreviews.delete(dispose);
     if (fallbackTimer) clearTimeout(fallbackTimer);
     fallbackTimer = null;
     signal?.removeEventListener('abort', dispose);
@@ -295,6 +301,7 @@ export function openImagePreview(src, {
 
   document.addEventListener('keydown', onKey);
   window.addEventListener('resize', updateZoom);
+  openPreviews.add(dispose);
   if (signal?.aborted) dispose();
   else signal?.addEventListener('abort', dispose, { once: true });
   return overlay;

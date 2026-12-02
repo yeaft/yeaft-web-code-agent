@@ -8727,6 +8727,7 @@ export const useChatStore = defineStore('chat', {
       if (!descriptor?.catalogKey || !descriptor.routeRef) return false;
       const { runtimeProvider, agentId, sessionId } = descriptor.routeRef;
       if (!['yeaft', 'claude-code', 'copilot'].includes(runtimeProvider)) return false;
+      sessionHelpers.invalidateCliConversationStartNavigation(this);
       // Leave auxiliary surfaces before provider navigation can short-circuit
       // for an already-active Session (including CLI split panes).
       this.leaveDigitalPerson();

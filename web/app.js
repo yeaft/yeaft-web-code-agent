@@ -6,6 +6,10 @@ import { useBrowserStore } from './stores/browser.js';
 import { useCreationsStore } from './stores/creations.js';
 import { createI18n } from './utils/i18n.js';
 import { installAuthFetch } from './utils/auth-fetch.js';
+import { availableBossKeySessions, bossKeyCoverStorage, sameBossKeyRoute } from './utils/boss-key.js';
+import { dismissDialogs } from './utils/dialog.js';
+import { invalidateCliConversationStartNavigation } from './stores/helpers/session.js';
+import { dismissImagePreviews } from './utils/imagePreview.js';
 import { useUserPreferences } from './utils/user-preferences.js';
 import {
   clearLocalCosmosPreferences,
@@ -23,6 +27,7 @@ import ToolLine from './components/ToolLine.js';
 import AppDialog from './components/AppDialog.js';
 import PluginSaveNotices from './components/PluginSaveNotices.js';
 import SessionMergeModal from './components/SessionMergeModal.js';
+import BossKeyCover from './components/BossKeyCover.js';
 import UserShortcutsRuntime from './components/UserShortcutsRuntime.js';
 import { removeLegacyYeaftHistoryDatabase } from './stores/helpers/legacy-yeaft-history-cache-cleanup.js';
 
@@ -37,24 +42,106 @@ window.Pinia = {
 };
 
 const App = {
-  components: { LoginPage, ChatPage, YeaftPage, CosmosPage, AppDialog, SessionMergeModal, UserShortcutsRuntime, PluginSaveNotices },
+  components: { LoginPage, ChatPage, YeaftPage, CosmosPage, AppDialog, SessionMergeModal, UserShortcutsRuntime, PluginSaveNotices, BossKeyCover },
   template: `
     <AppDialog />
     <div v-if="!authStore.initialized" class="auth-bootstrap" aria-busy="true"><span class="session-loading-spinner"></span></div>
     <LoginPage v-else-if="!authStore.isAuthenticated" />
     <template v-else>
-      <UserShortcutsRuntime />
-      <PluginSaveNotices />
-      <SessionMergeModal v-if="chatStore.sessionMergeSource" :source="chatStore.sessionMergeSource" @close="chatStore.sessionMergeSource = null" />
-      <CosmosPage v-if="chatStore.uiMode === 'cosmos'" />
-      <YeaftPage v-else-if="chatStore.currentView === 'yeaft'" />
-      <ChatPage v-else />
+      <UserShortcutsRuntime @boss-key="onBossKey" />
+      <BossKeyCover v-if="bossKeyCovered" :store="chatStore" @select="leaveBossKeyCover" />
+      <template v-else>
+        <PluginSaveNotices />
+        <SessionMergeModal v-if="chatStore.sessionMergeSource" :source="chatStore.sessionMergeSource" @close="chatStore.sessionMergeSource = null" />
+        <CosmosPage v-if="chatStore.uiMode === 'cosmos'" ref="cosmosPage" :initial-session="initialCosmosSession" @initial-session-opened="initialCosmosSession = null" />
+        <YeaftPage v-else-if="chatStore.currentView === 'yeaft'" :key="'yeaft:' + classicSurfaceEpoch" />
+        <ChatPage v-else :key="'chat:' + classicSurfaceEpoch" />
+      </template>
     </template>
   `,
   setup() {
     const chatStore = useChatStore();
     const authStore = useAuthStore();
     const userPreferences = useUserPreferences();
+    const creationsStore = useCreationsStore();
+    const cosmosPage = Vue.ref(null);
+    const initialCosmosSession = Vue.shallowRef(null);
+    const classicSurfaceEpoch = Vue.ref(0);
+    const bossKeyOwner = Vue.computed(() => authStore.isAuthenticated ? authStore.userId : null);
+    const bossKeyCovered = Vue.ref(false);
+    Vue.watch(() => chatStore.uiMode, () => { initialCosmosSession.value = null; }, { flush: 'sync' });
+    Vue.watch(bossKeyOwner, owner => {
+      initialCosmosSession.value = null;
+      bossKeyCovered.value = bossKeyCoverStorage(owner);
+    }, { immediate: true, flush: 'sync' });
+
+    function closeOldSurfaces() {
+      invalidateCliConversationStartNavigation(chatStore);
+      dismissDialogs();
+      dismissImagePreviews();
+      creationsStore.cancelPendingWorkspaceOpen();
+      chatStore.leaveWorkCenter();
+      chatStore.leaveDigitalPerson();
+      chatStore.closePluginCenter();
+      chatStore.closeYeaftDebugPanel();
+      chatStore.sessionMergeSource = null;
+      chatStore.pendingUnifiedSessionSettings = null;
+      chatStore.closeBtw();
+      chatStore.activeRightPanel = null;
+      if (chatStore.workbenchExpanded) chatStore.toggleWorkbench();
+    }
+
+    function openBossKeySession(row) {
+      const { routeRef } = row;
+      if (routeRef.runtimeProvider !== 'yeaft' && !chatStore.conversations.some(conversation =>
+        conversation.id === routeRef.sessionId && conversation.agentId === routeRef.agentId
+        && conversation.type !== 'yeaft' && (conversation.provider || 'claude-code') === routeRef.runtimeProvider)) return false;
+      // The destination must be the only visible conversation, not just one split pane.
+      if (chatStore.isSplitMode) {
+        try { localStorage.setItem('splitPanesSaved', JSON.stringify(chatStore.panels)); } catch {}
+        chatStore.panels = [];
+        chatStore.activePanelId = null;
+      }
+      if (chatStore.uiMode === 'cosmos' && cosmosPage.value) {
+        if (!cosmosPage.value.openBossKeySession(row)) return false;
+      } else {
+        if (!chatStore.openCatalogSession(row)) return false;
+        if (chatStore.uiMode === 'cosmos') initialCosmosSession.value = row;
+        else classicSurfaceEpoch.value++;
+      }
+      if (!sameBossKeyRoute(chatStore.activeSessionRoute, routeRef)) return false;
+      if (chatStore.pendingAgentSelection && chatStore.pendingAgentSelection.agentId !== routeRef.agentId) {
+        chatStore.selectAgent(routeRef.agentId);
+      }
+      // The destination Workbench restores its own layout on mount or route change.
+      // Collapse it for this jump so a saved maximized editor cannot cover the target.
+      const owner = bossKeyOwner.value;
+      Vue.nextTick(() => {
+        if (owner === bossKeyOwner.value && !bossKeyCovered.value
+          && sameBossKeyRoute(chatStore.activeSessionRoute, routeRef) && chatStore.workbenchExpanded) chatStore.toggleWorkbench();
+      });
+      return true;
+    }
+
+    function onBossKey(targets) {
+      if (bossKeyCovered.value) return;
+      initialCosmosSession.value = null;
+      closeOldSurfaces();
+      for (const row of availableBossKeySessions(targets, chatStore)) {
+        if (openBossKeySession(row)) return;
+      }
+      bossKeyCoverStorage(bossKeyOwner.value, true);
+      bossKeyCovered.value = true;
+    }
+
+    function leaveBossKeyCover(row) {
+      if (!bossKeyCovered.value || !availableBossKeySessions([row?.routeRef], chatStore)
+        .some(current => current.catalogKey === row.catalogKey)) return;
+      closeOldSurfaces();
+      if (!openBossKeySession(row)) return;
+      bossKeyCoverStorage(bossKeyOwner.value, false);
+      bossKeyCovered.value = false;
+    }
 
     Vue.watch(
       [
@@ -113,7 +200,7 @@ const App = {
 
     return {
       authStore,
-      chatStore
+      chatStore, cosmosPage, initialCosmosSession, classicSurfaceEpoch, bossKeyCovered, onBossKey, leaveBossKeyCover,
     };
   }
 };

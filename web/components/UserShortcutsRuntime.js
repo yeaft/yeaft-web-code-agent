@@ -1,5 +1,5 @@
 import SessionCreateModal from './SessionCreateModal.js';
-import { useUserShortcuts } from '../utils/user-shortcuts.js';
+import { matchShortcut, useUserShortcuts } from '../utils/user-shortcuts.js';
 import { handleGlobalShortcut } from '../utils/global-shortcuts.js';
 import { workbenchRouteKey } from '../utils/workbench-route.js';
 
@@ -7,11 +7,12 @@ import { workbenchRouteKey } from '../utils/workbench-route.js';
 export default {
   name: 'UserShortcutsRuntime',
   components: { SessionCreateModal },
+  emits: ['boss-key'],
   template: `
     <SessionCreateModal v-if="sessionCreateOpen" :initial-agent-id="sessionCreateAgentId"
       @close="sessionCreateOpen = false" @created="sessionCreateOpen = false" />
   `,
-  setup() {
+  setup(_, { emit }) {
     const store = window.Pinia.useChatStore();
     const auth = window.Pinia.useAuthStore();
     const { preferences, ownerId } = useUserShortcuts();
@@ -39,8 +40,24 @@ export default {
     const onKeydown = event => handleGlobalShortcut(event, {
       preferences: preferences.value, store, auth, execute,
     });
-    Vue.onMounted(() => document.addEventListener('keydown', onKeydown));
-    Vue.onUnmounted(() => document.removeEventListener('keydown', onKeydown));
+    const onBossKey = event => {
+      if (!ownerId.value || event.target?.closest?.('.user-shortcuts-record.recording')
+        || !matchShortcut(event, preferences.value.bindings.bossKey)) return;
+      // A boss key must beat page-local bindings and work from editors and dialogs.
+      // The settings recorder itself is the one surface that owns this chord.
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      sessionCreateOpen.value = false;
+      emit('boss-key', preferences.value.bossKeyTargets);
+    };
+    Vue.onMounted(() => {
+      window.addEventListener('keydown', onBossKey, true);
+      document.addEventListener('keydown', onKeydown);
+    });
+    Vue.onUnmounted(() => {
+      window.removeEventListener('keydown', onBossKey, true);
+      document.removeEventListener('keydown', onKeydown);
+    });
     return { sessionCreateOpen, sessionCreateAgentId };
   },
 };

@@ -22,3 +22,45 @@
   .user-shortcuts-controls { width: 100%; }
   .user-shortcuts-record { flex: 1; min-width: 0; }
 }
+
+.boss-key-settings { flex-basis: 100%; min-width: 0; }
+.boss-key-targets { display: grid; gap: var(--space-2); list-style: none; margin-top: var(--space-2); }
+.boss-key-target {
+  display: grid;
+  grid-template-columns: minmax(84px, 1fr) minmax(0, 2fr) auto;
+  gap: var(--space-2);
+  align-items: center;
+  min-width: 0;
+}
+.boss-key-agent { color: var(--text-primary); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+.boss-key-rank { color: var(--text-muted); }
+.boss-key-order { display: flex; flex-wrap: wrap; gap: var(--space-0-5); }
+.boss-key-order button { min-width: var(--control-height-sm); min-height: var(--control-height-sm); }
+.boss-key-cover {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  grid-template-columns: minmax(180px, var(--session-sidebar-width)) minmax(0, 1fr);
+  background: var(--bg-main);
+  color: var(--text-primary);
+}
+.boss-key-cover-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  border-inline-end: 1px solid var(--border-color);
+  background: var(--bg-sidebar);
+}
+.boss-key-cover-header { display: flex; align-items: center; gap: var(--space-1); padding: var(--space-2) var(--space-3); font-weight: 600; }
+.boss-key-cover-header span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.boss-key-cover-header button { display: inline-grid; place-items: center; min-width: var(--control-height-md); min-height: var(--control-height-md); }
+.boss-key-cover-main { display: grid; place-items: center; min-height: 0; color: var(--text-muted); outline: none; }
+@media (max-width: 560px) {
+  .boss-key-target { grid-template-columns: minmax(0, 1fr); }
+  .boss-key-cover { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 2fr) minmax(0, 1fr); }
+  .boss-key-cover-sidebar { border-inline-end: 0; border-bottom: 1px solid var(--border-color); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .boss-key-cover .session-loading-spinner { animation: none; }
+}
