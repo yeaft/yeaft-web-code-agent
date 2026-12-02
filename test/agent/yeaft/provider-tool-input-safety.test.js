@@ -531,8 +531,52 @@ describe('Responses retries failed streams without replaying tools', () => {
     expect(mcpCalls).toEqual([{ repo: 'yeaft/web' }]);
     expect(restrictedEvents.filter(e => e.type === 'text_delta').map(e => e.text).join('')).toBe('PR #42: Fix MCP activation');
 
-    // When both tools and mcpServers are explicitly emptied, DiscoverTools is NOT exposed.
+    // Inherited MCP servers with `plugins: { tools: [] }` (omitted `mcpServers`):
+    // DiscoverTools stays reachable because the registry has allowed MCP tools, and discovery-to-execution succeeds.
+    const inheritedRequests = [];
+    let inheritedStep = 0;
+    const inheritedEngine = new Engine({
+      adapter: {
+        async *stream(req) {
+          inheritedRequests.push(req);
+          inheritedStep += 1;
+          if (inheritedStep === 1) {
+            yield { type: 'tool_call', id: 'inh-disc-1', name: 'DiscoverTools', input: { query: 'pull requests' } };
+            yield { type: 'stop', stopReason: 'tool_use' };
+          } else if (inheritedStep === 2) {
+            yield { type: 'tool_call', id: 'inh-gh-1', name: 'mcp__github__list_pull_requests', input: { repo: 'yeaft/inherited' } };
+            yield { type: 'stop', stopReason: 'tool_use' };
+          } else {
+            yield { type: 'text_delta', text: 'Inherited MCP OK' };
+            yield { type: 'stop', stopReason: 'end_turn' };
+          }
+        },
+      },
+      trace: new NullTrace(),
+      toolRegistry: restrictedRegistry,
+      config: {
+        model: 'gemini-4-neon',
+        maxOutputTokens: 1024,
+        projectDocMaxBytes: 0,
+        plugins: { tools: [] },
+      },
+    });
+    const inheritedEvents = await collect(inheritedEngine.query({
+      prompt: 'Use MCP to summarize the open pull requests',
+    }));
+    expect(inheritedRequests).toHaveLength(3);
+    expect(inheritedRequests[0].tools.map(t => t.name)).toEqual(['DiscoverTools']);
+    expect(mcpCalls).toEqual([{ repo: 'yeaft/web' }, { repo: 'yeaft/inherited' }]);
+    expect(inheritedEvents.filter(e => e.type === 'text_delta').map(e => e.text).join('')).toBe('Inherited MCP OK');
+
+    // When both tools and mcpServers are explicitly emptied, or no MCP tools are registered/allowed, DiscoverTools is NOT exposed.
     expect(restrictedRegistry.getToolNames({ plugins: { tools: [], mcpServers: [] } })).toEqual([]);
     expect(restrictedRegistry.getToolNames({ plugins: { tools: ['FileRead'], mcpServers: [] } })).toEqual(['FileRead']);
+    expect(restrictedRegistry.getToolNames({ plugins: { tools: ['FileRead'], mcpServers: ['nonexistent'] } })).toEqual(['FileRead']);
+    const builtinsOnlyRegistry = new ToolRegistry();
+    builtinsOnlyRegistry.register(discoverToolsTool);
+    builtinsOnlyRegistry.register({ name: 'FileRead', description: 'Read file', parameters: { type: 'object', properties: {} }, execute: async () => 'ok' });
+    expect(builtinsOnlyRegistry.getToolNames({ plugins: { tools: ['FileRead'] } })).toEqual(['FileRead']);
+    expect(builtinsOnlyRegistry.getToolNames({ plugins: { tools: [] } })).toEqual([]);
   });
 });
