@@ -42,7 +42,6 @@ import {
   ensureDefaultSharedWorkspace,
   isDefaultSharedWorkspacePath,
   normalizeWorkspaceFolderPath,
-  resolveDefaultSharedWorkspacePath,
   selectCandidateWorkspaceFolders,
 } from '../workspace-folders.js';
 import {
@@ -376,14 +375,17 @@ function resolveCreateWorkDir({
   allowedFolderPaths,
   configuredPath = '',
 }) {
-  const sharedPath = resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath });
+  const isShared = dir => Boolean(dir) && isDefaultSharedWorkspacePath(dir, yeaftDir, { configuredPath });
   if (explicitWorkDir !== null) {
+    if (explicitWorkDir && isShared(explicitWorkDir)) {
+      return ensureDefaultSharedWorkspace(yeaftDir, { configuredPath });
+    }
     if (explicitWorkDir && allowedFolderPaths.has(explicitWorkDir)) {
       return explicitWorkDir;
     }
-    if (explicitWorkDir && sharedPath && explicitWorkDir === sharedPath) {
-      return ensureDefaultSharedWorkspace(yeaftDir, { configuredPath });
-    }
+    return ensureDefaultSharedWorkspace(yeaftDir, { configuredPath });
+  }
+  if (plannedWorkDir && isShared(plannedWorkDir)) {
     return ensureDefaultSharedWorkspace(yeaftDir, { configuredPath });
   }
   if (plannedWorkDir && allowedFolderPaths.has(plannedWorkDir)) {

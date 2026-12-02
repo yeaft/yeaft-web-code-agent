@@ -176,7 +176,7 @@ function tryEnsureWritableDirectory(target) {
       mkdirSync(target, { recursive: true });
     }
     if (!safeStatDirectory(target)) return '';
-    accessSync(target, fsConstants.R_OK | fsConstants.W_OK);
+    accessSync(target, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
     return target;
   } catch (err) {
     console.warn('[WorkspaceFolders] failed to ensure writable default shared workspace:', target, err?.message || err);
@@ -500,12 +500,15 @@ export function selectCandidateWorkspaceFolders(yeaftDir, {
   const snapshot = ensureWorkspaceFoldersSnapshot(yeaftDir, { agentWorkDir });
   const byPath = new Map();
   const normAgentWork = normalizePath(agentWorkDir);
-  const sharedWorkspace = resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath: defaultWorkspaceDir });
+  const isExcludedShared = norm => (
+    norm !== normAgentWork
+    && isDefaultSharedWorkspacePath(norm, yeaftDir, { configuredPath: defaultWorkspaceDir })
+  );
 
   for (const folder of snapshot.folders || []) {
     const norm = normalizePath(folder?.path);
     if (!norm || !safeStatDirectory(norm)) continue;
-    if (sharedWorkspace && norm === sharedWorkspace && norm !== normAgentWork) continue;
+    if (isExcludedShared(norm)) continue;
     byPath.set(norm, {
       path: norm,
       name: folder.name || basename(norm) || norm,
@@ -526,7 +529,7 @@ export function selectCandidateWorkspaceFolders(yeaftDir, {
     sessions.forEach((meta, idx) => {
       const norm = normalizePath(meta?.workDir);
       if (!norm || !safeStatDirectory(norm)) return;
-      if (sharedWorkspace && norm === sharedWorkspace && norm !== normAgentWork) return;
+      if (isExcludedShared(norm)) return;
       const existing = byPath.get(norm);
       const rankBoost = Math.max(1, sessions.length - idx);
       if (existing) {

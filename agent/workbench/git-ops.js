@@ -11,8 +11,6 @@ function isSharedWorkspaceDir(workDir) {
   const yeaftDir = ctx.CONFIG?.yeaftDir || '';
   if (!yeaftDir || !workDir) return false;
   const normWork = normalizeWorkspaceFolderPath(workDir);
-  const normAgentWork = normalizeWorkspaceFolderPath(ctx.CONFIG?.workDir || '');
-  if (normAgentWork && normWork === normAgentWork) return false;
   let configuredPath = '';
   try {
     configuredPath = loadConfig({ dir: yeaftDir })?.defaultWorkspaceDir || '';

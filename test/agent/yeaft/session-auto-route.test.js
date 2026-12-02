@@ -1400,10 +1400,15 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
       const readOnlyDir = join(tempRoot, 'readonly-workspace');
       mkdirSync(readOnlyDir, { recursive: true });
       chmodSync(readOnlyDir, 0o555);
+      const nonSearchableDir = join(tempRoot, 'no-exec-workspace');
+      mkdirSync(nonSearchableDir, { recursive: true });
+      chmodSync(nonSearchableDir, 0o666);
       try {
         expect(ensureDefaultSharedWorkspace(yeaftDir, { configuredPath: readOnlyDir })).toBe(defaultShared);
+        expect(ensureDefaultSharedWorkspace(yeaftDir, { configuredPath: nonSearchableDir })).toBe(defaultShared);
       } finally {
         chmodSync(readOnlyDir, 0o755);
+        chmodSync(nonSearchableDir, 0o755);
       }
     }
 
@@ -1422,11 +1427,13 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     });
     const candidates = selectCandidateWorkspaceFolders(yeaftDir, {
       query: 'workspace billing',
+      defaultWorkspaceDir: customSharedDir,
       allowedSessionIds: [sharedHist.id],
       limit: 10,
     });
     expect(candidates.map(c => c.path)).toContain(repoDir);
     expect(candidates.map(c => c.path)).not.toContain(defaultShared);
+    expect(candidates.map(c => c.path)).not.toContain(customSharedDir);
 
     // 3. Direct create (`forceNew: true`) when LLM returns workDir: "" -> falls back to default shared workspace
     const emptyWorkDirAdapter = {
@@ -1624,12 +1631,13 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     expect(describeRouteCandidate({ ...sharedCandA, workDir: repoDir, isSharedWorkspace: false }).project).toBe('billing-service');
 
     // 8. Workbench Git rejects ascending from a shared workspace nested inside an ancestor git repository
+    // even when WORK_DIR also points to that shared workspace.
     const parentGitRepo = join(tempRoot, 'parent-repo');
     const nestedYeaftDir = join(parentGitRepo, '.yeaft');
     const nestedSharedWs = ensureDefaultSharedWorkspace(nestedYeaftDir);
     mkdirSync(parentGitRepo, { recursive: true });
     execFileSync('git', ['init'], { cwd: parentGitRepo, stdio: 'ignore' });
-    ctx.CONFIG = { yeaftDir: nestedYeaftDir, workDir: tempRoot };
+    ctx.CONFIG = { yeaftDir: nestedYeaftDir, workDir: nestedSharedWs };
     const gitSent = [];
     ctx.sendToServer = (payload) => { gitSent.push(payload); };
     await handleGitStatus({
