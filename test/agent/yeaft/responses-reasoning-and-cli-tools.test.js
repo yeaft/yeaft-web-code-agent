@@ -135,11 +135,12 @@ describe('custom openai-responses gateway nativeReasoningState', () => {
     expect(JSON.parse(literal422Fetch.mock.calls[1][1].body).include).toEqual(['file_search_call.results']);
     expect(diagnostics.at(-1)?.nativeReasoningState).toBe(false);
 
-    // 2. 400 invalid value with include[1] -> retries cleanly on stream()
+    // 2. 400 invalid_value with include[1] and long >120 char Supported values suffix -> retries cleanly on stream()
+    const longSupportedSuffix = "Supported values are: 'file_search_call.results', 'message.input_image.image_url', 'computer_call_output.output.image_url', 'web_search_call.action.sources', 'code_interpreter_call.outputs'.";
     const invalid400Fetch = vi.fn()
       .mockResolvedValueOnce(jsonResponse({
         error: {
-          message: "Invalid value: 'reasoning.encrypted_content'",
+          message: `Invalid value: 'reasoning.encrypted_content'. ${longSupportedSuffix}`,
           code: 'invalid_value',
           param: 'include[1]',
         },
@@ -161,6 +162,24 @@ describe('custom openai-responses gateway nativeReasoningState', () => {
     expect(invalid400Fetch).toHaveBeenCalledTimes(2);
     expect(JSON.parse(invalid400Fetch.mock.calls[1][1].body).include).toEqual(['file_search_call.results']);
     expect(events.some(e => e.type === 'text_delta' && e.text === 'stream-ok')).toBe(true);
+
+    // 2b. Prefix-colliding caller value ('reasoning.encrypted_content_v2') must NOT trigger a retry
+    const prefixCollisionFetch = vi.fn().mockResolvedValueOnce(jsonResponse({
+      error: {
+        message: "Invalid value: 'reasoning.encrypted_content_v2'",
+        code: 'invalid_value',
+        param: 'include',
+      },
+    }, 400));
+    vi.stubGlobal('fetch', prefixCollisionFetch);
+    await expect(adapter.call({
+      model: 'gpt-5',
+      system: 'sys',
+      messages,
+      requestIdentity: identity,
+      extraBody: { include: ['reasoning.encrypted_content_v2'] },
+    })).rejects.toThrow();
+    expect(prefixCollisionFetch).toHaveBeenCalledTimes(1);
 
     // 3. 422 literal_error at caller's index 0 must NOT trigger a retry
     const callerIdxErrorFetch = vi.fn().mockResolvedValueOnce(jsonResponse({

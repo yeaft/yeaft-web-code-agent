@@ -39,15 +39,15 @@ function findRejectedOptionalFields(status, raw, activeFields, body) {
   const matchers = activeFields.map(field => {
     const info = fieldPathRegex(field, body);
     if (info.isInclude) {
-      const valueToken = `['"\x60]?reasoning\\.encrypted_content['"\x60]?`;
+      const valueToken = `(?:'reasoning\\.encrypted_content'|"reasoning\\.encrypted_content"|\`reasoning\\.encrypted_content\`|reasoning\\.encrypted_content(?=$|[\\s.,;:)\\]]))`;
       const wholeToken = `['"\x60]?(?:body\\.)?include['"\x60]?`;
       const idxToken = info.autoIdx >= 0
         ? `['"\x60]?(?:body\\.)?include(?:\\.${info.autoIdx}|\\[${info.autoIdx}\\])['"\x60]?`
         : null;
       const wholeMessageMatch = new RegExp(`^(?:${unsupported} (?:request )?(?:parameter|field|argument|name)(?: supplied)?\\s*:?\\s*${wholeToken}(?: is not supported(?: (?:with|by|for) this model)?)?|${wholeToken}\\s*:\\s*${extra})\\.?$`, 'i');
-      const valueMessageMatch = new RegExp(`^(?:${invalidOrUnsupported} (?:request )?(?:parameter|field|argument|name|value)(?: supplied)?\\s*:?\\s*${valueToken}(?:[^\\n]{0,120})?|${valueToken}\\s*(?::|is)\\s*(?:not supported|invalid|unsupported)[^\\n]{0,80})\\.?$`, 'i');
+      const valueMessageMatch = new RegExp(`^(?:${invalidOrUnsupported} (?:request )?(?:parameter|field|argument|name|value)(?: supplied)?\\s*:?\\s*${valueToken}(?:(?:\\.|\\s|$)[^\\n]*)?|${valueToken}\\s*(?::|is)\\s*(?:not supported|invalid|unsupported)[^\\n]*)\\.?$`, 'i');
       const idxMessageMatch = idxToken
-        ? new RegExp(`^(?:${invalidOrUnsupported} (?:request )?(?:parameter|field|argument|name|value)(?: supplied)?\\s*:?\\s*${idxToken}(?:[^\\n]{0,120})?)\\.?$`, 'i')
+        ? new RegExp(`^(?:${invalidOrUnsupported} (?:request )?(?:parameter|field|argument|name|value)(?: supplied)?\\s*:?\\s*${idxToken}(?:(?:\\.|\\s|$)[^\\n]*)?)\\.?$`, 'i')
         : null;
       return { field, ...info, wholeMessageMatch, valueMessageMatch, idxMessageMatch };
     }
@@ -114,18 +114,18 @@ function findRejectedOptionalFields(status, raw, activeFields, body) {
       const paramIsWhole = param !== null && m.wholeRegex.test(param);
       const paramIsExactIdx = param !== null && Boolean(m.exactIndexRegex?.test(param));
       if (param !== null && !paramIsWhole && !paramIsExactIdx) continue;
+      const code = error?.code ?? error?.type ?? '';
+      if (paramIsExactIdx && /^(?:invalid_value|unsupported_value|unknown_parameter|unsupported_parameter|unrecognized_parameter|extra_forbidden)$/.test(code)) {
+        rejected.add(m.field);
+        continue;
+      }
       if (paramIsWhole && m.hasCallerEntries && !(typeof message === 'string' && m.valueMessageMatch.test(message.trim()))) {
         continue;
       }
       if (message != null) {
         if (matchIncludeText(m, message)) rejected.add(m.field);
-      } else if (param !== null) {
-        const code = error?.code ?? error?.type ?? '';
-        if (paramIsExactIdx && /^(?:invalid_value|unsupported_value|unknown_parameter|unsupported_parameter|unrecognized_parameter|extra_forbidden)$/.test(code)) {
-          rejected.add(m.field);
-        } else if (paramIsWhole && !m.hasCallerEntries && /^(?:unknown_parameter|unsupported_parameter|unrecognized_parameter|extra_forbidden)$/.test(code)) {
-          rejected.add(m.field);
-        }
+      } else if (paramIsWhole && !m.hasCallerEntries && /^(?:unknown_parameter|unsupported_parameter|unrecognized_parameter|extra_forbidden)$/.test(code)) {
+        rejected.add(m.field);
       }
       continue;
     }
