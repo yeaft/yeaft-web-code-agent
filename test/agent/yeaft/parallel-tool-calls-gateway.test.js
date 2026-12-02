@@ -4,14 +4,22 @@ import {
   applyResponsesContinuity,
   applyChatCompletionsContinuity,
 } from '../../../agent/yeaft/llm/provider-state.js';
+import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
+import { OpenAIChatCompletionsAdapter } from '../../../agent/yeaft/llm/openai-chat-completions.js';
 import bashTool, { runShellCommand } from '../../../agent/yeaft/tools/bash.js';
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
+const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), {
+  status,
+  headers: { 'content-type': 'application/json' },
+});
+
 describe('provider-state parallelToolCalls default on custom gateways', () => {
-  it('enables parallel_tool_calls by default on compatible custom gateways and honors opt-outs', () => {
+  it('enables parallel_tool_calls when tools are present on compatible custom gateways and honors opt-outs', () => {
     const gatewayCtx = createProviderContext({
       protocol: 'openai-responses',
       baseUrl: 'https://copilot.yeaft.com',
@@ -20,12 +28,18 @@ describe('provider-state parallelToolCalls default on custom gateways', () => {
     });
     expect(gatewayCtx.capabilities.parallelToolCalls).toBe(true);
 
+    // Without tools, do not inject parallel_tool_calls.
+    const toollessResponsesBody = { model: 'gpt-6.2-sol' };
+    applyResponsesContinuity(toollessResponsesBody, { context: gatewayCtx, identity: null, input: [] });
+    expect(toollessResponsesBody.parallel_tool_calls).toBeUndefined();
+
+    // With tools, default parallel_tool_calls to true.
     const responsesBody = { model: 'gpt-6.2-sol', tools: [{ type: 'function', name: 'FileRead' }] };
     applyResponsesContinuity(responsesBody, { context: gatewayCtx, identity: null, input: [] });
     expect(responsesBody.parallel_tool_calls).toBe(true);
 
     // Explicit per-request opt-out must be preserved.
-    const optOutBody = { model: 'gpt-6.2-sol', parallel_tool_calls: false };
+    const optOutBody = { model: 'gpt-6.2-sol', tools: [{ type: 'function', name: 'FileRead' }], parallel_tool_calls: false };
     applyResponsesContinuity(optOutBody, { context: gatewayCtx, identity: null, input: [] });
     expect(optOutBody.parallel_tool_calls).toBe(false);
 
@@ -38,7 +52,7 @@ describe('provider-state parallelToolCalls default on custom gateways', () => {
       capabilities: { parallelToolCalls: false },
     });
     expect(disabledCtx.capabilities.parallelToolCalls).toBe(false);
-    const disabledBody = { model: 'gpt-6.2-sol', parallel_tool_calls: true };
+    const disabledBody = { model: 'gpt-6.2-sol', tools: [{ type: 'function', name: 'FileRead' }], parallel_tool_calls: true };
     applyResponsesContinuity(disabledBody, { context: disabledCtx, identity: null, input: [] });
     expect(disabledBody.parallel_tool_calls).toBeUndefined();
 
@@ -67,14 +81,47 @@ describe('provider-state parallelToolCalls default on custom gateways', () => {
     applyChatCompletionsContinuity(translatedBody, { context: translatedCtx, identity: null, messages: [] });
     expect(translatedBody.parallel_tool_calls).toBeUndefined();
   });
+
+  it('retries once without auto-added parallel_tool_calls when a custom gateway rejects it with HTTP 400', async () => {
+    const tools = [{ name: 'FileRead', description: 'Read file', parameters: { type: 'object', properties: {} } }];
+    const messages = [{ role: 'user', content: 'hello' }];
+    const rejectParallel = () => jsonResponse({
+      error: { message: 'Unknown parameter: parallel_tool_calls', code: 'unknown_parameter', param: 'parallel_tool_calls' },
+    }, 400);
+
+    // 1. OpenAI Responses adapter
+    const responsesFetch = vi.fn()
+      .mockResolvedValueOnce(rejectParallel())
+      .mockResolvedValueOnce(jsonResponse({ id: 'resp_1', status: 'completed', output_text: 'ok', output: [] }));
+    vi.stubGlobal('fetch', responsesFetch);
+    const responsesAdapter = new OpenAIResponsesAdapter({ apiKey: 'test-key', baseUrl: 'https://gateway.invalid/v1' });
+    await responsesAdapter.call({ model: 'gpt-5', system: 'sys', messages, tools });
+    expect(responsesFetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(responsesFetch.mock.calls[0][1].body).parallel_tool_calls).toBe(true);
+    expect(JSON.parse(responsesFetch.mock.calls[1][1].body).parallel_tool_calls).toBeUndefined();
+
+    // 2. OpenAI Chat Completions adapter
+    const chatFetch = vi.fn()
+      .mockResolvedValueOnce(rejectParallel())
+      .mockResolvedValueOnce(jsonResponse({
+        id: 'chatcmpl_1',
+        choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      }));
+    vi.stubGlobal('fetch', chatFetch);
+    const chatAdapter = new OpenAIChatCompletionsAdapter({ apiKey: 'test-key', baseUrl: 'https://gateway.invalid/v1' });
+    await chatAdapter.call({ model: 'gpt-5', system: 'sys', messages, tools });
+    expect(chatFetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(chatFetch.mock.calls[0][1].body).parallel_tool_calls).toBe(true);
+    expect(JSON.parse(chatFetch.mock.calls[1][1].body).parallel_tool_calls).toBeUndefined();
+  });
 });
 
 describe('Bash concurrent foreground safety invariants', () => {
   it('assigns distinct systemd scope/service unit names to same-millisecond concurrent foreground calls', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
-    const seenCommands = [];
-    const stubRunProcess = async ({ command, args, systemdControl }) => {
-      seenCommands.push({ command, args, unitName: systemdControl?.unitName || null });
+    const seenOptions = [];
+    const stubRunProcess = async (command, args, options) => {
+      seenOptions.push({ command, args, unit: options?.systemdScope?.unit || null });
       return {
         stdout: 'ok',
         stderr: '',
@@ -93,8 +140,8 @@ describe('Bash concurrent foreground safety invariants', () => {
 
     expect(a.exitCode).toBe(0);
     expect(b.exitCode).toBe(0);
-    expect(seenCommands).toHaveLength(2);
-    const units = seenCommands.map(c => c.unitName).filter(Boolean);
+    expect(seenOptions).toHaveLength(2);
+    const units = seenOptions.map(c => c.unit).filter(Boolean);
     if (units.length === 2) {
       expect(units[0]).not.toBe(units[1]);
     }

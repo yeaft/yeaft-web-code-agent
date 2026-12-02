@@ -552,12 +552,14 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       delete body.stream_options;
     }
 
+    const hadExplicitParallelToolCalls = body.parallel_tool_calls !== undefined;
     const cacheKeySent = applyChatCompletionsContinuity(body, {
       context,
       identity: requestIdentity,
       messages: wireMessages,
       onProviderDiagnostics,
     });
+    const autoParallelToolCallsSent = !hadExplicitParallelToolCalls && body.parallel_tool_calls === true;
 
     // extraBody is an explicit raw wire override; only child constraints override it.
     const effortDecision = effortConstraint
@@ -569,11 +571,12 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       context,
       requestBody: toWellFormedJson(body),
       cacheKeySent,
+      autoParallelToolCallsSent,
       effortDecision,
     };
   }
 
-  #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, context, onProviderDiagnostics, onRequestStart, maxRequestBodyBytes }) {
+  #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, context, onProviderDiagnostics, onRequestStart, maxRequestBodyBytes }) {
     return fetchWithPromptCacheFallback({
       url,
       headers,
@@ -585,6 +588,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       field: 'prompt_cache_key',
       maxRequestBodyBytes,
       withoutCache: cacheKeySent ? ({ prompt_cache_key, ...uncached }) => uncached : undefined,
+      withoutParallelToolCalls: autoParallelToolCallsSent ? ({ parallel_tool_calls, ...withoutParallel }) => withoutParallel : undefined,
       onRequestStart,
       onCacheFallback: () => onProviderDiagnostics?.({
         ...context.diagnostics,
@@ -652,7 +656,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
 
     if (signal?.aborted) throw new LLMAbortError();
 
-    const { context, requestBody, cacheKeySent, effortDecision } = this.#buildRequestBody({
+    const { context, requestBody, cacheKeySent, autoParallelToolCallsSent, effortDecision } = this.#buildRequestBody({
       ...params,
       maxTokens,
       stream: true,
@@ -670,6 +674,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       onResponseHeaders,
       maxRequestBodyBytes,
       cacheKeySent,
+      autoParallelToolCallsSent,
       context,
       onProviderDiagnostics: params.onProviderDiagnostics,
       onRequestStart: headersTimeoutMs => onRequestStart?.({
@@ -1172,7 +1177,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
     } = params;
     if (signal?.aborted) throw new LLMAbortError();
 
-    const { context, requestBody, cacheKeySent } = this.#buildRequestBody({
+    const { context, requestBody, cacheKeySent, autoParallelToolCallsSent } = this.#buildRequestBody({
       ...params,
       maxTokens,
       stream: false,
@@ -1189,6 +1194,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       onResponseHeaders,
       maxRequestBodyBytes,
       cacheKeySent,
+      autoParallelToolCallsSent,
       context,
       onProviderDiagnostics: params.onProviderDiagnostics,
       onRequestStart,

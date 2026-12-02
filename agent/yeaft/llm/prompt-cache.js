@@ -2,11 +2,13 @@ import { classifyFetchError, LLMAbortError, LLMRequestTooLargeError, serializeMo
 
 // A retry is only safe on pre-generation validation that names a field we
 // supplied. Never infer that from a generic 400 or a mention in prompt data.
-function rejectsCacheField(status, raw, field) {
+function rejectsOptionalField(status, raw, field) {
   if (status !== 400 && status !== 422) return false;
   const path = field === 'cache_control'
     ? '(?:(?:tools\\.\\d+(?:\\.custom)?|system\\.\\d+(?:\\.text)?|messages\\.\\d+\\.content\\.\\d+(?:\\.(?:text|tool_result))?)\\.)?cache_control'
-    : 'prompt_cache_key';
+    : field === 'parallel_tool_calls'
+      ? 'parallel_tool_calls'
+      : 'prompt_cache_key';
   const cachePath = new RegExp(`^(?:body\\.)?${path}$`, 'i');
   const cacheParam = `['"\x60]?(?:body\\.)?${path}['"\x60]?`;
   const unsupported = '(?:unknown|unrecogni[sz]ed|unsupported|unexpected)';
@@ -29,8 +31,8 @@ function rejectsCacheField(status, raw, field) {
     && /^(?:unknown_parameter|unsupported_parameter|unrecognized_parameter|extra_forbidden)$/.test(error.code ?? error.type ?? '');
 }
 
-/** Dispatch once normally, and at most once without the optional cache hint. */
-export async function fetchWithPromptCacheFallback({ url, headers, body, signal, providerLabel, field, withoutCache, onCacheFallback, onRequestStart, maxRequestBodyBytes, getHeadersTimeoutMs, onResponseHeaders }) {
+/** Dispatch once normally, and at most once per rejected optional wire field. */
+export async function fetchWithPromptCacheFallback({ url, headers, body, signal, providerLabel, field, withoutCache, onCacheFallback, withoutParallelToolCalls, onRequestStart, maxRequestBodyBytes, getHeadersTimeoutMs, onResponseHeaders }) {
   const dispatch = async payload => {
     if (signal?.aborted) throw new LLMAbortError();
     const { body: serialized, requestBytes } = serializeModelRequestBody(payload, maxRequestBodyBytes);
@@ -52,10 +54,21 @@ export async function fetchWithPromptCacheFallback({ url, headers, body, signal,
   };
   let response = await dispatch(body);
   let errorBody = response.ok ? null : await response.text();
-  if (withoutCache && rejectsCacheField(response.status, errorBody, field)) {
-    if (signal?.aborted) throw new LLMAbortError();
-    body = withoutCache(body);
-    onCacheFallback?.();
+  let strippedCache = false;
+  let strippedParallel = false;
+  while (!response.ok) {
+    if (!strippedCache && withoutCache && rejectsOptionalField(response.status, errorBody, field)) {
+      if (signal?.aborted) throw new LLMAbortError();
+      strippedCache = true;
+      body = withoutCache(body);
+      onCacheFallback?.();
+    } else if (!strippedParallel && withoutParallelToolCalls && rejectsOptionalField(response.status, errorBody, 'parallel_tool_calls')) {
+      if (signal?.aborted) throw new LLMAbortError();
+      strippedParallel = true;
+      body = withoutParallelToolCalls(body);
+    } else {
+      break;
+    }
     response = await dispatch(body);
     errorBody = response.ok ? null : await response.text();
   }
