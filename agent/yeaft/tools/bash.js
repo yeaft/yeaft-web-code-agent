@@ -37,6 +37,8 @@ const LINUX_NAMESPACE_HELPER = resolve(
 const RUN_PROCESS_OVERRIDE = Symbol('runProcessOverride');
 const linuxNamespaceSupportCache = new Map();
 const UNSHARE_PROBE_TIMEOUT_MS = 3000;
+const UNCONTAINED_LINUX_CLEANUP_WARNING =
+  'Foreground Bash ran without Linux systemd or PID-namespace containment; detached descendants may still be running.';
 
 function getExecutableCacheKey(filePath) {
   try {
@@ -143,22 +145,39 @@ async function runCommand(command, { cwd, timeout, signal, runtimePlatform, runP
       linuxProcessTreeContained = true;
     }
   }
-  const result = await runProcessImpl(invocation.command, invocation.args, {
-    cwd,
-    env,
-    signal,
-    timeoutMs: timeout,
-    maxBytes: MAX_OUTPUT,
-    outputLimitAction: 'head-tail',
-    requireExitConfirmation: true,
-    systemdScope: invocation.systemdControl,
-    onSettled: invocation.cleanup || null,
-    platform: platform.platform,
-  });
+  let result;
+  if (signal?.aborted) {
+    const err = new Error(
+      signal.reason instanceof Error ? signal.reason.message : 'The operation was aborted',
+    );
+    err.name = 'AbortError';
+    throw err;
+  }
+  try {
+    result = await runProcessImpl(invocation.command, invocation.args, {
+      cwd,
+      env,
+      signal,
+      timeoutMs: timeout,
+      maxBytes: MAX_OUTPUT,
+      outputLimitAction: 'head-tail',
+      requireExitConfirmation: true,
+      systemdScope: invocation.systemdControl,
+      onSettled: invocation.cleanup || null,
+      platform: platform.platform,
+    });
+  } catch (err) {
+    if (!linuxProcessTreeContained && (err?.name === 'AbortError' || signal?.aborted)) {
+      err.terminationConfirmed = false;
+      err.terminationError = UNCONTAINED_LINUX_CLEANUP_WARNING;
+      if (typeof err.message === 'string' && !err.message.includes(UNCONTAINED_LINUX_CLEANUP_WARNING)) {
+        err.message = `${err.message} (${UNCONTAINED_LINUX_CLEANUP_WARNING})`;
+      }
+    }
+    throw err;
+  }
   const terminationError = result.terminationError
-    || (result.timedOut && !linuxProcessTreeContained
-      ? 'Foreground Bash ran without Linux systemd or PID-namespace containment; detached descendants may still be running.'
-      : null);
+    || (result.timedOut && !linuxProcessTreeContained ? UNCONTAINED_LINUX_CLEANUP_WARNING : null);
   return {
     stdout: result.stdout,
     stderr: result.stderr,

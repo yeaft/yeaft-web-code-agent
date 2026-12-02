@@ -119,9 +119,45 @@ describe('Foreground Bash Linux unshare fallback', () => {
     setTimeout(() => controller.abort(new Error('cancelled-by-test')), 150);
 
     const startedAt = Date.now();
-    await expect(
-      bashTool.execute({ command: 'printf "should-not-run"' }, { cwd: dir, signal: controller.signal }),
-    ).rejects.toMatchObject({ name: 'AbortError' });
+    let probeAbortErr = null;
+    try {
+      await bashTool.execute({ command: 'printf "should-not-run"' }, { cwd: dir, signal: controller.signal });
+    } catch (err) {
+      probeAbortErr = err;
+    }
+    expect(probeAbortErr?.name).toBe('AbortError');
+    expect(probeAbortErr?.terminationConfirmed).not.toBe(false);
     expect(Date.now() - startedAt).toBeLessThan(2000);
+  });
+
+  itLinux('marks post-launch cancellation of an uncontained Linux fallback command as terminationConfirmed=false', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yeaft-bash-unshare-post-abort-'));
+    tempDirs.push(dir);
+    const startedFile = join(dir, 'started');
+
+    setEnv('YEAFT_DISABLE_SYSTEMD_SCOPE', '1');
+    setEnv('XDG_RUNTIME_DIR', undefined);
+    setEnv('INVOCATION_ID', undefined);
+    setEnv('YEAFT_DISABLE_UNSHARE', '1');
+
+    const controller = new AbortController();
+    const runPromise = bashTool.execute(
+      { command: `printf ok > ${JSON.stringify(startedFile)}; sleep 10`, timeout_ms: 10000 },
+      { cwd: dir, signal: controller.signal },
+    );
+
+    // Wait briefly until the command has launched, then abort.
+    setTimeout(() => controller.abort(new Error('user-stopped')), 200);
+
+    let abortErr = null;
+    try {
+      await runPromise;
+    } catch (err) {
+      abortErr = err;
+    }
+    expect(abortErr?.name).toBe('AbortError');
+    expect(abortErr?.terminationConfirmed).toBe(false);
+    expect(abortErr?.terminationError).toMatch(/without Linux systemd or PID-namespace containment/i);
+    expect(abortErr?.message).toMatch(/without Linux systemd or PID-namespace containment/i);
   });
 });
