@@ -66,8 +66,9 @@ export function createCredentialScopeId(credential, kind = 'static-api-key') {
 }
 
 /** Protocol selects the native block format, not a hostname allowlist.
- * Caching defaults on for compatible routes. Other optional wire features
- * keep their existing endpoint and opt-in rules.
+ * Native reasoning state, prompt caching, and parallel tool calls default on
+ * for compatible non-translation routes; other optional wire features keep
+ * their existing endpoint and opt-in rules.
  */
 export function createProviderContext({ protocol, baseUrl, providerId, credentialScopeId, staticApiKey, model, capabilities = {} }) {
   let endpoint;
@@ -85,7 +86,7 @@ export function createProviderContext({ protocol, baseUrl, providerId, credentia
   // not a rotating access token or a provider name shared by every account.
   if (!nonempty(credentialScopeId)) credentialScopeId = createCredentialScopeId(staticApiKey);
   const enabled = key => capabilities.translation !== true
-    && (capabilities[key] ?? (key === 'nativeReasoningState' && ['anthropic', 'gemini', 'openai-chat-completions'].includes(protocol) ? Boolean(endpoint) : native)) === true;
+    && (capabilities[key] ?? (key === 'nativeReasoningState' && PROTOCOLS.has(protocol) ? Boolean(endpoint) : native)) === true;
   return {
     protocol,
     origin: { providerId: providerId || protocol, endpointFingerprint: hash(endpoint), model, credentialScopeId },

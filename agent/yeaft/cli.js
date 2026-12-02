@@ -63,6 +63,20 @@ import {
   summarizeManagedCliResults,
 } from './managed-cli.js';
 
+// Standalone CLI has no WebSocket peer bridge, so peer-agent tools always fail.
+// Non-interactive one-shot modes also have no human channel for AskUser or
+// rich Web UI for PresentResponse cards.
+export const CLI_PEER_TOOL_NAMES = Object.freeze([
+  'PeerAgentList',
+  'PeerAgentAsk',
+  'PeerAgentExec',
+  'PeerSendMessage',
+]);
+export const CLI_NON_INTERACTIVE_UI_TOOL_NAMES = Object.freeze([
+  'AskUser',
+  'PresentResponse',
+]);
+
 // ─── Argument parsing ──────────────────────────────────────────
 
 export function parseArgs(argv) {
@@ -378,6 +392,7 @@ async function runREPL(config, args) {
     debug: args.debug || effectiveConfig.debug,
     skipMCP: args.skipMCP,
     skipSkills: args.skipSkills,
+    excludeTools: CLI_PEER_TOOL_NAMES,
     configOverrides: {
       ...effectiveConfig,
       ...(effectiveConfig.modelEffort ? { modelEffort: effectiveConfig.modelEffort } : {}),
@@ -909,6 +924,9 @@ async function runStreamJson(config, args) {
   console.info = writeDiagnostic;
   console.debug = writeDiagnostic;
 
+  const streamExcludeTools = args.inputFormat === 'stream-json'
+    ? CLI_PEER_TOOL_NAMES
+    : [...CLI_PEER_TOOL_NAMES, ...CLI_NON_INTERACTIVE_UI_TOOL_NAMES];
   const loaded = await loadSession({
     dir: config.dir,
     workDir,
@@ -917,6 +935,7 @@ async function runStreamJson(config, args) {
     debug: args.debug || effectiveConfig.debug,
     skipMCP: args.skipMCP,
     skipSkills: args.skipSkills,
+    excludeTools: streamExcludeTools,
     configOverrides: {
       ...effectiveConfig,
       ...(effectiveConfig.modelEffort ? { modelEffort: effectiveConfig.modelEffort } : {}),
@@ -1277,6 +1296,7 @@ async function runOnce(config, args) {
     debug: args.debug || effectiveConfig.debug,
     skipMCP: args.skipMCP,
     skipSkills: args.skipSkills,
+    excludeTools: [...CLI_PEER_TOOL_NAMES, ...CLI_NON_INTERACTIVE_UI_TOOL_NAMES],
     configOverrides: {
       ...effectiveConfig,
       ...(effectiveConfig.modelEffort ? { modelEffort: effectiveConfig.modelEffort } : {}),

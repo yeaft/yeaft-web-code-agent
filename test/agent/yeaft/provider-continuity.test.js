@@ -106,8 +106,7 @@ describe('default prompt caching on native and compatible routes', () => {
     const first = getKey();
     expect(first).toMatch(/^yeaft:[a-f0-9]{48}$/);
     expect(stream.find(event => event.type === 'usage')).toMatchObject({ cacheReadTokens: 5 });
-    expect(readWire(fetch.mock.lastCall[1])).toMatchObject({ store: false });
-    expect(readWire(fetch.mock.lastCall[1])).not.toHaveProperty('include');
+    expect(readWire(fetch.mock.lastCall[1])).toMatchObject({ store: false, include: ['reasoning.encrypted_content'] });
     await router.call({ ...params, messages: [...messages, { role: 'user', content: 'new input' }] });
     expect(getKey()).toBe(first);
     await router.call({ ...params, requestIdentity: { ...identity, sessionId: 'other' } });

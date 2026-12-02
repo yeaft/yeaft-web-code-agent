@@ -335,14 +335,30 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     return input;
   }
 
-  #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, context, onProviderDiagnostics, onRequestStart, maxRequestBodyBytes }) {
+  #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, context, onProviderDiagnostics, onRequestStart, maxRequestBodyBytes }) {
+    let promptCachingStatus = cacheKeySent ? 'sent-unverified' : 'not-sent';
+    let nativeReasoningActive = Boolean(requestBody.include?.includes('reasoning.encrypted_content'));
     return fetchWithPromptCacheFallback({ url, headers, body: requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, providerLabel: 'OpenAI', field: 'prompt_cache_key',
       maxRequestBodyBytes,
       withoutCache: cacheKeySent ? ({ prompt_cache_key, ...uncached }) => uncached : undefined,
       withoutParallelToolCalls: autoParallelToolCallsSent ? ({ parallel_tool_calls, ...withoutParallel }) => withoutParallel : undefined,
+      withoutInclude: autoReasoningIncludeSent ? payload => {
+        if (!Array.isArray(payload.include)) return payload;
+        const remaining = payload.include.filter(item => item !== 'reasoning.encrypted_content');
+        const { include, ...rest } = payload;
+        return remaining.length > 0 ? { ...rest, include: remaining } : rest;
+      } : undefined,
       onRequestStart,
-      onCacheFallback: () => onProviderDiagnostics?.({ ...context.diagnostics,
-        nativeReasoningState: Boolean(requestBody.include?.includes('reasoning.encrypted_content')), promptCaching: 'rejected-fallback' }),
+      onCacheFallback: () => {
+        promptCachingStatus = 'rejected-fallback';
+        onProviderDiagnostics?.({ ...context.diagnostics,
+          nativeReasoningState: nativeReasoningActive, promptCaching: promptCachingStatus });
+      },
+      onIncludeFallback: () => {
+        nativeReasoningActive = false;
+        onProviderDiagnostics?.({ ...context.diagnostics,
+          nativeReasoningState: false, promptCaching: promptCachingStatus });
+      },
     });
   }
 
@@ -457,8 +473,10 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     const input = this.#translateInput(messages, context, requestIdentity, codecs);
     body.model = model; // Origin binding must describe the actual dispatched model.
     const hadExplicitParallelToolCalls = body.parallel_tool_calls !== undefined;
+    const hadExplicitReasoningInclude = Array.isArray(body.include) && body.include.includes('reasoning.encrypted_content');
     const cacheKeySent = applyResponsesContinuity(body, { context, identity: requestIdentity, input, onProviderDiagnostics });
     const autoParallelToolCallsSent = !hadExplicitParallelToolCalls && body.parallel_tool_calls === true;
+    const autoReasoningIncludeSent = !hadExplicitReasoningInclude && Boolean(body.include?.includes('reasoning.encrypted_content'));
     normalizeEffortPayload(body, 'openai-responses');
     const effortDecision = effortConstraint
       ? enforceSubAgentEffortPayload(body, { model, protocol: 'openai-responses', effortContext, effortConstraint })
@@ -478,7 +496,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     };
 
     const { response, errorBody, body: wireBody } = await this.#dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
-      cacheKeySent, autoParallelToolCallsSent, context, onProviderDiagnostics,
+      cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, context, onProviderDiagnostics,
       onRequestStart: headersTimeoutMs => onRequestStart?.({ effort: effortDecision.effective, streamIdleTimeoutMs: idleMs, headersTimeoutMs }) });
     const rawRequest = redactRawRequest({ url, method: 'POST', headers, body: wireBody });
 
@@ -926,8 +944,10 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     const input = this.#translateInput(messages, context, requestIdentity, codecs);
     body.model = model; // Origin binding must describe the actual dispatched model.
     const hadExplicitParallelToolCalls = body.parallel_tool_calls !== undefined;
+    const hadExplicitReasoningInclude = Array.isArray(body.include) && body.include.includes('reasoning.encrypted_content');
     const cacheKeySent = applyResponsesContinuity(body, { context, identity: requestIdentity, input, onProviderDiagnostics });
     const autoParallelToolCallsSent = !hadExplicitParallelToolCalls && body.parallel_tool_calls === true;
+    const autoReasoningIncludeSent = !hadExplicitReasoningInclude && Boolean(body.include?.includes('reasoning.encrypted_content'));
     normalizeEffortPayload(body, 'openai-responses');
     const effortDecision = effortConstraint
       ? enforceSubAgentEffortPayload(body, { model, protocol: 'openai-responses', effortContext, effortConstraint })
@@ -938,7 +958,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     const url = `${this.#baseUrl}/responses`;
     const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.#apiKey}` };
     const { response, errorBody } = await this.#dispatch({ url, headers, requestBody, signal, maxRequestBodyBytes,
-      cacheKeySent, autoParallelToolCallsSent, context, onProviderDiagnostics, onRequestStart });
+      cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, context, onProviderDiagnostics, onRequestStart });
     if (!response.ok) throw this.#classifyError(response.status, errorBody, response);
 
     const result = await response.json();

@@ -1,0 +1,204 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  createProviderContext,
+  createProviderState,
+  bindProviderState,
+  replayProviderState,
+  applyResponsesContinuity,
+} from '../../../agent/yeaft/llm/provider-state.js';
+import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
+import { loadSession } from '../../../agent/yeaft/session.js';
+import { CLI_PEER_TOOL_NAMES, CLI_NON_INTERACTIVE_UI_TOOL_NAMES } from '../../../agent/yeaft/cli.js';
+import { createFullRegistry } from '../../../agent/yeaft/tools/index.js';
+
+const tmpDirs = [];
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  while (tmpDirs.length) {
+    rmSync(tmpDirs.pop(), { recursive: true, force: true });
+  }
+});
+
+const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), {
+  status,
+  headers: { 'content-type': 'application/json' },
+});
+
+const identity = {
+  instanceScope: '/synthetic/instance',
+  ownerScope: 'owner-1',
+  sessionId: 'sess-1',
+  vpId: 'vp-1',
+  threadId: 'main',
+};
+
+describe('custom openai-responses gateway nativeReasoningState', () => {
+  it('enables nativeReasoningState by default on non-translation custom gateways and supports round-trip replay', () => {
+    const gatewayCtx = createProviderContext({
+      protocol: 'openai-responses',
+      baseUrl: 'https://copilot.yeaft.com',
+      model: 'gpt-6.2-sol',
+      staticApiKey: 'test-key',
+    });
+    expect(gatewayCtx.capabilities.nativeReasoningState).toBe(true);
+
+    const body = { model: 'gpt-6.2-sol' };
+    applyResponsesContinuity(body, { context: gatewayCtx, identity, input: [] });
+    expect(body.include).toEqual(['reasoning.encrypted_content']);
+
+    // Round-trip provider state creation & replay on the same custom gateway
+    const items = [
+      { type: 'reasoning', id: 'rs_1', encrypted_content: 'ENCRYPTED-REASONING-BLOB', summary: [] },
+      { type: 'function_call', call_id: 'call_1', name: 'FileRead', arguments: '{"path":"a.js"}' },
+    ];
+    const assistantMsg = {
+      role: 'assistant',
+      content: '',
+      toolCalls: [{ id: 'call_1', name: 'FileRead', input: { path: 'a.js' } }],
+    };
+    const state = bindProviderState(
+      createProviderState({ context: gatewayCtx, identity, items }),
+      assistantMsg,
+    );
+    expect(state).not.toBeNull();
+    assistantMsg.providerState = state;
+    const replayed = replayProviderState(assistantMsg, gatewayCtx, identity);
+    expect(replayed).toEqual(items);
+
+    // Explicit opt-out disables nativeReasoningState
+    const optOutCtx = createProviderContext({
+      protocol: 'openai-responses',
+      baseUrl: 'https://copilot.yeaft.com',
+      model: 'gpt-6.2-sol',
+      staticApiKey: 'test-key',
+      capabilities: { nativeReasoningState: false },
+    });
+    expect(optOutCtx.capabilities.nativeReasoningState).toBe(false);
+    const optOutBody = { model: 'gpt-6.2-sol', include: ['reasoning.encrypted_content'] };
+    applyResponsesContinuity(optOutBody, { context: optOutCtx, identity, input: [] });
+    expect(optOutBody.include).toBeUndefined();
+
+    // Translation proxies keep nativeReasoningState disabled
+    const translatedCtx = createProviderContext({
+      protocol: 'openai-responses',
+      baseUrl: 'https://translator.invalid/v1',
+      model: 'gpt-6.2-sol',
+      staticApiKey: 'test-key',
+      capabilities: { translation: true },
+    });
+    expect(translatedCtx.capabilities.nativeReasoningState).toBe(false);
+  });
+
+  it('falls back once when a custom Responses gateway rejects include or reasoning.encrypted_content with 400', async () => {
+    const messages = [{ role: 'user', content: 'hello' }];
+    const rejectInclude = () => jsonResponse({
+      error: { message: 'Unknown parameter: include', code: 'unknown_parameter', param: 'include' },
+    }, 400);
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(rejectInclude())
+      .mockResolvedValueOnce(jsonResponse({ id: 'resp_1', status: 'completed', output_text: 'ok', output: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const diagnostics = [];
+    const adapter = new OpenAIResponsesAdapter({ apiKey: 'test-key', baseUrl: 'https://gateway.invalid/v1' });
+    await adapter.call({
+      model: 'gpt-5',
+      system: 'sys',
+      messages,
+      requestIdentity: identity,
+      extraBody: { include: ['file_search_call.results'] },
+      onProviderDiagnostics: d => diagnostics.push(d),
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    const retryBody = JSON.parse(fetchMock.mock.calls[1][1].body);
+    expect(firstBody.include).toEqual(['file_search_call.results', 'reasoning.encrypted_content']);
+    // Only auto-added reasoning.encrypted_content is stripped; caller-supplied entries remain
+    expect(retryBody.include).toEqual(['file_search_call.results']);
+    expect(diagnostics.at(-1)?.nativeReasoningState).toBe(false);
+  });
+
+  it('strips prompt_cache_key, parallel_tool_calls, and auto-added include in one retry on combined 422 extra_forbidden', async () => {
+    const tools = [{ name: 'FileRead', description: 'Read file', parameters: { type: 'object', properties: {} } }];
+    const messages = [{ role: 'user', content: 'hello' }];
+    const combined422 = () => jsonResponse({
+      detail: [
+        { type: 'extra_forbidden', loc: ['body', 'prompt_cache_key'] },
+        { type: 'extra_forbidden', loc: ['body', 'parallel_tool_calls'] },
+        { type: 'extra_forbidden', loc: ['body', 'include'] },
+      ],
+    }, 422);
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(combined422())
+      .mockResolvedValueOnce(jsonResponse({ id: 'resp_2', status: 'completed', output_text: 'ok', output: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const diagnostics = [];
+    const adapter = new OpenAIResponsesAdapter({ apiKey: 'test-key', baseUrl: 'https://gateway.invalid/v1' });
+    await adapter.call({
+      model: 'gpt-5',
+      system: 'sys',
+      messages,
+      tools,
+      requestIdentity: identity,
+      onProviderDiagnostics: d => diagnostics.push(d),
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    const retryBody = JSON.parse(fetchMock.mock.calls[1][1].body);
+    expect(firstBody.include).toEqual(['reasoning.encrypted_content']);
+    expect(firstBody.parallel_tool_calls).toBe(true);
+    expect(firstBody.prompt_cache_key).toMatch(/^yeaft:/);
+    expect(retryBody.include).toBeUndefined();
+    expect(retryBody.parallel_tool_calls).toBeUndefined();
+    expect(retryBody.prompt_cache_key).toBeUndefined();
+    expect(diagnostics.at(-1)).toMatchObject({
+      nativeReasoningState: false,
+      promptCaching: 'rejected-fallback',
+    });
+  });
+});
+
+describe('CLI tool exclusion does not affect Web UI full registry', () => {
+  it('excludes CLI peer and non-interactive UI tools via loadSession without touching createFullRegistry', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yeaft-cli-tools-'));
+    tmpDirs.push(dir);
+
+    const session = await loadSession({
+      dir,
+      workDir: dir,
+      skipMCP: true,
+      skipSkills: true,
+      excludeTools: [...CLI_PEER_TOOL_NAMES, ...CLI_NON_INTERACTIVE_UI_TOOL_NAMES],
+    });
+    try {
+      const names = new Set(session.toolRegistry.names);
+      for (const excluded of [...CLI_PEER_TOOL_NAMES, ...CLI_NON_INTERACTIVE_UI_TOOL_NAMES]) {
+        expect(names.has(excluded)).toBe(false);
+      }
+      // Core coding tools remain registered
+      expect(names.has('Bash')).toBe(true);
+      expect(names.has('FileRead')).toBe(true);
+      expect(names.has('FileEdit')).toBe(true);
+      expect(names.has('SpawnAgent')).toBe(true);
+    } finally {
+      await session.shutdown();
+    }
+
+    // Web UI full registry retains every interactive and peer tool untouched
+    const webRegistry = createFullRegistry();
+    const webNames = new Set(webRegistry.names);
+    for (const toolName of [...CLI_PEER_TOOL_NAMES, ...CLI_NON_INTERACTIVE_UI_TOOL_NAMES]) {
+      expect(webNames.has(toolName)).toBe(true);
+    }
+  });
+});

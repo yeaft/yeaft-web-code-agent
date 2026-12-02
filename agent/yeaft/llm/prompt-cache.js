@@ -5,7 +5,9 @@ function fieldPathRegex(field) {
     ? '(?:(?:tools\\.\\d+(?:\\.custom)?|system\\.\\d+(?:\\.text)?|messages\\.\\d+\\.content\\.\\d+(?:\\.(?:text|tool_result))?)\\.)?cache_control'
     : field === 'parallel_tool_calls'
       ? 'parallel_tool_calls'
-      : 'prompt_cache_key';
+      : field === 'include'
+        ? '(?:include(?:\\.\\d+)?|reasoning\\.encrypted_content)'
+        : 'prompt_cache_key';
   return {
     path,
     regex: new RegExp(`^(?:body\\.)?${path}$`, 'i'),
@@ -23,7 +25,7 @@ function findRejectedOptionalFields(status, raw, activeFields) {
     const paramToken = `['"\x60]?(?:body\\.)?${path}['"\x60]?`;
     const unsupported = '(?:unknown|unrecogni[sz]ed|unsupported|unexpected)';
     const extra = '(?:extra (?:inputs|fields) (?:are )?not permitted|unknown field|not supported)';
-    const messageMatch = new RegExp(`^(?:${unsupported} (?:request )?(?:parameter|field|argument|name)(?: supplied)?\\s*:?\\s*${paramToken}(?: is not supported(?: (?:with|by|for) this model)?)?|${paramToken}\\s*:\\s*${extra})\\.?$`, 'i');
+    const messageMatch = new RegExp(`^(?:${unsupported} (?:request )?(?:parameter|field|argument|name|value)(?: supplied)?\\s*:?\\s*${paramToken}(?: is not supported(?: (?:with|by|for) this model)?)?|${paramToken}\\s*:\\s*${extra})\\.?$`, 'i');
     return { field, regex, messageMatch };
   });
 
@@ -71,7 +73,7 @@ function findRejectedOptionalFields(status, raw, activeFields) {
 }
 
 /** Dispatch once normally, and at most once per rejected optional wire field. */
-export async function fetchWithPromptCacheFallback({ url, headers, body, signal, providerLabel, field, withoutCache, onCacheFallback, withoutParallelToolCalls, onRequestStart, maxRequestBodyBytes, getHeadersTimeoutMs, onResponseHeaders }) {
+export async function fetchWithPromptCacheFallback({ url, headers, body, signal, providerLabel, field, withoutCache, onCacheFallback, withoutParallelToolCalls, withoutInclude, onIncludeFallback, onRequestStart, maxRequestBodyBytes, getHeadersTimeoutMs, onResponseHeaders }) {
   const dispatch = async payload => {
     if (signal?.aborted) throw new LLMAbortError();
     const { body: serialized, requestBytes } = serializeModelRequestBody(payload, maxRequestBodyBytes);
@@ -95,21 +97,28 @@ export async function fetchWithPromptCacheFallback({ url, headers, body, signal,
   let errorBody = response.ok ? null : await response.text();
   let strippedCache = false;
   let strippedParallel = false;
+  let strippedInclude = false;
   while (!response.ok) {
     const activeFields = [];
     if (!strippedCache && withoutCache) activeFields.push(field);
     if (!strippedParallel && withoutParallelToolCalls) activeFields.push('parallel_tool_calls');
+    if (!strippedInclude && withoutInclude) activeFields.push('include');
     const rejected = findRejectedOptionalFields(response.status, errorBody, activeFields);
     if (rejected.size === 0) break;
     if (signal?.aborted) throw new LLMAbortError();
     if (rejected.has(field)) {
       strippedCache = true;
       body = withoutCache(body);
-      onCacheFallback?.();
+      onCacheFallback?.(body);
     }
     if (rejected.has('parallel_tool_calls')) {
       strippedParallel = true;
       body = withoutParallelToolCalls(body);
+    }
+    if (rejected.has('include')) {
+      strippedInclude = true;
+      body = withoutInclude(body);
+      onIncludeFallback?.(body);
     }
     response = await dispatch(body);
     errorBody = response.ok ? null : await response.text();
