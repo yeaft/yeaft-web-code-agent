@@ -44,7 +44,7 @@ describe('Foreground Bash Linux unshare fallback', () => {
     setEnv('YEAFT_UNSHARE_PATH', fakeUnshare);
     setEnv('YEAFT_DISABLE_UNSHARE', undefined);
 
-    expect(canUseLinuxProcessNamespace()).toBe(false);
+    expect(await canUseLinuxProcessNamespace()).toBe(false);
 
     const out1 = await bashTool.execute({ command: 'printf "hello-fallback"' }, { cwd: dir });
     expect(out1).toBe('hello-fallback');
@@ -52,7 +52,7 @@ describe('Foreground Bash Linux unshare fallback', () => {
     const out2 = await bashTool.execute({ command: 'printf "second-call"' }, { cwd: dir });
     expect(out2).toBe('second-call');
 
-    // Probe must be cached per unsharePath so repeated Bash calls do not re-spawn the probe.
+    // Probe must be cached per binary identity so repeated Bash calls do not re-spawn the probe.
     const lines = readFileSync(probeLog, 'utf8').trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
   });
@@ -67,28 +67,61 @@ describe('Foreground Bash Linux unshare fallback', () => {
     setEnv('YEAFT_UNSHARE_PATH', join(dir, 'nonexistent-unshare'));
     setEnv('YEAFT_DISABLE_UNSHARE', undefined);
 
-    expect(canUseLinuxProcessNamespace()).toBe(false);
+    expect(await canUseLinuxProcessNamespace()).toBe(false);
 
     const out = await bashTool.execute({ command: 'printf "no-unshare-ok"' }, { cwd: dir });
     expect(out).toBe('no-unshare-ok');
   });
 
-  itLinux('enforces foreground timeout cleanup in direct fallback mode', async () => {
+  itLinux('reports timeout_unconfirmed in direct fallback mode because detached descendants cannot be contained', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'yeaft-bash-unshare-timeout-'));
     tempDirs.push(dir);
+    const pidFile = join(dir, 'child.pid');
 
     setEnv('YEAFT_DISABLE_SYSTEMD_SCOPE', '1');
     setEnv('XDG_RUNTIME_DIR', undefined);
     setEnv('INVOCATION_ID', undefined);
     setEnv('YEAFT_DISABLE_UNSHARE', '1');
 
-    expect(canUseLinuxProcessNamespace()).toBe(false);
+    expect(await canUseLinuxProcessNamespace()).toBe(false);
 
-    const raw = await bashTool.execute({ command: 'sleep 5', timeout_ms: 1000 }, { cwd: dir });
+    // Same-group child is terminated on timeout, but without systemd/PID namespace
+    // containment the envelope must honestly report timeout_unconfirmed.
+    const raw = await bashTool.execute(
+      { command: `sleep 5 & echo $! > ${JSON.stringify(pidFile)}; wait`, timeout_ms: 1000 },
+      { cwd: dir },
+    );
     const envelope = JSON.parse(raw);
-    expect(envelope.code).toBe('bash_timeout_confirmed');
+    expect(envelope.code).toBe('bash_timeout_unconfirmed');
     expect(envelope.timedOut).toBe(true);
     expect(envelope.exitCode).toBe(124);
-    expect(envelope.terminationConfirmed).toBe(true);
+    expect(envelope.terminationConfirmed).toBe(false);
+    expect(envelope.terminationError).toMatch(/without Linux systemd or PID-namespace containment/i);
+
+    const childPid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+    expect(() => process.kill(childPid, 0)).toThrow();
+  });
+
+  itLinux('honors AbortSignal during a hanging unshare probe without blocking or launching the command', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yeaft-bash-unshare-abort-'));
+    tempDirs.push(dir);
+    const fakeUnshare = join(dir, 'unshare-hang');
+    writeFileSync(fakeUnshare, '#!/bin/sh\nsleep 10\n');
+    chmodSync(fakeUnshare, 0o755);
+
+    setEnv('YEAFT_DISABLE_SYSTEMD_SCOPE', '1');
+    setEnv('XDG_RUNTIME_DIR', undefined);
+    setEnv('INVOCATION_ID', undefined);
+    setEnv('YEAFT_UNSHARE_PATH', fakeUnshare);
+    setEnv('YEAFT_DISABLE_UNSHARE', undefined);
+
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error('cancelled-by-test')), 150);
+
+    const startedAt = Date.now();
+    await expect(
+      bashTool.execute({ command: 'printf "should-not-run"' }, { cwd: dir, signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(Date.now() - startedAt).toBeLessThan(2000);
   });
 });
