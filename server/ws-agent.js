@@ -449,7 +449,7 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
     // unknown field. New agents flip `serverEncryptionRequired = false`
     // and stop calling encrypt() on the send path.
     acceptPlaintext: true,
-    serverCapabilities: ['workbench_file_content_chunks', 'yeaft_session_config_delta', 'yeaft_session_delete_turn', 'session_turn_retry', 'session_history_chunk_errors', 'session_send_error_relay', 'session_discovery', 'session_share_recall', 'session_shared_knowledge',
+    serverCapabilities: ['workbench_file_content_chunks', 'yeaft_session_config_delta', 'yeaft_session_delete_turn', 'session_turn_retry', 'session_history_chunk_errors', 'session_send_error_relay', 'session_discovery', 'session_share_recall', 'session_shared_knowledge', 'auto_route_project_commit',
       ...(!encryptOutbound && maxPayload >= ASSET_CHUNK_FRAME_BYTES ? ['yeaft_asset_chunks'] : [])],
     ...(Number.isSafeInteger(maxPayload) && maxPayload > 0 ? { assetUploadMaxFrameBytes: maxPayload } : {}),
     ...(upgradeAvailable && { upgradeAvailable })
@@ -488,7 +488,7 @@ async function handleAgentMessage(agentId, msg, ws, frameBytes) {
     'agent_sync_complete', 'sync_sessions', 'proxy_response', 'proxy_response_chunk',
     'proxy_response_end', 'proxy_ports_update', 'proxy_ws_opened', 'proxy_ws_message',
     'proxy_ws_closed', 'proxy_ws_error', 'restart_agent_ack', 'upgrade_agent_ack',
-    'directory_listing', 'folders_list', 'models_list', 'yeaft_output', 'yeaft_session_output', 'session_output', 'yeaft_session_routed', 'yeaft_asset_put',
+    'directory_listing', 'folders_list', 'models_list', 'yeaft_output', 'yeaft_session_output', 'session_output', 'yeaft_session_routed', 'yeaft_auto_route_commit_project', 'yeaft_asset_put',
     'yeaft_history_chunk', 'yeaft_history_outline', 'yeaft_history_search_result', 'yeaft_history_window', 'yeaft_session_retry_result', 'slash_commands_update', 'agent_metrics',
     'file_content', 'file_content_chunk', 'video_metadata', 'video_chunk', 'file_saved', 'file_op_result', 'file_search_result',
     'git_status_result', 'git_diff_result', 'git_op_result',

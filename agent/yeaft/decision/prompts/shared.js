@@ -114,3 +114,111 @@ export function clampConfidence(value, fallback = 0) {
   if (!Number.isFinite(num)) return fallback;
   return Math.min(1, Math.max(0, num));
 }
+
+const GENERIC_PROJECT_TOKENS = new Set([
+  'work', 'project', 'projects', 'default', 'general', 'personal', 'misc', 'other',
+  'test', 'tests', 'app', 'apps', 'code', 'dev', 'src', 'repo', 'repos', 'main',
+  'workspace', 'workspaces', 'home', 'docs', 'notes', 'temp', 'tmp',
+  '工作', '项目', '默认', '其他', '个人', '通用', '测试', '笔记',
+]);
+
+function normalizePathForCompare(dir) {
+  if (typeof dir !== 'string') return '';
+  const trimmed = dir.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return trimmed || '';
+}
+
+function pathsMatchOrNest(a, b) {
+  const na = normalizePathForCompare(a);
+  const nb = normalizePathForCompare(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  return na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function queryMatchesToken(queryLower, rawToken) {
+  const token = String(rawToken || '').trim().toLowerCase();
+  if (!token || GENERIC_PROJECT_TOKENS.has(token)) return false;
+  if (/[^\x00-\x7F]/.test(token)) {
+    return token.length >= 2 && queryLower.includes(token);
+  }
+  if (token.length < 3) return false;
+  const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(token)}(?:$|[^a-z0-9])`, 'i');
+  return re.test(queryLower);
+}
+
+/**
+ * Normalize and bound candidate Projects into the exact minimal set shared by
+ * both prompt serialization and output validation (no instructions or sibling IDs).
+ */
+export function boundCandidateProjects(candidateProjects, maxItems = 20) {
+  if (!Array.isArray(candidateProjects) || candidateProjects.length === 0) return [];
+  const limit = Math.max(1, Number(maxItems) || 20);
+  const seen = new Set();
+  const out = [];
+  for (const project of candidateProjects) {
+    if (out.length >= limit) break;
+    if (!project || typeof project !== 'object') continue;
+    const id = boundedText(project.id || project.projectId || '', 120);
+    const name = boundedText(project.name || project.projectName || '', 120);
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    const workDirs = Array.isArray(project.workDirs)
+      ? project.workDirs
+        .map(dir => boundedText(typeof dir === 'string' ? dir : '', 260))
+        .filter(Boolean)
+        .slice(0, 3)
+      : [];
+    out.push({
+      id,
+      name,
+      ...(workDirs.length ? { workDirs } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Independent grounding and workspace-conflict guard for auto-route Project
+ * assignment. Treats the LLM's `projectId` as a suggestion that must be backed
+ * by either:
+ *   1. A verified workspace match against the Project's member `workDirs`, OR
+ *   2. An explicit mention of the Project's name/hierarchy/repo segment in
+ *      `newQuery` (with NO conflicting `workDir`).
+ *
+ * Projects without `workDirs` (e.g. non-repo / writing / planning Projects)
+ * never trigger a workspace conflict.
+ */
+export function isProjectAssignmentGrounded({ project, newQuery = '', workDir = '' } = {}) {
+  if (!project || typeof project !== 'object') return false;
+  const projectDirs = Array.isArray(project.workDirs)
+    ? project.workDirs.map(normalizePathForCompare).filter(Boolean)
+    : [];
+  const chosenDir = normalizePathForCompare(workDir);
+
+  if (projectDirs.length > 0 && chosenDir) {
+    const matchesProjectDir = projectDirs.some(dir => pathsMatchOrNest(chosenDir, dir));
+    // Strong match on member workspace -> grounded; explicit different repo -> conflict!
+    return matchesProjectDir;
+  }
+
+  const queryLower = String(newQuery || '').trim().toLowerCase();
+  if (!queryLower) return false;
+
+  const segments = String(project.name || '')
+    .split('/')
+    .map(s => s.trim())
+    .filter(Boolean);
+  for (const segment of segments) {
+    if (queryMatchesToken(queryLower, segment)) return true;
+  }
+  for (const dir of projectDirs) {
+    const base = dir.split('/').filter(Boolean).pop() || '';
+    if (queryMatchesToken(queryLower, base)) return true;
+  }
+  return false;
+}

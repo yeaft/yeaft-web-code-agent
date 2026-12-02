@@ -458,10 +458,10 @@ export const yeaftProjectDb = {
 
   /**
    * Assign a newly auto-routed Session to an existing owner-scoped Project.
-   * Safe against races and replays:
+   * Caller owns the enclosing Session-registration transaction (matching
+   * `inheritSessionProject`). Safe against races:
    * - Returns null if the Project no longer exists for `userId`.
-   * - Never overwrites an existing Project membership (e.g. if the user
-   *   already moved the Session or a receipt is replayed).
+   * - Never overwrites an existing Project membership.
    */
   assignNewSessionProject(userId, agentId, sessionId, projectId) {
     const ownerId = requireUserId(userId);
@@ -471,35 +471,34 @@ export const yeaftProjectDb = {
       ? null
       : requireId(projectId, 'invalid_project_id', 'Project id');
     if (!targetProjectId) return null;
-    return transaction(() => {
-      const project = stmts.getYeaftProjectForUser.get(ownerId, targetProjectId);
-      if (!project) return null;
-      const existing = stmts.getYeaftProjectForSession.get(ownerId, targetAgentId, targetSessionId);
-      if (existing) return { projectId: existing.id, assigned: false };
-      stmts.insertYeaftProjectSessionMembership.run(
-        ownerId,
-        project.id,
-        targetAgentId,
-        targetSessionId,
-        Date.now(),
-      );
-      return { projectId: project.id, assigned: true };
-    })();
+    const project = stmts.getYeaftProjectForUser.get(ownerId, targetProjectId);
+    if (!project) return null;
+    const existing = stmts.getYeaftProjectForSession.get(ownerId, targetAgentId, targetSessionId);
+    if (existing) return { projectId: existing.id, assigned: false };
+    stmts.insertYeaftProjectSessionMembership.run(
+      ownerId,
+      project.id,
+      targetAgentId,
+      targetSessionId,
+      Date.now(),
+    );
+    return { projectId: project.id, assigned: true };
   },
 
   /**
-   * Authoritative Project candidates for `yeaft_auto_route_send`.
-   * Includes full inherited context (for immediate first-turn delivery when
-   * selected) plus up to 3 most common non-empty member `workDirs` on this Agent
-   * as routing clues.
+   * Minimal routing metadata for `yeaft_auto_route_send`.
+   * Intentionally omits `projectInstruction` and `sessionIds` so unselected
+   * Projects never disclose member instructions or history scope to the
+   * decision provider; authoritative context is fetched only after Server-side
+   * commit of a selected Project.
    */
-  listAutoRouteCandidates(userId, agentId, { sessionWorkDirsById = null, maxProjects = 30 } = {}) {
+  listAutoRouteCandidates(userId, agentId, { sessionWorkDirsById = null, maxProjects = 25 } = {}) {
     const ownerId = requireUserId(userId);
     const targetAgentId = requireId(agentId, 'invalid_agent_id', 'Agent id');
     const rows = stmts.getYeaftProjectsByUser.all(ownerId);
     if (!rows.length) return [];
     const tree = projectTree(rows);
-    const limit = Math.max(1, Math.min(50, Number(maxProjects) || 30));
+    const limit = Math.max(1, Math.min(25, Number(maxProjects) || 25));
     const lookupSession = (sid) => {
       if (!sessionWorkDirsById) return null;
       if (sessionWorkDirsById instanceof Map) return sessionWorkDirsById.get(sid) || null;
@@ -508,8 +507,9 @@ export const yeaftProjectDb = {
     };
     const out = [];
     for (const row of rows.slice(0, limit)) {
-      const ctx = buildProjectContext(ownerId, targetAgentId, tree, row.id, null);
-      if (!ctx) continue;
+      const chain = tree.pathOf(row.id);
+      if (!chain.length) continue;
+      const name = chain.map(item => item.name).join(' / ');
       const dirStats = new Map();
       for (const member of stmts.getYeaftProjectMembersForAgent.all(ownerId, row.id, targetAgentId)) {
         const info = lookupSession(member.session_id);
@@ -531,8 +531,9 @@ export const yeaftProjectDb = {
         .slice(0, 3)
         .map(item => item.workDir);
       out.push({
-        ...ctx,
-        workDirs,
+        id: row.id,
+        name,
+        ...(workDirs.length ? { workDirs } : {}),
       });
     }
     return out;

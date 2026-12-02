@@ -7,10 +7,12 @@ import {
   isWaitingInputCandidate,
 } from '../../session-discovery/route-scorer.js';
 import {
+  boundCandidateProjects,
   boundedText,
   clampConfidence,
   composeDecisionSystemPrompt,
   fallbackShortTitle,
+  isProjectAssignmentGrounded,
 } from './shared.js';
 
 const VALID_DECISIONS = new Set(['match', 'create']);
@@ -23,6 +25,8 @@ export const DEFAULT_AUTO_ROUTE_MATCH_MIN_CONFIDENCE = 0.5;
 // require explicit, high-confidence contextual relevance so unrelated or loose
 // tasks go to an idle Session or a new Session instead of interrupting active work.
 export const DEFAULT_AUTO_ROUTE_RUNNING_MATCH_MIN_CONFIDENCE = 0.8;
+export const DEFAULT_AUTO_ROUTE_PROJECT_MIN_CONFIDENCE = 0.7;
+const MAX_PROMPT_PROJECTS = 20;
 /** @deprecated Short continuations share DEFAULT_AUTO_ROUTE_MATCH_MIN_CONFIDENCE; kept for existing importers. */
 export const DEFAULT_AUTO_ROUTE_SHORT_CONT_MIN_CONFIDENCE = DEFAULT_AUTO_ROUTE_MATCH_MIN_CONFIDENCE;
 
@@ -61,7 +65,7 @@ Confidence: 0.9+ for an answer or explicit anchor, 0.8+ for an unmistakable supp
 When "create":
 - sceneId MUST be in allowedScenes: general (everyday/travel/networking/lifestyle/cross-domain), software (backend/CLI/DevOps/scripts/DB), frontend (UI/CSS/layout/animation), writing (articles/editing/copy/changelog/emails), short-video (short-video scripts/hooks), video-editing (FFmpeg/cutting/captions), primary-education (K-6 tutoring), investment (stocks/funds/valuation/macro).
 - workDir: "" (non-repo/standalone/general questions) OR an EXACT path copied verbatim from candidateFolders[].path when clearly tied to that repo. When a candidate Project clearly matches and its workDirs appear in candidateFolders, that path is a strong hint.
-- projectId: null OR an EXACT id copied verbatim from candidateProjects[].id. Prefer null over guessing—assign a Project ONLY when the new Session clearly and specifically belongs to that Project (strong match on its name/hierarchy, instruction scope, or member workDirs). Never assign a Project for standalone/general requests or when multiple Projects could fit.
+- projectId: null OR an EXACT id copied verbatim from candidateProjects[].id. Prefer null over guessing—assign a Project ONLY when the new Session clearly and specifically belongs to that Project (strong match on its name/hierarchy or member workDirs, with no conflicting workDir). Never assign a Project for standalone/general requests or when multiple Projects could fit.
 - title: concise 4-18 Chinese chars or 2-7 English words in the user's language.`);
 
 function resolveAllowedScenes(allowedScenes) {
@@ -155,27 +159,6 @@ function candidateOrderBucket(item) {
   return 1;
 }
 
-function formatCandidateProjectsForPrompt(candidateProjects, maxItems = 20) {
-  return (candidateProjects || []).slice(0, maxItems).map(project => {
-    const id = boundedText(project?.id || project?.projectId || '', 120);
-    const name = boundedText(project?.name || project?.projectName || '', 120);
-    if (!id || !name) return null;
-    const instruction = boundedText(project?.instruction || project?.projectInstruction || '', 200);
-    const workDirs = Array.isArray(project?.workDirs)
-      ? project.workDirs
-        .map(dir => boundedText(typeof dir === 'string' ? dir : '', 260))
-        .filter(Boolean)
-        .slice(0, 3)
-      : [];
-    return {
-      id,
-      name,
-      ...(instruction ? { instruction } : {}),
-      ...(workDirs.length ? { workDirs } : {}),
-    };
-  }).filter(Boolean);
-}
-
 export function buildAutoRouteSessionUserPrompt({
   candidates = [],
   allowedScenes = SESSION_SCENE_IDS,
@@ -197,7 +180,7 @@ export function buildAutoRouteSessionUserPrompt({
       || a.index - b.index
     ))
     .map(({ item }) => item);
-  const formattedProjects = formatCandidateProjectsForPrompt(candidateProjects, 20);
+  const formattedProjects = boundCandidateProjects(candidateProjects, MAX_PROMPT_PROJECTS);
   const payload = {
     candidates: ordered.map(item => describeRouteCandidate(item, now)).filter(Boolean),
     allowedScenes: scenes,
@@ -274,9 +257,8 @@ export function validateAutoRouteSessionOutput(parsed, {
   const allowedPaths = new Set((candidateFolders || [])
     .map(f => (typeof f === 'string' ? f : f?.path || '').trim())
     .filter(Boolean));
-  const allowedProjectIds = new Set((candidateProjects || [])
-    .map(p => (typeof p === 'string' ? p : (p?.id || p?.projectId || '')).trim())
-    .filter(Boolean));
+  const boundedProjects = boundCandidateProjects(candidateProjects, MAX_PROMPT_PROJECTS);
+  const projectsById = new Map(boundedProjects.map(project => [project.id, project]));
 
   // Guard against hostile/malformed JSON values like {"toString": null} that
   // would throw inside Number(value) and trigger runner fallback. Only truly
@@ -311,7 +293,15 @@ export function validateAutoRouteSessionOutput(parsed, {
     const rawProjectId = allowProject && typeof parsed.projectId === 'string'
       ? parsed.projectId.trim()
       : '';
-    const projectId = rawProjectId && allowedProjectIds.has(rawProjectId) ? rawProjectId : null;
+    const matchedProject = rawProjectId ? projectsById.get(rawProjectId) : null;
+    const confidenceAllowsProject = rawConfidence === undefined
+      ? true
+      : (hasExplicitConfidence && confidence >= DEFAULT_AUTO_ROUTE_PROJECT_MIN_CONFIDENCE);
+    const projectId = (matchedProject
+      && confidenceAllowsProject
+      && isProjectAssignmentGrounded({ project: matchedProject, newQuery, workDir }))
+      ? matchedProject.id
+      : null;
     const title = typeof parsed.title === 'string' && parsed.title.trim()
       ? boundedText(parsed.title, 80)
       : fallbackShortTitle(newQuery, '新对话');

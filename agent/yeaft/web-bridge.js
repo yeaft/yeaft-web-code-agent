@@ -1027,6 +1027,72 @@ const vpCurrentTodos = new Map();
 const sessionContexts = new Map();
 /** Latest server-authoritative Project identity and same-Agent siblings per Session. */
 const projectContextBySession = new Map();
+const pendingAutoRouteProjectCommits = new Map();
+const AUTO_ROUTE_PROJECT_COMMIT_TIMEOUT_MS = 3000;
+
+function clearPendingAutoRouteProjectCommits() {
+  for (const [, pending] of pendingAutoRouteProjectCommits) {
+    clearTimeout(pending.timer);
+    try { pending.resolve(null); } catch { /* ignore */ }
+  }
+  pendingAutoRouteProjectCommits.clear();
+}
+
+export function handleYeaftAutoRouteProjectCommitted(msg = {}) {
+  if (!msg || typeof msg !== 'object') return false;
+  const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+  if (!requestId) return false;
+  const pending = pendingAutoRouteProjectCommits.get(requestId);
+  if (!pending) return false;
+  if (typeof msg.sessionId === 'string' && msg.sessionId.trim() && msg.sessionId.trim() !== pending.sessionId) {
+    return false;
+  }
+  pendingAutoRouteProjectCommits.delete(requestId);
+  clearTimeout(pending.timer);
+  const normalized = msg.ok === true
+    ? normalizeProjectContext(msg.projectContext, pending.sessionId)
+    : null;
+  pending.resolve(normalized?.projectId ? normalized : null);
+  return true;
+}
+
+async function commitAutoRouteProjectWithServer({
+  requestId,
+  sessionId,
+  projectId,
+  session: sessionSnapshot,
+  timeoutMs = AUTO_ROUTE_PROJECT_COMMIT_TIMEOUT_MS,
+}) {
+  if (!requestId || !sessionId || !projectId) return null;
+  if (!ctx.serverCapabilities?.has?.('auto_route_project_commit')) return null;
+  return new Promise((resolve) => {
+    const prev = pendingAutoRouteProjectCommits.get(requestId);
+    if (prev) {
+      clearTimeout(prev.timer);
+      try { prev.resolve(null); } catch { /* ignore */ }
+    }
+    const timer = setTimeout(() => {
+      if (pendingAutoRouteProjectCommits.get(requestId)?.resolve === resolve) {
+        pendingAutoRouteProjectCommits.delete(requestId);
+      }
+      resolve(null);
+    }, timeoutMs);
+    pendingAutoRouteProjectCommits.set(requestId, { sessionId, resolve, timer });
+    Promise.resolve(sendToServer({
+      type: 'yeaft_auto_route_commit_project',
+      requestId,
+      sessionId,
+      projectId,
+      session: sessionSnapshot,
+    })).catch(() => {
+      if (pendingAutoRouteProjectCommits.get(requestId)?.resolve === resolve) {
+        pendingAutoRouteProjectCommits.delete(requestId);
+        clearTimeout(timer);
+        resolve(null);
+      }
+    });
+  });
+}
 
 function normalizeProjectContext(value, sessionId) {
   if (!value || typeof value !== 'object' || !Array.isArray(value.sessionIds)) return null;
@@ -3255,6 +3321,7 @@ export async function __testResetVpState() {
   sessionUserTurns.clear();
   visibleExecutionText.clear();
   projectContextBySession.clear();
+  clearPendingAutoRouteProjectCommits();
   vpCurrentTodos.clear();
   threadClassifier = defaultClassifyThread;
   if (_vpUnsubscribe) {
@@ -4326,6 +4393,7 @@ let scheduledTaskScheduler = null;
 /** Server authority is connection-scoped; cached context must not survive reconnect. */
 export function invalidateYeaftProjectContexts() {
   projectContextBySession.clear();
+  clearPendingAutoRouteProjectCommits();
 }
 
 function scheduledSessionReady(sessionId) {
@@ -8250,33 +8318,28 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
       const allowedSessionIds = Array.isArray(msg._allowedSessionIds)
         ? msg._allowedSessionIds.filter(id => typeof id === 'string' && id.trim())
         : [];
-      const candidateProjectsById = new Map();
+      const supportsProjectCommit = Boolean(ctx.serverCapabilities?.has?.('auto_route_project_commit'));
       const candidateProjects = [];
-      if (Array.isArray(msg._candidateProjects)) {
+      const allowedCandidateProjectIds = new Set();
+      if (supportsProjectCommit && Array.isArray(msg._candidateProjects)) {
         for (const row of msg._candidateProjects) {
           if (!row || typeof row !== 'object') continue;
-          const projectId = typeof row.projectId === 'string'
-            ? row.projectId.trim()
-            : (typeof row.id === 'string' ? row.id.trim() : '');
-          const projectName = typeof row.projectName === 'string'
-            ? row.projectName.trim()
-            : (typeof row.name === 'string' ? row.name.trim() : '');
-          if (!projectId || !projectName || candidateProjectsById.has(projectId)) continue;
-          const normalized = {
-            projectId,
-            projectName,
-            projectInstruction: typeof row.projectInstruction === 'string'
-              ? row.projectInstruction
-              : (typeof row.instruction === 'string' ? row.instruction : ''),
-            sessionIds: Array.isArray(row.sessionIds)
-              ? [...new Set(row.sessionIds.filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()))]
-              : [],
-            workDirs: Array.isArray(row.workDirs)
-              ? row.workDirs.filter(dir => typeof dir === 'string' && dir.trim()).map(dir => dir.trim())
-              : [],
-          };
-          candidateProjectsById.set(projectId, normalized);
-          candidateProjects.push(normalized);
+          const id = typeof row.id === 'string'
+            ? row.id.trim()
+            : (typeof row.projectId === 'string' ? row.projectId.trim() : '');
+          const name = typeof row.name === 'string'
+            ? row.name.trim()
+            : (typeof row.projectName === 'string' ? row.projectName.trim() : '');
+          if (!id || !name || allowedCandidateProjectIds.has(id)) continue;
+          allowedCandidateProjectIds.add(id);
+          const workDirs = Array.isArray(row.workDirs)
+            ? row.workDirs.filter(dir => typeof dir === 'string' && dir.trim()).map(dir => dir.trim()).slice(0, 3)
+            : [];
+          candidateProjects.push({
+            id,
+            name,
+            ...(workDirs.length ? { workDirs } : {}),
+          });
         }
       }
       const runningSessions = collectLiveRunningSessionsForAutoRoute(yeaftDir, allowedSessionIds);
@@ -8302,7 +8365,7 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
 
       let targetSessionId = decision.sessionId;
       let createdSession = null;
-      let assignedProject = null;
+      let committedProjectContext = null;
       if (decision.action === 'create' || !targetSessionId) {
         const resolvedWorkDir = decision.workDir
           || ensureDefaultSharedWorkspace(yeaftDir, {
@@ -8319,8 +8382,18 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
         recordAgentSessionCreated();
         createdSession.config = loadSessionConfig(yeaftDir, createdSession.id);
         targetSessionId = createdSession.id;
-        if (typeof decision.projectId === 'string' && candidateProjectsById.has(decision.projectId)) {
-          assignedProject = candidateProjectsById.get(decision.projectId);
+        // Authorize and commit Project membership with Server BEFORE announcing
+        // the Session or starting turn 1 so first-turn instructions/history scope
+        // always come from fresh, Server-verified SQLite state.
+        if (supportsProjectCommit
+            && typeof decision.projectId === 'string'
+            && allowedCandidateProjectIds.has(decision.projectId)) {
+          committedProjectContext = await commitAutoRouteProjectWithServer({
+            requestId,
+            sessionId: targetSessionId,
+            projectId: decision.projectId,
+            session: createdSession,
+          });
         }
         sendSessionCrudResult({ op: 'create', requestId, ok: true, session: createdSession });
         sendSessionSnapshotBroadcast();
@@ -8378,14 +8451,9 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
             && (createdSession || msg._knowledgeSessionIds.includes(targetSessionId))
             ? { _knowledgeSessionIds: msg._knowledgeSessionIds } : {}),
           ...(typeof msg._shareOwnerId === 'string' ? { _shareOwnerId: msg._shareOwnerId } : {}),
-          projectContext: (createdSession && assignedProject
-            ? {
-              projectId: assignedProject.projectId,
-              projectName: assignedProject.projectName,
-              projectInstruction: assignedProject.projectInstruction,
-              sessionIds: assignedProject.sessionIds.filter(id => id !== targetSessionId),
-            }
-            : (!createdSession && msg._projectContextsBySession && msg._projectContextsBySession[targetSessionId]))
+          projectContext: (createdSession
+            ? (committedProjectContext || null)
+            : (msg._projectContextsBySession && msg._projectContextsBySession[targetSessionId]))
             || {
               projectId: null,
               projectName: null,
@@ -8402,7 +8470,7 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
           sessionId: targetSessionId,
           decision: decisionType,
           tier,
-          ...(createdSession && assignedProject ? { projectId: assignedProject.projectId } : {}),
+          ...(createdSession && committedProjectContext?.projectId ? { projectId: committedProjectContext.projectId } : {}),
           ...(answeredAskUser ? { answeredAskUser: true } : {}),
         };
         receipt = {
@@ -9263,6 +9331,7 @@ export async function resetYeaftSession() {
   sessionUserTurns.clear();
   visibleExecutionText.clear();
   projectContextBySession.clear();
+  clearPendingAutoRouteProjectCommits();
   vpCurrentTodos.clear();
   threadClassifier = defaultClassifyThread;
   // History-dedup cache is keyed by per-session coordinator msg ids;

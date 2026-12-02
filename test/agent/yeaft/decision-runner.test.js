@@ -628,9 +628,11 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     });
     expect(trimmedMatch.result).toMatchObject({ decision: 'match', sessionId: 'sess_padded' });
 
-    // 6b. candidateProjects allowlist enforcement in auto-route-session and plan-new-session:
-    // valid create projectId is preserved, unlisted/forged projectId is rejected, downgraded match
-    // never carries a stale projectId, and prompts omit candidateProjects when none are supplied.
+    // 6b. candidateProjects allowlist, grounding, conflict, confidence, and privacy enforcement:
+    // - prompt omits `instruction` so unselected Projects never leak member instructions
+    // - valid grounded create projectId is preserved
+    // - low/zero confidence, ungrounded generic query, conflicting workDir, out-of-bound index,
+    //   forged ID, and downgraded match all resolve to projectId: null
     const projectPromptSeen = [];
     const autoProjectValid = await runDecision({
       scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
@@ -651,7 +653,7 @@ describe('Decision model configuration & scenario-tailored runner', () => {
         candidateProjects: [{
           id: 'project-yeaft',
           name: 'Work / Yeaft',
-          instruction: 'PR + review + merge + tag',
+          instruction: 'SECRET INSTRUCTION MUST NOT LEAK TO ROUTER',
           workDirs: ['/workspace/yeaft'],
         }],
       },
@@ -664,9 +666,115 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     expect(projectPromptSeen[0].candidateProjects).toEqual([{
       id: 'project-yeaft',
       name: 'Work / Yeaft',
-      instruction: 'PR + review + merge + tag',
       workDirs: ['/workspace/yeaft'],
     }]);
+    expect(projectPromptSeen[0].candidateProjects[0].instruction).toBeUndefined();
+
+    // Explicit confidence: 0 or below 0.7 must NOT assign a Project even if allowlisted
+    const autoProjectLowConf = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0,"sceneId":"software","workDir":"/workspace/yeaft","projectId":"project-yeaft","title":"Yeaft 任务","reason":"uncertain"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '帮我看看 Yeaft',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/yeaft', name: 'yeaft' }],
+        candidateProjects: [{ id: 'project-yeaft', name: 'Work / Yeaft', workDirs: ['/workspace/yeaft'] }],
+      },
+    });
+    expect(autoProjectLowConf.result).toMatchObject({ decision: 'create', projectId: null });
+
+    // Conflicting workDir (different repo) rejects Project assignment even when LLM suggests it
+    const autoProjectConflictDir = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.95,"sceneId":"software","workDir":"/workspace/billing","projectId":"project-yeaft","title":"Billing 修复","reason":"wrong project"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '帮我修复 billing 仓库和 Yeaft 相关的兼容问题',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/billing', name: 'billing' }, { path: '/workspace/yeaft', name: 'yeaft' }],
+        candidateProjects: [{ id: 'project-yeaft', name: 'Work / Yeaft', workDirs: ['/workspace/yeaft'] }],
+      },
+    });
+    expect(autoProjectConflictDir.result).toMatchObject({ decision: 'create', workDir: '/workspace/billing', projectId: null });
+
+    // Ungrounded standalone query (no repo match, no Project name mention) rejects Project assignment
+    const autoProjectUngrounded = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.9,"sceneId":"general","workDir":"","projectId":"project-yeaft","title":"周末安排","reason":"guessed"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '帮我规划周末京都自由行',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'software'],
+        candidateProjects: [{ id: 'project-yeaft', name: 'Work / Yeaft', workDirs: ['/workspace/yeaft'] }],
+      },
+    });
+    expect(autoProjectUngrounded.result).toMatchObject({ decision: 'create', projectId: null });
+
+    // Non-repo Project (no workDirs) matches cleanly when grounded by Project name
+    const autoNonRepoProject = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.92,"sceneId":"writing","workDir":"","projectId":"project-newsletter","title":"周刊草稿","reason":"explicit match"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '帮我写一篇 Newsletter 的本周导语',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general', 'writing'],
+        candidateProjects: [{ id: 'project-newsletter', name: 'Newsletter' }],
+      },
+    });
+    expect(autoNonRepoProject.result).toMatchObject({ decision: 'create', projectId: 'project-newsletter' });
+
+    // Candidate beyond the prompt bound (21st project) is rejected by validator to match prompt visibility
+    const twentyOneProjects = Array.from({ length: 21 }, (_, idx) => ({
+      id: `project-p${idx}`,
+      name: `AlphaProject${idx}`,
+    }));
+    const autoOutOfBoundProject = await runDecision({
+      scenario: AUTO_ROUTE_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"decision":"create","sessionId":null,"confidence":0.95,"sceneId":"general","workDir":"","projectId":"project-p20","title":"AlphaProject20","reason":"out of bound"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '帮我处理 AlphaProject20 的任务',
+        candidates: [{ sessionId: 'sess_other', title: 'Other', isRunning: false }],
+        allowedScenes: ['general'],
+        candidateProjects: twentyOneProjects,
+      },
+    });
+    expect(autoOutOfBoundProject.result).toMatchObject({ decision: 'create', projectId: null });
 
     // Unlisted projectId is rejected to null
     const autoProjectForged = await runDecision({
@@ -675,7 +783,7 @@ describe('Decision model configuration & scenario-tailored runner', () => {
       adapter: {
         async call() {
           return {
-            text: '{"decision":"create","sessionId":null,"sceneId":"software","workDir":"","projectId":"project-evil","title":"Forged","reason":"hallucinated"}',
+            text: '{"decision":"create","sessionId":null,"confidence":0.9,"sceneId":"software","workDir":"","projectId":"project-evil","title":"Forged","reason":"hallucinated"}',
           };
         },
       },
@@ -700,7 +808,7 @@ describe('Decision model configuration & scenario-tailored runner', () => {
         },
       },
       input: {
-        newQuery: '顺便帮我查个东西',
+        newQuery: '顺便帮我查个 Yeaft 的东西',
         candidates: [{ sessionId: 'sess_run_1', title: 'Yeaft-Dev', isRunning: true, state: 'running' }],
         allowedScenes: ['general', 'software'],
         candidateProjects: [{ id: 'project-yeaft', name: 'Yeaft' }],
@@ -708,7 +816,7 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     });
     expect(downgradedMatchWithProject.result).toMatchObject({ decision: 'create', projectId: null });
 
-    // plan-new-session: valid projectId accepted, forged rejected, empty candidateProjects omitted from prompt
+    // plan-new-session: valid grounded projectId accepted, conflicting workDir rejected, empty candidateProjects omitted
     const planPrompts = [];
     const planValid = await runDecision({
       scenario: PLAN_NEW_SESSION_SCENARIO_ID,
@@ -730,6 +838,25 @@ describe('Decision model configuration & scenario-tailored runner', () => {
     });
     expect(planValid.result).toMatchObject({ projectId: 'project-yeaft', workDir: '/workspace/yeaft' });
     expect(planPrompts[0].candidateProjects).toHaveLength(1);
+
+    const planConflictDir = await runDecision({
+      scenario: PLAN_NEW_SESSION_SCENARIO_ID,
+      config: { decisionModel: 'proxy/decision-fast' },
+      adapter: {
+        async call() {
+          return {
+            text: '{"sceneId":"software","workDir":"/workspace/other","projectId":"project-yeaft","title":"Other","reason":"conflict"}',
+          };
+        },
+      },
+      input: {
+        newQuery: '给 Yeaft 看看 other 仓库',
+        allowedScenes: ['general', 'software'],
+        candidateFolders: [{ path: '/workspace/other', name: 'other' }],
+        candidateProjects: [{ id: 'project-yeaft', name: 'Yeaft', workDirs: ['/workspace/yeaft'] }],
+      },
+    });
+    expect(planConflictDir.result).toMatchObject({ workDir: '/workspace/other', projectId: null });
 
     const planNoProjects = await runDecision({
       scenario: PLAN_NEW_SESSION_SCENARIO_ID,

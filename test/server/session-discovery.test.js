@@ -513,31 +513,85 @@ it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persist
       projectId: childProj.id,
     });
 
-    // 1. Client attempts to forge `_candidateProjects`; Server strips it and stamps authoritative candidates from SQLite
+    // 1. Client attempts to forge `_candidateProjects` or send Server-only `yeaft_auto_route_project_committed`
+    await handleClientConversation('client-alice-proj', alice, {
+      type: 'yeaft_auto_route_project_committed',
+      agentId,
+      requestId: 'forged_commit',
+    }, async () => true);
+    expect(alice.ws.getLastMessage()).toMatchObject({
+      type: 'error',
+      code: 'server_only_message',
+    });
+
     await handleClientConversation('client-alice-proj', alice, {
       type: 'yeaft_auto_route_send',
       agentId,
       id: 'auto_proj_1',
+      requestId: 'req_proj_ok',
       text: '帮我给 Yeaft 优化路由',
-      _candidateProjects: [{ projectId: otherProj.id, projectName: 'FORGED' }],
+      _candidateProjects: [{ id: otherProj.id, name: 'FORGED', projectInstruction: 'EVIL' }],
     }, async () => true);
 
     const forwarded = agent.ws.getLastMessage();
     expect(forwarded.type).toBe('yeaft_auto_route_send');
+    expect(forwarded.requestId).toBe('req_proj_ok');
     expect(Array.isArray(forwarded._candidateProjects)).toBe(true);
-    expect(forwarded._candidateProjects.some(p => p.projectId === otherProj.id)).toBe(false);
-    const yeaftCand = forwarded._candidateProjects.find(p => p.projectId === childProj.id);
-    expect(yeaftCand).toMatchObject({
-      projectId: childProj.id,
-      projectName: 'Work / Yeaft',
-      sessionIds: ['sess_existing_yeaft'],
+    expect(forwarded._candidateProjects.some(p => p.id === otherProj.id)).toBe(false);
+    const yeaftCand = forwarded._candidateProjects.find(p => p.id === childProj.id);
+    // Minimal routing metadata only: NO projectInstruction or sessionIds disclosed before commit
+    expect(yeaftCand).toEqual({
+      id: childProj.id,
+      name: 'Work / Yeaft',
       workDirs: ['/repo/yeaft'],
     });
-    expect(yeaftCand.projectInstruction).toContain('Use conventional commits.');
-    expect(yeaftCand.projectInstruction).toContain('Always open PR and run review.');
+    expect(yeaftCand.projectInstruction).toBeUndefined();
+    expect(yeaftCand.sessionIds).toBeUndefined();
 
-    // 2. Agent returns `yeaft_session_routed` with `decision: 'created'` and `projectId: childProj.id`
+    // Update instruction while routing is in flight — commit must return the FRESH instruction
+    yeaftProjectDb.updateInstruction(ownerId, childProj.id, 'UPDATED LIVE INSTRUCTION.');
+
+    // 2. Agent requests Server-authoritative Project commit BEFORE turn 1
     agent.ws.sentMessages.length = 0;
+    alice.ws.sentMessages.length = 0;
+    await handleAgentOutput(agentId, agent, {
+      type: 'yeaft_auto_route_commit_project',
+      requestId: 'req_proj_ok',
+      sessionId: 'sess_new_routed_1',
+      projectId: childProj.id,
+      session: {
+        id: 'sess_new_routed_1',
+        name: 'Yeaft 路由优化',
+        workDir: '/repo/yeaft',
+        createdAt: new Date().toISOString(),
+      },
+    });
+
+    const agentMsgs = agent.ws.getSentMessages();
+    const committedMsg = agentMsgs.find(m => m.type === 'yeaft_auto_route_project_committed' && m.requestId === 'req_proj_ok');
+    expect(committedMsg).toMatchObject({
+      ok: true,
+      requestId: 'req_proj_ok',
+      sessionId: 'sess_new_routed_1',
+      projectId: childProj.id,
+      projectContext: {
+        projectId: childProj.id,
+        projectName: 'Work / Yeaft',
+        sessionIds: ['sess_existing_yeaft'],
+      },
+    });
+    expect(committedMsg.projectContext.projectInstruction).toContain('Use conventional commits.');
+    expect(committedMsg.projectContext.projectInstruction).toContain('UPDATED LIVE INSTRUCTION.');
+
+    const syncMsg = agentMsgs.find(m => m.type === 'yeaft_project_context_sync');
+    expect(syncMsg?.contexts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        sessionId: 'sess_new_routed_1',
+        projectContext: expect.objectContaining({ projectId: childProj.id }),
+      }),
+    ]));
+
+    // Subsequent `yeaft_session_routed` reports authoritative SQLite projectId to browser
     alice.ws.sentMessages.length = 0;
     await handleAgentOutput(agentId, agent, {
       type: 'yeaft_session_routed',
@@ -559,69 +613,91 @@ it('stamps authoritative _candidateProjects on yeaft_auto_route_send and persist
         createdAt: new Date().toISOString(),
       },
     });
-
-    // Membership persisted in SQLite, synced to Agent, and reported to browser
-    const ctxAfter = yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_new_routed_1');
-    expect(ctxAfter).toMatchObject({
-      projectId: childProj.id,
-      projectName: 'Work / Yeaft',
-      sessionIds: ['sess_existing_yeaft'],
-    });
-    const agentMsgs = agent.ws.getSentMessages();
-    const syncMsg = agentMsgs.find(m => m.type === 'yeaft_project_context_sync');
-    expect(syncMsg?.contexts).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        sessionId: 'sess_new_routed_1',
-        projectContext: expect.objectContaining({ projectId: childProj.id }),
-      }),
-    ]));
     const aliceMsgs = alice.ws.getSentMessages();
-    const routedMsg = aliceMsgs.find(m => m.type === 'yeaft_session_routed' && m.requestId === 'req_proj_ok');
-    expect(routedMsg).toMatchObject({
+    expect(aliceMsgs.find(m => m.type === 'yeaft_session_routed' && m.requestId === 'req_proj_ok')).toMatchObject({
       ok: true,
       sessionId: 'sess_new_routed_1',
       projectId: childProj.id,
     });
-    const catalogMsg = aliceMsgs.find(m => m.type === 'session_catalog_snapshot');
-    expect(catalogMsg?.projects?.find(p => p.id === childProj.id)?.members).toEqual(
+    expect(aliceMsgs.find(m => m.type === 'session_catalog_snapshot')?.projects?.find(p => p.id === childProj.id)?.members).toEqual(
       expect.arrayContaining([{ agentId, sessionId: 'sess_new_routed_1' }]),
     );
 
-    // 3. Replayed receipt with another Project must NOT overwrite existing membership
+    // 3. User manually moves Session to Ungrouped; identical replay of BOTH commit AND routed receipt must NOT re-attach!
+    yeaftProjectDb.moveSession(ownerId, { agentId, sessionId: 'sess_new_routed_1', projectId: null });
+    expect(yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_new_routed_1')).toBeNull();
+
+    agent.ws.sentMessages.length = 0;
+    await handleAgentOutput(agentId, agent, {
+      type: 'yeaft_auto_route_commit_project',
+      requestId: 'req_proj_ok',
+      sessionId: 'sess_new_routed_1',
+      projectId: childProj.id,
+      session: { id: 'sess_new_routed_1', name: 'Yeaft 路由优化', workDir: '/repo/yeaft', createdAt: new Date().toISOString() },
+    });
+    expect(agent.ws.getLastMessage()).toMatchObject({
+      type: 'yeaft_auto_route_project_committed',
+      ok: false,
+      projectId: null,
+    });
+    expect(yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_new_routed_1')).toBeNull();
+
     await handleAgentOutput(agentId, agent, {
       type: 'yeaft_session_routed',
       ok: true,
-      requestId: 'req_proj_replay',
+      requestId: 'req_proj_ok',
       clientMessageId: 'auto_proj_1',
       _requestClientId: 'client-alice-proj',
       sessionId: 'sess_new_routed_1',
       decision: 'created',
       tier: 'create',
-      projectId: parentProj.id,
+      projectId: childProj.id,
       session: { id: 'sess_new_routed_1', name: 'Yeaft 路由优化', workDir: '/repo/yeaft', createdAt: new Date().toISOString() },
     });
-    expect(yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_new_routed_1')?.projectId).toBe(childProj.id);
+    expect(yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_new_routed_1')).toBeNull();
 
-    // 4. Cross-owner or deleted Project degrades gracefully to ungrouped (`projectId: null`) without blocking creation
-    alice.ws.sentMessages.length = 0;
+    // 4. Project deleted while routing is in flight -> commit returns ok:false, projectId:null, ungrouped
+    const tempProj = yeaftProjectDb.create(ownerId, 'Ephemeral');
+    await handleClientConversation('client-alice-proj', alice, {
+      type: 'yeaft_auto_route_send',
+      agentId,
+      id: 'auto_proj_del',
+      requestId: 'req_proj_del',
+      text: 'Ephemeral task',
+    }, async () => true);
+    yeaftProjectDb.delete(ownerId, tempProj.id);
+
+    agent.ws.sentMessages.length = 0;
     await handleAgentOutput(agentId, agent, {
-      type: 'yeaft_session_routed',
-      ok: true,
-      requestId: 'req_proj_invalid',
-      clientMessageId: 'auto_proj_2',
-      _requestClientId: 'client-alice-proj',
+      type: 'yeaft_auto_route_commit_project',
+      requestId: 'req_proj_del',
       sessionId: 'sess_new_routed_2',
-      decision: 'created',
-      tier: 'create',
-      projectId: otherProj.id, // belongs to bob, not alice
+      projectId: tempProj.id,
       session: { id: 'sess_new_routed_2', name: 'Ungrouped', workDir: '/repo/other', createdAt: new Date().toISOString() },
     });
+    expect(agent.ws.getLastMessage()).toMatchObject({
+      type: 'yeaft_auto_route_project_committed',
+      ok: false,
+      projectId: null,
+      projectContext: { projectId: null, projectInstruction: '', sessionIds: [] },
+    });
     expect(yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_new_routed_2')).toBeNull();
-    expect(alice.ws.getSentMessages().find(m => m.type === 'yeaft_session_routed' && m.requestId === 'req_proj_invalid')).toMatchObject({
-      ok: true,
-      sessionId: 'sess_new_routed_2',
+
+    // 5. Unsolicited commit (never dispatched by Server) and cross-owner projectId are rejected
+    agent.ws.sentMessages.length = 0;
+    await handleAgentOutput(agentId, agent, {
+      type: 'yeaft_auto_route_commit_project',
+      requestId: 'req_unsolicited',
+      sessionId: 'sess_unsolicited',
+      projectId: otherProj.id,
+      session: { id: 'sess_unsolicited', name: 'Unsolicited', createdAt: new Date().toISOString() },
+    });
+    expect(agent.ws.getLastMessage()).toMatchObject({
+      type: 'yeaft_auto_route_project_committed',
+      ok: false,
       projectId: null,
     });
+    expect(yeaftProjectDb.contextForSession(ownerId, agentId, 'sess_unsolicited')).toBeNull();
   } finally {
     webClients.delete('client-alice-proj');
     agents.delete(agentId);

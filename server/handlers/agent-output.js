@@ -9,7 +9,11 @@ import { assetUploads } from '../asset-upload.js';
 import { sessionAttachmentUrl } from '../session-attachment-relay.js';
 import { cachePreviewFile } from '../preview-files.js';
 import { recordPerfTraceEvent } from '../perf-trace.js';
-import { syncProjectContextsToAgents } from './client-conversation.js';
+import {
+  consumePendingAutoRouteProjectDispatch,
+  discardPendingAutoRouteProjectDispatch,
+  syncProjectContextsToAgents,
+} from './client-conversation.js';
 import { routeSessionTurnRetryResult, SESSION_RETRY_RESULT } from './session-turn-retry.js';
 
 
@@ -842,12 +846,97 @@ export async function handleAgentOutput(agentId, agent, msg) {
       break;
     }
 
+    case 'yeaft_auto_route_commit_project': {
+      const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+      const sessionId = typeof msg.sessionId === 'string' && msg.sessionId.trim()
+        ? msg.sessionId.trim()
+        : (typeof msg.session?.id === 'string' ? msg.session.id.trim() : '');
+      const requestedProjectId = typeof msg.projectId === 'string' ? msg.projectId.trim() : '';
+      const emptyContext = {
+        projectId: null,
+        projectName: null,
+        projectInstruction: '',
+        sessionIds: [],
+      };
+      const respondCommit = async (ok, projectContext = null) => {
+        if (!requestId) return;
+        const resolved = projectContext && typeof projectContext === 'object' ? projectContext : emptyContext;
+        await sendToAgent(agent, {
+          type: 'yeaft_auto_route_project_committed',
+          requestId,
+          sessionId: sessionId || null,
+          ok: ok === true,
+          projectId: resolved.projectId || null,
+          projectContext: resolved,
+        });
+      };
+
+      const dispatch = consumePendingAutoRouteProjectDispatch(agentId, requestId);
+      if (!dispatch || !sessionId || !requestedProjectId) {
+        await respondCommit(false, emptyContext);
+        break;
+      }
+      const ownerId = dispatch.ownerId;
+      if ((agent?.ownerId && agent.ownerId !== ownerId)
+          || !dispatch.allowedProjectIds.has(requestedProjectId)) {
+        await respondCommit(false, emptyContext);
+        break;
+      }
+
+      let freshContext = null;
+      let assigned = false;
+      try {
+        const result = transaction(() => {
+          const existing = yeaftSessionDb.getForAgent(ownerId, agentId, sessionId);
+          // Only a brand-new, non-archived Session can accept an auto-route Project commit.
+          // If the Session already existed in SQLite (e.g. replayed commit after user ungrouped it),
+          // refuse to re-attach it.
+          if (existing) {
+            return { assigned: false, context: yeaftProjectDb.contextForSession(ownerId, agentId, sessionId) };
+          }
+          const sessionSnapshot = msg.session && typeof msg.session === 'object'
+            ? { ...msg.session, id: sessionId }
+            : { id: sessionId, name: sessionId, createdAt: new Date().toISOString() };
+          if (sessionSnapshot.isArchived) {
+            return { assigned: false, context: null };
+          }
+          yeaftSessionDb.upsertFromSnapshot(ownerId, agentId, sessionSnapshot);
+          const outcome = yeaftProjectDb.assignNewSessionProject(
+            ownerId,
+            agentId,
+            sessionId,
+            requestedProjectId,
+          );
+          const ctx = yeaftProjectDb.contextForSession(ownerId, agentId, sessionId);
+          return { assigned: outcome?.assigned === true, context: ctx, sessionSnapshot };
+        })();
+        assigned = result.assigned === true;
+        freshContext = result.context || null;
+        if (result.sessionSnapshot) {
+          agent.yeaftSessions ??= new Map();
+          agent.yeaftSessions.set(sessionId, result.sessionSnapshot);
+        }
+        if (assigned) {
+          await syncProjectContextsToAgents(ownerId, agentId);
+          await broadcastSessionCatalog(ownerId);
+        }
+      } catch (err) {
+        console.warn(`[Server] Failed to commit auto-routed Session ${sessionId} to Project ${requestedProjectId}:`, err?.message || err);
+        freshContext = null;
+      }
+      await respondCommit(Boolean(freshContext?.projectId), freshContext || emptyContext);
+      break;
+    }
+
     case 'yeaft_session_routed': {
       const targetClient = msg._requestClientId ? webClients.get(msg._requestClientId) : null;
       const effectiveOwnerId = agent?.ownerId
         || (targetClient?.authenticated && verifyAgentOwnership(agentId, targetClient.userId, targetClient.role)
           ? targetClient.userId
           : null);
+      if (typeof msg.requestId === 'string' && msg.requestId.trim()) {
+        discardPendingAutoRouteProjectDispatch(agentId, msg.requestId.trim());
+      }
       let assignedProjectId = null;
       if (msg.ok && effectiveOwnerId && msg.decision === 'created' && msg.session?.id) {
         try {
@@ -856,27 +945,7 @@ export async function handleAgentOutput(agentId, agent, msg) {
           yeaftSessionDb.upsertFromSnapshot(effectiveOwnerId, agentId, mergedSession);
           agent.yeaftSessions ??= new Map();
           agent.yeaftSessions.set(msg.session.id, mergedSession);
-          const requestedProjectId = typeof msg.projectId === 'string' ? msg.projectId.trim() : '';
-          let projectMembershipChanged = false;
-          if (requestedProjectId && !existing?.isArchived && !msg.session?.isArchived) {
-            try {
-              const assignment = yeaftProjectDb.assignNewSessionProject(
-                effectiveOwnerId,
-                agentId,
-                msg.session.id,
-                requestedProjectId,
-              );
-              if (assignment?.projectId) {
-                assignedProjectId = assignment.projectId;
-                projectMembershipChanged = assignment.assigned === true;
-              }
-            } catch (projErr) {
-              console.warn(`[Server] Failed to assign auto-routed Session ${msg.session.id} to Project ${requestedProjectId}:`, projErr?.message || projErr);
-            }
-          }
-          if (projectMembershipChanged) {
-            await syncProjectContextsToAgents(effectiveOwnerId, agentId);
-          }
+          assignedProjectId = yeaftProjectDb.contextForSession(effectiveOwnerId, agentId, msg.session.id)?.projectId || null;
           await broadcastSessionCatalog(effectiveOwnerId);
         } catch (err) {
           console.warn(`[Server] Failed to persist auto-routed Session ${msg.session.id}:`, err?.message || err);

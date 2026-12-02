@@ -408,9 +408,6 @@ function normalizeCandidateProjects(candidateProjects, yeaftDir, { configuredPat
       : (typeof item.projectName === 'string' ? item.projectName.trim() : '');
     if (!id || !name || seen.has(id)) continue;
     seen.add(id);
-    const instruction = typeof item.instruction === 'string'
-      ? item.instruction.trim()
-      : (typeof item.projectInstruction === 'string' ? item.projectInstruction.trim() : '');
     const rawDirs = Array.isArray(item.workDirs) ? item.workDirs : [];
     const workDirs = [];
     for (const dir of rawDirs) {
@@ -423,7 +420,6 @@ function normalizeCandidateProjects(candidateProjects, yeaftDir, { configuredPat
     out.push({
       id,
       name,
-      ...(instruction ? { instruction } : {}),
       ...(workDirs.length ? { workDirs } : {}),
     });
   }

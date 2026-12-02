@@ -1666,7 +1666,7 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     }
   });
 
-  it('auto-assigns newly created Sessions to strongly matching existing Projects and injects first-turn projectContext', async () => {
+  it('auto-assigns newly created Sessions to strongly matching existing Projects via Server commit handshake and enforces mixed-version safety', async () => {
     tempRoot = mkdtempSync(join(tmpdir(), 'yeaft-auto-route-project-'));
     const yeaftDir = join(tempRoot, '.yeaft');
     const repoDir = join(tempRoot, 'yeaft-web-code-agent');
@@ -1676,22 +1676,18 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
 
     const candidateProjects = [
       {
-        projectId: 'project-yeaft',
-        projectName: 'Work / Yeaft',
-        projectInstruction: 'Always open PR, run independent review, merge and tag.',
-        sessionIds: ['sess_sibling_1', 'sess_sibling_2'],
+        id: 'project-yeaft',
+        name: 'Work / Yeaft',
         workDirs: [repoDir, defaultShared],
       },
       {
-        projectId: 'project-personal',
-        projectName: 'Personal',
-        projectInstruction: 'Keep notes brief.',
-        sessionIds: [],
+        id: 'project-personal',
+        name: 'Personal',
         workDirs: [],
       },
     ];
 
-    // 1. Direct create path: filters defaultShared from candidateProjects[].workDirs and returns allowlisted projectId
+    // 1. Direct create path: filters defaultShared from candidateProjects[].workDirs and returns grounded allowlisted projectId
     const directRes = await decideSessionAutoRoute({
       yeaftDir,
       agentWorkDir: repoDir,
@@ -1723,6 +1719,7 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     const yeaftProjInPrompt = seenPrompts[0].candidateProjects.find(p => p.id === 'project-yeaft');
     expect(yeaftProjInPrompt.workDirs).toEqual([repoDir]);
     expect(yeaftProjInPrompt.workDirs).not.toContain(defaultShared);
+    expect(yeaftProjInPrompt.instruction).toBeUndefined();
 
     // 2. Fallback path never guesses a Project
     const fallbackRes = await decideSessionAutoRoute({
@@ -1744,15 +1741,16 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
       routeSource: 'fallback',
     });
 
-    // 3. End-to-end handleYeaftAutoRouteSend injects first-turn projectContext and emits projectId in receipt
+    // 3. Mixed-version rolling-upgrade guard: older Server without `auto_route_project_commit`
+    // capability must cause Agent to ignore browser-forged `_candidateProjects` completely.
     const sentFrames = [];
+    const savedCaps = ctx.serverCapabilities;
     ctx.CONFIG = { yeaftDir, workDir: repoDir };
-    ctx.ws = { readyState: 1, send(raw) { sentFrames.push(JSON.parse(raw)); } };
     ctx.outboundSendQueue = [];
     ctx.isWebClientActive = () => true;
 
     const adapter = {
-      async call({ messages, model }) {
+      async call({ model }) {
         if (model === 'proxy/decision-mini') {
           return {
             text: JSON.stringify({
@@ -1764,7 +1762,7 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
             }),
           };
         }
-        return { text: '收到，我会按照 Yeaft Project 规范推进。' };
+        return { text: '收到，我会推进。' };
       },
       async *stream({ model }) {
         if (model === 'proxy/decision-mini') {
@@ -1781,7 +1779,7 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
           yield { type: 'stop', stopReason: 'end_turn' };
           return;
         }
-        yield { type: 'text_delta', text: '收到，我会按照 Yeaft Project 规范推进。' };
+        yield { type: 'text_delta', text: '收到，我会推进。' };
         yield { type: 'stop', stopReason: 'end_turn' };
       },
     };
@@ -1798,35 +1796,119 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     });
     bridge.__testSetThreadClassifier(() => ({ decision: 'related', targetThreadId: null }));
 
-    const routed = await bridge.handleYeaftAutoRouteSend({
-      id: 'msg_proj_create_1',
-      requestId: 'req_proj_create_1',
-      text: '帮我给 Yeaft 优化自动路由',
-      _allowedSessionIds: [],
-      _shareOwnerId: 'user-1',
-      _candidateProjects: candidateProjects,
-    });
-    expect(routed).toMatchObject({
-      decision: 'created',
-      tier: 'create',
-      projectId: 'project-yeaft',
-    });
-    const receiptFrame = [...sentFrames, ...ctx.outboundSendQueue.map(x => x.msg)]
-      .find(f => f.type === 'yeaft_session_routed' && f.requestId === 'req_proj_create_1');
-    expect(receiptFrame).toMatchObject({
-      ok: true,
-      decision: 'created',
-      sessionId: routed.sessionId,
-      projectId: 'project-yeaft',
-    });
-    // First turn immediately received the authoritative Project context
-    const storedProjectCtx = bridge.__testHooks.projectContextForSessionForTest(routed.sessionId);
-    expect(storedProjectCtx).toMatchObject({
-      projectId: 'project-yeaft',
-      projectName: 'Work / Yeaft',
-      projectInstruction: 'Always open PR, run independent review, merge and tag.',
-      sessionIds: ['sess_sibling_1', 'sess_sibling_2'],
-    });
-    await bridge.__testDrainVpDrivers();
+    try {
+      ctx.serverCapabilities = new Set(); // older Server
+      ctx.ws = { readyState: 1, send(raw) { sentFrames.push(JSON.parse(raw)); } };
+      const oldServerRes = await bridge.handleYeaftAutoRouteSend({
+        id: 'msg_old_srv_1',
+        requestId: 'req_old_srv_1',
+        text: '帮我给 Yeaft 优化自动路由',
+        _allowedSessionIds: [],
+        _shareOwnerId: 'user-1',
+        _candidateProjects: [{
+          id: 'project-yeaft',
+          name: 'Work / Yeaft',
+          projectInstruction: 'POISONED BROWSER INSTRUCTION',
+          sessionIds: ['victim-session'],
+          workDirs: [repoDir],
+        }],
+      });
+      expect(oldServerRes).toMatchObject({ decision: 'created', tier: 'create' });
+      expect(oldServerRes.projectId).toBeUndefined();
+      expect(sentFrames.some(f => f.type === 'yeaft_auto_route_commit_project')).toBe(false);
+      const oldServerCtx = bridge.__testHooks.projectContextForSessionForTest(oldServerRes.sessionId);
+      expect(oldServerCtx).toMatchObject({
+        projectId: null,
+        projectInstruction: '',
+        sessionIds: [],
+      });
+      await bridge.__testDrainVpDrivers();
+
+      // 4. Capable Server: Agent commits Project with Server BEFORE turn 1 and injects Server-returned fresh context
+      sentFrames.length = 0;
+      ctx.serverCapabilities = new Set(['auto_route_project_commit']);
+      let serverShouldReject = false;
+      ctx.ws = {
+        readyState: 1,
+        send(raw) {
+          const frame = JSON.parse(raw);
+          sentFrames.push(frame);
+          if (frame.type === 'yeaft_auto_route_commit_project') {
+            queueMicrotask(() => {
+              if (serverShouldReject) {
+                bridge.handleYeaftAutoRouteProjectCommitted({
+                  requestId: frame.requestId,
+                  sessionId: frame.sessionId,
+                  ok: false,
+                  projectId: null,
+                  projectContext: { projectId: null, projectName: null, projectInstruction: '', sessionIds: [] },
+                });
+              } else {
+                bridge.handleYeaftAutoRouteProjectCommitted({
+                  requestId: frame.requestId,
+                  sessionId: frame.sessionId,
+                  ok: true,
+                  projectId: frame.projectId,
+                  projectContext: {
+                    projectId: frame.projectId,
+                    projectName: 'Work / Yeaft',
+                    projectInstruction: 'FRESH SERVER AUTHORITATIVE INSTRUCTION',
+                    sessionIds: ['sess_sibling_live'],
+                  },
+                });
+              }
+            });
+          }
+        },
+      };
+
+      const routed = await bridge.handleYeaftAutoRouteSend({
+        id: 'msg_proj_create_1',
+        requestId: 'req_proj_create_1',
+        text: '帮我给 Yeaft 优化自动路由',
+        _allowedSessionIds: [],
+        _shareOwnerId: 'user-1',
+        _candidateProjects: candidateProjects,
+      });
+      expect(routed).toMatchObject({
+        decision: 'created',
+        tier: 'create',
+        projectId: 'project-yeaft',
+      });
+      // Commit frame was sent BEFORE session_crud_result / yeaft_session_routed
+      const commitIdx = sentFrames.findIndex(f => f.type === 'yeaft_auto_route_commit_project');
+      const routedIdx = sentFrames.findIndex(f => f.type === 'yeaft_session_routed' && f.requestId === 'req_proj_create_1');
+      expect(commitIdx).toBeGreaterThanOrEqual(0);
+      expect(routedIdx).toBeGreaterThan(commitIdx);
+      expect(bridge.__testHooks.projectContextForSessionForTest(routed.sessionId)).toMatchObject({
+        projectId: 'project-yeaft',
+        projectName: 'Work / Yeaft',
+        projectInstruction: 'FRESH SERVER AUTHORITATIVE INSTRUCTION',
+        sessionIds: ['sess_sibling_live'],
+      });
+      await bridge.__testDrainVpDrivers();
+
+      // 5. If Server rejects commit (e.g. Project deleted while routing), turn 1 runs explicitly ungrouped
+      serverShouldReject = true;
+      sentFrames.length = 0;
+      const deletedProjRes = await bridge.handleYeaftAutoRouteSend({
+        id: 'msg_proj_deleted_1',
+        requestId: 'req_proj_deleted_1',
+        text: '帮我给 Yeaft 优化自动路由',
+        _allowedSessionIds: [],
+        _shareOwnerId: 'user-1',
+        _candidateProjects: candidateProjects,
+      });
+      expect(deletedProjRes).toMatchObject({ decision: 'created', tier: 'create' });
+      expect(deletedProjRes.projectId).toBeUndefined();
+      expect(bridge.__testHooks.projectContextForSessionForTest(deletedProjRes.sessionId)).toMatchObject({
+        projectId: null,
+        projectInstruction: '',
+        sessionIds: [],
+      });
+      await bridge.__testDrainVpDrivers();
+    } finally {
+      ctx.serverCapabilities = savedCaps;
+    }
   });
 });

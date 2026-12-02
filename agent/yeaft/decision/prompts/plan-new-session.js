@@ -1,11 +1,14 @@
 import { SESSION_SCENE_IDS } from '../../sessions/scene-ids.js';
 import {
+  boundCandidateProjects,
   boundedText,
   composeDecisionSystemPrompt,
   fallbackShortTitle,
+  isProjectAssignmentGrounded,
 } from './shared.js';
 
 export const PLAN_NEW_SESSION_SCENARIO_ID = 'plan-new-session';
+const MAX_PROMPT_PROJECTS = 25;
 
 const SCENE_DESCRIPTIONS = Object.freeze({
   general: 'Everyday questions, research, planning, life/admin tasks, or cross-domain requests',
@@ -35,7 +38,7 @@ Selection rules:
    - If multiple folders could apply and the user message gives no signal which project they mean, return "" rather than guessing the wrong repository.
 3. projectId (existing Project folder):
    - Must be EITHER null OR an EXACT id copied verbatim from candidateProjects[].id. Never invent an id.
-   - Prefer null over guessing: assign a Project ONLY when the request clearly and specifically belongs to that Project (strong match on its name/hierarchy, instruction scope, or member workDirs).
+   - Prefer null over guessing: assign a Project ONLY when the request clearly and specifically belongs to that Project (strong match on its name/hierarchy or member workDirs, with no conflicting workDir).
    - Assigning the wrong Project injects unrelated instructions and memories, so return null for standalone/general requests, ambiguous matches, or when candidateProjects is absent/empty.
 4. title:
    - Concise Session title in the user's language: 4-18 Chinese characters or 2-7 English words summarizing the topic.`);
@@ -47,27 +50,6 @@ function resolveAllowedScenes(allowedScenes) {
   return list.length > 0 ? [...new Set(list)] : ['general'];
 }
 
-function formatCandidateProjectsForPrompt(candidateProjects, maxItems = 25) {
-  return (candidateProjects || []).slice(0, maxItems).map(project => {
-    const id = boundedText(project?.id || project?.projectId || '', 120);
-    const name = boundedText(project?.name || project?.projectName || '', 120);
-    if (!id || !name) return null;
-    const instruction = boundedText(project?.instruction || project?.projectInstruction || '', 240);
-    const workDirs = Array.isArray(project?.workDirs)
-      ? project.workDirs
-        .map(dir => boundedText(typeof dir === 'string' ? dir : '', 260))
-        .filter(Boolean)
-        .slice(0, 3)
-      : [];
-    return {
-      id,
-      name,
-      ...(instruction ? { instruction } : {}),
-      ...(workDirs.length ? { workDirs } : {}),
-    };
-  }).filter(Boolean);
-}
-
 export function buildPlanNewSessionUserPrompt({
   newQuery = '',
   allowedScenes = SESSION_SCENE_IDS,
@@ -76,7 +58,7 @@ export function buildPlanNewSessionUserPrompt({
   historicalHints = [],
 } = {}) {
   const scenes = resolveAllowedScenes(allowedScenes);
-  const formattedProjects = formatCandidateProjectsForPrompt(candidateProjects, 25);
+  const formattedProjects = boundCandidateProjects(candidateProjects, MAX_PROMPT_PROJECTS);
   const payload = {
     allowedScenes: scenes.map(id => ({
       id,
@@ -136,6 +118,7 @@ export function validatePlanNewSessionOutput(parsed, {
   allowedScenes = SESSION_SCENE_IDS,
   candidateFolders = [],
   candidateProjects = [],
+  preferredWorkDir = null,
 } = {}) {
   if (!parsed) return null;
   const scenes = resolveAllowedScenes(allowedScenes);
@@ -151,12 +134,18 @@ export function validatePlanNewSessionOutput(parsed, {
   const rawWorkDir = typeof parsed.workDir === 'string' ? parsed.workDir.trim() : '';
   // Strict allowlist: never accept a path outside candidateFolders.
   const workDir = rawWorkDir && allowedPaths.has(rawWorkDir) ? rawWorkDir : '';
+  const effectiveWorkDir = (typeof preferredWorkDir === 'string' && preferredWorkDir.trim())
+    ? preferredWorkDir.trim()
+    : workDir;
 
-  const allowedProjectIds = new Set((candidateProjects || [])
-    .map(p => (typeof p === 'string' ? p : (p?.id || p?.projectId || '')).trim())
-    .filter(Boolean));
+  const boundedProjects = boundCandidateProjects(candidateProjects, MAX_PROMPT_PROJECTS);
+  const projectsById = new Map(boundedProjects.map(project => [project.id, project]));
   const rawProjectId = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
-  const projectId = rawProjectId && allowedProjectIds.has(rawProjectId) ? rawProjectId : null;
+  const matchedProject = rawProjectId ? projectsById.get(rawProjectId) : null;
+  const projectId = (matchedProject
+    && isProjectAssignmentGrounded({ project: matchedProject, newQuery, workDir: effectiveWorkDir }))
+    ? matchedProject.id
+    : null;
 
   const title = typeof parsed.title === 'string' && parsed.title.trim()
     ? boundedText(parsed.title, 80)
