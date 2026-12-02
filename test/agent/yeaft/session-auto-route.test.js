@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -29,6 +30,11 @@ import {
   tryFastPathRoute,
   tryLocalFallbackRoute,
 } from '../../../agent/yeaft/session-discovery/route-scorer.js';
+import { describeRouteCandidate } from '../../../agent/yeaft/decision/prompts/auto-route-session.js';
+import { handleGitStatus } from '../../../agent/workbench/git-ops.js';
+import { generateSystemdUnit } from '../../../agent/service/linux.js';
+import { generateLaunchdPlist } from '../../../agent/service/macos.js';
+import { parseServiceArgs } from '../../../agent/service/config.js';
 
 let tempRoot = null;
 let holdRunningTurn;
@@ -1380,28 +1386,42 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     expect(resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath: '/' })).toBe(defaultShared);
     expect(resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath: customSharedDir })).toBe(customSharedDir);
 
-    // Rejects non-directory file or symlink targets safely without crashing
+    // Unusable configuredPath (file / symlink) falls back to built-in <yeaftDir>/workspace instead of empty workDir
     const fileBlocker = join(tempRoot, 'not-a-dir');
     writeFileSync(fileBlocker, 'plain file');
-    expect(ensureDefaultSharedWorkspace(yeaftDir, { configuredPath: fileBlocker })).toBe('');
-    const linkBlocker = join(tempRoot, 'symlink-workspace');
-    symlinkSync(repoDir, linkBlocker);
-    expect(ensureDefaultSharedWorkspace(yeaftDir, { configuredPath: linkBlocker })).toBe('');
-
-    // Auto-creates <yeaftDir>/workspace when missing
-    expect(existsSync(defaultShared)).toBe(false);
-    expect(ensureDefaultSharedWorkspace(yeaftDir)).toBe(defaultShared);
+    expect(ensureDefaultSharedWorkspace(yeaftDir, { configuredPath: fileBlocker })).toBe(defaultShared);
     expect(statSync(defaultShared).isDirectory()).toBe(true);
 
-    // 2. Shared workspace used by historical Sessions must not crowd out project repos in candidateFolders
-    ensureWorkspaceFoldersSnapshot(yeaftDir, { force: true, roots: [join(tempRoot, 'projects')] });
+    const linkBlocker = join(tempRoot, 'symlink-workspace');
+    symlinkSync(repoDir, linkBlocker);
+    expect(ensureDefaultSharedWorkspace(yeaftDir, { configuredPath: linkBlocker })).toBe(defaultShared);
+
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const readOnlyDir = join(tempRoot, 'readonly-workspace');
+      mkdirSync(readOnlyDir, { recursive: true });
+      chmodSync(readOnlyDir, 0o555);
+      try {
+        expect(ensureDefaultSharedWorkspace(yeaftDir, { configuredPath: readOnlyDir })).toBe(defaultShared);
+      } finally {
+        chmodSync(readOnlyDir, 0o755);
+      }
+    }
+
+    // When the built-in <yeaftDir>/workspace itself is blocked by a non-directory file, returns '' and create fails closed
+    const blockedYeaftDir = join(tempRoot, 'blocked-yeaft');
+    mkdirSync(blockedYeaftDir, { recursive: true });
+    writeFileSync(join(blockedYeaftDir, 'workspace'), 'blocking file');
+    expect(ensureDefaultSharedWorkspace(blockedYeaftDir)).toBe('');
+
+    // 2. Shared workspace must not appear in candidateFolders (neither from snapshot scan nor from historical Sessions)
+    ensureWorkspaceFoldersSnapshot(yeaftDir, { force: true, roots: [join(tempRoot, 'projects'), yeaftDir] });
     const sharedHist = createSessionFromSpec(yeaftDir, {
       name: 'General notes',
       sceneId: 'general',
       workDir: defaultShared,
     });
     const candidates = selectCandidateWorkspaceFolders(yeaftDir, {
-      query: 'billing',
+      query: 'workspace billing',
       allowedSessionIds: [sharedHist.id],
       limit: 10,
     });
@@ -1544,5 +1564,96 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     const persisted = snapshotSessions(yeaftDir);
     expect(persisted.find(s => s.id === manualEmptyEvt?.session?.id)?.workDir).toBe(defaultShared);
     expect(persisted.find(s => s.id === manualExplicitEvt?.session?.id)?.workDir).toBe(repoDir);
+
+    // Fail-closed: if the default shared workspace cannot be prepared, manual create rejects instead of persisting workDir: ''
+    ctx.CONFIG = { yeaftDir: blockedYeaftDir, workDir: tempRoot };
+    bridge.handleYeaftCreateSession({
+      requestId: 'req_manual_blocked_ws',
+      payload: { name: 'Should Fail Closed', sceneId: 'general', workDir: '' },
+    });
+    await until(() => sent.some(m => m.type === 'yeaft_output' && m.event?.requestId === 'req_manual_blocked_ws'));
+    const blockedEvt = sent.find(m => m.type === 'yeaft_output' && m.event?.requestId === 'req_manual_blocked_ws')?.event;
+    expect(blockedEvt?.ok).toBe(false);
+    expect(blockedEvt?.error?.code).toBe('workspace_unavailable');
+    expect(snapshotSessions(blockedYeaftDir)).toHaveLength(0);
+
+    // 7. Shared workspace candidates must NOT receive the same-project 1.3x discount or a `project` label in LLM prompts
+    const sharedCandA = {
+      sessionId: 's_shared_a',
+      title: 'Notes A',
+      workDir: defaultShared,
+      isSharedWorkspace: true,
+      isRunning: false,
+      state: 'idle',
+      ageMin: 10,
+      normLex: 4.8,
+      distinctiveHits: 3,
+      queryCoverage: 0.5,
+      uniqueHits: 1,
+      matchedTerms: ['report', 'summary'],
+      recentMessages: [{ role: 'user', text: 'prepare quarterly summary' }],
+    };
+    const sharedCandB = {
+      sessionId: 's_shared_b',
+      title: 'Notes B',
+      workDir: defaultShared,
+      isSharedWorkspace: true,
+      isRunning: false,
+      state: 'idle',
+      ageMin: 15,
+      normLex: 3.1,
+      distinctiveHits: 2,
+      queryCoverage: 0.4,
+      uniqueHits: 1,
+      matchedTerms: ['report', 'summary'],
+      recentMessages: [{ role: 'user', text: 'another report summary' }],
+    };
+    // Ratio is 4.8 / 3.1 ≈ 1.55 (>= 1.3 but < 2.0): same-repo sessions match, shared-workspace sessions must NOT match
+    expect(tryLocalFallbackRoute({
+      query: 'report summary update',
+      scoredCandidates: [sharedCandA, sharedCandB],
+    })).toBeNull();
+    expect(tryLocalFallbackRoute({
+      query: 'report summary update',
+      scoredCandidates: [
+        { ...sharedCandA, workDir: repoDir, isSharedWorkspace: false },
+        { ...sharedCandB, workDir: repoDir, isSharedWorkspace: false },
+      ],
+    })?.sessionId).toBe('s_shared_a');
+    expect(describeRouteCandidate(sharedCandA).project).toBeUndefined();
+    expect(describeRouteCandidate({ ...sharedCandA, workDir: repoDir, isSharedWorkspace: false }).project).toBe('billing-service');
+
+    // 8. Workbench Git rejects ascending from a shared workspace nested inside an ancestor git repository
+    const parentGitRepo = join(tempRoot, 'parent-repo');
+    const nestedYeaftDir = join(parentGitRepo, '.yeaft');
+    const nestedSharedWs = ensureDefaultSharedWorkspace(nestedYeaftDir);
+    mkdirSync(parentGitRepo, { recursive: true });
+    execFileSync('git', ['init'], { cwd: parentGitRepo, stdio: 'ignore' });
+    ctx.CONFIG = { yeaftDir: nestedYeaftDir, workDir: tempRoot };
+    const gitSent = [];
+    ctx.sendToServer = (payload) => { gitSent.push(payload); };
+    await handleGitStatus({
+      type: 'git_status',
+      workDir: nestedSharedWs,
+      conversationId: 'conv_shared_git',
+    });
+    const gitStatusResult = gitSent.find(m => m.type === 'git_status_result');
+    expect(gitStatusResult?.error).toContain('shared workspace');
+
+    // 9. Managed service config & unit generators propagate YEAFT_DEFAULT_WORKSPACE
+    const prevEnv = process.env.YEAFT_DEFAULT_WORKSPACE;
+    process.env.YEAFT_DEFAULT_WORKSPACE = customSharedDir;
+    try {
+      const resolvedSvc = parseServiceArgs(['--instance', 'svc-test']);
+      expect(resolvedSvc.defaultWorkspaceDir).toBe(customSharedDir);
+      const systemdUnit = generateSystemdUnit({ ...resolvedSvc, serverUrl: 'https://example.com', agentSecret: 'sec' });
+      expect(systemdUnit).toContain(`YEAFT_DEFAULT_WORKSPACE=${customSharedDir}`);
+      const launchdPlist = generateLaunchdPlist({ ...resolvedSvc, serverUrl: 'https://example.com', agentSecret: 'sec' });
+      expect(launchdPlist).toContain('<key>YEAFT_DEFAULT_WORKSPACE</key>');
+      expect(launchdPlist).toContain(`<string>${customSharedDir}</string>`);
+    } finally {
+      if (prevEnv === undefined) delete process.env.YEAFT_DEFAULT_WORKSPACE;
+      else process.env.YEAFT_DEFAULT_WORKSPACE = prevEnv;
+    }
   });
 });

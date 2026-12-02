@@ -1,14 +1,32 @@
 import { readFile, realpath, writeFile } from 'fs/promises';
 import { join, relative, resolve } from 'path';
 import ctx from '../context.js';
+import { loadConfig } from '../yeaft/config.js';
+import { isDefaultSharedWorkspacePath, normalizeWorkspaceFolderPath } from '../yeaft/workspace-folders.js';
 import { execAsync, resolveAndValidatePath, getGitRoot, validateGitPath } from './utils.js';
 import { resolveWorkItemPath } from './work-item-path.js';
 import { sendWorkbenchResult } from './request-routing.js';
 
-// Git paths and bulk operations are repository-scoped. A WorkItem must own
-// that root, rather than silently widening a subdirectory workspace to it.
+function isSharedWorkspaceDir(workDir) {
+  const yeaftDir = ctx.CONFIG?.yeaftDir || '';
+  if (!yeaftDir || !workDir) return false;
+  const normWork = normalizeWorkspaceFolderPath(workDir);
+  const normAgentWork = normalizeWorkspaceFolderPath(ctx.CONFIG?.workDir || '');
+  if (normAgentWork && normWork === normAgentWork) return false;
+  let configuredPath = '';
+  try {
+    configuredPath = loadConfig({ dir: yeaftDir })?.defaultWorkspaceDir || '';
+  } catch { /* best-effort */ }
+  return isDefaultSharedWorkspacePath(normWork, yeaftDir, { configuredPath });
+}
+
+// Git paths and bulk operations are repository-scoped. A WorkItem or default
+// shared workspace must own that root, rather than silently widening a
+// subdirectory workspace to an ancestor repository.
 async function getWorkbenchGitRoot(msg, workDir) {
-  if (msg.workbenchRoute?.runtimeProvider !== 'work-center') return getGitRoot(workDir);
+  const isWorkCenter = msg.workbenchRoute?.runtimeProvider === 'work-center';
+  const isShared = !isWorkCenter && isSharedWorkspaceDir(workDir);
+  if (!isWorkCenter && !isShared) return getGitRoot(workDir);
   // Do not fall back to cwd on lookup failure: Git itself may ascend from it.
   const { stdout } = await execAsync('git rev-parse --show-toplevel', {
     cwd: workDir, timeout: 5000, windowsHide: true,
@@ -16,8 +34,10 @@ async function getWorkbenchGitRoot(msg, workDir) {
   const gitRoot = stdout.trim();
   const [workspace, repository] = await Promise.all([realpath(workDir), realpath(gitRoot)]);
   if (relative(workspace, repository) !== '') {
-    const error = new Error('Git requires the WorkItem workspace to be the repository root. Files and Terminal remain available.');
-    error.code = 'WORK_ITEM_GIT_ROOT_REQUIRED';
+    const error = isWorkCenter
+      ? new Error('Git requires the WorkItem workspace to be the repository root. Files and Terminal remain available.')
+      : new Error('Git requires the shared workspace to be its own repository root. Files and Terminal remain available.');
+    error.code = isWorkCenter ? 'WORK_ITEM_GIT_ROOT_REQUIRED' : 'SHARED_WORKSPACE_GIT_ROOT_REQUIRED';
     throw error;
   }
   return gitRoot;

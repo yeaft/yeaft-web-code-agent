@@ -273,7 +273,7 @@ export function scoreRouteCandidates({
     const recentTerms = new Map();
     const activeTurnTerms = new Map();
     const olderTerms = new Map();
-    const projectName = cand?.workDir ? basename(cand.workDir) : '';
+    const projectName = (cand?.workDir && !cand?.isSharedWorkspace) ? basename(cand.workDir) : '';
     const titleTerms = extractRoutingTerms(`${cand?.title || ''} ${projectName}`);
     const userExactSet = new Set();
     let activeTurnUserExact = '';
@@ -535,6 +535,7 @@ function buildLocalHit(candidate, { confidence, rule, detail = '', routeSource }
     title: candidate.title || candidate.sessionId,
     sceneId: candidate.sceneId || null,
     workDir: candidate.workDir || '',
+    ...(candidate.isSharedWorkspace ? { isSharedWorkspace: true } : {}),
     answeredQuestion: null,
     confidence,
     reason: detail ? `${prefix}:${rule}(${detail})` : `${prefix}:${rule}`,
@@ -643,7 +644,13 @@ export function tryLocalFallbackRoute({
   // fallback does not interrupt active work on stale history or loose overlap; prefer an
   // equally strong idle Session.
   const lexRatio = top2 ? (top1.normLex / Math.max(0.15, top2.normLex)) : 10;
-  const sameWorkDir = Boolean(top2 && top1.workDir && top1.workDir === top2.workDir);
+  const sameWorkDir = Boolean(
+    top2
+    && !top1.isSharedWorkspace
+    && !top2.isSharedWorkspace
+    && top1.workDir
+    && top1.workDir === top2.workDir,
+  );
   if (!top1Busy) {
     if (
       top1.ageMin <= 24 * 60
@@ -670,7 +677,13 @@ export function tryLocalFallbackRoute({
     }
     if (bestIdle) {
       const idleRatio = secondIdle ? (bestIdle.normLex / Math.max(0.15, secondIdle.normLex)) : 10;
-      const idleSameWorkDir = Boolean(secondIdle && bestIdle.workDir && bestIdle.workDir === secondIdle.workDir);
+      const idleSameWorkDir = Boolean(
+        secondIdle
+        && !bestIdle.isSharedWorkspace
+        && !secondIdle.isSharedWorkspace
+        && bestIdle.workDir
+        && bestIdle.workDir === secondIdle.workDir,
+      );
       if (
         bestIdle.ageMin <= 24 * 60
         && bestIdle.normLex >= 2.8

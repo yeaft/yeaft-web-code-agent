@@ -13,7 +13,7 @@
  * `recent: true`.
  */
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { writeAtomic } from './storage/atomic.js';
@@ -112,6 +112,18 @@ function isRootDirectoryPath(dirPath) {
 }
 
 /**
+ * Resolve the built-in `<yeaftDir>/workspace` path without mutating disk.
+ *
+ * @param {string} yeaftDir
+ * @returns {string}
+ */
+function resolveBuiltInSharedWorkspacePath(yeaftDir) {
+  const base = normalizePath(yeaftDir);
+  if (!base || isRootDirectoryPath(base)) return '';
+  return join(base, DEFAULT_SHARED_WORKSPACE_DIRNAME);
+}
+
+/**
  * Resolve the Agent instance's default shared workspace directory path without
  * mutating the filesystem. Uses `configuredPath` when provided and valid,
  * otherwise `<yeaftDir>/workspace`.
@@ -125,23 +137,29 @@ export function resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath = '
   if (configured && !isRootDirectoryPath(configured)) {
     return configured;
   }
-  const base = normalizePath(yeaftDir);
-  if (!base || isRootDirectoryPath(base)) return '';
-  return join(base, DEFAULT_SHARED_WORKSPACE_DIRNAME);
+  return resolveBuiltInSharedWorkspacePath(yeaftDir);
 }
 
 /**
- * Ensure the Agent instance's default shared workspace directory exists on disk.
- * Never follows a symlink or overwrites a non-directory path; returns `''` on
- * failure so callers degrade gracefully instead of crashing Session creation.
+ * Check whether `dirPath` points to the Agent instance's default shared
+ * workspace (either the configured override or the built-in `<yeaftDir>/workspace`).
  *
+ * @param {string} dirPath
  * @param {string} yeaftDir
  * @param {{ configuredPath?: string }} [options]
- * @returns {string}
+ * @returns {boolean}
  */
-export function ensureDefaultSharedWorkspace(yeaftDir, { configuredPath = '' } = {}) {
-  const target = resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath });
-  if (!target) return '';
+export function isDefaultSharedWorkspacePath(dirPath, yeaftDir, { configuredPath = '' } = {}) {
+  const norm = normalizePath(dirPath);
+  if (!norm) return false;
+  const effective = resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath });
+  if (effective && norm === effective) return true;
+  const builtIn = resolveBuiltInSharedWorkspacePath(yeaftDir);
+  return Boolean(builtIn && norm === builtIn);
+}
+
+function tryEnsureWritableDirectory(target) {
+  if (!target || isRootDirectoryPath(target)) return '';
   try {
     let existing = null;
     try {
@@ -150,16 +168,46 @@ export function ensureDefaultSharedWorkspace(yeaftDir, { configuredPath = '' } =
       if (statErr?.code !== 'ENOENT') throw statErr;
     }
     if (existing) {
-      if (existing.isDirectory() && !existing.isSymbolicLink()) return target;
-      console.warn('[WorkspaceFolders] default shared workspace path is not a regular directory:', target);
-      return '';
+      if (!existing.isDirectory() || existing.isSymbolicLink()) {
+        console.warn('[WorkspaceFolders] default shared workspace path is not a regular directory:', target);
+        return '';
+      }
+    } else {
+      mkdirSync(target, { recursive: true });
     }
-    mkdirSync(target, { recursive: true });
-    return safeStatDirectory(target) ? target : '';
+    if (!safeStatDirectory(target)) return '';
+    accessSync(target, fsConstants.R_OK | fsConstants.W_OK);
+    return target;
   } catch (err) {
-    console.warn('[WorkspaceFolders] failed to ensure default shared workspace:', err?.message || err);
+    console.warn('[WorkspaceFolders] failed to ensure writable default shared workspace:', target, err?.message || err);
     return '';
   }
+}
+
+/**
+ * Ensure the Agent instance's default shared workspace directory exists and is
+ * writable on disk. If a configured override fails (e.g. points at a file,
+ * symlink, or read-only path), falls back explicitly to the built-in
+ * `<yeaftDir>/workspace`. Returns `''` only when no usable workspace can be
+ * prepared.
+ *
+ * @param {string} yeaftDir
+ * @param {{ configuredPath?: string }} [options]
+ * @returns {string}
+ */
+export function ensureDefaultSharedWorkspace(yeaftDir, { configuredPath = '' } = {}) {
+  const configured = normalizePath(configuredPath);
+  const builtIn = resolveBuiltInSharedWorkspacePath(yeaftDir);
+  if (configured && !isRootDirectoryPath(configured)) {
+    const ensuredConfigured = tryEnsureWritableDirectory(configured);
+    if (ensuredConfigured) return ensuredConfigured;
+    if (builtIn && builtIn !== configured) {
+      console.warn('[WorkspaceFolders] configured defaultWorkspaceDir unusable; falling back to built-in workspace:', builtIn);
+      return tryEnsureWritableDirectory(builtIn);
+    }
+    return '';
+  }
+  return tryEnsureWritableDirectory(builtIn);
 }
 
 function cleanLabel(text) {
@@ -457,6 +505,7 @@ export function selectCandidateWorkspaceFolders(yeaftDir, {
   for (const folder of snapshot.folders || []) {
     const norm = normalizePath(folder?.path);
     if (!norm || !safeStatDirectory(norm)) continue;
+    if (sharedWorkspace && norm === sharedWorkspace && norm !== normAgentWork) continue;
     byPath.set(norm, {
       path: norm,
       name: folder.name || basename(norm) || norm,

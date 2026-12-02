@@ -36,6 +36,7 @@ export function generateSystemdUnit(config) {
   if (config.agentSecret) envLines.push(`Environment=${quoteUnit(`AGENT_SECRET=${config.agentSecret}`)}`);
   if (config.workDir) envLines.push(`Environment=${quoteUnit(`WORK_DIR=${config.workDir}`)}`);
   if (config.yeaftDir) envLines.push(`Environment=${quoteUnit(`YEAFT_DIR=${config.yeaftDir}`)}`);
+  if (config.defaultWorkspaceDir) envLines.push(`Environment=${quoteUnit(`YEAFT_DEFAULT_WORKSPACE=${config.defaultWorkspaceDir}`)}`);
 
   // Include node's bin dir in PATH for claude CLI access
   const nodeBinDir = dirname(nodePath);

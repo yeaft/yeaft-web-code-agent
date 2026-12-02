@@ -40,6 +40,7 @@ import { loadSessionMeta } from '../sessions/session-store.js';
 import { sessionsRoot, snapshotSessions } from '../sessions/session-crud.js';
 import {
   ensureDefaultSharedWorkspace,
+  isDefaultSharedWorkspacePath,
   normalizeWorkspaceFolderPath,
   resolveDefaultSharedWorkspacePath,
   selectCandidateWorkspaceFolders,
@@ -450,9 +451,23 @@ export async function decideSessionAutoRoute({
     activeWindowDays,
   });
 
+  const configuredSharedWorkspace = typeof config?.defaultWorkspaceDir === 'string'
+    ? config.defaultWorkspaceDir
+    : '';
+  const normAgentWorkDir = normalizeWorkspaceFolderPath(agentWorkDir);
+  const tagSharedWorkspace = candidate => {
+    const normWd = normalizeWorkspaceFolderPath(candidate?.workDir);
+    const isShared = Boolean(
+      normWd
+      && normWd !== normAgentWorkDir
+      && isDefaultSharedWorkspacePath(normWd, yeaftDir, { configuredPath: configuredSharedWorkspace }),
+    );
+    return isShared ? { ...candidate, isSharedWorkspace: true } : candidate;
+  };
+
   const allCandidates = [
-    ...enrichedRunning,
-    ...idleCandidates.map(c => ({ ...c, isRunning: false, state: 'idle' })),
+    ...enrichedRunning.map(tagSharedWorkspace),
+    ...idleCandidates.map(c => tagSharedWorkspace({ ...c, isRunning: false, state: 'idle' })),
   ];
 
   // ── Fast path when there are candidate Sessions (running or recent idle) ──
@@ -482,9 +497,6 @@ export async function decideSessionAutoRoute({
       maxTotal: AUTO_ROUTE_LLM_CANDIDATES,
     });
 
-    const configuredSharedWorkspace = typeof config?.defaultWorkspaceDir === 'string'
-      ? config.defaultWorkspaceDir
-      : '';
     const candidateFolders = selectCandidateWorkspaceFolders(yeaftDir, {
       query: cleanQuery,
       agentWorkDir,
@@ -574,9 +586,6 @@ export async function decideSessionAutoRoute({
     now,
   });
 
-  const configuredSharedWorkspace = typeof config?.defaultWorkspaceDir === 'string'
-    ? config.defaultWorkspaceDir
-    : '';
   const candidateFolders = selectCandidateWorkspaceFolders(yeaftDir, {
     query: cleanQuery,
     agentWorkDir,

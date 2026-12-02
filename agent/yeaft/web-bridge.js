@@ -4506,9 +4506,14 @@ export function handleYeaftCreateSession(msg) {
         || loadConfig({ dir: yeaftDir })?.defaultWorkspaceDir
         || '';
       const sharedWorkDir = ensureDefaultSharedWorkspace(yeaftDir, { configuredPath });
-      if (sharedWorkDir) {
-        createPayload = { ...payload, workDir: sharedWorkDir };
+      if (!sharedWorkDir) {
+        throw new SessionCrudError(
+          'workspace_unavailable',
+          null,
+          'Default shared workspace is unavailable or not writable',
+        );
       }
+      createPayload = { ...payload, workDir: sharedWorkDir };
     }
     const group = createSessionFromSpec(yeaftDir, createPayload, configuredVpPaths());
     recordAgentSessionCreated();
@@ -8272,6 +8277,9 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
           || ensureDefaultSharedWorkspace(yeaftDir, {
             configuredPath: effectiveConfig?.defaultWorkspaceDir || '',
           });
+        if (!resolvedWorkDir) {
+          throw new Error('Default shared workspace is unavailable or not writable');
+        }
         createdSession = createSessionFromSpec(yeaftDir, {
           name: decision.title || fallbackTitle(text),
           sceneId: isSessionSceneId(decision.sceneId) ? decision.sceneId : 'general',

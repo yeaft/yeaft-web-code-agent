@@ -40,6 +40,7 @@ export function generateEcosystem(config) {
   if (config.agentSecret) env.AGENT_SECRET = config.agentSecret;
   if (config.workDir) env.WORK_DIR = config.workDir;
   if (config.yeaftDir) env.YEAFT_DIR = config.yeaftDir;
+  if (config.defaultWorkspaceDir) env.YEAFT_DEFAULT_WORKSPACE = config.defaultWorkspaceDir;
 
   return `module.exports = {
   apps: [{
