@@ -6,7 +6,7 @@ import { EFFORT_LEVELS, resolveSubAgentEffort } from '../effort.js';
 import { imageMimeFromBase64 } from '../image-dimensions.js';
 import {
   LLMAdapter, LLMRateLimitError, LLMServerError, LLMToolInputError, LLMContextError,
-  LLMAbortError, LLMRequestTooLargeError, serializeModelRequestBody, classifyAuthError, classifyFetchError, retryAfterFromResponse,
+  LLMAbortError, LLMRequestTooLargeError, serializeModelRequestBody, classifyAuthError, classifyInvalidRequestError, classifyFetchError, retryAfterFromResponse,
   readStreamChunkWithIdleTimeout, resolveStreamIdleTimeoutMs, fetchWithHeadersTimeout, classifyUpstreamHeadersTimeout, SseLineBuffer,
   createBoundedTextAccumulator, redactRawRequest, safeHeaders, toWellFormedJson, contentFilterStopDetails,
 } from './adapter.js';
@@ -299,8 +299,12 @@ export class GeminiAdapter extends LLMAdapter {
     if (status === 401 || status === 403) return classifyAuthError(status, body, { provider: 'gemini' });
     if (status === 429 || status === 529) return new LLMRateLimitError(`Gemini rate limited (HTTP ${status})`, status, retryAfterFromResponse(response));
     if (/(?:input|prompt|context)[^\n]{0,80}(?:too (?:long|large)|exceed|token limit)/i.test(body)) return new LLMContextError('Gemini context limit exceeded');
+    const invalidRequest = classifyInvalidRequestError(status, body, { provider: 'Gemini' });
+    if (invalidRequest) return invalidRequest;
     if (status >= 500) return classifyUpstreamHeadersTimeout(status, body) || new LLMServerError(`Gemini server error (HTTP ${status})`, status);
-    return new Error(`Gemini API error (HTTP ${status})`);
+    const err = new Error(`Gemini API error (HTTP ${status})`);
+    if (Number.isInteger(status) && status > 0) err.statusCode = status;
+    return err;
   }
 
   async *#events(params, streaming) {

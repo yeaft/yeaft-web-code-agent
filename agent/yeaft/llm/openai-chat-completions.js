@@ -41,6 +41,7 @@ import {
   LLMToolInputError,
   LLMAbortError,
   classifyAuthError,
+  classifyInvalidRequestError,
   classifyPolicyError,
   classifyFetchError,
   classifyUpstreamHeadersTimeout,
@@ -612,10 +613,14 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       || /(?:input|prompt|context)[^\n]{0,80}(?:too (?:long|large)|exceed|token limit)/i.test(body)) {
       return new LLMContextError(`Context too long: ${body}`);
     }
+    const invalidRequest = classifyInvalidRequestError(status, body, { prefix: 'API error' });
+    if (invalidRequest) return invalidRequest;
     if (status >= 500) {
       return classifyUpstreamHeadersTimeout(status, body) || new LLMServerError(`Server error: ${body}`, status);
     }
-    return new Error(`API error ${status}: ${body}`);
+    const err = new Error(`API error ${status}: ${body}`);
+    if (Number.isInteger(status) && status > 0) err.statusCode = status;
+    return err;
   }
 
   #headersForRequest() {

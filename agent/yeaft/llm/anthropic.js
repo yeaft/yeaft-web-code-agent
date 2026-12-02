@@ -13,6 +13,7 @@ import {
   retryAfterFromResponse,
   LLMAuthError,
   classifyAuthError,
+  classifyInvalidRequestError,
   classifyPolicyError,
   LLMContextError,
   LLMServerError, classifyUpstreamHeadersTimeout, classifyUpstreamStreamError,
@@ -367,10 +368,14 @@ export class AnthropicAdapter extends LLMAdapter {
     if (body.includes('prompt is too long') || body.includes('max_tokens')) {
       return new LLMContextError(`Anthropic context error (${authHint}): ${body}`);
     }
+    const invalidRequest = classifyInvalidRequestError(status, body, { prefix: `Anthropic API error (${authHint})` });
+    if (invalidRequest) return invalidRequest;
     if (status >= 500) {
       return classifyUpstreamHeadersTimeout(status, body) || new LLMServerError(`Anthropic server error (${authHint}): ${body}`, status);
     }
-    return new Error(`Anthropic API error ${status} (${authHint}): ${body}`);
+    const err = new Error(`Anthropic API error ${status} (${authHint}): ${body}`);
+    if (Number.isInteger(status) && status > 0) err.statusCode = status;
+    return err;
   }
 
   /**

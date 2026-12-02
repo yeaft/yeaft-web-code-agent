@@ -238,6 +238,61 @@ export function serializeModelRequestBody(payload, limitBytes) {
   return { body, requestBytes };
 }
 
+/**
+ * Deterministic HTTP 400 request rejection (invalid argument, malformed schema,
+ * unknown parameter, etc.) not handled by a specialized recovery class such as
+ * LLMContextError, LLMAuthError, LLMImageLimitError or LLMPolicyError.
+ *
+ * Replaying the identical request cannot succeed, so the engine must not burn
+ * retry attempts on it.
+ */
+export class LLMInvalidRequestError extends Error {
+  constructor(message, statusCode = 400, details = {}) {
+    super(message);
+    this.name = 'LLMInvalidRequestError';
+    this.statusCode = statusCode;
+    this.reasonCode = details.reasonCode || 'invalid_request';
+    if (details.providerStatus) this.providerStatus = details.providerStatus;
+    if (details.providerCode) this.providerCode = details.providerCode;
+  }
+}
+
+const INVALID_REQUEST_TOKEN_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/;
+const MAX_INVALID_REQUEST_SUMMARY_CHARS = 240;
+
+/**
+ * Classify an HTTP 400 provider error that was not already matched by auth,
+ * context-overflow, policy or image-limit rules into an LLMInvalidRequestError
+ * carrying the HTTP status and a bounded single-line summary.
+ *
+ * @param {number} statusCode
+ * @param {string|object} [responseBody]
+ * @param {{ provider?: string, prefix?: string }} [details]
+ * @returns {LLMInvalidRequestError | null}
+ */
+export function classifyInvalidRequestError(statusCode, responseBody = '', details = {}) {
+  const status = Number(statusCode) || 0;
+  if (status !== 400) return null;
+  const parsed = parseProviderErrorBody(responseBody);
+  const error = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+  const rawStatus = [error?.status, parsed?.status]
+    .find(value => typeof value === 'string' && INVALID_REQUEST_TOKEN_RE.test(value.trim()))?.trim() || null;
+  const rawCode = [error?.code, error?.type, error?.reason, parsed?.code, parsed?.type]
+    .find(value => typeof value === 'string' && INVALID_REQUEST_TOKEN_RE.test(value.trim()))?.trim() || null;
+  const rawMessage = [error?.message, parsed?.message, typeof responseBody === 'string' && !parsed ? responseBody : '']
+    .find(value => typeof value === 'string' && value.trim()) || '';
+  const summary = rawMessage.replace(/\s+/g, ' ').trim().slice(0, MAX_INVALID_REQUEST_SUMMARY_CHARS);
+  const label = details.prefix || (details.provider ? `${details.provider} API error` : 'LLM API error');
+  const tag = rawStatus || rawCode;
+  const base = `${label} (HTTP ${status}${tag ? ` ${tag}` : ''})`;
+  const message = summary && summary !== tag ? `${base}: ${summary}` : base;
+  return new LLMInvalidRequestError(message, status, {
+    reasonCode: (rawStatus || rawCode || 'invalid_request').toLowerCase(),
+    providerStatus: rawStatus,
+    providerCode: rawCode,
+  });
+}
+
 /** Server error (500, 502, 503) — retryable. */
 export class LLMServerError extends Error {
   constructor(message, statusCode, retryAfterMs = null) {
@@ -773,6 +828,7 @@ export function classifyFetchError(err, opts = {}) {
     || err instanceof LLMAuthError
     || err instanceof LLMContextError
     || err instanceof LLMRequestTooLargeError
+    || err instanceof LLMInvalidRequestError
     || err instanceof LLMServerError
     || err instanceof LLMAbortError) {
     return err;

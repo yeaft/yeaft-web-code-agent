@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
-import { LLMServerError, parseRetryAfterMs } from '../../../agent/yeaft/llm/adapter.js';
+import { GeminiAdapter } from '../../../agent/yeaft/llm/gemini.js';
+import { LLMInvalidRequestError, LLMServerError, parseRetryAfterMs } from '../../../agent/yeaft/llm/adapter.js';
 import { Engine } from '../../../agent/yeaft/engine.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { ConversationStore } from '../../../agent/yeaft/conversation/persist.js';
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
+import { buildToolIntentText, resolveActiveToolNames } from '../../../agent/yeaft/tools/activation.js';
 
 const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
 const sse = events => new Response(events.map(event => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`).join(''), {
@@ -268,6 +270,12 @@ describe('Responses retries failed streams without replaying tools', () => {
         yield { type: 'stop', stopReason: 'unknown' };
       }, refusingWorkCenter, expect.objectContaining({ name: 'LLMFailedResponseError',
         workItemFailureKind: 'provider_dispatch_unknown', message: expect.stringContaining('without usable output (OTHER)') })],
+      // Deterministic HTTP 400 INVALID_ARGUMENT must fail fast without burning retries.
+      ['gemini HTTP 400 invalid argument', async function* () {
+        throw new LLMInvalidRequestError('Gemini API error (HTTP 400 INVALID_ARGUMENT): bad tool schema', 400, {
+          reasonCode: 'invalid_argument', providerStatus: 'INVALID_ARGUMENT',
+        });
+      }, {}, expect.objectContaining({ name: 'LLMInvalidRequestError', statusCode: 400, providerStatus: 'INVALID_ARGUMENT' })],
     ]) {
       let requests = 0;
       const { engine, execute } = createEngine({ adapter: { async *stream() {
@@ -284,5 +292,150 @@ describe('Responses retries failed streams without replaying tools', () => {
         expect.objectContaining({ stopReason: 'error' }),
       ]);
     }
+
+    // End-to-end Gemini 400 INVALID_ARGUMENT: no replay on primary, fallbackModel may still take over.
+    const gemini400Body = JSON.stringify({ error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Invalid tool declaration' } });
+    const fetch400 = vi.fn(async () => new Response(gemini400Body, { status: 400, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetch400);
+    const { engine: geminiEngine } = createEngine({
+      adapter: new GeminiAdapter({ apiKey: 'fixture', baseUrl: 'https://gemini.invalid/v1beta' }),
+    });
+    const geminiSeen = await collect(geminiEngine.query({ prompt: 'Shorten the PR description' }));
+    expect(fetch400).toHaveBeenCalledTimes(1);
+    expect(geminiSeen.filter(e => e.type === 'llm_retry')).toEqual([]);
+    expect(geminiSeen.filter(e => e.type === 'error')).toEqual([expect.objectContaining({
+      retryable: false,
+      error: expect.objectContaining({ name: 'LLMInvalidRequestError', statusCode: 400, providerStatus: 'INVALID_ARGUMENT' }),
+    })]);
+
+    // When a fallbackModel is configured, HTTP 400 skips primary retries and switches directly to fallback.
+    const routedModels = [];
+    const fallbackEngine = new Engine({
+      adapter: {
+        async *stream(req) {
+          routedModels.push(req.model);
+          if (req.model === 'primary-gemini') {
+            throw new LLMInvalidRequestError('Gemini API error (HTTP 400 INVALID_ARGUMENT)', 400, {
+              reasonCode: 'invalid_argument', providerStatus: 'INVALID_ARGUMENT',
+            });
+          }
+          yield { type: 'text_delta', text: 'Recovered on fallback.' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        },
+      },
+      trace: new NullTrace(),
+      config: {
+        model: 'primary-gemini',
+        fallbackModel: 'fallback-claude',
+        maxOutputTokens: 1024,
+        projectDocMaxBytes: 0,
+        llmRetry: retryPolicy,
+      },
+    });
+    const fallbackSeen = await collect(fallbackEngine.query({ prompt: 'Shorten the PR description' }));
+    expect(routedModels).toEqual(['primary-gemini', 'fallback-claude']);
+    expect(fallbackSeen.filter(e => e.type === 'llm_retry')).toEqual([]);
+    expect(fallbackSeen.filter(e => e.type === 'fallback')).toEqual([
+      expect.objectContaining({ from: 'primary-gemini', to: 'fallback-claude' }),
+    ]);
+    expect(fallbackSeen.filter(e => e.type === 'text_delta').map(e => e.text).join('')).toBe('Recovered on fallback.');
+  });
+
+  it('does not expand all MCP tools on broad MCP text or tool outputs, while keeping explicit MCP and DiscoverTools activation', async () => {
+    const mcpTools = [
+      'mcp__github__get',
+      'mcp__github__update_pull_request',
+      'mcp__ado__list_work_items',
+      ...Array.from({ length: 144 }, (_, i) => `mcp__suite__tool_${i}`),
+    ];
+    const toolNames = ['DiscoverTools', 'Bash', 'FileRead', 'GitRead', ...mcpTools];
+
+    // Production regression: prior tool output mentions MCP, user asks to shorten PR description.
+    const toolOutputMessages = [
+      { role: 'user', content: 'Review the PR' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'Bash', input: { command: 'gh pr view' } }] },
+      { role: 'tool', toolCallId: 'c1', content: 'This diff updates MCP server registration and adds get helpers.' },
+    ];
+    expect(buildToolIntentText('shorten PR description', toolOutputMessages)).not.toContain('MCP server registration');
+    const afterToolOutput = resolveActiveToolNames({
+      toolNames,
+      prompt: 'shorten PR description',
+      messages: toolOutputMessages,
+    });
+    expect([...afterToolOutput].filter(name => name.startsWith('mcp__'))).toEqual([]);
+    expect(afterToolOutput.has('DiscoverTools')).toBe(true);
+
+    // Broad "MCP" wording in a user prompt must not dump all 147 MCP schemas; DiscoverTools handles discovery.
+    const broadMcp = resolveActiveToolNames({
+      toolNames,
+      prompt: 'Explain how MCP works and check our mcp config',
+      messages: [],
+    });
+    expect([...broadMcp].filter(name => name.startsWith('mcp__'))).toEqual([]);
+    expect(broadMcp.has('DiscoverTools')).toBe(true);
+
+    // Short bare tool names like "get" alone must not trigger mcp__github__get, nor substring matches.
+    const shortWord = resolveActiveToolNames({
+      toolNames,
+      prompt: 'Please get the latest widget status',
+      messages: [],
+    });
+    expect([...shortWord].filter(name => name.startsWith('mcp__'))).toEqual([]);
+
+    // Explicit canonical MCP tool name activates only that tool.
+    const canonical = resolveActiveToolNames({
+      toolNames,
+      prompt: 'Call mcp__ado__list_work_items for sprint 42',
+      messages: [],
+    });
+    expect([...canonical].filter(name => name.startsWith('mcp__'))).toEqual(['mcp__ado__list_work_items']);
+
+    // Bounded server + tool mention activates only that matching MCP tool.
+    const serverAndTool = resolveActiveToolNames({
+      toolNames,
+      prompt: 'Use github update_pull_request to shorten the PR body',
+      messages: [],
+    });
+    expect([...serverAndTool].filter(name => name.startsWith('mcp__'))).toEqual(['mcp__github__update_pull_request']);
+
+    // Substring match inside a larger identifier must not activate.
+    const substringOnly = resolveActiveToolNames({
+      toolNames,
+      prompt: 'mygithub_update_pull_request_v2',
+      messages: [],
+    });
+    expect([...substringOnly].filter(name => name.startsWith('mcp__'))).toEqual([]);
+
+    // Engine end-to-end: 147 MCP tools registered, prior tool output mentions MCP, prompt asks to shorten PR description.
+    // Request sent to provider must NOT include any MCP tool schemas, while keeping DiscoverTools available.
+    const capturedRequests = [];
+    const engineRegistry = new ToolRegistry();
+    for (const name of ['DiscoverTools', 'Bash', 'FileRead', 'GitRead']) {
+      engineRegistry.register({ name, description: name, parameters: { type: 'object', properties: {} }, execute: async () => 'ok' });
+    }
+    for (const name of mcpTools) {
+      engineRegistry.register({ name, description: name, parameters: { type: 'object', properties: {} }, execute: async () => 'ok' });
+    }
+    const prEngine = new Engine({
+      adapter: {
+        async *stream(req) {
+          capturedRequests.push(req);
+          yield { type: 'text_delta', text: 'Shortened.' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        },
+      },
+      trace: new NullTrace(),
+      toolRegistry: engineRegistry,
+      config: { model: 'gemini-4-neon', maxOutputTokens: 1024, projectDocMaxBytes: 0 },
+    });
+    const prEvents = await collect(prEngine.query({
+      prompt: 'Shorten the PR description',
+      messages: toolOutputMessages,
+    }));
+    expect(prEvents.filter(e => e.type === 'text_delta').map(e => e.text).join('')).toBe('Shortened.');
+    expect(capturedRequests).toHaveLength(1);
+    const sentNames = capturedRequests[0].tools.map(t => t.name);
+    expect(sentNames.filter(name => name.startsWith('mcp__'))).toEqual([]);
+    expect(sentNames).toContain('DiscoverTools');
   });
 });
