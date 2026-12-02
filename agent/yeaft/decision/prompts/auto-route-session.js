@@ -125,7 +125,7 @@ export function describeRouteCandidate(item, now = Date.now()) {
     r: m.role === 'user' ? 'u' : 'a',
     t: compactMessageExcerpt(messageText(m), EARLIER_CHARS),
   }));
-  const project = item?.workDir ? basename(item.workDir) : '';
+  const project = (item?.workDir && !item?.isSharedWorkspace) ? basename(item.workDir) : '';
   const lastUser = lastUserIdx >= 0 ? msgs[lastUserIdx] : null;
   const lastReply = lastReplyIdx >= 0 ? msgs[lastReplyIdx] : null;
   return {

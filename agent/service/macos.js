@@ -29,6 +29,7 @@ export function generateLaunchdPlist(config) {
   if (config.agentSecret) envDict.push(`      <key>AGENT_SECRET</key>\n      <string>${xmlText(config.agentSecret)}</string>`);
   if (config.workDir) envDict.push(`      <key>WORK_DIR</key>\n      <string>${xmlText(config.workDir)}</string>`);
   if (config.yeaftDir) envDict.push(`      <key>YEAFT_DIR</key>\n      <string>${xmlText(config.yeaftDir)}</string>`);
+  if (config.defaultWorkspaceDir) envDict.push(`      <key>YEAFT_DEFAULT_WORKSPACE</key>\n      <string>${xmlText(config.defaultWorkspaceDir)}</string>`);
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

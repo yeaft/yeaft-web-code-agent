@@ -293,6 +293,7 @@ export function parseServiceArgs(args) {
     agentSecret: existing.agentSecret || '',
     workDir: existing.workDir || '',
     yeaftDir: existing.yeaftDir || '',
+    defaultWorkspaceDir: existing.defaultWorkspaceDir || '',
   };
 
   // Environment variables override saved config
@@ -300,6 +301,7 @@ export function parseServiceArgs(args) {
   if (process.env.AGENT_SECRET) config.agentSecret = process.env.AGENT_SECRET;
   if (process.env.WORK_DIR) config.workDir = process.env.WORK_DIR;
   if (process.env.YEAFT_DIR) config.yeaftDir = process.env.YEAFT_DIR;
+  if (process.env.YEAFT_DEFAULT_WORKSPACE) config.defaultWorkspaceDir = process.env.YEAFT_DEFAULT_WORKSPACE;
 
   // CLI args override everything
   for (let i = 0; i < args.length; i++) {
@@ -312,6 +314,7 @@ export function parseServiceArgs(args) {
       case '--secret': if (next) { config.agentSecret = next; i++; } break;
       case '--work-dir': if (next) { config.workDir = next; i++; } break;
       case '--yeaft-dir': if (next) { config.yeaftDir = next; i++; } break;
+      case '--default-workspace': if (next) { config.defaultWorkspaceDir = next; i++; } break;
     }
   }
 
