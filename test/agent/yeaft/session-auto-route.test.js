@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,7 +11,9 @@ import { seedDefaultVps } from '../../../agent/yeaft/vp/seed-defaults.js';
 import { createSessionFromSpec, snapshotSessions } from '../../../agent/yeaft/sessions/session-crud.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import {
+  ensureDefaultSharedWorkspace,
   ensureWorkspaceFoldersSnapshot,
+  resolveDefaultSharedWorkspacePath,
   scanWorkspaceFolders,
   selectCandidateWorkspaceFolders,
 } from '../../../agent/yeaft/workspace-folders.js';
@@ -772,13 +774,16 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
       config: { decisionModel: 'proxy/decision-mini' },
       now,
     });
+    const defaultSharedWorkspace = join(yeaftDir, 'workspace');
     expect(rejectedMatch).toMatchObject({
       action: 'create',
       sessionId: null,
       sceneId: 'writing',
-      workDir: '',
+      workDir: defaultSharedWorkspace,
       title: '规划新任务',
     });
+    expect(rejectedMatch.workDir).not.toBe(repoDir);
+    expect(existsSync(defaultSharedWorkspace) && statSync(defaultSharedWorkspace).isDirectory()).toBe(true);
 
     // 7d. Non-BMP CJK surrogate-pair bigram recall (e.g. 𠮷野家)
     appendTurn(sTcm.id, '研究𠮷野山古籍草药记录', '已整理𠮷野山药材笔记', now - 60_000);
@@ -1358,5 +1363,186 @@ describe('Workspace <=3 level folder snapshot & Sessionless auto-routing pipelin
     } finally {
       dbMulti.close();
     }
+  });
+
+  it('assigns and auto-creates the default shared workspace when no project folder matches on auto-route or manual create', async () => {
+    tempRoot = mkdtempSync(join(tmpdir(), 'yeaft-shared-ws-'));
+    const yeaftDir = join(tempRoot, 'yeaft');
+    const repoDir = join(tempRoot, 'projects', 'billing-service');
+    const customSharedDir = join(tempRoot, 'custom-shared-workspace');
+    mkdirSync(yeaftDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, 'package.json'), JSON.stringify({ name: 'billing-service' }));
+
+    // 1. Default path resolution & safety guards
+    const defaultShared = resolveDefaultSharedWorkspacePath(yeaftDir);
+    expect(defaultShared).toBe(join(yeaftDir, 'workspace'));
+    expect(resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath: '/' })).toBe(defaultShared);
+    expect(resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath: customSharedDir })).toBe(customSharedDir);
+
+    // Rejects non-directory file or symlink targets safely without crashing
+    const fileBlocker = join(tempRoot, 'not-a-dir');
+    writeFileSync(fileBlocker, 'plain file');
+    expect(ensureDefaultSharedWorkspace(yeaftDir, { configuredPath: fileBlocker })).toBe('');
+    const linkBlocker = join(tempRoot, 'symlink-workspace');
+    symlinkSync(repoDir, linkBlocker);
+    expect(ensureDefaultSharedWorkspace(yeaftDir, { configuredPath: linkBlocker })).toBe('');
+
+    // Auto-creates <yeaftDir>/workspace when missing
+    expect(existsSync(defaultShared)).toBe(false);
+    expect(ensureDefaultSharedWorkspace(yeaftDir)).toBe(defaultShared);
+    expect(statSync(defaultShared).isDirectory()).toBe(true);
+
+    // 2. Shared workspace used by historical Sessions must not crowd out project repos in candidateFolders
+    ensureWorkspaceFoldersSnapshot(yeaftDir, { force: true, roots: [join(tempRoot, 'projects')] });
+    const sharedHist = createSessionFromSpec(yeaftDir, {
+      name: 'General notes',
+      sceneId: 'general',
+      workDir: defaultShared,
+    });
+    const candidates = selectCandidateWorkspaceFolders(yeaftDir, {
+      query: 'billing',
+      allowedSessionIds: [sharedHist.id],
+      limit: 10,
+    });
+    expect(candidates.map(c => c.path)).toContain(repoDir);
+    expect(candidates.map(c => c.path)).not.toContain(defaultShared);
+
+    // 3. Direct create (`forceNew: true`) when LLM returns workDir: "" -> falls back to default shared workspace
+    const emptyWorkDirAdapter = {
+      async call() {
+        return {
+          text: JSON.stringify({
+            sceneId: 'writing',
+            workDir: '',
+            title: '产品周报草稿',
+            reason: 'standalone writing task',
+          }),
+        };
+      },
+    };
+    const directGeneral = await decideSessionAutoRoute({
+      yeaftDir,
+      text: '帮我写一份下周产品迭代周报',
+      allowedSessionIds: [sharedHist.id],
+      forceNew: true,
+      adapter: emptyWorkDirAdapter,
+      config: { decisionModel: 'proxy/decision-mini' },
+    });
+    expect(directGeneral).toMatchObject({
+      action: 'create',
+      sceneId: 'writing',
+      workDir: defaultShared,
+    });
+
+    // 4. Configured `defaultWorkspaceDir` override is respected and auto-created on demand
+    expect(existsSync(customSharedDir)).toBe(false);
+    const directCustom = await decideSessionAutoRoute({
+      yeaftDir,
+      text: '帮我规划一次周末短途旅行',
+      allowedSessionIds: [sharedHist.id],
+      forceNew: true,
+      adapter: { async call() { throw new Error('provider down'); } },
+      config: { decisionModel: 'proxy/decision-mini', defaultWorkspaceDir: customSharedDir },
+    });
+    expect(directCustom).toMatchObject({
+      action: 'create',
+      workDir: customSharedDir,
+      routeSource: 'fallback',
+    });
+    expect(statSync(customSharedDir).isDirectory()).toBe(true);
+
+    // 5. Stage 1 create with matched repo still preserves the matched repo, while unmatched returns shared workspace
+    const stage1CreateUnmatched = await decideSessionAutoRoute({
+      yeaftDir,
+      text: '帮我列一个读书清单',
+      allowedSessionIds: [sharedHist.id],
+      runningSessions: [],
+      adapter: {
+        async call() {
+          return {
+            text: JSON.stringify({
+              decision: 'create',
+              sessionId: null,
+              answeredRequestId: null,
+              confidence: 0.9,
+              sceneId: 'general',
+              workDir: '',
+              title: '读书清单',
+              reason: 'new general topic',
+            }),
+          };
+        },
+      },
+      config: { decisionModel: 'proxy/decision-mini' },
+      readRecentFallbackMessages: () => [{ role: 'user', text: '旧消息' }],
+    });
+    expect(stage1CreateUnmatched).toMatchObject({
+      action: 'create',
+      workDir: defaultShared,
+    });
+
+    const stage1CreateMatchedRepo = await decideSessionAutoRoute({
+      yeaftDir,
+      text: '在 billing-service 里加一个导出发票的脚本',
+      allowedSessionIds: [sharedHist.id],
+      runningSessions: [],
+      adapter: {
+        async call() {
+          return {
+            text: JSON.stringify({
+              decision: 'create',
+              sessionId: null,
+              answeredRequestId: null,
+              confidence: 0.91,
+              sceneId: 'software',
+              workDir: repoDir,
+              title: '发票导出脚本',
+              reason: 'explicit repo match',
+            }),
+          };
+        },
+      },
+      config: { decisionModel: 'proxy/decision-mini' },
+      readRecentFallbackMessages: () => [{ role: 'user', text: '旧消息' }],
+    });
+    expect(stage1CreateMatchedRepo).toMatchObject({
+      action: 'create',
+      workDir: repoDir,
+    });
+
+    // 6. Manual create via handleYeaftCreateSession assigns default shared workspace when workDir is omitted/blank
+    seedDefaultVps(join(yeaftDir, 'virtual-persons'));
+    const sent = [];
+    ctx.CONFIG = { yeaftDir, workDir: tempRoot };
+    ctx.serverEncryptionRequired = false;
+    ctx.outboundSendQueue = [];
+    ctx.outboundSendQueueBytes = 0;
+    ctx.outboundSendQueueActive = false;
+    ctx.messageBuffer = [];
+    ctx.messageBufferBytes = 0;
+    ctx.ws = { readyState: 1, send(raw) { sent.push(JSON.parse(raw)); } };
+
+    bridge.handleYeaftCreateSession({
+      requestId: 'req_manual_empty_wd',
+      payload: { name: 'Manual No Folder', sceneId: 'general', workDir: '' },
+    });
+    await until(() => sent.some(m => m.type === 'yeaft_output' && m.event?.requestId === 'req_manual_empty_wd'));
+    const manualEmptyEvt = sent.find(m => m.type === 'yeaft_output' && m.event?.requestId === 'req_manual_empty_wd')?.event;
+    expect(manualEmptyEvt?.ok).toBe(true);
+    expect(manualEmptyEvt?.session?.workDir).toBe(defaultShared);
+
+    bridge.handleYeaftCreateSession({
+      requestId: 'req_manual_explicit_wd',
+      payload: { name: 'Manual Explicit Folder', sceneId: 'software', workDir: repoDir },
+    });
+    await until(() => sent.some(m => m.type === 'yeaft_output' && m.event?.requestId === 'req_manual_explicit_wd'));
+    const manualExplicitEvt = sent.find(m => m.type === 'yeaft_output' && m.event?.requestId === 'req_manual_explicit_wd')?.event;
+    expect(manualExplicitEvt?.ok).toBe(true);
+    expect(manualExplicitEvt?.session?.workDir).toBe(repoDir);
+
+    const persisted = snapshotSessions(yeaftDir);
+    expect(persisted.find(s => s.id === manualEmptyEvt?.session?.id)?.workDir).toBe(defaultShared);
+    expect(persisted.find(s => s.id === manualExplicitEvt?.session?.id)?.workDir).toBe(repoDir);
   });
 });

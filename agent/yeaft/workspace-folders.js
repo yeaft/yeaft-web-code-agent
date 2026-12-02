@@ -22,6 +22,7 @@ import { snapshotSessions } from './sessions/session-crud.js';
 export const WORKSPACE_FOLDERS_FILE = 'workspace-folders.json';
 export const WORKSPACE_FOLDERS_VERSION = 1;
 export const DEFAULT_MAX_FOLDER_DEPTH = 3;
+export const DEFAULT_SHARED_WORKSPACE_DIRNAME = 'workspace';
 const MAX_SCANNED_DIRS = 600;
 const MAX_SNAPSHOT_FOLDERS = 120;
 const MAX_LABEL_CHARS = 120;
@@ -106,6 +107,61 @@ function normalizePath(dirPath) {
   }
 }
 
+function isRootDirectoryPath(dirPath) {
+  return !dirPath || dirPath === '/' || /^[A-Za-z]:\\?$/.test(dirPath);
+}
+
+/**
+ * Resolve the Agent instance's default shared workspace directory path without
+ * mutating the filesystem. Uses `configuredPath` when provided and valid,
+ * otherwise `<yeaftDir>/workspace`.
+ *
+ * @param {string} yeaftDir
+ * @param {{ configuredPath?: string }} [options]
+ * @returns {string}
+ */
+export function resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath = '' } = {}) {
+  const configured = normalizePath(configuredPath);
+  if (configured && !isRootDirectoryPath(configured)) {
+    return configured;
+  }
+  const base = normalizePath(yeaftDir);
+  if (!base || isRootDirectoryPath(base)) return '';
+  return join(base, DEFAULT_SHARED_WORKSPACE_DIRNAME);
+}
+
+/**
+ * Ensure the Agent instance's default shared workspace directory exists on disk.
+ * Never follows a symlink or overwrites a non-directory path; returns `''` on
+ * failure so callers degrade gracefully instead of crashing Session creation.
+ *
+ * @param {string} yeaftDir
+ * @param {{ configuredPath?: string }} [options]
+ * @returns {string}
+ */
+export function ensureDefaultSharedWorkspace(yeaftDir, { configuredPath = '' } = {}) {
+  const target = resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath });
+  if (!target) return '';
+  try {
+    let existing = null;
+    try {
+      existing = lstatSync(target);
+    } catch (statErr) {
+      if (statErr?.code !== 'ENOENT') throw statErr;
+    }
+    if (existing) {
+      if (existing.isDirectory() && !existing.isSymbolicLink()) return target;
+      console.warn('[WorkspaceFolders] default shared workspace path is not a regular directory:', target);
+      return '';
+    }
+    mkdirSync(target, { recursive: true });
+    return safeStatDirectory(target) ? target : '';
+  } catch (err) {
+    console.warn('[WorkspaceFolders] failed to ensure default shared workspace:', err?.message || err);
+    return '';
+  }
+}
+
 function cleanLabel(text) {
   if (typeof text !== 'string') return '';
   const line = text.replace(/\s+/g, ' ').trim();
@@ -184,7 +240,7 @@ export function defaultWorkspaceScanRoots({ agentWorkDir = '', homeDir = homedir
   const seen = new Set();
   const addRoot = (candidate) => {
     const norm = normalizePath(candidate);
-    if (!norm || norm === '/' || /^[A-Za-z]:\\?$/.test(norm)) return;
+    if (isRootDirectoryPath(norm)) return;
     if (seen.has(norm) || !safeStatDirectory(norm)) return;
     seen.add(norm);
     roots.push(norm);
@@ -389,11 +445,14 @@ export function selectCandidateWorkspaceFolders(yeaftDir, {
   query = '',
   agentWorkDir = '',
   preferredWorkDir = '',
+  defaultWorkspaceDir = '',
   allowedSessionIds = null,
   limit = 25,
 } = {}) {
   const snapshot = ensureWorkspaceFoldersSnapshot(yeaftDir, { agentWorkDir });
   const byPath = new Map();
+  const normAgentWork = normalizePath(agentWorkDir);
+  const sharedWorkspace = resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath: defaultWorkspaceDir });
 
   for (const folder of snapshot.folders || []) {
     const norm = normalizePath(folder?.path);
@@ -409,6 +468,8 @@ export function selectCandidateWorkspaceFolders(yeaftDir, {
   }
 
   // Merge historical Session workDirs authorized for this owner (when allowedSessionIds supplied).
+  // Skip the fallback shared workspace unless it is also the explicit agentWorkDir so
+  // general/unmatched Sessions do not crowd out real project repos from the top-N allowlist.
   try {
     const allowedSet = Array.isArray(allowedSessionIds) ? new Set(allowedSessionIds) : null;
     const sessions = snapshotSessions(yeaftDir)
@@ -416,6 +477,7 @@ export function selectCandidateWorkspaceFolders(yeaftDir, {
     sessions.forEach((meta, idx) => {
       const norm = normalizePath(meta?.workDir);
       if (!norm || !safeStatDirectory(norm)) return;
+      if (sharedWorkspace && norm === sharedWorkspace && norm !== normAgentWork) return;
       const existing = byPath.get(norm);
       const rankBoost = Math.max(1, sessions.length - idx);
       if (existing) {
@@ -435,7 +497,6 @@ export function selectCandidateWorkspaceFolders(yeaftDir, {
     });
   } catch { /* best-effort session scan */ }
 
-  const normAgentWork = normalizePath(agentWorkDir);
   if (normAgentWork && safeStatDirectory(normAgentWork) && !byPath.has(normAgentWork)) {
     const info = inspectDirectory(normAgentWork) || { markers: [], label: '' };
     byPath.set(normAgentWork, {

@@ -423,6 +423,10 @@ function loadLegacyConfig(dir, overrides) {
       ? parseModelRef(overrides.decisionModel).modelId
       : overrides.decisionModel) : null,
     decisionModelId: overrides.decisionModel ? parseModelRef(overrides.decisionModel).modelId : null,
+    defaultWorkspaceDir: typeof (overrides.defaultWorkspaceDir ?? process.env.YEAFT_DEFAULT_WORKSPACE) === 'string'
+      && String(overrides.defaultWorkspaceDir ?? process.env.YEAFT_DEFAULT_WORKSPACE).trim()
+      ? String(overrides.defaultWorkspaceDir ?? process.env.YEAFT_DEFAULT_WORKSPACE).trim()
+      : null,
   };
 
   // Auto-detect adapter
@@ -572,6 +576,10 @@ export function loadConfig(overrides = {}) {
     // backend selection and fallback opt-out rather than silently scraping.
     search: overrides.search ?? jsonConfig.search,
     searchApiUrl: overrides.searchApiUrl ?? jsonConfig.searchApiUrl,
+    defaultWorkspaceDir: typeof (overrides.defaultWorkspaceDir ?? jsonConfig.defaultWorkspaceDir ?? process.env.YEAFT_DEFAULT_WORKSPACE) === 'string'
+      && String(overrides.defaultWorkspaceDir ?? jsonConfig.defaultWorkspaceDir ?? process.env.YEAFT_DEFAULT_WORKSPACE).trim()
+      ? String(overrides.defaultWorkspaceDir ?? jsonConfig.defaultWorkspaceDir ?? process.env.YEAFT_DEFAULT_WORKSPACE).trim()
+      : null,
     dir,
 
     // Token limits. Resolution order:

@@ -154,6 +154,7 @@ import { classifyThread as defaultClassifyThread, fallbackTitle } from './vp/thr
 import { resolveDecisionModel } from './decision/index.js';
 import { scheduleSingleSessionIndexRefresh } from './session-discovery/indexer.js';
 import { decideSessionAutoRoute, withAutoRouteLock } from './session-discovery/auto-route.js';
+import { ensureDefaultSharedWorkspace } from './workspace-folders.js';
 import { SESSION_SCENE_IDS } from './sessions/scene-ids.js';
 import { listMcpServers, upsertMcpServer, removeMcpServer } from './config-api.js';
 import { buildMcpFlattenedTools } from './tools/mcp-tools.js';
@@ -4499,7 +4500,17 @@ export function handleYeaftCreateSession(msg) {
       }
       if (!readConfiguredVp(vpId)) throw new SessionCrudError('vp_not_found', null, `VP not found: ${vpId}`);
     }
-    const group = createSessionFromSpec(yeaftDir, payload, configuredVpPaths());
+    let createPayload = payload;
+    if (!normalizeSessionWorkDir(payload.workDir)) {
+      const configuredPath = session?.config?.defaultWorkspaceDir
+        || loadConfig({ dir: yeaftDir })?.defaultWorkspaceDir
+        || '';
+      const sharedWorkDir = ensureDefaultSharedWorkspace(yeaftDir, { configuredPath });
+      if (sharedWorkDir) {
+        createPayload = { ...payload, workDir: sharedWorkDir };
+      }
+    }
+    const group = createSessionFromSpec(yeaftDir, createPayload, configuredVpPaths());
     recordAgentSessionCreated();
     group.config = loadSessionConfig(yeaftDir, group.id);
     sendSessionCrudResult({ op: 'create', requestId, ok: true, session: group }, envelope);
@@ -8236,6 +8247,7 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
         : [];
       const runningSessions = collectLiveRunningSessionsForAutoRoute(yeaftDir, allowedSessionIds);
 
+      const effectiveConfig = session?.config || loadConfig({ dir: yeaftDir });
       const decision = await decideSessionAutoRoute({
         yeaftDir,
         agentWorkDir: ctx.CONFIG?.workDir || '',
@@ -8248,7 +8260,7 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
         allowedScenes: Array.isArray(msg.allowedScenes) ? msg.allowedScenes : SESSION_SCENE_IDS,
         activeWindowDays: Number.isSafeInteger(msg.activeWindowDays) ? msg.activeWindowDays : undefined,
         adapter: session?.adapter || null,
-        config: session?.config || loadConfig({ dir: yeaftDir }),
+        config: effectiveConfig,
         traceId: perfTraceId,
         readRecentFallbackMessages: readRecentFallbackMessagesForAutoRoute,
       });
@@ -8256,10 +8268,14 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
       let targetSessionId = decision.sessionId;
       let createdSession = null;
       if (decision.action === 'create' || !targetSessionId) {
+        const resolvedWorkDir = decision.workDir
+          || ensureDefaultSharedWorkspace(yeaftDir, {
+            configuredPath: effectiveConfig?.defaultWorkspaceDir || '',
+          });
         createdSession = createSessionFromSpec(yeaftDir, {
           name: decision.title || fallbackTitle(text),
           sceneId: isSessionSceneId(decision.sceneId) ? decision.sceneId : 'general',
-          workDir: decision.workDir || '',
+          workDir: resolvedWorkDir,
         }, configuredVpPaths());
         recordAgentSessionCreated();
         createdSession.config = loadSessionConfig(yeaftDir, createdSession.id);

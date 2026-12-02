@@ -38,7 +38,12 @@ import { SESSION_SCENE_IDS, isSessionSceneId } from '../sessions/scene-ids.js';
 import { loadSessionConfig } from '../sessions/session-config.js';
 import { loadSessionMeta } from '../sessions/session-store.js';
 import { sessionsRoot, snapshotSessions } from '../sessions/session-crud.js';
-import { normalizeWorkspaceFolderPath, selectCandidateWorkspaceFolders } from '../workspace-folders.js';
+import {
+  ensureDefaultSharedWorkspace,
+  normalizeWorkspaceFolderPath,
+  resolveDefaultSharedWorkspacePath,
+  selectCandidateWorkspaceFolders,
+} from '../workspace-folders.js';
 import {
   scoreRouteCandidates,
   selectCandidatesForLlm,
@@ -353,6 +358,40 @@ function resolveAnsweredQuestion(target, answeredRequestId) {
 }
 
 /**
+ * Resolve the workDir for a newly created Session.
+ *
+ * Precedence:
+ *   1. Caller-supplied `explicitWorkDir` when it is in `allowedFolderPaths`
+ *      or matches the instance's default shared workspace.
+ *   2. LLM-chosen `plannedWorkDir` when `explicitWorkDir === null` and it is
+ *      in `allowedFolderPaths`.
+ *   3. Default shared workspace (`<yeaftDir>/workspace` or configured override),
+ *      auto-created on demand so newly created Sessions always have a folder.
+ */
+function resolveCreateWorkDir({
+  yeaftDir,
+  explicitWorkDir,
+  plannedWorkDir,
+  allowedFolderPaths,
+  configuredPath = '',
+}) {
+  const sharedPath = resolveDefaultSharedWorkspacePath(yeaftDir, { configuredPath });
+  if (explicitWorkDir !== null) {
+    if (explicitWorkDir && allowedFolderPaths.has(explicitWorkDir)) {
+      return explicitWorkDir;
+    }
+    if (explicitWorkDir && sharedPath && explicitWorkDir === sharedPath) {
+      return ensureDefaultSharedWorkspace(yeaftDir, { configuredPath });
+    }
+    return ensureDefaultSharedWorkspace(yeaftDir, { configuredPath });
+  }
+  if (plannedWorkDir && allowedFolderPaths.has(plannedWorkDir)) {
+    return plannedWorkDir;
+  }
+  return ensureDefaultSharedWorkspace(yeaftDir, { configuredPath });
+}
+
+/**
  * Decide whether an incoming Sessionless message routes to:
  *   - Stage 0 zero-LLM AskUser option fast-path (`routeSource: 'fast_path'`, `tier: 'running'`)
  *   - Stage 1 single-shot LLM match (`routeSource: 'llm'`, `tier: 'running' | 'recent'`)
@@ -443,10 +482,14 @@ export async function decideSessionAutoRoute({
       maxTotal: AUTO_ROUTE_LLM_CANDIDATES,
     });
 
+    const configuredSharedWorkspace = typeof config?.defaultWorkspaceDir === 'string'
+      ? config.defaultWorkspaceDir
+      : '';
     const candidateFolders = selectCandidateWorkspaceFolders(yeaftDir, {
       query: cleanQuery,
       agentWorkDir,
       preferredWorkDir: explicitWorkDir || '',
+      defaultWorkspaceDir: configuredSharedWorkspace,
       allowedSessionIds: [...allowedSet],
       limit: 10,
     });
@@ -500,9 +543,13 @@ export async function decideSessionAutoRoute({
 
     const finalSceneId = explicitSceneId || routed.sceneId || 'general';
     const allowedFolderPaths = new Set(candidateFolders.map(f => f.path));
-    const finalWorkDir = explicitWorkDir !== null
-      ? (explicitWorkDir && allowedFolderPaths.has(explicitWorkDir) ? explicitWorkDir : '')
-      : (routed.workDir && allowedFolderPaths.has(routed.workDir) ? routed.workDir : '');
+    const finalWorkDir = resolveCreateWorkDir({
+      yeaftDir,
+      explicitWorkDir,
+      plannedWorkDir: routed.workDir,
+      allowedFolderPaths,
+      configuredPath: configuredSharedWorkspace,
+    });
     const finalTitle = routed.title || fallbackShortTitle(cleanQuery, '新对话');
 
     return {
@@ -527,10 +574,14 @@ export async function decideSessionAutoRoute({
     now,
   });
 
+  const configuredSharedWorkspace = typeof config?.defaultWorkspaceDir === 'string'
+    ? config.defaultWorkspaceDir
+    : '';
   const candidateFolders = selectCandidateWorkspaceFolders(yeaftDir, {
     query: cleanQuery,
     agentWorkDir,
     preferredWorkDir: explicitWorkDir || '',
+    defaultWorkspaceDir: configuredSharedWorkspace,
     allowedSessionIds: [...allowedSet],
     limit: 25,
   });
@@ -553,9 +604,13 @@ export async function decideSessionAutoRoute({
 
   const finalSceneId = explicitSceneId || planned.sceneId || 'general';
   const allowedFolderPaths = new Set(candidateFolders.map(f => f.path));
-  const finalWorkDir = explicitWorkDir !== null
-    ? (explicitWorkDir && allowedFolderPaths.has(explicitWorkDir) ? explicitWorkDir : '')
-    : (planned.workDir && allowedFolderPaths.has(planned.workDir) ? planned.workDir : '');
+  const finalWorkDir = resolveCreateWorkDir({
+    yeaftDir,
+    explicitWorkDir,
+    plannedWorkDir: planned.workDir,
+    allowedFolderPaths,
+    configuredPath: configuredSharedWorkspace,
+  });
   const finalTitle = planned.title || fallbackShortTitle(cleanQuery, '新对话');
 
   return {
