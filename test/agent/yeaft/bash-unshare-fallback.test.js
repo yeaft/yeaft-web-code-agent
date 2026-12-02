@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import bashTool, { canUseLinuxProcessNamespace } from '../../../agent/yeaft/tools/bash.js';
@@ -146,8 +146,14 @@ describe('Foreground Bash Linux unshare fallback', () => {
       { cwd: dir, signal: controller.signal },
     );
 
-    // Wait briefly until the command has launched, then abort.
-    setTimeout(() => controller.abort(new Error('user-stopped')), 200);
+    // Wait until the command has actually launched, then issue bare controller.abort()
+    // (which produces a DOMException with a read-only message getter in Node).
+    const deadline = Date.now() + 3000;
+    while (!existsSync(startedFile) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    expect(existsSync(startedFile)).toBe(true);
+    controller.abort();
 
     let abortErr = null;
     try {

@@ -147,8 +147,10 @@ async function runCommand(command, { cwd, timeout, signal, runtimePlatform, runP
   }
   let result;
   if (signal?.aborted) {
+    try { invocation.cleanup?.(); } catch {}
     const err = new Error(
       signal.reason instanceof Error ? signal.reason.message : 'The operation was aborted',
+      signal.reason !== undefined ? { cause: signal.reason } : undefined,
     );
     err.name = 'AbortError';
     throw err;
@@ -168,11 +170,17 @@ async function runCommand(command, { cwd, timeout, signal, runtimePlatform, runP
     });
   } catch (err) {
     if (!linuxProcessTreeContained && (err?.name === 'AbortError' || signal?.aborted)) {
-      err.terminationConfirmed = false;
-      err.terminationError = UNCONTAINED_LINUX_CLEANUP_WARNING;
-      if (typeof err.message === 'string' && !err.message.includes(UNCONTAINED_LINUX_CLEANUP_WARNING)) {
-        err.message = `${err.message} (${UNCONTAINED_LINUX_CLEANUP_WARNING})`;
-      }
+      const baseMsg = typeof err?.message === 'string' && err.message
+        ? err.message
+        : 'The operation was aborted';
+      const wrappedMsg = baseMsg.includes(UNCONTAINED_LINUX_CLEANUP_WARNING)
+        ? baseMsg
+        : `${baseMsg} (${UNCONTAINED_LINUX_CLEANUP_WARNING})`;
+      const abortErr = new Error(wrappedMsg, { cause: err });
+      abortErr.name = 'AbortError';
+      abortErr.terminationConfirmed = false;
+      abortErr.terminationError = UNCONTAINED_LINUX_CLEANUP_WARNING;
+      throw abortErr;
     }
     throw err;
   }
@@ -387,9 +395,19 @@ Guidelines:
       } catch { /* ordinary command output */ }
       return successfulOutput;
     } catch (err) {
-      err.message = `${err.message} (working directory: ${cwd})`;
-      if (err?.name === 'ProcessTerminationError') err.fatalToolTimeout = true;
-      throw err;
+      const msg = `${err?.message || String(err)} (working directory: ${cwd})`;
+      let outErr = err;
+      try {
+        err.message = msg;
+      } catch {
+        // DOMException (e.g. from bare AbortController.abort()) has a read-only message getter.
+        outErr = new Error(msg, { cause: err });
+        if (err?.name) outErr.name = err.name;
+        if (err?.terminationConfirmed !== undefined) outErr.terminationConfirmed = err.terminationConfirmed;
+        if (err?.terminationError !== undefined) outErr.terminationError = err.terminationError;
+      }
+      if (outErr?.name === 'ProcessTerminationError') outErr.fatalToolTimeout = true;
+      throw outErr;
     }
   },
 });
