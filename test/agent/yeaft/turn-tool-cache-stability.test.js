@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Engine } from '../../../agent/yeaft/engine.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
+import { ALWAYS_VISIBLE_TOOL_NAMES, resolveActiveToolNames } from '../../../agent/yeaft/tools/activation.js';
 
 async function collect(gen) {
   const events = [];
@@ -23,6 +24,20 @@ function makeRegistry(names) {
 }
 
 describe('Engine turn tool-list cache stability', () => {
+  it('exposes ApplyPatch by default without keyword triggers while keeping JsRepl conditional', () => {
+    expect(ALWAYS_VISIBLE_TOOL_NAMES).toContain('ApplyPatch');
+    expect(ALWAYS_VISIBLE_TOOL_NAMES).not.toContain('JsRepl');
+
+    const active = resolveActiveToolNames({
+      toolNames: ['Bash', 'FileRead', 'FileEdit', 'ApplyPatch', 'JsRepl', 'GitRead'],
+      prompt: 'The service is slow under load',
+      messages: [],
+    });
+    expect(active.has('ApplyPatch')).toBe(true);
+    expect(active.has('JsRepl')).toBe(false);
+    expect(active.has('GitRead')).toBe(false);
+  });
+
   it('keeps background task tools sticky for the rest of the turn after tasks finish, then resets on the next turn', async () => {
     let activeTasks = [];
     const requests = [];

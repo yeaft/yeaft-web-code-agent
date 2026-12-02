@@ -86,7 +86,6 @@ import {
   SUB_AGENT_MANAGEMENT_TOOL_NAMES,
   resolveActiveToolNames,
 } from './tools/activation.js';
-import { JS_REPL_READ_ONLY_TOOLS } from './tools/js-repl.js';
 import { discoverToolCapabilities } from './tools/discover-tools.js';
 import { agentBelongsToScope, getAgentRegistry } from './tools/agent.js';
 import { formatSubAgentModelCatalogNotice } from './sub-agent/selection.js';
@@ -5538,45 +5537,8 @@ export class Engine {
           name: toolCall.name,
           threadId: runtimeThreadId,
         };
-        const jsReplBridge = toolCall.name === 'JsRepl'
-          ? {
-              availableReadOnlyTools: JS_REPL_READ_ONLY_TOOLS.filter(
-                name => toolAllowedForRequest({ name }) && isConcurrencySafeTool(this, name, {}),
-              ),
-              invokeReadOnlyTool: async (name, rawInput = {}, opts = {}) => {
-                const nestedSignal = opts?.signal || signal;
-                if (signal?.aborted || nestedSignal?.aborted || this.#currentQueryTurnId !== queryTurnId) {
-                  throw new Error('JsRepl read-only tool invocation aborted.');
-                }
-                const safeInput = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
-                  ? rawInput
-                  : {};
-                if (!JS_REPL_READ_ONLY_TOOLS.includes(name)
-                  || !toolAllowedForRequest({ name })
-                  || !isConcurrencySafeTool(this, name, safeInput)) {
-                  throw new Error(`Tool "${name}" is not allowed inside JsRepl.`);
-                }
-                const readOnlySubCtx = {
-                  ...toolCtx,
-                  signal: nestedSignal,
-                  fileReadObservations,
-                  publishResponse: null,
-                  askUser: undefined,
-                  registerAsyncTask: undefined,
-                  requestToolBatchBarrier: undefined,
-                  currentToolCall: () => ({ ...stableToolCall, name }),
-                };
-                const rawOutput = this.#toolRegistry
-                  ? await this.#toolRegistry.execute(name, safeInput, readOnlySubCtx)
-                  : await this.#tools.get(name)?.execute(safeInput, readOnlySubCtx);
-                const normalized = normalizeToolOutput(rawOutput);
-                return typeof normalized === 'string' ? normalized : JSON.stringify(normalized);
-              },
-            }
-          : null;
         return {
           ...toolCtx,
-          ...(jsReplBridge || {}),
           fileReadObservations,
           publishResponse: canPublishResponse ? presentation => {
             if (signal?.aborted || this.#currentQueryTurnId !== queryTurnId) {
