@@ -92,8 +92,8 @@ describe('Engine turn tool-list cache stability', () => {
       'Bash',
       'FileRead',
       'GitRead',
-      'ApplyPatch',
-      'JsRepl',
+      'DiskUsage',
+      'HistorySearch',
       'SpawnAgent',
     ]);
 
@@ -105,7 +105,7 @@ describe('Engine turn tool-list cache stability', () => {
           if (callIdx === 1) {
             yield {
               type: 'text_delta',
-              text: 'Next I will check git diff, apply a patch, calculate metrics, and consider a sub-agent.',
+              text: 'Next I will check git diff, disk usage, prior conversation history, and consider a sub-agent.',
             };
             yield { type: 'tool_call', id: 'tc-1', name: 'FileRead', input: { step: 1 } };
             yield { type: 'stop', stopReason: 'tool_use' };
@@ -131,7 +131,7 @@ describe('Engine turn tool-list cache stability', () => {
     const requests = [];
     let callIdx = 0;
 
-    const registry = makeRegistry(['Bash', 'FileRead', 'ApplyPatch']);
+    const registry = makeRegistry(['Bash', 'FileRead', 'GitRead']);
 
     const engine = new Engine({
       adapter: {
@@ -153,11 +153,11 @@ describe('Engine turn tool-list cache stability', () => {
       config: { model: 'gpt-5', maxOutputTokens: 1024, projectDocMaxBytes: 0 },
     });
 
-    await collect(engine.query({ prompt: 'Apply a patch to resolve the issue', messages: [] }));
+    await collect(engine.query({ prompt: 'Inspect the git diff and resolve the issue', messages: [] }));
 
     expect(requests).toHaveLength(9);
     for (const toolNames of requests) {
-      expect(toolNames).toEqual(['Bash', 'FileRead', 'ApplyPatch']);
+      expect(toolNames).toEqual(['Bash', 'FileRead', 'GitRead']);
     }
   });
 });

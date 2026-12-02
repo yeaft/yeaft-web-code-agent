@@ -18,8 +18,8 @@ Creates parent directories automatically and overwrites the entire file on disk.
 
 Guidelines:
 - Use absolute paths when possible
-- Use FileWrite only for creating new files or rewriting a short file in full; for modifying existing files — especially large ones — use FileEdit incrementally by section instead of overwriting the whole file
-- Prefer modular files split by responsibility over an oversized monolith; when a new file must be large, write a focused skeleton with FileWrite first and fill in sections incrementally with FileEdit
+- Use FileWrite only for creating new files or rewriting a short file in full; for modifying existing files — especially large ones — use FileEdit or ApplyPatch incrementally instead of overwriting the whole file
+- Prefer modular files split by responsibility over an oversized monolith when creating new code; when modifying an existing codebase, prefer updating existing modules instead of creating unnecessary extra helper files
 - Because FileWrite replaces the whole file, content must be the complete file content (never a partial snippet)`,
     zh: `将内容写入文件，若文件不存在则创建。
 
@@ -27,8 +27,8 @@ Guidelines:
 
 使用指南：
 - 尽量使用绝对路径
-- 仅在创建新文件或整份重写简短文件时使用 FileWrite；修改已有文件（尤其是较大文件）时，请按区块分批使用 FileEdit，不要整文件覆盖
-- 优先按职责拆分为适中的模块文件，避免单次写入超长单体文件；确需新建较大文件时，先用 FileWrite 写清晰骨架，再用 FileEdit 分段补充
+- 仅在创建新文件或整份重写简短文件时使用 FileWrite；修改已有文件（尤其是较大文件）时，请按区块分批使用 FileEdit 或 ApplyPatch，不要整文件覆盖
+- 新建代码时优先按职责拆分为适中的模块文件，避免单次写入超长单体文件；修改已有代码库时优先更新现有模块，不要无故新建多余的辅助文件
 - 由于 FileWrite 会替换整个文件，content 必须为完整文件内容（不要只传片段）`
   },
   parameters: {
