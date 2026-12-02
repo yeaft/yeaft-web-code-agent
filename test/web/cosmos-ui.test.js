@@ -1555,26 +1555,35 @@ describe('Cosmos Component & WebGL Review Regressions', () => {
     await flushPromises();
     expect(store.workbenchExpanded).toBe(false);
 
-    // 3. Open ☰ switcher -> shows current planet's Project tree ONLY (never cross-planet)
+    // 3. Open ☰ switcher -> defaults to ALL planets/Agents with planetary micro-orbs & scope filter pills
     await wrapper.find('button[aria-label="cosmos.panel.history"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('.cosmos-history-folder-name').text()).toBe('Yeaft');
-    expect(wrapper.find('.cosmos-history-drawer').text()).not.toContain('Saturn-Collision-Only');
+    expect(wrapper.find('.cosmos-history-drawer').text()).toContain('Saturn-Collision-Only');
+    const scopePills = wrapper.findAll('.cosmos-history-scope-pill');
+    expect(scopePills).toHaveLength(3); // All + Earth-Mac + Saturn-Cloud
+    expect(scopePills[0].attributes('aria-pressed')).toBe('true');
+    const saturnRowInAll = wrapper.findAll('.cosmos-history-row').find((el) => el.text().includes('Saturn-Collision-Only'));
+    expect(saturnRowInAll).toBeDefined();
+    expect(saturnRowInAll.attributes('data-planet-orb')).toBe('saturn');
+    expect(saturnRowInAll.find('.cosmos-history-row-agent').text()).toBe('Saturn-Cloud');
 
-    // 4. Local mixed-provider collision keeps BOTH CLI and native Yeaft rows, never cross-planet,
-    //    and FTS joins ONLY onto the native Yeaft row and emits native Yeaft route on click.
+    // 4. Cross-planet search keeps BOTH CLI and native Yeaft rows, dispatches parallel FTS across
+    //    both Agents, and joins FTS snippets strictly by (agentId, native yeaft sessionId).
     const input = wrapper.find('.cosmos-history-search-input');
     await input.setValue('Collision');
     vi.advanceTimersByTime(250);
     await flushPromises();
 
     const discoveryReqs1 = sentFrames.filter((f) => f.type === 'session_discovery_request');
-    expect(discoveryReqs1).toHaveLength(1);
-    expect(discoveryReqs1[0].agentId).toBe('ag-earth');
-    expect(discoveryReqs1.some((f) => f.agentId === 'ag-saturn')).toBe(false);
+    expect(discoveryReqs1).toHaveLength(2);
+    const earthDiscReq = discoveryReqs1.find((f) => f.agentId === 'ag-earth');
+    const saturnDiscReq = discoveryReqs1.find((f) => f.agentId === 'ag-saturn');
+    expect(earthDiscReq).toBeDefined();
+    expect(saturnDiscReq).toBeDefined();
 
     acceptSessionDiscoveryResponse(store, {
-      requestId: discoveryReqs1[0].requestId,
+      requestId: earthDiscReq.requestId,
       agentId: 'ag-earth',
       op: 'search',
       ok: true,
@@ -1583,17 +1592,45 @@ describe('Cosmos Component & WebGL Review Regressions', () => {
         results: [{ sessionId: 'sess-shared', snippet: 'Native Yeaft transcript match' }],
       },
     });
+    acceptSessionDiscoveryResponse(store, {
+      requestId: saturnDiscReq.requestId,
+      agentId: 'ag-saturn',
+      op: 'search',
+      ok: true,
+      data: {
+        indexedAt: Date.now(),
+        results: [{ sessionId: 'sess-shared', snippet: 'Saturn native transcript match' }],
+      },
+    });
     await flushPromises();
 
     const collisionHits = wrapper.findAll('.cosmos-history-search-hit');
-    expect(collisionHits).toHaveLength(2);
+    expect(collisionHits).toHaveLength(3);
     const cliHit = collisionHits.find((el) => el.text().includes('Collision CLI Chat'));
     const yeaftHit = collisionHits.find((el) => el.text().includes('Collision Native Yeaft'));
+    const saturnHit = collisionHits.find((el) => el.text().includes('Saturn-Collision-Only'));
     expect(cliHit).toBeDefined();
     expect(yeaftHit).toBeDefined();
+    expect(saturnHit).toBeDefined();
     expect(cliHit.text()).not.toContain('Native Yeaft transcript match');
     expect(yeaftHit.text()).toContain('Native Yeaft transcript match');
+    expect(yeaftHit.text()).not.toContain('Saturn native transcript match');
+    expect(saturnHit.text()).toContain('Saturn native transcript match');
+    expect(saturnHit.attributes('data-planet-orb')).toBe('saturn');
+
+    // 4b. Selecting the Earth planetary filter pill scopes results & FTS strictly to ag-earth
+    sentFrames.length = 0;
+    const earthFilterPill = wrapper.find('.cosmos-history-scope-pill[data-planet-orb="earth"]');
+    await earthFilterPill.trigger('click');
+    vi.advanceTimersByTime(250);
+    await flushPromises();
+    expect(earthFilterPill.attributes('aria-pressed')).toBe('true');
+    const scopedCollisionHits = wrapper.findAll('.cosmos-history-search-hit');
+    expect(scopedCollisionHits).toHaveLength(2);
     expect(wrapper.find('.cosmos-history-drawer').text()).not.toContain('Saturn-Collision-Only');
+    const scopedReqs = sentFrames.filter((f) => f.type === 'session_discovery_request');
+    expect(scopedReqs).toHaveLength(1);
+    expect(scopedReqs[0].agentId).toBe('ag-earth');
 
     // 5. Turn deletion epoch change immediately clears stale FTS snippet, aborts obsolete in-flight
     //    discovery response, and dispatches a fresh request for the active query.
@@ -7156,6 +7193,199 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
       }
       dialogWrapper?.unmount();
       for (const el of hosts) el.remove();
+      globalThis.Vue = savedGlobalVue;
+      window.Vue = savedWindowVue;
+    }
+  });
+
+  it('merges cross-Agent sessions & Projects with planetary micro-orbs, scope chips, offline/unassigned styling, theme shift animation, and Escape focus restore', async () => {
+    vi.useFakeTimers();
+    const savedGlobalVue = globalThis.Vue;
+    const savedWindowVue = window.Vue;
+    let wrapper = null;
+    try {
+      vi.stubGlobal('Vue', Vue);
+      const store = Vue.reactive({
+        ws: { readyState: 1 },
+        connectionState: 'connected',
+        sessionDiscoverySupported: false,
+        currentView: 'yeaft',
+        currentAgent: 'ag-earth',
+        yeaftActiveSessionFilter: 'e-1',
+        activeSessionRoute: { runtimeProvider: 'yeaft', agentId: 'ag-earth', sessionId: 'e-1' },
+        yeaftHistorySearchState: { query: '', senderKey: 'user', loading: false, results: [], hasMore: false },
+        workbenchExpanded: false,
+        workbenchMaximized: false,
+        yeaftTurnDeleteHistoryBySession: {},
+        agents: [
+          { id: 'ag-earth', name: 'Earth-Mac', online: true, capabilities: [] },
+          { id: 'ag-saturn', name: 'Saturn-Cloud', online: true, capabilities: [] },
+          { id: 'ag-mars', name: 'Mars-Offline', online: false, capabilities: [] },
+          { id: 'ag-extra', name: 'Outer-Relay', online: true, capabilities: [] },
+        ],
+        sessionProjects: [
+          {
+            id: 'p-shared',
+            name: 'SharedCore',
+            parentId: null,
+            sortOrder: 0,
+            members: [
+              { agentId: 'ag-earth', sessionId: 'e-1' },
+              { agentId: 'ag-saturn', sessionId: 's-1' },
+            ],
+          },
+        ],
+        hasAgentCapability: () => false,
+        getYeaftHistoryOutlineState: () => ({ results: [], loading: false, hasMore: false, error: null }),
+      });
+
+      vi.stubGlobal('Pinia', {
+        defineStore: () => () => ({}),
+        useChatStore: () => store,
+        useSessionsStore: () => ({
+          activeSessionId: 'e-1',
+          sessionById: (sid, aid) => ({ id: sid, name: sid, agentId: aid, roster: [] }),
+        }),
+        useVpStore: () => ({}),
+      });
+
+      const earthAgent = {
+        id: 'ag-earth',
+        name: 'Earth-Mac',
+        online: true,
+        sessions: [
+          { id: 'e-1', agentId: 'ag-earth', runtimeProvider: 'yeaft', catalogKey: 'yeaft:ag-earth:e-1', title: 'Earth Core', status: 'done', updatedAt: 1000, updatedLabel: '10m', projectId: 'p-shared', projectName: 'SharedCore', projectPath: 'SharedCore' },
+        ],
+      };
+      const saturnAgent = {
+        id: 'ag-saturn',
+        name: 'Saturn-Cloud',
+        online: true,
+        sessions: [
+          { id: 's-1', agentId: 'ag-saturn', runtimeProvider: 'yeaft', catalogKey: 'yeaft:ag-saturn:s-1', title: 'Saturn Urgent', status: 'waiting', updatedAt: 2000, updatedLabel: '1m', projectId: 'p-shared', projectName: 'SharedCore', projectPath: 'SharedCore' },
+        ],
+      };
+      const marsAgent = {
+        id: 'ag-mars',
+        name: 'Mars-Offline',
+        online: false,
+        sessions: [
+          { id: 'm-1', agentId: 'ag-mars', runtimeProvider: 'yeaft', catalogKey: 'yeaft:ag-mars:m-1', title: 'Mars Archive', status: 'done', unread: true, updatedAt: 500, updatedLabel: '2d', projectId: null },
+        ],
+      };
+      const extraAgent = {
+        id: 'ag-extra',
+        name: 'Outer-Relay',
+        online: true,
+        sessions: [],
+      };
+
+      const { default: CosmosConversationDrawer } = await import('../../web/components/cosmos/CosmosConversationDrawer.js');
+      const cosmosI18n = await import('../../web/i18n/cosmos.js');
+
+      // 0. Ensure zhCN and en cosmos i18n keys remain 100% aligned
+      expect(Object.keys(cosmosI18n.zhCN).sort()).toEqual(Object.keys(cosmosI18n.en).sort());
+
+      wrapper = mount(CosmosConversationDrawer, {
+        attachTo: document.body,
+        props: {
+          agent: earthAgent,
+          planetId: 'earth',
+          allAgents: [earthAgent, saturnAgent, marsAgent, extraAgent],
+          agentToPlanet: { 'ag-earth': 'earth', 'ag-saturn': 'saturn', 'ag-mars': 'mars' },
+        },
+        global: {
+          config: { globalProperties: { $t: (k) => k } },
+          stubs: {
+            MessageList: true,
+            ChatInput: true,
+            SessionSceneSelect: true,
+            YeaftConversationOutline: true,
+            WorkbenchPanel: true,
+            NavigationIcon: true,
+          },
+        },
+      });
+
+      const historyBtn = wrapper.find('button[aria-label="cosmos.panel.history"]');
+      await historyBtn.trigger('click');
+      await flushPromises();
+
+      // 1. Multi-Agent Project folder shows stacked mini planet orbs (Saturn waiting ordered before Earth done)
+      const folder = wrapper.find('.cosmos-history-folder');
+      expect(folder.find('.cosmos-history-folder-name').text()).toBe('SharedCore');
+      expect(folder.find('.cosmos-history-folder-count').text()).toBe('2');
+      const folderOrbs = folder.findAll('.cosmos-folder-orb');
+      expect(folderOrbs).toHaveLength(2);
+      expect(folderOrbs.map((el) => el.attributes('data-planet-orb'))).toEqual(['saturn', 'earth']);
+
+      // 2. Rows carry planetary micro-orbs, integrated status badges, offline styling, and cross-Agent labels
+      const rows = wrapper.findAll('.cosmos-history-row');
+      expect(rows.map((r) => r.find('.cosmos-history-row-title').text())).toEqual([
+        'Saturn Urgent',
+        'Earth Core',
+        'Mars Archive',
+      ]);
+      expect(rows[0].attributes('data-planet-orb')).toBe('saturn');
+      expect(rows[0].find('.cosmos-mini-planet-badge.waiting').exists()).toBe(true);
+      expect(rows[0].find('.cosmos-history-row-agent').text()).toBe('Saturn-Cloud');
+
+      // Active current-Agent row hides redundant Agent name and carries aria-current="true"
+      expect(rows[1].attributes('data-planet-orb')).toBe('earth');
+      expect(rows[1].attributes('aria-current')).toBe('true');
+      expect(rows[1].find('.cosmos-history-row-agent').exists()).toBe(false);
+      expect(rows[1].find('.cosmos-mini-planet-badge').exists()).toBe(false);
+
+      // Offline Agent row renders desaturated mini planet with unread corner badge
+      expect(rows[2].attributes('data-planet-orb')).toBe('mars');
+      expect(rows[2].find('.cosmos-mini-planet.is-offline').exists()).toBe(true);
+      expect(rows[2].find('.cosmos-mini-planet-badge.unread').exists()).toBe(true);
+
+      // 3. Unassigned 9th+ Agent falls back cleanly to data-planet-orb="unassigned" and offers empty reset CTA
+      const extraPill = wrapper.find('.cosmos-history-scope-pill[data-planet-orb="unassigned"]');
+      expect(extraPill.exists()).toBe(true);
+      await extraPill.trigger('click');
+      await flushPromises();
+      expect(wrapper.findAll('.cosmos-history-row')).toHaveLength(0);
+      const resetBtn = wrapper.find('.cosmos-history-reset-btn');
+      expect(resetBtn.exists()).toBe(true);
+      await resetBtn.trigger('click');
+      await flushPromises();
+      expect(wrapper.findAll('.cosmos-history-row')).toHaveLength(3);
+
+      // 4. Escape clears search first, then closes history drawer and restores focus to ☰ button
+      const searchInput = wrapper.find('.cosmos-history-search-input');
+      await searchInput.setValue('Saturn');
+      await searchInput.trigger('keydown.esc');
+      await flushPromises();
+      expect(wrapper.find('.cosmos-history-drawer').exists()).toBe(true);
+      expect(searchInput.element.value).toBe('');
+      await searchInput.trigger('keydown.esc');
+      await flushPromises();
+      expect(wrapper.find('.cosmos-history-drawer').exists()).toBe(false);
+      expect(document.activeElement).toBe(historyBtn.element);
+
+      // 5. Clicking a cross-Agent session emits its target agentId and switching planetId triggers smooth shift class
+      await historyBtn.trigger('click');
+      await flushPromises();
+      await wrapper.findAll('.cosmos-history-row')[0].trigger('click');
+      await flushPromises();
+      expect(wrapper.emitted('select-session')?.at(-1)?.[0]).toMatchObject({
+        agentId: 'ag-saturn',
+        session: expect.objectContaining({ id: 's-1' }),
+      });
+
+      await wrapper.setProps({ agent: saturnAgent, planetId: 'saturn' });
+      vi.advanceTimersByTime(32);
+      await flushPromises();
+      expect(wrapper.find('.cosmos-drawer').attributes('data-planet-theme')).toBe('saturn');
+      expect(wrapper.find('.cosmos-drawer').classes()).toContain('is-planet-shifting');
+      vi.advanceTimersByTime(420);
+      await flushPromises();
+      expect(wrapper.find('.cosmos-drawer').classes()).not.toContain('is-planet-shifting');
+    } finally {
+      wrapper?.unmount();
+      vi.useRealTimers();
       globalThis.Vue = savedGlobalVue;
       window.Vue = savedWindowVue;
     }

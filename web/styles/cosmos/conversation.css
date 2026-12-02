@@ -97,7 +97,8 @@
   flex-direction: column;
   /* Feathered translucent glass smoothly dissolving into the living starfield
      while ensuring full glass backing right at the unified left text rail */
-  background: linear-gradient(
+  background-color: rgba(var(--p-tint-rgb), 0.12);
+  background-image: linear-gradient(
     90deg,
     rgba(var(--p-tint-rgb), 0.0) 0%,
     rgba(var(--p-tint-rgb), 0.24) 10px,
@@ -111,14 +112,15 @@
   color: var(--p-ink);
   overflow: hidden;
   animation: cosmos-drawer-in 260ms var(--c-ease);
-  transition: width 220ms var(--c-ease), background 320ms ease;
+  transition: width 220ms var(--c-ease), background-color 340ms var(--c-ease), color 240ms ease, border-color 260ms ease;
 }
 
 /* Unified continuous planetary glass canvas when Chat + Workbench are split side-by-side:
    keeps Earth/planet glow softly breathing across both panes without washing out chat
    or cutting a pitch-black opaque wall down the middle. */
 .cosmos-drawer.is-workbench-split {
-  background: linear-gradient(
+  background-color: rgba(var(--p-tint-rgb), 0.16);
+  background-image: linear-gradient(
     90deg,
     rgba(var(--p-tint-rgb), 0.0) 0%,
     rgba(var(--p-tint-rgb), 0.28) 10px,
@@ -141,6 +143,33 @@
   pointer-events: none;
   z-index: 0;
   opacity: 0.92;
+  transition: opacity 320ms var(--c-ease);
+}
+
+.cosmos-drawer.is-planet-shifting::before {
+  animation: cosmos-planet-atmosphere-shift 380ms var(--c-ease);
+}
+
+@keyframes cosmos-planet-atmosphere-shift {
+  0% {
+    opacity: 0.26;
+    transform: scale(1.035);
+  }
+  100% {
+    opacity: 0.92;
+    transform: scale(1);
+  }
+}
+
+@keyframes cosmos-emblem-shift {
+  0% {
+    opacity: 0.58;
+    transform: scale(0.76) rotate(-14deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
 }
 
 .cosmos-drawer > * {
@@ -321,6 +350,11 @@
   flex-shrink: 0;
   position: relative;
   box-shadow: inset -4px -3px 6px rgba(0, 0, 0, 0.50), 0 0 12px rgba(var(--p-accent-rgb), 0.36);
+  transition: box-shadow 280ms var(--c-ease), transform 280ms var(--c-ease);
+}
+
+.cosmos-drawer.is-planet-shifting .cosmos-planet-emblem {
+  animation: cosmos-emblem-shift 340ms var(--c-ease);
 }
 
 .cosmos-drawer-titles {
@@ -479,37 +513,84 @@
   box-shadow: 0 0 8px rgba(255, 126, 136, 0.85);
 }
 
-/* ── Embedded Sidebar History, Project Tree & Session Search (Opened via Top-Left ☰) ── */
+/* ── Embedded Sidebar History, Cross-Agent Planetary Switcher & Session Search (Opened via Top-Left ☰) ── */
 .cosmos-history-drawer {
+  position: relative;
   display: flex;
   flex-direction: column;
-  max-height: 62vh;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(var(--p-tint-rgb), 0.92);
-  backdrop-filter: blur(26px) saturate(140%);
-  -webkit-backdrop-filter: blur(26px) saturate(140%);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.52);
+  max-height: 66vh;
+  border-bottom: 1px solid rgba(var(--p-accent-rgb), 0.18);
+  background: linear-gradient(
+    180deg,
+    rgba(var(--p-tint-rgb), 0.93) 0%,
+    color-mix(in srgb, rgba(var(--p-tint-rgb), 0.96) 72%, rgba(2, 4, 8, 0.96)) 100%
+  );
+  backdrop-filter: blur(28px) saturate(144%);
+  -webkit-backdrop-filter: blur(28px) saturate(144%);
+  box-shadow:
+    0 20px 48px rgba(0, 0, 0, 0.58),
+    inset 0 1px 0 rgba(255, 255, 255, 0.055);
   flex-shrink: 0;
   z-index: 8;
+  animation: cosmos-history-in 170ms var(--c-ease);
+}
+
+@keyframes cosmos-history-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.cosmos-history-top {
+  position: relative;
+  flex-shrink: 0;
+  padding: 9px 10px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cosmos-history-top::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(var(--p-accent-rgb), 0.16) 24%,
+    rgba(var(--p-accent-rgb), 0.12) 76%,
+    transparent 100%
+  );
 }
 
 .cosmos-history-search {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin: 8px 10px 6px;
+  gap: 7px;
+  margin: 0;
   padding: 0 10px;
-  height: 32px;
+  height: 34px;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.055);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  transition: border-color 150ms ease, background 150ms ease;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  transition: border-color 150ms ease, background 150ms ease, box-shadow 150ms ease;
   flex-shrink: 0;
 }
 
 .cosmos-history-search:focus-within {
-  border-color: rgba(var(--p-accent-rgb), 0.36);
+  border-color: rgba(var(--p-accent-rgb), 0.42);
   background: rgba(var(--p-accent-rgb), 0.09);
+  box-shadow: 0 0 0 2px rgba(var(--p-accent-rgb), 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .cosmos-history-search-icon {
@@ -530,7 +611,7 @@
   border: 0;
   background: transparent;
   color: var(--p-ink);
-  font-size: 11.5px;
+  font-size: 12px;
   outline: none;
 }
 
@@ -544,11 +625,11 @@
 }
 
 .cosmos-history-search-clear {
-  width: 18px;
-  height: 18px;
+  width: 19px;
+  height: 19px;
   border-radius: 50%;
   border: 0;
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.09);
   color: var(--p-muted);
   font-size: 12px;
   line-height: 1;
@@ -556,16 +637,231 @@
   place-items: center;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background 140ms ease, color 140ms ease;
 }
 
 .cosmos-history-search-clear:hover {
-  background: rgba(var(--p-accent-rgb), 0.20);
+  background: rgba(var(--p-accent-rgb), 0.22);
   color: var(--p-ink);
+}
+
+.cosmos-history-search-clear:focus-visible {
+  outline: 1.5px solid rgba(var(--p-accent-rgb), 0.82);
+  outline-offset: 2px;
+}
+
+/* Planetary Agent Scope Filter Strip (shown when 2+ Agents exist) */
+.cosmos-history-scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding: 1px 2px 2px;
+}
+
+.cosmos-history-scope-bar.is-fade-right {
+  -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 26px), transparent 100%);
+  mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 26px), transparent 100%);
+}
+
+.cosmos-history-scope-bar.is-fade-left {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 22px, #000 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 22px, #000 100%);
+}
+
+.cosmos-history-scope-bar.is-fade-left.is-fade-right {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 22px, #000 calc(100% - 26px), transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 22px, #000 calc(100% - 26px), transparent 100%);
+}
+
+.cosmos-history-scope-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.cosmos-history-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 9px 0 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--p-muted);
+  font-size: 11px;
+  font-weight: 450;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    box-shadow 180ms ease,
+    opacity 150ms ease;
+}
+
+.cosmos-history-scope-pill:hover {
+  background: rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.12);
+  border-color: rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.34);
+  color: var(--p-ink);
+}
+
+.cosmos-history-scope-pill.is-active {
+  background: rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.19);
+  border-color: rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.56);
+  color: var(--p-ink);
+  font-weight: 550;
+  box-shadow:
+    0 0 14px rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.20),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.cosmos-history-scope-pill.is-offline:not(.is-active) {
+  opacity: 0.72;
+}
+
+.cosmos-history-scope-pill.is-offline:hover {
+  opacity: 0.96;
+}
+
+.cosmos-history-scope-pill:focus-visible {
+  outline: 1.5px solid rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.85);
+  outline-offset: 1px;
+}
+
+.cosmos-history-scope-all-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  fill: currentColor;
+  opacity: 0.86;
+}
+
+.cosmos-history-scope-name {
+  max-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cosmos-history-scope-count {
+  font-family: var(--font-mono, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  color: var(--p-faint);
+  padding: 1px 4.5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.cosmos-history-scope-pill.is-active .cosmos-history-scope-count {
+  color: var(--p-ink);
+  background: rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.24);
+}
+
+/* Micro Planetary Orb with Integrated Corner Status Pip (Single Clean Visual Anchor) */
+.cosmos-mini-planet {
+  --orb-size: 14px;
+  position: relative;
+  width: calc(var(--orb-size) + 4px);
+  height: calc(var(--orb-size) + 4px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.cosmos-mini-planet.is-scope {
+  --orb-size: 13px;
+}
+
+.cosmos-mini-planet.is-pill {
+  --orb-size: 10px;
+}
+
+.cosmos-mini-planet-sphere {
+  width: var(--orb-size);
+  height: var(--orb-size);
+  border-radius: 50%;
+  position: relative;
+  display: block;
+  box-shadow:
+    inset -3px -2.5px 4.5px rgba(0, 0, 0, 0.56),
+    inset 1.2px 1.2px 2.5px rgba(255, 255, 255, 0.22),
+    0 0 8px rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.34);
+  transition: transform 160ms var(--c-ease), box-shadow 160ms ease, filter 160ms ease;
+}
+
+.cosmos-mini-planet.is-offline .cosmos-mini-planet-sphere {
+  filter: saturate(0.26) brightness(0.72);
+  box-shadow: inset -2.5px -2px 4px rgba(0, 0, 0, 0.62);
+}
+
+.cosmos-mini-planet-badge {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(var(--p-tint-rgb), 0.96);
+  box-sizing: content-box;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.cosmos-mini-planet-badge.waiting {
+  background: var(--c-amber);
+  box-shadow: 0 0 7px rgba(255, 190, 92, 0.88);
+  animation: cosmos-pulse-amber 1.45s ease-in-out infinite;
+}
+
+.cosmos-mini-planet-badge.running {
+  background: var(--c-cyan);
+  box-shadow: 0 0 7px rgba(124, 196, 255, 0.88);
+  animation: cosmos-pulse-cyan 1.65s ease-in-out infinite;
+}
+
+.cosmos-mini-planet-badge.unread {
+  background: #8fd4ff;
+  box-shadow: 0 0 7px rgba(143, 212, 255, 0.88);
+}
+
+/* Multi-Planet Stacked Micro-Orbs inside Cross-Agent Project Folders */
+.cosmos-folder-orb-stack {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-right: 1px;
+}
+
+.cosmos-folder-orb {
+  --orb-size: 10px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  position: relative;
+  display: inline-block;
+  box-shadow:
+    0 0 0 1.5px rgba(var(--p-tint-rgb), 0.95),
+    inset -2px -1.5px 3px rgba(0, 0, 0, 0.56);
+}
+
+.cosmos-folder-orb + .cosmos-folder-orb {
+  margin-left: -3px;
+}
+
+.cosmos-folder-orb.is-offline {
+  filter: saturate(0.26) brightness(0.72);
 }
 
 .cosmos-history-scroll {
   overflow-y: auto;
-  padding: 2px 10px 10px;
+  padding: 4px 10px 10px;
   min-height: 0;
 }
 
@@ -575,15 +871,23 @@
   justify-content: space-between;
   gap: 6px;
   font-size: 10px;
+  font-weight: 500;
   color: var(--p-faint);
   letter-spacing: 0.04em;
-  padding: 6px 6px 3px;
+  padding: 5px 6px 4px;
+}
+
+.cosmos-history-group-count {
+  font-family: var(--font-mono, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  opacity: 0.78;
 }
 
 .cosmos-history-ungrouped-label,
 .cosmos-history-other-label {
-  margin-top: 6px;
-  padding-top: 7px;
+  margin-top: 7px;
+  padding-top: 8px;
   border-top: 1px solid rgba(var(--p-accent-rgb), 0.10);
 }
 
@@ -598,7 +902,8 @@
   align-items: center;
   gap: 6px;
   width: 100%;
-  padding: 5.5px 8px 5.5px calc(6px + var(--tree-depth, 0) * 14px);
+  min-height: 31px;
+  padding: 5px 8px 5px calc(6px + var(--tree-depth, 0) * 14px);
   border-radius: calc(var(--p-radius) * 0.55);
   background: transparent;
   border: 1px solid transparent;
@@ -611,6 +916,11 @@
 .cosmos-history-folder:hover {
   background: rgba(var(--p-accent-rgb), 0.10);
   color: var(--p-ink);
+}
+
+.cosmos-history-folder:focus-visible {
+  outline: 1.5px solid rgba(var(--p-accent-rgb), 0.80);
+  outline-offset: -1px;
 }
 
 .cosmos-history-chevron {
@@ -656,28 +966,35 @@
 
 .cosmos-history-folder-count {
   font-family: var(--font-mono, monospace);
+  font-variant-numeric: tabular-nums;
   font-size: 9.5px;
   color: var(--p-faint);
-  padding: 0 5px;
+  padding: 1px 5.5px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.055);
   flex-shrink: 0;
 }
 
 .cosmos-history-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  padding: 6px 8px;
-  border-radius: calc(var(--p-radius) * 0.55);
+  min-height: 34px;
+  padding: 6px 9px;
+  border-radius: calc(var(--p-radius) * 0.58);
   background: transparent;
   border: 1px solid transparent;
   color: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition: background 140ms ease, border-color 140ms ease, box-shadow 160ms ease;
+}
+
+.cosmos-history-row + .cosmos-history-row {
+  margin-top: 1px;
 }
 
 .cosmos-history-row.is-nested {
@@ -685,24 +1002,58 @@
 }
 
 .cosmos-history-row:hover {
-  background: rgba(var(--p-accent-rgb), 0.11);
+  background: rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.11);
+  border-color: rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.16);
+}
+
+.cosmos-history-row:hover .cosmos-mini-planet-sphere {
+  transform: scale(1.09);
+  box-shadow:
+    inset -3px -2.5px 4.5px rgba(0, 0, 0, 0.52),
+    inset 1.2px 1.2px 2.5px rgba(255, 255, 255, 0.28),
+    0 0 11px rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.56);
 }
 
 .cosmos-history-row.is-active {
-  background: rgba(var(--p-accent-rgb), 0.17);
-  border-color: rgba(var(--p-accent-rgb), 0.30);
+  background: linear-gradient(
+    90deg,
+    rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.21) 0%,
+    rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.11) 66%,
+    rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.05) 100%
+  );
+  border-color: rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.26);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.cosmos-history-row.is-active::before {
+  content: '';
+  position: absolute;
+  left: calc(4px + var(--tree-depth, 0) * 11px);
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--orb-accent, var(--p-accent));
+  box-shadow: 0 0 8px rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.72);
+  pointer-events: none;
+}
+
+.cosmos-history-row:focus-visible {
+  outline: 1.5px solid rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.84);
+  outline-offset: -1px;
 }
 
 .cosmos-history-row-left {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
   flex: 1;
 }
 
 .cosmos-history-row-title {
-  font-size: 11.5px;
+  font-size: 12px;
+  font-weight: 450;
   color: var(--p-ink);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -710,19 +1061,48 @@
   min-width: 0;
 }
 
+.cosmos-history-row.is-active .cosmos-history-row-title {
+  font-weight: 560;
+}
+
 .cosmos-history-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-family: var(--font-mono, monospace);
+  font-variant-numeric: tabular-nums;
   font-size: 9.5px;
   color: var(--p-faint);
   white-space: nowrap;
   flex-shrink: 0;
 }
 
+.cosmos-history-row-agent {
+  font-family: var(--font-sans, inherit);
+  font-size: 10.5px;
+  font-weight: 450;
+  color: color-mix(in srgb, var(--orb-accent, var(--p-accent)) 66%, white);
+  max-width: 82px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.92;
+}
+
+.cosmos-history-meta-sep {
+  opacity: 0.44;
+}
+
+.cosmos-history-row-time {
+  color: var(--p-muted);
+  opacity: 0.72;
+}
+
 .cosmos-history-search-hit {
   flex-direction: column;
   align-items: stretch;
   gap: 3px;
-  padding: 7px 8px;
+  padding: 7px 9px;
 }
 
 .cosmos-history-hit-top {
@@ -738,19 +1118,19 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
-  padding-left: 13px;
+  padding-left: 26px;
 }
 
 .cosmos-history-project-pill,
 .cosmos-history-agent-pill {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   max-width: 180px;
-  padding: 0.5px 5px;
-  border-radius: calc(var(--p-radius) * 0.4);
+  padding: 1px 6px;
+  border-radius: 999px;
   font-size: 9.5px;
-  line-height: 1.4;
+  line-height: 1.45;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -759,7 +1139,7 @@
 
 .cosmos-history-project-pill {
   background: rgba(var(--p-accent-rgb), 0.10);
-  border: 1px solid rgba(var(--p-accent-rgb), 0.20);
+  border: 1px solid rgba(var(--p-accent-rgb), 0.22);
   color: var(--p-accent);
 }
 
@@ -774,21 +1154,23 @@
   stroke-linejoin: round;
 }
 
-.cosmos-history-project-pill span {
+.cosmos-history-project-pill span,
+.cosmos-history-agent-pill span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .cosmos-history-agent-pill {
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--p-muted);
+  background: rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.10);
+  border: 1px solid rgba(var(--orb-accent-rgb, var(--p-accent-rgb)), 0.24);
+  color: color-mix(in srgb, var(--orb-accent, var(--p-accent)) 78%, white);
 }
 
 .cosmos-history-snippet {
-  padding-left: 13px;
+  padding-left: 26px;
   font-size: 10.5px;
-  line-height: 1.4;
+  line-height: 1.42;
   color: var(--p-muted);
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -801,6 +1183,37 @@
   font-size: 10.5px;
   color: var(--p-faint);
   text-align: center;
+}
+
+.cosmos-history-empty-box {
+  padding: 14px 8px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.cosmos-history-reset-btn {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--p-accent-rgb), 0.30);
+  background: rgba(var(--p-accent-rgb), 0.12);
+  color: var(--p-ink);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.cosmos-history-reset-btn:hover {
+  background: rgba(var(--p-accent-rgb), 0.22);
+  border-color: rgba(var(--p-accent-rgb), 0.48);
+}
+
+.cosmos-history-reset-btn:focus-visible {
+  outline: 1.5px solid rgba(var(--p-accent-rgb), 0.84);
+  outline-offset: 2px;
 }
 
 /* ── Main Stack: Pure Conversation + Docked/Overlay Session Status + Slide-Over Real Workbench ── */
@@ -1927,7 +2340,8 @@
   .cosmos-drawer {
     --c-drawer-gutter: 14px;
     border-left: 0;
-    background: linear-gradient(180deg, rgba(var(--p-tint-rgb), 0.62), rgba(3, 6, 14, 0.80));
+    background-color: rgba(var(--p-tint-rgb), 0.24);
+    background-image: linear-gradient(180deg, rgba(var(--p-tint-rgb), 0.62), rgba(3, 6, 14, 0.80));
   }
   .cosmos-drawer-resize-handle {
     display: none;
@@ -1939,8 +2353,34 @@
     flex-shrink: 0;
     max-width: 58%;
   }
+  .cosmos-history-drawer {
+    max-height: min(68dvh, calc(100dvh - 68px));
+  }
+  .cosmos-history-scope-pill {
+    height: 30px;
+  }
+  .cosmos-history-row {
+    min-height: 38px;
+  }
+  .cosmos-history-row-agent {
+    max-width: 68px;
+  }
   .cosmos-drawer-widen-btn,
   .cosmos-workbench-host .workbench-maximize-btn {
     display: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cosmos-drawer,
+  .cosmos-drawer::before,
+  .cosmos-drawer.is-planet-shifting::before,
+  .cosmos-drawer.is-planet-shifting .cosmos-planet-emblem,
+  .cosmos-history-drawer,
+  .cosmos-mini-planet-sphere,
+  .cosmos-mini-planet-badge.waiting,
+  .cosmos-mini-planet-badge.running {
+    animation: none !important;
+    transition: none !important;
   }
 }

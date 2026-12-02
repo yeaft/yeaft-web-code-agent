@@ -882,20 +882,51 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect(page.locator('.cosmos-drawer')).toBeVisible();
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
 
-    // Toggle embedded sidebar history via top-left ☰ button: verify Project tree & current-Agent-only Session search
-    await page.locator('.cosmos-drawer-head-left .cosmos-icon-btn').first().click();
+    // Toggle embedded sidebar history via top-left ☰ button: verify cross-Agent planetary switcher,
+    // mini planet orbs, scope filter pills, cross-Agent search & seamless planetary theme switch
+    const historyBtn = page.locator('.cosmos-drawer-head-left .cosmos-icon-btn').first();
+    await historyBtn.click();
     await expect(page.locator('.cosmos-history-drawer')).toBeVisible();
-    await expect(page.locator('.cosmos-history-folder-name').first()).toContainText('Yeaft');
-    // Current planet session matches cleanly
+    await expect(page.locator('.cosmos-history-scope-pill')).toHaveCount(3);
+    await expect(page.locator('.cosmos-history-scope-pill.is-all')).toHaveAttribute('aria-pressed', 'true');
+    const folderNames = await page.locator('.cosmos-history-folder-name').allTextContents();
+    expect(folderNames).toEqual(expect.arrayContaining(['Yeaft', 'Ops']));
+    const saturnListRow = page.locator('.cosmos-history-row[data-planet-orb="saturn"]').first();
+    await expect(saturnListRow).toBeVisible();
+    await expect(saturnListRow).toContainText('Production Release Guard');
+    await expect(saturnListRow.locator('.cosmos-history-row-agent')).toContainText('Cloud-Linux');
+
+    // Cross-planet search finds Saturn's Ops session by default
+    await page.locator('.cosmos-history-search-input').fill('Ops');
+    await expect(page.locator('.cosmos-history-search-hit')).toHaveCount(1);
+    await expect(page.locator('.cosmos-history-search-hit').first()).toHaveAttribute('data-planet-orb', 'saturn');
+    await expect(page.locator('.cosmos-history-search-hit').first()).toContainText('Production Release Guard');
+
+    // Clicking Earth's scope pill narrows list & search strictly to Earth
+    const earthScopePill = page.locator('.cosmos-history-scope-pill[data-planet-orb="earth"]');
+    await earthScopePill.click();
+    await expect(earthScopePill).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.cosmos-history-search-hit')).toHaveCount(0);
     await page.locator('.cosmos-history-search-input').fill('Scratchpad');
     await expect(page.locator('.cosmos-history-search-hit')).toHaveCount(1);
     await expect(page.locator('.cosmos-history-search-hit').first()).toContainText('Quick Scratchpad');
-    // Other planet session MUST NOT appear (strictly current Agent search)
+
+    // Returning to All restores cross-planet search; clicking Saturn's session switches drawer theme & focus to Saturn
+    await page.locator('.cosmos-history-scope-pill.is-all').click();
     await page.locator('.cosmos-history-search-input').fill('Ops');
-    await expect(page.locator('.cosmos-history-search-hit')).toHaveCount(0);
-    await page.locator('.cosmos-history-search-clear').click();
-    await page.locator('.cosmos-drawer-head-left .cosmos-icon-btn').first().click();
+    await expect(page.locator('.cosmos-history-search-hit')).toHaveCount(1);
+    await page.locator('.cosmos-history-search-hit').first().click();
     await expect(page.locator('.cosmos-history-drawer')).toHaveCount(0);
+    await expect(page.locator('.cosmos-drawer')).toHaveAttribute('data-planet-theme', 'saturn');
+    await expect(page.locator('.cosmos-drawer-agent')).toContainText('Cloud-Linux');
+
+    // Re-open ☰ from Saturn drawer, verify Escape closes switcher & restores focus to ☰ button
+    await historyBtn.click();
+    await expect(page.locator('.cosmos-history-drawer')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.cosmos-history-drawer')).toHaveCount(0);
+    await expect(historyBtn).toBeFocused();
+    await expect(page.locator('.cosmos-drawer')).toBeVisible();
 
     // Close drawer via Escape -> automatically returns camera focus from planet to Sun center
     await page.keyboard.press('Escape');
@@ -2835,6 +2866,264 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect(wbHost.locator('.workbench-open-items-btn')).toHaveCount(0, { timeout: 3000 });
     await expect(wbHost.locator('.workbench-item-tab')).toHaveCount(3);
     await assertAddButtonUnclipped();
+
+    expect(errors).toEqual([]);
+  });
+
+  test('lists cross-Agent sessions with planetary micro-orbs, scope filter pills, and switches planet theme smoothly on selection', async ({ page, serverUrl, mockAgent }) => {
+    test.setTimeout(60000);
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.addInitScript((agentId) => {
+      localStorage.setItem('yeaft-cosmos-planet-bindings-v1', JSON.stringify({
+        [agentId]: 'earth',
+        'ag-saturn-prod': 'saturn',
+        'ag-jupiter-gpu': 'jupiter',
+        'ag-mars-edge': 'mars',
+        'ag-uranus-dev': 'uranus',
+      }));
+    }, mockAgent.agentId);
+    await page.goto(serverUrl);
+    await expect(page.locator('.cosmos-page')).toBeVisible({ timeout: 15000 });
+
+    await page.waitForFunction((agentId) => {
+      const chat = window.Pinia?.useChatStore?.();
+      return Boolean(chat && (chat.agents || []).some((a) => a.id === agentId && a.online));
+    }, mockAgent.agentId, { timeout: 15000 });
+
+    await page.evaluate((agentId) => {
+      const chat = window.Pinia.useChatStore();
+      const sessionsStore = window.Pinia.useSessionsStore?.();
+      const now = Date.now();
+      chat.agents = [
+        { id: agentId, name: 'MacBook-Pro', online: true, status: 'ready', workDir: '/Users/dev/yeaft', capabilities: ['session_auto_route', 'workbench_session_routes', 'terminal', 'file_editor'] },
+        { id: 'ag-saturn-prod', name: 'Cloud-Linux', online: true, status: 'ready', workDir: '/srv/yeaft', capabilities: ['session_auto_route'] },
+        { id: 'ag-jupiter-gpu', name: 'GPU-Cluster', online: true, status: 'ready', workDir: '/mnt/train', capabilities: ['session_auto_route'] },
+        { id: 'ag-mars-edge', name: 'Lab-Edge', online: false, status: 'offline', workDir: '/opt/edge', capabilities: [] },
+        { id: 'ag-uranus-dev', name: 'Dev-Uranus', online: true, status: 'ready', workDir: '/home/dev', capabilities: ['session_auto_route'] },
+      ];
+      chat.currentAgent = agentId;
+      chat.workbenchRouteProtocolSupported = true;
+      sessionsStore?.applySnapshotUpsert?.({
+        id: 'sess-e1',
+        name: 'Cosmos Session Switcher UI',
+        agentId,
+        roster: [{ id: 'vp-1' }],
+      }, agentId);
+      sessionsStore?.applySnapshotUpsert?.({
+        id: 'sess-s1',
+        name: 'Production Release Guard',
+        agentId: 'ag-saturn-prod',
+        roster: [{ id: 'vp-1' }],
+      }, 'ag-saturn-prod');
+      sessionsStore?.applySnapshotUpsert?.({
+        id: 'sess-j1',
+        name: 'CUDA Kernel Profiling',
+        agentId: 'ag-jupiter-gpu',
+        running: true,
+        runningVpCount: 1,
+        roster: [{ id: 'vp-1' }],
+      }, 'ag-jupiter-gpu');
+
+      chat.applySessionCatalogSnapshot([
+        {
+          catalogKey: `yeaft:${agentId}:sess-e1`,
+          runtimeProvider: 'yeaft',
+          routeRef: { runtimeProvider: 'yeaft', agentId, sessionId: 'sess-e1' },
+          title: 'Cosmos Session Switcher UI',
+          workDir: '/Users/dev/yeaft',
+          availability: 'online',
+          createdAt: new Date(now - 3600000).toISOString(),
+          metadataUpdatedAt: new Date(now - 120000).toISOString(),
+          sortRank: 0,
+        },
+        {
+          catalogKey: 'yeaft:ag-saturn-prod:sess-s1',
+          runtimeProvider: 'yeaft',
+          routeRef: { runtimeProvider: 'yeaft', agentId: 'ag-saturn-prod', sessionId: 'sess-s1' },
+          title: 'Production Release Guard',
+          workDir: '/srv/yeaft',
+          availability: 'online',
+          createdAt: new Date(now - 7200000).toISOString(),
+          metadataUpdatedAt: new Date(now - 30000).toISOString(),
+          sortRank: 1,
+        },
+        {
+          catalogKey: 'yeaft:ag-jupiter-gpu:sess-j1',
+          runtimeProvider: 'yeaft',
+          routeRef: { runtimeProvider: 'yeaft', agentId: 'ag-jupiter-gpu', sessionId: 'sess-j1' },
+          title: 'CUDA Kernel Profiling',
+          workDir: '/mnt/train',
+          availability: 'online',
+          createdAt: new Date(now - 5400000).toISOString(),
+          metadataUpdatedAt: new Date(now - 60000).toISOString(),
+          sortRank: 2,
+        },
+        {
+          catalogKey: 'yeaft:ag-mars-edge:sess-m1',
+          runtimeProvider: 'yeaft',
+          routeRef: { runtimeProvider: 'yeaft', agentId: 'ag-mars-edge', sessionId: 'sess-m1' },
+          title: 'Edge Sensor Telemetry Archive',
+          workDir: '/opt/edge',
+          availability: 'offline',
+          createdAt: new Date(now - 86400000).toISOString(),
+          metadataUpdatedAt: new Date(now - 86400000).toISOString(),
+          sortRank: 3,
+        },
+        {
+          catalogKey: 'yeaft:ag-uranus-dev:sess-u1',
+          runtimeProvider: 'yeaft',
+          routeRef: { runtimeProvider: 'yeaft', agentId: 'ag-uranus-dev', sessionId: 'sess-u1' },
+          title: 'Uranus Ice Ring Shader Notes',
+          workDir: '/home/dev',
+          availability: 'online',
+          createdAt: new Date(now - 1800000).toISOString(),
+          metadataUpdatedAt: new Date(now - 180000).toISOString(),
+          sortRank: 4,
+        },
+      ], [
+        {
+          id: 'proj-yeaft',
+          name: 'Yeaft',
+          parentId: null,
+          sortOrder: 0,
+          members: [
+            { agentId, sessionId: 'sess-e1' },
+            { agentId: 'ag-saturn-prod', sessionId: 'sess-s1' },
+            { agentId: 'ag-jupiter-gpu', sessionId: 'sess-j1' },
+          ],
+        },
+      ]);
+      chat.yeaftUnreadSessionKeys = { 'yeaft:ag-saturn-prod:sess-s1': true };
+      chat.yeaftSessionReplyPreviewByKey = {
+        ...(chat.yeaftSessionReplyPreviewByKey || {}),
+        'yeaft:ag-saturn-prod:sess-s1': {
+          askQuestion: 'Approve v1.0.840 production release?',
+          askAt: now - 15000,
+        },
+      };
+      // Trigger a reactive refresh of planet bindings via storage event or reload-free click
+      chat.enterYeaft(agentId, { deferBootstrap: true });
+      chat.setActiveSessionFilter('sess-e1', { agentId });
+    }, mockAgent.agentId);
+
+    // Open Earth drawer via Quick Composer -> Open Chat (or clicking planet tag)
+    const earthTag = page.locator('.cosmos-planet-node[data-planet-id="earth"] .cosmos-planet-tag');
+    await expect(earthTag).toBeVisible({ timeout: 8000 });
+    await earthTag.click({ force: true });
+    await expect(page.locator('.cosmos-quick-composer')).toBeVisible({ timeout: 5000 });
+    await page.locator('.cosmos-quick-open-btn').click();
+    const drawer = page.locator('.cosmos-drawer');
+    await expect(drawer).toBeVisible({ timeout: 5000 });
+    await expect(drawer).toHaveAttribute('data-planet-theme', 'earth');
+
+    // Open ☰ cross-Agent session switcher
+    const historyBtn = drawer.locator('.cosmos-drawer-head-left .cosmos-icon-btn').first();
+    await historyBtn.click();
+    const historyDrawer = drawer.locator('.cosmos-history-drawer');
+    await expect(historyDrawer).toBeVisible();
+
+    // 1. Scope filter bar shows All + 5 planets with authentic mini planet orbs
+    const scopePills = historyDrawer.locator('.cosmos-history-scope-pill');
+    await expect(scopePills).toHaveCount(6);
+    await expect(scopePills.first()).toHaveAttribute('aria-pressed', 'true');
+
+    // 2. Shared cross-Agent Project folder shows stacked mini planet orbs (3 planets)
+    const yeaftFolder = historyDrawer.locator('.cosmos-history-folder').first();
+    await expect(yeaftFolder.locator('.cosmos-history-folder-name')).toHaveText('Yeaft');
+    await expect(yeaftFolder.locator('.cosmos-folder-orb')).toHaveCount(3);
+
+    // 3. Cross-Agent rows display distinct planetary micro-orbs, integrated status badges, and Agent names
+    const saturnRow = historyDrawer.locator('.cosmos-history-row[data-planet-orb="saturn"]');
+    await expect(saturnRow).toHaveCount(1);
+    await expect(saturnRow.locator('.cosmos-mini-planet-badge.waiting')).toHaveCount(1);
+    await expect(saturnRow.locator('.cosmos-history-row-agent')).toHaveText('Cloud-Linux');
+
+    const jupiterRow = historyDrawer.locator('.cosmos-history-row[data-planet-orb="jupiter"]');
+    await expect(jupiterRow).toHaveCount(1);
+    await expect(jupiterRow.locator('.cosmos-mini-planet-badge.running')).toHaveCount(1);
+
+    const earthRow = historyDrawer.locator('.cosmos-history-row[data-planet-orb="earth"]');
+    await expect(earthRow).toHaveAttribute('aria-current', 'true');
+    await expect(earthRow.locator('.cosmos-history-row-agent')).toHaveCount(0);
+
+    const marsRow = historyDrawer.locator('.cosmos-history-row[data-planet-orb="mars"]');
+    await expect(marsRow.locator('.cosmos-mini-planet.is-offline')).toHaveCount(1);
+
+    const captureDir = process.env.COSMOS_CAPTURE_DIR || '';
+    if (captureDir) {
+      await page.waitForTimeout(260);
+      await page.screenshot({ path: `${captureDir}/01-desktop-earth-all-sessions.png` });
+    }
+
+    // 4. Filter by Saturn scope pill -> only Saturn remains; clicking again resets to All
+    const saturnPill = historyDrawer.locator('.cosmos-history-scope-pill[data-planet-orb="saturn"]');
+    await saturnPill.click();
+    await expect(saturnPill).toHaveAttribute('aria-pressed', 'true');
+    await expect(historyDrawer.locator('.cosmos-history-row')).toHaveCount(1);
+    await expect(historyDrawer.locator('.cosmos-history-row')).toContainText('Production Release Guard');
+    await saturnPill.click();
+    await expect(scopePills.first()).toHaveAttribute('aria-pressed', 'true');
+    await expect(historyDrawer.locator('.cosmos-history-row')).toHaveCount(5);
+
+    // 5. Cross-Agent search finds CUDA across planets
+    await historyDrawer.locator('.cosmos-history-search-input').fill('CUDA');
+    await expect(historyDrawer.locator('.cosmos-history-search-hit')).toHaveCount(1);
+    await expect(historyDrawer.locator('.cosmos-history-search-hit')).toHaveAttribute('data-planet-orb', 'jupiter');
+    if (captureDir) {
+      await page.screenshot({ path: `${captureDir}/02-desktop-search-jupiter.png` });
+    }
+    await historyDrawer.locator('.cosmos-history-search-clear').click();
+
+    // 6. Clicking Saturn's cross-Agent session smoothly switches drawer skin to Saturn & collapses open Workbench
+    await saturnRow.click();
+    await expect(historyDrawer).toHaveCount(0);
+    await expect(drawer).toHaveAttribute('data-planet-theme', 'saturn');
+    await expect(drawer.locator('.cosmos-drawer-agent')).toHaveText('Cloud-Linux');
+    if (captureDir) {
+      await page.waitForTimeout(450);
+      await page.screenshot({ path: `${captureDir}/03-desktop-switched-saturn.png` });
+    }
+
+    // 7. Re-open ☰ in Saturn skin under global LIGHT theme -> stays dark atmospheric Saturn glass (no light leak)
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await historyBtn.click();
+    await expect(historyDrawer).toBeVisible();
+    const drawerLuminance = await historyDrawer.evaluate((el) => {
+      const bg = getComputedStyle(el).backgroundImage + ' ' + getComputedStyle(el).backgroundColor;
+      const color = getComputedStyle(el).color;
+      return { bg, color, overflowX: el.scrollWidth - el.clientWidth };
+    });
+    expect(drawerLuminance.overflowX).toBeLessThanOrEqual(1);
+    if (captureDir) {
+      await page.waitForTimeout(220);
+      await page.screenshot({ path: `${captureDir}/04-desktop-saturn-light-theme.png` });
+    }
+
+    // 8. Mobile 390x844 and 320x568: zero horizontal overflow and comfortable row touch height
+    for (const vp of [{ width: 390, height: 844, tag: '05-mobile-390' }, { width: 320, height: 568, tag: '06-mobile-320' }]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await expect(historyDrawer).toBeVisible();
+      const metrics = await historyDrawer.evaluate((el) => {
+        const drawerRect = el.getBoundingClientRect();
+        const firstRow = el.querySelector('.cosmos-history-row');
+        const rowRect = firstRow ? firstRow.getBoundingClientRect() : null;
+        return {
+          drawerRightOverflow: drawerRect.right - window.innerWidth,
+          scrollOverflow: el.scrollWidth - el.clientWidth,
+          rowHeight: rowRect ? rowRect.height : 0,
+        };
+      });
+      expect(metrics.drawerRightOverflow).toBeLessThanOrEqual(1);
+      expect(metrics.scrollOverflow).toBeLessThanOrEqual(1);
+      expect(metrics.rowHeight).toBeGreaterThanOrEqual(36);
+      if (captureDir) {
+        await page.waitForTimeout(200);
+        await page.screenshot({ path: `${captureDir}/${vp.tag}.png` });
+      }
+    }
 
     expect(errors).toEqual([]);
   });

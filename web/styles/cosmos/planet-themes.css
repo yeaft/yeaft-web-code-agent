@@ -306,3 +306,126 @@
 [data-planet-theme="neptune"] .cosmos-planet-emblem {
   background: radial-gradient(circle at 34% 30%, #86b4ff, #2a55d4 62%, #0c1b5e 100%);
 }
+
+/* ============================================================================
+ *  Standalone Planetary Micro-Orb Tokens ([data-planet-orb])
+ *  Works inside ANY parent planet theme so cross-Agent lists, scope chips,
+ *  and multi-planet Project stacks display each Agent's authentic planet orb
+ *  and subtle planetary accent halo.
+ * ============================================================================ */
+[data-planet-orb] {
+  --orb-accent: #9fb3cc;
+  --orb-accent-rgb: 159, 179, 204;
+}
+
+[data-planet-orb="earth"] {
+  --orb-accent: #68c8ff;
+  --orb-accent-rgb: 104, 200, 255;
+}
+[data-planet-orb="earth"] .cosmos-mini-planet-sphere,
+.cosmos-mini-planet-sphere[data-planet-orb="earth"] {
+  background:
+    radial-gradient(circle at 30% 28%, rgba(255, 255, 255, 0.62) 0 18%, transparent 42%),
+    radial-gradient(circle at 62% 58%, rgba(86, 204, 138, 0.88) 0 28%, transparent 46%),
+    radial-gradient(circle at 38% 34%, #64caff, #1752a6 62%, #081b42 100%);
+}
+
+[data-planet-orb="saturn"] {
+  --orb-accent: #f0c678;
+  --orb-accent-rgb: 240, 198, 120;
+}
+[data-planet-orb="saturn"] .cosmos-mini-planet-sphere,
+.cosmos-mini-planet-sphere[data-planet-orb="saturn"] {
+  background: radial-gradient(circle at 35% 30%, #fae6b8, #cb9e56 64%, #5e441e 100%);
+}
+[data-planet-orb="saturn"] .cosmos-mini-planet-sphere::after,
+.cosmos-mini-planet-sphere[data-planet-orb="saturn"]::after {
+  content: '';
+  position: absolute;
+  left: calc(var(--orb-size, 14px) * -0.26);
+  right: calc(var(--orb-size, 14px) * -0.26);
+  top: calc(var(--orb-size, 14px) * 0.34);
+  height: calc(var(--orb-size, 14px) * 0.36);
+  border-radius: 50%;
+  border: 1.25px solid rgba(248, 220, 158, 0.88);
+  transform: rotate(-20deg);
+  pointer-events: none;
+}
+
+[data-planet-orb="jupiter"] {
+  --orb-accent: #f0a06c;
+  --orb-accent-rgb: 240, 160, 108;
+}
+[data-planet-orb="jupiter"] .cosmos-mini-planet-sphere,
+.cosmos-mini-planet-sphere[data-planet-orb="jupiter"] {
+  background:
+    radial-gradient(circle at 32% 28%, rgba(255, 244, 232, 0.34) 0 22%, rgba(22, 10, 6, 0.42) 86%),
+    linear-gradient(180deg, #dcba9a 0%, #c67a50 24%, #efd8bf 42%, #bd643d 60%, #e6c49e 78%, #8b5038 100%);
+}
+
+[data-planet-orb="mars"] {
+  --orb-accent: #f57a56;
+  --orb-accent-rgb: 245, 122, 86;
+}
+[data-planet-orb="mars"] .cosmos-mini-planet-sphere,
+.cosmos-mini-planet-sphere[data-planet-orb="mars"] {
+  background: radial-gradient(circle at 33% 28%, #f89b74, #c94e2c 60%, #5b1d11 100%);
+}
+
+[data-planet-orb="mercury"] {
+  --orb-accent: #dce5f2;
+  --orb-accent-rgb: 220, 229, 242;
+}
+[data-planet-orb="mercury"] .cosmos-mini-planet-sphere,
+.cosmos-mini-planet-sphere[data-planet-orb="mercury"] {
+  background: radial-gradient(circle at 34% 30%, #e6ebf4, #8f98a6 62%, #393e49 100%);
+}
+
+[data-planet-orb="venus"] {
+  --orb-accent: #f8c468;
+  --orb-accent-rgb: 248, 196, 104;
+}
+[data-planet-orb="venus"] .cosmos-mini-planet-sphere,
+.cosmos-mini-planet-sphere[data-planet-orb="venus"] {
+  background: radial-gradient(circle at 34% 30%, #ffefc8, #e09e42 64%, #764a16 100%);
+}
+
+[data-planet-orb="uranus"] {
+  --orb-accent: #74edf5;
+  --orb-accent-rgb: 116, 237, 245;
+}
+[data-planet-orb="uranus"] .cosmos-mini-planet-sphere,
+.cosmos-mini-planet-sphere[data-planet-orb="uranus"] {
+  background: radial-gradient(circle at 35% 30%, #d8fcff, #65cadb 64%, #1e5b6e 100%);
+}
+[data-planet-orb="uranus"] .cosmos-mini-planet-sphere::after,
+.cosmos-mini-planet-sphere[data-planet-orb="uranus"]::after {
+  content: '';
+  position: absolute;
+  top: calc(var(--orb-size, 14px) * -0.20);
+  bottom: calc(var(--orb-size, 14px) * -0.20);
+  left: calc(var(--orb-size, 14px) * 0.34);
+  width: calc(var(--orb-size, 14px) * 0.32);
+  border-radius: 50%;
+  border: 1.1px solid rgba(176, 248, 255, 0.82);
+  transform: rotate(10deg);
+  pointer-events: none;
+}
+
+[data-planet-orb="neptune"] {
+  --orb-accent: #74a2ff;
+  --orb-accent-rgb: 116, 162, 255;
+}
+[data-planet-orb="neptune"] .cosmos-mini-planet-sphere,
+.cosmos-mini-planet-sphere[data-planet-orb="neptune"] {
+  background: radial-gradient(circle at 34% 28%, #8db9ff, #2c57d8 62%, #0c1b5e 100%);
+}
+
+[data-planet-orb="unassigned"] {
+  --orb-accent: #9fb3cc;
+  --orb-accent-rgb: 159, 179, 204;
+}
+[data-planet-orb="unassigned"] .cosmos-mini-planet-sphere,
+.cosmos-mini-planet-sphere[data-planet-orb="unassigned"] {
+  background: radial-gradient(circle at 34% 30%, #c8d5e8, #6b7b94 64%, #273142 100%);
+}
