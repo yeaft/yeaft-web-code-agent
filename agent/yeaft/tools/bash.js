@@ -9,6 +9,7 @@
  */
 
 import { defineTool } from './types.js';
+import { spawnSync } from 'child_process';
 import { existsSync } from 'fs';
 import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -35,6 +36,44 @@ const LINUX_NAMESPACE_HELPER = resolve(
   'linux-process-namespace.js',
 );
 const RUN_PROCESS_OVERRIDE = Symbol('runProcessOverride');
+const linuxNamespaceSupportCache = new Map();
+
+/**
+ * Probe whether unprivileged user+PID namespaces via linux-process-namespace.js
+ * actually work in the current environment (e.g. Docker default seccomp and
+ * restricted AppArmor profiles block unshare(2) even when /usr/bin/unshare exists).
+ *
+ * @param {{ env?: NodeJS.ProcessEnv, unsharePath?: string }} [options]
+ * @returns {boolean}
+ */
+export function canUseLinuxProcessNamespace({
+  env = process.env,
+  unsharePath = env.YEAFT_UNSHARE_PATH || '/usr/bin/unshare',
+} = {}) {
+  if (env.YEAFT_DISABLE_UNSHARE === '1') return false;
+  if (!unsharePath || !existsSync(unsharePath)) return false;
+  if (linuxNamespaceSupportCache.has(unsharePath)) {
+    return linuxNamespaceSupportCache.get(unsharePath);
+  }
+  let supported = false;
+  try {
+    const result = spawnSync(
+      process.execPath,
+      [LINUX_NAMESPACE_HELPER, '--', 'sh', '-c', 'true'],
+      {
+        env: { ...env, YEAFT_UNSHARE_PATH: unsharePath },
+        stdio: 'ignore',
+        timeout: 3000,
+        windowsHide: true,
+      },
+    );
+    supported = !result.error && result.status === 0;
+  } catch {
+    supported = false;
+  }
+  linuxNamespaceSupportCache.set(unsharePath, supported);
+  return supported;
+}
 
 /**
  * Run a command in a child process.
@@ -59,17 +98,14 @@ function runCommand(command, { cwd, timeout, signal, runtimePlatform, runProcess
   }
   if (platform.isLinux && !invocation.systemdControl) {
     const unsharePath = env.YEAFT_UNSHARE_PATH || '/usr/bin/unshare';
-    if (!existsSync(unsharePath)) {
-      throw new Error(
-        'Foreground Bash requires systemd-run or unshare on Linux so timeout can guarantee complete process-tree cleanup. Use background=true or install util-linux.',
-      );
+    if (canUseLinuxProcessNamespace({ env, unsharePath })) {
+      invocation = {
+        command: process.execPath,
+        args: [LINUX_NAMESPACE_HELPER, '--', baseInvocation.command, ...(baseInvocation.args || [])],
+        family: baseInvocation.family,
+        systemdControl: null,
+      };
     }
-    invocation = {
-      command: process.execPath,
-      args: [LINUX_NAMESPACE_HELPER, '--', baseInvocation.command, ...(baseInvocation.args || [])],
-      family: baseInvocation.family,
-      systemdControl: null,
-    };
   }
   return runProcessImpl(invocation.command, invocation.args, {
     cwd,
