@@ -92,7 +92,7 @@ export function createProviderContext({ protocol, baseUrl, providerId, credentia
     capabilities: {
       nativeReasoningState: enabled('nativeReasoningState'),
       promptCaching: Boolean(endpoint) && capabilities.translation !== true && (capabilities.promptCaching ?? true) === true,
-      parallelToolCalls: enabled('parallelToolCalls'),
+      parallelToolCalls: Boolean(endpoint) && capabilities.translation !== true && (capabilities.parallelToolCalls ?? true) === true,
       eagerInputStreaming: protocol === 'anthropic' && enabled('eagerInputStreaming'),
     },
     diagnostics: { capabilitySource: capabilities.translation ? 'translation-disabled' : native ? 'native-endpoint' : 'custom-endpoint-protocol' },
@@ -400,8 +400,11 @@ export function applyResponsesContinuity(body, { context, identity, input, onPro
   const key = context?.capabilities?.promptCaching && createPromptCacheKey(identity, context);
   if (key) body.prompt_cache_key = key;
   if (context?.capabilities?.parallelToolCalls) {
-    // Capability permits parallel calls; it must not override an explicit opt-out.
-    if (body.parallel_tool_calls === undefined) body.parallel_tool_calls = true;
+    // Capability permits parallel calls; only default it on when tools are present
+    // and never override an explicit opt-out.
+    if (body.parallel_tool_calls === undefined && Array.isArray(body.tools) && body.tools.length > 0) {
+      body.parallel_tool_calls = true;
+    }
   } else delete body.parallel_tool_calls;
   onProviderDiagnostics?.({ ...context?.diagnostics, nativeReasoningState: Boolean(body.include?.includes('reasoning.encrypted_content')),
     promptCaching: key ? 'sent-unverified' : 'not-sent' });

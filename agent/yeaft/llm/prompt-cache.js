@@ -1,36 +1,77 @@
-import { classifyFetchError, LLMAbortError, LLMRequestTooLargeError, serializeModelRequestBody, fetchWithHeadersTimeout } from './adapter.js';
+import { LLMAbortError, LLMRequestTooLargeError, classifyFetchError, fetchWithHeadersTimeout, serializeModelRequestBody } from './adapter.js';
 
-// A retry is only safe on pre-generation validation that names a field we
-// supplied. Never infer that from a generic 400 or a mention in prompt data.
-function rejectsCacheField(status, raw, field) {
-  if (status !== 400 && status !== 422) return false;
+function fieldPathRegex(field) {
   const path = field === 'cache_control'
     ? '(?:(?:tools\\.\\d+(?:\\.custom)?|system\\.\\d+(?:\\.text)?|messages\\.\\d+\\.content\\.\\d+(?:\\.(?:text|tool_result))?)\\.)?cache_control'
-    : 'prompt_cache_key';
-  const cachePath = new RegExp(`^(?:body\\.)?${path}$`, 'i');
-  const cacheParam = `['"\x60]?(?:body\\.)?${path}['"\x60]?`;
-  const unsupported = '(?:unknown|unrecogni[sz]ed|unsupported|unexpected)';
-  const extra = '(?:extra (?:inputs|fields) (?:are )?not permitted|unknown field|not supported)';
-  const messageMatch = new RegExp(`^(?:${unsupported} (?:request )?(?:parameter|field|argument|name)(?: supplied)?\\s*:?\\s*${cacheParam}(?: is not supported(?: (?:with|by|for) this model)?)?|${cacheParam}\\s*:\\s*${extra})\\.?$`, 'i');
-  const matchesMessage = message => typeof message === 'string' && messageMatch.test(message.trim());
-  let response;
-  try { response = JSON.parse(raw); } catch { return matchesMessage(raw); }
-  if (Array.isArray(response?.detail)) {
-    return !response.error && !response.message && response.detail.length > 0
-      && response.detail.every(entry => ['extra_forbidden', 'value_error.extra'].includes(entry?.type)
-        && Array.isArray(entry.loc) && entry.loc.every(part => typeof part === 'string' || Number.isInteger(part))
-        && cachePath.test(entry.loc.join('.')));
-  }
-  const error = response?.error ?? response;
-  if (typeof error?.param === 'string' && !cachePath.test(error.param)) return false;
-  const message = typeof error === 'string' ? error : error?.message ?? response?.detail;
-  if (message != null) return matchesMessage(message);
-  return typeof error?.param === 'string'
-    && /^(?:unknown_parameter|unsupported_parameter|unrecognized_parameter|extra_forbidden)$/.test(error.code ?? error.type ?? '');
+    : field === 'parallel_tool_calls'
+      ? 'parallel_tool_calls'
+      : 'prompt_cache_key';
+  return {
+    path,
+    regex: new RegExp(`^(?:body\\.)?${path}$`, 'i'),
+  };
 }
 
-/** Dispatch once normally, and at most once without the optional cache hint. */
-export async function fetchWithPromptCacheFallback({ url, headers, body, signal, providerLabel, field, withoutCache, onCacheFallback, onRequestStart, maxRequestBodyBytes, getHeadersTimeoutMs, onResponseHeaders }) {
+// A retry is only safe on pre-generation validation that names only optional
+// fields we auto-supplied. Never infer that from a generic 400 or unrelated error.
+function findRejectedOptionalFields(status, raw, activeFields) {
+  const rejected = new Set();
+  if ((status !== 400 && status !== 422) || activeFields.length === 0) return rejected;
+
+  const matchers = activeFields.map(field => {
+    const { path, regex } = fieldPathRegex(field);
+    const paramToken = `['"\x60]?(?:body\\.)?${path}['"\x60]?`;
+    const unsupported = '(?:unknown|unrecogni[sz]ed|unsupported|unexpected)';
+    const extra = '(?:extra (?:inputs|fields) (?:are )?not permitted|unknown field|not supported)';
+    const messageMatch = new RegExp(`^(?:${unsupported} (?:request )?(?:parameter|field|argument|name)(?: supplied)?\\s*:?\\s*${paramToken}(?: is not supported(?: (?:with|by|for) this model)?)?|${paramToken}\\s*:\\s*${extra})\\.?$`, 'i');
+    return { field, regex, messageMatch };
+  });
+
+  let response;
+  try {
+    response = JSON.parse(raw);
+  } catch {
+    if (typeof raw === 'string') {
+      for (const m of matchers) {
+        if (m.messageMatch.test(raw.trim())) rejected.add(m.field);
+      }
+    }
+    return rejected;
+  }
+
+  if (Array.isArray(response?.detail)) {
+    if (response.error || response.message || response.detail.length === 0) return rejected;
+    const matched = new Set();
+    for (const entry of response.detail) {
+      if (!['extra_forbidden', 'value_error.extra'].includes(entry?.type)
+          || !Array.isArray(entry.loc)
+          || !entry.loc.every(part => typeof part === 'string' || Number.isInteger(part))) {
+        return new Set();
+      }
+      const loc = entry.loc.join('.');
+      const hit = matchers.find(m => m.regex.test(loc));
+      if (!hit) return new Set();
+      matched.add(hit.field);
+    }
+    return matched;
+  }
+
+  const error = response?.error ?? response;
+  const message = typeof error === 'string' ? error : error?.message ?? response?.detail;
+  for (const m of matchers) {
+    if (typeof error?.param === 'string' && !m.regex.test(error.param)) continue;
+    if (message != null) {
+      if (typeof message === 'string' && m.messageMatch.test(message.trim())) rejected.add(m.field);
+    } else if (typeof error?.param === 'string'
+        && /^(?:unknown_parameter|unsupported_parameter|unrecognized_parameter|extra_forbidden)$/.test(error.code ?? error.type ?? '')) {
+      rejected.add(m.field);
+    }
+  }
+  return rejected;
+}
+
+/** Dispatch once normally, and at most once per rejected optional wire field. */
+export async function fetchWithPromptCacheFallback({ url, headers, body, signal, providerLabel, field, withoutCache, onCacheFallback, withoutParallelToolCalls, onRequestStart, maxRequestBodyBytes, getHeadersTimeoutMs, onResponseHeaders }) {
   const dispatch = async payload => {
     if (signal?.aborted) throw new LLMAbortError();
     const { body: serialized, requestBytes } = serializeModelRequestBody(payload, maxRequestBodyBytes);
@@ -52,10 +93,24 @@ export async function fetchWithPromptCacheFallback({ url, headers, body, signal,
   };
   let response = await dispatch(body);
   let errorBody = response.ok ? null : await response.text();
-  if (withoutCache && rejectsCacheField(response.status, errorBody, field)) {
+  let strippedCache = false;
+  let strippedParallel = false;
+  while (!response.ok) {
+    const activeFields = [];
+    if (!strippedCache && withoutCache) activeFields.push(field);
+    if (!strippedParallel && withoutParallelToolCalls) activeFields.push('parallel_tool_calls');
+    const rejected = findRejectedOptionalFields(response.status, errorBody, activeFields);
+    if (rejected.size === 0) break;
     if (signal?.aborted) throw new LLMAbortError();
-    body = withoutCache(body);
-    onCacheFallback?.();
+    if (rejected.has(field)) {
+      strippedCache = true;
+      body = withoutCache(body);
+      onCacheFallback?.();
+    }
+    if (rejected.has('parallel_tool_calls')) {
+      strippedParallel = true;
+      body = withoutParallelToolCalls(body);
+    }
     response = await dispatch(body);
     errorBody = response.ok ? null : await response.text();
   }

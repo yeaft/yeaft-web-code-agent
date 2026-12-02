@@ -335,9 +335,12 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     return input;
   }
 
-  #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, context, onProviderDiagnostics, onRequestStart, maxRequestBodyBytes }) {
+  #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, context, onProviderDiagnostics, onRequestStart, maxRequestBodyBytes }) {
     return fetchWithPromptCacheFallback({ url, headers, body: requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, providerLabel: 'OpenAI', field: 'prompt_cache_key',
-      maxRequestBodyBytes, withoutCache: cacheKeySent ? ({ prompt_cache_key, ...uncached }) => uncached : undefined, onRequestStart,
+      maxRequestBodyBytes,
+      withoutCache: cacheKeySent ? ({ prompt_cache_key, ...uncached }) => uncached : undefined,
+      withoutParallelToolCalls: autoParallelToolCallsSent ? ({ parallel_tool_calls, ...withoutParallel }) => withoutParallel : undefined,
+      onRequestStart,
       onCacheFallback: () => onProviderDiagnostics?.({ ...context.diagnostics,
         nativeReasoningState: Boolean(requestBody.include?.includes('reasoning.encrypted_content')), promptCaching: 'rejected-fallback' }),
     });
@@ -453,7 +456,9 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     if (wireTools !== undefined) body.tools = wireTools;
     const input = this.#translateInput(messages, context, requestIdentity, codecs);
     body.model = model; // Origin binding must describe the actual dispatched model.
+    const hadExplicitParallelToolCalls = body.parallel_tool_calls !== undefined;
     const cacheKeySent = applyResponsesContinuity(body, { context, identity: requestIdentity, input, onProviderDiagnostics });
+    const autoParallelToolCallsSent = !hadExplicitParallelToolCalls && body.parallel_tool_calls === true;
     normalizeEffortPayload(body, 'openai-responses');
     const effortDecision = effortConstraint
       ? enforceSubAgentEffortPayload(body, { model, protocol: 'openai-responses', effortContext, effortConstraint })
@@ -473,7 +478,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     };
 
     const { response, errorBody, body: wireBody } = await this.#dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
-      cacheKeySent, context, onProviderDiagnostics,
+      cacheKeySent, autoParallelToolCallsSent, context, onProviderDiagnostics,
       onRequestStart: headersTimeoutMs => onRequestStart?.({ effort: effortDecision.effective, streamIdleTimeoutMs: idleMs, headersTimeoutMs }) });
     const rawRequest = redactRawRequest({ url, method: 'POST', headers, body: wireBody });
 
@@ -920,7 +925,9 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     if (wireTools !== undefined) body.tools = wireTools;
     const input = this.#translateInput(messages, context, requestIdentity, codecs);
     body.model = model; // Origin binding must describe the actual dispatched model.
+    const hadExplicitParallelToolCalls = body.parallel_tool_calls !== undefined;
     const cacheKeySent = applyResponsesContinuity(body, { context, identity: requestIdentity, input, onProviderDiagnostics });
+    const autoParallelToolCallsSent = !hadExplicitParallelToolCalls && body.parallel_tool_calls === true;
     normalizeEffortPayload(body, 'openai-responses');
     const effortDecision = effortConstraint
       ? enforceSubAgentEffortPayload(body, { model, protocol: 'openai-responses', effortContext, effortConstraint })
@@ -931,7 +938,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     const url = `${this.#baseUrl}/responses`;
     const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.#apiKey}` };
     const { response, errorBody } = await this.#dispatch({ url, headers, requestBody, signal, maxRequestBodyBytes,
-      cacheKeySent, context, onProviderDiagnostics, onRequestStart });
+      cacheKeySent, autoParallelToolCallsSent, context, onProviderDiagnostics, onRequestStart });
     if (!response.ok) throw this.#classifyError(response.status, errorBody, response);
 
     const result = await response.json();
