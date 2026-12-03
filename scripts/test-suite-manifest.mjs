@@ -22,6 +22,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/agent/yeaft/bash-unshare-fallback.test.js",
   "test/agent/yeaft/parallel-tool-calls-gateway.test.js",
   "test/agent/yeaft/cli-model-effort.test.js",
+  "test/agent/yeaft/cli-scene.test.js",
   "test/agent/yeaft/decision-runner.test.js",
   "test/agent/yeaft/engine.test.js",
   "test/agent/yeaft/context-rollover.test.js",
