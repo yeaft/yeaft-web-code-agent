@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  existsSync,
   mkdtempSync,
   symlinkSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -231,8 +231,14 @@ describe('ApplyPatch', () => {
       expect(readFileSync(file, 'utf8')).toBe('return 1;\nfoo();\nreturn 1;\n');
     });
 
-    it.each([['nested', './nested/child.txt'], ['./nested/child.txt', 'nested']])(
-      'rejects planned file/ancestor conflicts before any write (%s, %s)', async (first, second) => {
+    it.each([
+      ['nested', './nested/child.txt'],
+      ['./nested/child.txt', 'nested'],
+      ['Nested', './nested/child.txt'],
+      ['Résumé', 're\u0301sume\u0301/child.txt'],
+      ['Notes.txt', 'notes.txt'],
+    ])(
+      'rejects portable target conflicts before any write (%s, %s)', async (first, second) => {
         const marker = join(cwd, 'marker.txt');
         writeFileSync(marker, 'old\n');
         const patch = [
@@ -244,7 +250,7 @@ describe('ApplyPatch', () => {
         expect(result.errorEffect).toBe('none');
         expect(result.error).toMatch(/conflicting patch targets/i);
         expect(readFileSync(marker, 'utf8')).toBe('old\n');
-        expect(existsSync(join(cwd, 'nested'))).toBe(false);
+        expect(readdirSync(cwd)).toEqual(['marker.txt']);
       },
     );
 
