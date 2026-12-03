@@ -6289,6 +6289,10 @@ async function dispatchAcceptedSessionSend({
       const routing = await classifySessionUserInput(sessionId, messageId, text, ingress, turnConfig,
         sceneId ? [] : (mentions.length ? mentions : coord.parseMentions(text)), sceneId);
       if (!routing) return rejectCancelled();
+      // Once a new input is delivered, retire retries it superseded. Capture
+      // tokens before dispatch so a newly failed attempt is not cleared too.
+      const supersededRetries = new Set([...failedTurnRetries.values()]
+        .filter(entry => entry.sessionId === sessionId).map(entry => entry.retryToken));
       const routeOutcomes = [];
       const report = coord.ingest({
         id: messageId,
@@ -6345,6 +6349,7 @@ async function dispatchAcceptedSessionSend({
           ? reject('session_dispatch_failed', 'No running or queued turn accepted this message.')
           : reject('no_session_responder', 'No VP available to respond — check the group roster.');
       }
+      if (supersededRetries.size) revokeFailedTurnRetries(entry => supersededRetries.has(entry.retryToken));
       traceDuration('session_send.handler_total', perfStart, { turnId: report.message.id, ok: true });
       return { ok: true, delivery };
     });
