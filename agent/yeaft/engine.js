@@ -3200,7 +3200,14 @@ export class Engine {
           };
         }
       }
-      const taskResultUpdatesBeforeStream = this.#drainPendingTaskResultUpdates(conversationMessages, requestConfig.language);
+      // Never append a synthetic async-completion user row while resuming an
+      // Anthropic `pause_turn` server operation: the continuation request must
+      // end on the exact paused assistant response. Deferred completions drain
+      // as soon as the paused operation resolves (either before the next loop
+      // or at the post-response async-task check).
+      const taskResultUpdatesBeforeStream = pendingServerOperation
+        ? []
+        : this.#drainPendingTaskResultUpdates(conversationMessages, requestConfig.language);
       if (taskResultUpdatesBeforeStream.length > 0) {
         // A completed sub-agent can have mutated the shared workspace while
         // this query was parked. Its task-result update is the authoritative
@@ -3603,14 +3610,16 @@ export class Engine {
         // A task can complete on an old tool row. Sampling or evicting that row
         // must not acknowledge unseen evidence. Re-inject only missing pending
         // deliveries as fresh provider-only notes, then check the final copy.
-        const taskDeliveries = Array.from(this.#pendingAsyncTaskConfirmIds).flatMap(taskId => {
-          const delivery = this.#acceptedAsyncTaskResults.get(taskId);
-          if (!delivery) return [];
-          const text = truncateToolResultIfNeeded(this.#formatTaskResultUpdateContent(delivery.content), {
-            toolName: delivery.toolName || 'async task result', language: requestConfig.language,
-          });
-          return [{ taskId, text }];
-        });
+        const taskDeliveries = pendingServerOperation
+          ? []
+          : Array.from(this.#pendingAsyncTaskConfirmIds).flatMap(taskId => {
+              const delivery = this.#acceptedAsyncTaskResults.get(taskId);
+              if (!delivery) return [];
+              const text = truncateToolResultIfNeeded(this.#formatTaskResultUpdateContent(delivery.content), {
+                toolName: delivery.toolName || 'async task result', language: requestConfig.language,
+              });
+              return [{ taskId, text }];
+            });
         const includesDelivery = (messages, text) => messages.some(message => (
           this.#formatTaskResultUpdateContent(message.content).includes(text)
         ));

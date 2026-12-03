@@ -7,6 +7,7 @@ import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { ConversationStore } from '../../../agent/yeaft/conversation/persist.js';
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
 import { fitProviderRequestToContext } from '../../../agent/yeaft/history-window.js';
+import { providerProjectionDigest } from '../../../agent/yeaft/llm/provider-state.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import { ALWAYS_VISIBLE_TOOL_NAMES, resolveActiveToolNames } from '../../../agent/yeaft/tools/activation.js';
 import { renderSessionScene } from '../../../agent/yeaft/sessions/scene-prompts.js';
@@ -213,6 +214,7 @@ describe('Engine turn tool-list cache stability', () => {
     for (const prompt of [
       'Fix parallel submissions, independent transactions, user agent headers, and needs_review ledger status',
       'Spawn a child process to run the task and verify independently',
+      'Run agent tests and check coding agent config',
       '修复表单提交和合并数组的并行处理逻辑，独立测试模块要通过',
     ]) {
       const active = resolveActiveToolNames({ toolNames, prompt, messages: [] });
@@ -230,6 +232,14 @@ describe('Engine turn tool-list cache stability', () => {
     expect(delegateActive.has('WaitAgent')).toBe(true);
     expect(delegateActive.has('GitRead')).toBe(false);
 
+    const launchAgent = resolveActiveToolNames({
+      toolNames,
+      prompt: 'Launch an agent to audit the patch',
+      messages: [],
+    });
+    expect(launchAgent.has('SpawnAgent')).toBe(true);
+    expect(launchAgent.has('WaitAgent')).toBe(true);
+
     const reviewActive = resolveActiveToolNames({
       toolNames,
       prompt: 'Run an independent code review on this PR',
@@ -238,13 +248,16 @@ describe('Engine turn tool-list cache stability', () => {
     expect(reviewActive.has('SpawnAgent')).toBe(true);
     expect(reviewActive.has('GitRead')).toBe(true);
 
-    const gitOnly = resolveActiveToolNames({
-      toolNames,
-      prompt: 'Review the diff before commit on this branch',
-      messages: [],
-    });
-    expect(gitOnly.has('GitRead')).toBe(true);
-    expect(gitOnly.has('SpawnAgent')).toBe(false);
+    for (const prompt of [
+      'Review the diff before commit on this branch',
+      'Review the staged changes',
+      '审查本次改动',
+      '查看 git 提交历史并合并分支',
+    ]) {
+      const gitOnly = resolveActiveToolNames({ toolNames, prompt, messages: [] });
+      expect(gitOnly.has('GitRead'), prompt).toBe(true);
+      expect(gitOnly.has('SpawnAgent'), prompt).toBe(false);
+    }
 
     const zhReview = resolveActiveToolNames({
       toolNames,
@@ -253,14 +266,6 @@ describe('Engine turn tool-list cache stability', () => {
     });
     expect(zhReview.has('SpawnAgent')).toBe(true);
     expect(zhReview.has('GitRead')).toBe(true);
-
-    const zhGit = resolveActiveToolNames({
-      toolNames,
-      prompt: '查看 git 提交历史并合并分支',
-      messages: [],
-    });
-    expect(zhGit.has('GitRead')).toBe(true);
-    expect(zhGit.has('SpawnAgent')).toBe(false);
   });
 
   it('delivers async task completions append-only without mutating earlier cached tool rows, and avoids double injection when truncated', async () => {
@@ -345,6 +350,93 @@ describe('Engine turn tool-list cache stability', () => {
       const durableTool = store.loadAllBySession('sess-kv').find(r => r.role === 'tool' && r.toolCallId === 'tc-spawn');
       expect(durableTool?.content).toContain('spawned-initial');
       expect(durableTool?.content).toContain('TAIL_SENTINEL');
+    } finally {
+      await closeConversationHistoryIndexes();
+      rmSync(yeaftDir, { recursive: true, force: true });
+    }
+  });
+
+  it('defers async completion notes while resuming an Anthropic pause_turn server operation, then delivers once resolved', async () => {
+    const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-async-pause-turn-'));
+    try {
+      const store = new ConversationStore(yeaftDir);
+      const requests = [];
+      let callIdx = 0;
+      const nativeState = {
+        version: 1,
+        protocol: 'anthropic',
+        responseId: 'resp-pause-1',
+        items: [{ type: 'text', text: 'Server tool paused.' }],
+        projectionDigest: providerProjectionDigest({ content: 'Server tool paused.' }),
+      };
+
+      const registry = makeRegistry(['FileRead']);
+      registry.register({
+        name: 'SpawnProbe',
+        description: 'Starts a background async task',
+        parameters: { type: 'object', properties: {} },
+        execute: async (_input, ctx) => {
+          ctx.registerAsyncTask('task-pause-1');
+          return 'spawned-initial';
+        },
+      });
+
+      const engine = new Engine({
+        yeaftDir,
+        conversationStore: store,
+        toolRegistry: registry,
+        trace: new NullTrace(),
+        config: { model: 'claude-test', maxOutputTokens: 1024, projectDocMaxBytes: 0, language: 'en' },
+        adapter: {
+          async *stream(req) {
+            requests.push(structuredClone(req.messages));
+            callIdx += 1;
+            if (callIdx === 1) {
+              yield { type: 'tool_call', id: 'tc-spawn', name: 'SpawnProbe', input: {} };
+              yield { type: 'stop', stopReason: 'tool_use' };
+              return;
+            }
+            if (callIdx === 2) {
+              yield { type: 'text_delta', text: 'Server tool paused.' };
+              yield { type: 'provider_state', providerState: nativeState };
+              yield { type: 'stop', stopReason: 'pause_turn' };
+              return;
+            }
+            if (callIdx === 3) {
+              yield { type: 'text_delta', text: 'Server tool finished.' };
+              yield { type: 'stop', stopReason: 'end_turn' };
+              return;
+            }
+            yield { type: 'text_delta', text: 'Consumed async completion.' };
+            yield { type: 'stop', stopReason: 'end_turn' };
+          },
+        },
+      });
+
+      const events = [];
+      for await (const ev of engine.query({ prompt: 'Run probe with pause_turn', sessionId: 'sess-pause' })) {
+        events.push(ev);
+        if (ev.type === 'turn_end' && ev.stopReason === 'pause_turn_continue') {
+          expect(engine.notifyAsyncTaskCompleted('task-pause-1', 'sub-agent finished during pause')).toBe(true);
+        }
+      }
+
+      expect(requests).toHaveLength(4);
+      // Request 3 resumes the paused Anthropic assistant turn verbatim — MUST NOT append a synthetic user row.
+      expect(requests[2].at(-1)).toMatchObject({ role: 'assistant', content: 'Server tool paused.' });
+      expect(requests[2].some(m => typeof m.content === 'string' && m.content.includes('sub-agent finished during pause'))).toBe(false);
+
+      // Once pause_turn resolves, Request 4 receives the deferred completion append-only without mutating tc-spawn.
+      expect(requests[3].find(m => m.role === 'tool' && m.toolCallId === 'tc-spawn')?.content).toBe('spawned-initial');
+      expect(requests[3].at(-1)).toMatchObject({
+        role: 'user',
+        content: expect.stringContaining('sub-agent finished during pause'),
+      });
+      expect(events.filter(e => e.type === 'tool_result_update')).toEqual([
+        expect.objectContaining({ toolCallId: 'tc-spawn', taskId: 'task-pause-1', content: 'sub-agent finished during pause' }),
+      ]);
+      expect(store.loadRecentBySession('sess-pause', 20).filter(r => r.role === 'user').map(r => r.content))
+        .toEqual(['Run probe with pause_turn']);
     } finally {
       await closeConversationHistoryIndexes();
       rmSync(yeaftDir, { recursive: true, force: true });
@@ -452,15 +544,55 @@ describe('Engine turn tool-list cache stability', () => {
     expect(stickyAfterPressure.meta.deduplicatedToolResults).toBe(1);
     expect(stickyAfterPressure.messages[4].content).toContain('Unchanged read output');
 
-    // Under severe pressure where original c1 itself must be compacted, c2 must not
-    // retain a dangling reference claiming the full output still lives in c1.
-    const severePressure = fitProviderRequestToContext(messages, {
-      contextWindow: 1_200,
-      toolResultCompactionRatio: 0.3,
+    // Sticky deduplication is applied BEFORE measuring hard or soft budget pressure:
+    // with c1 + c2 + c3 (~1,920 raw tokens), sticky c2 alone brings the request down
+    // to ~1,330 tokens so neither c3 (at softBudget=1,500) nor c1 (at hard budget=1,500)
+    // is prematurely rewritten.
+    const threeCopies = [
+      { role: 'user', content: 'inspect file' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'FileRead', input: {} }] },
+      { role: 'tool', toolCallId: 'c1', content: repeatedBody },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'c2', name: 'FileRead', input: {} }] },
+      { role: 'tool', toolCallId: 'c2', content: repeatedBody },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'c3', name: 'FileRead', input: {} }] },
+      { role: 'tool', toolCallId: 'c3', content: repeatedBody },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'c4', name: 'FileRead', input: {} }] },
+      { role: 'tool', toolCallId: 'c4', content: 'latest small result' },
+    ];
+    const threeCopyRefs = new Map([['c2', 'c1'], ['c3', 'c1']]);
+    const stickyPreventsSoftBust = fitProviderRequestToContext(threeCopies, {
+      contextWindow: 3_000,
+      toolResultCompactionRatio: 0.5,
+      repeatedToolResultRefs: threeCopyRefs,
+      deduplicatedToolCallIds: new Set(['c2']),
+    });
+    expect(stickyPreventsSoftBust.meta.compactedToolResults).toBe(0);
+    expect(stickyPreventsSoftBust.meta.deduplicatedToolCallIds).toEqual(['c2']);
+    expect(stickyPreventsSoftBust.messages[2].content).toBe(repeatedBody);
+    expect(stickyPreventsSoftBust.messages[4].content).toContain('Unchanged read output');
+    expect(stickyPreventsSoftBust.messages[6].content).toBe(repeatedBody);
+
+    const stickyPreventsHardCompact = fitProviderRequestToContext(threeCopies, {
+      contextWindow: 1_500,
+      repeatedToolResultRefs: threeCopyRefs,
+      deduplicatedToolCallIds: new Set(['c2']),
+    });
+    expect(stickyPreventsHardCompact.meta.compactedToolResults).toBe(0);
+    expect(stickyPreventsHardCompact.messages[2].content).toBe(repeatedBody);
+    expect(stickyPreventsHardCompact.messages[4].content).toContain('Unchanged read output');
+    expect(stickyPreventsHardCompact.messages[6].content).toBe(repeatedBody);
+
+    // Under severe soft-budget pressure (hard window easily fits both bodies, so hard
+    // pass leaves c1 intact, then pre-dedup references c1 and softCompact must sample c1),
+    // the fallback ensures c2 never retains a dangling reference to a sampled original.
+    const severeSoftPressure = fitProviderRequestToContext(messages, {
+      contextWindow: 3_000,
+      toolResultCompactionRatio: 0.15,
       repeatedToolResultRefs,
     });
-    expect(severePressure.messages[2].content.length).toBeLessThan(repeatedBody.length);
-    expect(severePressure.messages[4].content).not.toContain('Unchanged read output');
+    expect(severeSoftPressure.meta.compactedToolResults).toBeGreaterThanOrEqual(1);
+    expect(severeSoftPressure.messages[2].content.length).toBeLessThan(repeatedBody.length);
+    expect(severeSoftPressure.messages[4].content).not.toContain('Unchanged read output');
 
     // Streamlined software scene stays focused (dropping unrelated encyclopedia checklists)
     // and includes line-by-line spec boundary checks.
