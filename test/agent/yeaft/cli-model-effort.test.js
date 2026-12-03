@@ -19,7 +19,7 @@ function makeTempDir(prefix) {
   return dir;
 }
 
-async function startMockResponsesServer() {
+async function startMockResponsesServer(buildEvents = null) {
   const requests = [];
   const server = createServer((req, res) => {
     let raw = '';
@@ -35,7 +35,7 @@ async function startMockResponsesServer() {
         'cache-control': 'no-cache',
         connection: 'keep-alive',
       });
-      const events = [
+      const events = buildEvents?.(requests.length) || [
         { type: 'response.created', response: { id: 'resp_test_1', status: 'in_progress' } },
         { type: 'response.output_text.delta', delta: 'OK' },
         {
@@ -108,6 +108,60 @@ afterEach(async () => {
 });
 
 describe('CLI and loadConfig modelEffort propagation', () => {
+  it.each([false, true])('delivers a finite Bash exit in stream-json, but not a persistent exit (persistent=%s)', async (persistent) => {
+    const yeaftDir = makeTempDir('yeaft-cli-shell-');
+    const workDir = makeTempDir('yeaft-cli-shell-work-');
+    writeFileSync(join(workDir, 'shell-fixture.cjs'), `const fs = require('node:fs');
+const timer = setInterval(() => {
+  if (!fs.existsSync('release')) return;
+  clearInterval(timer);
+  console.log('FINISHED SHELL FIXTURE');
+}, 20);
+setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
+    const input = { command: `${process.platform === 'win32' ? '& ' : ''}"${process.execPath}" shell-fixture.cjs`,
+      background: true, ...(persistent ? { persistent: true } : {}) };
+    const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'Bash', arguments: JSON.stringify(input), status: 'completed' };
+    const { baseUrl, requests } = await startMockResponsesServer(count => count === 1 ? [
+      { type: 'response.output_item.done', output_index: 0, item },
+      { type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [item] } },
+    ] : [
+      { type: 'response.output_text.delta', delta: count === 2 ? 'Started the command.' : 'The command succeeded.' },
+      { type: 'response.completed', response: { id: `resp_${count}`, status: 'completed' } },
+    ]);
+    writeTestConfig(yeaftDir, baseUrl);
+    const run = execFileAsync(process.execPath, [CLI_PATH, '--output-format', 'stream-json', '--skip-mcp',
+      '--skip-skills', '--cwd', workDir, 'Run the background fixture.'], { env: cliEnv(yeaftDir), timeout: 20_000 });
+    let pending = '';
+    run.child.stdout.setEncoding('utf8');
+    run.child.stdout.on('data', chunk => {
+      const lines = (pending + chunk).split('\n');
+      pending = lines.pop();
+      for (const line of lines) {
+        let frame;
+        try { frame = JSON.parse(line); } catch { continue; }
+        // Release only when parked, or after a detached/old implementation
+        // already finished its model turn. No timing assumption about spawn.
+        if ((frame.type === 'async_task' && frame.subtype === 'wait_start') || frame.type === 'result') {
+          writeFileSync(join(workDir, 'release'), 'yes');
+        }
+      }
+    });
+    const { stdout } = await run;
+    const frames = stdout.trim().split('\n').map(line => JSON.parse(line));
+    expect(frames.filter(f => f.type === 'result')).toEqual([expect.objectContaining({ is_error: false })]);
+    expect(frames.find(f => f.type === 'task' && f.subtype === 'started')?.task?.resultDelivery)
+      .toBe(persistent ? 'status_only' : 'model_reentry');
+    expect(frames.some(f => f.type === 'async_task' && f.subtype === 'wait_start')).toBe(!persistent);
+    expect(requests).toHaveLength(persistent ? 2 : 3);
+    if (!persistent) {
+      expect(frames.filter(f => f.type === 'task' && f.subtype === 'completed')).toHaveLength(1);
+      const resultInput = JSON.stringify(requests[2].body.input);
+      expect(resultInput).toContain('exitCode: 0');
+      expect(resultInput).toContain('FINISHED SHELL FIXTURE');
+    }
+    expect(JSON.stringify(requests[1].body.input)).not.toContain('FINISHED SHELL FIXTURE');
+  }, 25_000);
+
   it('preserves modelEffort from config.json and overrides in loadConfig()', () => {
     const dir = makeTempDir('yeaft-cfg-effort-');
     writeTestConfig(dir, 'http://127.0.0.1:1/v1', { modelEffort: 'xhigh' });

@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { setTimeout as realTimeout } from 'node:timers';
-import { mkdtempSync, rmSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ctx from '../../../agent/context.js';
@@ -19,6 +19,8 @@ import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import routeForward from '../../../agent/yeaft/tools/route-forward.js';
 import { GeminiAdapter } from '../../../agent/yeaft/llm/gemini.js';
 import { LLMAuthError } from '../../../agent/yeaft/llm/adapter.js';
+import { TaskManager } from '../../../agent/yeaft/tasks/manager.js';
+import bash from '../../../agent/yeaft/tools/bash.js';
 
 let root;
 const gates = [];
@@ -35,7 +37,7 @@ afterEach(async () => {
 });
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); const gate = { promise, resolve }; gates.push(gate); return gate; }
 async function until(fn) { for (let i = 0; i < 400; i++) { if (fn()) return; await new Promise(r => realTimeout(r, 5)); } throw Error('condition timed out'); }
-function setup(adapter, roster = ['omni'], config = {}, sceneId) {
+function setup(adapter, roster = ['omni'], config = {}, sceneId, { enableTasks = false } = {}) {
   root = mkdtempSync(join(tmpdir(), 'session-parallel-'));
   seedDefaultVps(join(root, 'virtual-persons'));
   const meta = createSessionFromSpec(root, { name: 'Parallel', roster, defaultVpId: 'omni', sceneId });
@@ -47,12 +49,59 @@ function setup(adapter, roster = ['omni'], config = {}, sceneId) {
   ctx.outboundSendQueue = []; ctx.outboundSendQueueBytes = 0; ctx.outboundSendQueueActive = false;
   ctx.messageBuffer = []; ctx.messageBufferBytes = 0;
   const toolRegistry = new ToolRegistry();
-  bridge.__testSetSession({ adapter, trace: new NullTrace(), conversationStore: store,
-    config: { model: 'test-model', maxOutputTokens: 1024, ...config }, toolRegistry, yeaftDir: root });
-  return { store, toolRegistry, sessionId: meta.id, send: (id, text) => bridge.handleYeaftSessionSend({ sessionId: meta.id, id, text }) };
+  const taskManager = enableTasks ? new TaskManager({ yeaftDir: root }) : null;
+  const runtime = { adapter, trace: new NullTrace(), conversationStore: store,
+    config: { model: 'test-model', maxOutputTokens: 1024, ...config }, toolRegistry, yeaftDir: root, taskManager };
+  bridge.__testSetSession(runtime);
+  if (taskManager) bridge.installYeaftRuntimeBridge(runtime);
+  return { store, toolRegistry, taskManager, sessionId: meta.id, send: (id, text) => bridge.handleYeaftSessionSend({ sessionId: meta.id, id, text }) };
 }
 const frames = () => [...(ctx.ws?.sent || []), ...ctx.outboundSendQueue.map(item => item.msg)];
 const events = type => frames().filter(frame => frame.event?.type === type);
+
+it('routes a Bash result to the owning Web Session after its waiting turn has ended', async () => {
+  const requests = [];
+  const command = `${process.platform === 'win32' ? '& ' : ''}"${process.execPath}" late-bash.cjs`;
+  const { send, store, taskManager, sessionId, toolRegistry } = setup({ async *stream(params) {
+    requests.push(JSON.stringify(params.messages));
+    if (requests.length === 1) {
+      yield { type: 'tool_call', id: 'bash-late-1', name: 'Bash', input: { command, cwd: root, background: true } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+    } else {
+      yield { type: 'text_delta', text: requests.length === 2 ? 'Waiting for the command.' : 'The background command completed.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+    }
+  } }, ['omni'], { asyncTaskWaitTimeoutMs: 25, projectDocMaxBytes: 0 }, undefined, { enableTasks: true });
+  const release = join(root, 'release');
+  writeFileSync(join(root, 'late-bash.cjs'), `const fs = require('node:fs');
+const timer = setInterval(() => {
+  if (!fs.existsSync('release')) return;
+  clearInterval(timer);
+  console.log('LATE SHELL RESULT');
+}, 20);
+setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
+  toolRegistry.register(bash);
+  try {
+    await send('user-bash-late', 'Run a long command and report the result.');
+    await until(() => events('vp_turn_end').length === 1);
+    expect(requests).toHaveLength(2);
+    const [task] = taskManager.listActiveTasks(sessionId);
+    expect(task).toMatchObject({ ownerVpId: 'omni', resultDelivery: 'model_reentry' });
+    expect(events('vp_async_task_wait_end').at(-1)?.event).toMatchObject({ timedOut: true, deferredTaskIds: [task.id] });
+    writeFileSync(release, 'yes');
+    await until(() => events('vp_turn_end').length === 2);
+    expect(requests).toHaveLength(3);
+    expect(requests[2]).toContain('exitCode: 0');
+    expect(requests[2]).toContain('LATE SHELL RESULT');
+    expect(events('vp_turn_end').map(frame => frame.event.vpId)).toEqual(['omni', 'omni']);
+    expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user').map(row => row.content))
+      .toEqual(['Run a long command and report the result.']);
+  } finally {
+    writeFileSync(release, 'yes');
+    await Promise.all(taskManager.listActiveTasks(sessionId).map(task => taskManager.waitForTask(sessionId, task.id, { timeoutMs: 9000 })));
+    await bridge.__testDrainVpDrivers();
+  }
+}, 12_000);
 
 it('projects one VP’s silent stage across tools and provider waits; text re-arms it and abort retires it', async () => {
   const toolGate = deferred();

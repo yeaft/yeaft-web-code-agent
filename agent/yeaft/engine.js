@@ -1686,8 +1686,9 @@ export class Engine {
       requestToolBatchBarrier: vpCtx?.requestToolBatchBarrier,
       // Result-producing async-task ownership hook. Tools such as SpawnAgent
       // call this with the new `task.id` so the engine keeps the current query
-      // parked at end_turn until the result arrives. Persistent background
-      // shell tasks are status-only and intentionally do not call this hook.
+      // parked at end_turn until the result arrives. Bash opts in only when
+      // the host has wired Session result delivery (including late rescue).
+      canDeliverShellTaskResult: vpCtx?.canDeliverShellTaskResult === true,
       registerAsyncTask: (taskId, meta = {}) => {
         const current = typeof vpCtx?.currentToolCall === 'function' ? vpCtx.currentToolCall() : null;
         this.#registerAsyncTask(taskId, { ...(current || {}), ...(meta || {}) });
@@ -5597,6 +5598,10 @@ export class Engine {
         requestIdentity,
         queryTurnId,
         causalRootId,
+        // Child Engines inherit the coordinator for existing sub-agent work,
+        // but do not have a rescue route back to the child after its turn ends.
+        canDeliverShellTaskResult: !isSubAgent && !vpPersona?.subAgent
+          && typeof this.#asyncTaskCoordinator?.onRegister === 'function',
         webResearch,
         historyBeforeSeq: knowledgeBeforeSeq,
         knowledgeSessionIds,

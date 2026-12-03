@@ -129,6 +129,23 @@ describe('TaskManager', () => {
     expect(messages).toHaveLength(0);
   });
 
+  it('delivers a synchronous shell launch failure after returning the task to its owner', async () => {
+    const events = [];
+    const manager = new TaskManager({ yeaftDir: dir, onEvent: event => events.push(event) });
+    const task = manager.startShellTask({ command: 'echo never-started', cwd: `${dir}\0`,
+      sessionId: 'shell-session', resultDelivery: 'model_reentry',
+      // Use the native shell directly to make cwd validation deterministic.
+      runtimePlatform: { platform: process.platform, isWindows: process.platform === 'win32', isLinux: false },
+    });
+    expect(events.map(event => event.event)).toEqual(['started']);
+    expect(task).toMatchObject({ kind: 'shell', status: 'running', resultDelivery: 'model_reentry' });
+    await expect(manager.waitForTask(task.sessionId, task.id, { timeoutMs: 500 })).resolves.toMatchObject({
+      ok: true, task: { status: 'failed', resultDelivery: 'model_reentry', result: { error: expect.any(String) } },
+    });
+    expect(events.map(event => event.event)).toEqual(['started', 'completed']);
+    expect(manager.listActiveTasks(task.sessionId)).toEqual([]);
+  });
+
   it('returns a bounded task log by default, using owner fences and explicit paging', async () => {
     const manager = new TaskManager({ yeaftDir: dir });
     const sessionId = 'session_wait';
