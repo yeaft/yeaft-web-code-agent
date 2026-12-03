@@ -3292,47 +3292,61 @@ export class Engine {
         }
       }
 
-      // Tool availability depends on live Session state. A Bash call can start a
-      // background task (or a sub-agent can appear) during the prior loop, so
-      // monotonically absorb newly required schemas before the next provider
-      // call without revoking schemas mid-turn (which would bust prompt cache).
-      activeTaskSnapshots = this.#taskManager
-        && typeof this.#taskManager.listActiveTasks === 'function'
-        ? this.#taskManager.listActiveTasks(runtimeSessionId)
-        : [];
-      activeToolNames = syncTurnActiveToolNames();
-      const toolProtocol = normalizeProtocolName(routedProtocol || requestConfig.adapter);
-      toolDefs = this.#getToolDefs(effectiveCollabToolPolicy, activeToolNames, toolProtocol);
       // Only a child registry supplies this policy. Budget exhaustion closes
       // investigation, not the evidence-bearing conversation: reserve one
       // tool-free response for a useful handoff, under the existing signal.
-      const executionPolicy = isSubAgent
-        ? this.#toolRegistry?.prepareProviderRequest?.() : null;
-      const progressReporting = progressReportPending;
-      if (executionPolicy?.finalize || progressReporting) toolDefs = [];
-      ({ resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
-        skillManager: this.#skillManager,
-        prompt,
-        explicitSkillName,
-      }));
-      const currentSkillNames = new Set(resolvedSkills.map(skill => skill.name));
-      for (const skill of resolvedSkills) {
-        if (!reportedSkillNames.has(skill.name)) {
-          yield { type: 'skill_loaded', turnId: queryTurnId, skill };
+      // While resuming a paused Anthropic server operation (`pause_turn`), keep
+      // the exact frozen tool schemas, skills, and system prompt so live config
+      // or catalog refreshes cannot alter a signed prefix or trigger a spurious
+      // mid-conversation instruction update.
+      const executionPolicy = pendingServerOperation && pendingServerOperationRoute
+        ? pendingServerOperationRoute.executionPolicy
+        : (isSubAgent ? this.#toolRegistry?.prepareProviderRequest?.() : null);
+      const progressReporting = pendingServerOperation && pendingServerOperationRoute
+        ? pendingServerOperationRoute.progressReporting
+        : progressReportPending;
+      if (pendingServerOperation && pendingServerOperationRoute) {
+        toolDefs = structuredClone(pendingServerOperationRoute.toolDefs);
+        systemPrompt = pendingServerOperationRoute.systemPrompt;
+      } else {
+        // Tool availability depends on live Session state. A Bash call can start a
+        // background task (or a sub-agent can appear) during the prior loop, so
+        // monotonically absorb newly required schemas before the next provider
+        // call without revoking schemas mid-turn (which would bust prompt cache).
+        activeTaskSnapshots = this.#taskManager
+          && typeof this.#taskManager.listActiveTasks === 'function'
+          ? this.#taskManager.listActiveTasks(runtimeSessionId)
+          : [];
+        activeToolNames = syncTurnActiveToolNames();
+        const toolProtocol = normalizeProtocolName(routedProtocol || requestConfig.adapter);
+        toolDefs = this.#getToolDefs(effectiveCollabToolPolicy, activeToolNames, toolProtocol);
+        if (executionPolicy?.finalize || progressReporting) toolDefs = [];
+        ({ resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
+          skillManager: this.#skillManager,
+          prompt,
+          explicitSkillName,
+        }));
+        const currentSkillNames = new Set(resolvedSkills.map(skill => skill.name));
+        for (const skill of resolvedSkills) {
+          if (!reportedSkillNames.has(skill.name)) {
+            yield { type: 'skill_loaded', turnId: queryTurnId, skill };
+          }
         }
+        if (skillResolutionError && skillResolutionError !== reportedSkillError) {
+          yield { type: 'skill_error', turnId: queryTurnId, skillName: explicitSkillName, message: skillResolutionError };
+        }
+        reportedSkillNames = currentSkillNames;
+        reportedSkillError = skillResolutionError;
+        systemPrompt = buildCurrentSystemPrompt();
+        if (executionPolicy?.prompt) systemPrompt += `\n\n${executionPolicy.prompt}`;
+        if (progressReporting) systemPrompt += `\n\n${progressReminder('report', queryProgress.snapshot().reason)}`;
       }
-      if (skillResolutionError && skillResolutionError !== reportedSkillError) {
-        yield { type: 'skill_error', turnId: queryTurnId, skillName: explicitSkillName, message: skillResolutionError };
-      }
-      reportedSkillNames = currentSkillNames;
-      reportedSkillError = skillResolutionError;
-      systemPrompt = buildCurrentSystemPrompt();
-      if (executionPolicy?.prompt) systemPrompt += `\n\n${executionPolicy.prompt}`;
-      if (progressReporting) systemPrompt += `\n\n${progressReminder('report', queryProgress.snapshot().reason)}`;
       let requestDebugMessages = [];
       let requestInputBreakdown = null;
       let requestPrefixSnapshot = null;
       let providerRequestPolicy = null;
+      let lastSentWireMessages = null;
+      let lastSentHistoryMessageCount = 0;
 
       try {
         // Resolve effort per provider request so a saved Session effort takes
@@ -3420,7 +3434,11 @@ export class Engine {
         // Retry continuation is part of the active turn. Like the opening user
         // row and tool-loop traffic, it must not consume the 32K history budget.
         const historyBudget = Math.max(0, requestConfig.messageTokenBudget || 32768);
-        const buckets = useMessageHistory && !signedAnthropicPrefix && !rolloverSeed ? buildHistoryBuckets(conversationMessages, {
+        const pinnedPausedMessages = !signedAnthropicPrefix && pendingServerOperation
+          && Array.isArray(pendingServerOperationRoute?.messages)
+          ? pendingServerOperationRoute.messages
+          : null;
+        const buckets = useMessageHistory && !signedAnthropicPrefix && !rolloverSeed && !pinnedPausedMessages ? buildHistoryBuckets(conversationMessages, {
           prompt,
           relatedTurns: relatedHistoryTurns,
           recentTurnCap: Math.max(10, requestConfig.yeaft?.recentTurnsLimit ?? 10),
@@ -3436,6 +3454,11 @@ export class Engine {
         let historyMessageCount = 0;
         const requestHistory = signedAnthropicPrefix
           ? [...signedAnthropicPrefix.messages, ...conversationMessages.slice(signedAnthropicPrefix.conversationCursor)]
+          : pinnedPausedMessages
+            ? (() => {
+              historyMessageCount = pendingServerOperationRoute.historyMessageCount ?? 0;
+              return pinnedPausedMessages;
+            })()
           : rolloverSeed ? [rolloverSeed, ...conversationMessages.slice(rolloverCursor)]
           : buckets?.messages || (() => {
             const historical = trimSnapshotForBudget(conversationMessages.slice(0, turnStartIdx), {
@@ -3633,6 +3656,39 @@ export class Engine {
           language: requestConfig.language,
         };
         const fitRequest = candidate => {
+          if (!signedAnthropicPrefix && pinnedPausedMessages) {
+            // An unsigned paused Anthropic continuation must send the exact
+            // previously-fitted messages plus the paused assistant intact. Never
+            // let generic hard-fitting strip `providerState` or drop the paused
+            // assistant; shrink output headroom first, and fail closed before
+            // dispatch if the paused continuation cannot fit.
+            const inputTokens = fitOptions.systemTokens + toolSchemaTokens + estimateHistoryMessagesTokens(candidate);
+            contextOutputLimit = Math.floor(fitOptions.contextWindow - inputTokens);
+            requestMaxOutputTokens = Math.min(configuredOutputReserve, contextOutputLimit);
+            if (requestMaxOutputTokens < Math.min(configuredOutputReserve, 1024)) {
+              throw new ProviderContextBudgetError('paused server operation cannot fit in context window without altering assistant state');
+            }
+            return {
+              messages: candidate,
+              meta: {
+                contextWindow: fitOptions.contextWindow,
+                staticTokens: fitOptions.systemTokens + toolSchemaTokens + requestMaxOutputTokens,
+                estimatedTokens: inputTokens + requestMaxOutputTokens,
+                estimatedInputTokens: inputTokens,
+                configuredOutputReserve,
+                outputReserve: requestMaxOutputTokens,
+                historyMessagesAfter: historyMessageCount,
+                droppedHistoryMessages: 0,
+                droppedCurrentMessages: 0,
+                compactedToolResults: 0,
+                compactedToolResultTokensSaved: 0,
+                compactedToolCallIds: [],
+                deduplicatedToolResults: 0,
+                deduplicatedToolResultTokensSaved: 0,
+                deduplicatedToolCallIds: [],
+              },
+            };
+          }
           if (!signedAnthropicPrefix) return fitProviderRequestToContext(candidate, fitOptions);
           // The previous request is byte-stable. Its usage (including cache)
           // replaces its estimate, not merely a lower bound that can never fall.
@@ -3715,10 +3771,12 @@ export class Engine {
           throw new ProviderContextBudgetError('active context reached the rollover threshold');
         }
         wireMessages = fittedRequest.messages;
+        lastSentWireMessages = wireMessages;
         requestMediaBytes = inlineMediaBytes(wireMessages);
         const deliveredTaskIds = taskDeliveries.filter(({ text }) => includesDelivery(wireMessages, text))
           .map(({ taskId }) => taskId);
         historyMessageCount = fittedRequest.meta.historyMessagesAfter;
+        lastSentHistoryMessageCount = historyMessageCount;
         if (requestMaxOutputTokens < configuredOutputReserve) {
           this.#trace.log?.('request_output_reserve', {
             sessionId: runtimeSessionId, turnId: queryTurnId, model: currentModel,
@@ -4187,6 +4245,12 @@ export class Engine {
               effortProtocol,
               resolvedEffort: attemptedResolvedEffort,
               effortSource: attemptedEffortSource,
+              systemPrompt: currentSystemInstructions,
+              toolDefs: structuredClone(toolDefs),
+              executionPolicy,
+              progressReporting,
+              messages: null,
+              historyMessageCount,
             }
           : null;
         lastSuccessfulModel = currentModel;
@@ -5055,6 +5119,13 @@ export class Engine {
       }
       const boundProviderState = bindProviderState(providerState, assistantMsg);
       if (boundProviderState) assistantMsg.providerState = boundProviderState;
+      if (pendingServerOperation && pendingServerOperationRoute && lastSentWireMessages) {
+        pendingServerOperationRoute.messages = [
+          ...projectToolImages.copySnapshot(lastSentWireMessages),
+          assistantMsg,
+        ];
+        pendingServerOperationRoute.historyMessageCount = lastSentHistoryMessageCount;
+      }
       // Only prefix-enforced models need an append-only request tape. Legacy
       // Claude signatures alone do not imply support for inline system/tools.
       if (requestPrefixSnapshot && (signedAnthropicPrefix || (boundProviderState?.protocol === 'anthropic'

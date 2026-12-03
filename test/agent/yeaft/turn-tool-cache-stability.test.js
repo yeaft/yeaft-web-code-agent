@@ -219,6 +219,7 @@ describe('Engine turn tool-list cache stability', () => {
       'Run agent tests and check coding agent config',
       'Run two agent tests before pushing',
       'Run two parallel agent tests before pushing',
+      'Run two parallel worker tests before pushing',
       '修复表单提交和合并数组的并行处理逻辑，独立测试模块要通过',
     ]) {
       const active = resolveActiveToolNames({ toolNames, prompt, messages: [] });
@@ -548,15 +549,16 @@ describe('Engine turn tool-list cache stability', () => {
       const events = await collect(engine.query({ prompt: 'run paused recovery', messages: [] }));
       expect(requests).toHaveLength(7);
       const r0PrePause = requests[4].messages.find(m => m.toolCallId === 'r0')?.content;
+      const r2PrePause = requests[4].messages.find(m => m.toolCallId === 'r2')?.content;
       expect(r0PrePause.length).toBeLessThan(uniqueBulkyBody.length);
-      expect(requests[4].messages.find(m => m.toolCallId === 'r2')?.content).toContain('Unchanged read output');
-      // Both continuation attempts stay on claude-primary, keep r0 sampled and r2 deduplicated,
+      expect(r2PrePause).toContain('Unchanged read output');
+      // Both continuation attempts stay on claude-primary, keep r0 and r2 byte-identical to pre-pause,
       // and end on the exact paused assistant.
       for (const req of [requests[5], requests[6]]) {
         expect(req.model).toBe('claude-primary');
         expect(req.messages.at(-1)).toMatchObject({ role: 'assistant', content: 'Paused server op.' });
-        expect(req.messages.find(m => m.toolCallId === 'r0')?.content.length).toBeLessThan(uniqueBulkyBody.length);
-        expect(req.messages.find(m => m.toolCallId === 'r2')?.content).toContain('Unchanged read output');
+        expect(req.messages.find(m => m.toolCallId === 'r0')?.content).toBe(r0PrePause);
+        expect(req.messages.find(m => m.toolCallId === 'r2')?.content).toBe(r2PrePause);
       }
       expect(events.some(e => e.type === 'fallback')).toBe(false);
       expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'end_turn', terminal: true });
@@ -636,16 +638,17 @@ describe('Engine turn tool-list cache stability', () => {
       expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'error', terminal: true });
     }
 
-    // 4. Wire-level AdapterRouter regression: refreshing config and provider catalog to a different
-    //    provider during pause_turn retry backoff MUST keep the retried continuation on the exact
-    //    original Anthropic route and request body.
+    // 4. Wire-level AdapterRouter regression (signed prefix-bound Anthropic + SpawnAgent catalog notice):
+    //    refreshing config, availableModels, and provider catalog to OpenAI during pause_turn retry backoff
+    //    MUST keep the frozen prompt, schemas, route, and signed paused server_tool_use tail intact without
+    //    triggering ProviderStateError or switching providers.
     {
       const anthropicProvider = {
         name: 'anth',
         protocol: 'anthropic',
         baseUrl: 'https://anthropic-paused.invalid',
         apiKey: 'anth-key',
-        models: ['claude-sonnet-4.6'],
+        models: ['claude-opus-4-8'],
       };
       const openaiProvider = {
         name: 'oai',
@@ -665,9 +668,13 @@ describe('Engine turn tool-list cache stability', () => {
         wireCalls.push({ url: String(url), body });
         if (wireCalls.length === 1) {
           return sse([
-            { type: 'message_start', message: { id: 'msg_pause_1', model: 'claude-sonnet-4.6', usage: { input_tokens: 100, output_tokens: 10 } } },
-            { type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: {} } },
+            { type: 'message_start', message: { id: 'msg_pause_1', model: 'claude-opus-4-8', usage: { input_tokens: 100, output_tokens: 10 } } },
+            { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Checking search.' } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig-pause-1' } },
             { type: 'content_block_stop', index: 0 },
+            { type: 'content_block_start', index: 1, content_block: { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: {} } },
+            { type: 'content_block_stop', index: 1 },
             { type: 'message_delta', delta: { stop_reason: 'pause_turn' }, usage: { output_tokens: 12 } },
             { type: 'message_stop' },
           ]);
@@ -676,7 +683,7 @@ describe('Engine turn tool-list cache stability', () => {
           return new Response(JSON.stringify({ error: { type: 'api_error', message: 'transient outage' } }), { status: 500 });
         }
         return sse([
-          { type: 'message_start', message: { id: 'msg_pause_2', model: 'claude-sonnet-4.6', usage: { input_tokens: 120, output_tokens: 10 } } },
+          { type: 'message_start', message: { id: 'msg_pause_2', model: 'claude-opus-4-8', usage: { input_tokens: 120, output_tokens: 10 } } },
           { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Completed on original route.' } },
           { type: 'content_block_stop', index: 0 },
           { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 8 } },
@@ -685,24 +692,29 @@ describe('Engine turn tool-list cache stability', () => {
       }));
       const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-pause-route-'));
       try {
+        const registry = makeRegistry(['SpawnAgent', 'FileRead']);
         const engine = new Engine({
           yeaftDir,
           adapter: router,
+          toolRegistry: registry,
           trace: new NullTrace(),
           config: {
-            model: 'anth/claude-sonnet-4.6',
+            model: 'anth/claude-opus-4-8',
             maxOutputTokens: 1024,
             projectDocMaxBytes: 0,
+            availableModels: [
+              { id: 'claude-opus-4-8', ref: 'anth/claude-opus-4-8', provider: 'anth', protocol: 'anthropic', supportsEffort: true, effortOptions: ['medium', 'xhigh', 'max'] },
+            ],
             llmRetry: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
           },
         });
         const events = [];
-        for await (const ev of engine.query({ prompt: 'run server search', sessionId: 'pause-route-session', messages: [] })) {
+        for await (const ev of engine.query({ prompt: 'Delegate to a sub-agent or run server search', sessionId: 'pause-route-session', messages: [] })) {
           events.push(ev);
           if (ev.type === 'llm_retry') {
-            // Simulate a live config + catalog refresh switching primary to OpenAI during backoff.
+            // Simulate a live config + catalog refresh removing availableModels and switching primary to OpenAI during backoff.
             router.refreshProviders([openaiProvider]);
-            engine.refreshConfig({ model: 'oai/gpt-5.4' });
+            engine.refreshConfig({ model: 'oai/gpt-5.4', availableModels: [] });
           }
         }
         expect(wireCalls).toHaveLength(3);
@@ -711,17 +723,60 @@ describe('Engine turn tool-list cache stability', () => {
           'https://anthropic-paused.invalid/v1/messages',
           'https://anthropic-paused.invalid/v1/messages',
         ]);
-        expect(wireCalls[1].body.model).toBe('claude-sonnet-4.6');
-        expect(wireCalls[2].body.model).toBe('claude-sonnet-4.6');
+        expect(wireCalls[1].body.model).toBe('claude-opus-4-8');
+        expect(wireCalls[2].body.model).toBe('claude-opus-4-8');
+        expect(wireCalls[2].body.system).toEqual(wireCalls[0].body.system);
+        expect(wireCalls[2].body.tools).toEqual(wireCalls[0].body.tools);
         expect(wireCalls[2].body.messages.at(-1)).toMatchObject({
           role: 'assistant',
-          content: [expect.objectContaining({ type: 'server_tool_use', id: 'srv_1' })],
+          content: expect.arrayContaining([
+            expect.objectContaining({ type: 'thinking', signature: 'sig-pause-1' }),
+            expect.objectContaining({ type: 'server_tool_use', id: 'srv_1' }),
+          ]),
         });
         expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'end_turn', terminal: true });
       } finally {
         vi.unstubAllGlobals();
         rmSync(yeaftDir, { recursive: true, force: true });
       }
+    }
+
+    // 5. Unsigned pause_turn whose paused assistant cannot fit in the context window MUST fail closed
+    //    before dispatch rather than letting hard-fitting strip providerState or resend the opening prompt.
+    {
+      const requests = [];
+      const largePausedText = 'PAUSED_STATE_PAYLOAD_'.repeat(120);
+      const largeNativeState = {
+        version: 1,
+        protocol: 'anthropic',
+        responseId: 'resp-pause-tight',
+        items: [{ type: 'text', text: largePausedText }],
+        projectionDigest: providerProjectionDigest({ content: largePausedText }),
+      };
+      const engine = new Engine({
+        trace: new NullTrace(),
+        config: {
+          model: 'claude-primary',
+          maxOutputTokens: 256,
+          modelInfo: { contextWindow: 1_200, maxOutput: 256 },
+          projectDocMaxBytes: 0,
+          llmRetry: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
+        },
+        adapter: {
+          async *stream(req) {
+            requests.push(structuredClone(req.messages));
+            yield { type: 'text_delta', text: largePausedText };
+            yield { type: 'provider_state', providerState: largeNativeState };
+            yield { type: 'stop', stopReason: 'pause_turn' };
+          },
+        },
+      });
+      const events = await collect(engine.query({
+        prompt: 'OPENING_USER_PROMPT_'.repeat(55),
+        messages: [],
+      }));
+      expect(requests).toHaveLength(1);
+      expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'error', terminal: true });
     }
   });
 
