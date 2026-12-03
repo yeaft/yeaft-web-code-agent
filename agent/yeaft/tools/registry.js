@@ -483,7 +483,7 @@ export class ToolRegistry {
    * Sessions).
    *
    * @param {string} [language='en']
-   * @param {{ collabToolPolicy?: string, plugins?: object, activeToolNames?: Set<string>|string[] }} [opts]
+   * @param {{ collabToolPolicy?: string, plugins?: object, activeToolNames?: Set<string>|string[], protocol?: string }} [opts]
    * @returns {{ name: string, description: string, parameters: object }[]}
    */
   #hasAllowedMcpTools(plugins, collabToolPolicy) {
@@ -494,6 +494,7 @@ export class ToolRegistry {
 
   getToolDefs(language = 'en', opts = {}) {
     const lang = normalizeLanguage(language);
+    const protocol = opts?.protocol;
     const collabToolPolicy = normalizeCollabToolPolicy(opts?.collabToolPolicy);
     const activeToolNames = opts?.activeToolNames instanceof Set
       ? opts.activeToolNames
@@ -506,7 +507,9 @@ export class ToolRegistry {
       .map(t => {
         return {
           name: t.name,
-          description: localizeVisibleText(t.description, lang, t.name),
+          description: localizeVisibleText(
+            protocol && Object.hasOwn(t.descriptionByProtocol || {}, protocol)
+              ? t.descriptionByProtocol[protocol] : t.description, lang, t.name),
           parameters: localizeParameters(t.parameters, lang, t.name),
         };
       });
