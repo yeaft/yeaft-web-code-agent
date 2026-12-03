@@ -28,11 +28,12 @@ vi.mock('../../server/ws-utils.js', async (importOriginal) => ({
   ...(await importOriginal()), sendToWebClient, forwardToAgent, broadcastSessionCatalog,
   broadcastAgentList: vi.fn(async () => {}),
 }));
-const { default: db, closeDb, userDb, yeaftProjectDb: projects, yeaftSessionDb: sessions, scheduledTaskReceiptDb: receipts } = await import('../../server/database.js');
+const { default: db, closeDb, messageDb, sessionDb, userDb, yeaftProjectDb: projects, yeaftSessionDb: sessions, scheduledTaskReceiptDb: receipts } = await import('../../server/database.js');
 const { CONFIG } = await import('../../server/config.js');
 const { agents, webClients } = await import('../../server/context.js');
 const { handleClientConversation } = await import('../../server/handlers/client-conversation.js');
 const { handleAgentOutput } = await import('../../server/handlers/agent-output.js');
+const { buildSessionCatalog } = await import('../../server/ws-utils.js');
 const { projectSessionCatalog } = await import('../../server/session-catalog.js');
 const { handleWebConnection } = await import('../../server/ws-client.js');
 const { completeLogin } = await import('../../server/auth/login.js');
@@ -74,6 +75,35 @@ afterEach(() => {
   db.prepare('DELETE FROM yeaft_project_imports WHERE user_id = ? OR user_id = ?').run(owner, foreignOwner);
 });
 afterAll(() => { closeDb(); rmSync(testDbDir, { recursive: true, force: true }); vi.unstubAllEnvs(); });
+
+it('projects only persisted message timestamps, scopes live activity, and does not lose it on an old Agent snapshot', async () => {
+  const { agent, client } = fixture();
+  const foreign = { authenticated: true, userId: foreignOwner, sent: [] };
+  webClients.set('foreign-client', foreign);
+  const recent = Date.now() - 1_000;
+  const earlier = recent - 6 * 24 * 60 * 60_000;
+  const activityFrame = at => ({ type: 'yeaft_output', sessionId: 'same-id',
+    event: { type: 'session_message_activity', lastMessageAt: at } });
+  sessions.upsertFromSnapshot(owner, 'agent-a', { id: 'same-id', lastMessageAt: earlier });
+  sessions.upsertFromSnapshot(foreignOwner, 'agent-a', { id: 'same-id', lastMessageAt: earlier });
+  sessionDb.create('catalog-cli-message', 'agent-a', 'Alpha', '', null, 'CLI', owner, 'copilot');
+  try {
+    messageDb.add('catalog-cli-message', 'user', 'Old prompt', 'user', null, null, null, earlier);
+    messageDb.add('catalog-cli-message', 'assistant', '{}', 'tool_use');
+    sessionDb.update('catalog-cli-message', { title: 'Renamed', metadataChanged: true });
+    expect(buildSessionCatalog(owner).find(row => row.catalogKey === 'chat:catalog-cli-message').lastMessageAt).toBe(earlier);
+    const snapshot = () => buildSessionCatalog(owner).find(row => row.catalogKey === 'yeaft:agent-a:same-id');
+    expect(snapshot().lastMessageAt).toBe(earlier);
+    await handleAgentOutput('agent-a', agent, activityFrame(recent));
+    await handleAgentOutput('agent-a', agent, activityFrame(earlier));
+    await handleAgentOutput('agent-a', agent, activityFrame(Date.now() + 3_600_000));
+    sessions.upsertFromSnapshot(owner, 'agent-a', { id: 'same-id', name: 'Renamed' });
+    expect(snapshot()).toMatchObject({ title: 'Renamed', lastMessageAt: recent });
+    expect(sessions.getForAgent(foreignOwner, 'agent-a', 'same-id').lastMessageAt).toBe(earlier);
+    expect(client.sent).toEqual([{ type: 'session_message_activity', agentId: 'agent-a', sessionId: 'same-id', lastMessageAt: recent }]);
+    expect(foreign.sent).toEqual([]);
+  } finally { sessionDb.delete('catalog-cli-message'); }
+});
 
 function receipt(overrides = {}) {
   return { agentId: 'agent-a', sessionId: 'task-session', runId: 'run-1', ...overrides };

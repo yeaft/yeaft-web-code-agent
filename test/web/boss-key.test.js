@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Vue from 'vue';
 
-import { availableBossKeySessions, bossKeyCoverStorage, normalizeBossKeyTargets } from '../../web/utils/boss-key.js';
+import { availableBossKeySessions, bossKeyCoverStorage, normalizeBossKeyTargets, recentBossKeyAgents } from '../../web/utils/boss-key.js';
 import { createUserShortcutsState } from '../../web/utils/user-shortcuts.js';
 
 vi.hoisted(() => { globalThis.Pinia = { defineStore: () => () => ({}) }; });
@@ -20,6 +20,21 @@ const memoryStorage = () => {
 beforeEach(() => { vi.stubGlobal('Vue', Vue); });
 
 describe('Boss key', () => {
+  it('only lists Agents with messages in the last five days, not recently edited or hidden Sessions', () => {
+    const now = 1_800_000_000_000;
+    const fiveDays = 5 * 24 * 60 * 60_000;
+    const rows = [
+      row(alpha, { lastMessageAt: now - fiveDays }),
+      row(beta, { lastMessageAt: now - fiveDays - 1, metadataUpdatedAt: now }),
+      row(other, { hidden: true, lastMessageAt: now }),
+      row({ ...other, agentId: 'metadata-only' }, { metadataUpdatedAt: now, createdAt: now }),
+      row({ ...other, agentId: 'future' }, { lastMessageAt: now + fiveDays }),
+      row({ ...other, agentId: 'offline' }, { lastMessageAt: now, availability: 'offline' }),
+    ];
+    expect([...recentBossKeyAgents(rows, now)]).toEqual(['alpha', 'offline']);
+    expect([...recentBossKeyAgents(rows, now + 1)]).toEqual(['offline']);
+  });
+
   it('uses the exact provider + Agent + Session, in priority order, without stale or hidden rows', () => {
     const store = {
       authenticated: true, connectionState: 'connected', _hasHandledAgentList: true, sidebarSessionCatalogLoading: false,

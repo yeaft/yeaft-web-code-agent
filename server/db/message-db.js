@@ -2,8 +2,7 @@ import db from './connection.js';
 import { stmts, transaction } from './connection.js';
 
 export const messageDb = {
-  add(sessionId, role, content, messageType = null, toolName = null, toolInput = null, metadata = null) {
-    const now = Date.now();
+  add(sessionId, role, content, messageType = null, toolName = null, toolInput = null, metadata = null, now = Date.now()) {
     const result = stmts.insertMessage.run(sessionId, role, content, messageType, toolName, toolInput, now, metadata);
     // 更新会话的 updated_at
     // fix-chat-title-sticky: updateSession statement gained a fifth

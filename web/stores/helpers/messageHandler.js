@@ -18,7 +18,7 @@ import { clearSessionLoading, handleCliConversationStartRejection } from './sess
 import { syncConnectionNotice } from './websocket.js';
 import { applyDebugRawRequestDelta } from '../../components/yeaft-debug-helpers.js';
 import { readLastViewedYeaftSession } from './yeaft-session-identity.js';
-import { legacySidebarCatalogReady } from './sidebar-session-catalog.js';
+import { legacySidebarCatalogReady, sidebarCatalogAuthIsCurrent } from './sidebar-session-catalog.js';
 import { handleAgentList, handleAgentSelected } from './handlers/agentHandler.js';
 import {
   handleConversationCreated,
@@ -348,6 +348,18 @@ function hydrateDebugLoopRequests(loops = []) {
   });
 }
 
+function applyCatalogMessageActivity(store, auth, msg, { agentId, sessionId, lastMessageAt }, native) {
+  if (!sidebarCatalogAuthIsCurrent(store, auth) || !agentId || !sessionId
+      || !Number.isSafeInteger(lastMessageAt) || lastMessageAt <= 0
+      || (Object.hasOwn(msg, '_wsAuthGeneration') && (msg._wsAuthGeneration !== auth.authGeneration
+        || msg._wsAuthOwnerId !== (auth.userId || null)))) return;
+  for (const catalog of [store.sessionCatalog, store.hiddenSessionCatalog]) {
+    const row = catalog?.find(row => row.routeRef?.agentId === agentId && row.routeRef.sessionId === sessionId
+      && (row.routeRef.runtimeProvider === 'yeaft') === native);
+    if (row && lastMessageAt > (row.lastMessageAt || 0)) row.lastMessageAt = lastMessageAt;
+  }
+}
+
 export function handleMessage(store, msg) {
   if (!LEGACY_PRODUCT_SURFACES_ENABLED && [
     'work_center_event', 'work_center_response', 'work_center_feature_settings',
@@ -617,7 +629,14 @@ export function handleMessage(store, msg) {
       handleConversationClosed(store, msg);
       break;
 
+    case 'session_message_activity':
+      applyCatalogMessageActivity(store, authStore, msg, msg, true);
+      break;
+
     case 'claude_output':
+      if (msg.messageActivity) applyCatalogMessageActivity(store, authStore, msg, {
+        ...msg.messageActivity, sessionId: msg.conversationId,
+      }, false);
       store.handleAssistantOutputFrame(msg.conversationId, msg.data);
       break;
 

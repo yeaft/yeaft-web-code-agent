@@ -106,7 +106,7 @@ export function verifyPersistedAgentOwnership(agentId, userId, role = null) {
 }
 
 function catalogProjectionInputs(userId, role = null) {
-  const chatSessions = sessionDb.getActiveByUser(userId).filter((session) => {
+  const chatSessions = sessionDb.getActiveCatalogByUser(userId).filter((session) => {
     if (CONFIG.skipAuth || session.user_id === userId) return true;
     if (session.user_id != null) return false;
     // Legacy NULL-owner rows require a durable route proof when their Agent is

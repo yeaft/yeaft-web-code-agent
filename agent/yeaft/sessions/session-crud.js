@@ -51,7 +51,7 @@ import { loadConfig } from '../config.js';
 import { homedir } from 'os';
 import { isAbsolute, join, resolve } from 'path';
 import {
-  openSession, createSession, loadSessionMeta, saveSessionMeta,
+  openSession, createSession, loadSessionMeta, saveSessionMeta, lastSessionMessageAt,
 } from './session-store.js';
 import { normalizeScheduledTask, publicScheduledTask } from './scheduled-task-definition.js';
 import { addVp as rosterAdd, removeVp as rosterRemove, setDefaultVp } from './roster.js';
@@ -1027,7 +1027,7 @@ export function snapshotSessions(yeaftDir) {
   repairSessionStoreAndManifest(yeaftDir);
   const byId = new Map();
   for (const row of listManifestSessions(yeaftDir)) {
-    byId.set(row.meta.id, row.meta);
+    byId.set(row.meta.id, { ...row.meta, lastMessageAt: lastSessionMessageAt(row.dir) });
   }
   // Resolve at most one Agent catalog for public effort aliases in this snapshot.
   let agentConfig;

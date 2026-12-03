@@ -116,6 +116,10 @@ export const sessionDb = {
     return stmts.getActiveSessionsByUser.all(userId).map(mapRow);
   },
 
+  getActiveCatalogByUser(userId) {
+    return stmts.getActiveSessionCatalogByUser.all(userId).map(mapRow);
+  },
+
   delete(id) {
     stmts.deleteSession.run(id);
   },

@@ -6313,6 +6313,7 @@ async function dispatchAcceptedSessionSend({
           ? msg.projectContext
           : null,
       });
+      sendSessionEvent({ type: 'session_message_activity', lastMessageAt: Date.parse(report.message.ts) }, { sessionId });
       const routeWaitStart = perfNowMs();
       // Await only intake into the VP's append queue/inbox, not the model or
       // other running turns. The coordinator's target list alone is not an ack.

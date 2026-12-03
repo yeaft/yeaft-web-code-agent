@@ -28,7 +28,7 @@ import {
   statSync,
 } from 'fs';
 import { join } from 'path';
-import { writeAtomic, openLog, listSegmentFiles, emptyIndex, saveIndex, statSegmentFromDisk } from '../storage/index.js';
+import { writeAtomic, openLog, loadIndex, listSegmentFiles, emptyIndex, saveIndex, statSegmentFromDisk } from '../storage/index.js';
 import { nextMsgId, isReservedVpId, ReservedVpIdError, validateVpId, InvalidVpIdError } from './ids.js';
 
 import { readSessionTurnDeletions, sessionDeletionProjection } from '../conversation/turn-deletion-journal.js';
@@ -38,6 +38,19 @@ import { withCoordinatorLogLock } from './session-turn-fence.js';
 export const SESSION_META_FILE = 'session.json';
 export const LEGACY_GROUP_META_FILE = 'group.json';
 const MESSAGES_DIR = 'messages';
+
+/** Read message activity from the existing log index, never the transcripts. */
+export function lastSessionMessageAt(sessionDir) {
+  const segments = loadIndex(join(sessionDir, MESSAGES_DIR))?.segments || [];
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const ts = segments[i]?.lastTs;
+    if (typeof ts === 'string') {
+      const at = Date.parse(ts);
+      if (Number.isFinite(at)) return at;
+    }
+  }
+  return null;
+}
 
 /**
  * Load (or create) the directory for a single session.

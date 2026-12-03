@@ -1,7 +1,7 @@
 export const en = {
   'userShortcuts.action.bossKey': 'Boss key',
-  'userShortcuts.bossKey.description': 'Set one destination per Agent. The first available Session in this order opens. If none are available, the conversation stays hidden until you select a Session from the list.',
-  'userShortcuts.bossKey.empty': 'No Agents or Sessions to configure yet.',
+  'userShortcuts.bossKey.description': 'Only Agents with a message in the last 5 days are listed. Saved destinations for other Agents are kept. Set one destination per Agent. The first available Session in this order opens. If none are available, the conversation stays hidden until you select a Session from the list.',
+  'userShortcuts.bossKey.empty': 'No Agents with messages in the last 5 days.',
   'userShortcuts.bossKey.priority': 'Priority (highest first)',
   'userShortcuts.bossKey.target': 'Boss key Session for {agent}',
   'userShortcuts.bossKey.unavailable': 'Saved Session unavailable',
@@ -35,8 +35,8 @@ export const en = {
 
 export const zhCN = {
   'userShortcuts.action.bossKey': '老板键',
-  'userShortcuts.bossKey.description': '每个 Agent 可设置一个目标会话，按顺序打开第一个可用的会话。如果都不可用，将隐藏当前对话，直到你从列表里选择一个会话。',
-  'userShortcuts.bossKey.empty': '暂无可配置的 Agent 或会话。',
+  'userShortcuts.bossKey.description': '只列出过去 5 天有消息的 Agent，其他 Agent 已保存的目标仍保留。每个 Agent 可设置一个目标会话，按顺序打开第一个可用的会话。如果都不可用，将隐藏当前对话，直到你从列表里选择一个会话。',
+  'userShortcuts.bossKey.empty': '过去 5 天没有 Agent 产生消息。',
   'userShortcuts.bossKey.priority': '优先级（从高到低）',
   'userShortcuts.bossKey.target': '{agent} 的老板键目标会话',
   'userShortcuts.bossKey.unavailable': '已保存的会话不可用',

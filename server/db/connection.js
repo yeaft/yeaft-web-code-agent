@@ -565,6 +565,7 @@ const yeaftMigrations = [
   `ALTER TABLE yeaft_sessions ADD COLUMN sort_order INTEGER`,
   `ALTER TABLE yeaft_sessions ADD COLUMN metadata_updated_at INTEGER`,
   `ALTER TABLE yeaft_sessions ADD COLUMN task_json TEXT`,
+  `ALTER TABLE yeaft_sessions ADD COLUMN last_message_at INTEGER`,
 ];
 for (const migration of yeaftMigrations) {
   try { db.exec(migration); } catch (_) { /* column exists */ }
@@ -1115,6 +1116,16 @@ export const stmts = {
     SELECT * FROM sessions WHERE (user_id = ? OR user_id IS NULL) AND is_active = 1 ORDER BY updated_at DESC
   `),
 
+  getActiveSessionCatalogByUser: db.prepare(`
+    SELECT s.*, MAX(
+      COALESCE((SELECT created_at FROM messages WHERE session_id = s.id AND role = 'user' ORDER BY id DESC LIMIT 1), 0),
+      COALESCE((SELECT created_at FROM messages WHERE session_id = s.id AND role = 'assistant'
+        AND message_type = 'assistant' ORDER BY id DESC LIMIT 1), 0)
+    ) AS last_message_at
+    FROM sessions s WHERE (s.user_id = ? OR s.user_id IS NULL) AND s.is_active = 1
+    ORDER BY s.updated_at DESC
+  `),
+
   deleteSession: db.prepare(`
     DELETE FROM sessions WHERE id = ?
   `),
@@ -1535,8 +1546,8 @@ export const stmts = {
   upsertYeaftSession: db.prepare(`
     INSERT INTO yeaft_sessions
       (id, user_id, agent_id, name, roster_json, default_vp_id, work_dir,
-       config_json, announcement, created_at, updated_at, is_archived, task_json)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       config_json, announcement, created_at, updated_at, is_archived, task_json, last_message_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id, agent_id, id) DO UPDATE SET
       user_id = COALESCE(excluded.user_id, user_id),
       name = excluded.name,
@@ -1545,10 +1556,16 @@ export const stmts = {
       work_dir = excluded.work_dir,
       config_json = excluded.config_json,
       task_json = excluded.task_json,
+      last_message_at = MAX(COALESCE(yeaft_sessions.last_message_at, 0), COALESCE(excluded.last_message_at, 0)),
       announcement = excluded.announcement,
       created_at = COALESCE(yeaft_sessions.created_at, excluded.created_at),
       updated_at = excluded.updated_at,
       is_archived = excluded.is_archived
+  `),
+
+  touchYeaftSessionMessage: db.prepare(`
+    UPDATE yeaft_sessions SET last_message_at = ?
+    WHERE id = ? AND user_id = ? AND agent_id = ? AND COALESCE(last_message_at, 0) < ?
   `),
 
   touchYeaftSessionMetadata: db.prepare(`

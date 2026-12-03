@@ -5,7 +5,7 @@ test.use({ serverEnv: { YEAFT_LOCAL_RUN: 'true', SERVE_DIST: process.env.BOSS_KE
 
 const session = (agentId, sessionId, title, runtimeProvider = 'yeaft') => ({
   catalogKey: runtimeProvider === 'yeaft' ? `yeaft:${agentId}:${sessionId}` : `chat:${sessionId}`,
-  title, availability: 'online', workDir: '/fixture', runtimeProvider,
+  title, availability: 'online', workDir: '/fixture', runtimeProvider, lastMessageAt: Date.now(),
   routeRef: { runtimeProvider, agentId, sessionId },
 });
 const privateSession = session('alpha', 'source', 'Private working session');
@@ -18,14 +18,14 @@ const agents = [
   { id: 'beta', name: 'Beta', online: true, conversations: [{ id: 'cli', provider: 'copilot', title: cli.title, workDir: '/fixture' }] },
 ];
 
-async function open(page, url, { mode = 'classic', targets, binding = 'Alt+Q', previousCli = false, startEmpty = false, holdNativeCreate = false, diskSession = null } = {}) {
+async function open(page, url, { mode = 'classic', targets, binding = 'Alt+Q', previousCli = false, startEmpty = false, fixtureCatalog = [privateSession, alpha, beta, cli], extraAgents = [], holdNativeCreate = false, diskSession = null } = {}) {
   const origin = new URL(url).origin;
   const host = new URL(url).host;
   const sent = [];
   let push;
   let snapshotRaw;
-  let catalog = startEmpty ? [] : [privateSession, alpha, beta, cli];
-  let currentAgents = previousCli ? [{ ...agents[0], conversations: [oldCli] }, agents[1]] : agents;
+  let catalog = startEmpty ? [] : fixtureCatalog;
+  let currentAgents = [...(previousCli ? [{ ...agents[0], conversations: [oldCli] }, agents[1]] : agents), ...extraAgents];
   await page.route(/.*/, route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   await page.addInitScript(({ mode, targets, binding, previousCli, startEmpty }) => {
     localStorage.setItem('locale', 'en');
@@ -93,6 +93,33 @@ async function configure(page, agent, title) {
   await settings(page).getByRole('combobox', { name: `Boss key Session for ${agent}` }).click();
   await page.locator('.modern-select-menu:visible').getByRole('option', { name: title }).click();
 }
+
+test('Boss key settings hide idle Agents, preserve their targets and reveal them after real message activity', async ({ page, serverUrl }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const old = session('old', 'quiet', 'Previously saved');
+  const neverUsed = session('never', 'empty', 'Empty session');
+  const wire = await open(page, serverUrl, {
+    targets: [alpha.routeRef, old.routeRef, beta.routeRef],
+    fixtureCatalog: [privateSession, alpha, beta, cli,
+      { ...old, lastMessageAt: Date.now() - 6 * 24 * 60 * 60_000, metadataUpdatedAt: Date.now() },
+      { ...neverUsed, lastMessageAt: null, createdAt: Date.now() }],
+    extraAgents: [{ id: 'old', name: 'Old', online: true, conversations: [] },
+      { id: 'never', name: 'Never used', online: true, conversations: [] }],
+  });
+  await page.locator('#session-sidebar .sidebar-nav-item').click();
+  await settings(page).getByRole('button', { name: 'General', exact: true }).click();
+  const chooser = agent => settings(page).getByRole('combobox', { name: `Boss key Session for ${agent}`, exact: true });
+  await expect(chooser('Alpha')).toContainText(alpha.title);
+  await expect(chooser('Beta')).toContainText(beta.title);
+  await expect(chooser('Old')).toHaveCount(0);
+  await expect(chooser('Never used')).toHaveCount(0);
+  await settings(page).getByRole('button', { name: 'Move Beta up' }).click();
+  await expect(settings(page).locator('.boss-key-agent').first()).toContainText('Beta');
+  wire.push({ type: 'session_message_activity', agentId: 'old', sessionId: 'quiet', lastMessageAt: Date.now() });
+  await expect(chooser('Old')).toContainText(old.title);
+  await expect(settings(page).locator('.boss-key-agent').nth(1)).toContainText('Old');
+  await expect(chooser('Never used')).toHaveCount(0);
+});
 
 test('Classic settings bind per Agent, reorder priority, and capture the remapped chord from another control', async ({ page, serverUrl }) => {
   await page.setViewportSize({ width: 1280, height: 800 });

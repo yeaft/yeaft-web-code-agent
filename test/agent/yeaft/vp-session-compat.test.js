@@ -12,6 +12,7 @@ import {
   mergeSessions,
   createSessionFromSpec,
   renameSession,
+  requireSession,
   snapshotSessions,
   updateSessionAnnouncement,
   updateSessionConfig,
@@ -29,6 +30,19 @@ afterEach(async () => {
 });
 
 describe('VP catalog and durable Session compatibility', () => {
+  it('reports the time of a committed coordinator message, not creation or rename', () => {
+    const root = temp('yeaft-session-activity-');
+    const a = createSessionFromSpec(root, { name: 'Messages' });
+    const b = createSessionFromSpec(root, { name: 'Empty' });
+    const ts = '2026-03-19T13:14:15.000Z';
+    const handle = requireSession(root, a.id);
+    try { handle.appendMessage({ from: 'user', text: 'Hello', ts }); } finally { handle.close(); }
+    renameSession(root, a.id, 'Renamed');
+    const rows = new Map(snapshotSessions(root).map(row => [row.id, row]));
+    expect(rows.get(a.id).lastMessageAt).toBe(Date.parse(ts));
+    expect(rows.get(b.id).lastMessageAt).toBeNull();
+  });
+
   it('renders only the chosen localized practices, shared with the stock VP but without its identity', () => {
     const cues = {
       general: ['standard of care', '注意标准'], software: ['expand, migrate, contract', '扩展、迁移、收缩'],
