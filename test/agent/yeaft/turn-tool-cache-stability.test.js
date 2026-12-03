@@ -4,8 +4,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Engine } from '../../../agent/yeaft/engine.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
+import { ConversationStore } from '../../../agent/yeaft/conversation/persist.js';
+import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
+import { fitProviderRequestToContext } from '../../../agent/yeaft/history-window.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import { ALWAYS_VISIBLE_TOOL_NAMES, resolveActiveToolNames } from '../../../agent/yeaft/tools/activation.js';
+import { renderSessionScene } from '../../../agent/yeaft/sessions/scene-prompts.js';
 import { parseSkill, SkillManager } from '../../../agent/yeaft/skills.js';
 
 async function collect(gen) {
@@ -66,12 +70,12 @@ describe('Engine turn tool-list cache stability', () => {
         },
       },
       trace: new NullTrace(),
-      toolRegistry: makeRegistry(['Bash', 'GitRead', 'HistorySearch', 'EnterWorktree', 'ExitWorktree', 'WaitTask']),
+      toolRegistry: makeRegistry(['Bash', 'GitRead', 'HistorySearch', 'EnterWorktree', 'ExitWorktree', 'WaitTask', 'SpawnAgent']),
       config: { model: 'gpt-5', maxOutputTokens: 1024, projectDocMaxBytes: 0 },
     });
 
     const query = (prompt, sessionId, threadId = 'main') => collect(engine.query({ prompt, sessionId, threadId, messages: [] }));
-    await query('Inspect the git diff and a background task', 'session-a');
+    await query('Inspect the git diff and delegate this work', 'session-a');
     await query('What did we decide?', 'session-a');
     await query('Continue', 'session-a');
     await query('Start here', 'session-a', 'another-thread');
@@ -79,16 +83,16 @@ describe('Engine turn tool-list cache stability', () => {
     await query('Start here', 'session-b', 'another-thread');
 
     expect(requests).toEqual([
+      ['Bash', 'GitRead', 'WaitTask', 'SpawnAgent'],
+      ['Bash', 'GitRead', 'HistorySearch', 'WaitTask'],
+      ['Bash', 'GitRead', 'HistorySearch', 'WaitTask'],
+      ['Bash', 'WaitTask'],
       ['Bash', 'GitRead', 'WaitTask'],
-      ['Bash', 'GitRead', 'HistorySearch'],
-      ['Bash', 'GitRead', 'HistorySearch'],
-      ['Bash'],
-      ['Bash', 'GitRead'],
-      ['Bash'],
+      ['Bash', 'WaitTask'],
     ]);
   });
 
-  it('keeps background task tools sticky for the rest of the turn after tasks finish, then resets on the next turn', async () => {
+  it('exposes background task tools from loop 1 when Bash is registered so starting a background task never busts KV cache', async () => {
     let activeTasks = [];
     const requests = [];
     let callIdx = 0;
@@ -108,14 +112,12 @@ describe('Engine turn tool-list cache stability', () => {
           requests.push(req.tools.map(t => t.name));
           callIdx += 1;
           if (callIdx === 1) {
-            // Simulate Bash starting a background task.
-            activeTasks = [{ id: 'task_1', status: 'running', kind: 'bash' }];
+            activeTasks = [{ id: 'task_1', status: 'running', kind: 'shell' }];
             yield { type: 'tool_call', id: 'tc-1', name: 'Bash', input: { step: 1 } };
             yield { type: 'stop', stopReason: 'tool_use' };
             return;
           }
           if (callIdx === 2) {
-            // Simulate WaitTask observing task completion; activeTasks becomes empty.
             activeTasks = [];
             yield { type: 'tool_call', id: 'tc-2', name: 'WaitTask', input: { step: 2 } };
             yield { type: 'stop', stopReason: 'tool_use' };
@@ -134,19 +136,341 @@ describe('Engine turn tool-list cache stability', () => {
     });
 
     await collect(engine.query({ prompt: 'Run a quick check', messages: [] }));
+    await collect(engine.query({ prompt: 'Say hello', messages: [] }));
+
+    expect(requests).toHaveLength(4);
+    const expected = ['Bash', 'FileRead', 'ListTasks', 'ReadTaskLog', 'WaitTask', 'CancelTask'];
+    for (const toolNames of requests) {
+      expect(toolNames).toEqual(expected);
+    }
+  });
+
+  it('without Bash, ignores sub_agent tasks for background task tools and keeps shell task tools sticky within the turn', async () => {
+    let activeTasks = [{ id: 'task_sub_1', status: 'running', kind: 'sub_agent' }];
+    const requests = [];
+    let callIdx = 0;
+
+    const registry = makeRegistry([
+      'FileRead',
+      'ListTasks',
+      'ReadTaskLog',
+      'WaitTask',
+      'CancelTask',
+    ]);
+
+    const engine = new Engine({
+      adapter: {
+        async *stream(req) {
+          requests.push(req.tools.map(t => t.name));
+          callIdx += 1;
+          if (callIdx === 1) {
+            // Only sub_agent task active -> background shell task tools stay hidden;
+            // now a real shell task starts.
+            activeTasks = [
+              { id: 'task_sub_1', status: 'running', kind: 'sub_agent' },
+              { id: 'task_sh_1', status: 'running', kind: 'shell' },
+            ];
+            yield { type: 'tool_call', id: 'tc-1', name: 'FileRead', input: { step: 1 } };
+            yield { type: 'stop', stopReason: 'tool_use' };
+            return;
+          }
+          if (callIdx === 2) {
+            activeTasks = [];
+            yield { type: 'tool_call', id: 'tc-2', name: 'WaitTask', input: { step: 2 } };
+            yield { type: 'stop', stopReason: 'tool_use' };
+            return;
+          }
+          yield { type: 'text_delta', text: 'done' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        },
+      },
+      trace: new NullTrace(),
+      toolRegistry: registry,
+      taskManager: {
+        listActiveTasks: () => activeTasks,
+      },
+      config: { model: 'gpt-5', maxOutputTokens: 1024, projectDocMaxBytes: 0 },
+    });
+
+    await collect(engine.query({ prompt: 'Inspect output', messages: [] }));
 
     expect(requests).toHaveLength(3);
-    // Loop 1: no active tasks yet.
-    expect(requests[0]).toEqual(['Bash', 'FileRead']);
-    // Loop 2: background task active -> task tools added.
-    expect(requests[1]).toEqual(['Bash', 'FileRead', 'ListTasks', 'ReadTaskLog', 'WaitTask', 'CancelTask']);
-    // Loop 3: background task finished -> task tools stay sticky within the turn to preserve KV cache.
+    expect(requests[0]).toEqual(['FileRead']);
+    expect(requests[1]).toEqual(['FileRead', 'ListTasks', 'ReadTaskLog', 'WaitTask', 'CancelTask']);
     expect(requests[2]).toEqual(requests[1]);
 
-    // Next user turn starts fresh without active tasks -> task tools are omitted again.
+    // Next turn with only sub_agent tasks or none resets back to FileRead only.
+    activeTasks = [{ id: 'task_sub_2', status: 'running', kind: 'sub_agent' }];
     await collect(engine.query({ prompt: 'Say hello', messages: [] }));
     expect(requests).toHaveLength(4);
-    expect(requests[3]).toEqual(['Bash', 'FileRead']);
+    expect(requests[3]).toEqual(['FileRead']);
+  });
+
+  it('avoids false-positive SpawnAgent and GitRead activation on ordinary engineering terms while preserving explicit intents', () => {
+    const toolNames = [
+      'Bash', 'FileRead', 'GitRead', 'SpawnAgent', 'UpdateAgent', 'PromptAgent', 'WaitAgent', 'CloseAgent', 'ListAgents',
+    ];
+    for (const prompt of [
+      'Fix parallel submissions, independent transactions, user agent headers, and needs_review ledger status',
+      'Spawn a child process to run the task and verify independently',
+      '修复表单提交和合并数组的并行处理逻辑，独立测试模块要通过',
+    ]) {
+      const active = resolveActiveToolNames({ toolNames, prompt, messages: [] });
+      expect(active.has('SpawnAgent'), prompt).toBe(false);
+      expect(active.has('WaitAgent'), prompt).toBe(false);
+      expect(active.has('GitRead'), prompt).toBe(false);
+    }
+
+    const delegateActive = resolveActiveToolNames({
+      toolNames,
+      prompt: 'Delegate this audit to a sub-agent',
+      messages: [],
+    });
+    expect(delegateActive.has('SpawnAgent')).toBe(true);
+    expect(delegateActive.has('WaitAgent')).toBe(true);
+    expect(delegateActive.has('GitRead')).toBe(false);
+
+    const reviewActive = resolveActiveToolNames({
+      toolNames,
+      prompt: 'Run an independent code review on this PR',
+      messages: [],
+    });
+    expect(reviewActive.has('SpawnAgent')).toBe(true);
+    expect(reviewActive.has('GitRead')).toBe(true);
+
+    const gitOnly = resolveActiveToolNames({
+      toolNames,
+      prompt: 'Review the diff before commit on this branch',
+      messages: [],
+    });
+    expect(gitOnly.has('GitRead')).toBe(true);
+    expect(gitOnly.has('SpawnAgent')).toBe(false);
+
+    const zhReview = resolveActiveToolNames({
+      toolNames,
+      prompt: '请做一次独立代码审查并委派给子 Agent',
+      messages: [],
+    });
+    expect(zhReview.has('SpawnAgent')).toBe(true);
+    expect(zhReview.has('GitRead')).toBe(true);
+
+    const zhGit = resolveActiveToolNames({
+      toolNames,
+      prompt: '查看 git 提交历史并合并分支',
+      messages: [],
+    });
+    expect(zhGit.has('GitRead')).toBe(true);
+    expect(zhGit.has('SpawnAgent')).toBe(false);
+  });
+
+  it('delivers async task completions append-only without mutating earlier cached tool rows, and avoids double injection when truncated', async () => {
+    const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-async-kv-cache-'));
+    try {
+      const store = new ConversationStore(yeaftDir);
+      const requests = [];
+      let callIdx = 0;
+      const hugePayload = 'COMPLETED_FINDING\n' + 'x'.repeat(40_000) + '\nTAIL_SENTINEL';
+
+      const registry = makeRegistry(['FileRead']);
+      registry.register({
+        name: 'SpawnProbe',
+        description: 'Starts a background async task',
+        parameters: { type: 'object', properties: {} },
+        execute: async (_input, ctx) => {
+          ctx.registerAsyncTask('task-kv-1');
+          return 'spawned-initial';
+        },
+      });
+
+      const engine = new Engine({
+        yeaftDir,
+        conversationStore: store,
+        toolRegistry: registry,
+        trace: new NullTrace(),
+        config: { model: 'gpt-5', maxOutputTokens: 1024, projectDocMaxBytes: 0, language: 'en' },
+        adapter: {
+          async *stream(req) {
+            requests.push(structuredClone(req.messages));
+            callIdx += 1;
+            if (callIdx === 1) {
+              yield { type: 'tool_call', id: 'tc-spawn', name: 'SpawnProbe', input: {} };
+              yield { type: 'stop', stopReason: 'tool_use' };
+              return;
+            }
+            if (callIdx === 2) {
+              yield { type: 'tool_call', id: 'tc-read', name: 'FileRead', input: { step: 1 } };
+              yield { type: 'stop', stopReason: 'tool_use' };
+              return;
+            }
+            if (callIdx === 3) {
+              // Simulate async completion arriving right before waiting completes.
+              yield { type: 'text_delta', text: 'Waiting for sub-agent.' };
+              yield { type: 'stop', stopReason: 'end_turn' };
+              return;
+            }
+            yield { type: 'text_delta', text: 'All done.' };
+            yield { type: 'stop', stopReason: 'end_turn' };
+          },
+        },
+      });
+
+      const events = [];
+      for await (const ev of engine.query({ prompt: 'Run probe and finish', sessionId: 'sess-kv' })) {
+        events.push(ev);
+        if (ev.type === 'async_task_wait_start') {
+          expect(engine.notifyAsyncTaskCompleted('task-kv-1', hugePayload)).toBe(true);
+        }
+      }
+
+      expect(requests).toHaveLength(4);
+      const req2SpawnTool = requests[1].find(m => m.role === 'tool' && m.toolCallId === 'tc-spawn');
+      const req4SpawnTool = requests[3].find(m => m.role === 'tool' && m.toolCallId === 'tc-spawn');
+      // Prefix preservation: earlier tool row MUST stay byte-identical across loops.
+      expect(req2SpawnTool?.content).toBe('spawned-initial');
+      expect(req4SpawnTool?.content).toBe('spawned-initial');
+
+      // Completion is delivered via exactly one appended system note (no duplicate fallback injection).
+      const asyncNotes = requests[3].filter(m => m.role === 'user' && typeof m.content === 'string'
+        && m.content.includes('Async task completion'));
+      expect(asyncNotes).toHaveLength(1);
+      expect(asyncNotes[0].content).toContain('SpawnProbe (tc-spawn)');
+      expect(asyncNotes[0].content).toContain('COMPLETED_FINDING');
+
+      // Live UI event and durable tool row still receive the full completion without polluting visible user history.
+      expect(events.filter(e => e.type === 'tool_result_update')).toEqual([
+        expect.objectContaining({ toolCallId: 'tc-spawn', taskId: 'task-kv-1', content: hugePayload }),
+      ]);
+      const visibleUsers = store.loadRecentBySession('sess-kv', 20).filter(r => r.role === 'user');
+      expect(visibleUsers.map(r => r.content)).toEqual(['Run probe and finish']);
+      const durableTool = store.loadAllBySession('sess-kv').find(r => r.role === 'tool' && r.toolCallId === 'tc-spawn');
+      expect(durableTool?.content).toContain('spawned-initial');
+      expect(durableTool?.content).toContain('TAIL_SENTINEL');
+    } finally {
+      await closeConversationHistoryIndexes();
+      rmSync(yeaftDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps in-budget tool results byte-stable: archiveToolResults defaults off and repeated reads only deduplicate under budget pressure', async () => {
+    const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-archive-default-'));
+    try {
+      const bulkyBody = 'BULKY_LINE_CONTENT_'.repeat(200);
+      const runWithArchiveConfig = async archive => {
+        const requests = [];
+        let callIdx = 0;
+        const inbox = [];
+        const registry = new ToolRegistry();
+        registry.register({
+          name: 'BigRead',
+          description: 'Returns a large read output',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => bulkyBody,
+        });
+        const engine = new Engine({
+          yeaftDir,
+          toolRegistry: registry,
+          trace: new NullTrace(),
+          config: { model: 'gpt-5', maxOutputTokens: 1024, projectDocMaxBytes: 0, ...(archive ? { archive } : {}) },
+          adapter: {
+            async *stream(req) {
+              requests.push(structuredClone(req.messages));
+              callIdx += 1;
+              if (callIdx === 1) {
+                yield { type: 'tool_call', id: 'tc-old', name: 'BigRead', input: {} };
+                yield { type: 'stop', stopReason: 'tool_use' };
+                return;
+              }
+              if (callIdx === 2) {
+                // Append 6 user/control messages in the active turn so tc-old has turn_age > 5.
+                for (let i = 1; i <= 6; i += 1) inbox.push({ content: `follow-up ${i}`, internal: true });
+                yield { type: 'text_delta', text: 'continuing' };
+                yield { type: 'stop', stopReason: 'end_turn' };
+                return;
+              }
+              yield { type: 'text_delta', text: 'ok' };
+              yield { type: 'stop', stopReason: 'end_turn' };
+            },
+          },
+        });
+        await collect(engine.query({
+          prompt: 'start work',
+          messages: [],
+          drainPendingUserMessages: () => inbox.splice(0),
+        }));
+        return requests.at(-1);
+      };
+
+      const defaultMsgs = await runWithArchiveConfig(null);
+      const defaultTool = defaultMsgs.find(m => m.role === 'tool' && m.toolCallId === 'tc-old');
+      expect(defaultTool?.content).toBe(bulkyBody);
+
+      const optInMsgs = await runWithArchiveConfig({ toolResults: true });
+      const optInTool = optInMsgs.find(m => m.role === 'tool' && m.toolCallId === 'tc-old');
+      expect(optInTool?.content).toContain('[archived:');
+    } finally {
+      rmSync(yeaftDir, { recursive: true, force: true });
+    }
+
+    // Repeated read deduplication: preserve KV cache when comfortably within budget,
+    // deduplicate under budget pressure, and keep previously deduplicated IDs sticky.
+    const repeatedBody = 'UNCHANGED_FILE_CHUNK_'.repeat(120);
+    const messages = [
+      { role: 'user', content: 'inspect file' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'FileRead', input: {} }] },
+      { role: 'tool', toolCallId: 'c1', content: repeatedBody },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'c2', name: 'FileRead', input: {} }] },
+      { role: 'tool', toolCallId: 'c2', content: repeatedBody },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'c3', name: 'FileRead', input: {} }] },
+      { role: 'tool', toolCallId: 'c3', content: 'latest small result' },
+    ];
+    const repeatedToolResultRefs = new Map([['c2', 'c1']]);
+
+    const inBudget = fitProviderRequestToContext(messages, {
+      contextWindow: 100_000,
+      toolResultCompactionRatio: 0.8,
+      repeatedToolResultRefs,
+    });
+    expect(inBudget.meta.deduplicatedToolResults).toBe(0);
+    expect(inBudget.meta.deduplicatedToolCallIds).toEqual([]);
+    expect(inBudget.messages[4].content).toBe(repeatedBody);
+
+    const underPressure = fitProviderRequestToContext(messages, {
+      contextWindow: 2_000,
+      toolResultCompactionRatio: 0.5,
+      repeatedToolResultRefs,
+    });
+    expect(underPressure.meta.deduplicatedToolResults).toBe(1);
+    expect(underPressure.meta.deduplicatedToolCallIds).toEqual(['c2']);
+    expect(underPressure.messages[4].content).toContain('Unchanged read output');
+
+    const stickyAfterPressure = fitProviderRequestToContext(messages, {
+      contextWindow: 100_000,
+      toolResultCompactionRatio: 0.8,
+      repeatedToolResultRefs,
+      deduplicatedToolCallIds: new Set(underPressure.meta.deduplicatedToolCallIds),
+    });
+    expect(stickyAfterPressure.meta.deduplicatedToolResults).toBe(1);
+    expect(stickyAfterPressure.messages[4].content).toContain('Unchanged read output');
+
+    // Under severe pressure where original c1 itself must be compacted, c2 must not
+    // retain a dangling reference claiming the full output still lives in c1.
+    const severePressure = fitProviderRequestToContext(messages, {
+      contextWindow: 1_200,
+      toolResultCompactionRatio: 0.3,
+      repeatedToolResultRefs,
+    });
+    expect(severePressure.messages[2].content.length).toBeLessThan(repeatedBody.length);
+    expect(severePressure.messages[4].content).not.toContain('Unchanged read output');
+
+    // Streamlined software scene stays focused (dropping unrelated encyclopedia checklists)
+    // and includes line-by-line spec boundary checks.
+    const softwareEn = renderSessionScene('software', 'en');
+    const softwareZh = renderSessionScene('software', 'zh');
+    expect(softwareEn.length).toBeLessThan(4_500);
+    expect(softwareEn).not.toContain('ISO/IEC 25010:2023');
+    expect(softwareEn).not.toContain('WCAG 2.2 AA');
+    expect(softwareEn).toContain('re-check the original requirements and spec line by line');
+    expect(softwareZh).toContain('对照原始需求与规格逐条核对');
   });
 
   it('does not mutate the active tool list mid-turn when assistant text mentions conditional tool keywords', async () => {

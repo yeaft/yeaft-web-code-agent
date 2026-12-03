@@ -1857,7 +1857,7 @@ export class Engine {
     try { return JSON.stringify(content); } catch { return String(content); }
   }
 
-  #drainPendingTaskResultUpdates(conversationMessages) {
+  #drainPendingTaskResultUpdates(conversationMessages, language = this.#config?.language) {
     if (this.#pendingTaskResultUpdates.length === 0) return [];
     const updates = this.#pendingTaskResultUpdates.splice(0);
     const applied = [];
@@ -1865,62 +1865,49 @@ export class Engine {
       if (!update?.toolCallId) continue;
       const appendText = this.#formatTaskResultUpdateContent(update.content);
       if (!appendText.trim()) continue;
-      const toolMsg = update.folded
+      let durableUpdated = false;
+      const persistedTool = update.folded
         ? null
-        : [...conversationMessages].reverse().find((msg) => (
-          msg && msg.role === 'tool' && msg.toolCallId === update.toolCallId
-        ));
-      if (!toolMsg) {
-        // Legacy histories may have folded the original tool row before this
-        // task completed. A late completion must not recreate the hidden tool arc
-        // on disk or in the provider transcript. This is engine control context, not a fresh
-        // user-authored message; ConversationStore keeps it off the visible
-        // transcript while retaining it for the next provider boundary.
-        const contextContent = truncateToolResultIfNeeded(appendText, {
-          toolName: update.toolName || 'async task result',
-          language: this.#config?.language,
-        });
-        const continuation = {
-          role: 'user',
-          content: `[system note] Async task completion for ${update.toolName || 'a folded tool call'}:\n${contextContent}`,
-          internal: true,
-          _asyncTaskCompletion: true,
-          turnId: update.turnId || null,
-          speakerVpId: update.vpId || null,
-        };
-        const persistedContinuation = this.#persistConversationMessage(continuation, {
-          sessionId: update.sessionId || this.#sessionId,
-          turnId: update.turnId || null,
-          causalRootId: update.causalRootId || null,
-        });
-        if (persistedContinuation?.id) continuation._persistedMessageId = persistedContinuation.id;
-        conversationMessages.push(continuation);
-        applied.push(update);
-        if (this.#acceptedAsyncTaskResults.has(update.taskId)) {
-          this.#pendingAsyncTaskConfirmIds.add(update.taskId);
-        }
-        continue;
-      }
-      const prior = typeof toolMsg.content === 'string'
-        ? toolMsg.content
-        : this.#formatTaskResultUpdateContent(toolMsg.content);
-      // Keep the durable row complete below, but apply the same per-tool
-      // context cap used for the initial result before the next provider
-      // request. Async completions otherwise bypassed the model-facing tool
-      // result budget after their producing call had already returned.
-      toolMsg.content = truncateToolResultIfNeeded(`${prior}\n\n${appendText}`, {
-        toolName: update.toolName || 'async task result',
-        language: this.#config?.language,
-      });
-      const persistedTool = this.#persistedToolMessages.get(update.toolCallId);
+        : this.#persistedToolMessages.get(update.toolCallId);
       if (persistedTool && typeof this.#conversationStore?.update === 'function') {
         const durablePrior = typeof persistedTool.content === 'string'
           ? persistedTool.content
           : this.#formatTaskResultUpdateContent(persistedTool.content);
         const durableContent = `${durablePrior}\n\n${appendText}`;
         const updated = this.#conversationStore.update(persistedTool, { content: durableContent });
-        if (updated) this.#persistedToolMessages.set(update.toolCallId, updated);
+        if (updated) {
+          this.#persistedToolMessages.set(update.toolCallId, updated);
+          durableUpdated = true;
+        }
       }
+      // Keep the live model tape append-only so late async task completions
+      // never mutate an earlier cached `role: 'tool'` row and invalidate the
+      // provider KV prompt cache. Durable storage and live `tool_result_update`
+      // events still attach the completion to the originating tool call.
+      const contextContent = truncateToolResultIfNeeded(appendText, {
+        toolName: update.toolName || 'async task result',
+        language,
+      });
+      const label = update.folded
+        ? (update.toolName || 'a folded tool call')
+        : `${update.toolName || 'tool call'} (${update.toolCallId})`;
+      const continuation = {
+        role: 'user',
+        content: `[system note] Async task completion for ${label}:\n${contextContent}`,
+        internal: true,
+        _asyncTaskCompletion: true,
+        turnId: update.turnId || null,
+        speakerVpId: update.vpId || null,
+      };
+      if (!durableUpdated) {
+        const persistedContinuation = this.#persistConversationMessage(continuation, {
+          sessionId: update.sessionId || this.#sessionId,
+          turnId: update.turnId || null,
+          causalRootId: update.causalRootId || null,
+        });
+        if (persistedContinuation?.id) continuation._persistedMessageId = persistedContinuation.id;
+      }
+      conversationMessages.push(continuation);
       applied.push(update);
       if (this.#acceptedAsyncTaskResults.has(update.taskId)) {
         this.#pendingAsyncTaskConfirmIds.add(update.taskId);
@@ -2681,7 +2668,7 @@ export class Engine {
     }
     const syncTurnActiveToolNames = () => {
       if (this.#toolRegistry) {
-        if (activeTaskSnapshots.length > 0) {
+        if (activeTaskSnapshots.some(task => task?.kind !== 'sub_agent')) {
           for (const name of BACKGROUND_TASK_TOOL_NAMES) {
             if (registeredToolNameSet.has(name)) stickyActiveToolNames.add(name);
           }
@@ -2973,6 +2960,7 @@ export class Engine {
     let retryPreservedHighEffort = false;
     let tightenOlderToolResultsOnRetry = false;
     const compactedToolCallIds = resume?.compactedToolCallIds ?? new Set();
+    const deduplicatedToolCallIds = resume?.deduplicatedToolCallIds ?? new Set();
     let controlReentry = false;
     // Per-request headers wait budget: every provider request attempt (including
     // retries and model switches) gets a fresh headers timeout window.
@@ -3004,6 +2992,7 @@ export class Engine {
       signedAnthropicPrefix = null;
       successfulRequestsSinceRollover = 0;
       compactedToolCallIds.clear();
+      deduplicatedToolCallIds.clear();
       sampleOnManualRetry = false;
     }
 
@@ -3211,7 +3200,7 @@ export class Engine {
           };
         }
       }
-      const taskResultUpdatesBeforeStream = this.#drainPendingTaskResultUpdates(conversationMessages);
+      const taskResultUpdatesBeforeStream = this.#drainPendingTaskResultUpdates(conversationMessages, requestConfig.language);
       if (taskResultUpdatesBeforeStream.length > 0) {
         // A completed sub-agent can have mutated the shared workspace while
         // this query was parked. Its task-result update is the authoritative
@@ -3489,7 +3478,11 @@ export class Engine {
           systemPrompt = signedAnthropicPrefix.system;
         }
 
-        if (!signedAnthropicPrefix && scenario !== 'work-item' && this.#yeaftDir && (this.#config?.archive?.toolResults !== false)) {
+        // Legacy opt-in only: rewriting older `role: 'tool'` rows into
+        // `tool_trace(...)` stubs mid-turn invalidates provider KV prompt cache
+        // before any real context-window pressure exists (and `tool_trace` is
+        // not a registered built-in). Keep disabled unless explicitly opted in.
+        if (!signedAnthropicPrefix && scenario !== 'work-item' && this.#yeaftDir && (this.#config?.archive?.toolResults === true)) {
           try {
             const swept = await archiveToolResults({
               root: `${this.#yeaftDir}/memory`,
@@ -3562,6 +3555,9 @@ export class Engine {
           compactedToolCallIds: !signedAnthropicPrefix && !pendingServerOperation && compactedToolCallIds.size > 0
             ? compactedToolCallIds
             : undefined,
+          deduplicatedToolCallIds: !signedAnthropicPrefix && !pendingServerOperation && deduplicatedToolCallIds.size > 0
+            ? deduplicatedToolCallIds
+            : undefined,
           repeatedToolResultRefs,
           language: requestConfig.language,
         };
@@ -3611,7 +3607,7 @@ export class Engine {
           const delivery = this.#acceptedAsyncTaskResults.get(taskId);
           if (!delivery) return [];
           const text = truncateToolResultIfNeeded(this.#formatTaskResultUpdateContent(delivery.content), {
-            toolName: 'async task result', language: requestConfig.language,
+            toolName: delivery.toolName || 'async task result', language: requestConfig.language,
           });
           return [{ taskId, text }];
         });
@@ -4116,6 +4112,11 @@ export class Engine {
             compactedToolCallIds.add(callId);
           }
         }
+        if (!signedAnthropicPrefix && Array.isArray(fittedRequest.meta.deduplicatedToolCallIds)) {
+          for (const callId of fittedRequest.meta.deduplicatedToolCallIds) {
+            deduplicatedToolCallIds.add(callId);
+          }
+        }
         consecutiveRetryableErrors = 0;
         consecutiveForbiddenErrors = 0;
         retryEffortOverride = null;
@@ -4454,6 +4455,7 @@ export class Engine {
             retryPreservedHighEffort = false;
             tightenOlderToolResultsOnRetry = false;
             compactedToolCallIds.clear();
+            deduplicatedToolCallIds.clear();
             fileReadObservations.clear();
             repeatedToolResultRefs.clear();
             completeReadResultIds.clear();
@@ -4897,7 +4899,7 @@ export class Engine {
             queryValidationFailures, duplicateReminderAwaitingResponse, discoveredToolNames, stickyActiveToolNames, discoveryTraversals,
             projectDocLoadedPathHints, projectDocScopes: [...projectDocContext.selectedScopes],
             signedAnthropicPrefix, rolloverSeed, rolloverSummary, rolloverCursor, rolloverCount,
-            rolloverUserRequests, successfulRequestsSinceRollover, compactedToolCallIds,
+            rolloverUserRequests, successfulRequestsSinceRollover, compactedToolCallIds, deduplicatedToolCallIds,
             learnedRequestBodyCap, mediaByteBudget, viewImageToolPaths, viewImagePartPaths,
             singleImageDimensionMode, repeatedToolResultRefs, completeReadResultIds,
             turnNumber, continueTurns, pauseContinueTurns, toolLoopTurns, fullResponseText,
@@ -5293,7 +5295,7 @@ export class Engine {
           break;
         }
         if (!signal?.aborted) {
-          const taskResultUpdatesAfterAsyncWait = this.#drainPendingTaskResultUpdates(conversationMessages);
+          const taskResultUpdatesAfterAsyncWait = this.#drainPendingTaskResultUpdates(conversationMessages, requestConfig.language);
           if (taskResultUpdatesAfterAsyncWait.length > 0) {
             // This drain bypasses the next loop's pre-stream drain. A task
             // that completed while we waited may have changed the workspace,
@@ -6594,6 +6596,7 @@ export class Engine {
     const delivery = {
       content,
       preview,
+      toolName: meta.toolName || null,
       sessionId: opts.sessionId || meta.sessionId || this.#sessionId || null,
       vpId: opts.vpId || meta.vpId || this.#vpId || null,
       threadId: opts.threadId || meta.threadId,
