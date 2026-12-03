@@ -2901,6 +2901,7 @@ export class Engine {
       return preview;
     };
     let pendingServerOperation = false;
+    let pendingServerOperationRoute = null;
     let turnNumber = resume?.turnNumber ?? 0;
     let continueTurns = resume?.continueTurns ?? 0; // auto-continue counter
     let pauseContinueTurns = resume?.pauseContinueTurns ?? 0;
@@ -3004,7 +3005,7 @@ export class Engine {
       // new primary model, so an in-flight provider stream is never switched.
       // Keep a retry fallback selected by this query; replacing it here would
       // turn an exhausted primary into an endless retry loop.
-      if (currentModel === primaryModelAtLastBoundary) {
+      if (!pendingServerOperation && currentModel === primaryModelAtLastBoundary) {
         const refreshedPrimaryModel = turnConfig?.model || this.#config.model;
         if (refreshedPrimaryModel !== primaryModelAtLastBoundary) {
           currentModel = refreshedPrimaryModel;
@@ -3021,33 +3022,51 @@ export class Engine {
       // Take one immutable runtime snapshot before any request-specific work.
       // A Session save racing preflight must be picked up by the next loop, not
       // this request. Fallback retries intentionally retain their selected
-      // model, but still use the current policy and configured effort.
-      const requestConfig = { ...this.#config };
-      // Overlay only the request snapshot. Never publish temporary settings via
-      // refreshConfig or mutate the shared config / AdapterRouter catalog.
-      if (turnConfig) {
-        requestConfig.model = currentModel;
-        const entry = requestConfig.availableModels?.find(model => model.ref === currentModel);
-        requestConfig.modelInfo = getModelInfo(parseModelRef(currentModel).modelId, entry) || null;
-        if (turnConfig.effort != null) requestConfig.modelEffort = turnConfig.effort;
-        // Blank means the selected model's default cap, not the Session's
-        // previous model budget. Re-resolve at every boundary (including fallback
-        // retries / catalog refresh), without leaking the old global ceiling.
-        const outputLimit = resolveMaxOutputTokens(parseModelRef(currentModel).modelId, {
-          modelInfo: requestConfig.modelInfo,
-        });
-        requestConfig.maxOutputTokens = Math.min(turnConfig.maxOutputTokens ?? outputLimit, outputLimit);
+      // model, but still use the current policy and configured effort. While
+      // resuming a paused Anthropic server operation (`pause_turn`), keep the
+      // exact pinned config, provider catalog, and wire effort until resolved.
+      let requestConfig;
+      let requestAdapter;
+      let routedProvider;
+      let effortModel;
+      let routedProtocol;
+      let effortProtocol;
+      if (pendingServerOperation && pendingServerOperationRoute) {
+        currentModel = pendingServerOperationRoute.model;
+        requestConfig = pendingServerOperationRoute.requestConfig;
+        requestAdapter = pendingServerOperationRoute.requestAdapter;
+        routedProvider = pendingServerOperationRoute.routedProvider;
+        effortModel = pendingServerOperationRoute.effortModel;
+        routedProtocol = pendingServerOperationRoute.routedProtocol;
+        effortProtocol = pendingServerOperationRoute.effortProtocol;
+      } else {
+        requestConfig = { ...this.#config };
+        // Overlay only the request snapshot. Never publish temporary settings via
+        // refreshConfig or mutate the shared config / AdapterRouter catalog.
+        if (turnConfig) {
+          requestConfig.model = currentModel;
+          const entry = requestConfig.availableModels?.find(model => model.ref === currentModel);
+          requestConfig.modelInfo = getModelInfo(parseModelRef(currentModel).modelId, entry) || null;
+          if (turnConfig.effort != null) requestConfig.modelEffort = turnConfig.effort;
+          // Blank means the selected model's default cap, not the Session's
+          // previous model budget. Re-resolve at every boundary (including fallback
+          // retries / catalog refresh), without leaking the old global ceiling.
+          const outputLimit = resolveMaxOutputTokens(parseModelRef(currentModel).modelId, {
+            modelInfo: requestConfig.modelInfo,
+          });
+          requestConfig.maxOutputTokens = Math.min(turnConfig.maxOutputTokens ?? outputLimit, outputLimit);
+        }
+        // Capture the matching provider catalog in the same synchronous boundary
+        // as config/model. Preflight may yield user/task events before the stream
+        // is built, but one request must never mix two refresh revisions.
+        requestAdapter = typeof this.#adapter.captureRequest === 'function'
+          ? this.#adapter.captureRequest()
+          : this.#adapter;
+        routedProvider = this.#adapter.getProviderForModel?.(currentModel);
+        effortModel = findEffortModelEntry(requestConfig, currentModel, routedProvider?.name);
+        routedProtocol = this.#adapter.getProtocolForModel?.(currentModel);
+        effortProtocol = effortModel?.protocol || routedProtocol || routedProvider?.protocol || requestConfig.adapter;
       }
-      // Capture the matching provider catalog in the same synchronous boundary
-      // as config/model. Preflight may yield user/task events before the stream
-      // is built, but one request must never mix two refresh revisions.
-      const requestAdapter = typeof this.#adapter.captureRequest === 'function'
-        ? this.#adapter.captureRequest()
-        : this.#adapter;
-      const routedProvider = this.#adapter.getProviderForModel?.(currentModel);
-      const effortModel = findEffortModelEntry(requestConfig, currentModel, routedProvider?.name);
-      const routedProtocol = this.#adapter.getProtocolForModel?.(currentModel);
-      const effortProtocol = effortModel?.protocol || routedProtocol || routedProvider?.protocol || requestConfig.adapter;
       const normalizeRequestEffort = value => normalizeRoutedEffort(value, currentModel, effortModel, effortProtocol);
       retryPolicy = resolveRetryPolicy(requestConfig);
 
@@ -3114,6 +3133,7 @@ export class Engine {
       });
       let ttfbMs = null;  // Time to first token
       let responseText = '';
+      let streamedOutputToCaller = false;
       let pendingVisibleText = '';
       let incompleteAssistantPersisted = false;
       const persistIncompleteAssistantOnce = (reason) => {
@@ -3335,7 +3355,10 @@ export class Engine {
         // Apply a temporary one-step effort reduction on retry after a timeout.
         // Never persisted; cleared on the next successful loop so effort climbs
         // back automatically.
-        if (retryEffortOverride) {
+        if (pendingServerOperation && pendingServerOperationRoute) {
+          resolvedEffort = pendingServerOperationRoute.resolvedEffort;
+          effortSource = pendingServerOperationRoute.effortSource;
+        } else if (retryEffortOverride) {
           resolvedEffort = retryEffortOverride;
           effortSource = 'user';
         }
@@ -3560,7 +3583,7 @@ export class Engine {
           toolResultCompactionRatio: tightenOlderToolResultsOnRetry && !signedAnthropicPrefix && !pendingServerOperation
             ? 0
             : (useSessionCompactionPolicy && !pendingServerOperation ? contextRolloverRatio : undefined),
-          compactedToolCallIds: !signedAnthropicPrefix && !pendingServerOperation && compactedToolCallIds.size > 0
+          compactedToolCallIds: !signedAnthropicPrefix && compactedToolCallIds.size > 0
             ? compactedToolCallIds
             : undefined,
           deduplicatedToolCallIds: !signedAnthropicPrefix && deduplicatedToolCallIds.size > 0
@@ -3890,6 +3913,7 @@ export class Engine {
                 });
               }
               responseText += event.text;
+              streamedOutputToCaller = true;
               yield event;
               break;
             case 'provider_state':
@@ -3900,6 +3924,7 @@ export class Engine {
               break;
             case 'thinking_delta':
               if (typeof event.text !== 'string' || event.text.length === 0) break;
+              streamedOutputToCaller = true;
               yield event;
               break;
             case 'thinking_block_end':
@@ -4111,6 +4136,19 @@ export class Engine {
         successfulRequestsSinceRollover += 1;
         sampleOnManualRetry = false;
         pendingServerOperation = stopReason === 'pause_turn';
+        pendingServerOperationRoute = pendingServerOperation
+          ? {
+              model: currentModel,
+              requestConfig,
+              requestAdapter,
+              routedProvider,
+              effortModel,
+              routedProtocol,
+              effortProtocol,
+              resolvedEffort: attemptedResolvedEffort,
+              effortSource: attemptedEffortSource,
+            }
+          : null;
         lastSuccessfulModel = currentModel;
         lastSuccessfulEffort = requestEffortDecision.effective || resolvedEffort || null;
         // Stream completed without throwing — reset the retry counter so
@@ -4542,7 +4580,7 @@ export class Engine {
         // dispatched EngineTurn: once it refused a replay
         // (failProviderRequest set workItemFailureKind), report the real cause.
         const canReplayProviderRequest = replaySafe && toolCalls.length === 0 && !executionPolicy?.finalize && !progressReporting
-          && err?.workItemFailureKind == null && (!pendingServerOperation || !responseText);
+          && err?.workItemFailureKind == null && (!pendingServerOperation || (!responseText && !streamedOutputToCaller));
         if (earlyIsContextOverflow && canReplayProviderRequest && !signedAnthropicPrefix && !pendingServerOperation
           && contextOverflowRecoveryAttempts < 3) {
           contextOverflowRecoveryAttempts += 1;
@@ -4695,7 +4733,7 @@ export class Engine {
                   maxBudgetTokens: effortModel?.maxBudgetTokens,
                 },
               }) : null;
-              if (steppedDown && (!signedAnthropicPrefix || protocol !== 'anthropic')) {
+              if (steppedDown && !pendingServerOperation && (!signedAnthropicPrefix || protocol !== 'anthropic')) {
                 retryEffortFrom = attemptedEffort;
                 retryEffortTo = steppedDown;
                 retryEffortOverride = steppedDown;

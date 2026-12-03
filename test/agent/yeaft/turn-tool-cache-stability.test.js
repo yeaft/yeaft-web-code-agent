@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -8,6 +8,7 @@ import { ConversationStore } from '../../../agent/yeaft/conversation/persist.js'
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
 import { fitProviderRequestToContext } from '../../../agent/yeaft/history-window.js';
 import { LLMServerError } from '../../../agent/yeaft/llm/adapter.js';
+import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
 import { providerProjectionDigest } from '../../../agent/yeaft/llm/provider-state.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import { ALWAYS_VISIBLE_TOOL_NAMES, resolveActiveToolNames } from '../../../agent/yeaft/tools/activation.js';
@@ -217,6 +218,7 @@ describe('Engine turn tool-list cache stability', () => {
       'Spawn a child process to run the task and verify independently',
       'Run agent tests and check coding agent config',
       'Run two agent tests before pushing',
+      'Run two parallel agent tests before pushing',
       '修复表单提交和合并数组的并行处理逻辑，独立测试模块要通过',
     ]) {
       const active = resolveActiveToolNames({ toolNames, prompt, messages: [] });
@@ -477,10 +479,11 @@ describe('Engine turn tool-list cache stability', () => {
     };
 
     // 1. Pre-text transient 500 during pause_turn retries the exact unchanged continuation on the same model,
-    //    and preserves an already-deduplicated repeated read across the unsigned pause boundary.
+    //    and preserves both a previously sampled tool row AND a deduplicated repeated read across the unsigned pause.
     {
       const requests = [];
       let callIdx = 0;
+      const uniqueBulkyBody = 'UNIQUE_EARLY_LOG_PAYLOAD_'.repeat(240);
       const repeatedBody = 'REPEATED_READ_FOR_PAUSE_'.repeat(160);
       const triggerBody = 'LATEST_READ_TRIGGERS_SOFT_DEDUP_'.repeat(65);
       const registry = new ToolRegistry();
@@ -489,7 +492,7 @@ describe('Engine turn tool-list cache stability', () => {
         description: 'Reads a fixed file',
         parameters: { type: 'object', properties: { n: { type: 'number' } } },
         isReadOnly: () => true,
-        execute: async ({ n }) => (n === 2 ? triggerBody : repeatedBody),
+        execute: async ({ n }) => (n === 0 ? uniqueBulkyBody : n === 2 ? triggerBody : repeatedBody),
       });
       const engine = new Engine({
         toolRegistry: registry,
@@ -498,7 +501,7 @@ describe('Engine turn tool-list cache stability', () => {
           model: 'claude-primary',
           fallbackModel: 'claude-fallback',
           maxOutputTokens: 256,
-          modelInfo: { contextWindow: 3_400, maxOutput: 256 },
+          modelInfo: { contextWindow: 4_100, maxOutput: 256 },
           projectDocMaxBytes: 0,
           llmRetry: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
         },
@@ -507,28 +510,33 @@ describe('Engine turn tool-list cache stability', () => {
             requests.push({ model: req.model, messages: structuredClone(req.messages) });
             callIdx += 1;
             if (callIdx === 1) {
-              yield { type: 'tool_call', id: 'r1', name: 'FileRead', input: { n: 1 } };
+              yield { type: 'tool_call', id: 'r0', name: 'FileRead', input: { n: 0 } };
               yield { type: 'stop', stopReason: 'tool_use' };
               return;
             }
             if (callIdx === 2) {
-              yield { type: 'tool_call', id: 'r2', name: 'FileRead', input: { n: 1 } };
+              yield { type: 'tool_call', id: 'r1', name: 'FileRead', input: { n: 1 } };
               yield { type: 'stop', stopReason: 'tool_use' };
               return;
             }
             if (callIdx === 3) {
-              yield { type: 'tool_call', id: 'r3', name: 'FileRead', input: { n: 2 } };
+              yield { type: 'tool_call', id: 'r2', name: 'FileRead', input: { n: 1 } };
               yield { type: 'stop', stopReason: 'tool_use' };
               return;
             }
             if (callIdx === 4) {
-              // On this call, r2 is deduplicated under soft budget; now pause_turn fires.
+              yield { type: 'tool_call', id: 'r3', name: 'FileRead', input: { n: 2 } };
+              yield { type: 'stop', stopReason: 'tool_use' };
+              return;
+            }
+            if (callIdx === 5) {
+              // On this call, r0 was sampled and r2 is deduplicated under soft budget; now pause_turn fires.
               yield { type: 'text_delta', text: 'Paused server op.' };
               yield { type: 'provider_state', providerState: nativeState };
               yield { type: 'stop', stopReason: 'pause_turn' };
               return;
             }
-            if (callIdx === 5) {
+            if (callIdx === 6) {
               // Pre-text transient 500 on first continuation attempt.
               throw new LLMServerError('transient 500', 500);
             }
@@ -538,21 +546,28 @@ describe('Engine turn tool-list cache stability', () => {
         },
       });
       const events = await collect(engine.query({ prompt: 'run paused recovery', messages: [] }));
-      expect(requests).toHaveLength(6);
-      expect(requests[3].messages.find(m => m.toolCallId === 'r2')?.content).toContain('Unchanged read output');
-      // Both continuation attempts stay on claude-primary, keep r2 deduplicated, and end on the exact paused assistant.
-      for (const req of [requests[4], requests[5]]) {
+      expect(requests).toHaveLength(7);
+      const r0PrePause = requests[4].messages.find(m => m.toolCallId === 'r0')?.content;
+      expect(r0PrePause.length).toBeLessThan(uniqueBulkyBody.length);
+      expect(requests[4].messages.find(m => m.toolCallId === 'r2')?.content).toContain('Unchanged read output');
+      // Both continuation attempts stay on claude-primary, keep r0 sampled and r2 deduplicated,
+      // and end on the exact paused assistant.
+      for (const req of [requests[5], requests[6]]) {
         expect(req.model).toBe('claude-primary');
         expect(req.messages.at(-1)).toMatchObject({ role: 'assistant', content: 'Paused server op.' });
+        expect(req.messages.find(m => m.toolCallId === 'r0')?.content.length).toBeLessThan(uniqueBulkyBody.length);
         expect(req.messages.find(m => m.toolCallId === 'r2')?.content).toContain('Unchanged read output');
       }
       expect(events.some(e => e.type === 'fallback')).toBe(false);
       expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'end_turn', terminal: true });
     }
 
-    // 2. Partial text emitted before a transient 500 on pause_turn continuation MUST NOT append a synthetic
-    //    continuation prompt or switch to fallbackModel; it terminates cleanly as an error.
-    {
+    // 2. Partial text OR thinking_delta emitted before a transient 500 on pause_turn continuation
+    //    MUST NOT retry, append a synthetic continuation prompt, or switch to fallbackModel.
+    for (const partialEvent of [
+      { type: 'text_delta', text: 'Partial output before crash' },
+      { type: 'thinking_delta', text: 'Partial reasoning before crash' },
+    ]) {
       const requests = [];
       let callIdx = 0;
       const engine = new Engine({
@@ -574,7 +589,7 @@ describe('Engine turn tool-list cache stability', () => {
               yield { type: 'stop', stopReason: 'pause_turn' };
               return;
             }
-            yield { type: 'text_delta', text: 'Partial output before crash' };
+            yield partialEvent;
             throw new LLMServerError('mid-stream 500', 500);
           },
         },
@@ -619,6 +634,94 @@ describe('Engine turn tool-list cache stability', () => {
       expect(requests.every(r => r.model === 'claude-primary')).toBe(true);
       expect(events.some(e => e.type === 'fallback')).toBe(false);
       expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'error', terminal: true });
+    }
+
+    // 4. Wire-level AdapterRouter regression: refreshing config and provider catalog to a different
+    //    provider during pause_turn retry backoff MUST keep the retried continuation on the exact
+    //    original Anthropic route and request body.
+    {
+      const anthropicProvider = {
+        name: 'anth',
+        protocol: 'anthropic',
+        baseUrl: 'https://anthropic-paused.invalid',
+        apiKey: 'anth-key',
+        models: ['claude-sonnet-4.6'],
+      };
+      const openaiProvider = {
+        name: 'oai',
+        protocol: 'openai-responses',
+        baseUrl: 'https://openai-replacement.invalid/v1',
+        apiKey: 'oai-key',
+        models: ['gpt-5.4'],
+      };
+      const router = new AdapterRouter({ providers: [anthropicProvider] });
+      const wireCalls = [];
+      const sse = events => new Response(
+        new TextEncoder().encode(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('')),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+      vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+        const body = JSON.parse(init.body);
+        wireCalls.push({ url: String(url), body });
+        if (wireCalls.length === 1) {
+          return sse([
+            { type: 'message_start', message: { id: 'msg_pause_1', model: 'claude-sonnet-4.6', usage: { input_tokens: 100, output_tokens: 10 } } },
+            { type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: {} } },
+            { type: 'content_block_stop', index: 0 },
+            { type: 'message_delta', delta: { stop_reason: 'pause_turn' }, usage: { output_tokens: 12 } },
+            { type: 'message_stop' },
+          ]);
+        }
+        if (wireCalls.length === 2) {
+          return new Response(JSON.stringify({ error: { type: 'api_error', message: 'transient outage' } }), { status: 500 });
+        }
+        return sse([
+          { type: 'message_start', message: { id: 'msg_pause_2', model: 'claude-sonnet-4.6', usage: { input_tokens: 120, output_tokens: 10 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Completed on original route.' } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 8 } },
+          { type: 'message_stop' },
+        ]);
+      }));
+      const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-pause-route-'));
+      try {
+        const engine = new Engine({
+          yeaftDir,
+          adapter: router,
+          trace: new NullTrace(),
+          config: {
+            model: 'anth/claude-sonnet-4.6',
+            maxOutputTokens: 1024,
+            projectDocMaxBytes: 0,
+            llmRetry: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
+          },
+        });
+        const events = [];
+        for await (const ev of engine.query({ prompt: 'run server search', sessionId: 'pause-route-session', messages: [] })) {
+          events.push(ev);
+          if (ev.type === 'llm_retry') {
+            // Simulate a live config + catalog refresh switching primary to OpenAI during backoff.
+            router.refreshProviders([openaiProvider]);
+            engine.refreshConfig({ model: 'oai/gpt-5.4' });
+          }
+        }
+        expect(wireCalls).toHaveLength(3);
+        expect(wireCalls.map(c => c.url)).toEqual([
+          'https://anthropic-paused.invalid/v1/messages',
+          'https://anthropic-paused.invalid/v1/messages',
+          'https://anthropic-paused.invalid/v1/messages',
+        ]);
+        expect(wireCalls[1].body.model).toBe('claude-sonnet-4.6');
+        expect(wireCalls[2].body.model).toBe('claude-sonnet-4.6');
+        expect(wireCalls[2].body.messages.at(-1)).toMatchObject({
+          role: 'assistant',
+          content: [expect.objectContaining({ type: 'server_tool_use', id: 'srv_1' })],
+        });
+        expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'end_turn', terminal: true });
+      } finally {
+        vi.unstubAllGlobals();
+        rmSync(yeaftDir, { recursive: true, force: true });
+      }
     }
   });
 
