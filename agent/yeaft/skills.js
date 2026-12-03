@@ -134,20 +134,27 @@ function skillFrontmatterStart(raw) {
 
 const YAML_BLOCK_SCALAR_RE = /^([|>])(?:([+-])(\d+)|(\d+)([+-])|([+-])|(\d+))?(?:\s+#.*)?$/;
 
+function leadingIndentWidth(line) {
+  const match = line.match(/^[ \t]+/);
+  return match ? match[0].length : 0;
+}
+
 /**
  * Parse a YAML block scalar (`|`, `>`, `|-`, `>-`, `|+`, `>+`, etc.) starting
- * after `headerIndex` in `lines`. Returns the decoded string and the index of
- * the last line consumed by the block.
+ * after `headerIndex` in `lines`. Scalar values are intentionally normalized
+ * (trimmed) for frontmatter metadata fields. Returns the decoded string and
+ * the index of the last line consumed by the block.
  *
  * @param {string[]} lines
  * @param {number} headerIndex
  * @param {RegExpMatchArray} match
+ * @param {number} rootIndent
  * @returns {{ value: string, endIndex: number }}
  */
-function parseYamlBlockScalar(lines, headerIndex, match) {
+function parseYamlBlockScalar(lines, headerIndex, match, rootIndent = 0) {
   const style = match[1];
   const explicitIndentStr = match[3] || match[4] || match[7];
-  const explicitIndent = explicitIndentStr ? Number(explicitIndentStr) : null;
+  const explicitIndent = explicitIndentStr ? rootIndent + Number(explicitIndentStr) : null;
 
   const rawBlockLines = [];
   let blockIndent = explicitIndent;
@@ -161,9 +168,8 @@ function parseYamlBlockScalar(lines, headerIndex, match) {
       continue;
     }
 
-    const indentMatch = line.match(/^( +)/);
-    const indent = indentMatch ? indentMatch[1].length : 0;
-    if (indent === 0) break;
+    const indent = leadingIndentWidth(line);
+    if (indent <= rootIndent) break;
 
     if (blockIndent === null) blockIndent = indent;
     const strip = Math.min(indent, blockIndent);
@@ -238,19 +244,31 @@ export function parseSkill(raw, filename = '') {
   };
 
   const lines = frontmatter.split('\n');
+  let rootIndent = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    rootIndent = leadingIndentWidth(line);
+    break;
+  }
+  if (rootIndent === null) rootIndent = 0;
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    // Only parse top-level frontmatter keys; skip comments and nested/indented lines.
-    if (!line || /^\s/.test(line) || line.startsWith('#')) continue;
+    const trimmed = line.trim();
+    // Only parse root-level frontmatter keys; skip blanks, comments, and deeper nested lines.
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = leadingIndentWidth(line);
+    if (indent !== rootIndent) continue;
 
-    const colonIdx = line.indexOf(':');
+    const colonIdx = trimmed.indexOf(':');
     if (colonIdx === -1) continue;
-    const key = line.slice(0, colonIdx).trim();
-    let value = line.slice(colonIdx + 1).trim();
+    const key = trimmed.slice(0, colonIdx).trim();
+    let value = trimmed.slice(colonIdx + 1).trim();
 
     const blockMatch = value.match(YAML_BLOCK_SCALAR_RE);
     if (blockMatch) {
-      const parsed = parseYamlBlockScalar(lines, i, blockMatch);
+      const parsed = parseYamlBlockScalar(lines, i, blockMatch, rootIndent);
       value = parsed.value;
       i = parsed.endIndex;
     }

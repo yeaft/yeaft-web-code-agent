@@ -396,6 +396,58 @@ describe('custom openai-responses gateway nativeReasoningState', () => {
       });
     }
   });
+
+  it('respects explicit extraBody.instructions replacement and suppression without also inserting a developer message across stream(), call(), and fallback', async () => {
+    const sseBody = [
+      'event: response.completed',
+      `data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_s', status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 2 } } })}`,
+      '',
+    ].join('\n');
+    const include422 = () => jsonResponse({
+      detail: [{ type: 'extra_forbidden', loc: ['body', 'include'] }],
+    }, 422);
+
+    const fetchMock = vi.fn()
+      // 1. stream() with string override
+      .mockResolvedValueOnce(new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+      // 2. call() with null suppression + include fallback retry
+      .mockResolvedValueOnce(include422())
+      .mockResolvedValueOnce(jsonResponse({ id: 'resp_c', status: 'completed', output_text: 'ok', output: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const adapter = new OpenAIResponsesAdapter({ apiKey: 'test-key', baseUrl: 'https://gateway.invalid/v1' });
+    for await (const _ev of adapter.stream({
+      model: 'gpt-5',
+      system: 'base system prompt',
+      messages: [{ role: 'user', content: 'hi' }],
+      extraBody: { instructions: 'explicit override' },
+      requestIdentity: identity,
+    })) { /* drain */ }
+
+    await adapter.call({
+      model: 'gpt-5',
+      system: 'base system prompt',
+      messages: [{ role: 'user', content: 'hi' }],
+      extraBody: { instructions: null },
+      requestIdentity: identity,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const streamBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(streamBody.instructions).toBe('explicit override');
+    expect(streamBody.input).toEqual([
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+    ]);
+
+    const firstCallBody = JSON.parse(fetchMock.mock.calls[1][1].body);
+    const retryCallBody = JSON.parse(fetchMock.mock.calls[2][1].body);
+    for (const body of [firstCallBody, retryCallBody]) {
+      expect(body.instructions).toBeNull();
+      expect(body.input).toEqual([
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+      ]);
+    }
+  });
 });
 
 describe('CLI tool exclusion does not affect Web UI or stream-json PresentResponse', () => {

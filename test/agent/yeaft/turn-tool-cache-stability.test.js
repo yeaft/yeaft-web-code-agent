@@ -266,4 +266,46 @@ describe('Skill frontmatter YAML block scalars and relevant-skill matching', () 
     const matched = mgr.findRelevant('Run `pytest | tee out.log` and inspect |A| <= |B| bounds |!?');
     expect(matched).toEqual([]);
   });
+
+  it('preserves name, block-scalar description, and platform restrictions for indented root frontmatter mappings', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yeaft-skills-indented-'));
+    tmpDirs.push(dir);
+
+    const otherPlatform = process.platform === 'win32' ? 'linux' : 'windows';
+    writeFileSync(join(dir, 'fallback-filename.md'), [
+      '---',
+      '  name: deploy-win',
+      '  description: |',
+      '    Deploy service on target host.',
+      '    Handles rollback.',
+      '  metadata:',
+      '    name: nested-must-not-override',
+      `  platforms: [${otherPlatform}]`,
+      '---',
+      '# Deploy',
+    ].join('\n'));
+
+    const parsed = parseSkill([
+      '---',
+      '  name: deploy-win',
+      '  description: |',
+      '    Deploy service on target host.',
+      '    Handles rollback.',
+      '  metadata:',
+      '    name: nested-must-not-override',
+      `  platforms: [${otherPlatform}]`,
+      '---',
+      '# Deploy',
+    ].join('\n'), 'fallback-filename.md');
+
+    expect(parsed.name).toBe('deploy-win');
+    expect(parsed.description).toBe('Deploy service on target host.\nHandles rollback.');
+    expect(parsed.platforms).toEqual([otherPlatform]);
+
+    const mgr = new SkillManager(dir);
+    mgr.load();
+    // Skill restricted to another platform must be filtered out on current host.
+    expect(mgr.get('deploy-win')).toBeNull();
+    expect(mgr.get('fallback-filename')).toBeNull();
+  });
 });
