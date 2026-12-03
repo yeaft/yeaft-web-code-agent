@@ -237,6 +237,8 @@ describe('ApplyPatch', () => {
       ['Nested', './nested/child.txt'],
       ['Résumé', 're\u0301sume\u0301/child.txt'],
       ['Notes.txt', 'notes.txt'],
+      ['Straße', 'STRAẞE/child.txt'],
+      ['Straße', 'STRASSE/child.txt'],
     ])(
       'rejects portable target conflicts before any write (%s, %s)', async (first, second) => {
         const marker = join(cwd, 'marker.txt');

@@ -14,6 +14,7 @@ import { defineTool } from './types.js';
 import { readFile, mkdir, lstat, realpath, open } from 'fs/promises';
 import { existsSync, constants } from 'fs';
 import { dirname, posix, resolve, win32 } from 'path';
+import { caseFold } from 'unicode-case-folding';
 
 const NO_NEWLINE_MARKER = '\\ No newline at end of file';
 
@@ -547,13 +548,10 @@ function applyContextHunks(content, { file, hunks }) {
   return output.join('');
 }
 
-function validateTargetConflicts(fileDiffs) {
+function validateTargetConflicts(fileDiffs, targetKey) {
   const targets = new Map();
-  for (const { file, format } of fileDiffs) {
-    // New context patches are portable even when a case-insensitive volume is
-    // mounted on Linux. Keep legacy unified case sensitivity on Linux.
-    const fold = format === 'context' || process.platform === 'win32' || process.platform === 'darwin';
-    const key = (fold ? file.normalize('NFC').toUpperCase().normalize('NFC') : file).replace(/\/+$/, '');
+  for (const { file } of fileDiffs) {
+    const key = targetKey(file.replace(/\/+$/, ''));
     if (targets.has(key)) throw new Error(`Conflicting patch targets: ${targets.get(key)} and ${file}`);
     targets.set(key, file);
   }
@@ -565,7 +563,19 @@ function validateTargetConflicts(fileDiffs) {
 }
 
 async function preparePatch(cwd, fileDiffs) {
-  validateTargetConflicts(fileDiffs);
+  // New context patches are portable even on case-insensitive volumes mounted
+  // on Linux. Keep legacy unified case sensitivity on Linux. Full Unicode
+  // folding matters here: uppercasing alone does not equate ß and ẞ.
+  const contextPatch = fileDiffs[0].format === 'context';
+  const folded = contextPatch || process.platform === 'win32' || process.platform === 'darwin';
+  validateTargetConflicts(fileDiffs, folded
+    ? file => caseFold(file.normalize('NFD')).normalize('NFD')
+    : file => file);
+  // Win32 also uses uppercase equivalences that Unicode default folding need
+  // not equate (e.g. some dotless-I spellings).
+  if (process.platform === 'win32') {
+    validateTargetConflicts(fileDiffs, file => file.normalize('NFD').toUpperCase().normalize('NFD'));
+  }
   const plans = [];
   for (const fileDiff of fileDiffs) {
     const absPath = resolve(cwd, fileDiff.file);
