@@ -3575,15 +3575,16 @@ export class Engine {
         // Legacy opt-in only: rewriting older `role: 'tool'` rows into
         // `tool_trace(...)` stubs mid-turn invalidates provider KV prompt cache
         // before any real context-window pressure exists (and `tool_trace` is
-        // not a registered built-in). Keep disabled unless explicitly opted in.
-        if (!signedAnthropicPrefix && scenario !== 'work-item' && this.#yeaftDir && (this.#config?.archive?.toolResults === true)) {
+        // not a registered built-in). Keep disabled unless explicitly opted in,
+        // and never mutate a pinned paused server-operation continuation.
+        if (!signedAnthropicPrefix && !pendingServerOperation && scenario !== 'work-item' && this.#yeaftDir && (requestConfig?.archive?.toolResults === true)) {
           try {
             const swept = await archiveToolResults({
               root: `${this.#yeaftDir}/memory`,
               scopeDir: 'user',
               messages: wireMessages,
-              turnAgeMin: this.#config?.archive?.turnAgeMin,
-              lengthMin: this.#config?.archive?.lengthMin,
+              turnAgeMin: requestConfig?.archive?.turnAgeMin,
+              lengthMin: requestConfig?.archive?.lengthMin,
             });
             // Keep the live query tape and persisted transcript raw. The
             // archive result is a provider-only copy; a later request may
@@ -3899,6 +3900,7 @@ export class Engine {
           tools: requestToolDefs.length > 0 ? requestToolDefs : undefined,
           maxTokens: requestMaxOutputTokens,
           contextOutputLimit,
+          ...(pendingServerOperation ? { pendingServerOperation: true } : {}),
           ...(requestImageLimits ? { imageLimits: requestImageLimits } : {}),
           ...(learnedRequestBodyCap == null ? {} : { maxRequestBodyBytes: learnedRequestBodyCap }),
           ...(retryStreamIdleTimeoutFloorMs == null ? {} : { minStreamIdleTimeoutMs: retryStreamIdleTimeoutFloorMs }),

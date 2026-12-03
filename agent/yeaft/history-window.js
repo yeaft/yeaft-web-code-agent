@@ -200,9 +200,9 @@ export function estimateMessageTokens(message) {
     throw new ProviderStateError('state exceeds byte budget');
   }
   if (message.providerState?.protocol === 'anthropic') {
-    const thinking = (message.providerState.items || [])
-      .filter(item => ['thinking', 'redacted_thinking'].includes(item?.type));
-    if (thinking.length > 0) total += estimateContentTokens(thinking);
+    const nativeOnly = (message.providerState.items || [])
+      .filter(item => item && typeof item === 'object' && item.type !== 'text' && item.type !== 'tool_use');
+    if (nativeOnly.length > 0) total += estimateContentTokens(nativeOnly);
   } else if (message.providerState?.protocol === 'gemini') {
     const thoughts = (message.providerState.items || []).filter(item => item?.part?.thought === true);
     total += thoughts.reduce((sum, item) => sum + estimateTokens(item.part.text || ''), 0);

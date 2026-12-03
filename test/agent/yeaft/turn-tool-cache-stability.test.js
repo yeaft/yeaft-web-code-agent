@@ -8,8 +8,9 @@ import { ConversationStore } from '../../../agent/yeaft/conversation/persist.js'
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
 import { fitProviderRequestToContext } from '../../../agent/yeaft/history-window.js';
 import { LLMServerError } from '../../../agent/yeaft/llm/adapter.js';
+import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
 import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
-import { providerProjectionDigest } from '../../../agent/yeaft/llm/provider-state.js';
+import { createProviderContext, providerProjectionDigest } from '../../../agent/yeaft/llm/provider-state.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import { ALWAYS_VISIBLE_TOOL_NAMES, resolveActiveToolNames } from '../../../agent/yeaft/tools/activation.js';
 import { renderSessionScene } from '../../../agent/yeaft/sessions/scene-prompts.js';
@@ -220,6 +221,7 @@ describe('Engine turn tool-list cache stability', () => {
       'Run two agent tests before pushing',
       'Run two parallel agent tests before pushing',
       'Run two parallel worker tests before pushing',
+      'Run another worker test before pushing',
       '修复表单提交和合并数组的并行处理逻辑，独立测试模块要通过',
     ]) {
       const active = resolveActiveToolNames({ toolNames, prompt, messages: [] });
@@ -741,42 +743,203 @@ describe('Engine turn tool-list cache stability', () => {
       }
     }
 
-    // 5. Unsigned pause_turn whose paused assistant cannot fit in the context window MUST fail closed
-    //    before dispatch rather than letting hard-fitting strip providerState or resend the opening prompt.
+    // 5. Wire-level unsigned pause_turn overflow (large native-only web_search_tool_result with ZERO
+    //    projected text) AND manual-thinking max_tokens expansion above contextOutputLimit MUST fail
+    //    closed before a second fetch rather than dispatching over budget.
     {
-      const requests = [];
-      const largePausedText = 'PAUSED_STATE_PAYLOAD_'.repeat(120);
-      const largeNativeState = {
-        version: 1,
-        protocol: 'anthropic',
-        responseId: 'resp-pause-tight',
-        items: [{ type: 'text', text: largePausedText }],
-        projectionDigest: providerProjectionDigest({ content: largePausedText }),
-      };
-      const engine = new Engine({
-        trace: new NullTrace(),
-        config: {
-          model: 'claude-primary',
-          maxOutputTokens: 256,
-          modelInfo: { contextWindow: 1_200, maxOutput: 256 },
-          projectDocMaxBytes: 0,
-          llmRetry: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
-        },
-        adapter: {
-          async *stream(req) {
-            requests.push(structuredClone(req.messages));
-            yield { type: 'text_delta', text: largePausedText };
-            yield { type: 'provider_state', providerState: largeNativeState };
-            yield { type: 'stop', stopReason: 'pause_turn' };
-          },
-        },
-      });
-      const events = await collect(engine.query({
-        prompt: 'OPENING_USER_PROMPT_'.repeat(55),
-        messages: [],
+      const wireCalls = [];
+      const sse = events => new Response(
+        new TextEncoder().encode(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('')),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+      const hugeNativeResult = 'NATIVE_SEARCH_RESULT_CHUNK_'.repeat(160);
+      vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+        wireCalls.push({ url: String(url), body: JSON.parse(init.body) });
+        return sse([
+          { type: 'message_start', message: { id: 'msg_native_ovf', model: 'claude-sonnet-4.6', usage: { input_tokens: 100, output_tokens: 10 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 'srv_ovf', name: 'web_search', input: { query: 'test' } } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'content_block_start', index: 1, content_block: { type: 'web_search_tool_result', tool_use_id: 'srv_ovf', content: [{ type: 'text', text: hugeNativeResult }] } },
+          { type: 'content_block_stop', index: 1 },
+          { type: 'message_delta', delta: { stop_reason: 'pause_turn' }, usage: { output_tokens: 20 } },
+          { type: 'message_stop' },
+        ]);
       }));
-      expect(requests).toHaveLength(1);
-      expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'error', terminal: true });
+      const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-pause-native-ovf-'));
+      try {
+        const router = new AdapterRouter({
+          providers: [{
+            name: 'anth',
+            protocol: 'anthropic',
+            baseUrl: 'https://anthropic-paused.invalid',
+            apiKey: 'anth-key',
+            models: ['claude-sonnet-4.6'],
+          }],
+        });
+        const engine = new Engine({
+          yeaftDir,
+          adapter: router,
+          trace: new NullTrace(),
+          config: {
+            model: 'anth/claude-sonnet-4.6',
+            maxOutputTokens: 256,
+            modelInfo: { contextWindow: 1_200, maxOutput: 256 },
+            projectDocMaxBytes: 0,
+            llmRetry: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
+          },
+        });
+        const events = await collect(engine.query({
+          prompt: 'Search large docs',
+          sessionId: 'pause-native-ovf-session',
+          messages: [],
+        }));
+        expect(wireCalls).toHaveLength(1);
+        expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'error', terminal: true });
+      } finally {
+        vi.unstubAllGlobals();
+        rmSync(yeaftDir, { recursive: true, force: true });
+      }
+    }
+
+    // 6. Wire-level unsigned textless pause_turn MUST fail closed before fetch when the live
+    //    credential scope changes between pause and continuation (never dropping the paused
+    //    server_tool_use assistant and resending the opening prompt under the new scope).
+    {
+      const wireCalls = [];
+      const sse = events => new Response(
+        new TextEncoder().encode(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('')),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+      vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+        wireCalls.push({ url: String(url), body: JSON.parse(init.body) });
+        return sse([
+          { type: 'message_start', message: { id: 'msg_scope_1', model: 'claude-sonnet-4.6', usage: { input_tokens: 100, output_tokens: 10 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 'srv_scope_1', name: 'web_search', input: {} } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'pause_turn' }, usage: { output_tokens: 12 } },
+          { type: 'message_stop' },
+        ]);
+      }));
+      const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-pause-scope-'));
+      try {
+        const inner = new AnthropicAdapter({ apiKey: 'acct-a-key', baseUrl: 'https://anthropic-paused.invalid' });
+        let currentScope = 'scope-account-a';
+        const scopeChangingAdapter = {
+          stream(params) {
+            return inner.stream({
+              ...params,
+              providerContext: createProviderContext({
+                protocol: 'anthropic',
+                baseUrl: 'https://anthropic-paused.invalid',
+                providerId: 'anth',
+                credentialScopeId: currentScope,
+                model: params.model,
+              }),
+            });
+          },
+        };
+        const engine = new Engine({
+          yeaftDir,
+          adapter: scopeChangingAdapter,
+          trace: new NullTrace(),
+          config: {
+            model: 'claude-sonnet-4.6',
+            maxOutputTokens: 1024,
+            projectDocMaxBytes: 0,
+            llmRetry: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
+          },
+        });
+        const events = [];
+        for await (const ev of engine.query({
+          prompt: 'Run textless server tool',
+          sessionId: 'pause-scope-session',
+          messages: [],
+        })) {
+          events.push(ev);
+          if (ev.type === 'turn_end' && ev.stopReason === 'pause_turn_continue') {
+            currentScope = 'scope-account-b';
+          }
+        }
+        expect(wireCalls).toHaveLength(1);
+        expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'error', terminal: true });
+      } finally {
+        vi.unstubAllGlobals();
+        rmSync(yeaftDir, { recursive: true, force: true });
+      }
+    }
+
+    // 7. Wire-level unsigned pause_turn with manual thinking raising max_tokens above contextOutputLimit
+    //    MUST fail closed before a second fetch (validateSignedOutputBudget enforces ceiling on pause_turn).
+    {
+      const wireCalls = [];
+      const sse = events => new Response(
+        new TextEncoder().encode(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('')),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+      vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+        wireCalls.push({ url: String(url), body: JSON.parse(init.body) });
+        return sse([
+          { type: 'message_start', message: { id: 'msg_manual_1', model: 'claude-3-7-sonnet', usage: { input_tokens: 100, output_tokens: 10 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 'srv_man_1', name: 'web_search', input: {} } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'pause_turn' }, usage: { output_tokens: 12 } },
+          { type: 'message_stop' },
+        ]);
+      }));
+      const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-pause-manual-ceiling-'));
+      try {
+        const router = new AdapterRouter({
+          providers: [{
+            name: 'anth',
+            protocol: 'anthropic',
+            baseUrl: 'https://anthropic-paused.invalid',
+            apiKey: 'anth-key',
+            models: [{
+              id: 'claude-3-7-sonnet',
+              supportsEffort: true,
+              effortOptions: ['medium', 'high'],
+              thinkingProtocol: 'anthropic',
+              maxBudgetTokens: 4_096,
+            }],
+          }],
+        });
+        const engine = new Engine({
+          yeaftDir,
+          adapter: router,
+          trace: new NullTrace(),
+          config: {
+            model: 'anth/claude-3-7-sonnet',
+            modelEffort: 'medium',
+            maxOutputTokens: 256,
+            modelInfo: {
+              contextWindow: 1_800,
+              maxOutput: 256,
+            },
+            availableModels: [{
+              id: 'claude-3-7-sonnet',
+              ref: 'anth/claude-3-7-sonnet',
+              provider: 'anth',
+              protocol: 'anthropic',
+              supportsEffort: true,
+              effortOptions: ['medium', 'high'],
+              thinkingProtocol: 'anthropic',
+              maxBudgetTokens: 4_096,
+            }],
+            projectDocMaxBytes: 0,
+            llmRetry: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
+          },
+        });
+        const events = await collect(engine.query({
+          prompt: 'Trigger manual thinking budget expansion on pause_turn',
+          sessionId: 'pause-manual-ceiling-session',
+          messages: [],
+        }));
+        expect(wireCalls).toHaveLength(1);
+        expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'error', terminal: true });
+      } finally {
+        vi.unstubAllGlobals();
+        rmSync(yeaftDir, { recursive: true, force: true });
+      }
     }
   });
 

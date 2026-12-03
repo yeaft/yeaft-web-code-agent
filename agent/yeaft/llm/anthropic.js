@@ -73,13 +73,16 @@ import { fetchWithPromptCacheFallback } from './prompt-cache.js';
 import { ANTHROPIC_IMAGE_LIMITS, classifyAnthropicImageLimit, validateAnthropicImages } from './anthropic-images.js';
 import { correctImageMediaTypes } from '../image-dimensions.js';
 
-/** Signed continuations cannot recover by compacting after wire settings grow. */
-function validateSignedOutputBudget(body, replayed, contextOutputLimit) {
+/** Signed and paused continuations cannot recover by compacting after wire settings grow. */
+function validateSignedOutputBudget(body, replayed, contextOutputLimit, pendingServerOperation = false) {
   // maxTokens is a configured target, not a context ceiling: manual thinking
   // has always been allowed to widen it. Only Engine knows the remaining space.
-  if (Number.isFinite(contextOutputLimit) && replayed.some(({ state }) => state.requestPrefix)
+  if (Number.isFinite(contextOutputLimit)
+      && (pendingServerOperation || replayed.some(({ state }) => state.requestPrefix))
       && body.max_tokens > contextOutputLimit) {
-    throw new ProviderContextBudgetError('signed Anthropic output settings exceed the remaining context budget; lower thinking/output settings or start a new turn');
+    throw new ProviderContextBudgetError(pendingServerOperation
+      ? 'paused Anthropic continuation output settings exceed the remaining context budget; lower thinking/output settings or start a new turn'
+      : 'signed Anthropic output settings exceed the remaining context budget; lower thinking/output settings or start a new turn');
   }
 }
 
@@ -260,9 +263,10 @@ export class AnthropicAdapter extends LLMAdapter {
    * @param {import('./adapter.js').UnifiedMessage[]} messages
    * @returns {object[]}
    */
-  #translateMessages(messages, context, identity, replayed = []) {
+  #translateMessages(messages, context, identity, replayed = [], { requireTrailingNativeAssistant = false } = {}) {
     const result = [];
-    for (const msg of messages) {
+    for (let index = 0; index < messages.length; index += 1) {
+      const msg = messages[index];
       if (msg.role === 'system') {
         const content = translateUserContent(msg.content);
         if (content) result.push({ role: 'system', content });
@@ -272,7 +276,11 @@ export class AnthropicAdapter extends LLMAdapter {
         const content = translateUserContent(msg.content);
         if (content) result.push({ role: 'user', content });
       } else if (msg.role === 'assistant') {
-        const native = replayProviderState(msg, context, identity);
+        const isRequiredPausedTail = requireTrailingNativeAssistant && index === messages.length - 1;
+        const native = replayProviderState(msg, context, identity, { required: isRequiredPausedTail });
+        if (isRequiredPausedTail && (!native || native.length === 0)) {
+          throw new ProviderStateError('paused assistant response cannot be replayed natively under the current route');
+        }
         if (native) {
           replayed.push({ state: msg.providerState, messageIndex: result.length });
           result.push({ role: 'assistant', content: native });
@@ -319,6 +327,9 @@ export class AnthropicAdapter extends LLMAdapter {
           });
         }
       }
+    }
+    if (requireTrailingNativeAssistant && result.at(-1)?.role !== 'assistant') {
+      throw new ProviderStateError('paused continuation must end on the native assistant response');
     }
     return result;
   }
@@ -385,12 +396,14 @@ export class AnthropicAdapter extends LLMAdapter {
    * @param {{ model: string, system: string, messages: import('./adapter.js').UnifiedMessage[], tools?: import('./adapter.js').UnifiedToolDef[], maxTokens?: number, contextOutputLimit?: number, effort?: 'medium'|'xhigh'|'max', effortSource?: 'user'|'auto', effortContext?: object, signal?: AbortSignal, onRawExchange?: ({rawRequest, rawResponse}) => void }} params
    * @returns {AsyncGenerator<import('./adapter.js').StreamEvent>}
    */
-  async *stream({ model, system, messages, tools, maxTokens = 16384, contextOutputLimit, effort, effortSource, effortContext, extraBody, providerContext, requestIdentity, onProviderDiagnostics, effortConstraint = null, onEffortDecision = null, signal, onRawExchange, rawExchangeMaxBytes = 512 * 1024, onRequestStart, getHeadersTimeoutMs, onResponseHeaders, streamIdleTimeoutMs, minStreamIdleTimeoutMs, maxRequestBodyBytes, imageLimits }) {
+  async *stream({ model, system, messages, tools, maxTokens = 16384, contextOutputLimit, pendingServerOperation = false, effort, effortSource, effortContext, extraBody, providerContext, requestIdentity, onProviderDiagnostics, effortConstraint = null, onEffortDecision = null, signal, onRawExchange, rawExchangeMaxBytes = 512 * 1024, onRequestStart, getHeadersTimeoutMs, onResponseHeaders, streamIdleTimeoutMs, minStreamIdleTimeoutMs, maxRequestBodyBytes, imageLimits }) {
     if (signal?.aborted) throw new LLMAbortError();
 
     const context = providerContext || createProviderContext({ protocol: 'anthropic', baseUrl: this.#baseUrl, staticApiKey: this.#apiKey, model });
     const replayed = [];
-    const translatedMessages = this.#translateMessages(messages, context, requestIdentity, replayed);
+    const translatedMessages = this.#translateMessages(messages, context, requestIdentity, replayed, {
+      requireTrailingNativeAssistant: pendingServerOperation === true,
+    });
     const body = {
       model,
       max_tokens: maxTokens,
@@ -420,7 +433,7 @@ export class AnthropicAdapter extends LLMAdapter {
     // Effort caps may enable/rebuild thinking; default display on the final mode.
     applyThinkingDisplay(body, context, effortContext);
     onEffortDecision?.(effortDecision);
-    validateSignedOutputBudget(body, replayed, contextOutputLimit);
+    validateSignedOutputBudget(body, replayed, contextOutputLimit, pendingServerOperation === true);
     const caching = applyAnthropicCaching(body, context, onProviderDiagnostics);
     const requestBody = toWellFormedJson(caching.body);
     validateAnthropicRequestPrefixes(requestBody, replayed);
