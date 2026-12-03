@@ -200,9 +200,9 @@ export function estimateMessageTokens(message) {
     throw new ProviderStateError('state exceeds byte budget');
   }
   if (message.providerState?.protocol === 'anthropic') {
-    const thinking = (message.providerState.items || [])
-      .filter(item => ['thinking', 'redacted_thinking'].includes(item?.type));
-    if (thinking.length > 0) total += estimateContentTokens(thinking);
+    const nativeOnly = (message.providerState.items || [])
+      .filter(item => item && typeof item === 'object' && item.type !== 'text' && item.type !== 'tool_use');
+    if (nativeOnly.length > 0) total += estimateContentTokens(nativeOnly);
   } else if (message.providerState?.protocol === 'gemini') {
     const thoughts = (message.providerState.items || []).filter(item => item?.part?.thought === true);
     total += thoughts.reduce((sum, item) => sum + estimateTokens(item.part.text || ''), 0);
@@ -759,13 +759,22 @@ export function compactPendingToolResults(messages, messageBudget) {
  * in this exact request. Run after fitting, so eviction/sampling cannot leave a
  * dangling reference. The newest batch stays self-contained. No output is cached
  * and no tool execution, error, argument or durable message is changed.
+ *
+ * When `onlyIds` is supplied, only previously-deduplicated calls are rewritten
+ * so normal in-budget turns keep prior cached tool results byte-stable.
  */
-function deduplicateRetainedToolResults(messages, repeatedRefs, fullResults) {
+function deduplicateRetainedToolResults(messages, repeatedRefs, fullResults, { onlyIds = null } = {}) {
   const out = messages.slice();
   let deduplicatedToolResults = 0;
   let deduplicatedToolResultTokensSaved = 0;
+  const deduplicatedIds = [];
+  const referencedOriginalIds = new Set();
   if (!(repeatedRefs instanceof Map) || repeatedRefs.size === 0) {
-    return { messages: out, deduplicatedToolResults, deduplicatedToolResultTokensSaved };
+    return { messages: out, deduplicatedToolResults, deduplicatedToolResultTokensSaved, deduplicatedIds, referencedOriginalIds };
+  }
+  const hasFilter = onlyIds instanceof Set;
+  if (hasFilter && onlyIds.size === 0) {
+    return { messages: out, deduplicatedToolResults, deduplicatedToolResultTokensSaved, deduplicatedIds, referencedOriginalIds };
   }
   const retained = new Map();
   let latestStart = out.findLastIndex(message => message?.role === 'tool');
@@ -774,7 +783,8 @@ function deduplicateRetainedToolResults(messages, repeatedRefs, fullResults) {
     const message = out[index];
     if (message?.role !== 'tool' || !message.toolCallId) continue;
     const original = retained.get(repeatedRefs.get(message.toolCallId));
-    if (index < latestStart && original && !message.isError && !original.isError
+    if (index < latestStart && (!hasFilter || onlyIds.has(message.toolCallId))
+        && original && !message.isError && !original.isError
         && typeof message.content === 'string' && message.content === original.content
         && message.content === fullResults.get(original.toolCallId)?.content
         && message.content === fullResults.get(message.toolCallId)?.content
@@ -785,12 +795,14 @@ function deduplicateRetainedToolResults(messages, repeatedRefs, fullResults) {
         out[index] = { ...message, content };
         deduplicatedToolResults += 1;
         deduplicatedToolResultTokensSaved += saved;
+        deduplicatedIds.push(message.toolCallId);
+        referencedOriginalIds.add(original.toolCallId);
       }
     }
     // Only full bodies can serve as future references; never create chains.
     retained.set(message.toolCallId, out[index]);
   }
-  return { messages: out, deduplicatedToolResults, deduplicatedToolResultTokensSaved };
+  return { messages: out, deduplicatedToolResults, deduplicatedToolResultTokensSaved, deduplicatedIds, referencedOriginalIds };
 }
 
 const HISTORY_SOURCE_INDEX = Symbol('historySourceIndex');
@@ -1375,7 +1387,8 @@ export function buildHistoryBuckets(snapshot, options = {}) {
  * outputReserve?:number, historyMessageCount?:number, historyTokenBudget?:number,
  * maxMessageCount?:number, language?:string,
  * repeatedToolResultRefs?:Map<string,string>, toolResultCompactionRatio?:number,
- * compactedToolCallIds?:Set<string> }} options
+ * compactedToolCallIds?:Set<string>, deduplicatedToolCallIds?:Set<string>,
+ * deduplicateRepeatedReads?:boolean }} options
  * @returns {{messages:Array<object>, meta:object}}
  */
 export function fitProviderRequestToContext(messages, options = {}) {
@@ -1397,29 +1410,60 @@ export function fitProviderRequestToContext(messages, options = {}) {
   const historySource = source.slice(0, split);
   const currentSource = source.slice(split);
 
-  let current = pairSanitize(currentSource.map(message => ({ ...message })));
-  const compact = compactCurrentToolResults(current, messageBudget);
-  current = compact.messages;
-  if (estimateMessagesTokens(current) > messageBudget || current.length > messageCap) {
-    const fitted = [];
-    if (current.length > 0 && messageBudget >= 2 && messageCap > 0) {
-      const first = shrinkMessageToBudget(stripAllToolNoise([current[0]])[0], messageBudget);
-      if (first && estimateMessageTokens(first) <= messageBudget) fitted.push(first);
-      let tokens = messageBudget - estimateMessagesTokens(fitted);
-      let rows = messageCap - fitted.length;
-      const units = providerUnits(pairSanitize(current.slice(1)));
-      const tail = [];
-      for (let index = units.length - 1; index >= 0; index -= 1) {
-        const unit = fitProviderUnit(units[index], tokens);
-        const cost = estimateMessagesTokens(unit);
-        if (unit.length > rows || cost > tokens) continue;
-        tail.unshift(unit);
-        tokens -= cost;
-        rows -= unit.length;
+  const fullResults = new Map(currentSource.filter(message => message?.role === 'tool')
+    .map(message => [message.toolCallId, message]));
+  const stickyDedupIds = options.deduplicatedToolCallIds instanceof Set
+    ? options.deduplicatedToolCallIds
+    : new Set();
+  const sanitizedCurrent = pairSanitize(currentSource.map(message => ({ ...message })));
+  const fitHardCurrent = (rows) => {
+    const hardCompact = compactCurrentToolResults(rows, messageBudget);
+    let fittedRows = hardCompact.messages;
+    let evicted = false;
+    if (estimateMessagesTokens(fittedRows) > messageBudget || fittedRows.length > messageCap) {
+      evicted = true;
+      const fitted = [];
+      if (fittedRows.length > 0 && messageBudget >= 2 && messageCap > 0) {
+        const first = shrinkMessageToBudget(stripAllToolNoise([fittedRows[0]])[0], messageBudget);
+        if (first && estimateMessageTokens(first) <= messageBudget) fitted.push(first);
+        let tokens = messageBudget - estimateMessagesTokens(fitted);
+        let rowBudget = messageCap - fitted.length;
+        const units = providerUnits(pairSanitize(fittedRows.slice(1)));
+        const tail = [];
+        for (let index = units.length - 1; index >= 0; index -= 1) {
+          const unit = fitProviderUnit(units[index], tokens);
+          const cost = estimateMessagesTokens(unit);
+          if (unit.length > rowBudget || cost > tokens) continue;
+          tail.unshift(unit);
+          tokens -= cost;
+          rowBudget -= unit.length;
+        }
+        fitted.push(...tail.flat());
       }
-      fitted.push(...tail.flat());
+      fittedRows = pairSanitize(fitted);
     }
-    current = pairSanitize(fitted);
+    return { compact: hardCompact, messages: fittedRows, evicted };
+  };
+
+  // Apply previously sticky deduplications before measuring hard or soft budget
+  // pressure so cached sticky savings prevent both unnecessary compaction of
+  // originals at the hard limit and premature rewriting of newer repeats.
+  let stickyPre = deduplicateRetainedToolResults(sanitizedCurrent, options.repeatedToolResultRefs, fullResults, {
+    onlyIds: stickyDedupIds,
+  });
+  let hardFit = fitHardCurrent(stickyPre.messages);
+  let compact = hardFit.compact;
+  let current = hardFit.messages;
+  let hardEvicted = hardFit.evicted;
+  const hardCompactedStickyOriginal = compact.compactedIds.some(id => stickyPre.referencedOriginalIds.has(id));
+  if (hardCompactedStickyOriginal || hardEvicted) {
+    // Re-run hard compaction/eviction on raw sanitized rows so no sticky
+    // reference can survive pointing at a compacted or evicted original.
+    stickyPre = null;
+    hardFit = fitHardCurrent(sanitizedCurrent);
+    compact = hardFit.compact;
+    current = hardFit.messages;
+    hardEvicted = hardFit.evicted;
   }
 
   const configuredHistoryBudget = bucketCap(
@@ -1430,7 +1474,7 @@ export function fitProviderRequestToContext(messages, options = {}) {
     messageBudget - estimateMessagesTokens(current),
   ));
   const remainingRows = Math.max(0, messageCap - current.length);
-  const history = remainingTokens >= 2 && remainingRows > 0
+  let history = remainingTokens >= 2 && remainingRows > 0
     ? trimSnapshotForBudget(historySource, {
         messageTokenBudget: remainingTokens,
         maxMessageCount: remainingRows,
@@ -1446,12 +1490,73 @@ export function fitProviderRequestToContext(messages, options = {}) {
     : ratio > 0 && ratio < 1
       ? Math.floor(contextWindow * ratio) - staticTokens + bucketCap(options.outputReserve, 0) - estimateMessagesTokens(history)
       : Infinity;
-  const softCompact = compactCurrentToolResults(current, Math.max(0, softBudget), options.compactedToolCallIds);
-  current = softCompact.messages;
-  const fullResults = new Map(currentSource.filter(message => message?.role === 'tool')
-    .map(message => [message.toolCallId, message]));
-  const deduplicated = deduplicateRetainedToolResults(current, options.repeatedToolResultRefs, fullResults);
-  const fittedMessages = [...history, ...deduplicated.messages];
+  const overSoftBudgetAfterSticky = Number.isFinite(softBudget) && estimateMessagesTokens(current) > softBudget;
+  // Rewriting a previously-sent repeated read on the very next loop invalidates
+  // the provider KV prompt cache for everything after it. Keep prior reads
+  // byte-stable while comfortably inside the context budget; when under budget
+  // pressure, try lossless deduplication before lossy soft compaction, and
+  // verify no referenced original was later compacted so dangling refs cannot form.
+  const underBudgetPressure = compact.compactedToolResults > 0
+    || hardEvicted
+    || overSoftBudgetAfterSticky
+    || options.deduplicateRepeatedReads === true;
+  let preDedup;
+  if (stickyPre) {
+    if (underBudgetPressure) {
+      const extraDedup = deduplicateRetainedToolResults(current, options.repeatedToolResultRefs, fullResults);
+      preDedup = {
+        messages: extraDedup.messages,
+        deduplicatedToolResults: stickyPre.deduplicatedToolResults + extraDedup.deduplicatedToolResults,
+        deduplicatedToolResultTokensSaved: stickyPre.deduplicatedToolResultTokensSaved + extraDedup.deduplicatedToolResultTokensSaved,
+        deduplicatedIds: [...stickyPre.deduplicatedIds, ...extraDedup.deduplicatedIds],
+        referencedOriginalIds: new Set([...stickyPre.referencedOriginalIds, ...extraDedup.referencedOriginalIds]),
+      };
+    } else {
+      preDedup = { ...stickyPre, messages: current };
+    }
+  } else {
+    preDedup = underBudgetPressure
+      ? deduplicateRetainedToolResults(current, options.repeatedToolResultRefs, fullResults)
+      : deduplicateRetainedToolResults(current, options.repeatedToolResultRefs, fullResults, { onlyIds: stickyDedupIds });
+  }
+  let softCompact = compactCurrentToolResults(preDedup.messages, Math.max(0, softBudget), options.compactedToolCallIds);
+  let deduplicated = preDedup;
+  let finalCurrent = softCompact.messages;
+  const compactedReferencedOriginal = softCompact.compactedIds.some(id => preDedup.referencedOriginalIds.has(id));
+  if (compactedReferencedOriginal) {
+    let baseWithoutSticky = current;
+    let fallbackSoftBudget = softBudget;
+    if (stickyPre) {
+      const rawHard = fitHardCurrent(sanitizedCurrent);
+      compact = rawHard.compact;
+      baseWithoutSticky = rawHard.messages;
+      const rawRemainingTokens = Math.max(0, Math.min(
+        configuredHistoryBudget,
+        messageBudget - estimateMessagesTokens(baseWithoutSticky),
+      ));
+      const rawRemainingRows = Math.max(0, messageCap - baseWithoutSticky.length);
+      history = rawRemainingTokens >= 2 && rawRemainingRows > 0
+        ? trimSnapshotForBudget(historySource, {
+            messageTokenBudget: rawRemainingTokens,
+            maxMessageCount: rawRemainingRows,
+            recentTurnCap: Number.MAX_SAFE_INTEGER,
+            language: options.language,
+          })
+        : [];
+      fallbackSoftBudget = ratio === 0
+        ? 0
+        : ratio > 0 && ratio < 1
+          ? Math.floor(contextWindow * ratio) - staticTokens + bucketCap(options.outputReserve, 0) - estimateMessagesTokens(history)
+          : Infinity;
+    }
+    softCompact = compactCurrentToolResults(baseWithoutSticky, Math.max(0, fallbackSoftBudget), options.compactedToolCallIds);
+    const postPressure = underBudgetPressure || compact.compactedToolResults > 0 || softCompact.compactedToolResults > 0;
+    deduplicated = postPressure
+      ? deduplicateRetainedToolResults(softCompact.messages, options.repeatedToolResultRefs, fullResults)
+      : deduplicateRetainedToolResults(softCompact.messages, options.repeatedToolResultRefs, fullResults, { onlyIds: stickyDedupIds });
+    finalCurrent = deduplicated.messages;
+  }
+  const fittedMessages = [...history, ...finalCurrent];
   return {
     messages: fittedMessages,
     meta: {
@@ -1462,14 +1567,15 @@ export function fitProviderRequestToContext(messages, options = {}) {
       historyMessagesBefore: historySource.length,
       historyMessagesAfter: history.length,
       currentMessagesBefore: currentSource.length,
-      currentMessagesAfter: current.length,
+      currentMessagesAfter: finalCurrent.length,
       droppedHistoryMessages: historySource.length - history.length,
-      droppedCurrentMessages: currentSource.length - current.length,
+      droppedCurrentMessages: currentSource.length - finalCurrent.length,
       compactedToolResults: compact.compactedToolResults + softCompact.compactedToolResults,
       compactedToolResultTokensSaved: compact.compactedToolResultTokensSaved + softCompact.compactedToolResultTokensSaved,
       compactedToolCallIds: [...new Set([...compact.compactedIds, ...softCompact.compactedIds])],
       deduplicatedToolResults: deduplicated.deduplicatedToolResults,
       deduplicatedToolResultTokensSaved: deduplicated.deduplicatedToolResultTokensSaved,
+      deduplicatedToolCallIds: deduplicated.deduplicatedIds,
     },
   };
 }

@@ -368,9 +368,12 @@ export function bindProviderState(state, message) {
 }
 
 /** Returns cloned native payload only after all fences. Never mutates history. */
-export function replayProviderState(message, context, identity) {
+export function replayProviderState(message, context, identity, { required = false } = {}) {
   const state = message?.providerState;
-  if (!state) return null;
+  if (!state) {
+    if (required) throw new ProviderStateError('paused assistant response is missing native provider state');
+    return null;
+  }
   let reason = '';
   const projectedResponses = state.version === 2 && state.protocol === 'openai-responses';
   if (!PROTOCOLS.has(state.protocol) || (state.version !== 1 && !projectedResponses)
@@ -388,7 +391,7 @@ export function replayProviderState(message, context, identity) {
     } catch { reason = 'invalid native items'; }
   }
   if (reason) {
-    if (signedToolState(state, message)) throw new ProviderStateError(reason);
+    if (required || signedToolState(state, message)) throw new ProviderStateError(reason);
     return null;
   }
   return clone(state.items);

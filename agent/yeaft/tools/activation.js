@@ -71,11 +71,11 @@ export const CONVERSATION_STICKY_TOOL_NAMES = Object.freeze([
 ]);
 
 const WORKTREE_INTENT_RE = /(?:\b(?:enter|exit)?worktrees?\b|工作树)/iu;
-const GIT_INTENT_RE = /(?:\bgit(?:read)?\b|\bdiff\b|\breview\b|\bcommit(?:s)?\b|\bbranch(?:es)?\b|\bworktree\b|\bpull request\b|\bPR\b|代码审查|审查|评审|提交|分支|工作树|工作区(?:状态|改动)|合并|变更差异)/iu;
+const GIT_INTENT_RE = /(?:\bgit(?:read)?\b|\bdiff\b|\b(?:code|pr|pull request|diff|commit|branch|patch)\s+review\b|\breview\s+(?:(?:all|the|this|my|our|these)\s+)?(?:(?:latest|recent|current|new|local|pending|working[- ]tree)\s+)?(?:(?:staged|unstaged|uncommitted|local|current|latest|recent|pending|working[- ]tree)\s+)?(?:pr|pull request|diff|commits?|branch(?:es)?|changes?|patch|code)\b|\bcommit(?:s|ted|ting)?\b|\bbranch(?:es)?\b|\bworktrees?\b|\bpull requests?\b|\bPRs?\b|(?:代码|PR|改动|变更|提交|分支|补丁)\s*(?:审查|评审)|(?:审查|评审)(?:\s*(?:一下|下|一轮))?(?:\s*(?:本次|这次|这些|当前|我的|这个|上述|最新))?(?:\s*的)?\s*(?:代码|PR|改动|变更|提交|分支|补丁)|(?:git|代码)\s*提交|提交(?:历史|记录|差异)|分支|工作树|工作区(?:状态|改动)|合并(?:分支|代码|PR)|变更差异)/iu;
 const HISTORY_INTENT_RE = /(?:\bhistory\b|\b(?:prior|previous) (?:chat|conversation|discussion)\b|\bprevious(?:ly)? discussed\b|\bwhat did we (?:decide|discuss|say|agree)\b|\b(?:our|the) (?:earlier|last) decision\b|\b(?:cross[- ]session|other (?:sessions|chats))\b|历史|跨(?:会话| ?session)s?|其他(?:会话|对话)|之前(?:的)?(?:对话|讨论|会话|决定)|过去(?:的)?会话|长期(?:共享)?(?:约定|共识)|(?:共享|分享区)(?:的)?(?:约定|共识|成果|报告)|\b(?:shared agreements?|saved outputs?|Share area)\b|我们(?:之前|上次)(?:决定|讨论|说)了什么)/iu;
 const DISK_INTENT_RE = /(?:\bdisk (?:usage|space|full)\b|\bstorage (?:usage|space|full)\b|\blargest director|\benospc\b|\bno space left on device\b|磁盘(?:占用|空间|已满)|存储空间|目录占用|空间不足)/iu;
 const TASK_INTENT_RE = /(?:\bbackground (?:task|job|command|process)\b|\btask[_-][a-z0-9]+\b|\btask log\b|后台(?:任务|命令|进程)|任务日志)/iu;
-const SUB_AGENT_INTENT_RE = /(?:\bsub[ -]?agent\b|\bagent(?:s)?\b|\bparallel(?:ize| work| task| review)?\b|\bindependent(?:ly| review)?\b|\banother (?:worker|reviewer|agent)\b|\bdelegate\b|\b(?:run|start|launch|spawn) (?:the |a )?(?:task|child)\b|子 ?Agent|并行(?:处理|工作|任务|审查)?|独立(?:处理|审查)?|另一个(?:人|助手|Agent)|委派)/iu;
+const SUB_AGENT_INTENT_RE = /(?:\bsub[- ]?agents?\b|(?:\b(?:spawn|launch|start)(?:ing)?\s+(?:(?:an?|the|another|a\s+new|two|three|four|five|multiple|several|extra|additional|\d+)\s+)?(?:(?:independent|parallel|dedicated|separate|new|extra|additional)\s+)?|\brun(?:ning)?\s+(?:an?|the|another|a\s+new|two|three|four|five|multiple|several|extra|additional|\d+)\s+(?:(?:independent|parallel|dedicated|separate|new|extra|additional)\s+)?)(?:sub[- ]?agents?|reviewers?|explorers?|implementers?|designers?|researchers?|(?:agents?|workers?)(?!\s+(?:tests?|specs?|suites?|configs?|settings?|logs?|files?|scripts?|headers?|strings?)\b))\b|\bdelegate(?:\s+(?:this|the|a|some|these|work|tasks?|it|to))?\b|\b(?:independent|parallel)\s+(?:code\s+)?review(?:er)?\b|\bparallel\s+(?:sub[- ]?agents?|(?:agents?|workers?)(?!\s+(?:tests?|specs?|suites?|configs?|settings?|logs?|files?|scripts?|headers?|strings?)\b))\b|\banother\s+(?:sub[- ]?agent|reviewer|worker(?!\s+(?:tests?|specs?|suites?|configs?|settings?|logs?|files?|scripts?|headers?|strings?)\b))\b|子\s*Agent|(?:派生|启动|拉起|创建)\s*(?:一个|两个|多个|几个|新的|\d+\s*个)?\s*(?:独立|并行)?\s*(?:子\s*)?Agent|委派给?|独立(?:代码)?审查|并行(?:派发|委派|子\s*Agent))/iu;
 const REPL_INTENT_RE = /(?:\bjs ?repl\b|\bjavascript (?:calculation|experiment|evaluation)\b|\bcalculate\b|\bdata transform\b|JavaScript (?:计算|实验|求值)|数据转换|快速计算)/iu;
 const NOTEBOOK_INTENT_RE = /(?:\.ipynb\b|\bjupyter\b|\bnotebook (?:cell|file)\b|Jupyter|笔记本单元格)/iu;
 const IMAGE_GENERATION_INTENT_RE = /(?:\b(?:generate|make|design|draw) (?:me |us )?(?:an? |the )?(?:image|picture|logo|icon|illustration|graphic)\b|\bcreate (?:me |us )?(?:an? |the )?(?:illustration|image|picture|logo|icon|graphic)\b|生成(?:一张)?(?:图片|图像|标志|图标|插图)|创建(?:一张)?(?:插图|图片|图像|标志|图标)|画(?:一张)?(?:图|图片|图标))/iu;
@@ -171,7 +171,7 @@ export function resolveActiveToolNames({
   const active = new Set(ALWAYS_VISIBLE_TOOL_NAMES.filter(name => registered.has(name)));
   const intentText = buildToolIntentText(prompt, messages);
   const tasks = Array.isArray(activeTasks) ? activeTasks : [];
-  const hasActiveTasks = tasks.length > 0;
+  const hasActiveShellTasks = tasks.some(task => task?.kind !== 'sub_agent');
   const hasSubAgentTask = tasks.some(task => task?.kind === 'sub_agent');
 
   const hasWorktreeIntent = WORKTREE_INTENT_RE.test(intentText);
@@ -183,7 +183,11 @@ export function resolveActiveToolNames({
   if (HISTORY_INTENT_RE.test(intentText)) active.add('HistorySearch');
   if (DISK_INTENT_RE.test(intentText)) active.add('DiskUsage');
 
-  if (hasActiveTasks || TASK_INTENT_RE.test(intentText)) {
+  // Whenever Bash is available, expose its compact background-task companions
+  // from loop 1 so starting a background shell task never mutates `tools[]`
+  // mid-turn and busts the provider KV prompt cache. Without Bash (e.g.,
+  // read-only sub-agents), keep them conditional on live non-sub-agent tasks.
+  if (registered.has('Bash') || hasActiveShellTasks || TASK_INTENT_RE.test(intentText)) {
     for (const name of BACKGROUND_TASK_TOOL_NAMES) active.add(name);
   }
 

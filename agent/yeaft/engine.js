@@ -1865,7 +1865,7 @@ export class Engine {
     try { return JSON.stringify(content); } catch { return String(content); }
   }
 
-  #drainPendingTaskResultUpdates(conversationMessages) {
+  #drainPendingTaskResultUpdates(conversationMessages, language = this.#config?.language) {
     if (this.#pendingTaskResultUpdates.length === 0) return [];
     const updates = this.#pendingTaskResultUpdates.splice(0);
     const applied = [];
@@ -1873,62 +1873,49 @@ export class Engine {
       if (!update?.toolCallId) continue;
       const appendText = this.#formatTaskResultUpdateContent(update.content);
       if (!appendText.trim()) continue;
-      const toolMsg = update.folded
+      let durableUpdated = false;
+      const persistedTool = update.folded
         ? null
-        : [...conversationMessages].reverse().find((msg) => (
-          msg && msg.role === 'tool' && msg.toolCallId === update.toolCallId
-        ));
-      if (!toolMsg) {
-        // Legacy histories may have folded the original tool row before this
-        // task completed. A late completion must not recreate the hidden tool arc
-        // on disk or in the provider transcript. This is engine control context, not a fresh
-        // user-authored message; ConversationStore keeps it off the visible
-        // transcript while retaining it for the next provider boundary.
-        const contextContent = truncateToolResultIfNeeded(appendText, {
-          toolName: update.toolName || 'async task result',
-          language: this.#config?.language,
-        });
-        const continuation = {
-          role: 'user',
-          content: `[system note] Async task completion for ${update.toolName || 'a folded tool call'}:\n${contextContent}`,
-          internal: true,
-          _asyncTaskCompletion: true,
-          turnId: update.turnId || null,
-          speakerVpId: update.vpId || null,
-        };
-        const persistedContinuation = this.#persistConversationMessage(continuation, {
-          sessionId: update.sessionId || this.#sessionId,
-          turnId: update.turnId || null,
-          causalRootId: update.causalRootId || null,
-        });
-        if (persistedContinuation?.id) continuation._persistedMessageId = persistedContinuation.id;
-        conversationMessages.push(continuation);
-        applied.push(update);
-        if (this.#acceptedAsyncTaskResults.has(update.taskId)) {
-          this.#pendingAsyncTaskConfirmIds.add(update.taskId);
-        }
-        continue;
-      }
-      const prior = typeof toolMsg.content === 'string'
-        ? toolMsg.content
-        : this.#formatTaskResultUpdateContent(toolMsg.content);
-      // Keep the durable row complete below, but apply the same per-tool
-      // context cap used for the initial result before the next provider
-      // request. Async completions otherwise bypassed the model-facing tool
-      // result budget after their producing call had already returned.
-      toolMsg.content = truncateToolResultIfNeeded(`${prior}\n\n${appendText}`, {
-        toolName: update.toolName || 'async task result',
-        language: this.#config?.language,
-      });
-      const persistedTool = this.#persistedToolMessages.get(update.toolCallId);
+        : this.#persistedToolMessages.get(update.toolCallId);
       if (persistedTool && typeof this.#conversationStore?.update === 'function') {
         const durablePrior = typeof persistedTool.content === 'string'
           ? persistedTool.content
           : this.#formatTaskResultUpdateContent(persistedTool.content);
         const durableContent = `${durablePrior}\n\n${appendText}`;
         const updated = this.#conversationStore.update(persistedTool, { content: durableContent });
-        if (updated) this.#persistedToolMessages.set(update.toolCallId, updated);
+        if (updated) {
+          this.#persistedToolMessages.set(update.toolCallId, updated);
+          durableUpdated = true;
+        }
       }
+      // Keep the live model tape append-only so late async task completions
+      // never mutate an earlier cached `role: 'tool'` row and invalidate the
+      // provider KV prompt cache. Durable storage and live `tool_result_update`
+      // events still attach the completion to the originating tool call.
+      const contextContent = truncateToolResultIfNeeded(appendText, {
+        toolName: update.toolName || 'async task result',
+        language,
+      });
+      const label = update.folded
+        ? (update.toolName || 'a folded tool call')
+        : `${update.toolName || 'tool call'} (${update.toolCallId})`;
+      const continuation = {
+        role: 'user',
+        content: `[system note] Async task completion for ${label}:\n${contextContent}`,
+        internal: true,
+        _asyncTaskCompletion: true,
+        turnId: update.turnId || null,
+        speakerVpId: update.vpId || null,
+      };
+      if (!durableUpdated) {
+        const persistedContinuation = this.#persistConversationMessage(continuation, {
+          sessionId: update.sessionId || this.#sessionId,
+          turnId: update.turnId || null,
+          causalRootId: update.causalRootId || null,
+        });
+        if (persistedContinuation?.id) continuation._persistedMessageId = persistedContinuation.id;
+      }
+      conversationMessages.push(continuation);
       applied.push(update);
       if (this.#acceptedAsyncTaskResults.has(update.taskId)) {
         this.#pendingAsyncTaskConfirmIds.add(update.taskId);
@@ -2689,7 +2676,7 @@ export class Engine {
     }
     const syncTurnActiveToolNames = () => {
       if (this.#toolRegistry) {
-        if (activeTaskSnapshots.length > 0) {
+        if (activeTaskSnapshots.some(task => task?.kind !== 'sub_agent')) {
           for (const name of BACKGROUND_TASK_TOOL_NAMES) {
             if (registeredToolNameSet.has(name)) stickyActiveToolNames.add(name);
           }
@@ -2922,6 +2909,7 @@ export class Engine {
       return preview;
     };
     let pendingServerOperation = false;
+    let pendingServerOperationRoute = null;
     let turnNumber = resume?.turnNumber ?? 0;
     let continueTurns = resume?.continueTurns ?? 0; // auto-continue counter
     let consecutiveEmptyMaxTokens = resume?.consecutiveEmptyMaxTokens ?? 0;
@@ -2982,6 +2970,7 @@ export class Engine {
     let retryPreservedHighEffort = false;
     let tightenOlderToolResultsOnRetry = false;
     const compactedToolCallIds = resume?.compactedToolCallIds ?? new Set();
+    const deduplicatedToolCallIds = resume?.deduplicatedToolCallIds ?? new Set();
     let controlReentry = false;
     // Per-request headers wait budget: every provider request attempt (including
     // retries and model switches) gets a fresh headers timeout window.
@@ -3013,6 +3002,7 @@ export class Engine {
       signedAnthropicPrefix = null;
       successfulRequestsSinceRollover = 0;
       compactedToolCallIds.clear();
+      deduplicatedToolCallIds.clear();
       sampleOnManualRetry = false;
     }
 
@@ -3024,7 +3014,7 @@ export class Engine {
       // new primary model, so an in-flight provider stream is never switched.
       // Keep a retry fallback selected by this query; replacing it here would
       // turn an exhausted primary into an endless retry loop.
-      if (currentModel === primaryModelAtLastBoundary) {
+      if (!pendingServerOperation && currentModel === primaryModelAtLastBoundary) {
         const refreshedPrimaryModel = turnConfig?.model || this.#config.model;
         if (refreshedPrimaryModel !== primaryModelAtLastBoundary) {
           currentModel = refreshedPrimaryModel;
@@ -3041,33 +3031,51 @@ export class Engine {
       // Take one immutable runtime snapshot before any request-specific work.
       // A Session save racing preflight must be picked up by the next loop, not
       // this request. Fallback retries intentionally retain their selected
-      // model, but still use the current policy and configured effort.
-      const requestConfig = { ...this.#config };
-      // Overlay only the request snapshot. Never publish temporary settings via
-      // refreshConfig or mutate the shared config / AdapterRouter catalog.
-      if (turnConfig) {
-        requestConfig.model = currentModel;
-        const entry = requestConfig.availableModels?.find(model => model.ref === currentModel);
-        requestConfig.modelInfo = getModelInfo(parseModelRef(currentModel).modelId, entry) || null;
-        if (turnConfig.effort != null) requestConfig.modelEffort = turnConfig.effort;
-        // Blank means the selected model's default cap, not the Session's
-        // previous model budget. Re-resolve at every boundary (including fallback
-        // retries / catalog refresh), without leaking the old global ceiling.
-        const outputLimit = resolveMaxOutputTokens(parseModelRef(currentModel).modelId, {
-          modelInfo: requestConfig.modelInfo,
-        });
-        requestConfig.maxOutputTokens = Math.min(turnConfig.maxOutputTokens ?? outputLimit, outputLimit);
+      // model, but still use the current policy and configured effort. While
+      // resuming a paused Anthropic server operation (`pause_turn`), keep the
+      // exact pinned config, provider catalog, and wire effort until resolved.
+      let requestConfig;
+      let requestAdapter;
+      let routedProvider;
+      let effortModel;
+      let routedProtocol;
+      let effortProtocol;
+      if (pendingServerOperation && pendingServerOperationRoute) {
+        currentModel = pendingServerOperationRoute.model;
+        requestConfig = pendingServerOperationRoute.requestConfig;
+        requestAdapter = pendingServerOperationRoute.requestAdapter;
+        routedProvider = pendingServerOperationRoute.routedProvider;
+        effortModel = pendingServerOperationRoute.effortModel;
+        routedProtocol = pendingServerOperationRoute.routedProtocol;
+        effortProtocol = pendingServerOperationRoute.effortProtocol;
+      } else {
+        requestConfig = { ...this.#config };
+        // Overlay only the request snapshot. Never publish temporary settings via
+        // refreshConfig or mutate the shared config / AdapterRouter catalog.
+        if (turnConfig) {
+          requestConfig.model = currentModel;
+          const entry = requestConfig.availableModels?.find(model => model.ref === currentModel);
+          requestConfig.modelInfo = getModelInfo(parseModelRef(currentModel).modelId, entry) || null;
+          if (turnConfig.effort != null) requestConfig.modelEffort = turnConfig.effort;
+          // Blank means the selected model's default cap, not the Session's
+          // previous model budget. Re-resolve at every boundary (including fallback
+          // retries / catalog refresh), without leaking the old global ceiling.
+          const outputLimit = resolveMaxOutputTokens(parseModelRef(currentModel).modelId, {
+            modelInfo: requestConfig.modelInfo,
+          });
+          requestConfig.maxOutputTokens = Math.min(turnConfig.maxOutputTokens ?? outputLimit, outputLimit);
+        }
+        // Capture the matching provider catalog in the same synchronous boundary
+        // as config/model. Preflight may yield user/task events before the stream
+        // is built, but one request must never mix two refresh revisions.
+        requestAdapter = typeof this.#adapter.captureRequest === 'function'
+          ? this.#adapter.captureRequest()
+          : this.#adapter;
+        routedProvider = this.#adapter.getProviderForModel?.(currentModel);
+        effortModel = findEffortModelEntry(requestConfig, currentModel, routedProvider?.name);
+        routedProtocol = this.#adapter.getProtocolForModel?.(currentModel);
+        effortProtocol = effortModel?.protocol || routedProtocol || routedProvider?.protocol || requestConfig.adapter;
       }
-      // Capture the matching provider catalog in the same synchronous boundary
-      // as config/model. Preflight may yield user/task events before the stream
-      // is built, but one request must never mix two refresh revisions.
-      const requestAdapter = typeof this.#adapter.captureRequest === 'function'
-        ? this.#adapter.captureRequest()
-        : this.#adapter;
-      const routedProvider = this.#adapter.getProviderForModel?.(currentModel);
-      const effortModel = findEffortModelEntry(requestConfig, currentModel, routedProvider?.name);
-      const routedProtocol = this.#adapter.getProtocolForModel?.(currentModel);
-      const effortProtocol = effortModel?.protocol || routedProtocol || routedProvider?.protocol || requestConfig.adapter;
       const normalizeRequestEffort = value => normalizeRoutedEffort(value, currentModel, effortModel, effortProtocol);
       retryPolicy = resolveRetryPolicy(requestConfig);
 
@@ -3134,6 +3142,7 @@ export class Engine {
       });
       let ttfbMs = null;  // Time to first token
       let responseText = '';
+      let streamedOutputToCaller = false;
       let pendingVisibleText = '';
       let incompleteAssistantPersisted = false;
       const persistIncompleteAssistantOnce = (reason) => {
@@ -3230,11 +3239,17 @@ export class Engine {
       // Only a bridge-projected text note enters the query tape. Never splice
       // peer provider state, thinking signatures or unpaired tool arcs here.
       // Appending at loop boundaries also preserves signed Anthropic prefixes.
-      const peerContext = typeof getPeerContext === 'function' ? getPeerContext() : '';
+      // Never append peer context, queued user supplements, or async completion
+      // notes while resuming an Anthropic `pause_turn` server operation: the
+      // continuation request must end on the exact paused assistant response.
+      // Deferred updates drain as soon as the paused operation resolves.
+      const peerContext = !pendingServerOperation && typeof getPeerContext === 'function' ? getPeerContext() : '';
       if (typeof peerContext === 'string' && peerContext) {
         conversationMessages.push({ role: 'user', content: peerContext });
       }
-      const appendedBeforeStream = this.#drainPendingUserMessages(drainPendingUserMessages);
+      const appendedBeforeStream = pendingServerOperation
+        ? []
+        : this.#drainPendingUserMessages(drainPendingUserMessages);
       syncProgressInput(appendedBeforeStream);
       if (appendedBeforeStream.length > 0) {
         for (const item of appendedBeforeStream) {
@@ -3251,7 +3266,9 @@ export class Engine {
           };
         }
       }
-      const taskResultUpdatesBeforeStream = this.#drainPendingTaskResultUpdates(conversationMessages);
+      const taskResultUpdatesBeforeStream = pendingServerOperation
+        ? []
+        : this.#drainPendingTaskResultUpdates(conversationMessages, requestConfig.language);
       if (taskResultUpdatesBeforeStream.length > 0) {
         // A completed sub-agent can have mutated the shared workspace while
         // this query was parked. Its task-result update is the authoritative
@@ -3275,47 +3292,61 @@ export class Engine {
         }
       }
 
-      // Tool availability depends on live Session state. A Bash call can start a
-      // background task (or a sub-agent can appear) during the prior loop, so
-      // monotonically absorb newly required schemas before the next provider
-      // call without revoking schemas mid-turn (which would bust prompt cache).
-      activeTaskSnapshots = this.#taskManager
-        && typeof this.#taskManager.listActiveTasks === 'function'
-        ? this.#taskManager.listActiveTasks(runtimeSessionId)
-        : [];
-      activeToolNames = syncTurnActiveToolNames();
-      const toolProtocol = normalizeProtocolName(routedProtocol || requestConfig.adapter);
-      toolDefs = this.#getToolDefs(effectiveCollabToolPolicy, activeToolNames, toolProtocol);
       // Only a child registry supplies this policy. Budget exhaustion closes
       // investigation, not the evidence-bearing conversation: reserve one
       // tool-free response for a useful handoff, under the existing signal.
-      const executionPolicy = isSubAgent
-        ? this.#toolRegistry?.prepareProviderRequest?.() : null;
-      const progressReporting = progressReportPending;
-      if (executionPolicy?.finalize || progressReporting) toolDefs = [];
-      ({ resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
-        skillManager: this.#skillManager,
-        prompt,
-        explicitSkillName,
-      }));
-      const currentSkillNames = new Set(resolvedSkills.map(skill => skill.name));
-      for (const skill of resolvedSkills) {
-        if (!reportedSkillNames.has(skill.name)) {
-          yield { type: 'skill_loaded', turnId: queryTurnId, skill };
+      // While resuming a paused Anthropic server operation (`pause_turn`), keep
+      // the exact frozen tool schemas, skills, and system prompt so live config
+      // or catalog refreshes cannot alter a signed prefix or trigger a spurious
+      // mid-conversation instruction update.
+      const executionPolicy = pendingServerOperation && pendingServerOperationRoute
+        ? pendingServerOperationRoute.executionPolicy
+        : (isSubAgent ? this.#toolRegistry?.prepareProviderRequest?.() : null);
+      const progressReporting = pendingServerOperation && pendingServerOperationRoute
+        ? pendingServerOperationRoute.progressReporting
+        : progressReportPending;
+      if (pendingServerOperation && pendingServerOperationRoute) {
+        toolDefs = structuredClone(pendingServerOperationRoute.toolDefs);
+        systemPrompt = pendingServerOperationRoute.systemPrompt;
+      } else {
+        // Tool availability depends on live Session state. A Bash call can start a
+        // background task (or a sub-agent can appear) during the prior loop, so
+        // monotonically absorb newly required schemas before the next provider
+        // call without revoking schemas mid-turn (which would bust prompt cache).
+        activeTaskSnapshots = this.#taskManager
+          && typeof this.#taskManager.listActiveTasks === 'function'
+          ? this.#taskManager.listActiveTasks(runtimeSessionId)
+          : [];
+        activeToolNames = syncTurnActiveToolNames();
+        const toolProtocol = normalizeProtocolName(routedProtocol || requestConfig.adapter);
+        toolDefs = this.#getToolDefs(effectiveCollabToolPolicy, activeToolNames, toolProtocol);
+        if (executionPolicy?.finalize || progressReporting) toolDefs = [];
+        ({ resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
+          skillManager: this.#skillManager,
+          prompt,
+          explicitSkillName,
+        }));
+        const currentSkillNames = new Set(resolvedSkills.map(skill => skill.name));
+        for (const skill of resolvedSkills) {
+          if (!reportedSkillNames.has(skill.name)) {
+            yield { type: 'skill_loaded', turnId: queryTurnId, skill };
+          }
         }
+        if (skillResolutionError && skillResolutionError !== reportedSkillError) {
+          yield { type: 'skill_error', turnId: queryTurnId, skillName: explicitSkillName, message: skillResolutionError };
+        }
+        reportedSkillNames = currentSkillNames;
+        reportedSkillError = skillResolutionError;
+        systemPrompt = buildCurrentSystemPrompt();
+        if (executionPolicy?.prompt) systemPrompt += `\n\n${executionPolicy.prompt}`;
+        if (progressReporting) systemPrompt += `\n\n${progressReminder('report', queryProgress.snapshot().reason)}`;
       }
-      if (skillResolutionError && skillResolutionError !== reportedSkillError) {
-        yield { type: 'skill_error', turnId: queryTurnId, skillName: explicitSkillName, message: skillResolutionError };
-      }
-      reportedSkillNames = currentSkillNames;
-      reportedSkillError = skillResolutionError;
-      systemPrompt = buildCurrentSystemPrompt();
-      if (executionPolicy?.prompt) systemPrompt += `\n\n${executionPolicy.prompt}`;
-      if (progressReporting) systemPrompt += `\n\n${progressReminder('report', queryProgress.snapshot().reason)}`;
       let requestDebugMessages = [];
       let requestInputBreakdown = null;
       let requestPrefixSnapshot = null;
       let providerRequestPolicy = null;
+      let lastSentWireMessages = null;
+      let lastSentHistoryMessageCount = 0;
 
       try {
         // Resolve effort per provider request so a saved Session effort takes
@@ -3378,7 +3409,10 @@ export class Engine {
         // Apply a temporary one-step effort reduction on retry after a timeout.
         // Never persisted; cleared on the next successful loop so effort climbs
         // back automatically.
-        if (retryEffortOverride) {
+        if (pendingServerOperation && pendingServerOperationRoute) {
+          resolvedEffort = pendingServerOperationRoute.resolvedEffort;
+          effortSource = pendingServerOperationRoute.effortSource;
+        } else if (retryEffortOverride) {
           resolvedEffort = retryEffortOverride;
           effortSource = 'user';
         }
@@ -3400,7 +3434,11 @@ export class Engine {
         // Retry continuation is part of the active turn. Like the opening user
         // row and tool-loop traffic, it must not consume the 32K history budget.
         const historyBudget = Math.max(0, requestConfig.messageTokenBudget || 32768);
-        const buckets = useMessageHistory && !signedAnthropicPrefix && !rolloverSeed ? buildHistoryBuckets(conversationMessages, {
+        const pinnedPausedMessages = !signedAnthropicPrefix && pendingServerOperation
+          && Array.isArray(pendingServerOperationRoute?.messages)
+          ? pendingServerOperationRoute.messages
+          : null;
+        const buckets = useMessageHistory && !signedAnthropicPrefix && !rolloverSeed && !pinnedPausedMessages ? buildHistoryBuckets(conversationMessages, {
           prompt,
           relatedTurns: relatedHistoryTurns,
           recentTurnCap: Math.max(10, requestConfig.yeaft?.recentTurnsLimit ?? 10),
@@ -3416,6 +3454,11 @@ export class Engine {
         let historyMessageCount = 0;
         const requestHistory = signedAnthropicPrefix
           ? [...signedAnthropicPrefix.messages, ...conversationMessages.slice(signedAnthropicPrefix.conversationCursor)]
+          : pinnedPausedMessages
+            ? (() => {
+              historyMessageCount = pendingServerOperationRoute.historyMessageCount ?? 0;
+              return pinnedPausedMessages;
+            })()
           : rolloverSeed ? [rolloverSeed, ...conversationMessages.slice(rolloverCursor)]
           : buckets?.messages || (() => {
             const historical = trimSnapshotForBudget(conversationMessages.slice(0, turnStartIdx), {
@@ -3529,14 +3572,19 @@ export class Engine {
           systemPrompt = signedAnthropicPrefix.system;
         }
 
-        if (!signedAnthropicPrefix && scenario !== 'work-item' && this.#yeaftDir && (this.#config?.archive?.toolResults !== false)) {
+        // Legacy opt-in only: rewriting older `role: 'tool'` rows into
+        // `tool_trace(...)` stubs mid-turn invalidates provider KV prompt cache
+        // before any real context-window pressure exists (and `tool_trace` is
+        // not a registered built-in). Keep disabled unless explicitly opted in,
+        // and never mutate a pinned paused server-operation continuation.
+        if (!signedAnthropicPrefix && !pendingServerOperation && scenario !== 'work-item' && this.#yeaftDir && (requestConfig?.archive?.toolResults === true)) {
           try {
             const swept = await archiveToolResults({
               root: `${this.#yeaftDir}/memory`,
               scopeDir: 'user',
               messages: wireMessages,
-              turnAgeMin: this.#config?.archive?.turnAgeMin,
-              lengthMin: this.#config?.archive?.lengthMin,
+              turnAgeMin: requestConfig?.archive?.turnAgeMin,
+              lengthMin: requestConfig?.archive?.lengthMin,
             });
             // Keep the live query tape and persisted transcript raw. The
             // archive result is a provider-only copy; a later request may
@@ -3599,13 +3647,49 @@ export class Engine {
           toolResultCompactionRatio: tightenOlderToolResultsOnRetry && !signedAnthropicPrefix && !pendingServerOperation
             ? 0
             : (useSessionCompactionPolicy && !pendingServerOperation ? contextRolloverRatio : undefined),
-          compactedToolCallIds: !signedAnthropicPrefix && !pendingServerOperation && compactedToolCallIds.size > 0
+          compactedToolCallIds: !signedAnthropicPrefix && compactedToolCallIds.size > 0
             ? compactedToolCallIds
+            : undefined,
+          deduplicatedToolCallIds: !signedAnthropicPrefix && deduplicatedToolCallIds.size > 0
+            ? deduplicatedToolCallIds
             : undefined,
           repeatedToolResultRefs,
           language: requestConfig.language,
         };
         const fitRequest = candidate => {
+          if (!signedAnthropicPrefix && pinnedPausedMessages) {
+            // An unsigned paused Anthropic continuation must send the exact
+            // previously-fitted messages plus the paused assistant intact. Never
+            // let generic hard-fitting strip `providerState` or drop the paused
+            // assistant; shrink output headroom first, and fail closed before
+            // dispatch if the paused continuation cannot fit.
+            const inputTokens = fitOptions.systemTokens + toolSchemaTokens + estimateHistoryMessagesTokens(candidate);
+            contextOutputLimit = Math.floor(fitOptions.contextWindow - inputTokens);
+            requestMaxOutputTokens = Math.min(configuredOutputReserve, contextOutputLimit);
+            if (requestMaxOutputTokens < Math.min(configuredOutputReserve, 1024)) {
+              throw new ProviderContextBudgetError('paused server operation cannot fit in context window without altering assistant state');
+            }
+            return {
+              messages: candidate,
+              meta: {
+                contextWindow: fitOptions.contextWindow,
+                staticTokens: fitOptions.systemTokens + toolSchemaTokens + requestMaxOutputTokens,
+                estimatedTokens: inputTokens + requestMaxOutputTokens,
+                estimatedInputTokens: inputTokens,
+                configuredOutputReserve,
+                outputReserve: requestMaxOutputTokens,
+                historyMessagesAfter: historyMessageCount,
+                droppedHistoryMessages: 0,
+                droppedCurrentMessages: 0,
+                compactedToolResults: 0,
+                compactedToolResultTokensSaved: 0,
+                compactedToolCallIds: [],
+                deduplicatedToolResults: 0,
+                deduplicatedToolResultTokensSaved: 0,
+                deduplicatedToolCallIds: [],
+              },
+            };
+          }
           if (!signedAnthropicPrefix) return fitProviderRequestToContext(candidate, fitOptions);
           // The previous request is byte-stable. Its usage (including cache)
           // replaces its estimate, not merely a lower bound that can never fall.
@@ -3647,14 +3731,16 @@ export class Engine {
         // A task can complete on an old tool row. Sampling or evicting that row
         // must not acknowledge unseen evidence. Re-inject only missing pending
         // deliveries as fresh provider-only notes, then check the final copy.
-        const taskDeliveries = Array.from(this.#pendingAsyncTaskConfirmIds).flatMap(taskId => {
-          const delivery = this.#acceptedAsyncTaskResults.get(taskId);
-          if (!delivery) return [];
-          const text = truncateToolResultIfNeeded(this.#formatTaskResultUpdateContent(delivery.content), {
-            toolName: 'async task result', language: requestConfig.language,
-          });
-          return [{ taskId, text }];
-        });
+        const taskDeliveries = pendingServerOperation
+          ? []
+          : Array.from(this.#pendingAsyncTaskConfirmIds).flatMap(taskId => {
+              const delivery = this.#acceptedAsyncTaskResults.get(taskId);
+              if (!delivery) return [];
+              const text = truncateToolResultIfNeeded(this.#formatTaskResultUpdateContent(delivery.content), {
+                toolName: delivery.toolName || 'async task result', language: requestConfig.language,
+              });
+              return [{ taskId, text }];
+            });
         const includesDelivery = (messages, text) => messages.some(message => (
           this.#formatTaskResultUpdateContent(message.content).includes(text)
         ));
@@ -3686,10 +3772,12 @@ export class Engine {
           throw new ProviderContextBudgetError('active context reached the rollover threshold');
         }
         wireMessages = fittedRequest.messages;
+        lastSentWireMessages = wireMessages;
         requestMediaBytes = inlineMediaBytes(wireMessages);
         const deliveredTaskIds = taskDeliveries.filter(({ text }) => includesDelivery(wireMessages, text))
           .map(({ taskId }) => taskId);
         historyMessageCount = fittedRequest.meta.historyMessagesAfter;
+        lastSentHistoryMessageCount = historyMessageCount;
         if (requestMaxOutputTokens < configuredOutputReserve) {
           this.#trace.log?.('request_output_reserve', {
             sessionId: runtimeSessionId, turnId: queryTurnId, model: currentModel,
@@ -3812,6 +3900,7 @@ export class Engine {
           tools: requestToolDefs.length > 0 ? requestToolDefs : undefined,
           maxTokens: requestMaxOutputTokens,
           contextOutputLimit,
+          ...(pendingServerOperation ? { pendingServerOperation: true } : {}),
           ...(requestImageLimits ? { imageLimits: requestImageLimits } : {}),
           ...(learnedRequestBodyCap == null ? {} : { maxRequestBodyBytes: learnedRequestBodyCap }),
           ...(retryStreamIdleTimeoutFloorMs == null ? {} : { minStreamIdleTimeoutMs: retryStreamIdleTimeoutFloorMs }),
@@ -3924,6 +4013,7 @@ export class Engine {
                 });
               }
               responseText += event.text;
+              streamedOutputToCaller = true;
               yield event;
               break;
             case 'provider_state':
@@ -3934,6 +4024,7 @@ export class Engine {
               break;
             case 'thinking_delta':
               if (typeof event.text !== 'string' || event.text.length === 0) break;
+              streamedOutputToCaller = true;
               yield event;
               break;
             case 'thinking_block_end':
@@ -4145,6 +4236,25 @@ export class Engine {
         successfulRequestsSinceRollover += 1;
         sampleOnManualRetry = false;
         pendingServerOperation = stopReason === 'pause_turn';
+        pendingServerOperationRoute = pendingServerOperation
+          ? {
+              model: currentModel,
+              requestConfig,
+              requestAdapter,
+              routedProvider,
+              effortModel,
+              routedProtocol,
+              effortProtocol,
+              resolvedEffort: attemptedResolvedEffort,
+              effortSource: attemptedEffortSource,
+              systemPrompt: currentSystemInstructions,
+              toolDefs: structuredClone(toolDefs),
+              executionPolicy,
+              progressReporting,
+              messages: null,
+              historyMessageCount,
+            }
+          : null;
         lastSuccessfulModel = currentModel;
         lastSuccessfulEffort = requestEffortDecision.effective || resolvedEffort || null;
         // Stream completed without throwing — reset the retry counter so
@@ -4154,6 +4264,11 @@ export class Engine {
         if (!signedAnthropicPrefix && Array.isArray(fittedRequest.meta.compactedToolCallIds)) {
           for (const callId of fittedRequest.meta.compactedToolCallIds) {
             compactedToolCallIds.add(callId);
+          }
+        }
+        if (!signedAnthropicPrefix && Array.isArray(fittedRequest.meta.deduplicatedToolCallIds)) {
+          for (const callId of fittedRequest.meta.deduplicatedToolCallIds) {
+            deduplicatedToolCallIds.add(callId);
           }
         }
         consecutiveRetryableErrors = 0;
@@ -4494,6 +4609,7 @@ export class Engine {
             retryPreservedHighEffort = false;
             tightenOlderToolResultsOnRetry = false;
             compactedToolCallIds.clear();
+            deduplicatedToolCallIds.clear();
             fileReadObservations.clear();
             repeatedToolResultRefs.clear();
             completeReadResultIds.clear();
@@ -4562,12 +4678,16 @@ export class Engine {
         // A completed tool_call has already crossed the streaming boundary to
         // the caller. Replaying that request would publish a duplicate call and
         // leave ambiguous execution ownership, so only pre-tool failures are
-        // eligible for transparent retry or model fallback. Work Center owns the
-        // retry decision for a dispatched EngineTurn: once it refused a replay
+        // eligible for transparent retry or model fallback. A paused Anthropic
+        // server operation (`pendingServerOperation`) can only retry an
+        // unchanged continuation on the same route before any output streams;
+        // appending a synthetic user prompt or switching models would abandon
+        // the paused response. Work Center owns the retry decision for a
+        // dispatched EngineTurn: once it refused a replay
         // (failProviderRequest set workItemFailureKind), report the real cause.
         const canReplayProviderRequest = replaySafe && toolCalls.length === 0 && !executionPolicy?.finalize && !progressReporting
-          && err?.workItemFailureKind == null;
-        if (earlyIsContextOverflow && canReplayProviderRequest && !signedAnthropicPrefix
+          && err?.workItemFailureKind == null && (!pendingServerOperation || (!responseText && !streamedOutputToCaller));
+        if (earlyIsContextOverflow && canReplayProviderRequest && !signedAnthropicPrefix && !pendingServerOperation
           && contextOverflowRecoveryAttempts < 3) {
           contextOverflowRecoveryAttempts += 1;
           providerContextScale *= 0.75;
@@ -4587,7 +4707,7 @@ export class Engine {
           yield { type: 'turn_end', turnNumber, stopReason: 'llm_retry', threadId };
           continue;
         }
-        if (earlyIsContentPolicy && canReplayProviderRequest && contentPolicyRecoveryAttempts === 0) {
+        if (earlyIsContentPolicy && canReplayProviderRequest && !pendingServerOperation && contentPolicyRecoveryAttempts === 0) {
           contentPolicyRecoveryAttempts = 1;
           endAttemptTrace('llm_retry');
           if (responseText) prepareRetryContinuation();
@@ -4658,7 +4778,7 @@ export class Engine {
           yield { type: 'turn_end', turnNumber, stopReason: 'llm_retry', threadId };
           continue;
         }
-        if (retryEligible && canReplayProviderRequest) {
+        if (retryEligible && canReplayProviderRequest && (!pendingServerOperation || !unusableResponse)) {
           const delay = retryDelay(retryPolicy, err, consecutiveRetryableErrors + 1);
           if (consecutiveRetryableErrors < retryPolicy.maxRetries) {
             consecutiveRetryableErrors += 1;
@@ -4693,8 +4813,10 @@ export class Engine {
               // batch stays lossless) and step effort down one supported tier
               // for this retry only; effort climbs back on the next successful
               // loop while compacted older tool results stay compacted.
-              if (!signedAnthropicPrefix) tightenOlderToolResultsOnRetry = true;
-              const { attemptedEffort, steppedDown } = resolveNextLowerEffort();
+              if (!signedAnthropicPrefix && !pendingServerOperation) tightenOlderToolResultsOnRetry = true;
+              const { attemptedEffort, steppedDown } = pendingServerOperation
+                ? { attemptedEffort: null, steppedDown: null }
+                : resolveNextLowerEffort();
               if (steppedDown) {
                 retryEffortFrom = attemptedEffort;
                 retryEffortTo = steppedDown;
@@ -4737,7 +4859,7 @@ export class Engine {
         const earlyFallbackModel = requestConfig.fallbackModel;
         const fallbackEligible = retryEligible || err instanceof LLMInvalidRequestError;
         if (earlyFallbackModel && earlyFallbackModel !== currentModel
-          && fallbackEligible && canReplayProviderRequest) {
+          && fallbackEligible && canReplayProviderRequest && !pendingServerOperation) {
           endAttemptTrace('fallback_retry');
           prepareRetryContinuation();
           yield { type: 'fallback', from: currentModel, to: earlyFallbackModel, reason: err.message };
@@ -4913,7 +5035,7 @@ export class Engine {
             queryValidationFailures, duplicateReminderAwaitingResponse, discoveredToolNames, stickyActiveToolNames, discoveryTraversals,
             projectDocLoadedPathHints, projectDocScopes: [...projectDocContext.selectedScopes],
             signedAnthropicPrefix, rolloverSeed, rolloverSummary, rolloverCursor, rolloverCount,
-            rolloverUserRequests, successfulRequestsSinceRollover, compactedToolCallIds,
+            rolloverUserRequests, successfulRequestsSinceRollover, compactedToolCallIds, deduplicatedToolCallIds,
             learnedRequestBodyCap, mediaByteBudget, viewImageToolPaths, viewImagePartPaths,
             singleImageDimensionMode, repeatedToolResultRefs, completeReadResultIds,
             turnNumber, continueTurns, consecutiveEmptyMaxTokens, pauseContinueTurns, toolLoopTurns, fullResponseText,
@@ -4999,6 +5121,13 @@ export class Engine {
       }
       const boundProviderState = bindProviderState(providerState, assistantMsg);
       if (boundProviderState) assistantMsg.providerState = boundProviderState;
+      if (pendingServerOperation && pendingServerOperationRoute && lastSentWireMessages) {
+        pendingServerOperationRoute.messages = [
+          ...projectToolImages.copySnapshot(lastSentWireMessages),
+          assistantMsg,
+        ];
+        pendingServerOperationRoute.historyMessageCount = lastSentHistoryMessageCount;
+      }
       // Only prefix-enforced models need an append-only request tape. Legacy
       // Claude signatures alone do not imply support for inline system/tools.
       if (requestPrefixSnapshot && (signedAnthropicPrefix || (boundProviderState?.protocol === 'anthropic'
@@ -5338,7 +5467,7 @@ export class Engine {
           break;
         }
         if (!signal?.aborted) {
-          const taskResultUpdatesAfterAsyncWait = this.#drainPendingTaskResultUpdates(conversationMessages);
+          const taskResultUpdatesAfterAsyncWait = this.#drainPendingTaskResultUpdates(conversationMessages, requestConfig.language);
           if (taskResultUpdatesAfterAsyncWait.length > 0) {
             // This drain bypasses the next loop's pre-stream drain. A task
             // that completed while we waited may have changed the workspace,
@@ -6650,6 +6779,7 @@ export class Engine {
     const delivery = {
       content,
       preview,
+      toolName: meta.toolName || null,
       sessionId: opts.sessionId || meta.sessionId || this.#sessionId || null,
       vpId: opts.vpId || meta.vpId || this.#vpId || null,
       threadId: opts.threadId || meta.threadId,
