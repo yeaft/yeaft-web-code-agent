@@ -220,6 +220,7 @@ Guidelines:
 - Large outputs retain a bounded head/tail (256KB per stream); capture limits do not stop the command. Use background tasks for persistent full logs
 - Use absolute paths when possible
 - Avoid interactive commands (no stdin support)
+- For short start-server + health-check + test/benchmark + cleanup flows, prefer a single self-contained foreground command (using the active shell’s cleanup idiom) instead of splitting into a background task and polling logs
 - Use background=true for long-running or persistent tasks that should survive across turns
 - Foreground timeout and cleanup status is returned to you; decide whether to inspect, retry, stop, or use a background task
 - stderr is captured separately and included in the result`,
@@ -233,6 +234,7 @@ Guidelines:
 - 大输出有界保留首尾（每个流 256KB），不因输出上限终止命令；需要持久完整日志时使用后台任务
 - 尽量使用绝对路径
 - 避免交互式命令（不支持 stdin）
+- 短时的“启服 + 探活 + 测试/压测 + 清理”优先在单条前台命令内闭环（按当前 shell 的方式清理），避免拆成后台任务反复轮询日志
 - 长时间或需要跨 turn 持续存在的任务使用 background=true
 - 前台命令的超时和清理状态会返回给你；由你决定检查、重试、停止或改用后台任务
 - stderr 单独捕获并包含在结果中`
@@ -332,7 +334,7 @@ Guidelines:
             threadId: ctx.threadId || 'main',
           },
         });
-        return `Started background task ${task.id}.\nWorking directory: ${cwd}\nStatus: ${task.status}\nLog: ${task.log?.path || ''}\nThe task is detached from this turn. Use WaitTask with include_log=true for bounded waiting plus output (offset for unread bytes), ReadTaskLog for more output, ListTasks for active status, or CancelTask when cancellation is intended.`;
+        return `Started background task ${task.id}.\nWorking directory: ${cwd}\nStatus: ${task.status}\nLog: ${task.log?.path || ''}\nThe task is detached from this turn. Use WaitTask for bounded waiting plus a log excerpt (pass offset for unread bytes, or include_log=false for status only), ReadTaskLog for more output, ListTasks for active status, or CancelTask when cancellation is intended.`;
       } catch (err) {
         throw new Error(err?.message || String(err));
       }

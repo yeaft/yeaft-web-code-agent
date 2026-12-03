@@ -7,19 +7,19 @@
 - `GitRead` 将严格 schema 常见的空占位参数视为省略；非 `log` 操作忽略 schema 范围内的整数 `limit`（1～50），不再只兼容默认值 20。越界或非整数值、未知字段、有实际语义的跨 operation 参数及危险 revision/path 仍被拒绝。校验错误明确标注尚未执行，并给出最小调用示例。同一 query 中同参数的确定性校验错误重复两次后，Engine 提醒改正参数；网络、测试、运行时失败不被误判成参数错误。
 - `GitRead` 的 Git 非零退出、超时、捕获阶段截断及退出未确认使用有界 JSON error envelope；Engine 据此标记 `tool_end.isError`，不再把文本中的失败退出码算成功。诊断包含 operation、失败阶段、实际 cwd 与 stderr；显示层裁剪已成功完成的输出仍是成功，不能与因捕获上限终止混淆。
 - `GitRead show` 先通过固定 `rev-parse --verify --end-of-options <revision>^{commit}` 解析唯一 commit，再按 SHA 读取；支持 tag，拒绝范围、tree、blob 等对象。`log` 保留有界范围读取。只有 status 和默认工作区 diff 检查并覆盖内容 filter，log/show/显式 base...head diff 只读对象，不做无意义的 filter 查询。
-- 主 Agent 的 `GitRead` schema 随 Git、diff、review、提交、分支等近期意图激活；未匹配时仍可通过 `DiscoverTools` 获取。reviewer 子 Agent 始终可见已授权的 GitRead，不要求 Bash，也不因使命正文缺少关键词而隐藏；激活不突破 registry/allowlist。
+- 主 Agent 的 `GitRead` schema 随 Git、diff、review、提交、分支等近期意图激活；未匹配时仍可通过 `DiscoverTools` 获取。reviewer 子 Agent 始终可见已授权的 GitRead，不要求 Bash，也不因使命正文缺少关键词而隐藏；激活不突破 registry/allowlist。`EnterWorktree`／`ExitWorktree` 只随工作树意图或显式发现激活。已激活的部分意图型内置工具在同一 Session、VP、线程和工作目录的存活 Engine 内保持可见；任务、协作、对端与插件仍按现有规则动态激活。
 - `Bash` 与 `ExitWorktree` 的相对工作路径以执行上下文的 `cwd` 为基准，而不是服务进程目录。Bash 失败结果包含解析后的目录；权限、目录隔离和终止确认不因此放宽。
 - `FileRead` 返回内容 hash 及当前 query 已读取的重叠范围提示。关闭跨 loop 文件内容缓存，始终读取当前内容，不抑制显式复核；提示不是缓存命中承诺，文件修改后旧版本的范围记录失效。
 
 ## 输出预算
 
 - Bash 前台输出按流有界捕获首尾，不因为日志量达到上限就终止命令。命令仍受显式超时、取消和进程清理约束。模型侧 32 KiB 截断也保留首尾，以免丢失测试或构建的最终结论。
-- 前台捕获不是完整日志存储；需要持久完整日志的命令应使用后台任务。模型投影不会改写已保存的工具记录，但无法找回捕获阶段已省略的内容。
+- 前台捕获不是完整日志存储；需要持久完整日志或跨 turn 的命令应使用后台任务；短时启服、探活、验证与清理优先在同一条前台命令中完成。模型投影不会改写已保存的工具记录，但无法找回捕获阶段已省略的内容。
 - WebFetch 可读 HTML 输出先移除导航和页脚，再应用长度预算；不移除 `aside` 中可能重要的说明。仅有导航的页面回退保留内容；raw、JSON 和纯文本路径不受影响。
 
 ## 安全批量修改
 
-`ApplyPatch` 对明确的实现、修改、修复和重构任务按需激活，仍可通过工具发现取得。多个文件、同文件多个 hunk 可在一次调用中提交。解析所有 patch、校验所有原上下文和删除行后才写入；路径越界、畸形 patch 和过时内容不会造成部分修改。
+`ApplyPatch` 支持标准 unified diff 和 Codex 风格的 `*** Begin Patch` / `*** End Patch`：用 `*** Update File: 路径` 或 `*** Add File: 路径`，同一文件可用多个有序 `@@` 块，不用填写行号。`@@ 锚点` 的变更位于该精确行之后；`*** End of File` 要求旧内容匹配到文件末尾。两种格式都不支持删除或重命名文件，也不覆盖已存在的新建目标。为避免在大小写不敏感或 Unicode 规范化的卷上写一半，上下文补丁会把大小写或 Unicode 规范化后相同的路径视为同一目标，再检查重复及父子冲突。解析所有文件、校验原上下文和删除行后才写入；路径越界、歧义、畸形 patch 和过时内容不会造成部分修改。
 
 按行保留未修改内容的 LF/CRLF；拒绝符号链接目标和祖先，并在写入前复查身份与内容。文件句柄以非截断方式打开，确认目标后才写入。这些检查不是防御恶意并发文件系统替换的 OS sandbox。
 
@@ -33,7 +33,7 @@
 
 ## 等待与完成证据
 
-- `WaitTask` 按 task ID 有界等待（默认 120 秒、最多 600 秒），仅返回状态、退出码、日志引用和末端位置，不读取/消费日志，不取消命令、不自动重试，也不改变 `status_only` 的唤回策略。`log.endOffset` 是文件大小，不是已消费游标；读取应使用上次 ReadTaskLog 的 offset。任务工具限定当前 Session 并沿用 VP ownership；取消等待只清理监听，不取消后台任务。
+- `WaitTask` 按 task ID 有界等待（默认 120 秒、最多 600 秒），默认同时返回终态证据和最多 4096 字节的日志片段，不消费任务结果，不取消命令、不自动重试，也不改变 `status_only` 的唤回策略。`include_log: false` 只返回状态和日志引用。省略 `offset` 取末尾，传上次 `log.nextOffset` 读取未读字节；`log.endOffset` 是文件大小，不是已读游标。任务工具限定当前 Session 并沿用 VP ownership；取消等待只清理监听，不取消后台任务。
 - `Bash` 非零退出、超时确认/未确认及退出未确认使用 JSON 错误信封，`errorEffect: unknown`、`replaySafe: false` 明确可能已有副作用。模型侧大输出裁剪保留可解析 JSON 和日志首尾；成功命令打印的应用层 `error` 字段不再被误认作工具失败。启动/工具异常仍走异常通道。
 - 子 Agent `lifecycle` 表示是否仍在执行，`outcome` 表示结果完整性；预算截断的 `APPROVE` 只是部分证据。Wait/List/Close 与通知保留 incomplete、截断和保留报告信息；Close 不覆盖已有终态证据。
 - `UpdateAgent(request_finalize: true)` 请求一次基于已有证据的无工具报告；已派发操作可先完成，新的工具派发被阻止。该控制不通过压低预算实现，reason 仅作审计记录。主动收尾仍标为 incomplete，不能自动升格为完整 review；父级必须检查未完成范围。默认无累计预算不变。
