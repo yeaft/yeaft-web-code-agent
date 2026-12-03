@@ -1,4 +1,5 @@
 import { isDurableYeaftHistoryRow, yeaftHistoryRowSeq } from './yeaft-history-cache.js';
+import { settleSessionSend } from './yeaft-send-delivery.js';
 
 const repositories = new WeakMap();
 
@@ -32,13 +33,18 @@ function sameAssistantTurn(existing, incoming) {
     && (incomingText.startsWith(existingText) || existingText.startsWith(incomingText));
 }
 
-function mergeRow(existing, incoming) {
+function mergeRow(store, existing, incoming) {
+  const durable = isDurableYeaftHistoryRow(incoming);
+  if (durable && incoming.type === 'user' && incoming.clientMessageId
+      && incoming.clientMessageId === existing.clientMessageId && existing.deliveryState) {
+    // Settle against the matched optimistic row before replacing its ID.
+    settleSessionSend(store, existing, 'accepted', existing);
+  }
   const uiKey = existing.uiKey || incoming.uiKey || null;
   Object.assign(existing, incoming);
   if (uiKey) existing.uiKey = uiKey;
-  if (isDurableYeaftHistoryRow(incoming)) {
+  if (durable) {
     existing.isStreaming = false;
-    if (incoming.type === 'user' && incoming.clientMessageId) delete existing.deliveryState;
     if (existing.status === 'pending') existing.status = 'completed';
   }
   return existing;
@@ -202,7 +208,7 @@ export class ConversationRepository {
     const inserted = [];
     for (const row of incoming) {
       const existing = findMatchingRow(projection, row);
-      if (existing) mergeRow(existing, row);
+      if (existing) mergeRow(this.store, existing, row);
       else {
         projection.push(row);
         inserted.push(row);
@@ -217,7 +223,7 @@ export class ConversationRepository {
     if (!conversationId || !row) return null;
     const projection = this.rows(conversationId);
     const existing = findMatchingRow(projection, row);
-    if (existing) mergeRow(existing, row);
+    if (existing) mergeRow(this.store, existing, row);
     else projection.push(row);
     sortYeaftConversationRows(projection);
     return existing || row;

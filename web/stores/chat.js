@@ -28,7 +28,7 @@ import { clearLocalCosmosPreferences } from '../cosmos/constants.js';
 
 // Helper modules
 import * as wsHelpers from './helpers/websocket.js';
-import { interruptSessionSends, trackSessionSend } from './helpers/yeaft-send-delivery.js';
+import { confirmSessionSendsFromTurns, interruptSessionSends, settleSessionSend, trackSessionSend } from './helpers/yeaft-send-delivery.js';
 import * as pluginConfigHelpers from './helpers/plugin-config.js';
 import * as scheduledTaskHelpers from './helpers/scheduled-tasks.js';
 import * as msgHelpers from './helpers/messages.js';
@@ -5671,6 +5671,9 @@ export const useChatStore = defineStore('chat', {
           this.recordYeaftSessionPreview(sessionId, msg.agentId || null, {
             syncTurns: sessionTurns,
           });
+          if (!msg.sessionId || msg.sessionId === sessionId) {
+            confirmSessionSendsFromTurns(this, msg.agentId, sessionId, sessionTurns);
+          }
           if (liveTurns.length > 0) {
             this.yeaftProcessingSessions = { ...this.yeaftProcessingSessions, [key]: true };
             if (eventConversationId) this.processingConversations[eventConversationId] = true;
@@ -5679,6 +5682,13 @@ export const useChatStore = defineStore('chat', {
         }
         case 'error': {
           recordYeaftRetryableError(this, msg);
+          break;
+        }
+        case 'vp_thread_user_appended': {
+          if (retiredEnvelopeConversation || !msg.agentId || !msg.sessionId || !msg.conversationId
+              || (event.sessionId && event.sessionId !== msg.sessionId)) break;
+          settleSessionSend(this, { agentId: msg.agentId, sessionId: msg.sessionId,
+            clientMessageId: event.messageId }, 'accepted');
           break;
         }
         case 'user_message_routed':

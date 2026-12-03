@@ -692,7 +692,7 @@ export function recordYeaftSessionReplyPreview(store, {
     // Transport uncertainty may retire the local spinner, but must not
     // cancel any VP execution that the Agent has already announced.
     const root = normRootId && roots[normRootId];
-    if (!root?.executions?.[PENDING_EXEC_KEY]) return false;
+    if (!Number.isFinite(root?.executions?.[PENDING_EXEC_KEY]?.connectionGeneration)) return false;
     delete root.executions[PENDING_EXEC_KEY];
     if (Object.keys(root.executions).length === 0) delete roots[normRootId];
     else roots[normRootId] = summarizeRoot(root);

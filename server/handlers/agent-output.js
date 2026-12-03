@@ -965,8 +965,7 @@ export async function handleAgentOutput(agentId, agent, msg) {
       // A receipt belongs to the socket that submitted the send, never to
       // another tab (nor a replacement socket that might have missed it).
       const client = webClients.get(msg._requestClientId);
-      if (client?.authenticated && (CONFIG.skipAuth || client.userId === agent.ownerId)
-          && verifyAgentOwnership(agentId, client.userId, client.role)
+      if (client?.authenticated && verifyAgentOwnership(agentId, client.userId, client.role)
           && typeof msg.sessionId === 'string' && msg.sessionId
           && typeof msg.clientMessageId === 'string' && msg.clientMessageId) {
         await sendToWebClient(client, { type: msg.type, agentId, sessionId: msg.sessionId,
