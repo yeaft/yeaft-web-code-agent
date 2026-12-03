@@ -189,6 +189,8 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_messages_session_role_id ON messages(session_id, role, id DESC);
   CREATE INDEX IF NOT EXISTS idx_daily_stats_date ON daily_stats(date);
   CREATE INDEX IF NOT EXISTS idx_agent_inventory_owner_seen ON agent_inventory(owner_id, last_seen_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_agent_inventory_connectivity
+    ON agent_inventory(MAX(last_seen_at, last_connected_at), id);
 
   -- Managed Sandbox control-plane state. Runtime resources are deliberately
   -- not created on this mixed-use Server Host; qualified Controllers report
@@ -1473,6 +1475,26 @@ export const stmts = {
 
   getAllAgentInventory: db.prepare(`
     SELECT * FROM agent_inventory ORDER BY last_seen_at DESC, name ASC, id ASC
+  `),
+
+  // Split the keyset seek so SQLite can use both index keys even when many
+  // Agents share one timestamp. Only expired candidates are read.
+  getAgentInventoryAtCursor: db.prepare(`
+    SELECT id, MAX(last_seen_at, last_connected_at) AS last_connectivity_at
+    FROM agent_inventory
+    WHERE MAX(last_seen_at, last_connected_at) = ? AND id > ?
+    ORDER BY id LIMIT ?
+  `),
+  getAgentInventoryBeforeCutoff: db.prepare(`
+    SELECT id, MAX(last_seen_at, last_connected_at) AS last_connectivity_at
+    FROM agent_inventory
+    WHERE MAX(last_seen_at, last_connected_at) > ? AND MAX(last_seen_at, last_connected_at) < ?
+    ORDER BY MAX(last_seen_at, last_connected_at), id LIMIT ?
+  `),
+  deleteExpiredAgentInventory: db.prepare(`
+    DELETE FROM agent_inventory
+    WHERE id IN (SELECT value FROM json_each(?))
+      AND MAX(last_seen_at, last_connected_at) < ?
   `),
 
   // Identity 操作 (multi-provider SSO)
