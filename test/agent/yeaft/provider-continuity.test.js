@@ -155,7 +155,9 @@ describe('default prompt caching on native and compatible routes', () => {
           const { prompt_cache_key, ...withoutHint } = first;
           expect(prompt_cache_key).toBeTruthy();
           expect(second).toEqual(withoutHint);
-          expect(second.input.slice(1, 4)).toEqual(responsesItems);
+          expect(second.instructions).toBeUndefined();
+          expect(second.input[0]).toEqual({ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'fixed' }] });
+          expect(second.input.slice(2, 5)).toEqual(responsesItems);
         }
         if (method === 'stream') expect(onRawExchange.mock.lastCall[0].rawRequest.body).toEqual(second);
       }

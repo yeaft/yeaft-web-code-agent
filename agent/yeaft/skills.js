@@ -132,6 +132,91 @@ function skillFrontmatterStart(raw) {
   return raw.startsWith('---', cursor) ? cursor : -1;
 }
 
+const YAML_BLOCK_SCALAR_RE = /^([|>])(?:([+-])(\d+)|(\d+)([+-])|([+-])|(\d+))?(?:\s+#.*)?$/;
+
+/**
+ * Parse a YAML block scalar (`|`, `>`, `|-`, `>-`, `|+`, `>+`, etc.) starting
+ * after `headerIndex` in `lines`. Returns the decoded string and the index of
+ * the last line consumed by the block.
+ *
+ * @param {string[]} lines
+ * @param {number} headerIndex
+ * @param {RegExpMatchArray} match
+ * @returns {{ value: string, endIndex: number }}
+ */
+function parseYamlBlockScalar(lines, headerIndex, match) {
+  const style = match[1];
+  const explicitIndentStr = match[3] || match[4] || match[7];
+  const explicitIndent = explicitIndentStr ? Number(explicitIndentStr) : null;
+
+  const rawBlockLines = [];
+  let blockIndent = explicitIndent;
+  let endIndex = headerIndex;
+
+  for (let i = headerIndex + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === '') {
+      rawBlockLines.push({ blank: true, indent: 0, text: '' });
+      endIndex = i;
+      continue;
+    }
+
+    const indentMatch = line.match(/^( +)/);
+    const indent = indentMatch ? indentMatch[1].length : 0;
+    if (indent === 0) break;
+
+    if (blockIndent === null) blockIndent = indent;
+    const strip = Math.min(indent, blockIndent);
+    rawBlockLines.push({
+      blank: false,
+      indent,
+      extraIndent: indent > blockIndent,
+      text: line.slice(strip),
+    });
+    endIndex = i;
+  }
+
+  // Trim trailing blank lines (e.g. separator lines before the next frontmatter key).
+  while (rawBlockLines.length > 0 && rawBlockLines[rawBlockLines.length - 1].blank) {
+    rawBlockLines.pop();
+  }
+
+  if (rawBlockLines.length === 0) {
+    return { value: '', endIndex };
+  }
+
+  if (style === '|') {
+    const value = rawBlockLines.map(entry => (entry.blank ? '' : entry.text)).join('\n').trim();
+    return { value, endIndex };
+  }
+
+  // Folded scalar (`>`): join adjacent non-blank, non-more-indented lines with spaces;
+  // preserve blank lines as paragraph breaks and preserve newlines around more-indented lines.
+  let out = '';
+  let prev = null;
+  let blankCount = 0;
+  for (const entry of rawBlockLines) {
+    if (entry.blank) {
+      blankCount++;
+      continue;
+    }
+    if (prev !== null) {
+      if (blankCount > 0) {
+        out += '\n'.repeat(blankCount);
+      } else if (prev.extraIndent || entry.extraIndent) {
+        out += '\n';
+      } else {
+        out += ' ';
+      }
+    }
+    out += entry.text;
+    prev = entry;
+    blankCount = 0;
+  }
+
+  return { value: out.trim(), endIndex };
+}
+
 export function parseSkill(raw, filename = '') {
   const startIdx = skillFrontmatterStart(raw);
   if (startIdx === -1) return null;
@@ -139,7 +224,10 @@ export function parseSkill(raw, filename = '') {
   const endIdx = raw.indexOf('\n---', startIdx + 3);
   if (endIdx === -1) return null;
 
-  const frontmatter = raw.slice(startIdx + 4, endIdx).trim();
+  const frontmatter = raw
+    .slice(startIdx + 3, endIdx)
+    .replace(/^\r?\n/, '')
+    .replace(/\r\n?/g, '\n');
   const body = raw.slice(endIdx + 4).trim();
 
   const skill = {
@@ -149,11 +237,23 @@ export function parseSkill(raw, filename = '') {
     _path: '',
   };
 
-  for (const line of frontmatter.split('\n')) {
+  const lines = frontmatter.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    // Only parse top-level frontmatter keys; skip comments and nested/indented lines.
+    if (!line || /^\s/.test(line) || line.startsWith('#')) continue;
+
     const colonIdx = line.indexOf(':');
     if (colonIdx === -1) continue;
     const key = line.slice(0, colonIdx).trim();
-    const value = line.slice(colonIdx + 1).trim();
+    let value = line.slice(colonIdx + 1).trim();
+
+    const blockMatch = value.match(YAML_BLOCK_SCALAR_RE);
+    if (blockMatch) {
+      const parsed = parseYamlBlockScalar(lines, i, blockMatch);
+      value = parsed.value;
+      i = parsed.endIndex;
+    }
 
     switch (key) {
       case 'name': skill.name = value; break;
@@ -712,7 +812,27 @@ function matchTrigger(trigger, prompt, promptWords) {
  * @returns {boolean}
  */
 function matchKeywords(keywords, prompt) {
-  return keywords.some(kw => prompt.includes(kw.toLowerCase()));
+  return keywords.some(kw => {
+    if (typeof kw !== 'string') return false;
+    const trimmed = kw.trim();
+    return trimmed.length > 0 && prompt.includes(trimmed.toLowerCase());
+  });
+}
+
+/**
+ * Guard description substring matching against degenerate values such as
+ * punctuation-only strings ("|", ">", "-") or 1-2 char ASCII fragments.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+function isMatchableDescription(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const alnum = trimmed.replace(/[^\p{L}\p{N}]/gu, '');
+  if (!alnum) return false;
+  return /[^\x00-\x7F]/.test(alnum) ? alnum.length >= 2 : alnum.length >= 3;
 }
 
 // ─── SkillManager ──────────────────────────────────────────
@@ -1060,12 +1180,12 @@ export class SkillManager {
       }
 
       // 3. Name match
-      if (lowerPrompt.includes(skill.name.toLowerCase())) {
+      if (skill.name && skill.name.trim() && lowerPrompt.includes(skill.name.trim().toLowerCase())) {
         return true;
       }
 
-      // 4. Description match
-      if (skill.description && lowerPrompt.includes(skill.description.toLowerCase())) {
+      // 4. Description match (require meaningful alphanumeric/CJK text, never bare symbols)
+      if (isMatchableDescription(skill.description) && lowerPrompt.includes(skill.description.trim().toLowerCase())) {
         return true;
       }
 

@@ -5,7 +5,8 @@
  *   - Endpoint: /v1/responses instead of /v1/chat/completions
  *   - Input: `input[]` array of typed items (message / function_call / function_call_output)
  *     instead of `messages[]` with role/content
- *   - System prompt: passed as `instructions` field (not as a message)
+ *   - System prompt: prepended to `input[]` as `{ type:'message', role:'developer', content:[{ type:'input_text', text }] }`
+ *     (matching Codex and OpenAI Model Spec so `/responses` backends include system instructions in prefix KV cache)
  *   - Content parts: `input_text` / `input_image` (image_url string) / `output_text`
  *   - Tool definitions: flat `{type:"function", name, description, strict, parameters}`
  *     (no nested `function` object)
@@ -287,11 +288,18 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
    * Assistant tool_calls → separate { type:'function_call', call_id, name, arguments } items
    * Tool message → { type:'function_call_output', call_id, output }
    */
-  #translateInput(messages, context, identity, codecs) {
+  #translateInput(messages, context, identity, codecs, system = '') {
     const input = [];
+    if (typeof system === 'string' && system.length > 0) {
+      input.push({
+        type: 'message',
+        role: 'developer',
+        content: [{ type: 'input_text', text: system }],
+      });
+    }
     for (const msg of messages) {
       if (msg.role === 'system') {
-        // System is handled as `instructions` at the top-level; skip here.
+        // System is passed via the top-level `system` param as a leading developer message; skip here.
         continue;
       }
       if (msg.role === 'user') {
@@ -463,7 +471,6 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       stream: true,
       max_output_tokens: maxTokens,
     };
-    if (system) body.instructions = system;
     const translatedTools = this.#translateTools(tools);
     if (translatedTools) body.tools = translatedTools;
 
@@ -482,7 +489,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     if (extraBody) Object.assign(body, extraBody);
     const { tools: wireTools, codecs } = projectResponsesTools(body.tools, { external: Object.hasOwn(extraBody ?? {}, 'tools') });
     if (wireTools !== undefined) body.tools = wireTools;
-    const input = this.#translateInput(messages, context, requestIdentity, codecs);
+    const input = this.#translateInput(messages, context, requestIdentity, codecs, system);
     body.model = model; // Origin binding must describe the actual dispatched model.
     const hadExplicitParallelToolCalls = body.parallel_tool_calls !== undefined;
     const hadExplicitReasoningInclude = Array.isArray(body.include) && body.include.includes('reasoning.encrypted_content');
@@ -512,6 +519,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       { ...context, capabilities: { ...context.capabilities, nativeReasoningState: false } },
       requestIdentity,
       codecs,
+      system,
     );
     const { response, errorBody, body: wireBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
       cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics,
@@ -941,7 +949,6 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       model,
       max_output_tokens: maxTokens,
     };
-    if (system) body.instructions = system;
     const translatedTools = this.#translateTools(tools);
     if (translatedTools) body.tools = translatedTools;
 
@@ -959,7 +966,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     if (extraBody) Object.assign(body, extraBody);
     const { tools: wireTools, codecs } = projectResponsesTools(body.tools, { external: Object.hasOwn(extraBody ?? {}, 'tools') });
     if (wireTools !== undefined) body.tools = wireTools;
-    const input = this.#translateInput(messages, context, requestIdentity, codecs);
+    const input = this.#translateInput(messages, context, requestIdentity, codecs, system);
     body.model = model; // Origin binding must describe the actual dispatched model.
     const hadExplicitParallelToolCalls = body.parallel_tool_calls !== undefined;
     const hadExplicitReasoningInclude = Array.isArray(body.include) && body.include.includes('reasoning.encrypted_content');
@@ -980,6 +987,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       { ...context, capabilities: { ...context.capabilities, nativeReasoningState: false } },
       requestIdentity,
       codecs,
+      system,
     );
     const { response, errorBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, maxRequestBodyBytes,
       cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, onRequestStart });
