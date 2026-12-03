@@ -1,5 +1,6 @@
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../utils/legacy-product-surfaces.js';
 import { useAuthStore } from './auth.js';
+import { sameSessionRoute, sessionNavigationHistory } from '../utils/session-navigation-history.js';
 import {
   persistedYeaftUserMessageId, yeaftTurnDeletionFence, isYeaftTurnDeletionFenceCurrent,
   isYeaftTurnDeletionFrameCurrent, settleYeaftTurnDeletion, YEAFT_DELETE_TURN_TIMEOUT_MS,
@@ -7693,6 +7694,8 @@ export const useChatStore = defineStore('chat', {
       gs?.setActive?.(next, targetAgentId);
       if (opts.remember !== false && next) {
         gs?.rememberSessionSelection?.(next, opts.agentId || null, gs.activeSessionKey);
+        const route = { runtimeProvider: 'yeaft', agentId: targetAgentId, sessionId: next };
+        if (sameSessionRoute(this.activeSessionRoute, route)) this.recordSessionNavigation(route);
       }
       if (scheduledTaskHelpers.isScheduledTaskSessionVisible(this, next, targetAgentId)
           && this.hasKnownYeaftSession(next, targetAgentId)) {
@@ -8723,6 +8726,10 @@ export const useChatStore = defineStore('chat', {
       }
       return true;
     },
+    recordSessionNavigation(route) {
+      const auth = useAuthStore();
+      if (auth.isAuthenticated && auth.userId) sessionNavigationHistory(this, String(auth.userId)).record(route);
+    },
     openCatalogSession(descriptor) {
       if (!descriptor?.catalogKey || !descriptor.routeRef) return false;
       const { runtimeProvider, agentId, sessionId } = descriptor.routeRef;
@@ -8745,7 +8752,7 @@ export const useChatStore = defineStore('chat', {
         return true;
       }
       if (this.currentView === 'yeaft') this.activateChatView({ persistPreference: true, restoreColdSelection: false });
-      this.selectConversation(sessionId, agentId, { refresh: true });
+      this.selectConversation(sessionId, agentId, { refresh: true, runtimeProvider });
       return true;
     },
     syncChatConversationHistory(conversationId) {
@@ -8938,7 +8945,19 @@ export const useChatStore = defineStore('chat', {
     selectAgent(agentId) { return convHelpers.selectAgent(this, agentId); },
     createConversation(workDir, agentId = null, disallowedTools = null, options = undefined) { convHelpers.createConversation(this, workDir, agentId, disallowedTools, options); },
     resumeConversation(claudeSessionId, workDir, agentId = null, disallowedToolsOrOptions = null, maybeOptions = null) { convHelpers.resumeConversation(this, claudeSessionId, workDir, agentId, disallowedToolsOrOptions, maybeOptions); },
-    selectConversation(conversationId, agentId, options = {}) { convHelpers.selectConversation(this, conversationId, agentId, options); },
+    selectConversation(conversationId, agentId, options = {}) {
+      const conversation = this.conversations.find(row => row?.id === conversationId && row.type !== 'yeaft');
+      const route = conversation && {
+        runtimeProvider: conversation.provider || 'claude-code', agentId: conversation.agentId, sessionId: conversationId,
+      };
+      if (options.runtimeProvider && (!route || route.runtimeProvider !== options.runtimeProvider || route.agentId !== agentId)) return;
+      convHelpers.selectConversation(this, conversationId, agentId, options);
+      if (sameSessionRoute(this.activeSessionRoute, route)
+        || (route && this.currentView === 'chat' && this.isSplitMode
+          && this.panels.find(panel => panel.id === (this.activePanelId || this.panels[0]?.id))?.conversationId === conversationId)) {
+        this.recordSessionNavigation(route);
+      }
+    },
     updateConversationSettings(conversationId, settings) { convHelpers.updateConversationSettings(this, conversationId, settings); },
     toggleConversationMcp(serverName, enabled) { convHelpers.toggleConversationMcp(this, serverName, enabled); },
     deleteConversation(conversationId, agentId) { convHelpers.deleteConversation(this, conversationId, agentId); },

@@ -2824,7 +2824,7 @@ export default {
       return true;
     }
 
-    function openBossKeySession(descriptor, { alreadySelected = false } = {}) {
+    function openSessionJump(descriptor, { alreadySelected = false } = {}) {
       const ref = descriptor.routeRef;
       if (!projectedAgentsMap.value[ref.agentId]) return false;
       bossKeyDrawerEpoch.value++;
@@ -3732,7 +3732,7 @@ export default {
     Vue.onMounted(() => {
       unmounted = false;
       if (props.initialSession) {
-        openBossKeySession(props.initialSession, { alreadySelected: true });
+        openSessionJump(props.initialSession, { alreadySelected: true });
         emit('initial-session-opened');
       }
       viewportWidth.value = window.innerWidth || 1280;
@@ -3849,7 +3849,7 @@ export default {
       onCanvasPointerDown, onCanvasContextMenu, onCanvasDblClick, resetCamera, onPlanetPointerDown, onPlanetHover, onPlanetLeave, onPlanetTagClick,
       onClickGalaxyStar, onDblClickGalaxyStar, openGalaxyCreation,
       onHoverCardEnter, onHoverCardLeave, onHoverCardFocusOut, onStageWheel, jumpToScale,
-      openBossKeySession, openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer, onReturnToGalaxy,
+      openSessionJump, openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer, onReturnToGalaxy,
       onToggleConstants, onToggleSignalTrigger, focusSignalTrigger, closeSignalPopover, onOpenSignal, onDismissSignal, onMarkAllSignalsRead,
       openQuickComposerFromDrawer, onDrawerResizeStart, onDrawerResize, onDrawerResizeEnd, onDrawerResizeReset,
       emitTelemetryBeam, onAutoRouted, jumpToWaitingAgent, assignFromMenu,
