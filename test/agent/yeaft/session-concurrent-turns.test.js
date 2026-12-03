@@ -759,17 +759,63 @@ it.each(['RPC timeout', 'confirmed nonzero exit'])('does not allow provider retr
   expect(events('session_turns').filter(frame => frame.sessionId === sessionId).at(-1).event.retryableTurns).toEqual([]);
 });
 
-it('revokes only the target retry on Stop and rejects a retry after a Project change', async () => {
+it('revokes earlier retries when a new message is admitted to the same Session', async () => {
+  const finish = deferred();
   let requests = 0;
   const { sessionId, send } = setup({ async *stream() {
-    requests++;
+    if (++requests === 3) await finish.promise;
     throw Object.assign(new LLMAuthError('Model request failed', 401), { providerFailure: false });
   } }, ['omni'], {}, 'software');
   ctx.serverCapabilities.add('session_turn_retry');
+  const other = createSessionFromSpec(root, { name: 'Other Session', roster: ['omni'], defaultVpId: 'omni', sceneId: 'software' });
+  const snapshot = id => events('session_turns').filter(frame => frame.sessionId === id).at(-1).event;
+  await bridge.handleYeaftSessionSend({ sessionId: other.id, id: 'other-message', text: 'An unrelated Session' });
+  await bridge.__testDrainVpDrivers();
+  const [otherRetry] = snapshot(other.id).retryableTurns;
+  expect(otherRetry).toBeDefined();
+  await send('first', 'Original request');
+  await bridge.__testDrainVpDrivers();
+  const [first] = snapshot(sessionId).retryableTurns;
+  expect(first).toBeDefined();
+
+  const rejected = await bridge.handleYeaftSessionSend({ sessionId, id: 'invalid', text: 'Rejected request', quickSend: {} });
+  expect(rejected).toMatchObject({ ok: false, code: 'invalid_quick_send' });
+  expect(snapshot(sessionId).retryableTurns).toEqual([first]);
+
+  expect(await send('next', 'New request')).toEqual({ ok: true, delivery: 'queued' });
+  expect(snapshot(sessionId).retryableTurns).toEqual([]);
+  expect(snapshot(other.id).retryableTurns).toEqual([otherRetry]);
+  expect(snapshot(sessionId).turns).toContainEqual(expect.objectContaining({ userTurnId: 'first', state: 'errored' }));
+  await bridge.handleYeaftSessionRetry({ sessionId, turnId: first.turnId, retryToken: first.retryToken,
+    mode: 'plain', requestId: 'stale-retry', _requestClientId: 'owner-tab', _dispatchId: 'relay-nonce', _projectContext: { sessionIds: [] } });
+  expect(frames().find(frame => frame.type === 'yeaft_session_retry_result' && frame.requestId === 'stale-retry'))
+    .toMatchObject({ ok: false });
+  await bridge.handleYeaftLoadHistory({ sessionId, limit: 0, requestId: 'after-new-message' });
+  expect(snapshot(sessionId).retryableTurns).toEqual([]);
+
+  finish.resolve();
+  await bridge.__testDrainVpDrivers();
+  expect(requests).toBe(3);
+  expect(snapshot(sessionId).retryableTurns).toEqual([expect.objectContaining({ preview: 'New request' })]);
+});
+
+it('revokes only the target retry on Stop and rejects a retry after a Project change', async () => {
+  const gates = [deferred(), deferred()];
+  let requests = 0;
+  const { sessionId, send } = setup({ async *stream() {
+    await gates[requests++].promise;
+    throw Object.assign(new LLMAuthError('Model request failed', 401), { providerFailure: false });
+  } }, ['omni'], {}, 'software');
+  bridge.__testSetThreadClassifier(() => ({ decision: 'unrelated', targetThreadId: null }));
+  ctx.serverCapabilities.add('session_turn_retry');
   const retries = () => events('session_turns').filter(frame => frame.sessionId === sessionId).at(-1)?.event.retryableTurns;
   await send('first', 'First independent task');
-  await bridge.__testDrainVpDrivers();
+  await until(() => requests === 1);
   await send('second', 'Second independent task');
+  await until(() => requests === 2);
+  gates[0].resolve();
+  await until(() => retries()?.length === 1);
+  gates[1].resolve();
   await bridge.__testDrainVpDrivers();
   const [first, second] = retries();
   expect(retries()).toHaveLength(2);
