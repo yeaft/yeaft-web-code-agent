@@ -1142,6 +1142,9 @@ export default {
   'message.replyingTo': 'Replying to {author}',
   'message.quotedFrom': 'Quoted from {author}',
   'message.sessionTurnInterrupted': 'Interrupted. You can edit and resend this message if it’s safe to try again.',
+  'message.delivery.pending': 'Confirming delivery…',
+  'message.delivery.unconfirmed': 'Delivery unconfirmed. Check the conversation before resending.',
+  'message.delivery.rejected': 'Not accepted.',
   'message.editAsNew': 'Edit',
   'message.you': 'You',
 

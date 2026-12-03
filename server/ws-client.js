@@ -26,7 +26,7 @@ import { agentSupportsWorkbenchTerminalCleanupFence } from './workbench-route.js
 import { clearBrowserRuntimeForClient } from './browser-runtime-routes.js';
 import {
   parseMessage, sendToWebClient, sendToAgent,
-  broadcastAgentList, resolveAgentAccessError
+  broadcastAgentList, resolveAgentAccessError, sendAgentListToClient
 } from './ws-utils.js';
 import { handleClientConversation } from './handlers/client-conversation.js';
 import { clearSessionTurnDeletesForClient } from './handlers/session-turn-delete.js';
@@ -170,7 +170,12 @@ export function handleWebConnection(ws, url, req = {}) {
     browserRuntimeSetupProtocol: BROWSER_RUNTIME_SETUP_PROTOCOL,
     browserRuntimeEnabled: CONFIG.browserRuntime.enabled,
   }));
-  setTimeout(() => broadcastAgentList(), 100);
+  // Modern Web requests its own inventory after auth. Keep the push for
+  // legacy/read-only clients, but never make it another all-tab broadcast.
+  const inventoryFallback = url.searchParams.get('inventory') === 'request' ? null : setTimeout(() => {
+    if (webClients.get(clientId) !== client || client.inventorySnapshotRequested) return;
+    void sendAgentListToClient(client).catch(error => console.warn('[WS] Initial inventory failed:', error.message));
+  }, 100);
 
   ws.on('message', async (data) => {
     const client = webClients.get(clientId);
@@ -194,6 +199,7 @@ export function handleWebConnection(ws, url, req = {}) {
   });
 
   ws.once('close', (code) => {
+    clearTimeout(inventoryFallback);
     const client = webClients.get(clientId);
     // Web 客户端断开时，检查是否需要禁用其关联 Agent 的端口
     if (client?.currentAgent) {

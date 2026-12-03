@@ -38,6 +38,7 @@ function mergeRow(existing, incoming) {
   if (uiKey) existing.uiKey = uiKey;
   if (isDurableYeaftHistoryRow(incoming)) {
     existing.isStreaming = false;
+    if (incoming.type === 'user' && incoming.clientMessageId) delete existing.deliveryState;
     if (existing.status === 'pending') existing.status = 'completed';
   }
   return existing;

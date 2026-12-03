@@ -154,73 +154,76 @@ export async function broadcastSessionCatalog(userId) {
   }
 }
 
+// Keep the initial inventory and live broadcasts on the same owner-scoped projection.
+export async function sendAgentListToClient(client) {
+  if (!client?.authenticated || client.ws.readyState !== WebSocket.OPEN
+      || (client.authToken && !isClientSessionValid(client))) return;
+  const latestVersion = agentRegistryVersion.current();
+  // 按 owner 过滤：只显示属于该用户的 agent，或 ownerId=null 的全局 agent（仅 admin 可见）
+  const agentList = Array.from(agents.entries())
+    .filter(([, agent]) =>
+      CONFIG.skipAuth ||
+      agent.ownerId === client.userId ||
+      (!agent.ownerId && client.role === 'admin')
+    )
+    .map(([id, agent]) => ({
+      id,
+      name: agent.name,
+      instanceId: agent.instanceId || null,
+      workDir: agent.workDir,
+      online: agent.ws.readyState === WebSocket.OPEN,
+      status: agent.status || 'ready',
+      latency: agent.latency || null,
+      capabilities: withoutRetiredCapabilities(agent.capabilities || ['terminal', 'file_editor', 'background_tasks']),
+      ...(agent.capabilityMetadataProvided === true ? { capabilityMetadataProvided: true } : {}),
+      version: agent.version || null,
+      ...projectAgentUpgradeVersion(latestVersion, agent.version),
+      dreamEnabled: agent.dreamEnabled === true,
+      yeaftStatus: agent.yeaftStatus || null,
+      proxyPorts: agent.proxyPorts || [],
+      conversations: Array.from(agent.conversations.values()).filter(c =>
+        CONFIG.skipAuth || !c.userId || c.userId === client.userId
+      ).map(c => {
+        // fix-chat-title-sticky: lazy-hydrate `customTitle` from
+        // the DB whenever it's missing, so pre-fix in-memory
+        // convInfo objects (and any future rebuild path that
+        // forgets) still produce a correct broadcast.
+        if (!c.title || c.customTitle === undefined) {
+          const dbSession = sessionDb.get(c.id);
+          if (dbSession?.title) {
+            c.title = c.title || dbSession.title;
+          }
+          if (dbSession) {
+            c.pinned = !!dbSession.is_pinned;
+            if (c.customTitle === undefined) c.customTitle = !!dbSession.customTitle;
+          }
+        } else {
+          const dbSession = sessionDb.get(c.id);
+          if (dbSession) c.pinned = !!dbSession.is_pinned;
+        }
+        return c;
+      })
+    }));
+  await sendToWebClient(client, {
+    type: 'agent_list',
+    agents: agentList
+  });
+  try {
+    await sendToWebClient(client, {
+      type: 'session_catalog_snapshot',
+      catalog: buildSessionCatalog(client.userId, client.role),
+      hiddenCatalog: buildHiddenSessionCatalog(client.userId, client.role),
+      projects: yeaftProjectDb.list(client.userId),
+      projectsAuthoritative: true,
+    });
+  } catch (e) {
+    console.warn('[Server] session catalog projection failed:', e?.message || e);
+  }
+}
+
 // 广播 agent 列表给所有已认证的 web 客户端（按 owner 过滤）
 export async function broadcastAgentList() {
-  for (const [, client] of webClients) {
-    if (client.authenticated) {
-      const latestVersion = agentRegistryVersion.current();
-      // 按 owner 过滤：只显示属于该用户的 agent，或 ownerId=null 的全局 agent（仅 admin 可见）
-      const agentList = Array.from(agents.entries())
-        .filter(([, agent]) =>
-          CONFIG.skipAuth ||
-          agent.ownerId === client.userId ||
-          (!agent.ownerId && client.role === 'admin')
-        )
-        .map(([id, agent]) => ({
-          id,
-          name: agent.name,
-          instanceId: agent.instanceId || null,
-          workDir: agent.workDir,
-          online: agent.ws.readyState === WebSocket.OPEN,
-          status: agent.status || 'ready',
-          latency: agent.latency || null,
-          capabilities: withoutRetiredCapabilities(agent.capabilities || ['terminal', 'file_editor', 'background_tasks']),
-          ...(agent.capabilityMetadataProvided === true ? { capabilityMetadataProvided: true } : {}),
-          version: agent.version || null,
-          ...projectAgentUpgradeVersion(latestVersion, agent.version),
-          dreamEnabled: agent.dreamEnabled === true,
-          yeaftStatus: agent.yeaftStatus || null,
-          proxyPorts: agent.proxyPorts || [],
-          conversations: Array.from(agent.conversations.values()).filter(c =>
-            CONFIG.skipAuth || !c.userId || c.userId === client.userId
-          ).map(c => {
-            // fix-chat-title-sticky: lazy-hydrate `customTitle` from
-            // the DB whenever it's missing, so pre-fix in-memory
-            // convInfo objects (and any future rebuild path that
-            // forgets) still produce a correct broadcast.
-            if (!c.title || c.customTitle === undefined) {
-              const dbSession = sessionDb.get(c.id);
-              if (dbSession?.title) {
-                c.title = c.title || dbSession.title;
-              }
-              if (dbSession) {
-                c.pinned = !!dbSession.is_pinned;
-                if (c.customTitle === undefined) c.customTitle = !!dbSession.customTitle;
-              }
-            } else {
-              const dbSession = sessionDb.get(c.id);
-              if (dbSession) c.pinned = !!dbSession.is_pinned;
-            }
-            return c;
-          })
-        }));
-      await sendToWebClient(client, {
-        type: 'agent_list',
-        agents: agentList
-      });
-      try {
-        await sendToWebClient(client, {
-          type: 'session_catalog_snapshot',
-          catalog: buildSessionCatalog(client.userId, client.role),
-          hiddenCatalog: buildHiddenSessionCatalog(client.userId, client.role),
-          projects: yeaftProjectDb.list(client.userId),
-          projectsAuthoritative: true,
-        });
-      } catch (e) {
-        console.warn('[Server] session catalog projection failed:', e?.message || e);
-      }
-    }
-  }
+  for (const client of webClients.values()) await sendAgentListToClient(client);
 }
 
 // 发送 conversation 列表给特定客户端

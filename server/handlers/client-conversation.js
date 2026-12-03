@@ -519,6 +519,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         hydrateError = e?.message || String(e);
         console.warn('[Server] yeaft session hydrate failed:', hydrateError);
       }
+      client.inventorySnapshotRequested = true;
       await broadcastAgentList();
       await sendToWebClient(client, {
         type: 'yeaft_session_hydrate_complete',
@@ -1868,9 +1869,11 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         const relayAgentId = msg.agentId || client.currentAgent;
         // Internal authority messages are generated from Server SQLite only.
         // Generic relay must not turn a browser assertion into trusted context.
-        if (relayType === 'yeaft_project_context_sync' || relayType === 'yeaft_auto_route_project_committed') {
+        if (relayType === 'yeaft_project_context_sync' || relayType === 'yeaft_auto_route_project_committed'
+            || relayType === 'yeaft_session_send_accepted') {
           await sendToWebClient(client, {
-            type: 'error', code: 'server_only_message', message: 'Project context synchronization is Server-only.',
+            type: 'error', code: 'server_only_message', message: relayType === 'yeaft_session_send_accepted'
+              ? 'Session delivery receipts are Agent-only.' : 'Project context synchronization is Server-only.',
             requestId: msg.requestId ?? null, agentId: relayAgentId || null,
           });
           return true;
@@ -2012,6 +2015,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           _knowledgeSessionIds: _untrustedKnowledgeIds,
           _requestClientId: _untrustedRequestClientId,
           cosmosDelivery,
+          deliveryReceipt,
           ...rest
         } = msg;
         rest.type = relayType;
@@ -2088,6 +2092,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         }
         if (rest.type === 'yeaft_session_send' || rest.type === 'yeaft_session_chat') {
           rest._requestClientId = clientId;
+          if (rest.type === 'yeaft_session_send' && deliveryReceipt === 1) rest.deliveryReceipt = 1;
           trackUserTurn(client.userId, Buffer.byteLength(JSON.stringify(msg)));
           const sessionId = typeof rest.sessionId === 'string' ? rest.sessionId.trim() : '';
           if (sessionId && client.userId) {

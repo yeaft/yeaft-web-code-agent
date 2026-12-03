@@ -434,3 +434,65 @@ test('relays uploaded images directly and rejects missing uploads without a text
     !!window.Pinia.useChatStore().yeaftProcessingSessions[`${agentId}\u001f${sessionId}`],
   { agentId: mockAgent.agentId, sessionId: SESSION_B })).toBe(false);
 });
+
+test('mobile wake keeps the healthy socket and shows an interrupted send separately from Agent acceptance', async ({ page, serverUrl, mockAgent }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    localStorage.setItem('locale', 'en');
+    let visibility = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    window.fixtureVisibility = state => {
+      visibility = state;
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+  });
+  const connections = [];
+  let dropNextSend = false;
+  await page.routeWebSocket(url => url.searchParams.get('type') === 'web', socket => {
+    const upstream = socket.connectToServer();
+    const frames = [];
+    connections.push(frames);
+    socket.onMessage(raw => {
+      const msg = JSON.parse(String(raw));
+      frames.push(msg);
+      if (msg.type === 'yeaft_session_send' && dropNextSend) {
+        dropNextSend = false;
+        socket.close({ code: 4000, reason: 'Connection lost while sending' });
+      } else upstream.send(raw);
+    });
+  });
+  await page.goto(serverUrl);
+  await openSession(page, mockAgent.agentId, SESSION_B);
+  await expect(page.getByText('Only Session B answer', { exact: true })).toBeVisible();
+  expect(connections).toHaveLength(1);
+  const before = connections[0].length;
+  await page.evaluate(() => { window.fixtureVisibility('hidden'); window.fixtureVisibility('visible'); });
+  await expect.poll(() => connections[0].slice(before).some(frame => frame.type === 'ping')).toBe(true);
+  await page.waitForFunction(() => window.Pinia.useChatStore().wsVerifying === false);
+  expect(connections).toHaveLength(1);
+  expect(connections[0].slice(before).filter(frame => ['get_agents', 'yeaft_load_history'].includes(frame.type))).toEqual([]);
+
+  const send = async text => {
+    await page.locator('.input-area textarea:visible').fill(text);
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    return page.locator('.message.user').filter({ hasText: text });
+  };
+  dropNextSend = true;
+  const interrupted = await send('Keep this message after the phone disconnects');
+  await expect(interrupted).toContainText('Delivery unconfirmed.');
+  await expect(page.getByRole('button', { name: 'Stop execution' })).toHaveCount(0);
+  await expect.poll(() => connections.length).toBe(2);
+  await expect(page.getByText('Only Session B answer', { exact: true })).toBeVisible();
+  await page.waitForFunction(() => window.Pinia.useChatStore().authenticated && window.Pinia.useChatStore()._hasHandledAgentList);
+  expect(mockAgent.messages('yeaft_session_send')).toEqual([]);
+  expect(connections[1].some(frame => frame.type === 'yeaft_session_send')).toBe(false);
+
+  const delivered = await send('The Agent should confirm this message');
+  await expect(delivered).toContainText('Confirming delivery…');
+  const relayed = await mockAgent.waitForMessage('yeaft_session_send');
+  expect(relayed).toMatchObject({ text: 'The Agent should confirm this message', deliveryReceipt: 1 });
+  mockAgent.send({ type: 'yeaft_session_send_accepted', sessionId: SESSION_B, clientMessageId: relayed.id,
+    _requestClientId: relayed._requestClientId });
+  await expect(delivered.getByRole('status')).toHaveCount(0);
+  await expect(interrupted).toContainText('Delivery unconfirmed.');
+});

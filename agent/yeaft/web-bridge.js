@@ -8184,7 +8184,16 @@ export function handleYeaftAskUserAnswer(msg = {}) {
 }
 
 export async function handleYeaftSessionSend(msg) {
-  return runYeaftSessionSend(msg);
+  const result = await runYeaftSessionSend(msg);
+  if (result?.ok && msg.deliveryReceipt === 1 && ctx.serverCapabilities?.has('session_send_receipt')
+      && typeof msg._requestClientId === 'string' && msg._requestClientId
+      && typeof msg.id === 'string' && msg.id
+      && typeof msg.sessionId === 'string' && msg.sessionId.trim()) {
+    void sendToServer({ type: 'yeaft_session_send_accepted', sessionId: msg.sessionId.trim(),
+      clientMessageId: msg.id, _requestClientId: msg._requestClientId,
+    }).catch(error => console.warn('[Yeaft] Session delivery receipt failed:', error.message));
+  }
+  return result;
 }
 
 function collectLiveRunningSessionsForAutoRoute(yeaftDir, allowedSessionIds = []) {

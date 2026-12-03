@@ -129,6 +129,9 @@ export default {
             </template>
           </div>
         </div>
+        <p v-if="message.deliveryState" class="message-time" role="status">
+          {{ $t('message.delivery.' + message.deliveryState) }}
+        </p>
         <div v-if="sessionActions" class="message-user-actions">
           <button type="button" class="message-action-btn" @click="$emit('quote', userQuote)" :title="$t('message.quote')" :aria-label="$t('message.quote')">
             <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z"/></svg>

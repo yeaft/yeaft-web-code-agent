@@ -407,6 +407,7 @@ export function recordYeaftSessionReplyPreview(store, {
   syncTurns = null,
   finalizeTurn = false,
   cancelTurn = false,
+  releasePending = false,
   reason = null,
   markUnreadReplyRoot = null,
   clearUnreadReply = false,
@@ -686,6 +687,15 @@ export function recordYeaftSessionReplyPreview(store, {
     };
     roots[targetRootId] = summarizeRoot(root);
     nextKind = kind;
+    hasAction = true;
+  } else if (releasePending) {
+    // Transport uncertainty may retire the local spinner, but must not
+    // cancel any VP execution that the Agent has already announced.
+    const root = normRootId && roots[normRootId];
+    if (!root?.executions?.[PENDING_EXEC_KEY]) return false;
+    delete root.executions[PENDING_EXEC_KEY];
+    if (Object.keys(root.executions).length === 0) delete roots[normRootId];
+    else roots[normRootId] = summarizeRoot(root);
     hasAction = true;
   } else if (cancelTurn) {
     const terminalState = reason === 'route_forward'

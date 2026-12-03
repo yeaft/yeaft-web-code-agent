@@ -28,6 +28,7 @@ import { clearLocalCosmosPreferences } from '../cosmos/constants.js';
 
 // Helper modules
 import * as wsHelpers from './helpers/websocket.js';
+import { interruptSessionSends, trackSessionSend } from './helpers/yeaft-send-delivery.js';
 import * as pluginConfigHelpers from './helpers/plugin-config.js';
 import * as scheduledTaskHelpers from './helpers/scheduled-tasks.js';
 import * as msgHelpers from './helpers/messages.js';
@@ -3923,6 +3924,7 @@ export const useChatStore = defineStore('chat', {
       const perfTraceId = createPerfTraceId();
       const wsMsg = {
         type: 'yeaft_session_send',
+        deliveryReceipt: 1,
         agentId: targetAgentId,
         id: clientMessageId,
         sessionId: groupId,
@@ -3989,6 +3991,8 @@ export const useChatStore = defineStore('chat', {
           stableKey: yeaftOptimisticMessageIdentity(targetAgentId, groupId, clientMessageId),
           uiKey: yeaftOptimisticMessageIdentity(targetAgentId, groupId, clientMessageId),
           type: 'user',
+          agentId: targetAgentId,
+          deliveryState: 'pending',
           content: effectiveText,
           // This direct repository write bypasses addMessageToConversation's
           // timestamp normalization. Anchor the optimistic row at send time so
@@ -4020,6 +4024,7 @@ export const useChatStore = defineStore('chat', {
           sessionId: groupId,
           row: localMsg,
         });
+        trackSessionSend(this, { agentId: targetAgentId, sessionId: groupId, clientMessageId });
         this.processingConversations[activeYeaftConvId] = true;
         this._turnCompletedConvs?.delete(activeYeaftConvId);
         if (this._closedAt?.[activeYeaftConvId]) {
@@ -10153,6 +10158,7 @@ export const useChatStore = defineStore('chat', {
       this.agents = [];
       this.clearPluginState();
       this.clearPendingAutoRoutes('logout');
+      interruptSessionSends(this);
       this.yeaftLastAutoRouteResult = null;
       this.currentAgent = null;
       this.currentAgentInfo = null;

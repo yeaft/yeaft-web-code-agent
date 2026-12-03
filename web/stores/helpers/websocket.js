@@ -4,6 +4,7 @@ import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../../utils/legacy-product-surf
 import { useAuthStore } from '../auth.js';
 import { encrypt, decrypt, isEncrypted } from '../../utils/encryption.js';
 import { clearSessionLoading } from './session.js';
+import { interruptSessionSends } from './yeaft-send-delivery.js';
 import { interruptYeaftHistoryLoads } from './yeaft-history-load.js';
 import { bindScheduledTaskNotificationOwner } from './scheduled-tasks.js';
 import {
@@ -31,6 +32,7 @@ function clearSidebarSessionCatalog(store) {
 const CONNECT_TIMEOUT_MS = 15_000;
 const HEARTBEAT_INTERVAL_MS = 25_000;
 const HEARTBEAT_REPLY_TIMEOUT_MS = 10_000;
+const WAKE_PROBE_REPLY_TIMEOUT_MS = 3_000;
 const TIMER_STALL_GRACE_MS = 5_000;
 export const CONNECTION_NOTICE_GRACE_MS = 2_000;
 
@@ -293,6 +295,7 @@ export function connect(store) {
     store.ws.onclose = null;
     store.ws.close();
     store.ws = null;
+    interruptSessionSends(store);
   }
 
   store.authenticated = false;
@@ -347,7 +350,7 @@ export function connect(store) {
 
   store._wsAuthToken = authToken;
   store._wsAuthGeneration = authGeneration;
-  let wsUrl = `${protocol}//${location.host}?type=web`;
+  let wsUrl = `${protocol}//${location.host}?type=web&inventory=request`;
   if (authToken) {
     wsUrl += `&token=${encodeURIComponent(authToken)}`;
   }
@@ -439,6 +442,7 @@ export function connect(store) {
     clearTimeout(store._wsConnectTimer);
     store._wsConnectTimer = null;
     store.ws = null;
+    interruptSessionSends(store);
     console.log('[WS] Disconnected:', event.code, event.reason);
     store.interruptYeaftTurnDeletions?.();
     store.interruptYeaftTurnRetries?.();
@@ -579,7 +583,9 @@ function probeSocket(store, socket, verifying = false) {
     expireSocket(store, socket, 4001, 'Reconnect to verify legacy WebSocket');
     return;
   }
-  if (verifying) {
+  if (verifying && !store.wsVerifying) {
+    // A routine ping queued before wake cannot stand in for the new probe.
+    clearHeartbeatProbe(store);
     store.wsVerifying = true;
     syncConnectionNotice(store);
   }
@@ -590,7 +596,8 @@ function probeSocket(store, socket, verifying = false) {
     expireSocket(store, socket, 4000, 'Heartbeat send failed');
     return;
   }
-  const deadline = Date.now() + HEARTBEAT_REPLY_TIMEOUT_MS;
+  const timeoutMs = verifying ? WAKE_PROBE_REPLY_TIMEOUT_MS : HEARTBEAT_REPLY_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
   store._wsProbeTimer = setTimeout(() => {
     if (socket !== store.ws) return;
     store._wsProbeTimer = null;
@@ -602,7 +609,7 @@ function probeSocket(store, socket, verifying = false) {
       return;
     }
     expireSocket(store, socket, 4000, 'Heartbeat reply timeout');
-  }, HEARTBEAT_REPLY_TIMEOUT_MS);
+  }, timeoutMs);
 }
 
 export function startHeartbeat(store) {
