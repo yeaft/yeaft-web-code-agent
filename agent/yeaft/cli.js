@@ -41,6 +41,7 @@ import { removeConversationIndexScope } from './conversation/history-index-state
 import { tryAcquireSessionTurnDeletion } from './sessions/session-turn-fence.js';
 import { sessionsRoot, snapshotSessions, findExistingSessionYeaftDir } from './sessions/session-crud.js';
 import { loadSessionConfig, resolveSessionConfig } from './sessions/session-config.js';
+import { isSessionSceneId, SESSION_SCENE_IDS } from './sessions/scene-ids.js';
 import { createSession, loadSessionMeta, pruneDeletedCoordinatorMessages } from './sessions/session-store.js';
 import { addOrUpdateManifestSession, withSessionManifestLock } from './sessions/session-manifest.js';
 import { validateSessionId } from './sessions/ids.js';
@@ -98,6 +99,7 @@ export function parseArgs(argv) {
     sessionId: null,
     workDir: null,
     modelEffort: null,
+    scene: null,
     inputFormat: 'text',
     outputFormat: 'text',
     print: false,
@@ -129,6 +131,9 @@ export function parseArgs(argv) {
       case '--effort':
       case '--model-effort':
         args.modelEffort = rest[++i] ?? '';
+        break;
+      case '--scene':
+        args.scene = rest[++i] ?? '';
         break;
       case '--session-id':
       case '--resume':
@@ -269,7 +274,11 @@ async function handleTraceQuery(args, config) {
 // ─── Dry-run handler ───────────────────────────────────────────
 
 function handleDryRun(args, config) {
-  const systemPrompt = buildSystemPrompt({ language: config.language });
+  const sceneId = args.scene || null;
+  const systemPrompt = buildSystemPrompt({
+    language: config.language,
+    ...(sceneId ? { vpPersona: { sceneId } } : {}),
+  });
   const messages = [];
 
   if (args.prompt) {
@@ -281,6 +290,7 @@ function handleDryRun(args, config) {
   console.log('--- Config ---');
   console.log(`  Model:    ${config.model}`);
   console.log(`  Effort:   ${config.modelEffort || 'auto'}`);
+  console.log(`  Scene:    ${sceneId || 'none'}`);
   console.log(`  Adapter:  ${config.adapter || 'auto'}`);
   console.log(`  Debug:    ${config.debug}`);
   console.log();
@@ -754,10 +764,12 @@ async function runREPL(config, args) {
 
     // Regular input → Session fan-out or legacy single Engine.
     try {
+      const effectiveSceneId = args.scene || persisted.sceneId || null;
       let responseText = '';
       if (sessionRunner) {
         const outcome = await sessionRunner.run(input, {
           modelEffort: args.modelEffort || null,
+          ...(args.scene ? { sceneId: args.scene } : {}),
           onEvent: ({ vpId, event, sceneId }) => {
             const speaker = sceneId ? '' : `[${vpId}] `;
             if (event.type === 'text_delta') {
@@ -783,6 +795,7 @@ async function runREPL(config, args) {
         prompt: input,
         messages: conversationMessages,
         userEffort: args.modelEffort || null,
+        ...(effectiveSceneId ? { vpPersona: { sceneId: effectiveSceneId } } : {}),
       })) {
         switch (event.type) {
           case 'text_delta':
@@ -910,6 +923,8 @@ async function runStreamJson(config, args) {
   const workDir = resolve(args.workDir || process.cwd());
   const persisted = args.sessionId ? loadSessionConfig(config.dir, sessionId) : {};
   const effectiveConfig = resolveSessionConfig(config, persisted);
+  const effectiveSceneId = args.scene || persisted.sceneId || null;
+  const singleEngineVpPersona = effectiveSceneId ? { sceneId: effectiveSceneId } : null;
   if (args.model) {
     effectiveConfig.model = args.model;
     effectiveConfig.primaryModel = args.model;
@@ -971,6 +986,7 @@ async function runStreamJson(config, args) {
   const runSingleEngineTurn = (turnOptions) => {
     const turn = singleEngineTail.catch(() => {}).then(() => runStreamTurn({
       engine,
+      vpPersona: singleEngineVpPersona,
       ...turnOptions,
     }));
     singleEngineTail = turn;
@@ -1114,6 +1130,7 @@ async function runStreamJson(config, args) {
     session_id: sessionId,
     model: loaded.config.model,
     model_effort: loaded.config.modelEffort || null,
+    scene: effectiveSceneId,
     cwd: workDir,
     tools: toolRegistry.names,
     skills: skillManager.list(),
@@ -1224,7 +1241,12 @@ async function runStreamJson(config, args) {
       setCurrentTodos: todos => { todoState.value = Array.isArray(todos) ? todos.slice() : []; },
     };
     return sessionRunner
-      ? runStreamSessionTurn({ runner: sessionRunner, routingIntent, ...turnOptions })
+      ? runStreamSessionTurn({
+          runner: sessionRunner,
+          routingIntent,
+          ...(args.scene ? { sceneId: args.scene } : {}),
+          ...turnOptions,
+        })
       : runSingleEngineTurn(turnOptions);
   };
 
@@ -1283,6 +1305,7 @@ async function runOnce(config, args) {
   const workDir = resolve(args.workDir || process.cwd());
   const persisted = args.sessionId ? loadSessionConfig(config.dir, args.sessionId) : {};
   const effectiveConfig = resolveSessionConfig(config, persisted);
+  const effectiveSceneId = args.scene || persisted.sceneId || null;
   if (args.model) {
     effectiveConfig.model = args.model;
     effectiveConfig.primaryModel = args.model;
@@ -1316,6 +1339,7 @@ async function runOnce(config, args) {
     if (sessionRunner) {
       const outcome = await sessionRunner.run(args.prompt, {
         modelEffort: args.modelEffort || null,
+        ...(args.scene ? { sceneId: args.scene } : {}),
         onEvent: ({ vpId, event, sceneId }) => {
           const speaker = sceneId ? '' : `[${vpId}] `;
           if (event.type === 'text_delta') process.stdout.write(`\n${speaker}${event.text || ''}`);
@@ -1345,6 +1369,7 @@ async function runOnce(config, args) {
       prompt: args.prompt,
       messages: priorMessages,
       userEffort: args.modelEffort || null,
+      ...(effectiveSceneId ? { vpPersona: { sceneId: effectiveSceneId } } : {}),
     })) {
       switch (event.type) {
         case 'text_delta':
@@ -1452,6 +1477,15 @@ async function main() {
       );
     }
     args.modelEffort = normalizedEffort;
+  }
+  if (args.scene !== null) {
+    const normalizedScene = String(args.scene).trim();
+    if (!isSessionSceneId(normalizedScene)) {
+      throw new Error(
+        `Invalid --scene value "${args.scene}". Expected one of: ${SESSION_SCENE_IDS.join(', ')}`,
+      );
+    }
+    args.scene = normalizedScene;
   }
   if (args.pruneDeletedSessionTurnsOffline !== null) {
     const count = await pruneDeletedSessionTurnsOffline(loadConfig().dir, args.pruneDeletedSessionTurnsOffline);
@@ -1580,6 +1614,7 @@ async function main() {
   console.log('  --cwd <dir>           Set the working directory');
   console.log('  --model <name>         Override model');
   console.log('  --effort <level>       Override model effort (minimal|low|medium|high|xhigh|max|ultra)');
+  console.log(`  --scene <id>           Apply a session scene (${SESSION_SCENE_IDS.join('|')})`);
   console.log('  --input-format <fmt>   text or stream-json');
   console.log('  --output-format <fmt>  text or stream-json');
   console.log('  --language <code>      Language: en, zh (default: en)');
