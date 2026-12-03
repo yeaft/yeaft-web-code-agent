@@ -1415,6 +1415,9 @@ function getVpThreadMap(sessionId, vpId) {
 const sessionUserTurns = new Map();
 const sessionRoutingTails = new Map();
 const visibleExecutionText = new Map();
+// The turn may still finish as a successful handoff after Stop. Keep the
+// user's delivery decision separate from that public lifecycle outcome.
+const stoppedTaskResultOrigins = new WeakSet();
 
 function userTurnsFor(sessionId) {
   let turns = sessionUserTurns.get(sessionId);
@@ -2780,14 +2783,19 @@ function enqueueForVp(sessionId, vpId, envelope) {
   _routeOutcomes?.push(outcome);
 }
 
+function isStoppedTaskResultOrigin(sessionId, userTurnId, turnId) {
+  const userTurn = sessionUserTurns.get(sessionId)?.get(userTurnId);
+  const origin = userTurn?.executions.get(turnId);
+  return userTurn?.cancelled || (origin && (stoppedTaskResultOrigins.has(origin)
+    || origin.state === 'cancelling' || origin.state === 'aborted'));
+}
+
 /** Admit a delayed result only into a live destination, including at inbox dequeue. */
 function prepareTaskResultDestination(sessionId, vpId, envelope) {
   const root = ctx.CONFIG?.yeaftDir;
-  if (!root || turnDeletionsInProgress.has(sessionId)) return false;
-  const userTurn = sessionUserTurns.get(sessionId)?.get(envelope._userTurnId);
   const source = envelope._taskResultSource;
-  const originState = userTurn?.executions.get(source?.turnId)?.state;
-  if (userTurn?.cancelled || originState === 'cancelling' || originState === 'aborted') return false;
+  if (!root || turnDeletionsInProgress.has(sessionId)
+    || isStoppedTaskResultOrigin(sessionId, envelope._userTurnId, source?.turnId)) return false;
   try {
     const ownerRoot = findExistingSessionYeaftDir(root, sessionId);
     const sessionRoot = sessionsRoot(ownerRoot);
@@ -2812,7 +2820,7 @@ function prepareTaskResultDestination(sessionId, vpId, envelope) {
 }
 
 function scheduleTaskResultRescue({ taskId, sessionId, vpId, threadId = 'main', content, taskKind, taskStatus, causalRootId = null, userTurnId = null, sceneId = null, source = null }) {
-  if (!sessionId || !vpId || !taskId) return false;
+  if (!sessionId || !vpId || !taskId || isStoppedTaskResultOrigin(sessionId, userTurnId, source?.turnId)) return false;
   const text = typeof content === 'string'
     ? content
     : (() => { try { return JSON.stringify(content); } catch { return String(content); } })();
@@ -7732,6 +7740,19 @@ function emitQueuedTurnAbort(meta, turnId) {
   } catch { /* never crash WS pipeline */ }
 }
 
+/** Fence callback delivery before calling abort(), which can synchronously rescue accepted results. */
+function stopShellTaskFollowUp(sessionId, matches) {
+  for (const [turnId, meta] of turnAbortMeta) {
+    if (sessionId && meta.sessionId !== sessionId) continue;
+    const userTurnId = executionUserTurnId(meta.sessionId, turnId, meta.vpId, meta.threadId);
+    if (!matches({ turnId, userTurnId, vpId: meta.vpId, threadId: meta.threadId })) continue;
+    const execution = sessionUserTurns.get(meta.sessionId)?.get(userTurnId)?.executions.get(turnId);
+    if (execution) stoppedTaskResultOrigins.add(execution);
+  }
+  session?.taskManager?.detachShellTaskResults?.(sessionId,
+    task => matches({ ...task.source, vpId: task.ownerVpId }));
+}
+
 function abortAllVpRuntime(aborted, sessionId = null) {
   for (const [key, ctrl] of vpAborts) {
     if (sessionId && !key.startsWith(`${sessionId}::`)) continue;
@@ -7763,8 +7784,7 @@ function abortAllVpRuntime(aborted, sessionId = null) {
 export function handleYeaftAbortThread(_msg = {}) {
   const aborted = [];
   const targetThreadId = _msg && typeof _msg.threadId === 'string' ? _msg.threadId : '';
-  session?.taskManager?.detachShellTaskResults?.(_msg.sessionId || null,
-    task => !targetThreadId || task.source?.threadId === targetThreadId);
+  stopShellTaskFollowUp(_msg.sessionId || null, origin => !targetThreadId || origin.threadId === targetThreadId);
   revokeFailedTurnRetries(entry => (!targetThreadId || entry.threadId === targetThreadId)
     && (!_msg.sessionId || entry.sessionId === _msg.sessionId));
 
@@ -7819,7 +7839,7 @@ export function handleYeaftAbortThread(_msg = {}) {
 export function handleYeaftAbortAll(msg = {}) {
   const sessionId = typeof msg.sessionId === 'string' && msg.sessionId ? msg.sessionId : null;
   const aborted = [];
-  session?.taskManager?.detachShellTaskResults?.(sessionId, () => true);
+  stopShellTaskFollowUp(sessionId, () => true);
   cancelSessionIngress(sessionId);
   revokeFailedTurnRetries(entry => !sessionId || entry.sessionId === sessionId);
   if (!sessionId && currentAbortCtrl && !currentAbortCtrl.signal.aborted) {
@@ -7909,10 +7929,10 @@ export async function handleYeaftSessionRetry(msg = {}) {
 export function handleYeaftAbortTurn(msg = {}) {
   const sessionId = msg.sessionId || null;
   const vpId = msg.vpId || null;
-  session?.taskManager?.detachShellTaskResults?.(sessionId, task => (
-    msg.turnId ? task.source?.turnId === msg.turnId
-      : msg.userTurnId ? Boolean(sessionId) && task.source?.userTurnId === msg.userTurnId
-        : Boolean(vpId) && task.ownerVpId === vpId
+  stopShellTaskFollowUp(sessionId, origin => (
+    msg.turnId ? origin.turnId === msg.turnId
+      : msg.userTurnId ? Boolean(sessionId) && origin.userTurnId === msg.userTurnId
+        : Boolean(vpId) && origin.vpId === vpId
   ));
   revokeFailedTurnRetries(entry => (!sessionId || entry.sessionId === sessionId)
     && (msg.turnId ? entry.turnId === msg.turnId : msg.userTurnId ? entry.userTurnId === msg.userTurnId : !!vpId && entry.vpId === vpId));

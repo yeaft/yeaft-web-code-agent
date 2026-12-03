@@ -61,17 +61,21 @@ function setup(adapter, roster = ['omni'], config = {}, sceneId, { enableTasks =
 const frames = () => [...(ctx.ws?.sent || []), ...ctx.outboundSendQueue.map(item => item.msg)];
 const events = type => frames().filter(frame => frame.event?.type === type);
 
-it.each(['rename', 'rename-scene', 'stop-root', 'stop-execution', 'stop-after-defer', 'delete', 'remove', 'move'])
-('checks Web TaskManager admission after %s before the Bash process exits', async (action) => {
+it.each(['rename', 'rename-scene', 'stop-root', 'stop-execution', 'stop-after-defer', 'stop-completed-in-batch', 'delete', 'remove', 'move'])
+('checks Web TaskManager admission after %s', async (action) => {
   const requests = [];
   let rescueCwd;
   const shouldResume = action.startsWith('rename');
   const stopWhileParked = ['stop-root', 'stop-execution'].includes(action);
+  const stopAfterCompletion = action === 'stop-completed-in-batch';
+  const finishHandoff = deferred();
+  let handoffRunning = false;
   const command = `${process.platform === 'win32' ? '& ' : ''}"${process.execPath}" late-bash.cjs`;
   const { send, store, taskManager, workDir, sessionId, toolRegistry } = setup({ async *stream(params) {
     requests.push(JSON.stringify(params.messages));
     if (requests.length === 1) {
       yield { type: 'tool_call', id: 'bash-late-1', name: 'Bash', input: { command, cwd: root, background: true } };
+      if (stopAfterCompletion) yield { type: 'tool_call', id: 'handoff', name: 'HandoffFixture', input: {} };
       yield { type: 'stop', stopReason: 'tool_use' };
     } else if (requests.length === 3 && shouldResume) {
       yield { type: 'tool_call', id: 'inspect-workspace', name: 'CaptureWorkspace', input: {} };
@@ -93,12 +97,37 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
   toolRegistry.register(bash);
   toolRegistry.register({ name: 'CaptureWorkspace', description: 'Observe the actual tool cwd', parameters: { type: 'object' },
     async execute(_input, ctx) { rescueCwd = ctx.cwd; return 'workspace inspected'; } });
+  toolRegistry.register({ name: 'HandoffFixture', description: 'Hold the provider batch after requesting handoff', parameters: { type: 'object' },
+    async execute(_input, ctx) {
+      ctx.requestEndTurn({ kind: 'route_forward' });
+      handoffRunning = true;
+      await finishHandoff.promise;
+      return 'handed off';
+    } });
   try {
     await send('user-bash-late', 'Run a long command and report the result.');
-    await until(() => events(stopWhileParked ? 'vp_async_task_wait_start' : 'vp_turn_end').length === 1);
-    expect(requests).toHaveLength(2);
+    await until(() => stopAfterCompletion ? handoffRunning
+      : events(stopWhileParked ? 'vp_async_task_wait_start' : 'vp_turn_end').length === 1);
+    expect(requests).toHaveLength(stopAfterCompletion ? 1 : 2);
     const [task] = taskManager.listActiveTasks(sessionId);
     expect(task).toMatchObject({ resultDelivery: 'model_reentry' });
+    const waitForShellExit = () => expect(taskManager.waitForTask(sessionId, task.id, { timeoutMs: 5000 })).resolves.toMatchObject({
+      ok: true, task: { status: 'succeeded', result: { exitCode: 0 }, log: { preview: expect.stringContaining('LATE SHELL RESULT') } },
+    });
+    if (stopAfterCompletion) {
+      // Completion is accepted while HandoffFixture still owns the batch. It
+      // cannot be found in the active-task scan and has not reached a provider.
+      writeFileSync(release, 'yes');
+      await waitForShellExit();
+      expect(taskManager.listActiveTasks(sessionId)).toEqual([]);
+      expect(events('vp_turn_end')).toHaveLength(0);
+      expect(requests).toHaveLength(1);
+      bridge.handleYeaftAbortAll({ sessionId });
+      finishHandoff.resolve();
+      await bridge.__testDrainVpDrivers();
+      expect(requests).toHaveLength(1);
+      return;
+    }
     if (!stopWhileParked) {
       expect(events('vp_async_task_wait_end').at(-1)?.event).toMatchObject({ timedOut: true, deferredTaskIds: [task.id] });
     }
@@ -111,9 +140,7 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
     if (stopWhileParked) await until(() => events('vp_turn_end').at(-1)?.event.reason === 'aborted');
     expect(taskManager.getTask(sessionId, task.id).status).toBe('running');
     writeFileSync(release, 'yes');
-    await expect(taskManager.waitForTask(sessionId, task.id, { timeoutMs: 5000 })).resolves.toMatchObject({
-      ok: true, task: { status: 'succeeded', result: { exitCode: 0 }, log: { preview: expect.stringContaining('LATE SHELL RESULT') } },
-    });
+    await waitForShellExit();
     await new Promise(resolve => setImmediate(resolve));
     await bridge.__testDrainVpDrivers();
     expect(requests).toHaveLength(shouldResume ? 4 : 2);
@@ -130,6 +157,7 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
     }
     if (action === 'delete') expect(existsSync(join(root, 'sessions', sessionId))).toBe(false);
   } finally {
+    finishHandoff.resolve();
     writeFileSync(release, 'yes');
     await Promise.all(taskManager.listActiveTasks(sessionId).map(task => taskManager.waitForTask(sessionId, task.id, { timeoutMs: 9000 })));
     await bridge.__testDrainVpDrivers();
