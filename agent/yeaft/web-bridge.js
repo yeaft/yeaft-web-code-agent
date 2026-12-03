@@ -6313,7 +6313,11 @@ async function dispatchAcceptedSessionSend({
           ? msg.projectContext
           : null,
       });
-      sendSessionEvent({ type: 'session_message_activity', lastMessageAt: Date.parse(report.message.ts) }, { sessionId });
+      // The coordinator committed the message. This read-model hint must not
+      // invalidate the send if the browser relay is unavailable.
+      void sendToServer({ type: 'yeaft_output', conversationId: yeaftConversationId, sessionId,
+        event: { type: 'session_message_activity', lastMessageAt: Date.parse(report.message.ts) },
+      }).catch(error => console.warn('[Yeaft] Session activity relay failed:', error.message));
       const routeWaitStart = perfNowMs();
       // Await only intake into the VP's append queue/inbox, not the model or
       // other running turns. The coordinator's target list alone is not an ack.

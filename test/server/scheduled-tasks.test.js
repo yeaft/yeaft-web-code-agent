@@ -89,9 +89,12 @@ it('projects only persisted message timestamps, scopes live activity, and does n
   sessionDb.create('catalog-cli-message', 'agent-a', 'Alpha', '', null, 'CLI', owner, 'copilot');
   try {
     messageDb.add('catalog-cli-message', 'user', 'Old prompt', 'user', null, null, null, earlier);
+    messageDb.add('catalog-cli-message', 'assistant', 'An answer', 'assistant', null, null, null, earlier + 1);
+    // Legacy-imported messages may arrive out of chronological order.
+    messageDb.add('catalog-cli-message', 'assistant', 'An older answer', 'assistant', null, null, null, earlier - 1);
     messageDb.add('catalog-cli-message', 'assistant', '{}', 'tool_use');
     sessionDb.update('catalog-cli-message', { title: 'Renamed', metadataChanged: true });
-    expect(buildSessionCatalog(owner).find(row => row.catalogKey === 'chat:catalog-cli-message').lastMessageAt).toBe(earlier);
+    expect(buildSessionCatalog(owner).find(row => row.catalogKey === 'chat:catalog-cli-message').lastMessageAt).toBe(earlier + 1);
     const snapshot = () => buildSessionCatalog(owner).find(row => row.catalogKey === 'yeaft:agent-a:same-id');
     expect(snapshot().lastMessageAt).toBe(earlier);
     await handleAgentOutput('agent-a', agent, activityFrame(recent));

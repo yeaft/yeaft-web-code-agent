@@ -187,6 +187,8 @@ db.exec(`
   -- several seconds, so we time it just below. WAL mode (line 22) lets
   -- concurrent reads continue during the build; writers will block briefly.
   CREATE INDEX IF NOT EXISTS idx_messages_session_role_id ON messages(session_id, role, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_messages_session_text_time ON messages(session_id, created_at DESC)
+    WHERE message_type IN ('user', 'assistant');
   CREATE INDEX IF NOT EXISTS idx_daily_stats_date ON daily_stats(date);
   CREATE INDEX IF NOT EXISTS idx_agent_inventory_owner_seen ON agent_inventory(owner_id, last_seen_at DESC);
   CREATE INDEX IF NOT EXISTS idx_agent_inventory_connectivity
@@ -1119,11 +1121,8 @@ export const stmts = {
   `),
 
   getActiveSessionCatalogByUser: db.prepare(`
-    SELECT s.*, MAX(
-      COALESCE((SELECT created_at FROM messages WHERE session_id = s.id AND role = 'user' ORDER BY id DESC LIMIT 1), 0),
-      COALESCE((SELECT created_at FROM messages WHERE session_id = s.id AND role = 'assistant'
-        AND message_type = 'assistant' ORDER BY id DESC LIMIT 1), 0)
-    ) AS last_message_at
+    SELECT s.*, (SELECT created_at FROM messages WHERE session_id = s.id
+      AND message_type IN ('user', 'assistant') ORDER BY created_at DESC LIMIT 1) AS last_message_at
     FROM sessions s WHERE (s.user_id = ? OR s.user_id IS NULL) AND s.is_active = 1
     ORDER BY s.updated_at DESC
   `),
