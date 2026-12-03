@@ -115,6 +115,8 @@ import {
 
 /** Maximum auto-continue turns when stopReason is 'max_tokens'. */
 const MAX_CONTINUE_TURNS = 3;
+/** Maximum consecutive auto-continue turns when max_tokens produced no visible output or tool calls. */
+const MAX_EMPTY_MAX_TOKENS_CONTINUES = 2;
 /** Provider-side work may pause without yielding a completed assistant turn. */
 const MAX_PAUSE_CONTINUE_TURNS = 3;
 const PROVIDER_STOP_REASONS = new Set([
@@ -137,6 +139,12 @@ const FAILED_PROVIDER_STOPS = new Set(['refusal', 'model_context_window_exceeded
 const UNUSABLE_RESPONSE_RETRY_PROMPT = 'Your previous response ended without usable output and was discarded. '
   + 'Continue the task from the current state: give the answer, or call the next tool with complete, valid arguments. '
   + 'Do not repeat tool calls whose results are already present.';
+// Sent when stopReason === 'max_tokens' with zero visible text and zero tool
+// calls (e.g. a reasoning model spent its entire output budget in thinking).
+// Appended after the assistant row so prompt caches and signed prefixes stay intact.
+const MAX_TOKENS_EMPTY_OUTPUT_CONTINUE_PROMPT = '[system note] Your previous response reached the max_output_tokens limit during internal reasoning before producing any visible answer or tool call. '
+  + 'Keep your reasoning brief and act now: either invoke the next concrete tool call or provide your final answer directly. '
+  + 'Do not repeat prior analysis or re-read files already present in the conversation.';
 
 const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 
@@ -2916,6 +2924,7 @@ export class Engine {
     let pendingServerOperation = false;
     let turnNumber = resume?.turnNumber ?? 0;
     let continueTurns = resume?.continueTurns ?? 0; // auto-continue counter
+    let consecutiveEmptyMaxTokens = resume?.consecutiveEmptyMaxTokens ?? 0;
     let pauseContinueTurns = resume?.pauseContinueTurns ?? 0;
     let toolLoopTurns = resume?.toolLoopTurns ?? 0; // task-327b: tool-use turns for long-loop auto-bump
     let fullResponseText = resume?.fullResponseText ?? '';
@@ -3149,6 +3158,37 @@ export class Engine {
       let requestEffortDecisionReported = false;
       let attemptedResolvedEffort = null;
       let attemptedEffortSource = null;
+      const resolveNextLowerEffort = () => {
+        const protocol = normalizeProtocolName(effortProtocol) || effortModel?.effortProtocol;
+        // Never enable thinking when the request ran with thinking
+        // disabled/omitted (e.g. YEAFT_THINKING_V1 off on Anthropic/OpenAI
+        // without an explicit user effort).
+        const thinkingWasActive = requestEffortDecisionReported
+          ? requestEffortDecision.thinkingEnabled === true
+          : (attemptedEffortSource === 'user'
+            || (protocol === 'gemini' && attemptedEffortSource === 'model-default')
+            || process.env.YEAFT_THINKING_V1 === '1');
+        const attemptedEffort = !thinkingWasActive
+          ? null
+          : requestEffortDecisionReported
+            ? requestEffortDecision.effective
+            : (retryEffortOverride || attemptedResolvedEffort);
+        const steppedDown = attemptedEffort ? stepDownRetryEffort(attemptedEffort, {
+          model: currentModel,
+          protocol,
+          effortContext: {
+            protocol,
+            supportsEffort: effortModel?.supportsEffort,
+            effortOptions: effortModel?.effortOptions,
+            thinkingProtocol: effortModel?.effortProtocol === 'gemini' ? 'gemini' : effortModel?.thinkingProtocol,
+            maxBudgetTokens: effortModel?.maxBudgetTokens,
+          },
+        }) : null;
+        if (!steppedDown || (signedAnthropicPrefix && protocol === 'anthropic')) {
+          return { attemptedEffort, steppedDown: null };
+        }
+        return { attemptedEffort, steppedDown };
+      };
       let stopReason = 'unknown';
       // The provider's own word for an abnormal stop (e.g. Gemini OTHER), kept
       // for diagnosis; `stopReason` is the normalized value the loop acts on.
@@ -4654,32 +4694,8 @@ export class Engine {
               // for this retry only; effort climbs back on the next successful
               // loop while compacted older tool results stay compacted.
               if (!signedAnthropicPrefix) tightenOlderToolResultsOnRetry = true;
-              const protocol = normalizeProtocolName(effortProtocol) || effortModel?.effortProtocol;
-              // Never enable thinking on retry when the timed-out request ran
-              // with thinking disabled/omitted (e.g. YEAFT_THINKING_V1 off on
-              // Anthropic/OpenAI without an explicit user effort).
-              const thinkingWasActive = requestEffortDecisionReported
-                ? requestEffortDecision.thinkingEnabled === true
-                : (attemptedEffortSource === 'user'
-                  || (protocol === 'gemini' && attemptedEffortSource === 'model-default')
-                  || process.env.YEAFT_THINKING_V1 === '1');
-              const attemptedEffort = !thinkingWasActive
-                ? null
-                : requestEffortDecisionReported
-                  ? requestEffortDecision.effective
-                  : (retryEffortOverride || attemptedResolvedEffort);
-              const steppedDown = attemptedEffort ? stepDownRetryEffort(attemptedEffort, {
-                model: currentModel,
-                protocol,
-                effortContext: {
-                  protocol,
-                  supportsEffort: effortModel?.supportsEffort,
-                  effortOptions: effortModel?.effortOptions,
-                  thinkingProtocol: effortModel?.effortProtocol === 'gemini' ? 'gemini' : effortModel?.thinkingProtocol,
-                  maxBudgetTokens: effortModel?.maxBudgetTokens,
-                },
-              }) : null;
-              if (steppedDown && (!signedAnthropicPrefix || protocol !== 'anthropic')) {
+              const { attemptedEffort, steppedDown } = resolveNextLowerEffort();
+              if (steppedDown) {
                 retryEffortFrom = attemptedEffort;
                 retryEffortTo = steppedDown;
                 retryEffortOverride = steppedDown;
@@ -4900,7 +4916,7 @@ export class Engine {
             rolloverUserRequests, successfulRequestsSinceRollover, compactedToolCallIds,
             learnedRequestBodyCap, mediaByteBudget, viewImageToolPaths, viewImagePartPaths,
             singleImageDimensionMode, repeatedToolResultRefs, completeReadResultIds,
-            turnNumber, continueTurns, pauseContinueTurns, toolLoopTurns, fullResponseText,
+            turnNumber, continueTurns, consecutiveEmptyMaxTokens, pauseContinueTurns, toolLoopTurns, fullResponseText,
             displayImageAnchorMessage, lastPersistedAssistantMessage, lastPersistedAssistantTextMessage,
             currentModel, primaryModelAtLastBoundary, lastSuccessfulModel, lastSuccessfulEffort,
             cumulativeInputTokens, cumulativeOutputTokens, contentPolicyRecoveryAttempts, providerContextScale,
@@ -5186,16 +5202,45 @@ export class Engine {
         }
       }
 
-      if (stopReason === 'max_tokens' && continueTurns < MAX_CONTINUE_TURNS) {
-        continueTurns++;
-        // This synthetic continuation is part of the model-visible protocol.
-        // Persist it before the next provider request so a crash does not leave
-        // the completed assistant row without its following user boundary.
-        const continueMessage = { role: 'user', content: 'Continue' };
-        this.#persistConversationMessage(continueMessage, { sessionId: runtimeSessionId });
-        conversationMessages.push(continueMessage);
-        yield { type: 'turn_end', turnNumber, stopReason: 'max_tokens_continue', threadId };
-        continue; // loop back to call adapter again
+      const isEmptyMaxTokens = stopReason === 'max_tokens' && !responseText.trim() && toolCalls.length === 0;
+      if (!isEmptyMaxTokens) consecutiveEmptyMaxTokens = 0;
+
+      if (stopReason === 'max_tokens' && toolCalls.length === 0 && continueTurns < MAX_CONTINUE_TURNS) {
+        if (isEmptyMaxTokens) {
+          const { attemptedEffort, steppedDown } = resolveNextLowerEffort();
+          // Always allow one recovery attempt with explicit concise-action
+          // guidance; only allow a second consecutive empty-output continuation
+          // when effort can actually step down further so reasoning models
+          // cannot loop endlessly at the same cap burning max_output_tokens.
+          const canRecoverEmptyMaxTokens = consecutiveEmptyMaxTokens < MAX_EMPTY_MAX_TOKENS_CONTINUES
+            && (consecutiveEmptyMaxTokens === 0 || Boolean(steppedDown));
+          if (canRecoverEmptyMaxTokens) {
+            continueTurns++;
+            consecutiveEmptyMaxTokens++;
+            if (steppedDown) retryEffortOverride = steppedDown;
+            const continueMessage = { role: 'user', content: MAX_TOKENS_EMPTY_OUTPUT_CONTINUE_PROMPT };
+            this.#persistConversationMessage(continueMessage, { sessionId: runtimeSessionId });
+            conversationMessages.push(continueMessage);
+            yield {
+              type: 'turn_end',
+              turnNumber,
+              stopReason: 'max_tokens_continue',
+              threadId,
+              ...(steppedDown ? { effortFrom: attemptedEffort, effortTo: steppedDown } : {}),
+            };
+            continue; // loop back to call adapter again
+          }
+        } else {
+          continueTurns++;
+          // This synthetic continuation is part of the model-visible protocol.
+          // Persist it before the next provider request so a crash does not leave
+          // the completed assistant row without its following user boundary.
+          const continueMessage = { role: 'user', content: 'Continue' };
+          this.#persistConversationMessage(continueMessage, { sessionId: runtimeSessionId });
+          conversationMessages.push(continueMessage);
+          yield { type: 'turn_end', turnNumber, stopReason: 'max_tokens_continue', threadId };
+          continue; // loop back to call adapter again
+        }
       }
 
       // If new user input was appended while this loop was streaming and
@@ -5373,6 +5418,17 @@ export class Engine {
             earlierToolRuns: queryProgress.toolExecutions });
           yield { type: 'error', error, code: error.code, retryable: false };
           yield { type: 'turn_end', turnNumber, stopReason: 'error', threadId, terminal: true };
+          break;
+        }
+        if (isEmptyMaxTokens && !hasFinalPublication()) {
+          yield {
+            type: 'error',
+            error: 'The model repeatedly reached the max_output_tokens limit during internal reasoning without producing a visible answer or tool call. Automatic continuation was stopped to avoid wasting tokens.',
+            code: 'max_tokens_empty_output',
+            retryable: false,
+            threadId,
+          };
+          yield { type: 'turn_end', turnNumber, stopReason, threadId, terminal: true };
           break;
         }
         if (pendingSubAgentNotifs.length > 0) {
