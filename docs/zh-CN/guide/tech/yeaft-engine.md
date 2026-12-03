@@ -132,6 +132,7 @@ Dream/H2-AMS 模块和旧数据为兼容与技术追溯保留，但当前 runtim
 
 - 在 Web Session 和 `stream-json` CLI 中，`Bash` 使用 `background=true` 会立即返回任务 ID，并保留持久日志。一次性长任务默认 `model_reentry`：结束后自动回传退出状态和有界日志尾部。模型可先做其他独立工作，也可结束当前回复等待，不需要轮询；Web Session 等待期间仍可响应用户插话。迟到的结果回到所属 Session，不伪装成用户消息。
 - 开发服务器、watcher 等常驻进程同时设置 `background=true, persistent=true`（`status_only`），退出不会唤回模型。纯文本 CLI、子 Agent、其他未接入 Session 结果投递的宿主，以及旧的 Shell 任务记录仍保持手动收集。短命令继续走前台。
+- 在 Web 中停止一轮会关闭该轮正在运行的 Shell 任务的自动跟进，不会杀掉命令本身；用 `CancelTask` 才会停止命令。迟到的结果只有在原 Session、接收角色和工作目录仍有效时才会唤回模型。
 - `ListTasks`、`ReadTaskLog` 和 `CancelTask` 操作这条 record。
 - Agent restart 后，未解决的 process handle 会标为 orphaned，不会假装仍可控制。
 - Sub-agent 有自己的 output log、liveness counter、可选 budget 和 terminal/idle notification。

@@ -258,6 +258,21 @@ export class TaskManager {
     return publicSnapshot(task);
   }
 
+  /** Stop automatic follow-up for matching owned shell jobs without stopping them. */
+  detachShellTaskResults(sessionId, matches) {
+    for (const task of this.active.values()) {
+      if ((sessionId && task.sessionId !== sessionId) || task.kind !== 'shell'
+          || task.resultDelivery !== TASK_RESULT_DELIVERY.MODEL_REENTRY || !matches(task)) continue;
+      task.resultDelivery = TASK_RESULT_DELIVERY.STATUS_ONLY;
+      task.updatedAt = nowIso();
+      try { this.store.writeTask(task); } catch (err) {
+        // Stop must still abort the turn and suppress callbacks in this process.
+        console.warn(`[Yeaft] Could not persist detached delivery for ${task.id}:`, err?.code || err?.name);
+      }
+      this.#emit('updated', task);
+    }
+  }
+
   #completeTask(sessionId, taskId, { status, exitCode = null, signal = null, error = null, summary = null } = {}) {
     const key = this.#key(sessionId, taskId);
     const task = this.active.get(key) || this.store.readTask(sessionId, taskId);

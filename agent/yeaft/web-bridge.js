@@ -155,7 +155,7 @@ import { resolveDecisionModel } from './decision/index.js';
 import { scheduleSingleSessionIndexRefresh } from './session-discovery/indexer.js';
 import { decideSessionAutoRoute, withAutoRouteLock } from './session-discovery/auto-route.js';
 import { ensureDefaultSharedWorkspace } from './workspace-folders.js';
-import { SESSION_SCENE_IDS } from './sessions/scene-ids.js';
+import { SESSION_ASSISTANT_ID, SESSION_SCENE_IDS } from './sessions/scene-ids.js';
 import { listMcpServers, upsertMcpServer, removeMcpServer } from './config-api.js';
 import { buildMcpFlattenedTools } from './tools/mcp-tools.js';
 import { getAgentRegistry, agentBelongsToScope } from './tools/agent.js';
@@ -814,9 +814,14 @@ function sessionHasActiveWork(sessionId) {
 
 function trackModelReentryActivity(event) {
   const task = event?.task;
-  if (!task?.sessionId || !task?.ownerVpId || taskResultDeliveryFor(task) !== TASK_RESULT_DELIVERY.MODEL_REENTRY) return null;
+  if (!task?.sessionId || !task?.ownerVpId) return null;
   const key = `${task.sessionId}::${task.id}`;
   let release = modelReentryActivity.get(key);
+  if (taskResultDeliveryFor(task) !== TASK_RESULT_DELIVERY.MODEL_REENTRY) {
+    // Explicit Stop detaches follow-up but leaves the process and its log live.
+    modelReentryActivity.delete(key);
+    return release || null;
+  }
   // Sub-agent final logging refreshes terminal tasks after completion. Such
   // updates must never reacquire a lease: there is no later completion to free
   // it. Still release an existing lease for any terminal-state notification.
@@ -951,6 +956,7 @@ function buildAsyncTaskCoordinator() {
           causalRootId: delivery?.causalRootId || source?.causalRootId || null,
           userTurnId: delivery?.userTurnId || source?.userTurnId || null,
           sceneId: source?.sceneId,
+          source,
         });
       } finally {
         releaseActivity();
@@ -963,7 +969,7 @@ function buildAsyncTaskCoordinator() {
       try {
         if (!deleteOwnerIfMatch(taskId, engine)) return;
         const task = sessionId && session?.taskManager?.getTask?.(sessionId, taskId);
-        if (!task || !isTerminalTaskStatus(task.status)) return;
+        if (!task || !isTerminalTaskStatus(task.status) || taskResultDeliveryFor(task) !== TASK_RESULT_DELIVERY.MODEL_REENTRY) return;
         scheduleTaskResultRescue({
           taskId,
           sessionId: task.sessionId || sessionId,
@@ -975,6 +981,7 @@ function buildAsyncTaskCoordinator() {
           causalRootId: task.source?.causalRootId || null,
           userTurnId: task.source?.userTurnId || null,
           sceneId: task.source?.sceneId,
+          source: task.source,
         });
       } finally {
         releaseActivity();
@@ -2773,13 +2780,39 @@ function enqueueForVp(sessionId, vpId, envelope) {
   _routeOutcomes?.push(outcome);
 }
 
-function scheduleTaskResultRescue({ taskId, sessionId, vpId, threadId = 'main', content, taskKind, taskStatus, causalRootId = null, userTurnId = null, sceneId = null }) {
-  if (!sessionId || !vpId || !taskId) return false;
-  if ((causalRootId || userTurnId) && ctx.CONFIG?.yeaftDir) {
-    const root = findExistingSessionYeaftDir(ctx.CONFIG.yeaftDir, sessionId);
-    const { operations } = readSessionTurnDeletions(root, sessionId);
-    if (operations.some(op => op.referenceIds.includes(causalRootId) || op.referenceIds.includes(userTurnId))) return false;
+/** Admit a delayed result only into a live destination, including at inbox dequeue. */
+function prepareTaskResultDestination(sessionId, vpId, envelope) {
+  const root = ctx.CONFIG?.yeaftDir;
+  if (!root || turnDeletionsInProgress.has(sessionId)) return false;
+  const userTurn = sessionUserTurns.get(sessionId)?.get(envelope._userTurnId);
+  const source = envelope._taskResultSource;
+  const originState = userTurn?.executions.get(source?.turnId)?.state;
+  if (userTurn?.cancelled || originState === 'cancelling' || originState === 'aborted') return false;
+  try {
+    const ownerRoot = findExistingSessionYeaftDir(root, sessionId);
+    const sessionRoot = sessionsRoot(ownerRoot);
+    const meta = loadSessionMeta(join(sessionRoot, sessionId));
+    if (!meta || meta.id !== sessionId || (envelope._sceneId
+      ? vpId !== SESSION_ASSISTANT_ID : !meta.roster?.includes(vpId) || !readConfiguredVp(vpId))) return false;
+    const workDir = normalizeSessionWorkDir(meta.workDir);
+    if (source?.workDir && source.workDir !== resolve(workDir || process.cwd())) return false;
+    const references = [envelope._causalRootId, envelope._userTurnId, source?.turnId].filter(Boolean);
+    if (references.length && readSessionTurnDeletions(ownerRoot, sessionId).operations
+      .some(op => references.some(id => op.referenceIds.includes(id)))) return false;
+    const cached = sessionContexts.get(sessionId);
+    if (!cached?.coord || normalizeSessionWorkDir(cached.sessionHandle?.getMeta()?.workDir) !== workDir) {
+      invalidateGroupContext(sessionId);
+      getOrCreateSessionContext(sessionId, openSession(sessionRoot, sessionId));
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Yeaft] Background task result admission failed:', err?.code || err?.name);
+    return false;
   }
+}
+
+function scheduleTaskResultRescue({ taskId, sessionId, vpId, threadId = 'main', content, taskKind, taskStatus, causalRootId = null, userTurnId = null, sceneId = null, source = null }) {
+  if (!sessionId || !vpId || !taskId) return false;
   const text = typeof content === 'string'
     ? content
     : (() => { try { return JSON.stringify(content); } catch { return String(content); } })();
@@ -2795,6 +2828,7 @@ function scheduleTaskResultRescue({ taskId, sessionId, vpId, threadId = 'main', 
         _sceneId: isSessionSceneId(sceneId) ? sceneId : null,
         _userTurnId: userTurnId,
         _causalRootId: causalRootId,
+        _taskResultSource: source,
         _promptSuffix: '',
         msg: {
           id: msgId,
@@ -2869,6 +2903,7 @@ function scheduleTaskResultReentry(event) {
     causalRootId: task.source?.causalRootId || null,
     userTurnId: task.source?.userTurnId || task.runtime?.userTurnId || null,
     sceneId: task.source?.sceneId,
+    source: task.source,
   });
 }
 
@@ -2908,6 +2943,7 @@ async function routeActiveEnvelopeToVpThread(sessionId, vpId, envelope, ingress)
     }
     if (!thread) thread = getOrCreateVpThread({ sessionId, vpId, title: fallbackTitle(text) });
   } else if (isTaskResult && sourceThreadId) {
+    if (!prepareTaskResultDestination(sessionId, vpId, envelope)) return null;
     const source = getVpThreadMap(sessionId, vpId).get(sourceThreadId);
     const canReuse = !source || !RUNNING_THREAD_STATES.has(source.status)
       || ((source.sceneId || null) === sceneId && (!envelope?._userTurnId || envelope._userTurnId === source.userTurnId));
@@ -3109,6 +3145,12 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
       if (!inbox || inbox.length === 0) break;
       const { envelope, turnId, thread: queuedThread, retry } = inbox.shift();
       const thread = queuedThread || getOrCreateVpThread({ sessionId, vpId, threadId });
+      if (envelope?.trigger === 'task_result' && !prepareTaskResultDestination(sessionId, vpId, envelope)) {
+        turnAbortMeta.delete(turnId);
+        thread.status = 'idle';
+        emitQueuedTurnAbort({ sessionId, vpId, threadId }, turnId);
+        continue;
+      }
       if (!retry && [...failedTurnRetries.values()].some(entry => entry.thread === thread)) {
         clearFailedTurnRetries(sessionId, thread);
         publishSessionTurns(sessionId);
@@ -5036,6 +5078,7 @@ export function handleYeaftSessionRemoveMember(msg) {
   try {
     const yeaftDir = ctx.CONFIG?.yeaftDir;
     const group = removeMember(yeaftDir, sessionId, vpId);
+    session?.taskManager?.detachShellTaskResults?.(sessionId, task => task.ownerVpId === vpId);
     invalidateGroupContext(sessionId);
     // Also drop the kicked VP's thread engines — the next time they're
     // added back they should start with fresh per-thread state.
@@ -7720,6 +7763,8 @@ function abortAllVpRuntime(aborted, sessionId = null) {
 export function handleYeaftAbortThread(_msg = {}) {
   const aborted = [];
   const targetThreadId = _msg && typeof _msg.threadId === 'string' ? _msg.threadId : '';
+  session?.taskManager?.detachShellTaskResults?.(_msg.sessionId || null,
+    task => !targetThreadId || task.source?.threadId === targetThreadId);
   revokeFailedTurnRetries(entry => (!targetThreadId || entry.threadId === targetThreadId)
     && (!_msg.sessionId || entry.sessionId === _msg.sessionId));
 
@@ -7774,6 +7819,7 @@ export function handleYeaftAbortThread(_msg = {}) {
 export function handleYeaftAbortAll(msg = {}) {
   const sessionId = typeof msg.sessionId === 'string' && msg.sessionId ? msg.sessionId : null;
   const aborted = [];
+  session?.taskManager?.detachShellTaskResults?.(sessionId, () => true);
   cancelSessionIngress(sessionId);
   revokeFailedTurnRetries(entry => !sessionId || entry.sessionId === sessionId);
   if (!sessionId && currentAbortCtrl && !currentAbortCtrl.signal.aborted) {
@@ -7863,6 +7909,11 @@ export async function handleYeaftSessionRetry(msg = {}) {
 export function handleYeaftAbortTurn(msg = {}) {
   const sessionId = msg.sessionId || null;
   const vpId = msg.vpId || null;
+  session?.taskManager?.detachShellTaskResults?.(sessionId, task => (
+    msg.turnId ? task.source?.turnId === msg.turnId
+      : msg.userTurnId ? Boolean(sessionId) && task.source?.userTurnId === msg.userTurnId
+        : Boolean(vpId) && task.ownerVpId === vpId
+  ));
   revokeFailedTurnRetries(entry => (!sessionId || entry.sessionId === sessionId)
     && (msg.turnId ? entry.turnId === msg.turnId : msg.userTurnId ? entry.userTurnId === msg.userTurnId : !!vpId && entry.vpId === vpId));
   if (sessionId && msg.userTurnId) {

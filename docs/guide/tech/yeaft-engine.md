@@ -119,6 +119,7 @@ See [Retired H2-AMS implementation](./yeaft-memory.md).
 
 - In a Web Session or the `stream-json` CLI, `Bash` with `background=true` returns a task ID and keeps a durable log. A finite job defaults to `model_reentry`: its exit status and a bounded log tail are delivered automatically. The model can do independent work or yield without polling; Web Session messages can wake a parked turn before the job exits. A late result goes back to the owning Session, not to a new user message.
 - Set `background=true, persistent=true` for a dev server or watcher (`status_only`). `ListTasks`, `ReadTaskLog`, `WaitTask`, and `CancelTask` remain available. Plain-text CLI, sub-agents, and other tool hosts without Session result delivery keep manual collection, as do existing shell task records. Short commands should stay in the foreground.
+- Stopping a Web turn disables automatic follow-up for its running shell jobs; it does not kill them. Use `CancelTask` to stop the command itself. Late follow-up also requires the original Session, permitted destination, and workspace to remain valid.
 - An Agent restart marks unresolved process handles orphaned instead of pretending they are still controllable.
 - Sub-agents have their own output log, liveness counters, optional budgets, and terminal/idle notifications.
 - Terminal notifications are parent re-entry control context, not new user-authored semantic memory.

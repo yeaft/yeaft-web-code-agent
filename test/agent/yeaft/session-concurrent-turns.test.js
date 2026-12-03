@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { setTimeout as realTimeout } from 'node:timers';
-import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ctx from '../../../agent/context.js';
@@ -37,10 +37,12 @@ afterEach(async () => {
 });
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); const gate = { promise, resolve }; gates.push(gate); return gate; }
 async function until(fn) { for (let i = 0; i < 400; i++) { if (fn()) return; await new Promise(r => realTimeout(r, 5)); } throw Error('condition timed out'); }
-function setup(adapter, roster = ['omni'], config = {}, sceneId, { enableTasks = false } = {}) {
+function setup(adapter, roster = ['omni'], config = {}, sceneId, { enableTasks = false, isolatedWorkspace = false } = {}) {
   root = mkdtempSync(join(tmpdir(), 'session-parallel-'));
   seedDefaultVps(join(root, 'virtual-persons'));
-  const meta = createSessionFromSpec(root, { name: 'Parallel', roster, defaultVpId: 'omni', sceneId });
+  const workDir = isolatedWorkspace ? join(root, 'workspace') : undefined;
+  if (workDir) mkdirSync(workDir);
+  const meta = createSessionFromSpec(root, { name: 'Parallel', roster, defaultVpId: 'omni', sceneId, workDir });
   const store = new ConversationStore(root);
   ctx.CONFIG = { yeaftDir: root };
   ctx.serverCapabilities = new Set(['session_history_chunk_errors']);
@@ -54,24 +56,32 @@ function setup(adapter, roster = ['omni'], config = {}, sceneId, { enableTasks =
     config: { model: 'test-model', maxOutputTokens: 1024, ...config }, toolRegistry, yeaftDir: root, taskManager };
   bridge.__testSetSession(runtime);
   if (taskManager) bridge.installYeaftRuntimeBridge(runtime);
-  return { store, toolRegistry, taskManager, sessionId: meta.id, send: (id, text) => bridge.handleYeaftSessionSend({ sessionId: meta.id, id, text }) };
+  return { store, toolRegistry, taskManager, workDir, sessionId: meta.id, send: (id, text) => bridge.handleYeaftSessionSend({ sessionId: meta.id, id, text }) };
 }
 const frames = () => [...(ctx.ws?.sent || []), ...ctx.outboundSendQueue.map(item => item.msg)];
 const events = type => frames().filter(frame => frame.event?.type === type);
 
-it('routes a Bash result to the owning Web Session after its waiting turn has ended', async () => {
+it.each(['rename', 'rename-scene', 'stop-root', 'stop-execution', 'stop-after-defer', 'delete', 'remove', 'move'])
+('checks Web TaskManager admission after %s before the Bash process exits', async (action) => {
   const requests = [];
+  let rescueCwd;
+  const shouldResume = action.startsWith('rename');
+  const stopWhileParked = ['stop-root', 'stop-execution'].includes(action);
   const command = `${process.platform === 'win32' ? '& ' : ''}"${process.execPath}" late-bash.cjs`;
-  const { send, store, taskManager, sessionId, toolRegistry } = setup({ async *stream(params) {
+  const { send, store, taskManager, workDir, sessionId, toolRegistry } = setup({ async *stream(params) {
     requests.push(JSON.stringify(params.messages));
     if (requests.length === 1) {
       yield { type: 'tool_call', id: 'bash-late-1', name: 'Bash', input: { command, cwd: root, background: true } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+    } else if (requests.length === 3 && shouldResume) {
+      yield { type: 'tool_call', id: 'inspect-workspace', name: 'CaptureWorkspace', input: {} };
       yield { type: 'stop', stopReason: 'tool_use' };
     } else {
       yield { type: 'text_delta', text: requests.length === 2 ? 'Waiting for the command.' : 'The background command completed.' };
       yield { type: 'stop', stopReason: 'end_turn' };
     }
-  } }, ['omni'], { asyncTaskWaitTimeoutMs: 25, projectDocMaxBytes: 0 }, undefined, { enableTasks: true });
+  } }, ['omni'], { asyncTaskWaitTimeoutMs: stopWhileParked ? 3000 : 25, projectDocMaxBytes: 0 }, action === 'rename-scene' ? 'software' : undefined,
+  { enableTasks: true, isolatedWorkspace: true });
   const release = join(root, 'release');
   writeFileSync(join(root, 'late-bash.cjs'), `const fs = require('node:fs');
 const timer = setInterval(() => {
@@ -81,21 +91,44 @@ const timer = setInterval(() => {
 }, 20);
 setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
   toolRegistry.register(bash);
+  toolRegistry.register({ name: 'CaptureWorkspace', description: 'Observe the actual tool cwd', parameters: { type: 'object' },
+    async execute(_input, ctx) { rescueCwd = ctx.cwd; return 'workspace inspected'; } });
   try {
     await send('user-bash-late', 'Run a long command and report the result.');
-    await until(() => events('vp_turn_end').length === 1);
+    await until(() => events(stopWhileParked ? 'vp_async_task_wait_start' : 'vp_turn_end').length === 1);
     expect(requests).toHaveLength(2);
     const [task] = taskManager.listActiveTasks(sessionId);
-    expect(task).toMatchObject({ ownerVpId: 'omni', resultDelivery: 'model_reentry' });
-    expect(events('vp_async_task_wait_end').at(-1)?.event).toMatchObject({ timedOut: true, deferredTaskIds: [task.id] });
+    expect(task).toMatchObject({ resultDelivery: 'model_reentry' });
+    if (!stopWhileParked) {
+      expect(events('vp_async_task_wait_end').at(-1)?.event).toMatchObject({ timedOut: true, deferredTaskIds: [task.id] });
+    }
+    if (shouldResume) bridge.handleYeaftRenameSession({ sessionId, name: 'Renamed' });
+    else if (action === 'delete') bridge.handleYeaftDeleteSession({ sessionId });
+    else if (action === 'remove') bridge.handleYeaftSessionRemoveMember({ sessionId, vpId: 'omni' });
+    else if (action === 'move') bridge.handleYeaftUpdateSession({ sessionId, patch: { workDir: root } });
+    else if (action === 'stop-execution') bridge.handleYeaftAbortTurn({ sessionId, turnId: task.source.turnId });
+    else bridge.handleYeaftAbortTurn({ sessionId, userTurnId: task.source.userTurnId });
+    if (stopWhileParked) await until(() => events('vp_turn_end').at(-1)?.event.reason === 'aborted');
+    expect(taskManager.getTask(sessionId, task.id).status).toBe('running');
     writeFileSync(release, 'yes');
-    await until(() => events('vp_turn_end').length === 2);
-    expect(requests).toHaveLength(3);
-    expect(requests[2]).toContain('exitCode: 0');
-    expect(requests[2]).toContain('LATE SHELL RESULT');
-    expect(events('vp_turn_end').map(frame => frame.event.vpId)).toEqual(['omni', 'omni']);
-    expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user').map(row => row.content))
-      .toEqual(['Run a long command and report the result.']);
+    await expect(taskManager.waitForTask(sessionId, task.id, { timeoutMs: 5000 })).resolves.toMatchObject({
+      ok: true, task: { status: 'succeeded', result: { exitCode: 0 }, log: { preview: expect.stringContaining('LATE SHELL RESULT') } },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    await bridge.__testDrainVpDrivers();
+    expect(requests).toHaveLength(shouldResume ? 4 : 2);
+    if (action.startsWith('stop') || action === 'remove') {
+      expect(taskManager.getTask(sessionId, task.id).resultDelivery).toBe('status_only');
+    }
+    if (shouldResume) {
+      expect(requests[2]).toContain('exitCode: 0');
+      expect(requests[2]).toContain('LATE SHELL RESULT');
+      expect(rescueCwd).toBe(workDir);
+      expect(events('vp_turn_end').map(frame => frame.event.vpId)).toEqual([task.ownerVpId, task.ownerVpId]);
+      expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user').map(row => row.content))
+        .toEqual(['Run a long command and report the result.']);
+    }
+    if (action === 'delete') expect(existsSync(join(root, 'sessions', sessionId))).toBe(false);
   } finally {
     writeFileSync(release, 'yes');
     await Promise.all(taskManager.listActiveTasks(sessionId).map(task => taskManager.waitForTask(sessionId, task.id, { timeoutMs: 9000 })));

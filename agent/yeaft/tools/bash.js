@@ -345,6 +345,7 @@ Keep short commands (tens of seconds) and start/check/test/cleanup flows in one 
       if (!ctx?.taskManager) {
         throw new Error('background tasks are unavailable in this runtime');
       }
+      ctx.signal?.throwIfAborted();
       try {
         // If the runtime cannot deliver completion, keep manual collection;
         // parking the turn in such a host would make the result unreachable.
@@ -364,6 +365,9 @@ Keep short commands (tens of seconds) and start/check/test/cleanup flows in one 
             ...(ctx.userTurnId ? { userTurnId: ctx.userTurnId } : {}),
             ...(ctx.queryTurnId ? { turnId: ctx.queryTurnId } : {}),
             ...(ctx.sceneId ? { sceneId: ctx.sceneId } : {}),
+            // Bind late continuation to the Session workspace, not a tool's
+            // optional per-command working directory override.
+            ...(reenter ? { workDir: resolve(ctx.cwd || process.cwd()) } : {}),
           },
         });
         if (reenter) ctx.registerAsyncTask(task.id);
