@@ -23,7 +23,7 @@ function patchError(message, lineNumber) {
 }
 
 function normalizeRelativePatchPath(rawPath, prefix, lineNumber, { allowDevNull = false } = {}) {
-  let filePath = rawPath.trim();
+  let filePath = rawPath;
   if (!filePath) throw patchError('Patch target path is empty', lineNumber);
   if (/[\u0000-\u001f\u007f]/.test(filePath)) {
     throw patchError('Patch target path contains control characters', lineNumber);
@@ -38,14 +38,20 @@ function normalizeRelativePatchPath(rawPath, prefix, lineNumber, { allowDevNull 
 
   if (prefix && filePath.startsWith(`${prefix}/`)) filePath = filePath.slice(prefix.length + 1);
   if (!filePath || filePath === '.' || filePath.includes('\\')
-    || posix.isAbsolute(filePath) || filePath.split('/').some(part => win32.parse(part).root)) {
+    || posix.isAbsolute(filePath) || win32.isAbsolute(filePath)) {
     throw patchError(`Patch target must be a relative path: ${filePath}`, lineNumber);
   }
 
+  const parts = filePath.split('/');
   const normalized = posix.normalize(filePath);
   if (normalized === '..' || normalized.startsWith('../')
-    || filePath.split('/').includes('..')) {
+    || parts.includes('..')) {
     throw patchError(`Patch target escapes the working directory: ${filePath}`, lineNumber);
+  }
+  // Win32 resolves drive/stream syntax and trims some path segments. Reject
+  // those spellings instead of writing to a different file than the header.
+  if (process.platform === 'win32' && parts.some(part => part !== '.' && /:|[ .]$/.test(part))) {
+    throw patchError(`Unsupported Windows patch path: ${filePath}`, lineNumber);
   }
   return normalized;
 }
@@ -54,7 +60,7 @@ function parsePatchTarget(line, prefix, lineNumber) {
   const raw = line.slice(4).replace(/\r$/, '');
   const tabIndex = raw.indexOf('\t');
   const target = tabIndex === -1 ? raw : raw.slice(0, tabIndex);
-  return normalizeRelativePatchPath(target, prefix, lineNumber, { allowDevNull: true });
+  return normalizeRelativePatchPath(target.trim(), prefix, lineNumber, { allowDevNull: true });
 }
 
 function parseHunkHeader(line, lineNumber) {
@@ -142,6 +148,8 @@ function parseContextPatch(lines) {
     if (!match) throw patchError(`Unsupported or unexpected patch header: ${header}`, i);
     const [, operation, rawPath] = match;
     if (operation === 'Delete') throw patchError('File deletion patches are not supported', i);
+    if (rawPath !== rawPath.trim()) throw patchError('Unexpected whitespace at the edge of a patch target path', i);
+    if (rawPath.endsWith('/')) throw patchError('Patch target path must name a file', i);
     const file = normalizeRelativePatchPath(rawPath, null, i);
     if (seenFiles.has(file)) throw patchError(`Patch contains duplicate file target: ${file}`, i);
     seenFiles.add(file);
@@ -539,7 +547,22 @@ function applyContextHunks(content, { file, hunks }) {
   return output.join('');
 }
 
+function validateTargetConflicts(fileDiffs) {
+  const targets = new Map();
+  for (const { file } of fileDiffs) {
+    const key = (process.platform === 'win32' ? file.toLowerCase() : file).replace(/\/+$/, '');
+    if (targets.has(key)) throw new Error(`Conflicting patch targets: ${targets.get(key)} and ${file}`);
+    targets.set(key, file);
+  }
+  for (const [key, file] of targets) {
+    for (let parent = posix.dirname(key); parent !== '.'; parent = posix.dirname(parent)) {
+      if (targets.has(parent)) throw new Error(`Conflicting patch targets: ${targets.get(parent)} and ${file}`);
+    }
+  }
+}
+
 async function preparePatch(cwd, fileDiffs) {
+  validateTargetConflicts(fileDiffs);
   const plans = [];
   for (const fileDiff of fileDiffs) {
     const absPath = resolve(cwd, fileDiff.file);
@@ -587,7 +610,7 @@ Supported formats:
 2. Standard unified diff (--- a/file, +++ b/file, @@ -old +new @@ hunks; /dev/null for new files)
 
 Guidelines:
-- Include exact, unambiguous current context; stale, ambiguous, or malformed patches make no changes
+- Include exact, unambiguous current context. In context patches, do not pad target paths with whitespace. Invalid patches make no changes
 - Use ordered hunks under one header per file. An optional @@ anchor is an exact line before the hunk; *** End of File requires the hunk to reach EOF. No file deletion or rename
 - Symlink targets/ancestors are rejected and checked again before writing; this is not a sandbox against hostile concurrent filesystem mutation
 - Validation is all-or-nothing, but filesystem writes are not transactional: a runtime I/O failure can leave earlier files changed and the failed file partially written`,
@@ -609,7 +632,7 @@ Guidelines:
 2. 标准 unified diff（--- a/file、+++ b/file、@@ -old +new @@ 块；新文件用 /dev/null）
 
 使用指南：
-- 上下文必须精确且无歧义；过时、歧义或畸形补丁不会产生修改
+- 上下文必须精确且无歧义。上下文补丁中的目标路径两端不能有空白；无效补丁不会产生修改
 - 同一文件使用一个文件头和多个有序块。@@ 后可写变更块之前的精确锚点行；*** End of File 要求变更块到达文件末尾。不支持删除或重命名文件
 - 拒绝符号链接目标和祖先，写入前再次检查；这不等同于防御恶意并发文件系统修改的 sandbox
 - 验证是全有或全无的，但文件系统写入不是事务：运行时 I/O 失败可能保留之前已写入的文件，失败文件也可能只写入一部分`

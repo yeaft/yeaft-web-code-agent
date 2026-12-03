@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  existsSync,
   mkdtempSync,
   symlinkSync,
   readFileSync,
@@ -78,6 +79,17 @@ describe('ApplyPatch', () => {
         expect(readFileSync(join(outside, 'victim'), 'utf8')).toBe('old\n');
       }
     } finally { rmSync(outside, { recursive: true, force: true }); }
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps POSIX filenames containing colons valid in unified diffs', async () => {
+    await fsp.mkdir(join(cwd, 'src'));
+    const path = join(cwd, 'src', 'a:b.txt');
+    writeFileSync(path, 'old\n');
+    const result = parseResult(await applyPatch.execute({
+      patch: '--- a/src/a:b.txt\n+++ b/src/a:b.txt\n@@ -1 +1 @@\n-old\n+new\n',
+    }, { cwd }));
+    expect(result.success).toBe(true);
+    expect(readFileSync(path, 'utf8')).toBe('new\n');
   });
 
   describe('Codex context-anchored patch format', () => {
@@ -217,6 +229,33 @@ describe('ApplyPatch', () => {
       expect(result.errorEffect).toBe('none');
       expect(result.error).toMatch(/Ambiguous patch hunk/);
       expect(readFileSync(file, 'utf8')).toBe('return 1;\nfoo();\nreturn 1;\n');
+    });
+
+    it.each([['nested', './nested/child.txt'], ['./nested/child.txt', 'nested']])(
+      'rejects planned file/ancestor conflicts before any write (%s, %s)', async (first, second) => {
+        const marker = join(cwd, 'marker.txt');
+        writeFileSync(marker, 'old\n');
+        const patch = [
+          '*** Begin Patch', '*** Update File: marker.txt', '-old', '+new',
+          `*** Add File: ${first}`, '+first',
+          `*** Add File: ${second}`, '+second', '*** End Patch',
+        ].join('\n');
+        const result = parseResult(await applyPatch.execute({ patch }, { cwd }));
+        expect(result.errorEffect).toBe('none');
+        expect(result.error).toMatch(/conflicting patch targets/i);
+        expect(readFileSync(marker, 'utf8')).toBe('old\n');
+        expect(existsSync(join(cwd, 'nested'))).toBe(false);
+      },
+    );
+
+    it('rejects whitespace at the edge of a context header path instead of writing to a different file', async () => {
+      const marker = join(cwd, 'marker.txt');
+      writeFileSync(marker, 'old\n');
+      const patch = ['*** Begin Patch', '*** Update File: marker.txt ', '-old', '+new', '*** End Patch'].join('\n');
+      const result = parseResult(await applyPatch.execute({ patch }, { cwd }));
+      expect(result.errorEffect).toBe('none');
+      expect(result.error).toMatch(/whitespace/i);
+      expect(readFileSync(marker, 'utf8')).toBe('old\n');
     });
 
     it('prevalidates all Codex files before writing and rejects unsupported delete/rename/escape/truncated patches', async () => {
