@@ -3399,13 +3399,23 @@ function isProjectSkill(skill) {
   return PROJECT_SKILL_TIERS.has(String(skill?.tier || '').trim());
 }
 
+const SLASH_COMMAND_DESCRIPTION_MAX_CHARS = 160;
+
+function formatSlashCommandDescription(raw) {
+  const normalized = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return 'Load Yeaft skill';
+  const chars = Array.from(normalized);
+  if (chars.length <= SLASH_COMMAND_DESCRIPTION_MAX_CHARS) return normalized;
+  return `${chars.slice(0, SLASH_COMMAND_DESCRIPTION_MAX_CHARS - 1).join('').trimEnd()}…`;
+}
+
 export function buildSkillSlashCommands(skillManager) {
   if (!skillManager || typeof skillManager.list !== 'function') return { commands: [], descriptions: {} };
   const commands = [];
   const descriptions = {};
   for (const skill of skillManager.list()) {
     if (!skill?.name || typeof skill.name !== 'string') continue;
-    const description = skill.description || skill.trigger || 'Load Yeaft skill';
+    const description = formatSlashCommandDescription(skill.description || skill.trigger);
     const commandName = isProjectSkill(skill)
       ? skill.name
       : `${YEAFT_SKILL_COMMAND_PREFIX}${skill.name}`;

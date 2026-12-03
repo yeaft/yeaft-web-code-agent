@@ -1,8 +1,12 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { Engine } from '../../../agent/yeaft/engine.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import { ALWAYS_VISIBLE_TOOL_NAMES, resolveActiveToolNames } from '../../../agent/yeaft/tools/activation.js';
+import { parseSkill, SkillManager } from '../../../agent/yeaft/skills.js';
 
 async function collect(gen) {
   const events = [];
@@ -174,5 +178,134 @@ describe('Engine turn tool-list cache stability', () => {
     for (const toolNames of requests) {
       expect(toolNames).toEqual(['Bash', 'FileRead', 'GitRead']);
     }
+  });
+});
+
+describe('Skill frontmatter YAML block scalars and relevant-skill matching', () => {
+  const tmpDirs = [];
+  afterEach(() => {
+    while (tmpDirs.length) rmSync(tmpDirs.pop(), { recursive: true, force: true });
+  });
+
+  it('parses YAML literal (|) and folded (>) block scalars without returning bare indicator symbols', () => {
+    const literalSkill = parseSkill([
+      '---',
+      'name: ceo-review',
+      'description: |',
+      '  Founder-mode plan review.',
+      '  Rethink the problem from first principles.',
+      'metadata:',
+      '  name: nested-must-not-override',
+      'category: planning',
+      '---',
+      'Body instructions',
+    ].join('\n'));
+    expect(literalSkill.name).toBe('ceo-review');
+    expect(literalSkill.description).toBe('Founder-mode plan review.\nRethink the problem from first principles.');
+    expect(literalSkill.category).toBe('planning');
+
+    const foldedSkill = parseSkill([
+      '---',
+      'name: folded-skill',
+      'description: >-',
+      '  Optimize graph matching',
+      '  using pruned candidate sets.',
+      '',
+      '  Second paragraph.',
+      '---',
+      'Body',
+    ].join('\r\n'));
+    expect(foldedSkill.description).toBe('Optimize graph matching using pruned candidate sets.\nSecond paragraph.');
+
+    const emptyBlockSkill = parseSkill([
+      '---',
+      'name: empty-block',
+      'description: |',
+      'category: misc',
+      '---',
+      'Body',
+    ].join('\n'));
+    expect(emptyBlockSkill.description).toBe('');
+    expect(emptyBlockSkill.category).toBe('misc');
+  });
+
+  it('does not mass-match unrelated skills when a prompt contains pipe or punctuation characters', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yeaft-skills-match-'));
+    tmpDirs.push(dir);
+
+    mkdirSync(join(dir, 'ceo-review'));
+    writeFileSync(join(dir, 'ceo-review', 'SKILL.md'), [
+      '---',
+      'name: ceo-review',
+      'description: |',
+      '  Founder-mode plan review for product strategy.',
+      '---',
+      '# CEO Review',
+    ].join('\n'));
+
+    writeFileSync(join(dir, 'punct-desc.md'), [
+      '---',
+      'name: punct-desc',
+      'description: |',
+      '---',
+      '# Punct',
+    ].join('\n'));
+
+    writeFileSync(join(dir, 'symbol-desc.md'), [
+      '---',
+      'name: symbol-desc',
+      'description: |!?',
+      '---',
+      '# Symbol',
+    ].join('\n'));
+
+    const mgr = new SkillManager(dir);
+    mgr.load();
+
+    // Prompt containing markdown table / shell pipe / symbols must NOT match unrelated skills.
+    const matched = mgr.findRelevant('Run `pytest | tee out.log` and inspect |A| <= |B| bounds |!?');
+    expect(matched).toEqual([]);
+  });
+
+  it('preserves name, block-scalar description, and platform restrictions for indented root frontmatter mappings', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'yeaft-skills-indented-'));
+    tmpDirs.push(dir);
+
+    const otherPlatform = process.platform === 'win32' ? 'linux' : 'windows';
+    writeFileSync(join(dir, 'fallback-filename.md'), [
+      '---',
+      '  name: deploy-win',
+      '  description: |',
+      '    Deploy service on target host.',
+      '    Handles rollback.',
+      '  metadata:',
+      '    name: nested-must-not-override',
+      `  platforms: [${otherPlatform}]`,
+      '---',
+      '# Deploy',
+    ].join('\n'));
+
+    const parsed = parseSkill([
+      '---',
+      '  name: deploy-win',
+      '  description: |',
+      '    Deploy service on target host.',
+      '    Handles rollback.',
+      '  metadata:',
+      '    name: nested-must-not-override',
+      `  platforms: [${otherPlatform}]`,
+      '---',
+      '# Deploy',
+    ].join('\n'), 'fallback-filename.md');
+
+    expect(parsed.name).toBe('deploy-win');
+    expect(parsed.description).toBe('Deploy service on target host.\nHandles rollback.');
+    expect(parsed.platforms).toEqual([otherPlatform]);
+
+    const mgr = new SkillManager(dir);
+    mgr.load();
+    // Skill restricted to another platform must be filtered out on current host.
+    expect(mgr.get('deploy-win')).toBeNull();
+    expect(mgr.get('fallback-filename')).toBeNull();
   });
 });

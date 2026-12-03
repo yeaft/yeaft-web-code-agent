@@ -336,10 +336,117 @@ describe('custom openai-responses gateway nativeReasoningState', () => {
     expect(retryBody.include).toBeUndefined();
     expect(retryBody.parallel_tool_calls).toBeUndefined();
     expect(retryBody.prompt_cache_key).toBeUndefined();
+    expect(firstBody.instructions).toBeUndefined();
+    expect(firstBody.input[0]).toEqual({
+      type: 'message',
+      role: 'developer',
+      content: [{ type: 'input_text', text: 'sys' }],
+    });
+    expect(retryBody.instructions).toBeUndefined();
+    expect(retryBody.input[0]).toEqual({
+      type: 'message',
+      role: 'developer',
+      content: [{ type: 'input_text', text: 'sys' }],
+    });
     expect(diagnostics.at(-1)).toMatchObject({
       nativeReasoningState: false,
       promptCaching: 'rejected-fallback',
     });
+  });
+
+  it('sends system prompt as a leading developer message in input[] instead of top-level instructions for stream() and call()', async () => {
+    const sseBody = [
+      'event: response.completed',
+      `data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_s', status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 2 } } })}`,
+      '',
+    ].join('\n');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(jsonResponse({ id: 'resp_c', status: 'completed', output_text: 'ok', output: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const adapter = new OpenAIResponsesAdapter({ apiKey: 'test-key', baseUrl: 'https://gateway.invalid/v1' });
+    for await (const _ev of adapter.stream({
+      model: 'gpt-5',
+      system: 'You are a precise coding assistant.',
+      messages: [{ role: 'user', content: 'hi' }],
+      requestIdentity: identity,
+    })) { /* drain */ }
+
+    await adapter.call({
+      model: 'gpt-5',
+      system: 'You are a precise coding assistant.',
+      messages: [{ role: 'user', content: 'hi' }],
+      requestIdentity: identity,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) {
+      const body = JSON.parse(call[1].body);
+      expect(body.instructions).toBeUndefined();
+      expect(body.input[0]).toEqual({
+        type: 'message',
+        role: 'developer',
+        content: [{ type: 'input_text', text: 'You are a precise coding assistant.' }],
+      });
+      expect(body.input[1]).toEqual({
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'hi' }],
+      });
+    }
+  });
+
+  it('respects explicit extraBody.instructions replacement and suppression without also inserting a developer message across stream(), call(), and fallback', async () => {
+    const sseBody = [
+      'event: response.completed',
+      `data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_s', status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 2 } } })}`,
+      '',
+    ].join('\n');
+    const include422 = () => jsonResponse({
+      detail: [{ type: 'extra_forbidden', loc: ['body', 'include'] }],
+    }, 422);
+
+    const fetchMock = vi.fn()
+      // 1. stream() with string override
+      .mockResolvedValueOnce(new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+      // 2. call() with null suppression + include fallback retry
+      .mockResolvedValueOnce(include422())
+      .mockResolvedValueOnce(jsonResponse({ id: 'resp_c', status: 'completed', output_text: 'ok', output: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const adapter = new OpenAIResponsesAdapter({ apiKey: 'test-key', baseUrl: 'https://gateway.invalid/v1' });
+    for await (const _ev of adapter.stream({
+      model: 'gpt-5',
+      system: 'base system prompt',
+      messages: [{ role: 'user', content: 'hi' }],
+      extraBody: { instructions: 'explicit override' },
+      requestIdentity: identity,
+    })) { /* drain */ }
+
+    await adapter.call({
+      model: 'gpt-5',
+      system: 'base system prompt',
+      messages: [{ role: 'user', content: 'hi' }],
+      extraBody: { instructions: null },
+      requestIdentity: identity,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const streamBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(streamBody.instructions).toBe('explicit override');
+    expect(streamBody.input).toEqual([
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+    ]);
+
+    const firstCallBody = JSON.parse(fetchMock.mock.calls[1][1].body);
+    const retryCallBody = JSON.parse(fetchMock.mock.calls[2][1].body);
+    for (const body of [firstCallBody, retryCallBody]) {
+      expect(body.instructions).toBeNull();
+      expect(body.input).toEqual([
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+      ]);
+    }
   });
 });
 
