@@ -3563,7 +3563,7 @@ export class Engine {
           compactedToolCallIds: !signedAnthropicPrefix && !pendingServerOperation && compactedToolCallIds.size > 0
             ? compactedToolCallIds
             : undefined,
-          deduplicatedToolCallIds: !signedAnthropicPrefix && !pendingServerOperation && deduplicatedToolCallIds.size > 0
+          deduplicatedToolCallIds: !signedAnthropicPrefix && deduplicatedToolCallIds.size > 0
             ? deduplicatedToolCallIds
             : undefined,
           repeatedToolResultRefs,
@@ -4534,12 +4534,16 @@ export class Engine {
         // A completed tool_call has already crossed the streaming boundary to
         // the caller. Replaying that request would publish a duplicate call and
         // leave ambiguous execution ownership, so only pre-tool failures are
-        // eligible for transparent retry or model fallback. Work Center owns the
-        // retry decision for a dispatched EngineTurn: once it refused a replay
+        // eligible for transparent retry or model fallback. A paused Anthropic
+        // server operation (`pendingServerOperation`) can only retry an
+        // unchanged continuation on the same route before any output streams;
+        // appending a synthetic user prompt or switching models would abandon
+        // the paused response. Work Center owns the retry decision for a
+        // dispatched EngineTurn: once it refused a replay
         // (failProviderRequest set workItemFailureKind), report the real cause.
         const canReplayProviderRequest = replaySafe && toolCalls.length === 0 && !executionPolicy?.finalize && !progressReporting
-          && err?.workItemFailureKind == null;
-        if (earlyIsContextOverflow && canReplayProviderRequest && !signedAnthropicPrefix
+          && err?.workItemFailureKind == null && (!pendingServerOperation || !responseText);
+        if (earlyIsContextOverflow && canReplayProviderRequest && !signedAnthropicPrefix && !pendingServerOperation
           && contextOverflowRecoveryAttempts < 3) {
           contextOverflowRecoveryAttempts += 1;
           providerContextScale *= 0.75;
@@ -4559,7 +4563,7 @@ export class Engine {
           yield { type: 'turn_end', turnNumber, stopReason: 'llm_retry', threadId };
           continue;
         }
-        if (earlyIsContentPolicy && canReplayProviderRequest && contentPolicyRecoveryAttempts === 0) {
+        if (earlyIsContentPolicy && canReplayProviderRequest && !pendingServerOperation && contentPolicyRecoveryAttempts === 0) {
           contentPolicyRecoveryAttempts = 1;
           endAttemptTrace('llm_retry');
           if (responseText) prepareRetryContinuation();
@@ -4630,7 +4634,7 @@ export class Engine {
           yield { type: 'turn_end', turnNumber, stopReason: 'llm_retry', threadId };
           continue;
         }
-        if (retryEligible && canReplayProviderRequest) {
+        if (retryEligible && canReplayProviderRequest && (!pendingServerOperation || !unusableResponse)) {
           const delay = retryDelay(retryPolicy, err, consecutiveRetryableErrors + 1);
           if (consecutiveRetryableErrors < retryPolicy.maxRetries) {
             consecutiveRetryableErrors += 1;
@@ -4665,7 +4669,7 @@ export class Engine {
               // batch stays lossless) and step effort down one supported tier
               // for this retry only; effort climbs back on the next successful
               // loop while compacted older tool results stay compacted.
-              if (!signedAnthropicPrefix) tightenOlderToolResultsOnRetry = true;
+              if (!signedAnthropicPrefix && !pendingServerOperation) tightenOlderToolResultsOnRetry = true;
               const protocol = normalizeProtocolName(effortProtocol) || effortModel?.effortProtocol;
               // Never enable thinking on retry when the timed-out request ran
               // with thinking disabled/omitted (e.g. YEAFT_THINKING_V1 off on
@@ -4733,7 +4737,7 @@ export class Engine {
         const earlyFallbackModel = requestConfig.fallbackModel;
         const fallbackEligible = retryEligible || err instanceof LLMInvalidRequestError;
         if (earlyFallbackModel && earlyFallbackModel !== currentModel
-          && fallbackEligible && canReplayProviderRequest) {
+          && fallbackEligible && canReplayProviderRequest && !pendingServerOperation) {
           endAttemptTrace('fallback_retry');
           prepareRetryContinuation();
           yield { type: 'fallback', from: currentModel, to: earlyFallbackModel, reason: err.message };

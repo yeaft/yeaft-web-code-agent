@@ -7,6 +7,7 @@ import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { ConversationStore } from '../../../agent/yeaft/conversation/persist.js';
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
 import { fitProviderRequestToContext } from '../../../agent/yeaft/history-window.js';
+import { LLMServerError } from '../../../agent/yeaft/llm/adapter.js';
 import { providerProjectionDigest } from '../../../agent/yeaft/llm/provider-state.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import { ALWAYS_VISIBLE_TOOL_NAMES, resolveActiveToolNames } from '../../../agent/yeaft/tools/activation.js';
@@ -215,6 +216,7 @@ describe('Engine turn tool-list cache stability', () => {
       'Fix parallel submissions, independent transactions, user agent headers, and needs_review ledger status',
       'Spawn a child process to run the task and verify independently',
       'Run agent tests and check coding agent config',
+      'Run two agent tests before pushing',
       '修复表单提交和合并数组的并行处理逻辑，独立测试模块要通过',
     ]) {
       const active = resolveActiveToolNames({ toolNames, prompt, messages: [] });
@@ -235,6 +237,7 @@ describe('Engine turn tool-list cache stability', () => {
     for (const prompt of [
       'Launch an agent to audit the patch',
       'Launch two agents to audit the patch',
+      'Launch two independent reviewers to inspect the patch',
       '启动两个子 Agent 来并行检查',
     ]) {
       const launchAgent = resolveActiveToolNames({ toolNames, prompt, messages: [] });
@@ -461,6 +464,161 @@ describe('Engine turn tool-list cache stability', () => {
     } finally {
       await closeConversationHistoryIndexes();
       rmSync(yeaftDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps pause_turn recovery on the exact paused route (retries pre-text transient errors, never appends continuation after partial text or switches fallbackModel, and retains sticky dedup)', async () => {
+    const nativeState = {
+      version: 1,
+      protocol: 'anthropic',
+      responseId: 'resp-pause-rec',
+      items: [{ type: 'text', text: 'Paused server op.' }],
+      projectionDigest: providerProjectionDigest({ content: 'Paused server op.' }),
+    };
+
+    // 1. Pre-text transient 500 during pause_turn retries the exact unchanged continuation on the same model,
+    //    and preserves an already-deduplicated repeated read across the unsigned pause boundary.
+    {
+      const requests = [];
+      let callIdx = 0;
+      const repeatedBody = 'REPEATED_READ_FOR_PAUSE_'.repeat(160);
+      const triggerBody = 'LATEST_READ_TRIGGERS_SOFT_DEDUP_'.repeat(65);
+      const registry = new ToolRegistry();
+      registry.register({
+        name: 'FileRead',
+        description: 'Reads a fixed file',
+        parameters: { type: 'object', properties: { n: { type: 'number' } } },
+        isReadOnly: () => true,
+        execute: async ({ n }) => (n === 2 ? triggerBody : repeatedBody),
+      });
+      const engine = new Engine({
+        toolRegistry: registry,
+        trace: new NullTrace(),
+        config: {
+          model: 'claude-primary',
+          fallbackModel: 'claude-fallback',
+          maxOutputTokens: 256,
+          modelInfo: { contextWindow: 3_400, maxOutput: 256 },
+          projectDocMaxBytes: 0,
+          llmRetry: { maxRetries: 1, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
+        },
+        adapter: {
+          async *stream(req) {
+            requests.push({ model: req.model, messages: structuredClone(req.messages) });
+            callIdx += 1;
+            if (callIdx === 1) {
+              yield { type: 'tool_call', id: 'r1', name: 'FileRead', input: { n: 1 } };
+              yield { type: 'stop', stopReason: 'tool_use' };
+              return;
+            }
+            if (callIdx === 2) {
+              yield { type: 'tool_call', id: 'r2', name: 'FileRead', input: { n: 1 } };
+              yield { type: 'stop', stopReason: 'tool_use' };
+              return;
+            }
+            if (callIdx === 3) {
+              yield { type: 'tool_call', id: 'r3', name: 'FileRead', input: { n: 2 } };
+              yield { type: 'stop', stopReason: 'tool_use' };
+              return;
+            }
+            if (callIdx === 4) {
+              // On this call, r2 is deduplicated under soft budget; now pause_turn fires.
+              yield { type: 'text_delta', text: 'Paused server op.' };
+              yield { type: 'provider_state', providerState: nativeState };
+              yield { type: 'stop', stopReason: 'pause_turn' };
+              return;
+            }
+            if (callIdx === 5) {
+              // Pre-text transient 500 on first continuation attempt.
+              throw new LLMServerError('transient 500', 500);
+            }
+            yield { type: 'text_delta', text: 'Resumed cleanly.' };
+            yield { type: 'stop', stopReason: 'end_turn' };
+          },
+        },
+      });
+      const events = await collect(engine.query({ prompt: 'run paused recovery', messages: [] }));
+      expect(requests).toHaveLength(6);
+      expect(requests[3].messages.find(m => m.toolCallId === 'r2')?.content).toContain('Unchanged read output');
+      // Both continuation attempts stay on claude-primary, keep r2 deduplicated, and end on the exact paused assistant.
+      for (const req of [requests[4], requests[5]]) {
+        expect(req.model).toBe('claude-primary');
+        expect(req.messages.at(-1)).toMatchObject({ role: 'assistant', content: 'Paused server op.' });
+        expect(req.messages.find(m => m.toolCallId === 'r2')?.content).toContain('Unchanged read output');
+      }
+      expect(events.some(e => e.type === 'fallback')).toBe(false);
+      expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'end_turn', terminal: true });
+    }
+
+    // 2. Partial text emitted before a transient 500 on pause_turn continuation MUST NOT append a synthetic
+    //    continuation prompt or switch to fallbackModel; it terminates cleanly as an error.
+    {
+      const requests = [];
+      let callIdx = 0;
+      const engine = new Engine({
+        trace: new NullTrace(),
+        config: {
+          model: 'claude-primary',
+          fallbackModel: 'claude-fallback',
+          maxOutputTokens: 256,
+          projectDocMaxBytes: 0,
+          llmRetry: { maxRetries: 2, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
+        },
+        adapter: {
+          async *stream(req) {
+            requests.push({ model: req.model, messages: structuredClone(req.messages) });
+            callIdx += 1;
+            if (callIdx === 1) {
+              yield { type: 'text_delta', text: 'Paused server op.' };
+              yield { type: 'provider_state', providerState: nativeState };
+              yield { type: 'stop', stopReason: 'pause_turn' };
+              return;
+            }
+            yield { type: 'text_delta', text: 'Partial output before crash' };
+            throw new LLMServerError('mid-stream 500', 500);
+          },
+        },
+      });
+      const events = await collect(engine.query({ prompt: 'partial pause failure', messages: [] }));
+      expect(requests).toHaveLength(2);
+      expect(requests.every(r => r.model === 'claude-primary')).toBe(true);
+      expect(events.some(e => e.type === 'llm_retry')).toBe(false);
+      expect(events.some(e => e.type === 'fallback')).toBe(false);
+      expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'error', terminal: true });
+    }
+
+    // 3. Exhausted retries on pause_turn MUST NOT switch to fallbackModel.
+    {
+      const requests = [];
+      let callIdx = 0;
+      const engine = new Engine({
+        trace: new NullTrace(),
+        config: {
+          model: 'claude-primary',
+          fallbackModel: 'claude-fallback',
+          maxOutputTokens: 256,
+          projectDocMaxBytes: 0,
+          llmRetry: { maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
+        },
+        adapter: {
+          async *stream(req) {
+            requests.push({ model: req.model, messages: structuredClone(req.messages) });
+            callIdx += 1;
+            if (callIdx === 1) {
+              yield { type: 'text_delta', text: 'Paused server op.' };
+              yield { type: 'provider_state', providerState: nativeState };
+              yield { type: 'stop', stopReason: 'pause_turn' };
+              return;
+            }
+            throw new LLMServerError('down 500', 500);
+          },
+        },
+      });
+      const events = await collect(engine.query({ prompt: 'no fallback on pause', messages: [] }));
+      expect(requests).toHaveLength(2);
+      expect(requests.every(r => r.model === 'claude-primary')).toBe(true);
+      expect(events.some(e => e.type === 'fallback')).toBe(false);
+      expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'error', terminal: true });
     }
   });
 
