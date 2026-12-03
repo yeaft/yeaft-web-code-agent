@@ -115,6 +115,31 @@ it('projects only persisted message timestamps, scopes live activity, and does n
   } finally { sessionDb.delete('catalog-cli-message'); }
 });
 
+it('routes a catalog-only CLI send to the persisted Agent, not the current split-pane Agent', async () => {
+  const { agent, client } = fixture();
+  agent.conversations = new Map();
+  const destination = { ownerId: owner, ws: { readyState: 1 }, conversations: new Map() };
+  const convId = 'catalog-only-cli';
+  agents.set('agent-b', destination);
+  sessionDb.create(convId, 'agent-b', 'Beta', '/correct-workdir', 'provider-session-id', 'Existing CLI', owner, 'copilot');
+  const chat = { type: 'chat', conversationId: convId, prompt: 'Continue the conversation' };
+  try {
+    await handleClientConversation('client-a', client, chat, allow);
+    expect(forwardToAgent).toHaveBeenCalledExactlyOnceWith('agent-b', expect.objectContaining({
+      type: 'execute', conversationId: convId, workDir: '/correct-workdir',
+      claudeSessionId: 'provider-session-id', provider: 'copilot',
+    }));
+    expect(agent.conversations.has(convId)).toBe(false);
+    expect(destination.conversations.get(convId)).toMatchObject({ userId: owner, fromDb: true });
+
+    forwardToAgent.mockClear();
+    agents.delete('agent-b');
+    await handleClientConversation('client-a', client, chat, allow);
+    expect(forwardToAgent).not.toHaveBeenCalled();
+    expect(client.sent.at(-1)).toMatchObject({ type: 'error', message: expect.stringMatching(/offline|available/i) });
+  } finally { sessionDb.delete(convId); }
+});
+
 function receipt(overrides = {}) {
   return { agentId: 'agent-a', sessionId: 'task-session', runId: 'run-1', ...overrides };
 }
