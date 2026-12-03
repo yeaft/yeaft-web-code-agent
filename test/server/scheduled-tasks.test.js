@@ -105,6 +105,13 @@ it('projects only persisted message timestamps, scopes live activity, and does n
     expect(sessions.getForAgent(foreignOwner, 'agent-a', 'same-id').lastMessageAt).toBe(earlier);
     expect(client.sent).toEqual([{ type: 'session_message_activity', agentId: 'agent-a', sessionId: 'same-id', lastMessageAt: recent }]);
     expect(foreign.sent).toEqual([]);
+    // Mixed rollout: old Agent understands neither the activity hint nor the
+    // new snapshot field, but still publishes real messages it has handled.
+    sessions.upsertFromSnapshot(owner, 'agent-a', { id: 'legacy-agent-session' });
+    await handleAgentOutput('agent-a', agent, { type: 'yeaft_output', sessionId: 'legacy-agent-session',
+      event: { type: 'session_message', text: 'New prompt on old Agent', ts: recent } });
+    expect(sessions.getForAgent(owner, 'agent-a', 'legacy-agent-session').lastMessageAt).toBe(recent);
+    expect(foreign.sent).toEqual([]);
   } finally { sessionDb.delete('catalog-cli-message'); }
 });
 

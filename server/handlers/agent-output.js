@@ -690,21 +690,26 @@ export async function handleAgentOutput(agentId, agent, msg) {
     case 'yeaft_session_output':
     case 'session_output': {
       if (isRetiredDreamEvent(msg.event)) break;
-      if (msg.event?.type === 'session_message_activity') {
-        const { sessionId } = msg;
-        const { lastMessageAt } = msg.event;
+      const activityEvent = msg.event;
+      const isActivityHint = activityEvent?.type === 'session_message_activity';
+      // Older Agents echo the user message after its first turn; use that
+      // as evidence during rolling upgrades, never a reconnect or a rename.
+      if (isActivityHint || (activityEvent?.type === 'session_message' && activityEvent.text)) {
+        const sessionId = msg.sessionId;
+        const lastMessageAt = isActivityHint ? activityEvent.lastMessageAt
+          : (activityEvent.messageTs ?? activityEvent.ts);
         try {
-          if (!yeaftSessionDb.recordMessageActivity(agent.ownerId, agentId, sessionId, lastMessageAt)) break;
-        } catch (error) {
-          console.warn(`[Server] session activity persist failed for ${agentId}:`, error.message);
-          break;
-        }
-        for (const [, client] of webClients) {
-          if (client.authenticated && client.userId === agent.ownerId) {
-            await sendToWebClient(client, { type: 'session_message_activity', agentId, sessionId, lastMessageAt });
+          if (yeaftSessionDb.recordMessageActivity(agent.ownerId, agentId, sessionId, lastMessageAt)) {
+            for (const [, client] of webClients) {
+              if (client.authenticated && client.userId === agent.ownerId) {
+                await sendToWebClient(client, { type: 'session_message_activity', agentId, sessionId, lastMessageAt });
+              }
+            }
           }
+        } catch (error) {
+          console.warn(`[Server] session activity relay failed for ${agentId}:`, error.message);
         }
-        break;
+        if (isActivityHint) break;
       }
       // Journal terminal identities before the first await/broadcast, even if
       // there are no browsers online. Session reads can then clear older runs

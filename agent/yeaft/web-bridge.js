@@ -3204,6 +3204,7 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
             text,
             mentions: Array.isArray(envelope?.msg?.mentions) ? envelope.msg.mentions : [],
             trigger,
+            messageTs: Date.parse(envelope.msg.ts),
             ts: Date.now(),
           }, { sessionId, vpId, threadId: thread.threadId, turnId });
         }

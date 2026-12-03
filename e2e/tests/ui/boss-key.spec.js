@@ -115,6 +115,13 @@ test('Boss key settings hide idle Agents, preserve their targets and reveal them
   await expect(chooser('Never used')).toHaveCount(0);
   await settings(page).getByRole('button', { name: 'Move Beta up' }).click();
   await expect(settings(page).locator('.boss-key-agent').first()).toContainText('Beta');
+  const saved = settings(page).locator('.boss-key-saved');
+  await expect(saved.getByRole('button', { name: 'Move Old up' })).toHaveCount(0);
+  await saved.locator('summary').click();
+  await saved.getByRole('button', { name: 'Move Old up' }).click();
+  await expect(saved.locator('li').first()).toContainText('Old');
+  await saved.getByRole('button', { name: 'Move Old down' }).click();
+  await saved.locator('summary').click();
   wire.push({ type: 'session_message_activity', agentId: 'old', sessionId: 'quiet', lastMessageAt: Date.now() });
   await expect(chooser('Old')).toContainText(old.title);
   await expect(settings(page).locator('.boss-key-agent').nth(1)).toContainText('Old');

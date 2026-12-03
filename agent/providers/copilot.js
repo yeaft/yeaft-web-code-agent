@@ -862,9 +862,10 @@ export async function loadHistory(workDir, sessionId, limit = 500) {
 
     const messages = [];
     for (const t of turns) {
+      const timestamp = toEpochMs(t.timestamp) || undefined;
       if (t.user_message) {
         messages.push({
-          type: 'user',
+          type: 'user', timestamp,
           message: { role: 'user', content: [{ type: 'text', text: String(t.user_message) }] },
         });
       }
@@ -892,7 +893,7 @@ export async function loadHistory(workDir, sessionId, limit = 500) {
       }
       if (t.assistant_response) {
         messages.push({
-          type: 'assistant',
+          type: 'assistant', timestamp,
           message: { role: 'assistant', content: [{ type: 'text', text: String(t.assistant_response) }] },
         });
       }
