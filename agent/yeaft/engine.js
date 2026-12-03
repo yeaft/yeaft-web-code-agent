@@ -83,6 +83,7 @@ import { COLLAB_TOOL_POLICY, isToolErrorOutput, toolValidationError, localizeVis
 import {
   BACKGROUND_TASK_TOOL_NAMES,
   CONDITIONAL_BUILTIN_TOOL_NAMES,
+  CONVERSATION_STICKY_TOOL_NAMES,
   SUB_AGENT_MANAGEMENT_TOOL_NAMES,
   resolveActiveToolNames,
 } from './tools/activation.js';
@@ -939,6 +940,9 @@ export class Engine {
   /** Append-only tool execution diagnostics and query-local duplicate lookup. */
   #execLog = null;
   #__queryCounter = 0;
+
+  /** @type {{ scope: string, names: Set<string> }|null} — volatile conditional schemas for the live conversation. */
+  #conversationToolActivation = null;
 
   /** Derived post-response summaries, keyed by Session/VP/thread scope. */
   #postCompactSummaries = new Map();
@@ -2652,6 +2656,18 @@ export class Engine {
       }
     };
     const initialActiveToolNames = resolveCurrentActiveToolNames();
+    let conversationToolNames = null;
+    if (scenario === 'chat' && !effortConstraint && !peerTurnContext && !executionOrigin && requestIdentity.sessionId) {
+      const scope = JSON.stringify([requestIdentity.sessionId, requestIdentity.vpId, runtimeThreadId, workDir || '']);
+      if (this.#conversationToolActivation?.scope !== scope) {
+        this.#conversationToolActivation = { scope, names: new Set() };
+      }
+      conversationToolNames = this.#conversationToolActivation.names;
+      for (const name of conversationToolNames) {
+        if (registeredToolNameSet.has(name)) initialActiveToolNames.add(name);
+        else conversationToolNames.delete(name);
+      }
+    }
     // Freeze intent-based tool activation for the duration of this query turn
     // and make runtime additions (background tasks, sub-agents, DiscoverTools)
     // monotonic within the turn. Re-running sliding-window regexes or removing
@@ -2691,6 +2707,11 @@ export class Engine {
         if (!registeredToolNameSet.has(name)) continue;
         if (this.#toolRegistry && !this.#toolRegistry.has(name)) continue;
         next.add(name);
+      }
+      if (conversationToolNames) {
+        for (const name of CONVERSATION_STICKY_TOOL_NAMES) {
+          if (next.has(name)) conversationToolNames.add(name);
+        }
       }
       return next;
     };

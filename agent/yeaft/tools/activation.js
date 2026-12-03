@@ -7,8 +7,6 @@ import { COLLAB_TOOL_POLICY } from './registry.js';
  */
 export const ALWAYS_VISIBLE_TOOL_NAMES = Object.freeze([
   'Skill',
-  'EnterWorktree',
-  'ExitWorktree',
   'AskUser',
   'PresentResponse',
   'DiscoverTools',
@@ -42,6 +40,8 @@ export const SUB_AGENT_MANAGEMENT_TOOL_NAMES = Object.freeze([
 
 export const CONDITIONAL_BUILTIN_TOOL_NAMES = new Set([
   'GitRead',
+  'EnterWorktree',
+  'ExitWorktree',
   'HistorySearch',
   'DiskUsage',
   'ListTasks',
@@ -64,6 +64,13 @@ export const CONDITIONAL_BUILTIN_TOOL_NAMES = new Set([
   'ImageGeneration',
 ]);
 
+// Bounded, intent-based tools whose exposure can remain stable across turns.
+// Task, collaboration, peer, and plugin tools keep their live activation rules.
+export const CONVERSATION_STICKY_TOOL_NAMES = Object.freeze([
+  'GitRead', 'EnterWorktree', 'ExitWorktree', 'HistorySearch', 'DiskUsage', 'JsRepl', 'NotebookEdit',
+]);
+
+const WORKTREE_INTENT_RE = /(?:\b(?:enter|exit)?worktrees?\b|工作树)/iu;
 const GIT_INTENT_RE = /(?:\bgit(?:read)?\b|\bdiff\b|\breview\b|\bcommit(?:s)?\b|\bbranch(?:es)?\b|\bworktree\b|\bpull request\b|\bPR\b|代码审查|审查|评审|提交|分支|工作树|工作区(?:状态|改动)|合并|变更差异)/iu;
 const HISTORY_INTENT_RE = /(?:\bhistory\b|\b(?:prior|previous) (?:chat|conversation|discussion)\b|\bprevious(?:ly)? discussed\b|\bwhat did we (?:decide|discuss|say|agree)\b|\b(?:our|the) (?:earlier|last) decision\b|\b(?:cross[- ]session|other (?:sessions|chats))\b|历史|跨(?:会话| ?session)s?|其他(?:会话|对话)|之前(?:的)?(?:对话|讨论|会话|决定)|过去(?:的)?会话|长期(?:共享)?(?:约定|共识)|(?:共享|分享区)(?:的)?(?:约定|共识|成果|报告)|\b(?:shared agreements?|saved outputs?|Share area)\b|我们(?:之前|上次)(?:决定|讨论|说)了什么)/iu;
 const DISK_INTENT_RE = /(?:\bdisk (?:usage|space|full)\b|\bstorage (?:usage|space|full)\b|\blargest director|\benospc\b|\bno space left on device\b|磁盘(?:占用|空间|已满)|存储空间|目录占用|空间不足)/iu;
@@ -167,7 +174,12 @@ export function resolveActiveToolNames({
   const hasActiveTasks = tasks.length > 0;
   const hasSubAgentTask = tasks.some(task => task?.kind === 'sub_agent');
 
-  if (gitReadAlwaysVisible || GIT_INTENT_RE.test(intentText)) active.add('GitRead');
+  const hasWorktreeIntent = WORKTREE_INTENT_RE.test(intentText);
+  if (gitReadAlwaysVisible || hasWorktreeIntent || GIT_INTENT_RE.test(intentText)) active.add('GitRead');
+  if (hasWorktreeIntent) {
+    active.add('EnterWorktree');
+    active.add('ExitWorktree');
+  }
   if (HISTORY_INTENT_RE.test(intentText)) active.add('HistorySearch');
   if (DISK_INTENT_RE.test(intentText)) active.add('DiskUsage');
 

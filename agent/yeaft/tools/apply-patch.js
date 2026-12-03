@@ -1,5 +1,9 @@
 /**
- * apply-patch.js — Validate and apply a unified diff patch to files.
+ * apply-patch.js — Validate and apply unified diff or context-anchored patches to files.
+ *
+ * Supports both:
+ * 1. Context-anchored patch format (*** Begin Patch / *** Update File: / *** Add File: / *** End Patch)
+ * 2. Standard unified diff format (--- a/file, +++ b/file, @@ -old +new @@)
  *
  * The complete patch and every source file are validated before the first
  * write. Filesystem writes are still sequential and therefore are not a
@@ -18,22 +22,23 @@ function patchError(message, lineNumber) {
   return new Error(`${message}${suffix}`);
 }
 
-function parsePatchTarget(line, prefix, lineNumber) {
-  const raw = line.slice(4).replace(/\r$/, '');
-  const tabIndex = raw.indexOf('\t');
-  let filePath = (tabIndex === -1 ? raw : raw.slice(0, tabIndex)).trim();
+function normalizeRelativePatchPath(rawPath, prefix, lineNumber, { allowDevNull = false } = {}) {
+  let filePath = rawPath.trim();
   if (!filePath) throw patchError('Patch target path is empty', lineNumber);
   if (/[\u0000-\u001f\u007f]/.test(filePath)) {
     throw patchError('Patch target path contains control characters', lineNumber);
   }
-  if (filePath === '/dev/null') return null;
+  if (allowDevNull && filePath === '/dev/null') return null;
+  if (filePath === '/dev/null') {
+    throw patchError('Patch target path cannot be /dev/null', lineNumber);
+  }
   if (filePath.startsWith('"') || filePath.endsWith('"')) {
     throw patchError('Quoted patch target paths are not supported', lineNumber);
   }
 
-  if (filePath.startsWith(`${prefix}/`)) filePath = filePath.slice(2);
+  if (prefix && filePath.startsWith(`${prefix}/`)) filePath = filePath.slice(prefix.length + 1);
   if (!filePath || filePath === '.' || filePath.includes('\\')
-    || posix.isAbsolute(filePath) || win32.isAbsolute(filePath)) {
+    || posix.isAbsolute(filePath) || filePath.split('/').some(part => win32.parse(part).root)) {
     throw patchError(`Patch target must be a relative path: ${filePath}`, lineNumber);
   }
 
@@ -43,6 +48,13 @@ function parsePatchTarget(line, prefix, lineNumber) {
     throw patchError(`Patch target escapes the working directory: ${filePath}`, lineNumber);
   }
   return normalized;
+}
+
+function parsePatchTarget(line, prefix, lineNumber) {
+  const raw = line.slice(4).replace(/\r$/, '');
+  const tabIndex = raw.indexOf('\t');
+  const target = tabIndex === -1 ? raw : raw.slice(0, tabIndex);
+  return normalizeRelativePatchPath(target, prefix, lineNumber, { allowDevNull: true });
 }
 
 function parseHunkHeader(line, lineNumber) {
@@ -106,10 +118,76 @@ function validateParsedFile(fileDiff, lineNumber) {
   }
 }
 
+const BEGIN_PATCH = '*** Begin Patch';
+const END_PATCH = '*** End Patch';
+const END_OF_FILE = '*** End of File';
+const CONTEXT_FILE_HEADER = /^\*\*\* (Add|Update|Delete) File: (.*)$/;
+
+function parseContextPatch(lines) {
+  const files = [];
+  const seenFiles = new Set();
+  let i = lines.findIndex(line => line.trim());
+  if (lines[i]?.trim() !== BEGIN_PATCH) throw patchError(`Missing ${BEGIN_PATCH}`, i + 1);
+  i++;
+
+  while (i < lines.length) {
+    const header = lines[i++];
+    if (!header.trim()) continue;
+    if (header.trimEnd() === END_PATCH) {
+      if (lines.slice(i).some(line => line.trim())) throw patchError(`Unexpected content after ${END_PATCH}`, i + 1);
+      if (!files.length) throw patchError('No valid file diffs found in patch', i);
+      return files;
+    }
+    const match = header.match(CONTEXT_FILE_HEADER);
+    if (!match) throw patchError(`Unsupported or unexpected patch header: ${header}`, i);
+    const [, operation, rawPath] = match;
+    if (operation === 'Delete') throw patchError('File deletion patches are not supported', i);
+    const file = normalizeRelativePatchPath(rawPath, null, i);
+    if (seenFiles.has(file)) throw patchError(`Patch contains duplicate file target: ${file}`, i);
+    seenFiles.add(file);
+    const add = operation === 'Add';
+    const fileDiff = { format: 'context', file, oldFile: add ? null : file, newFile: file, hunks: [] };
+    if (lines[i]?.startsWith('*** Move to:')) throw patchError('File rename patches are not supported', i + 1);
+
+    while (i < lines.length && !lines[i].startsWith('***')) {
+      if (lines[i] === '') { i++; continue; }
+      const headerIndex = i;
+      let anchor = null;
+      if (!add && /^@@(?: |$)/.test(lines[i])) {
+        anchor = lines[i++].slice(3) || null;
+      } else if (fileDiff.hunks.length) {
+        throw patchError('Expected an @@ hunk header', i + 1);
+      }
+      const entries = [];
+      while (i < lines.length) {
+        const line = lines[i];
+        if (line === '' && !add && /^[ +\-]/.test(lines[i + 1] || '')) {
+          entries.push({ type: ' ', text: '' });
+        } else if ((add ? /^\+/ : /^[ +\-]/).test(line)) {
+          entries.push({ type: line[0], text: line.slice(1) });
+        } else {
+          break;
+        }
+        i++;
+      }
+      if (!entries.some(entry => entry.type !== ' ')) {
+        throw patchError('Hunk contains no additions or deletions', headerIndex + 1);
+      }
+      const eof = !add && lines[i] === END_OF_FILE;
+      if (eof) i++;
+      fileDiff.hunks.push({ anchor, eof, lines: entries });
+      if (eof || add) break;
+    }
+    if (!fileDiff.hunks.length) throw patchError(`Patch for ${file} has no hunks`, i + 1);
+    files.push(fileDiff);
+  }
+  throw patchError(`Missing ${END_PATCH}`, lines.length);
+}
+
 /**
- * Parse the supported unified diff contract.
+ * Parse a supported patch (Codex context-anchored format or standard unified diff).
  * @param {string} patch
- * @returns {Array<{file: string, oldFile: string|null, newFile: string, hunks: Array}>}
+ * @returns {Array<{format?: 'context', file: string, oldFile: string|null, newFile: string, hunks: Array}>}
  */
 export function parsePatch(patch) {
   if (typeof patch !== 'string' || patch.length === 0) {
@@ -118,6 +196,14 @@ export function parsePatch(patch) {
 
   const lines = patch.split('\n');
   if (lines.at(-1) === '') lines.pop();
+  const first = lines.find(line => line.trim())?.trim();
+  if (first === BEGIN_PATCH || CONTEXT_FILE_HEADER.test(first || '')) {
+    return parseContextPatch(lines.map(line => line.replace(/\r$/, '')));
+  }
+  return parseUnifiedPatch(lines);
+}
+
+function parseUnifiedPatch(lines) {
   const files = [];
   const seenFiles = new Set();
   let i = 0;
@@ -397,6 +483,62 @@ async function writePlan(cwd, plan, signal) {
   } finally { await handle.close(); }
 }
 
+function findUniqueContext(lines, pattern, from, file, { anchor = false, eof = false } = {}) {
+  let match = -1;
+  const last = lines.length - pattern.length;
+  for (let start = eof ? Math.max(last, from) : from; start <= last; start++) {
+    if (!pattern.every((line, offset) => line === lines[start + offset])) continue;
+    if (match !== -1) {
+      throw new Error(`Ambiguous patch ${anchor ? 'anchor' : 'hunk'} in ${file}; include more context or refine the @@ anchor`);
+    }
+    match = start;
+  }
+  if (match === -1) {
+    throw new Error(`${anchor ? 'Anchor' : 'Hunk'} context not found${eof ? ' at end of file' : ''} in ${file}: ${JSON.stringify(pattern[0])}`);
+  }
+  return match;
+}
+
+function applyContextHunks(content, { file, hunks }) {
+  const source = splitFileContent(content);
+  const output = [];
+  let cursor = 0;
+  let unterminated = false;
+  const emit = (text, eol) => {
+    // Adding after an unterminated context line must not join the two lines.
+    if (unterminated) output.push(source.eol);
+    output.push(text + eol);
+    unterminated = !eol;
+  };
+  const emitOriginal = index => emit(source.lines[index], source.terminators[index]);
+
+  for (const hunk of hunks) {
+    const { anchor, eof, lines } = hunk;
+    const oldLines = lines.filter(entry => entry.type !== '+').map(entry => entry.text);
+    const from = anchor === null ? cursor : findUniqueContext(source.lines, [anchor], cursor, file, { anchor: true }) + 1;
+    if (oldLines.length === 0 && !eof && anchor === null && source.lines.length > 0) {
+      throw new Error(`Hunk in ${file} has no context lines; include a @@ anchor or ${END_OF_FILE}`);
+    }
+    const start = oldLines.length === 0
+      ? (eof ? source.lines.length : from)
+      : findUniqueContext(source.lines, oldLines, from, file, { eof });
+    while (cursor < start) emitOriginal(cursor++);
+    const atUnterminatedEnd = start + oldLines.length === source.lines.length
+      && source.lines.length > 0 && !source.endsWithNewline && hunk === hunks.at(-1);
+    const lastOutput = atUnterminatedEnd ? lines.findLastIndex(entry => entry.type !== '-') : -1;
+    for (const [index, entry] of lines.entries()) {
+      if (entry.type === ' ') emitOriginal(cursor++);
+      else if (entry.type === '-') cursor++;
+      else {
+        const eol = source.terminators[Math.max(start, cursor - 1)] || source.terminators[cursor] || source.eol;
+        emit(entry.text, index === lastOutput ? '' : eol);
+      }
+    }
+  }
+  while (cursor < source.lines.length) emitOriginal(cursor++);
+  return output.join('');
+}
+
 async function preparePatch(cwd, fileDiffs) {
   const plans = [];
   for (const fileDiff of fileDiffs) {
@@ -416,7 +558,9 @@ async function preparePatch(cwd, fileDiffs) {
       absPath,
       identities,
       original: content,
-      content: applyHunks(content, fileDiff),
+      content: fileDiff.format === 'context'
+        ? applyContextHunks(content, fileDiff)
+        : applyHunks(content, fileDiff),
     });
   }
   return plans;
@@ -425,24 +569,48 @@ async function preparePatch(cwd, fileDiffs) {
 export default defineTool({
   name: 'ApplyPatch',
   description: {
-    en: `Apply a standard unified diff patch to one or more files.
+    en: `Apply a context-anchored patch (no line numbers) or standard unified diff to one or more files.
 
-The complete patch is parsed and all original context/deletion lines are matched before any file is written. Multiple hunks per file and multiple files are supported; new files use the standard /dev/null header. Targets must be relative paths that stay within the working directory.
+The complete patch is parsed and all original context/deletion lines are matched before any file is written. Multiple hunks per file and multiple files are supported. Targets must be relative paths that stay within the working directory.
+
+Supported formats:
+1. Context-anchored patch (preferred for multi-edit / multi-file changes — no line numbers needed):
+   *** Begin Patch
+   *** Update File: path/to/file.js
+   @@
+    context line
+   -old line
+   +new line
+   *** Add File: path/to/new-file.js
+   +new content
+   *** End Patch
+2. Standard unified diff (--- a/file, +++ b/file, @@ -old +new @@ hunks; /dev/null for new files)
 
 Guidelines:
-- Provide standard unified diff format (--- a/file, +++ b/file, @@ hunks)
-- Include exact current context; stale or malformed patches make no changes
-- Use one file header with multiple ordered hunks for several edits in a file
+- Include exact, unambiguous current context; stale, ambiguous, or malformed patches make no changes
+- Use ordered hunks under one header per file. An optional @@ anchor is an exact line before the hunk; *** End of File requires the hunk to reach EOF. No file deletion or rename
 - Symlink targets/ancestors are rejected and checked again before writing; this is not a sandbox against hostile concurrent filesystem mutation
 - Validation is all-or-nothing, but filesystem writes are not transactional: a runtime I/O failure can leave earlier files changed and the failed file partially written`,
-    zh: `将标准 unified diff 补丁应用到一个或多个文件。
+    zh: `将补丁应用到一个或多个文件。同时支持无行号上下文锚点补丁和标准 unified diff。
 
-写入任何文件前，会完整解析补丁并匹配全部原上下文和删除行。支持同文件多个块和跨文件补丁；新文件使用标准 /dev/null 头。目标必须是工作目录内的相对路径。
+写入任何文件前，会完整解析补丁并匹配全部原上下文和删除行。支持同文件多个块和跨文件补丁。目标必须是工作目录内的相对路径。
+
+支持格式：
+1. 上下文锚点补丁（多处/多文件修改优先推荐，无需手算行号）：
+   *** Begin Patch
+   *** Update File: path/to/file.js
+   @@
+    上下文行
+   -旧行
+   +新行
+   *** Add File: path/to/new-file.js
+   +新文件内容
+   *** End Patch
+2. 标准 unified diff（--- a/file、+++ b/file、@@ -old +new @@ 块；新文件用 /dev/null）
 
 使用指南：
-- 提供标准 unified diff 格式（--- a/file、+++ b/file、@@ 块）
-- 上下文必须与当前内容精确一致；过时或畸形补丁不会产生修改
-- 同一文件的多处编辑使用一个文件头和多个有序块
+- 上下文必须精确且无歧义；过时、歧义或畸形补丁不会产生修改
+- 同一文件使用一个文件头和多个有序块。@@ 后可写变更块之前的精确锚点行；*** End of File 要求变更块到达文件末尾。不支持删除或重命名文件
 - 拒绝符号链接目标和祖先，写入前再次检查；这不等同于防御恶意并发文件系统修改的 sandbox
 - 验证是全有或全无的，但文件系统写入不是事务：运行时 I/O 失败可能保留之前已写入的文件，失败文件也可能只写入一部分`
   },
@@ -452,8 +620,8 @@ Guidelines:
       patch: {
         type: 'string',
         description: {
-          en: 'The standard unified diff patch content',
-          zh: '标准 unified diff 补丁内容',
+          en: 'Patch content in context-anchored (*** Begin Patch ... *** End Patch) or standard unified diff format',
+          zh: '上下文锚点格式（*** Begin Patch ... *** End Patch）或标准 unified diff 格式的补丁内容',
         },
       },
     },

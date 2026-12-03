@@ -17,7 +17,7 @@ Digital Person 已实现连续的 native tool 对话，不再要求每个执行 
 | `ResponseEnhance` | 按需在发布前审视未公开回答草稿：贴题、证据支持的主见、语气、对话衔接与必要篇幅；使用当前选中模型的一次无工具请求，不发布、不独立核实事实。 |
 | `Skill` | 使用现有 SkillManager 的 bundled → instance user → project tiers 和覆盖顺序，只读 list/view/search/load。不会把 Person-created `Script.*` 发布到普通 Skill 库。 |
 | `SpawnAgent` / `ListAgents` / `WaitAgent` / `PromptAgent` / `CloseAgent` / `UpdateAgent` | 复用原生子 Agent 生命周期、角色工具权限、显式预算和日志；仅操作当前 Person 的子 Agent。 |
-| `ListTasks` / `ReadTaskLog` / `WaitTask` / `CancelTask` | 查看、分页读日志、有界等待、取消当前 Person 私有任务；WaitTask 只返回状态和日志引用，子 Agent 结果使用 WaitAgent。 |
+| `ListTasks` / `ReadTaskLog` / `WaitTask` / `CancelTask` | 查看、分页读日志、有界等待、取消当前 Person 私有任务；`WaitTask` 默认附带最多 4096 字节日志，传 `include_log: false` 只看状态和日志引用；子 Agent 结果使用 `WaitAgent`。 |
 
 `workDir` 是部署传入的执行目录；`yeaftDir` 仍拥有实例配置、Person 数据和 user skills。缺少显式 `workDir` 的程序调用兼容使用进程工作目录。Person transcript、能力经验和创建的脚本只写入自己的 repository；没有普通 Session transcript 或 Session catalog 注册。TaskManager 为兼容原生存储接口使用内部 Session-shaped key，它不是用户 Session。
 

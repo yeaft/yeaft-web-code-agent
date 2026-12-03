@@ -16,6 +16,7 @@ vi.mock('fs/promises', async importOriginal => {
 });
 import { tmpdir } from 'node:os';
 import applyPatch from '../../../../agent/yeaft/tools/apply-patch.js';
+import { projectDocPathHintsFromToolCall } from '../../../../agent/yeaft/sessions/project-doc.js';
 
 function parseResult(output) {
   return JSON.parse(output);
@@ -77,6 +78,195 @@ describe('ApplyPatch', () => {
         expect(readFileSync(join(outside, 'victim'), 'utf8')).toBe('old\n');
       }
     } finally { rmSync(outside, { recursive: true, force: true }); }
+  });
+
+  describe('Codex context-anchored patch format', () => {
+    it('applies multi-file updates and new files without line numbers', async () => {
+      const target = join(cwd, 'src', 'math.js');
+      await fsp.mkdir(join(cwd, 'src'), { recursive: true });
+      writeFileSync(target, [
+        'export function add(a, b) {',
+        '  return a + b;',
+        '}',
+        '',
+        'export function mul(a, b) {',
+        '  return a * b;',
+        '}',
+        '',
+      ].join('\n'));
+
+      const result = parseResult(await applyPatch.execute({
+        patch: [
+          '*** Begin Patch',
+          '*** Update File: src/math.js',
+          '@@ export function add(a, b) {',
+          '-  return a + b;',
+          '+  return Number(a) + Number(b);',
+          ' }',
+          '@@ export function mul(a, b) {',
+          '-  return a * b;',
+          '+  return Number(a) * Number(b);',
+          ' }',
+          '*** Add File: src/sub.js',
+          '+export function sub(a, b) {',
+          '+  return a - b;',
+          '+}',
+          '*** End Patch',
+        ].join('\n'),
+      }, { cwd }));
+
+      expect(result.success).toBe(true);
+      expect(result.results).toEqual([
+        { file: 'src/math.js', success: true, hunks: 2 },
+        { file: 'src/sub.js', success: true, hunks: 1 },
+      ]);
+      expect(readFileSync(target, 'utf8')).toBe([
+        'export function add(a, b) {',
+        '  return Number(a) + Number(b);',
+        '}',
+        '',
+        'export function mul(a, b) {',
+        '  return Number(a) * Number(b);',
+        '}',
+        '',
+      ].join('\n'));
+      expect(readFileSync(join(cwd, 'src', 'sub.js'), 'utf8')).toBe(
+        'export function sub(a, b) {\n  return a - b;\n}\n',
+      );
+    });
+
+    it('preserves CRLF line endings and supports bare blank context lines and End of File', async () => {
+      const file = join(cwd, 'win.txt');
+      writeFileSync(file, 'alpha\r\n\r\nbeta\r\ngamma\r\n');
+
+      const result = parseResult(await applyPatch.execute({
+        patch: [
+          '*** Begin Patch',
+          '*** Update File: win.txt',
+          '@@',
+          ' alpha',
+          '',
+          '-beta',
+          '+BETA',
+          '@@',
+          ' gamma',
+          '+delta',
+          '*** End of File',
+          '*** End Patch',
+        ].join('\n'),
+      }, { cwd }));
+
+      expect(result.success).toBe(true);
+      expect(readFileSync(file, 'utf8')).toBe('alpha\r\n\r\nBETA\r\ngamma\r\ndelta\r\n');
+    });
+
+    it('preserves an unterminated context line when inserting after it', async () => {
+      const file = join(cwd, 'eof.txt');
+      writeFileSync(file, 'head\r\nlast');
+      const result = parseResult(await applyPatch.execute({
+        patch: '*** Begin Patch\n*** Update File: eof.txt\n@@\n last\n+added\n*** End Patch\n',
+      }, { cwd }));
+      expect(result.success).toBe(true);
+      expect(readFileSync(file, 'utf8')).toBe('head\r\nlast\r\nadded');
+    });
+
+    it.each([
+      ['*** Update File: file.txt\n-old\n+new', /Begin Patch/],
+      ['*** Begin Patch\n*** Update File: file.txt\n@@\n-old\n+new\n*** End of File\n*** End Patch', /end of file/i],
+      ['*** Begin Patch\n*** Update File: file.txt\n@@\n- old\n+new\n*** End Patch', /context not found/i],
+      ['*** Begin Patch\n*** Update File: file.txt\n@@ old\n-old\n+new\n*** End Patch', /context not found/i],
+    ])('rejects malformed or stale context without guessing the edit location (%s)', async (patch, error) => {
+      const file = join(cwd, 'file.txt');
+      writeFileSync(file, 'old\nnext\n');
+      const result = parseResult(await applyPatch.execute({ patch }, { cwd }));
+      expect(result.errorEffect).toBe('none');
+      expect(result.error).toMatch(error);
+      expect(readFileSync(file, 'utf8')).toBe('old\nnext\n');
+    });
+
+    it('extracts actual patch targets for scoped project rules, not lines in the patch body', () => {
+      const patch = [
+        '*** Begin Patch',
+        '*** Update File: web/components/Panel.js',
+        '--- agent/not-a-target.js',
+        '+++ test/not-a-target.js',
+        '*** Add File: a/real-file.js',
+        '+content',
+        '*** End Patch',
+      ].join('\n');
+      expect(projectDocPathHintsFromToolCall('ApplyPatch', { patch })).toEqual([
+        'web/components/Panel.js', 'a/real-file.js',
+      ]);
+    });
+
+    it('rejects ambiguous context matches without modifying the file', async () => {
+      const file = join(cwd, 'dup.js');
+      writeFileSync(file, 'return 1;\nfoo();\nreturn 1;\n');
+
+      const result = parseResult(await applyPatch.execute({
+        patch: [
+          '*** Begin Patch',
+          '*** Update File: dup.js',
+          '@@',
+          '-return 1;',
+          '+return 2;',
+          '*** End Patch',
+        ].join('\n'),
+      }, { cwd }));
+
+      expect(result.errorEffect).toBe('none');
+      expect(result.error).toMatch(/Ambiguous patch hunk/);
+      expect(readFileSync(file, 'utf8')).toBe('return 1;\nfoo();\nreturn 1;\n');
+    });
+
+    it('prevalidates all Codex files before writing and rejects unsupported delete/rename/escape/truncated patches', async () => {
+      const first = join(cwd, 'first.txt');
+      const second = join(cwd, 'second.txt');
+      writeFileSync(first, 'one\n');
+      writeFileSync(second, 'two\n');
+
+      const stale = parseResult(await applyPatch.execute({
+        patch: [
+          '*** Begin Patch',
+          '*** Update File: first.txt',
+          '@@',
+          '-one',
+          '+ONE',
+          '*** Update File: second.txt',
+          '@@',
+          '-missing',
+          '+TWO',
+          '*** End Patch',
+        ].join('\n'),
+      }, { cwd }));
+      expect(stale.errorEffect).toBe('none');
+      expect(readFileSync(first, 'utf8')).toBe('one\n');
+
+      const del = parseResult(await applyPatch.execute({
+        patch: '*** Begin Patch\n*** Delete File: first.txt\n*** End Patch\n',
+      }, { cwd }));
+      expect(del.errorEffect).toBe('none');
+      expect(del.error).toMatch(/deletion patches are not supported/i);
+
+      const move = parseResult(await applyPatch.execute({
+        patch: '*** Begin Patch\n*** Update File: first.txt\n*** Move to: moved.txt\n@@\n-one\n+ONE\n*** End Patch\n',
+      }, { cwd }));
+      expect(move.errorEffect).toBe('none');
+      expect(move.error).toMatch(/rename patches are not supported/i);
+
+      const escape = parseResult(await applyPatch.execute({
+        patch: '*** Begin Patch\n*** Update File: ../escape.txt\n@@\n-a\n+b\n*** End Patch\n',
+      }, { cwd }));
+      expect(escape.errorEffect).toBe('none');
+      expect(escape.error).toMatch(/escapes the working directory/i);
+
+      const truncated = parseResult(await applyPatch.execute({
+        patch: '*** Begin Patch\n*** Update File: first.txt\n@@\n-one\n+ONE\n',
+      }, { cwd }));
+      expect(truncated.errorEffect).toBe('none');
+      expect(truncated.error).toMatch(/Missing \*\*\* End Patch/);
+      expect(readFileSync(first, 'utf8')).toBe('one\n');
+    });
   });
 
 });

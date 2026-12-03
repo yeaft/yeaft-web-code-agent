@@ -32,6 +32,7 @@
 import { statSync, openSync, readSync, closeSync } from 'fs';
 import { join } from 'path';
 import { readWorkspaceFile, statWorkspaceFile } from '../workspace-file.js';
+import { parsePatch } from '../tools/apply-patch.js';
 
 /** Filenames probed in `workDir`, in tie-break order (first wins on tie). */
 export const PROJECT_DOC_FILENAMES = ['CLAUDE.md', 'AGENTS.md'];
@@ -233,11 +234,10 @@ export function projectDocPathHintsFromToolCall(toolName, input = {}) {
     if (typeof input?.[key] === 'string' && input[key].trim()) hints.push(input[key].trim());
   }
   if (toolName === 'ApplyPatch' && typeof input?.patch === 'string') {
-    // Include deletion targets too; +++ /dev/null has no destination path.
-    for (const match of input.patch.matchAll(/^(?:---|\+\+\+)\s+(?:[ab]\/)?(.+)$/gm)) {
-      const path = match[1]?.trim();
-      if (path && path !== '/dev/null') hints.push(path);
-    }
+    try {
+      // Use the writer's grammar: a hunk body can look like a file header.
+      for (const { file } of parsePatch(input.patch)) hints.push(file);
+    } catch { /* Invalid patches cannot write; unknown write scopes still fail closed. */ }
   }
   return [...new Set(hints)];
 }

@@ -28,18 +28,64 @@ function makeRegistry(names) {
 }
 
 describe('Engine turn tool-list cache stability', () => {
-  it('exposes ApplyPatch by default without keyword triggers while keeping JsRepl conditional', () => {
+  it('exposes ApplyPatch by default without keyword triggers while keeping JsRepl and Worktree tools conditional', () => {
     expect(ALWAYS_VISIBLE_TOOL_NAMES).toContain('ApplyPatch');
     expect(ALWAYS_VISIBLE_TOOL_NAMES).not.toContain('JsRepl');
+    expect(ALWAYS_VISIBLE_TOOL_NAMES).not.toContain('EnterWorktree');
+    expect(ALWAYS_VISIBLE_TOOL_NAMES).not.toContain('ExitWorktree');
 
     const active = resolveActiveToolNames({
-      toolNames: ['Bash', 'FileRead', 'FileEdit', 'ApplyPatch', 'JsRepl', 'GitRead'],
+      toolNames: ['Bash', 'FileRead', 'FileEdit', 'ApplyPatch', 'JsRepl', 'GitRead', 'EnterWorktree', 'ExitWorktree'],
       prompt: 'The service is slow under load',
       messages: [],
     });
     expect(active.has('ApplyPatch')).toBe(true);
     expect(active.has('JsRepl')).toBe(false);
     expect(active.has('GitRead')).toBe(false);
+    expect(active.has('EnterWorktree')).toBe(false);
+    expect(active.has('ExitWorktree')).toBe(false);
+
+    const gitActive = resolveActiveToolNames({
+      toolNames: ['Bash', 'FileRead', 'GitRead', 'EnterWorktree', 'ExitWorktree'],
+      prompt: 'Create a worktree and inspect the branch diff',
+      messages: [],
+    });
+    expect(gitActive.has('GitRead')).toBe(true);
+    expect(gitActive.has('EnterWorktree')).toBe(true);
+    expect(gitActive.has('ExitWorktree')).toBe(true);
+  });
+
+  it('retains stable tools across turns only in the same live conversation scope', async () => {
+    const requests = [];
+    const engine = new Engine({
+      adapter: {
+        async *stream(req) {
+          requests.push(req.tools.map(t => t.name));
+          yield { type: 'text_delta', text: 'done' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        },
+      },
+      trace: new NullTrace(),
+      toolRegistry: makeRegistry(['Bash', 'GitRead', 'HistorySearch', 'EnterWorktree', 'ExitWorktree', 'WaitTask']),
+      config: { model: 'gpt-5', maxOutputTokens: 1024, projectDocMaxBytes: 0 },
+    });
+
+    const query = (prompt, sessionId, threadId = 'main') => collect(engine.query({ prompt, sessionId, threadId, messages: [] }));
+    await query('Inspect the git diff and a background task', 'session-a');
+    await query('What did we decide?', 'session-a');
+    await query('Continue', 'session-a');
+    await query('Start here', 'session-a', 'another-thread');
+    await query('Inspect the branch', 'session-a', 'another-thread');
+    await query('Start here', 'session-b', 'another-thread');
+
+    expect(requests).toEqual([
+      ['Bash', 'GitRead', 'WaitTask'],
+      ['Bash', 'GitRead', 'HistorySearch'],
+      ['Bash', 'GitRead', 'HistorySearch'],
+      ['Bash'],
+      ['Bash', 'GitRead'],
+      ['Bash'],
+    ]);
   });
 
   it('keeps background task tools sticky for the rest of the turn after tasks finish, then resets on the next turn', async () => {
