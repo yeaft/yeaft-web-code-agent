@@ -1074,50 +1074,67 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         return;
       }
 
-      // Ownership check when explicit conversationId is provided
-      if (msg.conversationId && !CONFIG.skipAuth) {
-        if (!verifyConversationOwnership(msg.conversationId, client.userId, client.role)) {
-          await sendToWebClient(client, { type: 'error', message: 'Permission denied' });
-          return;
-        }
-      }
-
-      // Find the agent that owns this conversation
-      let chatAgentId = client.currentAgent;
-      let chatAgent = agents.get(chatAgentId);
-      let convInfo = chatAgent?.conversations.get(convId);
-
-      // If conversation not found on current agent, search all agents
-      if (!convInfo && msg.conversationId) {
-        for (const [agentId, agent] of agents) {
-          if (agent.conversations.has(convId)) {
-            chatAgentId = agentId;
-            chatAgent = agent;
-            convInfo = agent.conversations.get(convId);
-            break;
-          }
-        }
-      }
-
-      if (!chatAgentId || !chatAgent) {
-        await sendToWebClient(client, { type: 'error', message: 'No agent available' });
+      const persisted = sessionDb.get(convId);
+      if (!CONFIG.skipAuth && ((persisted?.user_id && persisted.user_id !== client.userId)
+        || !verifyConversationOwnership(convId, client.userId, client.role))) {
+        await sendToWebClient(client, { type: 'error', message: 'Permission denied' });
         return;
       }
 
-      if (!await checkAgentAccess(chatAgentId)) return;
-
+      // The persisted route is authoritative even when the Agent has just
+      // reconnected and has not advertised this CLI conversation yet. Never
+      // infer its destination from the selected tab or split-pane Agent.
+      let chatAgentId = persisted?.agent_id;
+      if (!chatAgentId) {
+        if (agents.get(client.currentAgent)?.conversations.has(convId)) {
+          chatAgentId = client.currentAgent;
+        } else {
+          for (const [agentId, agent] of agents) {
+            if (agent.conversations.has(convId)) {
+              chatAgentId = agentId;
+              break;
+            }
+          }
+        }
+      }
+      if (!chatAgentId || !await checkAgentAccess(chatAgentId)) {
+        if (!chatAgentId) await sendToWebClient(client, { type: 'error', message: 'No agent available' });
+        return;
+      }
+      const chatAgent = agents.get(chatAgentId);
+      const accessError = resolveAgentAccessError(chatAgentId, client.userId, client.role);
+      if (accessError) {
+        await sendToWebClient(client, { type: 'error', message: accessError });
+        return;
+      }
       if (chatAgent.status === 'syncing') {
         await sendToWebClient(client, { type: 'error', message: 'Agent is still syncing, please wait...' });
         return;
       }
 
-      // fix-copilot-provider-persist: tell the agent which provider this
-      // conversation uses. After an agent process restart the agent's
-      // in-memory ctx.conversations is empty, so handleUserInput can't know
-      // the conv was copilot — without this it falls back to the default
-      // (claude-code), skips the ACP self-heal branch, and the send dies.
-      // Prefer the live in-memory value; fall back to the persisted column.
-      const resolvedProvider = convInfo?.provider || sessionDb.get(convId)?.provider || undefined;
+      let convInfo = chatAgent.conversations.get(convId);
+      if (!convInfo) {
+        if (!persisted || persisted.is_active === 0) {
+          await sendToWebClient(client, { type: 'error', message: 'No conversation selected' });
+          return;
+        }
+        // Register on the verified Agent before dispatch so its output is
+        // recognized by the normal conversation fence after it resumes.
+        convInfo = {
+          id: convId,
+          workDir: persisted.work_dir,
+          claudeSessionId: persisted.claude_session_id,
+          title: persisted.title,
+          customTitle: persisted.customTitle,
+          provider: persisted.provider,
+          createdAt: persisted.created_at,
+          userId: persisted.user_id || client.userId,
+          username: client.username,
+          fromDb: true,
+        };
+        chatAgent.conversations.set(convId, convInfo);
+      }
+      const resolvedProvider = convInfo.provider || persisted?.provider || undefined;
 
       // 处理附件
       const fileIds = msg.fileIds || [];

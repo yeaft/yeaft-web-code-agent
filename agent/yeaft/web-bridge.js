@@ -3204,6 +3204,7 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
             text,
             mentions: Array.isArray(envelope?.msg?.mentions) ? envelope.msg.mentions : [],
             trigger,
+            messageTs: Date.parse(envelope.msg.ts),
             ts: Date.now(),
           }, { sessionId, vpId, threadId: thread.threadId, turnId });
         }
@@ -6323,6 +6324,11 @@ async function dispatchAcceptedSessionSend({
           ? msg.projectContext
           : null,
       });
+      // The coordinator committed the message. This read-model hint must not
+      // invalidate the send if the browser relay is unavailable.
+      void sendToServer({ type: 'yeaft_output', conversationId: yeaftConversationId, sessionId,
+        event: { type: 'session_message_activity', lastMessageAt: Date.parse(report.message.ts) },
+      }).catch(error => console.warn('[Yeaft] Session activity relay failed:', error.message));
       const routeWaitStart = perfNowMs();
       // Await only intake into the VP's append queue/inbox, not the model or
       // other running turns. The coordinator's target list alone is not an ack.

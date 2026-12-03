@@ -252,6 +252,7 @@ export function markAllToolsCompleted(store, convId, scope = null) {
 
 export function handleConversationCreated(store, msg) {
   const activate = finishCliConversationStartSuccess(store, msg, 'create_conversation');
+  const navigationFrom = activate ? store.visibleSessionNavigationOrigin?.() : null;
   const createdAgent = store.agents.find(a => a.id === msg.agentId);
   store.conversations = store.conversations.filter(c => c.id !== msg.conversationId);
   // Non-Claude providers (e.g. Copilot) boot their backend session in the
@@ -274,6 +275,7 @@ export function handleConversationCreated(store, msg) {
     disallowedTools: msg.disallowedTools ?? null
   });
   if (!activate) return;
+  const wasCurrent = store.currentConversation === msg.conversationId;
   store.currentAgent = msg.agentId;
   store.currentAgentInfo = createdAgent;
   // In split mode, assign new conversation to the requesting pane (via _pendingPaneId)
@@ -304,11 +306,16 @@ export function handleConversationCreated(store, msg) {
     type: 'system',
     content: t('store.convCreated', { agent: createdAgent?.name || msg.agentId, workDir: msg.workDir })
   });
+  if (!wasCurrent && store.currentView === 'chat'
+    && (store.currentConversation === msg.conversationId || store.panels.some(panel => panel.conversationId === msg.conversationId))) {
+    store.recordSessionNavigation?.({ runtimeProvider: msg.provider || 'claude-code', agentId: msg.agentId, sessionId: msg.conversationId }, navigationFrom);
+  }
   store.saveOpenSessions();
 }
 
 export function handleConversationResumed(store, msg) {
   const activate = finishCliConversationStartSuccess(store, msg, 'resume_conversation');
+  const navigationFrom = activate ? store.visibleSessionNavigationOrigin?.() : null;
   const resumedAgent = store.agents.find(a => a.id === msg.agentId);
   store.conversations = store.conversations.filter(c =>
     c.id !== msg.conversationId &&
@@ -331,6 +338,7 @@ export function handleConversationResumed(store, msg) {
     disallowedTools: msg.disallowedTools ?? null
   });
   if (!activate) return;
+  const wasCurrent = store.currentConversation === msg.conversationId;
   store.currentAgent = msg.agentId;
   store.currentAgentInfo = resumedAgent;
   // In split mode, assign resumed conversation to the requesting pane (via _pendingPaneId)
@@ -384,6 +392,10 @@ export function handleConversationResumed(store, msg) {
     lastSeenDbId: maxDbMessageId(store.messagesMap[msg.conversationId]),
     hasMoreOlder: !!msg.hasMoreMessages,
   };
+  if (!wasCurrent && store.currentView === 'chat'
+    && (store.currentConversation === msg.conversationId || store.panels.some(panel => panel.conversationId === msg.conversationId))) {
+    store.recordSessionNavigation?.({ runtimeProvider: msg.provider || 'claude-code', agentId: msg.agentId, sessionId: msg.conversationId }, navigationFrom);
+  }
   store.saveOpenSessions();
 }
 

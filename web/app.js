@@ -6,7 +6,8 @@ import { useBrowserStore } from './stores/browser.js';
 import { useCreationsStore } from './stores/creations.js';
 import { createI18n } from './utils/i18n.js';
 import { installAuthFetch } from './utils/auth-fetch.js';
-import { availableBossKeySessions, bossKeyCoverStorage, sameBossKeyRoute } from './utils/boss-key.js';
+import { availableBossKeySessions, bossKeyCoverStorage } from './utils/boss-key.js';
+import { availableSessionHistoryRows, sameSessionRoute, sessionNavigationHistory } from './utils/session-navigation-history.js';
 import { dismissDialogs } from './utils/dialog.js';
 import { invalidateCliConversationStartNavigation } from './stores/helpers/session.js';
 import { dismissImagePreviews } from './utils/imagePreview.js';
@@ -48,7 +49,7 @@ const App = {
     <div v-if="!authStore.initialized" class="auth-bootstrap" aria-busy="true"><span class="session-loading-spinner"></span></div>
     <LoginPage v-else-if="!authStore.isAuthenticated" />
     <template v-else>
-      <UserShortcutsRuntime @boss-key="onBossKey" />
+      <UserShortcutsRuntime @boss-key="onBossKey" :move-session="moveSessionHistory" />
       <BossKeyCover v-if="bossKeyCovered" :store="chatStore" @select="leaveBossKeyCover" />
       <template v-else>
         <PluginSaveNotices />
@@ -96,11 +97,13 @@ const App = {
       if (chatStore.workbenchExpanded) chatStore.toggleWorkbench();
     }
 
-    function openBossKeySession(row) {
+    function canOpenSessionJump(row) {
+      return row.routeRef.runtimeProvider === 'yeaft' || !!chatStore.resolveCatalogCliConversation(row);
+    }
+
+    function openSessionJump(row, navigationFrom = chatStore.visibleSessionNavigationOrigin()) {
       const { routeRef } = row;
-      if (routeRef.runtimeProvider !== 'yeaft' && !chatStore.conversations.some(conversation =>
-        conversation.id === routeRef.sessionId && conversation.agentId === routeRef.agentId
-        && conversation.type !== 'yeaft' && (conversation.provider || 'claude-code') === routeRef.runtimeProvider)) return false;
+      if (!canOpenSessionJump(row)) return false;
       // The destination must be the only visible conversation, not just one split pane.
       if (chatStore.isSplitMode) {
         try { localStorage.setItem('splitPanesSaved', JSON.stringify(chatStore.panels)); } catch {}
@@ -108,13 +111,13 @@ const App = {
         chatStore.activePanelId = null;
       }
       if (chatStore.uiMode === 'cosmos' && cosmosPage.value) {
-        if (!cosmosPage.value.openBossKeySession(row)) return false;
+        if (!cosmosPage.value.openSessionJump(row)) return false;
       } else {
-        if (!chatStore.openCatalogSession(row)) return false;
+        if (!chatStore.openCatalogSession(row, { navigationFrom })) return false;
         if (chatStore.uiMode === 'cosmos') initialCosmosSession.value = row;
         else classicSurfaceEpoch.value++;
       }
-      if (!sameBossKeyRoute(chatStore.activeSessionRoute, routeRef)) return false;
+      if (!sameSessionRoute(chatStore.activeSessionRoute, routeRef)) return false;
       if (chatStore.pendingAgentSelection && chatStore.pendingAgentSelection.agentId !== routeRef.agentId) {
         chatStore.selectAgent(routeRef.agentId);
       }
@@ -123,9 +126,23 @@ const App = {
       const owner = bossKeyOwner.value;
       Vue.nextTick(() => {
         if (owner === bossKeyOwner.value && !bossKeyCovered.value
-          && sameBossKeyRoute(chatStore.activeSessionRoute, routeRef) && chatStore.workbenchExpanded) chatStore.toggleWorkbench();
+          && sameSessionRoute(chatStore.activeSessionRoute, routeRef) && chatStore.workbenchExpanded) chatStore.toggleWorkbench();
       });
       return true;
+    }
+
+    function moveSessionHistory(step) {
+      const owner = bossKeyOwner.value;
+      if (!owner || bossKeyCovered.value) return false;
+      const rows = availableSessionHistoryRows(chatStore);
+      if (!rows.length) return false;
+      return sessionNavigationHistory(chatStore, String(owner)).move(step, route => {
+        const row = rows.find(candidate => sameSessionRoute(candidate.routeRef, route));
+        if (!row || !canOpenSessionJump(row)) return false;
+        initialCosmosSession.value = null;
+        closeOldSurfaces();
+        return openSessionJump(row);
+      });
     }
 
     function onBossKey(targets) {
@@ -133,7 +150,7 @@ const App = {
       initialCosmosSession.value = null;
       closeOldSurfaces();
       for (const row of availableBossKeySessions(targets, chatStore)) {
-        if (openBossKeySession(row)) return;
+        if (openSessionJump(row, null)) return;
       }
       bossKeyCoverStorage(bossKeyOwner.value, true);
       bossKeyCovered.value = true;
@@ -143,7 +160,7 @@ const App = {
       if (!bossKeyCovered.value || !availableBossKeySessions([row?.routeRef], chatStore)
         .some(current => current.catalogKey === row.catalogKey)) return;
       closeOldSurfaces();
-      if (!openBossKeySession(row)) return;
+      if (!openSessionJump(row, null)) return;
       bossKeyCoverStorage(bossKeyOwner.value, false);
       bossKeyCovered.value = false;
     }
@@ -205,7 +222,7 @@ const App = {
 
     return {
       authStore,
-      chatStore, cosmosPage, initialCosmosSession, classicSurfaceEpoch, bossKeyCovered, onBossKey, leaveBossKeyCover,
+      chatStore, cosmosPage, initialCosmosSession, classicSurfaceEpoch, bossKeyCovered, onBossKey, leaveBossKeyCover, moveSessionHistory,
     };
   }
 };

@@ -1,5 +1,19 @@
 const PROVIDERS = new Set(['yeaft', 'claude-code', 'copilot']);
 const MAX_TARGETS = 256;
+const BOSS_KEY_ACTIVITY_MS = 5 * 24 * 60 * 60_000;
+
+/** An Agent needs recent message evidence; reconnects, creations and metadata edits aren't messages. */
+export function recentBossKeyAgents(sessions, now = Date.now()) {
+  const active = new Set();
+  for (const session of sessions) {
+    const at = session?.lastMessageAt;
+    if (!session?.hidden && session?.catalogKey && session.routeRef?.agentId
+        && Number.isSafeInteger(at) && at >= now - BOSS_KEY_ACTIVITY_MS && at <= now + 5 * 60_000) {
+      active.add(session.routeRef.agentId);
+    }
+  }
+  return active;
+}
 const validId = value => typeof value === 'string' && value.trim() !== '' && value.length <= 512;
 
 /** A browser-local priority list. The first valid target per Agent wins. */

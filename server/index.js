@@ -15,6 +15,7 @@ import { startCosmicWebScheduler, stopCosmicWebScheduler } from './cosmic-web/se
 import { closeCosmicWebDb } from './db/cosmic-web-db.js';
 import { registerInstallerRoutes } from './routes/installer-routes.js';
 import { registerProxyRoutes, handleProxyWebSocketUpgrade } from './proxy.js';
+import { startAgentInventoryRetention } from './agent-inventory-retention.js';
 import { handleAgentConnection } from './ws-agent.js';
 import { handleWebConnection } from './ws-client.js';
 import { broadcastAgentList, sendToWebClient } from './ws-utils.js';
@@ -246,6 +247,7 @@ function reconcileAccountDeletions() {
 const accountDeletionTimer = setInterval(reconcileAccountDeletions, ACCOUNT_DELETION_RECONCILE_INTERVAL);
 accountDeletionTimer.unref?.();
 reconcileAccountDeletions();
+const stopAgentInventoryRetention = startAgentInventoryRetention();
 
 let agentVersionTimer;
 async function refreshAgentVersions() {
@@ -299,6 +301,7 @@ async function gracefulShutdown(signal) {
   console.log(`\n[Shutdown] Received ${signal}, starting graceful shutdown...`);
   clearInterval(accountDeletionTimer);
   clearInterval(agentVersionTimer);
+  stopAgentInventoryRetention();
   stopCosmicWebScheduler();
 
   // Stop HTTP admission immediately; existing requests and WebSockets can drain.

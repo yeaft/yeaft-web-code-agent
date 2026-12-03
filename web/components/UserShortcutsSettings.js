@@ -1,5 +1,5 @@
 import BossKeySettings from './BossKeySettings.js';
-import { SHORTCUT_ACTIONS, useUserShortcuts, shortcutFromEvent, isShortcutEvent, validateShortcut } from '../utils/user-shortcuts.js';
+import { DEFAULT_BINDINGS, SHORTCUT_ACTIONS, useUserShortcuts, shortcutFromEvent, isShortcutEvent, validateShortcut } from '../utils/user-shortcuts.js';
 
 export default {
   name: 'UserShortcutsSettings',
@@ -8,10 +8,7 @@ export default {
     const { preferences, ownerId, save, reset } = useUserShortcuts();
     const recording = Vue.ref('');
     const error = Vue.ref(null);
-    const suggestions = {
-      terminal: 'Alt+T', files: 'Alt+O', git: 'Alt+G', newSession: 'Alt+N', closeWorkbench: 'Alt+W',
-      quickSend1: 'Alt+1', quickSend2: 'Alt+2', quickSend3: 'Alt+3', quickSend4: 'Alt+4', quickSend5: 'Alt+5', bossKey: 'Alt+Q',
-    };
+    const suggestions = DEFAULT_BINDINGS;
     Vue.watch(ownerId, () => { recording.value = ''; error.value = null; }, { flush: 'sync' });
     function persist(patch, action = '') {
       const result = save(patch);

@@ -2,15 +2,17 @@ import { useAuthStore } from '../stores/auth.js';
 import { normalizeBossKeyTargets } from './boss-key.js';
 
 export const SHORTCUT_ACTIONS = Object.freeze([
-  'terminal', 'files', 'git', 'newSession', 'closeWorkbench',
+  'terminal', 'files', 'git', 'newSession', 'closeWorkbench', 'previousSession', 'nextSession',
   'quickSend1', 'quickSend2', 'quickSend3', 'quickSend4', 'quickSend5', 'bossKey',
 ]);
-const STORAGE_PREFIX = 'yeaft:user-shortcuts:v2:';
+const STORAGE_PREFIX = 'yeaft:user-shortcuts:v3:';
+const PRE_HISTORY_STORAGE_PREFIX = 'yeaft:user-shortcuts:v2:';
 const LEGACY_STORAGE_PREFIX = 'yeaft:user-shortcuts:v1:';
 const MODIFIERS = ['Ctrl', 'Meta', 'Alt', 'Shift'];
 const instances = new WeakMap();
-const DEFAULT_BINDINGS = Object.freeze({
-  terminal: 'Alt+T', files: 'Alt+O', git: 'Alt+G', newSession: 'Alt+N', closeWorkbench: 'Alt+W',
+export const DEFAULT_BINDINGS = Object.freeze({
+  terminal: 'Alt+T', files: 'Alt+O', git: 'Alt+G', newSession: 'Alt+N', closeWorkbench: 'Alt+Shift+W',
+  previousSession: 'Alt+W', nextSession: 'Alt+E',
   quickSend1: 'Alt+1', quickSend2: 'Alt+2', quickSend3: 'Alt+3', quickSend4: 'Alt+4', quickSend5: 'Alt+5', bossKey: 'Alt+Q',
 });
 const LEGACY_RECOMMENDED_BINDINGS = Object.freeze({
@@ -86,30 +88,27 @@ export function matchShortcut(event, binding) {
   return result.valid && !!result.binding && shortcutFromEvent(event) === result.binding;
 }
 
-function sanitizePreferences(value, { migrateLegacy = false } = {}) {
+function sanitizePreferences(value, { migrateLegacy = false, migratePreHistory = false } = {}) {
   const result = defaultUserShortcuts();
   if (!value || typeof value !== 'object') return result;
   result.bossKeyTargets = normalizeBossKeyTargets(value.bossKeyTargets);
   const inputBindings = value.bindings && typeof value.bindings === 'object' ? value.bindings : {};
-  const explicitBindings = new Set(Object.values(inputBindings).map(normalizeShortcut).filter(Boolean));
-  for (const action of SHORTCUT_ACTIONS) {
-    if (!Object.prototype.hasOwnProperty.call(inputBindings, action)
-      && explicitBindings.has(DEFAULT_BINDINGS[action])) result.bindings[action] = '';
+  const explicitActions = SHORTCUT_ACTIONS.filter(action => Object.hasOwn(inputBindings, action));
+  const claimed = new Set();
+  // Saved bindings take precedence over defaults (including swapped bindings).
+  for (const action of explicitActions) {
+    const validation = validateShortcut(inputBindings[action]);
+    let binding = validation.valid ? validation.binding : '';
+    if (migratePreHistory && action === 'closeWorkbench' && binding === 'Alt+W') continue;
+    if (migrateLegacy && LEGACY_RECOMMENDED_BINDINGS[action]?.includes(binding)) binding = DEFAULT_BINDINGS[action];
+    result.bindings[action] = claimed.has(binding) ? '' : binding;
+    if (binding) claimed.add(binding);
   }
-  const seenInputBindings = new Set();
   for (const action of SHORTCUT_ACTIONS) {
-    if (!Object.prototype.hasOwnProperty.call(value.bindings || {}, action)) continue;
-    const normalizedInput = normalizeShortcut(value.bindings[action]);
-    if (normalizedInput && seenInputBindings.has(normalizedInput)) {
-      result.bindings[action] = '';
-      continue;
-    }
-    if (normalizedInput) seenInputBindings.add(normalizedInput);
-    const validation = validateShortcut(value.bindings[action], result.bindings, action);
-    const binding = validation.valid ? validation.binding : '';
-    result.bindings[action] = migrateLegacy && LEGACY_RECOMMENDED_BINDINGS[action]?.includes(binding)
-      ? DEFAULT_BINDINGS[action]
-      : binding;
+    const oldCloseWorkbench = migratePreHistory && action === 'closeWorkbench'
+      && normalizeShortcut(inputBindings[action]) === 'Alt+W';
+    if (!oldCloseWorkbench && explicitActions.includes(action)) continue;
+    if (claimed.has(DEFAULT_BINDINGS[action])) result.bindings[action] = '';
   }
   return result;
 }
@@ -132,9 +131,10 @@ export function createUserShortcutsState(auth, { storage = () => globalThis.loca
           const target = storage();
           const suffix = encodeURIComponent(owner);
           const current = target?.getItem(STORAGE_PREFIX + suffix);
-          const legacy = target?.getItem(LEGACY_STORAGE_PREFIX + suffix);
-          value = JSON.parse(current || legacy || 'null');
-          preferences.value = sanitizePreferences(value, { migrateLegacy: !current && !!legacy });
+          const previous = !current && target?.getItem(PRE_HISTORY_STORAGE_PREFIX + suffix);
+          const legacy = !current && !previous && target?.getItem(LEGACY_STORAGE_PREFIX + suffix);
+          value = JSON.parse(current || previous || legacy || 'null');
+          preferences.value = sanitizePreferences(value, { migrateLegacy: !!legacy, migratePreHistory: !current });
           return;
         }
       } catch (_) {}

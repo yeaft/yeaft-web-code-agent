@@ -77,6 +77,7 @@ export function projectSessionCatalog({
       hidden: meta.hidden === true,
       sortRank: meta.sortRank ?? null,
       createdAt: session.created_at || null,
+      lastMessageAt: session.last_message_at || null,
       metadataUpdatedAt: session.metadata_updated_at ?? session.created_at ?? null,
     });
   }
@@ -99,6 +100,7 @@ export function projectSessionCatalog({
       hidden: meta.hidden === true,
       sortRank: meta.sortRank ?? null,
       createdAt: session.createdAt || null,
+      lastMessageAt: session.lastMessageAt || null,
       metadataUpdatedAt: session.metadataUpdatedAt ?? session.createdAt ?? null,
     });
   }

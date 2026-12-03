@@ -187,8 +187,12 @@ db.exec(`
   -- several seconds, so we time it just below. WAL mode (line 22) lets
   -- concurrent reads continue during the build; writers will block briefly.
   CREATE INDEX IF NOT EXISTS idx_messages_session_role_id ON messages(session_id, role, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_messages_session_text_time ON messages(session_id, created_at DESC)
+    WHERE message_type IN ('user', 'assistant');
   CREATE INDEX IF NOT EXISTS idx_daily_stats_date ON daily_stats(date);
   CREATE INDEX IF NOT EXISTS idx_agent_inventory_owner_seen ON agent_inventory(owner_id, last_seen_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_agent_inventory_connectivity
+    ON agent_inventory(MAX(last_seen_at, last_connected_at), id);
 
   -- Managed Sandbox control-plane state. Runtime resources are deliberately
   -- not created on this mixed-use Server Host; qualified Controllers report
@@ -565,6 +569,7 @@ const yeaftMigrations = [
   `ALTER TABLE yeaft_sessions ADD COLUMN sort_order INTEGER`,
   `ALTER TABLE yeaft_sessions ADD COLUMN metadata_updated_at INTEGER`,
   `ALTER TABLE yeaft_sessions ADD COLUMN task_json TEXT`,
+  `ALTER TABLE yeaft_sessions ADD COLUMN last_message_at INTEGER`,
 ];
 for (const migration of yeaftMigrations) {
   try { db.exec(migration); } catch (_) { /* column exists */ }
@@ -1115,6 +1120,13 @@ export const stmts = {
     SELECT * FROM sessions WHERE (user_id = ? OR user_id IS NULL) AND is_active = 1 ORDER BY updated_at DESC
   `),
 
+  getActiveSessionCatalogByUser: db.prepare(`
+    SELECT s.*, (SELECT created_at FROM messages WHERE session_id = s.id
+      AND message_type IN ('user', 'assistant') ORDER BY created_at DESC LIMIT 1) AS last_message_at
+    FROM sessions s WHERE (s.user_id = ? OR s.user_id IS NULL) AND s.is_active = 1
+    ORDER BY s.updated_at DESC
+  `),
+
   deleteSession: db.prepare(`
     DELETE FROM sessions WHERE id = ?
   `),
@@ -1464,6 +1476,26 @@ export const stmts = {
     SELECT * FROM agent_inventory ORDER BY last_seen_at DESC, name ASC, id ASC
   `),
 
+  // Split the keyset seek so SQLite can use both index keys even when many
+  // Agents share one timestamp. Only expired candidates are read.
+  getAgentInventoryAtCursor: db.prepare(`
+    SELECT id, MAX(last_seen_at, last_connected_at) AS last_connectivity_at
+    FROM agent_inventory
+    WHERE MAX(last_seen_at, last_connected_at) = ? AND id > ?
+    ORDER BY id LIMIT ?
+  `),
+  getAgentInventoryBeforeCutoff: db.prepare(`
+    SELECT id, MAX(last_seen_at, last_connected_at) AS last_connectivity_at
+    FROM agent_inventory
+    WHERE MAX(last_seen_at, last_connected_at) > ? AND MAX(last_seen_at, last_connected_at) < ?
+    ORDER BY MAX(last_seen_at, last_connected_at), id LIMIT ?
+  `),
+  deleteExpiredAgentInventory: db.prepare(`
+    DELETE FROM agent_inventory
+    WHERE id IN (SELECT value FROM json_each(?))
+      AND MAX(last_seen_at, last_connected_at) < ?
+  `),
+
   // Identity 操作 (multi-provider SSO)
   insertIdentity: db.prepare(`
     INSERT INTO user_identities (id, user_id, provider, subject, email, display_name, created_at, last_login_at)
@@ -1535,8 +1567,8 @@ export const stmts = {
   upsertYeaftSession: db.prepare(`
     INSERT INTO yeaft_sessions
       (id, user_id, agent_id, name, roster_json, default_vp_id, work_dir,
-       config_json, announcement, created_at, updated_at, is_archived, task_json)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       config_json, announcement, created_at, updated_at, is_archived, task_json, last_message_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id, agent_id, id) DO UPDATE SET
       user_id = COALESCE(excluded.user_id, user_id),
       name = excluded.name,
@@ -1545,10 +1577,16 @@ export const stmts = {
       work_dir = excluded.work_dir,
       config_json = excluded.config_json,
       task_json = excluded.task_json,
+      last_message_at = MAX(COALESCE(yeaft_sessions.last_message_at, 0), COALESCE(excluded.last_message_at, 0)),
       announcement = excluded.announcement,
       created_at = COALESCE(yeaft_sessions.created_at, excluded.created_at),
       updated_at = excluded.updated_at,
       is_archived = excluded.is_archived
+  `),
+
+  touchYeaftSessionMessage: db.prepare(`
+    UPDATE yeaft_sessions SET last_message_at = ?
+    WHERE id = ? AND user_id = ? AND agent_id = ? AND COALESCE(last_message_at, 0) < ?
   `),
 
   touchYeaftSessionMetadata: db.prepare(`

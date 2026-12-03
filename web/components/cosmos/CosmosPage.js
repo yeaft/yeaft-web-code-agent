@@ -2788,6 +2788,8 @@ export default {
       hideHoverImmediate();
       signalPopoverOpen.value = false;
       if (!agentId || !projectedAgentsMap.value[agentId]) return false;
+      const active = store.activeSessionRoute;
+      const navigationFrom = !isDrawerConversationCovered.value && active?.agentId === drawerAgentId.value ? active : null;
       if (!keepBand && (voyage.soaring || voyage.systemId !== 'sol' || voyage.warp)) {
         voyage.soaring = false;
         voyage.warp = null;
@@ -2805,16 +2807,15 @@ export default {
         const targetPlanetId = assignments.value.agentToPlanet[agentId];
         if (targetPlanetId) focusPlanet(targetPlanetId, { defaultZoom: 1.9 });
       }
+      if (session?.descriptor && !alreadySelected && !store.openCatalogSession(session.descriptor, { navigationFrom })) return false;
       quickAgentId.value = null;
       drawerAgentId.value = agentId;
       drawerOpen.value = true;
-      if (session?.descriptor) {
-        if (!alreadySelected) store.openCatalogSession?.(session.descriptor);
-      } else if (session?.id) {
+      if (!session?.descriptor && session?.id) {
         store.enterYeaft?.(agentId, { deferBootstrap: true });
-        store.setActiveSessionFilter?.(session.id, { agentId, force: creationOpen });
+        store.setActiveSessionFilter?.(session.id, { agentId, force: creationOpen, navigationFrom });
         store.reloadYeaftMessages?.();
-      } else if (agentId) {
+      } else if (!session?.descriptor) {
         store.enterYeaft?.(agentId);
       }
       const isNativeYeaft = !session?.runtimeProvider || session.runtimeProvider === 'yeaft';
@@ -2824,7 +2825,7 @@ export default {
       return true;
     }
 
-    function openBossKeySession(descriptor, { alreadySelected = false } = {}) {
+    function openSessionJump(descriptor, { alreadySelected = false } = {}) {
       const ref = descriptor.routeRef;
       if (!projectedAgentsMap.value[ref.agentId]) return false;
       bossKeyDrawerEpoch.value++;
@@ -3732,7 +3733,7 @@ export default {
     Vue.onMounted(() => {
       unmounted = false;
       if (props.initialSession) {
-        openBossKeySession(props.initialSession, { alreadySelected: true });
+        openSessionJump(props.initialSession, { alreadySelected: true });
         emit('initial-session-opened');
       }
       viewportWidth.value = window.innerWidth || 1280;
@@ -3849,7 +3850,7 @@ export default {
       onCanvasPointerDown, onCanvasContextMenu, onCanvasDblClick, resetCamera, onPlanetPointerDown, onPlanetHover, onPlanetLeave, onPlanetTagClick,
       onClickGalaxyStar, onDblClickGalaxyStar, openGalaxyCreation,
       onHoverCardEnter, onHoverCardLeave, onHoverCardFocusOut, onStageWheel, jumpToScale,
-      openBossKeySession, openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer, onReturnToGalaxy,
+      openSessionJump, openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer, onReturnToGalaxy,
       onToggleConstants, onToggleSignalTrigger, focusSignalTrigger, closeSignalPopover, onOpenSignal, onDismissSignal, onMarkAllSignalsRead,
       openQuickComposerFromDrawer, onDrawerResizeStart, onDrawerResize, onDrawerResizeEnd, onDrawerResizeReset,
       emitTelemetryBeam, onAutoRouted, jumpToWaitingAgent, assignFromMenu,

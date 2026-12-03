@@ -339,7 +339,8 @@ export async function handleAgentOutput(agentId, agent, msg) {
       await routeSessionTurnRetryResult(agentId, agent, msg);
       break;
 
-    case 'claude_output':
+    case 'claude_output': {
+      let lastMessageAt = null;
       // 保存消息到数据库
       try {
         const data = msg.data;
@@ -371,7 +372,9 @@ export async function handleAgentOutput(agentId, agent, msg) {
                 delete conv._pendingClientMessageId;
               }
               const metadata = Object.keys(metaParts).length > 0 ? JSON.stringify(metaParts) : null;
-              const dbId = messageDb.add(msg.conversationId, 'user', content, 'user', null, null, metadata);
+              const at = Date.now();
+              const dbId = messageDb.add(msg.conversationId, 'user', content, 'user', null, null, metadata, at);
+              lastMessageAt = at;
               msg.data.dbMessageId = dbId;
               if (clientMessageId) {
                 msg.data.clientMessageId = clientMessageId;
@@ -393,7 +396,9 @@ export async function handleAgentOutput(agentId, agent, msg) {
               content = JSON.stringify(data.message.content);
             }
             if (content) {
-              const dbId = messageDb.add(msg.conversationId, 'assistant', content, 'assistant');
+              const at = Date.now();
+              const dbId = messageDb.add(msg.conversationId, 'assistant', content, 'assistant', null, null, null, at);
+              lastMessageAt = at;
               msg.data.dbMessageId = dbId;
             }
           }
@@ -430,9 +435,11 @@ export async function handleAgentOutput(agentId, agent, msg) {
       await forwardToClients(agentId, msg.conversationId, {
         type: 'claude_output',
         conversationId: msg.conversationId,
+        ...(lastMessageAt ? { messageActivity: { agentId, lastMessageAt } } : {}),
         data: msg.data
       });
       break;
+    }
 
     case 'context_usage':
       await forwardToClients(agentId, msg.conversationId, {
@@ -683,6 +690,27 @@ export async function handleAgentOutput(agentId, agent, msg) {
     case 'yeaft_session_output':
     case 'session_output': {
       if (isRetiredDreamEvent(msg.event)) break;
+      const activityEvent = msg.event;
+      const isActivityHint = activityEvent?.type === 'session_message_activity';
+      // Older Agents echo the user message after its first turn; use that
+      // as evidence during rolling upgrades, never a reconnect or a rename.
+      if (isActivityHint || (activityEvent?.type === 'session_message' && activityEvent.text)) {
+        const sessionId = msg.sessionId;
+        const lastMessageAt = isActivityHint ? activityEvent.lastMessageAt
+          : (activityEvent.messageTs ?? activityEvent.ts);
+        try {
+          if (yeaftSessionDb.recordMessageActivity(agent.ownerId, agentId, sessionId, lastMessageAt)) {
+            for (const [, client] of webClients) {
+              if (client.authenticated && client.userId === agent.ownerId) {
+                await sendToWebClient(client, { type: 'session_message_activity', agentId, sessionId, lastMessageAt });
+              }
+            }
+          }
+        } catch (error) {
+          console.warn(`[Server] session activity relay failed for ${agentId}:`, error.message);
+        }
+        if (isActivityHint) break;
+      }
       // Journal terminal identities before the first await/broadcast, even if
       // there are no browsers online. Session reads can then clear older runs
       // that a freshly hydrated client has never received itself.

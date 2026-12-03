@@ -43,12 +43,23 @@ function isVisible(element, doc) {
   return true;
 }
 
-export function isGlobalShortcutFocusBlocked(event, doc = globalThis.document) {
+export function isGlobalShortcutFocusBlocked(event, doc = globalThis.document, { allowComposer = true } = {}) {
   const targets = [event?.target, doc?.activeElement, ...(event?.composedPath?.() || [])];
   if (targets.some(target => target?.closest?.(RAW_KEY_SINKS))) return true;
-  const inComposer = targets.some(target => target?.closest?.(MESSAGE_COMPOSER));
+  const inComposer = allowComposer && targets.some(target => target?.closest?.(MESSAGE_COMPOSER));
   if (!inComposer && targets.some(target => target?.closest?.(TEXT_ENTRY))) return true;
   return [...(doc?.querySelectorAll(MODALS) || [])].some(element => isVisible(element, doc));
+}
+
+/** Option+E may report Dead on macOS. Leave accent input alone in every text sink. */
+export function sessionNavigationShortcutStep(event, bindings, doc = globalThis.document) {
+  const deadAltE = event.key === 'Dead' && event.code === 'KeyE' && event.altKey
+    && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.repeat
+    && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229
+    && !event.getModifierState?.('AltGraph');
+  const matches = binding => deadAltE ? binding === 'Alt+E' : matchShortcut(event, binding);
+  const step = matches(bindings.previousSession) ? -1 : matches(bindings.nextSession) ? 1 : 0;
+  return step && !isGlobalShortcutFocusBlocked(event, doc, { allowComposer: !deadAltE }) ? step : 0;
 }
 
 /** Returns the dispatched action, or null without suppressing the key. Never handles quick sends. */

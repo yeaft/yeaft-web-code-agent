@@ -82,6 +82,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/server/agent-peer-relay.test.js",
   "test/server/agent-upgrade-idle.test.js",
   "test/server/agent-registry-version.test.js",
+  "test/server/agent-inventory-retention.test.js",
   "test/server/cli-conversation-start.test.js",
   "test/server/session-discovery.test.js",
   "test/server/shared-knowledge-relay.test.js",
@@ -121,6 +122,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/web/cosmos-creations.test.js",
   "test/web/cosmos-web.test.js",
   "test/web/boss-key.test.js",
+  "test/web/session-navigation-history.test.js",
   "test/web/brand-icons.test.js"
 ]);
 
@@ -140,6 +142,7 @@ export const E2E_TEST_FILES = Object.freeze([
   "e2e/tests/ui/response-presentation.spec.js",
   "e2e/tests/ui/retired-product-surfaces.spec.js",
   "e2e/tests/ui/scheduled-tasks.spec.js",
+  "e2e/tests/ui/session-navigation-history.spec.js",
   "e2e/tests/ui/session-fork-merge.spec.js",
   "e2e/tests/ui/session-parallel-turns.spec.js",
   "e2e/tests/ui/session-discovery.spec.js",

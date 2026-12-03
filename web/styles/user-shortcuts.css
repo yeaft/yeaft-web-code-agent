@@ -35,6 +35,9 @@
 .boss-key-agent { color: var(--text-primary); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
 .boss-key-rank { color: var(--text-muted); }
 .boss-key-order { display: flex; flex-wrap: wrap; gap: var(--space-0-5); }
+.boss-key-saved { margin-block-start: var(--space-2); }
+.boss-key-saved summary { color: var(--text-primary); cursor: pointer; min-height: var(--control-height-sm); }
+.boss-key-saved-target { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .boss-key-order button { min-width: var(--control-height-sm); min-height: var(--control-height-sm); }
 .boss-key-cover {
   position: fixed;

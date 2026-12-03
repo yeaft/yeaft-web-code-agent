@@ -1,5 +1,7 @@
 import { stmts } from './connection.js';
 
+const PRUNE_BATCH_SIZE = 200;
+
 function jsonArray(value) {
   return JSON.stringify(Array.isArray(value) ? value : []);
 }
@@ -113,6 +115,30 @@ export const agentInventoryDb = {
       id,
     );
     return result.changes > 0;
+  },
+
+  /**
+   * Prune one page of inventory older than the cutoff, skipping all registered
+   * Agents. Returns the next cursor, or null when the sweep is done.
+   * @param {number} cutoff - Exclusive cutoff in Unix milliseconds
+   * @param {ReadonlyMap<string, object>} registeredAgents - Current context.agents
+   * @param {{id:string, last_connectivity_at:number}|null} cursor - Last candidate examined
+   */
+  pruneExpiredBatch(cutoff, registeredAgents, cursor) {
+    const candidates = cursor
+      ? stmts.getAgentInventoryAtCursor.all(cursor.last_connectivity_at, cursor.id, PRUNE_BATCH_SIZE)
+      : [];
+    if (candidates.length < PRUNE_BATCH_SIZE) {
+      candidates.push(...stmts.getAgentInventoryBeforeCutoff.all(
+        cursor?.last_connectivity_at ?? -Infinity, cutoff, PRUNE_BATCH_SIZE - candidates.length,
+      ));
+    }
+
+    // No yield between the map check and delete: WebSocket registration and
+    // heartbeats cannot interleave with this batch on the Server event loop.
+    const expiredIds = candidates.filter(({ id }) => !registeredAgents.has(id)).map(({ id }) => id);
+    if (expiredIds.length) stmts.deleteExpiredAgentInventory.run(JSON.stringify(expiredIds), cutoff);
+    return candidates.length === PRUNE_BATCH_SIZE ? candidates.at(-1) : null;
   },
 
   /** Return all historical Agent records, newest last-seen first. */

@@ -55,6 +55,7 @@ function mapRow(row) {
     createdAt: row.created_at || null,
     updatedAt: row.updated_at,
     metadataUpdatedAt: row.metadata_updated_at || null,
+    lastMessageAt: row.last_message_at || null,
     isArchived: row.is_archived === 1,
     // fix-yeaft-session-list-and-menu: persisted pin state. Decorated
     // onto outgoing snapshots in server/handlers/agent-output.js so the
@@ -68,7 +69,17 @@ function mapRow(row) {
   };
 }
 
+function isMessageTime(value) {
+  // Allow modest clock skew, but not a far-future value that can never expire.
+  return Number.isSafeInteger(value) && value > 0 && value <= Date.now() + 5 * 60_000;
+}
+
 export const yeaftSessionDb = {
+  recordMessageActivity(userId, agentId, sessionId, at) {
+    if (!userId || !agentId || typeof sessionId !== 'string' || !sessionId || !isMessageTime(at)) return false;
+    return stmts.touchYeaftSessionMessage.run(at, sessionId, userId, agentId, at).changes > 0;
+  },
+
   /**
    * Upsert one session from a snapshot row. Returns nothing.
    *
@@ -103,6 +114,7 @@ export const yeaftSessionDb = {
       now,
       0,
       safeJsonStringify(session.task && typeof session.task === 'object' && !Array.isArray(session.task) ? session.task : null),
+      isMessageTime(session.lastMessageAt) ? session.lastMessageAt : null,
     );
     if (session.metadataUpdatedAt) {
       stmts.touchYeaftSessionMetadata.run(

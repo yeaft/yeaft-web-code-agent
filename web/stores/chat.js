@@ -1,5 +1,6 @@
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../utils/legacy-product-surfaces.js';
 import { useAuthStore } from './auth.js';
+import { availableSessionHistoryRows, sameSessionRoute, sessionNavigationHistory } from '../utils/session-navigation-history.js';
 import {
   persistedYeaftUserMessageId, yeaftTurnDeletionFence, isYeaftTurnDeletionFenceCurrent,
   isYeaftTurnDeletionFrameCurrent, settleYeaftTurnDeletion, YEAFT_DELETE_TURN_TIMEOUT_MS,
@@ -7642,6 +7643,8 @@ export const useChatStore = defineStore('chat', {
     },
 
     setActiveSessionFilter(groupId, opts = {}) {
+      const from = opts.remember === false ? null
+        : (opts.navigationFrom === undefined ? this.visibleSessionNavigationOrigin() : opts.navigationFrom);
       const prev = this.yeaftActiveSessionFilter || null;
       const next = groupId || null;
       const targetAgentId = next
@@ -7693,6 +7696,8 @@ export const useChatStore = defineStore('chat', {
       gs?.setActive?.(next, targetAgentId);
       if (opts.remember !== false && next) {
         gs?.rememberSessionSelection?.(next, opts.agentId || null, gs.activeSessionKey);
+        const route = { runtimeProvider: 'yeaft', agentId: targetAgentId, sessionId: next };
+        if (sameSessionRoute(this.activeSessionRoute, route)) this.recordSessionNavigation(route, from);
       }
       if (scheduledTaskHelpers.isScheduledTaskSessionVisible(this, next, targetAgentId)
           && this.hasKnownYeaftSession(next, targetAgentId)) {
@@ -8723,10 +8728,47 @@ export const useChatStore = defineStore('chat', {
       }
       return true;
     },
-    openCatalogSession(descriptor) {
+    visibleSessionNavigationOrigin() {
+      // Galaxy owns its drawer visibility and supplies an origin explicitly.
+      if (this.uiMode !== 'classic' || this.workCenterOpen || this.digitalPersonOpen || this.pluginCenterOpen) return null;
+      if (this.currentView === 'chat' && this.isSplitMode) {
+        const panel = this.panels.find(row => row.id === (this.activePanelId || this.panels[0]?.id));
+        const row = this.conversations.find(row => row.id === panel?.conversationId && row.type !== 'yeaft');
+        return row && { runtimeProvider: row.provider || 'claude-code', agentId: row.agentId, sessionId: row.id };
+      }
+      return this.activeSessionRoute;
+    },
+    recordSessionNavigation(route, from) {
+      const auth = useAuthStore();
+      if (!auth.isAuthenticated || !auth.userId) return;
+      // A local restore pointer alone isn't proof of a usable prior route.
+      sessionNavigationHistory(this, String(auth.userId)).record(route, () =>
+        from && availableSessionHistoryRows(this).some(row => sameSessionRoute(row.routeRef, from)) ? from : null);
+    },
+    resolveCatalogCliConversation(descriptor) {
+      const ref = descriptor?.routeRef;
+      if (!['claude-code', 'copilot'].includes(ref?.runtimeProvider)
+        || !ref.agentId || !ref.sessionId || descriptor.catalogKey !== chatCatalogKey(ref.sessionId)) return null;
+      const existing = this.conversations.find(row => row.id === ref.sessionId && row.type !== 'yeaft');
+      if (existing) {
+        return existing.agentId === ref.agentId && (existing.provider || 'claude-code') === ref.runtimeProvider
+          ? existing : null;
+      }
+      // Catalog and conversation inventory are independent projections. Only a
+      // fresh, authenticated server catalog can fill in missing CLI metadata.
+      if (this.sessionCatalogProtocolSupported !== true) return null;
+      const row = availableSessionHistoryRows(this).find(candidate =>
+        candidate.catalogKey === descriptor.catalogKey && sameSessionRoute(candidate.routeRef, ref));
+      if (!row) return null;
+      return { id: ref.sessionId, agentId: ref.agentId, provider: ref.runtimeProvider,
+        type: 'chat', workDir: row.workDir || '', title: row.title, agentName: row.agentName, agentOnline: true };
+    },
+    openCatalogSession(descriptor, { navigationFrom = this.visibleSessionNavigationOrigin() } = {}) {
       if (!descriptor?.catalogKey || !descriptor.routeRef) return false;
       const { runtimeProvider, agentId, sessionId } = descriptor.routeRef;
       if (!['yeaft', 'claude-code', 'copilot'].includes(runtimeProvider)) return false;
+      const cli = runtimeProvider !== 'yeaft' && this.resolveCatalogCliConversation(descriptor);
+      if (runtimeProvider !== 'yeaft' && !cli) return false;
       sessionHelpers.invalidateCliConversationStartNavigation(this);
       // Leave auxiliary surfaces before provider navigation can short-circuit
       // for an already-active Session (including CLI split panes).
@@ -8740,13 +8782,13 @@ export const useChatStore = defineStore('chat', {
         // visible while reloadYeaftMessages replaces its persisted window.
         const wasSyncing = this.isSessionHistorySyncing(descriptor.routeRef);
         this.enterYeaft(agentId, { deferBootstrap: true });
-        this.setActiveSessionFilter(sessionId, { agentId, force: false });
+        this.setActiveSessionFilter(sessionId, { agentId, force: false, navigationFrom });
         if (!wasSyncing) this.reloadYeaftMessages();
-        return true;
+        return sameSessionRoute(this.activeSessionRoute, descriptor.routeRef);
       }
+      if (!this.conversations.includes(cli)) this.conversations.push(cli);
       if (this.currentView === 'yeaft') this.activateChatView({ persistPreference: true, restoreColdSelection: false });
-      this.selectConversation(sessionId, agentId, { refresh: true });
-      return true;
+      return this.selectConversation(sessionId, agentId, { refresh: true, runtimeProvider, navigationFrom });
     },
     syncChatConversationHistory(conversationId) {
       if (!conversationId) return null;
@@ -8938,7 +8980,20 @@ export const useChatStore = defineStore('chat', {
     selectAgent(agentId) { return convHelpers.selectAgent(this, agentId); },
     createConversation(workDir, agentId = null, disallowedTools = null, options = undefined) { convHelpers.createConversation(this, workDir, agentId, disallowedTools, options); },
     resumeConversation(claudeSessionId, workDir, agentId = null, disallowedToolsOrOptions = null, maybeOptions = null) { convHelpers.resumeConversation(this, claudeSessionId, workDir, agentId, disallowedToolsOrOptions, maybeOptions); },
-    selectConversation(conversationId, agentId, options = {}) { convHelpers.selectConversation(this, conversationId, agentId, options); },
+    selectConversation(conversationId, agentId, options = {}) {
+      const conversation = this.conversations.find(row => row?.id === conversationId && row.type !== 'yeaft');
+      const route = conversation && {
+        runtimeProvider: conversation.provider || 'claude-code', agentId: conversation.agentId, sessionId: conversationId,
+      };
+      if (options.runtimeProvider && (!route || route.runtimeProvider !== options.runtimeProvider || route.agentId !== agentId)) return false;
+      const from = options.navigationFrom === undefined ? this.visibleSessionNavigationOrigin() : options.navigationFrom;
+      convHelpers.selectConversation(this, conversationId, agentId, options);
+      const selected = !!route && this.currentView === 'chat' && (this.isSplitMode
+        ? this.panels.find(panel => panel.id === (this.activePanelId || this.panels[0]?.id))?.conversationId === conversationId
+        : sameSessionRoute(this.activeSessionRoute, route));
+      if (selected) this.recordSessionNavigation(route, from);
+      return selected;
+    },
     updateConversationSettings(conversationId, settings) { convHelpers.updateConversationSettings(this, conversationId, settings); },
     toggleConversationMcp(serverName, enabled) { convHelpers.toggleConversationMcp(this, serverName, enabled); },
     deleteConversation(conversationId, agentId) { convHelpers.deleteConversation(this, conversationId, agentId); },
