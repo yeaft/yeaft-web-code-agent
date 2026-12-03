@@ -426,7 +426,11 @@ export function createCliSessionRunner({
       const meta = handle.getMeta();
       const sceneId = options.internal
         ? (isSessionSceneId(options.sceneId) ? options.sceneId : null)
-        : (meta.task ? null : loadSessionConfig(loaded.yeaftDir, sessionId).sceneId || null);
+        : (meta.task
+            ? null
+            : (isSessionSceneId(options.sceneId)
+                ? options.sceneId
+                : loadSessionConfig(loaded.yeaftDir, sessionId).sceneId || null));
       let routingIntent = options.routingIntent && typeof options.routingIntent === 'object'
         ? options.routingIntent
         : null;
