@@ -3179,11 +3179,17 @@ export class Engine {
       // Only a bridge-projected text note enters the query tape. Never splice
       // peer provider state, thinking signatures or unpaired tool arcs here.
       // Appending at loop boundaries also preserves signed Anthropic prefixes.
-      const peerContext = typeof getPeerContext === 'function' ? getPeerContext() : '';
+      // Never append peer context, queued user supplements, or async completion
+      // notes while resuming an Anthropic `pause_turn` server operation: the
+      // continuation request must end on the exact paused assistant response.
+      // Deferred updates drain as soon as the paused operation resolves.
+      const peerContext = !pendingServerOperation && typeof getPeerContext === 'function' ? getPeerContext() : '';
       if (typeof peerContext === 'string' && peerContext) {
         conversationMessages.push({ role: 'user', content: peerContext });
       }
-      const appendedBeforeStream = this.#drainPendingUserMessages(drainPendingUserMessages);
+      const appendedBeforeStream = pendingServerOperation
+        ? []
+        : this.#drainPendingUserMessages(drainPendingUserMessages);
       syncProgressInput(appendedBeforeStream);
       if (appendedBeforeStream.length > 0) {
         for (const item of appendedBeforeStream) {
@@ -3200,11 +3206,6 @@ export class Engine {
           };
         }
       }
-      // Never append a synthetic async-completion user row while resuming an
-      // Anthropic `pause_turn` server operation: the continuation request must
-      // end on the exact paused assistant response. Deferred completions drain
-      // as soon as the paused operation resolves (either before the next loop
-      // or at the post-response async-task check).
       const taskResultUpdatesBeforeStream = pendingServerOperation
         ? []
         : this.#drainPendingTaskResultUpdates(conversationMessages, requestConfig.language);

@@ -232,13 +232,15 @@ describe('Engine turn tool-list cache stability', () => {
     expect(delegateActive.has('WaitAgent')).toBe(true);
     expect(delegateActive.has('GitRead')).toBe(false);
 
-    const launchAgent = resolveActiveToolNames({
-      toolNames,
-      prompt: 'Launch an agent to audit the patch',
-      messages: [],
-    });
-    expect(launchAgent.has('SpawnAgent')).toBe(true);
-    expect(launchAgent.has('WaitAgent')).toBe(true);
+    for (const prompt of [
+      'Launch an agent to audit the patch',
+      'Launch two agents to audit the patch',
+      '启动两个子 Agent 来并行检查',
+    ]) {
+      const launchAgent = resolveActiveToolNames({ toolNames, prompt, messages: [] });
+      expect(launchAgent.has('SpawnAgent'), prompt).toBe(true);
+      expect(launchAgent.has('WaitAgent'), prompt).toBe(true);
+    }
 
     const reviewActive = resolveActiveToolNames({
       toolNames,
@@ -251,7 +253,9 @@ describe('Engine turn tool-list cache stability', () => {
     for (const prompt of [
       'Review the diff before commit on this branch',
       'Review the staged changes',
+      'Review the latest staged changes',
       '审查本次改动',
+      '审查一下本次改动',
       '查看 git 提交历史并合并分支',
     ]) {
       const gitOnly = resolveActiveToolNames({ toolNames, prompt, messages: [] });
@@ -356,12 +360,14 @@ describe('Engine turn tool-list cache stability', () => {
     }
   });
 
-  it('defers async completion notes while resuming an Anthropic pause_turn server operation, then delivers once resolved', async () => {
+  it('defers peer context, queued supplements, and async completion notes while resuming an Anthropic pause_turn server operation, then delivers once resolved', async () => {
     const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-async-pause-turn-'));
     try {
       const store = new ConversationStore(yeaftDir);
       const requests = [];
       let callIdx = 0;
+      const inbox = [];
+      let pendingPeerDelta = '';
       const nativeState = {
         version: 1,
         protocol: 'anthropic',
@@ -407,36 +413,51 @@ describe('Engine turn tool-list cache stability', () => {
               yield { type: 'stop', stopReason: 'end_turn' };
               return;
             }
-            yield { type: 'text_delta', text: 'Consumed async completion.' };
+            yield { type: 'text_delta', text: 'Consumed deferred updates.' };
             yield { type: 'stop', stopReason: 'end_turn' };
           },
         },
       });
 
       const events = [];
-      for await (const ev of engine.query({ prompt: 'Run probe with pause_turn', sessionId: 'sess-pause' })) {
+      for await (const ev of engine.query({
+        prompt: 'Run probe with pause_turn',
+        sessionId: 'sess-pause',
+        drainPendingUserMessages: () => inbox.splice(0),
+        getPeerContext: () => {
+          const delta = pendingPeerDelta;
+          pendingPeerDelta = '';
+          return delta;
+        },
+      })) {
         events.push(ev);
         if (ev.type === 'turn_end' && ev.stopReason === 'pause_turn_continue') {
+          pendingPeerDelta = '[Session peer context] sibling peer note during pause';
+          inbox.push({ content: 'queued user supplement during pause', internal: false });
           expect(engine.notifyAsyncTaskCompleted('task-pause-1', 'sub-agent finished during pause')).toBe(true);
         }
       }
 
       expect(requests).toHaveLength(4);
-      // Request 3 resumes the paused Anthropic assistant turn verbatim — MUST NOT append a synthetic user row.
+      // Request 3 resumes the paused Anthropic assistant turn verbatim — MUST NOT append peer context,
+      // queued supplements, or async completion notes during pause_turn.
       expect(requests[2].at(-1)).toMatchObject({ role: 'assistant', content: 'Server tool paused.' });
-      expect(requests[2].some(m => typeof m.content === 'string' && m.content.includes('sub-agent finished during pause'))).toBe(false);
+      const pausedReqText = JSON.stringify(requests[2]);
+      expect(pausedReqText).not.toContain('sibling peer note during pause');
+      expect(pausedReqText).not.toContain('queued user supplement during pause');
+      expect(pausedReqText).not.toContain('sub-agent finished during pause');
 
-      // Once pause_turn resolves, Request 4 receives the deferred completion append-only without mutating tc-spawn.
+      // Once pause_turn resolves, Request 4 receives all deferred updates append-only without mutating tc-spawn.
       expect(requests[3].find(m => m.role === 'tool' && m.toolCallId === 'tc-spawn')?.content).toBe('spawned-initial');
-      expect(requests[3].at(-1)).toMatchObject({
-        role: 'user',
-        content: expect.stringContaining('sub-agent finished during pause'),
-      });
+      const postPauseText = JSON.stringify(requests[3]);
+      expect(postPauseText).toContain('sibling peer note during pause');
+      expect(postPauseText).toContain('queued user supplement during pause');
+      expect(postPauseText).toContain('sub-agent finished during pause');
       expect(events.filter(e => e.type === 'tool_result_update')).toEqual([
         expect.objectContaining({ toolCallId: 'tc-spawn', taskId: 'task-pause-1', content: 'sub-agent finished during pause' }),
       ]);
       expect(store.loadRecentBySession('sess-pause', 20).filter(r => r.role === 'user').map(r => r.content))
-        .toEqual(['Run probe with pause_turn']);
+        .toEqual(['Run probe with pause_turn', 'queued user supplement during pause']);
     } finally {
       await closeConversationHistoryIndexes();
       rmSync(yeaftDir, { recursive: true, force: true });
@@ -582,17 +603,30 @@ describe('Engine turn tool-list cache stability', () => {
     expect(stickyPreventsHardCompact.messages[4].content).toContain('Unchanged read output');
     expect(stickyPreventsHardCompact.messages[6].content).toBe(repeatedBody);
 
-    // Under severe soft-budget pressure (hard window easily fits both bodies, so hard
-    // pass leaves c1 intact, then pre-dedup references c1 and softCompact must sample c1),
-    // the fallback ensures c2 never retains a dangling reference to a sampled original.
-    const severeSoftPressure = fitProviderRequestToContext(messages, {
-      contextWindow: 3_000,
-      toolResultCompactionRatio: 0.15,
+    // Under severe soft-budget pressure with a sticky reference AND prior history that
+    // fits only while c2 is deduplicated, sampling original c1 triggers the sticky
+    // fallback: c2 loses its dangling reference, history capacity is rebudgeted to
+    // respect contextWindow, and estimatedTokens stays within the hard window.
+    const priorHistory = [
+      { role: 'user', content: 'OLDER_HISTORY_BLOCK_'.repeat(80) },
+      { role: 'assistant', content: 'older ack' },
+      { role: 'user', content: 'RECENT_HISTORY_BLOCK_'.repeat(30) },
+      { role: 'assistant', content: 'recent ack' },
+    ];
+    const severeSoftPressure = fitProviderRequestToContext([...priorHistory, ...messages], {
+      contextWindow: 1_800,
+      historyMessageCount: priorHistory.length,
+      toolResultCompactionRatio: 0.25,
       repeatedToolResultRefs,
+      deduplicatedToolCallIds: new Set(['c2']),
     });
+    const severeC1 = severeSoftPressure.messages.find(m => m.role === 'tool' && m.toolCallId === 'c1');
+    const severeC2 = severeSoftPressure.messages.find(m => m.role === 'tool' && m.toolCallId === 'c2');
     expect(severeSoftPressure.meta.compactedToolResults).toBeGreaterThanOrEqual(1);
-    expect(severeSoftPressure.messages[2].content.length).toBeLessThan(repeatedBody.length);
-    expect(severeSoftPressure.messages[4].content).not.toContain('Unchanged read output');
+    expect(severeC1?.content.length).toBeLessThan(repeatedBody.length);
+    expect(severeC2?.content).not.toContain('Unchanged read output');
+    expect(severeSoftPressure.meta.historyMessagesAfter).toBeLessThan(priorHistory.length);
+    expect(severeSoftPressure.meta.estimatedTokens).toBeLessThanOrEqual(1_800);
 
     // Streamlined software scene stays focused (dropping unrelated encyclopedia checklists)
     // and includes line-by-line spec boundary checks.
