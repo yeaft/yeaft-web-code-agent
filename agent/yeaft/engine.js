@@ -1242,14 +1242,16 @@ export class Engine {
    *
    * @param {string|null} collabToolPolicy
    * @param {Set<string>|null} activeToolNames
+   * @param {string} [protocol] Effective protocol of the captured provider route
    * @returns {import('./llm/adapter.js').UnifiedToolDef[]}
    */
-  #getToolDefs(collabToolPolicy = null, activeToolNames = null) {
+  #getToolDefs(collabToolPolicy = null, activeToolNames = null, protocol) {
     if (this.#toolRegistry) {
       return this.#toolRegistry.getToolDefs(this.#config?.language || 'en', {
         collabToolPolicy,
         plugins: this.#config?.plugins,
         activeToolNames,
+        protocol,
       });
     }
     const defs = [];
@@ -3055,8 +3057,8 @@ export class Engine {
         : this.#adapter;
       const routedProvider = this.#adapter.getProviderForModel?.(currentModel);
       const effortModel = findEffortModelEntry(requestConfig, currentModel, routedProvider?.name);
-      const effortProtocol = effortModel?.protocol || this.#adapter.getProtocolForModel?.(currentModel)
-        || routedProvider?.protocol || requestConfig.adapter;
+      const routedProtocol = this.#adapter.getProtocolForModel?.(currentModel);
+      const effortProtocol = effortModel?.protocol || routedProtocol || routedProvider?.protocol || requestConfig.adapter;
       const normalizeRequestEffort = value => normalizeRoutedEffort(value, currentModel, effortModel, effortProtocol);
       retryPolicy = resolveRetryPolicy(requestConfig);
 
@@ -3242,7 +3244,8 @@ export class Engine {
         ? this.#taskManager.listActiveTasks(runtimeSessionId)
         : [];
       activeToolNames = syncTurnActiveToolNames();
-      toolDefs = this.#getToolDefs(effectiveCollabToolPolicy, activeToolNames);
+      const toolProtocol = normalizeProtocolName(routedProtocol || requestConfig.adapter);
+      toolDefs = this.#getToolDefs(effectiveCollabToolPolicy, activeToolNames, toolProtocol);
       // Only a child registry supplies this policy. Budget exhaustion closes
       // investigation, not the evidence-bearing conversation: reserve one
       // tool-free response for a useful handoff, under the existing signal.

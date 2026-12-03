@@ -162,6 +162,8 @@ router 解析 `<provider-name>` 找到 provider 配置，用 `<model-id>` 调对
 
 ## 原生 continuation 与 preserved thinking
 
+原生引擎走 Anthropic Messages、且 `Bash` 已获授权时，发送精简的工具描述：同轮安排独立只读调用，合并不需要模型在中间决策的 Shell 检查，并用针对用户要求的断言和真实退出状态验证结果。此优化不改变工具权限、并行执行规则、推理档位或 Claude Code CLI provider。
+
 Anthropic-compatible 网关的签名 thinking / redacted thinking 随同原始 assistant blocks 保存和重放；不要求网关使用官方域名，也不要求为普通静态 `apiKey` 手工设置 `nativeReasoningState` 或 `credentialScopeId`。静态凭据只保存 SHA-256 指纹；Copilot 使用本次交换所用 GitHub 源凭据的指纹，短期 API token 刷新不会改变 scope，切换源凭据则拒绝重放。provider、endpoint、model 和 instance / owner / Session / VP / thread 仍逐项隔离。
 
 当有效协议为 Anthropic Messages API 时，对已知默认省略 thinking 摘要的 Claude 型号（Claude 5 / 5.5、Fable / Mythos 5–5.2、Mythos Preview，以及已启用 thinking 的 Opus 4.7 / 4.8），官方和兼容代理路由都默认补 `thinking.display: "summarized"`，不依赖上游域名。未知型号和 OpenAI Responses 不变；显式 `extraBody.thinking.display`（包括 `omitted`）优先，子 Agent 限制 effort 时也保留该设置，`disabled` / `between_tools` 不补 display。摘要不等于原始内部推理，也不保证在固定超时前一定有进展。

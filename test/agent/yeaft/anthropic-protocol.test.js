@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
 import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
 import { GeminiAdapter } from '../../../agent/yeaft/llm/gemini.js';
@@ -13,6 +13,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTrace, DebugTrace } from '../../../agent/yeaft/debug-trace.js';
 import { commitSessionTurnDeletion } from '../../../agent/yeaft/conversation/turn-deletion-journal.js';
+import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
+import { Engine } from '../../../agent/yeaft/engine.js';
+import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
+import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
+import bashTool from '../../../agent/yeaft/tools/bash.js';
 
 const identity = { instanceScope: 'instance', ownerScope: 'owner', sessionId: 'session', vpId: 'vp', threadId: 'main' };
 const context = createProviderContext({ protocol: 'anthropic', providerId: 'test', credentialScopeId: 'account', model: 'claude-opus-5-5' });
@@ -23,6 +28,54 @@ const collect = async generator => { const events = []; for await (const event o
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Anthropic evolving Messages protocol', () => {
+  it.each(['direct', 'routed'])('sends concise %s Messages Bash guidance without changing tools or a signed batch', async (route) => {
+    const yeaftDir = mkdtempSync(join(tmpdir(), 'anthropic-bash-'));
+    onTestFinished(() => rmSync(yeaftDir, { recursive: true, force: true }));
+    const signed = [{ type: 'thinking', thinking: '', signature: 'batch-signature' },
+      { type: 'tool_use', id: 'check-1', name: 'Bash', input: { command: 'check fixture' } }];
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(json({ id: 'signed', content: signed, stop_reason: 'tool_use' }))
+      .mockResolvedValueOnce(json({ content: [{ type: 'text', text: 'done' }], stop_reason: 'end_turn' }));
+    vi.stubGlobal('fetch', fetch);
+    const registry = new ToolRegistry();
+    const execute = vi.fn(async () => 'fixture passed');
+    registry.register({ ...bashTool, execute });
+    const routed = route === 'routed';
+    const provider = { name: 'proxy', apiKey: 'synthetic', baseUrl: 'https://gateway.invalid' };
+    const adapter = routed ? new AdapterRouter({ providers: [
+      { ...provider, protocol: 'openai-responses', models: [{ id: params.model, protocol: 'anthropic' }] },
+    ] }) : new AnthropicAdapter(provider);
+    const engine = new Engine({
+      adapter,
+      config: { adapter: routed ? 'openai-responses' : 'anthropic', model: routed ? `proxy/${params.model}` : params.model,
+        modelEffort: 'max', maxOutputTokens: 4096, projectDocMaxBytes: 0 },
+      trace: new NullTrace(),
+      toolRegistry: registry,
+      yeaftDir,
+    });
+    const events = await collect(engine.query({ prompt: 'Verify the fixtures', messages: [], sessionId: 'fixtures' }));
+    expect(events.filter(event => event.type === 'error')).toEqual([]);
+    expect(events.find(event => event.type === 'turn_end' && event.terminal)).toMatchObject({ stopReason: 'end_turn' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [first, next] = fetch.mock.calls.map(([, request]) => JSON.parse(request.body));
+    const generic = registry.getToolDefs('en', { protocol: 'openai-responses' })[0];
+    const [bash] = first.tools;
+    expect(bash.description).toMatch(/independent.*same (?:response|batch)/i);
+    expect(bash.description).toMatch(/assertions/i);
+    expect(Buffer.byteLength(bash.description)).toBeLessThan(Buffer.byteLength(generic.description));
+    expect(bash.input_schema).toEqual(generic.parameters);
+    expect(first.output_config.effort).toBe('max');
+    expect(next.tools).toEqual(first.tools);
+    expect(next.messages[1].content).toEqual(signed);
+    expect(next.messages.at(-1)).toMatchObject({ role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'check-1', content: 'fixture passed' },
+    ] });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(registry.getToolDefs('zh', { protocol: 'anthropic' })[0].description).toContain('断言');
+    expect(registry.getToolDefs('en', { protocol: 'anthropic', activeToolNames: new Set() })).toEqual([]);
+    expect(registry.getToolDefs('en', { protocol: 'gemini' })[0]).toEqual(generic);
+  });
+
   it('validates actual byte limits and signed prefixes before dispatch, and appends supported instruction/tool changes', async () => {
     const signed = [{ type: 'thinking', thinking: '', signature: 'opaque-signature' },
       { type: 'tool_use', id: 'read', name: 'Read', input: {} }];

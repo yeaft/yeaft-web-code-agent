@@ -239,6 +239,16 @@ Guidelines:
 - 前台命令的超时和清理状态会返回给你；由你决定检查、重试、停止或改用后台任务
 - stderr 单独捕获并包含在结果中`
   },
+  descriptionByProtocol: {
+    anthropic: {
+      en: `Run a non-interactive command in the Agent cwd and shell (see runtime_platform; PowerShell or cmd on Windows). No stdin. Timeout: 2 min default, 10 min max. stdout/stderr are captured separately with bounded head/tail.
+Put independent read-only tool calls in the same response. Combine related shell checks in one command when no model decision is needed between steps. For verification, run focused assertions for the requested behavior, not just diagnostic prints; preserve exit status and show only useful evidence.
+Keep short start/health-check/test/cleanup flows in one foreground call with shell-appropriate cleanup. Use background=true for persistent work or durable logs. Inspect timeout and termination status before retrying.`,
+      zh: `在 Agent 的工作目录用当前 Shell 执行命令（见 runtime_platform；Windows 使用 PowerShell 或 cmd）。不支持 stdin；默认超时 2 分钟、最多 10 分钟；分别保留 stdout/stderr 的头尾。
+同一轮发出彼此独立的只读工具调用。不需要模型在中间做决定时，把相关 Shell 检查合在一条命令里。验证时用针对用户要求的断言，而不是只打印诊断信息；保留退出状态，只输出有用证据。
+短时启服、探活、测试和清理在一次前台调用内完成，按当前 Shell 的方式清理。长驻进程或需要完整日志用 background=true；超时后先确认进程清理状态再重试。`,
+    },
+  },
   parameters: {
     type: 'object',
     properties: {

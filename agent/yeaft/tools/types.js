@@ -71,6 +71,7 @@
  * @typedef {Object} ToolDef
  * @property {string} name — unique tool name (e.g. 'Bash', 'FileRead')
  * @property {string | { en: string, zh: string, default?: string }} description — LLM-facing localized description
+ * @property {Record<string, string | {en: string, zh: string}>} [descriptionByProtocol] — optional localized provider-facing guidance; execution and schema are unchanged
  * @property {object} parameters — JSON Schema for input
  * @property {(input: object, ctx?: ToolContext) => Promise<string>} execute — execution function
  * @property {(input?: object) => boolean} [isConcurrencySafe] — can run in parallel?
@@ -93,6 +94,7 @@
  * @param {{
  *   name: string,
  *   description: string | { en: string, zh: string, default?: string },
+ *   descriptionByProtocol?: Record<string, string | {en: string, zh: string}>,
  *   parameters: object,
  *   execute: (input: object, ctx?: ToolContext) => Promise<string>,
  *   isConcurrencySafe?: (input?: object) => boolean,
@@ -112,6 +114,7 @@ export function defineTool({
   name,
   aliases,
   description,
+  descriptionByProtocol,
   parameters,
   execute,
   isConcurrencySafe = () => false,
@@ -142,6 +145,7 @@ export function defineTool({
     errorOutput,
     sideEffectScope,
   };
+  if (descriptionByProtocol) def.descriptionByProtocol = descriptionByProtocol;
   // Legacy tool-name aliases. Registered as extra lookup keys so old
   // jsonl tool_calls (e.g. `SendMessage` → `PromptAgent`) keep resolving,
   // but excluded from the LLM-visible catalogue.

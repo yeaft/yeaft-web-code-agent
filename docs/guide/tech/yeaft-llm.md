@@ -175,6 +175,8 @@ If a gateway explicitly rejects a Yeaft-added cache field in request validation,
 
 ## Native Anthropic continuity
 
+Native engine requests routed to Anthropic Messages use a compact `Bash` description when the tool is available. It guides Claude to batch independent reads, group related shell checks that need no intermediate model decision, and verify requested behavior using focused assertions and real exit status. It does not change tool permissions, parallel-execution rules, reasoning effort, or the Claude Code CLI provider.
+
 Anthropic-compatible gateways preserve original signed thinking and redacted blocks with tool responses. Static keys automatically use an opaque credential fingerprint; Copilot uses the source GitHub credential so access-token refresh does not change ownership. Provider, endpoint, model, credential and instance/owner/Session/VP/thread fences still apply. Custom endpoints do not automatically opt into eager streaming; translation routes can disable native replay explicitly.
 
 New thinking state is bound to the finalized wire prefix. Active Session tool loops keep already-sent messages/results immutable. On supported models, changed runtime instructions and tools are appended as native system messages and inline tool additions/removals, rather than rewriting the top-level system/tools. Unsupported models or a context that cannot fit fail visibly. No active thinking is silently removed and server-side `drop_block` is not enabled automatically.
