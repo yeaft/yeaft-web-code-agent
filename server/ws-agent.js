@@ -449,7 +449,7 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
     // unknown field. New agents flip `serverEncryptionRequired = false`
     // and stop calling encrypt() on the send path.
     acceptPlaintext: true,
-    serverCapabilities: ['workbench_file_content_chunks', 'yeaft_session_config_delta', 'yeaft_session_delete_turn', 'session_turn_retry', 'session_history_chunk_errors', 'session_send_error_relay', 'session_discovery', 'session_share_recall', 'session_shared_knowledge', 'auto_route_project_commit',
+    serverCapabilities: ['workbench_file_content_chunks', 'yeaft_session_config_delta', 'yeaft_session_delete_turn', 'session_turn_retry', 'session_history_chunk_errors', 'session_send_error_relay', 'session_send_receipt', 'session_discovery', 'session_share_recall', 'session_shared_knowledge', 'auto_route_project_commit',
       ...(!encryptOutbound && maxPayload >= ASSET_CHUNK_FRAME_BYTES ? ['yeaft_asset_chunks'] : [])],
     ...(Number.isSafeInteger(maxPayload) && maxPayload > 0 ? { assetUploadMaxFrameBytes: maxPayload } : {}),
     ...(upgradeAvailable && { upgradeAvailable })

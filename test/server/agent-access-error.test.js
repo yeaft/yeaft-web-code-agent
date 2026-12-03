@@ -291,3 +291,39 @@ describe('native Session retry relay', () => {
     expect(tab.ws.getSentMessages()).toEqual([]);
   });
 });
+
+
+it('relays an Agent delivery receipt only to the requesting owner tab, not another tab or owner', async () => {
+  const originalSkipAuth = CONFIG.skipAuth;
+  CONFIG.skipAuth = false;
+  const agentId = 'receipt-owner:agent';
+  const agent = createMockAgent({ ownerId: 'receipt-owner' });
+  agents.set(agentId, agent);
+  const client = userId => createMockWebClient({ userId, role: 'pro', encryptOutbound: false });
+  const requester = client(agent.ownerId);
+  const sameOwner = client(agent.ownerId);
+  const otherOwner = client('other-owner');
+  webClients.set('receipt-requester', requester);
+  webClients.set('receipt-other-tab', sameOwner);
+  webClients.set('receipt-other-owner', otherOwner);
+  try {
+    const type = 'yeaft_session_send_accepted';
+    const incoming = { type, sessionId: 'same-name', clientMessageId: 'u_1' };
+    await handleAgentOutput(agentId, agent, { ...incoming, _requestClientId: 'receipt-other-owner' });
+    await handleAgentOutput(agentId, agent, { ...incoming, _requestClientId: 'closed-or-replaced' });
+    expect(otherOwner.ws.getSentMessages()).toEqual([]);
+    expect(sameOwner.ws.getSentMessages()).toEqual([]);
+    expect(requester.ws.getSentMessages()).toEqual([]);
+    await handleAgentOutput(agentId, agent, { ...incoming, _requestClientId: 'receipt-requester', text: 'not public' });
+    expect(requester.ws.getSentMessages()).toEqual([{ ...incoming, agentId }]);
+    expect(sameOwner.ws.getSentMessages()).toEqual([]);
+    const check = vi.fn();
+    await handleClientConversation('receipt-requester', requester, { ...incoming, agentId }, check);
+    expect(check).not.toHaveBeenCalled();
+    expect(agent.ws.getSentMessages()).toEqual([]);
+  } finally {
+    agents.delete(agentId);
+    for (const id of ['receipt-requester', 'receipt-other-tab', 'receipt-other-owner']) webClients.delete(id);
+    CONFIG.skipAuth = originalSkipAuth;
+  }
+});

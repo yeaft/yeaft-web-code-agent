@@ -164,7 +164,7 @@ describe('native Session history and delete turn on reconnect', () => {
     deliver({ type: 'pong', probeId: oldProbe.probeId });
     deliver({ type: 'pong' });
     expect(store.wsVerifying).toBe(true);
-    vi.advanceTimersByTime(9_999);
+    vi.advanceTimersByTime(2_999);
     expect(sockets[0].close).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(sockets[0].close).toHaveBeenCalledExactlyOnceWith(4000, 'Heartbeat reply timeout');
@@ -219,6 +219,130 @@ describe('native Session history and delete turn on reconnect', () => {
     setVisibility('hidden');
     setVisibility('visible');
     expect(sockets[2].close).toHaveBeenCalledExactlyOnceWith(4001, 'Reconnect to verify legacy WebSocket');
+  });
+
+  it('reuses a healthy foreground socket without requesting inventory or history again', async () => {
+    const { store, sockets, open, deliver, helpers } = await lifecycleFixture();
+    const page = new EventTarget();
+    page.visibilityState = 'visible';
+    vi.stubGlobal('document', page);
+    const win = Object.assign(new EventTarget(), globalThis.window);
+    vi.stubGlobal('window', win);
+    helpers.setupVisibilityHandler(store);
+    open(1, true, { webHeartbeatProbeProtocol: 1 });
+    expect(new URL(sockets[0].url).searchParams.get('inventory')).toBe('request');
+    page.visibilityState = 'hidden';
+    page.dispatchEvent(new Event('visibilitychange'));
+    vi.advanceTimersByTime(120_000);
+    const before = sockets[0].sent.length;
+    page.visibilityState = 'visible';
+    page.dispatchEvent(new Event('visibilitychange'));
+    win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    const [ping] = sockets[0].sent.slice(before).map(JSON.parse);
+    expect(ping).toMatchObject({ type: 'ping', probeId: expect.any(Number) });
+    deliver({ type: 'pong', probeId: ping.probeId });
+    vi.advanceTimersByTime(3_000);
+    expect(sockets[0].sent.slice(before).map(JSON.parse)).toEqual([ping]);
+    expect(store.wsVerifying).toBe(false);
+    expect(sockets).toHaveLength(1);
+  });
+
+  it('retains the input until an exactly scoped Agent receipt or history confirms delivery, without replay', async () => {
+    const { store, sockets, open, deliver } = await lifecycleFixture();
+    const agents = [{ id: 'a', online: true }, { id: 'b', online: true }];
+    store.currentView = 'yeaft';
+    store.currentAgent = 'a';
+    store.yeaftConversationIdsByAgent = { a: 'conv' };
+    store.yeaftConversationId = 'conv';
+    store.yeaftActiveSessionFilter = 's';
+    store.loadOpenedYeaftSessionsForConnectedAgents = vi.fn();
+    open(1, true, { webHeartbeatProbeProtocol: 1 });
+    deliver({ type: 'agent_list', agents });
+    const frames = (socket, type) => socket.sent.map(JSON.parse).filter(frame => frame.type === type);
+    const send = text => {
+      expect(store.sendYeaftSessionMessage({ groupId: 's', text })).toBe(true);
+      const frame = frames(sockets.at(-1), 'yeaft_session_send').at(-1);
+      expect(frame.deliveryReceipt).toBe(1);
+      return frame.id;
+    };
+    const row = id => store.messagesMap.conv.find(item => item.clientMessageId === id);
+    const receipt = (id, patch = {}) => deliver({ type: 'yeaft_session_send_accepted', agentId: 'a', sessionId: 's',
+      clientMessageId: id, ...patch });
+    const first = send('already accepted');
+    expect(row(first)?.deliveryState).toBe('pending');
+    receipt(first, { agentId: 'b' });
+    receipt(first, { sessionId: 'somewhere-else' });
+    expect(row(first)?.deliveryState).toBe('pending');
+    receipt(first);
+    expect(row(first)?.deliveryState).toBeUndefined();
+    expect(store.isYeaftSessionProcessing('s', 'a')).toBe(false);
+    const stale = send('silence on an open socket');
+    vi.advanceTimersByTime(30_000);
+    expect(row(stale)?.deliveryState).toBe('unconfirmed');
+    receipt(stale);
+    expect(row(stale)?.deliveryState).toBeUndefined();
+    const missing = send('preserve unknown text');
+    const caughtUp = send('persisted before the phone lost the response');
+    const rejected = send('attachment expired');
+    deliver({ type: 'error', sessionId: 's', agentId: 'a', clientMessageId: rejected,
+      code: 'invalid_attachment', message: 'Attachment expired' });
+    expect(row(rejected)?.deliveryState).toBe('rejected');
+    sockets[0].onclose({ code: 1006 });
+    expect(row(missing)).toMatchObject({ content: 'preserve unknown text', deliveryState: 'unconfirmed' });
+    expect(row(caughtUp)?.deliveryState).toBe('unconfirmed');
+    expect(store.sendYeaftSessionMessage({ groupId: 's', text: 'still in the composer' })).toBe(false);
+    open(1, true, { webHeartbeatProbeProtocol: 1 });
+    deliver({ type: 'agent_list', agents });
+    expect(frames(sockets[1], 'yeaft_session_send')).toEqual([]);
+    const { requestId } = frames(sockets[1], 'yeaft_load_history').at(-1);
+    deliver({ type: 'yeaft_history_chunk', agentId: 'a', conversationId: 'conv', sessionId: 's',
+      requestId, mode: 'recent', messages: [{ id: 'm0001', role: 'user', clientMessageId: caughtUp,
+        content: 'persisted before the phone lost the response' }], hasMore: false, streamId: 'stream', revision: 1, latestSeq: 1 });
+    expect(row(caughtUp)).toMatchObject({ id: 'm0001', isHistory: true });
+    expect(row(caughtUp)?.deliveryState).toBeUndefined();
+    expect(row(missing)?.deliveryState).toBe('unconfirmed');
+  });
+
+  it('confirms legacy Agent intake without a new receipt or an extra history fetch', async () => {
+    const { store, sockets, open, deliver } = await lifecycleFixture();
+    store.currentView = 'yeaft';
+    store.currentAgent = 'a';
+    store.yeaftConversationIdsByAgent = { a: 'yeaft-old-agent' };
+    store.yeaftConversationId = 'yeaft-old-agent';
+    store.yeaftActiveSessionFilter = 's';
+    store.loadOpenedYeaftSessionsForConnectedAgents = vi.fn();
+    open(1, true, { webHeartbeatProbeProtocol: 1 });
+    deliver({ type: 'agent_list', agents: [{ id: 'a', online: true }] });
+    const frames = () => sockets[0].sent.map(JSON.parse);
+    const send = text => {
+      expect(store.sendYeaftSessionMessage({ groupId: 's', text })).toBe(true);
+      return frames().findLast(frame => frame.type === 'yeaft_session_send').id;
+    };
+    const row = id => store.messagesMap['yeaft-old-agent'].find(item => item.clientMessageId === id);
+    const event = (event, patch = {}) => deliver({ type: 'yeaft_output', agentId: 'a', sessionId: 's',
+      conversationId: 'yeaft-old-agent', event, ...patch });
+    const historyCount = frames().filter(frame => frame.type === 'yeaft_load_history').length;
+    const first = send('new primary turn');
+    event({ type: 'user_message_routed', messageId: first, userTurnId: first, relation: 'new' });
+    event({ type: 'session_turns', turns: [{ userTurnId: first, userMessageId: first, state: 'running', executions: [] }] });
+    expect(row(first)?.deliveryState).toBe('pending');
+    const legacyTurn = { userTurnId: first, userMessageId: first, state: 'running',
+      executions: [{ vpId: 'omni', turnId: 'vp-execution', state: 'queued' }] };
+    event({ type: 'session_turns', turns: [legacyTurn] }, { sessionId: 'different' });
+    expect(row(first)?.deliveryState).toBe('pending');
+    event({ type: 'session_turns', turns: [legacyTurn] });
+    expect(row(first)?.deliveryState).toBeUndefined();
+    const supplement = send('appended to running turn');
+    event({ type: 'user_message_routed', messageId: supplement, userTurnId: first, relation: 'supplement' });
+    event({ type: 'session_turns', turns: [legacyTurn] });
+    expect(row(supplement)?.deliveryState).toBe('pending');
+    event({ type: 'vp_thread_user_appended', messageId: supplement, sessionId: 's' }, { agentId: 'other-agent' });
+    expect(row(supplement)?.deliveryState).toBe('pending');
+    event({ type: 'vp_thread_user_appended', messageId: supplement, sessionId: 's' });
+    vi.advanceTimersByTime(30_000);
+    expect(row(supplement)?.deliveryState).toBeUndefined();
+    expect(store.isYeaftSessionProcessing('s', 'a')).toBe(true);
+    expect(frames().filter(frame => frame.type === 'yeaft_load_history')).toHaveLength(historyCount);
   });
 
   it('does not send delete turn without both capability advertisements on the current socket', async () => {

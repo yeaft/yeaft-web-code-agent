@@ -16,6 +16,7 @@ import { t } from '../../utils/i18n.js';
 import { stopProcessingWatchdog, startLegacyWatchdog } from './watchdog.js';
 import { clearSessionLoading, handleCliConversationStartRejection } from './session.js';
 import { syncConnectionNotice } from './websocket.js';
+import { settleSessionSend } from './yeaft-send-delivery.js';
 import { applyDebugRawRequestDelta } from '../../components/yeaft-debug-helpers.js';
 import { readLastViewedYeaftSession } from './yeaft-session-identity.js';
 import { legacySidebarCatalogReady, sidebarCatalogAuthIsCurrent } from './sidebar-session-catalog.js';
@@ -106,6 +107,7 @@ function acceptDebugHistoryChunk(store, msg) {
 }
 
 export function handleYeaftSessionSendError(store, msg) {
+  settleSessionSend(store, msg, 'rejected');
   // Session errors must never fall back to the currently visible CLI/Agent.
   const conversationId = msg.agentId && msg.sessionId
     ? store.yeaftConversationIdsByAgent?.[msg.agentId]
@@ -644,6 +646,10 @@ export function handleMessage(store, msg) {
     case 'yeaft_session_output':
     case 'session_output':
       store.handleYeaftOutput(msg);
+      break;
+
+    case 'yeaft_session_send_accepted':
+      settleSessionSend(store, msg, 'accepted');
       break;
 
     case 'yeaft_session_routed':

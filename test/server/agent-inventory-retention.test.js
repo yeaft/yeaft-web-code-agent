@@ -9,7 +9,7 @@ const HOUR = 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 9, 1);
 const CUTOFF = NOW - 30 * 24 * HOUR;
 const OLD = CUTOFF - 1;
-let root, db, closeDb, agents, inventory, startRetention, handleAgentConnection, stopRetention;
+let root, db, closeDb, agents, webClients, inventory, startRetention, handleAgentConnection, handleWebConnection, stopRetention;
 
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'yeaft-inventory-retention-'));
@@ -18,7 +18,8 @@ beforeAll(async () => {
   vi.stubEnv('YEAFT_LOCAL_RUN', 'false');
   ({ default: db, closeDb } = await import('../../server/db/connection.js'));
   ({ agentInventoryDb: inventory } = await import('../../server/db/agent-inventory-db.js'));
-  ({ agents } = await import('../../server/context.js'));
+  ({ agents, webClients } = await import('../../server/context.js'));
+  ({ handleWebConnection } = await import('../../server/ws-client.js'));
   ({ startAgentInventoryRetention: startRetention } = await import('../../server/agent-inventory-retention.js'));
   ({ handleAgentConnection } = await import('../../server/ws-agent.js'));
 });
@@ -33,6 +34,7 @@ afterEach(() => {
   stopRetention?.();
   stopRetention = undefined;
   agents.clear();
+  for (const client of webClients.values()) client.ws.close();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -158,4 +160,44 @@ it('logs a failed sweep and retries on the next hourly tick', () => {
   }
   vi.advanceTimersByTime(HOUR);
   expect(inventory.getAll()).toEqual([]);
+});
+
+
+it('sends inventory once to a request-driven client even when its get_agents arrives after the legacy timer', async () => {
+  const url = new URL('ws://localhost/?type=web');
+  const connectWeb = (search = '') => {
+    const ws = new MockWebSocket();
+    const target = new URL(url);
+    if (search) target.searchParams.set('inventory', search);
+    handleWebConnection(ws, target);
+    return ws;
+  };
+  const inventories = ws => ws.getSentMessages().filter(frame =>
+    ['agent_list', 'session_catalog_snapshot'].includes(frame.type));
+  const types = ws => inventories(ws).map(frame => frame.type);
+  const observer = connectWeb();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(types(observer)).toEqual(['agent_list', 'session_catalog_snapshot']);
+  observer.clearMessages();
+  const modern = connectWeb('request');
+  await vi.advanceTimersByTimeAsync(200);
+  expect(types(modern)).toEqual([]);
+  expect(types(observer)).toEqual([]);
+  modern.simulateMessage({ type: 'get_agents', requestId: 'modern-inventory' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(modern.getSentMessages().map(frame => frame.type)).toEqual([
+    'auth_result', 'yeaft_session_hydrate', 'agent_list', 'session_catalog_snapshot', 'yeaft_session_hydrate_complete',
+  ]);
+  expect(modern.getLastMessage()).toMatchObject({ ok: true, requestId: 'modern-inventory' });
+  expect(types(observer)).toEqual(['agent_list', 'session_catalog_snapshot']);
+  observer.clearMessages();
+  modern.clearMessages();
+  const legacy = connectWeb();
+  const closed = connectWeb();
+  closed.close();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(types(legacy)).toEqual(['agent_list', 'session_catalog_snapshot']);
+  expect(types(closed)).toEqual([]);
+  expect(types(modern)).toEqual([]);
+  expect(types(observer)).toEqual([]);
 });

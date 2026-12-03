@@ -833,6 +833,30 @@ it('takes fresh reads after retry when a detached writer can still change state'
   expect(events('vp_turn_end').at(-1).event.reason).toBe('end_turn');
 });
 
+it('confirms opted-in Session sends to the requesting tab after VP intake, without waiting for the model', async () => {
+  const finish = deferred();
+  const { sessionId } = setup({ async *stream() {
+    await finish.promise;
+    yield { type: 'text_delta', text: 'reply' };
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } });
+  ctx.serverCapabilities.add('session_send_receipt');
+  const base = { type: 'yeaft_session_send', sessionId, text: 'hello', _requestClientId: 'receipt-tab' };
+  const receipt = () => frames().filter(frame => frame.type === 'yeaft_session_send_accepted');
+  const result = await bridge.handleYeaftSessionSend({ ...base, id: 'receipt-send', deliveryReceipt: 1 });
+  expect(result).toMatchObject({ ok: true, delivery: 'queued' });
+  expect(receipt()).toEqual([expect.objectContaining({ type: 'yeaft_session_send_accepted', sessionId,
+    _requestClientId: 'receipt-tab', clientMessageId: 'receipt-send' })]);
+  expect(events('vp_turn_end')).toHaveLength(0);
+  finish.resolve();
+  await bridge.__testDrainVpDrivers();
+  await bridge.handleYeaftSessionSend({ ...base, id: 'old-web-send' });
+  ctx.serverCapabilities.delete('session_send_receipt');
+  await bridge.handleYeaftSessionSend({ ...base, id: 'old-server-send', deliveryReceipt: 1 });
+  await bridge.__testDrainVpDrivers();
+  expect(receipt()).toHaveLength(1);
+});
+
 it('reports a removed quick-send model as a correlated rejection, never as a turn result', async () => {
   const { sessionId, store } = setup({ async *stream() { throw new Error('must not start an execution'); } });
   ctx.serverCapabilities.add('session_send_error_relay');
