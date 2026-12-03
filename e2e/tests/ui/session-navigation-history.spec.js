@@ -15,7 +15,7 @@ const cli = { ...beta, title: 'CLI Session', catalogKey: 'chat:cli', runtimeProv
   routeRef: { runtimeProvider: 'copilot', agentId: 'beta', sessionId: 'cli' } };
 const agents = [
   { id: 'alpha', name: 'Alpha', online: true, conversations: [] },
-  { id: 'beta', name: 'Beta', online: true, conversations: [{ id: 'cli', provider: 'copilot', title: cli.title, workDir: '/fixture' }] },
+  { id: 'beta', name: 'Beta', online: true, conversations: [] }, // CLI is initially catalog-only
 ];
 
 async function open(page, url, mode) {
@@ -45,6 +45,13 @@ async function open(page, url, mode) {
         snapshot = msg;
         if (holdSnapshot) held = () => push({ ...msg, catalog });
         else push({ ...msg, catalog });
+      } else if (msg.type === 'yeaft_session_hydrate_complete') {
+        for (const agent of agents) {
+          push({ type: 'yeaft_session_hydrate', requestId: msg.requestId, agentId: agent.id,
+            sessions: [alpha, beta, middle, branch].filter(row => row.routeRef.agentId === agent.id)
+              .map(row => ({ id: row.routeRef.sessionId, name: row.title, agentId: agent.id, workDir: row.workDir, defaultVpId: 'fixture-vp' })) });
+        }
+        push(msg);
       } else if (msg.type === 'agent_list') push({ ...msg, agents });
       else route.send(raw);
     });
@@ -88,6 +95,13 @@ const select = (page, row) => sidebar(page).getByRole('button', { name: new RegE
 // Deliberately assert the visible UI as well as the exact route; duplicate native IDs cannot be equated.
 test('Classic navigates across Agents and providers, skips a missing row, branches, and leaves Loading covered', async ({ page, serverUrl }) => {
   const wire = await open(page, serverUrl, 'classic');
+  const rejected = await page.evaluate(row => {
+    const store = window.Pinia.useChatStore();
+    return [store.conversations.some(item => item.id === row.routeRef.sessionId),
+      store.openCatalogSession({ ...row, routeRef: { ...row.routeRef, agentId: 'alpha' } }),
+      store.openCatalogSession({ ...row, routeRef: { ...row.routeRef, runtimeProvider: 'claude-code' } })];
+  }, cli);
+  expect(rejected).toEqual([false, false, false]);
   for (const row of [alpha, beta, cli]) {
     await select(page, row);
     await active(page).toEqual(row.routeRef);
@@ -131,17 +145,37 @@ test('Classic remaps both keys and does not advance history during reconnect or 
     await page.keyboard.press(next);
     await expect(recorder).toHaveText(next);
   }
+  // Another tab can overwrite the local selection, but not create a history
+  // entry here or make this tab's old cursor describe the restored Beta route.
+  const other = await page.context().newPage();
+  const storageUrl = new URL('/history-test-storage', serverUrl).href;
+  await other.route(storageUrl, route => route.fulfill({ contentType: 'text/html', body: '<title>Storage</title>' }));
+  await other.goto(storageUrl);
+  await other.evaluate(() => localStorage.setItem('lastViewedYeaftSession', 'beta\u001fsame'));
+  await other.close();
   await page.reload();
   await ready(page);
-  await page.keyboard.press('Alt+W');
+  await active(page).toEqual(beta.routeRef);
+  for (const binding of ['Alt+W', 'Alt+H', 'Alt+J']) await page.keyboard.press(binding);
+  await active(page).toEqual(beta.routeRef);
+  await select(page, middle);
+  await select(page, branch);
+  await page.keyboard.press('Alt+W'); // no longer bound to Back
+  await active(page).toEqual(branch.routeRef);
   await page.keyboard.press('Alt+H');
   await active(page).toEqual(middle.routeRef);
   wire.reconnect();
   await page.waitForFunction(() => window.Pinia.useChatStore().sidebarSessionCatalogLoading);
-  await page.keyboard.press('Alt+H'); // ignored during reconnect (would otherwise open Alpha and move the cursor)
+  await page.keyboard.press('Alt+H'); // ignored during reconnect (would otherwise open the restored Beta route)
   await wire.release();
   await page.keyboard.press('Alt+J');
   await active(page).toEqual(branch.routeRef);
+  await page.keyboard.press('Alt+H');
+  await active(page).toEqual(middle.routeRef);
+  await page.keyboard.press('Alt+H');
+  await active(page).toEqual(beta.routeRef); // first genuine selection seeded the exact visible route
+  await page.keyboard.press('Alt+H');
+  await active(page).toEqual(beta.routeRef); // no earlier entries survived reload
 });
 
 test('Galaxy switches the actual planet drawer on Back and Forward after a drawer list selection', async ({ page, serverUrl }) => {

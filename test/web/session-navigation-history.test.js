@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import * as Vue from 'vue';
 import { availableSessionHistoryRows, createSessionNavigationHistory, sessionNavigationHistory } from '../../web/utils/session-navigation-history.js';
+import { sessionNavigationShortcutStep } from '../../web/utils/global-shortcuts.js';
 import { createUserShortcutsState } from '../../web/utils/user-shortcuts.js';
 
 vi.hoisted(() => { globalThis.Pinia = { defineStore: () => () => ({}) }; });
@@ -12,7 +13,7 @@ const storage = () => {
 };
 
 it('bounds the combined stack to five, skips missing entries without deleting them, and branches only on a new selection', () => {
-  const history = createSessionNavigationHistory('owner', () => { throw Error('blocked'); });
+  const history = createSessionNavigationHistory();
   for (const id of ['a', 'b', 'c', 'd', 'e', 'f']) history.record(route(id));
   const opened = [];
   const move = (step, skip) => history.move(step, item => {
@@ -36,24 +37,47 @@ it('bounds the combined stack to five, skips missing entries without deleting th
   expect(opened.at(-1)).toBe('c');
 });
 
-it('persists exact route and cursor for the same owner/tab without sharing with another owner or tab', () => {
-  const tab = storage();
-  const history = createSessionNavigationHistory('alice', () => tab);
+it('seeds an exact visible origin on first navigation only and scopes history to the page and owner', () => {
+  const store = {};
+  const history = sessionNavigationHistory(store, 'alice');
   const alpha = route('same');
   const beta = route('same', 'b');
   const cli = route('same', 'b', 'copilot');
-  for (const item of [alpha, beta, cli]) history.record({ ...item, title: 'not persisted' });
   const open = vi.fn(() => true);
+  expect(history.move(-1, open)).toBe(false);
+  history.record(beta, () => alpha);
+  const ignoredOrigin = vi.fn(() => route('stale'));
+  history.record(cli, ignoredOrigin);
+  expect(ignoredOrigin).not.toHaveBeenCalled();
   expect(history.move(-1, open)).toBe(true);
   expect(open).toHaveBeenLastCalledWith(beta);
-  expect(createSessionNavigationHistory('alice', () => tab).move(1, open)).toBe(true);
+  expect(history.move(-1, open)).toBe(true);
+  expect(open).toHaveBeenLastCalledWith(alpha);
+  expect(history.move(1, open)).toBe(true);
+  expect(history.move(1, open)).toBe(true);
   expect(open).toHaveBeenLastCalledWith(cli);
-  expect(createSessionNavigationHistory('bob', () => tab).move(-1, open)).toBe(false);
-  expect(createSessionNavigationHistory('alice', storage).move(-1, open)).toBe(false);
-  const store = {};
+  expect(sessionNavigationHistory({}, 'alice').move(-1, open)).toBe(false);
+  expect(sessionNavigationHistory(store, 'bob').move(-1, open)).toBe(false);
   expect(sessionNavigationHistory(store, null)).toBeNull();
-  expect(sessionNavigationHistory(store, 'alice')).toBe(sessionNavigationHistory(store, 'alice'));
-  expect(sessionNavigationHistory(store, 'bob')).not.toBe(sessionNavigationHistory(store, 'alice'));
+  expect(sessionNavigationHistory(store, 'alice')).toBe(history);
+});
+
+it('matches physical dead Alt+E only outside text, editors and modals, without intercepting IME or AltGraph', () => {
+  const event = { key: 'Dead', code: 'KeyE', altKey: true };
+  const bindings = { previousSession: 'Alt+W', nextSession: 'Alt+E' };
+  const step = (overrides = {}, doc = {}) => sessionNavigationShortcutStep({ ...event, ...overrides }, bindings, { querySelectorAll: () => [], ...doc });
+  expect(step()).toBe(1);
+  expect(step({ key: 'e' })).toBe(1); // ordinary Windows/Linux key
+  for (const overrides of [{ code: 'KeyW' }, { isComposing: true }, { keyCode: 229 }, { repeat: true },
+    { getModifierState: key => key === 'AltGraph' }, { defaultPrevented: true }, { shiftKey: true }]) {
+    expect(step(overrides)).toBe(0);
+  }
+  const composer = { closest: selector => selector.includes('textarea') || selector.includes('data-message-composer') };
+  const editor = { closest: selector => selector.includes('.monaco-editor') };
+  expect(step({ target: composer })).toBe(0);
+  expect(step({}, { activeElement: editor })).toBe(0);
+  expect(step({}, { querySelectorAll: () => [{ nodeType: 1, getAttribute: () => null }] })).toBe(0);
+  expect(sessionNavigationShortcutStep(event, { previousSession: 'Alt+E', nextSession: 'Alt+W' }, { querySelectorAll: () => [] })).toBe(-1);
 });
 
 it('uses only fresh connected inventory, not hidden, missing, or offline routes', () => {

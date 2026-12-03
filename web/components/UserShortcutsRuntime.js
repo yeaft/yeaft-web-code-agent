@@ -1,6 +1,6 @@
 import SessionCreateModal from './SessionCreateModal.js';
 import { matchShortcut, useUserShortcuts } from '../utils/user-shortcuts.js';
-import { handleGlobalShortcut, isGlobalShortcutFocusBlocked } from '../utils/global-shortcuts.js';
+import { handleGlobalShortcut, sessionNavigationShortcutStep } from '../utils/global-shortcuts.js';
 import { workbenchRouteKey } from '../utils/workbench-route.js';
 
 /** App-owned keyboard listener; session creation reuses the standard provider/Agent picker. */
@@ -52,8 +52,8 @@ export default {
         emit('boss-key', bossKeyTargets);
         return;
       }
-      const step = matchShortcut(event, bindings.previousSession) ? -1 : matchShortcut(event, bindings.nextSession) ? 1 : 0;
-      if (!step || isGlobalShortcutFocusBlocked(event) || !props.moveSession?.(step)) return;
+      const step = sessionNavigationShortcutStep(event, bindings);
+      if (!step || !props.moveSession?.(step)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
     };

@@ -97,16 +97,13 @@ const App = {
       if (chatStore.workbenchExpanded) chatStore.toggleWorkbench();
     }
 
-    function canOpenSessionJump(route) {
-      if (route.runtimeProvider === 'yeaft') return true;
-      // Match the exact current CLI row used by the shared conversation selector.
-      const conversation = chatStore.conversations.find(row => row.id === route.sessionId && row.type !== 'yeaft');
-      return conversation?.agentId === route.agentId && (conversation.provider || 'claude-code') === route.runtimeProvider;
+    function canOpenSessionJump(row) {
+      return row.routeRef.runtimeProvider === 'yeaft' || !!chatStore.resolveCatalogCliConversation(row);
     }
 
-    function openSessionJump(row) {
+    function openSessionJump(row, navigationFrom = chatStore.visibleSessionNavigationOrigin()) {
       const { routeRef } = row;
-      if (!canOpenSessionJump(routeRef)) return false;
+      if (!canOpenSessionJump(row)) return false;
       // The destination must be the only visible conversation, not just one split pane.
       if (chatStore.isSplitMode) {
         try { localStorage.setItem('splitPanesSaved', JSON.stringify(chatStore.panels)); } catch {}
@@ -116,7 +113,7 @@ const App = {
       if (chatStore.uiMode === 'cosmos' && cosmosPage.value) {
         if (!cosmosPage.value.openSessionJump(row)) return false;
       } else {
-        if (!chatStore.openCatalogSession(row)) return false;
+        if (!chatStore.openCatalogSession(row, { navigationFrom })) return false;
         if (chatStore.uiMode === 'cosmos') initialCosmosSession.value = row;
         else classicSurfaceEpoch.value++;
       }
@@ -141,7 +138,7 @@ const App = {
       if (!rows.length) return false;
       return sessionNavigationHistory(chatStore, String(owner)).move(step, route => {
         const row = rows.find(candidate => sameSessionRoute(candidate.routeRef, route));
-        if (!row || !canOpenSessionJump(route)) return false;
+        if (!row || !canOpenSessionJump(row)) return false;
         initialCosmosSession.value = null;
         closeOldSurfaces();
         return openSessionJump(row);
@@ -153,7 +150,7 @@ const App = {
       initialCosmosSession.value = null;
       closeOldSurfaces();
       for (const row of availableBossKeySessions(targets, chatStore)) {
-        if (openSessionJump(row)) return;
+        if (openSessionJump(row, null)) return;
       }
       bossKeyCoverStorage(bossKeyOwner.value, true);
       bossKeyCovered.value = true;
@@ -163,7 +160,7 @@ const App = {
       if (!bossKeyCovered.value || !availableBossKeySessions([row?.routeRef], chatStore)
         .some(current => current.catalogKey === row.catalogKey)) return;
       closeOldSurfaces();
-      if (!openSessionJump(row)) return;
+      if (!openSessionJump(row, null)) return;
       bossKeyCoverStorage(bossKeyOwner.value, false);
       bossKeyCovered.value = false;
     }
