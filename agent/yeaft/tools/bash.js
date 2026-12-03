@@ -18,6 +18,7 @@ import {
   wrapInvocationInSystemdUserService,
 } from '../systemd-scope.js';
 import { runProcess } from './process-runner.js';
+import { TASK_RESULT_DELIVERY } from '../tasks/store.js';
 
 export { buildShellInvocation, runCommand as runShellCommand };
 
@@ -221,7 +222,8 @@ Guidelines:
 - Use absolute paths when possible
 - Avoid interactive commands (no stdin support)
 - For short start-server + health-check + test/benchmark + cleanup flows, prefer a single self-contained foreground command (using the active shell’s cleanup idiom) instead of splitting into a background task and polling logs
-- Use background=true for long-running or persistent tasks that should survive across turns
+- Run commands expected to finish within tens of seconds in the foreground. Use background=true for longer finite tests/builds/benchmarks or work that can run alongside other steps. If the task promises automatic delivery, continue independent work or end your response to wait; don't poll or call WaitTask just to receive the result.
+- For a dev server, watcher, or other long-lived service, set both background=true and persistent=true. Exits will not wake the model.
 - Foreground timeout and cleanup status is returned to you; decide whether to inspect, retry, stop, or use a background task
 - stderr is captured separately and included in the result`,
     zh: `执行 Shell 命令并返回输出。
@@ -235,7 +237,8 @@ Guidelines:
 - 尽量使用绝对路径
 - 避免交互式命令（不支持 stdin）
 - 短时的“启服 + 探活 + 测试/压测 + 清理”优先在单条前台命令内闭环（按当前 shell 的方式清理），避免拆成后台任务反复轮询日志
-- 长时间或需要跨 turn 持续存在的任务使用 background=true
+- 预计几十秒内完成的命令用前台。耗时较长或可并行执行的一次性测试、构建、基准测试使用 background=true；如果启动结果标明会自动回传，先做其他独立工作，或结束当前回复等待，不要为收结果调用 WaitTask 或轮询。
+- 开发服务器、watcher 等常驻进程同时设置 background=true 和 persistent=true，退出不唤回模型。
 - 前台命令的超时和清理状态会返回给你；由你决定检查、重试、停止或改用后台任务
 - stderr 单独捕获并包含在结果中`
   },
@@ -243,10 +246,10 @@ Guidelines:
     anthropic: {
       en: `Run a non-interactive command in the Agent cwd and shell (see runtime_platform; PowerShell or cmd on Windows). No stdin. Timeout: 2 min default, 10 min max. stdout/stderr are captured separately with bounded head/tail.
 Put independent read-only tool calls in the same response. Combine related shell checks in one command when no model decision is needed between steps. For verification, run focused assertions for the requested behavior, not just diagnostic prints; preserve exit status and show only useful evidence.
-Keep short start/health-check/test/cleanup flows in one foreground call with shell-appropriate cleanup. Use background=true for persistent work or durable logs. Inspect timeout and termination status before retrying.`,
+Keep short commands (tens of seconds) and start/check/test/cleanup flows in one foreground call. Use background=true for longer finite jobs or concurrent work; when automatic delivery is promised, continue independent work or end your response to wait without polling. Set background=true and persistent=true for dev servers or watchers that must not wake the model. Inspect termination status before retrying.`,
       zh: `在 Agent 的工作目录用当前 Shell 执行命令（见 runtime_platform；Windows 使用 PowerShell 或 cmd）。不支持 stdin；默认超时 2 分钟、最多 10 分钟；分别保留 stdout/stderr 的头尾。
 同一轮发出彼此独立的只读工具调用。不需要模型在中间做决定时，把相关 Shell 检查合在一条命令里。验证时用针对用户要求的断言，而不是只打印诊断信息；保留退出状态，只输出有用证据。
-短时启服、探活、测试和清理在一次前台调用内完成，按当前 Shell 的方式清理。长驻进程或需要完整日志用 background=true；超时后先确认进程清理状态再重试。`,
+几十秒内的短命令和启服、探活、测试、清理闭环用一次前台调用。耗时较长或可并行的一次性任务用 background=true；如果会自动回传结果，先做其他独立工作或结束当前回复等待，不要轮询。开发服务器或 watcher 同时设置 background=true 和 persistent=true，退出不唤回模型；超时后先确认进程清理状态再重试。`,
     },
   },
   parameters: {
@@ -276,8 +279,15 @@ Keep short start/health-check/test/cleanup flows in one foreground call with she
       background: {
         type: 'boolean',
         description: {
-          en: 'Run as a persistent Session task and return immediately with a taskId and log path',
-          zh: '作为持久化 Session 后台任务运行，并立即返回 taskId 和日志路径',
+          en: 'Return a taskId and log path immediately. A finite job reports completion automatically where supported.',
+          zh: '立即返回 taskId 和日志路径。支持结果唤回的环境中，一次性任务完成后会自动回传。',
+        },
+      },
+      persistent: {
+        type: 'boolean',
+        description: {
+          en: 'With background=true, detach a long-lived service (dev server or watcher) without waking the model on exit. Default: false.',
+          zh: '与 background=true 一起用于开发服务器、watcher 等常驻服务；退出不唤回模型。默认 false。',
         },
       },
       taskTitle: {
@@ -311,10 +321,13 @@ Keep short start/health-check/test/cleanup flows in one foreground call with she
            cmd.includes('> /dev/') || cmd.includes('chmod 000');
   },
   async execute(input, ctx) {
-    const { command, cwd: inputCwd, timeout_ms, background = false, taskTitle } = input;
+    const { command, cwd: inputCwd, timeout_ms, background = false, persistent = false, taskTitle } = input;
     if (!command) throw new Error('command is required');
     if (typeof background !== 'boolean') {
       throw new Error('background must be a boolean');
+    }
+    if (typeof persistent !== 'boolean' || (persistent && !background)) {
+      throw new Error('persistent must be a boolean and requires background=true when enabled');
     }
 
     // Resolve working directory
@@ -332,7 +345,12 @@ Keep short start/health-check/test/cleanup flows in one foreground call with she
       if (!ctx?.taskManager) {
         throw new Error('background tasks are unavailable in this runtime');
       }
+      ctx.signal?.throwIfAborted();
       try {
+        // If the runtime cannot deliver completion, keep manual collection;
+        // parking the turn in such a host would make the result unreachable.
+        const reenter = !persistent && ctx.canDeliverShellTaskResult === true
+          && typeof ctx.registerAsyncTask === 'function';
         const task = ctx.taskManager.startShellTask({
           command,
           cwd,
@@ -340,11 +358,23 @@ Keep short start/health-check/test/cleanup flows in one foreground call with she
           ownerVpId: ctx.currentVpId || null,
           title: taskTitle || command.slice(0, 120),
           runtimePlatform,
+          resultDelivery: reenter ? TASK_RESULT_DELIVERY.MODEL_REENTRY : TASK_RESULT_DELIVERY.STATUS_ONLY,
           source: {
             threadId: ctx.threadId || 'main',
+            ...(ctx.causalRootId ? { causalRootId: ctx.causalRootId } : {}),
+            ...(ctx.userTurnId ? { userTurnId: ctx.userTurnId } : {}),
+            ...(ctx.queryTurnId ? { turnId: ctx.queryTurnId } : {}),
+            ...(ctx.sceneId ? { sceneId: ctx.sceneId } : {}),
+            // Bind late continuation to the Session workspace, not a tool's
+            // optional per-command working directory override.
+            ...(reenter ? { workDir: resolve(ctx.cwd || process.cwd()) } : {}),
           },
         });
-        return `Started background task ${task.id}.\nWorking directory: ${cwd}\nStatus: ${task.status}\nLog: ${task.log?.path || ''}\nThe task is detached from this turn. Use WaitTask for bounded waiting plus a log excerpt (pass offset for unread bytes, or include_log=false for status only), ReadTaskLog for more output, ListTasks for active status, or CancelTask when cancellation is intended.`;
+        if (reenter) ctx.registerAsyncTask(task.id);
+        const nextSteps = reenter
+          ? 'The exit status and a log tail will be delivered automatically. Continue independent work or end your response to wait without polling. Do not claim success before the result arrives.'
+          : 'The task is detached and will not wake the model on exit. Use ReadTaskLog for output, WaitTask only if bounded waiting is needed, or CancelTask to stop it.';
+        return `Started background task ${task.id}.\nWorking directory: ${cwd}\nStatus: ${task.status}\nLog: ${task.log?.path || ''}\n${nextSteps}`;
       } catch (err) {
         throw new Error(err?.message || String(err));
       }

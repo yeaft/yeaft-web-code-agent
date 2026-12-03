@@ -122,7 +122,7 @@ Dream/H2-AMS runtime 已停用：启动不迁移或同步旧 memory，交互 tur
 
 Skills 有 bundled、user、project tiers；`skills.js` 定义 precedence。MCP 合并 global、external user 和 project 配置。`sessions/project-doc.js` 按任务和路径选择项目文档章节，`projectDocMaxBytes: 0` 可禁用项目文档。
 
-`tools/index.js#createFullRegistry()` 是内置工具入口。后台 shell task 属于 Session 的 TaskManager，默认 `status_only`；`model_reentry` 结果任务可唤回模型，重启后失去控制确认的任务标为 `orphaned`。子 Agent 有独立日志、预算和 terminal state；其 terminal notification 是控制上下文，不是用户原话。
+`tools/index.js#createFullRegistry()` 是内置工具入口。后台 shell task 属于 Session 的 TaskManager。Web Session 和 `stream-json` CLI 中，一次性后台 Bash 默认 `model_reentry`，退出时自动回传退出状态和有界日志尾部，不需要轮询；`persistent: true` 用于常驻进程，保留 `status_only`。未接入投递的宿主与旧记录仍保持手动收集；重启后失去控制确认的任务标为 `orphaned`。子 Agent 有独立日志、预算和 terminal state；其 terminal notification 是控制上下文，不是用户原话。
 
 工具超时不代表外部副作用已停止。`managed-cli.js` 可复用或安装用户级辅助 CLI，同时保留 Node fallback，不要求系统包管理器或 `sudo`。
 

@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { setTimeout as realTimeout } from 'node:timers';
-import { mkdtempSync, rmSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ctx from '../../../agent/context.js';
@@ -19,6 +19,8 @@ import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import routeForward from '../../../agent/yeaft/tools/route-forward.js';
 import { GeminiAdapter } from '../../../agent/yeaft/llm/gemini.js';
 import { LLMAuthError } from '../../../agent/yeaft/llm/adapter.js';
+import { TaskManager } from '../../../agent/yeaft/tasks/manager.js';
+import bash from '../../../agent/yeaft/tools/bash.js';
 
 let root;
 const gates = [];
@@ -35,10 +37,12 @@ afterEach(async () => {
 });
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); const gate = { promise, resolve }; gates.push(gate); return gate; }
 async function until(fn) { for (let i = 0; i < 400; i++) { if (fn()) return; await new Promise(r => realTimeout(r, 5)); } throw Error('condition timed out'); }
-function setup(adapter, roster = ['omni'], config = {}, sceneId) {
+function setup(adapter, roster = ['omni'], config = {}, sceneId, { enableTasks = false, isolatedWorkspace = false } = {}) {
   root = mkdtempSync(join(tmpdir(), 'session-parallel-'));
   seedDefaultVps(join(root, 'virtual-persons'));
-  const meta = createSessionFromSpec(root, { name: 'Parallel', roster, defaultVpId: 'omni', sceneId });
+  const workDir = isolatedWorkspace ? join(root, 'workspace') : undefined;
+  if (workDir) mkdirSync(workDir);
+  const meta = createSessionFromSpec(root, { name: 'Parallel', roster, defaultVpId: 'omni', sceneId, workDir });
   const store = new ConversationStore(root);
   ctx.CONFIG = { yeaftDir: root };
   ctx.serverCapabilities = new Set(['session_history_chunk_errors']);
@@ -47,12 +51,118 @@ function setup(adapter, roster = ['omni'], config = {}, sceneId) {
   ctx.outboundSendQueue = []; ctx.outboundSendQueueBytes = 0; ctx.outboundSendQueueActive = false;
   ctx.messageBuffer = []; ctx.messageBufferBytes = 0;
   const toolRegistry = new ToolRegistry();
-  bridge.__testSetSession({ adapter, trace: new NullTrace(), conversationStore: store,
-    config: { model: 'test-model', maxOutputTokens: 1024, ...config }, toolRegistry, yeaftDir: root });
-  return { store, toolRegistry, sessionId: meta.id, send: (id, text) => bridge.handleYeaftSessionSend({ sessionId: meta.id, id, text }) };
+  const taskManager = enableTasks ? new TaskManager({ yeaftDir: root }) : null;
+  const runtime = { adapter, trace: new NullTrace(), conversationStore: store,
+    config: { model: 'test-model', maxOutputTokens: 1024, ...config }, toolRegistry, yeaftDir: root, taskManager };
+  bridge.__testSetSession(runtime);
+  if (taskManager) bridge.installYeaftRuntimeBridge(runtime);
+  return { store, toolRegistry, taskManager, workDir, sessionId: meta.id, send: (id, text) => bridge.handleYeaftSessionSend({ sessionId: meta.id, id, text }) };
 }
 const frames = () => [...(ctx.ws?.sent || []), ...ctx.outboundSendQueue.map(item => item.msg)];
 const events = type => frames().filter(frame => frame.event?.type === type);
+
+it.each(['rename', 'rename-scene', 'stop-root', 'stop-execution', 'stop-after-defer', 'stop-completed-in-batch', 'delete', 'remove', 'move'])
+('checks Web TaskManager admission after %s', async (action) => {
+  const requests = [];
+  let rescueCwd;
+  const shouldResume = action.startsWith('rename');
+  const stopWhileParked = ['stop-root', 'stop-execution'].includes(action);
+  const stopAfterCompletion = action === 'stop-completed-in-batch';
+  const finishHandoff = deferred();
+  let handoffRunning = false;
+  const command = `${process.platform === 'win32' ? '& ' : ''}"${process.execPath}" late-bash.cjs`;
+  const { send, store, taskManager, workDir, sessionId, toolRegistry } = setup({ async *stream(params) {
+    requests.push(JSON.stringify(params.messages));
+    if (requests.length === 1) {
+      yield { type: 'tool_call', id: 'bash-late-1', name: 'Bash', input: { command, cwd: root, background: true } };
+      if (stopAfterCompletion) yield { type: 'tool_call', id: 'handoff', name: 'HandoffFixture', input: {} };
+      yield { type: 'stop', stopReason: 'tool_use' };
+    } else if (requests.length === 3 && shouldResume) {
+      yield { type: 'tool_call', id: 'inspect-workspace', name: 'CaptureWorkspace', input: {} };
+      yield { type: 'stop', stopReason: 'tool_use' };
+    } else {
+      yield { type: 'text_delta', text: requests.length === 2 ? 'Waiting for the command.' : 'The background command completed.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+    }
+  } }, ['omni'], { asyncTaskWaitTimeoutMs: stopWhileParked ? 3000 : 25, projectDocMaxBytes: 0 }, action === 'rename-scene' ? 'software' : undefined,
+  { enableTasks: true, isolatedWorkspace: true });
+  const release = join(root, 'release');
+  writeFileSync(join(root, 'late-bash.cjs'), `const fs = require('node:fs');
+const timer = setInterval(() => {
+  if (!fs.existsSync('release')) return;
+  clearInterval(timer);
+  console.log('LATE SHELL RESULT');
+}, 20);
+setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
+  toolRegistry.register(bash);
+  toolRegistry.register({ name: 'CaptureWorkspace', description: 'Observe the actual tool cwd', parameters: { type: 'object' },
+    async execute(_input, ctx) { rescueCwd = ctx.cwd; return 'workspace inspected'; } });
+  toolRegistry.register({ name: 'HandoffFixture', description: 'Hold the provider batch after requesting handoff', parameters: { type: 'object' },
+    async execute(_input, ctx) {
+      ctx.requestEndTurn({ kind: 'route_forward' });
+      handoffRunning = true;
+      await finishHandoff.promise;
+      return 'handed off';
+    } });
+  try {
+    await send('user-bash-late', 'Run a long command and report the result.');
+    await until(() => stopAfterCompletion ? handoffRunning
+      : events(stopWhileParked ? 'vp_async_task_wait_start' : 'vp_turn_end').length === 1);
+    expect(requests).toHaveLength(stopAfterCompletion ? 1 : 2);
+    const [task] = taskManager.listActiveTasks(sessionId);
+    expect(task).toMatchObject({ resultDelivery: 'model_reentry' });
+    const waitForShellExit = () => expect(taskManager.waitForTask(sessionId, task.id, { timeoutMs: 5000 })).resolves.toMatchObject({
+      ok: true, task: { status: 'succeeded', result: { exitCode: 0 }, log: { preview: expect.stringContaining('LATE SHELL RESULT') } },
+    });
+    if (stopAfterCompletion) {
+      // Completion is accepted while HandoffFixture still owns the batch. It
+      // cannot be found in the active-task scan and has not reached a provider.
+      writeFileSync(release, 'yes');
+      await waitForShellExit();
+      expect(taskManager.listActiveTasks(sessionId)).toEqual([]);
+      expect(events('vp_turn_end')).toHaveLength(0);
+      expect(requests).toHaveLength(1);
+      bridge.handleYeaftAbortAll({ sessionId });
+      finishHandoff.resolve();
+      await bridge.__testDrainVpDrivers();
+      expect(requests).toHaveLength(1);
+      return;
+    }
+    if (!stopWhileParked) {
+      expect(events('vp_async_task_wait_end').at(-1)?.event).toMatchObject({ timedOut: true, deferredTaskIds: [task.id] });
+    }
+    if (shouldResume) bridge.handleYeaftRenameSession({ sessionId, name: 'Renamed' });
+    else if (action === 'delete') bridge.handleYeaftDeleteSession({ sessionId });
+    else if (action === 'remove') bridge.handleYeaftSessionRemoveMember({ sessionId, vpId: 'omni' });
+    else if (action === 'move') bridge.handleYeaftUpdateSession({ sessionId, patch: { workDir: root } });
+    else if (action === 'stop-execution') bridge.handleYeaftAbortTurn({ sessionId, turnId: task.source.turnId });
+    else bridge.handleYeaftAbortTurn({ sessionId, userTurnId: task.source.userTurnId });
+    if (stopWhileParked) await until(() => events('vp_turn_end').at(-1)?.event.reason === 'aborted');
+    expect(taskManager.getTask(sessionId, task.id).status).toBe('running');
+    writeFileSync(release, 'yes');
+    await waitForShellExit();
+    await new Promise(resolve => setImmediate(resolve));
+    await bridge.__testDrainVpDrivers();
+    expect(requests).toHaveLength(shouldResume ? 4 : 2);
+    if (action.startsWith('stop') || action === 'remove') {
+      expect(taskManager.getTask(sessionId, task.id).resultDelivery).toBe('status_only');
+    }
+    if (shouldResume) {
+      expect(requests[2]).toContain('exitCode: 0');
+      expect(requests[2]).toContain('LATE SHELL RESULT');
+      expect(rescueCwd).toBe(workDir);
+      expect(events('vp_turn_end').map(frame => frame.event.vpId)).toEqual([task.ownerVpId, task.ownerVpId]);
+      expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user').map(row => row.content))
+        .toEqual(['Run a long command and report the result.']);
+    }
+    if (action === 'delete') expect(existsSync(join(root, 'sessions', sessionId))).toBe(false);
+  } finally {
+    finishHandoff.resolve();
+    writeFileSync(release, 'yes');
+    await Promise.all(taskManager.listActiveTasks(sessionId).map(task => taskManager.waitForTask(sessionId, task.id, { timeoutMs: 9000 })));
+    await bridge.__testDrainVpDrivers();
+  }
+}, 12_000);
 
 it('projects one VP’s silent stage across tools and provider waits; text re-arms it and abort retires it', async () => {
   const toolGate = deferred();

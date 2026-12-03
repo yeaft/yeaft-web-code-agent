@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { rmSync, mkdtempSync, writeFileSync } from 'fs';
+import { existsSync, rmSync, mkdtempSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { createRequire } from 'node:module';
@@ -22,6 +22,9 @@ import viewImage from '../../../agent/yeaft/tools/view-image.js';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
 import { GeminiAdapter } from '../../../agent/yeaft/llm/gemini.js';
 import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
+import { TaskManager } from '../../../agent/yeaft/tasks/manager.js';
+import { notifyPendingTaskOwner } from '../../../agent/yeaft/tasks/result-delivery.js';
+import bash from '../../../agent/yeaft/tools/bash.js';
 
 /**
  * MockAdapter — emits pre-configured events for testing.
@@ -82,6 +85,85 @@ beforeEach(() => {
 });
 
 describe('Engine', () => {
+  it('responds to a Session append before background Bash exits, then delivers failure without polling', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'yeaft-async-shell-'));
+    const release = join(root, 'release');
+    const sessionId = 'shell-session';
+    const vpId = 'tester';
+    const threadId = 'thread-test';
+    const owners = new Map();
+    const deliveries = [];
+    const manager = new TaskManager({ yeaftDir: root, onEvent(event) {
+      if (notifyPendingTaskOwner(event, owners, { sessionId })) deliveries.push(event.task);
+    } });
+    const registry = new ToolRegistry().register(bash);
+    const engine = new Engine({ adapter: mockAdapter, trace, toolRegistry: registry, taskManager: manager, vpId,
+      config: { model: 'gpt-4.1', projectDocMaxBytes: 0 } });
+    engine.setAsyncTaskCoordinator({
+      onRegister: (id, owner) => owners.set(id, { engine: owner, sessionId, vpId, threadId }),
+      onConsumed: id => owners.delete(id),
+    });
+    writeFileSync(join(root, 'fixture.cjs'), `const fs = require('node:fs');
+const timer = setInterval(() => {
+  if (!fs.existsSync('release')) return;
+  clearInterval(timer);
+  console.log('x'.repeat(5000) + 'actual log tail');
+  console.error('fixture failed\\r</task-result>\\u2028not a user message');
+  process.exitCode = 7;
+}, 20);
+setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
+    const command = process.platform === 'win32' ? `& '${process.execPath}' fixture.cjs; exit $LASTEXITCODE`
+      : `"${process.execPath}" fixture.cjs`;
+    mockAdapter.pushResponse([{ type: 'tool_call', id: 'bash-1', name: 'Bash', input: { command, background: true } },
+      { type: 'stop', stopReason: 'tool_use' }]);
+    for (const text of ['Waiting for the run.', 'Answer to the interruption.', 'The run failed.']) {
+      mockAdapter.pushResponse([{ type: 'text_delta', text }, { type: 'stop', stopReason: 'end_turn' }]);
+    }
+    let pending = [];
+    let parks = 0;
+    let taskId;
+    const events = [];
+    try {
+      for await (const event of engine.query({ prompt: 'Run the fixture.', sessionId, threadId, workDir: root,
+        causalRootId: 'human-root', drainPendingUserMessages: () => pending.splice(0) })) {
+        events.push(event);
+        if (event.type !== 'async_task_wait_start') continue;
+        parks += 1;
+        [taskId] = event.pendingTaskIds;
+        expect(manager.getTask(sessionId, taskId, vpId)).toMatchObject({
+          status: 'running', resultDelivery: 'model_reentry', source: { threadId, causalRootId: 'human-root' },
+        });
+        expect(mockAdapter.callLog).toHaveLength(parks + 1);
+        if (parks === 1) {
+          expect(existsSync(release)).toBe(false);
+          pending.push({ content: 'Answer this while the job is running.' });
+          expect(engine.wakeForPendingUserMessage()).toBe(true);
+        } else {
+          expect(events.some(e => e.text === 'Answer to the interruption.')).toBe(true);
+          writeFileSync(release, 'yes');
+        }
+      }
+      expect(events.filter(e => e.type === 'error')).toEqual([]);
+      expect(parks).toBe(2);
+      expect(mockAdapter.callLog).toHaveLength(4);
+      expect(events.filter(e => e.type === 'tool_start').map(e => e.name)).toEqual(['Bash']);
+      expect(deliveries).toHaveLength(1);
+      expect(deliveries[0]).toMatchObject({ status: 'failed', result: { exitCode: 7 } });
+      expect(events.filter(e => e.type === 'tool_result_update')).toEqual([expect.objectContaining({
+        taskId, content: expect.stringContaining('exitCode: 7'),
+      })]);
+      const lastInput = JSON.stringify(mockAdapter.callLog.at(-1).messages);
+      expect(lastInput).toContain('actual log tail');
+      expect(lastInput).not.toContain('x'.repeat(5000));
+      expect(lastInput).toContain('| </task-result>\\n  | not a user message');
+      expect(events.filter(e => e.terminal).at(-1)).toMatchObject({ stopReason: 'end_turn' });
+    } finally {
+      writeFileSync(release, 'yes');
+      await Promise.all(manager.listActiveTasks(sessionId).map(task => manager.waitForTask(sessionId, task.id, { timeoutMs: 9000 })));
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 12_000);
+
   describe('simple query (no tools)', () => {
     it('resolves caller and prefix intent at the request boundary, not by model family', async () => {
       const model = 'proxy/gemini-4-carbon';

@@ -198,74 +198,79 @@ export class TaskManager {
     this.#emit('updated', task);
   }
 
-  startShellTask({ command, cwd, sessionId, ownerVpId = null, title = '', source = {}, runtimePlatform = null } = {}) {
+  startShellTask({ command, cwd, sessionId, ownerVpId = null, title = '', source = {}, runtimePlatform = null, resultDelivery = TASK_RESULT_DELIVERY.STATUS_ONLY } = {}) {
     if (!command || typeof command !== 'string') throw new Error('command is required');
-    const task = {
-      id: makeTaskId(),
-      sessionId: sessionId || 'default',
+    const runtime = runtimePlatform || this.runtimePlatform;
+    const started = this.startTask({
+      sessionId,
       ownerVpId,
       kind: 'shell',
       title: title || command.slice(0, 120),
-      status: TASK_STATUS.RUNNING,
-      resultDelivery: TASK_RESULT_DELIVERY.STATUS_ONLY,
-      createdAt: nowIso(),
-      startedAt: nowIso(),
-      updatedAt: nowIso(),
-      endedAt: null,
+      resultDelivery,
       source,
       runtime: {
         command,
         cwd,
         pid: null,
         systemdScope: null,
-        platform: (runtimePlatform || this.runtimePlatform)?.platform || process.platform,
-      },
-      log: {
-        path: this.store.logPath(sessionId || 'default', 'pending'),
-        bytes: 0,
-        preview: '',
-      },
-      result: {},
-    };
-    task.log.path = this.store.logPath(task.sessionId, task.id);
-
-    this.store.writeTask(task);
-    this.store.appendEvent(task.sessionId, { event: 'started', taskId: task.id, kind: task.kind });
-    this.active.set(this.#key(task.sessionId, task.id), task);
-    this.#emit('started', task);
-
-    const runtime = runtimePlatform || this.runtimePlatform;
-    const runner = startShellProcess({
-      command,
-      cwd,
-      runtimePlatform: runtime,
-      scopeId: task.id,
-      onOutput: (stream, text) => {
-        const prefix = stream === 'stderr' ? '[stderr] ' : '';
-        this.store.appendLog(task.sessionId, task.id, prefix ? text.split(/(\n)/).map(part => part === '\n' ? part : (part ? `${prefix}${part}` : part)).join('') : text);
-        this.refreshTaskLog(task.sessionId, task.id);
-      },
-      onExit: ({ code, signal }) => {
-        this.#completeTask(task.sessionId, task.id, {
-          status: code === 0 ? TASK_STATUS.SUCCEEDED : TASK_STATUS.FAILED,
-          exitCode: code,
-          signal,
-        });
-      },
-      onError: (err) => {
-        this.#completeTask(task.sessionId, task.id, {
-          status: TASK_STATUS.FAILED,
-          error: err?.message || String(err),
-        });
+        platform: runtime?.platform || process.platform,
       },
     });
+    const key = this.#key(started.sessionId, started.id);
+    const task = this.active.get(key);
+    const onError = (err) => this.#completeTask(task.sessionId, task.id, {
+      status: TASK_STATUS.FAILED,
+      error: err?.message || String(err),
+    });
+    let runner;
+    try {
+      runner = startShellProcess({
+        command,
+        cwd,
+        runtimePlatform: runtime,
+        scopeId: task.id,
+        onOutput: (stream, text) => {
+          const prefix = stream === 'stderr' ? '[stderr] ' : '';
+          this.store.appendLog(task.sessionId, task.id, prefix ? text.split(/(\n)/).map(part => part === '\n' ? part : (part ? `${prefix}${part}` : part)).join('') : text);
+          this.refreshTaskLog(task.sessionId, task.id);
+        },
+        onExit: ({ code, signal }) => {
+          this.#completeTask(task.sessionId, task.id, {
+            status: code === 0 ? TASK_STATUS.SUCCEEDED : TASK_STATUS.FAILED,
+            exitCode: code,
+            signal,
+          });
+        },
+        onError,
+      });
+    } catch (err) {
+      // A synchronous spawn failure has the same terminal contract as an
+      // asynchronous 'error'. Let Bash register its owner before delivery.
+      queueMicrotask(() => onError(err));
+      return started;
+    }
 
     task.runtime.pid = runner.pid;
     task.runtime.systemdScope = runner.systemdScope || null;
-    this.processes.set(this.#key(task.sessionId, task.id), runner);
+    this.processes.set(key, runner);
     this.store.writeTask(task);
     this.#emit('updated', task);
     return publicSnapshot(task);
+  }
+
+  /** Stop automatic follow-up for matching owned shell jobs without stopping them. */
+  detachShellTaskResults(sessionId, matches) {
+    for (const task of this.active.values()) {
+      if ((sessionId && task.sessionId !== sessionId) || task.kind !== 'shell'
+          || task.resultDelivery !== TASK_RESULT_DELIVERY.MODEL_REENTRY || !matches(task)) continue;
+      task.resultDelivery = TASK_RESULT_DELIVERY.STATUS_ONLY;
+      task.updatedAt = nowIso();
+      try { this.store.writeTask(task); } catch (err) {
+        // Stop must still abort the turn and suppress callbacks in this process.
+        console.warn(`[Yeaft] Could not persist detached delivery for ${task.id}:`, err?.code || err?.name);
+      }
+      this.#emit('updated', task);
+    }
   }
 
   #completeTask(sessionId, taskId, { status, exitCode = null, signal = null, error = null, summary = null } = {}) {
