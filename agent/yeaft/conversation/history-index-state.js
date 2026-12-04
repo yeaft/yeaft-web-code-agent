@@ -14,9 +14,10 @@ import {
 import { basename, dirname, join, relative } from 'node:path';
 import { writeAtomic } from '../storage/atomic.js';
 import { isVisibleConversationRow } from './internal-control.js';
+import { SESSION_TURN_DELETION_FILE } from './turn-deletion-journal.js';
 
-// v3 indexes the visible transcript, including rows replaced only in model context.
-export const HISTORY_INDEX_SCHEMA_VERSION = 3;
+// v4 requires a complete source inventory, including the deletion journal.
+export const HISTORY_INDEX_SCHEMA_VERSION = 4;
 
 const STATE_VERSION = 1;
 const INDEX_DIR = 'conversation-index';
@@ -178,15 +179,17 @@ export function markConversationDirty({
   return event;
 }
 
-function collectSourceFiles(root, out) {
-  if (!existsSync(root)) return;
+function collectSourceFiles(root, out, { allowMissing = false } = {}) {
   let names;
-  try { names = readdirSync(root); } catch { return; }
+  try { names = readdirSync(root); }
+  catch (error) {
+    if (allowMissing && error?.code === 'ENOENT') return;
+    throw error;
+  }
   names.sort();
   for (const name of names) {
     const path = join(root, name);
-    let stat;
-    try { stat = statSync(path); } catch { continue; }
+    const stat = statSync(path);
     if (stat.isDirectory()) {
       if (name === 'compact' || name === 'blobs') continue;
       collectSourceFiles(path, out);
@@ -195,7 +198,7 @@ function collectSourceFiles(root, out) {
     const parentName = root.split(/[\\/]/).at(-1);
     if (name.endsWith('.jsonl')
       || (name.endsWith('.md') && (parentName === 'messages' || parentName === 'cold'))) {
-      out.push(path);
+      out.add(path);
     }
   }
 }
@@ -277,14 +280,24 @@ function hashSourceEntry(hash, ownerRoot, path, digest) {
   hash.update(relative(ownerRoot, path), 'utf8').update('\0').update(digest, 'ascii').update('\0');
 }
 
-export function fingerprintConversationSources(ownerRoot, sessionId, {
+function fingerprintSources(ownerRoot, sessionId, {
   digestCache = null,
   forceHash = false,
   includeFileDigests = false,
 } = {}) {
-  const files = [];
-  for (const root of sessionSourceRoots(ownerRoot, sessionId)) collectSourceFiles(root, files);
-  files.sort();
+  const paths = new Set();
+  const roots = sessionSourceRoots(ownerRoot, sessionId);
+  for (const root of roots) collectSourceFiles(root, paths, { allowMissing: true });
+  // Logical deletion is authoritative at this known path, not dependent on
+  // observing its name in an earlier directory listing.
+  const deletionPath = join(roots[0], SESSION_TURN_DELETION_FILE);
+  try {
+    statSync(deletionPath);
+    paths.add(deletionPath);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const files = [...paths].sort();
   const hash = sourceHash(sessionId);
   const fileDigests = includeFileDigests ? [] : null;
   let bytes = 0;
@@ -307,6 +320,17 @@ export function fingerprintConversationSources(ownerRoot, sessionId, {
     exists: files.length > 0,
     ...(fileDigests ? { fileDigests } : {}),
   };
+}
+
+export function fingerprintConversationSources(ownerRoot, sessionId, options) {
+  try {
+    return fingerprintSources(ownerRoot, sessionId, options);
+  } catch (cause) {
+    if (cause?.code === 'source_changed') throw cause;
+    const error = new Error(`Cannot verify conversation sources: ${cause.message}`, { cause });
+    error.code = cause?.code === 'ENOENT' ? 'source_changed' : 'source_unavailable';
+    throw error;
+  }
 }
 
 /** Prove that removing exactly the fenced user row recovers the full indexed source. */

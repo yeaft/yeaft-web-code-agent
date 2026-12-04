@@ -460,6 +460,9 @@ function recallTurns(request) {
         return { turns: [], meta: { ...meta, status: 'not_ready', reason: 'proof_unavailable' } };
       }
       meta.verifiedPrefix = true;
+    } else if (request.requireVerifiedPrefix) {
+      // A local logical mutation is not waived by an unchanged raw token.
+      return { turns: [], meta: { ...meta, status: 'not_ready', reason: 'proof_unavailable' } };
     }
     const candidates = new Map();
     const candidateById = db.prepare(`SELECT entry_id,entry_start_seq,entry_end_seq,role
@@ -735,6 +738,6 @@ run()
     }
   })
   .catch(error => {
-    parentPort.postMessage({ type: 'fatal', error: error?.stack || error?.message || String(error) });
+    parentPort.postMessage({ type: 'fatal', error: error?.stack || error?.message || String(error), code: error?.code });
     process.exitCode = 1;
   });

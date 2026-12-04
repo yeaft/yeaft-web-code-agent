@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ConversationStore } from '../../../../agent/yeaft/conversation/persist.js';
 import {
   __historyIndexForTest, closeConversationHistoryIndexes, recallConversationTurns, searchConversationIndex,
 } from '../../../../agent/yeaft/conversation/history-index.js';
+import { markConversationDirty } from '../../../../agent/yeaft/conversation/history-index-state.js';
 import { createSessionFromSpec, mergeSessions } from '../../../../agent/yeaft/sessions/session-crud.js';
 import { persistYeaftAttachments } from '../../../../agent/yeaft/attachments.js';
 import { readSessionAttachmentChunk } from '../../../../agent/yeaft/session-attachment-read.js';
@@ -94,6 +95,63 @@ describe('Session history recall latency', () => {
       Atomics.notify(barrier, 1);
     }
     expect(await pending).toMatchObject({ turns: [], meta: { status: 'not_ready', reason: 'stale_result' } });
+  });
+
+  it('does not waive a mutation revision when the observed raw token is unchanged', async () => {
+    const { dir, sessionId, topic, original, manager } = await warmRecall();
+    markConversationDirty({ ownerRoot: dir, scopeId: sessionId, reason: 'delete-turn' });
+    const rebuild = vi.spyOn(manager, 'rebuild').mockRejectedValue(Object.assign(new Error('stalled fixture'), { code: 'index_building' }));
+    expect(await recallConversationTurns(dir, sessionId, topic, { beforeSeq: original.answer.seq + 1 }))
+      .toMatchObject({ turns: [], meta: { status: 'not_ready' } });
+    expect(rebuild).toHaveBeenCalledOnce();
+  });
+
+  it.skipIf(process.platform !== 'linux' || process.getuid() === 0)('refuses recall if an unreadable source directory can hide a committed deletion', async () => {
+    const dir = root();
+    const sessionId = 'acl';
+    const topic = 'src/cache-refresh.js';
+    const store = new ConversationStore(dir);
+    const original = request(store, sessionId, topic, 1);
+    const primary = join(dir, 'sessions', sessionId, 'conversation');
+    const legacy = join(dir, 'groups', sessionId, 'conversation');
+    mkdirSync(legacy, { recursive: true });
+    writeFileSync(join(legacy, 'fingerprint-only.jsonl'), '\n');
+    // Known children remain accessible, but listing no longer proves which
+    // files, including the deletion journal, exist.
+    chmodSync(primary, 0o300);
+    try {
+      await searchConversationIndex(dir, sessionId, topic).catch(error => {
+        expect(error.code).toBe('source_unavailable');
+      });
+      store.deleteSessionTurn(sessionId, original.user.id);
+      const current = store.append({ sessionId, role: 'user', content: topic });
+      expect(await recallConversationTurns(dir, sessionId, topic, { beforeSeq: current.seq }))
+        .toMatchObject({ turns: [], meta: { status: 'not_ready' } });
+    } finally {
+      chmodSync(primary, 0o700);
+    }
+  });
+
+  it('falls back immediately without a queued lease when all index workers are refreshing', async () => {
+    const { dir, manager } = await warmRecall();
+    const { managers, maxManagers } = __historyIndexForTest;
+    const hold = Promise.withResolvers();
+    manager.rebuildPromise = hold.promise;
+    for (let i = 1; i < maxManagers; i++) {
+      const busy = new manager.constructor(dir, `refresh-${i}`);
+      busy.rebuildPromise = hold.promise;
+      managers.set(`${dir}\u001f${busy.sessionId}`, busy);
+    }
+    let result;
+    const recall = recallConversationTurns(dir, 'new-session', 'src/cache-refresh.js').then(value => { result = value; });
+    try {
+      await vi.waitFor(() => expect(result).toMatchObject({ turns: [], meta: { status: 'not_ready', reason: 'index_busy' } }));
+      expect([...managers.values()].map(index => index.sessionId)).not.toContain('new-session');
+    } finally {
+      for (const index of managers.values()) index.rebuildPromise = null;
+      hold.resolve();
+      await recall;
+    }
   });
 });
 
