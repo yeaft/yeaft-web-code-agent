@@ -9,7 +9,7 @@ import {
   findLiteralSearch,
   normalizeLiteralSearch,
 } from './visible-entry.js';
-import { fingerprintConversationSources, HISTORY_INDEX_SCHEMA_VERSION } from './history-index-state.js';
+import { fingerprintConversationSources, HISTORY_INDEX_SCHEMA_VERSION, isIndexedPrefixBeforeUser } from './history-index-state.js';
 import { extractRecallTerms, scoreRecallTurn, normalizeRecallLimit, RECALL_LIMITS } from './recall-relevance.js';
 
 const INDEX_SCHEMA_VERSION = HISTORY_INDEX_SCHEMA_VERSION;
@@ -250,10 +250,11 @@ async function buildIndex() {
   }
 }
 
-function currentSourceToken({ forceHash = false } = {}) {
+function currentSourceToken({ forceHash = false, includeFileDigests = false } = {}) {
   return fingerprintConversationSources(workerData.ownerRoot, workerData.sessionId, {
     digestCache: sourceDigestCache,
     forceHash,
+    includeFileDigests,
   });
 }
 
@@ -431,6 +432,10 @@ function recallTurns(request) {
   try {
     const indexMeta = readMeta(db);
     const generation = Number(indexMeta.generation) || 0;
+    if (indexMeta.session_id !== workerData.sessionId || generation !== workerData.generation
+      || Number(indexMeta.index_schema_version) !== INDEX_SCHEMA_VERSION) {
+      return { turns: [], meta: { status: 'not_ready', reason: 'proof_unavailable' } };
+    }
     const terms = extractRecallTerms(request.prompt);
     const cap = (value, fallback) => Math.min(fallback, Math.max(1, Math.floor(Number(value) || fallback)));
     const limit = normalizeRecallLimit(request.limit);
@@ -446,9 +451,18 @@ function recallTurns(request) {
       ...indexStats(indexMeta),
     };
     if (limit === 0) return { turns: [], meta: { ...meta, status: 'disabled', reason: 'disabled' } };
-    const sourceBefore = currentSourceToken();
+    const sourceBefore = currentSourceToken({ includeFileDigests: true });
     if (sourceBefore.fingerprint !== indexMeta.raw_source_fingerprint) {
-      return { turns: [], meta: { ...meta, status: 'not_ready', reason: 'stale_result' } };
+      const newest = db.prepare('SELECT MAX(entry_end_seq) AS seq FROM entries WHERE session_id=?').get(workerData.sessionId);
+      const indexed = { files: Number(indexMeta.source_files), bytes: Number(indexMeta.source_bytes), fingerprint: indexMeta.raw_source_fingerprint };
+      if ((newest.seq != null && newest.seq >= beforeSeq)
+        || !isIndexedPrefixBeforeUser(workerData.ownerRoot, workerData.sessionId, sourceBefore, indexed, request.beforeSeq)) {
+        return { turns: [], meta: { ...meta, status: 'not_ready', reason: 'proof_unavailable' } };
+      }
+      meta.verifiedPrefix = true;
+    } else if (request.requireVerifiedPrefix) {
+      // A local logical mutation is not waived by an unchanged raw token.
+      return { turns: [], meta: { ...meta, status: 'not_ready', reason: 'proof_unavailable' } };
     }
     const candidates = new Map();
     const candidateById = db.prepare(`SELECT entry_id,entry_start_seq,entry_end_seq,role
@@ -724,6 +738,6 @@ run()
     }
   })
   .catch(error => {
-    parentPort.postMessage({ type: 'fatal', error: error?.stack || error?.message || String(error) });
+    parentPort.postMessage({ type: 'fatal', error: error?.stack || error?.message || String(error), code: error?.code });
     process.exitCode = 1;
   });

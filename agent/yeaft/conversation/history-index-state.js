@@ -11,11 +11,13 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { join, relative } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { writeAtomic } from '../storage/atomic.js';
+import { isVisibleConversationRow } from './internal-control.js';
+import { SESSION_TURN_DELETION_FILE } from './turn-deletion-journal.js';
 
-// v3 indexes the visible transcript, including rows replaced only in model context.
-export const HISTORY_INDEX_SCHEMA_VERSION = 3;
+// v4 requires a complete source inventory, including the deletion journal.
+export const HISTORY_INDEX_SCHEMA_VERSION = 4;
 
 const STATE_VERSION = 1;
 const INDEX_DIR = 'conversation-index';
@@ -23,6 +25,7 @@ const STATE_FILE = 'mutation-state.json';
 const JOURNAL_FILE = 'mutations.jsonl';
 const FLUSH_DELAY_MS = 25;
 const MAX_JOURNAL_BYTES = 2 * 1024 * 1024;
+const MAX_RECALL_APPEND_CHECK_BYTES = 2 * 1024 * 1024;
 const stateCache = new Map();
 const pendingEvents = new Map();
 const flushTimers = new Map();
@@ -176,15 +179,17 @@ export function markConversationDirty({
   return event;
 }
 
-function collectSourceFiles(root, out) {
-  if (!existsSync(root)) return;
+function collectSourceFiles(root, out, { allowMissing = false } = {}) {
   let names;
-  try { names = readdirSync(root); } catch { return; }
+  try { names = readdirSync(root); }
+  catch (error) {
+    if (allowMissing && error?.code === 'ENOENT') return;
+    throw error;
+  }
   names.sort();
   for (const name of names) {
     const path = join(root, name);
-    let stat;
-    try { stat = statSync(path); } catch { continue; }
+    const stat = statSync(path);
     if (stat.isDirectory()) {
       if (name === 'compact' || name === 'blobs') continue;
       collectSourceFiles(path, out);
@@ -193,7 +198,7 @@ function collectSourceFiles(root, out) {
     const parentName = root.split(/[\\/]/).at(-1);
     if (name.endsWith('.jsonl')
       || (name.endsWith('.md') && (parentName === 'messages' || parentName === 'cold'))) {
-      out.push(path);
+      out.add(path);
     }
   }
 }
@@ -255,33 +260,53 @@ function stableFileDigest(path, digestCache, forceHash) {
   throw error;
 }
 
-export function fingerprintConversationSources(ownerRoot, sessionId, {
-  digestCache = null,
-  forceHash = false,
-} = {}) {
+function sessionSourceRoots(ownerRoot, sessionId) {
   const safeSessionId = String(sessionId || '')
     .replace(/[^A-Za-z0-9._-]/g, '_')
     .slice(0, 120)
     .replace(/^\.+$/, '_') || '_';
-  const roots = [
+  return [
     join(ownerRoot, 'sessions', safeSessionId, 'conversation'),
     // Legacy on-disk alias retained for pre-Session transcript compatibility.
     join(ownerRoot, 'groups', safeSessionId, 'conversation'),
   ];
-  const files = [];
-  for (const root of roots) collectSourceFiles(root, files);
-  files.sort();
-  const hash = createHash('sha256');
-  hash.update(`history-source-v${STATE_VERSION}\0${sessionId}\0`, 'utf8');
+}
+
+function sourceHash(sessionId) {
+  return createHash('sha256').update(`history-source-v${STATE_VERSION}\0${sessionId}\0`, 'utf8');
+}
+
+function hashSourceEntry(hash, ownerRoot, path, digest) {
+  hash.update(relative(ownerRoot, path), 'utf8').update('\0').update(digest, 'ascii').update('\0');
+}
+
+function fingerprintSources(ownerRoot, sessionId, {
+  digestCache = null,
+  forceHash = false,
+  includeFileDigests = false,
+} = {}) {
+  const paths = new Set();
+  const roots = sessionSourceRoots(ownerRoot, sessionId);
+  for (const root of roots) collectSourceFiles(root, paths, { allowMissing: true });
+  // Logical deletion is authoritative at this known path, not dependent on
+  // observing its name in an earlier directory listing.
+  const deletionPath = join(roots[0], SESSION_TURN_DELETION_FILE);
+  try {
+    statSync(deletionPath);
+    paths.add(deletionPath);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const files = [...paths].sort();
+  const hash = sourceHash(sessionId);
+  const fileDigests = includeFileDigests ? [] : null;
   let bytes = 0;
   const livePaths = new Set(files);
   for (const path of files) {
     const file = stableFileDigest(path, digestCache, forceHash);
     bytes += file.bytes;
-    hash.update(relative(ownerRoot, path), 'utf8');
-    hash.update('\0', 'utf8');
-    hash.update(file.digest, 'ascii');
-    hash.update('\0', 'utf8');
+    hashSourceEntry(hash, ownerRoot, path, file.digest);
+    if (fileDigests) fileDigests.push({ path, bytes: file.bytes, digest: file.digest });
   }
   if (digestCache) {
     for (const path of digestCache.keys()) {
@@ -293,5 +318,66 @@ export function fingerprintConversationSources(ownerRoot, sessionId, {
     files: files.length,
     bytes,
     exists: files.length > 0,
+    ...(fileDigests ? { fileDigests } : {}),
   };
+}
+
+export function fingerprintConversationSources(ownerRoot, sessionId, options) {
+  try {
+    return fingerprintSources(ownerRoot, sessionId, options);
+  } catch (cause) {
+    if (cause?.code === 'source_changed') throw cause;
+    const error = new Error(`Cannot verify conversation sources: ${cause.message}`, { cause });
+    error.code = cause?.code === 'ENOENT' ? 'source_changed' : 'source_unavailable';
+    throw error;
+  }
+}
+
+/** Prove that removing exactly the fenced user row recovers the full indexed source. */
+export function isIndexedPrefixBeforeUser(ownerRoot, sessionId, source, indexed, beforeSeq) {
+  if (!Number.isSafeInteger(beforeSeq) || beforeSeq < 1 || !source.fileDigests) return false;
+  const fileDelta = source.files - indexed.files;
+  const appendBytes = source.bytes - indexed.bytes;
+  if ((fileDelta !== 0 && fileDelta !== 1) || !(appendBytes > 0)) return false;
+  const [primary] = sessionSourceRoots(ownerRoot, sessionId);
+  const segmentDir = join(primary, 'segments');
+  const tail = source.fileDigests.findLast(file => dirname(file.path) === segmentDir && /^\d{6}\.jsonl$/.test(basename(file.path)));
+  if (!tail || tail.bytes > MAX_RECALL_APPEND_CHECK_BYTES || tail.bytes < appendBytes) return false;
+  const prefixBytes = tail.bytes - appendBytes;
+  if (fileDelta !== (prefixBytes === 0 ? 1 : 0)) return false;
+  let raw;
+  let row;
+  try {
+    raw = Buffer.allocUnsafe(tail.bytes);
+    const fd = openSync(tail.path, 'r');
+    try {
+      let offset = 0;
+      while (offset < raw.length) {
+        const count = readSync(fd, raw, offset, raw.length - offset, offset);
+        if (count === 0) return false;
+        offset += count;
+      }
+    } finally {
+      closeSync(fd);
+    }
+    if (createHash('sha256').update(raw).digest('hex') !== tail.digest
+      || (prefixBytes !== 0 && raw[prefixBytes - 1] !== 10)
+      || raw.indexOf(10, prefixBytes) !== raw.length - 1) return false;
+    row = JSON.parse(raw.toString('utf8', prefixBytes));
+  } catch {
+    return false;
+  }
+  if (row?.sessionId !== sessionId || row.role !== 'user' || row.seq !== beforeSeq
+    || typeof row.id !== 'string' || !/^m\d+$/.test(row.id) || Number(row.id.slice(1)) !== beforeSeq
+    || !isVisibleConversationRow(row) || row.foldedMessageIds?.length) return false;
+
+  const hash = sourceHash(sessionId);
+  for (const file of source.fileDigests) {
+    if (file === tail) {
+      if (prefixBytes > 0) {
+        hashSourceEntry(hash, ownerRoot, file.path, createHash('sha256').update(raw.subarray(0, prefixBytes)).digest('hex'));
+      }
+    } else hashSourceEntry(hash, ownerRoot, file.path, file.digest);
+  }
+  return hash.digest('hex') === indexed.fingerprint;
 }

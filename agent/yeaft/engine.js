@@ -44,7 +44,7 @@ import {
   fitProviderRequestToContext,
   compactPendingToolResults,
 } from './history-window.js';
-import { recallConversationTurns } from './conversation/history-index.js';
+import { recallConversationTurns, scheduleConversationRecallRefresh } from './conversation/history-index.js';
 import { parseSeqFromId } from './conversation/persist.js';
 import { readSessionTurnDeletions, sessionDeletionGeneration, sessionDeletionProjection } from './conversation/turn-deletion-journal.js';
 import { findExistingSessionYeaftDir } from './sessions/session-crud.js';
@@ -2219,6 +2219,9 @@ export class Engine {
         if (abortedPartial) retryLifecycle.lastPersistedPartial = abortedPartial;
       }
       retryLifecycle.pendingContinuation = null;
+      if (this.#yeaftDir && this.#sessionId && scenario !== 'work-item' && !isSubAgent) {
+        scheduleConversationRecallRefresh(this.#yeaftDir, this.#sessionId);
+      }
       if (signal) {
         try { signal.removeEventListener('abort', onExternalAbort); } catch { /* ignore */ }
       }
@@ -2373,6 +2376,7 @@ export class Engine {
     const relatedTurnCap = Math.min(5, this.#config.yeaft?.relatedTurnsLimit ?? 5);
     let relatedHistoryTurns = resume?.relatedHistoryTurns ?? [];
     let historyRecallMeta = { source: 'messages', status: 'disabled' };
+    let historyRecallMs = null;
     if (!resume && useMessageHistory && !internalTrigger && this.#conversationStore?.loadRecentBySession) {
       // Bounded canonical rows, not the lossy bridge cache. Threads share the
       // Session transcript; only tool arcs and thinking are VP-private.
@@ -2408,6 +2412,7 @@ export class Engine {
             return textOnly;
           });
         if (relatedTurnCap > 0 && this.#yeaftDir) {
+          const recallStart = perfNowMs();
           try {
             const recalled = await recallConversationTurns(this.#yeaftDir, runtimeSessionId, prompt, {
               beforeSeq, limit: relatedTurnCap,
@@ -2429,6 +2434,8 @@ export class Engine {
           } catch (error) {
             // Cold/stale index degrades to recent history, never a full scan.
             historyRecallMeta = { source: 'messages', status: error?.code || 'unavailable' };
+          } finally {
+            historyRecallMs = perfNowMs() - recallStart;
           }
         }
       } else {
@@ -2452,6 +2459,13 @@ export class Engine {
         ...extra,
       });
     };
+
+    if (historyRecallMs != null) {
+      traceRequest('history.recall', {
+        durationMs: historyRecallMs,
+        detail: { status: historyRecallMeta.status, verifiedPrefix: historyRecallMeta.verifiedPrefix === true },
+      });
+    }
 
     // ─── Pre-query: FTS5 Memory Recall + AMS snapshot ─────
     // Memory has one render outlet:

@@ -28,16 +28,33 @@ const DESTRUCTIVE_MUTATION_REASONS = new Set([
 let requestCounter = 0;
 const managers = new Map();
 let managerAdmission = Promise.resolve();
+let managerAdmissions = 0;
 
 async function withManagerAdmission(run) {
   const previous = managerAdmission;
   let release;
   managerAdmission = new Promise(resolve => { release = resolve; });
+  managerAdmissions += 1;
   await previous;
   try {
     return await run();
   } finally {
+    managerAdmissions -= 1;
     release();
+  }
+}
+
+async function withinRecallDeadline(deadline, run) {
+  const timeout = () => Object.assign(new Error('history recall readiness deadline exceeded'), { code: 'index_building' });
+  const left = deadline - Date.now();
+  if (left <= 0) throw timeout();
+  let timer;
+  try {
+    return await Promise.race([run(), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(timeout()), left);
+    })]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -81,7 +98,7 @@ function spawnOneShot(mode, data) {
         resolve(message.result);
       } else if (message?.type === 'fatal') {
         settled = true;
-        reject(new Error(message.error));
+        reject(Object.assign(new Error(message.error), { code: message.code }));
       }
     });
     worker.on('error', error => {
@@ -175,6 +192,7 @@ class SessionHistoryIndex {
     this.lastUsedAt = Date.now();
     this.leases = 0;
     this.closed = false;
+    this.usedByRecall = false;
   }
 
   touch() {
@@ -344,7 +362,7 @@ class SessionHistoryIndex {
           });
         } catch (error) {
           rmSync(databasePath, { force: true });
-          if (String(error?.message || '').includes('source changed during rebuild') && attempt + 1 < MAX_REBUILD_RETRIES) continue;
+          if (error?.code === 'source_changed' && attempt + 1 < MAX_REBUILD_RETRIES) continue;
           throw error;
         }
         const currentRevision = readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId);
@@ -408,62 +426,51 @@ class SessionHistoryIndex {
     throw error;
   }
 
-  // A newly persisted user invalidates even a warm index on every query. Give
-  // rebuilds a bounded opportunity to catch up, without ever trusting an old
-  // prefix (a destructive mutation may have preceded the latest append).
-  // The first cold call starts a background build; subsequent calls join it.
-  async recall(payload) {
-    const deadline = Date.now() + RECALL_WAIT_MS;
+  // Try the immutable generation before joining any rebuild. The worker can
+  // prove that the current user is the only raw change and is outside the
+  // recall fence. Without that proof, keep the shared readiness/read budget.
+  async recall(payload, deadline) {
+    this.usedByRecall = true;
     const notReady = reason => ({ turns: [], meta: { status: 'not_ready', reason } });
-    const withinDeadline = async promise => {
-      let timer;
-      try {
-        return await Promise.race([
-          promise,
-          new Promise((_, reject) => {
-            timer = setTimeout(() => {
-              const error = new Error('history recall readiness deadline exceeded');
-              error.code = 'index_building';
-              reject(error);
-            }, Math.max(0, deadline - Date.now()));
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
+    const withinDeadline = run => withinRecallDeadline(deadline, run);
+    const read = async () => {
+      const worker = this.active;
+      const manifest = this.activeManifest;
+      if (!worker) return notReady('index_building');
+      const revision = readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId);
+      const result = await withinDeadline(() => worker.request('recall-turns', {
+        ...payload,
+        requireVerifiedPrefix: revision !== Number(manifest.sourceRevision),
+      }));
+      // Never retry a result invalidated during the read. The worker fences
+      // external writes; these checks also fence local generation changes.
+      if (this.closed || worker !== this.active || manifest !== this.activeManifest
+        || revision !== readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId)
+        || result.meta?.reason === 'stale_result') {
+        this.scheduleRebuild();
+        return notReady('stale_result');
       }
+      return result;
     };
-    // Do not cancel a timed-out build: the next query must be able to make
-    // progress, rather than continually restarting a cold or stale rebuild.
-    if (this.rebuildPromise || this.rebuildTimer) await withinDeadline(this.rebuild());
-    await withinDeadline(this.ensureReady({ allowStale: true, waitForBuild: false }));
-    if (readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId)
-      !== Number(this.activeManifest?.sourceRevision)) {
-      await withinDeadline(this.rebuild());
+
+    if (!this.active && !this.rebuildPromise) {
+      await withinDeadline(() => this.ensureReady({ allowStale: true, waitForBuild: false }));
     }
-    const worker = this.active;
-    const manifest = this.activeManifest;
-    const revision = readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId);
-    if (revision !== Number(manifest?.sourceRevision)) {
-      this.scheduleRebuild();
-      return notReady('stale_result');
+    const initial = this.active;
+    if (initial) {
+      const result = await read();
+      if (result.meta?.reason !== 'proof_unavailable') return result;
     }
-    // Never retry a result invalidated during its read. Raw source fingerprints
-    // fence external edits too; revision and generation fence manager races.
-    const result = await withinDeadline(worker.request('recall-turns', payload));
-    if (worker !== this.active || manifest !== this.activeManifest
-      || revision !== readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId)
-      || result.meta?.status === 'not_ready') {
-      this.scheduleRebuild();
-      return notReady('stale_result');
-    }
-    return result;
+    // Do not cancel a timed-out build. Future queries can still use it.
+    if (initial === this.active || this.rebuildPromise) await withinDeadline(() => this.rebuild());
+    return read();
   }
 
-  async request(op, payload) {
+  async request(op, payload, deadline) {
     this.leases += 1;
     this.touch();
     try {
-      if (op === 'recall-turns') return await this.recall(payload);
+      if (op === 'recall-turns') return await this.recall(payload, deadline);
       const mutation = readConversationMutationInfo(this.ownerRoot, 'session', this.sessionId);
       const deletionGeneration = op === 'outline' ? sessionDeletionGeneration(this.ownerRoot, this.sessionId) : '';
       const allowStale = op === 'outline'
@@ -511,8 +518,15 @@ class SessionHistoryIndex {
   }
 }
 
-async function acquireHistoryIndexManager(ownerRoot, sessionId) {
+async function acquireHistoryIndexManager(ownerRoot, sessionId, deadline = null) {
   const key = managerKey(ownerRoot, sessionId);
+  if (deadline !== null) {
+    const existing = managers.get(key);
+    if (existing?.acquire()) return existing;
+    // Recall is optional. Don't enqueue behind another admission (possibly
+    // retiring a worker), or poll for a slot occupied by a long rebuild.
+    if (managerAdmissions > 0) return null;
+  }
   for (;;) {
     const manager = await withManagerAdmission(async () => {
       const existing = managers.get(key);
@@ -525,20 +539,24 @@ async function acquireHistoryIndexManager(ownerRoot, sessionId) {
         managers.delete(candidate[0]);
         await candidate[1].close();
       }
+      if (deadline !== null && Date.now() >= deadline) return null;
       const created = new SessionHistoryIndex(ownerRoot, sessionId);
       managers.set(key, created);
       created.acquire();
       return created;
     });
-    if (manager) return manager;
+    if (manager || deadline !== null) return manager;
     await new Promise(resolve => setTimeout(resolve, 5));
   }
 }
 
 async function requestConversationHistoryIndex(ownerRoot, sessionId, op, payload) {
-  const manager = await acquireHistoryIndexManager(ownerRoot, sessionId);
+  const deadline = op === 'recall-turns' ? Date.now() + RECALL_WAIT_MS : null;
+  const manager = deadline === null ? await acquireHistoryIndexManager(ownerRoot, sessionId)
+    : await withinRecallDeadline(deadline, () => acquireHistoryIndexManager(ownerRoot, sessionId, deadline));
+  if (!manager) return { turns: [], meta: { status: 'not_ready', reason: 'index_busy' } };
   try {
-    return await manager.request(op, payload);
+    return await manager.request(op, payload, deadline);
   } finally {
     manager.release();
   }
@@ -551,6 +569,15 @@ export async function retireConversationHistoryIndex(ownerRoot, sessionId) {
   managers.delete(key);
   await manager.close();
   return true;
+}
+
+/** Keep a previously used recall index warm after durable turn writes. */
+export function scheduleConversationRecallRefresh(ownerRoot, sessionId) {
+  const manager = managers.get(managerKey(ownerRoot, sessionId));
+  if (!manager?.usedByRecall || !manager.activeManifest) return;
+  if (readConversationMutationRevision(ownerRoot, 'session', sessionId) !== Number(manager.activeManifest.sourceRevision)) {
+    manager.scheduleRebuild();
+  }
 }
 
 export async function searchConversationIndex(ownerRoot, sessionId, query, opts = {}) {
@@ -568,7 +595,8 @@ export async function searchConversationIndex(ownerRoot, sessionId, query, opts 
  * maxTurnRows/maxTurnBytes/maxReadBytes may only lower hard worker caps. Canonical message IDs identify entries; their
  * sourceMessageIds preserve all persisted identities, including aggregated VP
  * replies. The first cold call yields not_ready and starts a background build;
- * later calls wait up to 1500ms for readiness and the worker read, without
+ * a warm index can serve a byte-verified prefix excluding the current user.
+ * Admission, readiness and reads share 1500ms, without
  * cancelling a timed-out build. Mutations during a read yield not_ready.
  * Discovery is bounded, not exhaustive: each >=3-character term uses the first
  * 32 trigram candidates (before seq filtering), and shorter terms only inspect
@@ -594,7 +622,7 @@ export async function recallConversationTurns(ownerRoot, sessionId, prompt, opts
       ...(process.env.NODE_ENV === 'test' ? { _testBarrier: opts._testBarrier } : {}),
     });
   } catch (error) {
-    if (!['index_building', 'stale_result', 'source_changed'].includes(error?.code)) throw error;
+    if (!['index_building', 'stale_result', 'source_changed', 'source_unavailable'].includes(error?.code)) throw error;
     return { turns: [], meta: { status: 'not_ready', reason: error.code, terms } };
   }
 }
