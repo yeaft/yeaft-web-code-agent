@@ -1,4 +1,5 @@
 import { isDurableYeaftHistoryRow, yeaftHistoryRowSeq } from './yeaft-history-cache.js';
+import { mergeSubAgentUsage } from './sub-agent-usage.js';
 import { settleSessionSend } from './yeaft-send-delivery.js';
 
 const repositories = new WeakMap();
@@ -41,7 +42,10 @@ function mergeRow(store, existing, incoming) {
     settleSessionSend(store, existing, 'accepted', existing);
   }
   const uiKey = existing.uiKey || incoming.uiKey || null;
-  Object.assign(existing, incoming);
+  const childUsage = existing.type === 'assistant' && incoming.type === 'assistant'
+    && existing.agentId === incoming.agentId && rowSessionId(existing) === rowSessionId(incoming)
+    && existing.turnId === incoming.turnId ? mergeSubAgentUsage(existing, incoming) : {};
+  Object.assign(existing, incoming, childUsage);
   if (uiKey) existing.uiKey = uiKey;
   if (durable) {
     existing.isStreaming = false;

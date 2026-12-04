@@ -625,7 +625,7 @@ function serializeMessage(msg) {
   if (msg.model) fm.push(`model: ${msg.model}`);
   if (msg.effort) fm.push(`effort: ${msg.effort}`);
   if (Number.isInteger(msg.llmCallCount) && msg.llmCallCount > 0) fm.push(`llmCallCount: ${msg.llmCallCount}`);
-  for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'totalMs']) {
+  for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'totalMs', 'subAgentInputTokens', 'subAgentOutputTokens']) {
     if (Number.isFinite(msg[key]) && msg[key] >= 0) fm.push(`${key}: ${Math.round(msg[key])}`);
   }
   if (msg.turnNumber != null) fm.push(`turnNumber: ${msg.turnNumber}`);
@@ -785,6 +785,8 @@ export function parseMessage(raw) {
       case 'inputTokens': msg.inputTokens = parseInt(value, 10); break;
       case 'outputTokens': msg.outputTokens = parseInt(value, 10); break;
       case 'totalTokens': msg.totalTokens = parseInt(value, 10); break;
+      case 'subAgentInputTokens': msg.subAgentInputTokens = parseInt(value, 10); break;
+      case 'subAgentOutputTokens': msg.subAgentOutputTokens = parseInt(value, 10); break;
       case 'totalMs': msg.totalMs = parseInt(value, 10); break;
       case 'turnNumber': msg.turnNumber = parseInt(value, 10); break;
       case 'toolCallId': msg.toolCallId = value; break;

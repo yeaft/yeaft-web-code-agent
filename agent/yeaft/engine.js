@@ -19,6 +19,7 @@
 
 import { randomUUID } from 'crypto';
 import { QueryProgress, progressReminder } from './query-progress.js';
+import { TurnSubAgentUsage } from './llm/turn-sub-agent-usage.js';
 import { createWebResearchState } from './web-research.js';
 import { promises as fsp } from 'fs';
 import { join, resolve as resolvePath } from 'path';
@@ -1612,6 +1613,7 @@ export class Engine {
       effortDecision: snapshotEffortDecision(vpCtx?.effortDecision),
       requestIdentity: vpCtx?.requestIdentity,
       queryTurnId: vpCtx?.queryTurnId,
+      onSubAgentUsage: vpCtx?.onSubAgentUsage,
       causalRootId: vpCtx?.causalRootId || null,
       userTurnId: this.#currentUserTurnId,
       sceneId: vpCtx?.vpPersona?.sceneId || null,
@@ -2050,6 +2052,7 @@ export class Engine {
    *   model ref and adapter-resolved effort decision (null if not reported).
    * @param {Function} [params.pauseAtCheckpoint] - Returns a wait promise only
    *   when the live turn is paused. Receives the linked query AbortSignal.
+   * @param {Function} [params.onSubAgentUsage] - Cumulative child usage scoped to this execution; can run after query returns.
    * @yields {EngineEvent}
    */
   async *query(params = {}) {
@@ -2111,7 +2114,7 @@ export class Engine {
     }
   }
 
-  async *#queryLifecycle({ prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null } = {}) {
+  async *#queryLifecycle({ prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null, onSubAgentUsage = null } = {}) {
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
       const error = new Error('prompt is required and must be a non-empty string');
       yield {
@@ -2199,12 +2202,14 @@ export class Engine {
     const retryLifecycle = {
       pendingContinuation: null,
       lastPersistedPartial: null,
+      subAgentUsage: manualRetry?.state?.subAgentUsage ?? new TurnSubAgentUsage(),
+      usageAnchor: null,
     };
     try {
       this.#currentThreadId = threadId || MAIN_THREAD_ID;
       this.#currentCausalRootId = effectiveCausalRootId;
       this.#currentUserTurnId = inboundEnvelope?._userTurnId || currentUserMessage?.userTurnId || null;
-      yield* this.#runQuery({ prompt: effectivePrompt, promptParts: effectivePromptParts, messages, signal: runSignal, turnConfig: turnConfig ? { model: turnConfig.model, effort: turnConfig.effort, maxOutputTokens: turnConfig.maxOutputTokens } : null, userEffort: explicitUserEffort, scenario, isSubAgent, parentEffortDecision, subAgentTargetEffort, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds, agentSessionIds, shareOwnerId, projectInstruction, projectLabel, vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted, currentUserMessage, causalRootId: effectiveCausalRootId, getCurrentTodos, setCurrentTodos, askUser, threadId: this.#currentThreadId, vpTurnId, drainPendingUserMessages, getPeerContext, peerTurnIds, peerTurnContext, prepareProviderRequest, startProviderRequest, finishProviderRequest, failProviderRequest, closePendingUserInput, collabToolPolicy: effectiveCollabToolPolicy, explicitSkillName: parsedSkill.skillName, retryLifecycle, onProviderRequestStart, onProviderRequestRoute, manualRetry, pauseAtCheckpoint });
+      yield* this.#runQuery({ prompt: effectivePrompt, promptParts: effectivePromptParts, messages, signal: runSignal, turnConfig: turnConfig ? { model: turnConfig.model, effort: turnConfig.effort, maxOutputTokens: turnConfig.maxOutputTokens } : null, userEffort: explicitUserEffort, scenario, isSubAgent, parentEffortDecision, subAgentTargetEffort, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds, agentSessionIds, shareOwnerId, projectInstruction, projectLabel, vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted, currentUserMessage, causalRootId: effectiveCausalRootId, getCurrentTodos, setCurrentTodos, askUser, threadId: this.#currentThreadId, vpTurnId, drainPendingUserMessages, getPeerContext, peerTurnIds, peerTurnContext, prepareProviderRequest, startProviderRequest, finishProviderRequest, failProviderRequest, closePendingUserInput, collabToolPolicy: effectiveCollabToolPolicy, explicitSkillName: parsedSkill.skillName, retryLifecycle, onProviderRequestStart, onProviderRequestRoute, manualRetry, pauseAtCheckpoint, onSubAgentUsage });
     } finally {
       // Closing the async generator at a visible retry boundary means the
       // continuation never reached a provider. Keep it out of history and
@@ -2219,6 +2224,11 @@ export class Engine {
         if (abortedPartial) retryLifecycle.lastPersistedPartial = abortedPartial;
       }
       retryLifecycle.pendingContinuation = null;
+      // On error or abort there may be no turn_close; keep a late settlement
+      // attached to the original durable partial rather than to a later turn.
+      if (retryLifecycle.usageAnchor) {
+        retryLifecycle.subAgentUsage.setAnchor(this.#conversationStore, retryLifecycle.usageAnchor);
+      }
       if (this.#yeaftDir && this.#sessionId && scenario !== 'work-item' && !isSubAgent) {
         scheduleConversationRecallRefresh(this.#yeaftDir, this.#sessionId);
       }
@@ -2263,7 +2273,7 @@ export class Engine {
    * in a try/finally without indenting the whole loop.
    * @private
    */
-  async *#runQuery({ prompt, promptParts = null, messages, signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, explicitSkillName = null, retryLifecycle, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry, pauseAtCheckpoint }) {
+  async *#runQuery({ prompt, promptParts = null, messages, signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, explicitSkillName = null, retryLifecycle, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry, pauseAtCheckpoint, onSubAgentUsage }) {
 
     const effectiveCollabToolPolicy = collabToolPolicy === COLLAB_TOOL_POLICY.SINGLE_VP || collabToolPolicy === COLLAB_TOOL_POLICY.MULTI_VP
       ? collabToolPolicy
@@ -2306,6 +2316,8 @@ export class Engine {
     const queryStartedAt = resume?.queryStartedAt ?? Date.now();
     const queryProgress = resume?.queryProgress ?? new QueryProgress();
     const progressIdentity = { turnId: queryTurnId, threadId: runtimeThreadId, sessionId: runtimeSessionId, vpId: requestIdentity.vpId };
+    const subAgentUsage = retryLifecycle.subAgentUsage;
+    subAgentUsage.bindPublisher(progressIdentity, onSubAgentUsage);
     let progressReportPending = false;
     const resetProgressEvidence = () => {
       queryProgress.resetEvidence();
@@ -3172,7 +3184,7 @@ export class Engine {
       const persistIncompleteAssistantOnce = (reason) => {
         if (incompleteAssistantPersisted || (!responseText && !providerMetadata)) return null;
         incompleteAssistantPersisted = true;
-        return this.#persistConversationMessage({ role: 'assistant', content: responseText, responseKind: 'progress',
+        const record = this.#persistConversationMessage({ role: 'assistant', content: responseText, responseKind: 'progress',
           ...(providerMetadata ? { providerMetadata } : {}),
         }, {
           sessionId: runtimeSessionId,
@@ -3182,6 +3194,8 @@ export class Engine {
           stopReason: reason,
           executionOrigin,
         });
+        if (record && responseText.trim()) retryLifecycle.usageAnchor = record;
+        return record;
       };
       const toolCalls = [];
       const thinkingBlocks = []; // Legacy adapter compatibility only.
@@ -4109,7 +4123,9 @@ export class Engine {
               cumulativeInputTokens += inputTokens + cacheInputDeltaTokens;
               cumulativeOutputTokens += outputTokens;
               queryProgress.usageObserved(event);
-              yield event;
+              // The tool registry freezes the reporting decision for this
+              // provider call; a later UpdateAgent cannot relabel earlier usage.
+              yield executionPolicy?.parentFinalization ? { ...event, subAgentFinalizationUsage: true } : event;
               yield queryProgress.snapshot(progressIdentity);
               break;
             }
@@ -5059,7 +5075,7 @@ export class Engine {
           errorEvent.manualRetryState = {
             conversationMessages, turnStartIdx, relatedHistoryTurns, queryStartedAt,
             deletionGeneration: postCompactState.deletionGeneration, readOnlyToolReuseDisabled,
-            queryProgress, queryNumber, queryToolCount, completedMutationKeys, queryDuplicateCounts, queryDuplicateSuppressions,
+            queryProgress, subAgentUsage, queryNumber, queryToolCount, completedMutationKeys, queryDuplicateCounts, queryDuplicateSuppressions,
             queryValidationFailures, duplicateReminderAwaitingResponse, discoveredToolNames, stickyActiveToolNames, discoveryTraversals,
             projectDocLoadedPathHints, projectDocScopes: [...projectDocContext.selectedScopes],
             signedAnthropicPrefix, rolloverSeed, rolloverSummary, rolloverCursor, rolloverCount,
@@ -5209,6 +5225,7 @@ export class Engine {
       }
       if (responseText.trim() && persistedAssistantMessage) {
         lastPersistedAssistantTextMessage = persistedAssistantMessage;
+        retryLifecycle.usageAnchor = persistedAssistantMessage;
       }
       if (previousImageAnchorMessage && displayImageAnchorMessage === null && !persistedAssistantMessage) {
         const restored = this.#conversationStore.update(previousImageAnchorMessage, { imageAssetAnchor: true });
@@ -5626,6 +5643,7 @@ export class Engine {
         currentModel,
         requestIdentity,
         queryTurnId,
+        onSubAgentUsage: subAgentUsage.record,
         causalRootId,
         // Child Engines inherit the coordinator for existing sub-agent work,
         // but do not have a rescue route back to the child after its turn ends.
@@ -6384,6 +6402,7 @@ export class Engine {
         queryProgress.finalizeOutcome(callId, false);
         publishedResponses.set(callId, record);
         lastPersistedAssistantTextMessage = record;
+        retryLifecycle.usageAnchor = record;
         // Keep this host-generated publication on the durable/UI transcript,
         // not the active model tape. The tool result already acknowledges it.
         // An assistant summary here becomes a prefill on the next Anthropic
@@ -6499,7 +6518,7 @@ export class Engine {
     // Store final provider metadata on the response row itself. Debug events
     // are transient; the response card must retain model, call count, token
     // usage, and duration after a reload.
-    const llmCountMessage = lastPersistedAssistantTextMessage || lastPersistedAssistantMessage;
+    const llmCountMessage = retryLifecycle.usageAnchor || lastPersistedAssistantTextMessage || lastPersistedAssistantMessage;
     if (llmCountMessage && typeof this.#conversationStore?.update === 'function') {
       const updated = this.#conversationStore.update(llmCountMessage, {
         llmCallCount: turnNumber,
@@ -6507,9 +6526,12 @@ export class Engine {
         outputTokens: cumulativeOutputTokens,
         totalTokens,
         totalMs,
+        ...subAgentUsage.totals,
         ...(lastSuccessfulModel ? { model: lastSuccessfulModel } : {}),
         ...(lastSuccessfulEffort ? { effort: lastSuccessfulEffort } : {}),
       });
+      subAgentUsage.setAnchor(this.#conversationStore, updated || llmCountMessage, !!updated);
+      retryLifecycle.usageAnchor = null;
       if (updated?.id === lastPersistedAssistantTextMessage?.id) lastPersistedAssistantTextMessage = updated;
       if (updated?.id === lastPersistedAssistantMessage?.id) lastPersistedAssistantMessage = updated;
     }

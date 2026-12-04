@@ -1,3 +1,4 @@
+import { mergeSubAgentUsage } from './sub-agent-usage.js';
 import { clearLiveSessionTools } from './session-tool-details.js';
 import { isRetiredYeaftConversation } from './yeaft-conversation-generation.js';
 import { statusOwnsRunningTurn } from './yeaft-runtime-state.js';
@@ -42,7 +43,7 @@ export function normalizeQueryProgress(event) {
   }
   const { turnId, threadId, sessionId, vpId, revision, modelRequests, toolExecutions, reusedCalls,
     repeatedCalls, failedCalls, stage, reason, lastEvidenceAt, stagnantBatches } = event;
-  const extra = {};
+  const extra = mergeSubAgentUsage(event);
   for (const key of ['inputTokens', 'outputTokens']) {
     if (Number.isSafeInteger(event[key]) && event[key] >= 0) extra[key] = event[key];
   }

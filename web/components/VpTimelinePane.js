@@ -1,4 +1,5 @@
 import TerminalOutput from './TerminalOutput.js';
+import { addReportedTokens } from '../stores/helpers/sub-agent-usage.js';
 import SessionToolDetails from './SessionToolDetails.js';
 import { sessionExecutionKey } from '../stores/helpers/yeaft-session-identity.js';
 import { formatElapsed } from '../stores/helpers/turn-timing.js';
@@ -274,11 +275,11 @@ export default {
                   <span>{{ $t('yeaft.queryProgress.stage.' + progress.stage) }}</span><span v-if="progress.reason" class="yeaft-query-progress-reason"> · {{ $t('yeaft.queryProgress.reason.' + progress.reason) }}</span>
                 </template>
               </div>
-              <div v-if="progress" class="yeaft-query-progress-usage" role="group" :aria-label="$t('yeaft.queryProgress.scopeLabel')" :title="$t('yeaft.queryProgress.tokenScope')">
+              <div v-if="progress" class="yeaft-query-progress-usage" role="group" :aria-label="$t('yeaft.queryProgress.scopeLabel')" :title="tokenScope(progress)" :aria-description="tokenScope(progress)">
                 <span class="yeaft-query-progress-label" aria-hidden="true">{{ $t('yeaft.queryProgress.scopeLabel') }}</span>
                 <dl class="yeaft-query-progress-tokens">
-                  <div><dt>{{ $t('yeaft.queryProgress.inputTokens') }}</dt><dd>{{ formatTokenCount(progress.inputTokens) }}</dd></div>
-                  <div><dt>{{ $t('yeaft.queryProgress.outputTokens') }}</dt><dd>{{ formatTokenCount(progress.outputTokens) }}</dd></div>
+                  <div><dt>{{ $t('yeaft.queryProgress.inputTokens') }}</dt><dd>{{ formatTokenCount(addReportedTokens(progress.inputTokens, progress.subAgentInputTokens)) }}</dd></div>
+                  <div><dt>{{ $t('yeaft.queryProgress.outputTokens') }}</dt><dd>{{ formatTokenCount(addReportedTokens(progress.outputTokens, progress.subAgentOutputTokens)) }}</dd></div>
                 </dl>
               </div>
               <SessionToolDetails :tools="toolsByExecution.get(key)" @restore-focus="focusActivity">
@@ -457,6 +458,10 @@ export default {
     });
     const formatCount = value => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString() : '—';
     const formatTokenCount = value => Number.isSafeInteger(value) && value >= 0 ? formatCount(value) : $t('yeaft.queryProgress.unavailable');
+    const tokenScope = progress => $t('yeaft.queryProgress.tokenScope')
+      + (progress.subAgentInputTokens != null || progress.subAgentOutputTokens != null
+        ? ' ' + $t('yeaft.queryProgress.subAgentUsage', { input: formatTokenCount(progress.subAgentInputTokens),
+          output: formatTokenCount(progress.subAgentOutputTokens) }) : '');
     const failedTools = progress => (progress.toolStats || []).filter(tool => tool.failedCalls > 0)
       .slice().sort((a, b) => b.failedCalls - a.failedCalls || a.name.localeCompare(b.name));
 
@@ -598,6 +603,8 @@ export default {
       focusActivity,
       formatCount,
       formatTokenCount,
+      addReportedTokens,
+      tokenScope,
       failedTools,
       expandedTasks,
       toggleTaskExpanded,

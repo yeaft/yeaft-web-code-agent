@@ -9,6 +9,7 @@ import { sessionActivityRows } from '../../web/stores/helpers/session-activity.j
 import { sessionExecutionKey } from '../../web/stores/helpers/yeaft-session-identity.js';
 import VpTimelinePane from '../../web/components/VpTimelinePane.js';
 import en from '../../web/i18n/en.js';
+import { applySubAgentUsage } from '../../web/stores/helpers/sub-agent-usage.js';
 import { normalizeQueryProgress } from '../../web/stores/helpers/query-progress.js';
 
 const storeFactories = new Map();
@@ -131,13 +132,24 @@ describe('message flow regressions', () => {
       event({ type: 'session_turns', turns: [] });
       expect(store.yeaftSessionTurns).toEqual([]);
       // A reconnect history projection retains identity for body and folded tools.
-      const request = store.beginYeaftHistoryLoad({ agentId: 'agent-a', sessionId: 'parallel', mode: 'recent' });
-      store.handleMessage({ type: 'yeaft_history_chunk', ...envelope, requestId: request.requestId, mode: 'recent', messages: [
-        { id: 'm0100', role: 'user', content: 'persisted input', sessionId: 'parallel', userTurnId: 'persisted-root', turnRelation: 'new', ts: 100 },
-        { id: 'm0101', role: 'assistant', content: 'persisted reply', sessionId: 'parallel', userTurnId: 'persisted-root', turnId: 'persisted-engine', vpId: 'omni', ts: 200,
-          toolCalls: [{ id: 'history-tool', name: 'Read', input: {} }] },
-      ], oldestSeq: 100, latestSeq: 101, hasMore: false });
+      const settledScope = { sessionId: 'parallel', vpId: 'omni', turnId: 'persisted-engine', threadId: 'main' };
+      const replay = (usage = {}) => {
+        const request = store.beginYeaftHistoryLoad({ agentId: 'agent-a', sessionId: 'parallel', mode: 'recent' });
+        store.handleMessage({ type: 'yeaft_history_chunk', ...envelope, requestId: request.requestId, mode: 'recent', messages: [
+          { id: 'm0100', role: 'user', content: 'persisted input', sessionId: 'parallel', userTurnId: 'persisted-root', turnRelation: 'new', ts: 100 },
+          { id: 'm0101', role: 'assistant', content: 'persisted reply', ...settledScope, userTurnId: 'persisted-root', ts: 200,
+            toolCalls: [{ id: 'history-tool', name: 'Read', input: {} }], ...usage },
+        ], oldestSeq: 100, latestSeq: 101, hasMore: false });
+      };
+      replay();
       expect(rows().filter(row => row.userTurnId === 'persisted-root')).toHaveLength(3);
+      expect(store.yeaftDebugTurnsById['persisted-engine']).toBeUndefined();
+      const receipt = { subAgentInputTokens: 32, subAgentOutputTokens: 7 };
+      store.handleYeaftOutput({ ...envelope, ...settledScope, event: { type: 'turn_sub_agent_usage', ...settledScope, ...receipt } });
+      const persistedReply = () => rows().find(row => row.content === 'persisted reply');
+      expect(persistedReply()).toMatchObject({ agentId: 'agent-a', ...receipt });
+      replay({ subAgentInputTokens: 20, subAgentOutputTokens: 3 });
+      expect(persistedReply()).toMatchObject(receipt);
     } finally {
       store.clearYeaftSessionProcessingIfIdle('parallel', { agentId: 'agent-a', ignoreStatuses: true });
       storeFactories.clear();
@@ -555,6 +567,28 @@ describe('message flow regressions', () => {
       vi.unstubAllGlobals();
       storeFactories.clear();
     }
+  });
+
+  it('updates only the original reply when child usage arrives after the parent turn, and ignores duplicate or stale totals', () => {
+    const scope = { sessionId: 'session', vpId: 'vp', threadId: 'main', turnId: 'older' };
+    const owner = { ...scope, type: 'assistant', agentId: 'agent-a', inputTokens: 120, outputTokens: 10 };
+    const otherAgent = { ...owner, agentId: 'agent-b' };
+    const otherThread = { ...owner, threadId: 'parallel' };
+    const later = { ...owner, turnId: 'later' };
+    const store = { yeaftConversationIdsByAgent: { 'agent-a': 'c' }, messagesMap: { c: [owner, otherAgent, otherThread, later] },
+      yeaftDebugTurnsById: { older: { ...owner, agentId: 'agent-b' } } };
+    const send = (usage, msg = {}) => applySubAgentUsage(store, { agentId: 'agent-a', conversationId: 'c', ...scope,
+      event: { type: 'turn_sub_agent_usage', ...scope, ...usage }, ...msg });
+    send({ subAgentInputTokens: 25, subAgentOutputTokens: 3 });
+    const updated = store.messagesMap.c[0];
+    expect(updated).toStrictEqual({ ...owner, subAgentInputTokens: 25, subAgentOutputTokens: 3 });
+    send({ subAgentInputTokens: 25, subAgentOutputTokens: 3 });
+    send({ subAgentInputTokens: 20, subAgentOutputTokens: -1 });
+    send({ subAgentInputTokens: 200 }, { threadId: 'parallel' });
+    send({ subAgentInputTokens: 200 }, { conversationId: 'obsolete' });
+    expect(store.messagesMap.c[0]).toBe(updated);
+    expect(store.messagesMap.c.slice(1)).toEqual([otherAgent, otherThread, later]);
+    expect(store.yeaftDebugTurnsById.older).not.toHaveProperty('subAgentInputTokens');
   });
 
   it('shows exact scoped turn tokens, inline warnings and a failure-only drilldown', async () => {

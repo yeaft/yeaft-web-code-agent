@@ -270,6 +270,7 @@ export function createCliSessionRunner({
         ? request => options.askUser(request, vpId, queryOptions.vpTurnId, queryOptions.threadId)
         : null,
       userEffort: options.modelEffort || null,
+      onSubAgentUsage: event => options.onEvent?.({ vpId, event, sessionId, sceneId, turnId: event.turnId }),
     };
 
     const turnContext = envelope?._cliTurnContext;

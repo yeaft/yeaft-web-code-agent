@@ -142,6 +142,7 @@ import {
 } from './helpers/yeaft-history-cache.js';
 import { planNextYeaftHistoryPage } from './helpers/yeaft-history-pagination.js';
 import { clearLiveSessionTools } from './helpers/session-tool-details.js';
+import { applySubAgentUsage, mergeSubAgentUsage } from './helpers/sub-agent-usage.js';
 import { applyQueryProgress, pruneQueryProgress, reconcileQueryProgressSnapshot, reopenQueryProgress, retireQueryProgress, retireSettledQueryProgress } from './helpers/query-progress.js';
 import { normalizeTimelineErrorDetail } from './helpers/vp-timeline.js';
 import { applySessionTurns, applyUserMessageRoute, clearSessionTurns, clearLiveSessionTurns, LIVE_SESSION_TURN_STATES } from './helpers/yeaft-session-turns.js';
@@ -5456,6 +5457,10 @@ export const useChatStore = defineStore('chat', {
         applyQueryProgress(this, msg);
         return;
       }
+      if (msg.event?.type === 'turn_sub_agent_usage') {
+        applySubAgentUsage(this, msg);
+        return;
+      }
       // Rolling upgrades may still deliver old Dream LLM debug events through
       // an older Server. Never retain their prompt/response as ordinary turns.
       if (['turn_open', 'loop', 'turn_close'].includes(msg.event?.type)
@@ -6068,8 +6073,14 @@ export const useChatStore = defineStore('chat', {
           // memory_used / memory_adjust / reflection / turn_close events
           // for this query() will reference event.turnId.
           if (!event.turnId) break;
+          const prior = this.yeaftDebugTurnsById[event.turnId];
           const turn = {
             turnId: event.turnId,
+            agentId: msg.agentId || null,
+            threadId: msg.threadId || event.threadId || 'main',
+            ...(prior && prior.agentId === msg.agentId && prior.sessionId === (event.sessionId || msg.sessionId)
+              && prior.vpId === (event.vpId || msg.vpId) && prior.threadId === (msg.threadId || event.threadId || 'main')
+              ? mergeSubAgentUsage(prior) : {}),
             userPrompt: event.userPrompt || '',
             vpId: event.vpId || msg.vpId || null,
             sessionId: event.sessionId || msg.sessionId || null,

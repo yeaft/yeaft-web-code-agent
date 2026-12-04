@@ -125,6 +125,8 @@ printf '%s\n' '{"type":"user","message":{"role":"user","content":"List the repos
 
 Stdout is JSONL. Events include Session/turn identity and may include text/thinking deltas, skill loads, tool start/result, todo updates, usage, turn stop, result, or error. If a tool needs human input, stream-json input is required so the caller can return an answer. Treat engine events as authoritative rather than reconstructing state from display text.
 
+`result.usage` (or `vp_results[].usage`) includes reported usage from sub-agent work that settled before the result. `total_input_tokens` includes cached input across the parent and children; `sub_agent_input_tokens` and `sub_agent_output_tokens` are already included in the totals. The cache-detail fields describe the parent only. A `sub_agent_usage` frame is a cumulative snapshot for its exact `turn_id`, not a delta; it can arrive after that turn's result if a child is still running. Ordinary `usage` frames still describe individual parent model calls.
+
 If the ID names an existing formal Session (with persisted `session.json` and roster), the transport-neutral runner executes that Session and adds VP identity to streamed events. Per-turn VP selectors such as `targetVpId`, `targetVps`, `targets`, and `broadcast` are valid only on this formal-Session path and are checked against the persisted roster before provider dispatch.
 
 A new ID remains an ad-hoc CLI conversation key by default. An integration can opt in to a formal Session only on its first JSONL user prompt by including `roster` (or the identical `vps` alias) and an optional `defaultVpId`; for example:

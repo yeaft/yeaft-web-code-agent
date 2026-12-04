@@ -583,6 +583,7 @@ stops or finalizes work no longer needed.`,
       parentThreadId: callerScope.parentThreadId,
       parentCausalRootId: cleanString(ctx?.causalRootId),
       parentUserTurnId: cleanString(ctx?.userTurnId),
+      onMissionUsage: ctx?.onSubAgentUsage,
       abortController: new AbortController(),
     };
 
@@ -621,6 +622,7 @@ stops or finalizes work no longer needed.`,
         }
         startSubAgent(agent, deps);
       } catch (err) {
+        delete agent.onMissionUsage;
         if (agent.taskId && ctx?.taskManager?.completeTask) {
           try {
             ctx.taskManager.completeTask(callerScope.sessionId || ctx?.sessionId || 'default', agent.taskId, {

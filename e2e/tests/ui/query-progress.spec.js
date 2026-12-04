@@ -343,7 +343,7 @@ test('native Session progress is ephemeral, scoped and readable in light/dark at
   broker.recordQueryProgress(initialProgress);
   broker.broadcastSnapshot({ sessionId: session.id });
   const progresses = page.locator('.yeaft-query-progress:not(.is-tools-only)');
-  const progress = progresses.filter({ hasText: '1,234,567' }).first();
+  const progress = progresses.first();
   await expect(progress).toBeVisible();
   await expect(progress).toContainText('Tools 3');
   // Counts may arrive after calls. Adding metrics must not recreate or close
@@ -402,6 +402,12 @@ test('native Session progress is ephemeral, scoped and readable in light/dark at
   await expect(progress.locator('.yeaft-query-progress-failures')).not.toContainText('FileRead');
   await expect(progress.locator('.yeaft-query-progress-tool-row').last()).toHaveAccessibleName('Bash: 2 runs, 2 failed calls, 1 blocked calls');
   await expect(progress.getByRole('button', { name: 'Failed 2, show tool breakdown' })).toHaveAttribute('aria-expanded', 'true');
+  Object.assign(event, { revision: event.revision + 1, subAgentInputTokens: 4000, subAgentOutputTokens: 15 });
+  broker.recordQueryProgress(event);
+  broker.broadcastSnapshot({ sessionId: session.id });
+  await expect(usage).toContainText('1,238,567');
+  await expect(usage).toContainText('98,780');
+  await expect(usage).toHaveAccessibleDescription(/From sub-agents: 4,000 input, 15 output/);
   const assertHeader = async () => {
     const bounds = await page.locator('.yeaft-vp-timeline-row-header').first().evaluate(el => {
       const header = el.getBoundingClientRect();

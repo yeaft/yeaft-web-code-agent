@@ -18,6 +18,7 @@ import sendMessage from '../../../agent/yeaft/tools/send-message.js';
 import waitAgent from '../../../agent/yeaft/tools/wait-agent.js';
 import listAgents from '../../../agent/yeaft/tools/list-agents.js';
 import closeAgent from '../../../agent/yeaft/tools/close-agent.js';
+import updateAgent from '../../../agent/yeaft/tools/update-agent.js';
 import { TaskManager } from '../../../agent/yeaft/tasks/manager.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import { defineTool } from '../../../agent/yeaft/tools/types.js';
@@ -117,6 +118,103 @@ describe('sub-agent model, effort, scene, and machine protocol', () => {
     _resetAgentRegistry();
     _resetNotifications();
     vi.restoreAllMocks();
+  });
+
+  it('settles each child reply to the submitting callback, including consumed usage from a failed follow-up', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yeaft-sub-agent-usage-'));
+    const missionUsage = vi.fn();
+    const followUpUsage = vi.fn();
+    let requests = 0;
+    const adapter = {
+      async *stream() {
+        requests++;
+        if (requests === 1) {
+          yield { type: 'usage', inputTokens: 2, outputTokens: 3, cacheReadTokens: 8 };
+          yield { type: 'text_delta', text: 'done' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        } else {
+          yield { type: 'usage', inputTokens: 14, outputTokens: 4, cacheReadTokens: 8, cacheTokensAreIncludedInInput: true };
+          const error = new Error('permanent fixture failure');
+          error.replayUnsafe = true;
+          throw error;
+        }
+      },
+    };
+    const ctx = { sessionId: 'usage-test', threadId: 'main', currentVpId: 'tester',
+      parentEngineDeps: { adapter, config: mkCatalogConfig(), trace: new NullTrace(), yeaftDir: dir, subAgentLogDir: dir } };
+    let child;
+    try {
+      const spawn = JSON.parse(await agentTool.execute({ name: 'usage-test', mission: 'first request' },
+        { ...ctx, onSubAgentUsage: missionUsage }));
+      child = getAgentRegistry().get(spawn.agentId);
+      await vi.waitFor(() => expect(child?.status).toBe(STATUS.IDLE));
+      expect(missionUsage.mock.calls).toEqual([[`${child.id}:1`, { inputTokens: 10, outputTokens: 3 }]]);
+      await sendMessage.execute({ agent_id: child.id, message: 'follow-up' }, { ...ctx, onSubAgentUsage: followUpUsage });
+      await child.driverPromise;
+      expect(child.status).toBe(STATUS.FAILED);
+      expect(missionUsage).toHaveBeenCalledTimes(1);
+      expect(followUpUsage.mock.calls).toEqual([[`${child.id}:2`, { inputTokens: 14, outputTokens: 4 }]]);
+    } finally {
+      if (child) await closeAgent.execute({ agent_id: child.id }, ctx);
+      await child?.driverPromise;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['active', 'idle'])('charges only the Finalize report to the requesting parent of an %s child', async (mode) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yeaft-finalize-usage-'));
+    const missionUsage = vi.fn();
+    const finalizationUsage = vi.fn();
+    let release;
+    const toolGate = new Promise(resolve => { release = resolve; });
+    const read = vi.fn(async () => { await toolGate; return 'existing evidence'; });
+    const parentToolRegistry = new ToolRegistry().register(defineTool({ name: 'FileRead', description: 'Read fixture',
+      parameters: { type: 'object', properties: {} }, isReadOnly: () => true, execute: read }));
+    let calls = 0;
+    const adapter = {
+      async *stream({ system }) {
+        calls++;
+        if (calls === 1) {
+          yield { type: 'usage', inputTokens: 10, outputTokens: 3 };
+          if (mode === 'active') {
+            yield { type: 'tool_call', name: 'FileRead', id: 'fixture-read', input: {} };
+            yield { type: 'stop', stopReason: 'tool_use' };
+            return;
+          }
+          yield { type: 'text_delta', text: 'first reply' };
+        } else {
+          expect(system).toContain('[Parent wrap-up control]');
+          yield { type: 'usage', inputTokens: 7, outputTokens: 2, cacheReadTokens: 5 };
+          yield { type: 'text_delta', text: 'final evidence' };
+        }
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+    const ctx = { sessionId: 'finalize-usage', threadId: 'main', senderVpId: 'tester',
+      parentEngineDeps: { adapter, config: mkCatalogConfig(), trace: new NullTrace(), yeaftDir: dir,
+        subAgentLogDir: dir, parentToolRegistry } };
+    let child;
+    try {
+      const spawn = JSON.parse(await agentTool.execute({ name: 'finalize-usage', mission: 'Read the fixture' },
+        { ...ctx, onSubAgentUsage: missionUsage }));
+      child = getAgentRegistry().get(spawn.agentId);
+      if (mode === 'active') await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      else await vi.waitFor(() => expect(child?.status).toBe(STATUS.IDLE));
+      const response = JSON.parse(await updateAgent.execute({ agent_id: child.id, reason: 'Wrap up with existing evidence',
+        request_finalize: true }, { ...ctx, onSubAgentUsage: finalizationUsage }));
+      expect(response.success).toBe(true);
+      release();
+      await child.driverPromise;
+      expect(child.finalReport?.text).toBe('final evidence');
+      expect(missionUsage.mock.calls).toEqual([[`${child.id}:1`, { inputTokens: 10, outputTokens: 3 }]]);
+      expect(finalizationUsage.mock.calls).toEqual([[mode === 'active' ? `${child.id}:1:finalization` : `${child.id}:2`,
+        { inputTokens: 12, outputTokens: 2 }]]);
+    } finally {
+      release();
+      if (child) await closeAgent.execute({ agent_id: child.id }, ctx);
+      await child?.driverPromise;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('dispatches a scene-mapped child to its exact provider despite slash IDs and caches, then persists the wire effort', async () => {

@@ -1,3 +1,4 @@
+import { mergeSubAgentUsage } from '../sub-agent-usage.js';
 /**
  * Conversation lifecycle handlers: created, resumed, selected, deleted, etc.
  */
@@ -894,6 +895,7 @@ function formatYeaftHistoryMessages(incomingMessages, msgSessionId, mode, existi
           ...(m.entryId ? { entryId: m.entryId } : {}),
           ...(Array.isArray(m.sourceMessageIds) ? { sourceMessageIds: m.sourceMessageIds } : {}),
           type: 'assistant',
+          ...(agentId ? { agentId } : {}),
           content: assistantContent,
           timestamp,
           sessionId: rowSessionId,
@@ -909,6 +911,7 @@ function formatYeaftHistoryMessages(incomingMessages, msgSessionId, mode, existi
           ...(Number.isFinite(m.inputTokens) && m.inputTokens >= 0 ? { inputTokens: m.inputTokens } : {}),
           ...(Number.isFinite(m.outputTokens) && m.outputTokens >= 0 ? { outputTokens: m.outputTokens } : {}),
           ...(Number.isFinite(m.totalTokens) && m.totalTokens >= 0 ? { totalTokens: m.totalTokens } : {}),
+          ...mergeSubAgentUsage(m),
           ...(Number.isFinite(m.totalMs) && m.totalMs >= 0 ? { totalMs: m.totalMs } : {}),
           ...(typeof m.model === 'string' && m.model ? { model: m.model } : {}),
           ...(typeof m.effort === 'string' && m.effort ? { effort: m.effort } : {}),

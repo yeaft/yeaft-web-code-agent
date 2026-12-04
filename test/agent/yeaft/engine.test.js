@@ -27,6 +27,9 @@ import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-response
 import { TaskManager } from '../../../agent/yeaft/tasks/manager.js';
 import { notifyPendingTaskOwner } from '../../../agent/yeaft/tasks/result-delivery.js';
 import bash from '../../../agent/yeaft/tools/bash.js';
+import spawnAgent, { getAgentRegistry } from '../../../agent/yeaft/tools/agent.js';
+import closeAgent from '../../../agent/yeaft/tools/close-agent.js';
+import { runStreamTurn } from '../../../agent/yeaft/stdio-protocol.js';
 
 /**
  * MockAdapter — emits pre-configured events for testing.
@@ -132,6 +135,107 @@ describe('Engine', () => {
       rmSync(yeaftDir, { recursive: true, force: true });
     }
   }, 10_000);
+
+  it.each(['late', 'same-turn', 'late-error'])('settles %s child usage without billing the next CLI turn', async (mode) => {
+    const root = mkdtempSync(join(tmpdir(), 'yeaft-child-usage-'));
+    const sessionId = `child-usage-${mode}`;
+    const vpId = 'tester';
+    const frames = [];
+    const store = new ConversationStore(root);
+    const registry = new ToolRegistry().register(spawnAgent);
+    const owners = new Map();
+    const manager = mode === 'same-turn' ? new TaskManager({ yeaftDir: root,
+      onEvent: event => notifyPendingTaskOwner(event, owners, { sessionId }) }) : null;
+    let releaseChild;
+    const childGate = new Promise(resolve => { releaseChild = resolve; });
+    let child;
+    let parentCalls = 0;
+    const adapter = {
+      async *stream({ messages }) {
+        if (messages.at(-1)?.content === 'CHILD_USAGE_FIXTURE') {
+          await childGate;
+          yield { type: 'usage', inputTokens: 10, outputTokens: 3, cacheReadTokens: 4, cacheWriteTokens: 2 };
+          yield { type: 'usage', inputTokens: 20, outputTokens: 2, cacheReadTokens: 7, cacheTokensAreIncludedInInput: true };
+          yield { type: 'text_delta', text: 'Child answer.' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+          return;
+        }
+        parentCalls++;
+        yield { type: 'usage', inputTokens: 100, outputTokens: 8 };
+        if (parentCalls === 1) {
+          yield { type: 'tool_call', name: 'SpawnAgent', id: 'usage-child-call',
+            input: { name: 'usage-fixture', mission: 'CHILD_USAGE_FIXTURE' } };
+          yield { type: 'stop', stopReason: 'tool_use' };
+          return;
+        }
+        if (mode === 'late-error' && parentCalls === 2) {
+          yield { type: 'text_delta', text: 'Visible partial.' };
+          const error = new Error('permanent failure after partial prose');
+          error.replayUnsafe = true;
+          throw error;
+        }
+        yield { type: 'text_delta', text: `Parent answer ${parentCalls}.` };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+    const engine = new Engine({ adapter, trace, toolRegistry: registry, taskManager: manager,
+      conversationStore: store, yeaftDir: root, vpId, config: { model: 'gpt-4.1', projectDocMaxBytes: 0 } });
+    if (manager) engine.setAsyncTaskCoordinator({
+      onRegister: (id, owner) => owners.set(id, { engine: owner, sessionId, vpId, threadId: 'main' }),
+      onConsumed: id => owners.delete(id),
+    });
+    const vpPersona = { vpId };
+    const run = (vpTurnId, prompt) => runStreamTurn({ engine, sessionId, vpPersona, vpTurnId, prompt, workDir: root,
+      write: frame => {
+        frames.push(frame);
+        if (manager && frame.type === 'async_task' && frame.subtype === 'wait_start') releaseChild();
+      } });
+    async function joinChild() {
+      if (!child) return;
+      if (!manager) {
+        await vi.waitFor(() => expect(child.status).toBe('idle'));
+        await closeAgent.execute({ agent_id: child.id }, { sessionId, senderVpId: vpId, threadId: 'main' });
+      }
+      await child.driverPromise;
+    }
+    try {
+      // No delivery coordinator: the model leaves while the child continues.
+      const first = await run('first-turn', 'Spawn a sub-agent for the fixture.');
+      child = [...getAgentRegistry().values()].find(row => row.parentSessionId === sessionId);
+      expect(child?.driverPromise).toBeTruthy();
+      expect(first.is_error).toBe(mode === 'late-error');
+      const firstParentInput = parentCalls * 100;
+      const firstParentOutput = parentCalls * 8;
+      if (manager) {
+        expect(first.usage).toMatchObject({ total_input_tokens: firstParentInput + 36, output_tokens: firstParentOutput + 5,
+          sub_agent_input_tokens: 36, sub_agent_output_tokens: 5 });
+      } else {
+        expect(first.usage).toMatchObject({ total_input_tokens: firstParentInput, output_tokens: firstParentOutput });
+        expect(first.usage).not.toHaveProperty('sub_agent_input_tokens');
+      }
+      const next = await run('next-turn', 'Unrelated next message.');
+      expect(next.usage).toMatchObject({ total_input_tokens: 100, output_tokens: 8 });
+      releaseChild();
+      await joinChild();
+      expect(frames.filter(frame => frame.type === 'sub_agent_usage')).toEqual([
+        expect.objectContaining({ turn_id: 'first-turn', usage: { input_tokens: 36, output_tokens: 5 } }),
+      ]);
+      const reloaded = new ConversationStore(root).loadRecentBySession(sessionId, 10);
+      const firstAnswer = reloaded.find(row => row.turnId === 'first-turn' && row.llmCallCount);
+      expect(firstAnswer).toMatchObject({ turnId: 'first-turn', inputTokens: firstParentInput, outputTokens: firstParentOutput,
+        subAgentInputTokens: 36, subAgentOutputTokens: 5 });
+      if (mode === 'late-error') expect(firstAnswer).toMatchObject({ content: 'Visible partial.', stopReason: 'error' });
+      expect(reloaded.find(row => row.turnId === 'next-turn' && row.llmCallCount)).not.toHaveProperty('subAgentInputTokens');
+    } finally {
+      releaseChild();
+      if (child && !manager && child.subEngine) {
+        await closeAgent.execute({ agent_id: child.id }, { sessionId, senderVpId: vpId, threadId: 'main' });
+      }
+      await child?.driverPromise;
+      await closeConversationHistoryIndexes();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it('responds to a Session append before background Bash exits, then delivers failure without polling', async () => {
     const root = mkdtempSync(join(tmpdir(), 'yeaft-async-shell-'));
