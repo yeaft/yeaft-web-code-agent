@@ -470,6 +470,7 @@ export default {
         :style="timelineWidthStyle"
         @start-resize="startTimelineResize"
         @stop-turn="stopActivityTurn"
+        @toggle-pause-turn="store.setYeaftTurnPaused($event)"
         @edit-announcement="openAnnouncementSettings"
         @cancel-task="onCancelTaskFromTimeline"
         @close="dismissSessionStatus"

@@ -141,10 +141,13 @@ function findRejectedOptionalFields(status, raw, activeFields, body) {
 }
 
 /** Dispatch once normally, and at most once per rejected optional wire field. */
-export async function fetchWithPromptCacheFallback({ url, headers, body, signal, providerLabel, field, withoutCache, onCacheFallback, withoutParallelToolCalls, withoutInclude, onIncludeFallback, onRequestStart, maxRequestBodyBytes, getHeadersTimeoutMs, onResponseHeaders }) {
+export async function fetchWithPromptCacheFallback({ url, headers, body, signal, providerLabel, field, withoutCache, onCacheFallback, withoutParallelToolCalls, withoutInclude, onIncludeFallback, beforeRequestDispatch, onRequestStart, maxRequestBodyBytes, getHeadersTimeoutMs, onResponseHeaders }) {
   const dispatch = async payload => {
     if (signal?.aborted) throw new LLMAbortError();
     const { body: serialized, requestBytes } = serializeModelRequestBody(payload, maxRequestBodyBytes);
+    const pendingDispatch = beforeRequestDispatch?.();
+    if (pendingDispatch?.then) await pendingDispatch;
+    if (signal?.aborted) throw new LLMAbortError();
     try {
       // Re-run the caller's admission hook on every HTTP dispatch: an owned
       // Work Center lease or a request allowance may have expired meanwhile.

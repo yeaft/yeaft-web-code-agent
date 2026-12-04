@@ -343,7 +343,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     return input;
   }
 
-  async #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, onRequestStart, maxRequestBodyBytes }) {
+  async #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, beforeRequestDispatch, onRequestStart, maxRequestBodyBytes }) {
     let promptCachingStatus = cacheKeySent ? 'sent-unverified' : 'not-sent';
     let nativeReasoningActive = Boolean(requestBody.include?.includes('reasoning.encrypted_content'));
     let includeFallbackTriggered = false;
@@ -363,7 +363,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
         }
         return next;
       } : undefined,
-      onRequestStart,
+      beforeRequestDispatch, onRequestStart,
       onCacheFallback: () => {
         promptCachingStatus = 'rejected-fallback';
         onProviderDiagnostics?.({ ...context.diagnostics,
@@ -462,7 +462,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     }
   }
 
-  async *#streamResponse({ model, system, messages, tools, maxTokens = 16384, effort, effortSource, effortContext = {}, extraBody, providerContext, requestIdentity, onProviderDiagnostics, effortConstraint = null, onEffortDecision = null, signal, onRawExchange, rawExchangeMaxBytes = 512 * 1024, onRequestStart, getHeadersTimeoutMs, onResponseHeaders, streamIdleTimeoutMs, minStreamIdleTimeoutMs, maxRequestBodyBytes }, exposure) {
+  async *#streamResponse({ model, system, messages, tools, maxTokens = 16384, effort, effortSource, effortContext = {}, extraBody, providerContext, requestIdentity, onProviderDiagnostics, effortConstraint = null, onEffortDecision = null, signal, onRawExchange, rawExchangeMaxBytes = 512 * 1024, beforeRequestDispatch, onRequestStart, getHeadersTimeoutMs, onResponseHeaders, streamIdleTimeoutMs, minStreamIdleTimeoutMs, maxRequestBodyBytes }, exposure) {
     if (signal?.aborted) throw new LLMAbortError();
 
     const context = providerContext || createProviderContext({ protocol: 'openai-responses', baseUrl: this.#baseUrl, staticApiKey: this.#apiKey, model });
@@ -524,7 +524,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       developerSystem,
     );
     const { response, errorBody, body: wireBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
-      cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics,
+      cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, beforeRequestDispatch,
       onRequestStart: headersTimeoutMs => onRequestStart?.({ effort: effortDecision.effective, streamIdleTimeoutMs: idleMs, headersTimeoutMs }) });
     const rawRequest = redactRawRequest({ url, method: 'POST', headers, body: wireBody });
 
@@ -943,7 +943,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
    * expose them, mirror the stream() instrumentation. Parity with
    * anthropic.js's `call()`.
    */
-  async call({ model, system, messages, tools, maxTokens = 4096, effort, effortSource, effortContext = {}, extraBody, providerContext, requestIdentity, onProviderDiagnostics, effortConstraint = null, onEffortDecision = null, signal, onRequestStart, maxRequestBodyBytes }) {
+  async call({ model, system, messages, tools, maxTokens = 4096, effort, effortSource, effortContext = {}, extraBody, providerContext, requestIdentity, onProviderDiagnostics, effortConstraint = null, onEffortDecision = null, signal, beforeRequestDispatch, onRequestStart, maxRequestBodyBytes }) {
     if (signal?.aborted) throw new LLMAbortError();
 
     const context = providerContext || createProviderContext({ protocol: 'openai-responses', baseUrl: this.#baseUrl, staticApiKey: this.#apiKey, model });
@@ -994,7 +994,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       developerSystem,
     );
     const { response, errorBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, maxRequestBodyBytes,
-      cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, onRequestStart });
+      cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, beforeRequestDispatch, onRequestStart });
     if (!response.ok) throw this.#classifyError(response.status, errorBody, response);
 
     const result = await response.json();

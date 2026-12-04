@@ -23,6 +23,26 @@ function sse(events, tail = '') {
 }
 
 describe('native Gemini adapter', () => {
+  it.each(['call', 'stream'])('fences an aborted request parked before fetch (%s)', async method => {
+    global.fetch = vi.fn(async () => json(candidate([{ text: 'unexpected' }])));
+    const controller = new AbortController();
+    const gate = Promise.withResolvers();
+    const beforeRequestDispatch = vi.fn(() => gate.promise);
+    const onRequestStart = vi.fn();
+    const getHeadersTimeoutMs = vi.fn();
+    const request = { ...params, signal: controller.signal, beforeRequestDispatch, onRequestStart, getHeadersTimeoutMs };
+    const result = method === 'call' ? adapter().call(request) : collect(adapter().stream(request));
+    try {
+      await vi.waitFor(() => expect(beforeRequestDispatch).toHaveBeenCalledOnce(), { timeout: 500 });
+      for (const hook of [getHeadersTimeoutMs, onRequestStart, global.fetch]) expect(hook).not.toHaveBeenCalled();
+    } finally {
+      controller.abort();
+      gate.resolve();
+    }
+    await expect(result).rejects.toMatchObject({ name: 'LLMAbortError' });
+    for (const hook of [getHeadersTimeoutMs, onRequestStart, global.fetch]) expect(hook).not.toHaveBeenCalled();
+  });
+
   it('uses generateContent, native parameters, system instructions, schemas, images and redacted key', async () => {
     global.fetch = vi.fn(async () => json(candidate([{ text: 'ok' }])));
     const exchange = vi.fn(), onProviderDiagnostics = vi.fn();

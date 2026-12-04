@@ -373,8 +373,10 @@ describe('OpenAI Chat Completions protocol adapter & continuity', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const adapter = new OpenAIChatCompletionsAdapter({ apiKey: 'k', baseUrl: 'https://gateway.invalid/v1' });
+    const beforeRequestDispatch = vi.fn();
     const events = await collect(adapter.stream({
       model: 'gemini-4-neon',
+      beforeRequestDispatch,
       requestIdentity: identity,
       controlReentry: true,
       messages: [
@@ -392,6 +394,7 @@ describe('OpenAI Chat Completions protocol adapter & continuity', () => {
       ],
     }));
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(beforeRequestDispatch).toHaveBeenCalledTimes(2);
     expect(requests[0].prompt_cache_key).toBeTruthy();
     expect(requests[1].prompt_cache_key).toBeUndefined();
     // Tool message stays text-only, followed by a user message carrying image_url, and trailing control reentry user note

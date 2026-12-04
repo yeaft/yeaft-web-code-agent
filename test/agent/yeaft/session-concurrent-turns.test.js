@@ -1013,6 +1013,44 @@ it('confirms opted-in Session sends to the requesting tab after VP intake, witho
   expect(receipt()).toHaveLength(1);
 });
 
+it('deduplicates explicit retries carrying an already-accepted clientMessageId and still emits a receipt', async () => {
+  let streamCalls = 0;
+  const { sessionId, store } = setup({ async *stream() {
+    streamCalls += 1;
+    yield { type: 'text_delta', text: 'reply' };
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } });
+  ctx.serverCapabilities.add('session_send_receipt');
+  ctx.serverCapabilities.add('session_send_retry');
+  const msg = { type: 'yeaft_session_send', sessionId, id: 'retry-exact-id', text: 'hello once', deliveryReceipt: 1, _requestClientId: 'tab-1' };
+  const receipt = () => frames().filter(frame => frame.type === 'yeaft_session_send_accepted' && frame.clientMessageId === 'retry-exact-id');
+  const first = await bridge.handleYeaftSessionSend(msg);
+  expect(first).toMatchObject({ ok: true, delivery: 'queued' });
+  await bridge.__testDrainVpDrivers();
+  expect(streamCalls).toBe(1);
+  expect(receipt()).toHaveLength(1);
+
+  const duplicate = await bridge.handleYeaftSessionSend({ ...msg, deliveryRetry: 1, _requestClientId: 'tab-2' });
+  expect(duplicate).toMatchObject({ ok: true, delivery: 'duplicate' });
+  await bridge.__testDrainVpDrivers();
+  expect(streamCalls).toBe(1);
+  expect(receipt()).toHaveLength(2);
+  expect(receipt()[1]).toMatchObject({ _requestClientId: 'tab-2', clientMessageId: 'retry-exact-id', sessionId });
+  // Losing every in-memory delivery/turn entry must not replay effects.
+  await bridge.__testResetVpState();
+  const cold = await bridge.handleYeaftSessionSend({ ...msg, deliveryRetry: 1, _retryFilesUnavailable: true, _requestClientId: 'tab-3' });
+  expect(cold).toMatchObject({ ok: true, delivery: 'duplicate' });
+  expect(receipt().at(-1)).toMatchObject({ _requestClientId: 'tab-3', clientMessageId: 'retry-exact-id', sessionId });
+  const missingFiles = await bridge.handleYeaftSessionSend({ ...msg, id: 'not-accepted', deliveryRetry: 1, _retryFilesUnavailable: true });
+  expect(missingFiles).toMatchObject({ ok: false, code: 'invalid_attachment' });
+  ctx.serverCapabilities.delete('session_send_retry');
+  const unsupported = await bridge.handleYeaftSessionSend({ ...msg, id: 'not-accepted', deliveryRetry: 1 });
+  expect(unsupported).toMatchObject({ ok: false, code: 'delivery_retry_unavailable' });
+  await bridge.__testDrainVpDrivers();
+  expect(streamCalls).toBe(1);
+  expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user' && row.clientMessageId === 'retry-exact-id')).toHaveLength(1);
+});
+
 it('reports a removed quick-send model as a correlated rejection, never as a turn result', async () => {
   const { sessionId, store } = setup({ async *stream() { throw new Error('must not start an execution'); } });
   ctx.serverCapabilities.add('session_send_error_relay');
@@ -1052,4 +1090,106 @@ it('scopes a warm history VP snapshot to the tab that requested it', async () =>
     requestId: 'history-tab-b', _requestClientId: 'tab-b',
     event: expect.objectContaining({ type: 'vp_status_snapshot', sessionId: null, statuses: expect.any(Array) }),
   })]);
+});
+
+it.each(['resume', 'stop', 'remove'])('pauses at the next safe boundary, then can %s the same user turn', async action => {
+  const finishingTool = deferred();
+  const calls = [];
+  const completedTools = [];
+  const { send, sessionId, store, toolRegistry } = setup({ async *stream(params) {
+    calls.push(params);
+    if (calls.length === 1) {
+      yield { type: 'tool_call', name: 'FirstEffect', id: 'effect-one', input: {} };
+      yield { type: 'tool_call', name: 'SecondEffect', id: 'effect-two', input: {} };
+      yield { type: 'stop', stopReason: 'tool_use' };
+    } else {
+      yield { type: 'text_delta', text: 'Both operations finished.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+    }
+  } });
+  ctx.serverCapabilities.add('session_turn_pause');
+  for (const name of ['FirstEffect', 'SecondEffect']) {
+    toolRegistry.register({ name, description: name, parameters: { type: 'object' }, async execute() {
+      completedTools.push(name);
+      if (name === 'FirstEffect') await finishingTool.promise;
+      return `${name} result`;
+    } });
+  }
+  const userTurnId = 'user-pause';
+  const control = { sessionId, userTurnId, paused: true };
+  const turn = () => events('session_turns').filter(frame => frame.sessionId === sessionId)
+    .at(-1)?.event.turns.find(row => row.userTurnId === userTurnId);
+  await send(userTurnId, 'Run the two effects.');
+  await until(() => completedTools.length === 1);
+  expect(turn()).toMatchObject({ state: 'running', canPause: true });
+  expect(bridge.handleYeaftSessionPause({ ...control, sessionId: 'session_other' })).toBe(false);
+  expect(bridge.handleYeaftSessionPause(control)).toBe(true);
+  expect(turn()).toMatchObject({ state: 'running', pauseState: 'pausing' });
+  finishingTool.resolve();
+  await until(() => turn()?.pauseState === 'paused');
+  expect(completedTools).toEqual(['FirstEffect']);
+  expect(calls).toHaveLength(1);
+
+  await bridge.handleYeaftLoadHistory({ sessionId, requestId: 'new-browser', limit: 0 });
+  expect(events('session_turns').find(frame => frame.requestId === 'new-browser')?.event.turns)
+    .toContainEqual(expect.objectContaining({ userTurnId, pauseState: 'paused', canPause: true }));
+
+  if (action === 'resume') bridge.handleYeaftSessionPause({ ...control, paused: false });
+  else if (action === 'stop') bridge.handleYeaftAbortTurn(control);
+  else bridge.handleYeaftSessionRemoveMember({ sessionId, vpId: 'omni' });
+  await bridge.__testDrainVpDrivers();
+  expect(turn().pauseState).toBeUndefined();
+  expect(turn().canPause).toBeUndefined();
+  expect(turn().state).toBe(action === 'resume' ? 'completed' : 'aborted');
+  expect(bridge.handleYeaftSessionPause({ ...control, paused: false })).toBe(false);
+  expect(completedTools).toEqual(action === 'resume' ? ['FirstEffect', 'SecondEffect'] : ['FirstEffect']);
+  expect(calls).toHaveLength(action === 'resume' ? 2 : 1);
+  if (action === 'resume') expect(JSON.stringify(calls[1].messages)).toContain('FirstEffect result');
+  expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user' && row.userAuthored === true)).toHaveLength(1);
+});
+
+it('keeps retry admission fenced across a negotiation reset and refuses missing attachments', async () => {
+  let requests = 0;
+  const { sessionId, store } = setup({ async *stream() {
+    requests++;
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } });
+  ctx.serverCapabilities.add('session_send_retry');
+  const retry = bridge.handleYeaftSessionSend({ sessionId, id: 'expired-upload', text: 'Read the file',
+    deliveryRetry: 1, _retryFilesUnavailable: true });
+  // Registration can reset negotiated capabilities while an admitted send
+  // awaits runtime loading. That must not turn the retry into a fresh send.
+  ctx.serverCapabilities.clear();
+  expect(await retry).toMatchObject({ ok: false, code: 'invalid_attachment' });
+  await bridge.__testDrainVpDrivers();
+  expect(requests).toBe(0);
+  expect(store.loadAllBySession(sessionId)).toEqual([]);
+});
+
+it('retries a known rejection after a responder is added, without undoing a later roster removal', async () => {
+  let requests = 0;
+  const { sessionId, store } = setup({ async *stream() {
+    requests++;
+    yield { type: 'text_delta', text: 'Received once' };
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } });
+  ctx.serverCapabilities.add('session_send_retry');
+  bridge.handleYeaftSessionRemoveMember({ sessionId, vpId: 'omni' });
+  const send = { sessionId, id: 'original-request', text: 'Try this once' };
+  expect(await bridge.handleYeaftSessionSend(send)).toMatchObject({ ok: false, code: 'no_session_responder' });
+  expect(requests).toBe(0);
+  bridge.handleYeaftSessionAddMember({ sessionId, vpId: 'omni' });
+  expect(await bridge.handleYeaftSessionSend({ ...send, deliveryRetry: 1 })).toMatchObject({ ok: true, delivery: 'queued' });
+  await bridge.__testDrainVpDrivers();
+  expect(requests).toBe(1);
+  expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user')).toHaveLength(1);
+
+  const mentioned = { ...send, id: 'directed', mentions: ['omni'] };
+  expect(await bridge.handleYeaftSessionSend(mentioned)).toMatchObject({ ok: true });
+  await bridge.__testDrainVpDrivers();
+  bridge.handleYeaftSessionRemoveMember({ sessionId, vpId: 'omni' });
+  expect(await bridge.handleYeaftSessionSend({ ...mentioned, deliveryRetry: 1 })).toMatchObject({ ok: true, delivery: 'duplicate' });
+  expect(openSession(join(root, 'sessions'), sessionId).getMeta().roster).toEqual([]);
+  await bridge.__testDrainVpDrivers();
+  expect(requests).toBe(2);
 });

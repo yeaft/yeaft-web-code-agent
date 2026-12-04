@@ -2,6 +2,7 @@ import { isRetiredYeaftConversation } from './yeaft-conversation-generation.js';
 import { yeaftSessionIdentityKey } from './yeaft-session-identity.js';
 
 const id = value => typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : null;
+const PAUSE_STATES = new Set(['pausing', 'paused']);
 export const LIVE_SESSION_TURN_STATES = new Set(['routing', 'queued', 'running', 'cancelling', 'waiting', 'thinking', 'streaming', 'tool', 'retrying']);
 const STATES = new Set(['routing', 'queued', 'running', 'cancelling', 'waiting', 'thinking', 'streaming', 'tool', 'retrying', 'interrupted', 'completed', 'stopped', 'aborted', 'error', 'errored']);
 
@@ -9,10 +10,13 @@ const STATES = new Set(['routing', 'queued', 'running', 'cancelling', 'waiting',
 export function normalizeSessionTurn(row) {
   const userTurnId = id(row?.userTurnId);
   if (!userTurnId || !STATES.has(row.state)) return null;
+  const pauseState = PAUSE_STATES.has(row.pauseState) ? row.pauseState : null;
   return {
     userTurnId,
     userMessageId: id(row.userMessageId) || userTurnId,
     startedAt: Number.isFinite(row.startedAt) ? row.startedAt : 0,
+    ...(row.canPause === true ? { canPause: true } : {}),
+    ...(pauseState ? { pauseState } : {}),
     // Agent clock. activeSince marks a reopened live root's current span;
     // endedAt is present only once every execution of the root has ended.
     ...(Number.isFinite(row.activeSince) && row.activeSince > 0 ? { activeSince: row.activeSince } : {}),
@@ -88,6 +92,8 @@ export function clearLiveSessionTurns(store, agentId, sessionId) {
       ...snapshot,
       turns: snapshot.turns.map(turn => LIVE_SESSION_TURN_STATES.has(turn.state) ? {
         ...turn,
+        canPause: false,
+        pauseState: null,
         state: 'aborted',
         executions: turn.executions.map(ex => LIVE_SESSION_TURN_STATES.has(ex.state) ? { ...ex, state: 'aborted' } : ex),
       } : turn),

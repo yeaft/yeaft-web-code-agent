@@ -3785,6 +3785,33 @@
   }
 }
 
+.yeaft-vp-timeline-pause.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--response-radius);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.yeaft-vp-timeline-pause.btn-ghost:hover,
+.yeaft-vp-timeline-pause.btn-ghost:focus-visible {
+  background: var(--sidebar-hover);
+  color: var(--text-primary);
+}
+.yeaft-vp-timeline-pause.btn-ghost:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.yeaft-vp-timeline-pause.btn-ghost.is-pausing,
+.yeaft-vp-timeline-pause.btn-ghost.is-paused {
+  color: var(--accent);
+}
 .yeaft-vp-timeline-abort.btn-ghost {
   display: inline-flex;
   align-items: center;

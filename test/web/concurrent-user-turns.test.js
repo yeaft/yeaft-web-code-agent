@@ -106,4 +106,84 @@ describe('concurrent user turn presentation', () => {
       expect(wrapper.vm.historyBlocks.map(block => block.userTurnId)).toEqual(['new', 'root']);
     } finally { wrapper.unmount(); vi.unstubAllGlobals(); }
   });
+
+  it('renders delayed muted spinner and inline icon-only retry near user timestamp without delivery prose', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('Vue', Vue);
+    const retryYeaftSessionSend = vi.fn(() => true);
+    const store = Vue.reactive({
+      connectionState: 'connected',
+      agents: [{ id: 'a', online: true }],
+      canRetryYeaftSessionSend: (msg) => msg?.deliveryState === 'unconfirmed' || msg?.deliveryState === 'rejected',
+      retryYeaftSessionSend,
+    });
+    vi.stubGlobal('Pinia', { defineStore: () => () => ({}), useChatStore: () => store });
+    const { default: MessageItem } = await import('../../web/components/MessageItem.js');
+    const message = Vue.reactive({
+      id: 'u_1',
+      messageId: 'u_1',
+      clientMessageId: 'u_1',
+      type: 'user',
+      agentId: 'a',
+      sessionId: 's',
+      content: 'hello delivery',
+      timestamp: Date.now(),
+      deliveryState: 'pending',
+    });
+    const wrapper = mount(MessageItem, {
+      props: { message, sessionActions: true },
+      global: { provide: { t: key => key }, mocks: { $t: key => key } },
+    });
+    try {
+      // No visible delivery confirmation prose and no spinner before 250ms.
+      expect(wrapper.text()).not.toContain('message.delivery.');
+      expect(wrapper.find('.message-delivery-spinner').exists()).toBe(false);
+      expect(wrapper.find('.message-delivery-retry-btn').exists()).toBe(false);
+
+      vi.advanceTimersByTime(249);
+      await Vue.nextTick();
+      expect(wrapper.find('.message-delivery-spinner').exists()).toBe(false);
+
+      vi.advanceTimersByTime(1);
+      await Vue.nextTick();
+      const spinner = wrapper.find('.message-user-meta .message-delivery-spinner');
+      expect(spinner.exists()).toBe(true);
+      expect(spinner.attributes('role')).toBe('status');
+      expect(spinner.attributes('aria-label')).toBe('message.delivery.pending');
+      expect(spinner.text()).toBe('');
+
+      // Transition to unconfirmed shows icon-only accessible retry button in meta row, no prose.
+      message.deliveryState = 'unconfirmed';
+      await Vue.nextTick();
+      expect(wrapper.find('.message-delivery-spinner').exists()).toBe(false);
+      expect(wrapper.text()).not.toContain('message.delivery.');
+      const retryBtn = wrapper.find('.message-user-meta .message-delivery-retry-btn');
+      expect(retryBtn.exists()).toBe(true);
+      expect(retryBtn.attributes('aria-label')).toBe('message.delivery.retrySend');
+      expect(retryBtn.text()).toBe('');
+      expect(retryBtn.attributes('disabled')).toBeUndefined();
+
+      // Disconnected disables retry button without hiding it.
+      store.connectionState = 'reconnecting';
+      await Vue.nextTick();
+      expect(retryBtn.attributes('disabled')).toBeDefined();
+      store.connectionState = 'connected';
+      await Vue.nextTick();
+      expect(retryBtn.attributes('disabled')).toBeUndefined();
+
+      await retryBtn.trigger('click');
+      expect(retryYeaftSessionSend).toHaveBeenCalledTimes(1);
+      expect(retryYeaftSessionSend).toHaveBeenCalledWith(message);
+
+      // Clearing deliveryState removes both spinner and retry button.
+      delete message.deliveryState;
+      await Vue.nextTick();
+      expect(wrapper.find('.message-delivery-spinner').exists()).toBe(false);
+      expect(wrapper.find('.message-delivery-retry-btn').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 });

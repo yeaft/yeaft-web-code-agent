@@ -120,7 +120,7 @@ export function createSubAgentTaskDetailLines(task, translate) {
 export default {
   name: 'VpTimelinePane',
   components: { TerminalOutput, SessionToolDetails },
-  emits: ['start-resize', 'stop-turn', 'edit-announcement', 'cancel-task', 'close'],
+  emits: ['start-resize', 'stop-turn', 'toggle-pause-turn', 'edit-announcement', 'cancel-task', 'close'],
   props: {
     rows: { type: Array, required: true },
     toolsByExecution: { type: Map, default: () => new Map() },
@@ -212,7 +212,7 @@ export default {
             v-for="(row, index) in rows"
             :key="row.key"
             class="yeaft-vp-timeline-row"
-            :class="['is-status-' + row.status, { 'is-stopping': row.isStopping }]"
+            :class="['is-status-' + row.status, { 'is-stopping': row.isStopping, 'is-pausing': row.pauseState === 'pausing', 'is-paused': row.pauseState === 'paused' }]"
           >
             <div class="yeaft-vp-timeline-row-header">
               <div class="yeaft-session-activity-copy">
@@ -227,6 +227,19 @@ export default {
                 :aria-expanded="isErrorExpanded(row)"
                 @click="toggleError(row)">
                 {{ $t('yeaft.sessionStatus.errorDetails') }} <span aria-hidden="true">{{ isErrorExpanded(row) ? '▾' : '▸' }}</span>
+              </button>
+              <button v-if="row.canPause && !row.isStopping && row.status !== 'cancelling'" type="button"
+                class="btn-ghost yeaft-vp-timeline-pause" :class="{ 'is-paused': row.pauseState === 'paused', 'is-pausing': row.pauseState === 'pausing' }"
+                :aria-label="$t(row.pauseState ? 'yeaft.sessionStatus.resumeTurn' : 'yeaft.sessionStatus.pauseTurn', { name: turnLabel(row, index) })"
+                :title="$t(row.pauseState ? 'yeaft.sessionStatus.resumeTurn' : 'yeaft.sessionStatus.pauseTurn', { name: turnLabel(row, index) })"
+                @click="$emit('toggle-pause-turn', { agentId: row.agentId, sessionId: row.sessionId, userTurnId: row.userTurnId, paused: !row.pauseState })">
+                <svg v-if="row.pauseState" width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
+                  <polygon points="8,5 19,12 8,19" fill="currentColor"/>
+                </svg>
+                <svg v-else width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/>
+                  <rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/>
+                </svg>
               </button>
               <button v-if="row.canStop || row.isStopping || row.status === 'cancelling'" type="button"
                 class="btn-ghost yeaft-vp-timeline-abort" :class="{ 'is-stopping': row.isStopping || row.status === 'cancelling' }"
@@ -547,6 +560,8 @@ export default {
     };
     const statusLabel = (row) => {
       if (row.isStopping || row.status === 'cancelling') return $t('chat.concurrent.cancelling');
+      if (row.pauseState === 'paused') return $t('yeaft.vpTimeline.status.paused');
+      if (row.pauseState === 'pausing') return $t('yeaft.vpTimeline.status.pausing');
       if (row.status !== 'error' && row.status !== 'idle') {
         const stage = waitingStageOf(row);
         if (stage) return $t('yeaft.vpTimeline.status.' + stage);

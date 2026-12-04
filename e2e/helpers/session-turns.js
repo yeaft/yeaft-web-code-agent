@@ -81,16 +81,16 @@ export function sessionTurnWire(page, agent, { sessionId = SESSION, vpId = VP, c
   return { turns, history, send, delta, tool, cancelling, finish, snapshot, event, frame };
 }
 
-export async function sessionTurnsFixture(page, agent) {
-  const wire = sessionTurnWire(page, agent);
+export async function sessionTurnsFixture(page, agent, { sessionId: primarySession = SESSION } = {}) {
+  const wire = sessionTurnWire(page, agent, { sessionId: primarySession });
   const { event, history, snapshot } = wire;
-  const sessions = [SESSION, OTHER_SESSION].map(id => ({
+  const sessions = [primarySession, OTHER_SESSION].map(id => ({
     id, name: id, roster: [VP], defaultVpId: VP, workDir: '/tmp/test',
   }));
   agent._messageHandlers.push(request => {
     if (request.type !== 'yeaft_load_history' || !sessions.some(row => row.id === request.sessionId)) return;
     event({ type: 'session_ready', conversationId: CONVERSATION, sessionId: request.sessionId, model: 'test-model' });
-    const rows = request.sessionId === SESSION ? history : [];
+    const rows = request.sessionId === primarySession ? history : [];
     agent.send({ type: 'yeaft_history_chunk', conversationId: CONVERSATION, sessionId: request.sessionId,
       requestId: request.requestId, _requestClientId: request._requestClientId,
       mode: 'recent', messages: rows, hasMore: false,
@@ -98,7 +98,7 @@ export async function sessionTurnsFixture(page, agent) {
     snapshot();
   });
   const catalog = () => event({ type: 'session_list_updated', sessions });
-  const open = async (sessionId = SESSION) => {
+  const open = async (sessionId = primarySession) => {
     catalog();
     await expect.poll(() => page.evaluate(({ agentId, sessionId }) => window.Pinia.useChatStore().sessionCatalog
       .some(row => row.routeRef.agentId === agentId && row.routeRef.sessionId === sessionId),

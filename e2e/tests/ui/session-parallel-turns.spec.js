@@ -726,3 +726,66 @@ test('Delete turn works without Agent options and is hidden on an older Agent', 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('Session status pauses one turn and restores its resume control after reload', async ({ chatPage: page, mockAgent }) => {
+  test.setTimeout(60_000);
+  const sessionId = 'session_status_pause';
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const wire = await sessionTurnsFixture(page, mockAgent, { sessionId });
+  const turn = await wire.send('First running turn');
+  wire.delta(turn, 'Partial reply stays visible.');
+  await expect(page.locator('.messages .vp-turn-block-streaming')).toBeVisible();
+  await expect(page.locator('.messages .vp-turn-block-stop')).toHaveCount(0);
+  const sibling = await wire.send('Second running turn');
+  turn.canPause = sibling.canPause = true;
+  wire.snapshot();
+
+  const toggle = page.locator('.yeaft-session-status-toggle');
+  const statusPane = page.locator('.yeaft-session-status-pane');
+  const openStatus = async () => {
+    if (await statusPane.isHidden()) await toggle.click();
+    await expect(statusPane).toBeVisible();
+  };
+  const turnRow = statusPane.locator('.yeaft-vp-timeline-row').filter({ hasText: 'First running turn' });
+  const siblingRow = statusPane.locator('.yeaft-vp-timeline-row').filter({ hasText: 'Second running turn' });
+  const pause = turnRow.getByRole('button', { name: 'Pause First running turn' });
+  const resume = turnRow.getByRole('button', { name: 'Resume First running turn' });
+  const stop = turnRow.getByRole('button', { name: /^Stop / });
+  await openStatus();
+  await expect(pause).toBeVisible();
+  await expect(stop).toBeVisible();
+  await expect(page.locator('.messages').getByRole('button', { name: /^Pause / })).toHaveCount(0);
+  await expect(pause).toHaveText('');
+
+  await pause.click();
+  expect(await mockAgent.waitForMessage('session_turn_pause_authorized')).toEqual({
+    type: 'session_turn_pause_authorized', sessionId, userTurnId: turn.userTurnId, paused: true,
+  });
+  await expect(pause).toBeVisible(); // Waits for the authoritative snapshot.
+  turn.pauseState = 'pausing';
+  wire.snapshot();
+  await expect(resume).toBeVisible();
+  turn.pauseState = 'paused';
+  wire.snapshot();
+  await expect(turnRow).toHaveClass(/is-paused/);
+  await expect(stop).toBeVisible();
+  await expect(siblingRow.getByRole('button', { name: 'Pause Second running turn' })).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await wire.open();
+  await openStatus();
+  await expect(resume).toBeVisible();
+  await expect(stop).toBeVisible();
+  await resume.focus();
+  await page.keyboard.press('Enter');
+  expect(await mockAgent.waitForMessage('session_turn_pause_authorized')).toEqual({
+    type: 'session_turn_pause_authorized', sessionId, userTurnId: turn.userTurnId, paused: false,
+  });
+  delete turn.pauseState;
+  wire.snapshot();
+  await expect(pause).toBeVisible();
+  await expect(turnRow).not.toHaveClass(/is-paused/);
+  await expect(page.locator('.messages')).toContainText('Partial reply stays visible.');
+  expect(mockAgent.messages('yeaft_session_send')).toHaveLength(2);
+});

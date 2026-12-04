@@ -51,6 +51,7 @@ export default {
                   :turn="item"
                   :hide-speaker-identity="context.hideSpeakerIdentity"
                   :tools-in-status="context.toolsInStatus"
+                  :can-stop="!context.useImStyleForUser"
                   :show-fork-action="context.forkFromTurnEnabled && !!item.forkBoundaryTurnId && !item.isStreaming && !item.isActive"
                   :fork-action-disabled="context.forkFromTurnDisabled"
                   :fork-action-title="context.forkFromTurnTitle"
@@ -148,6 +149,14 @@ export default {
                 </button>
               </div>
             </div>
+            <button v-for="retry in context.executionRetriesFor?.(block)" :key="retry.turnId"
+              type="button" class="btn-ghost yeaft-execution-retry"
+              :data-retry-turn-id="retry.turnId" :disabled="retry.pending" :aria-busy="retry.pending ? 'true' : undefined"
+              :aria-label="$t(retry.pending ? 'yeaft.turnRetry.retrying' : 'yeaft.turnRetry.retryExecution')"
+              :title="$t(retry.pending ? 'yeaft.turnRetry.retrying' : 'yeaft.turnRetry.retryExecution')"
+              @click="context.retryFailedTurn(retry)">
+              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M17.65 6.35A7.958 7.958 0 0 0 12 4a8 8 0 1 0 7.74 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+            </button>
           </section>
           <template v-else>
             <div class="msg-row" :data-msg-id="block.id" :class="{ 'msg-flash': block.id === context.flashMsgId }">
@@ -167,6 +176,7 @@ export default {
                 :turn="block"
                 :hide-speaker-identity="context.hideSpeakerIdentity"
                 :tools-in-status="context.toolsInStatus"
+                :can-stop="!context.useImStyleForUser"
                 :show-fork-action="context.forkFromTurnEnabled && !!block.forkBoundaryTurnId && !block.isStreaming && !block.isActive"
                 :fork-action-disabled="context.forkFromTurnDisabled"
                 :fork-action-title="context.forkFromTurnTitle"

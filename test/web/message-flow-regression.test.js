@@ -716,3 +716,157 @@ describe('Cosmos send lifecycle', () => {
     } finally { vi.useRealTimers(); }
   });
 });
+
+describe('session turn pause/resume status controls', () => {
+  it('projects authoritative pauseState/canPause, sends yeaft_session_pause without optimistic state, and gates on capability/reconnect/verification', () => {
+    storeFactories.clear();
+    const store = useChatStore();
+    const agent = { id: 'a', online: true, capabilities: ['session_scenes', 'session_turn_pause'] };
+    store.agents = [agent];
+    store._hasHandledAgentList = true;
+    store.connectionState = 'connected';
+    store.authenticated = true;
+    store.wsVerifying = false;
+    store.yeaftConversationIdsByAgent = { a: 'conv' };
+    store.sendWsMessage = vi.fn(() => true);
+    const scope = { agentId: 'a', sessionId: 'session_s1' };
+    const frame = event => store.handleYeaftOutput({ ...scope, conversationId: 'conv', event });
+    const execution = { vpId: 'omni', turnId: 'engine-1', threadId: 'thread-1', state: 'running' };
+    const read = () => sessionActivityRows(store, scope);
+
+    // Running root with canPause: true
+    frame({
+      type: 'session_turns',
+      sessionId: 'session_s1',
+      turns: [{ userTurnId: 'root-1', startedAt: 1000, state: 'running', canPause: true, executions: [execution] }],
+    });
+    expect(read()).toMatchObject([{ userTurnId: 'root-1', canStop: true, canPause: true, pauseState: null }]);
+
+    // Sending pause does NOT optimistically flip pauseState; it only dispatches yeaft_session_pause.
+    expect(store.setYeaftTurnPaused({ agentId: 'a', sessionId: 'session_s1', userTurnId: 'root-1', paused: true })).toBe(true);
+    expect(store.sendWsMessage).toHaveBeenLastCalledWith({
+      type: 'yeaft_session_pause',
+      agentId: 'a',
+      sessionId: 'session_s1',
+      userTurnId: 'root-1',
+      paused: true,
+    });
+    expect(read()[0].pauseState).toBeNull();
+
+    // Authoritative pausing -> paused -> resumed transitions via session_turns
+    frame({
+      type: 'session_turns',
+      sessionId: 'session_s1',
+      turns: [{ userTurnId: 'root-1', startedAt: 1000, state: 'running', canPause: true, pauseState: 'pausing', executions: [execution] }],
+    });
+    expect(read()).toMatchObject([{ userTurnId: 'root-1', canStop: true, canPause: true, pauseState: 'pausing' }]);
+    // Cancel pause request before checkpoint by sending paused: false
+    expect(store.setYeaftTurnPaused({ agentId: 'a', sessionId: 'session_s1', userTurnId: 'root-1', paused: false })).toBe(true);
+    expect(store.sendWsMessage).toHaveBeenLastCalledWith({
+      type: 'yeaft_session_pause',
+      agentId: 'a',
+      sessionId: 'session_s1',
+      userTurnId: 'root-1',
+      paused: false,
+    });
+    expect(read()[0].pauseState).toBe('pausing');
+
+    frame({
+      type: 'session_turns',
+      sessionId: 'session_s1',
+      turns: [{ userTurnId: 'root-1', startedAt: 1000, state: 'running', canPause: true, pauseState: 'paused', executions: [execution] }],
+    });
+    expect(read()).toMatchObject([{ userTurnId: 'root-1', canStop: true, canPause: true, pauseState: 'paused' }]);
+
+    // Never send during wsVerifying, disconnect, or stale reconnect generation
+    store.sendWsMessage.mockClear();
+    store.wsVerifying = true;
+    expect(store.setYeaftTurnPaused({ agentId: 'a', sessionId: 'session_s1', userTurnId: 'root-1', paused: false })).toBe(false);
+    store.wsVerifying = false;
+    store.connectionState = 'reconnecting';
+    expect(store.setYeaftTurnPaused({ agentId: 'a', sessionId: 'session_s1', userTurnId: 'root-1', paused: false })).toBe(false);
+    store.connectionState = 'connected';
+    store.chatHistoryConnectionGeneration++;
+    expect(read()).toEqual([]);
+    expect(store.setYeaftTurnPaused({ agentId: 'a', sessionId: 'session_s1', userTurnId: 'root-1', paused: false })).toBe(false);
+    expect(store.sendWsMessage).not.toHaveBeenCalled();
+
+    // Fresh snapshot after reconnect restores paused state and control eligibility
+    frame({
+      type: 'session_turns',
+      sessionId: 'session_s1',
+      turns: [{ userTurnId: 'root-1', startedAt: 1000, state: 'running', canPause: true, pauseState: 'paused', executions: [execution] }],
+    });
+    expect(read()).toMatchObject([{ userTurnId: 'root-1', canStop: true, canPause: true, pauseState: 'paused' }]);
+    expect(store.setYeaftTurnPaused({ agentId: 'a', sessionId: 'session_s1', userTurnId: 'root-1', paused: false })).toBe(true);
+
+    // Without Agent capability, canPause is hidden and control send is rejected
+    store.sendWsMessage.mockClear();
+    store.agents = [{ id: 'a', online: true, capabilities: ['session_scenes'] }];
+    expect(read()).toMatchObject([{ userTurnId: 'root-1', canStop: true, canPause: false, pauseState: 'paused' }]);
+    expect(store.setYeaftTurnPaused({ agentId: 'a', sessionId: 'session_s1', userTurnId: 'root-1', paused: false })).toBe(false);
+    expect(store.sendWsMessage).not.toHaveBeenCalled();
+  });
+
+  it('renders pause/resume two-bars and play icon controls alongside stop in VpTimelinePane without extra text', async () => {
+    vi.stubGlobal('Vue', Vue);
+    const t = (key, params = {}) => `${key}${params.name ? ':' + params.name : ''}`;
+    const baseRow = {
+      key: 'user:root-1',
+      agentId: 'a',
+      sessionId: 'session_s1',
+      userTurnId: 'root-1',
+      label: 'Refactor auth',
+      startedAt: Date.now() - 2000,
+      status: 'running',
+      canStop: true,
+      canPause: true,
+      pauseState: null,
+      errors: [],
+      observations: [],
+      liveExecutionKeys: [],
+    };
+    const pane = mount(VpTimelinePane, {
+      props: { rows: [baseRow] },
+      global: { config: { globalProperties: { $t: t } } },
+    });
+    try {
+      // Running: two-bars pause button + existing square stop button, icon-only
+      let pauseBtn = pane.find('.yeaft-vp-timeline-pause');
+      let stopBtn = pane.find('.yeaft-vp-timeline-abort');
+      expect(pauseBtn.exists()).toBe(true);
+      expect(stopBtn.exists()).toBe(true);
+      expect(pauseBtn.text()).toBe('');
+      expect(pauseBtn.findAll('rect')).toHaveLength(2);
+      expect(pauseBtn.find('polygon').exists()).toBe(false);
+      expect(pauseBtn.attributes('aria-label')).toBe('yeaft.sessionStatus.pauseTurn:Refactor auth');
+      await pauseBtn.trigger('click');
+      expect(pane.emitted('toggle-pause-turn')?.[0]?.[0]).toMatchObject({ userTurnId: 'root-1', paused: true });
+
+      // Pausing: play button (can cancel pause before checkpoint) + stop button
+      await pane.setProps({ rows: [{ ...baseRow, pauseState: 'pausing' }] });
+      pauseBtn = pane.find('.yeaft-vp-timeline-pause');
+      expect(pauseBtn.exists()).toBe(true);
+      expect(pane.find('.yeaft-vp-timeline-abort').exists()).toBe(true);
+      expect(pauseBtn.find('polygon').exists()).toBe(true);
+      expect(pauseBtn.attributes('aria-label')).toBe('yeaft.sessionStatus.resumeTurn:Refactor auth');
+      expect(pane.find('.yeaft-vp-timeline-row-status').text()).toBe('yeaft.vpTimeline.status.pausing');
+      await pauseBtn.trigger('click');
+      expect(pane.emitted('toggle-pause-turn')?.[1]?.[0]).toMatchObject({ userTurnId: 'root-1', paused: false });
+
+      // Paused: play button + stop button
+      await pane.setProps({ rows: [{ ...baseRow, pauseState: 'paused' }] });
+      expect(pane.find('.yeaft-vp-timeline-pause polygon').exists()).toBe(true);
+      expect(pane.find('.yeaft-vp-timeline-abort').exists()).toBe(true);
+      expect(pane.find('.yeaft-vp-timeline-row-status').text()).toBe('yeaft.vpTimeline.status.paused');
+
+      // Ineligible root (canPause: false): only stop button
+      await pane.setProps({ rows: [{ ...baseRow, canPause: false, pauseState: null }] });
+      expect(pane.find('.yeaft-vp-timeline-pause').exists()).toBe(false);
+      expect(pane.find('.yeaft-vp-timeline-abort').exists()).toBe(true);
+    } finally {
+      pane.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+});

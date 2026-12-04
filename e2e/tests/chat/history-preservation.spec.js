@@ -14,7 +14,7 @@ import { persistYeaftAttachments, projectSessionHistoryAttachments } from '../..
 import { readSessionAttachmentChunk } from '../../../agent/yeaft/session-attachment-read.js';
 
 const SESSION_A = 'fold-history-A';
-const SESSION_B = 'fold-history-B';
+const SESSION_B = 'session_fold_history_B';
 const TURN = 'long-tool-turn';
 const CONVERSATION = 'fold-history-conversation';
 const TOOL_COUNT = 120;
@@ -479,7 +479,10 @@ test('mobile wake keeps the healthy socket and shows an interrupted send separat
   };
   dropNextSend = true;
   const interrupted = await send('Keep this message after the phone disconnects');
-  await expect(interrupted).toContainText('Delivery unconfirmed.');
+  const retry = interrupted.getByRole('button', { name: 'Retry send' });
+  await expect(retry).toBeVisible();
+  await expect(retry).toHaveText('');
+  await expect(interrupted).not.toContainText('Delivery unconfirmed.');
   await expect(page.getByRole('button', { name: 'Stop execution' })).toHaveCount(0);
   await expect.poll(() => connections.length).toBe(2);
   await expect(page.getByText('Only Session B answer', { exact: true })).toBeVisible();
@@ -488,11 +491,21 @@ test('mobile wake keeps the healthy socket and shows an interrupted send separat
   expect(connections[1].some(frame => frame.type === 'yeaft_session_send')).toBe(false);
 
   const delivered = await send('The Agent should confirm this message');
-  await expect(delivered).toContainText('Confirming delivery…');
+  await expect(delivered.locator('.message-user-meta .message-delivery-spinner')).toBeVisible();
+  await expect(delivered).not.toContainText('Confirming delivery');
   const relayed = await mockAgent.waitForMessage('yeaft_session_send');
   expect(relayed).toMatchObject({ text: 'The Agent should confirm this message', deliveryReceipt: 1 });
   mockAgent.send({ type: 'yeaft_session_send_accepted', sessionId: SESSION_B, clientMessageId: relayed.id,
     _requestClientId: relayed._requestClientId });
   await expect(delivered.getByRole('status')).toHaveCount(0);
-  await expect(interrupted).toContainText('Delivery unconfirmed.');
+  const original = connections[0].find(frame => frame.type === 'yeaft_session_send');
+  await retry.focus();
+  await page.keyboard.press('Enter');
+  const retried = await mockAgent.waitForMessage('yeaft_session_send');
+  expect(retried).toMatchObject({ id: original.id, text: original.text, sessionId: SESSION_B, deliveryReceipt: 1, deliveryRetry: 1 });
+  mockAgent.send({ type: 'yeaft_session_send_accepted', sessionId: SESSION_B, clientMessageId: retried.id,
+    _requestClientId: retried._requestClientId });
+  await expect(retry).toHaveCount(0);
+  await expect(interrupted).toHaveCount(1);
+  await expect(interrupted).not.toContainText('Delivery unconfirmed.');
 });

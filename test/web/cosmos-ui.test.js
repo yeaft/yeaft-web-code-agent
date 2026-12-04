@@ -2636,6 +2636,7 @@ describe('Cosmos Drawer Waiting Suppression, Horizontal Drag Resize & Session St
 
   it('removes header create-session icon, suppresses MessageList waiting animations, supports horizontal resize, and integrates Session Status overlay/docked modes', async () => {
     const stopYeaftTurn = vi.fn();
+    const setYeaftTurnPaused = vi.fn(() => true);
     const cancelYeaftTask = vi.fn();
     const toggleWorkbench = vi.fn(() => { drawerStore.workbenchExpanded = !drawerStore.workbenchExpanded; });
 
@@ -2658,7 +2659,7 @@ describe('Cosmos Drawer Waiting Suppression, Horizontal Drag Resize & Session St
       yeaftConversationIdsByAgent: { 'ag-1': 'yeaft_ag-1' },
       activeSessionRoute: { agentId: 'ag-1', sessionId: 'sess-1' },
       workbenchExpanded: false,
-      agents: [{ id: 'ag-1', name: 'server', online: true, capabilities: ['session_scenes', 'session_scene_frontend'] }],
+      agents: [{ id: 'ag-1', name: 'server', online: true, capabilities: ['session_scenes', 'session_scene_frontend', 'session_turn_pause'] }],
       llmConfig: {
         'ag-1': { agentConfig: { primaryModel: 'copilot/gemini-4-neon', defaultEffort: 'high', availableModels: [] } },
       },
@@ -2673,6 +2674,7 @@ describe('Cosmos Drawer Waiting Suppression, Horizontal Drag Resize & Session St
             userTurnId: 'ut-1',
             userMessageId: 'u-1',
             state: 'running',
+            canPause: true,
             startedAt: Date.now() - 8000,
             executions: [{ vpId: 'vp-1', turnId: 't-1', threadId: 'th-1', state: 'running' }],
           }],
@@ -2710,6 +2712,7 @@ describe('Cosmos Drawer Waiting Suppression, Horizontal Drag Resize & Session St
       pendingSessionSceneSelectionFor: () => '',
       toggleWorkbench,
       stopYeaftTurn,
+      setYeaftTurnPaused,
       cancelYeaftTask,
     });
 
@@ -2732,7 +2735,7 @@ describe('Cosmos Drawer Waiting Suppression, Horizontal Drag Resize & Session St
     const VpTimelinePaneStub = {
       name: 'VpTimelinePane',
       props: ['rows', 'toolsByExecution', 'visible', 'tasks', 'announcementText', 'stoppingTasksById'],
-      emits: ['stop-turn', 'edit-announcement', 'cancel-task', 'close'],
+      emits: ['stop-turn', 'toggle-pause-turn', 'edit-announcement', 'cancel-task', 'close'],
       template: '<aside class="vp-timeline-stub"><button class="yeaft-session-status-close" @click="$emit(\'close\')">x</button></aside>',
     };
     const ChatInputStub = {
@@ -2793,6 +2796,13 @@ describe('Cosmos Drawer Waiting Suppression, Horizontal Drag Resize & Session St
     // Actions emit cleanly to store / parent
     timeline.vm.$emit('stop-turn', msgList.props('sessionActivity')[0]);
     expect(stopYeaftTurn).toHaveBeenCalledTimes(1);
+    timeline.vm.$emit('toggle-pause-turn', { agentId: 'ag-1', sessionId: 'sess-1', userTurnId: 'ut-1', paused: true });
+    expect(setYeaftTurnPaused).toHaveBeenCalledWith({
+      userTurnId: 'ut-1',
+      sessionId: 'sess-1',
+      agentId: 'ag-1',
+      paused: true,
+    });
     timeline.vm.$emit('cancel-task', timeline.props('tasks')[0]);
     expect(cancelYeaftTask).toHaveBeenCalledWith({ agentId: 'ag-1', sessionId: 'sess-1', taskId: 'bg-1' });
     timeline.vm.$emit('edit-announcement');

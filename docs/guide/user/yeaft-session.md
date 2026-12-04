@@ -122,6 +122,8 @@ Ordinary Session replies do not list internal tool calls. In **Session status �
 
 While waiting for the next chunk, the selected waiting animation appears (three dots when animations are off). The activity panel shows whether the turn is still running.
 
+Under **Execution status**, you can pause, resume, or stop each turn independently. Pause lets the current model request or tool finish, then holds the turn before its next step. Resume continues without sending another message or repeating finished tools. Stop ends the turn. You can resume after reloading or reconnecting the browser, but a paused execution does not survive an Agent restart.
+
 ## Parallel turns
 
 原生 Session 正在执行时仍可使用同一个输入框发送消息。AI 根据正在执行的 turn 判断新输入是补充还是独立请求：补充在目标 turn 下一次 loop 读取，独立请求并行执行，同一会话也能同时处理多个 turn；切换场景后发出的消息不会追加到旧场景的 turn。没有 turn 执行时保持普通对话行为。
@@ -130,7 +132,9 @@ While waiting for the next chunk, the selected waiting animation appears (three 
 
 After an Agent restart, a recent native Session message with no recorded execution or reply stays visible and is marked **Interrupted**. The Agent does not resend it automatically. Check whether retrying is safe, then use the message’s **Edit** action to send it again.
 
-When a model request fails and the Agent can safely resume it, the chat status bar offers **Retry** and **Compact tool results and retry**. Both continue the same turn without a new message or redispatching finished tools. Use the second option if the request context was too large: it shrinks the model input, not the original tool records. The actions survive a browser refresh while the checkpoint is valid, but not an Agent restart or checkpoint expiry.
+The timestamp shows a small spinner only if delivery takes more than 250 ms. If delivery cannot be confirmed, **Retry send** retries the original message ID; there is no automatic resend on reconnect. The Agent acknowledges an already received message without running it again. If the message never arrived and its uploads expired, it is not resent without them.
+
+When a model request fails and the Agent can safely resume it, **Retry execution** appears on that turn. It continues without a new message or redispatching finished tools. For a context-size failure, it shrinks the model input without altering the original tool records. This action survives a browser refresh while the checkpoint is valid, but not an Agent restart or checkpoint expiry.
 
 新执行可读取 Session 有界历史和其他未结束执行已公开的输入／正文，后续 loop 接收增量参考，不共享 thinking 或 provider 私有续接状态。并行仍使用同一个工作目录，不自动隔离文件写入；同时修改代码时应明确分工或使用独立 worktree。
 

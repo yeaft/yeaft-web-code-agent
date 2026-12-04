@@ -193,6 +193,8 @@ export function reconcileYeaftRetryableTurns(store, msg, { scopedSessionId = und
       turnId,
       retryToken,
       ready: true,
+      userTurnId: normalizeId(item?.userTurnId) || null,
+      preferredMode: item?.preferredMode === 'compact' ? 'compact' : 'plain',
       vpId: normalizeId(item?.vpId) || (sameToken ? prev?.vpId : null) || null,
       threadId: normalizeId(item?.threadId) || (sameToken ? prev?.threadId : null) || 'main',
       preview: normalizeMessage(item?.preview)?.slice(0, 100) || null,

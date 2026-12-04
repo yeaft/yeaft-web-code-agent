@@ -28,7 +28,15 @@ import { clearLocalCosmosPreferences } from '../cosmos/constants.js';
 
 // Helper modules
 import * as wsHelpers from './helpers/websocket.js';
-import { confirmSessionSendsFromTurns, interruptSessionSends, settleSessionSend, trackSessionSend } from './helpers/yeaft-send-delivery.js';
+import {
+  canRetrySessionSend,
+  confirmSessionSendsFromTurns,
+  findRetryableSessionSendRow,
+  getRetryableSessionSendPayload,
+  interruptSessionSends,
+  settleSessionSend,
+  trackSessionSend,
+} from './helpers/yeaft-send-delivery.js';
 import * as pluginConfigHelpers from './helpers/plugin-config.js';
 import * as scheduledTaskHelpers from './helpers/scheduled-tasks.js';
 import * as msgHelpers from './helpers/messages.js';
@@ -4024,7 +4032,9 @@ export const useChatStore = defineStore('chat', {
           sessionId: groupId,
           row: localMsg,
         });
-        trackSessionSend(this, { agentId: targetAgentId, sessionId: groupId, clientMessageId });
+        trackSessionSend(this, { agentId: targetAgentId, sessionId: groupId, clientMessageId }, {
+          wsMsg: { ...wsMsg },
+        });
         this.processingConversations[activeYeaftConvId] = true;
         this._turnCompletedConvs?.delete(activeYeaftConvId);
         if (this._closedAt?.[activeYeaftConvId]) {
@@ -4033,6 +4043,77 @@ export const useChatStore = defineStore('chat', {
         this.getOrCreateExecutionStatus(activeYeaftConvId);
         watchdogHelpers.startYeaftWatchdog(this, activeYeaftConvId);
       }
+      recordPerfTrace(this, {
+        traceId: perfTraceId,
+        phase: 'send.websocket_send',
+        agentId: targetAgentId,
+        sessionId: groupId,
+        turnId: clientMessageId,
+        messageType: wsMsg.type,
+        bytes: JSON.stringify(wsMsg).length,
+      });
+      return true;
+    },
+
+    canRetryYeaftSessionSend(message) {
+      return this.hasAgentCapability(message?.agentId, 'session_send_retry') && canRetrySessionSend(this, message);
+    },
+
+    retryYeaftSessionSend(message) {
+      if (!this.canRetryYeaftSessionSend(message)) return false;
+      const targetAgentId = message.agentId;
+      const groupId = message.sessionId;
+      const clientMessageId = message.clientMessageId;
+      if (this.connectionState !== 'connected'
+          || (Array.isArray(this.agents) && this.agents.length > 0
+            && !this.agents.some(agent => agent.id === targetAgentId && agent.online))) {
+        return false;
+      }
+      const identity = { agentId: targetAgentId, sessionId: groupId, clientMessageId };
+      const saved = getRetryableSessionSendPayload(this, identity);
+      const row = findRetryableSessionSendRow(this, identity);
+      if (!saved?.wsMsg || !row) return false;
+      const perfTraceId = createPerfTraceId();
+      const wsMsg = {
+        ...saved.wsMsg,
+        type: 'yeaft_session_send',
+        deliveryReceipt: 1,
+        deliveryRetry: 1,
+        agentId: targetAgentId,
+        id: clientMessageId,
+        sessionId: groupId,
+        perfTraceId,
+      };
+      if (this.sendWsMessage(wsMsg) === false) return false;
+      row.deliveryState = 'pending';
+      delete row.status;
+      delete row.error;
+      this.yeaftPerfTraceByMessageId = {
+        ...(this.yeaftPerfTraceByMessageId || {}),
+        [clientMessageId]: perfTraceId,
+      };
+      const processingKey = yeaftSessionIdentityKey(targetAgentId, groupId);
+      this.yeaftProcessingSessions = {
+        ...this.yeaftProcessingSessions,
+        ...(processingKey ? { [processingKey]: true } : {}),
+      };
+      this.recordYeaftSessionPreview(groupId, targetAgentId, {
+        beginTurn: true,
+        rootId: clientMessageId,
+        at: row.timestamp || Date.now(),
+      });
+      const activeYeaftConvId = this.yeaftConversationIdsByAgent?.[targetAgentId]
+        || resolveYeaftConversationIdForSession(this, groupId);
+      if (activeYeaftConvId) {
+        this.processingConversations[activeYeaftConvId] = true;
+        this._turnCompletedConvs?.delete(activeYeaftConvId);
+        if (this._closedAt?.[activeYeaftConvId]) {
+          delete this._closedAt[activeYeaftConvId];
+        }
+        this.getOrCreateExecutionStatus(activeYeaftConvId);
+        watchdogHelpers.startYeaftWatchdog(this, activeYeaftConvId);
+      }
+      trackSessionSend(this, identity, { wsMsg });
       recordPerfTrace(this, {
         traceId: perfTraceId,
         phase: 'send.websocket_send',
@@ -9431,6 +9512,34 @@ export const useChatStore = defineStore('chat', {
       // executions not yet announced via vp_turn_start after reconnect.
       return this.sendWsMessage({ type: 'yeaft_abort_turn', agentId: targetAgentId, sessionId, userTurnId }) !== false;
     },
+    setYeaftTurnPaused({ userTurnId, sessionId = this.yeaftActiveSessionFilter, agentId = null, paused } = {}) {
+      if (typeof paused !== 'boolean') return false;
+      if (this.connectionState !== 'connected' || this.wsVerifying) return false;
+      const targetAgentId = resolveAgentIdForSession(this, sessionId, agentId);
+      if (!userTurnId || !sessionId || !targetAgentId) return false;
+      if (!this.agents.some(agent => agent.id === targetAgentId && agent.online)) return false;
+      if (!this.hasAgentCapability(targetAgentId, 'session_turn_pause')) return false;
+      const conversationId = this.yeaftConversationIdsByAgent?.[targetAgentId];
+      const key = yeaftSessionIdentityKey(targetAgentId, sessionId);
+      const snapshot = this.yeaftSessionTurnsBySession?.[key];
+      if (!snapshot || !conversationId
+          || snapshot.conversationId !== conversationId
+          || snapshot.connectionGeneration !== Number(this.chatHistoryConnectionGeneration || 0)) {
+        return false;
+      }
+      const turn = snapshot.turns.find(row => row.userTurnId === userTurnId);
+      if (!turn || !LIVE_SESSION_TURN_STATES.has(turn.state) || turn.state === 'cancelling' || turn.canPause !== true) {
+        return false;
+      }
+      // No optimistic paused state: wait for authoritative `session_turns`.
+      return this.sendWsMessage({
+        type: 'yeaft_session_pause',
+        agentId: targetAgentId,
+        sessionId,
+        userTurnId,
+        paused,
+      }) !== false;
+    },
     cancelVpTurn(turnId, { sessionId = null, vpId = null, agentId = null } = {}) {
       // sessionId is optional metadata from newer agents. When present we route
       // by the session's owner; the legacy turnId-only path (no sessionId)
@@ -10168,7 +10277,7 @@ export const useChatStore = defineStore('chat', {
       this.agents = [];
       this.clearPluginState();
       this.clearPendingAutoRoutes('logout');
-      interruptSessionSends(this);
+      interruptSessionSends(this, { clearPayloads: true });
       this.yeaftLastAutoRouteResult = null;
       this.currentAgent = null;
       this.currentAgentInfo = null;

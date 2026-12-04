@@ -137,8 +137,8 @@ const YEAFT_INCOMPATIBLE_TYPES = new Set([
   'ask_user_answer',
 ]);
 
-// User messages cannot safely be queued on a socket under verification.
-const USER_MESSAGE_TYPES = new Set(['chat', 'yeaft_session_send', 'btw_question']);
+// User messages and live turn controls cannot safely be sent on a socket under verification.
+const USER_MESSAGE_TYPES = new Set(['chat', 'yeaft_session_send', 'btw_question', 'yeaft_session_pause']);
 
 export function sendWsMessage(store, msg) {
   if (USER_MESSAGE_TYPES.has(msg.type) && (!isOnline() || store.wsVerifying || !store.authenticated)) return false;
