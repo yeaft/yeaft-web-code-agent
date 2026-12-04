@@ -8,18 +8,30 @@ import { sessionDb, yeaftProjectDb, yeaftSessionDb, sessionUiMetadataDb } from '
 import { projectSessionCatalog } from './session-catalog.js';
 import { agents, webClients, directoryCache, DIR_CACHE_TTL, DIR_CACHE_MAX_SIZE, trackMessageBytesSent } from './context.js';
 
+/** Prepare one projected message for fan-out. Keep auth and encryption per socket;
+ * serialize lazily so a relay with no eligible plaintext recipients does no work. */
+export function prepareWebClientSend(msg) {
+  let plaintext;
+  const getPlaintext = () => plaintext ??= JSON.stringify(msg);
+  return client => sendWebMessage(client, msg, getPlaintext);
+}
+
+export function sendToWebClient(client, msg) {
+  return sendWebMessage(client, msg);
+}
+
 // Send message to web client.
 // feat-ws-plaintext-negotiation: defaults to plaintext when the client
 // advertised plaintext-ok capability via client_hello (encryptOutbound
 // flipped to false). Falls back to ciphertext for old clients that
 // haven't sent client_hello — back-compat. skipAuth still forces
 // plaintext for local dev visibility.
-export async function sendToWebClient(client, msg) {
+async function sendWebMessage(client, msg, getPlaintext) {
   if (client.ws.readyState !== WebSocket.OPEN || (client.authToken && !isClientSessionValid(client))) return;
 
   // Plaintext path: dev mode OR new client that announced plaintext-ok.
   if (CONFIG.skipAuth || client.encryptOutbound === false) {
-    const payload = JSON.stringify(msg);
+    const payload = getPlaintext ? getPlaintext() : JSON.stringify(msg);
     trackMessageBytesSent(client.userId, payload.length, msg.type);
     client.ws.send(payload);
     return;
@@ -357,19 +369,18 @@ export async function forwardToClients(agentId, conversationId, msg) {
   const ownerId = conv?.userId || msg._requestUserId || agent?.ownerId || null;
 
   let forwarded = false;
-  for (const [clientId, client] of webClients) {
+  const recipients = !ownerId && CONFIG.skipAuth ? webClients : webClients.entriesForUser(ownerId);
+  const send = prepareWebClientSend(msg);
+  for (const [clientId, client] of recipients) {
     // 只发送给已认证且属于同一用户的客户端
     // 仅在开发模式下，无 ownerId 时允许广播给所有已认证客户端
     if (client.authenticated && (CONFIG.skipAuth ? (!ownerId || client.userId === ownerId) : (ownerId && client.userId === ownerId))) {
       try {
-        await sendToWebClient(client, msg);
+        await send(client);
         forwarded = true;
-        if (msg.type === 'file_content') console.log(`[Forward] file_content sent to client ${clientId}, size=${JSON.stringify(msg).length}`);
       } catch (e) {
         console.error(`[Forward] Error sending ${msg.type} to client ${clientId}:`, e.message);
       }
-    } else if (msg.type === 'file_content') {
-      console.log(`[Forward] file_content SKIPPED client ${clientId}: auth=${client.authenticated}, ownerId=${ownerId}, clientUserId=${client.userId}`);
     }
   }
   if (!forwarded) {

@@ -927,6 +927,7 @@ export const stmts = {
     UPDATE users SET password_hash = ?, email = ?, role = ?, agent_secret = COALESCE(agent_secret, ?) WHERE id = ?
   `),
 
+  isUserActive: db.prepare("SELECT 1 FROM users WHERE id = ? AND deletion_state = 'active'"),
   getUserById: db.prepare(`
     SELECT * FROM users WHERE id = ?
   `),
