@@ -3,7 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ConversationStore } from '../../../../agent/yeaft/conversation/persist.js';
-import { closeConversationHistoryIndexes } from '../../../../agent/yeaft/conversation/history-index.js';
+import {
+  __historyIndexForTest, closeConversationHistoryIndexes, recallConversationTurns, searchConversationIndex,
+} from '../../../../agent/yeaft/conversation/history-index.js';
 import { createSessionFromSpec, mergeSessions } from '../../../../agent/yeaft/sessions/session-crud.js';
 import { persistYeaftAttachments } from '../../../../agent/yeaft/attachments.js';
 import { readSessionAttachmentChunk } from '../../../../agent/yeaft/session-attachment-read.js';
@@ -34,6 +36,65 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   await closeConversationHistoryIndexes();
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('Session history recall latency', () => {
+  async function warmRecall({ rollover = false } = {}) {
+    const dir = root();
+    const store = new ConversationStore(dir);
+    const sessionId = 'recall';
+    const topic = 'src/cache-refresh.js';
+    const original = request(store, sessionId, topic, 1);
+    if (rollover) store.append({ sessionId, role: 'user', content: 'x'.repeat(1024 * 1024) });
+    await searchConversationIndex(dir, sessionId, topic);
+    const manager = [...__historyIndexForTest.managers.values()].find(index => index.ownerRoot === dir);
+    return { dir, store, sessionId, topic, original, manager, generation: manager.activeManifest.generation };
+  }
+
+  it.each([false, true])('reuses a proven prefix after the excluded user append (rollover=%s)', async rollover => {
+    const { dir, store, sessionId, topic, original, manager, generation } = await warmRecall({ rollover });
+    // No time threshold: a blocked rebuild must not stand between the warm
+    // index and an otherwise valid recall.
+    manager.scheduleRebuild();
+    vi.spyOn(manager, 'rebuild').mockImplementation(() => new Promise(() => {}));
+    const current = store.append({ sessionId, role: 'user', content: topic });
+    const result = await recallConversationTurns(dir, sessionId, topic, { beforeSeq: current.seq });
+    expect(result.meta).toMatchObject({ status: 'ready', verifiedPrefix: true, indexGeneration: generation });
+    expect(result.turns[0].messages.map(row => row.messageId)).toContain(original.answer.id);
+    expect(result.turns.flatMap(turn => turn.messages.map(row => row.messageId))).not.toContain(current.id);
+    if (rollover) expect(readdirSync(join(dir, 'sessions', sessionId, 'conversation', 'segments'))).toHaveLength(2);
+  });
+
+  it.each(['prior reply', 'rewrite', 'deletion', 'wrong seq'])('does not trust an unverified prefix (%s)', async kind => {
+    const { dir, store, sessionId, topic, original, manager } = await warmRecall();
+    if (kind === 'prior reply') store.append({ sessionId, role: 'assistant', content: 'new historical evidence' });
+    if (kind === 'rewrite') {
+      const segment = join(dir, 'sessions', sessionId, 'conversation', 'segments', '000001.jsonl');
+      writeFileSync(segment, readFileSync(segment, 'utf8').replaceAll('cache-refresh', 'data-refreshx'));
+    }
+    if (kind === 'deletion') store.deleteSessionTurn(sessionId, original.user.id);
+    const current = store.append({ sessionId, role: 'user', content: topic });
+    const rebuild = vi.spyOn(manager, 'rebuild').mockRejectedValue(Object.assign(new Error('stalled fixture'), { code: 'index_building' }));
+    const result = await recallConversationTurns(dir, sessionId, topic, { beforeSeq: current.seq + (kind === 'wrong seq' ? 1 : 0) });
+    expect(result.meta.status).toBe('not_ready');
+    expect(result.turns).toEqual([]);
+    expect(rebuild).toHaveBeenCalledOnce();
+  });
+
+  it('discards a proven prefix hit if a deletion commits during lookup', async () => {
+    const { dir, store, sessionId, topic, original } = await warmRecall();
+    const current = store.append({ sessionId, role: 'user', content: topic });
+    const barrier = new Int32Array(new SharedArrayBuffer(8));
+    const pending = recallConversationTurns(dir, sessionId, topic, { beforeSeq: current.seq, _testBarrier: barrier.buffer });
+    try {
+      await vi.waitFor(() => expect(Atomics.load(barrier, 0)).toBe(1));
+      store.deleteSessionTurn(sessionId, original.user.id);
+    } finally {
+      Atomics.store(barrier, 1, 1);
+      Atomics.notify(barrier, 1);
+    }
+    expect(await pending).toMatchObject({ turns: [], meta: { status: 'not_ready', reason: 'stale_result' } });
+  });
 });
 
 describe('durable native Session fork and merge', () => {

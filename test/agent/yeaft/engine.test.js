@@ -9,7 +9,9 @@ import { AdapterRouter, filterEffortForModel, normalizeModelEntry } from '../../
 import { WorkCenterResourceAdapter } from '../../../agent/yeaft/work-center/resource-control.js';
 import { withUsageAccounting } from '../../../agent/yeaft/llm/usage-accounting.js';
 import { ConversationStore } from '../../../agent/yeaft/conversation/persist.js';
-import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
+import {
+  __historyIndexForTest, closeConversationHistoryIndexes, searchConversationIndex,
+} from '../../../agent/yeaft/conversation/history-index.js';
 import { loadPostCompact, postCompactPath, savePostCompact } from '../../../agent/yeaft/post-compact.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { _setMemCacheForTest } from '../../../agent/yeaft/llm/models-dev.js';
@@ -85,6 +87,52 @@ beforeEach(() => {
 });
 
 describe('Engine', () => {
+  it('refreshes recall after a persisted answer and sends old related history on the next turn without a rebuild', async () => {
+    const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-engine-fast-recall-'));
+    const sessionId = 'fast-recall';
+    const topic = 'src/retention-policy.js';
+    const oldAnswer = 'Historical marker: choose the blue archive.';
+    const conversationStore = new ConversationStore(yeaftDir);
+    const append = (role, content) => conversationStore.append({ sessionId, role, content });
+    try {
+      append('user', topic);
+      append('assistant', oldAnswer);
+      for (let i = 0; i < 12; i++) {
+        append('user', `Unrelated rain survey ${i}`);
+        append('assistant', 'Snow tomorrow.');
+      }
+      await searchConversationIndex(yeaftDir, sessionId, topic);
+      const manager = [...__historyIndexForTest.managers.values()].find(index => index.ownerRoot === yeaftDir);
+      const firstGeneration = manager.activeManifest.generation;
+      const engine = new Engine({ adapter: mockAdapter, trace, yeaftDir, conversationStore,
+        config: { model: 'gpt-4.1', projectDocMaxBytes: 0 } });
+      const query = async answer => {
+        mockAdapter.pushResponse([{ type: 'text_delta', text: answer }, { type: 'stop', stopReason: 'end_turn' }]);
+        for await (const _ of engine.query({ prompt: topic, sessionId })) { /* drain */ }
+      };
+      await query('This is the newly persisted answer.');
+      expect(conversationStore.loadRecentBySession(sessionId, 1).at(-1).content).toBe('This is the newly persisted answer.');
+      await vi.waitFor(() => {
+        expect(manager.activeManifest.generation).toBeGreaterThan(firstGeneration);
+        expect(manager.rebuildPromise).toBeNull();
+      }, { timeout: 4_000 });
+      const rebuild = vi.spyOn(manager, 'rebuild').mockImplementation(() => new Promise(() => {}));
+      try {
+        await query('Second answer.');
+        expect(rebuild).not.toHaveBeenCalled();
+        expect(mockAdapter.callLog).toHaveLength(2);
+        const messages = JSON.stringify(mockAdapter.callLog[1].messages);
+        expect(messages).toContain(oldAnswer);
+        expect(messages).toContain('This is the newly persisted answer.');
+      } finally {
+        rebuild.mockRestore();
+      }
+    } finally {
+      await closeConversationHistoryIndexes();
+      rmSync(yeaftDir, { recursive: true, force: true });
+    }
+  }, 10_000);
+
   it('responds to a Session append before background Bash exits, then delivers failure without polling', async () => {
     const root = mkdtempSync(join(tmpdir(), 'yeaft-async-shell-'));
     const release = join(root, 'release');

@@ -175,6 +175,7 @@ class SessionHistoryIndex {
     this.lastUsedAt = Date.now();
     this.leases = 0;
     this.closed = false;
+    this.usedByRecall = false;
   }
 
   touch() {
@@ -408,11 +409,11 @@ class SessionHistoryIndex {
     throw error;
   }
 
-  // A newly persisted user invalidates even a warm index on every query. Give
-  // rebuilds a bounded opportunity to catch up, without ever trusting an old
-  // prefix (a destructive mutation may have preceded the latest append).
-  // The first cold call starts a background build; subsequent calls join it.
+  // Try the immutable generation before joining any rebuild. The worker can
+  // prove that the current user is the only raw change and is outside the
+  // recall fence. Without that proof, keep the shared readiness/read budget.
   async recall(payload) {
+    this.usedByRecall = true;
     const deadline = Date.now() + RECALL_WAIT_MS;
     const notReady = reason => ({ turns: [], meta: { status: 'not_ready', reason } });
     const withinDeadline = async promise => {
@@ -432,31 +433,34 @@ class SessionHistoryIndex {
         clearTimeout(timer);
       }
     };
-    // Do not cancel a timed-out build: the next query must be able to make
-    // progress, rather than continually restarting a cold or stale rebuild.
-    if (this.rebuildPromise || this.rebuildTimer) await withinDeadline(this.rebuild());
-    await withinDeadline(this.ensureReady({ allowStale: true, waitForBuild: false }));
-    if (readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId)
-      !== Number(this.activeManifest?.sourceRevision)) {
-      await withinDeadline(this.rebuild());
+    const read = async () => {
+      const worker = this.active;
+      const manifest = this.activeManifest;
+      if (!worker) return notReady('index_building');
+      const revision = readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId);
+      const result = await withinDeadline(worker.request('recall-turns', payload));
+      // Never retry a result invalidated during the read. The worker fences
+      // external writes; these checks also fence local generation changes.
+      if (this.closed || worker !== this.active || manifest !== this.activeManifest
+        || revision !== readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId)
+        || result.meta?.reason === 'stale_result') {
+        this.scheduleRebuild();
+        return notReady('stale_result');
+      }
+      return result;
+    };
+
+    if (!this.active && !this.rebuildPromise) {
+      await withinDeadline(this.ensureReady({ allowStale: true, waitForBuild: false }));
     }
-    const worker = this.active;
-    const manifest = this.activeManifest;
-    const revision = readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId);
-    if (revision !== Number(manifest?.sourceRevision)) {
-      this.scheduleRebuild();
-      return notReady('stale_result');
+    const initial = this.active;
+    if (initial) {
+      const result = await read();
+      if (result.meta?.reason !== 'proof_unavailable') return result;
     }
-    // Never retry a result invalidated during its read. Raw source fingerprints
-    // fence external edits too; revision and generation fence manager races.
-    const result = await withinDeadline(worker.request('recall-turns', payload));
-    if (worker !== this.active || manifest !== this.activeManifest
-      || revision !== readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId)
-      || result.meta?.status === 'not_ready') {
-      this.scheduleRebuild();
-      return notReady('stale_result');
-    }
-    return result;
+    // Do not cancel a timed-out build. Future queries can still use it.
+    if (initial === this.active || this.rebuildPromise) await withinDeadline(this.rebuild());
+    return read();
   }
 
   async request(op, payload) {
@@ -553,6 +557,15 @@ export async function retireConversationHistoryIndex(ownerRoot, sessionId) {
   return true;
 }
 
+/** Keep a previously used recall index warm after durable turn writes. */
+export function scheduleConversationRecallRefresh(ownerRoot, sessionId) {
+  const manager = managers.get(managerKey(ownerRoot, sessionId));
+  if (!manager?.usedByRecall || !manager.activeManifest) return;
+  if (readConversationMutationRevision(ownerRoot, 'session', sessionId) !== Number(manager.activeManifest.sourceRevision)) {
+    manager.scheduleRebuild();
+  }
+}
+
 export async function searchConversationIndex(ownerRoot, sessionId, query, opts = {}) {
   return requestConversationHistoryIndex(ownerRoot, sessionId, 'search', {
     query,
@@ -568,7 +581,8 @@ export async function searchConversationIndex(ownerRoot, sessionId, query, opts 
  * maxTurnRows/maxTurnBytes/maxReadBytes may only lower hard worker caps. Canonical message IDs identify entries; their
  * sourceMessageIds preserve all persisted identities, including aggregated VP
  * replies. The first cold call yields not_ready and starts a background build;
- * later calls wait up to 1500ms for readiness and the worker read, without
+ * a warm index can serve a byte-verified prefix excluding the current user.
+ * Unproven sources still share a 1500ms readiness/read budget, without
  * cancelling a timed-out build. Mutations during a read yield not_ready.
  * Discovery is bounded, not exhaustive: each >=3-character term uses the first
  * 32 trigram candidates (before seq filtering), and shorter terms only inspect
