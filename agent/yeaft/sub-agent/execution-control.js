@@ -68,6 +68,7 @@ export class SubAgentToolRegistry extends ToolRegistry {
       agent.finalizationStarted = true;
       return {
         finalize: true,
+        parentFinalization: true,
         maxOutputTokens: 4096,
         prompt: '[Parent wrap-up control] Stop investigating and do not call tools. Return the final task report now using only evidence already collected. State verification, incomplete work, and blockers honestly; do not claim success merely because the lifecycle is ending.',
       };

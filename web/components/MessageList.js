@@ -592,7 +592,7 @@ export default {
               ? message.llmCallCount
               : count
           ), 0);
-          const ownerRow = currentTurn.messages.find(row => row.turnId === currentTurn.turnId);
+          const ownerRow = currentTurn.messages.find(row => row.turnId === currentTurn.turnId && row.type === 'assistant');
           const debug = currentTurn.turnId ? store.yeaftDebugTurnsById?.[currentTurn.turnId] : null;
           const liveTurnMeta = debug && ownerRow && debug.sessionId === ownerRow.sessionId
             && (!debug.agentId || debug.agentId === ownerRow.agentId)

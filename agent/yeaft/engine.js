@@ -3184,7 +3184,7 @@ export class Engine {
       const persistIncompleteAssistantOnce = (reason) => {
         if (incompleteAssistantPersisted || (!responseText && !providerMetadata)) return null;
         incompleteAssistantPersisted = true;
-        return this.#persistConversationMessage({ role: 'assistant', content: responseText, responseKind: 'progress',
+        const record = this.#persistConversationMessage({ role: 'assistant', content: responseText, responseKind: 'progress',
           ...(providerMetadata ? { providerMetadata } : {}),
         }, {
           sessionId: runtimeSessionId,
@@ -3194,6 +3194,8 @@ export class Engine {
           stopReason: reason,
           executionOrigin,
         });
+        if (record && responseText.trim()) retryLifecycle.usageAnchor = record;
+        return record;
       };
       const toolCalls = [];
       const thinkingBlocks = []; // Legacy adapter compatibility only.
@@ -4121,7 +4123,9 @@ export class Engine {
               cumulativeInputTokens += inputTokens + cacheInputDeltaTokens;
               cumulativeOutputTokens += outputTokens;
               queryProgress.usageObserved(event);
-              yield event;
+              // The tool registry freezes the reporting decision for this
+              // provider call; a later UpdateAgent cannot relabel earlier usage.
+              yield executionPolicy?.parentFinalization ? { ...event, subAgentFinalizationUsage: true } : event;
               yield queryProgress.snapshot(progressIdentity);
               break;
             }
@@ -4942,7 +4946,6 @@ export class Engine {
             || err instanceof ProviderStateError || err instanceof ProviderContextBudgetError
             || err.code === 'CONTEXT_COMPACTION_FAILED');
         const persistedErrorPartial = persistIncompleteAssistantOnce('error');
-        if (persistedErrorPartial) retryLifecycle.usageAnchor = persistedErrorPartial;
         if (persistedErrorPartial) {
           retryLifecycle.lastPersistedPartial = persistedErrorPartial;
         } else if (retryLifecycle.lastPersistedPartial
@@ -5219,7 +5222,6 @@ export class Engine {
         assistantMsg._persistedMessageId = persistedAssistantMessage.id;
         if (assistantMsg.imageAssetAnchor) displayImageAnchorMessage = persistedAssistantMessage;
         lastPersistedAssistantMessage = persistedAssistantMessage;
-        retryLifecycle.usageAnchor ??= persistedAssistantMessage;
       }
       if (responseText.trim() && persistedAssistantMessage) {
         lastPersistedAssistantTextMessage = persistedAssistantMessage;
@@ -6516,7 +6518,7 @@ export class Engine {
     // Store final provider metadata on the response row itself. Debug events
     // are transient; the response card must retain model, call count, token
     // usage, and duration after a reload.
-    const llmCountMessage = lastPersistedAssistantTextMessage || lastPersistedAssistantMessage;
+    const llmCountMessage = retryLifecycle.usageAnchor || lastPersistedAssistantTextMessage || lastPersistedAssistantMessage;
     if (llmCountMessage && typeof this.#conversationStore?.update === 'function') {
       const updated = this.#conversationStore.update(llmCountMessage, {
         llmCallCount: turnNumber,

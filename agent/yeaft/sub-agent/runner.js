@@ -567,6 +567,7 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
       const priorUsageTokens = agent.usage?.tokens || 0;
       let turnUsageTokens = 0;
       const observedUsage = new ObservedTokenUsage();
+      let finalizationUsage;
       let queryThrew = false;
       try {
         agent.activeParentEffortDecision = queuedPrompt.parentEffortDecision;
@@ -634,7 +635,14 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
             agent.partial_output = agent.lastResult;
           }
           if (evt && evt.type === 'usage') {
-            observedUsage.observe(evt);
+            if (evt.subAgentFinalizationUsage && !queuedPrompt.finalization && agent.onFinalizationUsage) {
+              // A requested wrap-up can run at the next provider boundary
+              // of an already active child. Only that reporting call belongs
+              // to the requesting parent; earlier work keeps its owner.
+              (finalizationUsage ??= new ObservedTokenUsage()).observe(evt);
+            } else {
+              observedUsage.observe(evt);
+            }
             const cacheTokens = evt.cacheTokensAreIncludedInInput ? 0
               : (evt.cacheReadTokens || 0) + (evt.cacheWriteTokens || 0);
             turnUsageTokens += (evt.inputTokens || 0) + (evt.outputTokens || 0) + cacheTokens;
@@ -660,8 +668,14 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
         // Once per child invocation, including aborted/failed queries, before
         // result delivery can resume the parent. PromptAgent captures its own
         // submitting turn; neither WaitAgent nor task delivery bills it again.
-        try { queuedPrompt.onUsage?.(`${agent.id}:${agent.resultRevision}`, observedUsage.snapshot()); }
-        catch (error) { console.warn(`[sub-agent-usage] Cannot settle ${agent.id}: ${error.message}`); }
+        const settlementId = `${agent.id}:${agent.resultRevision}`;
+        const settleUsage = (notify, id, usage) => {
+          if (!notify || !usage) return;
+          try { notify(id, usage.snapshot()); }
+          catch (error) { console.warn(`[sub-agent-usage] Cannot settle ${id}: ${error.message}`); }
+        };
+        settleUsage(queuedPrompt.onUsage, settlementId, observedUsage);
+        settleUsage(agent.onFinalizationUsage, `${settlementId}:finalization`, finalizationUsage);
       }
 
       if (queryThrew && !agent.budgetStopReason && !agent.toolBudgetReason && !agent.executionBudgetReason) {

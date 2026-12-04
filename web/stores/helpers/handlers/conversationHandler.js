@@ -895,6 +895,7 @@ function formatYeaftHistoryMessages(incomingMessages, msgSessionId, mode, existi
           ...(m.entryId ? { entryId: m.entryId } : {}),
           ...(Array.isArray(m.sourceMessageIds) ? { sourceMessageIds: m.sourceMessageIds } : {}),
           type: 'assistant',
+          ...(agentId ? { agentId } : {}),
           content: assistantContent,
           timestamp,
           sessionId: rowSessionId,

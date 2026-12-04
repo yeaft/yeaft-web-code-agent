@@ -136,7 +136,7 @@ describe('Engine', () => {
     }
   }, 10_000);
 
-  it.each(['late', 'same-turn'])('settles %s child usage without billing the next CLI turn', async (mode) => {
+  it.each(['late', 'same-turn', 'late-error'])('settles %s child usage without billing the next CLI turn', async (mode) => {
     const root = mkdtempSync(join(tmpdir(), 'yeaft-child-usage-'));
     const sessionId = `child-usage-${mode}`;
     const vpId = 'tester';
@@ -168,6 +168,12 @@ describe('Engine', () => {
           yield { type: 'stop', stopReason: 'tool_use' };
           return;
         }
+        if (mode === 'late-error' && parentCalls === 2) {
+          yield { type: 'text_delta', text: 'Visible partial.' };
+          const error = new Error('permanent failure after partial prose');
+          error.replayUnsafe = true;
+          throw error;
+        }
         yield { type: 'text_delta', text: `Parent answer ${parentCalls}.` };
         yield { type: 'stop', stopReason: 'end_turn' };
       },
@@ -197,6 +203,7 @@ describe('Engine', () => {
       const first = await run('first-turn', 'Spawn a sub-agent for the fixture.');
       child = [...getAgentRegistry().values()].find(row => row.parentSessionId === sessionId);
       expect(child?.driverPromise).toBeTruthy();
+      expect(first.is_error).toBe(mode === 'late-error');
       const firstParentInput = parentCalls * 100;
       const firstParentOutput = parentCalls * 8;
       if (manager) {
@@ -217,6 +224,7 @@ describe('Engine', () => {
       const firstAnswer = reloaded.find(row => row.turnId === 'first-turn' && row.llmCallCount);
       expect(firstAnswer).toMatchObject({ turnId: 'first-turn', inputTokens: firstParentInput, outputTokens: firstParentOutput,
         subAgentInputTokens: 36, subAgentOutputTokens: 5 });
+      if (mode === 'late-error') expect(firstAnswer).toMatchObject({ content: 'Visible partial.', stopReason: 'error' });
       expect(reloaded.find(row => row.turnId === 'next-turn' && row.llmCallCount)).not.toHaveProperty('subAgentInputTokens');
     } finally {
       releaseChild();
