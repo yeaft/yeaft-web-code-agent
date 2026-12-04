@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { messageDb, scheduledTaskReceiptDb, sessionUiMetadataDb, userStatsDb, yeaftProjectDb, yeaftSessionDb } from '../database.js';
 import { transaction } from '../db/connection.js';
-import { broadcastAgentList, broadcastSessionCatalog, forwardToClients, sendToAgent, sendToWebClient, verifyAgentOwnership } from '../ws-utils.js';
+import { broadcastAgentList, broadcastSessionCatalog, forwardToClients, prepareWebClientSend, sendToAgent, sendToWebClient, verifyAgentOwnership } from '../ws-utils.js';
 import { advanceYeaftDebugRequestChunk, consumeYeaftDebugRequest, webClients, previewFiles } from '../context.js';
 import { CONFIG } from '../config.js';
 import { detectImageMime, yeaftAssetStore } from '../yeaft-asset-store.js';
@@ -783,9 +783,11 @@ export async function handleAgentOutput(agentId, agent, msg) {
       const hasRequestedClient = !taskNotification
         && typeof msg._requestClientId === 'string' && !!msg._requestClientId;
       const requestedClient = hasRequestedClient ? webClients.get(msg._requestClientId) : null;
+      const restrictToOwner = taskNotification || taskResult;
       const outputClients = hasRequestedClient
         ? (requestedClient ? [[msg._requestClientId, requestedClient]] : [])
-        : webClients;
+        : (CONFIG.skipAuth && !restrictToOwner ? webClients : webClients.entriesForUser(agent.ownerId));
+      let sendOutput;
       // Forward Yeaft Session output to all authenticated clients of this agent's owner.
       // Payload carries { conversationId, data } (assistant output frame) or { event } (metadata).
       //
@@ -810,13 +812,13 @@ export async function handleAgentOutput(agentId, agent, msg) {
       // pass through whatever was stamped, including empty strings. IDs
       // are non-empty in practice, but we don't want the relay silently
       // eating a legitimate "" or 0 if one ever shows up.
-      for (const [cId, c] of outputClients) {
+      for (const [, c] of outputClients) {
         // Check at delivery time too: a receipt may arrive while an earlier
         // client's async send is pending. Never mute later runs or metadata.
         if (taskNotification && scheduledTaskReceiptDb.has(
           agent.ownerId, agentId, event.sessionId, event.runId,
         )) break;
-        const ownerMatches = taskNotification || taskResult
+        const ownerMatches = restrictToOwner
           ? !!agent.ownerId && c.userId === agent.ownerId
           : CONFIG.skipAuth || c.userId === agent.ownerId;
         if (c.authenticated && ownerMatches) {
@@ -829,7 +831,7 @@ export async function handleAgentOutput(agentId, agent, msg) {
               id: data.clientMessageId, code: data.code, message: data.message });
             continue;
           }
-          await sendToWebClient(c, {
+          sendOutput ??= prepareWebClientSend({
             type: 'yeaft_output',
             conversationId: msg.conversationId,
             ...(msg.perfTraceId != null ? { perfTraceId: msg.perfTraceId } : {}),
@@ -846,6 +848,7 @@ export async function handleAgentOutput(agentId, agent, msg) {
             data,
             event,
           });
+          await sendOutput(c);
           if (msg.perfTraceId) {
             recordPerfTraceEvent({
               traceId: msg.perfTraceId,
@@ -1128,10 +1131,11 @@ export async function handleAgentOutput(agentId, agent, msg) {
       const requestedClient = hasRequestedClient ? webClients.get(msg._requestClientId) : null;
       const historyClients = hasRequestedClient
         ? (requestedClient ? [[msg._requestClientId, requestedClient]] : [])
-        : webClients;
-      for (const [cId, c] of historyClients) {
+        : (CONFIG.skipAuth ? webClients : webClients.entriesForUser(agent.ownerId));
+      let sendHistory;
+      for (const [, c] of historyClients) {
         if (c.authenticated && (CONFIG.skipAuth || c.userId === agent.ownerId)) {
-          await sendToWebClient(c, {
+          sendHistory ??= prepareWebClientSend({
             type: 'yeaft_history_chunk',
             agentId,
             conversationId: msg.conversationId,
@@ -1154,6 +1158,7 @@ export async function handleAgentOutput(agentId, agent, msg) {
             cacheEpoch: msg.cacheEpoch ?? null,
             ...(msg.error ? { error: msg.error } : {}),
           });
+          await sendHistory(c);
           if (msg.perfTraceId) {
             recordPerfTraceEvent({
               traceId: msg.perfTraceId,

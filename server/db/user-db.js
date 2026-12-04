@@ -59,7 +59,7 @@ export const userDb = {
   },
 
   isActive(userId) {
-    return db.prepare("SELECT 1 FROM users WHERE id = ? AND deletion_state = 'active'").get(userId) !== undefined;
+    return stmts.isUserActive.get(userId) !== undefined;
   },
 
   beginDeletion(userId, now = Date.now()) {

@@ -7,7 +7,46 @@ export const agents = new Map();
 
 // 存储所有 web 客户端
 // clientId -> { ws, authenticated, currentAgent, currentConversation, sessionKey, webHeartbeatPendingSince }
-export const webClients = new Map();
+// userId is fixed for the life of a registered socket. The index is only
+// for selecting candidates; callers still check authorization at delivery.
+class WebClientRegistry extends Map {
+  #byUser = new Map();
+
+  set(id, client) {
+    const previous = this.get(id);
+    if (previous && previous.userId !== client.userId) this.#removeFromUser(previous.userId, id);
+    super.set(id, client);
+    let owned = this.#byUser.get(client.userId);
+    if (!owned) this.#byUser.set(client.userId, owned = new Map());
+    owned.set(id, client);
+    return this;
+  }
+
+  delete(id) {
+    const client = this.get(id);
+    if (!client) return false;
+    this.#removeFromUser(client.userId, id);
+    return super.delete(id);
+  }
+
+  clear() {
+    for (const owned of this.#byUser.values()) owned.clear();
+    this.#byUser.clear();
+    super.clear();
+  }
+
+  entriesForUser(userId) {
+    return this.#byUser.get(userId)?.entries() ?? [];
+  }
+
+  #removeFromUser(userId, id) {
+    const owned = this.#byUser.get(userId);
+    owned.delete(id);
+    if (!owned.size) this.#byUser.delete(userId);
+  }
+}
+
+export const webClients = new WebClientRegistry();
 
 // 临时文件存储: fileId -> { name, mimeType, buffer, uploadedAt, userId }
 export const pendingFiles = new PendingFileStore();

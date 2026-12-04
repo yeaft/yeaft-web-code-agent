@@ -26,6 +26,7 @@ const forwardToAgent = vi.fn(async () => true);
 const broadcastSessionCatalog = vi.fn(async () => {});
 vi.mock('../../server/ws-utils.js', async (importOriginal) => ({
   ...(await importOriginal()), sendToWebClient, forwardToAgent, broadcastSessionCatalog,
+  prepareWebClientSend: msg => client => sendToWebClient(client, msg),
   broadcastAgentList: vi.fn(async () => {}),
 }));
 const { default: db, closeDb, messageDb, sessionDb, userDb, yeaftProjectDb: projects, yeaftSessionDb: sessions, scheduledTaskReceiptDb: receipts } = await import('../../server/database.js');

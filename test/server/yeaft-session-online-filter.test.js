@@ -18,6 +18,7 @@ const getByUser = vi.fn(() => []);
 vi.mock('../../server/ws-utils.js', async (importOriginal) => ({
   resolveAgentAccessError: (await importOriginal()).resolveAgentAccessError,
   sendToWebClient,
+  prepareWebClientSend: msg => client => sendToWebClient(client, msg),
   forwardToAgent,
   forwardToClients,
   sendToAgent: vi.fn(),
