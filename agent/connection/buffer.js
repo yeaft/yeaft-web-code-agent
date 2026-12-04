@@ -31,12 +31,14 @@ function removeOutboundAt(index, outcome = 'dropped') {
 }
 
 const isHistoryChunkError = msg => msg.type === 'yeaft_history_chunk' && !!msg.error;
+const isYeaftStatus = msg => msg.type === 'yeaft_output' && msg.event?.type === 'yeaft_status';
 const canSendHistoryChunk = msg => !isHistoryChunkError(msg)
   || ctx.serverCapabilities?.has('session_history_chunk_errors');
 
 function bufferMessage(msg, reason) {
-  // Responses tied to a negotiated error protocol must not be replayed.
-  if (isHistoryChunkError(msg)) return 'dropped';
+  // History errors depend on negotiation; capability snapshots are replayed
+  // from the latest state at registration. Never buffer either for later.
+  if (isHistoryChunkError(msg) || isYeaftStatus(msg)) return 'dropped';
   if (!BUFFERABLE_TYPES.has(msg.type)) {
     console.warn(`[WS] Cannot send message, WebSocket not open: ${msg.type}`);
     return 'dropped';
@@ -68,7 +70,7 @@ const CONNECTION_SCOPED_TYPES = new Set([
 ]);
 
 // Creation relays carry identity-scoped state, not replayable Session output.
-const isSocketScoped = msg => CONNECTION_SCOPED_TYPES.has(msg.type) || isHistoryChunkError(msg)
+const isSocketScoped = msg => CONNECTION_SCOPED_TYPES.has(msg.type) || isHistoryChunkError(msg) || isYeaftStatus(msg)
   || msg.type === 'yeaft_session_send_accepted'
   || ['creation_event', 'creation_response', 'creation_media_chunk'].includes(msg.type);
 

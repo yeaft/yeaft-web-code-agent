@@ -25,7 +25,7 @@ import WorkCenterPage from './WorkCenterPage.js';
 import { parseMentions } from '../utils/parseMentions.js';
 import { sessionActivityRows } from '../stores/helpers/session-activity.js';
 import { liveSessionToolsByExecution } from '../stores/helpers/session-tool-details.js';
-import { buildModelSelectionRows, getSessionEffortDisplay, getSelectableModelEfforts, modelOptionMatchesRef, resolveSessionModelRef } from '../utils/modelRefs.js';
+import { buildModelSelectionRows, composerModelCatalog, getSessionEffortDisplay, getSelectableModelEfforts, modelOptionMatchesRef, resolveSessionModelRef } from '../utils/modelRefs.js';
 import {
   clearOverlayPointerGesture,
   shouldDismissFromOverlayClick,
@@ -1278,7 +1278,7 @@ export default {
     const topbarModelMeta = Vue.computed(() => {
       const id = topbarModel.value;
       if (!id) return null;
-      return store.yeaftAvailableModels.find(m => modelOptionMatchesRef(m, id)) || null;
+      return composerModelCatalog(store).availableModels.find(m => modelOptionMatchesRef(m, id)) || null;
     });
 
     const topbarModelLabel = Vue.computed(() => (
@@ -1291,7 +1291,7 @@ export default {
       topbarModelSession.value, store.yeaftModelEffort || '', topbarModelMeta.value,
     ));
 
-    const topbarModelRows = Vue.computed(() => buildModelSelectionRows(store.yeaftAvailableModels));
+    const topbarModelRows = Vue.computed(() => buildModelSelectionRows(composerModelCatalog(store).availableModels));
 
     const topbarEffortOptions = Vue.computed(() => (
       selectableEffortsForModel(topbarModelMeta.value)

@@ -31,6 +31,7 @@ import { SESSION_SCENE_CAPABILITIES } from './yeaft/sessions/scene-ids.js';
 import { updateBrowserRuntimeSettings } from './yeaft/config-api.js';
 import { supportsCreationWorkbenchFiles } from './workbench/work-item-path.js';
 import { bootBrowserRuntime, shutdownBrowserRuntime } from './browser-runtime/index.js';
+import { stopYeaftStatusRefresh } from './yeaft/status-cache.js';
 import {
   ensureManagedCliTools,
   prepareManagedCliToolEnvironment,
@@ -386,6 +387,7 @@ async function ensureYeaftSkills() {
 
 // 优雅退出
 function cleanup() {
+  stopYeaftStatusRefresh();
   return runAfterManagedCliRuntimeCleanup(async () => {
     // 清理所有终端
     for (const [, term] of ctx.terminals) {

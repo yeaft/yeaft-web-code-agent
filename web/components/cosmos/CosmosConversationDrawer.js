@@ -26,6 +26,7 @@ import YeaftConversationOutline from '../YeaftConversationOutline.js';
 import { parseMentions } from '../../utils/parseMentions.js';
 import {
   buildModelSelectionRows,
+  composerModelCatalog,
   getSessionEffortDisplay,
   getSelectableModelEfforts,
   modelOptionMatchesRef,
@@ -1048,31 +1049,7 @@ export default {
       store.getYeaftHistoryOutlineState?.() || { results: [], loading: false, hasMore: false, error: null }
     ));
 
-    const drawerAgentModels = Vue.computed(() => {
-      const cfg = props.agent?.id ? store.llmConfig?.[props.agent.id] : null;
-      const list = cfg?.agentConfig?.availableModels ?? cfg?.effectiveConfig?.availableModels;
-      if (Array.isArray(list) && list.length > 0) return list;
-      if (props.agent?.id && props.agent.id === store.currentAgent && Array.isArray(store.yeaftAvailableModels)) {
-        return store.yeaftAvailableModels;
-      }
-      return [];
-    });
-
-    const drawerDefaultModel = Vue.computed(() => {
-      const cfg = props.agent?.id ? store.llmConfig?.[props.agent.id] : null;
-      const cfgPrimary = cfg?.agentConfig?.primaryModel || cfg?.effectiveConfig?.primaryModel || '';
-      if (cfgPrimary) return cfgPrimary;
-      if (props.agent?.id && props.agent.id === store.currentAgent) return store.yeaftModel || '';
-      return '';
-    });
-
-    const drawerDefaultEffort = Vue.computed(() => {
-      const cfg = props.agent?.id ? store.llmConfig?.[props.agent.id] : null;
-      const cfgEffort = cfg?.agentConfig?.defaultEffort || cfg?.effectiveConfig?.defaultEffort || '';
-      if (cfgEffort) return cfgEffort;
-      if (props.agent?.id && props.agent.id === store.currentAgent) return store.yeaftModelEffort || '';
-      return '';
-    });
+    const drawerCatalog = Vue.computed(() => composerModelCatalog(store, props.agent?.id || null));
 
     const pendingModelSelection = Vue.computed(() => {
       const sid = activeGroup.value?.id;
@@ -1089,8 +1066,8 @@ export default {
         : group;
     });
 
-    const modelRows = Vue.computed(() => buildModelSelectionRows(drawerAgentModels.value));
-    const activeModel = Vue.computed(() => resolveSessionModelRef(effectiveModelSession.value, drawerDefaultModel.value));
+    const modelRows = Vue.computed(() => buildModelSelectionRows(drawerCatalog.value.availableModels));
+    const activeModel = Vue.computed(() => resolveSessionModelRef(effectiveModelSession.value, drawerCatalog.value.model || ''));
     const activeModelMeta = Vue.computed(() => {
       const hit = modelRows.value.find((r) => modelOptionMatchesRef(r.model, activeModel.value));
       return hit?.model || null;
@@ -1104,7 +1081,7 @@ export default {
     ));
     const activeEffort = Vue.computed(() => getSessionEffortDisplay(
       effectiveModelSession.value,
-      drawerDefaultEffort.value,
+      drawerCatalog.value.modelEffort || '',
       activeModelMeta.value,
     ));
 

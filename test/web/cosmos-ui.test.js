@@ -542,7 +542,7 @@ describe('Cosmos Component & WebGL Review Regressions', () => {
     vi.useRealTimers();
   });
 
-  it('scopes Quick Composer models per target Agent, fetches llm_config, and guards planet switch during in-flight routing', async () => {
+  it('scopes the pushed Quick Composer catalog per Agent without fetching settings, and fences in-flight routing', async () => {
     vi.stubGlobal('Vue', Vue);
     const sendWsMessage = vi.fn(() => true);
     let resolveRoute;
@@ -553,7 +553,8 @@ describe('Cosmos Component & WebGL Review Regressions', () => {
       yeaftModel: 'copilot/mac-only-model',
       yeaftModelEffort: 'high',
       yeaftAvailableModels: [{ id: 'copilot/mac-only-model', label: 'mac-only', provider: 'copilot', effortOptions: ['high'] }],
-      llmConfig: {},
+      yeaftStatusByAgent: {},
+      llmConfig: { 'ag-cloud': { agentConfig: { availableModels: [{ id: 'stale-from-settings' }] } } },
       sendWsMessage,
       sendYeaftAutoRouteMessage: sendYeaftAutoRouteMessageMock,
     });
@@ -577,10 +578,20 @@ describe('Cosmos Component & WebGL Review Regressions', () => {
       },
     });
 
-    // Must request target agent's LLM config and NOT bleed ag-mac's model
-    expect(sendWsMessage).toHaveBeenCalledWith({ type: 'get_llm_config', agentId: 'ag-cloud' });
+    expect(sendWsMessage).not.toHaveBeenCalled();
     expect(wrapper.vm.selectedModel).toBe('');
     expect(wrapper.vm.modelRows).toEqual([]);
+
+    store.yeaftStatusByAgent['ag-cloud'] = {
+      model: 'sandbox/cloud', availableModels: [{ id: 'cloud', provider: 'sandbox', label: 'Cloud' }],
+    };
+    await Vue.nextTick();
+    expect(wrapper.vm.selectedModel).toBe('sandbox/cloud');
+    expect(wrapper.vm.modelRows.map(row => row.modelRef)).toEqual(['sandbox/cloud']);
+    store.yeaftStatusByAgent['ag-cloud'] = { model: null, availableModels: [] };
+    await Vue.nextTick();
+    expect(wrapper.vm.modelRows).toEqual([]);
+    expect(sendWsMessage).not.toHaveBeenCalled();
 
     // Start auto-route send on ag-cloud -> quickSend must be null (no cross-agent model override)
     const sendPromise = wrapper.vm.handleQuickSend('Deploy worker');

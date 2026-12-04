@@ -118,17 +118,20 @@ function readConfigForWrite(configPath) {
  * @param {string} [dir] — Yeaft data directory
  * @returns {{ providers, primaryModel, fastModel, language } | { error: string }}
  */
-function readLocalLlmConfig(dir) {
+function readLocalLlmConfig(dir, onReadConfig) {
   const root = dir || process.env.YEAFT_DIR || DEFAULT_YEAFT_DIR;
   const configPath = join(root, 'config.json');
 
   if (!existsSync(configPath)) {
+    onReadConfig?.(null);
     return { providers: [], primaryModel: null, fastModel: null, decisionModel: null, subAgentSceneModels: {},
       ...publicSubAgentEffortSettings(), language: 'en', quickSends: [], availableModels: [], needsSetup: true };
   }
 
   const raw = readFileSync(configPath, 'utf8');
   const json = JSON.parse(raw);
+  if (!json || typeof json !== 'object' || Array.isArray(json)) throw new Error('config.json must contain an object');
+  onReadConfig?.(json);
   const providers = Array.isArray(json.providers) ? json.providers.map(withGeminiDefault) : [];
   const availableModels = quickSendModels(json);
   return {
@@ -146,9 +149,9 @@ function readLocalLlmConfig(dir) {
   };
 }
 
-export function getLlmConfig(dir) {
+export function getLlmConfig(dir, { onReadConfig } = {}) {
   try {
-    const agentConfig = readLocalLlmConfig(dir);
+    const agentConfig = readLocalLlmConfig(dir, onReadConfig);
     return {
       ...agentConfig,
       agentConfig,

@@ -18,7 +18,7 @@ import {
   writeWorkCenterDrafts,
   writeWorkCenterOutbox,
 } from './helpers/work-center-browser-state.js';
-import { findCatalogModel, normalizeModelEffort } from '../utils/modelRefs.js';
+import { composerModelCatalog, findCatalogModel, normalizeModelEffort } from '../utils/modelRefs.js';
 import { setLocale, getLocale } from '../utils/i18n.js';
 import { applyDocumentTheme } from '../utils/document-theme.js';
 import { agentSupportsYeaftPlugins } from '../utils/yeaft-plugin-capability.js';
@@ -3906,9 +3906,7 @@ export const useChatStore = defineStore('chat', {
       if (quickSend && (targetAgentId !== this.currentAgent || this.connectionState !== 'connected'
         || !this.agents?.some(agent => agent.id === targetAgentId && agent.online))) return false;
       if (quickSend?.effort != null) {
-        const config = this.llmConfig?.[targetAgentId];
-        const models = config?.agentConfig?.availableModels ?? config?.effectiveConfig?.availableModels ?? this.yeaftAvailableModels;
-        const model = findCatalogModel(models, quickSend.model);
+        const model = findCatalogModel(composerModelCatalog(this, targetAgentId).availableModels, quickSend.model);
         if (model?.protocol === 'openai-chat-completions') {
           const effort = normalizeModelEffort(quickSend.effort, model);
           if (!model.effortOptions?.includes(effort)) return false;
@@ -7869,8 +7867,7 @@ export const useChatStore = defineStore('chat', {
       const targetSessionId = groupId || null;
       const agentId = targetSessionId ? resolveAgentIdForSession(this, targetSessionId) : this.currentAgent;
       if (modelEffort != null) {
-        const models = agentId === this.currentAgent ? this.yeaftAvailableModels : this.yeaftStatusByAgent[agentId]?.availableModels;
-        const model = findCatalogModel(models, modelId);
+        const model = findCatalogModel(composerModelCatalog(this, agentId || null).availableModels, modelId);
         if (model?.protocol === 'openai-chat-completions') {
           modelEffort = normalizeModelEffort(modelEffort, model);
           if (!model.effortOptions?.includes(modelEffort)) return { ok: false, error: { code: 'unsupported_effort' } };

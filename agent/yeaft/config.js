@@ -174,14 +174,15 @@ export function normalizeLlmRetry(fileConfig, overrides) {
  * @param {string} dir
  * @returns {object|null} — Parsed JSON or null if not found/invalid
  */
-function readConfigJson(dir) {
-  const configPath = join(dir, 'config.json');
-  if (!existsSync(configPath)) return null;
-
+function readConfigJson(dir, strict = false) {
   try {
-    const raw = readFileSync(configPath, 'utf8');
-    return JSON.parse(raw);
-  } catch {
+    const value = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+    if (strict && (!value || typeof value !== 'object' || Array.isArray(value))) {
+      throw new Error('config.json must contain an object');
+    }
+    return value;
+  } catch (error) {
+    if (strict && error?.code !== 'ENOENT') throw error;
     return null;
   }
 }
@@ -464,9 +465,12 @@ function loadLegacyConfig(dir, overrides) {
  * config.md + .env for backward compatibility.
  *
  * @param {Record<string, unknown>} [overrides] — CLI overrides
- * @returns {object} — Merged configuration
+ * @param {{ strictConfigJson?: boolean, jsonConfig?: object|null }} [options]
+ *   For catalog reads, reject unreadable or malformed config instead of falling
+ *   back. An already parsed JSON object (or null for a missing file) skips I/O.
+ * @returns {object} - Merged configuration
  */
-export function loadConfig(overrides = {}) {
+export function loadConfig(overrides = {}, { strictConfigJson = false, jsonConfig: suppliedJson } = {}) {
   // Determine data directory
   const dir = overrides.dir || process.env.YEAFT_DIR || DEFAULTS.dir;
 
@@ -474,14 +478,16 @@ export function loadConfig(overrides = {}) {
   // existing file that cannot be parsed (or is not an object) must not reopen
   // a persisted Plugin restriction through the legacy fallback.
   const configPath = join(dir, 'config.json');
-  const hasConfigFile = existsSync(configPath);
-  const jsonConfig = readConfigJson(dir);
+  const hasConfigFile = suppliedJson === undefined ? !strictConfigJson && existsSync(configPath) : suppliedJson !== null;
+  const jsonConfig = suppliedJson === undefined ? readConfigJson(dir, strictConfigJson) : suppliedJson;
 
   if (!jsonConfig || typeof jsonConfig !== 'object' || Array.isArray(jsonConfig)) {
+    if (strictConfigJson && hasConfigFile) throw new Error('config.json must contain an object');
     const config = loadLegacyConfig(dir, overrides);
     if (hasConfigFile) {
       config.plugins = createDenyAllPluginConfig();
-      config.pluginConfigError = 'config.json is invalid or must contain an object';
+      config.configReadError = 'config.json is invalid or must contain an object';
+      config.pluginConfigError = config.configReadError;
     }
     return config;
   }

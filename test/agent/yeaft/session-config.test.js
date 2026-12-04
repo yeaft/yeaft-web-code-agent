@@ -8,7 +8,7 @@ import { loadConfig } from '../../../agent/yeaft/config.js';
 import { getPluginConfig, updatePluginConfig } from '../../../agent/yeaft/config-api.js';
 import { flushAllAgentPerfTraces } from '../../../agent/yeaft/perf-trace.js';
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
-import { __testHooks, __testResetVpState, __testSetSession, handleYeaftUpdateSessionConfig } from '../../../agent/yeaft/web-bridge.js';
+import { __testHooks, __testResetVpState, __testSetSession, handleYeaftUpdateSessionConfig, refreshLiveSessionCatalog } from '../../../agent/yeaft/web-bridge.js';
 import { _resetAgentRegistry } from '../../../agent/yeaft/tools/agent.js';
 import { loadSessionConfig, resolveSessionConfig, saveSessionConfig } from '../../../agent/yeaft/sessions/session-config.js';
 import { createSession } from '../../../agent/yeaft/sessions/session-store.js';
@@ -116,6 +116,29 @@ describe('Yeaft session-scoped model config', () => {
       });
       expect(readFileSync(configPath, 'utf8')).toBe(invalidRoot);
     }
+  });
+
+  it('applies an external provider catalog to an already-open runtime without retiring its router', async () => {
+    const root = makeDir();
+    const path = join(root, 'config.json');
+    const provider = (name, model) => ({ name, protocol: 'openai-chat-completions', baseUrl: `https://${name}.invalid/v1`, apiKey: 'fixture', models: [model] });
+    const oldProvider = provider('initial', 'old');
+    const sandbox = provider('sandbox', 'new');
+    writeFileSync(path, JSON.stringify({ providers: [oldProvider], primaryModel: 'initial/old' }));
+    const initial = loadConfig({ dir: root });
+    const adapter = new AdapterRouter({ providers: initial.providers });
+    const refreshConfig = vi.fn();
+    ctx.CONFIG = { yeaftDir: root };
+    __testSetSession({ yeaftDir: root, config: initial, adapter, engine: { refreshConfig }, trace: new NullTrace() });
+    writeFileSync(path, JSON.stringify({ providers: [oldProvider, sandbox], primaryModel: 'sandbox/new' }));
+    const fresh = loadConfig({ dir: root });
+    await refreshLiveSessionCatalog(fresh);
+    expect(refreshConfig).toHaveBeenCalledWith(expect.objectContaining({ model: 'sandbox/new', primaryModel: 'sandbox/new' }));
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }));
+    try {
+      await adapter.call({ model: 'sandbox/new', messages: [{ role: 'user', content: 'Hi' }] });
+      expect(String(fetch.mock.calls[0][0])).toBe('https://sandbox.invalid/v1/chat/completions');
+    } finally { fetch.mockRestore(); }
   });
 
   it('publishes persisted config to cached engines at the next provider boundary without aborting a running stream', async () => {

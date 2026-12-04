@@ -81,7 +81,7 @@ async function sendDebugHistory(payload) {
   }
 }
 
-import { hydrateYeaftStatusFromSession } from './status-cache.js';
+import { hydrateYeaftStatusFromSession, observeYeaftConfig } from './status-cache.js';
 import { handleVpSubscribe } from './vp/vp-bridge.js';
 import { createVp, updateVp, deleteVp, readVp, VpCrudError } from './vp/vp-crud.js';
 import { scanVpLibrary } from './vp/vp-store.js';
@@ -290,7 +290,8 @@ export async function refreshLiveSessionConfig(options = {}) {
   }
 
   const configRoot = liveConfigRoot();
-  const freshConfig = loadConfig({ dir: configRoot });
+  const freshConfig = options.loadedConfig || loadConfig({ dir: configRoot }, { strictConfigJson: options.catalogChange === true });
+  if (!options.catalogChange) observeYeaftConfig(freshConfig, { reason: 'session_config_read' });
   // All bridge producers reference ctx.CONFIG. Keep it synchronized even
   // when no live Session is loaded and refresh returns early below.
   if (ctx.CONFIG && typeof ctx.CONFIG === 'object') {
@@ -358,6 +359,21 @@ export async function refreshLiveSessionConfig(options = {}) {
   return currentConfig;
 }
 
+
+// External catalog edits must also be usable by already-open Sessions. Reuse
+// the established runtime refresh, without booting a runtime just to update UI.
+export function refreshLiveSessionCatalog(config) {
+  if (!session && !sessionLoadPromise) return;
+  // If boot is in flight, refreshLiveSessionConfig waits and rereads the latest
+  // config; do not install a snapshot captured before that wait.
+  return refreshLiveSessionConfig({ catalogChange: true, loadedConfig: session ? config : null }).catch(err => {
+    console.warn('[Yeaft] live catalog refresh failed:', err?.code || err?.name || 'Error');
+  });
+}
+
+function observeSessionBootConfig(config) {
+  observeYeaftConfig(config, { reason: 'session_config_read' });
+}
 
 /** Test-only: replace the lightweight VP thread classifier. */
 export function __testSetThreadClassifier(fn) {
@@ -6644,6 +6660,7 @@ export async function ensureSessionLoaded(opts = {}) {
       skipSkills: true,
       serverMode: true,
       managedCliReady: ctx.managedCliReady,
+      onConfigLoaded: observeSessionBootConfig,
     });
     claimRuntimeOwnership(session);
 
@@ -9604,6 +9621,7 @@ export async function resetYeaftSession() {
       skipSkills: true,
       serverMode: true,
       managedCliReady: ctx.managedCliReady,
+      onConfigLoaded: observeSessionBootConfig,
     });
     claimRuntimeOwnership(session);
     installYeaftRuntimeBridge(session);

@@ -45,6 +45,7 @@ import { existsSync as existsSyncSafe, readFileSync as readFileSyncSafe, mkdirSy
 
 /**
  * @typedef {Object} SessionOptions
+ * @property {(config: object) => void} [onConfigLoaded] Called synchronously at the raw runtime config read
  * @property {string} [dir] — Yeaft data directory override (default: ~/.yeaft)
  * @property {string} [workDir] — Session workDir; used only for project-tier assets such as skills/MCP, while Session data stays under the user-level dir
  * @property {string} [model] — Model override
@@ -124,6 +125,7 @@ export async function loadSession(options = {}) {
     configOverrides = {},
     serverMode = false,
     managedCliReady = null,
+    onConfigLoaded = null,
   } = options;
 
   // ─── 1. Determine config + store directories ─────────────
@@ -155,6 +157,7 @@ export async function loadSession(options = {}) {
 
   // ─── 2. Load config ───────────────────────────────────
   const config = loadConfig(overrides);
+  onConfigLoaded?.(config);
   if (serverMode) config.serverMode = true;
   // Dream is disabled at the runtime boundary. Ignore legacy caller/config
   // toggles so an old client cannot re-enable scheduling or loading.

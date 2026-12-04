@@ -1133,12 +1133,13 @@ test.describe('Yeaft Cosmos UI', () => {
         { id: 'z-saturn-node', name: 'Cloud-Linux', online: true, status: 'ready', workDir: '/srv/prod', capabilities: ['session_auto_route'] },
       ];
       chat.workbenchRouteProtocolSupported = true;
-      chat.yeaftAvailableModels = models;
-      chat.yeaftModel = 'copilot/model-08';
-      chat.yeaftModelEffort = 'high';
+      chat.cacheYeaftAgentStatus(agentId, {
+        type: 'yeaft_status', model: 'copilot/model-08', modelEffort: 'high', availableModels: models,
+        catalogEpoch: 'mobile-e2e', catalogRevision: 1, catalogDigest: 'initial', catalogRefreshedAt: Date.now(),
+      });
       chat.llmConfig = {
         ...(chat.llmConfig || {}),
-        [agentId]: { agentConfig: { primaryModel: 'copilot/model-08', defaultEffort: 'high', availableModels: models } },
+        [agentId]: { agentConfig: { primaryModel: 'stale-settings', availableModels: [{ id: 'stale-settings' }] } },
       };
       chat.applySessionCatalogSnapshot([
         {
@@ -1248,6 +1249,21 @@ test.describe('Yeaft Cosmos UI', () => {
     expect(activeRadioBox.y).toBeGreaterThanOrEqual(q320PopBox.y - 1);
     expect(activeRadioBox.y + activeRadioBox.height).toBeLessThanOrEqual(q320PopBox.y + q320PopBox.height + 1);
 
+    // A push updates the open picker without refreshing or rereading Settings.
+    await page.evaluate(agentId => {
+      const chat = window.Pinia.useChatStore();
+      const currentModels = chat.yeaftStatusByAgent[agentId].availableModels;
+      // Only inject the catalog frame: this layout fixture owns the synthetic
+      // second Agent and Session inventory, which real agent_list would replace.
+      chat.handleYeaftOutput({ type: 'yeaft_output', agentId, event: {
+        type: 'yeaft_status', model: 'copilot/model-08', modelEffort: 'high',
+        catalogEpoch: 'mobile-e2e', catalogRevision: 2, catalogDigest: 'updated', catalogRefreshedAt: Date.now(),
+        availableModels: [...currentModels, { id: 'sandbox-new-model', provider: 'sandbox', ref: 'sandbox/sandbox-new-model' }],
+      } });
+    }, mockAgent.agentId);
+    await expect(mobileQuickPop.getByRole('radio', { name: /sandbox-new-model/ })).toBeAttached();
+    await expect(mobileQuickPop.getByRole('radio', { name: /stale-settings/ })).toHaveCount(0);
+
     // Shrink viewport WHILE sheet is open into extreme short height (< 48px above multiline composer)
     await page.setViewportSize({ width: 320, height: 250 });
     await expect(async () => {
@@ -1301,6 +1317,7 @@ test.describe('Yeaft Cosmos UI', () => {
     }).toPass({ timeout: 2000 });
 
     // Real pointer clicks on first (model-01) and last (scene) controls inside the Drawer popover
+    await expect(mobileDrawerPop.getByRole('radio', { name: /sandbox-new-model/ })).toBeAttached();
     const dFirstRadio = mobileDrawerPop.locator('.cosmos-tune-model-row').first();
     await dFirstRadio.scrollIntoViewIfNeeded();
     await dFirstRadio.click();
