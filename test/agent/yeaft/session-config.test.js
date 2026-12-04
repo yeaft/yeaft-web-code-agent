@@ -5,10 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import ctx from '../../../agent/context.js';
 import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
 import { loadConfig } from '../../../agent/yeaft/config.js';
-import { getPluginConfig, updatePluginConfig } from '../../../agent/yeaft/config-api.js';
+import { getLlmConfig, getPluginConfig, updatePluginConfig } from '../../../agent/yeaft/config-api.js';
+import { createYeaftStatusCache } from '../../../agent/yeaft/status-cache.js';
 import { flushAllAgentPerfTraces } from '../../../agent/yeaft/perf-trace.js';
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
-import { __testHooks, __testResetVpState, __testSetSession, handleYeaftUpdateSessionConfig } from '../../../agent/yeaft/web-bridge.js';
+import { __testHooks, __testResetVpState, __testSetSession, handleYeaftUpdateSessionConfig, refreshLiveSessionCatalog, refreshLiveSessionConfig, ensureSessionLoaded, resetYeaftSession } from '../../../agent/yeaft/web-bridge.js';
 import { _resetAgentRegistry } from '../../../agent/yeaft/tools/agent.js';
 import { loadSessionConfig, resolveSessionConfig, saveSessionConfig } from '../../../agent/yeaft/sessions/session-config.js';
 import { createSession } from '../../../agent/yeaft/sessions/session-store.js';
@@ -31,6 +32,7 @@ function makeDir() {
 afterEach(async () => {
   flushAllAgentPerfTraces();
   await __testResetVpState();
+  __testHooks.resetRuntimeFactoriesForTest();
   await closeConversationHistoryIndexes();
   ctx.CONFIG = originalConfig;
   __testSetSession(null);
@@ -116,6 +118,155 @@ describe('Yeaft session-scoped model config', () => {
       });
       expect(readFileSync(configPath, 'utf8')).toBe(invalidRoot);
     }
+  });
+
+  it('applies an external provider catalog to an already-open runtime without retiring its router', async () => {
+    const root = makeDir();
+    const path = join(root, 'config.json');
+    const provider = (name, model) => ({ name, protocol: 'openai-chat-completions', baseUrl: `https://${name}.invalid/v1`, apiKey: 'fixture', models: [model] });
+    const oldProvider = provider('initial', 'old');
+    const sandbox = provider('sandbox', 'new');
+    writeFileSync(path, JSON.stringify({ providers: [oldProvider], modelEffort: 'medium' }));
+    const initial = loadConfig({ dir: root });
+    const adapter = new AdapterRouter({ providers: initial.providers });
+    const refreshConfig = vi.fn();
+    ctx.CONFIG = { yeaftDir: root };
+    __testSetSession({ yeaftDir: root, config: initial, adapter, engine: { refreshConfig }, trace: new NullTrace() });
+    writeFileSync(path, JSON.stringify({ providers: [sandbox], modelEffort: 'high' }));
+    const fresh = loadConfig({ dir: root });
+    await refreshLiveSessionCatalog(fresh);
+    expect(refreshConfig).toHaveBeenCalledWith(expect.objectContaining({ model: 'sandbox/new', primaryModel: null, modelEffort: 'high' }));
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }));
+    try {
+      await adapter.call({ model: 'sandbox/new', messages: [{ role: 'user', content: 'Hi' }] });
+      expect(String(fetch.mock.calls[0][0])).toBe('https://sandbox.invalid/v1/chat/completions');
+    } finally { fetch.mockRestore(); }
+  });
+
+  it('refreshes endpoint and key on a natural config read without publishing an unchanged model list', async () => {
+    const root = makeDir();
+    const path = join(root, 'config.json');
+    const write = (host, key) => writeFileSync(path, JSON.stringify({ providers: [{
+      name: 'sandbox', protocol: 'openai-chat-completions', baseUrl: `https://${host}.invalid/v1`, apiKey: key, models: ['same'],
+    }] }));
+    write('old', 'old-fixture');
+    const initial = loadConfig({ dir: root });
+    const adapter = new AdapterRouter({ providers: initial.providers });
+    ctx.CONFIG = { yeaftDir: root };
+    __testSetSession({ yeaftDir: root, config: initial, adapter, trace: new NullTrace() });
+    const emit = vi.fn();
+    const watch = () => { throw Object.assign(new Error('No file notifications'), { code: 'ENOSYS' }); };
+    const cache = createYeaftStatusCache({ getYeaftDir: () => root, emit, watch });
+    let applied;
+    cache.start({ onRead: config => { applied = refreshLiveSessionCatalog(config); } });
+    await applied;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }));
+    try {
+      write('new', 'new-fixture');
+      const onReadConfig = vi.fn();
+      getLlmConfig(root, { onReadConfig });
+      cache.refresh({ reason: 'llm_config_read', refreshRuntime: true, jsonConfig: onReadConfig.mock.lastCall[0] });
+      await applied;
+      await adapter.call({ model: 'sandbox/same', messages: [{ role: 'user', content: 'Hi' }] });
+      expect(String(fetch.mock.calls[0][0])).toBe('https://new.invalid/v1/chat/completions');
+      expect(new Headers(fetch.mock.calls[0][1].headers).get('authorization')).toBe('Bearer new-fixture');
+      expect(emit).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(emit.mock.calls)).not.toMatch(/old-fixture|new-fixture|\.invalid/);
+    } finally {
+      cache.stop();
+      fetch.mockRestore();
+    }
+  });
+
+  it('does not let a watcher update waiting for plugin teardown overwrite a later settings save', async () => {
+    const root = makeDir();
+    const path = join(root, 'config.json');
+    const write = (model, plugins) => writeFileSync(path, JSON.stringify({
+      primaryModel: `sandbox/${model}`, providers: [{ name: 'sandbox', apiKey: 'fixture', models: [model] }], plugins,
+    }));
+    write('before');
+    const config = loadConfig({ dir: root });
+    const adapter = { refreshProviders: vi.fn() };
+    const engine = { refreshConfig: vi.fn() };
+    ctx.CONFIG = { yeaftDir: root };
+    __testSetSession({ yeaftDir: root, config, adapter, engine, trace: new NullTrace() });
+    write('watch', { tools: ['FileRead'] });
+    const older = refreshLiveSessionCatalog(loadConfig({ dir: root }));
+    write('settings');
+    const newer = refreshLiveSessionConfig();
+    const nextSend = ensureSessionLoaded().then(runtime => runtime.config.model);
+    await Promise.all([older, newer]);
+    expect(await nextSend).toBe('sandbox/settings');
+    expect(config.model).toBe('sandbox/settings');
+    expect(adapter.refreshProviders.mock.lastCall[0][0].models).toEqual(['settings']);
+    expect(engine.refreshConfig).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'sandbox/settings' }));
+  });
+
+  it('does not reopen tools on a retired runtime when a same-catalog edit races with reset', async () => {
+    const root = makeDir();
+    const path = join(root, 'config.json');
+    const write = (tools) => writeFileSync(path, JSON.stringify({
+      providers: [{ name: 'sandbox', apiKey: 'fixture', models: ['same'] }],
+      ...(tools && { plugins: { tools } }),
+    }));
+    write();
+    ctx.CONFIG = { yeaftDir: root };
+    const makeSession = config => ({ yeaftDir: root, config, status: {}, shutdown: vi.fn(async () => {}),
+      adapter: { refreshProviders: vi.fn() }, trace: new NullTrace() });
+    const old = makeSession(loadConfig({ dir: root }));
+    let releaseTeardown;
+    let onDisconnect;
+    const disconnectStarted = new Promise(resolve => { onDisconnect = resolve; });
+    const disconnectGate = new Promise(resolve => { releaseTeardown = resolve; });
+    const managers = [];
+    const skills = { size: 0, list: () => [] };
+    let replacement;
+    __testHooks.setRuntimeFactoriesForTest({
+      createSkillManager: () => skills,
+      loadMcpConfig: () => ({ servers: [{ name: 'fixture', command: 'never-spawned' }] }),
+      createMcpManager: () => {
+        const first = managers.length === 0;
+        const manager = { connectAll: vi.fn(async () => ({ connected: ['fixture'], failed: [] })),
+          disconnectAll: vi.fn(async () => {
+            if (first) { onDisconnect(); await disconnectGate; }
+          }), getTools: () => [], getStatus: () => ({}) };
+        managers.push(manager);
+        return manager;
+      },
+      loadSession: async options => {
+        const config = loadConfig({ dir: root });
+        options.onConfigLoaded?.(config);
+        replacement = makeSession(config);
+        return replacement;
+      },
+    });
+    __testSetSession(old);
+    await __testHooks.scheduleBaseRuntimeLoadForTest();
+    const reset = resetYeaftSession();
+    let hot;
+    try {
+      await disconnectStarted;
+      write(['Bash']);
+      const emit = vi.fn();
+      let read;
+      const cache = createYeaftStatusCache({ getYeaftDir: () => root, emit, watch: () => { throw new Error('disabled'); } });
+      // Simulate a publication after reset begins without changing models.
+      cache.observeConfig(old.config);
+      cache.start({ onRead: config => { read = refreshLiveSessionCatalog(config); } });
+      hot = read;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(__testHooks.runtimeLifecycleSnapshotForTest().ownerSession).toBeNull();
+      cache.stop();
+    } finally {
+      releaseTeardown();
+      await Promise.all([reset, hot]);
+    }
+    await __testHooks.scheduleBaseRuntimeLoadForTest();
+    expect(managers).toHaveLength(2);
+    expect(old.adapter.refreshProviders).not.toHaveBeenCalled();
+    expect(__testHooks.runtimeLifecycleSnapshotForTest().ownerSession).toBe(replacement);
+    expect(replacement.config.plugins.tools).toEqual(['Bash']);
+    expect(managers[0].disconnectAll).toHaveBeenCalledTimes(1);
   });
 
   it('publishes persisted config to cached engines at the next provider boundary without aborting a running stream', async () => {

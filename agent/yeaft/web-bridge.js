@@ -20,7 +20,7 @@ import { COLLAB_TOOL_POLICY } from './tools/registry.js';
 import { createFullRegistry } from './tools/index.js';
 import { existsSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { writeAtomic } from './storage/atomic.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DEFAULT_YEAFT_DIR } from './init.js';
 import { Engine } from './engine.js';
 import { DebugTrace } from './debug-trace.js';
@@ -81,7 +81,7 @@ async function sendDebugHistory(payload) {
   }
 }
 
-import { hydrateYeaftStatusFromSession } from './status-cache.js';
+import { hydrateYeaftStatusFromSession, observeYeaftConfig } from './status-cache.js';
 import { handleVpSubscribe } from './vp/vp-bridge.js';
 import { createVp, updateVp, deleteVp, readVp, VpCrudError } from './vp/vp-crud.js';
 import { scanVpLibrary } from './vp/vp-store.js';
@@ -242,23 +242,6 @@ function applyLiveLanguage(language) {
   try { session?.engine?.setLanguage?.(language); } catch { /* best-effort */ }
 }
 
-function modelRefIdentity(value) {
-  const text = String(value || '');
-  const slash = text.indexOf('/');
-  return slash < 0
-    ? { provider: '', modelId: text }
-    : { provider: text.slice(0, slash), modelId: text.slice(slash + 1) };
-}
-
-function modelRefsEquivalent(left, right) {
-  if (!left || !right) return false;
-  if (left === right) return true;
-  const a = modelRefIdentity(left);
-  const b = modelRefIdentity(right);
-  if (a.modelId !== b.modelId) return false;
-  return !a.provider || !b.provider || a.provider === b.provider;
-}
-
 function resolveLiveSessionConfig(baseConfig, sessionId, options = {}) {
   const configRoot = baseConfig?.dir || liveConfigRoot();
   const sessionConfig = normalizeSessionConfig(configRoot, sessionId, baseConfig, options);
@@ -270,6 +253,29 @@ function resolveLiveSessionConfig(baseConfig, sessionId, options = {}) {
 }
 
 let sessionConfigRefreshRevision = 0;
+let runtimeConfigTail = null;
+let sessionResetPromise = null;
+const runtimeConfigState = new WeakMap();
+
+function agentConfigFingerprint(config) {
+  // These are owned by the Session, not by the on-disk Agent config. The digest
+  // includes routing credentials and stays private to this runtime; it never
+  // participates in the public catalog revision or status payload.
+  const { serverMode, _readOnly, dream, ...agentConfig } = config;
+  return createHash('sha256').update(JSON.stringify(agentConfig)).digest('hex');
+}
+
+function configStateFor(liveSession) {
+  if (!runtimeConfigState.has(liveSession)) {
+    const config = liveSession.config || {};
+    runtimeConfigState.set(liveSession, {
+      fingerprint: agentConfigFingerprint(config),
+      defaultModel: config.primaryModel || config.model || null,
+      legacyModelOverride: null,
+    });
+  }
+  return runtimeConfigState.get(liveSession);
+}
 
 /**
  * Reload the Agent-owned config and install it into every live Engine.
@@ -282,46 +288,76 @@ let sessionConfigRefreshRevision = 0;
  */
 export async function refreshLiveSessionConfig(options = {}) {
   sessionConfigRefreshRevision += 1;
-  if (!session && sessionLoadPromise) {
-    // The loader may run its own catch-up refresh, but it does not know this
-    // config transaction's pre-save default. Wait for it, then continue once
-    // with the original normalization input.
-    await sessionLoadPromise;
+  let waited = false;
+  let transition;
+  // Wait outside the install queue: boot can need a catch-up install, and
+  // reset drains only installs admitted before it closed the ownership gate.
+  while ((transition = sessionResetPromise || (!session && sessionLoadPromise))) {
+    await transition;
+    waited = true;
   }
+  const previous = runtimeConfigTail;
+  const pending = previous
+    // A queued read must not install a candidate captured before it got the
+    // install slot. An idle runtime can reuse the watch/Settings read directly.
+    ? previous.catch(() => {}).then(() => installLiveSessionConfig(options))
+    : installLiveSessionConfig(options, waited ? null : options.loadedConfig);
+  runtimeConfigTail = pending;
+  try {
+    return await pending;
+  } finally {
+    if (runtimeConfigTail === pending) runtimeConfigTail = null;
+  }
+}
 
+async function waitForLiveConfigInstall() {
+  // The public catalog can already reflect a new read while the runtime drains
+  // previous plugin resources. New sends and selections wait for the last
+  // queued install; already-running provider requests remain untouched.
+  let pending;
+  while ((pending = sessionResetPromise || runtimeConfigTail)) {
+    await pending.catch(() => {});
+  }
+}
+
+async function installLiveSessionConfig(options, loadedConfig = null) {
+  const liveSession = session;
   const configRoot = liveConfigRoot();
-  const freshConfig = loadConfig({ dir: configRoot });
+  const freshConfig = loadedConfig || loadConfig({ dir: configRoot }, { strictConfigJson: options.externalRead === true });
+  const state = liveSession ? configStateFor(liveSession) : null;
+  const fingerprint = liveSession ? agentConfigFingerprint(freshConfig) : null;
+  if (options.externalRead && state?.fingerprint === fingerprint) return liveSession.config;
+  if (!options.externalRead) observeYeaftConfig(freshConfig, { reason: 'session_config_read' });
   // All bridge producers reference ctx.CONFIG. Keep it synchronized even
   // when no live Session is loaded and refresh returns early below.
   if (ctx.CONFIG && typeof ctx.CONFIG === 'object') {
     ctx.CONFIG.telemetry = freshConfig.telemetry;
   }
-  const previousDefaultModel = options.previousDefaultModel
-    || session?.config?.primaryModel
-    || session?.config?.model
-    || null;
+  const previousDefaultModel = options.previousDefaultModel || state?.defaultModel || null;
   // Normalize disk state even before the runtime is loaded. The config-save
   // transaction supplies the pre-write default so legacy automatic seeds can
   // become inheritance without depending on page/session lifecycle.
   for (const row of snapshotSessions(configRoot)) {
     normalizeSessionConfig(configRoot, row.id, freshConfig, { previousDefaultModel });
   }
-  if (!session) return freshConfig;
+  if (!liveSession) return freshConfig;
 
-  const liveSession = session;
   const currentConfig = liveSession.config || {};
   const pluginsChanged = JSON.stringify(currentConfig.plugins || {})
     !== JSON.stringify(freshConfig.plugins || {});
+  // Retire old plugin resources first. Then publish the router, Session and
+  // all currently cached Engines in one synchronous commit.
+  if (pluginsChanged) await shutdownProjectRuntimes();
+  if (session !== liveSession) return session?.config || freshConfig;
   const runtimeOnly = {};
-  for (const key of ['serverMode', '_readOnly', 'modelEffort']) {
+  for (const key of ['serverMode', '_readOnly', 'dream']) {
     if (Object.prototype.hasOwnProperty.call(currentConfig, key)) runtimeOnly[key] = currentConfig[key];
   }
-  const inheritedAgentDefault = !currentConfig.model
-    || modelRefsEquivalent(currentConfig.model, currentConfig.primaryModel);
-  const nextModel = inheritedAgentDefault
-    ? (freshConfig.primaryModel || freshConfig.model)
-    : currentConfig.model;
-  const nextConfig = { ...freshConfig, ...runtimeOnly, model: nextModel };
+  const override = state.legacyModelOverride;
+  if (override && !freshConfig.availableModels?.some(model => modelRefMatchesAvailable(model, override.model))) {
+    state.legacyModelOverride = null;
+  }
+  const nextConfig = { ...freshConfig, ...runtimeOnly, ...state.legacyModelOverride };
   const vpConfigSnapshots = [];
   for (const [key, engine] of vpEngines) {
     const separator = key.indexOf('::');
@@ -334,30 +370,40 @@ export async function refreshLiveSessionConfig(options = {}) {
     });
   }
 
-  if (typeof liveSession.adapter?.refreshProviders === 'function') {
-    liveSession.adapter.refreshProviders(freshConfig.providers || []);
-  }
-  // Plugin selections affect connected MCP processes as well as model-visible
-  // schemas. Retire cached project runtimes before applying the new selection;
-  // the base runtime is rebuilt below so the default Session cannot retain old
-  // MCP tools or a stale manager after a save.
-  if (pluginsChanged) await shutdownProjectRuntimes();
+  liveSession.adapter?.refreshProviders?.(freshConfig.providers || []);
   for (const key of Object.keys(currentConfig)) delete currentConfig[key];
   Object.assign(currentConfig, nextConfig);
   liveSession.engine?.refreshConfig?.(currentConfig);
   liveSession.trace?.refreshConfig?.(currentConfig.telemetry || {});
-  if (pluginsChanged && session === liveSession) {
-    claimRuntimeOwnership(liveSession);
-    await scheduleBaseRuntimeLoad();
-  }
   for (const { key, engine, config } of vpConfigSnapshots) {
     engine.refreshConfig?.(config);
     vpEngineConfigKeys.set(key, engineConfigKey(config));
   }
+  state.fingerprint = fingerprint;
+  state.defaultModel = freshConfig.primaryModel || freshConfig.model || null;
   if (freshConfig.language) applyLiveLanguage(freshConfig.language);
+  if (pluginsChanged) {
+    claimRuntimeOwnership(liveSession);
+    await scheduleBaseRuntimeLoad();
+  }
   return currentConfig;
 }
 
+
+// External catalog edits must also be usable by already-open Sessions. Reuse
+// the established runtime refresh, without booting a runtime just to update UI.
+export function refreshLiveSessionCatalog(config) {
+  if (!session && !sessionLoadPromise && !sessionResetPromise) return;
+  // If boot is in flight, refreshLiveSessionConfig waits and rereads the latest
+  // config; do not install a snapshot captured before that wait.
+  return refreshLiveSessionConfig({ externalRead: true, loadedConfig: session ? config : null }).catch(err => {
+    console.warn('[Yeaft] live catalog refresh failed:', err?.code || err?.name || 'Error');
+  });
+}
+
+function observeSessionBootConfig(config) {
+  observeYeaftConfig(config, { reason: 'session_config_read' });
+}
 
 /** Test-only: replace the lightweight VP thread classifier. */
 export function __testSetThreadClassifier(fn) {
@@ -4981,6 +5027,9 @@ export function handleYeaftUpdateSession(msg) {
  *  - `model: ''` or `null` clears the selected Session model (falls back to user default).
  */
 export function handleYeaftUpdateSessionConfig(msg) {
+  if (sessionResetPromise || runtimeConfigTail) {
+    return waitForLiveConfigInstall().then(() => handleYeaftUpdateSessionConfig(msg));
+  }
   const requestId = msg && msg.requestId;
   // wire-compat: accept legacy `groupId` (see handleYeaftRenameSession).
   const sessionId = (msg && msg.sessionId) || null;
@@ -6630,6 +6679,7 @@ export function buildVpQueryOpts({ vpId, sessionCoordinator, sessionId, envelope
  * @returns {Promise<import('./session.js').Session>}
  */
 export async function ensureSessionLoaded(opts = {}) {
+  if (sessionResetPromise || (session && runtimeConfigTail)) await waitForLiveConfigInstall();
   if (session) return session;
   if (sessionLoadPromise) return sessionLoadPromise;
 
@@ -6644,7 +6694,11 @@ export async function ensureSessionLoaded(opts = {}) {
       skipSkills: true,
       serverMode: true,
       managedCliReady: ctx.managedCliReady,
+      onConfigLoaded: observeSessionBootConfig,
     });
+    // Reset owns this loaded Session now and will shut it down. It is waiting
+    // for boot, so do not begin catch-up or claim resources for the old owner.
+    if (sessionResetPromise) return session;
     claimRuntimeOwnership(session);
 
     installYeaftRuntimeBridge(session);
@@ -8918,20 +8972,22 @@ export function modelRefMatchesAvailable(model, requested) {
 }
 
 /** Handle model switch from the web UI. */
-export function handleYeaftModelSwitch(msg) {
-  if (!session || !msg.model) return;
-  refreshLiveSessionConfig();
+export async function handleYeaftModelSwitch(msg) {
+  const liveSession = session;
+  if (!liveSession || !msg.model) return;
+  await refreshLiveSessionConfig();
+  if (session !== liveSession) return;
 
-  const available = session.config.availableModels || [];
+  const available = liveSession.config.availableModels || [];
   const found = available.some(m => modelRefMatchesAvailable(m, msg.model));
   if (!found) {
     console.warn(`[Yeaft] model switch rejected — "${msg.model}" not in availableModels`);
     return;
   }
 
-  session.config.model = msg.model;
-  session.config.primaryModel = msg.model;
-  session.config.modelEffort = msg.modelEffort || null;
+  const override = { model: msg.model, primaryModel: msg.model, modelEffort: msg.modelEffort || null };
+  configStateFor(liveSession).legacyModelOverride = override;
+  Object.assign(liveSession.config, override);
   // Legacy non-session model switches mutate the shared root config instead
   // of going through handleYeaftUpdateSessionConfig(), so cached per-VP
   // Engines would otherwise keep the old effective config and drop newly
@@ -9532,8 +9588,21 @@ export async function handleYeaftLoadMoreHistory(msg) {
  * Reset Yeaft session. Aborts the in-flight controller, tears down the
  * session, then re-initialises so the frontend gets fresh config.
  */
-export async function resetYeaftSession() {
-  // Runtime ownership must be revoked before reset reaches its first await.
+export function resetYeaftSession() {
+  if (sessionResetPromise) return sessionResetPromise;
+  // Close admission synchronously, finish previously admitted installs/boot,
+  // then tear down exactly that owner. Later reads wait for the replacement
+  // and reread disk instead of reopening resources on the retiring Session.
+  const prior = [sessionLoadPromise, runtimeConfigTail].filter(Boolean);
+  const pending = Promise.allSettled(prior).then(resetRuntimeSession).finally(() => {
+    if (sessionResetPromise === pending) sessionResetPromise = null;
+  });
+  sessionResetPromise = pending;
+  return pending;
+}
+
+async function resetRuntimeSession() {
+  // Runtime ownership must be revoked before teardown reaches its first await.
   const oldSession = session;
   clearFailedTurnRetries();
   const oldRuntimesShutdown = shutdownProjectRuntimes();
@@ -9604,6 +9673,7 @@ export async function resetYeaftSession() {
       skipSkills: true,
       serverMode: true,
       managedCliReady: ctx.managedCliReady,
+      onConfigLoaded: observeSessionBootConfig,
     });
     claimRuntimeOwnership(session);
     installYeaftRuntimeBridge(session);

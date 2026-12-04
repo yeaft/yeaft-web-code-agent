@@ -11,6 +11,7 @@ import CosmosComposerTuning from './CosmosComposerTuning.js';
 import { sessionScenesForAgent } from '../SessionSceneSelect.js';
 import {
   buildModelSelectionRows,
+  composerModelCatalog,
   getSelectableModelEfforts,
   modelOptionMatchesRef,
 } from '../../utils/modelRefs.js';
@@ -126,20 +127,8 @@ export default {
     const hasRunningSessions = Vue.computed(() => (props.agent?.liveSessions?.length || 0) > 0);
     const firstSessionId = Vue.computed(() => props.agent?.sessions?.[0]?.id || null);
 
-    const isCurrentStoreAgent = Vue.computed(() => Boolean(props.agent?.id && props.agent.id === store.currentAgent));
-
-    const agentModels = Vue.computed(() => {
-      const cfg = store.llmConfig?.[props.agent?.id];
-      const list = cfg?.agentConfig?.availableModels ?? cfg?.effectiveConfig?.availableModels;
-      if (Array.isArray(list) && list.length > 0) return list;
-      // Never bleed another Agent's model catalog into an unloaded target Agent.
-      if (isCurrentStoreAgent.value && Array.isArray(store.yeaftAvailableModels)) {
-        return store.yeaftAvailableModels;
-      }
-      return [];
-    });
-
-    const modelRows = Vue.computed(() => buildModelSelectionRows(agentModels.value));
+    const agentCatalog = Vue.computed(() => composerModelCatalog(store, props.agent?.id || null));
+    const modelRows = Vue.computed(() => buildModelSelectionRows(agentCatalog.value.availableModels));
 
     const activeModelMeta = Vue.computed(() => {
       if (!modelRows.value.length) return null;
@@ -185,60 +174,35 @@ export default {
       return hit ? hit.label : $t('cosmos.quick.sceneAuto');
     });
 
-    function syncDefaultModelFromConfig() {
-      const agentId = props.agent?.id;
-      const cfg = agentId ? store.llmConfig?.[agentId] : null;
-      const cfgPrimary = cfg?.agentConfig?.primaryModel || cfg?.effectiveConfig?.primaryModel || '';
-      const cfgEffort = cfg?.agentConfig?.defaultEffort || cfg?.effectiveConfig?.defaultEffort || '';
-      if (cfgPrimary) {
-        selectedModel.value = cfgPrimary;
-        const opts = effortOptions.value;
-        selectedEffort.value = (cfgEffort && opts.includes(cfgEffort)) ? cfgEffort : (opts[0] || '');
-        return;
-      }
-      if (isCurrentStoreAgent.value) {
-        selectedModel.value = store.yeaftModel || '';
-        const opts = effortOptions.value;
-        selectedEffort.value = opts.includes(store.yeaftModelEffort) ? store.yeaftModelEffort : (opts[0] || '');
-        return;
-      }
-      // Keep empty until target Agent's own llm_config loads so quickSend stays null
-      // and the target Agent safely uses its own configured default model.
-      selectedModel.value = '';
-      selectedEffort.value = '';
-    }
-
-    function ensureTargetLlmConfig() {
-      const agentId = props.agent?.id;
-      if (!agentId || !props.agent?.online) return;
-      if (store.llmConfig?.[agentId]) return;
-      store.sendWsMessage?.({ type: 'get_llm_config', agentId });
+    function syncDefaultModel() {
+      selectedModel.value = agentCatalog.value.model || '';
+      const opts = effortOptions.value;
+      const effort = agentCatalog.value.modelEffort;
+      selectedEffort.value = opts.includes(effort) ? effort : (opts[0] || '');
     }
 
     Vue.watch(
-      () => [props.agent?.id, props.agent?.online],
-      ([nextId], [prevId] = []) => {
-        if (nextId !== prevId) {
-          routing.value = false;
-          statusBanner.value = null;
-          tuningRef.value?.close?.(false);
-          selectedScene.value = 'auto';
-          userPickedModel = false;
-          syncDefaultModelFromConfig();
-          Vue.nextTick(() => chatInputRef.value?.focusInput?.());
-        }
-        ensureTargetLlmConfig();
+      () => props.agent?.id,
+      () => {
+        routing.value = false;
+        statusBanner.value = null;
+        tuningRef.value?.close?.(false);
+        selectedScene.value = 'auto';
+        userPickedModel = false;
+        syncDefaultModel();
+        Vue.nextTick(() => chatInputRef.value?.focusInput?.());
       },
       { immediate: true },
     );
 
-    Vue.watch(
-      () => store.llmConfig?.[props.agent?.id],
-      (cfg) => {
-        if (!cfg || userPickedModel) return;
-        syncDefaultModelFromConfig();
-      },
-    );
+    Vue.watch(agentCatalog, () => {
+      if (!userPickedModel || !modelRows.value.some(row => modelOptionMatchesRef(row.model, selectedModel.value))) {
+        userPickedModel = false;
+        syncDefaultModel();
+      } else if (!effortOptions.value.includes(selectedEffort.value)) {
+        selectedEffort.value = effortOptions.value[0] || '';
+      }
+    });
 
     Vue.watch([supportsExplicitScenes, sceneOptions], ([supported, options]) => {
       if (!supported || !options.some((opt) => opt.id === selectedScene.value)) {

@@ -221,7 +221,7 @@
 
 ## 热 reload
 
-Agent 在每个 turn 开始时重新读取其解析出的 instance `config.json`，所以 **model 和 provider 的改动通常不需要重启** —— 修改正确的 instance file，下一轮直接生效。
+Web Agent 会监听当前实例的 `config.json`。模型列表变化时，已打开的经典会话、统一世界快捷输入框和会话抽屉会同步刷新，不需刷新页面或等下一次轮询。如果 Docker 挂载目录或网络盘没有传递文件通知，打开 LLM Settings 即可触发一次核对。
 
 需要**重启**才生效的改动：
 - `language` / `debug`

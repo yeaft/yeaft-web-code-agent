@@ -221,7 +221,7 @@ Examples:
 
 ## Hot Reload
 
-The Agent re-reads its resolved instance `config.json` at the start of every turn, so **model and provider changes typically take effect without a restart** — edit the correct instance file and start a new turn.
+The Web Agent watches the instance's `config.json`. Model list changes update the Classic Session, Cosmos Quick Composer and Cosmos conversation drawer without a page refresh or periodic polling. If a Docker mount or network drive does not deliver file notifications, open LLM Settings to reconcile the list.
 
 Changes that **do** require restarting the Agent:
 - `language` / `debug`

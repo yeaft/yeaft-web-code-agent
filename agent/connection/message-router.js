@@ -32,8 +32,8 @@ import { loadConfig } from '../yeaft/config.js';
 import { discoverLlmModels } from '../llm-model-discovery.js';
 import { fetchModelsDev } from '../yeaft/llm/models-dev.js';
 import { invalidateYeaftProjectContexts, startYeaftScheduledTasks, handleYeaftScheduledTask, handleYeaftSessionSend, handleYeaftAutoRouteSend, handleYeaftAutoRouteProjectCommitted, handleYeaftAskUserAnswer, handleYeaftSubAgentPrompt, handleYeaftTaskCancel, handleYeaftModeSwitch, handleYeaftModelSwitch, resetYeaftSession, refreshLiveSessionConfig, handleYeaftLoadHistory, handleYeaftLoadHistoryOutline, handleYeaftSearchHistory, handleYeaftLoadHistoryWindow, handleYeaftLoadMoreHistory, handleYeaftAbortThread, handleYeaftAbortAll, handleYeaftAbortTurn, handleYeaftVpSubscribe, handleYeaftVpCreate, handleYeaftVpUpdate, handleYeaftVpDelete, handleYeaftVpRead, handleYeaftListSessions, handleYeaftProjectContextSync, handleYeaftProjectMutation, handleYeaftCreateSession, handleYeaftCopySession, handleYeaftDeleteTurn, handleYeaftMergeSessions, handleYeaftRenameSession, handleYeaftUpdateSession, handleYeaftUpdateSessionConfig, handleYeaftArchiveSession, handleYeaftDeleteSession, handleYeaftSessionAddMember, handleYeaftSessionRemoveMember, handleYeaftSessionSetDefaultVp, handleYeaftScanWorkdirSessions, handleYeaftRestoreSession, handleYeaftDreamTrigger, handleYeaftFetchToolStats, handleYeaftFetchDebugHistory, handleYeaftMcpList, handleYeaftMcpAdd, handleYeaftMcpRemove, handleYeaftMcpReload, handleYeaftPluginCatalog, handleYeaftManagedSkill, ensureSessionLoaded, broadcastLanguageChange, broadcastYeaftSessionSnapshotEager, broadcastYeaftVpSnapshotEager, preloadYeaftSkillSlashCommands } from '../yeaft/web-bridge.js';
-import { handleYeaftSessionPause, handleYeaftSessionRetry } from '../yeaft/web-bridge.js';
-import { startYeaftStatusRefresh, forceRefreshYeaftStatus } from '../yeaft/status-cache.js';
+import { handleYeaftSessionPause, handleYeaftSessionRetry, refreshLiveSessionCatalog } from '../yeaft/web-bridge.js';
+import { startYeaftStatusRefresh, refreshYeaftStatus } from '../yeaft/status-cache.js';
 import { handleSessionDiscovery, startSessionDiscovery } from '../yeaft/session-discovery/bridge.js';
 import { handleSessionAttachmentRead } from '../yeaft/session-attachment-read.js';
 import { handleCreationRequest, handleCreationMediaRead } from '../yeaft/creations/bridge.js';
@@ -43,7 +43,7 @@ import { handleBrowserRuntimeMessage } from '../browser-runtime/messages.js';
 export async function applyLlmConfigUpdate(msg, dependencies = {}) {
   const updateConfig = dependencies.updateLlmConfig || updateLlmConfig;
   const broadcastLanguage = dependencies.broadcastLanguageChange || broadcastLanguageChange;
-  const forceStatusRefresh = dependencies.forceRefreshYeaftStatus || forceRefreshYeaftStatus;
+  const refreshStatus = dependencies.refreshYeaftStatus || refreshYeaftStatus;
   const refreshRuntimeConfig = dependencies.refreshLiveSessionConfig || refreshLiveSessionConfig;
   const readConfig = dependencies.loadConfig || loadConfig;
   const send = dependencies.sendToServer || sendToServer;
@@ -67,7 +67,7 @@ export async function applyLlmConfigUpdate(msg, dependencies = {}) {
       statusRefreshError = err?.message || String(err);
     }
     try {
-      const statusEvent = await forceStatusRefresh({ reason: 'llm_config_updated' });
+      const statusEvent = await refreshStatus({ reason: 'llm_config_updated' });
       statusRefreshError = statusRefreshError || statusEvent?.refreshError || null;
     } catch (err) {
       statusRefreshError = statusRefreshError || err?.message || String(err);
@@ -154,7 +154,7 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
 
       sendConversationList();
       sendAgentMetricsSnapshot();
-      startYeaftStatusRefresh();
+      startYeaftStatusRefresh({ onRead: refreshLiveSessionCatalog });
 
       // fix-yeaft-session-per-agent: eagerly broadcast this agent's
       // yeaft session snapshot on register so the unified sidebar can
@@ -428,8 +428,11 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
 
     // LLM configuration (read/write this agent's ~/.yeaft/config.json)
     case 'get_llm_config': {
-      const config = getLlmConfig(ctx.CONFIG?.yeaftDir);
+      let jsonConfig;
+      const config = getLlmConfig(ctx.CONFIG?.yeaftDir, { onReadConfig: value => { jsonConfig = value; } });
       sendToServer({ type: 'llm_config', requestId: msg.requestId, ...config });
+      // Reuse the same read for filesystems that do not deliver watch events.
+      if (!config.error) refreshYeaftStatus({ reason: 'llm_config_read', refreshRuntime: true, jsonConfig });
       break;
     }
 
@@ -675,7 +678,7 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
 
     case 'yeaft_model_switch':
     case 'unify_model_switch':
-      handleYeaftModelSwitch(msg);
+      await handleYeaftModelSwitch(msg);
       break;
 
     case 'yeaft_reset':
@@ -776,7 +779,7 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
     case 'yeaft_update_group_config':
     case 'unify_update_group_config':
     case 'yeaft_update_session_config':
-      handleYeaftUpdateSessionConfig(msg);
+      await handleYeaftUpdateSessionConfig(msg);
       break;
     case 'yeaft_archive_group':
     case 'unify_archive_group':

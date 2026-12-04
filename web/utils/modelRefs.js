@@ -1,3 +1,18 @@
+const EMPTY_AGENT_MODEL_CATALOG = Object.freeze({ availableModels: Object.freeze([]) });
+
+// Composer choices are Agent capabilities, not a copy of the editable LLM
+// settings. An empty catalog is authoritative, and never borrows another Agent.
+export function composerModelCatalog(store, agentId = store.currentAgent) {
+  if (!agentId) return EMPTY_AGENT_MODEL_CATALOG;
+  const status = store.yeaftStatusByAgent?.[agentId];
+  if (Array.isArray(status?.availableModels)) return status;
+  // Legacy session_ready without an Agent catalog only has a current projection.
+  if (agentId === store.currentAgent && Array.isArray(store.yeaftAvailableModels)) {
+    return { availableModels: store.yeaftAvailableModels, model: store.yeaftModel, modelEffort: store.yeaftModelEffort };
+  }
+  return EMPTY_AGENT_MODEL_CATALOG;
+}
+
 export function modelOptionRef(model) {
   if (!model || typeof model !== 'object') return '';
   if (typeof model.ref === 'string' && model.ref) return model.ref;
