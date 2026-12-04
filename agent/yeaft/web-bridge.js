@@ -254,6 +254,7 @@ function resolveLiveSessionConfig(baseConfig, sessionId, options = {}) {
 
 let sessionConfigRefreshRevision = 0;
 let runtimeConfigTail = null;
+let sessionResetPromise = null;
 const runtimeConfigState = new WeakMap();
 
 function agentConfigFingerprint(config) {
@@ -287,17 +288,20 @@ function configStateFor(liveSession) {
  */
 export async function refreshLiveSessionConfig(options = {}) {
   sessionConfigRefreshRevision += 1;
-  const boot = !session && sessionLoadPromise;
-  if (boot) {
-    // Wait outside the install queue: boot may itself need a catch-up install.
-    await boot;
+  let waited = false;
+  let transition;
+  // Wait outside the install queue: boot can need a catch-up install, and
+  // reset drains only installs admitted before it closed the ownership gate.
+  while ((transition = sessionResetPromise || (!session && sessionLoadPromise))) {
+    await transition;
+    waited = true;
   }
   const previous = runtimeConfigTail;
   const pending = previous
     // A queued read must not install a candidate captured before it got the
     // install slot. An idle runtime can reuse the watch/Settings read directly.
     ? previous.catch(() => {}).then(() => installLiveSessionConfig(options))
-    : installLiveSessionConfig(options, boot ? null : options.loadedConfig);
+    : installLiveSessionConfig(options, waited ? null : options.loadedConfig);
   runtimeConfigTail = pending;
   try {
     return await pending;
@@ -311,7 +315,7 @@ async function waitForLiveConfigInstall() {
   // previous plugin resources. New sends and selections wait for the last
   // queued install; already-running provider requests remain untouched.
   let pending;
-  while ((pending = runtimeConfigTail)) {
+  while ((pending = sessionResetPromise || runtimeConfigTail)) {
     await pending.catch(() => {});
   }
 }
@@ -389,7 +393,7 @@ async function installLiveSessionConfig(options, loadedConfig = null) {
 // External catalog edits must also be usable by already-open Sessions. Reuse
 // the established runtime refresh, without booting a runtime just to update UI.
 export function refreshLiveSessionCatalog(config) {
-  if (!session && !sessionLoadPromise) return;
+  if (!session && !sessionLoadPromise && !sessionResetPromise) return;
   // If boot is in flight, refreshLiveSessionConfig waits and rereads the latest
   // config; do not install a snapshot captured before that wait.
   return refreshLiveSessionConfig({ externalRead: true, loadedConfig: session ? config : null }).catch(err => {
@@ -5023,7 +5027,9 @@ export function handleYeaftUpdateSession(msg) {
  *  - `model: ''` or `null` clears the selected Session model (falls back to user default).
  */
 export function handleYeaftUpdateSessionConfig(msg) {
-  if (runtimeConfigTail) return waitForLiveConfigInstall().then(() => handleYeaftUpdateSessionConfig(msg));
+  if (sessionResetPromise || runtimeConfigTail) {
+    return waitForLiveConfigInstall().then(() => handleYeaftUpdateSessionConfig(msg));
+  }
   const requestId = msg && msg.requestId;
   // wire-compat: accept legacy `groupId` (see handleYeaftRenameSession).
   const sessionId = (msg && msg.sessionId) || null;
@@ -6673,7 +6679,7 @@ export function buildVpQueryOpts({ vpId, sessionCoordinator, sessionId, envelope
  * @returns {Promise<import('./session.js').Session>}
  */
 export async function ensureSessionLoaded(opts = {}) {
-  if (session && runtimeConfigTail) await waitForLiveConfigInstall();
+  if (sessionResetPromise || (session && runtimeConfigTail)) await waitForLiveConfigInstall();
   if (session) return session;
   if (sessionLoadPromise) return sessionLoadPromise;
 
@@ -6690,6 +6696,9 @@ export async function ensureSessionLoaded(opts = {}) {
       managedCliReady: ctx.managedCliReady,
       onConfigLoaded: observeSessionBootConfig,
     });
+    // Reset owns this loaded Session now and will shut it down. It is waiting
+    // for boot, so do not begin catch-up or claim resources for the old owner.
+    if (sessionResetPromise) return session;
     claimRuntimeOwnership(session);
 
     installYeaftRuntimeBridge(session);
@@ -9579,8 +9588,21 @@ export async function handleYeaftLoadMoreHistory(msg) {
  * Reset Yeaft session. Aborts the in-flight controller, tears down the
  * session, then re-initialises so the frontend gets fresh config.
  */
-export async function resetYeaftSession() {
-  // Runtime ownership must be revoked before reset reaches its first await.
+export function resetYeaftSession() {
+  if (sessionResetPromise) return sessionResetPromise;
+  // Close admission synchronously, finish previously admitted installs/boot,
+  // then tear down exactly that owner. Later reads wait for the replacement
+  // and reread disk instead of reopening resources on the retiring Session.
+  const prior = [sessionLoadPromise, runtimeConfigTail].filter(Boolean);
+  const pending = Promise.allSettled(prior).then(resetRuntimeSession).finally(() => {
+    if (sessionResetPromise === pending) sessionResetPromise = null;
+  });
+  sessionResetPromise = pending;
+  return pending;
+}
+
+async function resetRuntimeSession() {
+  // Runtime ownership must be revoked before teardown reaches its first await.
   const oldSession = session;
   clearFailedTurnRetries();
   const oldRuntimesShutdown = shutdownProjectRuntimes();

@@ -9,7 +9,7 @@ import { getLlmConfig, getPluginConfig, updatePluginConfig } from '../../../agen
 import { createYeaftStatusCache } from '../../../agent/yeaft/status-cache.js';
 import { flushAllAgentPerfTraces } from '../../../agent/yeaft/perf-trace.js';
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
-import { __testHooks, __testResetVpState, __testSetSession, handleYeaftUpdateSessionConfig, refreshLiveSessionCatalog, refreshLiveSessionConfig, ensureSessionLoaded } from '../../../agent/yeaft/web-bridge.js';
+import { __testHooks, __testResetVpState, __testSetSession, handleYeaftUpdateSessionConfig, refreshLiveSessionCatalog, refreshLiveSessionConfig, ensureSessionLoaded, resetYeaftSession } from '../../../agent/yeaft/web-bridge.js';
 import { _resetAgentRegistry } from '../../../agent/yeaft/tools/agent.js';
 import { loadSessionConfig, resolveSessionConfig, saveSessionConfig } from '../../../agent/yeaft/sessions/session-config.js';
 import { createSession } from '../../../agent/yeaft/sessions/session-store.js';
@@ -32,6 +32,7 @@ function makeDir() {
 afterEach(async () => {
   flushAllAgentPerfTraces();
   await __testResetVpState();
+  __testHooks.resetRuntimeFactoriesForTest();
   await closeConversationHistoryIndexes();
   ctx.CONFIG = originalConfig;
   __testSetSession(null);
@@ -199,6 +200,73 @@ describe('Yeaft session-scoped model config', () => {
     expect(config.model).toBe('sandbox/settings');
     expect(adapter.refreshProviders.mock.lastCall[0][0].models).toEqual(['settings']);
     expect(engine.refreshConfig).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'sandbox/settings' }));
+  });
+
+  it('does not reopen tools on a retired runtime when a same-catalog edit races with reset', async () => {
+    const root = makeDir();
+    const path = join(root, 'config.json');
+    const write = (tools) => writeFileSync(path, JSON.stringify({
+      providers: [{ name: 'sandbox', apiKey: 'fixture', models: ['same'] }],
+      ...(tools && { plugins: { tools } }),
+    }));
+    write();
+    ctx.CONFIG = { yeaftDir: root };
+    const makeSession = config => ({ yeaftDir: root, config, status: {}, shutdown: vi.fn(async () => {}),
+      adapter: { refreshProviders: vi.fn() }, trace: new NullTrace() });
+    const old = makeSession(loadConfig({ dir: root }));
+    let releaseTeardown;
+    let onDisconnect;
+    const disconnectStarted = new Promise(resolve => { onDisconnect = resolve; });
+    const disconnectGate = new Promise(resolve => { releaseTeardown = resolve; });
+    const managers = [];
+    const skills = { size: 0, list: () => [] };
+    let replacement;
+    __testHooks.setRuntimeFactoriesForTest({
+      createSkillManager: () => skills,
+      loadMcpConfig: () => ({ servers: [{ name: 'fixture', command: 'never-spawned' }] }),
+      createMcpManager: () => {
+        const first = managers.length === 0;
+        const manager = { connectAll: vi.fn(async () => ({ connected: ['fixture'], failed: [] })),
+          disconnectAll: vi.fn(async () => {
+            if (first) { onDisconnect(); await disconnectGate; }
+          }), getTools: () => [], getStatus: () => ({}) };
+        managers.push(manager);
+        return manager;
+      },
+      loadSession: async options => {
+        const config = loadConfig({ dir: root });
+        options.onConfigLoaded?.(config);
+        replacement = makeSession(config);
+        return replacement;
+      },
+    });
+    __testSetSession(old);
+    await __testHooks.scheduleBaseRuntimeLoadForTest();
+    const reset = resetYeaftSession();
+    let hot;
+    try {
+      await disconnectStarted;
+      write(['Bash']);
+      const emit = vi.fn();
+      let read;
+      const cache = createYeaftStatusCache({ getYeaftDir: () => root, emit, watch: () => { throw new Error('disabled'); } });
+      // Simulate a publication after reset begins without changing models.
+      cache.observeConfig(old.config);
+      cache.start({ onRead: config => { read = refreshLiveSessionCatalog(config); } });
+      hot = read;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(__testHooks.runtimeLifecycleSnapshotForTest().ownerSession).toBeNull();
+      cache.stop();
+    } finally {
+      releaseTeardown();
+      await Promise.all([reset, hot]);
+    }
+    await __testHooks.scheduleBaseRuntimeLoadForTest();
+    expect(managers).toHaveLength(2);
+    expect(old.adapter.refreshProviders).not.toHaveBeenCalled();
+    expect(__testHooks.runtimeLifecycleSnapshotForTest().ownerSession).toBe(replacement);
+    expect(replacement.config.plugins.tools).toEqual(['Bash']);
+    expect(managers[0].disconnectAll).toHaveBeenCalledTimes(1);
   });
 
   it('publishes persisted config to cached engines at the next provider boundary without aborting a running stream', async () => {
