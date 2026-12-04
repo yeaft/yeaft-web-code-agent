@@ -18,7 +18,7 @@ import {
   webClients,
 } from '../context.js';
 import {
-  sendToWebClient, forwardToAgent,
+  sendToWebClient, forwardToAgent, sendToAgent,
   broadcastAgentList, broadcastSessionCatalog, buildSessionCatalog, buildHiddenSessionCatalog,
   verifyConversationOwnership, verifyAgentOwnership, resolveAgentAccessError
 } from '../ws-utils.js';
@@ -1828,6 +1828,27 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
       break;
     }
 
+    // Keep the authorized frame outside the generic yeaft_* relay namespace.
+    case 'session_turn_pause_authorized':
+    case 'unify_session_pause':
+      return true;
+    case 'yeaft_session_pause': {
+      const { agentId, sessionId, userTurnId, paused } = msg;
+      if (!client.authenticated || !client.userId || typeof paused !== 'boolean'
+          || typeof agentId !== 'string' || !agentId || agentId.length > 256 || agentId !== agentId.trim()
+          || typeof sessionId !== 'string' || sessionId !== sessionId.trim()
+          || sessionId.length > 128 || !/^session_[A-Za-z0-9][A-Za-z0-9._-]*$/.test(sessionId)
+          || typeof userTurnId !== 'string' || !userTurnId || userTurnId.length > 256
+          || userTurnId !== userTurnId.trim() || /[\x00-\x1f\x7f-\x9f]/.test(userTurnId)) return true;
+      const agent = agents.get(agentId);
+      const ownerId = client.userId;
+      const authorized = () => client.authenticated && client.userId === ownerId && agents.get(agentId) === agent
+        && agent?.ownerId === ownerId && yeaftSessionDb.getForAgent(ownerId, agentId, sessionId)?.isArchived === false;
+      if (!agent?.capabilities?.includes('session_turn_pause') || !authorized()) return true;
+      await sendToAgent(agent, { type: 'session_turn_pause_authorized', sessionId, userTurnId, paused }, { shouldSend: authorized });
+      return true;
+    }
+
     case 'yeaft_abort_thread':
     case 'unify_abort_thread': {
       // task-325c: relay targeted abort command to the agent. Payload
@@ -2016,9 +2037,26 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           _requestClientId: _untrustedRequestClientId,
           cosmosDelivery,
           deliveryReceipt,
+          deliveryRetry,
+          _retryFilesUnavailable: _untrustedRetryFiles,
           ...rest
         } = msg;
         rest.type = relayType;
+        const supportsDeliveryRetry = relayType === 'yeaft_session_send' && relayAgent.capabilities?.includes('session_send_retry');
+        const isDeliveryRetry = relayType === 'yeaft_session_send' && deliveryRetry === 1;
+        if (isDeliveryRetry) {
+          const sessionId = typeof rest.sessionId === 'string' ? rest.sessionId : '';
+          if (!supportsDeliveryRetry || !client.authenticated || !client.userId || relayAgent.ownerId !== client.userId
+              || sessionId.length > 128 || sessionId !== sessionId.trim() || !/^session_[A-Za-z0-9][A-Za-z0-9._-]*$/.test(sessionId)
+              || yeaftSessionDb.getForAgent(client.userId, relayAgentId, sessionId)?.isArchived !== false
+              || typeof rest.id !== 'string' || !rest.id || rest.id.length > 256 || rest.id !== rest.id.trim()
+              || /[\x00-\x1f\x7f-\x9f]/.test(rest.id)) {
+            await sendYeaftSessionSendError(client, msg, relayAgentId, 'delivery_retry_unavailable');
+            return true;
+          }
+          rest.deliveryRetry = 1;
+          delete rest.files; // Only resolve owner-checked upload references below.
+        }
         const wantsKnowledge = cosmosDelivery === true && client.authenticated && client.userId
           && (!relayAgent?.ownerId || relayAgent.ownerId === client.userId)
           && relayAgent?.capabilities?.includes('session_shared_knowledge');
@@ -2137,13 +2175,19 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
               && (CONFIG.skipAuth || (file.userId && file.userId === client.userId));
           });
           if (!valid) {
-            await sendYeaftSessionSendError(client, msg, relayAgentId, 'invalid_attachment');
-            return true;
+            if (!isDeliveryRetry) {
+              await sendYeaftSessionSendError(client, msg, relayAgentId, 'invalid_attachment');
+              return true;
+            }
+            // Reconcile the receipt even if uploads have since expired. The
+            // Agent must not execute text-only when the exact files are gone.
+            delete rest.attachments;
+            rest._retryFilesUnavailable = true;
           }
         }
 
         // The Agent sees resolved bytes, never upload references. Session files
-        // remain retryable until local dispatch succeeds (not an Agent ack).
+        // for retry-capable clients survive dispatch for the existing upload TTL.
         const sessionFileIds = new Set();
         if (Array.isArray(rest.attachments) && rest.attachments.length > 0) {
           const resolvedFiles = [];
@@ -2196,7 +2240,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
               discardPendingAutoRouteProjectDispatch(relayAgentId, pendingAutoRouteRegistration.commitToken);
             }
             await sendYeaftSessionSendError(client, msg, relayAgentId);
-          } else {
+          } else if (!supportsDeliveryRetry || deliveryReceipt !== 1) {
             for (const fileId of sessionFileIds) pendingFiles.delete(fileId);
           }
         } else {

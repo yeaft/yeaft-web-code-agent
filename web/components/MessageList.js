@@ -196,53 +196,6 @@ export default {
           :card="card"
         />
         <SessionResponseStatus v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" ref="transcriptStatusRef" :items="responseStatus.transcript" />
-        <div
-          v-if="retryableFailedTurns.length"
-          class="yeaft-failed-turn-status-bar"
-          role="status"
-          aria-live="polite"
-          :aria-label="$t('yeaft.turnRetry.statusAria')"
-        >
-          <div
-            v-for="item in retryableFailedTurns"
-            :key="item.turnId + ':' + item.retryToken"
-            class="typing-status-banner typing-status-banner-agent-offline yeaft-failed-turn-banner"
-            :data-retry-turn-id="item.turnId"
-            :data-retry-token="item.retryToken"
-          >
-            <div class="yeaft-failed-turn-summary">
-              <span v-if="item.preview" class="yeaft-failed-turn-preview">{{ item.preview }}</span>
-              <span class="typing-status-text typing-status-error yeaft-failed-turn-message">
-                {{ failedTurnStatusText(item) }}
-              </span>
-              <span v-if="item.retryError" class="yeaft-failed-turn-relay-error" role="alert">
-                {{ failedTurnRelayErrorText(item.retryError) }}
-              </span>
-            </div>
-            <div class="yeaft-failed-turn-actions" role="group" :aria-label="$t('yeaft.turnRetry.actionsAria')">
-              <button
-                type="button"
-                class="typing-refresh-btn yeaft-failed-turn-btn"
-                data-retry-mode="plain"
-                :disabled="item.pending"
-                :aria-busy="item.pending && item.pendingMode === 'plain' ? 'true' : 'false'"
-                @click="retryFailedTurn(item, 'plain')"
-              >
-                {{ item.pending && item.pendingMode === 'plain' ? $t('yeaft.turnRetry.retrying') : $t('yeaft.turnRetry.retry') }}
-              </button>
-              <button
-                type="button"
-                class="typing-refresh-btn yeaft-failed-turn-btn"
-                data-retry-mode="compact"
-                :disabled="item.pending"
-                :aria-busy="item.pending && item.pendingMode === 'compact' ? 'true' : 'false'"
-                @click="retryFailedTurn(item, 'compact')"
-              >
-                {{ item.pending && item.pendingMode === 'compact' ? $t('yeaft.turnRetry.retrying') : $t('yeaft.turnRetry.retryCompact') }}
-              </button>
-            </div>
-          </div>
-        </div>
         <!--
           task-708: per-VP typing is now an avatar-attached badge on
           every VP-attributed AssistantTurn (see VpSpeakerHeader →
@@ -952,7 +905,7 @@ export default {
       .filter(item => item.isStreaming && item.userTurnId).map(item => item.userTurnId)));
     // Lane placement follows the root snapshot. Animation needs stronger
     // evidence: an exact live execution, which can settle before that snapshot.
-    const laneWaiting = turn => turn.state === 'running' && !streamingUserTurns.value.has(turn.userTurnId)
+    const laneWaiting = turn => turn.state === 'running' && turn.pauseState !== 'paused' && !streamingUserTurns.value.has(turn.userTurnId)
       && turn.executions.some(execution => _props.liveExecutionKeys.has(sessionExecutionKey(execution)));
     // Settled roots still determine history order, but cannot keep a single
     // pending root in parallel layout. This also applies after navigation/reload.
@@ -967,7 +920,7 @@ export default {
       if (store.activeSessionRoute?.runtimeProvider !== 'yeaft') return [];
       const items = [];
       for (const row of _props.sessionActivity || []) {
-        if (row.isStopping || row.status === 'cancelling' || row.status === 'error' || row.status === 'idle') continue;
+        if (row.isStopping || row.pauseState === 'paused' || row.status === 'cancelling' || row.status === 'error' || row.status === 'idle') continue;
         const stages = new Set((row.observations || []).map(progress => progress?.waitingStage).filter(Boolean));
         const stage = WAITING_STAGE_PRIORITY.find(candidate => stages.has(candidate));
         if (!stage) continue;
@@ -1147,7 +1100,8 @@ export default {
 
     // Show typing dots when AI is processing but hasn't started streaming text yet
     const showTypingDots = Vue.computed(() => {
-      return store.isProcessing && !hasStreamingMessage.value;
+      const paused = currentPendingTurns.value.length > 0 && currentPendingTurns.value.every(turn => turn.pauseState === 'paused');
+      return !paused && store.isProcessing && !hasStreamingMessage.value;
     });
 
     // task-708: the standalone vp-typing-row was removed; the placeholder
@@ -1324,6 +1278,35 @@ export default {
       return null;
     });
 
+    const retryableFailedTurns = Vue.computed(() => visibleYeaftRetryableTurns(store, store.activeSessionRoute));
+    const executionRetriesByBlock = Vue.computed(() => {
+      const retries = retryableFailedTurns.value;
+      if (!retries.length) return new Map();
+      const rootsByExecution = new Map();
+      for (const root of currentSessionTurns.value) {
+        for (const { turnId } of root.executions) rootsByExecution.set(turnId, root.userTurnId);
+      }
+      const rootBlocks = new Map();
+      const executionBlocks = new Map();
+      for (const block of messageBlocks.value) {
+        if (block.type !== 'message-block') continue;
+        if (block.userTurnId) rootBlocks.set(block.userTurnId, block.id);
+        for (const item of block.items) {
+          if (item.type === 'assistant-turn' && item.turnId) executionBlocks.set(item.turnId, block.id);
+        }
+      }
+      const result = new Map();
+      for (const retry of retries) {
+        const blockId = executionBlocks.get(retry.turnId)
+          || rootBlocks.get(retry.userTurnId || rootsByExecution.get(retry.turnId));
+        if (!blockId) continue;
+        let items = result.get(blockId);
+        if (!items) result.set(blockId, items = []);
+        items.push(retry);
+      }
+      return result;
+    });
+
     const responseStatus = Vue.computed(() => {
       const transcript = [];
       const byUserTurn = new Map();
@@ -1331,8 +1314,9 @@ export default {
       const route = store.activeSessionRoute;
       if (route?.runtimeProvider !== 'yeaft') return placement;
 
+      const retryTurns = new Set(retryableFailedTurns.value.map(row => row.turnId));
       const failures = _props.sessionActivity.flatMap(row => (row.errors || [])
-        .filter(error => error.turnId && (error.code === 'provider_watchdog_timeout' || ['stream_idle_timeout', 'response_headers_timeout', 'upstream_headers_timeout', 'request_retry_time_exhausted'].includes(error.reason)))
+        .filter(error => error.turnId && !retryTurns.has(error.turnId) && (error.code === 'provider_watchdog_timeout' || ['stream_idle_timeout', 'response_headers_timeout', 'upstream_headers_timeout', 'request_retry_time_exhausted'].includes(error.reason)))
         .map(error => ({ ...error, vpId: row.vpId, userTurnId: row.userTurnId })));
       if (!failures.length) return placement;
 
@@ -1369,27 +1353,14 @@ export default {
       return placement;
     });
 
-    const retryableFailedTurns = Vue.computed(() => visibleYeaftRetryableTurns(store, store.activeSessionRoute));
-
-    function failedTurnStatusText(item) {
-      if (item?.message) return item.message;
-      return typeof t === 'function' ? t('yeaft.turnRetry.turnFailed') : 'This turn failed';
-    }
-
-    function failedTurnRelayErrorText(error) {
-      if (error === 'offline') return typeof t === 'function' ? t('yeaft.turnRetry.errorOffline') : 'Disconnected. Unable to retry right now.';
-      if (error === 'timeout') return typeof t === 'function' ? t('yeaft.turnRetry.errorTimeout') : 'Retry request timed out. Please try again.';
-      return typeof t === 'function' ? t('yeaft.turnRetry.errorFailed', { error }) : `Retry failed: ${error}`;
-    }
-
-    function retryFailedTurn(item, mode) {
+    function retryFailedTurn(item) {
       if (!item || item.pending) return;
       store.retryYeaftFailedTurn({
         agentId: item.agentId,
         sessionId: item.sessionId,
         turnId: item.turnId,
         retryToken: item.retryToken,
-        mode,
+        mode: item.preferredMode === 'compact' ? 'compact' : 'plain',
       });
     }
 
@@ -2040,7 +2011,9 @@ export default {
       subAgentCardsForRow,
       showBlockResponseToggle,
       collapsedResponsePreviewSpeaker,
-      collapsedResponsePreviewLines
+      collapsedResponsePreviewLines,
+      executionRetriesFor: block => executionRetriesByBlock.value.get(block.id) || [],
+      retryFailedTurn,
     }));
 
     return {
@@ -2061,7 +2034,6 @@ export default {
       previewShowTypingDots,
       isPreviewMode,
       waitingStatus, responseStatus, liveWaitingStatuses, unannouncedWaitingStatuses,
-      retryableFailedTurns, failedTurnStatusText, failedTurnRelayErrorText, retryFailedTurn,
       animation,
       waitClockKey,
       refreshSession,

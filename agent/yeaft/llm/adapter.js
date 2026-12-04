@@ -1024,6 +1024,8 @@ export function safeHeaders(response) {
 
 // ─── Base Class ────────────────────────────────────────────────
 
+/** @typedef {() => (void | null | Promise<void>)} BeforeRequestDispatch */
+
 /**
  * LLMAdapter — Abstract base class for LLM API adapters.
  *
@@ -1040,8 +1042,10 @@ export class LLMAdapter {
 
   /**
    * Stream a model response with tool support (the query loop call).
+   * `beforeRequestDispatch` gates each HTTP request, including wire fallbacks,
+   * before starting the request timeout or invoking onRequestStart.
    *
-   * @param {{ model: string, system: string, messages: UnifiedMessage[], tools?: UnifiedToolDef[], maxTokens?: number, contextOutputLimit?: number, signal?: AbortSignal }} params
+   * @param {{ model: string, system: string, messages: UnifiedMessage[], tools?: UnifiedToolDef[], maxTokens?: number, contextOutputLimit?: number, signal?: AbortSignal, beforeRequestDispatch?: BeforeRequestDispatch }} params
    * @returns {AsyncGenerator<StreamEvent>}
    */
   async *stream(params) { // eslint-disable-line no-unused-vars
@@ -1066,7 +1070,7 @@ export class LLMAdapter {
   /**
    * Make a single model call without tools (for side queries like summarization).
    *
-   * @param {{ model: string, system: string, messages: UnifiedMessage[], maxTokens?: number, contextOutputLimit?: number, signal?: AbortSignal }} params
+   * @param {{ model: string, system: string, messages: UnifiedMessage[], maxTokens?: number, contextOutputLimit?: number, signal?: AbortSignal, beforeRequestDispatch?: BeforeRequestDispatch }} params
    * @returns {Promise<{ text: string, stopReason?: 'end_turn'|'tool_use'|'max_tokens', usage: { inputTokens: number, outputTokens: number } }>}
    */
   async call(params) { // eslint-disable-line no-unused-vars

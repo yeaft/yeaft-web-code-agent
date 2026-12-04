@@ -24,6 +24,8 @@ export class MockAgent {
       'session_fork_from_turn',
       'session_delete_turn',
       'session_turn_retry',
+      'session_turn_pause',
+      'session_send_retry',
       'browser_runtime_setup',
       'browser_runtime',
       'browser_webrtc',

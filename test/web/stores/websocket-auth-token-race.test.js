@@ -301,6 +301,48 @@ describe('native Session history and delete turn on reconnect', () => {
     expect(row(caughtUp)).toMatchObject({ id: 'm0001', isHistory: true });
     expect(row(caughtUp)?.deliveryState).toBeUndefined();
     expect(row(missing)?.deliveryState).toBe('unconfirmed');
+    expect(store.canRetryYeaftSessionSend(row(caughtUp))).toBe(false);
+    // Legacy Agents without session_send_retry cannot retry an unconfirmed send.
+    expect(store.canRetryYeaftSessionSend(row(missing))).toBe(false);
+    expect(store.retryYeaftSessionSend(row(missing))).toBe(false);
+    // Once Agent advertises session_send_retry, explicit retry is enabled.
+    deliver({ type: 'agent_list', agents: [
+      { id: 'a', online: true, capabilities: ['session_send_retry'] },
+      { id: 'b', online: true },
+    ] });
+    expect(store.canRetryYeaftSessionSend(row(missing))).toBe(true);
+    expect(store.canRetryYeaftSessionSend(row(rejected))).toBe(true);
+    // Explicit retry resends the exact original clientMessageId and clears on receipt.
+    expect(store.retryYeaftSessionSend(row(missing))).toBe(true);
+    expect(row(missing)?.deliveryState).toBe('pending');
+    const retriedFrames = frames(sockets[1], 'yeaft_session_send');
+    expect(retriedFrames).toHaveLength(1);
+    expect(retriedFrames[0]).toMatchObject({
+      id: missing,
+      sessionId: 's',
+      agentId: 'a',
+      text: 'preserve unknown text',
+      deliveryReceipt: 1,
+      deliveryRetry: 1,
+    });
+    // While pending, duplicate click cannot resend again.
+    expect(store.canRetryYeaftSessionSend(row(missing))).toBe(false);
+    expect(store.retryYeaftSessionSend(row(missing))).toBe(false);
+    receipt(missing);
+    expect(row(missing)?.deliveryState).toBeUndefined();
+    expect(store.canRetryYeaftSessionSend(row(missing))).toBe(false);
+    // Retrying a rejected send also reuses its original id and clears error metadata.
+    expect(store.retryYeaftSessionSend(row(rejected))).toBe(true);
+    expect(row(rejected)?.deliveryState).toBe('pending');
+    expect(row(rejected)?.status).toBeUndefined();
+    expect(frames(sockets[1], 'yeaft_session_send').at(-1)).toMatchObject({
+      id: rejected,
+      text: 'attachment expired',
+      deliveryReceipt: 1,
+      deliveryRetry: 1,
+    });
+    receipt(rejected);
+    expect(row(rejected)?.deliveryState).toBeUndefined();
   });
 
   it('confirms legacy Agent intake without a new receipt or an extra history fetch', async () => {

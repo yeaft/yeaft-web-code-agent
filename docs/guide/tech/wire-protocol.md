@@ -171,7 +171,9 @@ Agent flow on receipt:
 
 Legacy aliases: `yeaft_session_chat` and `unify_group_chat` are accepted for compatibility, and some old payloads still contain `groupId`. New code should send `yeaft_session_send` with `sessionId`. **Do not use `unify_*` or introduce new `group*` names in new code.**
 
-新 Web 会带上 `id`（客户端消息 ID）和 `deliveryReceipt: 1`。支持 `session_send_receipt` 的 Server 会把 Agent 在 VP 接受入队或追加后返回的 `yeaft_session_send_accepted` 只交给发起请求的连接。回执不是执行完成确认。旧 Agent / Server 不发送这个回执，浏览器仍可从同一 Agent、Session 和消息 ID 的执行入队、追加事件或持久历史确认送达。断线、超时且无法确认时，保留消息并显示「未确认送达」，不自动重发；历史分页没有找到该 ID 不代表 Agent 没收到。
+新 Web 会带上 `id`（客户端消息 ID）和 `deliveryReceipt: 1`。支持 `session_send_receipt` 的 Server 会把 Agent 在 VP 接受入队或追加后返回的 `yeaft_session_send_accepted` 只交给发起请求的连接。回执不是执行完成确认。旧 Agent / Server 不发送这个回执，浏览器仍可从同一 Agent、Session 和消息 ID 的执行入队、追加事件或持久历史确认送达。断线、超时且无法确认时，保留消息但不自动重发；历史分页没有找到该 ID 不代表 Agent 没收到。支持 `session_send_retry` 时，用户可显式用同一 ID 和原始 payload 加 `deliveryRetry: 1` 重试。Server 校验归属，Agent 在 Session 的入队序列里核对已有提交，已收则仅补回执。附件引用过期时只允许核对已有提交，不降级为纯文本发送。
+
+新的 Agent 与 Server 协商 `session_turn_pause`。Web 对明确的 `{agentId, sessionId, userTurnId}` 发送 `yeaft_session_pause { paused: boolean }`；Server 校验 Agent 和未归档 Session 的归属，再转发 `session_turn_pause_authorized`。Agent 在 `session_turns.turns` 中上报 `canPause` 和实际 `pauseState`（`pausing` 或 `paused`）；实时更新与历史重连使用同一投影。暂停不写进 transcript，停止或进程退出后无可继续的暂停点。
 
 新 Web 建立连接时带 `inventory=request`，只走认证后的 `get_agents` 清单同步，不再额外接收认证定时器推送的完整快照。旧客户端仍可在原连接上收到定时推送。已认证的旧连接从后台恢复时，用带 `probeId` 的心跳探测；等待 3 秒无匹配响应才换连接，换连接后仍按现有规则补拉当前 Session 历史。
 

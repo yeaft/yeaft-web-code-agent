@@ -347,6 +347,9 @@ export class GeminiAdapter extends LLMAdapter {
         else if (part.thoughtSignature || part.functionCall) yield { type: 'provider_activity' };
       }
     }.bind(this);
+    const pendingDispatch = params.beforeRequestDispatch?.();
+    if (pendingDispatch?.then) await pendingDispatch;
+    if (signal?.aborted) throw new LLMAbortError();
     try {
       const timeoutMs = params.getHeadersTimeoutMs?.();
       if (timeoutMs !== 0) params.onRequestStart?.({ effort: effectiveEffort, streamIdleTimeoutMs: idleMs, headersTimeoutMs: timeoutMs });

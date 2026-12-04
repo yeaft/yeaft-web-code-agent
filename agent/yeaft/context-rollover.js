@@ -168,6 +168,7 @@ function* chunks(parts, limit, signal) {
  * @param {{ adapter: {call: Function}, model: string, messages: object[],
  * contextWindow: number, maxTokens?: number, signal?: AbortSignal,
  * requestIdentity?: object, userAppend?: string, maxCalls?: number,
+ * beforeRequestDispatch?: import('./llm/adapter.js').BeforeRequestDispatch,
  * onRequestStart?: Function, onUsage?: Function, onRetry?: Function, maxRequestBodyBytes?: number,
  * retry?: { maxRetries: number, delayFor?: (error: Error, attempt: number) => { delayMs: number, reason: string } } }} options
  *   Without `retry`, the first transient failure ends the rollover.
@@ -175,7 +176,7 @@ function* chunks(parts, limit, signal) {
  */
 export async function* streamContextRollover({
   adapter, model, messages, contextWindow, maxTokens = 4096,
-  signal, requestIdentity, userAppend, maxCalls = 4096, onRequestStart, maxRequestBodyBytes,
+  signal, requestIdentity, userAppend, maxCalls = 4096, beforeRequestDispatch, onRequestStart, maxRequestBodyBytes,
   retry,
 }) {
   checkAbort(signal);
@@ -202,15 +203,34 @@ export async function* streamContextRollover({
   }
   let calls = 0;
   const maxRetries = Math.max(0, Math.floor(retry?.maxRetries ?? 0));
+  // A summary deadline can expire while a native wire fallback is parked.
+  // Keep the wait reachable so it can finish before advancing the turn.
+  let pendingDispatch;
+  const gateDispatch = beforeRequestDispatch == null ? undefined : () => {
+    if (pendingDispatch) return pendingDispatch;
+    const wait = beforeRequestDispatch();
+    if (wait?.then) {
+      pendingDispatch = Promise.resolve(wait).finally(() => { pendingDispatch = undefined; });
+      return pendingDispatch;
+    }
+    return wait;
+  };
   // One provider request for a fixed source; a transient failure repeats only it.
   async function* request(body) {
     for (let failures = 0; ; failures++) {
       checkAbort(signal);
       if (++calls > maxCalls) throw new Error('Context rollover summarization call budget exhausted');
+      const wait = gateDispatch?.();
+      if (wait?.then) await wait;
+      checkAbort(signal);
       try {
         return await callWithDeadline(adapter, body, signal);
       } catch (error) {
-        if (signal?.aborted || !isTransient(error)) throw error;
+        // Do not leave a parked adapter behind when the deadline wins its
+        // race. The expired request signal prevents its fallback from sending.
+        if (pendingDispatch) await pendingDispatch;
+        checkAbort(signal);
+        if (!isTransient(error)) throw error;
         if (failures >= maxRetries) {
           if (failures > 0) error.rolloverAttempts = failures + 1;
           throw error;
@@ -231,6 +251,7 @@ export async function* streamContextRollover({
         messages: [{ role: 'user', content: INPUT_LABEL + source }],
         maxTokens: outputLimit, contextOutputLimit: outputLimit,
         requestIdentity, ...(maxRequestBodyBytes == null ? {} : { maxRequestBodyBytes }),
+        ...(gateDispatch ? { beforeRequestDispatch: gateDispatch } : {}),
         ...(onRequestStart ? { onRequestStart } : {}),
       });
       if (response?.usage) yield { ...response.usage, type: 'usage' };

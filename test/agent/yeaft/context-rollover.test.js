@@ -21,6 +21,7 @@ function mockAdapter(contextWindow, respond = () => 'Intent: preserve request. C
       expect(request.contextOutputLimit).toBe(request.maxTokens);
       const allowedKeys = ['contextOutputLimit', 'maxTokens', 'messages', 'model', 'requestIdentity', 'signal', 'system'];
       if (request.maxRequestBodyBytes != null) allowedKeys.push('maxRequestBodyBytes');
+      if (request.beforeRequestDispatch) allowedKeys.push('beforeRequestDispatch');
       if (request.onRequestStart) allowedKeys.push('onRequestStart');
       expect(Object.keys(request).sort()).toEqual(allowedKeys.sort());
       expect(request.messages).toHaveLength(1);
@@ -458,6 +459,75 @@ describe('bounded active-context rollover', () => {
     expect(unretried).toBeInstanceOf(LLMServerError);
     expect(unretried.rolloverAttempts).toBeUndefined();
     expect(noPolicy.requests).toHaveLength(1);
+  });
+
+  it('parks before starting deadlines for the first summary and transient retry, and aborts without launching a retry', async () => {
+    const firstGate = Promise.withResolvers();
+    const retryGate = Promise.withResolvers();
+    const beforeRequestDispatch = vi.fn().mockReturnValueOnce(firstGate.promise).mockReturnValueOnce(retryGate.promise);
+    const controller = new AbortController();
+    const adapter = mockAdapter(8192, request => {
+      expect(request.beforeRequestDispatch).toBeTypeOf('function');
+      throw new LLMServerError('gateway unavailable', 503);
+    });
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const result = generateContextRollover({ ...options(adapter), signal: controller.signal, beforeRequestDispatch, retry: { maxRetries: 1 } });
+    result.catch(() => {}); // Assert the rejection after observing the intermediate checkpoints.
+    try {
+      expect(beforeRequestDispatch).toHaveBeenCalledOnce();
+      expect(adapter.requests).toHaveLength(0);
+      expect(timeout).not.toHaveBeenCalled();
+      firstGate.resolve();
+      await vi.waitFor(() => expect(beforeRequestDispatch).toHaveBeenCalledTimes(2), { timeout: 500 });
+      expect(adapter.requests).toHaveLength(1);
+      expect(timeout).toHaveBeenCalledOnce();
+      controller.abort();
+      retryGate.resolve();
+      await expect(result).rejects.toBe(controller.signal.reason);
+      expect(adapter.requests).toHaveLength(1);
+      expect(timeout).toHaveBeenCalledOnce();
+    } finally {
+      firstGate.resolve();
+      retryGate.resolve();
+      timeout.mockRestore();
+    }
+  });
+
+  it('finishes the pause wait before advancing past a summary deadline expired during a wire fallback', async () => {
+    const pause = Promise.withResolvers();
+    const expired = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(expired.signal);
+    const beforeRequestDispatch = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce(pause.promise);
+    const adapter = mockAdapter(8192, async (request, index) => {
+      if (index === 1) {
+        const wait = request.beforeRequestDispatch();
+        expired.abort(new DOMException('deadline', 'TimeoutError'));
+        await wait;
+        request.signal.throwIfAborted();
+        throw new Error('expired fallback cannot dispatch');
+      }
+      return 'summary';
+    });
+    const onRetry = vi.fn();
+    const result = generateContextRollover({ ...options(adapter), beforeRequestDispatch, retry: { maxRetries: 1 }, onRetry });
+    result.catch(() => {});
+    try {
+      await vi.waitFor(() => expect(expired.signal.aborted).toBe(true), { timeout: 500 });
+      // Drain the deadline rejection before releasing the pause.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(onRetry).not.toHaveBeenCalled();
+      expect(beforeRequestDispatch).toHaveBeenCalledTimes(2);
+      expect(adapter.requests).toHaveLength(1);
+      expect(timeout).toHaveBeenCalledOnce();
+      pause.resolve();
+      await expect(result).resolves.toContain('summary');
+      expect(adapter.requests).toHaveLength(2);
+      expect(beforeRequestDispatch).toHaveBeenCalledTimes(3);
+      expect(onRetry).toHaveBeenCalledOnce();
+    } finally {
+      pause.resolve();
+      timeout.mockRestore();
+    }
   });
 
   it('propagates cancellation and bounds a stalled summary call without cancelling the turn', async () => {

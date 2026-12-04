@@ -327,3 +327,44 @@ it('relays an Agent delivery receipt only to the requesting owner tab, not anoth
     CONFIG.skipAuth = originalSkipAuth;
   }
 });
+
+it('relays pause only from the authenticated owner of the explicit active Session', async () => {
+  const agentId = 'owner:agent';
+  const sessionId = 'session_pause';
+  const agent = createMockAgent({ ownerId: 'owner', capabilities: ['session_turn_pause'], encryptOutbound: false });
+  agents.set(agentId, agent);
+  const lookup = vi.spyOn(yeaftSessionDb, 'getForAgent').mockImplementation((user, agentKey, id) => (
+    user === 'owner' && agentKey === agentId && id === sessionId ? { isArchived: false } : undefined
+  ));
+  const client = createMockWebClient({ userId: 'owner', encryptOutbound: false });
+  const check = vi.fn(async () => true);
+  const request = { type: 'yeaft_session_pause', agentId, sessionId, userTurnId: 'user-pause', paused: true };
+  const send = (overrides, actor = client) => handleClientConversation('tab', actor, { ...request, ...overrides }, check);
+  try {
+    await send({}, { ...client, userId: 'other', role: 'admin' });
+    await send({}, { ...client, authenticated: false });
+    await send({ sessionId: 'session_wrong' });
+    await send({ sessionId: sessionId + '\n' });
+    await send({ agentId: undefined });
+    await send({ userTurnId: 'id\nother' });
+    await send({ paused: 'true' });
+    await send({ type: 'session_turn_pause_authorized' });
+    await send({ type: 'unify_session_pause' });
+    lookup.mockReturnValueOnce({ isArchived: true });
+    await send({});
+    agent.capabilities = [];
+    await send({});
+    expect(agent.ws.getSentMessages()).toEqual([]);
+    expect(check).not.toHaveBeenCalled();
+
+    agent.capabilities = ['session_turn_pause'];
+    await send({ actor: 'forged', _requestClientId: 'other-tab', turnId: 'other-turn' });
+    await send({ paused: false });
+    expect(agent.ws.getSentMessages()).toEqual([true, false].map(paused => ({
+      type: 'session_turn_pause_authorized', sessionId, userTurnId: 'user-pause', paused,
+    })));
+  } finally {
+    lookup.mockRestore();
+    agents.delete(agentId);
+  }
+});

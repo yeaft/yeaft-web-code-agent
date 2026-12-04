@@ -59,9 +59,14 @@ export function sessionActivityRows(store, { agentId, sessionId, legacyRoster = 
       } else terminalExecutions.add(key);
     }
     if (!live) continue;
+    const canPause = turn.canPause === true && turn.state !== 'cancelling'
+      && store.hasAgentCapability?.(agentId, 'session_turn_pause') === true;
+    const pauseState = turn.state !== 'cancelling' && (turn.pauseState === 'pausing' || turn.pauseState === 'paused')
+      ? turn.pauseState : null;
     rows.set(`user:${turn.userTurnId}`, {
       key: `user:${turn.userTurnId}`, agentId, sessionId, userTurnId: turn.userTurnId, userMessageId: turn.userMessageId,
-      startedAt: turn.startedAt, status: state, canStop: turn.state !== 'cancelling', errors: [], observations: [], liveExecutionKeys: [],
+      startedAt: turn.startedAt, status: state, canStop: turn.state !== 'cancelling', canPause, pauseState,
+      errors: [], observations: [], liveExecutionKeys: [],
     });
   }
 

@@ -26,6 +26,29 @@ export default {
             <span class="message-user-meta-separator" aria-hidden="true">·</span>
             <span class="message-time" :title="messageTimeFull">{{ messageTime }}</span>
           </template>
+          <span class="message-delivery-slot">
+            <Transition name="message-delivery">
+              <span
+                v-if="showPendingSpinner"
+                class="message-delivery-spinner"
+                role="status"
+                :aria-label="$t('message.delivery.pending')"
+                :title="$t('message.delivery.pending')"
+              ></span>
+            </Transition>
+            <button
+              v-if="canRetryDelivery"
+              type="button"
+              class="message-delivery-retry-btn"
+              :data-delivery-state="message.deliveryState"
+              :disabled="!canSubmitRetryDelivery"
+              :aria-label="$t('message.delivery.retrySend')"
+              :title="$t('message.delivery.retrySend')"
+              @click="retryDeliverySend"
+            >
+              <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M17.65 6.35A7.958 7.958 0 0 0 12 4a8 8 0 1 0 7.74 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+            </button>
+          </span>
         </div>
         <div class="message-user-block">
           <!-- Expert selections labels -->
@@ -129,9 +152,6 @@ export default {
             </template>
           </div>
         </div>
-        <p v-if="message.deliveryState" class="message-time" role="status">
-          {{ $t('message.delivery.' + message.deliveryState) }}
-        </p>
         <div v-if="sessionActions" class="message-user-actions">
           <button type="button" class="message-action-btn" @click="$emit('quote', userQuote)" :title="$t('message.quote')" :aria-label="$t('message.quote')">
             <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z"/></svg>
@@ -166,6 +186,56 @@ export default {
     const showAttachments = Vue.ref(false);
     const previewStates = Vue.reactive(new Map());
     const t = Vue.inject('t');
+    const showPendingSpinner = Vue.ref(false);
+    let pendingSpinnerTimer = null;
+
+    const clearPendingSpinnerTimer = () => {
+      if (pendingSpinnerTimer !== null) {
+        clearTimeout(pendingSpinnerTimer);
+        pendingSpinnerTimer = null;
+      }
+    };
+
+    Vue.watch(
+      () => props.message?.deliveryState,
+      (state) => {
+        clearPendingSpinnerTimer();
+        if (state === 'pending') {
+          showPendingSpinner.value = false;
+          pendingSpinnerTimer = setTimeout(() => {
+            pendingSpinnerTimer = null;
+            if (props.message?.deliveryState === 'pending') showPendingSpinner.value = true;
+          }, 250);
+        } else {
+          showPendingSpinner.value = false;
+        }
+      },
+      { immediate: true },
+    );
+    Vue.onBeforeUnmount(clearPendingSpinnerTimer);
+
+    const canRetryDelivery = Vue.computed(() => {
+      const state = props.message?.deliveryState;
+      if (state !== 'unconfirmed' && state !== 'rejected') return false;
+      return typeof store.canRetryYeaftSessionSend === 'function'
+        ? store.canRetryYeaftSessionSend(props.message)
+        : false;
+    });
+
+    const canSubmitRetryDelivery = Vue.computed(() => {
+      if (!canRetryDelivery.value) return false;
+      if (store.wsVerifying || (store.connectionState && store.connectionState !== 'connected')) return false;
+      const targetAgentId = props.message?.agentId;
+      if (Array.isArray(store.agents) && store.agents.length > 0 && targetAgentId) {
+        return store.agents.some(agent => agent?.id === targetAgentId && agent.online);
+      }
+      return true;
+    });
+
+    const retryDeliverySend = () => {
+      if (!canSubmitRetryDelivery.value) return;
+      store.retryYeaftSessionSend?.(props.message);
+    };
 
     const messageClass = Vue.computed(() => {
       return ['message', props.message.type];
@@ -267,6 +337,10 @@ export default {
       messageClass,
       messageTime,
       messageTimeFull,
+      showPendingSpinner,
+      canRetryDelivery,
+      canSubmitRetryDelivery,
+      retryDeliverySend,
       displayContent,
       userQuote,
       showAttachments,

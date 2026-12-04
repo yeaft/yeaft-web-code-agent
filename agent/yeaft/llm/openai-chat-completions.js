@@ -576,7 +576,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
     };
   }
 
-  #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, context, onProviderDiagnostics, onRequestStart, maxRequestBodyBytes }) {
+  #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, context, onProviderDiagnostics, beforeRequestDispatch, onRequestStart, maxRequestBodyBytes }) {
     return fetchWithPromptCacheFallback({
       url,
       headers,
@@ -589,6 +589,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       maxRequestBodyBytes,
       withoutCache: cacheKeySent ? ({ prompt_cache_key, ...uncached }) => uncached : undefined,
       withoutParallelToolCalls: autoParallelToolCallsSent ? ({ parallel_tool_calls, ...withoutParallel }) => withoutParallel : undefined,
+      beforeRequestDispatch,
       onRequestStart,
       onCacheFallback: () => onProviderDiagnostics?.({
         ...context.diagnostics,
@@ -646,6 +647,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       signal,
       onRawExchange,
       rawExchangeMaxBytes = 512 * 1024,
+      beforeRequestDispatch,
       onRequestStart,
       getHeadersTimeoutMs,
       onResponseHeaders,
@@ -677,6 +679,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       autoParallelToolCallsSent,
       context,
       onProviderDiagnostics: params.onProviderDiagnostics,
+      beforeRequestDispatch,
       onRequestStart: headersTimeoutMs => onRequestStart?.({
         effort: effortDecision.effective,
         streamIdleTimeoutMs: idleMs,
@@ -1170,6 +1173,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       maxTokens = 4096,
       requestIdentity,
       signal,
+      beforeRequestDispatch,
       onRequestStart,
       getHeadersTimeoutMs,
       onResponseHeaders,
@@ -1197,6 +1201,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       autoParallelToolCallsSent,
       context,
       onProviderDiagnostics: params.onProviderDiagnostics,
+      beforeRequestDispatch,
       onRequestStart,
     });
 

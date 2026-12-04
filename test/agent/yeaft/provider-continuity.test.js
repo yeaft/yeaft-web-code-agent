@@ -136,10 +136,12 @@ describe('default prompt caching on native and compatible routes', () => {
         fetch.mockReset().mockImplementationOnce(async () => cacheError())
           .mockImplementationOnce(async () => anthropic ? anthropicDone() : method === 'stream'
             ? sse([{ type: 'response.completed', response: { id: 'plain', status: 'completed', output: [] } }]) : responsesDone());
+        const beforeRequestDispatch = vi.fn(() => null);
         const onProviderDiagnostics = vi.fn(), onRequestStart = vi.fn(), onRawExchange = vi.fn();
-        await exercise(adapter, method, { model, system: 'fixed', requestIdentity: identity, onProviderDiagnostics, onRequestStart, onRawExchange,
+        await exercise(adapter, method, { model, system: 'fixed', requestIdentity: identity, beforeRequestDispatch, onProviderDiagnostics, onRequestStart, onRawExchange,
           messages: [...messages, signed, { role: 'tool', toolCallId: 'call1', content: 'result' }] });
         expect(fetch).toHaveBeenCalledTimes(2);
+        expect(beforeRequestDispatch).toHaveBeenCalledTimes(2);
         expect(onRequestStart).toHaveBeenCalledTimes(2);
         expect(onProviderDiagnostics.mock.calls.map(([info]) => info.promptCaching)).toEqual(['sent-unverified', 'rejected-fallback']);
         const [first, second] = fetch.mock.calls.map(([, req]) => readWire(req));
@@ -165,6 +167,31 @@ describe('default prompt caching on native and compatible routes', () => {
       await expect(adapter.call({ model, system: 'fixed', messages, requestIdentity: identity })).rejects.toThrow(/API error/);
       expect(fetch).toHaveBeenCalledTimes(2);
     }
+  });
+
+  it.each(['resume', 'abort'])('parks a routed wire fallback before timeout lookup, accounting and fetch (%s)', async outcome => {
+    const router = new AdapterRouter({ providers: [{ name: 'proxy', baseUrl: 'https://proxy.invalid/v1', apiKey: 'fixture', models: ['gpt-5'] }] });
+    const fetch = vi.fn()
+      .mockImplementationOnce(async () => rejecting({ error: { message: 'Unknown parameter: prompt_cache_key' } }))
+      .mockImplementationOnce(async () => sse([{ type: 'response.completed', response: { id: 'plain', status: 'completed', output: [] } }]));
+    vi.stubGlobal('fetch', fetch);
+    const controller = new AbortController();
+    const gate = Promise.withResolvers();
+    const beforeRequestDispatch = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce(gate.promise);
+    const getHeadersTimeoutMs = vi.fn();
+    const onRequestStart = vi.fn();
+    const stream = collect(router.stream({ model: 'proxy/gpt-5', messages, requestIdentity: identity, signal: controller.signal,
+      beforeRequestDispatch, getHeadersTimeoutMs, onRequestStart }));
+    try {
+      await vi.waitFor(() => expect(beforeRequestDispatch).toHaveBeenCalledTimes(2), { timeout: 500 });
+      for (const hook of [getHeadersTimeoutMs, onRequestStart, fetch]) expect(hook).toHaveBeenCalledTimes(1);
+    } finally {
+      if (outcome === 'abort') controller.abort();
+      gate.resolve();
+    }
+    if (outcome === 'abort') await expect(stream).rejects.toMatchObject({ name: 'LLMAbortError' });
+    else await expect(stream).resolves.toContainEqual({ type: 'stop', stopReason: 'end_turn' });
+    for (const hook of [getHeadersTimeoutMs, onRequestStart, fetch]) expect(hook).toHaveBeenCalledTimes(outcome === 'abort' ? 1 : 2);
   });
 
   it('does not retry unrelated failures and respects abort or a denied dispatch during fallback', async () => {

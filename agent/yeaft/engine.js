@@ -2048,6 +2048,8 @@ export class Engine {
    *   when headers arrive (headersTimeoutMs cleared). Not persisted.
    * @param {Function} [params.onProviderRequestRoute] - Observes the dispatched
    *   model ref and adapter-resolved effort decision (null if not reported).
+   * @param {Function} [params.pauseAtCheckpoint] - Returns a wait promise only
+   *   when the live turn is paused. Receives the linked query AbortSignal.
    * @yields {EngineEvent}
    */
   async *query(params = {}) {
@@ -2109,7 +2111,7 @@ export class Engine {
     }
   }
 
-  async *#queryLifecycle({ prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null } = {}) {
+  async *#queryLifecycle({ prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null } = {}) {
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
       const error = new Error('prompt is required and must be a non-empty string');
       yield {
@@ -2202,7 +2204,7 @@ export class Engine {
       this.#currentThreadId = threadId || MAIN_THREAD_ID;
       this.#currentCausalRootId = effectiveCausalRootId;
       this.#currentUserTurnId = inboundEnvelope?._userTurnId || currentUserMessage?.userTurnId || null;
-      yield* this.#runQuery({ prompt: effectivePrompt, promptParts: effectivePromptParts, messages, signal: runSignal, turnConfig: turnConfig ? { model: turnConfig.model, effort: turnConfig.effort, maxOutputTokens: turnConfig.maxOutputTokens } : null, userEffort: explicitUserEffort, scenario, isSubAgent, parentEffortDecision, subAgentTargetEffort, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds, agentSessionIds, shareOwnerId, projectInstruction, projectLabel, vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted, currentUserMessage, causalRootId: effectiveCausalRootId, getCurrentTodos, setCurrentTodos, askUser, threadId: this.#currentThreadId, vpTurnId, drainPendingUserMessages, getPeerContext, peerTurnIds, peerTurnContext, prepareProviderRequest, startProviderRequest, finishProviderRequest, failProviderRequest, closePendingUserInput, collabToolPolicy: effectiveCollabToolPolicy, explicitSkillName: parsedSkill.skillName, retryLifecycle, onProviderRequestStart, onProviderRequestRoute, manualRetry });
+      yield* this.#runQuery({ prompt: effectivePrompt, promptParts: effectivePromptParts, messages, signal: runSignal, turnConfig: turnConfig ? { model: turnConfig.model, effort: turnConfig.effort, maxOutputTokens: turnConfig.maxOutputTokens } : null, userEffort: explicitUserEffort, scenario, isSubAgent, parentEffortDecision, subAgentTargetEffort, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds, agentSessionIds, shareOwnerId, projectInstruction, projectLabel, vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted, currentUserMessage, causalRootId: effectiveCausalRootId, getCurrentTodos, setCurrentTodos, askUser, threadId: this.#currentThreadId, vpTurnId, drainPendingUserMessages, getPeerContext, peerTurnIds, peerTurnContext, prepareProviderRequest, startProviderRequest, finishProviderRequest, failProviderRequest, closePendingUserInput, collabToolPolicy: effectiveCollabToolPolicy, explicitSkillName: parsedSkill.skillName, retryLifecycle, onProviderRequestStart, onProviderRequestRoute, manualRetry, pauseAtCheckpoint });
     } finally {
       // Closing the async generator at a visible retry boundary means the
       // continuation never reached a provider. Keep it out of history and
@@ -2258,7 +2260,7 @@ export class Engine {
    * in a try/finally without indenting the whole loop.
    * @private
    */
-  async *#runQuery({ prompt, promptParts = null, messages, signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, explicitSkillName = null, retryLifecycle, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry }) {
+  async *#runQuery({ prompt, promptParts = null, messages, signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, explicitSkillName = null, retryLifecycle, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry, pauseAtCheckpoint }) {
 
     const effectiveCollabToolPolicy = collabToolPolicy === COLLAB_TOOL_POLICY.SINGLE_VP || collabToolPolicy === COLLAB_TOOL_POLICY.MULTI_VP
       ? collabToolPolicy
@@ -3007,7 +3009,14 @@ export class Engine {
       sampleOnManualRetry = false;
     }
 
+    // Native adapters gate every physical request, including wire fallback.
+    // Keep the loop guards too: legacy adapters and local preflight can do
+    // work before touching the transport. The signal covers both Stop and
+    // engine-owned retirement (for example removing a running VP).
+    const pauseCheckpoint = pauseAtCheckpoint ? () => pauseAtCheckpoint(signal) : undefined;
     while (true) {
+      const pauseBeforeLoop = pauseCheckpoint?.();
+      if (pauseBeforeLoop) await pauseBeforeLoop;
       turnNumber++;
 
       // `refreshConfig()` is called by the bridge after a persisted Session or
@@ -3917,6 +3926,7 @@ export class Engine {
           onProviderDiagnostics: info => traceRequest('llm.capabilities', { detail: info }),
           effortSource,
           signal,
+          ...(pauseCheckpoint ? { beforeRequestDispatch: pauseCheckpoint } : {}),
           onRawExchange: captureRawExchange,
           rawExchangeMaxBytes,
           onResponseHeaders: () => {
@@ -3951,6 +3961,9 @@ export class Engine {
           },
         }));
         yield { type: 'turn_start', turnId: queryTurnId, turnNumber, threadId };
+
+        const pauseBeforeDispatch = pauseCheckpoint?.();
+        if (pauseBeforeDispatch) await pauseBeforeDispatch;
 
         // Provider iteration begins after the visible boundary. Native adapters
         // commit in onRequestStart immediately before fetch. A plain legacy
@@ -4490,7 +4503,7 @@ export class Engine {
                 messages: sourceMessages,
                 contextWindow: Math.max(1, Math.floor(currentContextWindow * providerContextScale)),
                 maxTokens: Math.min(4096, resolveMaxOutputTokens(currentModel, requestConfig)),
-                signal, requestIdentity, maxRequestBodyBytes: learnedRequestBodyCap,
+                signal, requestIdentity, maxRequestBodyBytes: learnedRequestBodyCap, beforeRequestDispatch: pauseCheckpoint,
                 onRequestStart: () => {
                   if (isSubAgent) this.#toolRegistry?.reserveProviderRequest?.();
                 },
@@ -5447,6 +5460,8 @@ export class Engine {
                && this.#pendingUserMessages.length === 0
                && !this.#externalUserWakePending) {
           if (this.#pendingAsyncTaskIds.size === 0) break;
+          const pauseBeforeAsyncWait = pauseCheckpoint?.();
+          if (pauseBeforeAsyncWait) { await pauseBeforeAsyncWait; continue; }
           const waitMs = this.#nextAsyncTaskWaitMs(asyncTaskWaitTimeoutMs);
           if (await this.#waitForAsyncWake(signal, waitMs) === 'timeout') {
             deferredTaskIds.push(...this.#deferExpiredAsyncTasks(asyncTaskWaitTimeoutMs));
@@ -5784,6 +5799,12 @@ export class Engine {
 
       for (let toolCallIndex = 0; toolCallIndex < toolCalls.length; toolCallIndex += 1) {
         const tc = toolCalls[toolCallIndex];
+        // Commit an already dispatched parallel segment in order. Park before
+        // starting any new operation, never halfway through its result commit.
+        if (parallelToolExecutions.size === 0) {
+          const pauseBeforeTool = pauseCheckpoint?.();
+          if (pauseBeforeTool) await pauseBeforeTool;
+        }
         const preparedParallelExecution = parallelToolExecutions.get(tc.id) || null;
         // task-325a: honour abort between tools. We don't cancel tools already
         // running in a parallel segment; every provider call still commits a
@@ -6067,6 +6088,9 @@ export class Engine {
               if (!announcedParallelToolCalls.delete(tc.id)) {
                 yield { type: 'tool_start', id: tc.id, name: tc.name, input: tc.input, threadId: this.currentThreadId };
               }
+              const pauseBeforeToolDispatch = pauseCheckpoint?.();
+              if (pauseBeforeToolDispatch) await pauseBeforeToolDispatch;
+              if (signal?.aborted) throw new LLMAbortError();
               const callToolCtx = toolContextForCall(tc);
               if (this.#toolRegistry) {
                 toolErrorOutput = this.#toolRegistry.get(tc.name)?.errorOutput || null;
@@ -6673,6 +6697,9 @@ export class Engine {
     this.#wakeAsyncTaskWaiters();
     return true;
   }
+
+  /** Recheck the pause gate without fabricating user input or task results. */
+  wakeForPauseCheckpoint() { this.#wakeAsyncTaskWaiters(); }
 
   /**
    * Install the coordinator that lets an external dispatcher (web-bridge)
