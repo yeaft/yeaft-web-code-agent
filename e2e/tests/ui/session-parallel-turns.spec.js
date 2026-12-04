@@ -734,6 +734,8 @@ test('Session status pauses one turn and restores its resume control after reloa
   const wire = await sessionTurnsFixture(page, mockAgent, { sessionId });
   const turn = await wire.send('First running turn');
   wire.delta(turn, 'Partial reply stays visible.');
+  await expect(page.locator('.messages .vp-turn-block-streaming')).toBeVisible();
+  await expect(page.locator('.messages .vp-turn-block-stop')).toHaveCount(0);
   const sibling = await wire.send('Second running turn');
   turn.canPause = sibling.canPause = true;
   wire.snapshot();

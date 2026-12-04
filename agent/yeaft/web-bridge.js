@@ -636,8 +636,8 @@ const pendingSessionIngress = new Map();
 const acceptedSessionClientMessages = new Map();
 const acceptedSessionClientKey = (sessionId, messageId) => JSON.stringify([sessionId, messageId]);
 
-function rememberAcceptedSessionClientMessage(key) {
-  acceptedSessionClientMessages.set(key, true);
+function rememberSessionDelivery(key, outcome) {
+  acceptedSessionClientMessages.set(key, outcome);
   if (acceptedSessionClientMessages.size > 4096) {
     acceptedSessionClientMessages.delete(acceptedSessionClientMessages.keys().next().value);
   }
@@ -6119,7 +6119,8 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
     return { ok: false, code, error };
   };
   if (isUpgradeAdmissionClosed()) return reject(UPGRADE_ADMISSION_CODE, UPGRADE_ADMISSION_ERROR, { inlineError: true });
-  if (msg.deliveryRetry === 1 && (!ctx.serverCapabilities?.has('session_send_retry') || typeof msg.id !== 'string' || !msg.id)) {
+  const deliveryRetry = msg.deliveryRetry === 1;
+  if (deliveryRetry && (!ctx.serverCapabilities?.has('session_send_retry') || typeof msg.id !== 'string' || !msg.id)) {
     return reject('delivery_retry_unavailable', 'The server does not support safe Session delivery retry.');
   }
 
@@ -6228,7 +6229,7 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
   try {
     return await dispatchAcceptedSessionSend({
       msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds,
-      tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject,
+      tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject, deliveryRetry,
     });
   } finally {
     ingress.release();
@@ -6238,7 +6239,7 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
 
 async function dispatchAcceptedSessionSend({
   msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds,
-  tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject,
+  tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject, deliveryRetry,
 }) {
   const ensureSessionStart = perfNowMs();
   await ensureSessionLoaded({ sessionMeta: sessionMetaForRuntime, perfTraceId });
@@ -6264,53 +6265,6 @@ async function dispatchAcceptedSessionSend({
 
   if (!sessionHandle) return reject('session_not_found', `Session ${sessionId} not found.`);
 
-  // Auto-add @-mentioned VPs from the library, heal missing defaultVpId.
-  let rosterMutated = false;
-  if (!sceneId) try {
-    const meta = sessionHandle.getMeta();
-    const wantsAdd = mentions.filter(
-      (m) => m && m !== 'all' && !meta.roster.includes(m)
-    );
-    if (wantsAdd.length) {
-      for (const vpId of wantsAdd) {
-        try {
-          const vp = readConfiguredVp(vpId);
-          if (!vp) continue;
-          addMember(yeaftDir, sessionId, vpId);
-          rosterMutated = true;
-        } catch { /* skip strangers */ }
-      }
-      if (rosterMutated) {
-        try { sessionHandle.close && sessionHandle.close(); } catch { /* best-effort */ }
-        sessionHandle = openSession(sessionRoot, sessionId);
-        sendSessionRosterChanged(sessionHandle.getMeta());
-      }
-    }
-    const meta2 = sessionHandle.getMeta();
-    if (!meta2.defaultVpId && meta2.roster.length) {
-      try {
-        setSessionDefaultVp(yeaftDir, sessionId, meta2.roster[0]);
-        try { sessionHandle.close && sessionHandle.close(); } catch { /* best-effort */ }
-        sessionHandle = openSession(sessionRoot, sessionId);
-        sendSessionRosterChanged(sessionHandle.getMeta());
-        rosterMutated = true;
-      } catch { /* best-effort */ }
-    }
-  } catch (err) {
-    console.warn('[Yeaft] yeaft_session_chat: auto-roster heal failed', err?.message || err);
-  }
-
-  // task-707: per-group persistent coordinator/router. Created once per
-  // sessionId; reused across user messages AND across in-flight tool calls
-  // (route_forward delivers via this same coord). If the roster mutated
-  // we replace the cached coord so it points at the freshly-opened
-  // sessionHandle.
-  if (rosterMutated) {
-    sessionContexts.delete(sessionId);
-  }
-  const sessionCtx = getOrCreateSessionContext(sessionId, sessionHandle);
-  const coord = sessionCtx.coord;
-
   // Ingest user text. The coordinator persists, applies mention/fanout
   // rules, and calls deliver() (== enqueueForVp) for each chosen VP —
   // which both (a) emits vp_typing_start and (b) ensures a driver runs.
@@ -6326,24 +6280,77 @@ async function dispatchAcceptedSessionSend({
         return reject('message_deleted', 'This request was deleted.', { inlineError: true, clientMessageId: messageId });
       }
       const clientKey = typeof msg.id === 'string' && msg.id ? acceptedSessionClientKey(sessionId, messageId) : null;
-      const deliveryRetry = msg.deliveryRetry === 1 && clientKey && ctx.serverCapabilities?.has('session_send_retry');
-      if (clientKey && acceptedSessionClientMessages.has(clientKey)) return { ok: true, delivery: 'duplicate' };
+      const priorDelivery = acceptedSessionClientMessages.get(clientKey);
+      if (priorDelivery === 'accepted') return { ok: true, delivery: 'duplicate' };
       if (deliveryRetry) {
-        // The coordinator writes the human input before dispatching effects.
-        // Check its exact identity, not a bounded page or fuzzy text match.
-        try {
-          for (const row of sessionHandle.streamMessages()) {
-            if (row?.role === 'user' && row.meta?.clientMessageId === messageId) {
-              rememberAcceptedSessionClientMessage(clientKey);
+        // The coordinator's journal is written BEFORE VP admission. It can
+        // prove a dispatch may have happened, not that it did. Retry only from
+        // an exact negative result or when no prior admission was attempted.
+        if (priorDelivery !== 'rejected') {
+          try {
+            for (const row of sessionHandle.streamMessages()) {
+              if (row?.role !== 'user' || row.meta?.clientMessageId !== messageId) continue;
+              const accepted = session?.conversationStore?.loadAllBySession(sessionId).some(message =>
+                message.role === 'user' && message.clientMessageId === messageId);
+              if (!accepted) return reject('session_delivery_unknown', 'Could not verify the original delivery.');
+              rememberSessionDelivery(clientKey, 'accepted');
               return { ok: true, delivery: 'duplicate' };
             }
+          } catch (error) {
+            console.warn('[Yeaft] Could not verify Session delivery:', error.code || error.name);
+            return reject('session_delivery_unknown', 'Could not verify the original delivery.');
           }
-        } catch (error) {
-          console.warn('[Yeaft] Could not verify Session delivery:', error.code || error.name);
-          return reject('session_delivery_unknown', 'Could not verify the original delivery.');
         }
         if (msg._retryFilesUnavailable === true) return reject('invalid_attachment', 'Original uploads are unavailable.');
       }
+
+      // Auto-add @-mentioned VPs from the library, heal missing defaultVpId.
+      let rosterMutated = false;
+      if (!sceneId) try {
+        const meta = sessionHandle.getMeta();
+        const wantsAdd = mentions.filter(
+          (m) => m && m !== 'all' && !meta.roster.includes(m)
+        );
+        if (wantsAdd.length) {
+          for (const vpId of wantsAdd) {
+            try {
+              const vp = readConfiguredVp(vpId);
+              if (!vp) continue;
+              addMember(yeaftDir, sessionId, vpId);
+              rosterMutated = true;
+            } catch { /* skip strangers */ }
+          }
+          if (rosterMutated) {
+            try { sessionHandle.close && sessionHandle.close(); } catch { /* best-effort */ }
+            sessionHandle = openSession(sessionRoot, sessionId);
+            sendSessionRosterChanged(sessionHandle.getMeta());
+          }
+        }
+        const meta2 = sessionHandle.getMeta();
+        if (!meta2.defaultVpId && meta2.roster.length) {
+          try {
+            setSessionDefaultVp(yeaftDir, sessionId, meta2.roster[0]);
+            try { sessionHandle.close && sessionHandle.close(); } catch { /* best-effort */ }
+            sessionHandle = openSession(sessionRoot, sessionId);
+            sendSessionRosterChanged(sessionHandle.getMeta());
+            rosterMutated = true;
+          } catch { /* best-effort */ }
+        }
+      } catch (err) {
+        console.warn('[Yeaft] yeaft_session_chat: auto-roster heal failed', err?.message || err);
+      }
+
+      // task-707: per-group persistent coordinator/router. Created once per
+      // sessionId; reused across user messages AND across in-flight tool calls
+      // (route_forward delivers via this same coord). If the roster mutated
+      // we replace the cached coord so it points at the freshly-opened
+      // sessionHandle.
+      if (rosterMutated) {
+        sessionContexts.delete(sessionId);
+      }
+      const sessionCtx = getOrCreateSessionContext(sessionId, sessionHandle);
+      const coord = sessionCtx.coord;
+
       // Multi-thread routing owns active-VP decisions. Do not abort an active
       // VP before classification: a new query may append to the running thread
       // or spawn an unrelated concurrent thread.
@@ -6372,6 +6379,7 @@ async function dispatchAcceptedSessionSend({
       // the turn — the LLM can still answer the text-only portion — but the
       // user must know which files didn't make it.
       if (Array.isArray(attachmentBundle.failed) && attachmentBundle.failed.length > 0) {
+        if (deliveryRetry) return reject('invalid_attachment', 'Unable to restore every original upload.');
         const detail = attachmentBundle.failed
           .map((f) => `  - ${f.name}: ${f.error}`)
           .join('\n');
@@ -6448,12 +6456,13 @@ async function dispatchAcceptedSessionSend({
       });
       const delivery = outcomes.includes('appended') ? 'appended' : outcomes.includes('queued') ? 'queued' : null;
       if (!delivery) {
+        if (clientKey) rememberSessionDelivery(clientKey, 'rejected');
         if (ingress.cancelled) return rejectCancelled();
         return report.dispatched?.length || report.fallback
           ? reject('session_dispatch_failed', 'No running or queued turn accepted this message.')
           : reject('no_session_responder', 'No VP available to respond — check the group roster.');
       }
-      if (clientKey) rememberAcceptedSessionClientMessage(clientKey);
+      if (clientKey) rememberSessionDelivery(clientKey, 'accepted');
       if (supersededRetries.size) revokeFailedTurnRetries(entry => supersededRetries.has(entry.retryToken));
       traceDuration('session_send.handler_total', perfStart, { turnId: report.message.id, ok: true });
       return { ok: true, delivery };

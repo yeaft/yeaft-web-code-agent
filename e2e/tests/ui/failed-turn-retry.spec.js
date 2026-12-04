@@ -58,10 +58,12 @@ test('a retryable failure has one icon on its own turn and resumes without a new
   await expect(page.locator('.message-block').filter({ hasText: 'A different turn' }).locator('button.yeaft-execution-retry')).toHaveCount(0);
   await expect(retryButton).toBeVisible();
   await page.setViewportSize({ width: 320, height: 640 });
+  await page.evaluate(() => window.Pinia.useChatStore().closeSessionSidebar());
+  await retryButton.scrollIntoViewIfNeeded();
   for (const theme of ['light', 'dark']) {
     await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
     expect(await block.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
-    await page.screenshot({ path: info.outputPath(`retry-execution-320-${theme}.png`) });
+    await page.screenshot({ path: info.outputPath(`retry-execution-320-${theme}.png`), animations: 'disabled' });
   }
 
   await retryButton.focus();

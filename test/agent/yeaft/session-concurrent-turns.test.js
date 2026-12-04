@@ -1147,3 +1147,49 @@ it.each(['resume', 'stop', 'remove'])('pauses at the next safe boundary, then ca
   if (action === 'resume') expect(JSON.stringify(calls[1].messages)).toContain('FirstEffect result');
   expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user' && row.userAuthored === true)).toHaveLength(1);
 });
+
+it('keeps retry admission fenced across a negotiation reset and refuses missing attachments', async () => {
+  let requests = 0;
+  const { sessionId, store } = setup({ async *stream() {
+    requests++;
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } });
+  ctx.serverCapabilities.add('session_send_retry');
+  const retry = bridge.handleYeaftSessionSend({ sessionId, id: 'expired-upload', text: 'Read the file',
+    deliveryRetry: 1, _retryFilesUnavailable: true });
+  // Registration can reset negotiated capabilities while an admitted send
+  // awaits runtime loading. That must not turn the retry into a fresh send.
+  ctx.serverCapabilities.clear();
+  expect(await retry).toMatchObject({ ok: false, code: 'invalid_attachment' });
+  await bridge.__testDrainVpDrivers();
+  expect(requests).toBe(0);
+  expect(store.loadAllBySession(sessionId)).toEqual([]);
+});
+
+it('retries a known rejection after a responder is added, without undoing a later roster removal', async () => {
+  let requests = 0;
+  const { sessionId, store } = setup({ async *stream() {
+    requests++;
+    yield { type: 'text_delta', text: 'Received once' };
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } });
+  ctx.serverCapabilities.add('session_send_retry');
+  bridge.handleYeaftSessionRemoveMember({ sessionId, vpId: 'omni' });
+  const send = { sessionId, id: 'original-request', text: 'Try this once' };
+  expect(await bridge.handleYeaftSessionSend(send)).toMatchObject({ ok: false, code: 'no_session_responder' });
+  expect(requests).toBe(0);
+  bridge.handleYeaftSessionAddMember({ sessionId, vpId: 'omni' });
+  expect(await bridge.handleYeaftSessionSend({ ...send, deliveryRetry: 1 })).toMatchObject({ ok: true, delivery: 'queued' });
+  await bridge.__testDrainVpDrivers();
+  expect(requests).toBe(1);
+  expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user')).toHaveLength(1);
+
+  const mentioned = { ...send, id: 'directed', mentions: ['omni'] };
+  expect(await bridge.handleYeaftSessionSend(mentioned)).toMatchObject({ ok: true });
+  await bridge.__testDrainVpDrivers();
+  bridge.handleYeaftSessionRemoveMember({ sessionId, vpId: 'omni' });
+  expect(await bridge.handleYeaftSessionSend({ ...mentioned, deliveryRetry: 1 })).toMatchObject({ ok: true, delivery: 'duplicate' });
+  expect(openSession(join(root, 'sessions'), sessionId).getMeta().roster).toEqual([]);
+  await bridge.__testDrainVpDrivers();
+  expect(requests).toBe(2);
+});
