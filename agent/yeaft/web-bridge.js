@@ -160,6 +160,7 @@ import { SESSION_ASSISTANT_ID, SESSION_SCENE_IDS } from './sessions/scene-ids.js
 import { listMcpServers, upsertMcpServer, removeMcpServer } from './config-api.js';
 import { buildMcpFlattenedTools } from './tools/mcp-tools.js';
 import { getAgentRegistry, agentBelongsToScope } from './tools/agent.js';
+import { projectSubAgentUsage } from './llm/turn-sub-agent-usage.js';
 import { enqueueSubAgentPrompt } from './sub-agent/prompt-queue.js';
 import { isPromptableAgentStatus, isTerminalAgentStatus, STATUS } from './sub-agent/status.js';
 import { consumeNotificationForAgent } from './sub-agent/notifications.js';
@@ -2140,6 +2141,7 @@ function projectPersistedToHistoryEntry(m, { includeReflections = false } = {}) 
   for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'totalMs']) {
     if (Number.isFinite(m[key]) && m[key] >= 0) entry[key] = m[key];
   }
+  Object.assign(entry, projectSubAgentUsage(m));
   if (typeof m.model === 'string' && m.model) entry.model = m.model;
   if (typeof m.effort === 'string' && m.effort) entry.effort = m.effort;
   if (m.incomplete === true) entry.incomplete = true;
@@ -2279,6 +2281,7 @@ function projectVisibleHistoryChunkMessages(messages = []) {
       ...(Number.isFinite(m.inputTokens) && m.inputTokens >= 0 ? { inputTokens: m.inputTokens } : {}),
       ...(Number.isFinite(m.outputTokens) && m.outputTokens >= 0 ? { outputTokens: m.outputTokens } : {}),
       ...(Number.isFinite(m.totalTokens) && m.totalTokens >= 0 ? { totalTokens: m.totalTokens } : {}),
+      ...projectSubAgentUsage(m),
       ...(Number.isFinite(m.totalMs) && m.totalMs >= 0 ? { totalMs: m.totalMs } : {}),
       ...(typeof m.model === 'string' && m.model ? { model: m.model } : {}),
       ...(typeof m.effort === 'string' && m.effort ? { effort: m.effort } : {}),
@@ -5395,10 +5398,24 @@ function publishQueryProgress(hctx) {
   // One wire sequence for engine metrics and bridge display updates, including
   // a provider wait before the engine has emitted any metrics.
   const revision = hctx.queryProgressWireRevision = (hctx.queryProgressWireRevision || 0) + 1;
-  const event = { ...hctx.queryProgressMetrics, type: 'query_progress', turnId, threadId, sessionId, vpId, revision,
+  const event = { ...hctx.queryProgressMetrics, ...hctx.subAgentUsage, type: 'query_progress', turnId, threadId, sessionId, vpId, revision,
     ...(hctx.visibleQueryProgress ? { waitingStage: hctx.queryWaitingStage ?? null } : {}) };
   if (!getVpStatusBroker().recordQueryProgress(event)) return;
   sendToServer({ type: 'yeaft_output', conversationId: yeaftConversationId, sessionId, vpId, turnId, threadId, event });
+}
+
+// The late path keeps only immutable routing metadata, not the former turn's
+// transcript, signals, or streaming state. Accounting cannot reopen a turn.
+function createSubAgentUsageSink({ conversationId, sessionId, vpId, threadId, turnId, userTurnId }, onProgress) {
+  return {
+    publish(event) {
+      if (conversationId !== yeaftConversationId) return;
+      onProgress?.(event);
+      sendToServer({ type: 'yeaft_output', conversationId, sessionId, vpId, threadId, turnId,
+        ...(userTurnId ? { userTurnId } : {}), event });
+    },
+    detach() { onProgress = null; },
+  };
 }
 
 function handleEngineEvent(event, hctx) {
@@ -7080,6 +7097,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       console.warn('[Yeaft] vp-status thinking transition failed:', err?.message || err);
     }
 
+    let subAgentUsageSink;
     try {
       const assistantTextParts = retry?.history.assistantTextParts || [];
       const toolCallsAccum = retry?.history.toolCallsAccum || [];
@@ -7211,6 +7229,12 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       }
       let firstEngineEvent = false;
       const peerContextSeen = retry?.history.peerContextSeen || new Map();
+      subAgentUsageSink = createSubAgentUsageSink({ conversationId: yeaftConversationId,
+        sessionId, vpId, threadId, turnId, userTurnId: inboundEnvelope?._userTurnId }, event => {
+        if (handlerCtx.queryProgressTerminal || vpAbort.signal.aborted) return;
+        handlerCtx.subAgentUsage = projectSubAgentUsage(event);
+        publishQueryProgress(handlerCtx);
+      });
       for await (const event of vpEngine.query({
         prompt,
         promptParts,
@@ -7281,6 +7305,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
           return true;
         },
         ...queryOpts,
+        onSubAgentUsage: subAgentUsageSink.publish,
         pauseAtCheckpoint: querySignal => {
           const pause = sessionUserTurns.get(sessionId)?.get(inboundEnvelope?._userTurnId)?.pause;
           if (!pause?.requested || querySignal.aborted) return null;
@@ -7405,6 +7430,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         emitVpTurnEnd('end_turn');
       }
     } finally {
+      subAgentUsageSink?.detach();
       handlerCtx?.visibleQueryProgress?.stop();
       watchdog.stop();
     }

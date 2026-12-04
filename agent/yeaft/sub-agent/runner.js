@@ -36,6 +36,7 @@
  */
 
 import { Engine } from '../engine.js';
+import { ObservedTokenUsage } from '../llm/usage-accounting.js';
 import { snapshotEffortDecision } from '../effort.js';
 import { getModelInfo, parseModelRef, resolveContextWindow, resolveMaxOutputTokens } from '../models.js';
 import { SubAgentToolRegistry, resolveSubAgentBudget, createExecutionStats } from './execution-control.js';
@@ -438,7 +439,10 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
   const dequeueNextUserPrompt = () => {
     if (agent.finalizationRequested && !agent.finalizationStarted) {
       agent.finalizationStarted = true;
+      const onUsage = agent.onFinalizationUsage;
+      delete agent.onFinalizationUsage;
       return {
+        onUsage,
         // The parent's reason is audit evidence, not a child prompt. The
         // registry supplies the authenticated control instruction separately.
         prompt: 'Return the requested evidence-only final report; identify any unchecked scope.',
@@ -470,6 +474,7 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
     if (!entry || typeof entry !== 'object' || typeof entry.prompt !== 'string') return null;
     return {
       prompt: entry.prompt,
+      onUsage: entry.onUsage,
       parentEffortDecision: snapshotEffortDecision(entry.parentEffortDecision ?? agent.parentEffortDecision),
       projectSessionIds: Array.isArray(entry.projectSessionIds)
         ? entry.projectSessionIds.slice()
@@ -489,6 +494,7 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
     if (agent.mission && !agent.__missionSeeded) {
       agent.pendingPrompts.push({
         prompt: agent.mission,
+        onUsage: agent.onMissionUsage,
         parentEffortDecision: agent.parentEffortDecision,
         projectSessionIds: Array.isArray(deps.projectSessionIds)
           ? deps.projectSessionIds.slice()
@@ -499,6 +505,7 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
           : '',
       });
       agent.__missionSeeded = true;
+      delete agent.onMissionUsage;
     }
 
     agent.status = STATUS.RUNNING;
@@ -559,6 +566,8 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
       let streamError = null;
       const priorUsageTokens = agent.usage?.tokens || 0;
       let turnUsageTokens = 0;
+      const observedUsage = new ObservedTokenUsage();
+      let queryThrew = false;
       try {
         agent.activeParentEffortDecision = queuedPrompt.parentEffortDecision;
         emit({ type: 'sub_agent_effort_snapshot', parentEffortDecision: queuedPrompt.parentEffortDecision });
@@ -625,6 +634,7 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
             agent.partial_output = agent.lastResult;
           }
           if (evt && evt.type === 'usage') {
+            observedUsage.observe(evt);
             const cacheTokens = evt.cacheTokensAreIncludedInInput ? 0
               : (evt.cacheReadTokens || 0) + (evt.cacheWriteTokens || 0);
             turnUsageTokens += (evt.inputTokens || 0) + (evt.outputTokens || 0) + cacheTokens;
@@ -644,15 +654,19 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
           }
         }
       } catch (err) {
+        queryThrew = true;
         streamError = err && err.message ? err.message : String(err);
-        if (!agent.budgetStopReason && !agent.toolBudgetReason && !agent.executionBudgetReason) {
-          transitionTerminal(agent, STATUS.FAILED, {
-            error: err && err.message ? err.message : String(err),
-            diagnostic: 'query_error',
-            deps,
-          });
-          return;
-        }
+      } finally {
+        // Once per child invocation, including aborted/failed queries, before
+        // result delivery can resume the parent. PromptAgent captures its own
+        // submitting turn; neither WaitAgent nor task delivery bills it again.
+        try { queuedPrompt.onUsage?.(`${agent.id}:${agent.resultRevision}`, observedUsage.snapshot()); }
+        catch (error) { console.warn(`[sub-agent-usage] Cannot settle ${agent.id}: ${error.message}`); }
+      }
+
+      if (queryThrew && !agent.budgetStopReason && !agent.toolBudgetReason && !agent.executionBudgetReason) {
+        transitionTerminal(agent, STATUS.FAILED, { error: streamError, diagnostic: 'query_error', deps });
+        return;
       }
 
       if (agent.budgetStopReason) {
@@ -780,6 +794,11 @@ async function driveSubAgent(agent, subEngine, vpPersona, deps) {
   } finally {
     if (wallTimeWatchdog) clearTimeout(wallTimeWatchdog);
     agent.rearmWallTimeWatchdog = null;
+    // No unstarted continuation will run once this driver exits.
+    for (const prompt of agent.pendingPrompts || []) {
+      if (prompt && typeof prompt === 'object') delete prompt.onUsage;
+    }
+    delete agent.onFinalizationUsage;
     agent.refreshToolPolicy = null;
     // Always clean up driver-owned resources. We intentionally do NOT
     // unset agent.result / agent.lastResult / agent.liveness / agent.

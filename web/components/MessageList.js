@@ -13,6 +13,7 @@ import ConcurrentUserTurns from './ConcurrentUserTurns.js';
 import SessionLaneWait from './SessionLaneWait.js';
 import SessionResponseStatus from './SessionResponseStatus.js';
 import { visibleYeaftRetryableTurns } from '../stores/helpers/yeaft-turn-retry.js';
+import { addReportedTokens, mergeSubAgentUsage } from '../stores/helpers/sub-agent-usage.js';
 import { sessionExecutionKey } from '../stores/helpers/yeaft-session-identity.js';
 import { orderUserTurnMessages, partitionUserTurnBlocks, isPendingUserTurn, userTurnExcerpt } from '../utils/concurrent-user-turns.js';
 import { readWaitClock } from '../utils/wait-clock.js';
@@ -591,9 +592,11 @@ export default {
               ? message.llmCallCount
               : count
           ), 0);
-          const liveTurnMeta = currentTurn.turnId
-            ? store.yeaftDebugTurnsById?.[currentTurn.turnId]
-            : null;
+          const ownerRow = currentTurn.messages.find(row => row.turnId === currentTurn.turnId);
+          const debug = currentTurn.turnId ? store.yeaftDebugTurnsById?.[currentTurn.turnId] : null;
+          const liveTurnMeta = debug && ownerRow && debug.sessionId === ownerRow.sessionId
+            && (!debug.agentId || debug.agentId === ownerRow.agentId)
+            && sessionExecutionKey(debug) === sessionExecutionKey(ownerRow) ? debug : null;
           currentTurn.llmCallCount = Math.max(persistedLlmCallCount, liveTurnMeta?.loopCount || 0);
           const persistedResponseMeta = [...currentTurn.messages].reverse().find(message => (
             message?.type === 'assistant'
@@ -611,6 +614,17 @@ export default {
             const persistedValue = persistedResponseMeta?.[key];
             if (Number.isFinite(liveValue)) currentTurn[key] = liveValue;
             else if (Number.isFinite(persistedValue)) currentTurn[key] = persistedValue;
+          }
+          const usageTurnId = liveTurnMeta?.closedAt ? currentTurn.turnId : (persistedResponseMeta?.turnId || currentTurn.turnId);
+          const child = mergeSubAgentUsage(liveTurnMeta?.turnId === usageTurnId ? liveTurnMeta : null,
+            ...currentTurn.messages.filter(row => row.turnId === usageTurnId));
+          if (Object.keys(child).length) {
+            const { subAgentInputTokens, subAgentOutputTokens } = child;
+            const parentTotal = currentTurn.totalTokens ?? addReportedTokens(currentTurn.inputTokens, currentTurn.outputTokens);
+            currentTurn.inputTokens = addReportedTokens(currentTurn.inputTokens, subAgentInputTokens);
+            currentTurn.outputTokens = addReportedTokens(currentTurn.outputTokens, subAgentOutputTokens);
+            currentTurn.totalTokens = addReportedTokens(parentTotal, subAgentInputTokens, subAgentOutputTokens);
+            Object.assign(currentTurn, child);
           }
           if (Number.isFinite(liveTurnMeta?.totalMs)) currentTurn.totalMs = liveTurnMeta.totalMs;
           else if (Number.isFinite(persistedResponseMeta?.totalMs)) currentTurn.totalMs = persistedResponseMeta.totalMs;

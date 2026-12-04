@@ -36,6 +36,31 @@ export function normalizeTokenUsage(usage = {}) {
   };
 }
 
+/** Accumulate the reported dimensions only. Zero and not reported are distinct. */
+export class ObservedTokenUsage {
+  #totals = { inputTokens: 0, outputTokens: 0 };
+  #reported = new Set();
+
+  observe(usage) {
+    const reported = key => (!Array.isArray(usage.reportedTokenFields) || usage.reportedTokenFields.includes(key))
+      && Number.isSafeInteger(usage[key]) && usage[key] >= 0;
+    const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = normalizeTokenUsage(usage);
+    const cacheInputDelta = usage.cacheTokensAreIncludedInInput ? 0 : cacheReadTokens + cacheWriteTokens;
+    this.#totals.inputTokens += inputTokens + cacheInputDelta;
+    this.#totals.outputTokens += outputTokens;
+    if (reported('inputTokens') || (!usage.cacheTokensAreIncludedInInput
+        && ['cacheReadTokens', 'cacheWriteTokens'].some(key => reported(key) && usage[key] > 0))) {
+      this.#reported.add('inputTokens');
+    }
+    if (reported('outputTokens')) this.#reported.add('outputTokens');
+  }
+
+  snapshot() {
+    return Object.fromEntries([...this.#reported].filter(key => Number.isSafeInteger(this.#totals[key]))
+      .map(key => [key, this.#totals[key]]));
+  }
+}
+
 function addUsage(total, usage) {
   const normalized = normalizeTokenUsage(usage);
   total.inputTokens += normalized.inputTokens;

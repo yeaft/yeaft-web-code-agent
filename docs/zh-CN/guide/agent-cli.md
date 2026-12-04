@@ -143,6 +143,8 @@ printf '%s\n' '{"type":"user","message":{"role":"user","content":"列出这个�
 
 Stdout 是 JSONL。Event 包含 Session/turn identity，并可能包含 text/thinking delta、skill load、tool start/result、todo update、usage、turn stop、result 或 error。如果工具需要人工输入，必须使用 stream-json input，让调用方可以返回 answer。Engine event 是权威状态，不要根据展示文本重建状态。
 
+`result.usage`（或 `vp_results[].usage`）包含结果发出前已结束的子 Agent 用量。`total_input_tokens` 包括主、子 Agent 的缓存输入；`sub_agent_input_tokens` 和 `sub_agent_output_tokens` 已包含在合计内，不要另外相加。缓存明细只统计主 Agent。`sub_agent_usage` 是对应 `turn_id` 的累计快照，不是增量；子 Agent 如果迟于主轮结束，这个事件可能出现在该轮的 `result` 之后。普通 `usage` 事件仍仅记录主 Agent 的单次模型调用。
+
 如果 ID 指向已有正式 Session（存在持久 `session.json` 与 roster），transport-neutral runner 会执行该 Session，并在 stream event 中增加 VP identity。`targetVpId`、`targetVps`、`targets` 和 `broadcast` 等逐 turn VP selector 只允许用于正式 Session，并会在 provider dispatch 前按持久 roster 校验。
 
 新的 ID 默认仍只隔离 ad-hoc CLI conversation。集成方可仅在第一条 JSONL user prompt 中加入 `roster`（或内容完全相同的 `vps` 别名）以及可选的 `defaultVpId` 来选择正式 Session，例如：

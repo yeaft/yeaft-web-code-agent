@@ -884,11 +884,17 @@ export default {
         : (input != null && output != null ? input + output : null);
       if (total == null || input == null || output == null || (total === 0 && input === 0 && output === 0)) return '';
       const formatTokenCount = value => new Intl.NumberFormat().format(value);
-      return t('yeaft.message.tokenUsage', {
+      const summary = t('yeaft.message.tokenUsage', {
         total: formatTokenCount(total),
         input: formatTokenCount(input),
         output: formatTokenCount(output),
       });
+      const { subAgentInputTokens, subAgentOutputTokens } = props.turn;
+      return summary + (subAgentInputTokens != null || subAgentOutputTokens != null
+        ? ' ' + t('yeaft.queryProgress.subAgentUsage', {
+          input: subAgentInputTokens == null ? t('yeaft.queryProgress.unavailable') : formatTokenCount(subAgentInputTokens),
+          output: subAgentOutputTokens == null ? t('yeaft.queryProgress.unavailable') : formatTokenCount(subAgentOutputTokens),
+        }) : '');
     });
 
     return {

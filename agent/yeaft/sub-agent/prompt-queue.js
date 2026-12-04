@@ -17,6 +17,7 @@ export function enqueueSubAgentPrompt(agent, prompt, projectContext = {}) {
   if (!Array.isArray(agent.pendingPrompts)) agent.pendingPrompts = [];
   agent.pendingPrompts.push({
     prompt,
+    onUsage: projectContext.onUsage,
     parentEffortDecision: snapshotEffortDecision(projectContext.parentEffortDecision),
     projectSessionIds: Array.isArray(projectContext.projectSessionIds)
       ? projectContext.projectSessionIds.slice()

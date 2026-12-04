@@ -9,6 +9,7 @@ import { sessionActivityRows } from '../../web/stores/helpers/session-activity.j
 import { sessionExecutionKey } from '../../web/stores/helpers/yeaft-session-identity.js';
 import VpTimelinePane from '../../web/components/VpTimelinePane.js';
 import en from '../../web/i18n/en.js';
+import { applySubAgentUsage } from '../../web/stores/helpers/sub-agent-usage.js';
 import { normalizeQueryProgress } from '../../web/stores/helpers/query-progress.js';
 
 const storeFactories = new Map();
@@ -555,6 +556,28 @@ describe('message flow regressions', () => {
       vi.unstubAllGlobals();
       storeFactories.clear();
     }
+  });
+
+  it('updates only the original reply when child usage arrives after the parent turn, and ignores duplicate or stale totals', () => {
+    const scope = { sessionId: 'session', vpId: 'vp', threadId: 'main', turnId: 'older' };
+    const owner = { ...scope, type: 'assistant', agentId: 'agent-a', inputTokens: 120, outputTokens: 10 };
+    const otherAgent = { ...owner, agentId: 'agent-b' };
+    const otherThread = { ...owner, threadId: 'parallel' };
+    const later = { ...owner, turnId: 'later' };
+    const store = { yeaftConversationIdsByAgent: { 'agent-a': 'c' }, messagesMap: { c: [owner, otherAgent, otherThread, later] },
+      yeaftDebugTurnsById: { older: { ...owner, agentId: 'agent-b' } } };
+    const send = (usage, msg = {}) => applySubAgentUsage(store, { agentId: 'agent-a', conversationId: 'c', ...scope,
+      event: { type: 'turn_sub_agent_usage', ...scope, ...usage }, ...msg });
+    send({ subAgentInputTokens: 25, subAgentOutputTokens: 3 });
+    const updated = store.messagesMap.c[0];
+    expect(updated).toStrictEqual({ ...owner, subAgentInputTokens: 25, subAgentOutputTokens: 3 });
+    send({ subAgentInputTokens: 25, subAgentOutputTokens: 3 });
+    send({ subAgentInputTokens: 20, subAgentOutputTokens: -1 });
+    send({ subAgentInputTokens: 200 }, { threadId: 'parallel' });
+    send({ subAgentInputTokens: 200 }, { conversationId: 'obsolete' });
+    expect(store.messagesMap.c[0]).toBe(updated);
+    expect(store.messagesMap.c.slice(1)).toEqual([otherAgent, otherThread, later]);
+    expect(store.yeaftDebugTurnsById.older).not.toHaveProperty('subAgentInputTokens');
   });
 
   it('shows exact scoped turn tokens, inline warnings and a failure-only drilldown', async () => {

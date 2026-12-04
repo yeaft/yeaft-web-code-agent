@@ -62,7 +62,10 @@ export default defineTool({
     // All validation precedes mutation. Original usage/deadline origin are retained.
     agent.budget = { ...agent.budget, ...input.budget };
     if (grants) agent.allowTools = grants.tools;
-    if (input.request_finalize === true) agent.finalizationRequested = true;
+    if (input.request_finalize === true) {
+      agent.finalizationRequested = true;
+      agent.onFinalizationUsage = ctx?.onSubAgentUsage;
+    }
     agent.controlRevision = (agent.controlRevision || 0) + 1;
     if (agent.execution && (agent.budget.max_tool_calls === undefined
         || agent.execution.toolCalls < agent.budget.max_tool_calls * 0.75)) agent.execution.warning = null;

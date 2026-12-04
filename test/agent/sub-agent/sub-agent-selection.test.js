@@ -119,6 +119,47 @@ describe('sub-agent model, effort, scene, and machine protocol', () => {
     vi.restoreAllMocks();
   });
 
+  it('settles each child reply to the submitting callback, including consumed usage from a failed follow-up', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yeaft-sub-agent-usage-'));
+    const missionUsage = vi.fn();
+    const followUpUsage = vi.fn();
+    let requests = 0;
+    const adapter = {
+      async *stream() {
+        requests++;
+        if (requests === 1) {
+          yield { type: 'usage', inputTokens: 2, outputTokens: 3, cacheReadTokens: 8 };
+          yield { type: 'text_delta', text: 'done' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        } else {
+          yield { type: 'usage', inputTokens: 14, outputTokens: 4, cacheReadTokens: 8, cacheTokensAreIncludedInInput: true };
+          const error = new Error('permanent fixture failure');
+          error.replayUnsafe = true;
+          throw error;
+        }
+      },
+    };
+    const ctx = { sessionId: 'usage-test', threadId: 'main', currentVpId: 'tester',
+      parentEngineDeps: { adapter, config: mkCatalogConfig(), trace: new NullTrace(), yeaftDir: dir, subAgentLogDir: dir } };
+    let child;
+    try {
+      const spawn = JSON.parse(await agentTool.execute({ name: 'usage-test', mission: 'first request' },
+        { ...ctx, onSubAgentUsage: missionUsage }));
+      child = getAgentRegistry().get(spawn.agentId);
+      await vi.waitFor(() => expect(child?.status).toBe(STATUS.IDLE));
+      expect(missionUsage.mock.calls).toEqual([[`${child.id}:1`, { inputTokens: 10, outputTokens: 3 }]]);
+      await sendMessage.execute({ agent_id: child.id, message: 'follow-up' }, { ...ctx, onSubAgentUsage: followUpUsage });
+      await child.driverPromise;
+      expect(child.status).toBe(STATUS.FAILED);
+      expect(missionUsage).toHaveBeenCalledTimes(1);
+      expect(followUpUsage.mock.calls).toEqual([[`${child.id}:2`, { inputTokens: 14, outputTokens: 4 }]]);
+    } finally {
+      if (child) await closeAgent.execute({ agent_id: child.id }, ctx);
+      await child?.driverPromise;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('dispatches a scene-mapped child to its exact provider despite slash IDs and caches, then persists the wire effort', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yeaft-sub-agent-task-route-'));
     const events = [];

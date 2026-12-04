@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
+import { projectSubAgentUsage } from './llm/turn-sub-agent-usage.js';
 import { isReservedVpId, validateVpId } from './sessions/ids.js';
 
 const TERMINAL_STOP_REASONS = new Set([
@@ -245,14 +246,22 @@ function makeUsageState() {
   };
 }
 
-function finalUsage(state) {
+function finalUsage(state, children = []) {
+  const child = {};
+  for (const usage of children) {
+    for (const [key, value] of Object.entries(usage)) child[key] = (child[key] || 0) + value;
+  }
+  const input = state.inputTokens + (child.subAgentInputTokens || 0);
+  const output = state.outputTokens + (child.subAgentOutputTokens || 0);
   return {
-    input_tokens: state.inputTokens,
-    output_tokens: state.outputTokens,
+    input_tokens: input,
+    output_tokens: output,
     cache_read_input_tokens: state.cacheReadTokens,
     cache_creation_input_tokens: state.cacheWriteTokens,
-    total_input_tokens: state.inputTokens + state.cacheInputDeltaTokens,
-    total_tokens: state.inputTokens + state.cacheInputDeltaTokens + state.outputTokens,
+    total_input_tokens: input + state.cacheInputDeltaTokens,
+    total_tokens: input + state.cacheInputDeltaTokens + output,
+    ...(child.subAgentInputTokens !== undefined ? { sub_agent_input_tokens: child.subAgentInputTokens } : {}),
+    ...(child.subAgentOutputTokens !== undefined ? { sub_agent_output_tokens: child.subAgentOutputTokens } : {}),
   };
 }
 
@@ -283,6 +292,7 @@ export function createStreamProjector({
         resultText: '',
         stopReason: 'end_turn',
         usage: makeUsageState(),
+        childUsageByTurn: new Map(),
         asyncWaitPendingByLoop: new Map(),
       };
       states.set(key, state);
@@ -302,6 +312,21 @@ export function createStreamProjector({
   const project = ({ vpId = null, event, turnId: fallbackTurnId = null } = {}) => {
     if (!event || typeof event !== 'object') return;
     const state = stateFor(vpId);
+    if (event.type === 'turn_sub_agent_usage') {
+      if (!event.turnId || event.sessionId !== sessionId) return;
+      const usage = projectSubAgentUsage(event);
+      if (!Object.keys(usage).length) return;
+      const previous = state.childUsageByTurn.get(event.turnId) || {};
+      const snapshot = { ...previous };
+      for (const [key, value] of Object.entries(usage)) snapshot[key] = Math.max(previous[key] || 0, value);
+      state.childUsageByTurn.set(event.turnId, snapshot);
+      write({ ...scopeFor(state), turn_id: event.turnId, thread_id: event.threadId, threadId: event.threadId,
+        type: 'sub_agent_usage', usage: {
+          ...(snapshot.subAgentInputTokens !== undefined ? { input_tokens: snapshot.subAgentInputTokens } : {}),
+          ...(snapshot.subAgentOutputTokens !== undefined ? { output_tokens: snapshot.subAgentOutputTokens } : {}),
+        } });
+      return;
+    }
     if (event.type === 'turn_open') {
       if (event.turnId) state.turnId = event.turnId;
       if (event.vpId) state.vpId = event.vpId;
@@ -411,9 +436,13 @@ export function createStreamProjector({
           state.stopReason = event.stopReason;
         }
         break;
-      case 'turn_close':
-        write({ ...base, type: 'turn', subtype: 'stop', duration_ms: event.totalMs, loop_count: event.loopCount, total_tokens: event.totalTokens });
+      case 'turn_close': {
+        const child = state.childUsageByTurn.get(event.turnId);
+        const totalTokens = Number.isSafeInteger(event.totalTokens) ? event.totalTokens
+          + (child?.subAgentInputTokens || 0) + (child?.subAgentOutputTokens || 0) : event.totalTokens;
+        write({ ...base, type: 'turn', subtype: 'stop', duration_ms: event.totalMs, loop_count: event.loopCount, total_tokens: totalTokens });
         break;
+      }
       case 'error': {
         const error = event.error instanceof Error
           ? event.error
@@ -459,7 +488,7 @@ export function createStreamProjector({
     thread_id: state.threadId || 'main',
     stop_reason: state.stopReason,
     result: state.resultText,
-    usage: finalUsage(state.usage),
+    usage: finalUsage(state.usage, state.childUsageByTurn.values()),
   }));
 
   return {
@@ -518,6 +547,7 @@ export async function runStreamTurn({
       sessionId,
       workDir,
       userEffort: effectiveUserEffort,
+      onSubAgentUsage: event => projector.project({ vpId, event }),
       askUser,
       getCurrentTodos,
       setCurrentTodos,

@@ -5,6 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { argsHashOf } from './tool-folding/exec-log.js';
+import { ObservedTokenUsage } from './llm/usage-accounting.js';
 
 const MAX_ENTRIES = 1024;
 const MAX_TOOL_STATS = 128;
@@ -81,7 +82,7 @@ export class QueryProgress {
   #uncertainMutation = false;
   #toolStats = new Map();
   #pendingOutcomes = new Map();
-  #usageTotals = { inputTokens: 0, outputTokens: 0 };
+  #usage = new ObservedTokenUsage();
   #toolStatsTruncated = false;
   #batch = { evidence: false, repeated: false, failed: false };
   #revision = 0;
@@ -98,21 +99,7 @@ export class QueryProgress {
   get hasUncertainMutation() { return this.#uncertainMutation; }
 
   /** Query-local telemetry only: include synchronous side calls, not billing or loop budgets. */
-  usageObserved(usage) {
-    const reported = key => (!Array.isArray(usage.reportedTokenFields) || usage.reportedTokenFields.includes(key))
-      && Number.isSafeInteger(usage[key]) && usage[key] >= 0;
-    const cacheInputDelta = usage.cacheTokensAreIncludedInInput ? 0
-      : (usage.cacheReadTokens || 0) + (usage.cacheWriteTokens || 0);
-    this.#usageTotals.inputTokens += (usage.inputTokens || 0) + cacheInputDelta;
-    this.#usageTotals.outputTokens += usage.outputTokens || 0;
-    const inputReported = reported('inputTokens') || (!usage.cacheTokensAreIncludedInInput
-      && ['cacheReadTokens', 'cacheWriteTokens'].some(key => reported(key) && usage[key] > 0));
-    for (const [key, known] of [['inputTokens', inputReported], ['outputTokens', reported('outputTokens')]]) {
-      if (!known) continue;
-      if (Number.isSafeInteger(this.#usageTotals[key]) && this.#usageTotals[key] >= 0) this.#state[key] = this.#usageTotals[key];
-      else delete this.#state[key];
-    }
-  }
+  usageObserved(usage) { this.#usage.observe(usage); }
 
   /** Caller feedback/new owned task results may invalidate prior observations. */
   resetEvidence() {
@@ -275,7 +262,7 @@ export class QueryProgress {
   }
 
   snapshot(identity = {}) {
-    return { type: 'query_progress', ...identity, revision: ++this.#revision, ...this.#state,
+    return { type: 'query_progress', ...identity, revision: ++this.#revision, ...this.#state, ...this.#usage.snapshot(),
       toolStats: [...this.#toolStats.values()].map(stats => ({ ...stats })),
       ...(this.#toolStatsTruncated ? { toolStatsTruncated: true } : {}) };
   }
