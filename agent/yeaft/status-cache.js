@@ -38,7 +38,7 @@ export function createYeaftStatusCache(options = {}) {
   let watcher = null;
   let settleTimer = null;
   let watchingDir = null;
-  let onCatalogChange = null;
+  let onConfigRead = null;
 
   function buildEvent() {
     return { type: 'yeaft_status', availableModels: [], ...snapshot, refreshing: false };
@@ -67,6 +67,9 @@ export function createYeaftStatusCache(options = {}) {
       .update(JSON.stringify({ model, modelEffort, availableModels }))
       .digest('hex');
     const changed = catalogDigest !== snapshot?.catalogDigest;
+    // Runtime routing can change without any public model change (e.g. key or
+    // endpoint rotation). The runtime owns that separate, private deduplication.
+    if (refreshRuntime) onConfigRead?.(config);
     if (!changed && !snapshot?.refreshError) return replay ? emitSnapshot() : buildEvent();
 
     const refreshedAt = now();
@@ -86,7 +89,6 @@ export function createYeaftStatusCache(options = {}) {
       refreshError: null,
       refreshing: false,
     };
-    if (changed && refreshRuntime) onCatalogChange?.(config);
     return emitSnapshot();
   }
 
@@ -182,12 +184,12 @@ export function createYeaftStatusCache(options = {}) {
   }
 
   // Called at registration, including reconnect. Never arms a periodic read.
-  function start({ onChanged } = {}) {
+  function start({ onRead } = {}) {
     const reason = watchingDir ? 'reconnect' : 'startup';
     clearTimeout(settleTimer);
     settleTimer = null;
     watchingDir = configDir();
-    onCatalogChange = onChanged || null;
+    onConfigRead = onRead || null;
     rebindWatch();
     return refresh({ reason, replay: true, refreshRuntime: true });
   }
@@ -196,7 +198,7 @@ export function createYeaftStatusCache(options = {}) {
     clearTimeout(settleTimer);
     settleTimer = null;
     watchingDir = null;
-    onCatalogChange = null;
+    onConfigRead = null;
     const previous = watcher;
     watcher = null;
     previous?.close();

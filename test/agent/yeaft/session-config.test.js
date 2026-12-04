@@ -5,10 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import ctx from '../../../agent/context.js';
 import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
 import { loadConfig } from '../../../agent/yeaft/config.js';
-import { getPluginConfig, updatePluginConfig } from '../../../agent/yeaft/config-api.js';
+import { getLlmConfig, getPluginConfig, updatePluginConfig } from '../../../agent/yeaft/config-api.js';
+import { createYeaftStatusCache } from '../../../agent/yeaft/status-cache.js';
 import { flushAllAgentPerfTraces } from '../../../agent/yeaft/perf-trace.js';
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
-import { __testHooks, __testResetVpState, __testSetSession, handleYeaftUpdateSessionConfig, refreshLiveSessionCatalog } from '../../../agent/yeaft/web-bridge.js';
+import { __testHooks, __testResetVpState, __testSetSession, handleYeaftUpdateSessionConfig, refreshLiveSessionCatalog, refreshLiveSessionConfig, ensureSessionLoaded } from '../../../agent/yeaft/web-bridge.js';
 import { _resetAgentRegistry } from '../../../agent/yeaft/tools/agent.js';
 import { loadSessionConfig, resolveSessionConfig, saveSessionConfig } from '../../../agent/yeaft/sessions/session-config.js';
 import { createSession } from '../../../agent/yeaft/sessions/session-store.js';
@@ -124,21 +125,80 @@ describe('Yeaft session-scoped model config', () => {
     const provider = (name, model) => ({ name, protocol: 'openai-chat-completions', baseUrl: `https://${name}.invalid/v1`, apiKey: 'fixture', models: [model] });
     const oldProvider = provider('initial', 'old');
     const sandbox = provider('sandbox', 'new');
-    writeFileSync(path, JSON.stringify({ providers: [oldProvider], primaryModel: 'initial/old' }));
+    writeFileSync(path, JSON.stringify({ providers: [oldProvider], modelEffort: 'medium' }));
     const initial = loadConfig({ dir: root });
     const adapter = new AdapterRouter({ providers: initial.providers });
     const refreshConfig = vi.fn();
     ctx.CONFIG = { yeaftDir: root };
     __testSetSession({ yeaftDir: root, config: initial, adapter, engine: { refreshConfig }, trace: new NullTrace() });
-    writeFileSync(path, JSON.stringify({ providers: [oldProvider, sandbox], primaryModel: 'sandbox/new' }));
+    writeFileSync(path, JSON.stringify({ providers: [sandbox], modelEffort: 'high' }));
     const fresh = loadConfig({ dir: root });
     await refreshLiveSessionCatalog(fresh);
-    expect(refreshConfig).toHaveBeenCalledWith(expect.objectContaining({ model: 'sandbox/new', primaryModel: 'sandbox/new' }));
+    expect(refreshConfig).toHaveBeenCalledWith(expect.objectContaining({ model: 'sandbox/new', primaryModel: null, modelEffort: 'high' }));
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }));
     try {
       await adapter.call({ model: 'sandbox/new', messages: [{ role: 'user', content: 'Hi' }] });
       expect(String(fetch.mock.calls[0][0])).toBe('https://sandbox.invalid/v1/chat/completions');
     } finally { fetch.mockRestore(); }
+  });
+
+  it('refreshes endpoint and key on a natural config read without publishing an unchanged model list', async () => {
+    const root = makeDir();
+    const path = join(root, 'config.json');
+    const write = (host, key) => writeFileSync(path, JSON.stringify({ providers: [{
+      name: 'sandbox', protocol: 'openai-chat-completions', baseUrl: `https://${host}.invalid/v1`, apiKey: key, models: ['same'],
+    }] }));
+    write('old', 'old-fixture');
+    const initial = loadConfig({ dir: root });
+    const adapter = new AdapterRouter({ providers: initial.providers });
+    ctx.CONFIG = { yeaftDir: root };
+    __testSetSession({ yeaftDir: root, config: initial, adapter, trace: new NullTrace() });
+    const emit = vi.fn();
+    const watch = () => { throw Object.assign(new Error('No file notifications'), { code: 'ENOSYS' }); };
+    const cache = createYeaftStatusCache({ getYeaftDir: () => root, emit, watch });
+    let applied;
+    cache.start({ onRead: config => { applied = refreshLiveSessionCatalog(config); } });
+    await applied;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }));
+    try {
+      write('new', 'new-fixture');
+      const onReadConfig = vi.fn();
+      getLlmConfig(root, { onReadConfig });
+      cache.refresh({ reason: 'llm_config_read', refreshRuntime: true, jsonConfig: onReadConfig.mock.lastCall[0] });
+      await applied;
+      await adapter.call({ model: 'sandbox/same', messages: [{ role: 'user', content: 'Hi' }] });
+      expect(String(fetch.mock.calls[0][0])).toBe('https://new.invalid/v1/chat/completions');
+      expect(new Headers(fetch.mock.calls[0][1].headers).get('authorization')).toBe('Bearer new-fixture');
+      expect(emit).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(emit.mock.calls)).not.toMatch(/old-fixture|new-fixture|\.invalid/);
+    } finally {
+      cache.stop();
+      fetch.mockRestore();
+    }
+  });
+
+  it('does not let a watcher update waiting for plugin teardown overwrite a later settings save', async () => {
+    const root = makeDir();
+    const path = join(root, 'config.json');
+    const write = (model, plugins) => writeFileSync(path, JSON.stringify({
+      primaryModel: `sandbox/${model}`, providers: [{ name: 'sandbox', apiKey: 'fixture', models: [model] }], plugins,
+    }));
+    write('before');
+    const config = loadConfig({ dir: root });
+    const adapter = { refreshProviders: vi.fn() };
+    const engine = { refreshConfig: vi.fn() };
+    ctx.CONFIG = { yeaftDir: root };
+    __testSetSession({ yeaftDir: root, config, adapter, engine, trace: new NullTrace() });
+    write('watch', { tools: ['FileRead'] });
+    const older = refreshLiveSessionCatalog(loadConfig({ dir: root }));
+    write('settings');
+    const newer = refreshLiveSessionConfig();
+    const nextSend = ensureSessionLoaded().then(runtime => runtime.config.model);
+    await Promise.all([older, newer]);
+    expect(await nextSend).toBe('sandbox/settings');
+    expect(config.model).toBe('sandbox/settings');
+    expect(adapter.refreshProviders.mock.lastCall[0][0].models).toEqual(['settings']);
+    expect(engine.refreshConfig).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'sandbox/settings' }));
   });
 
   it('publishes persisted config to cached engines at the next provider boundary without aborting a running stream', async () => {

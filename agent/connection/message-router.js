@@ -154,7 +154,7 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
 
       sendConversationList();
       sendAgentMetricsSnapshot();
-      startYeaftStatusRefresh({ onChanged: refreshLiveSessionCatalog });
+      startYeaftStatusRefresh({ onRead: refreshLiveSessionCatalog });
 
       // fix-yeaft-session-per-agent: eagerly broadcast this agent's
       // yeaft session snapshot on register so the unified sidebar can
@@ -678,7 +678,7 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
 
     case 'yeaft_model_switch':
     case 'unify_model_switch':
-      handleYeaftModelSwitch(msg);
+      await handleYeaftModelSwitch(msg);
       break;
 
     case 'yeaft_reset':
@@ -779,7 +779,7 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
     case 'yeaft_update_group_config':
     case 'unify_update_group_config':
     case 'yeaft_update_session_config':
-      handleYeaftUpdateSessionConfig(msg);
+      await handleYeaftUpdateSessionConfig(msg);
       break;
     case 'yeaft_archive_group':
     case 'unify_archive_group':
