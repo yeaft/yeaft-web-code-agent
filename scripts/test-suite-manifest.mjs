@@ -9,6 +9,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/agent/peer-crypto.test.js",
   "test/agent/peer-service.test.js",
   "test/agent/cosmic-web-briefing.test.js",
+  "test/agent/local-run.test.js",
   "test/agent/unix-upgrade.test.js",
   "test/agent/upgrade-registry.test.js",
   "test/agent/upgrade-idle.test.js",

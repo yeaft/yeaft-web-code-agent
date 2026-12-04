@@ -174,9 +174,13 @@ export async function runLocal(args, options = {}) {
   for (const [signal, handler] of signalHandlers) process.once(signal, handler);
 
   const spawnChild = options.spawn || spawn;
+  // `local --background` runs this function in a DETACHED_PROCESS with no
+  // console. Windows would then give each console child a new visible window
+  // for its whole lifetime; foreground runs still share the caller's console.
+  const childStdio = { stdio: 'inherit', windowsHide: true };
   try {
     const server = spawnChild(process.execPath, [paths.serverEntry], {
-      stdio: 'inherit',
+      ...childStdio,
       env: {
         ...process.env,
         PORT: String(config.port),
@@ -194,7 +198,7 @@ export async function runLocal(args, options = {}) {
 
     const agentDir = dirname(fileURLToPath(import.meta.url));
     const agent = spawnChild(process.execPath, [join(agentDir, 'index.js')], {
-      stdio: 'inherit',
+      ...childStdio,
       env: {
         ...process.env,
         SERVER_URL: `ws://${LOCAL_HOST}:${config.port}`,
