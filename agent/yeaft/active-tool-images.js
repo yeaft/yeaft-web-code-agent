@@ -6,8 +6,8 @@ import { imageDimensionsFromBase64 } from './image-dimensions.js';
 const RECENT_TOOL_BATCHES = 3;
 export const MAX_REQUEST_IMAGES = 5;
 const TOOL_IMAGE_BASE64_CHARS = 3 * 1024 * 1024;
-// If previewing fails, a single recent original can still be useful. Never
-// combine this exception with other tool images or bypass the route fitter.
+// If previewing fails, a single recent original can still be useful. Do not
+// combine this exception with other active tool images or bypass the route fitter.
 const SINGLE_IMAGE_BASE64_CHARS = 8 * 1024 * 1024;
 const MAX_NEW_PREVIEWS_PER_REQUEST = 4;
 const imagesIn = message => Array.isArray(message.content) ? message.content : [];
@@ -22,6 +22,7 @@ export function activeToolImageBudget({ routeLimits, contextWindow = Infinity, m
   return {
     count: routeLimits?.count ?? MAX_REQUEST_IMAGES,
     recentBatches: routeLimits ? Infinity : RECENT_TOOL_BATCHES,
+    separateCarry: Boolean(routeLimits),
     bytes: Math.min(mediaByteBudget, TOOL_IMAGE_BASE64_CHARS),
     singleBytes: Math.min(mediaByteBudget, SINGLE_IMAGE_BASE64_CHARS),
     visualTokens: routeLimits ? Math.min(MAX_ACTIVE_VISUAL_TOKENS,
@@ -62,10 +63,12 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
   // A rollover attaches completed tool evidence to a synthetic user row. Its
   // transport role changes, its origin (and retention budget) does not.
   const toolEvidenceParts = provenance?.toolEvidenceParts ?? new WeakSet();
+  const carriedEvidenceParts = provenance?.carriedEvidenceParts ?? new WeakSet();
   const markEvidence = part => { if (inlineImage(part)) toolEvidenceParts.add(part); };
   const copyImageState = (from, to) => {
     if (!inlineImage(to)) return;
     if (toolEvidenceParts.has(from)) markEvidence(to);
+    if (carriedEvidenceParts.has(from)) carriedEvidenceParts.add(to);
     const origin = previewOrigins.get(from);
     if (origin) previewOrigins.set(to, origin);
     const path = pathOf(from);
@@ -121,6 +124,11 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
     const sent = new Set();
     const frozen = emptyUsage();
     const mutable = emptyUsage();
+    // Prior views have a separate bounded allowance at seed construction.
+    // Charging them to active work would induce another paid rollover even
+    // when the next batch fits. They still count in the hard route/body/window fits.
+    const carried = emptyUsage();
+    const isCarried = part => budget.separateCarry && carriedEvidenceParts.has(part);
     let recentBatches = 0, newPreviews = 0;
     let inToolBatch = false;
     let duplicateImages = 0, staleImages = 0, previewImages = 0;
@@ -131,7 +139,7 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
         if (!inlineImage(part)) continue;
         sent.add(keyFor(part));
         sent.add(identityOf(part));
-        if (message.role === 'tool' || toolEvidenceParts.has(part)) charge(frozen, costOf(part));
+        if (message.role === 'tool' || toolEvidenceParts.has(part)) charge(isCarried(part) ? carried : frozen, costOf(part));
       }
     }
     const seen = new Set(sent);
@@ -192,7 +200,8 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
           continue;
         }
         const cost = costOf(fitted);
-        const resource = limitReached(combined(frozen, mutable), cost, budget);
+        const prior = isCarried(part);
+        const resource = prior ? null : limitReached(combined(frozen, mutable), cost, budget);
         if (resource) {
           if (toolRow && canRollover && frozen.count > 0 && !limitReached(mutable, cost, budget)) {
             throw new ToolImagePrefixBudgetError(resource);
@@ -210,7 +219,7 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
         }
         seen.add(key);
         seen.add(wireKey);
-        charge(mutable, cost);
+        charge(prior ? carried : mutable, cost);
         if (fitted !== part) {
           previewImages++;
           // Identical files under distinct paths can share encoded bytes but not
@@ -226,7 +235,7 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
       if (next) out[i] = { ...message, content: next.flat() };
     }
     return { messages: duplicateImages || staleImages || previewImages ? out : messages,
-      duplicateImages, staleImages, previewImages, ...combined(frozen, mutable) };
+      duplicateImages, staleImages, previewImages, ...combined(combined(frozen, mutable), carried) };
   }
   // A new segment may carry a small, distinct selection of already delivered
   // views, without replaying their tool arcs. Leave the latest batch and user
@@ -269,13 +278,16 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
       seedImages++;
       mediaByteBudget -= cost.bytes;
       charge(usage, cost);
-      markEvidence(part);
-      parts.push(label, part);
+      const selected = { ...part };
+      copyImageState(part, selected);
+      markEvidence(selected);
+      carriedEvidenceParts.add(selected);
+      parts.push(label, selected);
     }
     return parts;
   };
   // Manual retry keeps only weak metadata, not the strong preview cache.
-  project.provenance = { previewOrigins, pathFor, toolEvidenceParts };
+  project.provenance = { previewOrigins, pathFor, toolEvidenceParts, carriedEvidenceParts };
   project.pathOf = pathOf;
   project.markEvidence = markEvidence;
   project.rememberPreview = rememberPreview;

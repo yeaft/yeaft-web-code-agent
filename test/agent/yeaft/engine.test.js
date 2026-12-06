@@ -637,7 +637,8 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
   describe('active signed Anthropic prefixes', () => {
     const response = (id, tool, input = {}, model = 'claude-opus-4.8', usage) => {
       const blocks = [{ type: 'thinking', thinking: `private-${id}`, signature: `signature-${id}` },
-        tool ? { type: 'tool_use', id, name: tool, input } : { type: 'text', text: 'Finished safely.' }];
+        ...(Array.isArray(tool) ? tool.map((call, i) => ({ type: 'tool_use', id: `${id}-${i}`, ...call }))
+          : [tool ? { type: 'tool_use', id, name: tool, input } : { type: 'text', text: 'Finished safely.' }])];
       const events = [{ type: 'message_start', message: { id, model, role: 'assistant', content: [], ...(usage ? { usage } : {}) } },
         ...blocks.flatMap((content_block, index) => [{ type: 'content_block_start', index, content_block }, { type: 'content_block_stop', index }]),
         { type: 'message_delta', delta: { stop_reason: tool ? 'tool_use' : 'end_turn' } }, { type: 'message_stop' }];
@@ -848,14 +849,14 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
         expect(final.images).toContain(newest);
         if (signed && !gatewayRejects) {
           expect(requests[0].images).toEqual(screenshots);
-          expect(final.images.length).toBeLessThanOrEqual(19);
+          expect(final.images.length).toBeLessThanOrEqual(20);
           expect(final.request.messages).toHaveLength(1);
           expect(JSON.stringify(final.request)).not.toContain('signature-shot-');
           expect(JSON.stringify(final.request)).toContain(path(0));
           expect(events.find(event => event.type === 'llm_retry')).toMatchObject({ reason: 'context_rollover', errorName: 'LLMImageLimitError' });
         } else if (gatewayRejects) {
           expect(events.find(event => event.type === 'llm_retry')).toMatchObject({ reason: 'request_image_recovery', statusCode: 400 });
-          expect(final.images.length).toBeLessThanOrEqual(19);
+          expect(final.images.length).toBeLessThanOrEqual(20);
         } else {
           expect(final.images).toEqual([...screenshots.slice(1), newest]);
           expect(JSON.stringify(final.request)).toContain(path(0));
@@ -1001,6 +1002,75 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
       }
     }
 
+    async function verifyRolloverWithParallelImages(batchSize) {
+      const dir = mkdtempSync(join(tmpdir(), 'yeaft-rollover-image-batch-'));
+      const requests = [], summaries = [], executed = [];
+      const usage = { input_tokens: 20_000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+      const gif = (id, width, height) => {
+        const bytes = Buffer.alloc(24, id);
+        bytes.write('GIF89a'); bytes.writeUInt16LE(width, 6); bytes.writeUInt16LE(height, 8);
+        return bytes.toString('base64');
+      };
+      const uploads = Array.from({ length: 7 }, (_, n) => gif(n + 60, 16, 16));
+      const earlier = [gif(0, 2240, 1540), gif(1, 2240, 1540)];
+      const latest = Array.from({ length: batchSize }, (_, n) => gif(n + 2, 192, 108));
+      const next = Array.from({ length: 4 }, (_, n) => gif(n + 40, 2240, 1540));
+      const shots = [...earlier, ...latest, ...next];
+      const batch = images => images.map(data => ({ name: 'ViewImage', input: { file_path: `${shots.indexOf(data)}.gif` } }));
+      const imagesIn = content => !Array.isArray(content) ? []
+        : content.flatMap(part => part.type === 'image' ? [part.source.data] : imagesIn(part.content));
+      try {
+        vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+          const body = anthropicWireWithoutCache(init);
+          if (!body.stream) {
+            summaries.push(body);
+            return new Response(JSON.stringify({ content: [{ type: 'text', text: 'Images inspected; finish comparison.' }],
+              stop_reason: 'end_turn', usage }), { headers: { 'content-type': 'application/json' } });
+          }
+          requests.push(body);
+          const step = requests.length;
+          if (step === 3) return new Response('prompt is too long', { status: 400 });
+          const tools = step === 1 ? batch(earlier) : step === 2 ? batch(latest)
+            : step === 4 && batchSize === 1 ? batch(next) : undefined;
+          return response(`image-batch-${step}`, tools, {}, 'claude-opus-4.8', usage);
+        }));
+        const store = new ConversationStore(dir);
+        const engine = new Engine({ adapter: router('claude-opus-4.8'), trace, yeaftDir: dir, conversationStore: store,
+          config: { model: 'gateway/claude-opus-4.8', maxOutputTokens: 1024, projectDocMaxBytes: 0 } });
+        engine.registerTool({ name: 'ViewImage', description: 'Read image evidence', parameters: { type: 'object' },
+          execute: async ({ file_path }) => {
+            const index = Number.parseInt(file_path, 10);
+            executed.push(index);
+            return JSON.stringify({ path: file_path, image: 'data:image/gif;base64,' + shots[index] });
+          } });
+        const events = [];
+        for await (const event of engine.query({ prompt: 'Compare these views.', sessionId: 'parallel-views',
+          promptParts: [{ type: 'text', text: 'Compare these views.' }, ...uploads.map(data => ({
+            type: 'image', source: { type: 'base64', media_type: 'image/gif', data },
+          }))],
+        })) events.push(event);
+        expect(events.filter(event => event.type === 'error')).toEqual([]);
+        expect(events.filter(event => event.type === 'turn_end' && event.terminal)).toEqual([expect.objectContaining({ stopReason: 'end_turn' })]);
+        expect(summaries).toHaveLength(1);
+        const fresh = requests[3];
+        expect(fresh.messages).toHaveLength(1);
+        const required = batchSize === 1 ? [...uploads, ...earlier, ...latest] : [...uploads, ...latest];
+        expect(fresh.messages.flatMap(row => imagesIn(row.content))).toEqual(required);
+        if (batchSize === 1) {
+          const continued = requests[4].messages;
+          expect(continued.slice(0, fresh.messages.length)).toEqual(fresh.messages);
+          expect(continued.flatMap(row => imagesIn(row.content))).toEqual([...required, ...next]);
+        }
+        const total = earlier.length + latest.length + (batchSize === 1 ? next.length : 0);
+        expect(executed).toEqual(Array.from({ length: total }, (_, n) => n));
+        expect(store.loadAllBySession('parallel-views').filter(row => row.role === 'tool')).toHaveLength(total);
+      } finally {
+        vi.unstubAllGlobals();
+        await closeConversationHistoryIndexes();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
     // A PNG screenshot saved as .jpg is sent with its real type (previewed when
     // large) instead of failing the turn on the gateway's type check.
     async function verifyMisnamedScreenshot() {
@@ -1120,6 +1190,8 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
       if (trigger === 'provider') {
         await verifyRepeatedLocalRollover();
         await assertLongImageLoop();
+        await verifyRolloverWithParallelImages(20);
+        await verifyRolloverWithParallelImages(1);
         await verifyRoutePreviewDeduplication();
         await verifyMisnamedScreenshot();
         for (const mode of ['unsigned', 'signed', 'signed-preview', 'stricter-gateway']) await verifyImageLimitContinuation(mode);

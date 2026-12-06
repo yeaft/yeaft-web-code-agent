@@ -4622,23 +4622,21 @@ export class Engine {
               const input = seedInputTokens(seed);
               return input < seedInputLimit && input + rolloverOutputReserve <= currentContextWindow;
             };
-            const seedImageCount = requestImageLimits
-              ? Math.max(0, Math.min(requestImageLimits.count, requestImageLimits.manyCount) - 1) : MAX_REQUEST_IMAGES;
-            // A useful overview survives a real rollover, followed by a recent
-            // view and the newest tool batch. Prior evidence is optional: don't
-            // give it room at the expense of the current inputs or next batch.
-            if (requestImageLimits && signedAnthropicPrefix && !rollSignedBody) {
+            // Use the actual route for user uploads and the latest batch. The
+            // many-image threshold only limits optional carry, since it changes
+            // the dimensions allowed for every image rather than total capacity.
+            if (requestImageLimits && signedAnthropicPrefix && !Number.isFinite(learnedRequestBodyCap)) {
+              const maxSeedImages = Math.max(0, Math.min(requestImageLimits.count, requestImageLimits.manyCount) - 1);
               const seedWith = carried => contextRolloverSeed(summary, rolloverUserRequests,
                 { toolImageEvidence: [...carried, ...toolImageEvidence] });
               const carried = projectToolImages.carryEvidence(signedAnthropicPrefix.messages, nextRolloverSeed,
-                toolImageBudget, { maxSeedImages: seedImageCount, mediaByteBudget: mediaByteBudget - inlineMediaBytes([nextRolloverSeed]),
+                toolImageBudget, { maxSeedImages, mediaByteBudget: mediaByteBudget - inlineMediaBytes([nextRolloverSeed]),
                   fitsSeed: parts => seedFits(seedWith(parts)) });
               if (carried.length) nextRolloverSeed = seedWith(carried);
             }
             if (Number.isFinite(mediaByteBudget)) [nextRolloverSeed] = trimWireMedia([nextRolloverSeed], mediaByteBudget);
             if (requestImageLimits) {
-              const seedImageLimits = { ...requestImageLimits, count: seedImageCount };
-              const fittedSeed = await fitAnthropicImages([nextRolloverSeed], seedImageLimits, {
+              const fittedSeed = await fitAnthropicImages([nextRolloverSeed], requestImageLimits, {
                 pathForImage: projectToolImages.pathOf,
                 preview: previewForRoute,
                 imageKey: projectToolImages.wireKey,
