@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import { contextRolloverLocalHandoff, contextRolloverSeed, generateContextRollover, streamContextRollover } from '../../../agent/yeaft/context-rollover.js';
 import { createRequire } from 'node:module';
-import { createActiveToolImageProjector, ToolImagePrefixBudgetError } from '../../../agent/yeaft/active-tool-images.js';
+import { activeToolImageBudget, createActiveToolImageProjector, ToolImagePrefixBudgetError } from '../../../agent/yeaft/active-tool-images.js';
 import { makeModelImagePreview, MODEL_IMAGE_TARGET_BYTES } from '../../../agent/yeaft/model-image-preview.js';
 import { fitProviderRequestToContext } from '../../../agent/yeaft/history-window.js';
 import { capRequestImages, trimWireMedia, wireToolImageEvidence } from '../../../agent/yeaft/wire-media.js';
 import { stepDownRetryEffort } from '../../../agent/yeaft/effort.js';
 import { LLMAuthError, LLMRateLimitError, LLMServerError } from '../../../agent/yeaft/llm/adapter.js';
+import { ANTHROPIC_IMAGE_LIMITS } from '../../../agent/yeaft/llm/anthropic-images.js';
 
 const byteLength = text => Buffer.byteLength(text, 'utf8');
 
@@ -119,7 +120,7 @@ async function assertActiveToolImageProjection() {
     const capped = capRequestImages(projected.messages, 5, {
       frozenLength: 1,
       pathForImage: project.pathOf,
-      isImageAnnotation: project.isImageAnnotation,
+      isImageAnnotation: project.isPreviewAnnotation,
     });
     // Frozen row[0] kept (1), plus newest 4 images from row[3] (u2..u5) = 5 total; u1 and big omitted.
     expect(capped.totalImages).toBe(5);
@@ -152,6 +153,53 @@ async function assertActiveToolImageProjection() {
     expect(stepDownRetryEffort('medium', { model: 'claude-opus-4-8', protocol: 'anthropic' })).toBeNull();
     expect(stepDownRetryEffort('ultra', { model: 'gpt-5', protocol: 'openai-responses' })).toBe('max');
     expect(stepDownRetryEffort('xhigh', { model: 'gpt-5', protocol: 'openai-responses', effortContext: { supportsEffort: false } })).toBeNull();
+  });
+
+  await verify('admits crops by pixel and encoded size even across separate unsigned batches', async () => {
+    const shots = (width, height) => Array.from({ length: 13 }, (_, n) => {
+      const bytes = Buffer.alloc(24, n);
+      bytes.write('GIF89a');
+      bytes.writeUInt16LE(width, 6);
+      bytes.writeUInt16LE(height, 8);
+      return { type: 'image', source: { type: 'base64', media_type: 'image/gif', data: bytes.toString('base64') } };
+    });
+    const project = createActiveToolImageProjector();
+    const budget = activeToolImageBudget({ routeLimits: ANTHROPIC_IMAGE_LIMITS });
+    const small = shots(192, 108);
+    const large = shots(2100, 1450);
+    const tape = images => images.flatMap((part, n) => [call(`view-${n}`), result(`view-${n}`, part)]);
+    const roomy = await project(tape(small), { budget });
+    expect(imageParts(roomy.messages)).toEqual(small);
+    expect(roomy).toMatchObject({ bytes: 13 * 32, visualTokens: 13 * 28 });
+    const full = tape(large.slice(0, 6));
+    const newer = tape(large.slice(6, 7));
+    await expect(project([...full, ...newer], { budget, frozenLength: full.length + 1, canRollover: true }))
+      .rejects.toMatchObject({ resource: 'visual_tokens' });
+    const oneImageBudget = activeToolImageBudget({ routeLimits: ANTHROPIC_IMAGE_LIMITS, mediaByteBudget: 48 });
+    await expect(project([...tape(small.slice(0, 1)), ...tape(small.slice(1, 2))],
+      { budget: oneImageBudget, frozenLength: 3, canRollover: true })).rejects.toMatchObject({ resource: 'bytes' });
+  });
+  await verify('carries only delivered, distinct views without displacing original uploads or the latest batch', async () => {
+    const original = image('d'.repeat(300_000)), latest = image('current-crop');
+    const originalRow = result('overview', original);
+    const croppedRow = result('recent', image('last-crop'));
+    const pathForImage = part => part === original ? 'overview.png' : undefined;
+    const project = createActiveToolImageProjector({ pathForImage, preview: async () => image('overview-preview') });
+    const delivered = project.copySnapshot((await project([originalRow, croppedRow])).messages);
+    const resumed = createActiveToolImageProjector({ provenance: project.provenance, pathForImage });
+    const upload = image('user-upload');
+    resumed.markEvidence(latest);
+    const seed = { role: 'user', content: [upload, latest] };
+    const budget = activeToolImageBudget({ routeLimits: ANTHROPIC_IMAGE_LIMITS });
+    expect(resumed.carryEvidence(delivered, seed, budget, { maxSeedImages: 2, mediaByteBudget: Infinity })).toEqual([]);
+    expect(resumed.carryEvidence(delivered, seed, budget, { maxSeedImages: 5, mediaByteBudget: 0 })).toEqual([]);
+    const retained = resumed.carryEvidence(delivered, seed, budget, { maxSeedImages: 3, mediaByteBudget: 24 });
+    expect(retained).toEqual([expect.objectContaining({ text: expect.stringContaining('overview.png') }), image('overview-preview')]);
+    const fresh = resumed.copySnapshot([{ role: 'user', content: [upload, ...retained, latest] }]);
+    const repeat = await resumed([...fresh, result('read-again', original)], { budget, frozenLength: 1, canRollover: true });
+    expect(imageParts(repeat.messages)).toEqual([upload, image('overview-preview'), latest]);
+    expect(repeat.messages.at(-1).content[1].text).toContain('already supplied in this context');
+    expect(seed.content).toEqual([upload, latest]);
   });
 
   await verify('keeps an honest, reopenable reference if the only duplicate payload is removed later', async () => {

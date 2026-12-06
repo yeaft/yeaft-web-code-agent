@@ -53,7 +53,7 @@ import { referencePersistedAttachmentHistory } from './attachments.js';
 import { capRequestImages, inlineMediaBytes, omitHistoricalImages, trimWireMedia, wireToolImageEvidence } from './wire-media.js';
 import { fitAnthropicImages, LLMImageLimitError } from './llm/anthropic-images.js';
 import { makeImagePreview } from './image-preview.js';
-import { createActiveToolImageProjector, MAX_REQUEST_IMAGES, ToolImagePrefixBudgetError } from './active-tool-images.js';
+import { activeToolImageBudget, createActiveToolImageProjector, MAX_REQUEST_IMAGES, ToolImagePrefixBudgetError } from './active-tool-images.js';
 import { isVpForeign, readContent as readScopeContent } from './memory/store.js';
 import { ActiveMemorySet } from './memory/ams.js';
 import { cleanMemoryPromptText } from './memory/prompt-cleanup.js';
@@ -2931,7 +2931,9 @@ export class Engine {
     // Work Center owns the request shape used for durable dispatch/recovery.
     const useSessionCompactionPolicy = scenario !== 'work-item' && !prepareProviderRequest;
     const contextRolloverRatio = useSessionCompactionPolicy ? SESSION_COMPACTION_INPUT_RATIO : LEGACY_CONTEXT_ROLLOVER_INPUT_RATIO;
-    const projectToolImages = createActiveToolImageProjector({ pathForImage: part => viewImagePartPaths.get(part) });
+    const projectToolImages = createActiveToolImageProjector({
+      pathForImage: part => viewImagePartPaths.get(part), provenance: resume?.toolImageProvenance,
+    });
     const previewForRoute = async (part, edge, bytes) => {
       const preview = await makeImagePreview(part, edge, bytes, signal);
       projectToolImages.rememberPreview(part, preview);
@@ -3167,6 +3169,7 @@ export class Engine {
       const requestPerfStart = perfNowMs();
       let requestMediaBytes = 0;
       let requestImageLimits = null;
+      let toolImageBudget;
       let firstEventTraced = false;
       traceRequest('llm.request_start', {
         detail: {
@@ -3524,10 +3527,16 @@ export class Engine {
           return modelMessage;
         });
 
+        const imageLimits = useSessionCompactionPolicy && !pendingServerOperation
+          ? requestAdapter.getImageLimits?.(currentModel) : null;
+        requestImageLimits = imageLimits && singleImageDimensionMode.has(currentModel)
+          ? { ...imageLimits, count: Math.min(imageLimits.count, imageLimits.manyCount) } : imageLimits;
+        toolImageBudget = activeToolImageBudget({ routeLimits: requestImageLimits,
+          contextWindow: currentContextWindow * providerContextScale, mediaByteBudget });
         if (useSessionCompactionPolicy && !pendingServerOperation) {
           const frozenLength = signedAnthropicPrefix ? signedAnthropicPrefix.messages.length + 1 : 0;
           const images = await projectToolImages(wireMessages, {
-            frozenLength,
+            budget: toolImageBudget, frozenLength,
             canRollover: Boolean(signedAnthropicPrefix && successfulRequestsSinceRollover > 0
               && !prepareProviderRequest && !executionPolicy?.finalize && !progressReporting),
             signal,
@@ -3535,19 +3544,20 @@ export class Engine {
           wireMessages = images.messages;
           if (images.duplicateImages || images.staleImages || images.previewImages) {
             this.#trace.log?.('request_tool_image_projection', { sessionId: runtimeSessionId, turnId: queryTurnId,
-              duplicateImages: images.duplicateImages, staleImages: images.staleImages, previewImages: images.previewImages });
+              duplicateImages: images.duplicateImages, staleImages: images.staleImages, previewImages: images.previewImages,
+            toolImages: images.count, toolImageBytes: images.bytes, toolImageVisualTokens: images.visualTokens });
           }
           // Bound total images per provider request across tool results and
           // user uploads (newest images win; older ones become reopenable text
           // references). When a route supplies an explicit image policy (e.g.
           // Anthropic's many-image fitter), leave its higher count/dimension
           // contract intact while tool-image projection already caps tool replay
-          // to MAX_REQUEST_IMAGES.
+          // by encoded bytes and visual tokens.
           if (!requestAdapter.getImageLimits?.(currentModel)) {
             const capped = capRequestImages(wireMessages, MAX_REQUEST_IMAGES, {
               frozenLength,
               pathForImage: projectToolImages.pathOf,
-              isImageAnnotation: projectToolImages.isImageAnnotation,
+              isImageAnnotation: projectToolImages.isPreviewAnnotation,
             });
             wireMessages = capped.messages;
             if (capped.omittedImages > 0) {
@@ -3564,7 +3574,7 @@ export class Engine {
           const capped = capRequestImages(wireMessages, MAX_REQUEST_IMAGES, {
             frozenLength,
             pathForImage: projectToolImages.pathOf,
-            isImageAnnotation: projectToolImages.isImageAnnotation,
+            isImageAnnotation: projectToolImages.isPreviewAnnotation,
           });
           wireMessages = capped.messages;
           if (capped.omittedImages > 0) {
@@ -3640,10 +3650,6 @@ export class Engine {
           for (const id of compact.compactedIds) compactedToolCallIds.add(id);
         }
 
-        const imageLimits = useSessionCompactionPolicy && !pendingServerOperation
-          ? requestAdapter.getImageLimits?.(currentModel) : null;
-        requestImageLimits = imageLimits && singleImageDimensionMode.has(currentModel)
-          ? { ...imageLimits, count: imageLimits.manyCount } : imageLimits;
         if (requestImageLimits) {
           const images = await fitAnthropicImages(wireMessages, requestImageLimits, {
             frozenLength: signedAnthropicPrefix ? signedAnthropicPrefix.messages.length + 1 : 0,
@@ -4469,9 +4475,11 @@ export class Engine {
             continue;
           }
         }
-        const contextNeedsRollover = err instanceof ProviderContextBudgetError || err instanceof LLMContextError;
-        const rollSignedToolImages = err instanceof ToolImagePrefixBudgetError && signedAnthropicPrefix;
-        if (replaySafe && (rollSignedImage || rollSignedBody || (contextNeedsRollover && (signedAnthropicPrefix || rolloverSeed))) && toolCalls.length === 0
+        const isToolImageBudgetError = err instanceof ToolImagePrefixBudgetError;
+        const contextNeedsRollover = !isToolImageBudgetError && (err instanceof ProviderContextBudgetError || err instanceof LLMContextError);
+        const rollSignedToolImages = isToolImageBudgetError && signedAnthropicPrefix && canRecoverRequestSize;
+        if (replaySafe && (rollSignedImage || rollSignedBody || rollSignedToolImages
+            || (contextNeedsRollover && (signedAnthropicPrefix || rolloverSeed))) && toolCalls.length === 0
             && successfulRequestsSinceRollover > 0 && !pendingServerOperation && err?.workItemFailureKind == null) {
           endAttemptTrace('context_rollover');
           if (responseText) prepareRetryContinuation();
@@ -4603,19 +4611,32 @@ export class Engine {
             // Apply the same projection before estimating the seed. Keep the
             // original paths with the latest evidence even if the images cannot fit.
             const evidenceRows = useSessionCompactionPolicy && (rollSignedImage || signedAnthropicPrefix)
-              ? (await projectToolImages(latestToolRows, { signal })).messages
+              ? (await projectToolImages(latestToolRows, { budget: toolImageBudget, signal })).messages
               : rollSignedBody ? latestToolRows : [];
             const toolImageEvidence = wireToolImageEvidence(evidenceRows, viewImageToolPaths, projectToolImages.isImageAnnotation);
             // Keep the origin of tool images after moving them to a user-role seed.
             for (const part of toolImageEvidence) projectToolImages.markEvidence(part);
             let nextRolloverSeed = contextRolloverSeed(summary, rolloverUserRequests, { toolImageEvidence });
+            const seedInputLimit = currentContextWindow * contextRolloverRatio / 2;
+            const seedFits = seed => {
+              const input = seedInputTokens(seed);
+              return input < seedInputLimit && input + rolloverOutputReserve <= currentContextWindow;
+            };
+            // Use the actual route for user uploads and the latest batch. The
+            // many-image threshold only limits optional carry, since it changes
+            // the dimensions allowed for every image rather than total capacity.
+            if (requestImageLimits && signedAnthropicPrefix && !Number.isFinite(learnedRequestBodyCap)) {
+              const maxSeedImages = Math.max(0, Math.min(requestImageLimits.count, requestImageLimits.manyCount) - 1);
+              const seedWith = carried => contextRolloverSeed(summary, rolloverUserRequests,
+                { toolImageEvidence: [...carried, ...toolImageEvidence] });
+              const carried = projectToolImages.carryEvidence(signedAnthropicPrefix.messages, nextRolloverSeed,
+                toolImageBudget, { maxSeedImages, mediaByteBudget: mediaByteBudget - inlineMediaBytes([nextRolloverSeed]),
+                  fitsSeed: parts => seedFits(seedWith(parts)) });
+              if (carried.length) nextRolloverSeed = seedWith(carried);
+            }
             if (Number.isFinite(mediaByteBudget)) [nextRolloverSeed] = trimWireMedia([nextRolloverSeed], mediaByteBudget);
             if (requestImageLimits) {
-              // Leave room for the next tool batch even if the seed contains
-              // a wide image or the gateway has learned the lower count cap.
-              const seedImageLimits = { ...requestImageLimits,
-                count: Math.min(requestImageLimits.count, requestImageLimits.manyCount) - 1 };
-              const fittedSeed = await fitAnthropicImages([nextRolloverSeed], seedImageLimits, {
+              const fittedSeed = await fitAnthropicImages([nextRolloverSeed], requestImageLimits, {
                 pathForImage: projectToolImages.pathOf,
                 preview: previewForRoute,
                 imageKey: projectToolImages.wireKey,
@@ -4625,12 +4646,10 @@ export class Engine {
             } else {
               [nextRolloverSeed] = capRequestImages([nextRolloverSeed], MAX_REQUEST_IMAGES, {
                 pathForImage: projectToolImages.pathOf,
-                isImageAnnotation: projectToolImages.isImageAnnotation,
+                isImageAnnotation: projectToolImages.isPreviewAnnotation,
               }).messages;
             }
-            const mediaSeedInput = seedInputTokens(nextRolloverSeed);
-            if (mediaSeedInput >= currentContextWindow * contextRolloverRatio / 2
-                || mediaSeedInput + rolloverOutputReserve > currentContextWindow) {
+            if (!seedFits(nextRolloverSeed)) {
               nextRolloverSeed = contextRolloverSeed(summary, rolloverUserRequests, { omitMedia: true, toolImageEvidence });
             }
             // Never silently trim the last human instructions or the new
@@ -4674,7 +4693,8 @@ export class Engine {
             }
             this.#trace.log?.('context_rollover', { sessionId: runtimeSessionId,
               turnId: queryTurnId, model: currentModel, contextWindow: currentContextWindow,
-              segment: rolloverCount, sourceMessageCount: rolloverCursor, handoff: handoffKind });
+              segment: rolloverCount, sourceMessageCount: rolloverCursor, handoff: handoffKind,
+              ...(rollSignedToolImages ? { imageBudgetResource: err.resource } : {}) });
             yield queryProgress.snapshot(progressIdentity);
             yield { type: 'turn_end', turnNumber, stopReason: 'llm_retry', threadId };
             continue;
@@ -5081,6 +5101,7 @@ export class Engine {
             signedAnthropicPrefix, rolloverSeed, rolloverSummary, rolloverCursor, rolloverCount,
             rolloverUserRequests, successfulRequestsSinceRollover, compactedToolCallIds, deduplicatedToolCallIds,
             learnedRequestBodyCap, mediaByteBudget, viewImageToolPaths, viewImagePartPaths,
+            toolImageProvenance: projectToolImages.provenance,
             singleImageDimensionMode, repeatedToolResultRefs, completeReadResultIds,
             turnNumber, continueTurns, consecutiveEmptyMaxTokens, pauseContinueTurns, toolLoopTurns, fullResponseText,
             displayImageAnchorMessage, lastPersistedAssistantMessage, lastPersistedAssistantTextMessage,
