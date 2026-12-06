@@ -933,13 +933,16 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
       let step = 0, summaries = 0;
       const toolRuns = [], requests = [];
       const usage = { input_tokens: 1000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
-      const imageFor = index => {
+      const imageFor = (index, upload = false) => {
         const data = Buffer.alloc(16, index);
         data.write('GIF89a');
-        data.writeUInt16LE(index === 30 ? 3303 : 1200, 6);
-        data.writeUInt16LE(912, 8);
+        data.writeUInt16LE(upload ? 16 : index === 30 ? 3303 : 1200, 6);
+        data.writeUInt16LE(upload ? 16 : 912, 8);
         return data.toString('base64');
       };
+      const uploadData = Array.from({ length: 7 }, (_, n) => imageFor(n + 60, true));
+      const uploads = uploadData.map(data => ({ type: 'image', source: { type: 'base64', media_type: 'image/gif', data } }));
+      let previousWire;
       const imagesIn = content => !Array.isArray(content) ? []
         : content.flatMap(block => block.type === 'image' ? [block.source.data] : imagesIn(block.content));
       try {
@@ -952,11 +955,14 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
               content: [{ type: 'text', text: 'Screenshots collected so far; continue without repeating tools.' }], usage,
             }), { headers: { 'content-type': 'application/json' } });
           }
-          const images = body.messages.flatMap(row => imagesIn(row.content));
-          requests.push({ images, seed: body.messages.length === 1 ? JSON.stringify(body.messages[0].content) : null });
-          // Duplicate responses or a late rollover would grow the wire tape.
-          expect(images.length).toBeLessThanOrEqual(5); // the last segment's evidence counts too
-          expect(new Set(images).size).toBe(images.length);
+          const allImages = body.messages.flatMap(row => imagesIn(row.content));
+          expect(allImages.slice(0, uploads.length)).toEqual(uploadData);
+          const images = allImages.slice(uploads.length);
+          const seed = body.messages.length === 1 ? JSON.stringify(body.messages[0].content) : null;
+          if (previousWire && !seed) expect(body.messages.slice(0, previousWire.length)).toEqual(previousWire);
+          previousWire = body.messages;
+          requests.push({ images, seed, wire: JSON.stringify(body.messages) });
+          expect(new Set(allImages).size).toBe(allImages.length);
           const n = step++;
           return response(`long-image-${n}`, n < 31 ? 'ViewImage' : undefined,
             n < 31 ? { file_path: `fixture-${n}.gif` } : {}, 'claude-opus-4.8', usage);
@@ -971,15 +977,22 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
             return JSON.stringify({ path: file_path, image: 'data:image/gif;base64,' + imageFor(n === 1 ? 0 : n) });
           } });
         const events = [];
-        for await (const event of engine.query({ prompt: 'Inspect thirty-one screenshots', sessionId: 'long-image-loop' })) events.push(event);
+        for await (const event of engine.query({ prompt: 'Inspect thirty-one screenshots', sessionId: 'long-image-loop',
+          promptParts: [{ type: 'text', text: 'Inspect thirty-one screenshots' }, ...uploads],
+        })) events.push(event);
         expect(events.filter(event => event.type === 'error')).toEqual([]);
         expect(events.filter(event => event.type === 'turn_end' && event.terminal)).toEqual([expect.objectContaining({ stopReason: 'end_turn' })]);
-        expect(summaries).toBe(5);
+        expect(summaries).toBeGreaterThan(0); // small encoded files can still exhaust the pixel budget
+        expect(summaries).toBeLessThan(5);
         expect(requests).toHaveLength(32);
         expect(requests[2].images).toEqual([imageFor(0)]);
+        expect(requests[2].wire).toContain('already supplied in this context');
+        expect(requests[12].images).toEqual([imageFor(0), ...Array.from({ length: 10 }, (_, n) => imageFor(n + 2))]);
         expect(requests.at(-1).images).toContain(imageFor(30));
-        expect(requests.at(-1).images).not.toContain(imageFor(0));
-        expect(requests.filter(r => r.seed?.includes('Image evidence from completed tool result'))).toHaveLength(5);
+        expect(requests.at(-1).images).toContain(imageFor(0));
+        const seeds = requests.filter(r => r.seed?.includes('Image evidence from completed tool result'));
+        expect(seeds).toHaveLength(summaries);
+        expect(seeds.every(r => r.images.includes(imageFor(0)) && r.seed.includes('fixture-0.gif'))).toBe(true);
         expect(toolRuns).toEqual(Array.from({ length: 31 }, (_, n) => n));
       } finally {
         globalThis.fetch = originalFetch;

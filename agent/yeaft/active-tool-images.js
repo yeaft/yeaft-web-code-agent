@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { makeModelImagePreview, MODEL_IMAGE_TARGET_BASE64_CHARS } from './model-image-preview.js';
 import { ProviderContextBudgetError } from './llm/provider-state.js';
+import { imageDimensionsFromBase64 } from './image-dimensions.js';
 
 const RECENT_TOOL_BATCHES = 3;
 export const MAX_REQUEST_IMAGES = 5;
-const TOOL_IMAGE_COUNT = MAX_REQUEST_IMAGES;
 const TOOL_IMAGE_BASE64_CHARS = 3 * 1024 * 1024;
 // If previewing fails, a single recent original can still be useful. Never
 // combine this exception with other tool images or bypass the route fitter.
@@ -13,38 +13,75 @@ const MAX_NEW_PREVIEWS_PER_REQUEST = 4;
 const imagesIn = message => Array.isArray(message.content) ? message.content : [];
 const inlineImage = part => part?.type === 'image' && part.source?.type === 'base64'
   && typeof part.source.data === 'string' && part.source.data.length > 0;
-const fits = (count, chars, next, limit = TOOL_IMAGE_COUNT) => count < limit
-  && (chars + next <= TOOL_IMAGE_BASE64_CHARS || (count === 0 && next <= SINGLE_IMAGE_BASE64_CHARS));
+// The largest Claude vision tier charges at most this many 28px patches.
+// Use it as an upper estimate across Messages models, including gateway IDs.
+const MAX_CLAUDE_IMAGE_TOKENS = 4784;
+const MAX_ACTIVE_VISUAL_TOKENS = 24_000;
+
+export function activeToolImageBudget({ routeLimits, contextWindow = Infinity, mediaByteBudget = Infinity } = {}) {
+  return {
+    count: routeLimits?.count ?? MAX_REQUEST_IMAGES,
+    recentBatches: routeLimits ? Infinity : RECENT_TOOL_BATCHES,
+    bytes: Math.min(mediaByteBudget, TOOL_IMAGE_BASE64_CHARS),
+    singleBytes: Math.min(mediaByteBudget, SINGLE_IMAGE_BASE64_CHARS),
+    visualTokens: routeLimits ? Math.min(MAX_ACTIVE_VISUAL_TOKENS,
+      Math.max(MAX_CLAUDE_IMAGE_TOKENS, Math.floor(contextWindow * 0.15))) : Infinity,
+  };
+}
+
+const emptyUsage = () => ({ count: 0, bytes: 0, visualTokens: 0 });
+const combined = (a, b) => ({ count: a.count + b.count, bytes: a.bytes + b.bytes,
+  visualTokens: a.visualTokens + b.visualTokens });
+const charge = (usage, image) => Object.assign(usage, combined(usage, image));
+function limitReached(usage, image, budget) {
+  if (usage.count >= budget.count) return 'count';
+  const bytesLimit = usage.count === 0 ? budget.singleBytes : budget.bytes;
+  if (usage.bytes + image.bytes > bytesLimit) return 'bytes';
+  if (usage.visualTokens + image.visualTokens > budget.visualTokens) return 'visual_tokens';
+  return null;
+}
 
 export class ToolImagePrefixBudgetError extends ProviderContextBudgetError {
-  constructor() { super('older tool images are locked in the signed prefix'); }
+  constructor(resource) {
+    super('older tool images are locked in the signed prefix');
+    this.resource = resource;
+  }
 }
 
 /** A query-local projection. Keep tool IDs, text, documents, uploads and
  * frozen messages intact. Digests describe the actual bytes, not object IDs
  * or paths, so matching also works after a signed snapshot is cloned. */
-export function createActiveToolImageProjector({ pathForImage, preview = makeModelImagePreview } = {}) {
+export function createActiveToolImageProjector({ pathForImage, preview = makeModelImagePreview, provenance } = {}) {
   const keys = new WeakMap();
-  const previewOrigins = new WeakMap();
+  const imageCosts = new WeakMap();
   const previews = new Map();
-  const pathFor = new WeakMap();
   const imageAnnotations = new WeakSet();
+  const previewAnnotations = new WeakSet();
+  const previewOrigins = provenance?.previewOrigins ?? new WeakMap();
+  const pathFor = provenance?.pathFor ?? new WeakMap();
   // A rollover attaches completed tool evidence to a synthetic user row. Its
   // transport role changes, its origin (and retention budget) does not.
-  const toolEvidenceParts = new WeakSet();
+  const toolEvidenceParts = provenance?.toolEvidenceParts ?? new WeakSet();
   const markEvidence = part => { if (inlineImage(part)) toolEvidenceParts.add(part); };
   const copyImageState = (from, to) => {
     if (!inlineImage(to)) return;
     if (toolEvidenceParts.has(from)) markEvidence(to);
     const origin = previewOrigins.get(from);
     if (origin) previewOrigins.set(to, origin);
+    const path = pathOf(from);
+    if (path) pathFor.set(to, path);
   };
   const copySnapshot = (messages, snapshot) => {
     for (let i = 0; i < messages.length; i++) {
       const originals = imagesIn(messages[i]);
       if (!originals.length) continue;
       const copies = imagesIn(snapshot[i]);
-      for (let p = 0; p < originals.length; p++) copyImageState(originals[p], copies[p]);
+      for (let p = 0; p < originals.length; p++) {
+        const from = originals[p], to = copies[p];
+        copyImageState(from, to);
+        if (keys.has(from)) keys.set(to, keys.get(from));
+        if (imageCosts.has(from)) imageCosts.set(to, imageCosts.get(from));
+      }
     }
     return snapshot;
   };
@@ -56,12 +93,20 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
     return keys.get(part);
   };
   const pathOf = part => pathFor.get(part) ?? pathForImage?.(part);
+  const costOf = part => {
+    if (!imageCosts.has(part)) {
+      const size = imageDimensionsFromBase64(part.source.data);
+      const visualTokens = size ? Math.min(MAX_CLAUDE_IMAGE_TOKENS,
+        Math.ceil(size.width / 28) * Math.ceil(size.height / 28)) : MAX_CLAUDE_IMAGE_TOKENS;
+      imageCosts.set(part, { count: 1, bytes: Buffer.byteLength(part.source.data, 'utf8'), visualTokens });
+    }
+    return imageCosts.get(part);
+  };
+  const identityOf = part => previewOrigins.get(part) ?? keyFor(part);
   const rememberPreview = (from, to) => {
     if (!inlineImage(from) || !inlineImage(to)) return;
     copyImageState(from, to);
     previewOrigins.set(to, previewOrigins.get(from) ?? keyFor(from));
-    const path = pathOf(from);
-    if (path) pathFor.set(to, path);
   };
   const marker = (reason, part, { hint = null } = {}) => {
     const path = pathOf(part);
@@ -72,27 +117,24 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
     return { type: 'text', text: `[${reason}${guidance}]` };
   };
 
-  async function project(messages, { frozenLength = 0, canRollover = false, signal } = {}) {
-    const seen = new Set();
-    let frozenToolImages = 0, frozenToolChars = 0;
-    let mutableCount = 0, mutableChars = 0;
+  async function project(messages, { budget = activeToolImageBudget(), frozenLength = 0, canRollover = false, signal } = {}) {
+    const sent = new Set();
+    const frozen = emptyUsage();
+    const mutable = emptyUsage();
     let recentBatches = 0, newPreviews = 0;
     let inToolBatch = false;
     let duplicateImages = 0, staleImages = 0, previewImages = 0;
-    for (let i = 0; i < frozenLength; i++) {
+    for (let i = 0; i < Math.min(frozenLength, messages.length); i++) {
       const message = messages[i];
       if (message.role !== 'user' && message.role !== 'tool') continue;
       for (const part of imagesIn(message)) {
         if (!inlineImage(part)) continue;
-        seen.add(keyFor(part));
-        const origin = previewOrigins.get(part);
-        if (origin) seen.add(origin);
-        if (message.role === 'tool' || toolEvidenceParts.has(part)) {
-          frozenToolImages++;
-          frozenToolChars += part.source.data.length;
-        }
+        sent.add(keyFor(part));
+        sent.add(identityOf(part));
+        if (message.role === 'tool' || toolEvidenceParts.has(part)) charge(frozen, costOf(part));
       }
     }
+    const seen = new Set(sent);
     const out = messages.slice();
     // Latest mutable occurrence wins. Only accepted payloads become anchors.
     for (let i = messages.length - 1; i >= frozenLength; i--) {
@@ -108,19 +150,26 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
         imageAnnotations.add(text);
         (next ??= content.slice())[index] = text;
       };
+      const omitDuplicate = (index, part, matched) => {
+        duplicateImages++;
+        const previous = matched.some(key => sent.has(key));
+        omit(index, `Image not included in this tool result (duplicate content).${previous
+          ? ' The same image was already supplied in this context.' : ''}`, part, previous
+          ? { hint: `${pathOf(part) ? ` Original: ${JSON.stringify(pathOf(part))}.` : ''} Reuse the existing image or your findings; crop only if more detail is needed.` }
+          : undefined);
+      };
       for (let p = content.length - 1; p >= 0; p--) {
         const part = content[p];
         if (!inlineImage(part) || (!toolRow && !toolEvidenceParts.has(part))) continue;
         const key = keyFor(part);
         let fitted = previews.get(key) ?? part;
         if (seen.has(key) || (fitted !== part && seen.has(keyFor(fitted)))) {
-          duplicateImages++;
-          // This marker claims nothing about whether the sole copy survives
-          // subsequent route/body/token fitting. The path remains usable.
-          omit(p, 'Image not included in this tool result (duplicate content).', part);
+          // Only a frozen copy is confirmed on the wire. A mutable match may
+          // still be removed by a later provider/body/context fitter.
+          omitDuplicate(p, part, [key, keyFor(fitted)]);
           continue;
         }
-        if (recentBatches > RECENT_TOOL_BATCHES) {
+        if (recentBatches > budget.recentBatches) {
           staleImages++;
           omit(p, 'Older tool image not sent.', part);
           continue;
@@ -139,29 +188,29 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
         }
         const wireKey = keyFor(fitted);
         if (seen.has(wireKey)) {
-          duplicateImages++;
-          omit(p, 'Image not included in this tool result (duplicate content).', part);
+          omitDuplicate(p, part, [wireKey]);
           continue;
         }
-        const chars = fitted.source.data.length;
-        if (!fits(frozenToolImages + mutableCount, frozenToolChars + mutableChars, chars)) {
-          if (toolRow && canRollover && frozenToolImages > 0 && fits(mutableCount, mutableChars, chars)) throw new ToolImagePrefixBudgetError();
+        const cost = costOf(fitted);
+        const resource = limitReached(combined(frozen, mutable), cost, budget);
+        if (resource) {
+          if (toolRow && canRollover && frozen.count > 0 && !limitReached(mutable, cost, budget)) {
+            throw new ToolImagePrefixBudgetError(resource);
+          }
           staleImages++;
           const path = pathOf(part);
-          const countCapped = frozenToolImages + mutableCount >= TOOL_IMAGE_COUNT;
-          if (countCapped) {
-            omit(p, `Image not sent: at most ${TOOL_IMAGE_COUNT} images can be attached per request (newest ${TOOL_IMAGE_COUNT} kept).`, part, {
-              hint: `${path ? ` Original: ${JSON.stringify(path)}.` : ''} Analyze the currently visible images and record findings first before opening another batch of up to ${TOOL_IMAGE_COUNT} images; do not reopen images you already inspected.`,
+          if (resource === 'count') {
+            omit(p, `Image not sent: at most ${budget.count} images can be attached per request.`, part, {
+              hint: `${path ? ` Original: ${JSON.stringify(path)}.` : ''} Record findings from the visible images first; do not reopen images you already inspected.`,
             });
           } else {
-            omit(p, 'Tool image not sent: image retention budget.', part);
+            omit(p, `Tool image not sent: image retention budget (${resource === 'bytes' ? 'encoded size' : 'visual tokens'}).`, part);
           }
           continue;
         }
         seen.add(key);
         seen.add(wireKey);
-        mutableCount++;
-        mutableChars += chars;
+        charge(mutable, cost);
         if (fitted !== part) {
           previewImages++;
           // Identical files under distinct paths can share encoded bytes but not
@@ -170,14 +219,63 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
           rememberPreview(part, selected);
           const annotation = marker('Model image preview.', part);
           imageAnnotations.add(annotation);
+          previewAnnotations.add(annotation);
           (next ??= content.slice())[p] = [annotation, selected];
         }
       }
       if (next) out[i] = { ...message, content: next.flat() };
     }
     return { messages: duplicateImages || staleImages || previewImages ? out : messages,
-      duplicateImages, staleImages, previewImages };
+      duplicateImages, staleImages, previewImages, ...combined(frozen, mutable) };
   }
+  // A new segment may carry a small, distinct selection of already delivered
+  // views, without replaying their tool arcs. Leave the latest batch and user
+  // attachments untouched; optional images only use spare seed capacity.
+  project.carryEvidence = (delivered, seed, budget, { maxSeedImages, mediaByteBudget, fitsSeed }) => {
+    const usage = emptyUsage();
+    const seen = new Set();
+    let seedImages = 0;
+    for (const part of imagesIn(seed)) {
+      if (!['image', 'input_image', 'image_url'].includes(part?.type)) continue;
+      seedImages++;
+      if (!inlineImage(part)) continue;
+      seen.add(identityOf(part));
+      seen.add(keyFor(part));
+      if (toolEvidenceParts.has(part)) charge(usage, costOf(part));
+    }
+    let first, last;
+    for (const message of delivered) {
+      if (message.role !== 'tool' && message.role !== 'user') continue;
+      for (const part of imagesIn(message)) {
+        if (!inlineImage(part) || (message.role === 'user' && !toolEvidenceParts.has(part))) continue;
+        if (seen.has(identityOf(part)) || seen.has(keyFor(part))) continue;
+        first ??= part;
+        last = part;
+      }
+    }
+    const parts = [];
+    for (const part of [first, last]) {
+      if (!part || seen.has(identityOf(part)) || seen.has(keyFor(part))) continue;
+      const cost = costOf(part);
+      if (seedImages >= maxSeedImages || cost.bytes > mediaByteBudget
+          || limitReached(usage, cost, { count: Math.max(0, budget.count - 1),
+            bytes: Math.floor(budget.bytes / 2), singleBytes: Math.floor(budget.bytes / 2),
+            visualTokens: Math.floor(budget.visualTokens / 2) })) continue;
+      const path = pathOf(part);
+      const label = { type: 'text', text: `\nPreviously supplied tool image${path ? `; original: ${JSON.stringify(path)}` : ''}.\n` };
+      if (fitsSeed && !fitsSeed([...parts, label, part])) continue;
+      seen.add(identityOf(part));
+      seen.add(keyFor(part));
+      seedImages++;
+      mediaByteBudget -= cost.bytes;
+      charge(usage, cost);
+      markEvidence(part);
+      parts.push(label, part);
+    }
+    return parts;
+  };
+  // Manual retry keeps only weak metadata, not the strong preview cache.
+  project.provenance = { previewOrigins, pathFor, toolEvidenceParts };
   project.pathOf = pathOf;
   project.markEvidence = markEvidence;
   project.rememberPreview = rememberPreview;
@@ -185,5 +283,6 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
   project.isToolEvidence = part => toolEvidenceParts.has(part);
   project.copySnapshot = messages => copySnapshot(messages, structuredClone(messages));
   project.isImageAnnotation = part => imageAnnotations.has(part);
+  project.isPreviewAnnotation = part => previewAnnotations.has(part);
   return project;
 }
