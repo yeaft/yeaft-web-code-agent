@@ -4509,7 +4509,7 @@ describe('File Canvas and route-scoped composer references', () => {
 
   it('auto-attaches only a Creation selection and consumes it only after successful send', async () => {
     const { wrapper: canvas, selectPassage, file } = await canvasAiFixture(() => ({}), undefined, { selectionScope: 'workspace' });
-    const { default: ChatInput } = await import('../../web/components/ChatInput.js');
+    const ChatInput = await configureComposerRoute();
     const sendFn = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
     const composer = render(ChatInput, { translate: interpolateTranslation, props: { canvasRouteKey: routeKey, sendFn } });
     const otherComposer = render(ChatInput, { props: { canvasRouteKey: otherRoute, sendFn } });
