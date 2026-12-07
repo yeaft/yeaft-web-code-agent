@@ -66,6 +66,10 @@ Creation 正文选区会以「当前选区」显示在同一会话的输入框�
 
 ### 3.2 关键数据字段与工作区操作
 
+Windows Agent 可以在本机已有的项目目录中初始化 Creation，包括与 Agent 数据目录不同盘的项目。初始化会补齐 `docs/`、`images/`、`videos/`、`sources/`；已有 README 保留，重名但内容不同的素材另存，不会覆盖。删除 Creation 不会删除用户提供的目录。
+
+Windows 实现使用可选依赖 `koffi` 调用系统目录句柄接口，按父句柄逐级打开子项，不跟随重解析点（包括 junction）。仅支持普通本地固定盘和大小写不敏感的目录；UNC、映射盘、目录链接以及缺少原生依赖的安装会拒绝初始化，不会退回不安全的路径写入。支持范围是创建、绑定与恢复外部工作区；Creation 面板的专用文件读写和整目录素材导入仍要求 Linux。
+
 在 `agent/yeaft/creations/store.js` 与 `agent/yeaft/creations/service.js` 中：
 
 - **关联字段**：Creation 记录新增并持久化可选的 `sessionId`、`projectId`、`rootDir`（经 `lstatSync` + `realpathSync` 校验为无符号链接的规范目录）。

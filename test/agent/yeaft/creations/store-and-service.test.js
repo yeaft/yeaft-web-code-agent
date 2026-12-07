@@ -169,6 +169,57 @@ describe('Creation folder workspaces', () => {
     expect(readFileSync(join(legacy, 'keep.txt'), 'utf8')).toBe('legacy data');
   });
 
+  it.runIf(process.platform === 'win32')('initializes a Windows project in place and preserves its files on retry and deletion', () => {
+    const rootDir = join(dir, '设计 Project');
+    mkdirSync(join(rootDir, 'DoCs'), { recursive: true });
+    writeFileSync(join(rootDir, 'ReadMe.Md'), 'Existing project');
+    const payload = { title: 'Design Doc', category: 'design', importKey: 'bind-folder:design', initializeFolder: true, rootDir,
+      files: [{ name: '参考.txt', data: b64('source bytes') }] };
+    const { creation } = req('create_creation', payload);
+    expect(req('create_creation', payload)).toMatchObject({ deduplicated: true, creation: { id: creation.id, rootDir } });
+    expect(store.resolveWorkspaceBinding(creation.id).boundRootIdentity.windowsFileId).toMatch(/^[a-f0-9]{48}$/);
+    expect(readdirSync(rootDir).sort()).toEqual(['DoCs', 'ReadMe.Md', 'images', 'sources', 'videos'].sort());
+    req('delete_creation', { creationId: creation.id, purgeWorkspace: true });
+    expect(readFileSync(join(rootDir, 'ReadMe.Md'), 'utf8')).toBe('Existing project');
+    expect(readFileSync(join(rootDir, 'sources', '参考.txt'), 'utf8')).toBe('source bytes');
+  });
+
+  it.runIf(process.platform === 'win32')('rejects a Windows junction during preflight without publishing any output', () => {
+    const rootDir = join(dir, 'project'), other = join(dir, 'other');
+    mkdirSync(rootDir); mkdirSync(other);
+    symlinkSync(other, join(rootDir, 'sources'), 'junction');
+    expect(() => req('create_creation', { rootDir, initializeFolder: true, textSources: ['source bytes'] })).toThrow(err('INVALID_PATH'));
+    expect(readdirSync(rootDir)).toEqual(['sources']);
+    expect(readdirSync(other)).toEqual([]);
+    expect(store.listCreations()).toEqual([]);
+  });
+
+  it.runIf(process.platform === 'win32').each(['original', 'replacement'])('recovers a Windows reservation only on its original file (%s)', variant => {
+    const rootDir = join(dir, 'project');
+    mkdirSync(rootDir);
+    const payload = { rootDir, initializeFolder: true, id: 'win-retry', title: 'Design Doc', importKey: 'bind-folder:win-retry' };
+    const transact = store.transaction.bind(store);
+    const hook = vi.spyOn(store, 'transaction').mockImplementation(fn => {
+      const result = transact(fn);
+      if (!store.tx) {
+        const row = store.one('SELECT published_outputs_json FROM creation_materialization_journal WHERE creation_id=?', payload.id);
+        if (row && JSON.parse(row.published_outputs_json).readme?.complete === false) throw new Error('test interruption');
+      }
+      return result;
+    });
+    try { expect(() => store.createCreation(payload)).toThrow('test interruption'); } finally { hook.mockRestore(); }
+    const path = join(rootDir, 'README.md');
+    if (variant === 'replacement') renameSync(path, join(rootDir, 'old-reservation'));
+    writeFileSync(path, '# Des');
+    if (variant === 'replacement') {
+      expect(() => store.createCreation(payload)).toThrow(err('CONFLICT'));
+      expect(readFileSync(path, 'utf8')).toBe('# Des');
+    } else {
+      expect(store.createCreation(payload)).toMatchObject({ rootDir, deduplicated: true });
+      expect(readFileSync(path, 'utf8')).toBe('# Design Doc\n\n\n');
+    }
+  });
+
   it('rejects private storage roots and their ancestors with real sibling namespaces', () => {
     const namespace = ownerId => ({ yeaftDir: dir,
       namespaceKey: createHash('sha256').update(`server\0agent\0${ownerId}`).digest('hex').slice(0, 24),

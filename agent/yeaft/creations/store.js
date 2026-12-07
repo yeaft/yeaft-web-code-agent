@@ -10,6 +10,7 @@ import {
   LIMITS, boundedText, decodeBase64, defaultCelestialPlacement, fail, safeId,
 } from './constants.js';
 import { parseSource, searchTerms, sniffSourceMimeType } from './source-parser.js';
+import { openWindowsOutput, validateWindowsName, windowsFileId, windowsVolumePath, withWindowsDirectory } from './windows-directory.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS creations (id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, data TEXT NOT NULL);
@@ -178,7 +179,8 @@ const publicationPath = output => output?.relPath ?? output;
 const isIncompletePublication = output => output?.complete === false;
 const fdPath = fd => `/proc/self/fd/${fd}`;
 const sameInode = (a, b) => a?.dev === b.dev && a?.ino === b.ino;
-const rootIdentityOf = stat => ({ dev: String(stat.dev), ino: String(stat.ino) });
+const rootIdentityOf = stat => ({ dev: String(stat.dev), ino: String(stat.ino),
+  ...(stat.windowsFileId ? { windowsFileId: stat.windowsFileId } : {}) });
 const matchesRootIdentity = (stat, identity) => String(stat.dev) === identity.dev && String(stat.ino) === identity.ino;
 
 function requirePinnedWorkspace() {
@@ -637,7 +639,7 @@ export class CreationStore {
         if (importKey?.startsWith('bind-folder:')) {
           // Keep the verified target and identity even if the untouched journal is retired.
           pending.pendingBindTarget = externalRoot;
-          pending.pendingBindIdentity = { dev: rootIdentity.dev, ino: rootIdentity.ino };
+          pending.pendingBindIdentity = rootIdentity;
           this.run('UPDATE creations SET data=? WHERE id=?', json(pending), id);
         }
         newlyCreatedJournalToken = { target_dir: externalRoot, temp_files_json: '[]',
@@ -673,7 +675,10 @@ export class CreationStore {
         // An unchanged path must not silently adopt a replacement inode.
         const boundRootIdentity = record.rootDir === rootDir ? record.boundRootIdentity : undefined;
         const stat = this.#canonicalDirectoryStat(rootDir, { code: 'INVALID_REQUEST', boundRootIdentity });
-        record.boundRootIdentity = rootIdentityOf(stat);
+        record.boundRootIdentity = process.platform === 'win32' && (input.initializeFolder === true || boundRootIdentity?.windowsFileId)
+          ? this.#withExternalDirectory(rootDir, rootDir, { rootIdentity: boundRootIdentity ?? rootIdentityOf(stat) },
+            (_fd, _check, _path, pinned) => rootIdentityOf(pinned))
+          : rootIdentityOf(stat);
       }
       record.rootDir = rootDir;
     }
@@ -966,7 +971,11 @@ export class CreationStore {
     if (path !== this.#workspacePath(id) && path !== this.#workspacePath(id, LEGACY_WORKSPACE_CONTAINER)) {
       this.#assertExternalFolder(path);
     }
-    return this.#assertNoSymlinkDir(path, { code: 'INVALID_REQUEST', allowMissing, boundRootIdentity });
+    const found = this.#assertNoSymlinkDir(path, { code: 'INVALID_REQUEST', allowMissing, boundRootIdentity });
+    if (found && boundRootIdentity?.windowsFileId) {
+      this.#withExternalDirectory(path, path, { rootIdentity: boundRootIdentity }, () => {});
+    }
+    return found;
   }
 
   resolveWorkspaceBinding(id) {
@@ -1274,8 +1283,8 @@ export class CreationStore {
     }
   }
 
-  #journalPlanJson(planned, { dev, ino }) {
-    return json({ root_dev: dev, root_ino: ino, ...planned });
+  #journalPlanJson(planned, { dev, ino, windowsFileId }) {
+    return json({ root_dev: dev, root_ino: ino, ...(windowsFileId ? { root_windows_id: windowsFileId } : {}), ...planned });
   }
 
   #reconcileWorkspacePublications(root, stagingDir, planned, published, temps, rootIdentity) {
@@ -1291,9 +1300,12 @@ export class CreationStore {
     }
   }
 
-  #withExternalDirectory(root, path, { rootIdentity, onCreate, allowMissing = false, matchCase = false, exactName = false }, use) {
-    requirePinnedWorkspace();
+  #withExternalDirectory(root, path, { rootIdentity, onCreate, allowMissing = false, matchCase = false, exactName = false, writeAccess = 0 }, use) {
     if (!isWithin(root, path)) fail('INVALID_PATH', 'Invalid workspace directory');
+    if (process.platform === 'win32') {
+      return withWindowsDirectory(root, path, { rootIdentity, onCreate, allowMissing, matchCase, writeAccess }, use);
+    }
+    requirePinnedWorkspace();
     const handles = [];
     const invalid = () => fail('INVALID_PATH', 'External workspace directory changed or is not canonical');
     const verify = ({ fd, anchor, canonical, stat }) => {
@@ -1362,6 +1374,28 @@ export class CreationStore {
   }
 
   #inspectExternalOutput(root, path, bytes, { rootIdentity, matchCase = false } = {}) {
+    if (process.platform === 'win32') {
+      const name = basename(path);
+      validateWindowsName(name);
+      return this.#withExternalDirectory(root, dirname(path), { rootIdentity, allowMissing: true }, dirFd => {
+        let file;
+        try {
+          file = openWindowsOutput(dirFd, name, 'inspect', matchCase);
+          const entry = fs.fstatSync(file.fd, { bigint: true });
+          const result = { entry, path: join(dirname(path), basename(file.path)) };
+          // Do not require read-data access merely to preserve a user's README.
+          if (bytes && entry.size === BigInt(bytes.length)) {
+            const reader = openWindowsOutput(dirFd, name, 'read', matchCase);
+            try {
+              if (windowsFileId(file.fd) !== windowsFileId(reader.fd)) workspaceOccupied();
+              result.matches = workspaceBytesMatch(reader.fd, entry, bytes);
+            } finally { fs.closeSync(reader.fd); }
+          }
+          return result;
+        } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        finally { if (file) fs.closeSync(file.fd); }
+      }) ?? { path };
+    }
     return this.#withExternalDirectory(root, dirname(path), { rootIdentity, allowMissing: true }, (dirFd, check) => {
       const name = this.#externalEntryName(dirFd, basename(path));
       if (!matchCase && name !== basename(path)) workspaceOccupied();
@@ -1389,7 +1423,15 @@ export class CreationStore {
   }
 
   #planAndPreflightExternalFolder(id, root, record, planned = {}, published = {}, rootIdentity) {
-    rootIdentity = this.#withExternalDirectory(root, root, { rootIdentity }, (_fd, _check, _path, stat) => rootIdentityOf(stat));
+    rootIdentity = this.#withExternalDirectory(root, root, { rootIdentity }, (fd, _check, _path, stat) => {
+      if (process.platform === 'win32') {
+        const target = windowsVolumePath(fd), instance = windowsVolumePath(this.yeaftDir);
+        if (overlaps(windowsVolumePath(this.creationsRoot), target) || overlaps(join(instance, 'creations'), target) || isWithin(target, instance)) {
+          fail('INVALID_PATH', 'Cannot link a workspace that overlaps private Creation storage');
+        }
+      }
+      return rootIdentityOf(stat);
+    });
     const claimed = new Set();
     for (const { relPath } of Object.values(planned)) {
       const folded = relPath.toLowerCase();
@@ -1398,8 +1440,11 @@ export class CreationStore {
     }
     const directories = new Map();
     const existingAncestors = new Map([[root, root]]);
-    const writeAncestors = new Set();
+    const writeAncestors = new Map();
+    // FILE_ADD_FILE = 2, FILE_ADD_SUBDIRECTORY = 4 on Windows.
+    const needsWrite = (ancestor, rights) => writeAncestors.set(ancestor, (writeAncestors.get(ancestor) ?? 0) | rights);
     const directory = path => {
+      if (process.platform === 'win32') validateWindowsName(basename(path));
       const key = relative(root, path).toLowerCase();
       if (!directories.has(key)) {
         // Resolve existing entries by their real spelling, including ancestors of missing directories.
@@ -1409,7 +1454,7 @@ export class CreationStore {
           (_fd, _check, actual) => actual);
         const canonical = existing ?? requested;
         const ancestor = existing ?? existingAncestors.get(parent);
-        if (!existing) writeAncestors.add(ancestor);
+        if (!existing) needsWrite(ancestor, 4);
         existingAncestors.set(canonical, ancestor);
         directories.set(key, canonical);
       }
@@ -1441,7 +1486,7 @@ export class CreationStore {
           while (!this.#withExternalDirectory(root, ancestor, { rootIdentity, allowMissing: true }, () => true)) {
             ancestor = dirname(ancestor);
           }
-          writeAncestors.add(ancestor);
+          needsWrite(ancestor, ancestor === dirname(path) ? 2 : 4);
         }
         return path;
       }
@@ -1450,22 +1495,22 @@ export class CreationStore {
         const path = join(dir, index === 1 ? name : `${name.slice(0, name.length - ext.length)}-${index}${ext}`);
         const folded = relative(root, path).toLowerCase();
         if (claimed.has(folded)) continue;
-        const { entry, matches, path: actualPath } = this.#inspectExternalOutput(root, path, bytes, { rootIdentity, matchCase: true });
+        const { entry, matches, path: actualPath } = this.#inspectExternalOutput(root, path, key === 'readme' ? undefined : bytes, { rootIdentity, matchCase: true });
         if (entry && !matches && key !== 'readme') continue;
         claimed.add(folded);
         const relPath = relative(root, actualPath);
         planned[key] = { relPath, sha256 };
         if (entry) published[key] = { relPath, adopted: true }; // Preserve an existing user README too.
-        else writeAncestors.add(existingAncestors.get(dir));
+        else needsWrite(existingAncestors.get(dir), existingAncestors.get(dir) === dir ? 2 : 4);
         return actualPath;
       }
     }, directory);
     for (const folded of claimed) {
       if (directories.has(folded)) fail('INVALID_PATH', 'A workspace path cannot be both an output file and a directory');
     }
-    for (const ancestor of writeAncestors) {
-      this.#withExternalDirectory(root, ancestor, { rootIdentity }, (_fd, check) => {
-        fs.accessSync(ancestor, fs.constants.W_OK | fs.constants.X_OK);
+    for (const [ancestor, rights] of writeAncestors) {
+      this.#withExternalDirectory(root, ancestor, { rootIdentity, writeAccess: rights }, (_fd, check) => {
+        if (process.platform !== 'win32') fs.accessSync(ancestor, fs.constants.W_OK | fs.constants.X_OK);
         check();
       });
     }
@@ -1475,10 +1520,11 @@ export class CreationStore {
   #publishExternalOutput(root, dest, bytes, temp, pending, { rootIdentity, onCreate, assertCheckpoint, savePublication, output }) {
     this.#withExternalDirectory(root, dirname(dest), { rootIdentity }, (dirFd, check) => {
       const name = basename(dest);
-      const anchor = `${fdPath(dirFd)}/${name}`;
+      const windows = process.platform === 'win32';
+      const anchor = windows ? null : `${fdPath(dirFd)}/${name}`;
       const checkName = () => {
         check();
-        if (this.#externalEntryName(dirFd, name) !== name) workspaceOccupied();
+        if (!windows && this.#externalEntryName(dirFd, name) !== name) workspaceOccupied();
       };
       let fd;
       try {
@@ -1486,28 +1532,32 @@ export class CreationStore {
           const linked = this.transaction(() => {
             assertCheckpoint();
             checkName();
-            try {
-              fs.linkSync(temp, anchor);
-            } catch (error) {
-              if (error.code === 'EEXIST') workspaceOccupied();
-              if (error.code !== 'EXDEV') throw error;
-              checkName();
-              try { fd = fs.openSync(anchor, CREATE_EXCLUSIVE, 0o600); }
-              catch (error) { if (error.code === 'EEXIST') workspaceOccupied(); throw error; }
-              onCreate();
-              const stat = fs.fstatSync(fd, { bigint: true });
-              savePublication(pending = { ...output, dev: String(stat.dev), ino: String(stat.ino), complete: false });
-              fs.fsyncSync(dirFd);
-              return false;
+            if (!windows) {
+              let linked = true;
+              try { fs.linkSync(temp, anchor); }
+              catch (error) {
+                if (error.code === 'EEXIST') workspaceOccupied();
+                if (error.code !== 'EXDEV') throw error;
+                linked = false;
+              }
+              if (linked) {
+                onCreate();
+                checkName();
+                if (!sameInode(fs.lstatSync(anchor, { bigint: true, throwIfNoEntry: false }), fs.lstatSync(temp, { bigint: true }))) workspaceOccupied();
+                fs.fsyncSync(dirFd);
+                savePublication(output.relPath);
+                return true;
+              }
             }
-            onCreate();
             checkName();
-            if (!sameInode(fs.lstatSync(anchor, { bigint: true, throwIfNoEntry: false }), fs.lstatSync(temp, { bigint: true }))) {
-              workspaceOccupied();
-            }
-            fs.fsyncSync(dirFd);
-            savePublication(output.relPath);
-            return true;
+            try { fd = windows ? openWindowsOutput(dirFd, name, 'create').fd : fs.openSync(anchor, CREATE_EXCLUSIVE, 0o600); }
+            catch (error) { if (error.code === 'EEXIST') workspaceOccupied(); throw error; }
+            onCreate();
+            const stat = fs.fstatSync(fd, { bigint: true });
+            savePublication(pending = { ...output, dev: String(stat.dev), ino: String(stat.ino), complete: false,
+              ...(windows ? { windowsFileId: windowsFileId(fd) } : {}) });
+            if (!windows) fs.fsyncSync(dirFd);
+            return false;
           });
           if (linked) return;
         }
@@ -1518,7 +1568,8 @@ export class CreationStore {
           checkName();
           const resuming = fd === undefined;
           if (resuming) {
-            try { fd = fs.openSync(anchor, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
+            try { fd = windows ? openWindowsOutput(dirFd, name, 'resume').fd
+              : fs.openSync(anchor, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
             catch (error) {
               if (['ENOENT', 'ELOOP', 'EISDIR', 'ENOTDIR', 'ENXIO', 'EACCES', 'EPERM'].includes(error.code)) workspaceOccupied();
               throw error;
@@ -1526,10 +1577,12 @@ export class CreationStore {
           }
           const stat = fs.fstatSync(fd, { bigint: true });
           if (!stat.isFile() || String(stat.dev) !== pending.dev || String(stat.ino) !== pending.ino
+            || (windows && (stat.nlink !== 1n || windowsFileId(fd) !== pending.windowsFileId))
             || (resuming ? !workspaceBytesMatch(fd, stat, bytes, true) : stat.size !== 0n)) workspaceOccupied();
           const verifyFile = () => {
             checkName();
-            if (!sameInode(fs.lstatSync(anchor, { bigint: true, throwIfNoEntry: false }), stat)) workspaceOccupied();
+            // The Windows file descriptor excludes deletion/rename and other writers.
+            if (!windows && !sameInode(fs.lstatSync(anchor, { bigint: true, throwIfNoEntry: false }), stat)) workspaceOccupied();
           };
           verifyFile();
           if (resuming) fs.ftruncateSync(fd, 0);
@@ -1582,7 +1635,7 @@ export class CreationStore {
         if (previous?.target_dir === root && newlyCreatedJournalToken) {
           createdJournalInThisCall = matchesCheckpoint(previous, newlyCreatedJournalToken);
         }
-        const { root_dev: dev, root_ino: ino, ...outputs } = JSON.parse(previous?.planned_outputs_json ?? '{}');
+        const { root_dev: dev, root_ino: ino, root_windows_id: windowsFileId, ...outputs } = JSON.parse(previous?.planned_outputs_json ?? '{}');
         planned = outputs;
         published = JSON.parse(previous?.published_outputs_json ?? '{}');
         temps = JSON.parse(previous?.temp_files_json ?? '[]');
@@ -1593,8 +1646,9 @@ export class CreationStore {
         if (previous) {
           // Pre-identity journals cannot prove the path still names the original folder.
           if (typeof dev !== 'string' || typeof ino !== 'string') fail('CONFLICT', 'Materialization journal has no verified root identity');
-          rootIdentity = { dev, ino };
-          if (pendingIdentity && !matchesRootIdentity(rootIdentity, pendingIdentity)) {
+          rootIdentity = { dev, ino, ...(windowsFileId ? { windowsFileId } : {}) };
+          if (pendingIdentity && (!matchesRootIdentity(rootIdentity, pendingIdentity)
+            || pendingIdentity.windowsFileId !== rootIdentity.windowsFileId)) {
             fail('CONFLICT', 'Materialization journal does not match the pending folder identity');
           }
           this.#withExternalDirectory(root, root, { rootIdentity }, () => {});
@@ -1639,7 +1693,9 @@ export class CreationStore {
           rootIdentity, onCreate: () => { createdOutputInTarget = true; },
           assertCheckpoint, output, savePublication: entry => { published[key] = entry; save(); },
         });
-        if (pending) {
+        // Windows reserves the final name exclusively under a directory handle.
+        // It never hard-links an Agent-private staging file into a user directory.
+        if (pending || process.platform === 'win32') {
           publish();
           return dest;
         }
