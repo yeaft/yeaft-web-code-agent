@@ -64,6 +64,8 @@ export function normalizeModelEntry(entry, providerProtocol) {
   }
   if (entry && typeof entry === 'object' && typeof entry.id === 'string' && entry.id) {
     const out = { id: entry.id };
+    const maxOutput = Number(entry.maxOutput);
+    if (Number.isFinite(maxOutput) && maxOutput >= 1) out.maxOutput = Math.floor(maxOutput);
     const geminiOptions = cloneGeminiOptions(entry.geminiOptions);
     if (geminiOptions !== undefined) out.geminiOptions = geminiOptions;
     if (entry.capabilities && typeof entry.capabilities === 'object') out.capabilities = { ...entry.capabilities };
@@ -513,8 +515,7 @@ export class AdapterRouter extends LLMAdapter {
    * @returns {Promise<{adapter: LLMAdapter, modelId: string}>}
    */
   async #resolveAdapter(modelRef, snapshot = null) {
-    const modelToProvider = snapshot?.modelToProvider || this.#modelToProvider;
-    const hit = modelToProvider.get(modelRef) || this.#resolveProviderQualifiedFallback(modelRef, snapshot);
+    const hit = this.#getModelRoute(modelRef, snapshot);
     if (!hit) {
       throw this.#unknownModelError(modelRef, snapshot);
     }
@@ -700,7 +701,7 @@ export class AdapterRouter extends LLMAdapter {
       captureStream: params => this.#streamWithSnapshot(params, dispatchSnapshot),
       call: params => this.#callWithSnapshot(params, dispatchSnapshot),
       getRequestImagePolicy: model => {
-        const hit = dispatchSnapshot.modelToProvider.get(model) || this.#resolveProviderQualifiedFallback(model, dispatchSnapshot);
+        const hit = this.#getModelRoute(model, dispatchSnapshot);
         return hit ? requestImagePolicy(this.#effectiveProtocol(hit.provider, hit.entry), hit.entry.id, hit.provider.baseUrl) : null;
       },
     };
@@ -795,19 +796,14 @@ export class AdapterRouter extends LLMAdapter {
     }
   }
 
-  /**
-   * Resolve a provider from either the live routing table or a captured
-   * request snapshot. Keeping this lookup private prevents callers from
-   * accidentally retaining a mutable catalog reference.
-   *
-   * @param {string} modelId
-   * @param {{modelToProvider?: Map<string, {provider: object, entry: object}>}|null} snapshot
-   * @returns {object|null}
-   */
-  #getProviderForModel(modelId, snapshot = null) {
+  /** Resolve the exact model/provider row used by both dispatch and preflight. */
+  #getModelRoute(modelRef, snapshot = null) {
     const modelToProvider = snapshot?.modelToProvider || this.#modelToProvider;
-    const hit = modelToProvider.get(modelId) || this.#resolveProviderQualifiedFallback(modelId, snapshot);
-    return hit ? hit.provider : null;
+    return modelToProvider.get(modelRef) || this.#resolveProviderQualifiedFallback(modelRef, snapshot);
+  }
+
+  #getProviderForModel(modelId, snapshot = null) {
+    return this.#getModelRoute(modelId, snapshot)?.provider ?? null;
   }
 
   /**
@@ -823,10 +819,20 @@ export class AdapterRouter extends LLMAdapter {
   /** Synchronous policy lookup only: no adapter creation, credentials or I/O.
    * Use dispatch's own precedence, including qualified aliases on split providers. */
   getProtocolForModel(modelRef) {
-    const hit = this.#modelToProvider.get(modelRef) || this.#resolveProviderQualifiedFallback(modelRef);
+    const hit = this.#getModelRoute(modelRef);
     if (!hit) return null;
     try { return this.#effectiveProtocol(hit.provider, hit.entry); }
     catch { return null; } // An invalid route still fails normally on actual dispatch.
+  }
+
+  /** Resolved request policy only; never expose credentials or the mutable route. */
+  getModelPolicy(modelRef) {
+    const hit = this.#getModelRoute(modelRef);
+    if (!hit) return null;
+    const { id, maxOutput, supportsEffort, thinkingProtocol, maxBudgetTokens, effortOptions } = hit.entry;
+    return { id, maxOutput, supportsEffort, thinkingProtocol, maxBudgetTokens,
+      effortOptions: effortOptions?.slice(), protocol: this.#effectiveProtocol(hit.provider, hit.entry),
+    };
   }
 
   /**

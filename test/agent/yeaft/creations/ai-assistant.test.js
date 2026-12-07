@@ -441,26 +441,30 @@ describe('Creation AI assistant', () => {
     { maxOutputTokens: 20000, explicitMaxOutputTokens: 20000, effort: 'xhigh', modelSessionId: 'session_writer', selectedId: 'fixture-small-model', expectedMax: null },
     { maxOutputTokens: 16384, explicitMaxOutputTokens: null, effort: 'xhigh', budget: 16384, modelSessionId: 'session_writer', selectedId: 'fixture-large-model', expectedMax: 17408 },
     { maxOutputTokens: 16384, explicitMaxOutputTokens: null, effort: 'xhigh', budget: 16384, modelSessionId: 'grp_default', selectedId: 'fixture-large-model', expectedMax: 17408 },
+    { maxOutputTokens: 20000, explicitMaxOutputTokens: 20000, effort: 'xhigh', budget: 2048, modelSessionId: 'session_writer', selectedId: 'vendor/fixture-large-model', bareRef: true, modelMaxOutput: 4096, expectedMax: 4096 },
+    { maxOutputTokens: 20000, explicitMaxOutputTokens: 20000, effort: 'xhigh', budget: 2048, modelSessionId: 'session_writer', selectedId: 'vendor/fixture-large-model', bareRef: true, modelMaxOutput: 4096, refCollision: true, expectedMax: 8192 },
   ])('honors Anthropic ceiling and configured effort ($selectedId $modelSessionId max=$expectedMax)', async ({
-    maxOutputTokens, explicitMaxOutputTokens, effort, budget, modelSessionId, selectedId = 'custom-model', expectedMax,
+    maxOutputTokens, explicitMaxOutputTokens, effort, budget, modelSessionId, selectedId = 'custom-model', bareRef, modelMaxOutput, refCollision, expectedMax,
   }) => {
     const model = 'gateway/custom-model';
-    const adapter = new AdapterRouter({ providers: [{ name: 'gateway', protocol: 'anthropic',
-      baseUrl: 'https://anthropic.example', apiKey: 'test-key', models: [
-        { id: selectedId, thinkingProtocol: 'anthropic', maxBudgetTokens: modelSessionId ? 32000 : effort === 'medium' ? 1024 : 8192 },
-      ] }] });
+    const rawProvider = { name: 'gateway', protocol: 'anthropic', baseUrl: 'https://anthropic.example', apiKey: 'test-key', models: [
+      { id: selectedId, maxOutput: modelMaxOutput, thinkingProtocol: 'anthropic',
+        maxBudgetTokens: bareRef ? 2048 : modelSessionId ? 32000 : effort === 'medium' ? 1024 : 8192 },
+    ] };
+    const providers = refCollision ? [rawProvider, { ...rawProvider, name: 'vendor', models: [
+      { id: 'fixture-large-model', maxOutput: 12000, thinkingProtocol: 'anthropic', maxBudgetTokens: 2048 },
+    ] }] : [rawProvider];
+    const adapter = new AdapterRouter({ providers });
     createLLMAdapter.mockResolvedValueOnce(adapter);
     if (modelSessionId) {
       dir = mkdtempSync(join(tmpdir(), 'yeaft-edit-wire-model-'));
       const sessionDir = join(dir, 'sessions', modelSessionId);
       mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(join(sessionDir, 'config.json'), JSON.stringify({ model: `gateway/${selectedId}`, modelEffort: effort }));
-    }
-    if (modelSessionId) {
+      const selectionRef = bareRef ? selectedId : `gateway/${selectedId}`;
+      writeFileSync(join(sessionDir, 'config.json'), JSON.stringify({ model: selectionRef, modelEffort: effort }));
       const { loadConfig: readConfig } = await vi.importActual('../../../../agent/yeaft/config.js');
       const config = readConfig({ dir }, { jsonConfig: {
-        primaryModel: model,
-        providers: [{ name: 'gateway', protocol: 'anthropic', models: [...new Set(['custom-model', selectedId])] }],
+        primaryModel: model, providers,
         ...(explicitMaxOutputTokens == null ? {} : { maxOutputTokens: explicitMaxOutputTokens }),
       } });
       expect(config).toMatchObject({ model, maxOutputTokens, explicitMaxOutputTokens });
@@ -488,7 +492,7 @@ describe('Creation AI assistant', () => {
     expect(result).toMatchObject({ status: 'completed', revisedText: 'edited' });
     expect(fetch).toHaveBeenCalledTimes(1);
     const body = JSON.parse(fetch.mock.calls[0][1].body);
-    expect(body).toMatchObject({ model: selectedId, max_tokens: expectedMax });
+    expect(body).toMatchObject({ model: refCollision ? 'fixture-large-model' : selectedId, max_tokens: expectedMax });
     if (budget === undefined) expect(body).not.toHaveProperty('thinking');
     else expect(body.thinking).toMatchObject({ type: 'enabled', budget_tokens: budget });
   });

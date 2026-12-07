@@ -3,9 +3,8 @@ import { setImmediate } from 'node:timers/promises';
 import { boundedText, fail, safeId } from './constants.js';
 import { bindingRevOf, normalizeDocFilePath } from './store.js';
 import { applyAnthropicThinking } from '../llm/anthropic.js';
-import { normalizeModelEntry } from '../llm/router.js';
-import { findEffortModelEntry, loadSessionConfig, resolveSessionConfig } from '../sessions/session-config.js';
-import { parseModelRef, resolveMaxOutputTokens } from '../models.js';
+import { loadSessionConfig, resolveSessionConfig } from '../sessions/session-config.js';
+import { resolveMaxOutputTokens } from '../models.js';
 import {
   buildInlineEditPrompts, buildReadingQaPrompts, buildReviewPrompts,
   inferCategoryFromKind, normalizeCategory, QUICK_EDIT_PRESETS,
@@ -47,10 +46,9 @@ async function defaultAdapterFactory({ yeaftDir, modelSessionId }) {
   const limit = value => Number.isFinite(value) && value > 0 ? value : Infinity;
   const maxOutputFor = model => {
     if (modelSessionId) {
-      const provider = adapter.getProviderForModel?.(model);
-      const entry = findEffortModelEntry(config, model, provider?.name);
+      const policy = adapter.getModelPolicy?.(model);
       const explicit = config.explicitMaxOutputTokens;
-      const modelLimit = resolveMaxOutputTokens(parseModelRef(model).modelId, { modelInfo: entry, maxOutputTokens: explicit });
+      const modelLimit = resolveMaxOutputTokens(policy?.id ?? model, { modelInfo: policy, maxOutputTokens: explicit });
       return Math.min(limit(explicit), modelLimit);
     }
     const entry = catalog.find(entry => entry.ref === model) ?? catalog.find(entry => entry.id === model);
@@ -276,15 +274,12 @@ async function abortable(signal, run) {
 
 function boundedEffort(adapter, model, effort, maxTokens, sessionOutputLimit) {
   if (!effort || (sessionOutputLimit == null && maxTokens < 1024)) return {};
-  if (adapter.getProtocolForModel?.(model) === 'anthropic') {
-    // The router supplies model-level thinking settings. The legacy direct
-    // Anthropic adapter defaults to adaptive thinking, which doesn't widen max_tokens.
-    const provider = adapter.getProviderForModel(model);
-    const entries = provider?.models?.map(entry => normalizeModelEntry(entry, provider.protocol)).filter(Boolean) ?? [];
-    const entry = entries.find(entry => provider.name && `${provider.name}/${entry.id}` === model)
-      ?? entries.find(entry => entry.id === model);
+  const policy = adapter.getModelPolicy?.(model);
+  if (policy?.protocol === 'anthropic') {
+    // The router applies this same model policy during dispatch. Legacy direct
+    // Anthropic adapters default to adaptive thinking, which doesn't widen max_tokens.
     const body = { max_tokens: maxTokens };
-    applyAnthropicThinking(body, entry?.id ?? model, effort, entry);
+    applyAnthropicThinking(body, policy.id, effort, policy);
     if (body.max_tokens > maxTokens) {
       if (sessionOutputLimit == null) return {};
       // Manual thinking shares max_tokens with visible output. Keep the
