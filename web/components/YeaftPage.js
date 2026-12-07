@@ -1,4 +1,5 @@
 import { yeaftHistoryIdentityKey } from '../stores/helpers/yeaft-history-identity.js';
+import { provideCanvasComposerDraft } from '../utils/canvas-context.js';
 import DigitalPersonPage from './DigitalPersonPage.js';
 import ScheduledTaskBar from './ScheduledTaskBar.js';
 import ScheduledTaskNotifications from './ScheduledTaskNotifications.js';
@@ -620,6 +621,7 @@ export default {
       const sessionId = store.yeaftActiveSessionFilter || gs?.activeSessionId || 'session';
       return `yeaft:${agentId}:${sessionId}`;
     });
+    provideCanvasComposerDraft(store, yeaftInputDraftKey);
     Vue.watch(yeaftInputDraftKey, () => {
       messageQuote.value = null;
       if (composerMenuOpen.value === 'scene') composerMenuOpen.value = null;

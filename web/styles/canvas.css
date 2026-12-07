@@ -1100,6 +1100,57 @@
   gap: var(--space-1-5);
 }
 
+/* Keep progress and Cancel in one row; streaming text has its own scroll area. */
+.canvas-inline-progress,
+.canvas-inline-progress-label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.canvas-inline-progress {
+  justify-content: space-between;
+  font-size: var(--font-size-sm);
+}
+
+.canvas-inline-progress > button {
+  flex-shrink: 0;
+}
+
+.canvas-inline-spinner {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--border-color);
+  border-top-color: var(--accent);
+  animation: canvas-inline-spin 800ms linear infinite;
+}
+
+@keyframes canvas-inline-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canvas-inline-spinner { animation: none; }
+}
+
+.canvas-inline-diff-box.canvas-inline-stream {
+  max-height: min(9rem, 24vh);
+}
+
+.canvas-inline-input.canvas-inline-instructions {
+  min-width: 0;
+  height: auto;
+  padding-block: var(--space-1);
+  resize: none;
+}
+
+.canvas-inline-use-draft {
+  align-self: flex-start;
+  font-size: var(--font-size-xs);
+}
+
 .canvas-inline-status {
   font-size: var(--font-size-2xs);
   color: var(--text-muted);

@@ -1,7 +1,7 @@
 import { canonicalizeCreationUrl, isSafeCreationUrl, isSafeSameOriginPreviewUrl, sanitizeCreationHtml } from '../cosmos/creations/sanitize.js';
 import { openImagePreview } from '../../utils/imagePreview.js';
 import { getLocale } from '../../utils/i18n.js';
-import { addCanvasContextRef, getCanvasContextRefs, formatTimestampLabel } from '../../utils/canvas-context.js';
+import { addCanvasContextRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection, formatTimestampLabel } from '../../utils/canvas-context.js';
 import {
   DOC_WORKFLOW_STATUSES,
   STUDY_ASSISTANT_ACTIONS,
@@ -550,6 +550,8 @@ export default {
     mediaUrlVersion: { type: Number, default: 0 },
     agentId: { type: String, default: '' },
     creationId: { type: String, default: '' },
+    selectionScope: { type: String, default: '' },
+    modelSessionId: { type: String, default: '' },
     persistedDocPath: { type: String, default: undefined },
     category: { type: String, default: 'book' },
     docStatus: { type: String, default: 'draft' },
@@ -962,7 +964,8 @@ export default {
               :agent-id="agentId"
               :creation-id="creationId"
               :category="category"
-              :route-key="routeKey"
+              :route-key="selectionScope ? routeKey : ''"
+              :model-session-id="modelSessionId"
               @close="closeSelectionPopover"
               @busy-change="popoverLocked = $event"
               @apply-replacement="applyInlineReplacement"
@@ -1694,6 +1697,32 @@ export default {
       }
     }, { immediate: true });
 
+    let stagedSelection = null;
+    const clearStagedSelection = () => {
+      if (stagedSelection?.id) removeCanvasContextRef(stagedSelection.routeKey, stagedSelection.id);
+      stagedSelection = null;
+    };
+    const stageSelection = (selection) => {
+      const routeKey = props.routeKey;
+      if (!props.selectionScope || !props.creationId || !routeKey || !props.file?.path) return;
+      const { text: snippet, rawStart, rawEnd, lineStart, lineEnd } = selection;
+      const previous = stagedSelection;
+      // Mouseup, keyup, and native select can all report the same range. Do not
+      // recreate a chip the user removed or whose message was already sent.
+      if (previous?.routeKey === routeKey && previous.rawStart === rawStart
+        && previous.rawEnd === rawEnd && previous.snippet === snippet) return;
+      const ref = stageCanvasSelection(routeKey, {
+        kind: 'doc', filePath: props.file.path, fileName: props.file.name, snippet, lineStart, lineEnd,
+        ...(Number.isInteger(rawStart) && Number.isInteger(rawEnd) ? {
+          before: props.file.content.slice(Math.max(0, rawStart - 1000), rawStart),
+          after: props.file.content.slice(rawEnd, rawEnd + 1000),
+        } : {}),
+      });
+      stagedSelection = { routeKey, id: ref?.id, rawStart, rawEnd, snippet };
+    };
+    Vue.watch(() => [props.routeKey, props.selectionScope, props.creationId, props.file?.content],
+      clearStagedSelection, { flush: 'sync' });
+
     const hideSelectionBar = () => {
       selectionBar.visible = false;
       selectionBar.text = '';
@@ -1731,6 +1760,7 @@ export default {
 
     const setDocMode = (mode) => {
       if (binaryDocument.value) return;
+      if (docMode.value !== mode) clearStagedSelection();
       docMode.value = mode;
       hideSelectionBar();
       hideEditorSelection();
@@ -1874,17 +1904,20 @@ export default {
       const container = readerContentRef.value;
       const scrollEl = docScrollRef.value;
       if (!sel || sel.isCollapsed || !container || !scrollEl) {
+        clearStagedSelection();
         hideSelectionBar();
         return;
       }
       const text = sel.toString().trim();
       if (!text) {
+        clearStagedSelection();
         hideSelectionBar();
         return;
       }
       const anchorIn = container.contains(sel.anchorNode);
       const focusIn = container.contains(sel.focusNode);
       if (!anchorIn || !focusIn) {
+        clearStagedSelection();
         hideSelectionBar();
         return;
       }
@@ -1964,6 +1997,7 @@ export default {
         selectionBar.lineStart = lineStart;
         selectionBar.lineEnd = lineEnd;
         selectionBar.visible = true;
+        stageSelection({ ...selectionBar, text });
       } catch {
         if (!popoverLocked.value) hideSelectionBar();
       }
@@ -1973,6 +2007,7 @@ export default {
       const snippet = selectionBar.text.trim();
       if (!snippet) return;
       const { lineStart, lineEnd } = selectionBar;
+      clearStagedSelection();
       const ref = addCanvasContextRef(props.routeKey, {
         kind: 'doc',
         filePath: props.file?.path || '',
@@ -1995,6 +2030,7 @@ export default {
         return;
       }
       if (docMode.value === 'edit' && editorSelection.text) {
+        clearStagedSelection();
         const ref = addCanvasContextRef(props.routeKey, {
           kind: 'doc',
           filePath: props.file?.path || '',
@@ -2039,6 +2075,7 @@ export default {
       const startNorm = textarea.selectionStart ?? 0;
       const endNorm = textarea.selectionEnd ?? 0;
       if (endNorm <= startNorm) {
+        clearStagedSelection();
         hideEditorSelection();
         return;
       }
@@ -2047,6 +2084,7 @@ export default {
       const rawEnd0 = normalizedOffsetToRawOffset(rawContent, endNorm);
       const rawSlice = rawContent.slice(rawStart0, rawEnd0);
       if (!rawSlice.trim()) {
+        clearStagedSelection();
         hideEditorSelection();
         return;
       }
@@ -2056,6 +2094,7 @@ export default {
       const rawEnd = rawEnd0 - trailingWs;
       const text = rawContent.slice(rawStart, rawEnd);
       if (!text) {
+        clearStagedSelection();
         hideEditorSelection();
         return;
       }
@@ -2073,6 +2112,7 @@ export default {
       editorSelection.top = scrollTop + 12;
       editorSelection.left = Math.max(8, Math.min(width - popW - 8, (width - popW) / 2));
       editorSelection.visible = true;
+      stageSelection(editorSelection);
     };
 
     const activePopoverVisible = Vue.computed(() => (
@@ -2589,6 +2629,7 @@ export default {
 
     // Reset per-file ephemeral UI state when switching files
     Vue.watch(() => props.file?.path, () => {
+      clearStagedSelection();
       closeAllMenus();
       activeHeadingIndex.value = 0;
       closeStudyQaPanel();
@@ -2617,10 +2658,14 @@ export default {
     };
 
     Vue.onBeforeUnmount(() => {
+      clearStagedSelection();
       setEditorComposing(false);
       cleanup();
     });
-    Vue.onDeactivated?.(closeLightbox);
+    Vue.onDeactivated?.(() => {
+      clearStagedSelection();
+      closeLightbox();
+    });
 
     return {
       tr,

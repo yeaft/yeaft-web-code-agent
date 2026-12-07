@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../../../../agent/yeaft/config.js';
@@ -102,6 +102,44 @@ describe('Creation AI assistant', () => {
     expect(result.diffHunks.filter(h => h.type !== 'del').map(h => h.text).join('')).toBe(revisedText);
     expect(result.diffHunks.filter(h => h.type !== 'add').map(h => h.text).join('')).toBe(selectedText);
     expect(call.mock.calls[0][0]).toMatchObject({ tools: [], model: 'default-model' });
+  });
+
+  it.each(['natural_voice', 'strengthen_logic', 'focus_key_points'])(
+    'combines %s with the user instruction in a tool-free replacement request', async preset => {
+      const call = vi.fn(async () => ({ text: 'Replacement.' }));
+      create({ call });
+      const instruction = 'Keep the first-person voice.\nMake the deadline the focus.';
+      const { jobId } = assistant.startInlineEdit({ ...editing, preset, instruction });
+      const result = await assistant.waitForJob(jobId);
+      expect(result).toMatchObject({ status: 'completed', revisedText: 'Replacement.' });
+      const [params] = call.mock.calls[0];
+      expect(params.tools).toEqual([]);
+      expect(JSON.parse(params.messages[0].content)).toMatchObject({
+        selectedText: editing.selectedText, directive: expect.any(String), instruction,
+      });
+      expect(JSON.parse(params.messages[0].content).directive).toBe(QUICK_EDIT_PRESETS[preset]);
+    },
+  );
+
+  it('inherits the authorized Session model and effort from disk, not from request overrides', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'yeaft-edit-model-'));
+    const modelSessionId = 'session_writer';
+    const sessionDir = join(dir, 'sessions', modelSessionId);
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, 'config.json'), JSON.stringify({ model: 'provider/session-model', modelEffort: 'xhigh' }));
+    loadConfig.mockReturnValue({ model: 'provider/default', modelEffort: 'medium' });
+    const call = vi.fn(async () => ({ text: 'Replacement.' }));
+    createLLMAdapter.mockResolvedValue({ call });
+    assistant = createCreationAiAssistant({ yeaftDir: dir });
+    const { jobId } = assistant.startInlineEdit({ ...editing, model: 'payload-model', effort: 'max' }, { modelSessionId });
+    await assistant.waitForJob(jobId);
+    expect(call).toHaveBeenCalledWith(expect.objectContaining({ model: 'provider/session-model', effort: 'xhigh' }));
+    expect(() => assistant.startInlineEdit(editing, { modelSessionId: '../session_writer' })).toThrow(errorCode('INVALID_REQUEST'));
+
+    const withoutScope = assistant.startInlineEdit({ ...editing, modelSessionId });
+    await assistant.waitForJob(withoutScope.jobId);
+    expect(call).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'provider/default' }));
+    expect(call.mock.lastCall[0]).not.toHaveProperty('effort');
   });
 
   it('validates input synchronously before invoking the provider', () => {

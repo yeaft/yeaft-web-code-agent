@@ -4,6 +4,7 @@ import { boundedText, fail, safeId } from './constants.js';
 import { bindingRevOf, normalizeDocFilePath } from './store.js';
 import { applyAnthropicThinking } from '../llm/anthropic.js';
 import { normalizeModelEntry } from '../llm/router.js';
+import { loadSessionConfig, resolveSessionConfig } from '../sessions/session-config.js';
 import {
   buildInlineEditPrompts, buildReadingQaPrompts, buildReviewPrompts,
   inferCategoryFromKind, normalizeCategory, QUICK_EDIT_PRESETS,
@@ -34,9 +35,12 @@ const CANCELLED_CLIENT_TTL_MS = 5 * 60_000;
 const MAX_CANCELLED_CLIENTS = 1024;
 const SEVERITIES = ['blocker', 'suggestion', 'praise'];
 
-async function defaultAdapterFactory({ yeaftDir }) {
+async function defaultAdapterFactory({ yeaftDir, modelSessionId }) {
   const [{ loadConfig }, { createLLMAdapter }] = await Promise.all([import('../config.js'), import('../llm/adapter.js')]);
-  const config = loadConfig({ dir: yeaftDir });
+  const base = loadConfig({ dir: yeaftDir });
+  const config = modelSessionId
+    ? resolveSessionConfig(base, loadSessionConfig(yeaftDir, modelSessionId, base))
+    : base;
   const catalog = config.availableModels ?? [];
   const maxOutputFor = model => {
     const entry = catalog.find(entry => entry.ref === model) ?? catalog.find(entry => entry.id === model);
@@ -46,6 +50,7 @@ async function defaultAdapterFactory({ yeaftDir }) {
   return {
     adapter: await createLLMAdapter(config),
     model: config.model,
+    sessionEffort: modelSessionId ? config.modelEffort : undefined,
     fastModel: config.fastModel || config.model,
     config,
     maxOutputFor,
@@ -594,6 +599,11 @@ export function createCreationAiAssistant({
     startInlineEdit(payload, meta = {}) {
       assertCanStart(meta);
       const options = commonOptions(payload, store);
+      const { modelSessionId } = meta;
+      // Only the relay can authorize a config source; never load a path from the payload.
+      if (modelSessionId != null && (typeof modelSessionId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(modelSessionId))) {
+        fail('INVALID_REQUEST', 'Invalid model Session');
+      }
       const selectedText = boundedText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text', { required: true });
       const fullContent = optionalText(payload.fullContent, MAX_DOCUMENT_BYTES, 'full content');
       const instruction = optionalText(payload.instruction, 4 * 1024, 'editing instruction');
@@ -608,8 +618,9 @@ export function createCreationAiAssistant({
         const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(MODEL_TIMEOUT_MS)]);
         let result;
         try {
-          const adapter = await abortable(requestSignal, () => adapterFactory({ yeaftDir }));
-          const text = await modelText(adapter, options, prompts, requestSignal, delta => emit('inline_edit_delta', { delta }));
+          const adapter = await abortable(requestSignal, () => adapterFactory({ yeaftDir, ...(modelSessionId ? { modelSessionId } : {}) }));
+          const modelOptions = modelSessionId ? { model: adapter.model, effort: adapter.sessionEffort } : options;
+          const text = await modelText(adapter, modelOptions, prompts, requestSignal, delta => emit('inline_edit_delta', { delta }));
           requestSignal.throwIfAborted();
           const revisedText = unwrapEdit(text, selectedText);
           result = { status: 'completed', originalText: selectedText, revisedText, diffHunks: diffText(selectedText, revisedText) };

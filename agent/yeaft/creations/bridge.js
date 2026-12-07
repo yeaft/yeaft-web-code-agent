@@ -17,7 +17,7 @@ function safeError(error) {
 }
 
 // The Server authorizes Agent access. No request can choose a filesystem root
-// or a different Agent. Requests and media pulls never use Session routing.
+// or a different Agent. An authorized inline-edit Session is only a model-settings source.
 export function createCreationBridge({ context = ctx, send = sendToServer,
   createService = async options => (await import('./service.js')).createCreationService(options) } = {}) {
   const scopes = new Map();
@@ -220,7 +220,10 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
           if (closed) fail('INVALID_STATE', 'Creations is closed');
           checkClient(); // Cancellation may arrive while the namespace is opening.
           return scope.runtime.request({ op, payload: msg.payload ?? {},
-            meta: { ownerId, targetClientId, originSocket, isOriginActive: () => isScopeSocketActive(ownerId, scope, current, originSocket) } });
+            meta: { ownerId, targetClientId, originSocket,
+              ...(op === 'inline_edit' ? { modelSessionId: msg.modelSessionId } : {}),
+              isOriginActive: () => isScopeSocketActive(ownerId, scope, current, originSocket),
+            } });
         });
         response.ok = true;
       } catch (error) { Object.assign(response, { ok: false, ...safeError(error) }); }

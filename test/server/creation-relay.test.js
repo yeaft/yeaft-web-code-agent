@@ -384,6 +384,21 @@ describe('Creation Workbench relay and previews', () => {
 });
 
 describe('Creation WebSocket relay', () => {
+  it('relays the inline-edit model source only for the owned Agent and Session', async () => {
+    const modelSessionId = 'session_writer';
+    state.workbenchSessions.set(JSON.stringify(['user-a', agentId, modelSessionId]), { id: modelSessionId });
+    await relay.request(client, msg({ op: 'inline_edit', modelSessionId: 'spoof', payload: { modelSessionId } }));
+    expect(frame(agent)).toMatchObject({ op: 'inline_edit', modelSessionId, payload: {} });
+    expect(frame(agent).payload).not.toHaveProperty('modelSessionId');
+    for (const id of ['session_missing', '../session_writer']) {
+      await relay.request(client, msg({ op: 'inline_edit', payload: { modelSessionId: id } }));
+      expect(frame(client)).toMatchObject({ ok: false, errorCode: id.startsWith('.') ? 'invalid_request' : 'forbidden' });
+    }
+    expect(agent.ws.send).toHaveBeenCalledTimes(1);
+    await relay.request(client, msg({ op: 'inline_edit', modelSessionId: 'spoof', payload: {} }));
+    expect(frame(agent)).not.toHaveProperty('modelSessionId');
+  });
+
   it.each(['email_verify', 'totp_verify', 'temp', 'totp-setup'])('rejects a %s token before registering the socket', type => {
     const token = jwt.sign({ username: 'alice', type }, CONFIG.jwtSecret, { expiresIn: '5m' });
     const ws = socket();

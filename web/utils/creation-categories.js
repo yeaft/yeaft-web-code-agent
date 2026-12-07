@@ -68,6 +68,7 @@ export const DOC_WORKFLOW_STATUSES = Object.freeze(['draft', 'review', 'final'])
 
 const CATEGORY_MAP = new Map(CREATION_CATEGORIES.map((c) => [c.id, c]));
 
+const COMMON_QUICK_EDIT_PRESETS = Object.freeze(['natural_voice', 'strengthen_logic', 'focus_key_points']);
 const QUICK_EDIT_PRESETS = Object.freeze({
   article: Object.freeze(['polish', 'concise', 'expand', 'clarify', 'hook', 'proofread']),
   book: Object.freeze(['polish', 'vivid', 'pace', 'concise', 'expand', 'dialogue', 'proofread']),
@@ -311,14 +312,14 @@ export function resolveCreationCategory(creation) {
 }
 
 /**
- * Return the category-specific inline quick-edit presets.
+ * Return common and category-specific inline quick-edit presets.
  * @param {string} categoryId
  * @returns {Array<{ id: string, labelKey: string }>}
  */
 export function quickEditPresetsForCategory(categoryId) {
   const key = CATEGORY_MAP.has(categoryId) ? categoryId : 'book';
   const ids = QUICK_EDIT_PRESETS[key] || QUICK_EDIT_PRESETS.book;
-  return ids.map((id) => ({
+  return [...COMMON_QUICK_EDIT_PRESETS, ...ids].map((id) => ({
     id,
     labelKey: `creation.inlineEdit.${id}`,
   }));

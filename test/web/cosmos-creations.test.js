@@ -3088,8 +3088,8 @@ describe('File Canvas and route-scoped composer references', () => {
       agentId: route.agentId, event: { type, creationId: 'atlas', filePath: file.path, ...fields },
     });
     async function selectPassage() {
-      if (!wrapper.find('textarea').exists()) await button(wrapper, t('creation.canvas.edit')).trigger('click');
-      const editor = wrapper.get('textarea');
+      if (!wrapper.find('.canvas-doc-editor').exists()) await button(wrapper, t('creation.canvas.edit')).trigger('click');
+      const editor = wrapper.get('.canvas-doc-editor');
       const start = file.content.indexOf('Old passage');
       editor.element.setSelectionRange(start, start + 'Old passage'.length);
       await editor.trigger('select');
@@ -3187,15 +3187,20 @@ describe('File Canvas and route-scoped composer references', () => {
     const presets = () => popover().findAll('.canvas-inline-presets > button:not(.canvas-ref-btn)').map(item => item.text());
     expect(popover().find('[role="menu"]').exists()).toBe(false);
     expect(popover().text()).toContain(t('creation.inlineEdit.contextHint'));
-    expect(presets()).toEqual(['polish', 'vivid', 'pace', 'concise', 'expand', 'dialogue', 'proofread'].map(preset => t(`creation.inlineEdit.${preset}`)));
+    expect(presets()).toEqual(['natural_voice', 'strengthen_logic', 'focus_key_points', 'polish', 'vivid', 'pace', 'concise', 'expand', 'dialogue', 'proofread'].map(preset => t(`creation.inlineEdit.${preset}`)));
+    await popover().get('.canvas-inline-instructions').setValue('Keep the original narrator');
     await button(popover(), t('creation.inlineEdit.vivid')).trigger('click');
     await flushPromises();
     expect(start).toHaveBeenLastCalledWith(route.agentId, expect.objectContaining({
-      category: 'book', preset: 'vivid', filePath: file.path, selectedText: 'Old passage', fullContent: original, lineStart: 2, lineEnd: 2,
+      category: 'book', preset: 'vivid', instruction: 'Keep the original narrator',
+      filePath: file.path, selectedText: 'Old passage', fullContent: original, lineStart: 2, lineEnd: 2,
     }));
+    expect(popover().get('[role=status]').text()).toBe(t('creation.inlineEdit.running'));
+    expect(popover().find('.canvas-inline-stream').exists()).toBe(false);
     event('inline_edit_delta', { jobId: 'edit-1', delta: 'New ' });
     await Vue.nextTick();
-    expect(popover().get('.canvas-inline-diff-box').element.textContent).toBe('New ');
+    expect(popover().get('[role=status]').text()).toBe(t('creation.inlineEdit.streaming'));
+    expect(popover().get('.canvas-inline-stream').element.textContent).toBe('New ');
     event('inline_edit_delta', { jobId: 'edit-1', delta: 'passage' });
     await Vue.nextTick();
     expect(popover().get('.canvas-inline-diff-box').text()).toBe('New passage');
@@ -3212,9 +3217,9 @@ describe('File Canvas and route-scoped composer references', () => {
 
     await wrapper.setProps({ category: 'office_doc' });
     await selectPassage();
-    expect(presets()).toEqual(['concise', 'formal', 'bullets', 'clarify', 'polish', 'proofread'].map(preset => t(`creation.inlineEdit.${preset}`)));
+    expect(presets()).toEqual(['natural_voice', 'strengthen_logic', 'focus_key_points', 'concise', 'formal', 'bullets', 'clarify', 'polish', 'proofread'].map(preset => t(`creation.inlineEdit.${preset}`)));
     const submitCustom = async () => {
-      const input = popover().get('input');
+      const input = popover().get('.canvas-inline-instructions');
       await input.setValue('  Use plainer words  ');
       await input.trigger('keydown.enter');
       await flushPromises();
@@ -3226,6 +3231,7 @@ describe('File Canvas and route-scoped composer references', () => {
     await button(popover(), t('creation.inlineEdit.cancel')).trigger('click');
     await flushPromises();
     expect(store.inlineEditJobs['edit-2']).toBeUndefined();
+    expect(popover().get('.canvas-inline-instructions').element.value).toBe('  Use plainer words  ');
     await submitCustom();
     // Collapsing the selection closes the popover while the third job is still running.
     editor.element.setSelectionRange(0, 0);
@@ -4499,6 +4505,56 @@ describe('File Canvas and route-scoped composer references', () => {
     if (names.length) expect(sendFn.mock.calls[0][0]).toContain('local.png');
     else expect(sendFn.mock.calls[0][0]).toBe('Send');
     expect(context.getCanvasContextRefs(routeKey)).toHaveLength(1);
+  });
+
+  it('auto-attaches only a Creation selection and consumes it only after successful send', async () => {
+    const { wrapper: canvas, selectPassage, file } = await canvasAiFixture(() => ({}), undefined, { selectionScope: 'workspace' });
+    const { default: ChatInput } = await import('../../web/components/ChatInput.js');
+    const sendFn = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    const composer = render(ChatInput, { translate: interpolateTranslation, props: { canvasRouteKey: routeKey, sendFn } });
+    const otherComposer = render(ChatInput, { props: { canvasRouteKey: otherRoute, sendFn } });
+    const editor = await selectPassage();
+    const chips = () => composer.findAll('.canvas-context-chip');
+    expect(chips()).toHaveLength(1);
+    expect(chips()[0].text()).toContain('Old passage');
+    expect(otherComposer.find('.canvas-context-chip').exists()).toBe(false);
+    const send = composer.get('button.send-btn');
+    expect(send.element.disabled).toBe(true); // a selection alone is not a request
+    await composer.get('textarea').setValue('Tighten this.');
+    await send.trigger('click');
+    expect(sendFn.mock.calls[0][0]).toContain('> [Before selection]\n> First line\n> [Selected text]\n> Old passage\n> [After selection]\n> Last line\n\nTighten this.');
+    expect(chips()).toHaveLength(1);
+    await send.trigger('click');
+    expect(chips()).toHaveLength(0);
+    await editor.trigger('select'); // the already-consumed range cannot reappear
+    expect(chips()).toHaveLength(0);
+    editor.element.setSelectionRange(0, 'First line'.length);
+    await editor.trigger('select');
+    expect(chips()[0].text()).toContain('First line');
+    await composer.get('textarea').setValue('/help');
+    expect(chips()).toHaveLength(0);
+    await composer.get('textarea').setValue('No selection, please.');
+    await chips()[0].get('button').trigger('click');
+    await editor.trigger('select');
+    await send.trigger('click');
+    expect(sendFn.mock.lastCall[0]).toBe('No selection, please.');
+    await selectPassage();
+    expect(chips()).toHaveLength(1);
+    await canvas.setProps({ file: { ...file, path: 'docs/other.md' } });
+    expect(chips()).toHaveLength(0);
+  });
+
+  it('keeps explicit source references when a long automatic selection is replaced or cleared', () => {
+    const sources = Array.from({ length: 6 }, (_, n) => context.addCanvasContextRef(routeKey, {
+      kind: 'source', filePath: `/atlas/sources/${n}.md`,
+    }));
+    const ref = context.stageCanvasSelection(routeKey, { snippet: 'a'.repeat(7999) + '🌟 tail', filePath: '/atlas/ch.md' });
+    expect(ref.snippet).toBe('a'.repeat(7999));
+    expect(context.formatCanvasContextPrefix([ref])).toContain('> [Selection excerpt truncated]');
+    const next = context.stageCanvasSelection(routeKey, { snippet: 'Next', filePath: '/atlas/ch.md' });
+    expect(context.getCanvasContextRefs(routeKey)).toEqual([...sources, next]);
+    context.removeCanvasContextRef(routeKey, next.id);
+    expect(context.getCanvasContextRefs(routeKey)).toEqual(sources);
   });
 
   it('clears only the send snapshot on the original route, even after navigation', async () => {

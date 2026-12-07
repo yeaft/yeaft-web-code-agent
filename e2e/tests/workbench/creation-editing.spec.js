@@ -2,23 +2,32 @@ import { createHash } from 'node:crypto';
 import { test, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 
-// Real browser and production Vue components; stub only the Agent's Workbench replies.
+// Real browser and production Vue components; stub the Session and Agent transport.
 const workDir = '/workspace/story';
 const contentHash = text => createHash('sha256').update(text).digest('hex');
 const docPath = `${workDir}/README.md`;
 const initial = '# The story\n\nThis paragraph needs some work.';
 const harness = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/styles/variables.css"><link rel="stylesheet" href="/styles/canvas.css"><link rel="stylesheet" href="/styles/creation-workbench.css">
-<style>html,body,#app {height:100%;margin:0} #app {display:flex}</style>
+<style>html,body,#app {height:100%;margin:0} #app {display:flex;flex-direction:column} #app > .creation-wb {min-height:0;flex:1}</style>
 <script src="/vendor/vue.global.prod.js"></script><script src="/vendor/vue-demi.iife.js"></script><script src="/vendor/pinia.iife.prod.js"></script>
 </head><body><div id="app"></div><script type="module">
 import CreationTab from '/components/workbench/CreationTab.js';
+import ChatInput from '/components/ChatInput.js';
+import { provideCanvasComposerDraft } from '/utils/canvas-context.js';
 import { useChatStore } from '/stores/chat.js';
+import { useAuthStore } from '/stores/auth.js';
+import { useVpStore } from '/stores/vp.js';
+import { useSessionsStore } from '/stores/sessions.js';
 import { useCreationsStore } from '/stores/creations.js';
 import { workbenchRouteKey, workbenchWorkspaceGeneration } from '/utils/workbench-route.js';
 import translations from '/i18n/en.js';
 const pinia = Pinia.createPinia();
 Pinia.setActivePinia(pinia);
+Pinia.useChatStore = useChatStore;
+Pinia.useAuthStore = useAuthStore;
+Pinia.useVpStore = useVpStore;
+Pinia.useSessionsStore = useSessionsStore;
 const chat = useChatStore(pinia);
 const creations = useCreationsStore(pinia);
 const route = { runtimeProvider: 'yeaft', agentId: 'writer', sessionId: 'drafting' };
@@ -28,9 +37,16 @@ creations.byAgent.writer = { loaded: true, list: [{ id: 'story', title: 'Story',
 Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveSessionFilter: 'drafting',
   connectionState: 'connected', authenticated: true, workbenchRouteProtocolSupported: true,
   agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files'] }] });
+window.sessionSends = [];
+window.editRequests = [];
+window.emitEdit = (type, fields) => creations.handleCreationEvent({ agentId: route.agentId,
+  event: { type, jobId: 'edit-1', creationId: 'story', ...fields },
+});
 chat.sendWsMessage = msg => {
   if (msg.type === 'creation_request') {
-    queueMicrotask(() => creations.handleCreationResponse({ ...msg, type: 'creation_response', ok: true, data: {} }));
+    if (['inline_edit', 'cancel_ai_job'].includes(msg.op)) window.editRequests.push(msg);
+    const data = msg.op === 'inline_edit' ? { jobId: 'edit-1', status: 'running' } : {};
+    queueMicrotask(() => creations.handleCreationResponse({ ...msg, type: 'creation_response', ok: true, data }));
     return true;
   }
   fetch('/workbench', { method: 'POST', body: JSON.stringify(msg) }).then(res => res.json()).then(result => {
@@ -39,8 +55,14 @@ chat.sendWsMessage = msg => {
   return true;
 };
 const t = (key, values = {}) => (translations[key] || key).replace(/\\{(\\w+)\\}/g, (_, name) => values[name] ?? name);
-const app = Vue.createApp({ render: () => Vue.h(CreationTab, { ...route, routeKey, workDir,
-  conversationId: '_workbench:' + routeKey, workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) }) });
+const app = Vue.createApp({ setup() {
+  const draftKey = Vue.ref('story-chat');
+  provideCanvasComposerDraft(chat, draftKey);
+  return () => [Vue.h(CreationTab, { ...route, routeKey, workDir,
+    conversationId: '_workbench:' + routeKey, workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) }),
+    Vue.h(ChatInput, { class: 'test-composer', draftKey: draftKey.value, canvasRouteKey: routeKey,
+      sendFn: text => { window.sessionSends.push(text); return true; } })];
+} });
 app.use(pinia);
 app.provide('t', t);
 app.config.globalProperties.$t = t;
@@ -94,6 +116,40 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     const box = await popover.boundingBox();
     expect(box.x).toBeGreaterThanOrEqual(0);
     expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
+    const composer = page.locator('.test-composer');
+    const message = composer.locator('textarea');
+    const selection = composer.locator('.canvas-context-chip');
+    await expect(selection).toContainText('This paragraph needs some work.');
+    await message.fill('Keep the original viewpoint.');
+    await popover.getByRole('button', { name: 'Add chat draft' }).click();
+    const instructions = popover.getByRole('textbox', { name: 'Editing instructions' });
+    await expect(instructions).toHaveValue('Keep the original viewpoint.');
+    await instructions.fill('Keep the original viewpoint.\nKeep it short.');
+    await popover.getByRole('button', { name: 'Strengthen logic' }).click();
+    const cancel = popover.getByRole('button', { name: 'Cancel' });
+    const status = popover.getByRole('status');
+    await expect(status).toContainText('Rewriting selection');
+    await expect.poll(() => page.evaluate(() => window.editRequests[0]?.payload)).toMatchObject({
+      preset: 'strengthen_logic', instruction: 'Keep the original viewpoint.\nKeep it short.', selectedText: initial,
+      modelSessionId: 'drafting',
+    });
+    const statusBox = await status.boundingBox();
+    const cancelBox = await cancel.boundingBox();
+    expect(Math.abs(statusBox.y + statusBox.height / 2 - cancelBox.y - cancelBox.height / 2)).toBeLessThan(2);
+    const streamed = 'A rewritten line.\n'.repeat(60);
+    await page.evaluate(delta => window.emitEdit('inline_edit_delta', { delta }), streamed);
+    await expect(status).toContainText('Live preview');
+    const preview = popover.getByRole('region', { name: 'Rewrite preview' });
+    await expect(preview).toContainText('A rewritten line.');
+    expect(await preview.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+    await expect(editor).toHaveValue(initial);
+    await cancel.click();
+    await expect(instructions).toHaveValue('Keep the original viewpoint.\nKeep it short.');
+    await expect(message).toHaveValue('Keep the original viewpoint.');
+    await expect.poll(() => page.evaluate(() => window.editRequests[1]?.op)).toBe('cancel_ai_job');
+    await composer.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.sessionSends[0])).toContain('This paragraph needs some work.\n\nKeep the original viewpoint.');
+    await expect(selection).toHaveCount(0);
     const edited = `${initial}\nAn edit saved without pressing Save.`;
     await editor.fill(edited);
     await expect(page.locator('[data-save-state="saving"]')).toBeVisible();

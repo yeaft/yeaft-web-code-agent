@@ -5,6 +5,9 @@ import {
 import { useCreationsStore } from '../../stores/creations.js';
 import { useChatStore } from '../../stores/chat.js';
 import { getLocale } from '../../utils/i18n.js';
+import { CANVAS_COMPOSER_DRAFT } from '../../utils/canvas-context.js';
+
+const MAX_INSTRUCTION_BYTES = 4096;
 
 function useSafeCreationsStore() {
   try {
@@ -59,11 +62,13 @@ export default {
     creationId: { type: String, default: '' },
     category: { type: String, default: 'book' },
     routeKey: { type: String, default: '' },
+    modelSessionId: { type: String, default: '' },
   },
   emits: ['close', 'apply-replacement', 'quote-to-session', 'busy-change'],
   template: `
     <div
       v-if="visible"
+      ref="popoverRef"
       class="canvas-inline-popover"
       :style="{ top: top + 'px', left: left + 'px' }"
       role="dialog"
@@ -74,17 +79,24 @@ export default {
     >
       <!-- Running state -->
       <template v-if="isRunning">
-        <div class="canvas-inline-status" role="status" aria-live="polite">
-          <span class="spinner-mini" aria-hidden="true"></span>
-          <span>{{ tr('creation.inlineEdit.running', 'Revising...') }}</span>
-          <span class="canvas-inline-hint">{{ tr('creation.inlineEdit.isolatedHint', 'Does not pollute session chat') }}</span>
-          <button
-            type="button"
-            class="btn-ghost"
-            @click="cancelEdit"
-          >{{ tr('creation.inlineEdit.cancel', 'Cancel') }}</button>
+        <div class="canvas-inline-progress">
+          <div class="canvas-inline-progress-label" role="status">
+            <span class="canvas-inline-spinner" aria-hidden="true"></span>
+            <span>{{ job?.revisedText
+              ? tr('creation.inlineEdit.streaming', 'Live preview ? still rewriting')
+              : tr('creation.inlineEdit.running', 'Rewriting?') }}</span>
+          </div>
+          <button type="button" class="btn-ghost" @click="stopEdit">
+            {{ tr('creation.inlineEdit.cancel', 'Cancel') }}
+          </button>
         </div>
-        <div v-if="job && job.revisedText" class="canvas-inline-diff-box">{{ job.revisedText }}</div>
+        <div
+          v-if="job?.revisedText"
+          class="canvas-inline-diff-box canvas-inline-stream"
+          role="region"
+          tabindex="0"
+          :aria-label="tr('creation.inlineEdit.preview', 'Rewrite preview')"
+        >{{ job.revisedText }}</div>
       </template>
 
       <!-- Completed / Diff Review state -->
@@ -113,7 +125,7 @@ export default {
               type="text"
               class="canvas-inline-input"
               :placeholder="tr('creation.inlineEdit.refinePlaceholder', 'Tweak one more thing...')"
-              @keydown.enter.prevent="submitInstruction"
+              @keydown.enter.exact="submitInstruction"
             />
             <button
               type="button"
@@ -159,7 +171,7 @@ export default {
               ? tr('creation.canvas.ambiguousSelection', 'Multiple matches found. Switch to Edit mode to select an exact range.')
               : (aiAvailable ? tr(preset.labelKey, preset.id) : tr('creation.inlineEdit.unavailable', 'AI unavailable'))"
             @mousedown.prevent
-            @click="runEdit({ preset: preset.id })"
+            @click="submitInstruction($event, preset.id)"
           >{{ tr(preset.labelKey, preset.id) }}</button>
 
           <button
@@ -175,19 +187,20 @@ export default {
         </div>
 
         <div class="canvas-inline-input-row">
-          <input
+          <textarea
             ref="inputRef"
             v-model="instruction"
-            type="text"
-            class="canvas-inline-input"
+            rows="2"
+            class="canvas-inline-input canvas-inline-instructions"
             :disabled="!aiAvailable || ambiguous"
+            :aria-label="tr('creation.inlineEdit.instructionLabel', 'Editing instructions')"
             :placeholder="ambiguous
               ? tr('creation.canvas.ambiguousSelection', 'Multiple matches found. Switch to Edit mode to select an exact range.')
               : (aiAvailable
-                ? tr('creation.inlineEdit.placeholder', 'How should this passage change?')
+                ? tr('creation.inlineEdit.placeholder', 'Add instructions, with or without a shortcut?')
                 : tr('creation.inlineEdit.unavailable', 'AI unavailable'))"
-            @keydown.enter.prevent="submitInstruction"
-          />
+            @keydown.enter.exact="submitInstruction"
+          ></textarea>
           <button
             type="button"
             class="canvas-inline-preset-btn"
@@ -195,8 +208,14 @@ export default {
             :title="tr('creation.inlineEdit.submit', 'Submit')"
             :aria-label="tr('creation.inlineEdit.submit', 'Submit')"
             @click="submitInstruction"
-          >↵</button>
+          >?</button>
         </div>
+        <button
+          v-if="chatDraft && !draftInserted && aiAvailable && !ambiguous"
+          type="button"
+          class="btn-ghost canvas-inline-use-draft"
+          @click="insertChatDraft"
+        >{{ tr('creation.inlineEdit.useChatDraft', 'Add chat draft') }}</button>
 
         <p class="canvas-inline-context-hint">
           {{ tr('creation.inlineEdit.contextHint', 'Uses this selection and nearby text. Sources are not included.') }}
@@ -248,6 +267,16 @@ export default {
     const localError = Vue.ref('');
     const lastRequest = Vue.ref(null);
     const inputRef = Vue.ref(null);
+    const popoverRef = Vue.ref(null);
+    const readChatDraft = Vue.inject(CANVAS_COMPOSER_DRAFT, () => '');
+    const chatDraft = Vue.computed(() => readChatDraft(props.routeKey).trim());
+    const draftInserted = Vue.ref(false);
+    const insertChatDraft = () => {
+      if (!chatDraft.value || draftInserted.value) return;
+      instruction.value = [instruction.value.trim(), chatDraft.value].filter(Boolean).join('\n');
+      draftInserted.value = true;
+      Vue.nextTick(() => inputRef.value?.focus());
+    };
 
     const presets = Vue.computed(() => {
       const list = typeof quickEditPresetsForCategory === 'function'
@@ -347,6 +376,7 @@ export default {
       lastCandidateText.value = '';
       lastRequest.value = null;
       instruction.value = '';
+      draftInserted.value = false;
       refineMode.value = false;
       localError.value = '';
     };
@@ -373,6 +403,11 @@ export default {
       }
     };
 
+    const stopEdit = () => {
+      popoverRef.value?.focus({ preventScroll: true });
+      void cancelEdit();
+    };
+
     const runEdit = async ({ preset = '', instruction: customInstruction = '', isRetry = false } = {}) => {
       if (props.ambiguous) {
         localError.value = tr(
@@ -387,6 +422,12 @@ export default {
       }
       const trimmedInstruction = String(customInstruction || '').trim();
       if (!preset && !trimmedInstruction) return;
+      if (new TextEncoder().encode(trimmedInstruction).length > MAX_INSTRUCTION_BYTES) {
+        lastRequest.value = null;
+        localError.value = tr('creation.inlineEdit.instructionTooLong', 'These instructions are too long. Shorten them and try again.');
+        return;
+      }
+      popoverRef.value?.focus({ preventScroll: true });
 
       const isRefining = refineMode.value && hasCandidate.value;
       const reuseFrozenAnchor = (isRefining || isRetry) && Boolean(activeRequest.value?.anchor);
@@ -414,6 +455,7 @@ export default {
       const capturedCreationId = props.creationId;
       const capturedFilePath = props.filePath;
       const capturedFileName = props.fileName;
+      const capturedModelSessionId = props.modelSessionId;
 
       // Cancel/clear any prior active job using its own captured ownership BEFORE launching
       const priorJobId = activeJobId.value;
@@ -445,6 +487,7 @@ export default {
           category: props.category || 'book',
           ...(capturedFilePath ? { filePath: capturedFilePath } : {}),
           ...(capturedFileName ? { fileName: capturedFileName } : {}),
+          ...(capturedModelSessionId ? { modelSessionId: capturedModelSessionId } : {}),
           fullContent: props.fullContent || '',
           selectedText: baseText,
           ...(originalAnchor.lineStart > 0 ? { lineStart: originalAnchor.lineStart } : {}),
@@ -468,7 +511,6 @@ export default {
         pendingStart.value = false;
         if (res?.jobId) {
           activeJobId.value = res.jobId;
-          instruction.value = '';
         } else {
           localError.value = res?.error || tr('creation.inlineEdit.failed', 'Quick edit failed');
         }
@@ -479,11 +521,10 @@ export default {
       }
     };
 
-    const submitInstruction = (event) => {
+    const submitInstruction = (event, preset = '') => {
       if (event?.isComposing || event?.keyCode === 229) return;
-      const text = instruction.value.trim();
-      if (!text) return;
-      runEdit({ instruction: text });
+      if (event?.key === 'Enter') event.preventDefault();
+      runEdit({ preset, instruction: instruction.value });
     };
 
     const retryLastEdit = () => {
@@ -551,7 +592,7 @@ export default {
         return;
       }
       if (isRunning.value) {
-        cancelEdit();
+        stopEdit();
         return;
       }
       discardEdit();
@@ -565,7 +606,7 @@ export default {
     });
 
     Vue.watch(() => [
-      props.agentId, props.creationId, props.filePath, props.selectedText,
+      props.agentId, props.creationId, props.filePath, props.routeKey, props.modelSessionId, props.selectedText,
       props.rawStart, props.rawEnd, props.lineStart, props.lineEnd,
     ], () => {
       cancelEdit();
@@ -592,11 +633,14 @@ export default {
       refineMode,
       lastRequest,
       inputRef,
-      runEdit,
+      popoverRef,
+      chatDraft,
+      draftInserted,
+      insertChatDraft,
       submitInstruction,
       retryLastEdit,
       clearError,
-      cancelEdit,
+      stopEdit,
       applyReplacement,
       startRefine,
       discardEdit,
