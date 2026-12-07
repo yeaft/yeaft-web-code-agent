@@ -296,7 +296,10 @@ class CreationFiles {
           }
         }
         await verifyParent();
-        staged = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        // A new file gets its final permissions from the kernel in this parent.
+        // Applying an umask-derived chmod later could widen its inherited ACL.
+        staged = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+          original ? 0o600 : 0o666);
         stagedInode = await staged.stat(inodeOptions);
         await verifyParent();
         if (existing && (stagedInode.uid !== existing.uid || stagedInode.gid !== existing.gid)) {
@@ -308,9 +311,8 @@ class CreationFiles {
           offset += bytesWritten;
         }
         const written = await staged.stat(inodeOptions);
-        const mode = existing ? existing.mode & 0o777n : BigInt(0o666 & ~process.umask());
+        const mode = (existing?.mode ?? stagedInode.mode) & 0o777n;
         if (original) await preserveAccessAcl(original, staged);
-        else await staged.chmod(Number(mode));
         await staged.sync();
         const stagedVersion = await staged.stat(inodeOptions);
         const result = await staged.stat();

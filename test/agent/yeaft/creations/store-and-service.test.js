@@ -2148,7 +2148,7 @@ describe('Creation-scoped Workbench files', () => {
     expect(readdirSync(dirname(target))).toEqual(['note.txt']);
   });
 
-  it.each([false, true])('preserves the original POSIX ACL instead of the inherited ACL (named ACL=%s)', async named => {
+  it.each(['new file', 'plain mode', 'named ACL'])('uses the correct access ACL on atomic save (%s)', async aclKind => {
     const filePath = 'docs/note.txt';
     const target = join(root, filePath);
     const parent = dirname(target);
@@ -2176,20 +2176,24 @@ ${code}
       return result.stdout.trim();
     };
     acl(`os.setxattr(sys.argv[1], 'system.posix_acl_default', make_acl(61001))`, parent);
-    if (named) acl('os.setxattr(sys.argv[1], access, make_acl(61002))', target);
-    writeFileSync(probe, '', { mode: 0o600 });
+    if (aclKind === 'named ACL') acl('os.setxattr(sys.argv[1], access, make_acl(61002))', target);
+    writeFileSync(probe, '', { mode: 0o666 });
     const inheritedAcl = acl('print(read_acl(sys.argv[1]))', probe);
-    const originalAcl = acl('print(read_acl(sys.argv[1]))', target);
     expect(inheritedAcl).not.toBe('absent');
-    expect(originalAcl).not.toBe(inheritedAcl);
-    expect(originalAcl === 'absent').toBe(!named);
+    const isNew = aclKind === 'new file';
+    const before = statSync(isNew ? probe : target);
+    const expectedAcl = isNew ? inheritedAcl : acl('print(read_acl(sys.argv[1]))', target);
+    if (isNew) unlinkSync(target);
+    else {
+      expect(expectedAcl).not.toBe(inheritedAcl);
+      expect(expectedAcl === 'absent').toBe(aclKind === 'plain mode');
+    }
     unlinkSync(probe);
-    const before = statSync(target);
 
     expect(await invoke(handleWriteFile, { filePath, content: 'replacement' })).toMatchObject({ success: true });
-    expect(acl('print(read_acl(sys.argv[1]))', target)).toBe(originalAcl);
+    expect(acl('print(read_acl(sys.argv[1]))', target)).toBe(expectedAcl);
     expect(statSync(target)).toMatchObject({ mode: before.mode, uid: before.uid, gid: before.gid });
-    expect(statSync(target).ino).not.toBe(before.ino);
+    if (!isNew) expect(statSync(target).ino).not.toBe(before.ino);
     expect(readFileSync(target, 'utf8')).toBe('replacement');
     expect(readdirSync(parent)).toEqual(['note.txt']);
   });
