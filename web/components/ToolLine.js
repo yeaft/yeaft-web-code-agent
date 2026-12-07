@@ -165,8 +165,9 @@ export default {
       if (toolName === 'SessionCollaborate') {
         const result = collaborationResult.value;
         const target = result || input?.collaborationTarget;
-        const mode = ['ask', 'delegate'].includes(target?.mode) ? target.mode : null;
-        const name = target?.sessionName || target?.sessionId;
+        const rawMode = target?.mode || input?.mode || 'ask';
+        const mode = ['ask', 'delegate'].includes(rawMode) ? rawMode : null;
+        const name = target?.sessionName || target?.sessionId || input?.sessionId;
         const label = mode && name
           ? t('yeaft.collaboration.auditTarget', { name, mode: t('yeaft.collaboration.' + mode) })
           : t('yeaft.collaboration.audit');

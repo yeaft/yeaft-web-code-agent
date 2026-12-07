@@ -59,6 +59,11 @@ function canCollaborate(client, agent) {
     && !hasLegacyWorkCenterRuntime(agent);
 }
 
+function canCollaborateNaturally(client, agent) {
+  return canCollaborate(client, agent)
+    && agent.capabilities.includes('session_collaboration_natural');
+}
+
 /** Resolve one user turn's authority using the two owner/Agent-scoped catalog rows. */
 function resolveSessionCollaboration(client, agentId, agent, msg) {
   const { collaboration, sessionId, text, id, deliveryRetry } = msg;
@@ -86,6 +91,26 @@ function resolveSessionCollaboration(client, agentId, agent, msg) {
     sourceSessionName: source.name,
     mode: collaboration.mode,
     ownerId,
+  };
+}
+
+/** Resolve ambient natural-chat collaboration authority for an owner's active native Session send. */
+function resolveAmbientSessionCollaboration(client, agentId, agent, msg, { autoRoute = false } = {}) {
+  const { sessionId, id } = msg;
+  if (!canCollaborateNaturally(client, agent)
+      || (!autoRoute && !validCollaborationSessionId(sessionId))
+      || typeof id !== 'string' || !id || id.length > 256 || id !== id.trim() || /[\x00-\x1f\x7f-\x9f]/.test(id)) {
+    return null;
+  }
+  const ownerId = client.userId;
+  if (autoRoute) {
+    return { ownerId };
+  }
+  const source = yeaftSessionDb.getForAgent(ownerId, agentId, sessionId);
+  if (source?.isArchived !== false || source.task) return null;
+  return {
+    ownerId,
+    sourceSessionName: source.name,
   };
 }
 
@@ -420,7 +445,8 @@ function skippedYeaftDreamResult(msg, reason) {
 export async function handleClientConversation(clientId, client, msg, checkAgentAccess) {
   // Browser frames cannot carry a collaboration grant, even on legacy relays.
   if (Object.hasOwn(msg, '_sessionCollaboration')) delete msg._sessionCollaboration;
-  if (['session_collaboration_authorized', 'session_collaboration_checked', 'session_collaboration_check'].includes(msg.type)) return true;
+  if (['session_collaboration_authorized', 'session_collaboration_checked', 'session_collaboration_check',
+    'session_collaboration_list', 'session_collaboration_listed'].includes(msg.type)) return true;
   const requestsCollaboration = Object.hasOwn(msg, 'collaboration');
   if (requestsCollaboration && msg.type !== 'yeaft_session_send') {
     await sendYeaftSessionSendError(client, msg, msg.agentId || client.currentAgent, SESSION_COLLABORATION_DENIED);
@@ -2112,6 +2138,14 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         } = msg;
         rest.type = relayType;
         if (sessionCollaboration) rest._sessionCollaboration = sessionCollaboration;
+        else if (relayType === 'yeaft_session_send' || isAutoRouteSend) {
+          try {
+            sessionCollaboration = resolveAmbientSessionCollaboration(client, relayAgentId, relayAgent, rest, { autoRoute: isAutoRouteSend });
+          } catch (error) {
+            console.warn('[Server] Ambient session collaboration lookup failed:', error.code || error.name);
+          }
+          if (sessionCollaboration) rest._sessionCollaboration = sessionCollaboration;
+        }
         const supportsDeliveryRetry = relayType === 'yeaft_session_send' && relayAgent.capabilities?.includes('session_send_retry');
         const isDeliveryRetry = relayType === 'yeaft_session_send' && deliveryRetry === 1;
         if (isDeliveryRetry) {
@@ -2303,20 +2337,26 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           }
           let dispatched = false;
           try {
-            dispatched = sessionCollaboration
-              ? await sendToAgent(relayAgent, { ...rest, type: 'session_collaboration_authorized' }, {
+            if (sessionCollaboration) {
+              dispatched = await sendToAgent(relayAgent, {
+                ...rest,
+                type: isAutoRouteSend ? 'yeaft_auto_route_send' : 'session_collaboration_authorized',
+              }, {
                 // Encryption may yield. Do not send the original grant on a
                 // superseding connection or after ownership/capability changed.
                 shouldSend: () => agents.get(relayAgentId) === relayAgent
-                  && client.userId === sessionCollaboration.ownerId && canCollaborate(client, relayAgent),
-              })
-              : await forwardToAgent(relayAgentId, rest);
+                  && client.userId === sessionCollaboration.ownerId
+                  && (requestsCollaboration ? canCollaborate(client, relayAgent) : canCollaborateNaturally(client, relayAgent)),
+              });
+            } else {
+              dispatched = await forwardToAgent(relayAgentId, rest);
+            }
           } catch { /* Preserve uploads and report a correlated failure below. */ }
           if (!dispatched) {
             if (pendingAutoRouteRegistration) {
               discardPendingAutoRouteProjectDispatch(relayAgentId, pendingAutoRouteRegistration.commitToken);
             }
-            await sendYeaftSessionSendError(client, msg, relayAgentId, sessionCollaboration ? SESSION_COLLABORATION_DENIED : 'agent_unavailable');
+            await sendYeaftSessionSendError(client, msg, relayAgentId, requestsCollaboration ? SESSION_COLLABORATION_DENIED : 'agent_unavailable');
           } else if (!supportsDeliveryRetry || deliveryReceipt !== 1) {
             for (const fileId of sessionFileIds) pendingFiles.delete(fileId);
           }

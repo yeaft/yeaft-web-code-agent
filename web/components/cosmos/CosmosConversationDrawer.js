@@ -573,7 +573,6 @@ export default {
               :conversation-id="isYeaftView ? store.yeaftConversationId : store.currentConversation"
               :draft-key="composerDraftKey"
               :send-fn="isYeaftView ? sendYeaftMessage : null"
-              :collaboration-source="activeGroup"
               :hide-vp-mentions="isYeaftView && sceneSession"
               :quick-send-enabled="isYeaftView"
               :quote="messageQuote"
@@ -1893,7 +1892,7 @@ export default {
       }
     }
 
-    function sendYeaftMessage(text, attachmentInfos, quote, quickSend, collaboration) {
+    function sendYeaftMessage(text, attachmentInfos, quote, quickSend) {
       const groupId = store.yeaftActiveSessionFilter || sessionsStore?.activeSessionId;
       if (!groupId) return false;
       tuningRef.value?.close?.(false);
@@ -1907,7 +1906,6 @@ export default {
         quote,
         cosmosDelivery: true,
         ...(quickSend ? { quickSend } : {}),
-        ...(collaboration ? { collaboration } : {}),
       });
       if (res !== false) {
         emit('message-sent', { agentId: props.agent.id, planetId: props.planetId });

@@ -280,6 +280,30 @@ describe('Engine turn tool-list cache stability', () => {
     expect(zhReview.has('GitRead')).toBe(true);
   });
 
+  it('activates SessionList and SessionCollaborate on natural cross-session prompts while keeping unrelated turns clean', () => {
+    const toolNames = ['Bash', 'FileRead', 'SessionList', 'SessionCollaborate'];
+    for (const prompt of [
+      'Fix the CSS alignment in ChatInput',
+      'Explain how SQLite transactions work',
+      '优化一下登录表单的校验逻辑',
+    ]) {
+      const active = resolveActiveToolNames({ toolNames, prompt, messages: [] });
+      expect(active.has('SessionList'), prompt).toBe(false);
+      expect(active.has('SessionCollaborate'), prompt).toBe(false);
+    }
+    for (const prompt of [
+      '问一下「评测迁移」这个会话，上次跑到哪了？',
+      '让设计讨论 session 帮我起草一个方案',
+      'Ask the Rollout session to confirm whether verification passed',
+      'Which active sessions do I have on this agent?',
+      '看看当前有哪些会话',
+    ]) {
+      const active = resolveActiveToolNames({ toolNames, prompt, messages: [] });
+      expect(active.has('SessionList'), prompt).toBe(true);
+      expect(active.has('SessionCollaborate'), prompt).toBe(true);
+    }
+  });
+
   it('delivers async task completions append-only without mutating earlier cached tool rows, and avoids double injection when truncated', async () => {
     const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-async-kv-cache-'));
     try {

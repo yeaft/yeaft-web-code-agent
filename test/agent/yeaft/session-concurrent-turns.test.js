@@ -17,8 +17,8 @@ import { openSession } from '../../../agent/yeaft/sessions/session-store.js';
 import { pruneDeletedSessionTurnsOffline } from '../../../agent/yeaft/cli.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import routeForward from '../../../agent/yeaft/tools/route-forward.js';
-import sessionCollaborate from '../../../agent/yeaft/tools/session-collaborate.js';
-import { handleSessionPeerAuthority } from '../../../agent/yeaft/sessions/collaboration-authority.js';
+import sessionCollaborate, { sessionListTool } from '../../../agent/yeaft/tools/session-collaborate.js';
+import { handleSessionPeerAuthority, handleSessionPeerList } from '../../../agent/yeaft/sessions/collaboration-authority.js';
 import { GeminiAdapter } from '../../../agent/yeaft/llm/gemini.js';
 import { LLMAuthError } from '../../../agent/yeaft/llm/adapter.js';
 import { TaskManager } from '../../../agent/yeaft/tasks/manager.js';
@@ -1205,13 +1205,48 @@ function admitCollaboration(sourceId, targetId, mode = 'ask', text = 'Find the l
     sendToWeb(encoded);
     const frame = JSON.parse(encoded);
     if (frame.type === 'session_collaboration_check') {
-      queueMicrotask(() => handleSessionPeerAuthority({ ...frame, ok: true, projectContext }));
+      queueMicrotask(() => handleSessionPeerAuthority({
+        ...frame, ok: true, projectContext, sessionName: 'Target B', sourceSessionName: 'Source A',
+      }));
     }
   };
   return bridge.handleYeaftSessionSend({ type: 'yeaft_session_send', sessionId: sourceId,
     id: 'root-session-collaboration', _requestClientId: 'owner-tab', text,
     _sessionCollaboration: { sessionId: targetId, sessionName: 'Target B', sourceSessionName: 'Source A',
       ownerId: 'owner', mode },
+  }, { authorizedCollaboration: true });
+}
+
+function admitNaturalChatCollaboration(sourceId, targetSessions, text, id = 'root-natural-collab') {
+  ctx.serverCapabilities.add('session_collaboration');
+  ctx.serverCapabilities.add('session_collaboration_natural');
+  const projectContext = { projectId: null, sessionIds: [] };
+  if (!ctx.ws._naturalCollabWrapped) {
+    const sendToWeb = ctx.ws.send.bind(ctx.ws);
+    ctx.ws._naturalCollabTargets = targetSessions;
+    ctx.ws._naturalCollabWrapped = true;
+    ctx.ws.send = encoded => {
+      sendToWeb(encoded);
+      const frame = JSON.parse(encoded);
+      const targets = ctx.ws._naturalCollabTargets || [];
+      if (frame.type === 'session_collaboration_list') {
+        const q = (frame.query || '').toLowerCase();
+        const sessions = targets
+          .filter(item => !q || `${item.name}\n${item.sessionId}`.toLowerCase().includes(q));
+        queueMicrotask(() => handleSessionPeerList({ ...frame, ok: true, sessions, truncated: false }));
+      } else if (frame.type === 'session_collaboration_check') {
+        const matched = targets.find(item => item.sessionId === frame.sessionId);
+        queueMicrotask(() => handleSessionPeerAuthority(matched
+          ? { ...frame, ok: true, projectContext, sessionName: matched.name, sourceSessionName: 'Source A' }
+          : { ...frame, ok: false }));
+      }
+    };
+  } else {
+    ctx.ws._naturalCollabTargets = targetSessions;
+  }
+  return bridge.handleYeaftSessionSend({ type: 'yeaft_session_send', sessionId: sourceId,
+    id, _requestClientId: 'owner-tab', text,
+    _sessionCollaboration: { ownerId: 'owner', sourceSessionName: 'Source A' },
   }, { authorizedCollaboration: true });
 }
 
@@ -1222,7 +1257,8 @@ it.each(['ask', 'delegate'])('runs two attributed peer requests (%s) without tra
   let aRounds = 0;
   const { sessionId, store, toolRegistry } = setup({ async *stream(params) {
     const request = JSON.stringify(params.messages);
-    seen.push({ request, tools: params.tools?.map(tool => tool.name) || [] });
+    const collabTool = (params.tools || []).find(tool => tool.name === 'SessionCollaborate') || null;
+    seen.push({ request, tools: params.tools?.map(tool => tool.name) || [], collabTool, system: params.system || '' });
     const latest = JSON.stringify(params.messages.at(-1));
     if (latest.includes('Collaboration round:')) {
       bRounds++;
@@ -1261,6 +1297,9 @@ it.each(['ask', 'delegate'])('runs two attributed peer requests (%s) without tra
   expect(connectTarget).not.toHaveBeenCalled();
   const [source, question1, after1, question2, after2] = seen;
   expect(source.tools).toContain('SessionCollaborate');
+  expect(source.collabTool?.parameters?.required).toEqual(['message']);
+  expect(Object.keys(source.collabTool?.parameters?.properties || {})).toEqual(['message']);
+  expect(source.system).toContain(target.id);
   for (const request of [question1, question2]) {
     expect(request.tools).toEqual([]);
     expect(request.request).toContain('B-only deployment history');
@@ -1379,4 +1418,212 @@ it('does not send a later non-opted-in message to the same source execution or i
     expect(sourceRequests).toHaveLength(2);
     expect(sourceRequests.join('')).not.toContain(followUp);
   } finally { releaseSource.resolve(); }
+});
+
+it('supports natural-chat SessionList + SessionCollaborate without a pre-send target picker, and keeps tools hidden on unrelated turns', async () => {
+  const seen = [];
+  let aRounds = 0;
+  let bRounds = 0;
+  const { sessionId, store, toolRegistry } = setup({ async *stream(params) {
+    const request = JSON.stringify(params.messages);
+    const tools = params.tools?.map(tool => tool.name) || [];
+    seen.push({ request, tools });
+    const latest = JSON.stringify(params.messages.at(-1));
+    if (latest.includes('Collaboration round:')) {
+      bRounds++;
+      yield { type: 'text_delta', text: bRounds === 1 ? 'Eval migration finished 9/10 tasks.' : 'Only task-10 failed due to timeout.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+      return;
+    }
+    if (seen.length === 1 && latest.includes('Unrelated local question')) {
+      yield { type: 'text_delta', text: 'Plain answer.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+      return;
+    }
+    aRounds++;
+    if (aRounds === 1) {
+      yield { type: 'tool_call', name: 'SessionList', id: 'list-1', input: { query: '评测迁移' } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+    } else if (aRounds === 2) {
+      const listResult = JSON.parse(params.messages.findLast(m => m.role === 'tool').content);
+      expect(listResult.sessions).toHaveLength(1);
+      yield { type: 'tool_call', name: 'SessionCollaborate', id: 'ask-1',
+        input: { sessionId: listResult.sessions[0].sessionId, mode: 'ask', message: '上次跑到哪了？' } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+    } else if (aRounds === 3) {
+      const listResult = JSON.parse(params.messages.find(m => m.role === 'tool' && m.toolCallId === 'list-1').content);
+      yield { type: 'tool_call', name: 'SessionCollaborate', id: 'ask-2',
+        input: { sessionId: listResult.sessions[0].sessionId, mode: 'delegate', message: '给一个修复 task-10 超时的草稿方案。' } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+    } else {
+      yield { type: 'text_delta', text: '评测迁移已完成 9/10，仅 task-10 超时。' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+    }
+  } }, ['omni'], { projectDocMaxBytes: 0, yeaft: { relatedTurnsLimit: 0 } }, 'general');
+  toolRegistry.register(sessionListTool);
+  toolRegistry.register(sessionCollaborate);
+  const target = createSessionFromSpec(root, { name: 'Yeaft 开源基准评测迁移 C1', roster: ['omni'], defaultVpId: 'omni', sceneId: 'general' });
+  store.append({ role: 'user', sessionId: target.id, content: '评测迁移进度记录' });
+
+  // Unrelated message should not expose SessionList/SessionCollaborate schemas in tools[]
+  expect(await admitNaturalChatCollaboration(sessionId, [{ sessionId: target.id, name: target.name }], 'Unrelated local question', 'plain-unrelated')).toMatchObject({ ok: true });
+  await until(() => events('vp_turn_end').filter(event => event.sessionId === sessionId).length === 1);
+  await bridge.__testDrainVpDrivers();
+  expect(seen[0].tools).not.toContain('SessionList');
+  expect(seen[0].tools).not.toContain('SessionCollaborate');
+
+  // Natural Chinese request mentioning another session activates both tools and completes two rounds
+  expect(await admitNaturalChatCollaboration(sessionId, [{ sessionId: target.id, name: target.name }], '问一下「评测迁移」这个会话，上次跑到哪了？', 'natural-collab-turn')).toMatchObject({ ok: true });
+  await until(() => events('vp_turn_end').filter(event => event.sessionId === sessionId).length === 2);
+  await bridge.__testDrainVpDrivers();
+  expect([aRounds, bRounds]).toEqual([4, 2]);
+  expect(seen[1].tools).toContain('SessionList');
+  expect(seen[1].tools).toContain('SessionCollaborate');
+  const peerRows = store.loadAllBySession(target.id).filter(row => row.sessionPeer);
+  expect(peerRows).toHaveLength(2);
+  expect(peerRows[0].sessionPeer).toMatchObject({ sessionId, sessionName: 'Source A', mode: 'ask' });
+  expect(peerRows[1].sessionPeer).toMatchObject({ sessionId, sessionName: 'Source A', mode: 'delegate' });
+  const visibleCalls = store.loadVisibleBySession(sessionId, null, 5).messages.flatMap(row => row.toolCalls || [])
+    .filter(call => call.name === 'SessionCollaborate');
+  expect(visibleCalls.map(call => JSON.parse(call.collaborationResult))).toMatchObject([
+    { status: 'completed', sessionId: target.id, sessionName: target.name, mode: 'ask' },
+    { status: 'completed', sessionId: target.id, sessionName: target.name, mode: 'delegate' },
+  ]);
+});
+
+it('isolates natural-chat collaboration roots from later plain messages and strips authority on restart replay', async () => {
+  const sourceStarted = deferred();
+  const releaseSource = deferred();
+  const laterStarted = deferred();
+  const followUp = 'Later plain message meant only for Source A.';
+  const sourceRequests = [];
+  const { sessionId, send, store, toolRegistry } = setup({ async *stream(params) {
+    const last = JSON.stringify(params.messages.at(-1));
+    if (last.includes('Collaboration round:')) {
+      yield { type: 'text_delta', text: 'Target B answered safely.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+      return;
+    }
+    if (!(params.tools || []).some(tool => tool.name === 'SessionCollaborate')) {
+      laterStarted.resolve();
+      sourceRequests.push({ plain: true, messages: JSON.stringify(params.messages), tools: params.tools?.map(t => t.name) || [] });
+      yield { type: 'text_delta', text: 'Plain follow-up answered separately.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+      return;
+    }
+    sourceRequests.push({ messages: JSON.stringify(params.messages), tools: params.tools?.map(t => t.name) || [] });
+    if (sourceRequests.length === 1 && (params.tools || []).some(t => t.name === 'SessionCollaborate')) {
+      sourceStarted.resolve();
+      await releaseSource.promise;
+      yield { type: 'tool_call', name: 'SessionCollaborate', id: 'nat-isolated-1',
+        input: { sessionId: target.id, mode: 'ask', message: 'Check status.' } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+      return;
+    }
+    yield { type: 'text_delta', text: 'Original natural collaboration done.' };
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } }, ['omni'], { projectDocMaxBytes: 0, yeaft: { relatedTurnsLimit: 0 } }, 'general');
+  toolRegistry.register(sessionListTool);
+  toolRegistry.register(sessionCollaborate);
+  const target = createSessionFromSpec(root, { name: 'Target B', roster: ['omni'], defaultVpId: 'omni', sceneId: 'general' });
+  bridge.__testSetThreadClassifier(({ runningThreads }) => ({ decision: 'related', targetThreadId: runningThreads[0].threadId }));
+  try {
+    // 1. Natural collaboration turn must not absorb later plain send as supplement or peer context
+    expect(await admitNaturalChatCollaboration(sessionId, [{ sessionId: target.id, name: target.name }], '问一下 Target B 会话现在什么状态？', 'natural-iso-root')).toMatchObject({ ok: true });
+    await sourceStarted.promise;
+    await send('plain-during-natural', followUp);
+    expect(events('user_message_routed').at(-1).event).toMatchObject({ messageId: 'plain-during-natural', userTurnId: 'plain-during-natural', relation: 'new' });
+    await laterStarted.promise;
+    releaseSource.resolve();
+    await bridge.__testDrainVpDrivers();
+    const collabRequests = sourceRequests.filter(r => !r.plain);
+    expect(collabRequests).toHaveLength(2);
+    expect(collabRequests.map(r => r.messages).join('')).not.toContain(followUp);
+
+    // 2. Retransmitting the same clientMessageId after restart (resetting in-memory state while keeping disk store/journal)
+    // must NOT reopen a collaboration budget for that clientMessageId.
+    await bridge.__testResetVpState();
+    sourceRequests.length = 0;
+    ctx.serverCapabilities.add('session_collaboration');
+    ctx.serverCapabilities.add('session_collaboration_natural');
+    expect(await admitNaturalChatCollaboration(sessionId, [{ sessionId: target.id, name: target.name }], '问一下 Target B 会话现在什么状态？', 'natural-iso-root')).toMatchObject({ ok: true });
+    await bridge.__testDrainVpDrivers();
+    expect(sourceRequests).toHaveLength(1);
+    expect(sourceRequests[0].tools).not.toContain('SessionList');
+    expect(sourceRequests[0].tools).not.toContain('SessionCollaborate');
+  } finally {
+    releaseSource.resolve();
+  }
+});
+
+it('drops auto-route collaboration authority if transport disconnects while routing is in flight', async () => {
+  const routeGate = deferred();
+  const seenTools = [];
+  const { sessionId, toolRegistry } = setup({ async *stream(params) {
+    seenTools.push(params.tools?.map(t => t.name) || []);
+    yield { type: 'text_delta', text: 'Handled after reconnect without stale grant.' };
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } }, ['omni'], { projectDocMaxBytes: 0, yeaft: { relatedTurnsLimit: 0 } }, 'general');
+  toolRegistry.register(sessionListTool);
+  toolRegistry.register(sessionCollaborate);
+  ctx.serverCapabilities.add('session_collaboration');
+  ctx.serverCapabilities.add('session_collaboration_natural');
+  const originalLoad = bridge.__testHooks;
+  // Trigger disconnect synchronously right before auto-route dispatches by passing an already-aborted transport across await
+  const pendingRoute = bridge.handleYeaftAutoRouteSend({
+    id: 'autoroute-reconnect-1',
+    requestId: 'req-autoroute-reconnect-1',
+    _requestClientId: 'owner-tab',
+    text: 'Ask another session about deployment status',
+    _allowedSessionIds: [sessionId],
+    _sessionCollaboration: { ownerId: 'owner' },
+  });
+  // Invalidate transport immediately (before auto-route async lock resolves)
+  bridge.invalidateYeaftProjectContexts();
+  await pendingRoute;
+  await bridge.__testDrainVpDrivers();
+  expect(seenTools.length).toBeGreaterThanOrEqual(1);
+  expect(seenTools[0]).not.toContain('SessionList');
+  expect(seenTools[0]).not.toContain('SessionCollaborate');
+});
+
+it('rebinds live collaboration callbacks cleanly when retrying a failed natural-chat turn from checkpoint', async () => {
+  let calls = 0;
+  let listToolOutput = null;
+  const { sessionId, toolRegistry } = setup({ async *stream(params) {
+    calls++;
+    if (calls === 1) {
+      throw Object.assign(new LLMAuthError('transient upstream failure', 401), { providerFailure: false });
+    }
+    if (calls === 2) {
+      yield { type: 'tool_call', name: 'SessionList', id: 'retry-list-call', input: { query: 'Target' } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+      return;
+    }
+    listToolOutput = JSON.parse(params.messages.findLast(m => m.role === 'tool').content);
+    yield { type: 'text_delta', text: 'Found target after retry.' };
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } }, ['omni'], { projectDocMaxBytes: 0, yeaft: { relatedTurnsLimit: 0 }, llmRetry: { maxRetries: 0 } }, 'general');
+  toolRegistry.register(sessionListTool);
+  toolRegistry.register(sessionCollaborate);
+  ctx.serverCapabilities.add('session_turn_retry');
+  const target = createSessionFromSpec(root, { name: 'Target Retry', roster: ['omni'], defaultVpId: 'omni', sceneId: 'general' });
+
+  expect(await admitNaturalChatCollaboration(sessionId, [{ sessionId: target.id, name: target.name }], 'Ask the Target Retry session for status', 'retry-natural-root')).toMatchObject({ ok: true });
+  await bridge.__testDrainVpDrivers();
+  const turnEvent = events('session_turns').findLast(frame => frame.event.retryableTurns?.length > 0);
+  expect(turnEvent?.event.retryableTurns).toHaveLength(1);
+  const retryable = turnEvent.event.retryableTurns[0];
+  await bridge.handleYeaftSessionRetry({
+    sessionId,
+    turnId: retryable.turnId,
+    retryToken: retryable.retryToken,
+    mode: 'plain',
+    requestId: 'retry-req-1',
+    _requestClientId: 'owner-tab',
+    _dispatchId: 'retry-dispatch-1',
+    _projectContext: { projectId: null, projectName: null, projectInstruction: '', sessionIds: [] },
+  });
+  await bridge.__testDrainVpDrivers();
+  expect(listToolOutput).toMatchObject({ status: 'ok', count: 1, sessions: [{ sessionId: target.id, name: 'Target Retry' }] });
 });

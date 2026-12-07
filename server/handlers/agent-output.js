@@ -884,17 +884,90 @@ export async function handleAgentOutput(agentId, agent, msg) {
           || typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(requestId)
           || !validId(sourceSessionId) || !validId(sessionId) || sourceSessionId === sessionId) break;
       let projectContext = null;
+      let sessionName = null;
+      let sourceSessionName = null;
       if (!CONFIG.skipAuth && agent.ownerId && agent.ownerId === ownerId && userDb.isActive(ownerId)) {
         const from = yeaftSessionDb.getForAgent(ownerId, agentId, sourceSessionId);
         const to = yeaftSessionDb.getForAgent(ownerId, agentId, sessionId);
         if (from?.isArchived === false && !from.task && to?.isArchived === false && !to.task) {
           projectContext = yeaftProjectDb.contextForSession(ownerId, agentId, sessionId)
             || { projectId: null, projectName: null, projectInstruction: '', sessionIds: [] };
+          sessionName = to.name || sessionId;
+          sourceSessionName = from.name || sourceSessionId;
         }
       }
       await sendToAgent(agent, { type: 'session_collaboration_checked', requestId, sourceSessionId, sessionId,
-        ok: Boolean(projectContext), ...(projectContext ? { projectContext } : {}) },
+        ok: Boolean(projectContext),
+        ...(projectContext ? { projectContext, sessionName, sourceSessionName } : {}) },
       { shouldSend: () => agents.get(agentId) === agent && (!projectContext || agent.ownerId === ownerId) });
+      break;
+    }
+
+    case 'session_collaboration_list': {
+      const { requestId, ownerId, sourceSessionId, query, cursor } = msg;
+      const validId = id => typeof id === 'string' && id.length <= 128 && /^session_[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id);
+      if (agents.get(agentId) !== agent || !agent.capabilities?.includes('session_collaboration_natural')
+          || typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(requestId)
+          || !validId(sourceSessionId)) break;
+      const filterText = typeof query === 'string' ? query.trim().slice(0, 160).toLocaleLowerCase() : '';
+      const startOffset = Number.isInteger(cursor) && cursor > 0 ? cursor : 0;
+      const MAX_LIST_BYTES = 24 * 1024;
+      let sessions = null;
+      let truncated = false;
+      let nextCursor = null;
+      if (!CONFIG.skipAuth && agent.ownerId && agent.ownerId === ownerId && userDb.isActive(ownerId)) {
+        const from = yeaftSessionDb.getForAgent(ownerId, agentId, sourceSessionId);
+        if (from?.isArchived === false && !from.task) {
+          const projectNameBySession = new Map();
+          for (const project of yeaftProjectDb.listForAgent(ownerId, agentId)) {
+            for (const sid of project.sessionIds || []) {
+              if (sid) projectNameBySession.set(sid, project.name || null);
+            }
+          }
+          const allRows = yeaftSessionDb.getByAgent(agentId)
+            .filter(row => row && row.userId === ownerId && row.isArchived === false && !row.task
+              && validId(row.id) && row.id !== sourceSessionId)
+            .sort((a, b) => (b.lastMessageAt || b.updatedAt || 0) - (a.lastMessageAt || a.updatedAt || 0));
+          const matched = [];
+          for (const row of allRows) {
+            const projectName = projectNameBySession.get(row.id) || null;
+            const entry = {
+              sessionId: row.id,
+              name: (typeof row.name === 'string' && row.name.trim() ? row.name.trim().slice(0, 160) : row.id),
+              ...(projectName ? { projectName: String(projectName).slice(0, 120) } : {}),
+              ...(typeof row.workDir === 'string' && row.workDir.trim() ? { workDir: row.workDir.trim().slice(0, 512) } : {}),
+              ...(Number.isFinite(row.lastMessageAt) ? { lastMessageAt: row.lastMessageAt } : {}),
+              ...(Number.isFinite(row.updatedAt) ? { updatedAt: row.updatedAt } : {}),
+            };
+            if (filterText) {
+              const haystack = `${entry.name}\n${entry.sessionId}\n${entry.projectName || ''}\n${entry.workDir || ''}`.toLocaleLowerCase();
+              if (!haystack.includes(filterText)) continue;
+            }
+            matched.push(entry);
+          }
+          const page = [];
+          let bytes = 256;
+          for (let i = startOffset; i < matched.length; i += 1) {
+            const entry = matched[i];
+            const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8') + 2;
+            if (page.length >= 200 || (page.length > 0 && bytes + entryBytes > MAX_LIST_BYTES)) {
+              truncated = true;
+              nextCursor = i;
+              break;
+            }
+            bytes += entryBytes;
+            page.push(entry);
+          }
+          sessions = page;
+        }
+      }
+      await sendToAgent(agent, {
+        type: 'session_collaboration_listed',
+        requestId,
+        sourceSessionId,
+        ok: Array.isArray(sessions),
+        ...(Array.isArray(sessions) ? { sessions, truncated, ...(nextCursor ? { nextCursor } : {}) } : {}),
+      }, { shouldSend: () => agents.get(agentId) === agent && (!sessions || agent.ownerId === ownerId) });
       break;
     }
 

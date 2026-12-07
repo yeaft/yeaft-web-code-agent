@@ -42,7 +42,7 @@ test('collaborates twice, attributes the peer in B and restores the replies in A
   const agent = new MockAgent(serverUrl, 'collaboration browser Agent');
   const send = agent.send.bind(agent);
   agent.send = msg => send(msg.type === 'auth'
-    ? { ...msg, secret: agentSecret, capabilities: [...msg.capabilities, 'session_collaboration', 'session_history_outline'] }
+    ? { ...msg, secret: agentSecret, capabilities: [...msg.capabilities, 'session_collaboration', 'session_collaboration_natural', 'session_history_outline'] }
     : msg);
   const mainRequest = 'Check the rollout and ask the rollout Session to confirm verification.';
   const answer = 'Both checks passed. The rollout is verified.';
@@ -60,9 +60,19 @@ test('collaborates twice, attributes the peer in B and restores the replies in A
       expect(params.tools || []).toEqual([]);
       yield { type: 'text_delta', text: ++targetCalls === 1 ? reply1 : reply2 };
       yield { type: 'stop', stopReason: 'end_turn' };
-    } else if (++sourceCalls <= 2) {
-      yield { type: 'tool_call', name: 'SessionCollaborate', id: `call-${sourceCalls}`,
-        input: { message: sourceCalls === 1 ? 'Confirm the rollout.' : 'Verify the release checks.' } };
+    } else if (++sourceCalls === 1) {
+      yield { type: 'tool_call', name: 'SessionList', id: 'list-rollout', input: { query: 'Rollout' } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+    } else if (sourceCalls <= 3) {
+      const roundIndex = sourceCalls - 1;
+      const listToolRow = params.messages.find(row => row.role === 'tool' && row.toolCallId === 'list-rollout');
+      const listed = JSON.parse(listToolRow.content);
+      expect(listed.status).toBe('ok');
+      expect(listed.sessions).toHaveLength(1);
+      expect(listed.sessions[0].name).toBe('Rollout B');
+      const discoveredId = listed.sessions[0].sessionId;
+      yield { type: 'tool_call', name: 'SessionCollaborate', id: `call-${roundIndex}`,
+        input: { sessionId: discoveredId, mode: 'ask', message: roundIndex === 1 ? 'Confirm the rollout.' : 'Verify the release checks.' } };
       yield { type: 'stop', stopReason: 'tool_use' };
     } else {
       expect(JSON.stringify(params.messages)).toContain(reply2);
@@ -73,14 +83,14 @@ test('collaborates twice, attributes the peer in B and restores the replies in A
   try {
     await useMockAgent(agent, async () => {
       Object.assign(ctx, { ws: agent.ws, CONFIG: { yeaftDir: root, workDir: root },
-        serverCapabilities: new Set(['session_collaboration', 'session_send_receipt', 'session_history_chunk_errors']),
+        serverCapabilities: new Set(['session_collaboration', 'session_collaboration_natural', 'session_send_receipt', 'session_history_chunk_errors']),
         serverEncryptionRequired: false, outboundSendQueue: [], outboundSendQueueBytes: 0, outboundSendQueueActive: false,
         messageBuffer: [], messageBufferBytes: 0 });
       bridge.__testSetSession({ adapter, conversationStore: store, trace: new NullTrace(), toolRegistry: createFullRegistry(), yeaftDir: root,
         config: { model: 'fixture-model', maxOutputTokens: 1024, projectDocMaxBytes: 0, yeaft: { relatedTurnsLimit: 0 } } });
       bridge.__testHooks.ensureYeaftConversationIdForTest();
       const engineFrames = new Set(['session_collaboration_authorized', 'session_collaboration_checked',
-        'yeaft_load_history', 'yeaft_load_history_outline', 'yeaft_load_history_window']);
+        'session_collaboration_listed', 'yeaft_load_history', 'yeaft_load_history_outline', 'yeaft_load_history_window']);
       const listener = msg => { if (engineFrames.has(msg.type)) void handleMessage(msg); };
       agent._messageHandlers.push(listener);
       agent.send({ type: 'yeaft_output', event: { type: 'session_list_updated', sessions: [source, target] } });
@@ -100,14 +110,12 @@ test('collaborates twice, attributes the peer in B and restores the replies in A
         }, sessionId);
       };
       await openSession(source.id);
-      const picker = page.locator('details').filter({ has: page.locator('option', { hasText: 'Rollout B' }) });
-      await picker.locator('summary').click();
-      await picker.locator('select').first().selectOption(target.id);
+      await expect(page.locator('.session-collaboration-picker')).toHaveCount(0);
       const composer = page.locator('[data-message-composer]');
       await composer.getByRole('textbox').fill(mainRequest);
       await composer.getByRole('button', { name: 'Send', exact: true }).click();
       await expect.poll(() => agent.messages('session_collaboration_authorized').length).toBe(1);
-      await expect.poll(() => [sourceCalls, targetCalls]).toEqual([3, 2]);
+      await expect.poll(() => [sourceCalls, targetCalls]).toEqual([4, 2]);
       await expect(page.getByText(answer, { exact: true })).toBeVisible();
 
       await openSession(target.id);

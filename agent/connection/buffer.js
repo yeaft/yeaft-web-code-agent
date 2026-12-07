@@ -71,7 +71,7 @@ const CONNECTION_SCOPED_TYPES = new Set([
 
 // Creation relays carry identity-scoped state, not replayable Session output.
 const isSocketScoped = msg => CONNECTION_SCOPED_TYPES.has(msg.type) || isHistoryChunkError(msg) || isYeaftStatus(msg)
-  || msg.type === 'yeaft_session_send_accepted' || msg.type === 'session_collaboration_check'
+  || msg.type === 'yeaft_session_send_accepted' || msg.type === 'session_collaboration_check' || msg.type === 'session_collaboration_list'
   || ['creation_event', 'creation_response', 'creation_media_chunk'].includes(msg.type);
 
 const FILE_CHUNK_SEND_TIMEOUT_MS = 10_000;
