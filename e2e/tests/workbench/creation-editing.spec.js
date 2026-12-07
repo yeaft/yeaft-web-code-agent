@@ -321,5 +321,40 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
       await expect(editor).toHaveValue(disk);
       await expect(copy).toHaveCount(0);
     }
+
+    if (reading) await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    const choose = text => editor.evaluate((textarea, snippet) => {
+      textarea.focus();
+      const start = textarea.value.indexOf(snippet);
+      textarea.setSelectionRange(start, start + snippet.length);
+    }, text);
+    const keep = popover.getByRole('button', { name: 'Keep selection', exact: true });
+    await choose('FIRST BEFORE:');
+    if (reading) await keep.press('Enter');
+    else await keep.click();
+    await expect(editor).toBeFocused();
+    await expect(selection).toHaveCount(1);
+    await expect(selection).toContainText('Kept selection');
+    await choose('SECOND BEFORE:');
+    await copy.click();
+    await expect.poll(clipboardText).toBe('SECOND BEFORE:');
+    await expect(selection).toHaveCount(1);
+    await expect(selection).toContainText('FIRST BEFORE:');
+    await choose('The story');
+    await expect(selection).toHaveCount(2);
+    await expect(selection.nth(0)).toContainText('Selection 1');
+    await expect(selection.nth(1)).toContainText('Selection 2');
+    if (reading) await page.evaluate(() => window.setPanelVisible(false));
+    await message.fill('Do these passages fit together?');
+    await send.click();
+    await expect.poll(() => page.evaluate(() => window.sessionSends.length)).toBe(1);
+    const outgoing = await page.evaluate(() => window.sessionSends[0]);
+    expect(outgoing).toContain('[Creation Selection 1]');
+    expect(outgoing).toContain('> [Selected text]\n> FIRST BEFORE:');
+    expect(outgoing).toContain('[Creation Selection 2]');
+    expect(outgoing).toContain('> [Selected text]\n> The story');
+    expect(outgoing).not.toContain('> [Selected text]\n> SECOND BEFORE:');
+    expect(outgoing).toMatch(/\n\nDo these passages fit together\?$/);
+    await expect(selection).toHaveCount(0);
   });
 }

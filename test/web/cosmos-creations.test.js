@@ -4544,6 +4544,64 @@ describe('File Canvas and route-scoped composer references', () => {
     expect(chips()).toHaveLength(0);
   });
 
+  it('keeps multiple editor selections for one Session message, independently of the current range', async () => {
+    const { wrapper: canvas, selectPassage, file } = await canvasAiFixture(() => ({}), undefined, { selectionScope: 'workspace' });
+    const ChatInput = await configureComposerRoute();
+    const sendFn = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    const composer = render(ChatInput, { translate: interpolateTranslation, props: { canvasRouteKey: routeKey, sendFn } });
+    const editor = await selectPassage();
+    const select = async (text) => {
+      const start = file.content.indexOf(text);
+      editor.element.setSelectionRange(start, start + text.length);
+      await editor.trigger('select');
+    };
+    const keep = () => button(canvas, t('creation.canvas.keepSelection'), '.canvas-inline-popover button').trigger('click');
+    const refs = () => context.getCanvasContextRefs(routeKey);
+    await keep();
+    await select('Old passage');
+    expect(refs().map(ref => ref.snippet)).toEqual(['Old passage']);
+    await select('First line');
+    await keep();
+    await select('Last line');
+    expect(refs().map(ref => ref.snippet)).toEqual(['Old passage', 'First line', 'Last line']);
+    await composer.findAll('.canvas-context-chip')[1].get('button').trigger('click');
+    await composer.get('textarea').setValue('Compare these passages.');
+    const send = composer.get('button.send-btn');
+    await send.trigger('click');
+    expect(refs().map(ref => ref.snippet)).toEqual(['Old passage', 'Last line']);
+    const message = sendFn.mock.lastCall[0];
+    expect(message).toContain('[Creation Selection 1] `docs/chapter.md` (L2)');
+    expect(message).toContain('> [Selected text]\n> Old passage\n> [After selection]\n> Last line');
+    expect(message).toContain('[Creation Selection 2] `docs/chapter.md` (L3)');
+    expect(message).not.toContain('> [Selected text]\n> First line');
+    expect(message).toMatch(/\n\nCompare these passages\.$/);
+    await send.trigger('click');
+    expect(refs()).toEqual([]);
+  });
+
+  it('bounds kept excerpts without dropping any of them or other kinds of reference', () => {
+    const sources = Array.from({ length: context.MAX_CANVAS_REFS }, (_, i) => context.addCanvasContextRef(routeKey, {
+      kind: 'source', filePath: `/atlas/sources/${i}.md`,
+    }));
+    const stage = i => context.stageCanvasSelection(routeKey, {
+      filePath: 'docs/ch.md', snippet: 'Same text', lineStart: 1, lineEnd: 1, rawStart: i * 10, rawEnd: i * 10 + 9,
+    });
+    const keptIds = Array.from({ length: context.MAX_RETAINED_SELECTIONS }, (_, i) => {
+      const ref = stage(i);
+      expect(context.retainCanvasSelection(routeKey, ref.id)).toBe('retained');
+      return ref.id;
+    });
+    const newest = stage(keptIds.length);
+    expect(context.retainCanvasSelection(otherRoute, newest.id)).toBe('missing');
+    expect(context.retainCanvasSelection(routeKey, newest.id)).toBe('limit');
+    expect(context.getCanvasContextRefs(routeKey).map(ref => ref.id)).toEqual([
+      ...sources.map(ref => ref.id), ...keptIds, newest.id,
+    ]);
+    context.removeCanvasContextRef(routeKey, keptIds[0]);
+    expect(context.retainCanvasSelection(routeKey, newest.id)).toBe('retained');
+    expect(context.getCanvasContextRefs(routeKey).filter(ref => ref.retainedSelection)).toHaveLength(keptIds.length);
+  });
+
   it('keeps explicit source references when a long automatic selection is replaced or cleared', () => {
     const sources = Array.from({ length: 6 }, (_, n) => context.addCanvasContextRef(routeKey, {
       kind: 'source', filePath: `/atlas/sources/${n}.md`,

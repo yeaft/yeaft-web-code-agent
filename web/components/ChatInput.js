@@ -12,6 +12,7 @@ import { useComposerAttachments, sessionUploadBatches, uploadSessionAttachments,
 import { useUserShortcuts, matchShortcut } from '../utils/user-shortcuts.js';
 import {
   getCanvasContextRefs,
+  isCanvasSelectionRef,
   removeCanvasContextRef,
   removeCanvasContextRefsByIds,
   formatCanvasContextPrefix,
@@ -65,7 +66,7 @@ export default {
         </div>
         <button type="button" class="input-quote-remove" @click="$emit('remove-quote')" :title="$t('message.removeQuote')" :aria-label="$t('message.removeQuote')">×</button>
       </div>
-      <div v-if="canvasRefs.length > 0" class="canvas-context-bar" role="list">
+      <div v-if="canvasRefs.length > 0" class="canvas-context-bar" :class="{ 'has-multiple-selections': multiSelection }" role="list">
         <div
           v-for="refItem in canvasRefs"
           :key="refItem.id"
@@ -75,7 +76,12 @@ export default {
           :title="refItem.filePath || refItem.fileName"
         >
           <span class="canvas-chip-badge" aria-hidden="true">{{ canvasKindBadge(refItem.kind) }}</span>
-          <span v-if="refItem.automatic" class="canvas-chip-name">{{ $t('creation.canvas.selectionContext') }} ? {{ refItem.fileName }}</span>
+          <span v-if="multiSelection && canvasSelectionNumbers.has(refItem.id)" class="canvas-chip-name">
+            {{ $t('creation.canvas.selectionNumber', { number: canvasSelectionNumbers.get(refItem.id) }) }} · {{ refItem.fileName }}
+          </span>
+          <span v-else-if="refItem.automatic || refItem.retainedSelection" class="canvas-chip-name">
+            {{ $t(refItem.automatic ? 'creation.canvas.selectionContext' : 'creation.canvas.selectionKeptLabel') }} · {{ refItem.fileName }}
+          </span>
           <span v-else class="canvas-chip-name">{{ refItem.fileName }}</span>
           <span v-if="canvasRefLocation(refItem)" class="canvas-chip-loc">{{ canvasRefLocation(refItem) }}</span>
           <span v-if="refItem.snippet" class="canvas-chip-snippet">{{ refItem.snippet }}</span>
@@ -84,7 +90,9 @@ export default {
             class="canvas-chip-remove"
             @click="removeCanvasRef(refItem.id)"
             :title="$t(refItem.automatic ? 'creation.canvas.selectionContextRemove' : 'creation.canvas.contextChipRemove')"
-            :aria-label="$t(refItem.automatic ? 'creation.canvas.selectionContextRemove' : 'creation.canvas.contextChipRemove')"
+            :aria-label="multiSelection && canvasSelectionNumbers.has(refItem.id)
+              ? $t('creation.canvas.removeSelectionNumber', { number: canvasSelectionNumbers.get(refItem.id) })
+              : $t(refItem.automatic ? 'creation.canvas.selectionContextRemove' : 'creation.canvas.contextChipRemove')"
           >×</button>
         </div>
       </div>
@@ -494,9 +502,14 @@ export default {
       const key = activeRouteKey.value;
       if (!key) return [];
       const refs = getCanvasContextRefs(key);
-      // Leave slash commands intact unless the user has explicitly added a quote.
-      return inputText.value.trimStart().startsWith('/') ? refs.filter(ref => !ref.automatic) : refs;
+      // Editor excerpts do not become arguments to slash commands. Leave the
+      // excerpts in the draft for the next message.
+      return inputText.value.trimStart().startsWith('/') ? refs.filter(ref => !isCanvasSelectionRef(ref)) : refs;
     });
+    const canvasSelectionNumbers = Vue.computed(() => new Map(
+      canvasRefs.value.filter(isCanvasSelectionRef).map((ref, index) => [ref.id, index + 1]),
+    ));
+    const multiSelection = Vue.computed(() => canvasSelectionNumbers.value.size > 1);
     const canvasKindBadge = (kind) => {
       if (kind === 'image') return '🖼';
       if (kind === 'video') return '🎬';
@@ -1003,6 +1016,8 @@ export default {
       focusInput,
       // Canvas Context Reference Chips
       canvasRefs,
+      canvasSelectionNumbers,
+      multiSelection,
       canvasKindBadge,
       canvasRefLocation,
       removeCanvasRef,
