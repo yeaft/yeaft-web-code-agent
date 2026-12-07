@@ -3403,6 +3403,7 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
               message: { id: row.id, content: row.content, userTurnId: row.userTurnId,
                 relation: 'new', userAuthored: false, sessionPeer: row.sessionPeer },
             }, { sessionId, vpId, threadId: thread.threadId, turnId, userTurnId: envelope._userTurnId });
+            sendSessionEvent({ type: 'session_message_activity', lastMessageAt: Date.parse(row.time) }, { sessionId });
           }
         }
       } catch { /* never crash WS pipeline */ }

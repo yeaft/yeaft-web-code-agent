@@ -341,10 +341,11 @@ export default {
 
     const actionTools = Vue.computed(() => {
       const tools = Array.isArray(props.turn?.toolMsgs) ? props.turn.toolMsgs : [];
-      return tools.filter(tool => tool?.toolName !== 'RouteForward');
+      return tools.filter(tool => tool?.toolName !== 'RouteForward'
+        && (!props.toolsInStatus || tool?.toolName === 'SessionCollaborate'));
     });
 
-    const showToolActions = Vue.computed(() => !props.toolsInStatus && actionTools.value.length > 0);
+    const showToolActions = Vue.computed(() => actionTools.value.length > 0);
 
     const latestTool = Vue.computed(() => {
       const tools = actionTools.value;

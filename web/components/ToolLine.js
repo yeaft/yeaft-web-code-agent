@@ -135,7 +135,7 @@ export default {
       try { return JSON.parse(extractTextResult(result)); } catch { return null; }
     });
     const collaborationOutput = Vue.computed(() => collaborationResult.value
-      ? JSON.stringify(collaborationResult.value, null, 2) : extractTextResult(props.toolResult));
+      ? (collaborationResult.value.reply || '') : extractTextResult(props.toolResult));
 
     const syntheticResultOutput = Vue.computed(() => {
       if (props.toolName !== '__SubagentResult') return '';
