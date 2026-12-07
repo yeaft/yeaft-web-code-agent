@@ -1681,7 +1681,6 @@ async function deliverSessionPeer({ grant, peer, originalRequest, text, round, s
         } catch { return { status: 'workspace_unavailable' }; }
       }
       getOrCreateSessionContext(sessionId, openSession(sessionRoot, sessionId));
-      scheduleProjectRuntimeLoad(meta.workDir);
       const id = `peer_${randomUUID()}`;
       let complete;
       const completion = new Promise(resolve => { complete = resolve; });
@@ -2527,7 +2526,7 @@ function emitLegacyHistoryOutputFrames(replayEntries) {
           id: entry.id || null,
           ...(Array.isArray(entry.attachments) && entry.attachments.length > 0 ? { attachments: projectSessionHistoryAttachments(entry) } : {}),
           ...(entry.quote ? { quote: entry.quote } : {}),
-          ...(entry.sessionPeer ? { sessionPeer: entry.sessionPeer } : {}),
+          ...(entry.sessionPeer ? { userAuthored: false, sessionPeer: entry.sessionPeer } : {}),
         },
         ts: entry.ts || null,
       }, { sessionId: entry.sessionId || null, threadId: entry.threadId || 'main', turnId: entry.turnId || entry.threadId || 'main', userTurnId: entry.userTurnId });
@@ -3414,7 +3413,7 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
           if (envelope._sessionPeer && row?.sessionPeer) {
             sendSessionOutputFrame({ type: 'user', ts: row.ts || row.time || null,
               message: { id: row.id, content: row.content, userTurnId: row.userTurnId,
-                relation: 'new', sessionPeer: row.sessionPeer },
+                relation: 'new', userAuthored: false, sessionPeer: row.sessionPeer },
             }, { sessionId, vpId, threadId: thread.threadId, turnId, userTurnId: envelope._userTurnId });
           }
         }
@@ -5731,7 +5730,9 @@ function handleEngineEvent(event, hctx) {
             name: event.name,
             // Drafts/review suggestions stay in native continuation and private
             // debug, not in ordinary live chat tool detail.
-            input: event.name === 'ResponseEnhance' ? {} : event.input,
+            input: event.name === 'ResponseEnhance' ? {}
+              : event.name === 'SessionCollaborate' && hctx.sessionCollaborationTarget
+                ? { ...event.input, collaborationTarget: hctx.sessionCollaborationTarget } : event.input,
           }],
         },
         ts: Date.now(),
@@ -7315,14 +7316,17 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       }
       let turnSessionMeta = null;
       try { turnSessionMeta = sessionCoordinator?.group?.getMeta?.() || null; } catch { turnSessionMeta = null; }
-      const projectRuntime = getProjectRuntimeForTurn(turnSessionMeta);
+      const projectRuntime = inboundEnvelope?._sessionPeer ? null : getProjectRuntimeForTurn(turnSessionMeta);
 
       vpEngine = getOrCreateVpEngine(sessionId, vpId, threadId);
       if (escalationState) {
         escalationState.engine = vpEngine;
         escalationState.engineKey = threadKey(sessionId, vpId, threadId);
       }
-      if (projectRuntime) {
+      if (inboundEnvelope?._sessionPeer) {
+        // Looking at a Session is not permission to boot its MCP servers.
+        vpEngine.setRuntimeManagers?.({ skillManager: null, mcpManager: null });
+      } else if (projectRuntime) {
         vpEngine.setRuntimeManagers?.(effectiveRuntimeManagers(
           projectRuntime.skillManager,
           projectRuntime.mcpManager,
@@ -7364,6 +7368,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         appendedUserPrompts,
         prompt,
         includeInitialPrompt: !inboundIsInternal,
+        sessionCollaborationTarget: inboundEnvelope?._sessionCollaborationTarget,
         skipPartialHistory: false,
         presentations: retry?.history.presentations,
         presentationTextPartsCount: retry?.history.presentationTextPartsCount,

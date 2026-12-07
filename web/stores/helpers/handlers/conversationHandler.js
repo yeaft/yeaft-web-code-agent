@@ -959,6 +959,8 @@ function formatYeaftHistoryMessages(incomingMessages, msgSessionId, mode, existi
           toolId: toolCall.id || null,
           toolName: toolCall.name || 'unknown',
           toolInput: toolCall.input || {},
+          ...(toolCall.name === 'SessionCollaborate' && typeof toolCall.collaborationResult === 'string'
+            ? { toolResult: { content: toolCall.collaborationResult } } : {}),
           timestamp,
           startTime: timestamp || 0,
           sessionId: rowSessionId,

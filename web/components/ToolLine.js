@@ -164,8 +164,9 @@ export default {
     const getToolOneLine = (toolName, input) => {
       if (toolName === 'SessionCollaborate') {
         const result = collaborationResult.value;
-        const mode = ['ask', 'delegate'].includes(result?.mode) ? result.mode : null;
-        const name = result?.sessionName || result?.sessionId;
+        const target = result || input?.collaborationTarget;
+        const mode = ['ask', 'delegate'].includes(target?.mode) ? target.mode : null;
+        const name = target?.sessionName || target?.sessionId;
         const label = mode && name
           ? t('yeaft.collaboration.auditTarget', { name, mode: t('yeaft.collaboration.' + mode) })
           : t('yeaft.collaboration.audit');
