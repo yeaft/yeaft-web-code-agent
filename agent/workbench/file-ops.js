@@ -1,6 +1,7 @@
 import { lstat, open, realpath, writeFile, readdir, stat, unlink, rename, mkdir, rm, copyFile, cp } from 'fs/promises';
 import { constants, existsSync } from 'fs';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { join, basename, dirname, extname, isAbsolute, relative, resolve } from 'path';
 import { platform } from 'os';
 import ctx from '../context.js';
@@ -14,6 +15,7 @@ export const WORKBENCH_FILE_CHUNK_BYTES = 1024 * 1024;
 export const WORKBENCH_VIDEO_CHUNK_BYTES = 1024 * 1024;
 
 const hasBinaryControlBytes = buffer => buffer.some(byte => byte < 32 && byte !== 9 && byte !== 10 && byte !== 12 && byte !== 13);
+const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
 
 // Unknown extensions may be binary. Never open lossy UTF-8 or control bytes in
 // an editable buffer: saving that buffer could irreversibly corrupt the file.
@@ -75,11 +77,24 @@ async function canonicalWorkbenchReadPath(msg, filePath, workDir) {
     : realpath(resolved);
 }
 
-async function withWorkbenchReadFile(msg, filePath, workDir, action, { video = false } = {}) {
+const creationFileAccess = new Map();
+
+async function serializeCreationFileAccess(path, action) {
+  // The canonical pathname, not the Creation ID, identifies the target. Keep
+  // validation, mutation and the resulting stat inside the same critical section.
+  const result = (creationFileAccess.get(path) ?? Promise.resolve()).then(action);
+  const tail = result.catch(() => {});
+  creationFileAccess.set(path, tail);
+  try { return await result; }
+  finally { if (creationFileAccess.get(path) === tail) creationFileAccess.delete(path); }
+}
+
+async function withWorkbenchReadFile(msg, filePath, workDir, action, { video = false, serialize = false } = {}) {
   if (hasCreationScope(msg)) {
     return withCreationFiles(msg, files => {
       const resolved = files.target(filePath, { strictDescendant: true });
-      return files.file(resolved, handle => action(resolved, handle));
+      const read = () => files.file(resolved, handle => action(resolved, handle));
+      return serialize ? serializeCreationFileAccess(resolved, read) : read();
     });
   }
   const resolved = !video && msg.responseImagePreview
@@ -225,7 +240,7 @@ export async function handleReadFile(msg) {
   const workDir = msg.workDir || conv?.workDir || ctx.CONFIG.workDir;
 
   try {
-    await withWorkbenchReadFile(msg, filePath, workDir, async (resolved, handle) => {
+    const { resolved, fileStat, buffer, ext, mimeType } = await withWorkbenchReadFile(msg, filePath, workDir, async (resolved, handle) => {
       const ext = extname(resolved).toLowerCase();
       if (msg.responseImagePreview && !BINARY_EXTENSIONS[ext]?.startsWith('image/')) {
         throw new Error('Response preview only supports image files.');
@@ -260,57 +275,59 @@ export async function handleReadFile(msg) {
       }
       const buffer = await handle.readFile();
       if (!mimeType && isBinaryFileContent(buffer)) mimeType = 'application/octet-stream';
-      if (mimeType) {
-        assertPreviewSize(buffer.length, limitBytes);
-        console.log('[Agent] Sending binary file_content:', { filePath: resolved, size: buffer.length, mimeType, conversationId });
-        await sendBinaryFile(msg, {
-          conversationId,
-          requestId,
-          _requestUserId,
-          _requestClientId,
-          filePath: resolved,
-          requestedFilePath: filePath,
-          mtimeMs: fileStat.mtimeMs,
-          size: fileStat.size,
-        }, buffer, mimeType);
-      } else {
-        const content = buffer.toString('utf-8');
+      if (mimeType) assertPreviewSize(buffer.length, limitBytes);
+      return { resolved, fileStat, buffer, ext, mimeType };
+    }, { serialize: true });
+    if (mimeType) {
+      console.log('[Agent] Sending binary file_content:', { filePath: resolved, size: buffer.length, mimeType, conversationId });
+      await sendBinaryFile(msg, {
+        conversationId,
+        requestId,
+        _requestUserId,
+        _requestClientId,
+        filePath: resolved,
+        requestedFilePath: filePath,
+        mtimeMs: fileStat.mtimeMs,
+        size: fileStat.size,
+      }, buffer, mimeType);
+    } else {
+      const content = buffer.toString('utf-8');
 
-        // 检测语言
-        const langMap = {
-          '.js': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript',
-          '.ts': 'javascript', '.tsx': 'javascript', '.jsx': 'javascript',
-          '.py': 'python', '.pyw': 'python',
-          '.html': 'htmlmixed', '.htm': 'htmlmixed',
-          '.css': 'css', '.scss': 'css', '.less': 'css',
-          '.json': 'javascript',
-          '.md': 'markdown',
-          '.sh': 'shell', '.bash': 'shell', '.zsh': 'shell',
-          '.cs': 'text/x-csharp', '.java': 'text/x-java',
-          '.cpp': 'text/x-c++src', '.c': 'text/x-csrc', '.h': 'text/x-csrc',
-          '.xml': 'xml', '.svg': 'xml',
-          '.yaml': 'yaml', '.yml': 'yaml',
-          '.sql': 'sql',
-          '.go': 'go', '.rs': 'rust', '.rb': 'ruby',
-          '.php': 'php', '.swift': 'swift'
-        };
+      // 检测语言
+      const langMap = {
+        '.js': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript',
+        '.ts': 'javascript', '.tsx': 'javascript', '.jsx': 'javascript',
+        '.py': 'python', '.pyw': 'python',
+        '.html': 'htmlmixed', '.htm': 'htmlmixed',
+        '.css': 'css', '.scss': 'css', '.less': 'css',
+        '.json': 'javascript',
+        '.md': 'markdown',
+        '.sh': 'shell', '.bash': 'shell', '.zsh': 'shell',
+        '.cs': 'text/x-csharp', '.java': 'text/x-java',
+        '.cpp': 'text/x-c++src', '.c': 'text/x-csrc', '.h': 'text/x-csrc',
+        '.xml': 'xml', '.svg': 'xml',
+        '.yaml': 'yaml', '.yml': 'yaml',
+        '.sql': 'sql',
+        '.go': 'go', '.rs': 'rust', '.rb': 'ruby',
+        '.php': 'php', '.swift': 'swift'
+      };
 
-        console.log('[Agent] Sending file_content:', { filePath: resolved, contentLen: content.length, conversationId });
-        sendWorkbenchResult(ctx, msg, {
-          type: 'file_content',
-          conversationId,
-          requestId,
-          _requestUserId,
-          _requestClientId,
-          filePath: resolved,
-          requestedFilePath: filePath,
-          content,
-          mtimeMs: fileStat.mtimeMs,
-          size: fileStat.size,
-          language: langMap[ext] || null
-        });
-      }
-    });
+      console.log('[Agent] Sending file_content:', { filePath: resolved, contentLen: content.length, conversationId });
+      sendWorkbenchResult(ctx, msg, {
+        type: 'file_content',
+        conversationId,
+        requestId,
+        _requestUserId,
+        _requestClientId,
+        filePath: resolved,
+        requestedFilePath: filePath,
+        content,
+        mtimeMs: fileStat.mtimeMs,
+        size: fileStat.size,
+        ...(hasCreationScope(msg) && { contentHash: sha256(buffer) }),
+        language: langMap[ext] || null
+      });
+    }
   } catch (e) {
     sendWorkbenchResult(ctx, msg, {
       type: 'file_content',
@@ -328,19 +345,33 @@ export async function handleReadFile(msg) {
   }
 }
 
-async function assertTextTarget(handle) {
-  const binary = () => Object.assign(new Error('Cannot overwrite a binary file from text Canvas.'), { code: 'FILE_IS_BINARY' });
+const staleFile = () => Object.assign(new Error('File changed on disk since it was loaded.'), { code: 'FILE_CONFLICT' });
+
+async function validateCreationFileContents(handle, requireTextTarget, expectedContentHash) {
+  const hash = expectedContentHash != null ? createHash('sha256') : null;
+  let decoder = requireTextTarget ? new TextDecoder('utf-8', { fatal: true }) : null;
+  let binary = false;
   const chunk = Buffer.alloc(64 * 1024);
-  const decoder = new TextDecoder('utf-8', { fatal: true });
   for (let offset = 0; ;) {
     const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
     if (!bytesRead) break;
     const slice = chunk.subarray(0, bytesRead);
-    if (hasBinaryControlBytes(slice)) throw binary();
-    try { decoder.decode(slice, { stream: true }); } catch { throw binary(); }
+    hash?.update(slice);
+    if (decoder) {
+      binary = hasBinaryControlBytes(slice);
+      if (!binary) {
+        try { decoder.decode(slice, { stream: true }); } catch { binary = true; }
+      }
+      if (binary) {
+        if (!hash) break;
+        decoder = null;
+      }
+    }
     offset += bytesRead;
   }
-  try { decoder.decode(); } catch { throw binary(); }
+  try { decoder?.decode(); } catch { binary = true; }
+  if (hash && hash.digest('hex') !== expectedContentHash) throw staleFile();
+  if (binary) throw Object.assign(new Error('Cannot overwrite a binary file from text Canvas.'), { code: 'FILE_IS_BINARY' });
 }
 
 export async function handleWriteFile(msg) {
@@ -358,15 +389,21 @@ export async function handleWriteFile(msg) {
     const workDir = msg.workDir || conv?.workDir || ctx.CONFIG.workDir;
     let resolved, postStat;
     if (hasCreationScope(msg)) {
+      const { expectedContentHash } = msg;
       [resolved, postStat] = await withCreationFiles(msg, async files => {
         const path = files.target(filePath, { strictDescendant: true });
-        const result = await files.file(path, async (handle, verifyCurrent) => {
+        const result = await serializeCreationFileAccess(path, () => files.file(path, async (handle, verifyCurrent) => {
           const preStat = await handle.stat({ bigint: true });
           if ((msg.expectedSize != null && Number.isFinite(Number(msg.expectedSize)) && Number(preStat.size) !== Number(msg.expectedSize))
             || (msg.expectedMtimeMs != null && Number.isFinite(Number(msg.expectedMtimeMs)) && Math.abs(Number(preStat.mtimeNs) / 1e6 - Number(msg.expectedMtimeMs)) > 2)) {
-            throw Object.assign(new Error('File changed on disk since it was loaded.'), { code: 'FILE_CONFLICT' });
+            throw staleFile();
           }
-          if (msg.requireTextTarget === true && preStat.size > 0n) await assertTextTarget(handle);
+          if (expectedContentHash != null || (msg.requireTextTarget === true && preStat.size > 0n)) {
+            if (expectedContentHash != null && (typeof expectedContentHash !== 'string' || !/^[0-9a-f]{64}$/.test(expectedContentHash))) {
+              throw staleFile();
+            }
+            await validateCreationFileContents(handle, msg.requireTextTarget === true, expectedContentHash);
+          }
           await verifyCurrent(preStat);
           const postScanStat = await handle.stat({ bigint: true });
           if (postScanStat.size !== preStat.size || postScanStat.mtimeNs !== preStat.mtimeNs || postScanStat.ctimeNs !== preStat.ctimeNs) {
@@ -379,7 +416,7 @@ export async function handleWriteFile(msg) {
             offset += bytesWritten;
           }
           return handle.stat();
-        }, { write: true, allowCreate: msg.expectedMtimeMs == null && msg.expectedSize == null });
+        }, { write: true, allowCreate: msg.expectedMtimeMs == null && msg.expectedSize == null && expectedContentHash == null }));
         return [path, result];
       });
     } else {
@@ -388,7 +425,7 @@ export async function handleWriteFile(msg) {
     }
     return sendWorkbenchResult(ctx, msg, {
       ...reply, filePath: resolved, success: true,
-      ...(postStat && { mtimeMs: postStat.mtimeMs, size: postStat.size }),
+      ...(postStat && { mtimeMs: postStat.mtimeMs, size: postStat.size, contentHash: sha256(encoded) }),
     });
   } catch (e) {
     return sendWorkbenchResult(ctx, msg, {

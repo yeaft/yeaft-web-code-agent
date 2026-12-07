@@ -2114,6 +2114,62 @@ describe('Creation-scoped Workbench files', () => {
     expect(readFileSync(absolute, 'utf8')).toBe('é');
   });
 
+  it('serializes canonical-path saves and rejects the stale hash even with identical metadata', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const hash = text => createHash('sha256').update(text).digest('hex');
+    utimesSync(target, 1, 1);
+    const { mtimeMs, size } = statSync(target);
+    const loaded = await invoke(handleReadFile, { filePath });
+    const expectedContentHash = hash('inside');
+    const conditions = { expectedMtimeMs: mtimeMs, expectedSize: size, expectedContentHash, requireTextTarget: true };
+
+    const handle = await open(target, 'r');
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const { truncate, write } = prototype;
+    const { promise: firstTruncate, resolve: enteredTruncate } = Promise.withResolvers();
+    const truncateSpy = vi.spyOn(prototype, 'truncate').mockImplementationOnce(async function (...args) {
+      enteredTruncate();
+      // Let an unqueued save validate the original bytes while the first is
+      // between its final descriptor check and its actual truncate.
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return truncate.apply(this, args);
+    });
+    const writeSpy = vi.spyOn(prototype, 'write').mockImplementation(async function (...args) {
+      const result = await write.apply(this, args);
+      utimesSync(target, 1, 1);
+      return result;
+    });
+    try {
+      const first = handleWriteFile({ ...msg, ...conditions, filePath, requestId: 'first-save', content: 'winner' });
+      // Do not hang if the first save fails before reaching truncate.
+      await Promise.race([firstTruncate, first.then(() => { throw new Error('First save never entered truncate'); })]);
+      await Promise.all([
+        first,
+        handleWriteFile({ ...msg, ...conditions, filePath: target, requestId: 'second-save', content: 'losing' }),
+        handleReadFile({ ...msg, filePath, requestId: 'overlapping-read' }),
+      ]);
+      expect(replies.find(reply => reply.requestId === 'first-save'))
+        .toMatchObject({ success: true, size, mtimeMs, contentHash: hash('winner') });
+      expect(replies.find(reply => reply.requestId === 'second-save'))
+        .toMatchObject({ success: false, errorCode: 'FILE_CONFLICT' });
+      expect(replies.find(reply => reply.requestId === 'overlapping-read'))
+        .toMatchObject({ content: 'winner', size, mtimeMs, contentHash: hash('winner') });
+      expect(loaded).toMatchObject({ size, mtimeMs, contentHash: expectedContentHash });
+      expect(readFileSync(target, 'utf8')).toBe('winner');
+    } finally {
+      truncateSpy.mockRestore();
+      writeSpy.mockRestore();
+    }
+
+    expect(await invoke(handleWriteFile, { filePath, content: 'next', expectedContentHash: hash('winner') }))
+      .toMatchObject({ success: true, contentHash: hash('next') });
+    expect(await invoke(handleWriteFile, { filePath, content: 'force', requireTextTarget: true }))
+      .toMatchObject({ success: true, contentHash: hash('force') });
+    expect(readFileSync(target, 'utf8')).toBe('force');
+  });
+
   it.each([
     ['invalid UTF-8 with no NUL', Buffer.from([0x41, 0xff, 0x42])],
     ['NUL at 16 KiB', Buffer.concat([Buffer.alloc(16 * 1024, 0x41), Buffer.from([0])])],
@@ -2168,12 +2224,13 @@ describe('Creation-scoped Workbench files', () => {
     expect(readFileSync(target, 'utf8')).toBe('saved');
   });
 
-  it.each(['expectedSize', 'expectedMtimeMs'])('does not recreate a loaded file deleted before saving with %s', async key => {
+  it.each(['expectedSize', 'expectedMtimeMs', 'expectedContentHash'])('does not recreate a loaded file deleted before saving with %s', async key => {
     const filePath = 'docs/note.txt';
     const target = join(root, filePath);
-    const { size, mtimeMs } = await invoke(handleReadFile, { filePath });
+    const { size, mtimeMs, contentHash } = await invoke(handleReadFile, { filePath });
+    const conditions = { expectedSize: size, expectedMtimeMs: mtimeMs, expectedContentHash: contentHash };
     rmSync(target);
-    expect(await invoke(handleWriteFile, { filePath, content: 'saved', requireTextTarget: true, [key]: key === 'expectedSize' ? size : mtimeMs }))
+    expect(await invoke(handleWriteFile, { filePath, content: 'saved', requireTextTarget: true, [key]: conditions[key] }))
       .toMatchObject({ success: false, errorCode: 'FILE_CONFLICT', error: 'File no longer exists on disk.' });
     expect(existsSync(target)).toBe(false);
   });
