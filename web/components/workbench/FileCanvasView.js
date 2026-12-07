@@ -927,7 +927,7 @@ export default {
             <CanvasReadingQaPopover
               v-if="docMode === 'read'"
               :visible="activePopoverVisible"
-              :can-copy-selection="Boolean(copyableSelection)"
+              :can-copy-selection="copyableSelection"
               scope="selection"
               :top="activePopoverTop"
               :left="activePopoverLeft"
@@ -951,7 +951,7 @@ export default {
             <CanvasInlineEditPopover
               v-else
               :visible="activePopoverVisible"
-              :can-copy-selection="Boolean(copyableSelection)"
+              :can-copy-selection="copyableSelection"
               :top="activePopoverTop"
               :left="activePopoverLeft"
               :selected-text="activePopoverText"
@@ -1606,7 +1606,6 @@ export default {
       top: 0,
       left: 0,
       text: '',
-      copyText: '',
       rawStart: null,
       rawEnd: null,
       ambiguous: false,
@@ -1618,7 +1617,6 @@ export default {
       top: 12,
       left: 16,
       text: '',
-      copyText: '',
       rawStart: null,
       rawEnd: null,
       ambiguous: false,
@@ -1703,28 +1701,47 @@ export default {
       }
     }, { immediate: true });
 
-    const copyableSelection = Vue.computed(() => {
-      const selection = docMode.value === 'read' ? selectionBar : editorSelection;
-      return props.selectionScope && selection.visible ? selection.copyText : '';
-    });
+    const copySnapshot = Vue.shallowRef(null);
+    const clearCopySelection = () => { copySnapshot.value = null; };
+    const copyableSelection = Vue.computed(() => Boolean(
+      props.selectionScope && copySnapshot.value?.mode === docMode.value
+      && (docMode.value === 'read' ? selectionBar.visible : editorSelection.visible)
+    ));
     // A reload can replace the source DOM at the same path, even with identical
     // content. Copy stays unavailable until the user makes a fresh selection.
     Vue.watch([
-      () => props.routeKey, () => props.selectionScope,
+      () => props.routeKey, () => props.selectionScope, () => props.file?.path, docMode,
       () => props.file?.content, () => props.file?.loading, () => props.file?.loadError, binaryDocument,
       () => props.selectionScope && docMode.value === 'read' ? sanitizedDocHtml.value : '',
-    ], () => {
-      selectionBar.copyText = '';
-      editorSelection.copyText = '';
-    }, { flush: 'sync' });
+    ], clearCopySelection, { flush: 'sync' });
+
+    const checkReaderCopySelection = () => {
+      const snapshot = copySnapshot.value;
+      if (snapshot?.mode !== 'read') return;
+      const selection = window.getSelection?.();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      if (!range || range.collapsed || range.startContainer !== snapshot.startNode || range.endContainer !== snapshot.endNode
+        || range.startOffset !== snapshot.start || range.endOffset !== snapshot.end) clearCopySelection();
+    };
+    Vue.onMounted(() => document.addEventListener('selectionchange', checkReaderCopySelection));
 
     let stagedSelection = null;
+    let copyAttempt = 0;
     const copyActiveSelection = async () => {
-      const mode = docMode.value;
-      const text = copyableSelection.value;
-      if (!text) return;
-      const filePath = props.file?.path;
-      const routeKey = props.routeKey;
+      if (!copyableSelection.value) return;
+      checkReaderCopySelection();
+      const snapshot = copySnapshot.value;
+      if (!snapshot) return;
+      const { text } = snapshot;
+      if (snapshot.mode === 'edit') {
+        const editor = editorRef.value;
+        if (!editor || editor !== snapshot.editor || editor.selectionStart !== snapshot.start
+          || editor.selectionEnd !== snapshot.end || editor.value.slice(snapshot.start, snapshot.end) !== text) {
+          clearCopySelection();
+          return;
+        }
+      }
+      const attempt = ++copyAttempt;
 
       // Copy is not a chat action. Remove only the automatic quote and retain
       // its selection fingerprint so a duplicate native event cannot restore it.
@@ -1750,7 +1767,7 @@ export default {
         }
       } catch { copied = false; }
 
-      if (mounted && mode === docMode.value && filePath === props.file?.path && routeKey === props.routeKey) {
+      if (mounted && attempt === copyAttempt && snapshot === copySnapshot.value) {
         showCanvasNotice(copied ? tr('common.copied', 'Copied') : tr('creation.canvas.selectionCopyFailed',
           'Could not access the clipboard. Select the text again and use your system’s copy command.'));
       }
@@ -1784,7 +1801,7 @@ export default {
     const hideSelectionBar = () => {
       selectionBar.visible = false;
       selectionBar.text = '';
-      selectionBar.copyText = '';
+      if (copySnapshot.value?.mode === 'read') clearCopySelection();
       selectionBar.rawStart = null;
       selectionBar.rawEnd = null;
       selectionBar.ambiguous = false;
@@ -1795,7 +1812,7 @@ export default {
     const hideEditorSelection = () => {
       editorSelection.visible = false;
       editorSelection.text = '';
-      editorSelection.copyText = '';
+      if (copySnapshot.value?.mode === 'edit') clearCopySelection();
       editorSelection.rawStart = null;
       editorSelection.rawEnd = null;
       editorSelection.ambiguous = false;
@@ -2052,7 +2069,6 @@ export default {
         selectionBar.top = top;
         selectionBar.left = left;
         selectionBar.text = resolvedText;
-        selectionBar.copyText = copyText;
         selectionBar.rawStart = rawStart;
         selectionBar.rawEnd = rawEnd;
         selectionBar.ambiguous = ambiguous;
@@ -2060,6 +2076,10 @@ export default {
         selectionBar.lineEnd = lineEnd;
         selectionBar.visible = true;
         if (props.selectionScope) {
+          copySnapshot.value = {
+            mode: 'read', text: copyText, startNode: range.startContainer, endNode: range.endContainer,
+            start: range.startOffset, end: range.endOffset,
+          };
           // The rendered range is authoritative for chat context. A literal
           // source match may be a different occurrence when Markdown renders
           // formatting between the selected words. Don't claim source lines.
@@ -2177,7 +2197,6 @@ export default {
       const width = scrollEl?.clientWidth || 420;
       const popW = Math.min(420, Math.max(240, width - 16));
       editorSelection.text = text;
-      editorSelection.copyText = textarea.value.slice(startNorm, endNorm);
       editorSelection.rawStart = rawStart;
       editorSelection.rawEnd = rawEnd;
       editorSelection.ambiguous = false;
@@ -2186,6 +2205,11 @@ export default {
       editorSelection.top = scrollTop + 12;
       editorSelection.left = Math.max(8, Math.min(width - popW - 8, (width - popW) / 2));
       editorSelection.visible = true;
+      if (props.selectionScope) {
+        copySnapshot.value = {
+          mode: 'edit', text: textarea.value.slice(startNorm, endNorm), editor: textarea, start: startNorm, end: endNorm,
+        };
+      }
       stageSelection(editorSelection);
     };
 
@@ -2728,6 +2752,7 @@ export default {
       if (typeof document !== 'undefined') {
         document.removeEventListener('click', onDocumentClick);
         document.removeEventListener('keydown', onDocumentKeydown);
+        document.removeEventListener('selectionchange', checkReaderCopySelection);
       }
     };
 
@@ -2737,6 +2762,7 @@ export default {
       cleanup();
     });
     Vue.onDeactivated?.(() => {
+      clearCopySelection();
       clearStagedSelection();
       closeLightbox();
     });

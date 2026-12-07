@@ -631,7 +631,8 @@ export default {
         resetState({ cancelRunning: true });
         ask({ preset: props.initialPreset, label: props.initialTitle || props.initialPreset });
       }
-      if (!prevVisible) {
+      // Opening the question field would collapse the browser's document selection.
+      if (!prevVisible && !props.canCopySelection) {
         Vue.nextTick(() => {
           (inputRef.value || popoverRef.value)?.focus?.();
         });

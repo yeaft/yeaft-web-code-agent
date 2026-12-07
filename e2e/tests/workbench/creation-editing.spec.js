@@ -63,9 +63,13 @@ chat.sendWsMessage = msg => {
 const t = (key, values = {}) => (translations[key] || key).replace(/\\{(\\w+)\\}/g, (_, name) => values[name] ?? name);
 const app = Vue.createApp({ setup() {
   const draftKey = Vue.ref('story-chat');
+  const creationRouteVisible = Vue.ref(true);
+  window.showCreationRoute = visible => { creationRouteVisible.value = visible; };
   provideCanvasComposerDraft(chat, draftKey);
-  return () => [Vue.h(CreationTab, { ...route, routeKey, workDir,
-    conversationId: '_workbench:' + routeKey, workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) }),
+  return () => [Vue.h(Vue.KeepAlive, null, { default: () => creationRouteVisible.value
+    ? Vue.h(CreationTab, { ...route, routeKey, workDir, key: routeKey,
+      conversationId: '_workbench:' + routeKey, workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) })
+    : Vue.h('div', { key: 'other-route' }, 'Other route') }),
     Vue.h(ChatInput, { class: 'test-composer', draftKey: draftKey.value, canvasRouteKey: routeKey,
       sendFn: text => { window.sessionSends.push(text); return true; } })];
 } });
@@ -135,7 +139,8 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     });
     await selectReadText();
     await expect(selection).toContainText('This paragraph needs some work.');
-    await copy.click();
+    if (theme === 'light') await copy.press('Enter');
+    else await copy.click();
     await expect.poll(clipboardText).toBe(' This paragraph needs some work. ');
     await expect(page.getByRole('status').getByText('Copied', { exact: true })).toBeVisible();
     if (theme === 'light') {
@@ -272,5 +277,23 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     await copy.click();
     await expect.poll(async () => (await clipboardText()).replace(/\r\n/g, '\n'))
       .toBe(reading ? ' This paragraph needs an update. ' : disk);
+
+    if (reading) {
+      await expect(copy).toBeVisible();
+      await firstParagraph.evaluate(paragraph => {
+        // The drag ended outside the reader, so its mouseup handler won't run.
+        const composer = document.querySelector('.test-composer');
+        getSelection().setBaseAndExtent(paragraph.firstChild, 0, composer, 0);
+        composer.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      });
+      await expect(copy).toHaveCount(0);
+    } else {
+      await expect(copy).toBeVisible();
+      await page.evaluate(() => window.showCreationRoute(false));
+      await expect(page.getByText('Other route')).toBeVisible();
+      await page.evaluate(() => window.showCreationRoute(true));
+      await expect(editor).toHaveValue(disk);
+      await expect(copy).toHaveCount(0);
+    }
   });
 }
