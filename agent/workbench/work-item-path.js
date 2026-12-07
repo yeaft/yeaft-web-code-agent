@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
 import { link, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from 'node:fs/promises';
@@ -100,6 +101,57 @@ const changed = () => outsideWorkspace('Creation workspace path changed or conta
 const saveConflict = cause => Object.assign(new Error('File changed on disk during save validation.', { cause }), { code: 'FILE_CONFLICT' });
 const sameFileVersion = (a, b) => a?.isFile() && sameInode(a, b)
   && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+
+// chmod alone changes the ACL mask, leaving inherited named entries in place.
+// Use Linux fd-based xattr syscalls via the Agent image's Python; neither a
+// pathname nor the file contents are passed to the helper. ENODATA alone
+// proves absence; unsupported filesystems and other errors fail closed.
+const restoreAccessAcl = `
+import errno, os, stat
+
+name = 'system.posix_acl_access'
+def access_acl(fd):
+    try:
+        return os.getxattr(fd, name)
+    except OSError as error:
+        if error.errno != errno.ENODATA:
+            raise
+
+acl = access_acl(3)
+if acl is None:
+    if access_acl(4) is not None:
+        os.removexattr(4, name)
+    os.fchmod(4, stat.S_IMODE(os.fstat(3).st_mode))
+else:
+    os.setxattr(4, name, acl)
+if access_acl(4) != acl:
+    raise RuntimeError('Access ACL did not round-trip')
+`;
+
+function preserveAccessAcl(original, staged) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', restoreAccessAcl], {
+      stdio: ['ignore', 'ignore', 'pipe', original.fd, staged.fd],
+    });
+    const fail = cause => reject(Object.assign(new Error('Cannot preserve the file access ACL during atomic save.', { cause }), {
+      code: 'FILE_METADATA_UNAVAILABLE',
+    }));
+    const timer = setTimeout(() => {
+      // Cleanup can unlink the unpublished inode even if the child has not
+      // exited yet: the helper never has the ability to publish either name.
+      fail(new Error('ACL helper timed out'));
+      child.kill('SIGKILL');
+    }, 5000);
+    let stderr = '';
+    child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
+    child.on('error', fail);
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) return resolve();
+      fail(new Error(stderr.trim() || `ACL helper exited with ${signal ?? code}`));
+    });
+  });
+}
 
 async function noLinkStat(path) {
   const info = await lstat(path, inodeOptions).catch(error => {
@@ -257,7 +309,8 @@ class CreationFiles {
         }
         const written = await staged.stat(inodeOptions);
         const mode = existing ? existing.mode & 0o777n : BigInt(0o666 & ~process.umask());
-        await staged.chmod(Number(mode));
+        if (original) await preserveAccessAcl(original, staged);
+        else await staged.chmod(Number(mode));
         await staged.sync();
         const stagedVersion = await staged.stat(inodeOptions);
         const result = await staged.stat();
@@ -266,6 +319,7 @@ class CreationFiles {
         await verifyParent();
         if (stagedVersion.nlink !== 1n || stagedVersion.size !== BigInt(bytes.length)
           || stagedVersion.mtimeNs !== written.mtimeNs || (stagedVersion.mode & 0o7777n) !== mode
+          || stagedVersion.uid !== stagedInode.uid || stagedVersion.gid !== stagedInode.gid
           || !sameFileVersion(await noLinkStat(temp), stagedVersion)) throw changed();
         if (original) {
           try {

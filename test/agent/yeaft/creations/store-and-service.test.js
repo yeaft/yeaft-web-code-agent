@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { mkdir, open, rename } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -18,6 +18,10 @@ import { createCreationBridge, createCreationService, createCreationStore, parse
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal();
   return { ...fs, mkdir: vi.fn(fs.mkdir), open: vi.fn(fs.open), rename: vi.fn(fs.rename) };
+});
+vi.mock('node:child_process', async importOriginal => {
+  const cp = await importOriginal();
+  return { ...cp, spawn: vi.fn(cp.spawn) };
 });
 
 let dir;
@@ -2141,6 +2145,87 @@ describe('Creation-scoped Workbench files', () => {
     const after = lstatSync(target, { bigint: true });
     expect(after).toMatchObject({ mode: before.mode, uid: before.uid, gid: before.gid });
     expect(after.ino).not.toBe(before.ino);
+    expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+  });
+
+  it.each([false, true])('preserves the original POSIX ACL instead of the inherited ACL (named ACL=%s)', async named => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const parent = dirname(target);
+    const probe = join(parent, 'inheritance-probe');
+    chmodSync(target, 0o640);
+    // Use real Linux ACL xattrs without requiring the setfacl/getfacl packages.
+    const acl = (code, ...paths) => {
+      const result = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', `
+import errno, os, struct, sys
+access = 'system.posix_acl_access'
+def make_acl(uid):
+    entries = [(1, 6, -1), (2, 4, uid), (4, 0, -1), (16, 4, -1), (32, 0, -1)]
+    return struct.pack('<I', 2) + b''.join(struct.pack('<HHi', *entry) for entry in entries)
+def read_acl(path):
+    try:
+        return os.getxattr(path, access).hex()
+    except OSError as error:
+        if error.errno != errno.ENODATA:
+            raise
+        return 'absent'
+${code}
+`, ...paths], { encoding: 'utf8', timeout: 5000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim();
+    };
+    acl(`os.setxattr(sys.argv[1], 'system.posix_acl_default', make_acl(61001))`, parent);
+    if (named) acl('os.setxattr(sys.argv[1], access, make_acl(61002))', target);
+    writeFileSync(probe, '', { mode: 0o600 });
+    const inheritedAcl = acl('print(read_acl(sys.argv[1]))', probe);
+    const originalAcl = acl('print(read_acl(sys.argv[1]))', target);
+    expect(inheritedAcl).not.toBe('absent');
+    expect(originalAcl).not.toBe(inheritedAcl);
+    expect(originalAcl === 'absent').toBe(!named);
+    unlinkSync(probe);
+    const before = statSync(target);
+
+    expect(await invoke(handleWriteFile, { filePath, content: 'replacement' })).toMatchObject({ success: true });
+    expect(acl('print(read_acl(sys.argv[1]))', target)).toBe(originalAcl);
+    expect(statSync(target)).toMatchObject({ mode: before.mode, uid: before.uid, gid: before.gid });
+    expect(statSync(target).ino).not.toBe(before.ino);
+    expect(readFileSync(target, 'utf8')).toBe('replacement');
+    expect(readdirSync(parent)).toEqual(['note.txt']);
+  });
+
+  it.each(['missing', 'rejecting ACL access', 'timing out'])('fails closed when the ACL helper is %s', async problem => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const before = lstatSync(target, { bigint: true });
+    const real = spawn.getMockImplementation();
+    const injected = vi.fn((file, args, options) => problem === 'missing'
+      ? real(join(root, 'no-acl-helper'), args, options)
+      : real(file, ['-I', '-S', '-c', problem === 'timing out'
+        ? 'import time; time.sleep(30)' : 'raise OSError(95, "Operation not supported")'], options));
+    spawn.mockImplementationOnce(injected);
+    try {
+      expect(await invoke(handleWriteFile, { filePath, content: 'must not publish' }))
+        .toMatchObject({ success: false, errorCode: 'FILE_METADATA_UNAVAILABLE' });
+      expect(injected).toHaveBeenCalledOnce();
+      expect(lstatSync(target, { bigint: true })).toMatchObject({ ino: before.ino, ctimeNs: before.ctimeNs, mode: before.mode });
+      expect(readFileSync(target, 'utf8')).toBe('inside');
+      expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+    } finally { spawn.mockReset(); }
+  }, 10000);
+
+  it('rejects hard-linked originals without changing either name', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const alias = join(outside, 'alias.txt');
+    linkSync(target, alias);
+    const before = lstatSync(target, { bigint: true });
+    expect(await invoke(handleWriteFile, { filePath, content: 'must not publish' }))
+      .toMatchObject({ success: false, errorCode: 'FILE_OUTSIDE_WORKSPACE' });
+    for (const path of [target, alias]) {
+      expect(lstatSync(path, { bigint: true })).toMatchObject({ ino: before.ino, ctimeNs: before.ctimeNs, nlink: 2n });
+      expect(readFileSync(path, 'utf8')).toBe('inside');
+    }
     expect(readdirSync(dirname(target))).toEqual(['note.txt']);
   });
 
