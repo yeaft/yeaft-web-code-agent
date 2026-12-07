@@ -2176,6 +2176,21 @@
   font-weight: 600;
 }
 
+.message-session-peer {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+button.message-session-peer {
+  display: block;
+  min-height: 24px;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .message-user-meta-separator {
   color: var(--text-muted);
 }

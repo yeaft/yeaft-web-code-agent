@@ -1,6 +1,7 @@
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../utils/legacy-product-surfaces.js';
 import { useAuthStore } from './auth.js';
 import { availableSessionHistoryRows, sameSessionRoute, sessionNavigationHistory } from '../utils/session-navigation-history.js';
+import { normalizeSessionCollaboration, sessionCollaborationTargets } from '../utils/session-collaboration.js';
 import {
   persistedYeaftUserMessageId, yeaftTurnDeletionFence, isYeaftTurnDeletionFenceCurrent,
   isYeaftTurnDeletionFrameCurrent, settleYeaftTurnDeletion, YEAFT_DELETE_TURN_TIMEOUT_MS,
@@ -780,6 +781,7 @@ export const useChatStore = defineStore('chat', {
     _hasHandledYeaftSessionHydrate: false,
     yeaftSessionInventoryCompleteSupported: null,
     yeaftSessionDeleteTurnSupported: false,
+    sessionCollaborationSupported: false,
     idleAgentUpgradeSupported: false,
     workbenchRouteProtocolSupported: null,
     sessionDiscoverySupported: false,
@@ -3870,6 +3872,11 @@ export const useChatStore = defineStore('chat', {
     agentIdForSession(sessionId) {
       return resolveAgentIdForSession(this, sessionId);
     },
+
+    sessionCollaborationTargets(source) {
+      return sessionCollaborationTargets(this, getSessionsStore(), source);
+    },
+
     /**
      * Send a group-scoped Yeaft chat message. Routes through the agent-side
      * GroupCoordinator which fans out to the target VP(s) or falls back to
@@ -3880,15 +3887,20 @@ export const useChatStore = defineStore('chat', {
      * @param {{groupId:string, text:string, mentions?:string[],
      *           attachments?:Array<{fileId:string,name:string,preview?:string,
      *                               isImage?:boolean,mimeType?:string}>,
-     *           quote?:object}} payload
+     *           quote?:object, collaboration?:{sessionId:string,mode:'ask'|'delegate'}}} payload
      */
-    sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, quickSend, cosmosDelivery }) {
+    sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, quickSend, cosmosDelivery, collaboration }) {
       // Route by the session's owning agent, not a page-level pointer. A
       // cross-agent click or a late session_ready replay used to leave the
       // old `yeaftAgentId` pointing at a different agent, so the send hit an
       // agent that has no such session on disk → "Session not found".
       const targetAgentId = resolveAgentIdForSession(this, groupId);
       if (!groupId || !targetAgentId) return false;
+      if (collaboration != null) {
+        const source = getSessionsStore()?.sessionById(groupId, targetAgentId);
+        collaboration = normalizeSessionCollaboration(collaboration, this.sessionCollaborationTargets(source));
+        if (!collaboration) return false;
+      }
       const sessionKey = yeaftSessionIdentityKey(targetAgentId, groupId);
       const pendingConfig = this._sessionSceneSwitches?.get(sessionKey)?.promise
         || this._sessionModelSwitchQueue?.get(sessionKey);
@@ -3899,7 +3911,7 @@ export const useChatStore = defineStore('chat', {
           if (!result?.ok || authGeneration !== Number(useAuthStore().authGeneration || 0)
               || connectionGeneration !== Number(this.chatHistoryConnectionGeneration || 0)
               || targetAgentId !== resolveAgentIdForSession(this, groupId)) return false;
-          return this.sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, quickSend, cosmosDelivery });
+          return this.sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, quickSend, cosmosDelivery, collaboration });
         }).catch(() => false);
       }
       // Presets originate from the visible Agent. Reject a stale cross-Agent send
@@ -3945,6 +3957,7 @@ export const useChatStore = defineStore('chat', {
           maxOutputTokens: quickSend.maxOutputTokens ?? null,
         } } : {}),
         ...(safeQuote ? { quote: safeQuote } : {}),
+        ...(collaboration ? { collaboration } : {}),
       };
       if (safeAttachments.length > 0) {
         // Wire-side: only the fields the server resolver needs. The
@@ -4055,7 +4068,8 @@ export const useChatStore = defineStore('chat', {
     },
 
     canRetryYeaftSessionSend(message) {
-      return this.hasAgentCapability(message?.agentId, 'session_send_retry') && canRetrySessionSend(this, message);
+      return this.hasAgentCapability(message?.agentId, 'session_send_retry') && canRetrySessionSend(this, message)
+        && !getRetryableSessionSendPayload(this, message)?.wsMsg?.collaboration;
     },
 
     retryYeaftSessionSend(message) {
@@ -4901,6 +4915,14 @@ export const useChatStore = defineStore('chat', {
 
     handleYeaftHistoryOutline(msg) {
       if (!msg?.agentId || !msg?.sessionId) return false;
+      const anchor = this._yeaftHistoryResultRefreshByRequestId?.[msg.requestId];
+      if (anchor?.source === 'exact-anchor') {
+        if (msg.agentId !== anchor.agentId || msg.sessionId !== anchor.sessionId) return false;
+        const result = !msg.error && Array.isArray(msg.results)
+          ? msg.results.find(row => row?.messageId === anchor.messageId && row.seq === anchor.seq) : null;
+        anchor.resolve(result ? { ...result, agentId: msg.agentId, sessionId: msg.sessionId } : null);
+        return true;
+      }
       const key = yeaftHistoryIdentityKey(msg.agentId, msg.sessionId);
       const state = this.yeaftHistoryOutlineBySession[key];
       if (!state || msg.requestId !== state.requestId) return false;
@@ -5147,6 +5169,29 @@ export const useChatStore = defineStore('chat', {
         refresh.resolve(refreshed || null);
       }
       return true;
+    },
+
+    locateYeaftHistoryAnchor({ agentId, sessionId, messageId }) {
+      const seq = /^m\d+$/.test(messageId) ? Number(messageId.slice(1)) : null;
+      if (!agentId || !sessionId || !Number.isSafeInteger(seq) || !Number.isSafeInteger(seq + 1)) return Promise.resolve(null);
+      const requestId = `history_anchor_${createPerfTraceId()}`;
+      return new Promise(resolve => {
+        const finish = (result) => {
+          clearTimeout(timeout);
+          const { [requestId]: _finished, ...rest } = this._yeaftHistoryResultRefreshByRequestId;
+          this._yeaftHistoryResultRefreshByRequestId = rest;
+          resolve(result);
+        };
+        const timeout = setTimeout(() => finish(null), 5000);
+        this._yeaftHistoryResultRefreshByRequestId = {
+          ...this._yeaftHistoryResultRefreshByRequestId,
+          [requestId]: { source: 'exact-anchor', agentId, sessionId, messageId, seq, resolve: finish, timeout },
+        };
+        // The history-window endpoint validates a full index locator. A small
+        // outline page bounded by the row's sequence obtains it without a text search.
+        if (this.sendWsMessage({ type: 'yeaft_load_history_outline', requestId, agentId, sessionId,
+          beforeSeq: seq + 1, limit: 8 }) === false) finish(null);
+      });
     },
 
     reloadYeaftHistoryResult(result) {

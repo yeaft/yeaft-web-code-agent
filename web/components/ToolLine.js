@@ -11,6 +11,7 @@
  */
 import { formatRouteForwardToolLine } from '../utils/route-forward-display.js';
 import { normalizeTerminalOutput } from '../utils/terminal-output.js';
+import { t } from '../utils/i18n.js';
 import TerminalOutput from './TerminalOutput.js';
 import ToolGlyph from './ToolGlyph.js';
 
@@ -62,6 +63,10 @@ export default {
         <div v-else-if="toolName === '__CompactSummary'" class="tool-expand-code">
           <pre><code>{{ compactSummaryOutput }}</code></pre>
         </div>
+        <div v-else-if="toolName === 'SessionCollaborate'" class="tool-expand-code">
+          <pre v-if="toolInput?.message"><code>{{ toolInput.message }}</code></pre>
+          <pre v-if="hasResult && collaborationOutput"><code>{{ collaborationOutput }}</code></pre>
+        </div>
         <div v-else class="tool-expand-code">
           <pre><code>{{ formatInput(toolInput) }}</code></pre>
         </div>
@@ -93,6 +98,7 @@ export default {
 
     const hasExpandableContent = Vue.computed(() => {
       const input = props.toolInput;
+      if (props.toolName === 'SessionCollaborate') return !!(input?.message || props.hasResult);
       if (!input) return false;
       if (props.toolName === 'Edit') return hasDiff.value;
       if (props.toolName === 'Bash') return !!(input.command?.length > 60 || props.hasResult);
@@ -122,6 +128,15 @@ export default {
       return extractTextResult(props.toolResult);
     });
 
+    const collaborationResult = Vue.computed(() => {
+      if (props.toolName !== 'SessionCollaborate' || !props.hasResult) return null;
+      const result = props.toolResult;
+      if (result && typeof result === 'object' && typeof result.status === 'string') return result;
+      try { return JSON.parse(extractTextResult(result)); } catch { return null; }
+    });
+    const collaborationOutput = Vue.computed(() => collaborationResult.value
+      ? JSON.stringify(collaborationResult.value, null, 2) : extractTextResult(props.toolResult));
+
     const syntheticResultOutput = Vue.computed(() => {
       if (props.toolName !== '__SubagentResult') return '';
       return normalizeTerminalOutput(props.toolInput?.result || props.toolInput?.summary || formatInput(props.toolInput));
@@ -147,6 +162,16 @@ export default {
     const cleanOneLine = (text) => normalizeTerminalOutput(text).replace(/\s+/g, ' ').trim();
 
     const getToolOneLine = (toolName, input) => {
+      if (toolName === 'SessionCollaborate') {
+        const result = collaborationResult.value;
+        const mode = ['ask', 'delegate'].includes(result?.mode) ? result.mode : null;
+        const name = result?.sessionName || result?.sessionId;
+        const label = mode && name
+          ? t('yeaft.collaboration.auditTarget', { name, mode: t('yeaft.collaboration.' + mode) })
+          : t('yeaft.collaboration.audit');
+        const detail = result?.status || input?.message;
+        return detail ? `${label} · ${middleTruncate(cleanOneLine(detail), 64)}` : label;
+      }
       if (!input) return toolName;
       if (input.displayResource) return `${toolName} ${input.displayResource}`;
       if (toolName === 'Read' && input.file_path) {
@@ -225,6 +250,7 @@ export default {
     return {
       isExpanded, isEditTool, hasDiff, hasExpandableContent, bashOutput,
       syntheticResultOutput, compactSummaryOutput, formattedTime,
+      collaborationOutput,
       toggle, getToolOneLine, renderDiff, formatInput
     };
   }

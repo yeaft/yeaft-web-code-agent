@@ -13,6 +13,7 @@ import {
 import { isRetiredYeaftConversation } from '../yeaft-conversation-generation.js';
 import { clearSessionLoading, finishCliConversationStartSuccess } from '../session.js';
 import { sameUserMessage } from '../dedup.js';
+import { normalizeSessionPeer } from '../../../utils/session-collaboration.js';
 import { ensureMessageUiKeys, maxDbMessageId } from '../messages.js';
 import { t } from '../../../utils/i18n.js';
 import { recordPerfTrace, measureNextPaint } from '../perfTrace.js';
@@ -827,7 +828,8 @@ function formatYeaftHistoryMessages(incomingMessages, msgSessionId, mode, existi
     if (m._reflection || m.internal || m.systemOnly || m.systemOnlyMessage) continue;
     if (isInternalControlHistoryContent(m.content)) continue;
     const stableId = m.id || m.messageId || null;
-    const clientMessageId = m.clientMessageId || null;
+    const sessionPeer = m.role === 'user' ? normalizeSessionPeer(m.sessionPeer) : null;
+    const clientMessageId = sessionPeer ? null : m.clientMessageId || null;
     const rowSessionId = m.sessionId ?? m.groupId ?? msgSessionId ?? null;
     const durableKey = yeaftPersistedMessageIdentity(agentId, rowSessionId, stableId);
     const uiKey = clientMessageId
@@ -861,6 +863,7 @@ function formatYeaftHistoryMessages(incomingMessages, msgSessionId, mode, existi
         seq: Number.isFinite(m.seq) ? m.seq : parsePersistedHistorySeq(stableId),
         type: 'user',
         content: m.content,
+        ...(sessionPeer ? { sessionPeer } : {}),
         timestamp: normalizeHistoryTimestamp(m),
         sessionId: rowSessionId,
         turnId: m.turnId || messageId,
