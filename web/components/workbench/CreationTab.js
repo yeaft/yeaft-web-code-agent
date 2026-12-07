@@ -356,6 +356,7 @@ export default {
     workDir: { type: String, default: '' },
     workspaceGeneration: { type: String, required: true },
     workspaceLocked: { type: Boolean, default: false },
+    selectionCopyEnabled: { type: Boolean, default: true },
   },
   template: `
     <div class="creation-wb creation-wb-root" ref="rootEl" @keydown="onRootKeydown">
@@ -767,6 +768,7 @@ export default {
               v-if="activeDocFile"
               :file="activeDocFile"
               :selection-scope="activeModality === 'docs' ? workspaceGeneration : ''"
+              :selection-copy-enabled="selectionCopyEnabled"
               :model-session-id="runtimeProvider === 'yeaft' ? sessionId : ''"
               :route-key="routeKey"
               :agent-id="agentId"

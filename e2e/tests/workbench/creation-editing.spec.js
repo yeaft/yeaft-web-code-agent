@@ -9,12 +9,13 @@ const docPath = `${workDir}/README.md`;
 const initial = '# The story\n\nFIRST BEFORE: This paragraph **needs** some work. :FIRST AFTER\n\nSECOND BEFORE: This paragraph needs some work. :SECOND AFTER';
 const harness = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/styles/variables.css"><link rel="stylesheet" href="/styles/canvas.css"><link rel="stylesheet" href="/styles/creation-workbench.css">
-<style>html,body,#app {height:100%;margin:0} #app {display:flex;flex-direction:column} #app > .creation-wb {min-height:0;flex:1}</style>
+<style>html,body,#app {height:100%;margin:0} #app {display:flex;flex-direction:column} #app > .workbench-capability-host {min-height:0;flex:1;display:flex} .creation-wb {min-width:0;min-height:0;flex:1}</style>
 <script src="/vendor/marked.min.js"></script><script src="/vendor/vue.global.prod.js"></script><script src="/vendor/vue-demi.iife.js"></script><script src="/vendor/pinia.iife.prod.js"></script>
 </head><body><div id="app"></div><script type="module">
-import CreationTab from '/components/workbench/CreationTab.js';
+import WorkbenchCapabilityHost from '/components/WorkbenchCapabilityHost.js';
 import ChatInput from '/components/ChatInput.js';
-import { provideCanvasComposerDraft } from '/utils/canvas-context.js';
+import { addCanvasContextRef, provideCanvasComposerDraft } from '/utils/canvas-context.js';
+import { yeaftSessionIdentityKey } from '/stores/helpers/yeaft-session-identity.js';
 import { useChatStore } from '/stores/chat.js';
 import { useAuthStore } from '/stores/auth.js';
 import { useVpStore } from '/stores/vp.js';
@@ -39,6 +40,11 @@ Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveS
   agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files'] }] });
 window.sessionSends = [];
 window.editRequests = [];
+window.referenceNotes = () => addCanvasContextRef(routeKey, { kind: 'source', fileName: 'notes.md', filePath: workDir + '/sources/notes.md' });
+window.setSessionProcessing = async value => {
+  chat.yeaftProcessingSessions[yeaftSessionIdentityKey(route.agentId, route.sessionId)] = value;
+  await Vue.nextTick();
+};
 window.emitEdit = (type, fields) => creations.handleCreationEvent({ agentId: route.agentId,
   event: { type, jobId: 'edit-1', creationId: 'story', ...fields },
 });
@@ -55,11 +61,23 @@ chat.sendWsMessage = msg => {
   return true;
 };
 const t = (key, values = {}) => (translations[key] || key).replace(/\\{(\\w+)\\}/g, (_, name) => values[name] ?? name);
+const CapabilityHost = { ...WorkbenchCapabilityHost, components: { ...WorkbenchCapabilityHost.components,
+  TerminalTab: { template: '<div>Test terminal</div>' } } };
 const app = Vue.createApp({ setup() {
   const draftKey = Vue.ref('story-chat');
+  const creationRouteVisible = Vue.ref(true);
+  const activeCapability = Vue.ref('creation');
+  const panelVisible = Vue.ref(true);
+  window.showCreationRoute = visible => { creationRouteVisible.value = visible; };
+  window.setActiveCapability = value => { activeCapability.value = value; };
+  window.setPanelVisible = visible => { panelVisible.value = visible; };
+  const routeProps = { ...route, routeKey, workDir, conversationId: '_workbench:' + routeKey,
+    workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) };
   provideCanvasComposerDraft(chat, draftKey);
-  return () => [Vue.h(CreationTab, { ...route, routeKey, workDir,
-    conversationId: '_workbench:' + routeKey, workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) }),
+  return () => [Vue.h(Vue.KeepAlive, null, { default: () => creationRouteVisible.value
+    ? Vue.withDirectives(Vue.h(CapabilityHost, { key: routeKey, routeProps, activeCapability: activeCapability.value,
+      panelVisible: panelVisible.value, retainedCapabilities: ['creation', 'terminal'] }), [[Vue.vShow, panelVisible.value]])
+    : Vue.h('div', { key: 'other-route' }, 'Other route') }),
     Vue.h(ChatInput, { class: 'test-composer', draftKey: draftKey.value, canvasRouteKey: routeKey,
       sendFn: text => { window.sessionSends.push(text); return true; } })];
 } });
@@ -71,14 +89,20 @@ app.mount('#app');
 </script></body></html>`;
 
 for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
-  test(`Creation quick actions and auto-save in ${theme} at ${width}px`, async ({ page }) => {
+  test(`Creation quick actions and auto-save in ${theme} at ${width}px`, async ({ page, context }) => {
     let disk = initial;
     let mtimeMs = 100;
     const writes = [];
     let acknowledge;
     const firstWrite = new Promise(resolve => { acknowledge = resolve; });
     await page.setViewportSize({ width, height: 850 });
-    await page.route('http://creation.test/**', async route => {
+    const origin = 'https://creation.test';
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+    if (theme === 'dark') {
+      // Exercise the native copy event when the Async Clipboard API is unavailable.
+      await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }));
+    }
+    await page.route(`${origin}/**`, async route => {
       const path = new URL(route.request().url()).pathname;
       if (path === '/') return route.fulfill({ body: harness, contentType: 'text/html' });
       if (path === '/workbench') {
@@ -104,20 +128,49 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
       try { await route.fulfill({ body: await readFile(file), contentType: types[path.split('.').at(-1)] }); }
       catch { await route.fulfill({ status: 404, body: '' }); }
     });
-    await page.goto(`http://creation.test/?theme=${theme}`);
+    await page.goto(`${origin}/?theme=${theme}`);
     const composer = page.locator('.test-composer');
     const message = composer.locator('textarea');
     const selection = composer.locator('.canvas-context-chip');
+    const popover = page.locator('.canvas-inline-popover');
+    const copy = popover.getByRole('button', { name: 'Copy', exact: true });
+    const clipboardText = () => page.evaluate(() => Reflect.get(Navigator.prototype, 'clipboard', navigator).readText());
     await page.getByRole('button', { name: 'Read', exact: true }).click();
     const firstParagraph = page.locator('.canvas-doc-content p').first();
-    await firstParagraph.evaluate(paragraph => {
+    const selectReadText = () => firstParagraph.evaluate(paragraph => {
       const range = document.createRange();
-      range.setStart(paragraph.firstChild, 'FIRST BEFORE: '.length);
-      range.setEnd(paragraph.lastChild, ' some work.'.length);
+      range.setStart(paragraph.firstChild, 'FIRST BEFORE:'.length);
+      range.setEnd(paragraph.lastChild, ' some work. '.length);
       getSelection().removeAllRanges();
       getSelection().addRange(range);
       paragraph.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
     });
+    await selectReadText();
+    await expect(selection).toContainText('This paragraph needs some work.');
+    if (theme === 'light') await copy.press('Enter');
+    else await copy.click();
+    await expect.poll(clipboardText).toBe(' This paragraph needs some work. ');
+    await expect(page.getByRole('status').getByText('Copied', { exact: true })).toBeVisible();
+    if (theme === 'light') {
+      await page.evaluate(() => Object.defineProperty(navigator.clipboard, 'writeText', {
+        configurable: true, value: () => Promise.reject(new DOMException('Denied', 'NotAllowedError')),
+      }));
+      await copy.click();
+      await expect(page.getByRole('status').filter({ hasText: 'Could not access the clipboard' })).toBeVisible();
+      await page.evaluate(() => Reflect.deleteProperty(navigator.clipboard, 'writeText'));
+    }
+    await expect(selection).toHaveCount(0);
+    await expect(message).toHaveValue('');
+    expect(await page.evaluate(() => window.sessionSends)).toEqual([]);
+    expect(await page.evaluate(() => window.editRequests)).toEqual([]);
+    await firstParagraph.dispatchEvent('mouseup');
+    await expect(selection).toHaveCount(0);
+
+    await firstParagraph.evaluate(paragraph => {
+      getSelection().removeAllRanges();
+      paragraph.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    });
+    await selectReadText();
     await expect(selection).toContainText('This paragraph needs some work.');
     await message.fill('Can you clarify this?');
     const send = composer.getByRole('button', { name: 'Send', exact: true });
@@ -131,16 +184,30 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
     const editor = page.locator('.canvas-doc-editor');
     await expect(editor).toHaveValue(initial);
+    await page.evaluate(() => window.referenceNotes());
+    await message.fill('Keep the original viewpoint.');
+    await editor.evaluate(textarea => {
+      const start = textarea.value.indexOf(' **needs**');
+      textarea.setSelectionRange(start, start + ' **needs** '.length);
+    });
+    await expect(selection.filter({ hasText: '**needs**' })).toBeVisible();
+    await copy.press('Enter');
+    await expect.poll(clipboardText).toBe(' **needs** ');
+    await expect(selection).toHaveCount(1);
+    await expect(selection).toContainText('notes.md');
+    await expect(message).toHaveValue('Keep the original viewpoint.');
+    expect(await page.evaluate(() => window.editRequests)).toEqual([]);
+    expect(await page.evaluate(() => window.sessionSends)).toHaveLength(1);
+    expect(writes).toHaveLength(0);
+    await expect(editor).toHaveValue(initial);
     await editor.selectText();
-    const popover = page.locator('.canvas-inline-popover');
     await expect(popover.getByRole('button', { name: 'Natural dialogue' })).toBeVisible();
     await expect(popover.getByRole('button', { name: 'Proofread' })).toBeVisible();
     await expect(popover.getByRole('button', { name: /review/i })).toHaveCount(0);
     const box = await popover.boundingBox();
     expect(box.x).toBeGreaterThanOrEqual(0);
     expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
-    await expect(selection).toContainText('SECOND BEFORE: This paragraph needs some work.');
-    await message.fill('Keep the original viewpoint.');
+    await expect(selection.filter({ hasText: 'SECOND BEFORE: This paragraph needs some work.' })).toBeVisible();
     await popover.getByRole('button', { name: 'Add chat draft' }).click();
     const instructions = popover.getByRole('textbox', { name: 'Editing instructions' });
     await expect(instructions).toHaveValue('Keep the original viewpoint.');
@@ -169,6 +236,7 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     await expect.poll(() => page.evaluate(() => window.editRequests[1]?.op)).toBe('cancel_ai_job');
     await send.click();
     await expect.poll(() => page.evaluate(() => window.sessionSends[1])).toContain('SECOND BEFORE: This paragraph needs some work. :SECOND AFTER\n\nKeep the original viewpoint.');
+    expect(await page.evaluate(() => window.sessionSends[1])).toContain('/workspace/story/sources/notes.md');
     await expect(selection).toHaveCount(0);
     const edited = `${initial}\nAn edit saved without pressing Save.`;
     await editor.fill(edited);
@@ -195,5 +263,63 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     await page.reload();
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
     await expect(editor).toHaveValue(withComposition);
+
+    const reading = theme === 'dark';
+    if (reading) {
+      await page.getByRole('button', { name: 'Read', exact: true }).click();
+      await selectReadText();
+    } else {
+      await editor.selectText();
+    }
+    await expect(copy).toBeVisible();
+    disk = disk.replace('some work.', 'an update.');
+    mtimeMs += 100;
+    await page.evaluate(() => window.setSessionProcessing(true));
+    await page.evaluate(() => window.setSessionProcessing(false));
+    if (reading) await expect(firstParagraph).toContainText('an update.');
+    else await expect(editor).toHaveValue(disk);
+    await expect(copy).toHaveCount(0);
+    await expect(selection).toHaveCount(0);
+    if (reading) await selectReadText();
+    else await editor.selectText();
+    await copy.click();
+    await expect.poll(async () => (await clipboardText()).replace(/\r\n/g, '\n'))
+      .toBe(reading ? ' This paragraph needs an update. ' : disk);
+
+    if (reading) {
+      await expect(copy).toBeVisible();
+      await firstParagraph.evaluate(paragraph => {
+        // The drag ended outside the reader, so its mouseup handler won't run.
+        const composer = document.querySelector('.test-composer');
+        getSelection().setBaseAndExtent(paragraph.firstChild, 0, composer, 0);
+        composer.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      });
+      await expect(copy).toHaveCount(0);
+    } else {
+      await expect(copy).toBeVisible();
+      await page.evaluate(() => window.showCreationRoute(false));
+      await expect(page.getByText('Other route')).toBeVisible();
+      await page.evaluate(() => window.showCreationRoute(true));
+      await expect(editor).toHaveValue(disk);
+      await expect(copy).toHaveCount(0);
+
+      await editor.evaluate(textarea => textarea.setSelectionRange(0, '# The story'.length));
+      await expect(copy).toBeVisible();
+      await page.evaluate(() => window.setActiveCapability('terminal'));
+      await expect(page.getByText('Test terminal')).toBeVisible();
+      await page.evaluate(() => window.setActiveCapability('creation'));
+      await expect(editor).toHaveValue(disk);
+      await expect(copy).toHaveCount(0);
+
+      await editor.selectText();
+      await expect(copy).toBeVisible();
+      await page.evaluate(() => window.setPanelVisible(false));
+      await expect(editor).toBeHidden();
+      // Collapsing the panel to reach chat should keep the staged reference.
+      await expect(selection).toContainText('an update.');
+      await page.evaluate(() => window.setPanelVisible(true));
+      await expect(editor).toHaveValue(disk);
+      await expect(copy).toHaveCount(0);
+    }
   });
 }

@@ -551,6 +551,7 @@ export default {
     agentId: { type: String, default: '' },
     creationId: { type: String, default: '' },
     selectionScope: { type: String, default: '' },
+    selectionCopyEnabled: { type: Boolean, default: true },
     modelSessionId: { type: String, default: '' },
     persistedDocPath: { type: String, default: undefined },
     category: { type: String, default: 'book' },
@@ -927,6 +928,7 @@ export default {
             <CanvasReadingQaPopover
               v-if="docMode === 'read'"
               :visible="activePopoverVisible"
+              :can-copy-selection="copyableSelection"
               scope="selection"
               :top="activePopoverTop"
               :left="activePopoverLeft"
@@ -942,6 +944,7 @@ export default {
               @close="closeSelectionPopover"
               @busy-change="popoverLocked = $event"
               @quote-to-session="quoteActiveSelection"
+              @copy-selection="copyActiveSelection"
               @send-to-session="onQaSendToSession"
             />
 
@@ -949,6 +952,7 @@ export default {
             <CanvasInlineEditPopover
               v-else
               :visible="activePopoverVisible"
+              :can-copy-selection="copyableSelection"
               :top="activePopoverTop"
               :left="activePopoverLeft"
               :selected-text="activePopoverText"
@@ -970,6 +974,7 @@ export default {
               @busy-change="popoverLocked = $event"
               @apply-replacement="applyInlineReplacement"
               @quote-to-session="quoteActiveSelection"
+              @copy-selection="copyActiveSelection"
             />
 
             <!-- Read mode -->
@@ -1697,7 +1702,80 @@ export default {
       }
     }, { immediate: true });
 
+    // Clipboard actions require a visible workspace. Its staged chat reference
+    // can outlive collapse so the user can reach the composer on narrow screens.
+    const canCaptureCopySelection = Vue.computed(() => Boolean(props.selectionScope && props.selectionCopyEnabled));
+    const copySnapshot = Vue.shallowRef(null);
+    const clearCopySelection = () => { copySnapshot.value = null; };
+    const copyableSelection = Vue.computed(() => Boolean(
+      canCaptureCopySelection.value && copySnapshot.value?.mode === docMode.value
+      && (docMode.value === 'read' ? selectionBar.visible : editorSelection.visible)
+    ));
+    // A reload can replace the source DOM at the same path, even with identical
+    // content. Copy stays unavailable until the user makes a fresh selection.
+    Vue.watch([
+      () => props.routeKey, () => props.selectionScope, () => props.file?.path, docMode, canCaptureCopySelection,
+      () => props.file?.content, () => props.file?.loading, () => props.file?.loadError, binaryDocument,
+      () => canCaptureCopySelection.value && docMode.value === 'read' ? sanitizedDocHtml.value : '',
+    ], clearCopySelection, { flush: 'sync' });
+
+    const checkReaderCopySelection = () => {
+      const snapshot = copySnapshot.value;
+      if (snapshot?.mode !== 'read') return;
+      const selection = window.getSelection?.();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      if (!range || range.collapsed || range.startContainer !== snapshot.startNode || range.endContainer !== snapshot.endNode
+        || range.startOffset !== snapshot.start || range.endOffset !== snapshot.end) clearCopySelection();
+    };
+    Vue.onMounted(() => document.addEventListener('selectionchange', checkReaderCopySelection));
+
     let stagedSelection = null;
+    let copyAttempt = 0;
+    const copyActiveSelection = async () => {
+      if (!copyableSelection.value) return;
+      checkReaderCopySelection();
+      const snapshot = copySnapshot.value;
+      if (!snapshot) return;
+      const { text } = snapshot;
+      if (snapshot.mode === 'edit') {
+        const editor = editorRef.value;
+        if (!editor || editor !== snapshot.editor || editor.selectionStart !== snapshot.start
+          || editor.selectionEnd !== snapshot.end || editor.value.slice(snapshot.start, snapshot.end) !== text) {
+          clearCopySelection();
+          return;
+        }
+      }
+      const attempt = ++copyAttempt;
+
+      // Copy is not a chat action. Remove only the automatic quote and retain
+      // its selection fingerprint so a duplicate native event cannot restore it.
+      if (stagedSelection?.id) removeCanvasContextRef(stagedSelection.routeKey, stagedSelection.id);
+
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } else {
+          // Plain HTTP deployments have no Clipboard API. Use the native copy
+          // event during this click, without changing the selection or focus.
+          const onCopy = event => {
+            if (!event.clipboardData) return;
+            event.clipboardData.setData('text/plain', text);
+            event.preventDefault();
+            copied = true;
+          };
+          document.addEventListener('copy', onCopy, true);
+          try { copied = document.execCommand('copy') && copied; }
+          finally { document.removeEventListener('copy', onCopy, true); }
+        }
+      } catch { copied = false; }
+
+      if (mounted && attempt === copyAttempt && snapshot === copySnapshot.value) {
+        showCanvasNotice(copied ? tr('common.copied', 'Copied') : tr('creation.canvas.selectionCopyFailed',
+          'Could not access the clipboard. Select the text again and use your system’s copy command.'));
+      }
+    };
     const clearStagedSelection = () => {
       if (stagedSelection?.id) removeCanvasContextRef(stagedSelection.routeKey, stagedSelection.id);
       stagedSelection = null;
@@ -1727,6 +1805,7 @@ export default {
     const hideSelectionBar = () => {
       selectionBar.visible = false;
       selectionBar.text = '';
+      if (copySnapshot.value?.mode === 'read') clearCopySelection();
       selectionBar.rawStart = null;
       selectionBar.rawEnd = null;
       selectionBar.ambiguous = false;
@@ -1737,6 +1816,7 @@ export default {
     const hideEditorSelection = () => {
       editorSelection.visible = false;
       editorSelection.text = '';
+      if (copySnapshot.value?.mode === 'edit') clearCopySelection();
       editorSelection.rawStart = null;
       editorSelection.rawEnd = null;
       editorSelection.ambiguous = false;
@@ -1909,7 +1989,8 @@ export default {
         hideSelectionBar();
         return;
       }
-      const text = sel.toString().trim();
+      const copyText = sel.toString();
+      const text = copyText.trim();
       if (!text) {
         clearStagedSelection();
         hideSelectionBar();
@@ -1998,6 +2079,12 @@ export default {
         selectionBar.lineStart = lineStart;
         selectionBar.lineEnd = lineEnd;
         selectionBar.visible = true;
+        if (canCaptureCopySelection.value) {
+          copySnapshot.value = {
+            mode: 'read', text: copyText, startNode: range.startContainer, endNode: range.endContainer,
+            start: range.startOffset, end: range.endOffset,
+          };
+        }
         if (props.selectionScope) {
           // The rendered range is authoritative for chat context. A literal
           // source match may be a different occurrence when Markdown renders
@@ -2124,6 +2211,11 @@ export default {
       editorSelection.top = scrollTop + 12;
       editorSelection.left = Math.max(8, Math.min(width - popW - 8, (width - popW) / 2));
       editorSelection.visible = true;
+      if (canCaptureCopySelection.value) {
+        copySnapshot.value = {
+          mode: 'edit', text: textarea.value.slice(startNorm, endNorm), editor: textarea, start: startNorm, end: endNorm,
+        };
+      }
       stageSelection(editorSelection);
     };
 
@@ -2666,6 +2758,7 @@ export default {
       if (typeof document !== 'undefined') {
         document.removeEventListener('click', onDocumentClick);
         document.removeEventListener('keydown', onDocumentKeydown);
+        document.removeEventListener('selectionchange', checkReaderCopySelection);
       }
     };
 
@@ -2675,6 +2768,7 @@ export default {
       cleanup();
     });
     Vue.onDeactivated?.(() => {
+      clearCopySelection();
       clearStagedSelection();
       closeLightbox();
     });
@@ -2755,6 +2849,8 @@ export default {
       onReaderSelectionChange,
       quoteReaderSelection,
       quoteActiveSelection,
+      copyableSelection,
+      copyActiveSelection,
       editableContent,
       setEditorComposing,
       onEditorKeydown,
