@@ -1337,3 +1337,46 @@ it.each(['source', 'target', 'disconnect'])('stops a running peer when %s is sto
     else expect(received.join('')).toContain('cancelled');
   } finally { peerReleased.resolve(); }
 });
+
+
+it('does not send a later non-opted-in message to the same source execution or its peer', async () => {
+  const sourceStarted = deferred();
+  const releaseSource = deferred();
+  const laterStarted = deferred();
+  const followUp = 'Later plain message: only meant for the source Session.';
+  const sourceRequests = [];
+  const { sessionId, send, toolRegistry } = setup({ async *stream(params) {
+    const last = JSON.stringify(params.messages.at(-1));
+    if (last.includes('Collaboration round:')) {
+      yield { type: 'text_delta', text: 'B replied.' };
+    } else if (!(params.tools || []).some(tool => tool.name === 'SessionCollaborate')) {
+      laterStarted.resolve();
+      yield { type: 'text_delta', text: 'A answered the separate question.' };
+    } else {
+      sourceRequests.push(JSON.stringify(params.messages));
+      if (sourceRequests.length === 1) {
+        sourceStarted.resolve();
+        await releaseSource.promise;
+        yield { type: 'tool_call', name: 'SessionCollaborate', id: 'isolated-source', input: { message: 'Ask the original question.' } };
+        yield { type: 'stop', stopReason: 'tool_use' };
+        return;
+      }
+      yield { type: 'text_delta', text: 'A reports the original result.' };
+    }
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } }, ['omni'], { projectDocMaxBytes: 0, yeaft: { relatedTurnsLimit: 0 } }, 'general');
+  toolRegistry.register(sessionCollaborate);
+  const target = createSessionFromSpec(root, { name: 'Target B', roster: ['omni'], defaultVpId: 'omni', sceneId: 'general' });
+  bridge.__testSetThreadClassifier(({ runningThreads }) => ({ decision: 'related', targetThreadId: runningThreads[0].threadId }));
+  try {
+    expect(await admitCollaboration(sessionId, target.id)).toMatchObject({ ok: true });
+    await sourceStarted.promise;
+    await send('plain-next', followUp);
+    expect(events('user_message_routed').at(-1).event).toMatchObject({ messageId: 'plain-next', userTurnId: 'plain-next', relation: 'new' });
+    await laterStarted.promise;
+    releaseSource.resolve();
+    await bridge.__testDrainVpDrivers();
+    expect(sourceRequests).toHaveLength(2);
+    expect(sourceRequests.join('')).not.toContain(followUp);
+  } finally { releaseSource.resolve(); }
+});

@@ -1699,10 +1699,14 @@ async function deliverSessionPeer({ grant, peer, originalRequest, text, round, s
   }
 }
 
+// Neither side of a collaboration may accept a separate send as a
+// supplement: the current query's disclosure authority is already fixed.
+const isCollaborationThread = thread => thread.sessionPeer || thread.collaborationSource;
+
 async function classifySessionUserInput(sessionId, messageId, text, ingress, turnConfig, mentions = [], sceneId = null, forceNew = false) {
   // Supplements inherit the running Turn's prompt. Never append a send
   // captured under a different scene to that Turn (including legacy -> scene).
-  const running = liveSessionThreads(sessionId).filter(thread => !thread.sessionPeer && (thread.sceneId || null) === sceneId);
+  const running = liveSessionThreads(sessionId).filter(thread => !isCollaborationThread(thread) && (thread.sceneId || null) === sceneId);
   // The classifier chooses user turns, not fan-out executions of one request.
   // Prefer an explicitly addressed VP as the representative, without treating
   // VP identity itself as evidence that independent requests are related.
@@ -1736,7 +1740,7 @@ async function classifySessionUserInput(sessionId, messageId, text, ingress, tur
         if (candidateRoot?.cancelled || candidateStopped) return null;
         // The representative is only a classifier handle: a sibling execution
         // may still own this user turn after that representative finishes.
-        const live = liveSessionThreads(sessionId).filter(thread => !thread.sessionPeer);
+        const live = liveSessionThreads(sessionId).filter(thread => !isCollaborationThread(thread));
         target = live.includes(candidate) ? candidate
           : live.find(thread => selectedUserTurnId && thread.userTurnId === selectedUserTurnId && (thread.sceneId || null) === sceneId) || null;
       }
@@ -3117,7 +3121,7 @@ async function routeActiveEnvelopeToVpThread(sessionId, vpId, envelope, ingress)
   if (ingress.cancelled) return null;
   const { text, prompt, promptParts } = buildVpPromptPayload(vpId, envelope);
   const sceneId = envelope?._sceneId || null;
-  const runningThreads = getRunningThreads(sessionId, vpId).filter(candidate => !candidate.sessionPeer && (candidate.sceneId || null) === sceneId);
+  const runningThreads = getRunningThreads(sessionId, vpId).filter(candidate => !isCollaborationThread(candidate) && (candidate.sceneId || null) === sceneId);
   let thread = null;
   let related = false;
 
@@ -3130,7 +3134,7 @@ async function routeActiveEnvelopeToVpThread(sessionId, vpId, envelope, ingress)
   const userRouting = envelope?._userTurnRouting;
   if (userRouting) {
     if (userRouting.relation === 'supplement') {
-      thread = getRunningThreads(sessionId, vpId).find(candidate => !candidate.sessionPeer && candidate.userTurnId === userRouting.userTurnId
+      thread = getRunningThreads(sessionId, vpId).find(candidate => !isCollaborationThread(candidate) && candidate.userTurnId === userRouting.userTurnId
         && (candidate.sceneId || null) === sceneId
         && !vpAborts.get(threadKey(sessionId, vpId, candidate.threadId))?.signal.aborted) || null;
       related = Boolean(thread);
@@ -3140,7 +3144,8 @@ async function routeActiveEnvelopeToVpThread(sessionId, vpId, envelope, ingress)
     if (!prepareTaskResultDestination(sessionId, vpId, envelope)) return null;
     const source = getVpThreadMap(sessionId, vpId).get(sourceThreadId);
     const canReuse = !source || !RUNNING_THREAD_STATES.has(source.status)
-      || ((source.sceneId || null) === sceneId && (!envelope?._userTurnId || envelope._userTurnId === source.userTurnId));
+      || (!isCollaborationThread(source) && (source.sceneId || null) === sceneId
+        && (!envelope?._userTurnId || envelope._userTurnId === source.userTurnId));
     thread = getOrCreateVpThread({ sessionId, vpId, ...(canReuse ? { threadId: sourceThreadId } : {}), title: fallbackTitle(text) });
   } else if (runningThreads.length === 0) {
     thread = getOrCreateVpThread({ sessionId, vpId, title: fallbackTitle(text) });
@@ -3164,7 +3169,7 @@ async function routeActiveEnvelopeToVpThread(sessionId, vpId, envelope, ingress)
     }
     if (ingress.cancelled) return null;
     const targetIsRunning = decision
-      ? getRunningThreads(sessionId, vpId).some((t) => t.threadId === decision.targetThreadId && (t.sceneId || null) === sceneId
+      ? getRunningThreads(sessionId, vpId).some((t) => !isCollaborationThread(t) && t.threadId === decision.targetThreadId && (t.sceneId || null) === sceneId
         && !vpAborts.get(threadKey(sessionId, vpId, t.threadId))?.signal.aborted)
       : false;
     if (decision?.decision === 'related' && decision.targetThreadId && targetIsRunning
@@ -3297,6 +3302,7 @@ async function routeActiveEnvelopeToVpThread(sessionId, vpId, envelope, ingress)
   registerUserExecution(sessionId, userTurnId, vpId, thread.threadId, turnId, text);
   thread.sceneId = sceneId;
   thread.sessionPeer = Boolean(envelope?._sessionPeer);
+  thread.collaborationSource = Boolean(envelope?._sessionCollaboration);
   inbox.push({ envelope, turnId, thread });
   turnAbortMeta.set(turnId, { sessionId, vpId, threadId: thread.threadId, key });
 
@@ -7415,7 +7421,10 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         // each write a copy of the user message, and history replay
         // would render the user's prompt N times.
         userAlreadyPersisted: true,
-        getPeerContext: inboundEnvelope?._sessionPeer ? null : () => peerVisibleContext(sessionId, turnId, peerContextSeen, inboundEnvelope?._sceneId),
+        // Concurrent turns' ordinary peer tape may contain later human
+        // sends that did not opt in. Only consume the original durable-fenced
+        // snapshot and this query's own tool replies during collaboration.
+        getPeerContext: grant || inboundEnvelope?._sessionPeer ? null : () => peerVisibleContext(sessionId, turnId, peerContextSeen, inboundEnvelope?._sceneId),
         peerTurnIds: liveSessionThreads(sessionId).filter(peer => peer !== thread)
           .flatMap(peer => [...(userTurnsFor(sessionId).get(peer.userTurnId)?.executions.keys() || [])]),
         currentUserMessage: inboundEnvelope?._persistedUserMessage || null,
