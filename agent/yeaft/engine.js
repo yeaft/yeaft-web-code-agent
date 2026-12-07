@@ -3527,11 +3527,11 @@ export class Engine {
           return modelMessage;
         });
 
-        const imageLimits = useSessionCompactionPolicy && !pendingServerOperation
-          ? requestAdapter.getImageLimits?.(currentModel) : null;
+        const imagePolicy = !pendingServerOperation ? requestAdapter.getRequestImagePolicy?.(currentModel) : null;
+        const imageLimits = useSessionCompactionPolicy ? imagePolicy?.anthropicLimits : null;
         requestImageLimits = imageLimits && singleImageDimensionMode.has(currentModel)
-          ? { ...imageLimits, count: Math.min(imageLimits.count, imageLimits.manyCount) } : imageLimits;
-        toolImageBudget = activeToolImageBudget({ routeLimits: requestImageLimits,
+          ? { ...imageLimits, count: Math.min(imageLimits.count, imageLimits.manyCount) } : imageLimits ?? null;
+        toolImageBudget = activeToolImageBudget({ imagePolicy: useSessionCompactionPolicy ? imagePolicy : null, count: requestImageLimits?.count,
           contextWindow: currentContextWindow * providerContextScale, mediaByteBudget });
         if (useSessionCompactionPolicy && !pendingServerOperation) {
           const frozenLength = signedAnthropicPrefix ? signedAnthropicPrefix.messages.length + 1 : 0;
@@ -3545,33 +3545,16 @@ export class Engine {
           if (images.duplicateImages || images.staleImages || images.previewImages) {
             this.#trace.log?.('request_tool_image_projection', { sessionId: runtimeSessionId, turnId: queryTurnId,
               duplicateImages: images.duplicateImages, staleImages: images.staleImages, previewImages: images.previewImages,
-            toolImages: images.count, toolImageBytes: images.bytes, toolImageVisualTokens: images.visualTokens });
+              toolImages: images.count, toolImageBytes: images.bytes, toolImageVisualTokens: images.visualTokens });
           }
-          // Bound total images per provider request across tool results and
-          // user uploads (newest images win; older ones become reopenable text
-          // references). When a route supplies an explicit image policy (e.g.
-          // Anthropic's many-image fitter), leave its higher count/dimension
-          // contract intact while tool-image projection already caps tool replay
-          // by encoded bytes and visual tokens.
-          if (!requestAdapter.getImageLimits?.(currentModel)) {
-            const capped = capRequestImages(wireMessages, MAX_REQUEST_IMAGES, {
-              frozenLength,
-              pathForImage: projectToolImages.pathOf,
-              isImageAnnotation: projectToolImages.isPreviewAnnotation,
-            });
-            wireMessages = capped.messages;
-            if (capped.omittedImages > 0) {
-              this.#trace.log?.('request_image_cap', { sessionId: runtimeSessionId, turnId: queryTurnId,
-                model: currentModel, maxImages: MAX_REQUEST_IMAGES, keptImages: capped.totalImages,
-                omittedImages: capped.omittedImages });
-            }
-          }
-        } else if (!pendingServerOperation && !requestAdapter.getImageLimits?.(currentModel)) {
-          // Work Center / prepared-request callers bypass Session tool-image
-          // compaction, but still need the per-request image cap so long
-          // multimodal loops do not forward unbounded images.
+        }
+        // Bound uploads and tool images together. Anthropic's own fitter
+        // applies its joint count/dimension rules below. Prepared requests
+        // retain their existing admission policy rather than the Session's.
+        if (!pendingServerOperation && !imagePolicy?.anthropicLimits) {
+          const maxImages = useSessionCompactionPolicy ? toolImageBudget.count : MAX_REQUEST_IMAGES;
           const frozenLength = signedAnthropicPrefix ? signedAnthropicPrefix.messages.length + 1 : 0;
-          const capped = capRequestImages(wireMessages, MAX_REQUEST_IMAGES, {
+          const capped = capRequestImages(wireMessages, maxImages, {
             frozenLength,
             pathForImage: projectToolImages.pathOf,
             isImageAnnotation: projectToolImages.isPreviewAnnotation,
@@ -3579,7 +3562,7 @@ export class Engine {
           wireMessages = capped.messages;
           if (capped.omittedImages > 0) {
             this.#trace.log?.('request_image_cap', { sessionId: runtimeSessionId, turnId: queryTurnId,
-              model: currentModel, maxImages: MAX_REQUEST_IMAGES, keptImages: capped.totalImages,
+              model: currentModel, maxImages, keptImages: capped.totalImages,
               omittedImages: capped.omittedImages });
           }
         }
@@ -4644,7 +4627,7 @@ export class Engine {
               });
               [nextRolloverSeed] = fittedSeed.messages;
             } else {
-              [nextRolloverSeed] = capRequestImages([nextRolloverSeed], MAX_REQUEST_IMAGES, {
+              [nextRolloverSeed] = capRequestImages([nextRolloverSeed], toolImageBudget?.count ?? MAX_REQUEST_IMAGES, {
                 pathForImage: projectToolImages.pathOf,
                 isImageAnnotation: projectToolImages.isPreviewAnnotation,
               }).messages;

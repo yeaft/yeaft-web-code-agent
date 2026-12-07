@@ -7,7 +7,7 @@ import { fitProviderRequestToContext } from '../../../agent/yeaft/history-window
 import { capRequestImages, trimWireMedia, wireToolImageEvidence } from '../../../agent/yeaft/wire-media.js';
 import { stepDownRetryEffort } from '../../../agent/yeaft/effort.js';
 import { LLMAuthError, LLMRateLimitError, LLMServerError } from '../../../agent/yeaft/llm/adapter.js';
-import { ANTHROPIC_IMAGE_LIMITS } from '../../../agent/yeaft/llm/anthropic-images.js';
+import { requestImagePolicy } from '../../../agent/yeaft/llm/request-image-policy.js';
 
 const byteLength = text => Buffer.byteLength(text, 'utf8');
 
@@ -164,7 +164,8 @@ async function assertActiveToolImageProjection() {
       return { type: 'image', source: { type: 'base64', media_type: 'image/gif', data: bytes.toString('base64') } };
     });
     const project = createActiveToolImageProjector();
-    const budget = activeToolImageBudget({ routeLimits: ANTHROPIC_IMAGE_LIMITS });
+    const imagePolicy = requestImagePolicy('anthropic');
+    const budget = activeToolImageBudget({ imagePolicy });
     const small = shots(192, 108);
     const large = shots(2100, 1450);
     const tape = images => images.flatMap((part, n) => [call(`view-${n}`), result(`view-${n}`, part)]);
@@ -175,9 +176,30 @@ async function assertActiveToolImageProjection() {
     const newer = tape(large.slice(6, 7));
     await expect(project([...full, ...newer], { budget, frozenLength: full.length + 1, canRollover: true }))
       .rejects.toMatchObject({ resource: 'visual_tokens' });
-    const oneImageBudget = activeToolImageBudget({ routeLimits: ANTHROPIC_IMAGE_LIMITS, mediaByteBudget: 48 });
+    const oneImageBudget = activeToolImageBudget({ imagePolicy, mediaByteBudget: 48 });
     await expect(project([...tape(small.slice(0, 1)), ...tape(small.slice(1, 2))],
       { budget: oneImageBudget, frozenLength: 3, canRollover: true })).rejects.toMatchObject({ resource: 'bytes' });
+  });
+  await verify('limits larger images by visual cost and small images by encoded size on non-Messages routes', async () => {
+    const imagePolicy = requestImagePolicy('openai-responses');
+    const project = createActiveToolImageProjector();
+    const tape = (width, height) => Array.from({ length: 8 }, (_, n) => {
+      const bytes = Buffer.alloc(24, n);
+      bytes.write('GIF89a');
+      bytes.writeUInt16LE(width, 6);
+      bytes.writeUInt16LE(height, 8);
+      return [call(`view-${n}`), result(`view-${n}`, { type: 'image',
+        source: { type: 'base64', media_type: 'image/gif', data: bytes.toString('base64') } })];
+    }).flat();
+    const small = tape(120, 80);
+    const large = tape(2000, 1200);
+    expect(imageParts((await project(small, { budget: activeToolImageBudget({ imagePolicy }) })).messages)).toHaveLength(8);
+    const byPixels = await project(large, { budget: activeToolImageBudget({ imagePolicy }) });
+    expect(imageParts(byPixels.messages)).toEqual(imageParts(large).slice(-7));
+    expect(byPixels.messages[1].content[1].text).toContain('visual tokens');
+    const byBytes = await project(small, { budget: activeToolImageBudget({ imagePolicy, mediaByteBudget: 223 }) });
+    expect(imageParts(byBytes.messages)).toEqual(imageParts(small).slice(-6));
+    expect(byBytes.messages[1].content[1].text).toContain('encoded size');
   });
   await verify('carries only delivered, distinct views without displacing original uploads or the latest batch', async () => {
     const original = image('d'.repeat(300_000)), latest = image('current-crop');
@@ -190,7 +212,7 @@ async function assertActiveToolImageProjection() {
     const upload = image('user-upload');
     resumed.markEvidence(latest);
     const seed = { role: 'user', content: [upload, latest] };
-    const budget = activeToolImageBudget({ routeLimits: ANTHROPIC_IMAGE_LIMITS });
+    const budget = activeToolImageBudget({ imagePolicy: requestImagePolicy('anthropic') });
     expect(resumed.carryEvidence(delivered, seed, budget, { maxSeedImages: 2, mediaByteBudget: Infinity })).toEqual([]);
     expect(resumed.carryEvidence(delivered, seed, budget, { maxSeedImages: 5, mediaByteBudget: 0 })).toEqual([]);
     const retained = resumed.carryEvidence(delivered, seed, budget, { maxSeedImages: 3, mediaByteBudget: 24 });

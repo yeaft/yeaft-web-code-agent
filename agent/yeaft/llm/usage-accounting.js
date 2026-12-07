@@ -122,9 +122,9 @@ export class UsageAccountingAdapter extends LLMAdapter {
     const captured = typeof this.#adapter.captureRequest === 'function'
       ? this.#adapter.captureRequest()
       : null;
-    const imagePolicy = captured?.getImageLimits ? captured : this.#adapter;
+    const imagePolicy = captured?.getRequestImagePolicy ? captured : this.#adapter;
     return {
-      getImageLimits: imagePolicy.getImageLimits?.bind(imagePolicy),
+      getRequestImagePolicy: imagePolicy.getRequestImagePolicy?.bind(imagePolicy),
       ...(typeof captured?.call === 'function' ? { call: params => this.#callWithAccounting(captured.call.bind(captured), params) } : {}),
       captureStream: params => {
         const requestParams = this.#requestParams(params);

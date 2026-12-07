@@ -60,6 +60,7 @@ import {
 import { createProviderContext, createProviderState, replayProviderState, providerStateBytes, applyResponsesContinuity, reasoningUsage, reportedUsageFields, hasUsageCounts } from './provider-state.js';
 import { fetchWithPromptCacheFallback } from './prompt-cache.js';
 import { imageMimeFromBase64 } from '../image-dimensions.js';
+import { requestImagePolicy } from './request-image-policy.js';
 
 import { decodeResponsesInput, encodeResponsesInput, projectResponsesTools, responsesArgumentProjection } from './responses-tool-schema.js';
 
@@ -211,6 +212,8 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
 
   /** Expose baseUrl for testing. */
   get baseUrl() { return this.#baseUrl; }
+
+  getRequestImagePolicy() { return requestImagePolicy('openai-responses'); }
 
   // ─── Request translation ────────────────────────────────
 

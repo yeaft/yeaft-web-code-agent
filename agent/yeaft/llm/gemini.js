@@ -4,6 +4,7 @@ import { getThinkingCapability, getGeminiThinkingProfile, resolveGeminiEffort, g
 import { GEMINI_BASE_URL, geminiModelsUrl } from './gemini-endpoint.js';
 import { EFFORT_LEVELS, resolveSubAgentEffort } from '../effort.js';
 import { imageMimeFromBase64 } from '../image-dimensions.js';
+import { requestImagePolicy, supportsGeminiToolImages } from './request-image-policy.js';
 import {
   LLMAdapter, LLMRateLimitError, LLMServerError, LLMToolInputError, LLMContextError,
   LLMAbortError, LLMRequestTooLargeError, serializeModelRequestBody, classifyAuthError, classifyInvalidRequestError, classifyFetchError, retryAfterFromResponse,
@@ -127,6 +128,8 @@ function validateGeminiBody(body, tools = []) {
 }
 
 export class GeminiAdapter extends LLMAdapter {
+  getRequestImagePolicy(model) { return requestImagePolicy('gemini', model); }
+
   constructor({ apiKey, baseUrl = GEMINI_BASE_URL, headers = {}, extraHeaders = {},
     streamIdleTimeoutMs = 0, highEffortStreamIdleTimeoutMs } = {}) {
     super({ apiKey, baseUrl, headers: { ...headers, ...extraHeaders }, streamIdleTimeoutMs, highEffortStreamIdleTimeoutMs });
@@ -144,6 +147,7 @@ export class GeminiAdapter extends LLMAdapter {
 
   #request(params) {
     const { model, system, messages = [], tools, requestIdentity, geminiOptions = {}, extraBody = {}, maxTokens = 16384 } = params;
+    const toolImagesSupported = supportsGeminiToolImages(model);
     const context = params.providerContext || createProviderContext({ protocol: 'gemini',
       baseUrl: this.config.baseUrl, staticApiKey: this.config.apiKey, model });
     const contents = [];
@@ -183,8 +187,8 @@ export class GeminiAdapter extends LLMAdapter {
         const images = parts.filter(part => part.inlineData || part.fileData);
         const functionResponse = { name: call.name, ...(call.nativeId ? { id: call.nativeId } : {}),
           response: { [msg.isError ? 'error' : 'output']: text,
-            ...(images.length && /(?:^|\/)gemini-2\.5-/.test(model) ? { attachmentNotice: 'Image tool output is not available on this model.' } : {}) },
-          ...(images.length && !/(?:^|\/)gemini-2\.5-/.test(model) ? { parts: images } : {}) };
+            ...(images.length && !toolImagesSupported ? { attachmentNotice: 'Image tool output is not available on this model.' } : {}) },
+          ...(images.length && toolImagesSupported ? { parts: images } : {}) };
         append('user', [{ functionResponse }], true);
       } else if (msg.role === 'user') append('user', contentParts(msg.content), true);
     }
@@ -200,7 +204,7 @@ export class GeminiAdapter extends LLMAdapter {
       if (params[key] !== undefined) generationConfig[key] = params[key];
     }
     if (params.jsonMode) generationConfig.responseMimeType = 'application/json';
-    const lowDetailImages = messages.some(msg => Array.isArray(msg.content)
+    const lowDetailImages = messages.some(msg => (toolImagesSupported || msg.role !== 'tool') && Array.isArray(msg.content)
       && msg.content.some(part => (part?.type === 'image' || part?.type === 'image_url') && part.detail === 'low'));
     if (lowDetailImages) generationConfig.mediaResolution = 'MEDIA_RESOLUTION_LOW';
     const effortContext = { ...params.effortContext, protocol: 'gemini' };
