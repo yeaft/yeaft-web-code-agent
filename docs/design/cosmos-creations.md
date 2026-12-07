@@ -121,6 +121,7 @@
   - Agent 侧校验 `namespaceKey` 与 `.namespace.json` 一致性，`ensure_workspace`、`initializeFolder` 与 `find_by_folder` 均采用 `lstatSync` + `O_NOFOLLOW` 及规范路径包含检查拒绝符号链接，并禁止 `rootDir` 与内部缓存树重叠；内部资产读写采用原子写入（`writeAtomic` + 硬链接发布）。
   - `delete_creation` 结合受保护工作区表（`protected_workspaces`）与 `rootDir` 重叠检测，仅清理 DB 记录与不重叠的内部已知缓存子目录（`sources` / `artifacts` / `assets`），所有磁盘工作区目录（包括外部目录与自动初始化的 `workspaces/<creationId>`）一律保留。
   - Agent Workbench 文件操作层（`agent/workbench/work-item-path.js` 与 `agent/workbench/file-ops.js`）强制执行基于 `creationId` 的工作区目录边界隔离（confinement），并在目录枚举中返回 `isSymlink` 与 `mtimeMs`；前端 `CreationTab` 在递归扫描时跳过符号链接条目，并在发出 Workbench 文件请求前校验相对路径名与根目录包含关系。
+  - 在 Linux 上，现有文件的保存通过同目录暂存后原子替换。保存保留文件属主、权限、访问 ACL 和可见的 `user.*` 扩展属性；无法保留可见元数据，或发现文件能力、完整性签名时，拒绝替换，保留旧文件。
 - **媒体流 HTTP 通道**：
   - `GET / HEAD /api/yeaft/creations/:agentId/:creationId/media/:mediaKind/:mediaId`（`requireSessionAuth`），经 `creation_media_read` / `creation_media_chunk` 拉取 1 MiB 有界分块，支持 HTTP `Range`（`200` / `206` / `416`）与背压取消；Server 侧强制 `X-Content-Type-Options: nosniff` 并对 SVG 施加 CSP `sandbox`。
   - Workbench 文件画布内的图片/视频预览复用 `/api/preview/:fileId` 受权预览通道，同样支持 HTTP `Range` 视频拖动播放。

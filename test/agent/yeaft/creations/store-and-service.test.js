@@ -2198,13 +2198,42 @@ ${code}
     expect(readdirSync(parent)).toEqual(['note.txt']);
   });
 
-  it.each(['missing', 'rejecting ACL access', 'timing out'])('fails closed when the ACL helper is %s', async problem => {
+  it('preserves binary and empty Linux user xattrs when replacing an existing file', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const xattrs = source => {
+      const result = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', source, target], { encoding: 'utf8', timeout: 5000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim();
+    };
+    xattrs(`
+import os, sys
+os.setxattr(sys.argv[1], 'user.creation-binary', bytes.fromhex('00ff80'))
+os.setxattr(sys.argv[1], 'user.creation-empty', b'')
+`);
+    const readAttrs = `
+import json, os, sys
+path = sys.argv[1]
+print(json.dumps({name: os.getxattr(path, name).hex() for name in os.listxattr(path) if name.startswith('user.')}))
+`;
+    const attrs = { 'user.creation-binary': '00ff80', 'user.creation-empty': '' };
+    expect(JSON.parse(xattrs(readAttrs))).toEqual(attrs);
+    const before = statSync(target);
+    expect(await invoke(handleWriteFile, { filePath, content: 'replacement' })).toMatchObject({ success: true });
+    expect(readFileSync(target, 'utf8')).toBe('replacement');
+    expect(statSync(target).ino).not.toBe(before.ino);
+    expect(JSON.parse(xattrs(readAttrs))).toEqual(attrs);
+    expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+  });
+
+  it.each(['missing', 'rejecting metadata access', 'timing out'])('fails closed when the metadata helper is %s', async problem => {
     const filePath = 'docs/note.txt';
     const target = join(root, filePath);
     const before = lstatSync(target, { bigint: true });
     const real = spawn.getMockImplementation();
     const injected = vi.fn((file, args, options) => problem === 'missing'
-      ? real(join(root, 'no-acl-helper'), args, options)
+      ? real(join(root, 'no-metadata-helper'), args, options)
       : real(file, ['-I', '-S', '-c', problem === 'timing out'
         ? 'import time; time.sleep(30)' : 'raise OSError(95, "Operation not supported")'], options));
     spawn.mockImplementationOnce(injected);
