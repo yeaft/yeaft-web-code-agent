@@ -21,6 +21,8 @@
   - **按目标严格隔离与发送安全**：`ChatInput` 通过 `enableCanvasRefs` 与 `canvasRouteKey` 严格限定引用归属——`CosmosQuickComposer` 显式设置 `enableCanvasRefs=false`（不消费画布引用），`SplitPane` 显式传入当前分栏的 `canvasRouteKey`（`paneRouteKey`）；发送时经 `formatCanvasContextPrefix` 拼装为结构化上下文前缀，对引用文本中的 `@` 提及做零宽字符中和（`neutralizeSnippetMentions`，避免误触发 `@` 路由/提及），发送被接受后仅按快照 ID（`removeCanvasContextRefsByIds`）移除已消费条目，保留异步发送期间新增的引用；鉴权重置/登出时由 `web/stores/auth.js` 与 `creationsStore.clearAll()` 清空所有路由的缓存引用。
   - **输入区克制原则**：Session Composer 内不设任何 Creation 模式开关按钮，仅在存在引用项时渲染轻量 Context Chips。
 
+Creation 正文选区会以「当前选区」显示在同一会话的输入框，下一条普通消息自动附带标明的选区和有界前后文（包含尚未保存的编辑，长选区会截取并标明）。不想发可移除，也可显式「引用到会话」以固定该片段。自动选区不等于整篇文稿，Sources 仍需显式引用。阅读模式的前后文来自屏幕实际选中的位置，不猜测 Markdown 源文行号。编辑模式的「去AI味」「加强逻辑」「关注重点」和其他快改动作都可以叠加文字指令；「加上会话草稿」只把同一会话未发送的文字复制到快改指令，不发送或清空原草稿。快改沿用主 Session 的模型和已配置的推理强度，不写入会话历史，流式预览后需点「替换」才修改正文。需要更多推理 token 时只在模型和 Agent 的输出上限内调整请求，放不下则报错，不静默降低强度。
+
 ### 2.2 文件夹级 Creation（`CreationTab`）
 
 - **归属入口**：作为 `WorkbenchPanel`（`web/components/WorkbenchPanel.js`、`web/components/WorkbenchCapabilityHost.js`）的一等能力（capability `'creation'`，与 `terminal` / `git` / `files` 并列），由 `web/components/workbench/CreationTab.js`（样式 `web/styles/creation-workbench.css`）承载。

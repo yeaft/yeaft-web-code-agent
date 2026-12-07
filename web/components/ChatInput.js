@@ -105,15 +105,16 @@ export default {
           :title="refItem.filePath || refItem.fileName"
         >
           <span class="canvas-chip-badge" aria-hidden="true">{{ canvasKindBadge(refItem.kind) }}</span>
-          <span class="canvas-chip-name">{{ refItem.fileName }}</span>
+          <span v-if="refItem.automatic" class="canvas-chip-name">{{ $t('creation.canvas.selectionContext') }} ? {{ refItem.fileName }}</span>
+          <span v-else class="canvas-chip-name">{{ refItem.fileName }}</span>
           <span v-if="canvasRefLocation(refItem)" class="canvas-chip-loc">{{ canvasRefLocation(refItem) }}</span>
           <span v-if="refItem.snippet" class="canvas-chip-snippet">{{ refItem.snippet }}</span>
           <button
             type="button"
             class="canvas-chip-remove"
             @click="removeCanvasRef(refItem.id)"
-            :title="$t('creation.canvas.contextChipRemove')"
-            :aria-label="$t('creation.canvas.contextChipRemove')"
+            :title="$t(refItem.automatic ? 'creation.canvas.selectionContextRemove' : 'creation.canvas.contextChipRemove')"
+            :aria-label="$t(refItem.automatic ? 'creation.canvas.selectionContextRemove' : 'creation.canvas.contextChipRemove')"
           >×</button>
         </div>
       </div>
@@ -521,7 +522,10 @@ export default {
     });
     const canvasRefs = Vue.computed(() => {
       const key = activeRouteKey.value;
-      return key ? getCanvasContextRefs(key) : [];
+      if (!key) return [];
+      const refs = getCanvasContextRefs(key);
+      // Leave slash commands intact unless the user has explicitly added a quote.
+      return inputText.value.trimStart().startsWith('/') ? refs.filter(ref => !ref.automatic) : refs;
     });
     const canvasKindBadge = (kind) => {
       if (kind === 'image') return '🖼';
@@ -609,7 +613,7 @@ export default {
       if (sending.value) return false;
       const hasText = !!inputText.value.trim();
       const hasAttachments = attachments.value.length > 0;
-      const hasCanvasRefs = canvasRefs.value.length > 0;
+      const hasCanvasRefs = canvasRefs.value.some(ref => !ref.automatic);
 
       // Custom send mode (e.g. Yeaft page): simplified check — no conversation needed
       if (isCustomSend.value) {

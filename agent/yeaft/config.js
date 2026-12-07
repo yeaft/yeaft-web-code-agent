@@ -386,6 +386,7 @@ function loadLegacyConfig(dir, overrides) {
   const env = process.env;
   loadLegacyEnvFile(dir);
   const fileConfig = loadLegacyConfigFile(dir);
+  const explicitMaxOutputTokens = overrides.maxOutputTokens ?? fileConfig.maxOutputTokens ?? null;
 
   const config = {
     model: overrides.model || env.YEAFT_MODEL || fileConfig.model || 'claude-sonnet-4-20250514',
@@ -404,7 +405,8 @@ function loadLegacyConfig(dir, overrides) {
         : fileConfig.debug !== undefined ? fileConfig.debug : DEFAULTS.debug,
     dir,
     maxContextTokens: overrides.maxContextTokens ?? (env.YEAFT_MAX_CONTEXT ? parseInt(env.YEAFT_MAX_CONTEXT, 10) : null) ?? fileConfig.maxContextTokens ?? DEFAULTS.maxContextTokens,
-    maxOutputTokens: overrides.maxOutputTokens ?? fileConfig.maxOutputTokens ?? DEFAULTS.maxOutputTokens,
+    maxOutputTokens: explicitMaxOutputTokens ?? DEFAULTS.maxOutputTokens,
+    explicitMaxOutputTokens,
     messageTokenBudget: overrides.messageTokenBudget ?? (env.YEAFT_MESSAGE_TOKEN_BUDGET ? parseInt(env.YEAFT_MESSAGE_TOKEN_BUDGET, 10) : null) ?? fileConfig.messageTokenBudget ?? DEFAULTS.messageTokenBudget,
     maxContinueTurns: overrides.maxContinueTurns ?? fileConfig.maxContinueTurns ?? DEFAULTS.maxContinueTurns,
     // CLAUDE.md / AGENTS.md project-doc cap, in bytes. Legacy config
@@ -539,8 +541,10 @@ export function loadConfig(overrides = {}, { strictConfigJson = false, jsonConfi
   // pass `config` to the resolver chain consistently below.
   const resolvedMaxContext = overrides.maxContextTokens ?? jsonConfig.maxContextTokens
     ?? resolveContextWindow(modelIdForInfo, { modelInfo });
-  const resolvedMaxOutput = overrides.maxOutputTokens ?? jsonConfig.maxOutputTokens
-    ?? resolveMaxOutputTokens(modelIdForInfo, { modelInfo });
+  // Keep explicit caps separate from the default model's inferred limit so
+  // requests routed to a different model can resolve their own ceiling.
+  const explicitMaxOutputTokens = overrides.maxOutputTokens ?? jsonConfig.maxOutputTokens ?? null;
+  const resolvedMaxOutput = explicitMaxOutputTokens ?? resolveMaxOutputTokens(modelIdForInfo, { modelInfo });
 
   // Missing plugins keeps the historical all-enabled behavior. A present but
   // invalid schema must not collapse to `{}` because that is also all-enabled;
@@ -598,6 +602,7 @@ export function loadConfig(overrides = {}, { strictConfigJson = false, jsonConfi
     // directly rather than read these fields.
     maxContextTokens: resolvedMaxContext,
     maxOutputTokens: resolvedMaxOutput,
+    explicitMaxOutputTokens,
     messageTokenBudget: overrides.messageTokenBudget ?? jsonConfig.messageTokenBudget ?? DEFAULTS.messageTokenBudget,
     maxContinueTurns: overrides.maxContinueTurns ?? jsonConfig.maxContinueTurns ?? DEFAULTS.maxContinueTurns,
 

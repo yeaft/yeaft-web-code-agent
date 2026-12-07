@@ -4,6 +4,7 @@ import { agents, pendingFiles } from '../context.js';
 import { isClientSessionValid } from '../auth/client-session.js';
 import { MAX_CREATION_IN_FLIGHT_BYTES, MAX_CREATION_IN_FLIGHT_BYTES_PER_USER, validateCreationAttachments } from '../creation-attachment-policy.js';
 import { userDb } from '../database.js';
+import { yeaftSessionDb } from '../db/yeaft-session-db.js';
 import { resolveAgentAccessError, sendToAgent, sendToWebClient } from '../ws-utils.js';
 
 const OPS = new Set([
@@ -140,7 +141,19 @@ export function createCreationRelay({
         return true;
       }
       const source = msg.payload ?? {};
-      const { files: _clientFiles, ...payload } = source;
+      const { files: _clientFiles, modelSessionId, ...payload } = source;
+      if (op === 'inline_edit' && modelSessionId !== undefined) {
+        // Model config is readable for existing legacy IDs as well as new
+        // session_* IDs; the exact catalog lookup still decides ownership.
+        if (typeof modelSessionId !== 'string' || !/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(modelSessionId)) {
+          await reject('invalid_request', 'Invalid model Session');
+          return true;
+        }
+        if (!skipAuth() && !yeaftSessionDb.getForAgent(client.userId, agentId, modelSessionId)) {
+          await reject('forbidden', 'Model Session is not accessible');
+          return true;
+        }
+      }
       let entries = [];
       let fileIds = [];
       let uploadBytes = 0;
@@ -186,7 +199,9 @@ export function createCreationRelay({
           name, mimeType, data: buffer.toString('base64'), size: buffer.length,
         }));
         if (AI_START_OPS.has(op)) trackAiClient(client, agentId, { agent, ownerId, targetClientId });
-        sent = await forward(agent, { type: 'creation_request', requestId: serverRequestId, op, payload, ownerId, targetClientId }, { shouldSend });
+        sent = await forward(agent, { type: 'creation_request', requestId: serverRequestId, op, payload, ownerId, targetClientId,
+          ...(op === 'inline_edit' && modelSessionId ? { modelSessionId } : {}),
+        }, { shouldSend });
       } catch {
         // A thrown transport error does not prove a mutation was never delivered.
         const wasPending = forget(serverRequestId);

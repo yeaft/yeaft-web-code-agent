@@ -3455,6 +3455,7 @@ export const useCreationsStore = defineStore('creations', {
             revisedText: payload.revisedText !== undefined ? payload.revisedText : prev.revisedText,
             diffHunks: Array.isArray(payload.diffHunks) ? payload.diffHunks : prev.diffHunks,
             error: payload.error ?? null,
+            errorCode: payload.errorCode ?? null,
           };
           break;
         }

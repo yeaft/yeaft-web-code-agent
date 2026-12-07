@@ -766,6 +766,8 @@ export default {
             <FileCanvasView
               v-if="activeDocFile"
               :file="activeDocFile"
+              :selection-scope="activeModality === 'docs' ? workspaceGeneration : ''"
+              :model-session-id="runtimeProvider === 'yeaft' ? sessionId : ''"
               :route-key="routeKey"
               :agent-id="agentId"
               :creation-id="activeCreation?.id || ''"

@@ -11,6 +11,7 @@
  *   YeaftConversationOutline and WorkbenchPanel.
  */
 import MessageList from '../MessageList.js';
+import { provideCanvasComposerDraft } from '../../utils/canvas-context.js';
 import ChatInput from '../ChatInput.js';
 import { createSessionPeerNavigation, SESSION_PEER_NAVIGATION } from '../../utils/session-collaboration.js';
 import CosmosComposerTuning from './CosmosComposerTuning.js';
@@ -986,6 +987,7 @@ export default {
       }
       return store.currentConversation || `cosmos-drawer:${props.agent.id}`;
     });
+    provideCanvasComposerDraft(store, composerDraftKey);
 
     const sessionActivity = Vue.computed(() => {
       if (!isYeaftView.value || !activeGroup.value || !props.agent?.id) return [];
