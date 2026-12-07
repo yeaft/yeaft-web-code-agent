@@ -36,7 +36,7 @@ Engine 将配置输出目标 `maxTokens` 与剩余上下文硬上限 `contextOut
 
 ### 当前 turn 的图片
 
-原生 Session 的 Anthropic Messages、OpenAI Responses、Chat Completions 和 Gemini 共用工具图片的去重和留存策略：按累计编码字节数和按像素估算的视觉 token 选择图片，不再给小裁图共用固定的 5 张上限。按本次实际选中的协议发送，工具调用和结果始终成对。Anthropic 另校验多图时的数量和尺寸限制；视觉预算不能替代模型窗口或接口请求体校验。未知适配器仍用保守的通用数量限制。
+原生 Session 的 Anthropic Messages、OpenAI Responses、Chat Completions 和 Gemini 共用工具图片的去重和留存策略：按累计编码字节数和按像素估算的视觉 token 选择图片，不再给小裁图共用固定的 5 张上限。对新增的非 Messages 路径，视觉软预算只限制额外保留的图，原规则能保留的近期比较图仍交给整个模型窗口检查。按本次实际选中的协议发送，工具调用和结果始终成对。Anthropic 另校验多图时的数量和尺寸限制；视觉预算不能替代模型窗口或接口请求体校验。未知适配器仍用保守的通用数量限制。
 
 原生 Gemini 2.x 可以看用户上传图，但不接收工具结果里的图；工具结果保留文字提示，不为未发送的图片分配预算。通过其他协议路由的模型沿用该协议的发送方式。Azure OpenAI 的 Chat Completions 每次最多 10 张；达到数量上限时，优先保留用户上传，再保留最新的工具图。Work Center / prepared request 的准入规则不变。
 

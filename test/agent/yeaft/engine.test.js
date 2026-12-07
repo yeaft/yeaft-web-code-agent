@@ -1700,6 +1700,7 @@ RELEASE_BODY`;
     it.each([
       ['gemini', 'gemini-4-carbon', true],
       ['gemini', 'gemini-2.5-pro', false],
+      ['gemini', 'google.gemini-2.5-pro', false],
       ['openai-responses', 'gemini-2.5-pro', true], // The route, not the model family, decides the wire shape.
       ['openai-chat-completions', 'gpt-5', true],
       ['openai-chat-completions', 'gpt-4o', true, 'https://fixture.openai.azure.com/openai/v1'],

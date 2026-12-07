@@ -194,6 +194,11 @@ async function assertActiveToolImageProjection() {
     const small = tape(120, 80);
     const large = tape(2000, 1200);
     expect(imageParts((await project(small, { budget: activeToolImageBudget({ imagePolicy }) })).messages)).toHaveLength(8);
+    const fullFrames = tape(3840, 2160).filter(message => message.role === 'tool'); // one parallel batch
+    const pair = fullFrames.slice(0, 2);
+    const windowBudget = activeToolImageBudget({ imagePolicy, contextWindow: 128_000 });
+    expect(imageParts((await project(pair, { budget: windowBudget })).messages)).toEqual(imageParts(pair));
+    expect(imageParts((await project(fullFrames, { budget: windowBudget })).messages)).toEqual(imageParts(fullFrames).slice(-5));
     const byPixels = await project(large, { budget: activeToolImageBudget({ imagePolicy }) });
     expect(imageParts(byPixels.messages)).toEqual(imageParts(large).slice(-7));
     expect(byPixels.messages[1].content[1].text).toContain('visual tokens');

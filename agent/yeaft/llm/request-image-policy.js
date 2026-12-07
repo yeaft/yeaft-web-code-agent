@@ -11,7 +11,7 @@ const AZURE_CHAT_IMAGE_POLICY = Object.freeze({ ...MULTI_IMAGE_POLICY, count: 10
 
 // Native GenerateContent multimodal function responses require Gemini 3+.
 // Preserve the existing behavior of custom aliases and non-Gemini transports.
-export const supportsGeminiToolImages = model => !/(?:^|\/)gemini-2(?:[.\-]|$)/i.test(model);
+export const supportsGeminiToolImages = model => !/(?:^|[/.])gemini-2(?:[.-]|$)/i.test(model);
 
 /** Resolve image constraints from the actual dispatch route, not the model
  * family (e.g. a Gemini model routed through Responses). */
