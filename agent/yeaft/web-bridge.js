@@ -7352,11 +7352,11 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       delete retryEnvelopeBase._sessionCollaborationTarget;
       delete retryEnvelopeBase._sessionCollaboration;
       let peerIsolationActive = Boolean(grant?.isolateTurn);
-      let sawSupplementOnThread = false;
+      let sawNonRootHumanContext = Boolean(retry?.history?.sawNonRootHumanContext);
       const canUseGrant = grant && sourceRow?.userAuthored === true && !sourceRow._unpersisted
         && sourceRow.sessionId === sessionId
         && sourceRow.userTurnId === inboundEnvelope._userTurnId && !grant.transport.aborted;
-      if (canUseGrant && (!retry || !grant.legacyTarget)) {
+      if (canUseGrant && !sawNonRootHumanContext && (!retry || !grant.legacyTarget)) {
         const peerBridge = createSessionPeerBridge({
           grant,
           sourceRow,
@@ -7364,7 +7364,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
           turnId,
           vpAbort,
           onActivate: () => {
-            if (sawSupplementOnThread) return false;
+            if (sawNonRootHumanContext) return false;
             peerIsolationActive = true;
             if (thread) thread.collaborationSource = true;
             return true;
@@ -7528,7 +7528,12 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         // snapshot and this query's own tool replies during collaboration.
         getPeerContext: inboundEnvelope?._sessionPeer
           ? null
-          : () => (peerIsolationActive ? '' : peerVisibleContext(sessionId, turnId, peerContextSeen, inboundEnvelope?._sceneId)),
+          : () => {
+            if (peerIsolationActive) return '';
+            const note = peerVisibleContext(sessionId, turnId, peerContextSeen, inboundEnvelope?._sceneId);
+            if (note) sawNonRootHumanContext = true;
+            return note;
+          },
         peerTurnIds: liveSessionThreads(sessionId).filter(peer => peer !== thread)
           .flatMap(peer => [...(userTurnsFor(sessionId).get(peer.userTurnId)?.executions.keys() || [])]),
         currentUserMessage: inboundEnvelope?._persistedUserMessage || null,
@@ -7552,6 +7557,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
             vpId,
             threadId,
             turnId,
+            collaborationCapable: Boolean(canUseGrant),
             toolCallId: typeof toolCall?.id === 'string' ? toolCall.id : '',
             question,
             options: Array.isArray(options) ? options.filter(label => typeof label === 'string') : [],
@@ -7573,7 +7579,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         drainPendingUserMessages: () => {
           if (!thread || !Array.isArray(thread.pendingQueries) || thread.pendingQueries.length === 0) return [];
           const drained = thread.pendingQueries.splice(0).map(item => ({ ...item, persisted: true }));
-          if (drained.some(item => !item.internal)) sawSupplementOnThread = true;
+          if (drained.some(item => !item.internal)) sawNonRootHumanContext = true;
           return drained;
         },
         // Seal the append queue before the Engine commits to a terminal
@@ -7653,13 +7659,14 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
             && (!projectContextBySession.has(sessionId) || projectKey === retryProjectKey(projectContextBySession.get(sessionId), sessionId))
             && !vpInboxes.get(threadKey(sessionId, vpId, threadId))?.length) {
           const retryEnvelope = { ...retryEnvelopeBase };
-          if (grant && !grant.legacyTarget && !sawSupplementOnThread) retryEnvelope._sessionCollaboration = grant;
+          if (grant && !grant.legacyTarget && !sawNonRootHumanContext) retryEnvelope._sessionCollaboration = grant;
           rememberFailedTurnRetry({ sessionId, vpId, threadId, turnId, userTurnId: inboundEnvelope._userTurnId,
             owner, thread, workDir, projectKey, envelope: retryEnvelope, state: retryState, preferredMode: preferredRetryMode,
             message: turnEndDetail?.message || null,
             preview: String(inboundEnvelope.msg?.text || '').slice(0, 100),
             history: { assistantTextParts, toolCallsAccum, toolResultsAccum, thinkingBlocksAccum, appendedUserPrompts,
-              peerContextSeen, presentations: handlerCtx.presentations, presentationTextPartsCount: handlerCtx.presentationTextPartsCount,
+              peerContextSeen, sawNonRootHumanContext,
+              presentations: handlerCtx.presentations, presentationTextPartsCount: handlerCtx.presentationTextPartsCount,
               queryProgressWireRevision: handlerCtx.queryProgressWireRevision },
           });
         }
@@ -8751,7 +8758,8 @@ function collectLiveRunningSessionsForAutoRoute(yeaftDir, allowedSessionIds = []
   const now = Date.now();
   const pendingAskBySession = new Map();
   for (const [requestId, pending] of pendingUserPrompts) {
-    if (!pending?.sessionId || !allowed.has(pending.sessionId) || pending.expiresAt <= now) continue;
+    if (!pending?.sessionId || !allowed.has(pending.sessionId) || pending.expiresAt <= now
+        || pending.collaborationCapable) continue;
     const list = pendingAskBySession.get(pending.sessionId) || [];
     list.push({
       requestId,
@@ -9031,7 +9039,8 @@ export async function handleYeaftAutoRouteSend(msg = {}) {
       let answeredAskUser = false;
       if (!validatedTurnConfig && !createdSession && decision.tier === 'running' && decision.answeredQuestion?.requestId && !hasFiles && text.trim()) {
         const livePending = pendingUserPrompts.get(decision.answeredQuestion.requestId);
-        if (livePending && livePending.sessionId === targetSessionId && livePending.expiresAt > Date.now()) {
+        if (livePending && livePending.sessionId === targetSessionId && livePending.expiresAt > Date.now()
+            && !livePending.collaborationCapable) {
           const questionKey = livePending.question || 'response';
           persistInboundMessageOnceByMsgId({
             msgId: clientMessageId,

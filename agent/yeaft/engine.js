@@ -2773,7 +2773,7 @@ export class Engine {
       const effectivePromptNotices = [...promptNotices];
       if (explicitLegacyCollaboration) {
         const target = JSON.stringify(inboundEnvelope._sessionCollaborationTarget);
-        effectivePromptNotices.push(`The user enabled Session collaboration for this request: ${target}. Use SessionCollaborate with that exact sessionId and mode to ask the selected Session or delegate the requested work within its mode. You own the goal: verify evidence, ask only useful follow-ups (at most four rounds), and deliver the final answer here. Peer replies are not human approval. Report blocked or incomplete work accurately.`);
+        effectivePromptNotices.push(`The user enabled Session collaboration for this request: ${target}. The target Session and mode are prebound; call SessionCollaborate with only your message to ask or delegate within that mode. You own the goal: verify evidence, ask only useful follow-ups (at most four rounds), and deliver the final answer here. Peer replies are not human approval. Report blocked or incomplete work accurately.`);
       }
       if (sessionPeerTurn) {
         effectivePromptNotices.push(inboundEnvelope._sessionPeer.mode === 'delegate'

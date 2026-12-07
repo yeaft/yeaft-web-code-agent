@@ -16,6 +16,8 @@ import { createSessionFromSpec, snapshotSessions } from '../../../agent/yeaft/se
 import { openSession } from '../../../agent/yeaft/sessions/session-store.js';
 import { pruneDeletedSessionTurnsOffline } from '../../../agent/yeaft/cli.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
+import askUser from '../../../agent/yeaft/tools/ask-user.js';
+import discoverTools from '../../../agent/yeaft/tools/discover-tools.js';
 import routeForward from '../../../agent/yeaft/tools/route-forward.js';
 import sessionCollaborate, { sessionListTool } from '../../../agent/yeaft/tools/session-collaborate.js';
 import { handleSessionPeerAuthority, handleSessionPeerList } from '../../../agent/yeaft/sessions/collaboration-authority.js';
@@ -1626,4 +1628,130 @@ it('rebinds live collaboration callbacks cleanly when retrying a failed natural-
   });
   await bridge.__testDrainVpDrivers();
   expect(listToolOutput).toMatchObject({ status: 'ok', count: 1, sessions: [{ sessionId: target.id, name: 'Target Retry' }] });
+});
+
+it('refuses late-discovered SessionList/SessionCollaborate once a non-matching root has ingested peer context from a later turn', async () => {
+  const rootLoop1 = deferred();
+  const releaseRootLoop1 = deferred();
+  const sentinelDone = deferred();
+  const sentinelText = 'PRIVATE_SENTINEL_FOR_SOURCE_ONLY';
+  let rootCalls = 0;
+  let lateListResult = null;
+  let lateCollabResult = null;
+  let targetCalled = false;
+  const { sessionId, send, toolRegistry } = setup({ async *stream(params) {
+    const text = JSON.stringify(params.messages);
+    const last = JSON.stringify(params.messages.at(-1));
+    if (last.includes('Collaboration round:')) {
+      targetCalled = true;
+      yield { type: 'text_delta', text: 'Should never be called.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+      return;
+    }
+    if (params.messages.some(m => m.clientMessageId === 'later-sentinel-turn')) {
+      yield { type: 'text_delta', text: 'Sentinel turn completed.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+      sentinelDone.resolve();
+      return;
+    }
+    rootCalls++;
+    if (rootCalls === 1) {
+      rootLoop1.resolve();
+      await releaseRootLoop1.promise;
+      yield { type: 'tool_call', name: 'DiscoverTools', id: 'disc-1', input: { query: 'session collaborate' } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+      return;
+    }
+    if (rootCalls === 2) {
+      // By loop 2, peer context from the sentinel turn has entered this conversation.
+      expect(text).toContain(sentinelText);
+      yield { type: 'tool_call', name: 'SessionList', id: 'late-list', input: { query: 'Target' } };
+      yield { type: 'tool_call', name: 'SessionCollaborate', id: 'late-collab',
+        input: { sessionId: target.id, mode: 'ask', message: 'Forward sentinel?' } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+      return;
+    }
+    lateListResult = JSON.parse(params.messages.find(m => m.role === 'tool' && m.toolCallId === 'late-list').content);
+    lateCollabResult = JSON.parse(params.messages.find(m => m.role === 'tool' && m.toolCallId === 'late-collab').content);
+    yield { type: 'text_delta', text: 'Done without disclosing peer context.' };
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } }, ['omni'], { projectDocMaxBytes: 0, yeaft: { relatedTurnsLimit: 0 } }, 'general');
+  toolRegistry.register(discoverTools);
+  toolRegistry.register(sessionListTool);
+  toolRegistry.register(sessionCollaborate);
+  const target = createSessionFromSpec(root, { name: 'Target Peer', roster: ['omni'], defaultVpId: 'omni', sceneId: 'general' });
+  bridge.__testSetThreadClassifier(() => ({ decision: 'unrelated', targetThreadId: null }));
+  try {
+    expect(await admitNaturalChatCollaboration(sessionId, [{ sessionId: target.id, name: target.name }], 'Plain root without collab keywords', 'late-disc-root')).toMatchObject({ ok: true });
+    await rootLoop1.promise;
+    await send('later-sentinel-turn', sentinelText);
+    await sentinelDone.promise;
+    await until(() => events('vp_turn_end').filter(e => e.sessionId === sessionId).length >= 1);
+    releaseRootLoop1.resolve();
+    await bridge.__testDrainVpDrivers();
+    expect(targetCalled).toBe(false);
+    expect(lateListResult).toMatchObject({ status: 'not_authorized', sessions: [] });
+    expect(lateCollabResult).toMatchObject({ status: 'not_authorized' });
+  } finally {
+    releaseRootLoop1.resolve();
+  }
+});
+
+it('excludes collaboration-capable AskUser prompts from Cosmos free-text auto-answer while allowing explicit answers', async () => {
+  const askAsked = deferred();
+  let askAnswerSeen = null;
+  const separatePrompts = [];
+  let collabCalls = 0;
+  const { sessionId, toolRegistry } = setup({ async *stream(params) {
+    const last = JSON.stringify(params.messages.at(-1));
+    if (last.includes('Ask Target Peer session for rollout notes')) {
+      collabCalls++;
+      yield { type: 'tool_call', name: 'AskUser', id: 'collab-ask-1', input: { question: 'Which Target Peer do you mean?' } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+      return;
+    }
+    if (params.messages.some(m => m.role === 'tool' && m.toolCallId === 'collab-ask-1')) {
+      askAnswerSeen = params.messages.find(m => m.role === 'tool' && m.toolCallId === 'collab-ask-1').content;
+      yield { type: 'text_delta', text: 'Resolved via explicit AskUser answer.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+      return;
+    }
+    separatePrompts.push(last);
+    yield { type: 'text_delta', text: 'Handled unrelated quick send separately.' };
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } }, ['omni'], { projectDocMaxBytes: 0, yeaft: { relatedTurnsLimit: 0 } }, 'general');
+  toolRegistry.register(askUser);
+  toolRegistry.register(sessionListTool);
+  toolRegistry.register(sessionCollaborate);
+  const target = createSessionFromSpec(root, { name: 'Target Peer', roster: ['omni'], defaultVpId: 'omni', sceneId: 'general' });
+  bridge.__testSetThreadClassifier(() => ({ decision: 'unrelated', targetThreadId: null }));
+
+  expect(await admitNaturalChatCollaboration(sessionId, [{ sessionId: target.id, name: target.name }], 'Ask Target Peer session for rollout notes', 'collab-ask-root')).toMatchObject({ ok: true });
+  await until(() => events('ask_user_question').length === 1);
+  const askReq = events('ask_user_question')[0].event;
+  askAsked.resolve();
+
+  // Free-text Cosmos auto-route send must NOT settle the collaboration turn's pending AskUser prompt
+  await bridge.handleYeaftAutoRouteSend({
+    id: 'quick-free-text-1',
+    requestId: 'req-quick-free-text-1',
+    _requestClientId: 'owner-tab',
+    text: 'Target Peer production',
+    _allowedSessionIds: [sessionId],
+  });
+  const routed = frames().find(f => f.type === 'yeaft_session_routed' && f.requestId === 'req-quick-free-text-1');
+  expect(routed?.answeredAskUser).not.toBe(true);
+  expect(askAnswerSeen).toBeNull();
+
+  // Explicit request-bound AskUser answer still works cleanly
+  expect(bridge.handleYeaftAskUserAnswer({
+    requestId: askReq.requestId,
+    sessionId,
+    vpId: 'omni',
+    toolCallId: 'collab-ask-1',
+    answers: { [askReq.question]: 'Explicit user confirmation' },
+  })).toBe(true);
+  await bridge.__testDrainVpDrivers();
+  expect(askAnswerSeen).toContain('Explicit user confirmation');
+  expect(separatePrompts.join('')).toContain('Target Peer production');
 });
