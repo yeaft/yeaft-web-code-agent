@@ -5311,6 +5311,56 @@ describe('Folder Creation and Files in Workbench', () => {
     }
   });
 
+  it.each(['committed', 'not written', 'external change'])('reconciles an unacknowledged save after remount (%s)', async outcome => {
+    const path = rootDir + '/README.md';
+    const version = (content, mtimeMs) => ({ type: 'file_content', content, mtimeMs,
+      size: Buffer.byteLength(content), contentHash: createHash('sha256').update(content).digest('hex') });
+    const original = version('Original', 100);
+    const commits = version('Submitted edit', 200);
+    let disk = original;
+    const writes = [];
+    creations.byAgent[route.agentId].list = [{ id: 'atlas', rootDir, sessionId: route.sessionId }];
+    mockWorkbenchFiles(chat, { [rootDir]: [{ name: 'README.md', type: 'file' }] }, {}, req => {
+      if (req.type === 'read_file') return disk;
+      if (req.type === 'write_file') { writes.push(req); return true; }
+    });
+    let tab = render(CreationTab, { props: routeProps });
+    await flushPromises();
+    const canvas = tab.getComponent(FileCanvasView);
+    await button(canvas, t('creation.canvas.edit')).trigger('click');
+    vi.useFakeTimers();
+    try {
+      await canvas.get('textarea').setValue(commits.content);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(1);
+      await canvas.get('textarea').setValue('Newer draft');
+      if (outcome === 'committed') disk = commits;
+      if (outcome === 'external change') disk = version('Externally edited', 300);
+      chat.connectionState = 'reconnecting';
+      tab.unmount();
+      await vi.advanceTimersByTimeAsync(0);
+      const leave = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(leave);
+      expect(leave.defaultPrevented).toBe(true);
+      chat.connectionState = 'connected';
+      tab = render(CreationTab, { props: routeProps });
+      await vi.advanceTimersByTimeAsync(1050);
+      const draft = creations.getDocDraft(route.agentId, rootDir, path);
+      expect(draft.content).toBe('Newer draft');
+      if (outcome === 'external change') {
+        expect(writes).toHaveLength(1);
+        expect(draft).toMatchObject({ isDirty: true, diskChangedOnDisk: true });
+      } else {
+        expect(writes[1]).toMatchObject({ content: 'Newer draft', expectedContentHash: disk.contentHash });
+        respondWorkbench(writes[1], { ...version('Newer draft', 400), type: 'file_saved', success: true });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(draft).toMatchObject({ isDirty: false, savedContent: 'Newer draft' });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('resumes a queued auto-save on reconnect, but never writes against an old Agent without a content version', async () => {
     const path = rootDir + '/README.md';
     creations.byAgent[route.agentId].list = [{ id: 'atlas', rootDir, sessionId: route.sessionId }];

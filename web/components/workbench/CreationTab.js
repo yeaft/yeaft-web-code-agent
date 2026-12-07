@@ -783,6 +783,7 @@ export default {
               :media-url-version="mediaPreviewVersion"
               @toggle-doc-tree="docTreeOpen = !docTreeOpen"
               @update:content="onDocContentUpdate"
+              @composition-change="onDocCompositionChange"
               @update:doc-status="onDocStatusChange"
               @save="saveDoc()"
               @reload-from-disk="reloadActiveDocFromDisk"
@@ -1545,7 +1546,7 @@ export default {
           reject(new Error(`Request ${payload.type} timed out`));
         }, timeoutMs);
 
-        const entry = { requestId, resolve, reject, timer };
+        const entry = { requestId, type: payload.type, resolve, reject, timer };
         pendingRequests.set(requestId, entry);
 
         const sent = wbStore.sendWsMessage({
@@ -1694,8 +1695,8 @@ export default {
       const draft = activeDocDraft.value;
       if (!draft?.loaded || draft.isBinary || draft.loading) return '';
       if (draft.diskChangedToBinary || draft.diskChangedOnDisk) return 'conflict';
-      if (draft.saving) return 'saving';
-      if (!draft.isDirty) return 'saved';
+      if (draft.saving || (draft.unconfirmedSave && draft.probingDisk)) return 'saving';
+      if (!draft.isDirty && !draft.composingCount) return 'saved';
       if (liveStore.connectionState !== 'connected') return 'offline';
       return draft.saveError ? 'failed' : 'pending';
     });
@@ -1845,6 +1846,53 @@ export default {
       await Promise.all(workers);
     };
 
+    const acceptSavedDocumentVersion = (draft, content, msg) => {
+      draft.baseMtimeMs = msg.mtimeMs ?? draft.baseMtimeMs ?? null;
+      draft.baseSize = msg.size ?? draft.baseSize ?? null;
+      draft.baseContentHash = fileContentHash(msg.contentHash);
+      draft.diskMtimeMs = draft.baseMtimeMs;
+      draft.diskSize = draft.baseSize;
+      draft.observedDiskMtimeMs = null;
+      draft.observedDiskSize = null;
+      draft.diskChangedOnDisk = false;
+      draft.diskConflictError = false;
+      draft.diskChangedToBinary = false;
+      draft.savedContent = content;
+      draft.originalContent = content;
+      draft.isDirty = draft.content !== content;
+      draft.unconfirmedSave = null;
+      draft.saveError = '';
+    };
+
+    // After transport failure the write may already have committed. Compare a fresh
+    // disk snapshot with both known versions; never rebase onto unrelated text.
+    const recoverUnconfirmedSave = async (draft, opCtx) => {
+      if (!draft.unconfirmedSave) return true;
+      if (draft.probingDisk || !isOpCurrent(opCtx)) return false;
+      draft.probingDisk = true;
+      try {
+        const msg = await sendCorrelatedRequest({ type: 'read_file', filePath: draft.path }, { opCtx });
+        if (getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return false;
+        if (msg.error) throw new Error(msg.error);
+        if (msg.isBinary || msg.binary || typeof msg.content !== 'string') {
+          draft.diskChangedToBinary = true;
+        } else if (msg.content === draft.unconfirmedSave.content || msg.content === draft.savedContent) {
+          acceptSavedDocumentVersion(draft, msg.content, msg);
+          return true;
+        } else {
+          draft.diskChangedOnDisk = true;
+          draft.diskConflictError = true;
+        }
+        draft.unconfirmedSave = null;
+        return false;
+      } catch (error) {
+        draft.saveError = error?.message || tr('creation.workbench.saveFailed', 'Failed to save');
+        return false;
+      } finally {
+        draft.probingDisk = false;
+      }
+    };
+
     const openDocFile = async (entry, { forceReload = false, skipProbe = false } = {}) => {
       const opCtx = captureOp();
       const { agentId, rootDir } = opCtx;
@@ -1863,6 +1911,12 @@ export default {
       activeDocPath.value = entry.path;
 
       const probeOnly = Boolean(draft.isDirty);
+      if (probeOnly && (draft.unconfirmedSave || draft.saving)) {
+        // A new panel can mount before the old panel's rejected write settles.
+        if (draft.unconfirmedSave) draft.saveError = '';
+        if (!autoSaves.has(draft)) queueAutoSave(draft, opCtx);
+        return;
+      }
       const shouldProbe = !skipProbe && (forceReload || !probedPathsThisVisit.has(entry.path));
       if (probeOnly && draft.probingDisk) {
         if (!skipProbe) pendingLocalReprobes.add(entry.path);
@@ -1920,6 +1974,7 @@ export default {
         draft.diskChangedOnDisk = false;
         draft.diskConflictError = false;
         draft.saveError = '';
+        draft.unconfirmedSave = null;
         draft.observedDiskMtimeMs = null;
         draft.observedDiskSize = null;
         if (!binary) {
@@ -2287,17 +2342,21 @@ export default {
       stopAutoSave(draft);
       if (!draft?.isDirty || draft.saveError || draft.diskChangedOnDisk || draft.diskChangedToBinary) return;
       const version = draft.bufferVersion;
-      const send = () => {
+      const send = async () => {
         stopAutoSave(draft);
         if (isDeactivated || !isOpCurrent(opCtx) || liveStore.connectionState !== 'connected'
           || getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft || draft.bufferVersion !== version
           || !draft.isDirty || draft.saveError || draft.diskChangedOnDisk || draft.diskChangedToBinary) return;
-        if (draft.saving || draft.probingDisk) {
-          const stop = Vue.watch(() => draft.saving || draft.probingDisk, busy => { if (!busy) send(); });
+        if (draft.saving || draft.probingDisk || draft.composingCount) {
+          const stop = Vue.watch(() => Boolean(draft.saving || draft.probingDisk || draft.composingCount), busy => { if (!busy) void send(); });
           autoSaves.set(draft, stop);
           return;
         }
-        void writeDoc(draft, opCtx, { automatic: true });
+        const recovering = Boolean(draft.unconfirmedSave);
+        if (recovering && !await recoverUnconfirmedSave(draft, opCtx)) return;
+        if (!isDeactivated && draft.bufferVersion === version && liveStore.connectionState === 'connected') {
+          void writeDoc(draft, opCtx, { automatic: true, recoveryAttempted: recovering });
+        }
       };
       const timer = setTimeout(send, AUTOSAVE_IDLE_MS);
       autoSaves.set(draft, () => clearTimeout(timer));
@@ -2313,8 +2372,24 @@ export default {
       }
     };
     Vue.watch(() => liveStore.connectionState, (state) => {
-      if (state === 'connected') resumeAutoSaves();
+      if (state === 'connected') {
+        resumeAutoSaves();
+        return;
+      }
+      // Server drops pending reply correlations on socket close. Settle them now
+      // so the next connection can reconcile against disk without waiting 20s.
+      for (const [requestId, entry] of pendingRequests) {
+        if (entry.type !== 'write_file') continue;
+        pendingRequests.delete(requestId);
+        clearTimeout(entry.timer);
+        entry.reject(new Error('WebSocket unavailable'));
+      }
     });
+
+    const onDocCompositionChange = (composing, draft) => {
+      if (!draft) return;
+      draft.composingCount = Math.max(0, (draft.composingCount || 0) + (composing ? 1 : -1));
+    };
 
     const onDocContentUpdate = (newContent) => {
       const opCtx = captureOp();
@@ -2330,14 +2405,21 @@ export default {
       queueAutoSave(draft, opCtx);
     };
 
-    const saveDoc = options => writeDoc(activeDocDraft.value, captureOp(), options);
-    const writeDoc = async (draft, opCtx, { forceOverwrite = false, automatic = false } = {}) => {
+    const saveDoc = async (options) => {
+      const draft = activeDocDraft.value;
+      const opCtx = captureOp();
+      if (!draft || draft.saving || draft.composingCount) return;
+      if (draft.unconfirmedSave && !options?.forceOverwrite && !await recoverUnconfirmedSave(draft, opCtx)) return;
+      return writeDoc(draft, opCtx, options);
+    };
+    const writeDoc = async (draft, opCtx, { forceOverwrite = false, automatic = false, recoveryAttempted = false } = {}) => {
       if (!draft || !isOpCurrent(opCtx)) return;
       if (draft.isBinary || draft.diskChangedToBinary) {
         showFeedback(false, binaryDraftWarning());
         return;
       }
-      if (!draft.isDirty || draft.loading || draft.saving || typeof draft.content !== 'string') return;
+      if (!draft.isDirty || draft.loading || draft.saving || draft.composingCount || typeof draft.content !== 'string'
+        || getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return;
       if (draft.probingDisk) {
         showFeedback(false, getLocale() === 'zh-CN'
           ? '正在检查磁盘上的文件，请稍后再保存。' : 'Checking the file on disk. Try saving again shortly.');
@@ -2365,6 +2447,7 @@ export default {
         // This ACK belongs to the shared buffer even if its submitting tab is now inactive.
         if (getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return;
         const report = (ok, message) => { if (isOpCurrent(opCtx)) showFeedback(ok, message); };
+        draft.unconfirmedSave = null;
         if (msg?.errorCode === 'FILE_IS_BINARY') {
           draft.diskChangedToBinary = true;
           draft.isDirty = true;
@@ -2379,18 +2462,7 @@ export default {
           draft.saveError = msg?.error || tr('creation.workbench.saveFailed', 'Failed to save');
           if (!automatic) report(false, draft.saveError);
         } else {
-          draft.baseMtimeMs = msg.mtimeMs ?? draft.baseMtimeMs;
-          draft.baseSize = msg.size ?? draft.baseSize;
-          draft.baseContentHash = fileContentHash(msg.contentHash);
-          draft.diskMtimeMs = draft.baseMtimeMs;
-          draft.diskSize = draft.baseSize;
-          draft.observedDiskMtimeMs = null;
-          draft.observedDiskSize = null;
-          draft.diskChangedOnDisk = false;
-          draft.diskConflictError = false;
-          draft.savedContent = submittedContent;
-          draft.originalContent = submittedContent;
-          draft.isDirty = draft.content !== submittedContent;
+          acceptSavedDocumentVersion(draft, submittedContent, msg);
           if (draft.isDirty && forceOverwrite && isOpCurrent(opCtx)) {
             // Edits made during a conflict resolution could not queue until its ACK.
             queueAutoSave(draft, opCtx);
@@ -2398,8 +2470,14 @@ export default {
           if (!automatic && !draft.isDirty) report(true, tr('creation.workbench.saved', 'Saved'));
         }
       } catch (err) {
-        draft.saveError = err?.message || tr('creation.workbench.saveFailed', 'Failed to save');
-        if (!automatic && isOpCurrent(opCtx)) showFeedback(false, draft.saveError);
+        if (getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return;
+        draft.unconfirmedSave = { content: submittedContent };
+        if (!recoveryAttempted) {
+          if (isOpCurrent(opCtx) && liveStore.connectionState === 'connected') queueAutoSave(draft, opCtx);
+        } else {
+          draft.saveError = err?.message || tr('creation.workbench.saveFailed', 'Failed to save');
+          if (!automatic && isOpCurrent(opCtx)) showFeedback(false, draft.saveError);
+        }
       } finally {
         draft.saving = false;
       }
@@ -3037,7 +3115,16 @@ export default {
       activeRootDir.value = recordedRoot;
       showingSwitcher.value = false;
       acceptActivation();
-      void scanWorkspace({ opCtx: captureOp() });
+      const opCtx = captureOp();
+      void scanWorkspace({ opCtx }).then(() => {
+        if (!isOpCurrent(opCtx) || isDeactivated) return;
+        // There may be unconfirmed saves for documents that are no longer selected.
+        for (const draft of docDrafts.value.values()) {
+          if (!draft.isDirty || !draft.unconfirmedSave || autoSaves.has(draft)) continue;
+          draft.saveError = '';
+          queueAutoSave(draft, opCtx);
+        }
+      });
       return { accepted: true };
     };
 
@@ -3189,10 +3276,6 @@ export default {
       }
     };
 
-    const warnBeforeUnload = (event) => {
-      if (dirtyDrafts().length) event.preventDefault();
-    };
-
     const receiveCreationTarget = (detail) => {
       if (!detail || isDeactivated || disposed) return;
       if (detail.workspaceGeneration != null && detail.workspaceGeneration !== props.workspaceGeneration) return;
@@ -3329,7 +3412,6 @@ export default {
       window.addEventListener('workbench-message', handleSourceFolderPickerMessage);
       window.addEventListener('workbench-creation-target', handleCreationTargetEvent);
       window.addEventListener('creation-check-dirty', handleCreationCheckDirty);
-      window.addEventListener('beforeunload', warnBeforeUnload);
       window.addEventListener('workbench-close-creation-capability', handleCreationCheckDirty);
       document.addEventListener('click', handleDocumentClick);
       registerTabRoute();
@@ -3380,7 +3462,6 @@ export default {
       settleActivation(pendingActivation, false);
       unregisterTabRoute();
       window.removeEventListener('creation-check-dirty', handleCreationCheckDirty);
-      window.removeEventListener('beforeunload', warnBeforeUnload);
       window.removeEventListener('workbench-close-creation-capability', handleCreationCheckDirty);
       revokeAllLocalBlobUrls();
     });
@@ -3497,6 +3578,7 @@ export default {
       refreshWorkspace,
       onDocTreeClick,
       onDocContentUpdate,
+      onDocCompositionChange,
       saveDoc,
       reloadActiveDocFromDisk,
       overwriteActiveDocOnDisk,

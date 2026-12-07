@@ -560,6 +560,7 @@ export default {
   },
   emits: [
     'update:content',
+    'composition-change',
     'update:doc-status',
     'save',
     'reload-from-disk',
@@ -992,11 +993,12 @@ export default {
                 ref="editorRef"
                 class="canvas-doc-editor"
                 :style="{ fontSize: docFontSize + 'px' }"
-                :value="file.content || ''"
+                v-model="editableContent"
                 :placeholder="$t('creation.canvas.docPlaceholder')"
                 spellcheck="false"
-                @input="onEditorInput"
-                @compositionend="onEditorInput"
+                @compositionstart="setEditorComposing(true)"
+                @compositionend="setEditorComposing(false)"
+                @change="setEditorComposing(false)"
                 @keydown="onEditorKeydown"
                 @select="onEditorSelectionChange"
                 @mouseup="onEditorSelectionChange"
@@ -2006,12 +2008,25 @@ export default {
       }
     };
 
-    const onEditorInput = (event) => {
-      if (!binaryDocument.value && !event.isComposing) emit('update:content', event.target.value);
+    // Vue's text v-model leaves the textarea value alone during an IME composition.
+    const editableContent = Vue.computed({
+      get: () => props.file?.content || '',
+      set: value => { if (!binaryDocument.value) emit('update:content', value); },
+    });
+    let composingFile = null;
+    const setEditorComposing = (composing) => {
+      if (composing && !composingFile) {
+        composingFile = props.file;
+        emit('composition-change', true, composingFile);
+      } else if (!composing && composingFile) {
+        emit('composition-change', false, composingFile);
+        composingFile = null;
+      }
     };
+    Vue.watch(() => [props.file, docMode.value], () => setEditorComposing(false));
 
     const onEditorKeydown = (event) => {
-      if (binaryDocument.value) return;
+      if (binaryDocument.value || event.isComposing) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault();
         if (!saveBlocked.value) emit('save');
@@ -2601,7 +2616,10 @@ export default {
       }
     };
 
-    Vue.onBeforeUnmount(cleanup);
+    Vue.onBeforeUnmount(() => {
+      setEditorComposing(false);
+      cleanup();
+    });
     Vue.onDeactivated?.(closeLightbox);
 
     return {
@@ -2680,7 +2698,8 @@ export default {
       onReaderSelectionChange,
       quoteReaderSelection,
       quoteActiveSelection,
-      onEditorInput,
+      editableContent,
+      setEditorComposing,
       onEditorKeydown,
       onEditorSelectionChange,
       applyInlineReplacement,

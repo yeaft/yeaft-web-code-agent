@@ -34,6 +34,21 @@ let requestSeq = 0;
 let pendingWorkbenchSeq = 0;
 let igniteAttemptSeq = 0;
 let storeGeneration = 0;
+let guardedDraftStore = null;
+
+function warnOnUnsavedDrafts(event) {
+  const agents = guardedDraftStore?.docDraftsByAgent || {};
+  if (!Object.values(agents).some(drafts => Object.values(drafts).some(draft => draft.isDirty || draft.composingCount))) return;
+  event.preventDefault();
+  event.returnValue = '';
+}
+
+function guardDraftsOnPageExit(store) {
+  if (typeof window === 'undefined' || guardedDraftStore === store) return;
+  guardedDraftStore = store;
+  // The draft outlives its panel: during reconnect the Workbench can unmount.
+  window.addEventListener('beforeunload', warnOnUnsavedDrafts);
+}
 
 function pruneEarlyReadingQaEvents() {
   const cutoff = Date.now() - EARLY_QA_TTL_MS;
@@ -540,6 +555,7 @@ export const useCreationsStore = defineStore('creations', {
 
     getOrCreateDocDraft(agentId, rootDir, filePath, initial = {}) {
       if (!agentId) return null;
+      guardDraftsOnPageExit(this);
       const existing = this.getDocDraft(agentId, rootDir, filePath);
       if (existing) return existing;
       if (!Object.hasOwn(this.docDraftsByAgent, agentId)) {
@@ -3884,6 +3900,10 @@ export const useCreationsStore = defineStore('creations', {
       this.selectedAgentId = '';
       this.byAgent = {};
       this.docDraftsByAgent = {};
+      if (guardedDraftStore === this && typeof window !== 'undefined') {
+        window.removeEventListener('beforeunload', warnOnUnsavedDrafts);
+        guardedDraftStore = null;
+      }
       this.mountedCreationTabRoutes = {};
       this.detailsByKey = {};
       this.nodeContentsByKey = {};
