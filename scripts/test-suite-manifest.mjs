@@ -156,6 +156,7 @@ export const E2E_TEST_FILES = Object.freeze([
   "e2e/tests/ui/cosmos-ui.spec.js",
   "e2e/tests/ui/cosmos-agent-upgrade.spec.js",
   "e2e/tests/ui/cosmos-settings.spec.js",
+  "e2e/tests/workbench/creation-editing.spec.js",
   "e2e/tests/workbench/external-files.spec.js"
 ]);
 

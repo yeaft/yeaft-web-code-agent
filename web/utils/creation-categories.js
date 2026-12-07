@@ -69,14 +69,14 @@ export const DOC_WORKFLOW_STATUSES = Object.freeze(['draft', 'review', 'final'])
 const CATEGORY_MAP = new Map(CREATION_CATEGORIES.map((c) => [c.id, c]));
 
 const QUICK_EDIT_PRESETS = Object.freeze({
-  article: Object.freeze(['polish', 'concise', 'expand']),
-  book: Object.freeze(['polish', 'vivid', 'pace']),
-  office_doc: Object.freeze(['concise', 'formal', 'bullets']),
-  deck: Object.freeze(['punchy', 'bullets', 'concise']),
-  sheet: Object.freeze(['clarify', 'concise', 'bullets']),
-  media: Object.freeze(['hook', 'spoken', 'pace']),
-  design: Object.freeze(['spec_detail', 'concise', 'bullets']),
-  study: Object.freeze(['explain_simply', 'add_example', 'add_quiz']),
+  article: Object.freeze(['polish', 'concise', 'expand', 'clarify', 'hook', 'proofread']),
+  book: Object.freeze(['polish', 'vivid', 'pace', 'concise', 'expand', 'dialogue', 'proofread']),
+  office_doc: Object.freeze(['concise', 'formal', 'bullets', 'clarify', 'polish', 'proofread']),
+  deck: Object.freeze(['punchy', 'bullets', 'concise', 'clarify', 'proofread']),
+  sheet: Object.freeze(['clarify', 'concise', 'bullets', 'formal', 'proofread']),
+  media: Object.freeze(['hook', 'spoken', 'pace', 'concise', 'vivid', 'proofread']),
+  design: Object.freeze(['spec_detail', 'concise', 'bullets', 'clarify', 'add_example', 'proofread']),
+  study: Object.freeze(['explain_simply', 'add_example', 'add_quiz', 'clarify', 'concise', 'proofread']),
 });
 
 const REVIEW_LENSES = Object.freeze({
@@ -311,7 +311,7 @@ export function resolveCreationCategory(creation) {
 }
 
 /**
- * Return the 3 category-specific inline quick-edit presets.
+ * Return the category-specific inline quick-edit presets.
  * @param {string} categoryId
  * @returns {Array<{ id: string, labelKey: string }>}
  */

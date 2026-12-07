@@ -105,7 +105,7 @@ export default {
     category: { type: String, default: 'book' },
     docStatus: { type: String, default: 'draft' },
     routeKey: { type: String, default: '' },
-    quickReviewRequest: { type: Object, default: null },
+    selection: { type: Object, default: null },
     reopenedAnnotation: { type: Object, default: null },
     reopenedAnnotationEvent: { type: Object, default: null },
     previewAnnotationFix: { type: Function, default: null },
@@ -186,6 +186,13 @@ export default {
             :disabled="!canStartReview"
             @click="startReview()"
           >{{ tr('creation.review.start', 'Start Review') }}</button>
+          <button
+            v-if="canReviewSelection"
+            type="button"
+            class="btn-secondary"
+            :disabled="!canStartReview || selectedLensIds.length === 0"
+            @click="startSelectionReview"
+          >{{ tr('creation.review.startSelection', 'Review selection') }}</button>
         </div>
 
         <!-- Running progress strip -->
@@ -704,6 +711,18 @@ export default {
       }
     };
 
+    const canReviewSelection = Vue.computed(() => Boolean(props.selection?.selectedText
+      && props.selection.content === props.content && props.selection.docPath === props.filePath));
+    Vue.watch(() => props.selection, () => {
+      if (canReviewSelection.value) showConfigurator.value = true;
+    });
+    const startSelectionReview = () => {
+      if (!canReviewSelection.value) return;
+      const req = props.selection;
+      return startReview({ scope: 'selection', selection: req, selectedText: req.selectedText,
+        lineStart: req.lineStart, lineEnd: req.lineEnd });
+    };
+
     const startReview = async (overrides = {}) => {
       if (committingAnnotationId.value || resolvingId.value) return;
       if (!aiAvailable.value) {
@@ -935,7 +954,7 @@ export default {
         const res = await creationsStore.loadDocReview(capturedAgentId, capturedCreationId, capturedDocPath);
         if (!ownsLoad()) return;
         refreshFailed.value = false;
-        if (res?.review && !activeJobId.value) showConfigurator.value = false;
+        if (res?.review && !activeJobId.value && !canReviewSelection.value) showConfigurator.value = false;
       } catch {
         if (ownsLoad()) refreshFailed.value = true;
       } finally {
@@ -978,20 +997,6 @@ export default {
       () => { loadPersistedReview(); },
       { immediate: true },
     );
-
-    Vue.watch(() => props.quickReviewRequest?.nonce, (nonce) => {
-      if (!nonce || !props.quickReviewRequest?.selectedText) return;
-      const req = props.quickReviewRequest;
-      const lensIds = req.lensId ? [req.lensId] : [...selectedLensIds.value];
-      startReview({
-        scope: 'selection',
-        lensIds,
-        selectedText: req.selectedText,
-        selection: req,
-        lineStart: req.lineStart,
-        lineEnd: req.lineEnd,
-      });
-    });
 
     Vue.watch(() => props.reopenedAnnotation?.nonce, (nonce) => {
       if (!nonce || !props.reopenedAnnotation?.id) return;
@@ -1094,6 +1099,8 @@ export default {
       getSuggestionDiff,
       toggleLens,
       startReview,
+      canReviewSelection,
+      startSelectionReview,
       cancelReview,
       acceptAnnotation,
       dismissAnnotation,
