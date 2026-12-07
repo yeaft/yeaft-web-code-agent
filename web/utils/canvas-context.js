@@ -16,7 +16,8 @@ export function provideCanvasComposerDraft(store, draftKey) {
 }
 
 const FALLBACK_ROUTE_KEY = '__active__';
-const MAX_REFS_PER_ROUTE = 6;
+export const MAX_CANVAS_REFS = 6;
+export const MAX_RETAINED_SELECTIONS = 5; // plus the live selection
 const MAX_SNIPPET_LENGTH = 800;
 const MAX_SELECTION_SNIPPET_LENGTH = 8000;
 
@@ -65,6 +66,10 @@ export function formatTimestampLabel(sec) {
   return `${pad(mins)}:${pad(secs)}`;
 }
 
+export function isCanvasSelectionRef(ref) {
+  return Boolean(ref?.automatic || ref?.retainedSelection);
+}
+
 function normalizeRef(ref = {}, automatic = false) {
   const kind = ['image', 'video', 'source'].includes(ref.kind) ? ref.kind : 'doc';
   const filePath = String(ref.filePath || '').trim();
@@ -96,6 +101,8 @@ function normalizeRef(ref = {}, automatic = false) {
     kind,
     ...(automatic ? {
       automatic: true, snippetTruncated: snippet.length < text.length,
+      ...(Number.isInteger(ref.rawStart) && Number.isInteger(ref.rawEnd)
+        ? { rawStart: ref.rawStart, rawEnd: ref.rawEnd } : {}),
       before: (ref.before || '').slice(-1000).replace(/^[\uDC00-\uDFFF]/, '').trim(),
       after: (ref.after || '').slice(0, 1000).replace(/[\uD800-\uDBFF]$/, '').trim(),
     } : {}),
@@ -124,7 +131,7 @@ export function addCanvasContextRef(routeKey, ref) {
   const normalized = normalizeRef(ref);
 
   const existing = list.find(item => (
-    !item.automatic
+    !isCanvasSelectionRef(item)
     && item.kind === normalized.kind
     && item.filePath === normalized.filePath
     && (item.snippet || '') === (normalized.snippet || '')
@@ -134,8 +141,8 @@ export function addCanvasContextRef(routeKey, ref) {
   const target = existing || normalized;
   if (!existing) {
     list.push(normalized);
-    if (list.filter(item => !item.automatic).length > MAX_REFS_PER_ROUTE) {
-      list.splice(list.findIndex(item => !item.automatic), 1);
+    if (list.filter(item => !isCanvasSelectionRef(item)).length > MAX_CANVAS_REFS) {
+      list.splice(list.findIndex(item => !isCanvasSelectionRef(item)), 1);
     }
   }
 
@@ -159,9 +166,25 @@ export function stageCanvasSelection(routeKey, selection) {
   const explicitSnippet = selection.snippet.trim().slice(0, MAX_SNIPPET_LENGTH);
   if (list.some(item => item.kind === 'doc' && item.filePath === selectionRef.filePath
     && item.lineStart === selectionRef.lineStart && item.lineEnd === selectionRef.lineEnd
-    && item.snippet === explicitSnippet)) return null;
+    && (item.retainedSelection
+      ? item.rawStart === selectionRef.rawStart && item.rawEnd === selectionRef.rawEnd
+        && item.snippet === selectionRef.snippet && item.before === selectionRef.before && item.after === selectionRef.after
+      : item.snippet === explicitSnippet))) return null;
   list.push(selectionRef);
   return selectionRef;
+}
+
+/** Keep the currently staged excerpt as an explicit snapshot, without focusing chat. */
+export function retainCanvasSelection(routeKey, id) {
+  if (!routeKey || !id) return 'missing';
+  const list = ensureList(routeKey);
+  const index = list.findIndex(item => item.automatic && item.id === id);
+  if (index === -1) return 'missing';
+  if (list.filter(item => item.retainedSelection).length >= MAX_RETAINED_SELECTIONS) return 'limit';
+  // Keep the id: a send already in flight with this excerpt should consume it
+  // on success. Promotion doesn't add a new excerpt to the draft.
+  list.splice(index, 1, { ...list[index], automatic: false, retainedSelection: true });
+  return 'retained';
 }
 
 /**
@@ -253,6 +276,8 @@ export function formatCanvasContextPrefix(refs) {
   if (!Array.isArray(refs) || refs.length === 0) return '';
 
   const blocks = [];
+  const numberSelections = refs.filter(isCanvasSelectionRef).length > 1;
+  let selectionIndex = 0;
   for (const ref of refs) {
     if (!ref) continue;
     const labelPath = sanitizeHeaderField(ref.filePath || ref.fileName || 'file') || 'file';
@@ -289,9 +314,10 @@ export function formatCanvasContextPrefix(refs) {
     } else if (ref.lineStart != null) {
       lineRange = ` (L${ref.lineStart})`;
     }
-    const label = ref.automatic ? 'Creation Selection' : 'Canvas Doc';
+    const selection = isCanvasSelectionRef(ref);
+    const label = selection ? `Creation Selection${numberSelections ? ` ${++selectionIndex}` : ''}` : 'Canvas Doc';
     const header = `> [${label}] \`${labelPath}\`${lineRange}`;
-    if (ref.automatic) {
+    if (selection) {
       const quote = text => text.split(/\r\n|\r|\n/).map(line => `> ${line}`);
       blocks.push([
         header,

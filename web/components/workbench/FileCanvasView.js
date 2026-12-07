@@ -1,7 +1,10 @@
 import { canonicalizeCreationUrl, isSafeCreationUrl, isSafeSameOriginPreviewUrl, sanitizeCreationHtml } from '../cosmos/creations/sanitize.js';
 import { openImagePreview } from '../../utils/imagePreview.js';
 import { getLocale } from '../../utils/i18n.js';
-import { addCanvasContextRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection, formatTimestampLabel } from '../../utils/canvas-context.js';
+import {
+  addCanvasContextRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection,
+  retainCanvasSelection, isCanvasSelectionRef, MAX_CANVAS_REFS, MAX_RETAINED_SELECTIONS, formatTimestampLabel,
+} from '../../utils/canvas-context.js';
 import {
   DOC_WORKFLOW_STATUSES,
   STUDY_ASSISTANT_ACTIONS,
@@ -953,6 +956,8 @@ export default {
               v-else
               :visible="activePopoverVisible"
               :can-copy-selection="copyableSelection"
+              :keep-selection-mode="Boolean(selectionScope)"
+              :can-keep-selection="canKeepEditorSelection"
               :top="activePopoverTop"
               :left="activePopoverLeft"
               :selected-text="activePopoverText"
@@ -1729,27 +1734,39 @@ export default {
     };
     Vue.onMounted(() => document.addEventListener('selectionchange', checkReaderCopySelection));
 
-    let stagedSelection = null;
+    const stagedSelection = Vue.shallowRef(null);
+    const canKeepEditorSelection = Vue.computed(() => Boolean(
+      docMode.value === 'edit' && copyableSelection.value && stagedSelection.value?.id
+      && getCanvasContextRefs(props.routeKey).some(item => item.automatic && item.id === stagedSelection.value.id)
+    ));
     let copyAttempt = 0;
-    const copyActiveSelection = async () => {
-      if (!copyableSelection.value) return;
+    const checkedCopySelection = () => {
+      if (!copyableSelection.value) return null;
       checkReaderCopySelection();
       const snapshot = copySnapshot.value;
-      if (!snapshot) return;
-      const { text } = snapshot;
-      if (snapshot.mode === 'edit') {
+      if (snapshot?.mode === 'edit') {
         const editor = editorRef.value;
         if (!editor || editor !== snapshot.editor || editor.selectionStart !== snapshot.start
-          || editor.selectionEnd !== snapshot.end || editor.value.slice(snapshot.start, snapshot.end) !== text) {
+          || editor.selectionEnd !== snapshot.end || editor.value.slice(snapshot.start, snapshot.end) !== snapshot.text) {
           clearCopySelection();
-          return;
+          return null;
         }
       }
+      return snapshot;
+    };
+    const removeStagedRef = () => {
+      const current = stagedSelection.value;
+      if (current?.id) removeCanvasContextRef(current.routeKey, current.id);
+    };
+    const copyActiveSelection = async () => {
+      const snapshot = checkedCopySelection();
+      if (!snapshot) return;
+      const { text } = snapshot;
       const attempt = ++copyAttempt;
 
       // Copy is not a chat action. Remove only the automatic quote and retain
       // its selection fingerprint so a duplicate native event cannot restore it.
-      if (stagedSelection?.id) removeCanvasContextRef(stagedSelection.routeKey, stagedSelection.id);
+      removeStagedRef();
 
       let copied = false;
       try {
@@ -1777,8 +1794,8 @@ export default {
       }
     };
     const clearStagedSelection = () => {
-      if (stagedSelection?.id) removeCanvasContextRef(stagedSelection.routeKey, stagedSelection.id);
-      stagedSelection = null;
+      removeStagedRef();
+      stagedSelection.value = null;
     };
     const stageSelection = (selection) => {
       const routeKey = props.routeKey;
@@ -1788,16 +1805,16 @@ export default {
         ? props.file.content.slice(Math.max(0, rawStart - 1000), rawStart) : '');
       const after = selection.after ?? (Number.isInteger(rawEnd)
         ? props.file.content.slice(rawEnd, rawEnd + 1000) : '');
-      const previous = stagedSelection;
+      const previous = stagedSelection.value;
       // Mouseup, keyup, and native select can all report the same range. Do not
       // recreate a chip the user removed or whose message was already sent.
       if (previous?.routeKey === routeKey && previous.rawStart === rawStart
         && previous.rawEnd === rawEnd && previous.snippet === snippet
         && previous.before === before && previous.after === after) return;
       const ref = stageCanvasSelection(routeKey, {
-        kind: 'doc', filePath: props.file.path, fileName: props.file.name, snippet, lineStart, lineEnd, before, after,
+        kind: 'doc', filePath: props.file.path, fileName: props.file.name, snippet, rawStart, rawEnd, lineStart, lineEnd, before, after,
       });
-      stagedSelection = { routeKey, id: ref?.id, rawStart, rawEnd, snippet, before, after };
+      stagedSelection.value = { routeKey, id: ref?.id, rawStart, rawEnd, snippet, before, after };
     };
     Vue.watch(() => [props.routeKey, props.selectionScope, props.creationId, props.file?.content],
       clearStagedSelection, { flush: 'sync' });
@@ -2129,6 +2146,25 @@ export default {
         return;
       }
       if (docMode.value === 'edit' && editorSelection.text) {
+        if (props.selectionScope) {
+          const snapshot = checkedCopySelection();
+          if (!snapshot || !canKeepEditorSelection.value) return;
+          const { routeKey, id } = stagedSelection.value;
+          const result = retainCanvasSelection(routeKey, id);
+          if (result === 'limit') {
+            showCanvasNotice(tr('creation.canvas.keepSelectionLimit',
+              'You can keep {count} selections. The current selection can still be sent.', { count: MAX_RETAINED_SELECTIONS }));
+          } else if (result === 'retained') {
+            // The retained reference belongs to the composer now, not to the
+            // native editor selection. Return focus so another range can be selected.
+            stagedSelection.value = null;
+            hideEditorSelection();
+            snapshot.editor.setSelectionRange(snapshot.end, snapshot.end);
+            snapshot.editor.focus({ preventScroll: true });
+            showCanvasNotice(tr('creation.canvas.selectionKept', 'Selection kept. Select another or send a message.'));
+          }
+          return;
+        }
         clearStagedSelection();
         const ref = addCanvasContextRef(props.routeKey, {
           kind: 'doc',
@@ -2418,7 +2454,6 @@ export default {
       reviewOpen.value = !reviewOpen.value;
     };
 
-    const MAX_CANVAS_REFS = 6;
     const MAX_REF_SNIPPET_CHARS = 760;
 
     const formatAnnotationFull = (ann, idx) => {
@@ -2456,7 +2491,7 @@ export default {
       const filePath = props.file?.path || '';
       const fileName = props.file?.name || '';
       const existingRefs = getCanvasContextRefs(props.routeKey);
-      let remainingSlots = Math.max(0, MAX_CANVAS_REFS - existingRefs.length);
+      let remainingSlots = Math.max(0, MAX_CANVAS_REFS - existingRefs.filter(ref => !isCanvasSelectionRef(ref)).length);
 
       const plannedRefs = [];
       const remainingIds = [];
@@ -2850,6 +2885,7 @@ export default {
       quoteReaderSelection,
       quoteActiveSelection,
       copyableSelection,
+      canKeepEditorSelection,
       copyActiveSelection,
       editableContent,
       setEditorComposing,

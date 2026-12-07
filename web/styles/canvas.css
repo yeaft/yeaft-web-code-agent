@@ -768,6 +768,11 @@
   align-items: center;
 }
 
+.canvas-context-bar.has-multiple-selections {
+  max-height: 8rem;
+  overflow-y: auto;
+}
+
 .canvas-context-chip {
   display: inline-flex;
   align-items: center;

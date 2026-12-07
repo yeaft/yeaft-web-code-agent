@@ -47,6 +47,8 @@ export default {
   props: {
     visible: { type: Boolean, default: false },
     canCopySelection: { type: Boolean, default: false },
+    keepSelectionMode: { type: Boolean, default: false },
+    canKeepSelection: { type: Boolean, default: false },
     top: { type: Number, default: 0 },
     left: { type: Number, default: 0 },
     selectedText: { type: String, default: '' },
@@ -170,6 +172,15 @@ export default {
             @click="$emit('copy-selection')"
           >{{ $t('common.copy') }}</button>
           <button
+            v-if="keepSelectionMode ? canKeepSelection : true"
+            type="button"
+            class="canvas-inline-preset-btn canvas-selection-btn canvas-ref-btn"
+            @mousedown.prevent
+            @click="$emit('quote-to-session')"
+          >{{ keepSelectionMode
+            ? tr('creation.canvas.keepSelection', 'Keep selection')
+            : tr('creation.canvas.quoteToSession', 'Quote to session') }}</button>
+          <button
             v-for="preset in presets"
             :key="preset.id"
             type="button"
@@ -181,13 +192,6 @@ export default {
             @mousedown.prevent
             @click="submitInstruction($event, preset.id)"
           >{{ tr(preset.labelKey, preset.id) }}</button>
-
-          <button
-            type="button"
-            class="canvas-inline-preset-btn canvas-selection-btn canvas-ref-btn"
-            @mousedown.prevent
-            @click="$emit('quote-to-session')"
-          >✦ {{ tr('creation.canvas.quoteToSession', 'Quote to session') }}</button>
         </div>
 
         <div v-if="ambiguous" class="canvas-inline-status" role="status">
