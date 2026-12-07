@@ -2399,7 +2399,8 @@ export default {
       if (newContent === draft.content) return;
       draft.content = newContent;
       draft.bufferVersion = (draft.bufferVersion || 0) + 1;
-      draft.isDirty = draft.saving || newContent !== draft.savedContent;
+      // The old base is not authoritative until a lost write ACK is reconciled.
+      draft.isDirty = draft.saving || Boolean(draft.unconfirmedSave) || newContent !== draft.savedContent;
       draft.saveError = '';
       probedPathsThisVisit.add(activeDocPath.value);
       queueAutoSave(draft, opCtx);
@@ -2472,6 +2473,7 @@ export default {
       } catch (err) {
         if (getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return;
         draft.unconfirmedSave = { content: submittedContent };
+        draft.isDirty = true;
         if (!recoveryAttempted) {
           if (isOpCurrent(opCtx) && liveStore.connectionState === 'connected') queueAutoSave(draft, opCtx);
         } else {

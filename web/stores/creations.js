@@ -38,7 +38,9 @@ let guardedDraftStore = null;
 
 function warnOnUnsavedDrafts(event) {
   const agents = guardedDraftStore?.docDraftsByAgent || {};
-  if (!Object.values(agents).some(drafts => Object.values(drafts).some(draft => draft.isDirty || draft.composingCount))) return;
+  if (!Object.values(agents).some(drafts => Object.values(drafts).some(draft => (
+    draft.isDirty || draft.unconfirmedSave || draft.composingCount
+  )))) return;
   event.preventDefault();
   event.returnValue = '';
 }

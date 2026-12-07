@@ -5361,6 +5361,53 @@ describe('Folder Creation and Files in Workbench', () => {
     }
   });
 
+  it.each([false, true])('persists an undo to the old base when a save ACK was lost (during disk check: %s)', async duringProbe => {
+    const path = rootDir + '/README.md';
+    const original = { type: 'file_content', content: 'A', mtimeMs: 100, size: 1, contentHash: 'a'.repeat(64) };
+    const committed = { type: 'file_content', content: 'B', mtimeMs: 200, size: 1, contentHash: 'b'.repeat(64) };
+    let probe;
+    const writes = [];
+    creations.byAgent[route.agentId].list = [{ id: 'atlas', rootDir, sessionId: route.sessionId }];
+    mockWorkbenchFiles(chat, { [rootDir]: [{ name: 'README.md', type: 'file' }] }, {}, req => {
+      if (req.type === 'read_file') {
+        if (!writes.length) return original;
+        if (duringProbe) { probe = req; return true; }
+        return committed;
+      }
+      if (req.type === 'write_file') { writes.push(req); return true; }
+    });
+    const tab = render(CreationTab, { props: routeProps });
+    await flushPromises();
+    const canvas = tab.getComponent(FileCanvasView);
+    await button(canvas, t('creation.canvas.edit')).trigger('click');
+    const editor = canvas.get('textarea');
+    vi.useFakeTimers();
+    try {
+      await editor.setValue('B');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(1);
+      chat.connectionState = 'reconnecting';
+      await vi.advanceTimersByTimeAsync(0);
+      chat.connectionState = 'connected';
+      await vi.advanceTimersByTimeAsync(duringProbe ? 1000 : 0);
+      if (duringProbe) expect(probe).toBeDefined();
+      await editor.setValue('A');
+      const leave = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(leave);
+      expect(leave.defaultPrevented).toBe(true);
+      expect(canvas.find('[data-save-state="saved"]').exists()).toBe(false);
+      if (duringProbe) respondWorkbench(probe, committed);
+      await vi.advanceTimersByTimeAsync(1050);
+      expect(writes).toHaveLength(2);
+      expect(writes[1]).toMatchObject({ content: 'A', expectedContentHash: committed.contentHash });
+      respondWorkbench(writes[1], { ...original, type: 'file_saved', success: true, mtimeMs: 300 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(canvas.find('[data-save-state="saved"]').exists()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('resumes a queued auto-save on reconnect, but never writes against an old Agent without a content version', async () => {
     const path = rootDir + '/README.md';
     creations.byAgent[route.agentId].list = [{ id: 'atlas', rootDir, sessionId: route.sessionId }];
