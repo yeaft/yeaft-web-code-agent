@@ -942,6 +942,7 @@ export default {
               @close="closeSelectionPopover"
               @busy-change="popoverLocked = $event"
               @quote-to-session="quoteActiveSelection"
+              @copy-selection="copyActiveSelection"
               @send-to-session="onQaSendToSession"
             />
 
@@ -970,6 +971,7 @@ export default {
               @busy-change="popoverLocked = $event"
               @apply-replacement="applyInlineReplacement"
               @quote-to-session="quoteActiveSelection"
+              @copy-selection="copyActiveSelection"
             />
 
             <!-- Read mode -->
@@ -1602,6 +1604,7 @@ export default {
       top: 0,
       left: 0,
       text: '',
+      copyText: '',
       rawStart: null,
       rawEnd: null,
       ambiguous: false,
@@ -1613,6 +1616,7 @@ export default {
       top: 12,
       left: 16,
       text: '',
+      copyText: '',
       rawStart: null,
       rawEnd: null,
       ambiguous: false,
@@ -1698,6 +1702,43 @@ export default {
     }, { immediate: true });
 
     let stagedSelection = null;
+    const copyActiveSelection = async () => {
+      const mode = docMode.value;
+      const selection = mode === 'read' ? selectionBar : editorSelection;
+      const text = selection.copyText;
+      if (!selection.visible || !text) return;
+      const filePath = props.file?.path;
+      const routeKey = props.routeKey;
+
+      // Copy is not a chat action. Remove only the automatic quote and retain
+      // its selection fingerprint so a duplicate native event cannot restore it.
+      if (stagedSelection?.id) removeCanvasContextRef(stagedSelection.routeKey, stagedSelection.id);
+
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } else {
+          // Plain HTTP deployments have no Clipboard API. Use the native copy
+          // event during this click, without changing the selection or focus.
+          const onCopy = event => {
+            if (!event.clipboardData) return;
+            event.clipboardData.setData('text/plain', text);
+            event.preventDefault();
+            copied = true;
+          };
+          document.addEventListener('copy', onCopy, true);
+          try { copied = document.execCommand('copy') && copied; }
+          finally { document.removeEventListener('copy', onCopy, true); }
+        }
+      } catch { copied = false; }
+
+      if (mounted && mode === docMode.value && filePath === props.file?.path && routeKey === props.routeKey) {
+        showCanvasNotice(copied ? tr('common.copied', 'Copied') : tr('creation.canvas.selectionCopyFailed',
+          'Could not access the clipboard. Select the text again and use your system’s copy command.'));
+      }
+    };
     const clearStagedSelection = () => {
       if (stagedSelection?.id) removeCanvasContextRef(stagedSelection.routeKey, stagedSelection.id);
       stagedSelection = null;
@@ -1727,6 +1768,7 @@ export default {
     const hideSelectionBar = () => {
       selectionBar.visible = false;
       selectionBar.text = '';
+      selectionBar.copyText = '';
       selectionBar.rawStart = null;
       selectionBar.rawEnd = null;
       selectionBar.ambiguous = false;
@@ -1737,6 +1779,7 @@ export default {
     const hideEditorSelection = () => {
       editorSelection.visible = false;
       editorSelection.text = '';
+      editorSelection.copyText = '';
       editorSelection.rawStart = null;
       editorSelection.rawEnd = null;
       editorSelection.ambiguous = false;
@@ -1909,7 +1952,8 @@ export default {
         hideSelectionBar();
         return;
       }
-      const text = sel.toString().trim();
+      const copyText = sel.toString();
+      const text = copyText.trim();
       if (!text) {
         clearStagedSelection();
         hideSelectionBar();
@@ -1992,6 +2036,7 @@ export default {
         selectionBar.top = top;
         selectionBar.left = left;
         selectionBar.text = resolvedText;
+        selectionBar.copyText = copyText;
         selectionBar.rawStart = rawStart;
         selectionBar.rawEnd = rawEnd;
         selectionBar.ambiguous = ambiguous;
@@ -2116,6 +2161,7 @@ export default {
       const width = scrollEl?.clientWidth || 420;
       const popW = Math.min(420, Math.max(240, width - 16));
       editorSelection.text = text;
+      editorSelection.copyText = textarea.value.slice(startNorm, endNorm);
       editorSelection.rawStart = rawStart;
       editorSelection.rawEnd = rawEnd;
       editorSelection.ambiguous = false;
@@ -2755,6 +2801,7 @@ export default {
       onReaderSelectionChange,
       quoteReaderSelection,
       quoteActiveSelection,
+      copyActiveSelection,
       editableContent,
       setEditorComposing,
       onEditorKeydown,

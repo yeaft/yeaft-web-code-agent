@@ -71,14 +71,20 @@ app.mount('#app');
 </script></body></html>`;
 
 for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
-  test(`Creation quick actions and auto-save in ${theme} at ${width}px`, async ({ page }) => {
+  test(`Creation quick actions and auto-save in ${theme} at ${width}px`, async ({ page, context }) => {
     let disk = initial;
     let mtimeMs = 100;
     const writes = [];
     let acknowledge;
     const firstWrite = new Promise(resolve => { acknowledge = resolve; });
     await page.setViewportSize({ width, height: 850 });
-    await page.route('http://creation.test/**', async route => {
+    const origin = 'https://creation.test';
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+    if (theme === 'dark') {
+      // Exercise the native copy event when the Async Clipboard API is unavailable.
+      await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }));
+    }
+    await page.route(`${origin}/**`, async route => {
       const path = new URL(route.request().url()).pathname;
       if (path === '/') return route.fulfill({ body: harness, contentType: 'text/html' });
       if (path === '/workbench') {
@@ -104,20 +110,48 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
       try { await route.fulfill({ body: await readFile(file), contentType: types[path.split('.').at(-1)] }); }
       catch { await route.fulfill({ status: 404, body: '' }); }
     });
-    await page.goto(`http://creation.test/?theme=${theme}`);
+    await page.goto(`${origin}/?theme=${theme}`);
     const composer = page.locator('.test-composer');
     const message = composer.locator('textarea');
     const selection = composer.locator('.canvas-context-chip');
+    const popover = page.locator('.canvas-inline-popover');
+    const copy = popover.getByRole('button', { name: 'Copy', exact: true });
+    const clipboardText = () => page.evaluate(() => Reflect.get(Navigator.prototype, 'clipboard', navigator).readText());
     await page.getByRole('button', { name: 'Read', exact: true }).click();
     const firstParagraph = page.locator('.canvas-doc-content p').first();
-    await firstParagraph.evaluate(paragraph => {
+    const selectReadText = () => firstParagraph.evaluate(paragraph => {
       const range = document.createRange();
-      range.setStart(paragraph.firstChild, 'FIRST BEFORE: '.length);
-      range.setEnd(paragraph.lastChild, ' some work.'.length);
+      range.setStart(paragraph.firstChild, 'FIRST BEFORE:'.length);
+      range.setEnd(paragraph.lastChild, ' some work. '.length);
       getSelection().removeAllRanges();
       getSelection().addRange(range);
       paragraph.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
     });
+    await selectReadText();
+    await expect(selection).toContainText('This paragraph needs some work.');
+    await copy.click();
+    await expect.poll(clipboardText).toBe(' This paragraph needs some work. ');
+    await expect(page.getByRole('status').getByText('Copied', { exact: true })).toBeVisible();
+    if (theme === 'light') {
+      await page.evaluate(() => Object.defineProperty(navigator.clipboard, 'writeText', {
+        configurable: true, value: () => Promise.reject(new DOMException('Denied', 'NotAllowedError')),
+      }));
+      await copy.click();
+      await expect(page.getByRole('status').filter({ hasText: 'Could not access the clipboard' })).toBeVisible();
+      await page.evaluate(() => Reflect.deleteProperty(navigator.clipboard, 'writeText'));
+    }
+    await expect(selection).toHaveCount(0);
+    await expect(message).toHaveValue('');
+    expect(await page.evaluate(() => window.sessionSends)).toEqual([]);
+    expect(await page.evaluate(() => window.editRequests)).toEqual([]);
+    await firstParagraph.dispatchEvent('mouseup');
+    await expect(selection).toHaveCount(0);
+
+    await firstParagraph.evaluate(paragraph => {
+      getSelection().removeAllRanges();
+      paragraph.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    });
+    await selectReadText();
     await expect(selection).toContainText('This paragraph needs some work.');
     await message.fill('Can you clarify this?');
     const send = composer.getByRole('button', { name: 'Send', exact: true });
@@ -131,8 +165,19 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
     const editor = page.locator('.canvas-doc-editor');
     await expect(editor).toHaveValue(initial);
+    await editor.evaluate(textarea => {
+      const start = textarea.value.indexOf(' **needs**');
+      textarea.setSelectionRange(start, start + ' **needs** '.length);
+    });
+    await expect(selection).toContainText('**needs**');
+    await copy.press('Enter');
+    await expect.poll(clipboardText).toBe(' **needs** ');
+    await expect(selection).toHaveCount(0);
+    expect(await page.evaluate(() => window.editRequests)).toEqual([]);
+    expect(await page.evaluate(() => window.sessionSends)).toHaveLength(1);
+    expect(writes).toHaveLength(0);
+    await expect(editor).toHaveValue(initial);
     await editor.selectText();
-    const popover = page.locator('.canvas-inline-popover');
     await expect(popover.getByRole('button', { name: 'Natural dialogue' })).toBeVisible();
     await expect(popover.getByRole('button', { name: 'Proofread' })).toBeVisible();
     await expect(popover.getByRole('button', { name: /review/i })).toHaveCount(0);

@@ -135,7 +135,7 @@ export default {
     initialTitle: { type: String, default: '' },
     runTrigger: { type: Number, default: 0 },
   },
-  emits: ['close', 'quote-to-session', 'send-to-session', 'busy-change'],
+  emits: ['close', 'quote-to-session', 'copy-selection', 'send-to-session', 'busy-change'],
   template: `
     <div
       v-if="visible"
@@ -171,6 +171,12 @@ export default {
 
       <!-- Quick Q&A preset buttons (selection mode, idle or before first turn) -->
       <div v-if="scope === 'selection' && !hasConversation" class="canvas-inline-presets">
+        <button
+          type="button"
+          class="canvas-inline-preset-btn"
+          @mousedown.prevent
+          @click="$emit('copy-selection')"
+        >{{ $t('common.copy') }}</button>
         <button
           v-for="act in quickActions"
           :key="act.id"

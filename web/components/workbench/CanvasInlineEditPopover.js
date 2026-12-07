@@ -64,7 +64,7 @@ export default {
     routeKey: { type: String, default: '' },
     modelSessionId: { type: String, default: '' },
   },
-  emits: ['close', 'apply-replacement', 'quote-to-session', 'busy-change'],
+  emits: ['close', 'apply-replacement', 'quote-to-session', 'copy-selection', 'busy-change'],
   template: `
     <div
       v-if="visible"
@@ -161,6 +161,12 @@ export default {
       <!-- Idle / Error state -->
       <template v-else>
         <div class="canvas-inline-presets">
+          <button
+            type="button"
+            class="canvas-inline-preset-btn"
+            @mousedown.prevent
+            @click="$emit('copy-selection')"
+          >{{ $t('common.copy') }}</button>
           <button
             v-for="preset in presets"
             :key="preset.id"
