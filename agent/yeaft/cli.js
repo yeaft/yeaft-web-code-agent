@@ -72,6 +72,8 @@ export const CLI_PEER_TOOL_NAMES = Object.freeze([
   'PeerAgentAsk',
   'PeerAgentExec',
   'PeerSendMessage',
+  'SessionList',
+  'SessionCollaborate',
 ]);
 export const CLI_NON_INTERACTIVE_UI_TOOL_NAMES = Object.freeze([
   'AskUser',

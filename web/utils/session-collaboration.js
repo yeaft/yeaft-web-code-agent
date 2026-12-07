@@ -44,21 +44,3 @@ export function createSessionPeerNavigation(store, getAgentId, revealMessage, ne
     },
   };
 }
-
-export function sessionCollaborationTargets(store, inventory, source) {
-  if (!source?.agentId || !source.id || source.task || store.sessionCollaborationSupported !== true
-      || !store.hasAgentCapability(source.agentId, 'session_collaboration')) return [];
-  return availableSessionHistoryRows(store).filter(({ routeRef, task }) => {
-    if (routeRef.runtimeProvider !== 'yeaft' || routeRef.agentId !== source.agentId
-        || routeRef.sessionId === source.id || task) return false;
-    const peer = inventory?.sessionById(routeRef.sessionId, source.agentId);
-    return peer?.agentId === source.agentId && !peer.task
-      && !inventory.isConfirmedDeletedSession?.(source.agentId, peer.id);
-  });
-}
-
-export function normalizeSessionCollaboration(value, targets) {
-  if (!['ask', 'delegate'].includes(value?.mode)
-      || !targets.some(({ routeRef }) => routeRef.sessionId === value.sessionId)) return null;
-  return { sessionId: value.sessionId, mode: value.mode };
-}

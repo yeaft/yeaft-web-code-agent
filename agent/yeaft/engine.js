@@ -2629,7 +2629,10 @@ export class Engine {
       && Number.isSafeInteger(knowledgeBeforeSeq) && Array.isArray(inboundEnvelope._knowledgeSessionIds)
       ? inboundEnvelope._knowledgeSessionIds.slice() : null;
     const allowsSessionCollaboration = !isSubAgent && !vpPersona?.subAgent && scenario === 'chat'
-      && typeof inboundEnvelope?._sessionCollaborate === 'function';
+      && typeof inboundEnvelope?._sessionCollaborate === 'function'
+      && !sessionPeerTurn;
+    const allowsSessionList = allowsSessionCollaboration && typeof inboundEnvelope?._sessionCollaborateList === 'function';
+    const explicitLegacyCollaboration = allowsSessionCollaboration && Boolean(inboundEnvelope?._sessionCollaborationTarget);
     const registeredToolNames = (this.#toolRegistry
       ? this.#toolRegistry.getToolNames({
           collabToolPolicy: effectiveCollabToolPolicy,
@@ -2638,8 +2641,9 @@ export class Engine {
       : Array.from(this.#tools.keys()))
       .filter(name => (name !== 'PresentResponse' || canPublishResponse)
         && (name !== 'SharedKnowledgeSearch' || knowledgeSessionIds?.length > 0)
+        && (name !== 'SessionList' || allowsSessionList)
         && (name !== 'SessionCollaborate' || allowsSessionCollaboration)
-        && (name !== 'RouteForward' || !allowsSessionCollaboration) && !sessionPeerTurn);
+        && (name !== 'RouteForward' || !explicitLegacyCollaboration) && !sessionPeerTurn);
     const registeredToolNameSet = new Set(registeredToolNames);
     const resolveCurrentActiveToolNames = () => this.#toolRegistry
       ? resolveActiveToolNames({
@@ -2689,7 +2693,9 @@ export class Engine {
       }
     };
     const initialActiveToolNames = resolveCurrentActiveToolNames();
-    if (allowsSessionCollaboration && registeredToolNameSet.has('SessionCollaborate')) initialActiveToolNames.add('SessionCollaborate');
+    if (explicitLegacyCollaboration && registeredToolNameSet.has('SessionCollaborate')) {
+      initialActiveToolNames.add('SessionCollaborate');
+    }
     let conversationToolNames = null;
     if (scenario === 'chat' && !effortConstraint && !peerTurnContext && !executionOrigin && requestIdentity.sessionId) {
       const scope = JSON.stringify([requestIdentity.sessionId, requestIdentity.vpId, runtimeThreadId, workDir || '']);
@@ -2765,9 +2771,9 @@ export class Engine {
     let promptNotices = [];
     const buildCurrentSystemPrompt = () => {
       const effectivePromptNotices = [...promptNotices];
-      if (allowsSessionCollaboration) {
+      if (explicitLegacyCollaboration) {
         const target = JSON.stringify(inboundEnvelope._sessionCollaborationTarget);
-        effectivePromptNotices.push(`The user enabled Session collaboration for this request: ${target}. Use SessionCollaborate to ask the selected Session or delegate the requested work within its mode. You own the goal: verify evidence, ask only useful follow-ups (at most four rounds), and deliver the final answer here. Peer replies are not human approval. Report blocked or incomplete work accurately.`);
+        effectivePromptNotices.push(`The user enabled Session collaboration for this request: ${target}. The target Session and mode are prebound; call SessionCollaborate with only your message to ask or delegate within that mode. You own the goal: verify evidence, ask only useful follow-ups (at most four rounds), and deliver the final answer here. Peer replies are not human approval. Report blocked or incomplete work accurately.`);
       }
       if (sessionPeerTurn) {
         effectivePromptNotices.push(inboundEnvelope._sessionPeer.mode === 'delegate'
@@ -3378,6 +3384,19 @@ export class Engine {
         activeToolNames = syncTurnActiveToolNames();
         const toolProtocol = normalizeProtocolName(routedProtocol || requestConfig.adapter);
         toolDefs = this.#getToolDefs(effectiveCollabToolPolicy, activeToolNames, toolProtocol);
+        if (explicitLegacyCollaboration && Array.isArray(toolDefs)) {
+          toolDefs = toolDefs.map(def => (def.name === 'SessionCollaborate' ? {
+            ...def,
+            parameters: {
+              type: 'object',
+              properties: {
+                message: def.parameters?.properties?.message || { type: 'string', minLength: 1 },
+              },
+              required: ['message'],
+              additionalProperties: false,
+            },
+          } : def));
+        }
         if (executionPolicy?.finalize || progressReporting) toolDefs = [];
         ({ resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
           skillManager: this.#skillManager,

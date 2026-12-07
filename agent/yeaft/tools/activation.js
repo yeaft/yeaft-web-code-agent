@@ -55,6 +55,8 @@ export const CONDITIONAL_BUILTIN_TOOL_NAMES = new Set([
   'CloseAgent',
   'ListAgents',
   'RouteForward',
+  'SessionList',
+  'SessionCollaborate',
   'PeerAgentList',
   'PeerAgentAsk',
   'PeerAgentExec',
@@ -80,6 +82,11 @@ const REPL_INTENT_RE = /(?:\bjs ?repl\b|\bjavascript (?:calculation|experiment|e
 const NOTEBOOK_INTENT_RE = /(?:\.ipynb\b|\bjupyter\b|\bnotebook (?:cell|file)\b|Jupyter|笔记本单元格)/iu;
 const IMAGE_GENERATION_INTENT_RE = /(?:\b(?:generate|make|design|draw) (?:me |us )?(?:an? |the )?(?:image|picture|logo|icon|illustration|graphic)\b|\bcreate (?:me |us )?(?:an? |the )?(?:illustration|image|picture|logo|icon|graphic)\b|生成(?:一张)?(?:图片|图像|标志|图标|插图)|创建(?:一张)?(?:插图|图片|图像|标志|图标)|画(?:一张)?(?:图|图片|图标))/iu;
 const PEER_AGENT_INTENT_RE = /(?:\bpeer[ -]?agent\b|\bremote[ -]?agent\b|\bother[ -]?agent\b|\banother[ -]?agent\b|\bpeer[ -]?session\b|\bremote[ -]?(?:exec|shell|command|machine|host)\b|\bssh\b|另一个 ?agent|其他 ?agent|远程 ?agent|对端 ?agent|跨 ?agent|两个 ?agent|远程(?:执行|命令|终端|机器|主机|shell)|同步(?:配置|数据)到另一个|从另一个 ?agent)/iu;
+export const SESSION_COLLAB_INTENT_RE = /(?:\b(?:ask|check with|consult|delegate(?: to)?|message|talk to|collaborate(?: with)?|hand ?off(?: to)?|list|show|find|which)\b.{0,48}\b(?:sessions?|chats?|conversations?)\b|\b(?:other|another|peer|sibling|target|active|existing)\s+(?:sessions?|chats?)\b|\bsession[_-][a-z0-9._-]+\b|(?:\b(?:sessions?|chats?)\b|会话|对话).{0,24}(?:问(?:一下|问)?|询问|咨询|确认|沟通|对话|协作|委派|交(?:给|由)|起草|回复|进度|列表|有哪些)|(?:问(?:一下|问)?|询问|咨询|找|让|请|叫|跟|和|向|委派给?|交给|协作|发消息给|列出|看看|查看|有哪些|哪些).{0,48}(?:会话|sessions?|对话))/iu;
+
+export function hasSessionCollaborationIntent(text) {
+  return typeof text === 'string' && SESSION_COLLAB_INTENT_RE.test(text);
+}
 
 function messageText(message) {
   const content = message?.content;
@@ -197,6 +204,10 @@ export function resolveActiveToolNames({
   }
 
   if (collabToolPolicy === COLLAB_TOOL_POLICY.MULTI_VP) active.add('RouteForward');
+  if (SESSION_COLLAB_INTENT_RE.test(intentText)) {
+    active.add('SessionList');
+    active.add('SessionCollaborate');
+  }
   if (PEER_AGENT_INTENT_RE.test(intentText)) {
     active.add('PeerAgentList');
     active.add('PeerAgentAsk');

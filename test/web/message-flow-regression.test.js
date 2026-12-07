@@ -63,7 +63,7 @@ const { default: ChatInput } = await import('../../web/components/ChatInput.js')
 const { default: MessageItem } = await import('../../web/components/MessageItem.js');
 const { default: ToolLine } = await import('../../web/components/ToolLine.js');
 
-describe('explicit Session collaboration', () => {
+describe('Session collaboration UI and attribution', () => {
   function setup() {
     storeFactories.clear();
     runtimeSessionsStore.sessionList = ['source', 'target', 'task', 'hidden'].map(id => ({
@@ -92,69 +92,25 @@ describe('explicit Session collaboration', () => {
   const i18n = { install: app => createI18n(app, { en }) };
   const peer = { sessionId: 'target', sessionName: 'Design notes', messageId: 'm0003', userTurnId: 'root', mode: 'ask' };
 
-  it('gates eligible targets by both capabilities and sends only the explicitly requested collaboration', () => {
+  it('sends plain natural-chat messages without a composer collaboration picker or extra wire field', async () => {
     const store = setup();
-    const candidates = () => store.sessionCollaborationTargets(runtimeSessionsStore.sessionList[0]);
-    const send = (collaboration) => store.sendYeaftSessionMessage({ groupId: 'source', text: 'draft', collaboration });
-    expect(candidates().map(row => row.catalogKey)).toEqual(['agent-a/target']);
-    store.sessionCollaborationSupported = false;
-    expect(send({ sessionId: 'target', mode: 'delegate' })).toBe(false);
-    store.sessionCollaborationSupported = true;
-    store.agents[0].capabilities = [];
-    expect(candidates()).toEqual([]);
-    store.agents[0].capabilities = ['session_collaboration', 'session_send_retry'];
-    expect(send({ sessionId: 'task', mode: 'delegate' })).toBe(false);
-    expect(send({ sessionId: 'target', mode: 'unlimited' })).toBe(false);
-    expect(store.sendWsMessage).not.toHaveBeenCalled();
+    const sendFn = vi.fn(() => true);
+    const input = mount(ChatInput, { props: { sendFn, enableCanvasRefs: false }, global: { plugins: [i18n] } });
     try {
-      expect(send({ sessionId: 'target', mode: 'delegate', extra: true })).toBe(true);
-      expect(send()).toBe(true);
-      const [withPeer, plain] = store.sendWsMessage.mock.calls.map(args => args[0]);
-      expect(withPeer).toMatchObject({ type: 'yeaft_session_send', agentId: 'agent-a', sessionId: 'source',
-        collaboration: { sessionId: 'target', mode: 'delegate' } });
-      expect(withPeer.collaboration).not.toHaveProperty('extra');
-      expect(plain).not.toHaveProperty('collaboration');
-      store.handleYeaftOutput({ agentId: 'agent-a', sessionId: 'source', data: {
-        type: 'error', code: 'session_collaboration_denied', clientMessageId: withPeer.id,
-      } });
-      const rejected = store.messagesMap.conv.find(row => row.clientMessageId === withPeer.id);
-      expect(rejected).toMatchObject({ deliveryState: 'rejected', status: 'error' });
-      expect(store.canRetryYeaftSessionSend(rejected)).toBe(false);
-    } finally { store.finishStreamingForConversation('conv'); }
-  });
-
-  it('retains rejected picker choices, clears them on acceptance or Session change, and never enables a generic composer', async () => {
-    const store = setup();
-    const sendFn = vi.fn().mockReturnValueOnce(false).mockResolvedValueOnce(true).mockReturnValue(true);
-    const input = mount(ChatInput, { props: { sendFn, enableCanvasRefs: false,
-      collaborationSource: runtimeSessionsStore.sessionList[0] }, global: { plugins: [i18n] } });
-    try {
-      const chooseTarget = () => input.get('.session-collaboration-fields select').setValue('target');
-      const sendText = async (text) => {
-        await input.get('textarea').setValue(text);
-        input.vm.send();
-        await Vue.nextTick();
-      };
-      const summary = () => input.get('.session-collaboration-picker summary').text();
-      expect(summary()).toBe(en['yeaft.collaboration.label']);
-      await chooseTarget();
-      await input.findAll('.session-collaboration-fields select')[1].setValue('delegate');
-      expect(input.get('.session-collaboration-picker p').text()).toBe(en['yeaft.collaboration.delegateHint']);
-      await sendText('one');
-      expect(sendFn.mock.calls.at(-1)[4]).toEqual({ sessionId: 'target', mode: 'delegate' });
-      expect(input.get('textarea').element.value).toBe('one');
-      await sendText('one');
-      await Vue.nextTick();
-      expect(summary()).toBe(en['yeaft.collaboration.label']);
-      await sendText('two');
-      expect(sendFn.mock.calls.at(-1)).toEqual(['two', undefined]);
-      await chooseTarget();
-      await input.setProps({ collaborationSource: runtimeSessionsStore.sessionList[1] });
-      expect(summary()).toBe(en['yeaft.collaboration.label']);
-      await input.setProps({ collaborationSource: null });
       expect(input.find('.session-collaboration-picker').exists()).toBe(false);
-      expect(store.sendWsMessage).not.toHaveBeenCalled();
-    } finally { input.unmount(); }
+      expect(input.find('select').exists()).toBe(false);
+      await input.get('textarea').setValue('Ask target session for the latest rollout status');
+      input.vm.send();
+      await Vue.nextTick();
+      expect(sendFn).toHaveBeenCalledWith('Ask target session for the latest rollout status', undefined);
+      expect(store.sendYeaftSessionMessage({ groupId: 'source', text: 'Ask target session for status' })).toBe(true);
+      const [plain] = store.sendWsMessage.mock.calls.map(args => args[0]);
+      expect(plain).toMatchObject({ type: 'yeaft_session_send', agentId: 'agent-a', sessionId: 'source' });
+      expect(plain).not.toHaveProperty('collaboration');
+    } finally {
+      input.unmount();
+      store.finishStreamingForConversation('conv');
+    }
   });
 
   it('keeps peer live/replayed rows separate from a human echo and attributes the quote and audit', async () => {
@@ -193,6 +149,12 @@ describe('explicit Session collaboration', () => {
         expect(audit.get('.tool-expand').text()).toContain('Review this');
         expect(audit.get('.tool-expand').text()).toContain('Looks good');
       } finally { audit.unmount(); }
+      const liveAudit = mount(ToolLine, { props: { toolName: 'SessionCollaborate',
+        toolInput: { sessionId: 'session_target', mode: 'delegate', message: 'Draft migration steps' },
+        hasResult: false } });
+      try {
+        expect(liveAudit.get('[role=button]').text()).toContain('Delegate · session_target');
+      } finally { liveAudit.unmount(); }
     } finally { store.finishStreamingForConversation('conv'); }
   });
 

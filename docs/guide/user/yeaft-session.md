@@ -46,7 +46,7 @@ Legacy browser-local section state is not imported into user preferences. The in
 
 ### Collaborate with another Session
 
-In an existing Session, choose a collaboration target on the same Agent before sending. The selection applies to this send only. The receiving Session uses its own history and does not automatically receive your source history, attachments, or quotes.
+In an existing Session, simply mention another Session on the same Agent in your message (for example, “Ask the Rollout Session whether verification passed” or “Ask the Design Session to draft a plan for this”). No pre-send picker is required. The assistant discovers active Sessions you own on this Agent, asks you to clarify if multiple Sessions match, and dispatches bounded collaboration requests. The receiving Session uses its own history and does not automatically receive your source history, attachments, or quotes.
 
 - **Ask** requests an answer based on the target Session's context.
 - **Delegate** requests a draft, proposed patch, or work plan for the source Session to review. The target cannot call tools or modify files.

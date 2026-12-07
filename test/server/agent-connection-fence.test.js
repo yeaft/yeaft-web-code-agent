@@ -129,6 +129,7 @@ describe('Agent connection replacement fence', () => {
 
     expect(agents.get('agent-1')?.ws).toBe(newSocket);
     expect(newSocket.getLastMessage().serverCapabilities).toContain('session_collaboration');
+    expect(newSocket.getLastMessage().serverCapabilities).toContain('session_collaboration_natural');
     expect(oldSocket.readyState).toBe(WS_CLOSED);
     expect(oldSocket.closeCode).toBe(1008);
 

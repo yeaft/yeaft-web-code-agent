@@ -1722,6 +1722,7 @@ export class ConversationStore {
         seq,
         time: msg.time || new Date().toISOString(),
         tokens_est: msg.tokens_est || estimateTokens(msg.content || ''),
+        _unpersisted: true,
       };
     }
     const id = `m${String(seq).padStart(4, '0')}`;
@@ -1743,7 +1744,7 @@ export class ConversationStore {
           console.warn(`[Yeaft] Cannot write message ${id}: ${err.code} — message not persisted`);
           _permissionWarned = true;
         }
-        return fullMsg; // Return the message but don't persist
+        return { ...fullMsg, _unpersisted: true }; // Return the message but don't persist
       }
       throw err;
     }

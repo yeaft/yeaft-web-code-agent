@@ -1,7 +1,6 @@
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../utils/legacy-product-surfaces.js';
 import { useAuthStore } from './auth.js';
 import { availableSessionHistoryRows, sameSessionRoute, sessionNavigationHistory } from '../utils/session-navigation-history.js';
-import { normalizeSessionCollaboration, sessionCollaborationTargets } from '../utils/session-collaboration.js';
 import {
   persistedYeaftUserMessageId, yeaftTurnDeletionFence, isYeaftTurnDeletionFenceCurrent,
   isYeaftTurnDeletionFrameCurrent, settleYeaftTurnDeletion, YEAFT_DELETE_TURN_TIMEOUT_MS,
@@ -3873,10 +3872,6 @@ export const useChatStore = defineStore('chat', {
       return resolveAgentIdForSession(this, sessionId);
     },
 
-    sessionCollaborationTargets(source) {
-      return sessionCollaborationTargets(this, getSessionsStore(), source);
-    },
-
     /**
      * Send a group-scoped Yeaft chat message. Routes through the agent-side
      * GroupCoordinator which fans out to the target VP(s) or falls back to
@@ -3887,20 +3882,15 @@ export const useChatStore = defineStore('chat', {
      * @param {{groupId:string, text:string, mentions?:string[],
      *           attachments?:Array<{fileId:string,name:string,preview?:string,
      *                               isImage?:boolean,mimeType?:string}>,
-     *           quote?:object, collaboration?:{sessionId:string,mode:'ask'|'delegate'}}} payload
+     *           quote?:object}} payload
      */
-    sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, quickSend, cosmosDelivery, collaboration }) {
+    sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, quickSend, cosmosDelivery }) {
       // Route by the session's owning agent, not a page-level pointer. A
       // cross-agent click or a late session_ready replay used to leave the
       // old `yeaftAgentId` pointing at a different agent, so the send hit an
       // agent that has no such session on disk → "Session not found".
       const targetAgentId = resolveAgentIdForSession(this, groupId);
       if (!groupId || !targetAgentId) return false;
-      if (collaboration != null) {
-        const source = getSessionsStore()?.sessionById(groupId, targetAgentId);
-        collaboration = normalizeSessionCollaboration(collaboration, this.sessionCollaborationTargets(source));
-        if (!collaboration) return false;
-      }
       const sessionKey = yeaftSessionIdentityKey(targetAgentId, groupId);
       const pendingConfig = this._sessionSceneSwitches?.get(sessionKey)?.promise
         || this._sessionModelSwitchQueue?.get(sessionKey);
@@ -3911,7 +3901,7 @@ export const useChatStore = defineStore('chat', {
           if (!result?.ok || authGeneration !== Number(useAuthStore().authGeneration || 0)
               || connectionGeneration !== Number(this.chatHistoryConnectionGeneration || 0)
               || targetAgentId !== resolveAgentIdForSession(this, groupId)) return false;
-          return this.sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, quickSend, cosmosDelivery, collaboration });
+          return this.sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, quickSend, cosmosDelivery });
         }).catch(() => false);
       }
       // Presets originate from the visible Agent. Reject a stale cross-Agent send
@@ -3957,7 +3947,6 @@ export const useChatStore = defineStore('chat', {
           maxOutputTokens: quickSend.maxOutputTokens ?? null,
         } } : {}),
         ...(safeQuote ? { quote: safeQuote } : {}),
-        ...(collaboration ? { collaboration } : {}),
       };
       if (safeAttachments.length > 0) {
         // Wire-side: only the fields the server resolver needs. The
@@ -4068,8 +4057,7 @@ export const useChatStore = defineStore('chat', {
     },
 
     canRetryYeaftSessionSend(message) {
-      return this.hasAgentCapability(message?.agentId, 'session_send_retry') && canRetrySessionSend(this, message)
-        && !getRetryableSessionSendPayload(this, message)?.wsMsg?.collaboration;
+      return this.hasAgentCapability(message?.agentId, 'session_send_retry') && canRetrySessionSend(this, message);
     },
 
     retryYeaftSessionSend(message) {

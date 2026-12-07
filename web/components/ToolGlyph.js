@@ -12,11 +12,11 @@ const TOOL_KINDS = {
   edit: ['Edit', 'MultiEdit', 'FileEdit', 'NotebookEdit', 'ApplyPatch'],
   write: ['Write', 'FileWrite'],
   run: ['Bash', 'PowerShell', 'Shell', 'BashOutput', 'KillShell', 'KillBash'],
-  search: ['Glob', 'Grep', 'ListDir', 'LS', 'ToolSearch', 'DiscoverTools', 'MemorySearch'],
+  search: ['Glob', 'Grep', 'ListDir', 'LS', 'ToolSearch', 'DiscoverTools', 'MemorySearch', 'SessionList'],
   web: ['WebFetch', 'WebSearch'],
   delegate: ['Task', 'Agent', 'SpawnAgent', 'PromptAgent', 'WaitAgent', 'UpdateAgent', 'CloseAgent', 'ListAgents', '__SubagentResult'],
   todo: ['TodoWrite', 'TodoRead'],
-  forward: ['RouteForward'],
+  forward: ['RouteForward', 'SessionCollaborate'],
   summary: ['__CompactSummary'],
   ask: ['AskUser', 'AskUserQuestion'],
 };

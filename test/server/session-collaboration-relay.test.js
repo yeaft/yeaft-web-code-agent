@@ -19,7 +19,7 @@ const agentId = 'collaboration-agent';
 const sourceId = 'session_source';
 const targetId = 'session_target';
 const targetProject = yeaftProjectDb.create(ownerId, 'Target Project');
-const capabilities = ['session_collaboration', 'session_auto_route', 'session_send_retry'];
+const capabilities = ['session_collaboration', 'session_collaboration_natural', 'session_auto_route', 'session_send_retry'];
 const request = {
   type: 'yeaft_session_send', agentId, sessionId: sourceId, id: 'message-1', requestId: 'request-1',
   conversationId: 'conversation-1', text: 'Work on an independent Session',
@@ -165,8 +165,93 @@ it('allows ordinary receipt reconciliation, but never forwards a forged grant on
   await handleClientConversation('sender', client, { ...plain, deliveryRetry: 1, deliveryReceipt: 1,
     _sessionCollaboration: { ...collaboration, ownerId },
   }, async () => true);
-  expect(agent.ws.getLastMessage()).toMatchObject({ deliveryRetry: 1, deliveryReceipt: 1 });
-  expect(agent.ws.getLastMessage()).not.toHaveProperty('_sessionCollaboration');
+  const forwarded = agent.ws.getLastMessage();
+  expect(forwarded).toMatchObject({ type: 'session_collaboration_authorized', deliveryRetry: 1, deliveryReceipt: 1 });
+  expect(forwarded._sessionCollaboration).toEqual({ ownerId, sourceSessionName: 'Source catalog title' });
+  expect(forwarded._sessionCollaboration).not.toHaveProperty('sessionId');
+});
+
+it('keeps plain sends as ordinary yeaft_session_send for baseline Agents without session_collaboration_natural', async () => {
+  agent.capabilities = ['session_collaboration', 'session_auto_route', 'session_send_retry'];
+  const { collaboration: _unused, ...plain } = request;
+  await handleClientConversation('sender', client, { ...plain, deliveryReceipt: 1 }, async () => true);
+  const forwarded = agent.ws.getLastMessage();
+  expect(forwarded).toMatchObject({ type: 'yeaft_session_send', id: request.id, sessionId: sourceId, text: request.text });
+  expect(forwarded).not.toHaveProperty('_sessionCollaboration');
+  expect(client.ws.getSentMessages()).toEqual([]);
+});
+
+it('stamps ambient natural-chat collaboration authority on plain owner sends without requiring a client collaboration field', async () => {
+  const { collaboration: _unused, ...plain } = request;
+  await handleClientConversation('sender', client, { ...plain, deliveryReceipt: 1,
+    _sessionCollaboration: { sessionId: 'session_foreign', ownerId: otherOwnerId, mode: 'delegate' },
+  }, async () => true);
+  const forwarded = agent.ws.getLastMessage();
+  expect(forwarded).toMatchObject({ type: 'session_collaboration_authorized', id: request.id, sessionId: sourceId, text: request.text });
+  expect(forwarded._sessionCollaboration).toEqual({ ownerId, sourceSessionName: 'Source catalog title' });
+  expect(forwarded._sessionCollaboration).not.toHaveProperty('sessionId');
+});
+
+it('lists only same-owner active non-scheduled peer Sessions on session_collaboration_list and filters by query', async () => {
+  const reqId = '11111111-2222-4333-8444-555555555555';
+  await handleAgentOutput(agentId, agent, {
+    type: 'session_collaboration_list', requestId: reqId, ownerId, sourceSessionId: sourceId,
+  });
+  expect(agent.ws.getLastMessage()).toEqual({
+    type: 'session_collaboration_listed',
+    requestId: reqId,
+    sourceSessionId: sourceId,
+    ok: true,
+    truncated: false,
+    sessions: [expect.objectContaining({
+      sessionId: targetId,
+      name: 'Target catalog title',
+      projectName: 'Target Project',
+    })],
+  });
+
+  // Byte-bounded pagination produces valid pages with nextCursor
+  const bulkIds = [];
+  for (let i = 0; i < 60; i += 1) {
+    const id = `session_bulk_${String(i).padStart(3, '0')}`;
+    bulkIds.push(id);
+    addSession(id, `Bulk Session ${i}`, { workDir: `/very/long/path/${'segment/'.repeat(60)}${i}` });
+  }
+  try {
+    await handleAgentOutput(agentId, agent, {
+      type: 'session_collaboration_list', requestId: reqId, ownerId, sourceSessionId: sourceId,
+    });
+    const page1 = agent.ws.getLastMessage();
+    expect(page1.ok).toBe(true);
+    expect(page1.truncated).toBe(true);
+    expect(page1.nextCursor).toBeGreaterThan(0);
+    expect(Buffer.byteLength(JSON.stringify(page1), 'utf8')).toBeLessThanOrEqual(26 * 1024);
+    await handleAgentOutput(agentId, agent, {
+      type: 'session_collaboration_list', requestId: reqId, ownerId, sourceSessionId: sourceId, cursor: page1.nextCursor,
+    });
+    const page2 = agent.ws.getLastMessage();
+    expect(page2.ok).toBe(true);
+    expect(page2.sessions.length).toBeGreaterThan(0);
+    expect(page2.sessions[0].sessionId).not.toBe(page1.sessions[0].sessionId);
+  } finally {
+    for (const id of bulkIds) yeaftSessionDb.deleteForAgent(ownerId, agentId, id);
+  }
+
+  await handleAgentOutput(agentId, agent, {
+    type: 'session_collaboration_list', requestId: reqId, ownerId, sourceSessionId: sourceId, query: 'no-such-session',
+  });
+  expect(agent.ws.getLastMessage()).toMatchObject({ ok: true, sessions: [], truncated: false });
+
+  await handleAgentOutput(agentId, agent, {
+    type: 'session_collaboration_list', requestId: reqId, ownerId: otherOwnerId, sourceSessionId: sourceId,
+  });
+  expect(agent.ws.getLastMessage()).toMatchObject({ ok: false });
+  expect(agent.ws.getLastMessage()).not.toHaveProperty('sessions');
+
+  const before = agent.ws.getSentMessages().length;
+  await send({ type: 'session_collaboration_list', requestId: reqId, sourceSessionId: sourceId });
+  await send({ type: 'session_collaboration_listed', requestId: reqId, sourceSessionId: sourceId, ok: true, sessions: [] });
+  expect(agent.ws.getSentMessages()).toHaveLength(before);
 });
 
 
@@ -189,7 +274,8 @@ it('revalidates each peer admission with the current target Project and rejects 
     ownerId, sourceSessionId: sourceId, sessionId: targetId };
   await handleAgentOutput(agentId, agent, frame);
   expect(agent.ws.getLastMessage()).toMatchObject({ type: 'session_collaboration_checked', ok: true,
-    requestId: frame.requestId, projectContext: { projectId: targetProject.id, projectInstruction: 'Target Project instructions' } });
+    requestId: frame.requestId, sessionName: 'Target catalog title', sourceSessionName: 'Source catalog title',
+    projectContext: { projectId: targetProject.id, projectInstruction: 'Target Project instructions' } });
   yeaftProjectDb.moveSession(ownerId, { agentId, sessionId: targetId });
   await handleAgentOutput(agentId, agent, frame);
   expect(agent.ws.getLastMessage()).toMatchObject({ ok: true, projectContext: { projectId: null } });

@@ -341,7 +341,6 @@ export default {
           :conversation-id="store.yeaftConversationId"
           :draft-key="yeaftInputDraftKey"
           :send-fn="sendMessage"
-          :collaboration-source="topbarGroup"
           :hide-vp-mentions="sceneSession"
           quick-send-enabled
           :quote="messageQuote"
@@ -1035,7 +1034,7 @@ export default {
       store.leaveYeaft();
     };
 
-    const sendMessage = (text, attachmentInfos, quote, quickSend = null, collaboration = null) => {
+    const sendMessage = (text, attachmentInfos, quote, quickSend = null) => {
       if (isActiveSessionCopying.value) return false;
       // task-334m: Pre-check `no_default_vp` before the WS round-trip.
       // If the active group has no roster + no defaultVpId, surface the
@@ -1060,7 +1059,7 @@ export default {
       // store helper strips `fileId` shape for the wire and keeps the
       // preview/name/mimeType on the local message render.
       const attachments = Array.isArray(attachmentInfos) ? attachmentInfos : undefined;
-      return store.sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, ...(quickSend ? { quickSend } : {}), ...(collaboration ? { collaboration } : {}) });
+      return store.sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, ...(quickSend ? { quickSend } : {}) });
     };
 
     const setMessageQuote = (quote) => {
