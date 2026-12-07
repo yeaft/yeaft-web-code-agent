@@ -20,7 +20,7 @@
  */
 
 import { LLMAdapter, LLMAuthError, MAX_STREAM_IDLE_TIMEOUT_MS } from './adapter.js';
-import { ANTHROPIC_IMAGE_LIMITS } from './anthropic-images.js';
+import { requestImagePolicy } from './request-image-policy.js';
 import { cloneGeminiOptions } from './gemini-options.js';
 import { configuredEffortOptions, getThinkingCapability, normalizeEffort, parseModelRef, resolveChatEffort, resolveGeminiEffort } from '../models.js';
 import {
@@ -699,9 +699,9 @@ export class AdapterRouter extends LLMAdapter {
     return {
       captureStream: params => this.#streamWithSnapshot(params, dispatchSnapshot),
       call: params => this.#callWithSnapshot(params, dispatchSnapshot),
-      getImageLimits: model => {
+      getRequestImagePolicy: model => {
         const hit = dispatchSnapshot.modelToProvider.get(model) || this.#resolveProviderQualifiedFallback(model, dispatchSnapshot);
-        return hit && this.#effectiveProtocol(hit.provider, hit.entry) === 'anthropic' ? ANTHROPIC_IMAGE_LIMITS : null;
+        return hit ? requestImagePolicy(this.#effectiveProtocol(hit.provider, hit.entry), hit.entry.id, hit.provider.baseUrl) : null;
       },
     };
   }

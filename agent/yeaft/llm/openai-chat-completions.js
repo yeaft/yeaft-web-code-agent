@@ -33,6 +33,7 @@ import {
   enforceSubAgentEffortPayload,
   captureEffortDecision,
 } from '../effort.js';
+import { requestImagePolicy } from './request-image-policy.js';
 import {
   LLMAdapter,
   LLMRateLimitError,
@@ -277,6 +278,8 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
 
   /** Expose baseUrl for testing. */
   get baseUrl() { return this.#baseUrl; }
+
+  getRequestImagePolicy() { return requestImagePolicy('openai-chat-completions', undefined, this.#baseUrl); }
 
   #endpointUrl() {
     if (/\/chat\/completions$/i.test(this.#baseUrl)) return this.#baseUrl;

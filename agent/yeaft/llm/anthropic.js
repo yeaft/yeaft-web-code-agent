@@ -70,7 +70,8 @@ export function applyAnthropicThinking(body, model, effort, effortContext = {}) 
 
 import { ProviderContextBudgetError, ProviderStateError, createProviderContext, createProviderState, replayProviderState, providerStateBytes, applyAnthropicCaching, stripAnthropicCaching, reasoningUsage, reportedUsageFields, hasUsageCounts, validateAnthropicRequestPrefixes, supportsAnthropicPreservedThinking } from './provider-state.js';
 import { fetchWithPromptCacheFallback } from './prompt-cache.js';
-import { ANTHROPIC_IMAGE_LIMITS, classifyAnthropicImageLimit, validateAnthropicImages } from './anthropic-images.js';
+import { classifyAnthropicImageLimit, validateAnthropicImages } from './anthropic-images.js';
+import { requestImagePolicy } from './request-image-policy.js';
 import { correctImageMediaTypes } from '../image-dimensions.js';
 
 /** Signed and paused continuations cannot recover by compacting after wire settings grow. */
@@ -226,7 +227,7 @@ export class AnthropicAdapter extends LLMAdapter {
     this.#streamIdlePolicy = { streamIdleTimeoutMs, highEffortStreamIdleTimeoutMs };
   }
 
-  getImageLimits() { return ANTHROPIC_IMAGE_LIMITS; }
+  getRequestImagePolicy() { return requestImagePolicy('anthropic'); }
 
   #headers() {
     const headers = {

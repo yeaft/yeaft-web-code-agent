@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { makeModelImagePreview, MODEL_IMAGE_TARGET_BASE64_CHARS } from './model-image-preview.js';
 import { ProviderContextBudgetError } from './llm/provider-state.js';
 import { imageDimensionsFromBase64 } from './image-dimensions.js';
+import { estimateContentPartTokens } from './history-window.js';
 
 const RECENT_TOOL_BATCHES = 3;
 export const MAX_REQUEST_IMAGES = 5;
@@ -18,15 +19,19 @@ const inlineImage = part => part?.type === 'image' && part.source?.type === 'bas
 const MAX_CLAUDE_IMAGE_TOKENS = 4784;
 const MAX_ACTIVE_VISUAL_TOKENS = 24_000;
 
-export function activeToolImageBudget({ routeLimits, contextWindow = Infinity, mediaByteBudget = Infinity } = {}) {
+export function activeToolImageBudget({ imagePolicy, count = imagePolicy?.count ?? MAX_REQUEST_IMAGES,
+  contextWindow = Infinity, mediaByteBudget = Infinity } = {}) {
+  const visualTokens = imagePolicy ? Math.min(MAX_ACTIVE_VISUAL_TOKENS,
+    Math.max(MAX_CLAUDE_IMAGE_TOKENS, Math.floor(contextWindow * 0.15))) : Infinity;
   return {
-    count: routeLimits?.count ?? MAX_REQUEST_IMAGES,
-    recentBatches: routeLimits ? Infinity : RECENT_TOOL_BATCHES,
-    separateCarry: Boolean(routeLimits),
+    count,
+    recentBatches: imagePolicy ? Infinity : RECENT_TOOL_BATCHES,
+    separateCarry: Boolean(imagePolicy),
+    toolImages: imagePolicy?.toolImages ?? true,
+    estimate: imagePolicy?.anthropicLimits ? 'anthropic' : imagePolicy ? 'generic' : null,
     bytes: Math.min(mediaByteBudget, TOOL_IMAGE_BASE64_CHARS),
     singleBytes: Math.min(mediaByteBudget, SINGLE_IMAGE_BASE64_CHARS),
-    visualTokens: routeLimits ? Math.min(MAX_ACTIVE_VISUAL_TOKENS,
-      Math.max(MAX_CLAUDE_IMAGE_TOKENS, Math.floor(contextWindow * 0.15))) : Infinity,
+    visualTokens,
   };
 }
 
@@ -34,11 +39,11 @@ const emptyUsage = () => ({ count: 0, bytes: 0, visualTokens: 0 });
 const combined = (a, b) => ({ count: a.count + b.count, bytes: a.bytes + b.bytes,
   visualTokens: a.visualTokens + b.visualTokens });
 const charge = (usage, image) => Object.assign(usage, combined(usage, image));
-function limitReached(usage, image, budget) {
+function limitReached(usage, image, budget, ignoreVisual = false) {
   if (usage.count >= budget.count) return 'count';
   const bytesLimit = usage.count === 0 ? budget.singleBytes : budget.bytes;
   if (usage.bytes + image.bytes > bytesLimit) return 'bytes';
-  if (usage.visualTokens + image.visualTokens > budget.visualTokens) return 'visual_tokens';
+  if (!ignoreVisual && usage.visualTokens + image.visualTokens > budget.visualTokens) return 'visual_tokens';
   return null;
 }
 
@@ -96,14 +101,22 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
     return keys.get(part);
   };
   const pathOf = part => pathFor.get(part) ?? pathForImage?.(part);
-  const costOf = part => {
-    if (!imageCosts.has(part)) {
+  const costOf = (part, budget) => {
+    let cost = imageCosts.get(part);
+    if (cost?.estimate === budget.estimate) return cost;
+    let visualTokens = 0;
+    if (budget.estimate === 'anthropic') {
       const size = imageDimensionsFromBase64(part.source.data);
-      const visualTokens = size ? Math.min(MAX_CLAUDE_IMAGE_TOKENS,
+      visualTokens = size ? Math.min(MAX_CLAUDE_IMAGE_TOKENS,
         Math.ceil(size.width / 28) * Math.ceil(size.height / 28)) : MAX_CLAUDE_IMAGE_TOKENS;
-      imageCosts.set(part, { count: 1, bytes: Buffer.byteLength(part.source.data, 'utf8'), visualTokens });
+    } else if (budget.estimate === 'generic') {
+      // The provider/window guard already bounds unfamiliar vision families.
+      // Use the same conservative minimum and pixel estimate for retention.
+      visualTokens = estimateContentPartTokens(part);
     }
-    return imageCosts.get(part);
+    cost = { count: 1, bytes: Buffer.byteLength(part.source.data, 'utf8'), visualTokens, estimate: budget.estimate };
+    imageCosts.set(part, cost);
+    return cost;
   };
   const identityOf = part => previewOrigins.get(part) ?? keyFor(part);
   const rememberPreview = (from, to) => {
@@ -139,7 +152,7 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
         if (!inlineImage(part)) continue;
         sent.add(keyFor(part));
         sent.add(identityOf(part));
-        if (message.role === 'tool' || toolEvidenceParts.has(part)) charge(isCarried(part) ? carried : frozen, costOf(part));
+        if (message.role === 'tool' || toolEvidenceParts.has(part)) charge(isCarried(part) ? carried : frozen, costOf(part, budget));
       }
     }
     const seen = new Set(sent);
@@ -168,6 +181,14 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
       };
       for (let p = content.length - 1; p >= 0; p--) {
         const part = content[p];
+        if (!budget.toolImages && toolRow && (['image', 'image_url', 'input_image'].includes(part?.type) || part?.inlineData || part?.fileData)) {
+          staleImages++;
+          const path = pathOf(part);
+          omit(p, 'Tool image not sent: this model does not accept images in tool results.', part, {
+            hint: `${path ? ` Original: ${JSON.stringify(path)}.` : ''} Use a user upload or describe the limitation instead of reopening the same image.`,
+          });
+          continue;
+        }
         if (!inlineImage(part) || (!toolRow && !toolEvidenceParts.has(part))) continue;
         const key = keyFor(part);
         let fitted = previews.get(key) ?? part;
@@ -199,9 +220,15 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
           omitDuplicate(p, part, [wireKey]);
           continue;
         }
-        const cost = costOf(fitted);
+        const cost = costOf(fitted, budget);
         const prior = isCarried(part);
-        const resource = prior ? null : limitReached(combined(frozen, mutable), cost, budget);
+        const usage = combined(frozen, mutable);
+        // For newly adaptive routes, the visual soft budget only governs
+        // expansion beyond the old recent views. Don't lose a working
+        // full-frame comparison; the whole model window still applies.
+        const protectRecent = budget.estimate === 'generic' && recentBatches <= RECENT_TOOL_BATCHES
+          && usage.count < MAX_REQUEST_IMAGES;
+        const resource = prior ? null : limitReached(usage, cost, budget, protectRecent);
         if (resource) {
           if (toolRow && canRollover && frozen.count > 0 && !limitReached(mutable, cost, budget)) {
             throw new ToolImagePrefixBudgetError(resource);
@@ -250,7 +277,7 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
       if (!inlineImage(part)) continue;
       seen.add(identityOf(part));
       seen.add(keyFor(part));
-      if (toolEvidenceParts.has(part)) charge(usage, costOf(part));
+      if (toolEvidenceParts.has(part)) charge(usage, costOf(part, budget));
     }
     let first, last;
     for (const message of delivered) {
@@ -265,7 +292,7 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
     const parts = [];
     for (const part of [first, last]) {
       if (!part || seen.has(identityOf(part)) || seen.has(keyFor(part))) continue;
-      const cost = costOf(part);
+      const cost = costOf(part, budget);
       if (seedImages >= maxSeedImages || cost.bytes > mediaByteBudget
           || limitReached(usage, cost, { count: Math.max(0, budget.count - 1),
             bytes: Math.floor(budget.bytes / 2), singleBytes: Math.floor(budget.bytes / 2),

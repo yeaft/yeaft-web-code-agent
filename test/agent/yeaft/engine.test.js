@@ -1697,7 +1697,14 @@ RELEASE_BODY`;
       }
     });
 
-    it('caps total images per Gemini request to the newest 5 across uploads and tool results without losing older paths', async () => {
+    it.each([
+      ['gemini', 'gemini-4-carbon', true],
+      ['gemini', 'gemini-2.5-pro', false],
+      ['gemini', 'google.gemini-2.5-pro', false],
+      ['openai-responses', 'gemini-2.5-pro', true], // The route, not the model family, decides the wire shape.
+      ['openai-chat-completions', 'gpt-5', true],
+      ['openai-chat-completions', 'gpt-4o', true, 'https://fixture.openai.azure.com/openai/v1'],
+    ])('fits uploads and tool images on %s / %s without detaching tool outputs', async (protocol, model, toolImages, azureBaseUrl) => {
       const makeGif = index => {
         const bytes = Buffer.alloc(24);
         bytes.write('GIF89a'); bytes.writeUInt16LE(120, 6); bytes.writeUInt16LE(80, 8);
@@ -1707,53 +1714,98 @@ RELEASE_BODY`;
       const uploads = Array.from({ length: 4 }, (_, i) => ({
         type: 'image', source: { type: 'base64', media_type: 'image/gif', data: makeGif(i + 1) },
       }));
-      const toolGifs = Array.from({ length: 4 }, (_, i) => makeGif(100 + i));
+      const toolGifs = Array.from({ length: 8 }, (_, i) => makeGif(100 + i));
+      const batches = [[0, 1, 2, 3], [4, 5, 6, 7, 0]].map((batch, n) => batch.map((index, i) => ({
+        id: `view-${n}-${i}`, name: 'ViewImage', args: { file_path: `tool-${index}.gif` },
+      })));
       const bodies = [];
-      let callCount = 0;
       const fetch = vi.fn(async (_url, init) => {
+        const loop = bodies.length;
         bodies.push(JSON.parse(init.body));
-        callCount++;
-        if (callCount === 1) {
-          return geminiResult(toolGifs.map((_, i) => ({
-            functionCall: { id: `view-${i}`, name: 'ViewImage', args: { file_path: `tool-${i}.gif` } },
-          })));
+        const calls = batches[loop];
+        if (protocol === 'gemini') {
+          return geminiResult(calls ? calls.map((call, i) => ({
+            functionCall: i === 0 ? { name: call.name, args: call.args } : call,
+            ...(i === 0 ? { thoughtSignature: `c2ln${loop}=` } : {}),
+          })) : [{ text: 'Inspected.' }]);
         }
-        return geminiResult([{ text: 'Inspected.' }]);
+        if (protocol === 'openai-chat-completions') {
+          const message = calls ? { role: 'assistant', tool_calls: calls.map(call => ({ type: 'function', id: call.id,
+            function: { name: call.name, arguments: JSON.stringify(call.args) } })) } : { role: 'assistant', content: 'Inspected.' };
+          return new Response(JSON.stringify({ choices: [{ index: 0, message, finish_reason: calls ? 'tool_calls' : 'stop' }] }),
+            { headers: { 'content-type': 'application/json' } });
+        }
+        const items = calls ? calls.map(call => ({ type: 'function_call', id: `fc-${call.id}`, call_id: call.id,
+          name: call.name, arguments: JSON.stringify(call.args), status: 'completed' }))
+          : [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Inspected.' }] }];
+        const events = [...items.map((item, output_index) => ({ type: 'response.output_item.done', output_index, item })),
+          { type: 'response.completed', response: { id: `resp-${loop}`, status: 'completed', output: items } }];
+        return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''),
+          { headers: { 'content-type': 'text/event-stream' } });
       });
       vi.stubGlobal('fetch', fetch);
+      const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-wire-images-'));
       try {
-        const engine = new Engine({ adapter: geminiGateway(), trace, config: geminiConfig });
+        const router = new AdapterRouter({ providers: [{ name: 'gateway', protocol,
+          baseUrl: azureBaseUrl ?? 'https://vision-gateway.invalid/v1beta', apiKey: 'fixture-key', models: [model] }] });
+        const engine = new Engine({ adapter: withUsageAccounting(router, () => {}), trace, yeaftDir,
+          config: { ...geminiConfig, model: `gateway/${model}`, llmRetry: { maxRetries: 0 } } });
+        const read = vi.fn(async ({ file_path }) => {
+          const idx = Number(file_path.match(/\d+/)[0]);
+          return JSON.stringify({ path: file_path, image: `data:image/gif;base64,${toolGifs[idx]}` });
+        });
         engine.registerTool({
           name: 'ViewImage',
           description: 'Read an image',
-          parameters: { type: 'object' },
-          execute: async ({ file_path }) => {
-            const idx = Number(file_path.match(/\d+/)[0]);
-            return JSON.stringify({ path: file_path, image: `data:image/gif;base64,${toolGifs[idx]}` });
-          },
+          parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'], additionalProperties: false },
+          execute: read,
         });
         const events = [];
         for await (const event of engine.query({
-          prompt: 'Compare images',
+          sessionId: 'session_wire_images', prompt: 'Compare images',
           promptParts: [{ type: 'text', text: 'Compare images' }, ...uploads],
         })) events.push(event);
 
+        expect(events.filter(e => e.type === 'error' || e.type === 'llm_retry')).toEqual([]);
         expect(events.find(e => e.type === 'turn_end' && e.terminal)).toMatchObject({ stopReason: 'end_turn', terminal: true });
-        expect(bodies).toHaveLength(2);
-        const collectInline = contents => contents.flatMap(c => c.parts.flatMap(p => {
-          if (p.inlineData) return [p.inlineData.data];
-          if (p.functionResponse?.parts) return p.functionResponse.parts.filter(x => x.inlineData).map(x => x.inlineData.data);
-          return [];
-        }));
-        // Request 1 has 4 user uploads (<= 5), all kept.
-        expect(collectInline(bodies[0].contents)).toEqual(uploads.map(u => u.source.data));
-        // Request 2 has 4 uploads + 4 tool images = 8 total -> newest 5 kept (last 1 upload + all 4 tool images).
-        expect(collectInline(bodies[1].contents)).toEqual([uploads[3].source.data, ...toolGifs]);
-        // The 3 omitted older uploads turned into actionable text placeholders.
-        expect(JSON.stringify(bodies[1].contents[0])).toContain('request image limit (5');
-        expect(JSON.stringify(bodies[1].contents[0])).toContain('do not reopen images you already inspected');
+        expect(bodies).toHaveLength(3);
+        expect(read).toHaveBeenCalledTimes(9);
+        const raw = JSON.stringify(bodies[2]);
+        for (const upload of uploads) expect(raw.split(upload.source.data)).toHaveLength(2);
+        for (const [i, gif] of toolGifs.entries()) {
+          const expected = toolImages && !(azureBaseUrl && [1, 2].includes(i));
+          expect(raw.split(gif)).toHaveLength(expected ? 2 : 1);
+        }
+        if (azureBaseUrl) expect(raw).toContain('request image limit (10; uploads prioritized)');
+        expect(raw).toContain(toolImages ? 'duplicate content' : 'does not accept images in tool results');
+        const callIds = batches.flat().map(call => call.id);
+        if (protocol === 'gemini') {
+          const parts = bodies[2].contents.flatMap(content => content.parts);
+          const nativeCalls = parts.filter(p => p.functionCall);
+          expect(nativeCalls[0]).toMatchObject({ thoughtSignature: 'c2ln0=' });
+          expect(nativeCalls[0].functionCall).not.toHaveProperty('id');
+          expect(parts.filter(p => p.functionResponse).map(p => p.functionResponse.id))
+            .toEqual(batches.flatMap(batch => batch.map((call, i) => i ? call.id : undefined)));
+          expect(parts.flatMap(p => p.functionResponse?.parts || [])).toHaveLength(toolImages ? 8 : 0);
+        } else if (protocol === 'openai-responses') {
+          const outputs = bodies[2].input.filter(item => item.type === 'function_call_output');
+          expect(outputs.map(item => item.call_id)).toEqual(callIds);
+          expect(outputs.flatMap(item => item.output).filter(part => part.type === 'input_image')).toHaveLength(8);
+        } else {
+          const rows = bodies[2].messages;
+          expect(rows.filter(row => row.role === 'tool').map(row => row.tool_call_id)).toEqual(callIds);
+          for (const batch of batches) {
+            const start = rows.findIndex(row => row.tool_call_id === batch[0].id);
+            expect(rows.slice(start, start + batch.length).map(row => row.tool_call_id)).toEqual(batch.map(call => call.id));
+            expect(rows[start + batch.length]).toMatchObject({ role: 'user', content: expect.arrayContaining([
+              expect.objectContaining({ type: 'image_url' }),
+            ]) });
+          }
+        }
       } finally {
         vi.unstubAllGlobals();
+        await closeConversationHistoryIndexes();
+        rmSync(yeaftDir, { recursive: true, force: true });
       }
     });
 
