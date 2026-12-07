@@ -1,8 +1,8 @@
 import { randomUUID } from 'crypto';
-import { messageDb, scheduledTaskReceiptDb, sessionUiMetadataDb, userStatsDb, yeaftProjectDb, yeaftSessionDb } from '../database.js';
+import { messageDb, scheduledTaskReceiptDb, sessionUiMetadataDb, userDb, userStatsDb, yeaftProjectDb, yeaftSessionDb } from '../database.js';
 import { transaction } from '../db/connection.js';
 import { broadcastAgentList, broadcastSessionCatalog, forwardToClients, prepareWebClientSend, sendToAgent, sendToWebClient, verifyAgentOwnership } from '../ws-utils.js';
-import { advanceYeaftDebugRequestChunk, consumeYeaftDebugRequest, webClients, previewFiles } from '../context.js';
+import { advanceYeaftDebugRequestChunk, consumeYeaftDebugRequest, webClients, previewFiles, agents } from '../context.js';
 import { CONFIG } from '../config.js';
 import { detectImageMime, yeaftAssetStore } from '../yeaft-asset-store.js';
 import { assetUploads } from '../asset-upload.js';
@@ -874,6 +874,27 @@ export async function handleAgentOutput(agentId, agent, msg) {
       if ((event?.type === 'session_list_updated' || catalogChanged) && agent.ownerId) {
         await broadcastSessionCatalog(agent.ownerId);
       }
+      break;
+    }
+
+    case 'session_collaboration_check': {
+      const { requestId, ownerId, sourceSessionId, sessionId } = msg;
+      const validId = id => typeof id === 'string' && id.length <= 128 && /^session_[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id);
+      if (agents.get(agentId) !== agent || !agent.capabilities?.includes('session_collaboration')
+          || typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(requestId)
+          || !validId(sourceSessionId) || !validId(sessionId) || sourceSessionId === sessionId) break;
+      let projectContext = null;
+      if (!CONFIG.skipAuth && agent.ownerId && agent.ownerId === ownerId && userDb.isActive(ownerId)) {
+        const from = yeaftSessionDb.getForAgent(ownerId, agentId, sourceSessionId);
+        const to = yeaftSessionDb.getForAgent(ownerId, agentId, sessionId);
+        if (from?.isArchived === false && !from.task && to?.isArchived === false && !to.task) {
+          projectContext = yeaftProjectDb.contextForSession(ownerId, agentId, sessionId)
+            || { projectId: null, projectName: null, projectInstruction: '', sessionIds: [] };
+        }
+      }
+      await sendToAgent(agent, { type: 'session_collaboration_checked', requestId, sourceSessionId, sessionId,
+        ok: Boolean(projectContext), ...(projectContext ? { projectContext } : {}) },
+      { shouldSend: () => agents.get(agentId) === agent && (!projectContext || agent.ownerId === ownerId) });
       break;
     }
 

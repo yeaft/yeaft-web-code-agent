@@ -7,6 +7,7 @@ const { CONFIG } = await import('../../server/config.js');
 const { agents, pendingFiles } = await import('../../server/context.js');
 const { closeDb, userDb, yeaftSessionDb, yeaftProjectDb } = await import('../../server/database.js');
 const { handleClientConversation } = await import('../../server/handlers/client-conversation.js');
+const { handleAgentOutput } = await import('../../server/handlers/agent-output.js');
 const { handleWebConnection } = await import('../../server/ws-client.js');
 const { completeLogin } = await import('../../server/auth/login.js');
 const encryption = await import('../../server/encryption.js');
@@ -69,7 +70,7 @@ function expectDenied(correlation = {}) {
   })]);
 }
 
-it('stamps only Server provenance and the target Project context, with uploads and quotes confined to the original send', async () => {
+it('issues a Server-only authorized frame, with uploads and quotes confined to the original send', async () => {
   const quote = { sessionId: sourceId, text: 'Source quote' };
   pendingFiles.set('owned-file', {
     userId: ownerId, uploadedAt: Date.now(), name: 'source.txt', mimeType: 'text/plain', buffer: Buffer.from('Source bytes'),
@@ -81,7 +82,7 @@ it('stamps only Server provenance and the target Project context, with uploads a
   expect(client.ws.getSentMessages()).toEqual([]);
   const [forwarded] = agent.ws.getSentMessages();
   expect(agent.ws.getSentMessages()).toHaveLength(1);
-  expect(forwarded).toMatchObject({ type: request.type, id: request.id, sessionId: sourceId, text: request.text,
+  expect(forwarded).toMatchObject({ type: 'session_collaboration_authorized', id: request.id, sessionId: sourceId, text: request.text,
     _requestClientId: 'sender', deliveryReceipt: 1, quote,
     files: [{ name: 'source.txt', mimeType: 'text/plain', data: Buffer.from('Source bytes').toString('base64') }],
     projectContext: { projectId: null, projectName: null },
@@ -90,16 +91,14 @@ it('stamps only Server provenance and the target Project context, with uploads a
   expect(forwarded).not.toHaveProperty('attachments');
   expect(forwarded._sessionCollaboration).toEqual({
     sessionId: targetId, sessionName: 'Target catalog title', sourceSessionName: 'Source catalog title',
-    ownerId, mode: 'ask', projectContext: {
-      projectId: targetProject.id, projectName: 'Target Project', projectInstruction: 'Target Project instructions', sessionIds: [],
-    },
+    ownerId, mode: 'ask',
   });
 });
 
-it('stamps explicit null when a delegate target has no Project', async () => {
-  yeaftProjectDb.moveSession(ownerId, { agentId, sessionId: targetId });
+it('lets an authenticated owner delegate even if signed in as an admin', async () => {
+  client.role = 'admin';
   await send({ collaboration: { sessionId: targetId, mode: 'delegate' } });
-  expect(agent.ws.getLastMessage()._sessionCollaboration).toMatchObject({ sessionId: targetId, mode: 'delegate', projectContext: null });
+  expect(agent.ws.getLastMessage()._sessionCollaboration).toMatchObject({ sessionId: targetId, mode: 'delegate' });
 });
 
 describe('fail-closed collaboration admission', () => {
@@ -122,7 +121,7 @@ describe('fail-closed collaboration admission', () => {
   it.each([
     ['unauthenticated', () => { client.authenticated = false; }],
     ['skipAuth', () => { CONFIG.skipAuth = true; }],
-    ['admin', () => { client.role = 'admin'; }],
+    ['nonowner admin', () => { client.role = 'admin'; client.userId = otherOwnerId; }],
     ['nonowner', () => { client.userId = otherOwnerId; }],
     ['ownerless Agent', () => { agent.ownerId = null; }],
     ['older Agent', () => { agent.capabilities = ['session_send_retry']; }],
@@ -183,6 +182,34 @@ it('does not send a collaboration grant after the authorized Agent connection is
   await send();
   expectDenied();
   expect(replacement.ws.getSentMessages()).toEqual([]);
+});
+
+it('revalidates each peer admission with the current target Project and rejects a later archive', async () => {
+  const frame = { type: 'session_collaboration_check', requestId: 'ff75e71b-9683-45d1-be7f-44f582e62683',
+    ownerId, sourceSessionId: sourceId, sessionId: targetId };
+  await handleAgentOutput(agentId, agent, frame);
+  expect(agent.ws.getLastMessage()).toMatchObject({ type: 'session_collaboration_checked', ok: true,
+    requestId: frame.requestId, projectContext: { projectId: targetProject.id, projectInstruction: 'Target Project instructions' } });
+  yeaftProjectDb.moveSession(ownerId, { agentId, sessionId: targetId });
+  await handleAgentOutput(agentId, agent, frame);
+  expect(agent.ws.getLastMessage()).toMatchObject({ ok: true, projectContext: { projectId: null } });
+  yeaftSessionDb.setArchivedForAgent(ownerId, agentId, targetId, true);
+  try {
+    await handleAgentOutput(agentId, agent, frame);
+    expect(agent.ws.getLastMessage()).toMatchObject({ ok: false });
+    expect(agent.ws.getLastMessage()).not.toHaveProperty('projectContext');
+  } finally { yeaftSessionDb.setArchivedForAgent(ownerId, agentId, targetId, false); }
+});
+
+it('rejects an owner mismatch on the Agent check and cannot forward private frames from a Browser', async () => {
+  const frame = { type: 'session_collaboration_check', requestId: 'ff75e71b-9683-45d1-be7f-44f582e62683',
+    ownerId: otherOwnerId, sourceSessionId: sourceId, sessionId: targetId };
+  await handleAgentOutput(agentId, agent, frame);
+  expect(agent.ws.getLastMessage()).toMatchObject({ ok: false });
+  const before = agent.ws.getSentMessages().length;
+  await send({ type: 'session_collaboration_authorized', _sessionCollaboration: { ownerId, sessionId: targetId, mode: 'delegate' } });
+  await send({ type: 'session_collaboration_checked' });
+  expect(agent.ws.getSentMessages()).toHaveLength(before);
 });
 
 it('advertises collaboration to an authenticated Pro browser but not in skip-auth mode', () => {

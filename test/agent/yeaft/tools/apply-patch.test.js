@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  mkdirSync,
+  realpathSync,
   mkdtempSync,
   symlinkSync,
   readFileSync,
@@ -17,6 +19,7 @@ vi.mock('fs/promises', async importOriginal => {
 });
 import { tmpdir } from 'node:os';
 import applyPatch from '../../../../agent/yeaft/tools/apply-patch.js';
+import fileRead from '../../../../agent/yeaft/tools/file-read.js';
 import { projectDocPathHintsFromToolCall } from '../../../../agent/yeaft/sessions/project-doc.js';
 
 function parseResult(output) {
@@ -34,6 +37,26 @@ describe('ApplyPatch', () => {
     vi.resetAllMocks();
     fsp.mkdir.mockImplementation(actualMkdir);
     rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it('delegates only regular workspace files and rejects a whole patch containing a protected target', async () => {
+    cwd = realpathSync(cwd);
+    const dataRoot = join(cwd, 'private');
+    mkdirSync(dataRoot);
+    writeFileSync(join(dataRoot, 'config.json'), 'private configuration\n');
+    writeFileSync(join(cwd, 'visible.txt'), 'original\n');
+    mkdirSync(join(cwd, '.git'));
+    writeFileSync(join(cwd, '.git', 'config'), 'original\n');
+    const ctx = { cwd, inboundEnvelope: { _sessionPeer: true, _sessionPeerWorkspace: { cwd, dataRoot } } };
+    const visiblePatch = '--- a/visible.txt\n+++ b/visible.txt\n@@ -1 +1 @@\n-original\n+edited\n';
+    const unsafePatch = '--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-original\n+bad\n';
+    expect(parseResult(await applyPatch.execute({ patch: visiblePatch + unsafePatch }, ctx)))
+      .toMatchObject({ errorEffect: 'none', error: expect.stringContaining('delegated workspace') });
+    expect(readFileSync(join(cwd, 'visible.txt'), 'utf8')).toBe('original\n');
+    expect(JSON.parse(await fileRead.execute({ file_path: 'private/config.json' }, ctx)).error)
+      .toContain('delegated workspace');
+    expect(parseResult(await applyPatch.execute({ patch: visiblePatch }, ctx)).success).toBe(true);
+    expect(readFileSync(join(cwd, 'visible.txt'), 'utf8')).toBe('edited\n');
   });
 
   it('prevalidates every file before writing any file', async () => {

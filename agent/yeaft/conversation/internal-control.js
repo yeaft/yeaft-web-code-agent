@@ -7,6 +7,8 @@
  * model context.
  */
 
+import { normalizeSessionPeer } from '../sessions/session-collaboration.js';
+
 export function isInternalControlContent(content) {
   if (typeof content !== 'string') return false;
   const text = content.trimStart();
@@ -31,5 +33,5 @@ export function isHiddenConversationRow(row) {
  */
 export function isVisibleConversationRow(row) {
   if (isHiddenConversationRow(row)) return false;
-  return row?.role !== 'user' || row.userAuthored !== false;
+  return row?.role !== 'user' || row.userAuthored !== false || Boolean(normalizeSessionPeer(row.sessionPeer));
 }

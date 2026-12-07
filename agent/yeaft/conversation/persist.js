@@ -585,7 +585,13 @@ export function projectVisibleSessionMessages(messages) {
       const identity = askUserToolIdentity(row, toolCall?.id);
       const result = parseAskUserResult(toolCall, identity ? toolResults.get(identity) : null);
       if (result) askUserResults.push(result);
-      visibleToolCalls.push(toolCall?.name === 'ResponseEnhance' ? { ...toolCall, input: {} } : toolCall);
+      if (toolCall?.name === 'SessionCollaborate') {
+        const output = identity ? toolResults.get(identity)?.content : null;
+        const collaborationResult = typeof output === 'string' && output.length <= 20_000 ? output : null;
+        visibleToolCalls.push(collaborationResult ? { ...toolCall, collaborationResult } : toolCall);
+      } else {
+        visibleToolCalls.push(toolCall?.name === 'ResponseEnhance' ? { ...toolCall, input: {} } : toolCall);
+      }
     }
     const { toolCalls, ...rowWithoutToolCalls } = row;
     const responseKind = projectedResponseKind(rowWithoutToolCalls);

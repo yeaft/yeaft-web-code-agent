@@ -53,7 +53,7 @@ function validCollaborationSessionId(id) {
 }
 
 function canCollaborate(client, agent) {
-  return !CONFIG.skipAuth && client.authenticated && client.role !== 'admin' && !!client.userId
+  return !CONFIG.skipAuth && client.authenticated && !!client.userId
     && agent?.ownerId === client.userId && agent.ws?.readyState === 1
     && Array.isArray(agent.capabilities) && agent.capabilities.includes('session_collaboration')
     && !hasLegacyWorkCenterRuntime(agent);
@@ -85,7 +85,6 @@ function resolveSessionCollaboration(client, agentId, agent, msg) {
     sessionName: target.name,
     sourceSessionName: source.name,
     mode: collaboration.mode,
-    projectContext: yeaftProjectDb.contextForSession(ownerId, agentId, targetId),
     ownerId,
   };
 }
@@ -421,6 +420,7 @@ function skippedYeaftDreamResult(msg, reason) {
 export async function handleClientConversation(clientId, client, msg, checkAgentAccess) {
   // Browser frames cannot carry a collaboration grant, even on legacy relays.
   if (Object.hasOwn(msg, '_sessionCollaboration')) delete msg._sessionCollaboration;
+  if (['session_collaboration_authorized', 'session_collaboration_checked', 'session_collaboration_check'].includes(msg.type)) return true;
   const requestsCollaboration = Object.hasOwn(msg, 'collaboration');
   if (requestsCollaboration && msg.type !== 'yeaft_session_send') {
     await sendYeaftSessionSendError(client, msg, msg.agentId || client.currentAgent, SESSION_COLLABORATION_DENIED);
@@ -2304,7 +2304,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           let dispatched = false;
           try {
             dispatched = sessionCollaboration
-              ? await sendToAgent(relayAgent, rest, {
+              ? await sendToAgent(relayAgent, { ...rest, type: 'session_collaboration_authorized' }, {
                 // Encryption may yield. Do not send the original grant on a
                 // superseding connection or after ownership/capability changed.
                 shouldSend: () => agents.get(relayAgentId) === relayAgent

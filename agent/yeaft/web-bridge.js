@@ -18,11 +18,18 @@
 import { delimiter, join, resolve } from 'node:path';
 import { COLLAB_TOOL_POLICY } from './tools/registry.js';
 import { createFullRegistry } from './tools/index.js';
-import { existsSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { writeAtomic } from './storage/atomic.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { DEFAULT_YEAFT_DIR } from './init.js';
 import { Engine } from './engine.js';
+import {
+  createSessionCollaboration, normalizeCollaborationGrant, normalizeSessionPeer,
+  sessionPeerPrompt, SESSION_COLLABORATION_CAPABILITY, SESSION_COLLABORATION_TEXT_LIMIT,
+  SESSION_PEER_TRIGGER, waitForSessionPeer, waitForSessionPeerSlot,
+} from './sessions/session-collaboration.js';
+import { checkSessionPeerAuthority } from './sessions/collaboration-authority.js';
+import { isPathInsideOrEqual } from './tools/path-safety.js';
 import { DebugTrace } from './debug-trace.js';
 import { readSessionTurnDeletions, sessionDeletionGeneration, sessionDeletionProjection } from './conversation/turn-deletion-journal.js';
 import { historyError } from './conversation/session-history.js';
@@ -677,6 +684,8 @@ const modelReentryActivity = new Map();
 // Stop fences existing boot/classification awaits, not later inputs in the
 // same activity epoch (or inputs belonging to another Session).
 const pendingSessionIngress = new Map();
+let collaborationTransport = new AbortController();
+const sessionPeerIntakes = new Map();
 
 // Keep a bounded in-process fence. A deliberate send retry also reconciles
 // the coordinator's persist-before-dispatch journal, even after Agent restart.
@@ -1598,10 +1607,115 @@ async function withSessionRouting(sessionId, fn) {
   }
 }
 
-async function classifySessionUserInput(sessionId, messageId, text, ingress, turnConfig, mentions = [], sceneId = null) {
+/** Source authority is a live callback bound to a durable, Server-admitted human root. */
+function createSessionPeerDispatcher({ grant, sourceRow, owner, turnId, vpAbort }) {
+  const sourceSessionId = sourceRow.sessionId;
+  const sourceRoot = findExistingSessionYeaftDir(ctx.CONFIG.yeaftDir, sourceSessionId);
+  const sourceGeneration = sessionDeletionGeneration(sourceRoot, sourceSessionId);
+  const originalRequest = sourceRow.content;
+  const sourceAvailable = () => isCurrentRuntimeOwner(owner) && !isUpgradeAdmissionClosed()
+    && turnAbortCtrls.get(turnId) === vpAbort && !vpAbort.signal.aborted && !grant.transport.aborted
+    && sourceGeneration === sessionDeletionGeneration(sourceRoot, sourceSessionId)
+    && !turnDeletionsInProgress.has(sourceSessionId);
+  const peer = normalizeSessionPeer({ sessionId: sourceSessionId, sessionName: grant.sourceSessionName,
+    messageId: sourceRow.id, userTurnId: sourceRow.userTurnId, mode: grant.mode });
+  return async (message, signal, toolCallId) => {
+    const combined = AbortSignal.any([vpAbort.signal, grant.transport, ...(signal ? [signal] : [])]);
+    return grant.invoke(message, combined, `${turnId}:${toolCallId || ''}`, (text, round, callSignal) => {
+      if (!peer || !sourceAvailable()) return { status: 'unavailable' };
+      return deliverSessionPeer({ grant, peer, originalRequest, text, round, signal: callSignal, sourceAvailable });
+    });
+  };
+}
+
+/** Admit one native target turn. Do not hold A or B's routing lock while waiting for the other model. */
+async function deliverSessionPeer({ grant, peer, originalRequest, text, round, signal, sourceAvailable }) {
+  const sessionId = grant.sessionId;
+  if (sessionPeerIntakes.has(sessionId)) return { status: 'busy' };
+  const ingress = beginSessionIngress(sessionId);
+  sessionPeerIntakes.set(sessionId, ingress);
+  const releaseActivity = beginSessionActivity(sessionId);
+  try {
+    // Check only once B appears idle; refresh the authority again if B became
+    // busy during the round trip. Do not hold B's routing lock over the network.
+    const destination = await waitForSessionPeerSlot(signal, async () => {
+      if (signal.aborted || ingress.cancelled) return { status: 'cancelled' };
+      if (!sourceAvailable() || turnDeletionsInProgress.has(sessionId)) return { status: 'unavailable' };
+      if (targetBusy()) return null;
+      const projectContext = normalizeProjectContext(await checkSessionPeerAuthority({
+        ownerId: grant.ownerId, sourceSessionId: peer.sessionId, sessionId, signal,
+      }), sessionId);
+      if (!projectContext) return { status: 'unavailable' };
+      return await withSessionRouting(sessionId, () => admit(projectContext));
+    });
+    return destination.completion ? await waitForSessionPeer(destination.completion, signal) : destination;
+
+    function targetBusy() {
+      return hasSessionRuntimeWork(sessionId)
+        || [...pendingSessionIngress.get(sessionId) || []].some(item => item !== ingress && !item.cancelled);
+    }
+
+    async function admit(projectContext) {
+      if (signal.aborted || ingress.cancelled) return { status: 'cancelled' };
+      if (!sourceAvailable() || turnDeletionsInProgress.has(sessionId)) return { status: 'unavailable' };
+      if (targetBusy()) return null;
+
+      const dataRoot = ctx.CONFIG?.yeaftDir;
+      if (!dataRoot) return { status: 'unavailable' };
+      const ownerRoot = findExistingSessionYeaftDir(dataRoot, sessionId);
+      const sessionRoot = sessionsRoot(ownerRoot);
+      const meta = loadSessionMeta(join(sessionRoot, sessionId));
+      if (!meta || meta.id !== sessionId || meta.task) return { status: 'unavailable' };
+      const sceneId = loadSessionConfig(dataRoot, sessionId).sceneId || null;
+      const vpId = sceneId ? SESSION_ASSISTANT_ID
+        : (meta.roster?.includes(meta.defaultVpId) ? meta.defaultVpId : meta.roster?.[0]);
+      if (!vpId) return { status: 'unavailable' };
+      let workspace = null;
+      if (grant.mode === 'delegate') {
+        if (!meta.workDir) return { status: 'workspace_unavailable' };
+        try {
+          const cwd = realpathSync(meta.workDir);
+          const dataRootPath = realpathSync(dataRoot);
+          if (!lstatSync(cwd).isDirectory() || isPathInsideOrEqual(dataRootPath, cwd)) return { status: 'workspace_unavailable' };
+          workspace = { cwd, dataRoot: dataRootPath };
+        } catch { return { status: 'workspace_unavailable' }; }
+      }
+      getOrCreateSessionContext(sessionId, openSession(sessionRoot, sessionId));
+      scheduleProjectRuntimeLoad(meta.workDir);
+      const id = `peer_${randomUUID()}`;
+      let complete;
+      const completion = new Promise(resolve => { complete = resolve; });
+      const outcome = await routeActiveEnvelopeToVpThread(sessionId, vpId, {
+        sessionId, trigger: SESSION_PEER_TRIGGER,
+        msg: { id, from: peer.sessionId, role: 'assistant', text, ts: new Date().toISOString(),
+          meta: { injectedBy: SESSION_PEER_TRIGGER } },
+        _userTurnId: id,
+        _userTurnRouting: { userTurnId: id, relation: 'new' },
+        _sceneId: sceneId,
+        _projectContext: { ...projectContext, sessionIds: [] },
+        _sessionPeer: peer,
+        _sessionPeerWorkspace: workspace,
+        _sessionPeerPrompt: sessionPeerPrompt({ peer, message: text, originalRequest, round }),
+        _sessionPeerSignal: signal,
+        _sessionPeerComplete: complete,
+      }, ingress);
+      return outcome === 'queued' ? { completion } : { status: 'unavailable' };
+    }
+  } catch (error) {
+    if (signal.aborted) throw error;
+    console.warn('[Yeaft] Session collaboration failed:', error?.code || error?.name);
+    return { status: 'failed' };
+  } finally {
+    if (sessionPeerIntakes.get(sessionId) === ingress) sessionPeerIntakes.delete(sessionId);
+    ingress.release();
+    releaseActivity();
+  }
+}
+
+async function classifySessionUserInput(sessionId, messageId, text, ingress, turnConfig, mentions = [], sceneId = null, forceNew = false) {
   // Supplements inherit the running Turn's prompt. Never append a send
   // captured under a different scene to that Turn (including legacy -> scene).
-  const running = liveSessionThreads(sessionId).filter(thread => (thread.sceneId || null) === sceneId);
+  const running = liveSessionThreads(sessionId).filter(thread => !thread.sessionPeer && (thread.sceneId || null) === sceneId);
   // The classifier chooses user turns, not fan-out executions of one request.
   // Prefer an explicitly addressed VP as the representative, without treating
   // VP identity itself as evidence that independent requests are related.
@@ -1612,7 +1726,7 @@ async function classifySessionUserInput(sessionId, messageId, text, ingress, tur
   }
   const candidateRoots = new Map([...representatives.values()].map(thread => [thread.threadId, thread.userTurnId]));
   let target = null;
-  if (running.length && !turnConfig) {
+  if (running.length && !turnConfig && !forceNew) {
     try {
       const decision = await classifyWithDeadline({ adapter: session?.adapter,
         config: session?.config,
@@ -1635,7 +1749,7 @@ async function classifySessionUserInput(sessionId, messageId, text, ingress, tur
         if (candidateRoot?.cancelled || candidateStopped) return null;
         // The representative is only a classifier handle: a sibling execution
         // may still own this user turn after that representative finishes.
-        const live = liveSessionThreads(sessionId);
+        const live = liveSessionThreads(sessionId).filter(thread => !thread.sessionPeer);
         target = live.includes(candidate) ? candidate
           : live.find(thread => selectedUserTurnId && thread.userTurnId === selectedUserTurnId && (thread.sceneId || null) === sceneId) || null;
       }
@@ -1746,7 +1860,7 @@ function buildVpPromptPayload(vpId, envelope) {
   const text = envelope?.msg?.text || '';
   const inboundSuffix = `${envelope?._promptSuffix || ''}${sessionMessageQuotePrompt(envelope?.msg?.meta?.quote)}`;
   const inboundParts = Array.isArray(envelope?._promptParts) ? envelope._promptParts : [];
-  const prompt = `${envelope?._sceneId ? '' : `@vp-${vpId} `}${text}${inboundSuffix}`;
+  const prompt = envelope?._sessionPeerPrompt || `${envelope?._sceneId ? '' : `@vp-${vpId} `}${text}${inboundSuffix}`;
   const promptParts = inboundParts.length > 0
     ? [...inboundParts, { type: 'text', text: prompt }]
     : null;
@@ -1834,6 +1948,8 @@ function invalidateGroupContext(sessionId, { abortRuntime = false } = {}) {
   if (!sessionId) return;
   sessionContexts.delete(sessionId);
   if (!abortRuntime) return;
+  const peerIngress = sessionPeerIntakes.get(sessionId);
+  if (peerIngress) peerIngress.cancelled = true;
   clearFailedTurnRetries(sessionId);
   const prefix = `${sessionId}::`;
   for (const [k, ctrl] of vpAborts) {
@@ -2133,6 +2249,8 @@ function projectPersistedToHistoryEntry(m, { includeReflections = false } = {}) 
   if (m.turnId) entry.turnId = m.turnId;
   if (m.userTurnId) entry.userTurnId = m.userTurnId;
   if (m.relation) entry.relation = m.relation;
+  const sessionPeer = normalizeSessionPeer(m.sessionPeer);
+  if (sessionPeer) entry.sessionPeer = sessionPeer;
   if (m.imageAssetAnchor) entry.imageAssetAnchor = true;
   if (m.presentation) entry.presentation = m.presentation;
   if (m.presentationCallId) entry.presentationCallId = m.presentationCallId;
@@ -2158,6 +2276,7 @@ function projectPersistedToHistoryEntry(m, { includeReflections = false } = {}) 
       id: tc.id,
       name: tc.name,
       input: tc.input,
+      ...(tc.name === 'SessionCollaborate' && tc.collaborationResult ? { collaborationResult: tc.collaborationResult } : {}),
     }));
   }
   // Anthropic thinking blocks carry provider-signed replay state. The durable
@@ -2270,6 +2389,7 @@ function projectVisibleHistoryChunkMessages(messages = []) {
       ...(m.turnId ? { turnId: m.turnId } : {}),
       ...(m.userTurnId ? { userTurnId: m.userTurnId } : {}),
       ...(m.relation ? { relation: m.relation } : {}),
+      ...(m.sessionPeer ? { sessionPeer: m.sessionPeer } : {}),
       ...(m.imageAssetAnchor === true ? { imageAssetAnchor: true } : {}),
       ...(m.presentation ? { presentation: m.presentation } : {}),
       ...(m.presentationCallId ? { presentationCallId: m.presentationCallId } : {}),
@@ -2407,6 +2527,7 @@ function emitLegacyHistoryOutputFrames(replayEntries) {
           id: entry.id || null,
           ...(Array.isArray(entry.attachments) && entry.attachments.length > 0 ? { attachments: projectSessionHistoryAttachments(entry) } : {}),
           ...(entry.quote ? { quote: entry.quote } : {}),
+          ...(entry.sessionPeer ? { sessionPeer: entry.sessionPeer } : {}),
         },
         ts: entry.ts || null,
       }, { sessionId: entry.sessionId || null, threadId: entry.threadId || 'main', turnId: entry.turnId || entry.threadId || 'main', userTurnId: entry.userTurnId });
@@ -3009,7 +3130,7 @@ async function routeActiveEnvelopeToVpThread(sessionId, vpId, envelope, ingress)
   if (ingress.cancelled) return null;
   const { text, prompt, promptParts } = buildVpPromptPayload(vpId, envelope);
   const sceneId = envelope?._sceneId || null;
-  const runningThreads = getRunningThreads(sessionId, vpId).filter(candidate => (candidate.sceneId || null) === sceneId);
+  const runningThreads = getRunningThreads(sessionId, vpId).filter(candidate => !candidate.sessionPeer && (candidate.sceneId || null) === sceneId);
   let thread = null;
   let related = false;
 
@@ -3022,7 +3143,7 @@ async function routeActiveEnvelopeToVpThread(sessionId, vpId, envelope, ingress)
   const userRouting = envelope?._userTurnRouting;
   if (userRouting) {
     if (userRouting.relation === 'supplement') {
-      thread = getRunningThreads(sessionId, vpId).find(candidate => candidate.userTurnId === userRouting.userTurnId
+      thread = getRunningThreads(sessionId, vpId).find(candidate => !candidate.sessionPeer && candidate.userTurnId === userRouting.userTurnId
         && (candidate.sceneId || null) === sceneId
         && !vpAborts.get(threadKey(sessionId, vpId, candidate.threadId))?.signal.aborted) || null;
       related = Boolean(thread);
@@ -3188,6 +3309,7 @@ async function routeActiveEnvelopeToVpThread(sessionId, vpId, envelope, ingress)
   }
   registerUserExecution(sessionId, userTurnId, vpId, thread.threadId, turnId, text);
   thread.sceneId = sceneId;
+  thread.sessionPeer = Boolean(envelope?._sessionPeer);
   inbox.push({ envelope, turnId, thread });
   turnAbortMeta.set(turnId, { sessionId, vpId, threadId: thread.threadId, key });
 
@@ -3242,6 +3364,10 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
         publishSessionTurns(sessionId);
       }
       const vpAbort = new AbortController();
+      const peerSignal = envelope?._sessionPeerSignal;
+      const abortPeer = () => vpAbort.abort(peerSignal.reason);
+      if (peerSignal?.aborted) abortPeer();
+      else peerSignal?.addEventListener('abort', abortPeer, { once: true });
       vpAborts.set(key, vpAbort);
       turnAbortCtrls.set(turnId, vpAbort);
       turnAbortMeta.set(turnId, { sessionId, vpId, threadId: thread.threadId, key });
@@ -3284,11 +3410,22 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
             ts: envelope?.msg?.ts || null,
             clientMessageId: meta.clientMessageId || null,
           });
+          const row = envelope?._persistedUserMessage;
+          if (envelope._sessionPeer && row?.sessionPeer) {
+            sendSessionOutputFrame({ type: 'user', ts: row.ts || row.time || null,
+              message: { id: row.id, content: row.content, userTurnId: row.userTurnId,
+                relation: 'new', sessionPeer: row.sessionPeer },
+            }, { sessionId, vpId, threadId: thread.threadId, turnId, userTurnId: envelope._userTurnId });
+          }
         }
       } catch { /* never crash WS pipeline */ }
 
+      let result;
       try {
-        await runVpTurnWithEscalation({
+        if (envelope?._sessionPeer && (!envelope._persistedUserMessage?.sessionPeer || vpAbort.signal.aborted)) {
+          thread.status = 'idle';
+          emitQueuedTurnAbort({ sessionId, vpId, threadId }, turnId);
+        } else result = await runVpTurnWithEscalation({
           prompt,
           promptParts,
           sessionId,
@@ -3304,6 +3441,7 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
       } catch (err) {
         console.warn('[Yeaft] driveVp: runVpTurn failed', vpId, err?.message || err);
       } finally {
+        peerSignal?.removeEventListener('abort', abortPeer);
         turnAbortCtrls.delete(turnId);
         turnAbortMeta.delete(turnId);
         if (vpAborts.get(key) === vpAbort) vpAborts.delete(key);
@@ -3319,10 +3457,11 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
           }, { sessionId, vpId, threadId: thread.threadId, turnId });
         } catch { /* never crash WS pipeline */ }
       }
+      envelope?._sessionPeerComplete?.(result || { status: vpAbort.signal.aborted ? 'cancelled' : 'failed' });
       try {
         const injectedBy = envelope?.msg?.meta?.injectedBy;
         const isInternalMessage = injectedBy === 'route_forward' || injectedBy === 'task_result';
-        if (!retry && text && envelope?.msg && !isInternalMessage) {
+        if (!retry && text && envelope?.msg && !isInternalMessage && !envelope._sessionPeer) {
           sendSessionEvent({
             type: 'session_message',
             sessionId,
@@ -4547,6 +4686,8 @@ let scheduledTaskScheduler = null;
 
 /** Server authority is connection-scoped; cached context must not survive reconnect. */
 export function invalidateYeaftProjectContexts() {
+  collaborationTransport.abort();
+  collaborationTransport = new AbortController();
   projectContextBySession.clear();
   clearPendingAutoRouteProjectCommits();
 }
@@ -6142,7 +6283,7 @@ export function validateQuickSend(value, config) {
   return { model, effort, maxOutputTokens };
 }
 
-async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnConfig } = {}) {
+async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnConfig, authorizedCollaboration = false } = {}) {
   if (!msg || typeof msg !== 'object') return;
   const { text } = msg;
   // PR #721: image-only send is allowed — text may be empty when the
@@ -6189,6 +6330,15 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
   if (deliveryRetry && (!ctx.serverCapabilities?.has('session_send_retry') || typeof msg.id !== 'string' || !msg.id)) {
     return reject('delivery_retry_unavailable', 'The server does not support safe Session delivery retry.');
   }
+
+  const grant = authorizedCollaboration && msg._sessionCollaboration && ctx.serverCapabilities?.has(SESSION_COLLABORATION_CAPABILITY)
+    && msg.type === 'yeaft_session_send' && msg._requestClientId && !deliveryRetry && typeof msg.id === 'string' && msg.id
+    && typeof text === 'string' && Buffer.byteLength(text) <= 16 * 1024
+    ? normalizeCollaborationGrant(msg._sessionCollaboration, sessionId) : null;
+  if ((authorizedCollaboration || msg.collaboration || msg._sessionCollaboration) && !grant) {
+    return reject('session_collaboration_denied', 'Session collaboration is unavailable for this request.');
+  }
+  const collaboration = grant ? createSessionCollaboration({ ...grant, transport: collaborationTransport.signal }) : null;
 
   // Cache authority before the first await: an accepted send from the previous
   // transport must not repopulate stale context after disconnect invalidation.
@@ -6295,7 +6445,7 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
   try {
     return await dispatchAcceptedSessionSend({
       msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds,
-      tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject, deliveryRetry,
+      tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject, deliveryRetry, collaboration,
     });
   } finally {
     ingress.release();
@@ -6305,7 +6455,7 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
 
 async function dispatchAcceptedSessionSend({
   msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds,
-  tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject, deliveryRetry,
+  tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject, deliveryRetry, collaboration,
 }) {
   const ensureSessionStart = perfNowMs();
   await ensureSessionLoaded({ sessionMeta: sessionMetaForRuntime, perfTraceId });
@@ -6330,6 +6480,9 @@ async function dispatchAcceptedSessionSend({
 
 
   if (!sessionHandle) return reject('session_not_found', `Session ${sessionId} not found.`);
+  if (collaboration && (collaboration.transport.aborted || sessionMetaForRuntime?.task)) {
+    return reject('session_collaboration_denied', 'Session collaboration is unavailable for this request.');
+  }
 
   // Ingest user text. The coordinator persists, applies mention/fanout
   // rules, and calls deliver() (== enqueueForVp) for each chosen VP —
@@ -6348,6 +6501,15 @@ async function dispatchAcceptedSessionSend({
       const clientKey = typeof msg.id === 'string' && msg.id ? acceptedSessionClientKey(sessionId, messageId) : null;
       const priorDelivery = acceptedSessionClientMessages.get(clientKey);
       if (priorDelivery === 'accepted') return { ok: true, delivery: 'duplicate' };
+      if (collaboration) {
+        // A fresh collaboration is never automatically replayed after an
+        // Agent restart, including an ambiguous delivery before dispatch.
+        for (const row of sessionHandle.streamMessages()) {
+          if (row?.role === 'user' && row.meta?.clientMessageId === messageId) {
+            return reject('session_collaboration_denied', 'This collaboration message has already been submitted.');
+          }
+        }
+      }
       if (deliveryRetry) {
         // The coordinator's journal is written BEFORE VP admission. It can
         // prove a dispatch may have happened, not that it did. Retry only from
@@ -6465,7 +6627,7 @@ async function dispatchAcceptedSessionSend({
 
       if (quote?.id && sessionDeletionProjection(operations).references.has(quote.id)) quote = null;
       const routing = await classifySessionUserInput(sessionId, messageId, text, ingress, turnConfig,
-        sceneId ? [] : (mentions.length ? mentions : coord.parseMentions(text)), sceneId);
+        sceneId ? [] : (mentions.length ? mentions : coord.parseMentions(text)), sceneId, Boolean(collaboration));
       if (!routing) return rejectCancelled();
       // Once a new input is delivered, retire retries it superseded. Capture
       // tokens before dispatch so a newly failed attempt is not cleared too.
@@ -6478,6 +6640,7 @@ async function dispatchAcceptedSessionSend({
         _userTurnRouting: routing,
         _sceneId: sceneId,
         _userTurnId: routing.userTurnId,
+        _sessionCollaboration: collaboration,
         ...(routing.targetVpIds.length ? { _routingIntent: { targetVpIds: routing.targetVpIds, broadcast: false } } : {}),
         from: 'user',
         role: 'user',
@@ -6855,7 +7018,7 @@ async function runVpTurnWithEscalation(args) {
 
   const releaseActivity = beginSessionActivity(sessionId);
   const inner = runVpTurn({ ...args, escalationState }).finally(releaseActivity);
-  await raceWithEscalation(inner, {
+  return await raceWithEscalation(inner, {
     signal: vpAbort?.signal,
     graceMs: ESCALATE_AFTER_ABORT_MS,
     onEscalate: () => {
@@ -7113,6 +7276,16 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       // right inbox set.
       const sessionCtx = sessionContexts.get(sessionId);
       const sessionCoordinator = sessionCtx?.coord || null;
+      const grant = !retry && inboundEnvelope?._sessionCollaboration;
+      const sourceRow = inboundEnvelope?._persistedUserMessage;
+      if (grant && sourceRow?.userAuthored === true && sourceRow.sessionId === sessionId
+          && sourceRow.userTurnId === inboundEnvelope._userTurnId && !grant.transport.aborted) {
+        inboundEnvelope = { ...inboundEnvelope,
+          _sessionCollaborate: createSessionPeerDispatcher({ grant, sourceRow, owner, turnId, vpAbort }),
+          _sessionCollaborationTarget: { sessionName: grant.sessionName, mode: grant.mode },
+        };
+        delete inboundEnvelope._sessionCollaboration;
+      }
       const queryOpts = buildVpQueryOpts({
         vpId,
         sessionCoordinator,
@@ -7169,7 +7342,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
 
       const inboundInjectedBy = inboundEnvelope?.msg?.meta?.injectedBy;
       const inboundIsInternal = inboundInjectedBy === 'route_forward' || inboundInjectedBy === 'task_result';
-      const retryEnabled = !!thread && !!owner && !!inboundEnvelope?._persistedUserMessage && !inboundInjectedBy
+      const retryEnabled = !grant && !!thread && !!owner && !!inboundEnvelope?._persistedUserMessage && !inboundInjectedBy
         && !turnSessionMeta?.task && ctx.serverCapabilities?.has('session_turn_retry');
       const workDir = normalizeSessionWorkDir(turnSessionMeta?.workDir);
 
@@ -7248,14 +7421,14 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         // each write a copy of the user message, and history replay
         // would render the user's prompt N times.
         userAlreadyPersisted: true,
-        getPeerContext: () => peerVisibleContext(sessionId, turnId, peerContextSeen, inboundEnvelope?._sceneId),
+        getPeerContext: inboundEnvelope?._sessionPeer ? null : () => peerVisibleContext(sessionId, turnId, peerContextSeen, inboundEnvelope?._sceneId),
         peerTurnIds: liveSessionThreads(sessionId).filter(peer => peer !== thread)
           .flatMap(peer => [...(userTurnsFor(sessionId).get(peer.userTurnId)?.executions.keys() || [])]),
         currentUserMessage: inboundEnvelope?._persistedUserMessage || null,
         // Persist exact human ownership, not the most recently written prompt:
         // other VP threads can accept a new request before this one responds.
         causalRootId: inboundEnvelope?._causalRootId || inboundEnvelope?._persistedUserMessage?.id || null,
-        askUser: ({ question, options }, toolCall = null) => new Promise((resolve, reject) => {
+        askUser: inboundEnvelope?._sessionPeer ? null : ({ question, options }, toolCall = null) => new Promise((resolve, reject) => {
           const requestId = `ask_${randomUUID()}`;
           const signal = vpAbort.signal;
           const createdAt = Date.now();
@@ -7359,7 +7532,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
 
       if (escalationState?.escalated) return;
 
-      if (watchdogFailure || engineTerminalReason === 'aborted') {
+      if (watchdogFailure || engineTerminalReason === 'aborted' || (inboundEnvelope?._sessionPeer && vpAbort.signal.aborted)) {
         finishAbortedTurn(engineTerminalDetail);
         return;
       }
@@ -7428,6 +7601,12 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         // the message-status terminal so the web client can flip the
         // assistant message status from 'pending' → 'completed'.
         emitVpTurnEnd('end_turn');
+        if (inboundEnvelope?._sessionPeer) {
+          const reply = assistantTextParts.join('').trim();
+          return reply ? { status: 'completed', reply: reply.slice(0, SESSION_COLLABORATION_TEXT_LIMIT),
+            ...(reply.length > SESSION_COLLABORATION_TEXT_LIMIT ? { truncated: true } : {}) }
+            : { status: 'no_reply' };
+        }
       }
     } finally {
       subAgentUsageSink?.detach();
@@ -7770,7 +7949,9 @@ function persistInboundMessageOnceByMsgId({ envelope = null, msgId, text, sessio
     };
     if (sessionId) record.sessionId = sessionId;
     if (persistRole === 'user') {
-      record.userAuthored = true;
+      const sessionPeer = normalizeSessionPeer(envelope?._sessionPeer);
+      record.userAuthored = !sessionPeer;
+      if (sessionPeer) record.sessionPeer = sessionPeer;
       if (clientMessageId && typeof clientMessageId === 'string') {
         record.clientMessageId = clientMessageId;
       }
@@ -7800,7 +7981,7 @@ function persistInboundMessageOnceByMsgId({ envelope = null, msgId, text, sessio
     if (persistRole === 'user' && envelope?._userTurnRouting?.relation === 'new' && rootTurn?.startedAt) {
       record.time = new Date(rootTurn.startedAt).toISOString();
     }
-    const persisted = session.conversationStore.append(record);
+    const persisted = session.conversationStore.append(record, { strict: Boolean(envelope?._sessionPeer || envelope?._sessionCollaboration) });
     _persistedInboundRows.set(dedupKey, persisted);
     if (envelope) envelope._persistedUserMessage = persisted;
     return true;
@@ -8434,8 +8615,8 @@ export function handleYeaftAskUserAnswer(msg = {}) {
   return settlePendingUserPrompt(requestId, pending, { answers: msg.answers || {} });
 }
 
-export async function handleYeaftSessionSend(msg) {
-  const result = await runYeaftSessionSend(msg);
+export async function handleYeaftSessionSend(msg, opts) {
+  const result = await runYeaftSessionSend(msg, opts);
   if (result?.ok && msg.deliveryReceipt === 1 && ctx.serverCapabilities?.has('session_send_receipt')
       && typeof msg._requestClientId === 'string' && msg._requestClientId
       && typeof msg.id === 'string' && msg.id

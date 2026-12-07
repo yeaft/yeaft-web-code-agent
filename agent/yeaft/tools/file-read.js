@@ -10,6 +10,7 @@
 
 import { createHash } from 'node:crypto';
 import { defineTool } from './types.js';
+import { verifySessionPeerPath } from './session-peer-workspace.js';
 import { readFile, stat } from 'fs/promises';
 import { existsSync } from 'fs';
 import { resolve, extname } from 'path';
@@ -186,7 +187,11 @@ Guidelines:
     }
 
     const cwd = ctx?.cwd || process.cwd();
-    const absPath = resolve(cwd, file_path);
+    let absPath = resolve(cwd, file_path);
+    if (ctx?.inboundEnvelope?._sessionPeer) {
+      try { absPath = await verifySessionPeerPath(ctx.inboundEnvelope._sessionPeerWorkspace, file_path); }
+      catch (error) { return JSON.stringify({ error: error.message }); }
+    }
 
     // Check existence
     if (!existsSync(absPath)) {
