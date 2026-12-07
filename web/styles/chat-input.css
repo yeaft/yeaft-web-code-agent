@@ -6,6 +6,54 @@
   flex-shrink: 0;
 }
 
+.session-collaboration-picker {
+  margin: 0 0 4px;
+  padding-inline: 8px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  overflow: clip;
+  overflow-clip-margin: 4px;
+}
+
+.session-collaboration-picker summary {
+  width: fit-content;
+  max-width: 100%;
+  min-height: 24px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-collaboration-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 4px;
+}
+
+.session-collaboration-fields label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  max-width: min(100%, 360px);
+  gap: 4px;
+}
+
+.session-collaboration-fields select {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  min-height: 32px;
+  font: inherit;
+}
+
+.session-collaboration-picker p {
+  margin: 4px 0 8px;
+}
+
 .composer-connection {
   display: flex;
   align-items: center;

@@ -12,6 +12,7 @@
  */
 import MessageList from '../MessageList.js';
 import ChatInput from '../ChatInput.js';
+import { createSessionPeerNavigation, SESSION_PEER_NAVIGATION } from '../../utils/session-collaboration.js';
 import CosmosComposerTuning from './CosmosComposerTuning.js';
 import NavigationIcon from '../NavigationIcon.js';
 import VpTimelinePane from '../VpTimelinePane.js';
@@ -571,6 +572,7 @@ export default {
               :conversation-id="isYeaftView ? store.yeaftConversationId : store.currentConversation"
               :draft-key="composerDraftKey"
               :send-fn="isYeaftView ? sendYeaftMessage : null"
+              :collaboration-source="activeGroup"
               :hide-vp-mentions="isYeaftView && sceneSession"
               :quick-send-enabled="isYeaftView"
               :quote="messageQuote"
@@ -708,6 +710,9 @@ export default {
     let sceneUpdateSeq = 0;
     const messageQuote = Vue.ref(null);
     const messageListRef = Vue.ref(null);
+    Vue.provide(SESSION_PEER_NAVIGATION, createSessionPeerNavigation(store,
+      () => props.agent?.id,
+      target => messageListRef.value?.revealMessage?.(target), Vue.nextTick));
     const chatInputRef = Vue.ref(null);
 
     const isYeaftView = Vue.computed(() => store.currentView === 'yeaft');
@@ -1886,7 +1891,7 @@ export default {
       }
     }
 
-    function sendYeaftMessage(text, attachmentInfos, quote, quickSend) {
+    function sendYeaftMessage(text, attachmentInfos, quote, quickSend, collaboration) {
       const groupId = store.yeaftActiveSessionFilter || sessionsStore?.activeSessionId;
       if (!groupId) return false;
       tuningRef.value?.close?.(false);
@@ -1900,6 +1905,7 @@ export default {
         quote,
         cosmosDelivery: true,
         ...(quickSend ? { quickSend } : {}),
+        ...(collaboration ? { collaboration } : {}),
       });
       if (res !== false) {
         emit('message-sent', { agentId: props.agent.id, planetId: props.planetId });

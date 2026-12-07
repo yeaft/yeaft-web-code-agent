@@ -44,6 +44,51 @@ import {
 } from '../yeaft-managed-skill-capability.js';
 
 
+const SESSION_COLLABORATION_DENIED = 'session_collaboration_denied';
+const SESSION_COLLABORATION_MAX_TEXT_BYTES = 16 * 1024;
+
+function validCollaborationSessionId(id) {
+  return typeof id === 'string' && id.length <= 128 && id === id.trim()
+    && /^session_[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id);
+}
+
+function canCollaborate(client, agent) {
+  return !CONFIG.skipAuth && client.authenticated && !!client.userId
+    && agent?.ownerId === client.userId && agent.ws?.readyState === 1
+    && Array.isArray(agent.capabilities) && agent.capabilities.includes('session_collaboration')
+    && !hasLegacyWorkCenterRuntime(agent);
+}
+
+/** Resolve one user turn's authority using the two owner/Agent-scoped catalog rows. */
+function resolveSessionCollaboration(client, agentId, agent, msg) {
+  const { collaboration, sessionId, text, id, deliveryRetry } = msg;
+  if (!canCollaborate(client, agent) || deliveryRetry === 1
+      || !collaboration || typeof collaboration !== 'object' || Array.isArray(collaboration)
+      || !Object.hasOwn(collaboration, 'sessionId') || !Object.hasOwn(collaboration, 'mode')
+      || Object.keys(collaboration).length !== 2
+      || !validCollaborationSessionId(sessionId) || !validCollaborationSessionId(collaboration.sessionId)
+      || collaboration.sessionId === sessionId || !['ask', 'delegate'].includes(collaboration.mode)
+      || typeof id !== 'string' || !id || id.length > 256 || id !== id.trim() || /[\x00-\x1f\x7f-\x9f]/.test(id)
+      || typeof text !== 'string' || text.length > SESSION_COLLABORATION_MAX_TEXT_BYTES || !text.trim()
+      || Buffer.byteLength(text) > SESSION_COLLABORATION_MAX_TEXT_BYTES) return null;
+
+  const ownerId = client.userId;
+  const targetId = collaboration.sessionId;
+  const source = yeaftSessionDb.getForAgent(ownerId, agentId, sessionId);
+  const target = yeaftSessionDb.getForAgent(ownerId, agentId, targetId);
+  if (source?.isArchived !== false || target?.isArchived !== false || source.task || target.task) return null;
+
+  // Only authority/target context crosses this boundary. Files and quotes in
+  // the outer send still belong to the source Session, never to the target.
+  return {
+    sessionId: targetId,
+    sessionName: target.name,
+    sourceSessionName: source.name,
+    mode: collaboration.mode,
+    ownerId,
+  };
+}
+
 function isRetiredCollabSessionId(id) {
   return typeof id === 'string' && id.startsWith('cr' + 'ew_');
 }
@@ -106,15 +151,17 @@ async function sendYeaftSessionSendError(client, msg, agentId, code = 'agent_una
     id: msg.id ?? null,
     clientMessageId: msg.id ?? null,
     code,
-    message: code === 'invalid_attachment'
-      ? 'Session message was not sent: an attachment is missing, expired, invalid, or unavailable. Please upload the files again.'
-      : code === 'agent_access_denied'
-        ? 'Agent access denied; Session message was not sent.'
-        : code === 'session_auto_route_unsupported'
-          ? 'The selected Agent must be upgraded to support automatic Session routing.'
-          : code === 'legacy_work_center_active'
-            ? LEGACY_WORK_CENTER_UPGRADE
-            : 'No agent available; Session message was not sent. Please retry.',
+    message: code === SESSION_COLLABORATION_DENIED
+      ? 'Session collaboration was not sent. It requires a new text message and two different active, non-scheduled Sessions you own on a supporting Agent.'
+      : code === 'invalid_attachment'
+        ? 'Session message was not sent: an attachment is missing, expired, invalid, or unavailable. Please upload the files again.'
+        : code === 'agent_access_denied'
+          ? 'Agent access denied; Session message was not sent.'
+          : code === 'session_auto_route_unsupported'
+            ? 'The selected Agent must be upgraded to support automatic Session routing.'
+            : code === 'legacy_work_center_active'
+              ? LEGACY_WORK_CENTER_UPGRADE
+              : 'No agent available; Session message was not sent. Please retry.',
   });
 }
 
@@ -371,6 +418,14 @@ function skippedYeaftDreamResult(msg, reason) {
  *        update_conversation_settings, ask_user_answer, btw_question
  */
 export async function handleClientConversation(clientId, client, msg, checkAgentAccess) {
+  // Browser frames cannot carry a collaboration grant, even on legacy relays.
+  if (Object.hasOwn(msg, '_sessionCollaboration')) delete msg._sessionCollaboration;
+  if (['session_collaboration_authorized', 'session_collaboration_checked', 'session_collaboration_check'].includes(msg.type)) return true;
+  const requestsCollaboration = Object.hasOwn(msg, 'collaboration');
+  if (requestsCollaboration && msg.type !== 'yeaft_session_send') {
+    await sendYeaftSessionSendError(client, msg, msg.agentId || client.currentAgent, SESSION_COLLABORATION_DENIED);
+    return true;
+  }
   if (await handleClientSessionTurnRetry(clientId, client, msg)) return true;
   if (typeof msg.type === 'string' && await handleClientSessionTurnDelete(clientId, client, msg)) return true;
   if (await handleClientScheduledTaskReceipts(client, msg)) return true;
@@ -1899,6 +1954,19 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           });
           return true;
         }
+        const collaborationAgent = requestsCollaboration ? agents.get(relayAgentId) : null;
+        let sessionCollaboration = null;
+        if (requestsCollaboration) {
+          try {
+            sessionCollaboration = resolveSessionCollaboration(client, relayAgentId, collaborationAgent, msg);
+          } catch (error) {
+            console.warn('[Server] Session collaboration catalog lookup failed:', error.code || error.name);
+          }
+          if (!sessionCollaboration) {
+            await sendYeaftSessionSendError(client, msg, relayAgentId, SESSION_COLLABORATION_DENIED);
+            return true;
+          }
+        }
         const isAutoRouteSend = relayType === 'yeaft_auto_route_send';
         const isSessionSend = relayType === 'yeaft_session_send' || relayType === 'yeaft_session_chat' || isAutoRouteSend;
         if (msg.perfTraceId) {
@@ -1988,7 +2056,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           });
           return true;
         }
-        const relayAgent = agents.get(relayAgentId);
+        const relayAgent = collaborationAgent || agents.get(relayAgentId);
         if (!relayAgent || relayAgent.ws?.readyState !== 1) {
           if (isSessionSend) {
             await sendYeaftSessionSendError(client, msg, relayAgentId);
@@ -2035,6 +2103,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           _shareOwnerId: _untrustedShareOwner,
           _knowledgeSessionIds: _untrustedKnowledgeIds,
           _requestClientId: _untrustedRequestClientId,
+          collaboration: _publicCollaboration,
           cosmosDelivery,
           deliveryReceipt,
           deliveryRetry,
@@ -2042,6 +2111,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           ...rest
         } = msg;
         rest.type = relayType;
+        if (sessionCollaboration) rest._sessionCollaboration = sessionCollaboration;
         const supportsDeliveryRetry = relayType === 'yeaft_session_send' && relayAgent.capabilities?.includes('session_send_retry');
         const isDeliveryRetry = relayType === 'yeaft_session_send' && deliveryRetry === 1;
         if (isDeliveryRetry) {
@@ -2233,13 +2303,20 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           }
           let dispatched = false;
           try {
-            dispatched = await forwardToAgent(relayAgentId, rest);
+            dispatched = sessionCollaboration
+              ? await sendToAgent(relayAgent, { ...rest, type: 'session_collaboration_authorized' }, {
+                // Encryption may yield. Do not send the original grant on a
+                // superseding connection or after ownership/capability changed.
+                shouldSend: () => agents.get(relayAgentId) === relayAgent
+                  && client.userId === sessionCollaboration.ownerId && canCollaborate(client, relayAgent),
+              })
+              : await forwardToAgent(relayAgentId, rest);
           } catch { /* Preserve uploads and report a correlated failure below. */ }
           if (!dispatched) {
             if (pendingAutoRouteRegistration) {
               discardPendingAutoRouteProjectDispatch(relayAgentId, pendingAutoRouteRegistration.commitToken);
             }
-            await sendYeaftSessionSendError(client, msg, relayAgentId);
+            await sendYeaftSessionSendError(client, msg, relayAgentId, sessionCollaboration ? SESSION_COLLABORATION_DENIED : 'agent_unavailable');
           } else if (!supportsDeliveryRetry || deliveryReceipt !== 1) {
             for (const fileId of sessionFileIds) pendingFiles.delete(fileId);
           }

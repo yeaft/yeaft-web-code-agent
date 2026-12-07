@@ -18,6 +18,14 @@
 export function sameUserMessage(a, b) {
   if (!a || !b) return false;
   if (a.type !== 'user' || b.type !== 'user') return false;
+  if (a.sessionPeer || b.sessionPeer) {
+    if (!a.sessionPeer || !b.sessionPeer || a.sessionId !== b.sessionId) return false;
+    const aId = a.messageId || a.persistedMessageId;
+    const bId = b.messageId || b.persistedMessageId;
+    if (aId && bId) return aId === bId;
+    return a.sessionPeer.sessionId === b.sessionPeer.sessionId
+      && !!a.sessionPeer.messageId && a.sessionPeer.messageId === b.sessionPeer.messageId;
+  }
   // Strong path: both sides have a stamped id → match by id only.
   if (a.clientMessageId && b.clientMessageId) {
     return a.clientMessageId === b.clientMessageId;

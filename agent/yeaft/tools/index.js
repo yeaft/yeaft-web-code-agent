@@ -58,6 +58,7 @@ import listAgents from './list-agents.js';
 
 // --- P1 Routing tools (task-334d) ---
 import routeForward from './route-forward.js';
+import sessionCollaborate from './session-collaborate.js';
 import { peerAgentTools } from './peer-agents.js';
 
 // --- P1 Durable work ---
@@ -128,6 +129,7 @@ export const allTools = [
 
   // P1 Routing (task-334d)
   routeForward,
+  sessionCollaborate,
 
   // P1 Peer Agent Collaboration
   ...peerAgentTools,

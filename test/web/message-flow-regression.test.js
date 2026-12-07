@@ -11,6 +11,8 @@ import VpTimelinePane from '../../web/components/VpTimelinePane.js';
 import en from '../../web/i18n/en.js';
 import { applySubAgentUsage } from '../../web/stores/helpers/sub-agent-usage.js';
 import { normalizeQueryProgress } from '../../web/stores/helpers/query-progress.js';
+import { createI18n } from '../../web/utils/i18n.js';
+import { createSessionPeerNavigation, SESSION_PEER_NAVIGATION } from '../../web/utils/session-collaboration.js';
 
 const storeFactories = new Map();
 function defineStore(id, options) {
@@ -56,6 +58,167 @@ globalThis.Pinia = {
 const { useChatStore } = await import('../../web/stores/chat.js');
 const { useSessionsStore } = await import('../../web/stores/sessions.js');
 const { handleAgentList } = await import('../../web/stores/helpers/handlers/agentHandler.js');
+const { handleYeaftHistoryChunk } = await import('../../web/stores/helpers/handlers/conversationHandler.js');
+const { default: ChatInput } = await import('../../web/components/ChatInput.js');
+const { default: MessageItem } = await import('../../web/components/MessageItem.js');
+const { default: ToolLine } = await import('../../web/components/ToolLine.js');
+
+describe('explicit Session collaboration', () => {
+  function setup() {
+    storeFactories.clear();
+    runtimeSessionsStore.sessionList = ['source', 'target', 'task', 'hidden'].map(id => ({
+      id, agentId: 'agent-a', ...(id === 'task' ? { task: {} } : {}),
+    })).concat({ id: 'target', agentId: 'agent-b' });
+    runtimeSessionsStore.setActive('source', 'agent-a');
+    const store = useChatStore();
+    Object.assign(store, {
+      currentView: 'yeaft', currentAgent: 'agent-a', yeaftAgentId: 'agent-a', yeaftActiveSessionFilter: 'source',
+      yeaftConversationId: 'conv', yeaftConversationIdsByAgent: { 'agent-a': 'conv' }, activeConversations: ['conv'],
+      authenticated: true, _hasHandledAgentList: true, connectionState: 'connected',
+      sessionCollaborationSupported: true,
+      agents: ['agent-a', 'agent-b'].map(id => ({ id, online: true, capabilities: ['session_collaboration', 'session_send_retry'] })),
+      sessionCatalogProtocolSupported: true, sessionCatalogLoaded: true, sidebarCatalogAuthGeneration: 0,
+      sessionCatalog: runtimeSessionsStore.sessionList.map(({ id, agentId }) => ({
+        catalogKey: `${agentId}/${id}`, title: id, availability: 'online', hidden: id === 'hidden',
+        routeRef: { agentId, sessionId: id, runtimeProvider: 'yeaft' },
+      })),
+      sendWsMessage: vi.fn(() => true),
+    });
+    Object.assign(globalThis.Pinia, { useChatStore, useAuthStore: () => ({}), useVpStore: () => ({}) });
+    globalThis.Vue = Vue;
+    return store;
+  }
+
+  const i18n = { install: app => createI18n(app, { en }) };
+  const peer = { sessionId: 'target', sessionName: 'Design notes', messageId: 'm0003', userTurnId: 'root', mode: 'ask' };
+
+  it('gates eligible targets by both capabilities and sends only the explicitly requested collaboration', () => {
+    const store = setup();
+    const candidates = () => store.sessionCollaborationTargets(runtimeSessionsStore.sessionList[0]);
+    const send = (collaboration) => store.sendYeaftSessionMessage({ groupId: 'source', text: 'draft', collaboration });
+    expect(candidates().map(row => row.catalogKey)).toEqual(['agent-a/target']);
+    store.sessionCollaborationSupported = false;
+    expect(send({ sessionId: 'target', mode: 'delegate' })).toBe(false);
+    store.sessionCollaborationSupported = true;
+    store.agents[0].capabilities = [];
+    expect(candidates()).toEqual([]);
+    store.agents[0].capabilities = ['session_collaboration', 'session_send_retry'];
+    expect(send({ sessionId: 'task', mode: 'delegate' })).toBe(false);
+    expect(send({ sessionId: 'target', mode: 'unlimited' })).toBe(false);
+    expect(store.sendWsMessage).not.toHaveBeenCalled();
+    try {
+      expect(send({ sessionId: 'target', mode: 'delegate', extra: true })).toBe(true);
+      expect(send()).toBe(true);
+      const [withPeer, plain] = store.sendWsMessage.mock.calls.map(args => args[0]);
+      expect(withPeer).toMatchObject({ type: 'yeaft_session_send', agentId: 'agent-a', sessionId: 'source',
+        collaboration: { sessionId: 'target', mode: 'delegate' } });
+      expect(withPeer.collaboration).not.toHaveProperty('extra');
+      expect(plain).not.toHaveProperty('collaboration');
+      store.handleYeaftOutput({ agentId: 'agent-a', sessionId: 'source', data: {
+        type: 'error', code: 'session_collaboration_denied', clientMessageId: withPeer.id,
+      } });
+      const rejected = store.messagesMap.conv.find(row => row.clientMessageId === withPeer.id);
+      expect(rejected).toMatchObject({ deliveryState: 'rejected', status: 'error' });
+      expect(store.canRetryYeaftSessionSend(rejected)).toBe(false);
+    } finally { store.finishStreamingForConversation('conv'); }
+  });
+
+  it('retains rejected picker choices, clears them on acceptance or Session change, and never enables a generic composer', async () => {
+    const store = setup();
+    const sendFn = vi.fn().mockReturnValueOnce(false).mockResolvedValueOnce(true).mockReturnValue(true);
+    const input = mount(ChatInput, { props: { sendFn, enableCanvasRefs: false,
+      collaborationSource: runtimeSessionsStore.sessionList[0] }, global: { plugins: [i18n] } });
+    try {
+      const chooseTarget = () => input.get('.session-collaboration-fields select').setValue('target');
+      const sendText = async (text) => {
+        await input.get('textarea').setValue(text);
+        input.vm.send();
+        await Vue.nextTick();
+      };
+      const summary = () => input.get('.session-collaboration-picker summary').text();
+      expect(summary()).toBe(en['yeaft.collaboration.label']);
+      await chooseTarget();
+      await input.findAll('.session-collaboration-fields select')[1].setValue('delegate');
+      expect(input.get('.session-collaboration-picker p').text()).toBe(en['yeaft.collaboration.delegateHint']);
+      await sendText('one');
+      expect(sendFn.mock.calls.at(-1)[4]).toEqual({ sessionId: 'target', mode: 'delegate' });
+      expect(input.get('textarea').element.value).toBe('one');
+      await sendText('one');
+      await Vue.nextTick();
+      expect(summary()).toBe(en['yeaft.collaboration.label']);
+      await sendText('two');
+      expect(sendFn.mock.calls.at(-1)).toEqual(['two', undefined]);
+      await chooseTarget();
+      await input.setProps({ collaborationSource: runtimeSessionsStore.sessionList[1] });
+      expect(summary()).toBe(en['yeaft.collaboration.label']);
+      await input.setProps({ collaborationSource: null });
+      expect(input.find('.session-collaboration-picker').exists()).toBe(false);
+      expect(store.sendWsMessage).not.toHaveBeenCalled();
+    } finally { input.unmount(); }
+  });
+
+  it('keeps peer live/replayed rows separate from a human echo and attributes the quote and audit', async () => {
+    const store = setup();
+    store.sendYeaftSessionMessage({ groupId: 'source', text: 'same text' });
+    const clientMessageId = store.messagesMap.conv[0].clientMessageId;
+    const envelope = { agentId: 'agent-a', sessionId: 'source', conversationId: 'conv' };
+    const content = 'same text';
+    const receive = () => store.handleYeaftOutput({ ...envelope, data: {
+      type: 'user', message: { id: 'm0002', content, clientMessageId, sessionPeer: peer },
+    } });
+    try {
+      receive(); receive();
+      expect(store.messagesMap.conv).toHaveLength(2);
+      expect(store.messagesMap.conv.find(row => row.id === 'm0002')).toMatchObject({ sessionPeer: peer });
+      handleYeaftHistoryChunk(store, { ...envelope, mode: 'recent', messages: [
+        { role: 'user', id: 'm0001', content, clientMessageId },
+        { role: 'user', id: 'm0002', content, clientMessageId, sessionPeer: peer },
+      ] });
+      expect(store.messagesMap.conv.filter(row => row.type === 'user')).toHaveLength(2);
+      const open = vi.fn();
+      const bubble = mount(MessageItem, { props: { message: store.messagesMap.conv.find(row => row.id === 'm0002') },
+        global: { plugins: [i18n], provide: { [SESSION_PEER_NAVIGATION]: { descriptor: () => ({}), open } } } });
+      try {
+        const button = bubble.get('button.message-session-peer');
+        expect(button.text()).toBe('From Session: Design notes');
+        expect(bubble.vm.userQuote.author).toBe(button.text());
+        await button.trigger('click');
+        expect(open).toHaveBeenCalledWith(peer);
+      } finally { bubble.unmount(); }
+      const audit = mount(ToolLine, { props: { toolName: 'SessionCollaborate', toolInput: { message: 'Review this' },
+        hasResult: true, toolResult: JSON.stringify({ status: 'ok', sessionName: 'Design notes', mode: 'ask', reply: 'Looks good' }) } });
+      try {
+        expect(audit.get('[role=button]').text()).toContain('Ask · Design notes');
+        await audit.get('[role=button]').trigger('keydown.enter');
+        expect(audit.get('.tool-expand').text()).toContain('Review this');
+        expect(audit.get('.tool-expand').text()).toContain('Looks good');
+      } finally { audit.unmount(); }
+    } finally { store.finishStreamingForConversation('conv'); }
+  });
+
+  it('looks up an exact bounded anchor on the owning Agent and keeps the source Session open if missing', async () => {
+    const store = setup();
+    store.openCatalogSession = vi.fn(({ routeRef }) => { store.yeaftActiveSessionFilter = routeRef.sessionId; return true; });
+    store.revealYeaftMessage = vi.fn(() => false);
+    store.revealYeaftHistoryResult = vi.fn(async () => true);
+    const reveal = vi.fn(() => true);
+    const navigation = createSessionPeerNavigation(store, () => 'agent-a', reveal, Vue.nextTick);
+    const opening = navigation.open(peer);
+    const [request] = store.sendWsMessage.mock.calls.at(-1);
+    expect(request).toMatchObject({ type: 'yeaft_load_history_outline', beforeSeq: 4, sessionId: 'target', agentId: 'agent-a' });
+    const anchor = { messageId: 'm0003', seq: 3, entryId: 'entry', entryStartSeq: 3, indexGeneration: 1 };
+    expect(store.handleYeaftHistoryOutline({ ...request, agentId: 'agent-b', results: [anchor] })).toBe(false);
+    expect(store.handleYeaftHistoryOutline({ ...request, results: [anchor] })).toBe(true);
+    expect(await opening).toBe(true);
+    expect(reveal).toHaveBeenCalledExactlyOnceWith({ ...anchor, agentId: 'agent-a', sessionId: 'target' });
+    reveal.mockClear();
+    const missing = navigation.open(peer);
+    store.handleYeaftHistoryOutline({ ...store.sendWsMessage.mock.calls.at(-1)[0], results: [{ ...anchor, messageId: 'm0002', seq: 2 }] });
+    expect(await missing).toBe(true);
+    expect(store.activeSessionRoute).toMatchObject({ agentId: 'agent-a', sessionId: 'target' });
+    expect(reveal).not.toHaveBeenCalled();
+  });
+});
 
 describe('message flow regressions', () => {
   it('keeps concurrent user-turn identities, tools and terminal state isolated through live routing and replay', async () => {

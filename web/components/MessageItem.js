@@ -2,6 +2,8 @@ import { openImagePreview } from '../utils/imagePreview.js';
 import { getSelectionLabel } from '../utils/expert-roles.js';
 import { normalizeTerminalOutput } from '../utils/terminal-output.js';
 import { formatSessionMessageDateTime, quoteFromUserMessage } from '../utils/session-message-quote.js';
+import { SESSION_PEER_NAVIGATION } from '../utils/session-collaboration.js';
+import { t as translate } from '../utils/i18n.js';
 
 export default {
   name: 'MessageItem',
@@ -21,7 +23,8 @@ export default {
       <!-- User message -->
       <template v-if="message.type === 'user'">
         <div class="message-user-meta">
-          <span class="message-user-author">{{ $t('message.you') }}</span>
+          <button v-if="canOpenSessionPeer" type="button" class="btn-ghost message-user-author message-session-peer" :title="userAuthor" @click="openSessionPeer">{{ userAuthor }}</button>
+          <span v-else class="message-user-author" :class="{ 'message-session-peer': message.sessionPeer }" :title="message.sessionPeer ? userAuthor : null">{{ userAuthor }}</span>
           <template v-if="messageTime">
             <span class="message-user-meta-separator" aria-hidden="true">·</span>
             <span class="message-time" :title="messageTimeFull">{{ messageTime }}</span>
@@ -185,7 +188,7 @@ export default {
     const store = Pinia.useChatStore();
     const showAttachments = Vue.ref(false);
     const previewStates = Vue.reactive(new Map());
-    const t = Vue.inject('t');
+    const t = Vue.inject('t', translate);
     const showPendingSpinner = Vue.ref(false);
     let pendingSpinnerTimer = null;
 
@@ -257,7 +260,12 @@ export default {
     });
 
     const displayContent = Vue.computed(() => normalizeTerminalOutput(props.message.content || ''));
-    const userQuote = Vue.computed(() => quoteFromUserMessage(props.message, t('message.you')));
+    const peerNavigation = Vue.inject(SESSION_PEER_NAVIGATION, null);
+    const userAuthor = Vue.computed(() => props.message.sessionPeer
+      ? t('message.fromSession', { name: props.message.sessionPeer.sessionName }) : t('message.you'));
+    const canOpenSessionPeer = Vue.computed(() => !!peerNavigation?.descriptor(props.message.sessionPeer));
+    const openSessionPeer = () => peerNavigation?.open(props.message.sessionPeer);
+    const userQuote = Vue.computed(() => quoteFromUserMessage(props.message, userAuthor.value));
 
     const toggleAttachments = () => {
       showAttachments.value = !showAttachments.value;
@@ -343,6 +351,7 @@ export default {
       retryDeliverySend,
       displayContent,
       userQuote,
+      userAuthor, canOpenSessionPeer, openSessionPeer,
       showAttachments,
       previewStates,
       isSessionAttachment,

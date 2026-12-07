@@ -4,6 +4,7 @@ import { userMessageRoute } from './yeaft-session-turns.js';
 import { resetProcessingWatchdog, stopProcessingWatchdog } from './watchdog.js';
 import { markAllToolsCompleted } from './handlers/conversationHandler.js';
 import { sameUserMessage } from './dedup.js';
+import { normalizeSessionPeer } from '../../utils/session-collaboration.js';
 import { applyToolResult, recordLiveSessionTool, recordLiveSessionToolResult } from './session-tool-details.js';
 import { isQueryExecutionSettled } from './query-progress.js';
 import { markTurnResponseKinds } from '../../utils/turn-response.js';
@@ -268,8 +269,10 @@ export function handleAssistantOutputFrame(store, conversationId, data, frameAge
     // Yeaft and provider adapters may use a user-role frame for model-only
     // protocol messages. Tool results still need to update their ToolLine, but
     // this provenance must block the fallback human-bubble branch below.
+    const sessionPeer = store._currentYeaftSessionId
+      ? normalizeSessionPeer(data.message?.sessionPeer || data.sessionPeer) : null;
     const modelOnlyUserFrame = data.internal === true || data.message?.internal === true
-      || data.userAuthored === false || data.message?.userAuthored === false;
+      || (!sessionPeer && (data.userAuthored === false || data.message?.userAuthored === false));
 
     // Legacy Claude CLI quirk: skill/slash command local output (e.g.
     // /context, /cost) is echoed as a user frame whose content is wrapped
@@ -351,7 +354,7 @@ export function handleAssistantOutputFrame(store, conversationId, data, frameAge
       // sides have an id, content-equality only as a legacy fallback.
       // See review I2 (Fowler) for why this lives in a single helper
       // rather than being reimplemented at each gate.
-      const echoClientMsgId = data.message?.clientMessageId || data.clientMessageId || null;
+      const echoClientMsgId = sessionPeer ? null : data.message?.clientMessageId || data.clientMessageId || null;
       const route = userMessageRoute(store, frameAgentId, store._currentYeaftSessionId, echoClientMsgId || data.message?.id);
       const userTurnId = data.message?.userTurnId || store._currentYeaftUserTurnId || route?.userTurnId || null;
       const turnRelation = data.message?.turnRelation || data.message?.relation || route?.turnRelation || null;
@@ -360,7 +363,8 @@ export function handleAssistantOutputFrame(store, conversationId, data, frameAge
       const echoCandidate = {
         type: 'user',
         content: userContent,
-        clientMessageId: echoClientMsgId
+        clientMessageId: echoClientMsgId,
+        ...(sessionPeer ? { sessionPeer, sessionId: store._currentYeaftSessionId, messageId: data.message?.id } : {}),
       };
       const msgs = store.messagesMap[conversationId] || [];
       const duplicate = msgs.some(m => sameUserMessage(m, echoCandidate));
@@ -371,6 +375,7 @@ export function handleAssistantOutputFrame(store, conversationId, data, frameAge
           ...(persistedId ? { persistedMessageId: persistedId } : {}),
           type: 'user',
           content: userContent,
+          ...(sessionPeer ? { sessionPeer } : {}),
           ...(userTurnId ? { userTurnId } : {}),
           ...(turnRelation ? { turnRelation } : {}),
           // Preserve attachment metadata from agent history replay

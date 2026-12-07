@@ -135,8 +135,9 @@ export function handleYeaftSessionSendError(store, msg) {
   if (!msg.clientMessageId || optimisticIndex < 0) return;
   const optimistic = rows[optimisticIndex];
   if (optimistic.status === 'error') return;
+  const content = msg.code === 'session_collaboration_denied' ? t('yeaft.collaboration.denied') : msg.message;
   optimistic.status = 'error';
-  optimistic.error = msg.message;
+  optimistic.error = content;
   store.recordYeaftSessionPreview?.(msg.sessionId, msg.agentId, {
     cancelTurn: true,
     rootId: msg.clientMessageId,
@@ -144,7 +145,7 @@ export function handleYeaftSessionSendError(store, msg) {
   });
   store.addMessageToConversation(conversationId, {
     type: 'error',
-    content: msg.message,
+    content,
     agentId: msg.agentId,
     sessionId: msg.sessionId,
     turnId: msg.clientMessageId,
@@ -427,6 +428,7 @@ export function handleMessage(store, msg) {
     case 'auth_result':
       store.idleAgentUpgradeSupported = msg.success === true && msg.idleAgentUpgradeProtocol === 1;
       store.yeaftSessionDeleteTurnSupported = msg.success === true && msg.yeaftSessionDeleteTurn === true;
+      store.sessionCollaborationSupported = msg.success === true && msg.sessionCollaborationSupported === true;
       if (msg.success) {
         store.authenticated = true;
         syncConnectionNotice(store);

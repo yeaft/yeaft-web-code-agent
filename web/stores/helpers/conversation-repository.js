@@ -1,6 +1,7 @@
 import { isDurableYeaftHistoryRow, yeaftHistoryRowSeq } from './yeaft-history-cache.js';
 import { mergeSubAgentUsage } from './sub-agent-usage.js';
 import { settleSessionSend } from './yeaft-send-delivery.js';
+import { sameUserMessage } from './dedup.js';
 
 const repositories = new WeakMap();
 
@@ -145,8 +146,10 @@ function findMatchingRow(rows, incoming) {
     const exact = rows.find(row => rowIdentity(row) === identity);
     if (exact) return exact;
   }
+  if (incoming?.sessionPeer) return rows.find(row => sameUserMessage(row, incoming)) || null;
   if (incoming?.type === 'user' && incoming.clientMessageId) {
     const optimistic = rows.find(row => row?.type === 'user'
+      && !row.sessionPeer
       && row.clientMessageId === incoming.clientMessageId
       && rowSessionId(row) === rowSessionId(incoming));
     if (optimistic) return optimistic;

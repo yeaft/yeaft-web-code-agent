@@ -630,7 +630,8 @@ export default {
           else if (Number.isFinite(persistedResponseMeta?.totalMs)) currentTurn.totalMs = persistedResponseMeta.totalMs;
           else if (Number.isFinite(persistedResponseMeta?.turnDurationMs)) currentTurn.totalMs = persistedResponseMeta.turnDurationMs;
           const hasVisible = !!(currentTurn.textContent || currentTurn.todoMsg || currentTurn.askMsg || currentTurn.imageMsgs.length);
-          const hasInlineTools = currentTurn.toolMsgs.some(tool => !_props.toolsInStatus || tool.toolName === 'RouteForward');
+          const hasInlineTools = currentTurn.toolMsgs.some(tool => !_props.toolsInStatus
+            || ['RouteForward', 'SessionCollaborate'].includes(tool.toolName));
           // Tools shown in the activity pane do not create an empty reply row.
           if (hasVisible || hasInlineTools) {
             // task-708: render the speaker header on every VP-attributed

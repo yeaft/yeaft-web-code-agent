@@ -7,6 +7,8 @@
  * model context.
  */
 
+import { normalizeSessionPeer } from '../sessions/session-collaboration.js';
+
 export function isInternalControlContent(content) {
   if (typeof content !== 'string') return false;
   const text = content.trimStart();
@@ -21,7 +23,7 @@ export function isHiddenConversationRow(row) {
   // Legacy compact-control rows remain hidden when reading old stores. The
   // current runtime never creates or injects them.
   if (row.kind === 'compact_summary' || row._compactSummary) return true;
-  return isInternalControlContent(row.content);
+  return !normalizeSessionPeer(row.sessionPeer) && isInternalControlContent(row.content);
 }
 
 /**
@@ -31,5 +33,5 @@ export function isHiddenConversationRow(row) {
  */
 export function isVisibleConversationRow(row) {
   if (isHiddenConversationRow(row)) return false;
-  return row?.role !== 'user' || row.userAuthored !== false;
+  return row?.role !== 'user' || row.userAuthored !== false || Boolean(normalizeSessionPeer(row.sessionPeer));
 }

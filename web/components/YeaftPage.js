@@ -4,6 +4,7 @@ import ScheduledTaskBar from './ScheduledTaskBar.js';
 import ScheduledTaskNotifications from './ScheduledTaskNotifications.js';
 import NavigationIcon from './NavigationIcon.js';
 import ChatInput from './ChatInput.js';
+import { createSessionPeerNavigation, SESSION_PEER_NAVIGATION } from '../utils/session-collaboration.js';
 import { alertDialog, confirmDialog } from '../utils/dialog.js';
 import AgentInstaller from './AgentInstaller.js';
 import MessageList from './MessageList.js';
@@ -339,6 +340,7 @@ export default {
           :conversation-id="store.yeaftConversationId"
           :draft-key="yeaftInputDraftKey"
           :send-fn="sendMessage"
+          :collaboration-source="topbarGroup"
           :hide-vp-mentions="sceneSession"
           quick-send-enabled
           :quote="messageQuote"
@@ -575,6 +577,9 @@ export default {
     const messageQuote = Vue.ref(null);
     const pageRef = Vue.ref(null);
     const messageListRef = Vue.ref(null);
+    Vue.provide(SESSION_PEER_NAVIGATION, createSessionPeerNavigation(store,
+      () => store.activeSessionRoute?.agentId,
+      target => messageListRef.value?.revealMessage?.(target), Vue.nextTick));
     const historySearchRef = Vue.ref(null);
     const historySearchOpen = Vue.ref(false);
     const historySearchActiveMessageId = Vue.ref(null);
@@ -1028,7 +1033,7 @@ export default {
       store.leaveYeaft();
     };
 
-    const sendMessage = (text, attachmentInfos, quote, quickSend = null) => {
+    const sendMessage = (text, attachmentInfos, quote, quickSend = null, collaboration = null) => {
       if (isActiveSessionCopying.value) return false;
       // task-334m: Pre-check `no_default_vp` before the WS round-trip.
       // If the active group has no roster + no defaultVpId, surface the
@@ -1053,7 +1058,7 @@ export default {
       // store helper strips `fileId` shape for the wire and keeps the
       // preview/name/mimeType on the local message render.
       const attachments = Array.isArray(attachmentInfos) ? attachmentInfos : undefined;
-      return store.sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, ...(quickSend ? { quickSend } : {}) });
+      return store.sendYeaftSessionMessage({ groupId, text, mentions, attachments, quote, ...(quickSend ? { quickSend } : {}), ...(collaboration ? { collaboration } : {}) });
     };
 
     const setMessageQuote = (quote) => {

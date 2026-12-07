@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { sessionPeerHistoryText } from '../sessions/session-collaboration.js';
 import { isVisibleConversationRow } from './internal-control.js';
 
 export const VISIBLE_ENTRY_SCHEMA_VERSION = 1;
@@ -53,7 +54,7 @@ function visibleRow(message, sessionId, seenMessageIds) {
   return {
     message,
     seq,
-    text: visibleText(message.content),
+    text: visibleText(sessionPeerHistoryText(message.content, message.sessionPeer)),
     speakerVpId: speaker,
     identity: entryIdentity(message, speaker),
   };

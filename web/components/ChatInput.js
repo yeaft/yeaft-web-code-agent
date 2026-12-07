@@ -17,16 +17,19 @@ import {
   formatCanvasContextPrefix,
 } from '../utils/canvas-context.js';
 import { workbenchRouteKey } from '../utils/workbench-route.js';
+import { normalizeSessionCollaboration } from '../utils/session-collaboration.js';
 
 export default {
   name: 'ChatInput',
   components: { MessageComposer, VpMentionAutocomplete },
   props: {
-    /** Custom send: (text, attachmentInfos, quote?, quickSend?) => value | Promise.
+    /** Custom send: (text, attachmentInfos, quote?, quickSend?, collaboration?) => value | Promise.
      * false/rejection retains the draft; acceptance transfers previews to messages. */
     sendFn: { type: Function, default: null },
     /** Explicit opt-in: CLI / Work Center do not support native per-turn model overrides. */
     quickSendEnabled: { type: Boolean, default: false },
+    /** Explicit opt-in for the native Session composer only. */
+    collaborationSource: { type: Object, default: null },
     hideVpMentions: { type: Boolean, default: false },
     /** Custom cancel/stop function. Overrides store.cancelExecution. */
     cancelFn: { type: Function, default: null },
@@ -51,6 +54,33 @@ export default {
   emits: ['remove-quote', 'quote-consumed', 'close-start-actions'],
   template: `
     <footer class="input-area" ref="inputAreaRef">
+      <details v-if="collaborationTargets.length || collaborationSessionId" ref="collaborationPicker" class="session-collaboration-picker">
+        <summary>
+          {{ collaborationTarget
+            ? $t('yeaft.collaboration.selected', { name: collaborationTarget.title, mode: $t('yeaft.collaboration.' + collaborationMode) })
+            : collaborationSessionId ? $t('yeaft.collaboration.unavailable') : $t('yeaft.collaboration.label') }}
+        </summary>
+        <div class="session-collaboration-fields">
+          <label>
+            {{ $t('yeaft.collaboration.target') }}
+            <select v-model="collaborationSessionId" :disabled="sending || disabled">
+              <option value="">{{ $t('yeaft.collaboration.none') }}</option>
+              <option v-if="collaborationSessionId && !collaborationTarget" :value="collaborationSessionId">{{ $t('yeaft.collaboration.unavailable') }}</option>
+              <option v-for="target in collaborationTargets" :key="target.catalogKey" :value="target.routeRef.sessionId">{{ target.title }}</option>
+            </select>
+          </label>
+          <label v-if="collaborationTarget">
+            {{ $t('yeaft.collaboration.mode') }}
+            <select v-model="collaborationMode" :disabled="sending || disabled" :aria-describedby="inputElementId + '-collaboration-hint'">
+              <option value="ask">{{ $t('yeaft.collaboration.ask') }}</option>
+              <option value="delegate">{{ $t('yeaft.collaboration.delegate') }}</option>
+            </select>
+          </label>
+        </div>
+        <p :id="inputElementId + '-collaboration-hint'">
+          {{ $t(collaborationTarget ? 'yeaft.collaboration.' + collaborationMode + 'Hint' : collaborationSessionId ? 'yeaft.collaboration.unavailableHint' : 'yeaft.collaboration.hint') }}
+        </p>
+      </details>
       <!-- Expert chips bar (above attachments) — hidden in custom send mode and btw mode -->
       <div v-if="quote" class="input-quote-preview">
         <div class="input-quote-main">
@@ -525,6 +555,22 @@ export default {
     });
 
     let sendGeneration = 0;
+    const collaborationPicker = Vue.ref(null);
+    const collaborationSessionId = Vue.ref('');
+    const collaborationMode = Vue.ref('ask');
+    const collaborationTargets = Vue.computed(() => props.collaborationSource
+      ? store.sessionCollaborationTargets(props.collaborationSource) : []);
+    const collaborationTarget = Vue.computed(() => collaborationTargets.value.find(
+      target => target.routeRef.sessionId === collaborationSessionId.value,
+    ));
+    const resetCollaboration = () => {
+      collaborationSessionId.value = '';
+      collaborationMode.value = 'ask';
+      if (collaborationPicker.value) collaborationPicker.value.open = false;
+    };
+    Vue.watch(() => JSON.stringify([props.collaborationSource?.agentId, props.collaborationSource?.id]),
+      resetCollaboration, { flush: 'sync' });
+    Vue.watch(collaborationSessionId, () => { collaborationMode.value = 'ask'; }, { flush: 'sync' });
     Vue.watch(attachmentScope, () => { sendGeneration++; sending.value = false; }, { flush: 'sync' });
     Vue.onBeforeUnmount(() => {
       sendGeneration++;
@@ -706,6 +752,11 @@ export default {
 
       // Custom send mode: delegate to provided function
       if (props.sendFn) {
+        const collaboration = normalizeSessionCollaboration({ sessionId: collaborationSessionId.value, mode: collaborationMode.value }, collaborationTargets.value);
+        if (collaborationSessionId.value && !collaboration) {
+          if (collaborationPicker.value) collaborationPicker.value.open = true;
+          return;
+        }
         const attachmentInfos = attachments.value
           .filter(hasValidFileId)
           .map(a => ({
@@ -728,6 +779,7 @@ export default {
             removeCanvasContextRefsByIds(snapshotRouteKey, snapshotRefIds);
           }
           if (g !== sendGeneration || identity !== attachmentScope()) return;
+          if (collaboration) resetCollaboration();
           // Sent previews belong to the message projection, not the composer.
           attachmentQueue.release(sentRows);
           if (sentQuote && props.quote === sentQuote) emit('quote-consumed');
@@ -740,7 +792,9 @@ export default {
         };
         sending.value = true;
         try {
-          const accepted = quickSend
+          const accepted = collaboration
+            ? props.sendFn(outgoingText, attachmentPayload, sentQuote, quickSend, collaboration)
+            : quickSend
             ? props.sendFn(outgoingText, attachmentPayload, sentQuote, quickSend)
             : sentQuote ? props.sendFn(outgoingText, attachmentPayload, sentQuote) : props.sendFn(outgoingText, attachmentPayload);
           if (accepted && typeof accepted.then === 'function') {
@@ -930,6 +984,7 @@ export default {
     const focusInput = () => Vue.nextTick(() => inputRef.value?.focus());
 
     return {
+      collaborationPicker, collaborationSessionId, collaborationMode, collaborationTargets, collaborationTarget,
       store,
       inputText,
       inputFocused,
