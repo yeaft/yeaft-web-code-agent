@@ -51,10 +51,12 @@ export function inlineMediaBytes(messages) {
 /**
  * Bound total images sent in one provider request by keeping the newest images
  * (scanning from the end) and replacing older ones with reopenable text notes.
+ * Known route limits can give original user uploads first claim on slots.
  * Rows before `frozenLength` (e.g. a signed Anthropic prefix) are counted toward
  * the cap but never mutated. Returns `{ messages, totalImages, omittedImages }`.
  */
-export function capRequestImages(messages, maxImages, { frozenLength = 0, pathForImage = null, isImageAnnotation = null } = {}) {
+export function capRequestImages(messages, maxImages, { frozenLength = 0, pathForImage = null, isImageAnnotation = null,
+  preferUploads = false, isToolEvidence = null } = {}) {
   if (!Array.isArray(messages) || !Number.isFinite(maxImages) || maxImages < 0) {
     return { messages, totalImages: 0, omittedImages: 0 };
   }
@@ -68,6 +70,18 @@ export function capRequestImages(messages, maxImages, { frozenLength = 0, pathFo
       if (IMAGE_TYPES.has(part?.type)) kept++;
     }
   }
+  const isUpload = (message, part) => message.role === 'user' && !isToolEvidence?.(part);
+  let reservedUploads = 0;
+  if (preferUploads) {
+    const available = cap - kept;
+    for (let i = messages.length - 1; i >= frozenEnd && reservedUploads < available; i--) {
+      const message = messages[i];
+      if (message?.role !== 'user' || !Array.isArray(message.content)) continue;
+      for (const part of message.content) if (IMAGE_TYPES.has(part?.type) && isUpload(message, part)) reservedUploads++;
+    }
+    reservedUploads = Math.min(reservedUploads, Math.max(0, available));
+  }
+  const limitDetail = preferUploads ? 'uploads prioritized' : `newest ${cap} kept`;
   const out = messages.slice();
   let omittedImages = 0;
   for (let i = messages.length - 1; i >= frozenEnd; i--) {
@@ -77,15 +91,17 @@ export function capRequestImages(messages, maxImages, { frozenLength = 0, pathFo
     for (let p = message.content.length - 1; p >= 0; p--) {
       const part = message.content[p];
       if (!IMAGE_TYPES.has(part?.type)) continue;
-      if (kept < cap) {
+      const upload = preferUploads && isUpload(message, part);
+      if (kept < cap - (upload ? 0 : reservedUploads)) {
         kept++;
+        if (upload && reservedUploads > 0) reservedUploads--;
         continue;
       }
       omittedImages++;
       const path = pathForImage?.(part);
       const marker = path
-        ? { type: 'text', text: `[Older image not sent: request image limit (${cap}; newest ${cap} kept). Original: ${JSON.stringify(path)}. Record findings from the currently visible images before opening another batch of up to ${cap} images; do not reopen images you already inspected.]` }
-        : { type: 'text', text: `[Older image not sent: request image limit (${cap}; newest ${cap} kept). Record findings from the currently visible images before opening another batch of up to ${cap} images; do not reopen images you already inspected (use the saved path${message.role === 'tool' ? ' in the tool result' : ' in the upload list'} with ViewImage only if you have not inspected it yet).]` };
+        ? { type: 'text', text: `[Older image not sent: request image limit (${cap}; ${limitDetail}). Original: ${JSON.stringify(path)}. Record findings from the currently visible images before opening another batch of up to ${cap} images; do not reopen images you already inspected.]` }
+        : { type: 'text', text: `[Older image not sent: request image limit (${cap}; ${limitDetail}). Record findings from the currently visible images before opening another batch of up to ${cap} images; do not reopen images you already inspected (use the saved path${message.role === 'tool' ? ' in the tool result' : ' in the upload list'} with ViewImage only if you have not inspected it yet).]` };
       next ??= message.content.slice();
       next[p] = marker;
       // Drop any immediately preceding preview annotation paired with this

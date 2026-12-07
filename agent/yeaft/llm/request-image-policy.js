@@ -6,18 +6,24 @@ const MULTI_IMAGE_POLICY = Object.freeze({ count: 100, toolImages: true });
 const ANTHROPIC_POLICY = Object.freeze({ ...MULTI_IMAGE_POLICY,
   count: ANTHROPIC_IMAGE_LIMITS.count, anthropicLimits: ANTHROPIC_IMAGE_LIMITS });
 const GEMINI_TEXT_TOOL_POLICY = Object.freeze({ ...MULTI_IMAGE_POLICY, toolImages: false });
+// Azure OpenAI limits Chat Completions to ten images across the whole call.
+const AZURE_CHAT_IMAGE_POLICY = Object.freeze({ ...MULTI_IMAGE_POLICY, count: 10 });
 
 // Native GenerateContent multimodal function responses require Gemini 3+.
 // Preserve the existing behavior of custom aliases and non-Gemini transports.
 export const supportsGeminiToolImages = model => !/(?:^|\/)gemini-2(?:[.\-]|$)/i.test(model);
 
-/** Resolve the image transport from the actual dispatch protocol, not from
- * the model family (e.g. a Gemini model routed through Responses). */
-export function requestImagePolicy(protocol, model) {
+/** Resolve image constraints from the actual dispatch route, not the model
+ * family (e.g. a Gemini model routed through Responses). */
+export function requestImagePolicy(protocol, model, baseUrl) {
   switch (protocol) {
     case 'anthropic': return ANTHROPIC_POLICY;
-    case 'openai-responses':
-    case 'openai-chat-completions': return MULTI_IMAGE_POLICY;
+    case 'openai-responses': return MULTI_IMAGE_POLICY;
+    case 'openai-chat-completions': {
+      const host = typeof baseUrl === 'string' ? URL.parse(baseUrl)?.hostname : null;
+      return host?.endsWith('.openai.azure.com') || host?.endsWith('.cognitiveservices.azure.com') || host?.endsWith('.services.ai.azure.com')
+        ? AZURE_CHAT_IMAGE_POLICY : MULTI_IMAGE_POLICY;
+    }
     case 'gemini': return supportsGeminiToolImages(model) ? MULTI_IMAGE_POLICY : GEMINI_TEXT_TOOL_POLICY;
     default: return null;
   }

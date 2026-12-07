@@ -1702,7 +1702,8 @@ RELEASE_BODY`;
       ['gemini', 'gemini-2.5-pro', false],
       ['openai-responses', 'gemini-2.5-pro', true], // The route, not the model family, decides the wire shape.
       ['openai-chat-completions', 'gpt-5', true],
-    ])('fits uploads and tool images on %s / %s without detaching tool outputs', async (protocol, model, toolImages) => {
+      ['openai-chat-completions', 'gpt-4o', true, 'https://fixture.openai.azure.com/openai/v1'],
+    ])('fits uploads and tool images on %s / %s without detaching tool outputs', async (protocol, model, toolImages, azureBaseUrl) => {
       const makeGif = index => {
         const bytes = Buffer.alloc(24);
         bytes.write('GIF89a'); bytes.writeUInt16LE(120, 6); bytes.writeUInt16LE(80, 8);
@@ -1745,7 +1746,7 @@ RELEASE_BODY`;
       const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-wire-images-'));
       try {
         const router = new AdapterRouter({ providers: [{ name: 'gateway', protocol,
-          baseUrl: 'https://vision-gateway.invalid/v1beta', apiKey: 'fixture-key', models: [model] }] });
+          baseUrl: azureBaseUrl ?? 'https://vision-gateway.invalid/v1beta', apiKey: 'fixture-key', models: [model] }] });
         const engine = new Engine({ adapter: withUsageAccounting(router, () => {}), trace, yeaftDir,
           config: { ...geminiConfig, model: `gateway/${model}`, llmRetry: { maxRetries: 0 } } });
         const read = vi.fn(async ({ file_path }) => {
@@ -1770,7 +1771,11 @@ RELEASE_BODY`;
         expect(read).toHaveBeenCalledTimes(9);
         const raw = JSON.stringify(bodies[2]);
         for (const upload of uploads) expect(raw.split(upload.source.data)).toHaveLength(2);
-        for (const gif of toolGifs) expect(raw.split(gif)).toHaveLength(toolImages ? 2 : 1);
+        for (const [i, gif] of toolGifs.entries()) {
+          const expected = toolImages && !(azureBaseUrl && [1, 2].includes(i));
+          expect(raw.split(gif)).toHaveLength(expected ? 2 : 1);
+        }
+        if (azureBaseUrl) expect(raw).toContain('request image limit (10; uploads prioritized)');
         expect(raw).toContain(toolImages ? 'duplicate content' : 'does not accept images in tool results');
         const callIds = batches.flat().map(call => call.id);
         if (protocol === 'gemini') {

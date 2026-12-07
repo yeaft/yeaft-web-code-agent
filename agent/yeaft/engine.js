@@ -3558,6 +3558,8 @@ export class Engine {
             frozenLength,
             pathForImage: projectToolImages.pathOf,
             isImageAnnotation: projectToolImages.isPreviewAnnotation,
+            preferUploads: useSessionCompactionPolicy && Boolean(imagePolicy),
+            isToolEvidence: projectToolImages.isToolEvidence,
           });
           wireMessages = capped.messages;
           if (capped.omittedImages > 0) {

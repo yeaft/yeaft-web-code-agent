@@ -260,8 +260,6 @@ function declaredToolNames(tools) {
 }
 
 export class OpenAIChatCompletionsAdapter extends LLMAdapter {
-  getRequestImagePolicy() { return requestImagePolicy('openai-chat-completions'); }
-
   #apiKey;
   #baseUrl;
   #headers;
@@ -280,6 +278,8 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
 
   /** Expose baseUrl for testing. */
   get baseUrl() { return this.#baseUrl; }
+
+  getRequestImagePolicy() { return requestImagePolicy('openai-chat-completions', undefined, this.#baseUrl); }
 
   #endpointUrl() {
     if (/\/chat\/completions$/i.test(this.#baseUrl)) return this.#baseUrl;

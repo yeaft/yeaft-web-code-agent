@@ -128,8 +128,6 @@ function validateGeminiBody(body, tools = []) {
 }
 
 export class GeminiAdapter extends LLMAdapter {
-  getRequestImagePolicy(model) { return requestImagePolicy('gemini', model); }
-
   constructor({ apiKey, baseUrl = GEMINI_BASE_URL, headers = {}, extraHeaders = {},
     streamIdleTimeoutMs = 0, highEffortStreamIdleTimeoutMs } = {}) {
     super({ apiKey, baseUrl, headers: { ...headers, ...extraHeaders }, streamIdleTimeoutMs, highEffortStreamIdleTimeoutMs });
@@ -144,6 +142,8 @@ export class GeminiAdapter extends LLMAdapter {
     else url.searchParams.delete('alt');
     return url.toString();
   }
+
+  getRequestImagePolicy(model) { return requestImagePolicy('gemini', model); }
 
   #request(params) {
     const { model, system, messages = [], tools, requestIdentity, geminiOptions = {}, extraBody = {}, maxTokens = 16384 } = params;

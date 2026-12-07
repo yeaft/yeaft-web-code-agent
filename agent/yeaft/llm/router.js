@@ -701,7 +701,7 @@ export class AdapterRouter extends LLMAdapter {
       call: params => this.#callWithSnapshot(params, dispatchSnapshot),
       getRequestImagePolicy: model => {
         const hit = dispatchSnapshot.modelToProvider.get(model) || this.#resolveProviderQualifiedFallback(model, dispatchSnapshot);
-        return hit ? requestImagePolicy(this.#effectiveProtocol(hit.provider, hit.entry), hit.entry.id) : null;
+        return hit ? requestImagePolicy(this.#effectiveProtocol(hit.provider, hit.entry), hit.entry.id, hit.provider.baseUrl) : null;
       },
     };
   }
