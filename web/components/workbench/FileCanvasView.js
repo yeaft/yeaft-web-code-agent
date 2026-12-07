@@ -927,6 +927,7 @@ export default {
             <CanvasReadingQaPopover
               v-if="docMode === 'read'"
               :visible="activePopoverVisible"
+              :can-copy-selection="Boolean(copyableSelection)"
               scope="selection"
               :top="activePopoverTop"
               :left="activePopoverLeft"
@@ -950,6 +951,7 @@ export default {
             <CanvasInlineEditPopover
               v-else
               :visible="activePopoverVisible"
+              :can-copy-selection="Boolean(copyableSelection)"
               :top="activePopoverTop"
               :left="activePopoverLeft"
               :selected-text="activePopoverText"
@@ -1701,12 +1703,26 @@ export default {
       }
     }, { immediate: true });
 
+    const copyableSelection = Vue.computed(() => {
+      const selection = docMode.value === 'read' ? selectionBar : editorSelection;
+      return props.selectionScope && selection.visible ? selection.copyText : '';
+    });
+    // A reload can replace the source DOM at the same path, even with identical
+    // content. Copy stays unavailable until the user makes a fresh selection.
+    Vue.watch([
+      () => props.routeKey, () => props.selectionScope,
+      () => props.file?.content, () => props.file?.loading, () => props.file?.loadError, binaryDocument,
+      () => props.selectionScope && docMode.value === 'read' ? sanitizedDocHtml.value : '',
+    ], () => {
+      selectionBar.copyText = '';
+      editorSelection.copyText = '';
+    }, { flush: 'sync' });
+
     let stagedSelection = null;
     const copyActiveSelection = async () => {
       const mode = docMode.value;
-      const selection = mode === 'read' ? selectionBar : editorSelection;
-      const text = selection.copyText;
-      if (!selection.visible || !text) return;
+      const text = copyableSelection.value;
+      if (!text) return;
       const filePath = props.file?.path;
       const routeKey = props.routeKey;
 
@@ -2801,6 +2817,7 @@ export default {
       onReaderSelectionChange,
       quoteReaderSelection,
       quoteActiveSelection,
+      copyableSelection,
       copyActiveSelection,
       editableContent,
       setEditorComposing,

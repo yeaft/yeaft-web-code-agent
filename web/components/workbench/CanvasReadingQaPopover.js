@@ -119,6 +119,7 @@ export default {
   name: 'CanvasReadingQaPopover',
   props: {
     visible: { type: Boolean, default: false },
+    canCopySelection: { type: Boolean, default: false },
     scope: { type: String, default: 'selection' }, // 'selection' | 'document'
     top: { type: Number, default: 0 },
     left: { type: Number, default: 0 },
@@ -172,6 +173,7 @@ export default {
       <!-- Quick Q&A preset buttons (selection mode, idle or before first turn) -->
       <div v-if="scope === 'selection' && !hasConversation" class="canvas-inline-presets">
         <button
+          v-if="canCopySelection"
           type="button"
           class="canvas-inline-preset-btn"
           @mousedown.prevent

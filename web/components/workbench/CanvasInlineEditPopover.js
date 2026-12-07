@@ -46,6 +46,7 @@ export default {
   name: 'CanvasInlineEditPopover',
   props: {
     visible: { type: Boolean, default: false },
+    canCopySelection: { type: Boolean, default: false },
     top: { type: Number, default: 0 },
     left: { type: Number, default: 0 },
     selectedText: { type: String, default: '' },
@@ -162,6 +163,7 @@ export default {
       <template v-else>
         <div class="canvas-inline-presets">
           <button
+            v-if="canCopySelection"
             type="button"
             class="canvas-inline-preset-btn"
             @mousedown.prevent

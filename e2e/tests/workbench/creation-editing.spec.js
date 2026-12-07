@@ -14,7 +14,8 @@ const harness = `<!doctype html><html lang="en"><head><meta name="viewport" cont
 </head><body><div id="app"></div><script type="module">
 import CreationTab from '/components/workbench/CreationTab.js';
 import ChatInput from '/components/ChatInput.js';
-import { provideCanvasComposerDraft } from '/utils/canvas-context.js';
+import { addCanvasContextRef, provideCanvasComposerDraft } from '/utils/canvas-context.js';
+import { yeaftSessionIdentityKey } from '/stores/helpers/yeaft-session-identity.js';
 import { useChatStore } from '/stores/chat.js';
 import { useAuthStore } from '/stores/auth.js';
 import { useVpStore } from '/stores/vp.js';
@@ -39,6 +40,11 @@ Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveS
   agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files'] }] });
 window.sessionSends = [];
 window.editRequests = [];
+window.referenceNotes = () => addCanvasContextRef(routeKey, { kind: 'source', fileName: 'notes.md', filePath: workDir + '/sources/notes.md' });
+window.setSessionProcessing = async value => {
+  chat.yeaftProcessingSessions[yeaftSessionIdentityKey(route.agentId, route.sessionId)] = value;
+  await Vue.nextTick();
+};
 window.emitEdit = (type, fields) => creations.handleCreationEvent({ agentId: route.agentId,
   event: { type, jobId: 'edit-1', creationId: 'story', ...fields },
 });
@@ -165,14 +171,18 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
     const editor = page.locator('.canvas-doc-editor');
     await expect(editor).toHaveValue(initial);
+    await page.evaluate(() => window.referenceNotes());
+    await message.fill('Keep the original viewpoint.');
     await editor.evaluate(textarea => {
       const start = textarea.value.indexOf(' **needs**');
       textarea.setSelectionRange(start, start + ' **needs** '.length);
     });
-    await expect(selection).toContainText('**needs**');
+    await expect(selection.filter({ hasText: '**needs**' })).toBeVisible();
     await copy.press('Enter');
     await expect.poll(clipboardText).toBe(' **needs** ');
-    await expect(selection).toHaveCount(0);
+    await expect(selection).toHaveCount(1);
+    await expect(selection).toContainText('notes.md');
+    await expect(message).toHaveValue('Keep the original viewpoint.');
     expect(await page.evaluate(() => window.editRequests)).toEqual([]);
     expect(await page.evaluate(() => window.sessionSends)).toHaveLength(1);
     expect(writes).toHaveLength(0);
@@ -184,8 +194,7 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     const box = await popover.boundingBox();
     expect(box.x).toBeGreaterThanOrEqual(0);
     expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
-    await expect(selection).toContainText('SECOND BEFORE: This paragraph needs some work.');
-    await message.fill('Keep the original viewpoint.');
+    await expect(selection.filter({ hasText: 'SECOND BEFORE: This paragraph needs some work.' })).toBeVisible();
     await popover.getByRole('button', { name: 'Add chat draft' }).click();
     const instructions = popover.getByRole('textbox', { name: 'Editing instructions' });
     await expect(instructions).toHaveValue('Keep the original viewpoint.');
@@ -214,6 +223,7 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     await expect.poll(() => page.evaluate(() => window.editRequests[1]?.op)).toBe('cancel_ai_job');
     await send.click();
     await expect.poll(() => page.evaluate(() => window.sessionSends[1])).toContain('SECOND BEFORE: This paragraph needs some work. :SECOND AFTER\n\nKeep the original viewpoint.');
+    expect(await page.evaluate(() => window.sessionSends[1])).toContain('/workspace/story/sources/notes.md');
     await expect(selection).toHaveCount(0);
     const edited = `${initial}\nAn edit saved without pressing Save.`;
     await editor.fill(edited);
@@ -240,5 +250,27 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     await page.reload();
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
     await expect(editor).toHaveValue(withComposition);
+
+    const reading = theme === 'dark';
+    if (reading) {
+      await page.getByRole('button', { name: 'Read', exact: true }).click();
+      await selectReadText();
+    } else {
+      await editor.selectText();
+    }
+    await expect(copy).toBeVisible();
+    disk = disk.replace('some work.', 'an update.');
+    mtimeMs += 100;
+    await page.evaluate(() => window.setSessionProcessing(true));
+    await page.evaluate(() => window.setSessionProcessing(false));
+    if (reading) await expect(firstParagraph).toContainText('an update.');
+    else await expect(editor).toHaveValue(disk);
+    await expect(copy).toHaveCount(0);
+    await expect(selection).toHaveCount(0);
+    if (reading) await selectReadText();
+    else await editor.selectText();
+    await copy.click();
+    await expect.poll(async () => (await clipboardText()).replace(/\r\n/g, '\n'))
+      .toBe(reading ? ' This paragraph needs an update. ' : disk);
   });
 }
