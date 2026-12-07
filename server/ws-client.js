@@ -162,6 +162,7 @@ export function handleWebConnection(ws, url, req = {}) {
     yeaftSessionDeleteTurn: true,
     idleAgentUpgradeProtocol: 1,
     sessionCatalogProtocol: 1,
+    sessionCollaborationSupported: !CONFIG.skipAuth && role !== 'admin',
     scheduledTaskProtocol: 1,
     scheduledTaskReceiptProtocol: 1,
     scheduledTaskReceipts: scheduledTaskReceiptDb.getByUser(userId),

@@ -88,6 +88,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/server/agent-registry-version.test.js",
   "test/server/agent-inventory-retention.test.js",
   "test/server/cli-conversation-start.test.js",
+  "test/server/session-collaboration-relay.test.js",
   "test/server/session-discovery.test.js",
   "test/server/shared-knowledge-relay.test.js",
   "test/server/agent-connection-fence.test.js",
