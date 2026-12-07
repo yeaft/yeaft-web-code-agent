@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ConversationStore } from '../../../../agent/yeaft/conversation/persist.js';
+import { isHumanRequest, planSessionMerge } from '../../../../agent/yeaft/conversation/session-history.js';
 import {
   __historyIndexForTest, closeConversationHistoryIndexes, recallConversationTurns, searchConversationIndex,
 } from '../../../../agent/yeaft/conversation/history-index.js';
@@ -314,4 +315,27 @@ describe('durable native Session fork and merge', () => {
     expect(raw(dir, source.id)).toHaveLength(2);
     expect(raw(dir, other.id)).toHaveLength(2);
   });
+});
+
+
+it('keeps a peer turn distinct from human turns in merge, deletion and history', () => {
+  const dir = root();
+  const store = new ConversationStore(dir);
+  const b = 'session_target';
+  const human = request(store, b, 'A real question', 1);
+  const text = '[system note] Async task completion for a quoted example';
+  const peer = request(store, b, text, 2, {
+    userAuthored: false, relation: 'new', userTurnId: 'peer_root',
+    sessionPeer: { sessionId: 'session_source', sessionName: 'A', messageId: 'm0099', userTurnId: 'user_root', mode: 'ask' },
+  });
+  store.update(peer.answer, { content: 'The peer reply' });
+  expect(isHumanRequest(peer.user)).toBe(false);
+  expect(store.loadVisibleBySession(b, null, 10).messages.some(row => row.id === peer.user.id)).toBe(true);
+  const input = { sessionId: b, streamId: peer.user.origin.streamId, rows: [peer.user, peer.answer] };
+  expect(planSessionMerge([input, { sessionId: 'session_other', streamId: 'other-stream', rows: [] }])
+    .turns.map(turn => turn.user.id)).toEqual([peer.user.id]);
+  store.deleteSessionTurn(b, human.user.id);
+  expect(store.loadAllBySession(b).map(row => row.id)).toEqual([peer.user.id, peer.answer.id]);
+  store.deleteSessionTurn(b, peer.user.id);
+  expect(store.loadAllBySession(b)).toEqual([]);
 });

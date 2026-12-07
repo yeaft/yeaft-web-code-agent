@@ -745,7 +745,7 @@ export default {
   'yeaft.collaboration.ask': 'Ask',
   'yeaft.collaboration.askHint': 'Ask for an answer from the selected Session’s context only. No tools or file changes.',
   'yeaft.collaboration.delegate': 'Delegate',
-  'yeaft.collaboration.delegateHint': 'Request local draft work with limited file tools. No terminal, publishing, or access to other Sessions.',
+  'yeaft.collaboration.delegateHint': 'Ask for a draft, proposed patch, or work plan. The other Session cannot run tools or change files.',
   'yeaft.collaboration.hint': 'Choose another Session to ask for context or delegate local draft work. This applies only to your next send.',
   'yeaft.collaboration.unavailable': 'Selected Session unavailable',
   'yeaft.collaboration.unavailableHint': 'Choose another Session or select No collaboration before sending.',

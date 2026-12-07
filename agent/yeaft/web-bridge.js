@@ -18,7 +18,7 @@
 import { delimiter, join, resolve } from 'node:path';
 import { COLLAB_TOOL_POLICY } from './tools/registry.js';
 import { createFullRegistry } from './tools/index.js';
-import { existsSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { writeAtomic } from './storage/atomic.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { DEFAULT_YEAFT_DIR } from './init.js';
@@ -29,7 +29,6 @@ import {
   SESSION_PEER_TRIGGER, waitForSessionPeer, waitForSessionPeerSlot,
 } from './sessions/session-collaboration.js';
 import { checkSessionPeerAuthority } from './sessions/collaboration-authority.js';
-import { isPathInsideOrEqual } from './tools/path-safety.js';
 import { DebugTrace } from './debug-trace.js';
 import { readSessionTurnDeletions, sessionDeletionGeneration, sessionDeletionProjection } from './conversation/turn-deletion-journal.js';
 import { historyError } from './conversation/session-history.js';
@@ -1670,16 +1669,6 @@ async function deliverSessionPeer({ grant, peer, originalRequest, text, round, s
       const vpId = sceneId ? SESSION_ASSISTANT_ID
         : (meta.roster?.includes(meta.defaultVpId) ? meta.defaultVpId : meta.roster?.[0]);
       if (!vpId) return { status: 'unavailable' };
-      let workspace = null;
-      if (grant.mode === 'delegate') {
-        if (!meta.workDir) return { status: 'workspace_unavailable' };
-        try {
-          const cwd = realpathSync(meta.workDir);
-          const dataRootPath = realpathSync(dataRoot);
-          if (!lstatSync(cwd).isDirectory() || isPathInsideOrEqual(dataRootPath, cwd)) return { status: 'workspace_unavailable' };
-          workspace = { cwd, dataRoot: dataRootPath };
-        } catch { return { status: 'workspace_unavailable' }; }
-      }
       getOrCreateSessionContext(sessionId, openSession(sessionRoot, sessionId));
       const id = `peer_${randomUUID()}`;
       let complete;
@@ -1693,7 +1682,6 @@ async function deliverSessionPeer({ grant, peer, originalRequest, text, round, s
         _sceneId: sceneId,
         _projectContext: { ...projectContext, sessionIds: [] },
         _sessionPeer: peer,
-        _sessionPeerWorkspace: workspace,
         _sessionPeerPrompt: sessionPeerPrompt({ peer, message: text, originalRequest, round }),
         _sessionPeerSignal: signal,
         _sessionPeerComplete: complete,

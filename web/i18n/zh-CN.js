@@ -745,7 +745,7 @@ export default {
   'yeaft.collaboration.ask': '询问',
   'yeaft.collaboration.askHint': '仅根据所选会话的上下文回答，不使用工具，也不修改文件。',
   'yeaft.collaboration.delegate': '委派',
-  'yeaft.collaboration.delegateHint': '允许使用有限的文件工具在本地起草或处理文件。不允许使用终端、发布内容或访问其他会话。',
+  'yeaft.collaboration.delegateHint': '请对方产出草稿、补丁建议或执行方案。对方不能调用工具或改文件。',
   'yeaft.collaboration.hint': '可向其他会话询问上下文，或委派本地起草工作。仅对下一次发送生效。',
   'yeaft.collaboration.unavailable': '所选会话不可用',
   'yeaft.collaboration.unavailableHint': '发送前请选择另一个会话，或选择「不协作」。',

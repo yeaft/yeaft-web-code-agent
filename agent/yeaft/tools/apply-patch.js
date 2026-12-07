@@ -11,7 +11,6 @@
  */
 
 import { defineTool } from './types.js';
-import { verifySessionPeerPath } from './session-peer-workspace.js';
 import { readFile, mkdir, lstat, realpath, open } from 'fs/promises';
 import { existsSync, constants } from 'fs';
 import { dirname, posix, resolve, win32 } from 'path';
@@ -676,11 +675,6 @@ Guidelines:
     try {
       const parsed = parsePatch(patch);
       cwd = await realpath(ctx?.cwd || process.cwd());
-      if (ctx?.inboundEnvelope?._sessionPeer) {
-        const workspace = ctx.inboundEnvelope._sessionPeerWorkspace;
-        if (cwd !== workspace?.cwd) throw new Error('Delegated workspace changed');
-        for (const file of parsed) await verifySessionPeerPath(workspace, file.file, { allowMissing: true });
-      }
       plans = await preparePatch(cwd, parsed);
     } catch (err) {
       return JSON.stringify({
@@ -693,9 +687,6 @@ Guidelines:
     for (let index = 0; index < plans.length; index++) {
       const plan = plans[index];
       try {
-        if (ctx?.inboundEnvelope?._sessionPeer) {
-          await verifySessionPeerPath(ctx.inboundEnvelope._sessionPeerWorkspace, plan.file, { allowMissing: true });
-        }
         await writePlan(cwd, plan, ctx?.signal);
         results.push({ file: plan.file, success: true, hunks: plan.hunks.length });
       } catch (err) {

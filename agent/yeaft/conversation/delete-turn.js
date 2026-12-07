@@ -1,14 +1,14 @@
-import { historyError, isHumanRequest } from './session-history.js';
+import { historyError, isDurableRequest } from './session-history.js';
 
 const nonempty = values => [...new Set(values.filter(id => typeof id === 'string' && id))];
-const interactive = row => isHumanRequest(row) && row.executionOrigin !== 'scheduled_task';
+const interactive = row => isDurableRequest(row) && row.executionOrigin !== 'scheduled_task';
 
 /** Resolve ownership before mutating anything. Never use prompt text to match rows. */
 export function planTurnDeletion({ rows, sessionId, streamId }, messageId) {
   const bad = () => historyError('ambiguous_turn', 'This turn cannot be safely separated from the surrounding history.');
   const records = new Map(rows.map(row => [row.id, row]));
   const selected = records.get(messageId);
-  if (!interactive(selected)) throw historyError('message_not_found', 'A saved user message was not found.');
+  if (!interactive(selected)) throw historyError('message_not_found', 'A saved request was not found.');
   if (records.size !== rows.length) throw bad();
   const stream = row => row.origin?.streamId || streamId;
   const scope = (row, id) => id ? JSON.stringify([stream(row), id]) : null;

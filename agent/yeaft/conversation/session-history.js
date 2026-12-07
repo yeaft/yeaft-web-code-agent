@@ -9,9 +9,13 @@ export function historyError(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
-/** Whether a durable row is a human request rather than protocol/control input. */
-export function isHumanRequest(row) {
+/** Visible durable input, including a typed peer request, anchors a history turn. */
+export function isDurableRequest(row) {
   return row?.role === 'user' && isVisibleConversationRow(row);
+}
+
+export function isHumanRequest(row) {
+  return isDurableRequest(row) && row.userAuthored !== false;
 }
 
 /** Preserve fork lineage, or establish an origin in the source stream's lifetime. */
@@ -69,7 +73,7 @@ function explicitIdentities(rows, streamId) {
     map.set(key, [...(map.get(key) || []), index]);
   };
   rows.forEach((row, index) => {
-    if (!isHumanRequest(row) || !row.userTurnId) return;
+    if (!isDurableRequest(row) || !row.userTurnId) return;
     if (row.clientMessageId) add(clients, row, row.clientMessageId, index);
     if (row.relation !== 'supplement') add(roots, row, row.userTurnId, index);
   });
@@ -216,7 +220,7 @@ function requestTurns(input) {
   const byRoot = new Map();
   const clientRows = new Map();
   for (const [index, row] of rows.entries()) {
-    if (!isHumanRequest(row)) continue;
+    if (!isDurableRequest(row)) continue;
     const candidates = row.clientMessageId ? (byClient.get(row.clientMessageId) || []) : [];
     // Historical multi-VP prompt variants share a client identity and source
     // stream. Distinct origins in a merged Session must remain distinct even
@@ -243,7 +247,7 @@ function requestTurns(input) {
     turn.explicitOrigins ||= !!row.origin;
   }
   if (!turns.length) {
-    if (rows.length) ambiguous('History without a durable human request cannot be merged');
+    if (rows.length) ambiguous('History without a durable request cannot be merged');
     return [];
   }
   const records = new Map(rows.map(row => [row.id, row]));
@@ -264,16 +268,16 @@ function requestTurns(input) {
     const turn = explicitTurn(row) || causalTurn(row);
     const key = vpTurnKey(row);
     if (!turn || !key) continue;
-    if (byVpTurn.has(key) && byVpTurn.get(key) !== turn) ambiguous('A VP turn belongs to multiple human requests');
+    if (byVpTurn.has(key) && byVpTurn.get(key) !== turn) ambiguous('A VP turn belongs to multiple requests');
     byVpTurn.set(key, turn);
   }
   let current = null;
   for (const row of rows) {
-    if (isHumanRequest(row)) current = byRow.get(row.id);
+    if (isDurableRequest(row)) current = byRow.get(row.id);
     const key = vpTurnKey(row);
     const turn = byRow.get(row.id) || explicitTurn(row) || causalTurn(row) || byVpTurn.get(key) || current;
     if (!turn) {
-      if (isVisibleConversationRow(row) && row.role !== 'system') ambiguous('History begins inside a human request');
+      if (isVisibleConversationRow(row) && row.role !== 'system') ambiguous('History begins inside a request');
       turns[0].rows.push(row);
       byRow.set(row.id, turns[0]);
       continue;

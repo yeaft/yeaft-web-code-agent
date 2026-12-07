@@ -826,9 +826,10 @@ function formatYeaftHistoryMessages(incomingMessages, msgSessionId, mode, existi
   for (const m of incomingMessages) {
     if (!m) continue;
     if (m._reflection || m.internal || m.systemOnly || m.systemOnlyMessage) continue;
-    if (isInternalControlHistoryContent(m.content)) continue;
+
     const stableId = m.id || m.messageId || null;
     const sessionPeer = m.role === 'user' ? normalizeSessionPeer(m.sessionPeer) : null;
+    if (!sessionPeer && isInternalControlHistoryContent(m.content)) continue;
     const clientMessageId = sessionPeer ? null : m.clientMessageId || null;
     const rowSessionId = m.sessionId ?? m.groupId ?? msgSessionId ?? null;
     const durableKey = yeaftPersistedMessageIdentity(agentId, rowSessionId, stableId);

@@ -23,7 +23,7 @@ export function isHiddenConversationRow(row) {
   // Legacy compact-control rows remain hidden when reading old stores. The
   // current runtime never creates or injects them.
   if (row.kind === 'compact_summary' || row._compactSummary) return true;
-  return isInternalControlContent(row.content);
+  return !normalizeSessionPeer(row.sessionPeer) && isInternalControlContent(row.content);
 }
 
 /**

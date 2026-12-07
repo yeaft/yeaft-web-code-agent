@@ -44,6 +44,15 @@ Legacy browser-local section state is not imported into user preferences. The in
 
 模型与推理强度选择会立即预览，并等待 Agent 确认保存；保存失败会恢复已确认值并提示。连续切换按 Session 顺序应用，其他 Session 不受影响；若立即发送消息，会先等待所选模型确认，不会悄悄使用旧模型。切换模型时优先默认使用 `xhigh`，没有此档位时只从该模型支持的档位选择；已保存的 Session 强度不会被刷新覆盖。运行中的请求不被中断，新设置从下一次模型请求开始使用。
 
+### Collaborate with another Session
+
+In an existing Session, choose a collaboration target on the same Agent before sending. The selection applies to this send only. The receiving Session uses its own history and does not automatically receive your source history, attachments, or quotes.
+
+- **Ask** requests an answer based on the target Session's context.
+- **Delegate** requests a draft, proposed patch, or work plan for the source Session to review. The target cannot call tools or modify files.
+
+The source Session can ask up to four rounds and is responsible for the final answer. Expand the collaboration record to see questions and replies. In the target history, messages display **From Session: name**, not **You**. Collaboration needs an authenticated account that owns both active, non-scheduled native Sessions and a compatible Server and Agent.
+
 ### Supplement a running turn from the Cosmos quick composer
 
 After Auto Router chooses a Session, it uses the same rules as sending from inside that Session. A related follow-up enters the current turn at the next model call, without interrupting an in-flight call or tool. Unrelated requests and explicit one-message model or effort overrides use a separate turn. Simply displaying the default model does not count as an override.
