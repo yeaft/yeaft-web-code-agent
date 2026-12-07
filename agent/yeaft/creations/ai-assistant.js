@@ -4,8 +4,8 @@ import { boundedText, fail, safeId } from './constants.js';
 import { bindingRevOf, normalizeDocFilePath } from './store.js';
 import { applyAnthropicThinking } from '../llm/anthropic.js';
 import { normalizeModelEntry } from '../llm/router.js';
-import { loadSessionConfig, resolveSessionConfig } from '../sessions/session-config.js';
-import { validateSessionId } from '../sessions/ids.js';
+import { findEffortModelEntry, loadSessionConfig, resolveSessionConfig } from '../sessions/session-config.js';
+import { parseModelRef, resolveMaxOutputTokens } from '../models.js';
 import {
   buildInlineEditPrompts, buildReadingQaPrompts, buildReviewPrompts,
   inferCategoryFromKind, normalizeCategory, QUICK_EDIT_PRESETS,
@@ -42,14 +42,22 @@ async function defaultAdapterFactory({ yeaftDir, modelSessionId }) {
   const config = modelSessionId
     ? resolveSessionConfig(base, loadSessionConfig(yeaftDir, modelSessionId, base))
     : base;
+  const adapter = await createLLMAdapter(config);
   const catalog = config.availableModels ?? [];
+  const limit = value => Number.isFinite(value) && value > 0 ? value : Infinity;
   const maxOutputFor = model => {
+    if (modelSessionId) {
+      const provider = adapter.getProviderForModel?.(model);
+      const entry = findEffortModelEntry(config, model, provider?.name);
+      const explicit = config.explicitMaxOutputTokens;
+      const modelLimit = resolveMaxOutputTokens(parseModelRef(model).modelId, { modelInfo: entry, maxOutputTokens: explicit });
+      return Math.min(limit(explicit), modelLimit);
+    }
     const entry = catalog.find(entry => entry.ref === model) ?? catalog.find(entry => entry.id === model);
-    const limit = value => Number.isFinite(value) && value > 0 ? value : Infinity;
     return Math.min(limit(config.maxOutputTokens), limit(entry?.maxOutput));
   };
   return {
-    adapter: await createLLMAdapter(config),
+    adapter,
     model: config.model,
     sessionEffort: modelSessionId ? config.modelEffort : undefined,
     fastModel: config.fastModel || config.model,
@@ -613,8 +621,10 @@ export function createCreationAiAssistant({
       assertCanStart(meta);
       const options = commonOptions(payload, store);
       const { modelSessionId } = meta;
-      // Only the relay can authorize a config source; never load a path from the payload.
-      if (modelSessionId != null && !validateSessionId(modelSessionId).ok) {
+      // Only the relay can authorize a config source. Match Session config's
+      // legacy simple-ID policy, with a fixed bound at the relay and Agent.
+      if (modelSessionId != null && (typeof modelSessionId !== 'string'
+        || !/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(modelSessionId))) {
         fail('INVALID_REQUEST', 'Invalid model Session');
       }
       const selectedText = boundedText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text', { required: true });

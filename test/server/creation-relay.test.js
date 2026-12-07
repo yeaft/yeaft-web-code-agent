@@ -1,5 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { request as httpRequest } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import jwt from 'jsonwebtoken';
 import express from 'express';
 import request from 'supertest';
@@ -38,6 +41,7 @@ import { activeSessions, revokedSessions, revokedTokens } from '../../server/aut
 import { issueSessionToken, logout, maybeRenewToken, verifyToken } from '../../server/auth/token.js';
 import { handleWebConnection } from '../../server/ws-client.js';
 import { createCreationRelay, getClientRelayId } from '../../server/handlers/client-creation.js';
+import { createCreationBridge, createCreationService } from '../../agent/yeaft/creations/index.js';
 import { createWorkbenchPreview, openWorkbenchVideo, readWorkbenchPreview } from '../../server/workbench-preview.js';
 import { handleClientWorkbench } from '../../server/handlers/client-workbench.js';
 import { __testResetWorkbenchCorrelations, peekWorkbenchRequest } from '../../server/workbench-correlation.js';
@@ -384,8 +388,7 @@ describe('Creation Workbench relay and previews', () => {
 });
 
 describe('Creation WebSocket relay', () => {
-  it('relays the inline-edit model source only for the owned Agent and Session', async () => {
-    const modelSessionId = 'session_writer';
+  it.each(['session_writer', 'grp_default'])('relays the inline-edit model source only for the owned Agent and Session %s', async modelSessionId => {
     state.workbenchSessions.set(JSON.stringify(['user-a', agentId, modelSessionId]), { id: modelSessionId });
     await relay.request(client, msg({ op: 'inline_edit', modelSessionId: 'spoof', payload: { modelSessionId } }));
     expect(frame(agent)).toMatchObject({ op: 'inline_edit', modelSessionId, payload: {} });
@@ -397,6 +400,36 @@ describe('Creation WebSocket relay', () => {
     expect(agent.ws.send).toHaveBeenCalledTimes(1);
     await relay.request(client, msg({ op: 'inline_edit', modelSessionId: 'spoof', payload: {} }));
     expect(frame(agent)).not.toHaveProperty('modelSessionId');
+  });
+
+  it('carries an owned legacy Session through the relay, Agent bridge, and quick-edit request', async () => {
+    const modelSessionId = 'grp_default';
+    state.workbenchSessions.set(JSON.stringify(['user-a', agentId, modelSessionId]), { id: modelSessionId });
+    const payload = { modelSessionId, selectedText: 'Old text.', preset: 'polish' };
+    await relay.request(client, msg({ op: 'inline_edit', payload }));
+    const outbound = frame(agent);
+
+    const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-legacy-inline-relay-'));
+    const call = vi.fn(async () => ({ text: 'Revised text.' }));
+    const adapterFactory = vi.fn(async () => ({ model: 'writer-model', sessionEffort: 'xhigh', adapter: { call } }));
+    let runtime;
+    const replies = [];
+    const bridge = createCreationBridge({
+      context: { CONFIG: { yeaftDir, serverUrl: 'wss://relay.example' }, agentId, ws: agent.ws },
+      createService: options => (runtime = createCreationService({ ...options, adapterFactory })),
+      send: message => replies.push(message),
+    });
+    try {
+      await bridge.request(outbound);
+      const ack = replies.find(message => message.type === 'creation_response');
+      expect(ack).toMatchObject({ ok: true, data: { jobId: expect.any(String) } });
+      expect(await runtime.aiAssistant.waitForJob(ack.data.jobId)).toMatchObject({ status: 'completed', revisedText: 'Revised text.' });
+      expect(adapterFactory).toHaveBeenCalledWith({ yeaftDir, modelSessionId });
+      expect(call).toHaveBeenCalledWith(expect.objectContaining({ model: 'writer-model', effort: 'xhigh' }));
+    } finally {
+      await bridge.close();
+      rmSync(yeaftDir, { recursive: true, force: true });
+    }
   });
 
   it.each(['email_verify', 'totp_verify', 'temp', 'totp-setup'])('rejects a %s token before registering the socket', type => {

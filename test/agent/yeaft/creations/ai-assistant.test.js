@@ -11,6 +11,12 @@ import { CREATION_CATEGORIES, createCreationAiAssistant, createCreationService, 
 
 vi.mock('../../../../agent/yeaft/config.js', async importOriginal => ({ ...await importOriginal(), loadConfig: vi.fn() }));
 vi.mock('../../../../agent/yeaft/llm/adapter.js', async importOriginal => ({ ...await importOriginal(), createLLMAdapter: vi.fn() }));
+vi.mock('../../../../agent/yeaft/llm/models-dev.js', async importOriginal => {
+  const actual = await importOriginal();
+  const limits = { 'fixture-small-model': 16000, 'fixture-large-model': 24000 };
+  return { ...actual, lookupModelLimitSync: (id, ...args) => Object.hasOwn(limits, id)
+    ? { output: limits[id] } : actual.lookupModelLimitSync(id, ...args) };
+});
 
 let assistant, service, dir;
 afterEach(async () => {
@@ -427,25 +433,41 @@ describe('Creation AI assistant', () => {
   });
 
   it.each([
-    [2048, 'max', undefined],
-    [2048, 'medium', 1024],
-    [2048, undefined, undefined],
-    [20000, 'xhigh', 16384, 'session_writer'],
-    [16000, 'xhigh', 16384, 'session_writer'],
-  ])('honors Anthropic output ceiling %s and configured effort %s (thinking budget %s, Session %s)', async (maxOutputTokens, effort, budget, modelSessionId) => {
+    { maxOutputTokens: 2048, effort: 'max', expectedMax: 2048 },
+    { maxOutputTokens: 2048, effort: 'medium', budget: 1024, expectedMax: 2048 },
+    { maxOutputTokens: 2048, expectedMax: 2048 },
+    { maxOutputTokens: 20000, explicitMaxOutputTokens: 20000, effort: 'xhigh', budget: 16384, modelSessionId: 'session_writer', selectedId: 'custom-model', expectedMax: 17408 },
+    { maxOutputTokens: 16000, explicitMaxOutputTokens: 16000, effort: 'xhigh', modelSessionId: 'session_writer', selectedId: 'fixture-large-model', expectedMax: null },
+    { maxOutputTokens: 20000, explicitMaxOutputTokens: 20000, effort: 'xhigh', modelSessionId: 'session_writer', selectedId: 'fixture-small-model', expectedMax: null },
+    { maxOutputTokens: 16384, explicitMaxOutputTokens: null, effort: 'xhigh', budget: 16384, modelSessionId: 'session_writer', selectedId: 'fixture-large-model', expectedMax: 17408 },
+    { maxOutputTokens: 16384, explicitMaxOutputTokens: null, effort: 'xhigh', budget: 16384, modelSessionId: 'grp_default', selectedId: 'fixture-large-model', expectedMax: 17408 },
+  ])('honors Anthropic ceiling and configured effort ($selectedId $modelSessionId max=$expectedMax)', async ({
+    maxOutputTokens, explicitMaxOutputTokens, effort, budget, modelSessionId, selectedId = 'custom-model', expectedMax,
+  }) => {
     const model = 'gateway/custom-model';
     const adapter = new AdapterRouter({ providers: [{ name: 'gateway', protocol: 'anthropic',
       baseUrl: 'https://anthropic.example', apiKey: 'test-key', models: [
-        { id: 'custom-model', thinkingProtocol: 'anthropic', maxBudgetTokens: modelSessionId ? 32000 : effort === 'medium' ? 1024 : 8192 },
+        { id: selectedId, thinkingProtocol: 'anthropic', maxBudgetTokens: modelSessionId ? 32000 : effort === 'medium' ? 1024 : 8192 },
       ] }] });
     createLLMAdapter.mockResolvedValueOnce(adapter);
     if (modelSessionId) {
       dir = mkdtempSync(join(tmpdir(), 'yeaft-edit-wire-model-'));
       const sessionDir = join(dir, 'sessions', modelSessionId);
       mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(join(sessionDir, 'config.json'), JSON.stringify({ modelEffort: effort }));
+      writeFileSync(join(sessionDir, 'config.json'), JSON.stringify({ model: `gateway/${selectedId}`, modelEffort: effort }));
     }
-    loadConfig.mockReturnValueOnce({ model, maxOutputTokens });
+    if (modelSessionId) {
+      const { loadConfig: readConfig } = await vi.importActual('../../../../agent/yeaft/config.js');
+      const config = readConfig({ dir }, { jsonConfig: {
+        primaryModel: model,
+        providers: [{ name: 'gateway', protocol: 'anthropic', models: [...new Set(['custom-model', selectedId])] }],
+        ...(explicitMaxOutputTokens == null ? {} : { maxOutputTokens: explicitMaxOutputTokens }),
+      } });
+      expect(config).toMatchObject({ model, maxOutputTokens, explicitMaxOutputTokens });
+      loadConfig.mockReturnValueOnce(config);
+    } else {
+      loadConfig.mockReturnValueOnce({ model, maxOutputTokens });
+    }
     const sse = [
       { type: 'message_start', message: { id: 'msg_1', model: 'custom-model', content: [], usage: { input_tokens: 10, output_tokens: 0 } } },
       { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
@@ -458,7 +480,7 @@ describe('Creation AI assistant', () => {
     assistant = createCreationAiAssistant({ yeaftDir: dir });
     const { jobId } = assistant.startInlineEdit({ ...editing, effort: modelSessionId ? undefined : effort }, { modelSessionId });
     const result = await assistant.waitForJob(jobId);
-    if (modelSessionId && maxOutputTokens < budget + 1024) {
+    if (expectedMax === null) {
       expect(result).toMatchObject({ status: 'failed', errorCode: 'session_effort_budget', revisedText: '' });
       expect(fetch).not.toHaveBeenCalled();
       return;
@@ -466,7 +488,7 @@ describe('Creation AI assistant', () => {
     expect(result).toMatchObject({ status: 'completed', revisedText: 'edited' });
     expect(fetch).toHaveBeenCalledTimes(1);
     const body = JSON.parse(fetch.mock.calls[0][1].body);
-    expect(body).toMatchObject({ model: 'custom-model', max_tokens: modelSessionId ? budget + 1024 : maxOutputTokens });
+    expect(body).toMatchObject({ model: selectedId, max_tokens: expectedMax });
     if (budget === undefined) expect(body).not.toHaveProperty('thinking');
     else expect(body.thinking).toMatchObject({ type: 'enabled', budget_tokens: budget });
   });

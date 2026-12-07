@@ -143,7 +143,9 @@ export function createCreationRelay({
       const source = msg.payload ?? {};
       const { files: _clientFiles, modelSessionId, ...payload } = source;
       if (op === 'inline_edit' && modelSessionId !== undefined) {
-        if (typeof modelSessionId !== 'string' || !/^session_[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/.test(modelSessionId)) {
+        // Model config is readable for existing legacy IDs as well as new
+        // session_* IDs; the exact catalog lookup still decides ownership.
+        if (typeof modelSessionId !== 'string' || !/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(modelSessionId)) {
           await reject('invalid_request', 'Invalid model Session');
           return true;
         }
