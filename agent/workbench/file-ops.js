@@ -392,8 +392,7 @@ export async function handleWriteFile(msg) {
       const { expectedContentHash } = msg;
       [resolved, postStat] = await withCreationFiles(msg, async files => {
         const path = files.target(filePath, { strictDescendant: true });
-        const result = await serializeCreationFileAccess(path, () => files.file(path, async (handle, verifyCurrent) => {
-          const preStat = await handle.stat({ bigint: true });
+        const result = await serializeCreationFileAccess(path, () => files.save(path, encoded, async (handle, preStat) => {
           if ((msg.expectedSize != null && Number.isFinite(Number(msg.expectedSize)) && Number(preStat.size) !== Number(msg.expectedSize))
             || (msg.expectedMtimeMs != null && Number.isFinite(Number(msg.expectedMtimeMs)) && Math.abs(Number(preStat.mtimeNs) / 1e6 - Number(msg.expectedMtimeMs)) > 2)) {
             throw staleFile();
@@ -404,19 +403,7 @@ export async function handleWriteFile(msg) {
             }
             await validateCreationFileContents(handle, msg.requireTextTarget === true, expectedContentHash);
           }
-          await verifyCurrent(preStat);
-          const postScanStat = await handle.stat({ bigint: true });
-          if (postScanStat.size !== preStat.size || postScanStat.mtimeNs !== preStat.mtimeNs || postScanStat.ctimeNs !== preStat.ctimeNs) {
-            throw Object.assign(new Error('File changed on disk during save validation.'), { code: 'FILE_CONFLICT' });
-          }
-          await handle.truncate(0);
-          for (let offset = 0; offset < encoded.length;) {
-            const { bytesWritten } = await handle.write(encoded, offset, encoded.length - offset, offset);
-            if (!bytesWritten) throw new Error('Could not finish writing the file.');
-            offset += bytesWritten;
-          }
-          return handle.stat();
-        }, { write: true, allowCreate: msg.expectedMtimeMs == null && msg.expectedSize == null && expectedContentHash == null }));
+        }, { allowCreate: msg.expectedMtimeMs == null && msg.expectedSize == null && expectedContentHash == null }));
         return [path, result];
       });
     } else {

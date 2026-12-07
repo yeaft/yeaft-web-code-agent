@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { mkdir, open } from 'node:fs/promises';
+import { mkdir, open, rename } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { deflateSync } from 'node:zlib';
@@ -17,7 +17,7 @@ import { createCreationBridge, createCreationService, createCreationStore, parse
 
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal();
-  return { ...fs, mkdir: vi.fn(fs.mkdir), open: vi.fn(fs.open) };
+  return { ...fs, mkdir: vi.fn(fs.mkdir), open: vi.fn(fs.open), rename: vi.fn(fs.rename) };
 });
 
 let dir;
@@ -2037,7 +2037,7 @@ describe('Creation-scoped Workbench files', () => {
     const filePath = 'docs/new';
     let moved = false;
     operation.mockImplementation(async (path, ...args) => {
-      if (!moved && path.startsWith('/proc/self/fd/') && path.endsWith('/new')) {
+      if (!moved && path.startsWith('/proc/self/fd/') && (isDirectory ? path.endsWith('/new') : basename(path).startsWith('.creation-save-'))) {
         moved = true;
         renameSync(join(root, 'docs'), relocated);
       }
@@ -2114,6 +2114,75 @@ describe('Creation-scoped Workbench files', () => {
     expect(readFileSync(absolute, 'utf8')).toBe('é');
   });
 
+  it('keeps the prior inode and bytes when a partial staged write fails with ENOSPC', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    chmodSync(target, 0o640);
+    const before = lstatSync(target, { bigint: true });
+    const handle = await open(target, 'r');
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const { write } = prototype;
+    const inject = vi.spyOn(prototype, 'write').mockImplementationOnce(async function (bytes, offset, _length, position) {
+      await write.call(this, bytes, offset, 2, position);
+      throw Object.assign(new Error('Injected full disk'), { code: 'ENOSPC' });
+    });
+    try {
+      expect(await invoke(handleWriteFile, { filePath, content: 'replacement', expectedSize: 6 }))
+        .toMatchObject({ success: false, errorCode: 'ENOSPC' });
+      expect(inject).toHaveBeenCalledOnce();
+      expect(readFileSync(target, 'utf8')).toBe('inside');
+      expect(lstatSync(target, { bigint: true })).toMatchObject({ ino: before.ino, mode: before.mode, ctimeNs: before.ctimeNs });
+      expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+    } finally { inject.mockRestore(); }
+
+    expect(await invoke(handleWriteFile, { filePath, content: 'replacement', expectedSize: 6 })).toMatchObject({ success: true });
+    expect(readFileSync(target, 'utf8')).toBe('replacement');
+    const after = lstatSync(target, { bigint: true });
+    expect(after).toMatchObject({ mode: before.mode, uid: before.uid, gid: before.gid });
+    expect(after.ino).not.toBe(before.ino);
+    expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+  });
+
+  it.each(['same bytes edited in place', 'symlink replacement', 'new arrival'])('does not publish over a %s during staging', async change => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const outsideFile = join(outside, 'note.txt');
+    const expectedContentHash = createHash('sha256').update('inside').digest('hex');
+    const isNew = change === 'new arrival';
+    if (isNew) unlinkSync(target);
+    else utimesSync(target, 1, 1);
+    const handle = await open(outsideFile, 'r');
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const { sync } = prototype;
+    const once = vi.spyOn(prototype, 'sync').mockImplementationOnce(async function () {
+      if (change === 'symlink replacement') {
+        renameSync(target, `${target}.original`);
+        symlinkSync(outsideFile, target);
+      } else {
+        writeFileSync(target, isNew ? 'new arrival' : 'inside');
+        if (!isNew) utimesSync(target, 1, 1);
+      }
+      return sync.call(this);
+    });
+    try {
+      const args = isNew ? {} : { expectedContentHash, expectedMtimeMs: 1000, expectedSize: 6 };
+      expect(await invoke(handleWriteFile, { filePath, content: 'must not publish', ...args }))
+        .toMatchObject({ success: false, errorCode: isNew ? 'EEXIST' : 'FILE_CONFLICT' });
+      expect(once).toHaveBeenCalledOnce();
+      expect(readFileSync(outsideFile, 'utf8')).toBe('outside');
+      if (change === 'symlink replacement') {
+        expect(lstatSync(target).isSymbolicLink()).toBe(true);
+        expect(readFileSync(`${target}.original`, 'utf8')).toBe('inside');
+        expect(readdirSync(dirname(target)).sort()).toEqual(['note.txt', 'note.txt.original']);
+      } else {
+        expect(readFileSync(target, 'utf8')).toBe(isNew ? 'new arrival' : 'inside');
+        expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+      }
+    } finally { once.mockRestore(); }
+  });
+
   it('serializes canonical-path saves and rejects the stale hash even with identical metadata', async () => {
     const filePath = 'docs/note.txt';
     const target = join(root, filePath);
@@ -2127,24 +2196,26 @@ describe('Creation-scoped Workbench files', () => {
     const handle = await open(target, 'r');
     const prototype = Object.getPrototypeOf(handle);
     await handle.close();
-    const { truncate, write } = prototype;
-    const { promise: firstTruncate, resolve: enteredTruncate } = Promise.withResolvers();
-    const truncateSpy = vi.spyOn(prototype, 'truncate').mockImplementationOnce(async function (...args) {
-      enteredTruncate();
-      // Let an unqueued save validate the original bytes while the first is
-      // between its final descriptor check and its actual truncate.
-      await new Promise(resolve => setTimeout(resolve, 150));
-      return truncate.apply(this, args);
-    });
-    const writeSpy = vi.spyOn(prototype, 'write').mockImplementation(async function (...args) {
+    const { write } = prototype;
+    const stageWrite = vi.spyOn(prototype, 'write').mockImplementationOnce(async function (...args) {
       const result = await write.apply(this, args);
-      utimesSync(target, 1, 1);
+      utimesSync(`/proc/self/fd/${this.fd}`, 1, 1);
       return result;
+    });
+    const publish = rename.getMockImplementation();
+    const { promise: firstRename, resolve: enteredRename } = Promise.withResolvers();
+    rename.mockImplementationOnce(async (...args) => {
+      enteredRename();
+      // Let an unqueued save validate the original bytes while the first is
+      // between its final descriptor check and its atomic publication.
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return publish(...args);
     });
     try {
       const first = handleWriteFile({ ...msg, ...conditions, filePath, requestId: 'first-save', content: 'winner' });
-      // Do not hang if the first save fails before reaching truncate.
-      await Promise.race([firstTruncate, first.then(() => { throw new Error('First save never entered truncate'); })]);
+      // Do not hang if the first save fails before reaching publication.
+      await Promise.race([firstRename, first.then(() => { throw new Error('First save never entered rename'); })]);
+      expect(readFileSync(target, 'utf8')).toBe('inside');
       await Promise.all([
         first,
         handleWriteFile({ ...msg, ...conditions, filePath: target, requestId: 'second-save', content: 'losing' }),
@@ -2159,8 +2230,8 @@ describe('Creation-scoped Workbench files', () => {
       expect(loaded).toMatchObject({ size, mtimeMs, contentHash: expectedContentHash });
       expect(readFileSync(target, 'utf8')).toBe('winner');
     } finally {
-      truncateSpy.mockRestore();
-      writeSpy.mockRestore();
+      stageWrite.mockRestore();
+      rename.mockImplementation(publish);
     }
 
     expect(await invoke(handleWriteFile, { filePath, content: 'next', expectedContentHash: hash('winner') }))
