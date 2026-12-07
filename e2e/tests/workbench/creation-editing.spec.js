@@ -6,11 +6,11 @@ import { readFile } from 'node:fs/promises';
 const workDir = '/workspace/story';
 const contentHash = text => createHash('sha256').update(text).digest('hex');
 const docPath = `${workDir}/README.md`;
-const initial = '# The story\n\nThis paragraph needs some work.';
+const initial = '# The story\n\nFIRST BEFORE: This paragraph **needs** some work. :FIRST AFTER\n\nSECOND BEFORE: This paragraph needs some work. :SECOND AFTER';
 const harness = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/styles/variables.css"><link rel="stylesheet" href="/styles/canvas.css"><link rel="stylesheet" href="/styles/creation-workbench.css">
 <style>html,body,#app {height:100%;margin:0} #app {display:flex;flex-direction:column} #app > .creation-wb {min-height:0;flex:1}</style>
-<script src="/vendor/vue.global.prod.js"></script><script src="/vendor/vue-demi.iife.js"></script><script src="/vendor/pinia.iife.prod.js"></script>
+<script src="/vendor/marked.min.js"></script><script src="/vendor/vue.global.prod.js"></script><script src="/vendor/vue-demi.iife.js"></script><script src="/vendor/pinia.iife.prod.js"></script>
 </head><body><div id="app"></div><script type="module">
 import CreationTab from '/components/workbench/CreationTab.js';
 import ChatInput from '/components/ChatInput.js';
@@ -105,6 +105,29 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
       catch { await route.fulfill({ status: 404, body: '' }); }
     });
     await page.goto(`http://creation.test/?theme=${theme}`);
+    const composer = page.locator('.test-composer');
+    const message = composer.locator('textarea');
+    const selection = composer.locator('.canvas-context-chip');
+    await page.getByRole('button', { name: 'Read', exact: true }).click();
+    const firstParagraph = page.locator('.canvas-doc-content p').first();
+    await firstParagraph.evaluate(paragraph => {
+      const range = document.createRange();
+      range.setStart(paragraph.firstChild, 'FIRST BEFORE: '.length);
+      range.setEnd(paragraph.lastChild, ' some work.'.length);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      paragraph.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    });
+    await expect(selection).toContainText('This paragraph needs some work.');
+    await message.fill('Can you clarify this?');
+    const send = composer.getByRole('button', { name: 'Send', exact: true });
+    await send.click();
+    const readMessage = await page.evaluate(() => window.sessionSends[0]);
+    expect(readMessage).toContain('FIRST BEFORE:');
+    expect(readMessage).toContain('> [Selected text]\n> This paragraph needs some work.');
+    expect(readMessage).toContain('> [After selection]\n> :FIRST AFTER');
+    expect(readMessage.split('> [Selected text]')[0]).not.toContain('SECOND BEFORE:');
+    await expect(selection).toHaveCount(0);
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
     const editor = page.locator('.canvas-doc-editor');
     await expect(editor).toHaveValue(initial);
@@ -116,10 +139,7 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     const box = await popover.boundingBox();
     expect(box.x).toBeGreaterThanOrEqual(0);
     expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
-    const composer = page.locator('.test-composer');
-    const message = composer.locator('textarea');
-    const selection = composer.locator('.canvas-context-chip');
-    await expect(selection).toContainText('This paragraph needs some work.');
+    await expect(selection).toContainText('SECOND BEFORE: This paragraph needs some work.');
     await message.fill('Keep the original viewpoint.');
     await popover.getByRole('button', { name: 'Add chat draft' }).click();
     const instructions = popover.getByRole('textbox', { name: 'Editing instructions' });
@@ -147,8 +167,8 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
     await expect(instructions).toHaveValue('Keep the original viewpoint.\nKeep it short.');
     await expect(message).toHaveValue('Keep the original viewpoint.');
     await expect.poll(() => page.evaluate(() => window.editRequests[1]?.op)).toBe('cancel_ai_job');
-    await composer.getByRole('button', { name: 'Send', exact: true }).click();
-    await expect.poll(() => page.evaluate(() => window.sessionSends[0])).toContain('This paragraph needs some work.\n\nKeep the original viewpoint.');
+    await send.click();
+    await expect.poll(() => page.evaluate(() => window.sessionSends[1])).toContain('SECOND BEFORE: This paragraph needs some work. :SECOND AFTER\n\nKeep the original viewpoint.');
     await expect(selection).toHaveCount(0);
     const edited = `${initial}\nAn edit saved without pressing Save.`;
     await editor.fill(edited);

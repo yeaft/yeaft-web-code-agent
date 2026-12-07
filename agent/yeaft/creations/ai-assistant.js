@@ -5,6 +5,7 @@ import { bindingRevOf, normalizeDocFilePath } from './store.js';
 import { applyAnthropicThinking } from '../llm/anthropic.js';
 import { normalizeModelEntry } from '../llm/router.js';
 import { loadSessionConfig, resolveSessionConfig } from '../sessions/session-config.js';
+import { validateSessionId } from '../sessions/ids.js';
 import {
   buildInlineEditPrompts, buildReadingQaPrompts, buildReviewPrompts,
   inferCategoryFromKind, normalizeCategory, QUICK_EDIT_PRESETS,
@@ -44,7 +45,7 @@ async function defaultAdapterFactory({ yeaftDir, modelSessionId }) {
   const catalog = config.availableModels ?? [];
   const maxOutputFor = model => {
     const entry = catalog.find(entry => entry.ref === model) ?? catalog.find(entry => entry.id === model);
-    const limit = value => Number.isFinite(value) && value > 0 ? value : MAX_OUTPUT_TOKENS;
+    const limit = value => Number.isFinite(value) && value > 0 ? value : Infinity;
     return Math.min(limit(config.maxOutputTokens), limit(entry?.maxOutput));
   };
   return {
@@ -265,8 +266,8 @@ async function abortable(signal, run) {
   } finally { signal.removeEventListener('abort', abort); }
 }
 
-function boundedEffort(adapter, model, effort, maxTokens) {
-  if (!effort || maxTokens < 1024) return {};
+function boundedEffort(adapter, model, effort, maxTokens, sessionOutputLimit) {
+  if (!effort || (sessionOutputLimit == null && maxTokens < 1024)) return {};
   if (adapter.getProtocolForModel?.(model) === 'anthropic') {
     // The router supplies model-level thinking settings. The legacy direct
     // Anthropic adapter defaults to adaptive thinking, which doesn't widen max_tokens.
@@ -276,7 +277,16 @@ function boundedEffort(adapter, model, effort, maxTokens) {
       ?? entries.find(entry => entry.id === model);
     const body = { max_tokens: maxTokens };
     applyAnthropicThinking(body, entry?.id ?? model, effort, entry);
-    if (body.max_tokens > maxTokens) return {};
+    if (body.max_tokens > maxTokens) {
+      if (sessionOutputLimit == null) return {};
+      // Manual thinking shares max_tokens with visible output. Keep the
+      // preferred 8K target unless honoring the Session requires more, and
+      // never override the configured model/Agent ceiling.
+      if (body.max_tokens > sessionOutputLimit) {
+        fail('session_effort_budget', 'The Session reasoning effort exceeds the model output limit for this edit.');
+      }
+      return { maxTokens: body.max_tokens, effort, effortSource: 'user' };
+    }
   }
   return { effort, effortSource: 'user' };
 }
@@ -286,7 +296,10 @@ async function modelText({ adapter, model, maxOutputFor }, options, prompts, sig
   const resolvedMaxOutput = maxOutputFor?.(model);
   const maxTokens = resolvedMaxOutput > 0 ? Math.min(MAX_OUTPUT_TOKENS, resolvedMaxOutput) : MAX_OUTPUT_TOKENS;
   const params = { model, system: prompts.system, messages: [{ role: 'user', content: prompts.user }],
-    tools: [], maxTokens, signal, ...boundedEffort(adapter, model, options.effort, maxTokens) };
+    tools: [], maxTokens, signal,
+    ...boundedEffort(adapter, model, options.effort, maxTokens,
+      options.inheritSessionEffort ? resolvedMaxOutput ?? Infinity : undefined),
+  };
   let output = '', bytes = 0;
   const append = delta => {
     signal.throwIfAborted();
@@ -601,7 +614,7 @@ export function createCreationAiAssistant({
       const options = commonOptions(payload, store);
       const { modelSessionId } = meta;
       // Only the relay can authorize a config source; never load a path from the payload.
-      if (modelSessionId != null && (typeof modelSessionId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(modelSessionId))) {
+      if (modelSessionId != null && !validateSessionId(modelSessionId).ok) {
         fail('INVALID_REQUEST', 'Invalid model Session');
       }
       const selectedText = boundedText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text', { required: true });
@@ -619,14 +632,18 @@ export function createCreationAiAssistant({
         let result;
         try {
           const adapter = await abortable(requestSignal, () => adapterFactory({ yeaftDir, ...(modelSessionId ? { modelSessionId } : {}) }));
-          const modelOptions = modelSessionId ? { model: adapter.model, effort: adapter.sessionEffort } : options;
+          const modelOptions = modelSessionId
+            ? { model: adapter.model, effort: adapter.sessionEffort, inheritSessionEffort: true }
+            : options;
           const text = await modelText(adapter, modelOptions, prompts, requestSignal, delta => emit('inline_edit_delta', { delta }));
           requestSignal.throwIfAborted();
           const revisedText = unwrapEdit(text, selectedText);
           result = { status: 'completed', originalText: selectedText, revisedText, diffHunks: diffText(selectedText, revisedText) };
         } catch (error) {
           result = { status: signal.aborted ? 'cancelled' : 'failed', originalText: selectedText,
-            revisedText: '', diffHunks: [], error: modelError(error, requestSignal) };
+            revisedText: '', diffHunks: [], ...(error?.code === 'session_effort_budget'
+              ? { errorCode: error.code, error: error.message }
+              : { error: modelError(error, requestSignal) }) };
         }
         emit('inline_edit_complete', result);
         return result;

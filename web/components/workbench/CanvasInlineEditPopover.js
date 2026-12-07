@@ -304,6 +304,7 @@ export default {
       const code = localError.value || failedJob?.errorCode || failedJob?.error;
       if (code === 'client_timeout') return tr('creation.ai.timeout', 'AI request timed out; please retry.');
       if (code === 'connection_interrupted') return tr('creation.ai.reconnected', 'Connection interrupted; please retry.');
+      if (code === 'session_effort_budget') return tr('creation.inlineEdit.effortBudget', 'The Session effort exceeds the model output limit. Lower the Session effort and retry.');
       return localError.value || (failedJob ? failedJob.error || tr('creation.inlineEdit.failed', 'Quick edit failed') : '');
     });
 

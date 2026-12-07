@@ -430,13 +430,21 @@ describe('Creation AI assistant', () => {
     [2048, 'max', undefined],
     [2048, 'medium', 1024],
     [2048, undefined, undefined],
-  ])('keeps serialized Anthropic max_tokens at %s (explicit effort: %s)', async (maxOutputTokens, effort, budget) => {
+    [20000, 'xhigh', 16384, 'session_writer'],
+    [16000, 'xhigh', 16384, 'session_writer'],
+  ])('honors Anthropic output ceiling %s and configured effort %s (thinking budget %s, Session %s)', async (maxOutputTokens, effort, budget, modelSessionId) => {
     const model = 'gateway/custom-model';
     const adapter = new AdapterRouter({ providers: [{ name: 'gateway', protocol: 'anthropic',
       baseUrl: 'https://anthropic.example', apiKey: 'test-key', models: [
-        { id: 'custom-model', thinkingProtocol: 'anthropic', maxBudgetTokens: effort === 'medium' ? 1024 : 8192 },
+        { id: 'custom-model', thinkingProtocol: 'anthropic', maxBudgetTokens: modelSessionId ? 32000 : effort === 'medium' ? 1024 : 8192 },
       ] }] });
     createLLMAdapter.mockResolvedValueOnce(adapter);
+    if (modelSessionId) {
+      dir = mkdtempSync(join(tmpdir(), 'yeaft-edit-wire-model-'));
+      const sessionDir = join(dir, 'sessions', modelSessionId);
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(join(sessionDir, 'config.json'), JSON.stringify({ modelEffort: effort }));
+    }
     loadConfig.mockReturnValueOnce({ model, maxOutputTokens });
     const sse = [
       { type: 'message_start', message: { id: 'msg_1', model: 'custom-model', content: [], usage: { input_tokens: 10, output_tokens: 0 } } },
@@ -447,12 +455,18 @@ describe('Creation AI assistant', () => {
       { type: 'message_stop' },
     ].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(sse, { headers: { 'Content-Type': 'text/event-stream' } }));
-    assistant = createCreationAiAssistant();
-    const { jobId } = assistant.startInlineEdit({ ...editing, effort });
-    expect(await assistant.waitForJob(jobId)).toMatchObject({ status: 'completed', revisedText: 'edited' });
+    assistant = createCreationAiAssistant({ yeaftDir: dir });
+    const { jobId } = assistant.startInlineEdit({ ...editing, effort: modelSessionId ? undefined : effort }, { modelSessionId });
+    const result = await assistant.waitForJob(jobId);
+    if (modelSessionId && maxOutputTokens < budget + 1024) {
+      expect(result).toMatchObject({ status: 'failed', errorCode: 'session_effort_budget', revisedText: '' });
+      expect(fetch).not.toHaveBeenCalled();
+      return;
+    }
+    expect(result).toMatchObject({ status: 'completed', revisedText: 'edited' });
     expect(fetch).toHaveBeenCalledTimes(1);
     const body = JSON.parse(fetch.mock.calls[0][1].body);
-    expect(body).toMatchObject({ model: 'custom-model', max_tokens: maxOutputTokens });
+    expect(body).toMatchObject({ model: 'custom-model', max_tokens: modelSessionId ? budget + 1024 : maxOutputTokens });
     if (budget === undefined) expect(body).not.toHaveProperty('thinking');
     else expect(body.thinking).toMatchObject({ type: 'enabled', budget_tokens: budget });
   });

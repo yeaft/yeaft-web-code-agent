@@ -143,7 +143,7 @@ export function createCreationRelay({
       const source = msg.payload ?? {};
       const { files: _clientFiles, modelSessionId, ...payload } = source;
       if (op === 'inline_edit' && modelSessionId !== undefined) {
-        if (typeof modelSessionId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(modelSessionId)) {
+        if (typeof modelSessionId !== 'string' || !/^session_[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/.test(modelSessionId)) {
           await reject('invalid_request', 'Invalid model Session');
           return true;
         }

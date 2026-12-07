@@ -1706,19 +1706,20 @@ export default {
       const routeKey = props.routeKey;
       if (!props.selectionScope || !props.creationId || !routeKey || !props.file?.path) return;
       const { text: snippet, rawStart, rawEnd, lineStart, lineEnd } = selection;
+      const before = selection.before ?? (Number.isInteger(rawStart)
+        ? props.file.content.slice(Math.max(0, rawStart - 1000), rawStart) : '');
+      const after = selection.after ?? (Number.isInteger(rawEnd)
+        ? props.file.content.slice(rawEnd, rawEnd + 1000) : '');
       const previous = stagedSelection;
       // Mouseup, keyup, and native select can all report the same range. Do not
       // recreate a chip the user removed or whose message was already sent.
       if (previous?.routeKey === routeKey && previous.rawStart === rawStart
-        && previous.rawEnd === rawEnd && previous.snippet === snippet) return;
+        && previous.rawEnd === rawEnd && previous.snippet === snippet
+        && previous.before === before && previous.after === after) return;
       const ref = stageCanvasSelection(routeKey, {
-        kind: 'doc', filePath: props.file.path, fileName: props.file.name, snippet, lineStart, lineEnd,
-        ...(Number.isInteger(rawStart) && Number.isInteger(rawEnd) ? {
-          before: props.file.content.slice(Math.max(0, rawStart - 1000), rawStart),
-          after: props.file.content.slice(rawEnd, rawEnd + 1000),
-        } : {}),
+        kind: 'doc', filePath: props.file.path, fileName: props.file.name, snippet, lineStart, lineEnd, before, after,
       });
-      stagedSelection = { routeKey, id: ref?.id, rawStart, rawEnd, snippet };
+      stagedSelection = { routeKey, id: ref?.id, rawStart, rawEnd, snippet, before, after };
     };
     Vue.watch(() => [props.routeKey, props.selectionScope, props.creationId, props.file?.content],
       clearStagedSelection, { flush: 'sync' });
@@ -1997,7 +1998,18 @@ export default {
         selectionBar.lineStart = lineStart;
         selectionBar.lineEnd = lineEnd;
         selectionBar.visible = true;
-        stageSelection({ ...selectionBar, text });
+        if (props.selectionScope) {
+          // The rendered range is authoritative for chat context. A literal
+          // source match may be a different occurrence when Markdown renders
+          // formatting between the selected words. Don't claim source lines.
+          const before = document.createRange();
+          before.selectNodeContents(container);
+          before.setEnd(range.startContainer, range.startOffset);
+          const after = document.createRange();
+          after.selectNodeContents(container);
+          after.setStart(range.endContainer, range.endOffset);
+          stageSelection({ text, before: before.toString().slice(-1000), after: after.toString().slice(0, 1000) });
+        }
       } catch {
         if (!popoverLocked.value) hideSelectionBar();
       }
