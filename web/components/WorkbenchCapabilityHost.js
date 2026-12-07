@@ -15,6 +15,7 @@ export default {
   components: { TerminalTab, GitStatusTab, FilesTab, CreationTab },
   props: {
     activeCapability: { type: String, default: null },
+    panelVisible: { type: Boolean, default: true },
     retainedCapabilities: { type: Array, default: () => [] },
     routeProps: { type: Object, required: true },
   },
@@ -25,7 +26,9 @@ export default {
         :is="capability.component"
         :key="capability.id"
         v-show="activeCapability === capability.id"
-        v-bind="routeProps"
+        v-bind="capability.id === 'creation'
+          ? { ...routeProps, selectionCopyEnabled: panelVisible && activeCapability === capability.id }
+          : routeProps"
       />
     </div>
   `,

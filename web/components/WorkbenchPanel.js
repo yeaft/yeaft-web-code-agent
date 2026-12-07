@@ -160,6 +160,7 @@ export default {
               v-show="activeToolCapability"
               :key="workbenchContextKey"
               :active-capability="activeToolCapability"
+              :panel-visible="store.workbenchExpanded"
               :retained-capabilities="routeHostState.openCapabilities"
               :route-props="routeHostState.routeProps"
             />

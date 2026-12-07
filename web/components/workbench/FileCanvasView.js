@@ -551,6 +551,7 @@ export default {
     agentId: { type: String, default: '' },
     creationId: { type: String, default: '' },
     selectionScope: { type: String, default: '' },
+    selectionCopyEnabled: { type: Boolean, default: true },
     modelSessionId: { type: String, default: '' },
     persistedDocPath: { type: String, default: undefined },
     category: { type: String, default: 'book' },
@@ -1701,18 +1702,21 @@ export default {
       }
     }, { immediate: true });
 
+    // Clipboard actions require a visible workspace. Its staged chat reference
+    // can outlive collapse so the user can reach the composer on narrow screens.
+    const canCaptureCopySelection = Vue.computed(() => Boolean(props.selectionScope && props.selectionCopyEnabled));
     const copySnapshot = Vue.shallowRef(null);
     const clearCopySelection = () => { copySnapshot.value = null; };
     const copyableSelection = Vue.computed(() => Boolean(
-      props.selectionScope && copySnapshot.value?.mode === docMode.value
+      canCaptureCopySelection.value && copySnapshot.value?.mode === docMode.value
       && (docMode.value === 'read' ? selectionBar.visible : editorSelection.visible)
     ));
     // A reload can replace the source DOM at the same path, even with identical
     // content. Copy stays unavailable until the user makes a fresh selection.
     Vue.watch([
-      () => props.routeKey, () => props.selectionScope, () => props.file?.path, docMode,
+      () => props.routeKey, () => props.selectionScope, () => props.file?.path, docMode, canCaptureCopySelection,
       () => props.file?.content, () => props.file?.loading, () => props.file?.loadError, binaryDocument,
-      () => props.selectionScope && docMode.value === 'read' ? sanitizedDocHtml.value : '',
+      () => canCaptureCopySelection.value && docMode.value === 'read' ? sanitizedDocHtml.value : '',
     ], clearCopySelection, { flush: 'sync' });
 
     const checkReaderCopySelection = () => {
@@ -2075,11 +2079,13 @@ export default {
         selectionBar.lineStart = lineStart;
         selectionBar.lineEnd = lineEnd;
         selectionBar.visible = true;
-        if (props.selectionScope) {
+        if (canCaptureCopySelection.value) {
           copySnapshot.value = {
             mode: 'read', text: copyText, startNode: range.startContainer, endNode: range.endContainer,
             start: range.startOffset, end: range.endOffset,
           };
+        }
+        if (props.selectionScope) {
           // The rendered range is authoritative for chat context. A literal
           // source match may be a different occurrence when Markdown renders
           // formatting between the selected words. Don't claim source lines.
@@ -2205,7 +2211,7 @@ export default {
       editorSelection.top = scrollTop + 12;
       editorSelection.left = Math.max(8, Math.min(width - popW - 8, (width - popW) / 2));
       editorSelection.visible = true;
-      if (props.selectionScope) {
+      if (canCaptureCopySelection.value) {
         copySnapshot.value = {
           mode: 'edit', text: textarea.value.slice(startNorm, endNorm), editor: textarea, start: startNorm, end: endNorm,
         };

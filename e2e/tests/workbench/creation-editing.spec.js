@@ -9,10 +9,10 @@ const docPath = `${workDir}/README.md`;
 const initial = '# The story\n\nFIRST BEFORE: This paragraph **needs** some work. :FIRST AFTER\n\nSECOND BEFORE: This paragraph needs some work. :SECOND AFTER';
 const harness = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/styles/variables.css"><link rel="stylesheet" href="/styles/canvas.css"><link rel="stylesheet" href="/styles/creation-workbench.css">
-<style>html,body,#app {height:100%;margin:0} #app {display:flex;flex-direction:column} #app > .creation-wb {min-height:0;flex:1}</style>
+<style>html,body,#app {height:100%;margin:0} #app {display:flex;flex-direction:column} #app > .workbench-capability-host {min-height:0;flex:1;display:flex} .creation-wb {min-width:0;min-height:0;flex:1}</style>
 <script src="/vendor/marked.min.js"></script><script src="/vendor/vue.global.prod.js"></script><script src="/vendor/vue-demi.iife.js"></script><script src="/vendor/pinia.iife.prod.js"></script>
 </head><body><div id="app"></div><script type="module">
-import CreationTab from '/components/workbench/CreationTab.js';
+import WorkbenchCapabilityHost from '/components/WorkbenchCapabilityHost.js';
 import ChatInput from '/components/ChatInput.js';
 import { addCanvasContextRef, provideCanvasComposerDraft } from '/utils/canvas-context.js';
 import { yeaftSessionIdentityKey } from '/stores/helpers/yeaft-session-identity.js';
@@ -61,14 +61,22 @@ chat.sendWsMessage = msg => {
   return true;
 };
 const t = (key, values = {}) => (translations[key] || key).replace(/\\{(\\w+)\\}/g, (_, name) => values[name] ?? name);
+const CapabilityHost = { ...WorkbenchCapabilityHost, components: { ...WorkbenchCapabilityHost.components,
+  TerminalTab: { template: '<div>Test terminal</div>' } } };
 const app = Vue.createApp({ setup() {
   const draftKey = Vue.ref('story-chat');
   const creationRouteVisible = Vue.ref(true);
+  const activeCapability = Vue.ref('creation');
+  const panelVisible = Vue.ref(true);
   window.showCreationRoute = visible => { creationRouteVisible.value = visible; };
+  window.setActiveCapability = value => { activeCapability.value = value; };
+  window.setPanelVisible = visible => { panelVisible.value = visible; };
+  const routeProps = { ...route, routeKey, workDir, conversationId: '_workbench:' + routeKey,
+    workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) };
   provideCanvasComposerDraft(chat, draftKey);
   return () => [Vue.h(Vue.KeepAlive, null, { default: () => creationRouteVisible.value
-    ? Vue.h(CreationTab, { ...route, routeKey, workDir, key: routeKey,
-      conversationId: '_workbench:' + routeKey, workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) })
+    ? Vue.withDirectives(Vue.h(CapabilityHost, { key: routeKey, routeProps, activeCapability: activeCapability.value,
+      panelVisible: panelVisible.value, retainedCapabilities: ['creation', 'terminal'] }), [[Vue.vShow, panelVisible.value]])
     : Vue.h('div', { key: 'other-route' }, 'Other route') }),
     Vue.h(ChatInput, { class: 'test-composer', draftKey: draftKey.value, canvasRouteKey: routeKey,
       sendFn: text => { window.sessionSends.push(text); return true; } })];
@@ -292,6 +300,24 @@ for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
       await page.evaluate(() => window.showCreationRoute(false));
       await expect(page.getByText('Other route')).toBeVisible();
       await page.evaluate(() => window.showCreationRoute(true));
+      await expect(editor).toHaveValue(disk);
+      await expect(copy).toHaveCount(0);
+
+      await editor.evaluate(textarea => textarea.setSelectionRange(0, '# The story'.length));
+      await expect(copy).toBeVisible();
+      await page.evaluate(() => window.setActiveCapability('terminal'));
+      await expect(page.getByText('Test terminal')).toBeVisible();
+      await page.evaluate(() => window.setActiveCapability('creation'));
+      await expect(editor).toHaveValue(disk);
+      await expect(copy).toHaveCount(0);
+
+      await editor.selectText();
+      await expect(copy).toBeVisible();
+      await page.evaluate(() => window.setPanelVisible(false));
+      await expect(editor).toBeHidden();
+      // Collapsing the panel to reach chat should keep the staged reference.
+      await expect(selection).toContainText('an update.');
+      await page.evaluate(() => window.setPanelVisible(true));
       await expect(editor).toHaveValue(disk);
       await expect(copy).toHaveCount(0);
     }
