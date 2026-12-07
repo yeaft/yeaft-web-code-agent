@@ -25,6 +25,8 @@ export function normalizeCategory(category, kind) {
 }
 
 export const QUICK_EDIT_PRESETS = Object.freeze({
+  proofread: 'Correct typos, grammar, and punctuation only. Preserve voice, structure, and meaning.',
+  dialogue: 'Make the dialogue sound natural for these characters. Preserve who says what, what they know, and what happens. Do not add new events.',
   polish: 'Improve clarity, flow, and sentence rhythm without changing the voice or meaning.',
   concise: 'Remove filler and repetition. Keep every material fact, condition, and qualification.',
   expand: 'Develop compressed ideas with concrete explanation or transitions, without inventing evidence.',
@@ -43,14 +45,14 @@ export const QUICK_EDIT_PRESETS = Object.freeze({
 });
 
 export const QUICK_EDIT_PRESETS_BY_CATEGORY = Object.freeze({
-  article: Object.freeze(['polish', 'concise', 'expand']),
-  book: Object.freeze(['polish', 'vivid', 'pace']),
-  office_doc: Object.freeze(['concise', 'formal', 'bullets']),
-  deck: Object.freeze(['punchy', 'bullets', 'concise']),
-  sheet: Object.freeze(['clarify', 'concise', 'bullets']),
-  media: Object.freeze(['hook', 'spoken', 'pace']),
-  design: Object.freeze(['spec_detail', 'concise', 'bullets']),
-  study: Object.freeze(['explain_simply', 'add_example', 'add_quiz']),
+  article: Object.freeze(['polish', 'concise', 'expand', 'clarify', 'hook', 'proofread']),
+  book: Object.freeze(['polish', 'vivid', 'pace', 'concise', 'expand', 'dialogue', 'proofread']),
+  office_doc: Object.freeze(['concise', 'formal', 'bullets', 'clarify', 'polish', 'proofread']),
+  deck: Object.freeze(['punchy', 'bullets', 'concise', 'clarify', 'proofread']),
+  sheet: Object.freeze(['clarify', 'concise', 'bullets', 'formal', 'proofread']),
+  media: Object.freeze(['hook', 'spoken', 'pace', 'concise', 'vivid', 'proofread']),
+  design: Object.freeze(['spec_detail', 'concise', 'bullets', 'clarify', 'add_example', 'proofread']),
+  study: Object.freeze(['explain_simply', 'add_example', 'add_quiz', 'clarify', 'concise', 'proofread']),
 });
 
 const lensDefinitions = {

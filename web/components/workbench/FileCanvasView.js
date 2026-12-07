@@ -553,12 +553,14 @@ export default {
     persistedDocPath: { type: String, default: undefined },
     category: { type: String, default: 'book' },
     docStatus: { type: String, default: 'draft' },
+    autoSaveState: { type: String, default: '' },
     mediaNav: { type: Object, default: null },
     showDocTreeToggle: { type: Boolean, default: false },
     docTreeOpen: { type: Boolean, default: false },
   },
   emits: [
     'update:content',
+    'composition-change',
     'update:doc-status',
     'save',
     'reload-from-disk',
@@ -732,13 +734,20 @@ export default {
               class="canvas-tool-btn canvas-review-trigger"
               :class="{ active: reviewOpen }"
               :aria-pressed="reviewOpen"
-              @click="reviewOpen = !reviewOpen"
+              @click="toggleReview"
             >
               <span aria-hidden="true">✦</span>
               <span>{{ tr('creation.canvas.review', 'Review') }}</span>
               <span v-if="openAnnotationCount > 0" class="canvas-badge">{{ openAnnotationCount }}</span>
             </button>
 
+            <span
+              v-if="autoSaveState"
+              class="canvas-auto-save-state"
+              role="status"
+              :data-save-state="autoSaveState"
+              :title="file.saveError || undefined"
+            >{{ $t('creation.workbench.autoSave.' + autoSaveState) }}</span>
             <button
               v-if="file.isDirty"
               type="button"
@@ -958,7 +967,6 @@ export default {
               @busy-change="popoverLocked = $event"
               @apply-replacement="applyInlineReplacement"
               @quote-to-session="quoteActiveSelection"
-              @quick-review="onQuickReview"
             />
 
             <!-- Read mode -->
@@ -985,10 +993,12 @@ export default {
                 ref="editorRef"
                 class="canvas-doc-editor"
                 :style="{ fontSize: docFontSize + 'px' }"
-                :value="file.content || ''"
+                v-model="editableContent"
                 :placeholder="$t('creation.canvas.docPlaceholder')"
                 spellcheck="false"
-                @input="onEditorInput"
+                @compositionstart="setEditorComposing(true)"
+                @compositionend="setEditorComposing(false)"
+                @change="setEditorComposing(false)"
                 @keydown="onEditorKeydown"
                 @select="onEditorSelectionChange"
                 @mouseup="onEditorSelectionChange"
@@ -1009,7 +1019,7 @@ export default {
             :category="category"
             :doc-status="normalizedDocStatus"
             :route-key="routeKey"
-            :quick-review-request="quickReviewRequest"
+            :selection="reviewSelection"
             :reopened-annotation="reopenedAnnotation"
             :reopened-annotation-event="reopenedAnnotation"
             :apply-annotation-fix="applyReviewAnnotation"
@@ -1559,7 +1569,7 @@ export default {
     // --- Document state ---
     const docMode = Vue.ref('read');
     const reviewOpen = Vue.ref(false);
-    const quickReviewRequest = Vue.ref(null);
+    const reviewSelection = Vue.ref(null);
     const undoSnapshot = Vue.ref(null);
     const undoInFlight = Vue.ref(false);
     let mounted = true;
@@ -1998,12 +2008,25 @@ export default {
       }
     };
 
-    const onEditorInput = (event) => {
-      if (!binaryDocument.value) emit('update:content', event.target.value);
+    // Vue's text v-model leaves the textarea value alone during an IME composition.
+    const editableContent = Vue.computed({
+      get: () => props.file?.content || '',
+      set: value => { if (!binaryDocument.value) emit('update:content', value); },
+    });
+    let composingFile = null;
+    const setEditorComposing = (composing) => {
+      if (composing && !composingFile) {
+        composingFile = props.file;
+        emit('composition-change', true, composingFile);
+      } else if (!composing && composingFile) {
+        emit('composition-change', false, composingFile);
+        composingFile = null;
+      }
     };
+    Vue.watch(() => [props.file, docMode.value], () => setEditorComposing(false));
 
     const onEditorKeydown = (event) => {
-      if (binaryDocument.value) return;
+      if (binaryDocument.value || event.isComposing) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault();
         if (!saveBlocked.value) emit('save');
@@ -2231,20 +2254,24 @@ export default {
       }
     };
 
-    const onQuickReview = (payload) => {
-      if (!payload || activePopoverAmbiguous.value) return;
-      const { rawStart, rawEnd, selectedText, lensId } = payload;
+    const toggleReview = () => {
+      const rawStart = activePopoverRawStart.value;
+      const rawEnd = activePopoverRawEnd.value;
+      const selectedText = activePopoverText.value;
       const content = props.file?.content || '';
-      if (!Number.isInteger(rawStart) || !Number.isInteger(rawEnd) || rawStart < 0
-        || rawEnd <= rawStart || rawEnd > content.length || content.slice(rawStart, rawEnd) !== selectedText) return;
-      reviewOpen.value = true;
-      quickReviewRequest.value = {
-        nonce: Date.now() + Math.random(), lensId, selectedText, rawStart, rawEnd, content,
-        docPath: reviewFilePath.value,
-        ...lineRangeFromOffsets(content, rawStart, rawEnd),
-      };
-      hideSelectionBar();
-      editorSelection.visible = false;
+      if (activePopoverVisible.value && !activePopoverAmbiguous.value
+        && Number.isInteger(rawStart) && Number.isInteger(rawEnd) && rawStart >= 0
+        && rawEnd > rawStart && rawEnd <= content.length && content.slice(rawStart, rawEnd) === selectedText) {
+        reviewSelection.value = {
+          selectedText, rawStart, rawEnd, content, docPath: reviewFilePath.value,
+          ...lineRangeFromOffsets(content, rawStart, rawEnd),
+        };
+        reviewOpen.value = true;
+        closeSelectionPopover();
+        return;
+      }
+      reviewSelection.value = null;
+      reviewOpen.value = !reviewOpen.value;
     };
 
     const MAX_CANVAS_REFS = 6;
@@ -2571,7 +2598,7 @@ export default {
       undoSnapshot.value = null;
       applyConflictNotice.value = '';
       canvasNotice.value = '';
-      quickReviewRequest.value = null;
+      reviewSelection.value = null;
       setImageFit();
       closeLightbox();
       currentTime.value = 0;
@@ -2589,7 +2616,10 @@ export default {
       }
     };
 
-    Vue.onBeforeUnmount(cleanup);
+    Vue.onBeforeUnmount(() => {
+      setEditorComposing(false);
+      cleanup();
+    });
     Vue.onDeactivated?.(closeLightbox);
 
     return {
@@ -2632,7 +2662,7 @@ export default {
       reviewOpen,
       reviewFilePath,
       persistedDocKey,
-      quickReviewRequest,
+      reviewSelection,
       undoSnapshot,
       undoInFlight,
       applyConflictNotice,
@@ -2668,7 +2698,8 @@ export default {
       onReaderSelectionChange,
       quoteReaderSelection,
       quoteActiveSelection,
-      onEditorInput,
+      editableContent,
+      setEditorComposing,
       onEditorKeydown,
       onEditorSelectionChange,
       applyInlineReplacement,
@@ -2677,7 +2708,7 @@ export default {
       hasDiskConflict,
       finalSaveBlocked,
       undoLastReplacement,
-      onQuickReview,
+      toggleReview,
       stageReviewAnnotationsToSession,
       sendReviewAnnotationsToSession,
       referenceDocument,

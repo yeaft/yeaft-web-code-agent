@@ -1,5 +1,7 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
-import { lstat, mkdir, open, readdir, realpath, rmdir, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { resolveCreationWorkspaceBinding } from '../yeaft/creations/bridge.js';
 
@@ -96,6 +98,79 @@ export async function resolveWorkItemPath(msg, filePath, workDir, deps = {}) {
 const inodeOptions = { bigint: true };
 const sameInode = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino;
 const changed = () => outsideWorkspace('Creation workspace path changed or contains a symbolic link.');
+const saveConflict = cause => Object.assign(new Error('File changed on disk during save validation.', { cause }), { code: 'FILE_CONFLICT' });
+const sameFileVersion = (a, b) => a?.isFile() && sameInode(a, b)
+  && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+
+// Use Linux fd-based xattr syscalls via the Agent image's Python. Restore
+// visible user attributes and the access ACL (chmod alone does not remove
+// inherited named entries). Never grant capabilities or reattach signatures
+// to new content. Any other visible attributes must already match.
+const restoreFileMetadata = `
+import errno, os, stat
+
+name = 'system.posix_acl_access'
+def access_acl(fd):
+    try:
+        return os.getxattr(fd, name)
+    except OSError as error:
+        if error.errno != errno.ENODATA:
+            raise
+
+def attributes(fd):
+    return {key: os.getxattr(fd, key) for key in os.listxattr(fd) if key != name}
+
+original = attributes(3)
+staged = attributes(4)
+protected = {'security.capability', 'security.ima', 'security.evm'}
+if protected.intersection(original.keys() | staged.keys()):
+    raise RuntimeError('Cannot replace a file with capabilities or integrity metadata')
+
+for key in original.keys() | staged.keys():
+    if original.get(key) == staged.get(key):
+        continue
+    if not key.startswith('user.'):
+        raise RuntimeError('Cannot preserve non-user file metadata')
+    if key in original:
+        os.setxattr(4, key, original[key])
+    else:
+        os.removexattr(4, key)
+
+acl = access_acl(3)
+if acl is None:
+    if access_acl(4) is not None:
+        os.removexattr(4, name)
+    os.fchmod(4, stat.S_IMODE(os.fstat(3).st_mode))
+else:
+    os.setxattr(4, name, acl)
+if access_acl(4) != acl or attributes(4) != original:
+    raise RuntimeError('File metadata did not round-trip')
+`;
+
+function preserveFileMetadata(original, staged) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', restoreFileMetadata], {
+      stdio: ['ignore', 'ignore', 'pipe', original.fd, staged.fd],
+    });
+    const fail = cause => reject(Object.assign(new Error('Cannot preserve file metadata during atomic save.', { cause }), {
+      code: 'FILE_METADATA_UNAVAILABLE',
+    }));
+    const timer = setTimeout(() => {
+      // Cleanup can unlink the unpublished inode even if the child has not
+      // exited yet: the helper never has the ability to publish either name.
+      fail(new Error('Metadata helper timed out'));
+      child.kill('SIGKILL');
+    }, 5000);
+    let stderr = '';
+    child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
+    child.on('error', fail);
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) return resolve();
+      fail(new Error(stderr.trim() || `Metadata helper exited with ${signal ?? code}`));
+    });
+  });
+}
 
 async function noLinkStat(path) {
   const info = await lstat(path, inodeOptions).catch(error => {
@@ -187,7 +262,7 @@ class CreationFiles {
         await verifyNamed(parent, handle);
       };
       await verifyParent();
-      return action(anchor, info, verifyParent);
+      return action(anchor, info, verifyParent, handle);
     }, options);
   }
 
@@ -215,18 +290,83 @@ class CreationFiles {
         if (info && sameInode(info, await noLinkStat(anchor).catch(() => null))) await unlink(anchor).catch(() => {});
         throw changed();
       }
-      const verifyCurrent = async expected => {
-        try {
-          await verifyParent();
-          await verifyNamed(path, handle, expected);
-          if (!sameInode(expected, await noLinkStat(anchor))) throw changed();
-        } catch (error) {
-          throw Object.assign(new Error('File changed on disk during save validation.', { cause: error }), { code: 'FILE_CONFLICT' });
-        }
-      };
-      try { return await action(handle, verifyCurrent); }
+      try { return await action(handle); }
       finally { await handle.close(); }
     }, { create: createParents });
+  }
+
+  async save(path, bytes, validate, { allowCreate }) {
+    return this.leaf(path, async (anchor, existing, verifyParent, parent) => {
+      const missing = () => Object.assign(new Error('File no longer exists on disk.'), { code: 'FILE_CONFLICT' });
+      if (!existing && !allowCreate) throw missing();
+      if (existing && !existing.isFile()) throw outsideWorkspace('Expected a regular file in the Creation workspace.');
+      const temp = join(dirname(anchor), `.creation-save-${randomUUID()}`);
+      let original, staged, stagedInode, published;
+      try {
+        if (existing) {
+          // Retain the old write-permission check, without mutating the inode.
+          original = await open(anchor, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+            if (!allowCreate && error.code === 'ENOENT') throw missing();
+            throw error;
+          });
+          if (!sameFileVersion(await verifyNamed(path, original, existing), existing)) throw saveConflict();
+          if (existing.nlink !== 1n || (existing.mode & 0o7000n)) {
+            throw outsideWorkspace('Cannot atomically save a hard-linked file or a file with special mode bits.');
+          }
+        }
+        await verifyParent();
+        // A new file gets its final permissions from the kernel in this parent.
+        // Applying an umask-derived chmod later could widen its inherited ACL.
+        staged = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+          original ? 0o600 : 0o666);
+        stagedInode = await staged.stat(inodeOptions);
+        await verifyParent();
+        if (existing && (stagedInode.uid !== existing.uid || stagedInode.gid !== existing.gid)) {
+          throw outsideWorkspace('Cannot preserve file ownership during atomic save.');
+        }
+        for (let offset = 0; offset < bytes.length;) {
+          const { bytesWritten } = await staged.write(bytes, offset, bytes.length - offset, offset);
+          if (!bytesWritten) throw new Error('Could not finish writing the file.');
+          offset += bytesWritten;
+        }
+        const written = await staged.stat(inodeOptions);
+        const mode = (existing?.mode ?? stagedInode.mode) & 0o777n;
+        if (original) await preserveFileMetadata(original, staged);
+        await staged.sync();
+        const stagedVersion = await staged.stat(inodeOptions);
+        const result = await staged.stat();
+
+        if (original) await validate(original, existing);
+        await verifyParent();
+        if (stagedVersion.nlink !== 1n || stagedVersion.size !== BigInt(bytes.length)
+          || stagedVersion.mtimeNs !== written.mtimeNs || (stagedVersion.mode & 0o7777n) !== mode
+          || stagedVersion.uid !== stagedInode.uid || stagedVersion.gid !== stagedInode.gid
+          || !sameFileVersion(await noLinkStat(temp), stagedVersion)) throw changed();
+        if (original) {
+          try {
+            if (!sameFileVersion(await verifyNamed(path, original, existing), existing)
+              || !sameFileVersion(await noLinkStat(anchor), existing)) throw changed();
+          } catch (error) { throw saveConflict(error); }
+          // Both names resolve under the held parent. Rename replaces the leaf
+          // without following links. This is not a CAS against external writers.
+          await rename(temp, anchor);
+        } else {
+          // The path was absent at lookup; publish without replacing a new arrival.
+          await link(temp, anchor);
+        }
+        published = true;
+        return result;
+      } finally {
+        if (staged && (!published || !existing)) {
+          const info = stagedInode ?? await staged.stat(inodeOptions).catch(() => null);
+          if (sameInode(info, await noLinkStat(temp).catch(() => null))) await unlink(temp).catch(() => {});
+        }
+        // A directory sync failure after publication cannot undo the save.
+        if (published) await parent.sync().catch(() => {});
+        await staged?.close().catch(() => {});
+        await original?.close().catch(() => {});
+      }
+    });
   }
 
   async list(path, action) {

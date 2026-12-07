@@ -53,7 +53,7 @@ export function formatTimestampLabel(sec) {
 }
 
 function normalizeRef(ref = {}) {
-  const kind = ref.kind === 'image' || ref.kind === 'video' ? ref.kind : 'doc';
+  const kind = ['image', 'video', 'source'].includes(ref.kind) ? ref.kind : 'doc';
   const filePath = String(ref.filePath || '').trim();
   const fileName = String(ref.fileName || '').trim() || basenameOf(filePath) || 'untitled';
   const rawSnippet = typeof ref.snippet === 'string' ? ref.snippet : '';
@@ -218,6 +218,12 @@ export function formatCanvasContextPrefix(refs) {
   for (const ref of refs) {
     if (!ref) continue;
     const labelPath = sanitizeHeaderField(ref.filePath || ref.fileName || 'file') || 'file';
+    if (ref.kind === 'source') {
+      // Keep the actual path recoverable without creating Session @mentions.
+      const path = JSON.stringify(ref.filePath || ref.fileName || 'file').replaceAll('@', '\\u0040');
+      blocks.push(`> [Creation Source — consult this file for the request] ${path}`);
+      continue;
+    }
     if (ref.kind === 'image') {
       blocks.push(`> [Canvas Image] \`${labelPath}\``);
       continue;

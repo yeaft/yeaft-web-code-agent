@@ -2062,6 +2062,17 @@
   text-overflow: ellipsis;
 }
 
+.creation-wb-source-context-hint {
+  margin: var(--space-2) 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+
+.creation-wb-source-reference {
+  flex-shrink: 0;
+  font-size: var(--font-size-xs);
+}
+
 .creation-wb-source-row-actions {
   display: inline-flex;
   align-items: center;

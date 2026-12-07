@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { mkdir, open } from 'node:fs/promises';
+import { chmodSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdir, open, rename } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { deflateSync } from 'node:zlib';
@@ -17,7 +17,11 @@ import { createCreationBridge, createCreationService, createCreationStore, parse
 
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal();
-  return { ...fs, mkdir: vi.fn(fs.mkdir), open: vi.fn(fs.open) };
+  return { ...fs, mkdir: vi.fn(fs.mkdir), open: vi.fn(fs.open), rename: vi.fn(fs.rename) };
+});
+vi.mock('node:child_process', async importOriginal => {
+  const cp = await importOriginal();
+  return { ...cp, spawn: vi.fn(cp.spawn) };
 });
 
 let dir;
@@ -2037,7 +2041,7 @@ describe('Creation-scoped Workbench files', () => {
     const filePath = 'docs/new';
     let moved = false;
     operation.mockImplementation(async (path, ...args) => {
-      if (!moved && path.startsWith('/proc/self/fd/') && path.endsWith('/new')) {
+      if (!moved && path.startsWith('/proc/self/fd/') && (isDirectory ? path.endsWith('/new') : basename(path).startsWith('.creation-save-'))) {
         moved = true;
         renameSync(join(root, 'docs'), relocated);
       }
@@ -2114,6 +2118,247 @@ describe('Creation-scoped Workbench files', () => {
     expect(readFileSync(absolute, 'utf8')).toBe('é');
   });
 
+  it('keeps the prior inode and bytes when a partial staged write fails with ENOSPC', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    chmodSync(target, 0o640);
+    const before = lstatSync(target, { bigint: true });
+    const handle = await open(target, 'r');
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const { write } = prototype;
+    const inject = vi.spyOn(prototype, 'write').mockImplementationOnce(async function (bytes, offset, _length, position) {
+      await write.call(this, bytes, offset, 2, position);
+      throw Object.assign(new Error('Injected full disk'), { code: 'ENOSPC' });
+    });
+    try {
+      expect(await invoke(handleWriteFile, { filePath, content: 'replacement', expectedSize: 6 }))
+        .toMatchObject({ success: false, errorCode: 'ENOSPC' });
+      expect(inject).toHaveBeenCalledOnce();
+      expect(readFileSync(target, 'utf8')).toBe('inside');
+      expect(lstatSync(target, { bigint: true })).toMatchObject({ ino: before.ino, mode: before.mode, ctimeNs: before.ctimeNs });
+      expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+    } finally { inject.mockRestore(); }
+
+    expect(await invoke(handleWriteFile, { filePath, content: 'replacement', expectedSize: 6 })).toMatchObject({ success: true });
+    expect(readFileSync(target, 'utf8')).toBe('replacement');
+    const after = lstatSync(target, { bigint: true });
+    expect(after).toMatchObject({ mode: before.mode, uid: before.uid, gid: before.gid });
+    expect(after.ino).not.toBe(before.ino);
+    expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+  });
+
+  it.each(['new file', 'plain mode', 'named ACL'])('uses the correct access ACL on atomic save (%s)', async aclKind => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const parent = dirname(target);
+    const probe = join(parent, 'inheritance-probe');
+    chmodSync(target, 0o640);
+    // Use real Linux ACL xattrs without requiring the setfacl/getfacl packages.
+    const acl = (code, ...paths) => {
+      const result = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', `
+import errno, os, struct, sys
+access = 'system.posix_acl_access'
+def make_acl(uid):
+    entries = [(1, 6, -1), (2, 4, uid), (4, 0, -1), (16, 4, -1), (32, 0, -1)]
+    return struct.pack('<I', 2) + b''.join(struct.pack('<HHi', *entry) for entry in entries)
+def read_acl(path):
+    try:
+        return os.getxattr(path, access).hex()
+    except OSError as error:
+        if error.errno != errno.ENODATA:
+            raise
+        return 'absent'
+${code}
+`, ...paths], { encoding: 'utf8', timeout: 5000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim();
+    };
+    acl(`os.setxattr(sys.argv[1], 'system.posix_acl_default', make_acl(61001))`, parent);
+    if (aclKind === 'named ACL') acl('os.setxattr(sys.argv[1], access, make_acl(61002))', target);
+    writeFileSync(probe, '', { mode: 0o666 });
+    const inheritedAcl = acl('print(read_acl(sys.argv[1]))', probe);
+    expect(inheritedAcl).not.toBe('absent');
+    const isNew = aclKind === 'new file';
+    const before = statSync(isNew ? probe : target);
+    const expectedAcl = isNew ? inheritedAcl : acl('print(read_acl(sys.argv[1]))', target);
+    if (isNew) unlinkSync(target);
+    else {
+      expect(expectedAcl).not.toBe(inheritedAcl);
+      expect(expectedAcl === 'absent').toBe(aclKind === 'plain mode');
+    }
+    unlinkSync(probe);
+
+    expect(await invoke(handleWriteFile, { filePath, content: 'replacement' })).toMatchObject({ success: true });
+    expect(acl('print(read_acl(sys.argv[1]))', target)).toBe(expectedAcl);
+    expect(statSync(target)).toMatchObject({ mode: before.mode, uid: before.uid, gid: before.gid });
+    if (!isNew) expect(statSync(target).ino).not.toBe(before.ino);
+    expect(readFileSync(target, 'utf8')).toBe('replacement');
+    expect(readdirSync(parent)).toEqual(['note.txt']);
+  });
+
+  it('preserves binary and empty Linux user xattrs when replacing an existing file', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const xattrs = source => {
+      const result = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', source, target], { encoding: 'utf8', timeout: 5000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim();
+    };
+    xattrs(`
+import os, sys
+os.setxattr(sys.argv[1], 'user.creation-binary', bytes.fromhex('00ff80'))
+os.setxattr(sys.argv[1], 'user.creation-empty', b'')
+`);
+    const readAttrs = `
+import json, os, sys
+path = sys.argv[1]
+print(json.dumps({name: os.getxattr(path, name).hex() for name in os.listxattr(path) if name.startswith('user.')}))
+`;
+    const attrs = { 'user.creation-binary': '00ff80', 'user.creation-empty': '' };
+    expect(JSON.parse(xattrs(readAttrs))).toEqual(attrs);
+    const before = statSync(target);
+    expect(await invoke(handleWriteFile, { filePath, content: 'replacement' })).toMatchObject({ success: true });
+    expect(readFileSync(target, 'utf8')).toBe('replacement');
+    expect(statSync(target).ino).not.toBe(before.ino);
+    expect(JSON.parse(xattrs(readAttrs))).toEqual(attrs);
+    expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+  });
+
+  it.each(['missing', 'rejecting metadata access', 'timing out'])('fails closed when the metadata helper is %s', async problem => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const before = lstatSync(target, { bigint: true });
+    const real = spawn.getMockImplementation();
+    const injected = vi.fn((file, args, options) => problem === 'missing'
+      ? real(join(root, 'no-metadata-helper'), args, options)
+      : real(file, ['-I', '-S', '-c', problem === 'timing out'
+        ? 'import time; time.sleep(30)' : 'raise OSError(95, "Operation not supported")'], options));
+    spawn.mockImplementationOnce(injected);
+    try {
+      expect(await invoke(handleWriteFile, { filePath, content: 'must not publish' }))
+        .toMatchObject({ success: false, errorCode: 'FILE_METADATA_UNAVAILABLE' });
+      expect(injected).toHaveBeenCalledOnce();
+      expect(lstatSync(target, { bigint: true })).toMatchObject({ ino: before.ino, ctimeNs: before.ctimeNs, mode: before.mode });
+      expect(readFileSync(target, 'utf8')).toBe('inside');
+      expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+    } finally { spawn.mockReset(); }
+  }, 10000);
+
+  it('rejects hard-linked originals without changing either name', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const alias = join(outside, 'alias.txt');
+    linkSync(target, alias);
+    const before = lstatSync(target, { bigint: true });
+    expect(await invoke(handleWriteFile, { filePath, content: 'must not publish' }))
+      .toMatchObject({ success: false, errorCode: 'FILE_OUTSIDE_WORKSPACE' });
+    for (const path of [target, alias]) {
+      expect(lstatSync(path, { bigint: true })).toMatchObject({ ino: before.ino, ctimeNs: before.ctimeNs, nlink: 2n });
+      expect(readFileSync(path, 'utf8')).toBe('inside');
+    }
+    expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+  });
+
+  it.each(['same bytes edited in place', 'symlink replacement', 'new arrival'])('does not publish over a %s during staging', async change => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const outsideFile = join(outside, 'note.txt');
+    const expectedContentHash = createHash('sha256').update('inside').digest('hex');
+    const isNew = change === 'new arrival';
+    if (isNew) unlinkSync(target);
+    else utimesSync(target, 1, 1);
+    const handle = await open(outsideFile, 'r');
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const { sync } = prototype;
+    const once = vi.spyOn(prototype, 'sync').mockImplementationOnce(async function () {
+      if (change === 'symlink replacement') {
+        renameSync(target, `${target}.original`);
+        symlinkSync(outsideFile, target);
+      } else {
+        writeFileSync(target, isNew ? 'new arrival' : 'inside');
+        if (!isNew) utimesSync(target, 1, 1);
+      }
+      return sync.call(this);
+    });
+    try {
+      const args = isNew ? {} : { expectedContentHash, expectedMtimeMs: 1000, expectedSize: 6 };
+      expect(await invoke(handleWriteFile, { filePath, content: 'must not publish', ...args }))
+        .toMatchObject({ success: false, errorCode: isNew ? 'EEXIST' : 'FILE_CONFLICT' });
+      expect(once).toHaveBeenCalledOnce();
+      expect(readFileSync(outsideFile, 'utf8')).toBe('outside');
+      if (change === 'symlink replacement') {
+        expect(lstatSync(target).isSymbolicLink()).toBe(true);
+        expect(readFileSync(`${target}.original`, 'utf8')).toBe('inside');
+        expect(readdirSync(dirname(target)).sort()).toEqual(['note.txt', 'note.txt.original']);
+      } else {
+        expect(readFileSync(target, 'utf8')).toBe(isNew ? 'new arrival' : 'inside');
+        expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+      }
+    } finally { once.mockRestore(); }
+  });
+
+  it('serializes canonical-path saves and rejects the stale hash even with identical metadata', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const hash = text => createHash('sha256').update(text).digest('hex');
+    utimesSync(target, 1, 1);
+    const { mtimeMs, size } = statSync(target);
+    const loaded = await invoke(handleReadFile, { filePath });
+    const expectedContentHash = hash('inside');
+    const conditions = { expectedMtimeMs: mtimeMs, expectedSize: size, expectedContentHash, requireTextTarget: true };
+
+    const handle = await open(target, 'r');
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const { write } = prototype;
+    const stageWrite = vi.spyOn(prototype, 'write').mockImplementationOnce(async function (...args) {
+      const result = await write.apply(this, args);
+      utimesSync(`/proc/self/fd/${this.fd}`, 1, 1);
+      return result;
+    });
+    const publish = rename.getMockImplementation();
+    const { promise: firstRename, resolve: enteredRename } = Promise.withResolvers();
+    rename.mockImplementationOnce(async (...args) => {
+      enteredRename();
+      // Let an unqueued save validate the original bytes while the first is
+      // between its final descriptor check and its atomic publication.
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return publish(...args);
+    });
+    try {
+      const first = handleWriteFile({ ...msg, ...conditions, filePath, requestId: 'first-save', content: 'winner' });
+      // Do not hang if the first save fails before reaching publication.
+      await Promise.race([firstRename, first.then(() => { throw new Error('First save never entered rename'); })]);
+      expect(readFileSync(target, 'utf8')).toBe('inside');
+      await Promise.all([
+        first,
+        handleWriteFile({ ...msg, ...conditions, filePath: target, requestId: 'second-save', content: 'losing' }),
+        handleReadFile({ ...msg, filePath, requestId: 'overlapping-read' }),
+      ]);
+      expect(replies.find(reply => reply.requestId === 'first-save'))
+        .toMatchObject({ success: true, size, mtimeMs, contentHash: hash('winner') });
+      expect(replies.find(reply => reply.requestId === 'second-save'))
+        .toMatchObject({ success: false, errorCode: 'FILE_CONFLICT' });
+      expect(replies.find(reply => reply.requestId === 'overlapping-read'))
+        .toMatchObject({ content: 'winner', size, mtimeMs, contentHash: hash('winner') });
+      expect(loaded).toMatchObject({ size, mtimeMs, contentHash: expectedContentHash });
+      expect(readFileSync(target, 'utf8')).toBe('winner');
+    } finally {
+      stageWrite.mockRestore();
+      rename.mockImplementation(publish);
+    }
+
+    expect(await invoke(handleWriteFile, { filePath, content: 'next', expectedContentHash: hash('winner') }))
+      .toMatchObject({ success: true, contentHash: hash('next') });
+    expect(await invoke(handleWriteFile, { filePath, content: 'force', requireTextTarget: true }))
+      .toMatchObject({ success: true, contentHash: hash('force') });
+    expect(readFileSync(target, 'utf8')).toBe('force');
+  });
+
   it.each([
     ['invalid UTF-8 with no NUL', Buffer.from([0x41, 0xff, 0x42])],
     ['NUL at 16 KiB', Buffer.concat([Buffer.alloc(16 * 1024, 0x41), Buffer.from([0])])],
@@ -2168,12 +2413,13 @@ describe('Creation-scoped Workbench files', () => {
     expect(readFileSync(target, 'utf8')).toBe('saved');
   });
 
-  it.each(['expectedSize', 'expectedMtimeMs'])('does not recreate a loaded file deleted before saving with %s', async key => {
+  it.each(['expectedSize', 'expectedMtimeMs', 'expectedContentHash'])('does not recreate a loaded file deleted before saving with %s', async key => {
     const filePath = 'docs/note.txt';
     const target = join(root, filePath);
-    const { size, mtimeMs } = await invoke(handleReadFile, { filePath });
+    const { size, mtimeMs, contentHash } = await invoke(handleReadFile, { filePath });
+    const conditions = { expectedSize: size, expectedMtimeMs: mtimeMs, expectedContentHash: contentHash };
     rmSync(target);
-    expect(await invoke(handleWriteFile, { filePath, content: 'saved', requireTextTarget: true, [key]: key === 'expectedSize' ? size : mtimeMs }))
+    expect(await invoke(handleWriteFile, { filePath, content: 'saved', requireTextTarget: true, [key]: conditions[key] }))
       .toMatchObject({ success: false, errorCode: 'FILE_CONFLICT', error: 'File no longer exists on disk.' });
     expect(existsSync(target)).toBe(false);
   });

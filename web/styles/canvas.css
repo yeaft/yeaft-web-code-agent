@@ -229,6 +229,16 @@
   border-color: color-mix(in srgb, var(--accent-blue) 45%, transparent);
 }
 
+.canvas-auto-save-state {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+
+.canvas-auto-save-state:is([data-save-state="failed"], [data-save-state="conflict"]) {
+  color: var(--error-text);
+}
+
 .canvas-save-btn {
   background: var(--accent);
   color: var(--accent-fg);
@@ -1022,14 +1032,10 @@
   cursor: not-allowed;
 }
 
-.canvas-inline-review-menu {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: var(--space-1-5);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-light);
-  background: var(--bg-sidebar);
+.canvas-inline-context-hint {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
 }
 
 .canvas-inline-input-row {

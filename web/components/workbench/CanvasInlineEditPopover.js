@@ -1,6 +1,5 @@
 import {
   quickEditPresetsForCategory,
-  reviewLensesForCategory,
   computeInlineDiff,
 } from '../../utils/creation-categories.js';
 import { useCreationsStore } from '../../stores/creations.js';
@@ -61,7 +60,7 @@ export default {
     category: { type: String, default: 'book' },
     routeKey: { type: String, default: '' },
   },
-  emits: ['close', 'apply-replacement', 'quote-to-session', 'quick-review', 'busy-change'],
+  emits: ['close', 'apply-replacement', 'quote-to-session', 'busy-change'],
   template: `
     <div
       v-if="visible"
@@ -163,34 +162,6 @@ export default {
             @click="runEdit({ preset: preset.id })"
           >{{ tr(preset.labelKey, preset.id) }}</button>
 
-          <div v-if="lenses.length > 0" class="canvas-popover-wrap">
-            <button
-              type="button"
-              class="canvas-inline-preset-btn"
-              :class="{ active: reviewMenuOpen }"
-              :disabled="!aiAvailable || ambiguous"
-              :aria-expanded="reviewMenuOpen && !ambiguous"
-              :title="aiAvailable ? tr('creation.inlineEdit.quickReview', 'Quick review') : tr('creation.inlineEdit.unavailable', 'AI unavailable')"
-              @mousedown.prevent
-              @click="reviewMenuOpen = !reviewMenuOpen"
-            >{{ tr('creation.inlineEdit.quickReview', 'Quick review') }} ▾</button>
-
-            <div v-if="reviewMenuOpen && !ambiguous" class="canvas-inline-review-menu" role="menu">
-              <button
-                v-for="lens in lenses"
-                :key="lens.id"
-                type="button"
-                role="menuitem"
-                class="canvas-inline-preset-btn"
-                :title="tr(lens.descKey, '')"
-                @mousedown.prevent
-                @click="triggerQuickReview(lens.id)"
-              >{{ tr(lens.labelKey, lens.id) }}</button>
-            </div>
-          </div>
-
-          <span class="canvas-inline-divider" aria-hidden="true"></span>
-
           <button
             type="button"
             class="canvas-inline-preset-btn canvas-selection-btn canvas-ref-btn"
@@ -226,6 +197,10 @@ export default {
             @click="submitInstruction"
           >↵</button>
         </div>
+
+        <p class="canvas-inline-context-hint">
+          {{ tr('creation.inlineEdit.contextHint', 'Uses this selection and nearby text. Sources are not included.') }}
+        </p>
 
         <div v-if="errorMessage" class="canvas-inline-status" role="alert">
           <span>{{ errorMessage }}</span>
@@ -270,7 +245,6 @@ export default {
     const hasCandidate = Vue.ref(false);
     const instruction = Vue.ref('');
     const refineMode = Vue.ref(false);
-    const reviewMenuOpen = Vue.ref(false);
     const localError = Vue.ref('');
     const lastRequest = Vue.ref(null);
     const inputRef = Vue.ref(null);
@@ -278,13 +252,6 @@ export default {
     const presets = Vue.computed(() => {
       const list = typeof quickEditPresetsForCategory === 'function'
         ? quickEditPresetsForCategory(props.category)
-        : [];
-      return Array.isArray(list) ? list : [];
-    });
-
-    const lenses = Vue.computed(() => {
-      const list = typeof reviewLensesForCategory === 'function'
-        ? reviewLensesForCategory(props.category)
         : [];
       return Array.isArray(list) ? list : [];
     });
@@ -381,7 +348,6 @@ export default {
       lastRequest.value = null;
       instruction.value = '';
       refineMode.value = false;
-      reviewMenuOpen.value = false;
       localError.value = '';
     };
 
@@ -470,7 +436,6 @@ export default {
       };
       lastRequest.value = { preset, instruction: trimmedInstruction, baseText };
       pendingStart.value = true;
-      reviewMenuOpen.value = false;
       localError.value = '';
       refineMode.value = false;
 
@@ -514,7 +479,8 @@ export default {
       }
     };
 
-    const submitInstruction = () => {
+    const submitInstruction = (event) => {
+      if (event?.isComposing || event?.keyCode === 229) return;
       const text = instruction.value.trim();
       if (!text) return;
       runEdit({ instruction: text });
@@ -584,29 +550,11 @@ export default {
         refineMode.value = false;
         return;
       }
-      if (reviewMenuOpen.value) {
-        reviewMenuOpen.value = false;
-        return;
-      }
       if (isRunning.value) {
         cancelEdit();
         return;
       }
       discardEdit();
-    };
-
-    const triggerQuickReview = (lensId) => {
-      if (props.ambiguous || !aiAvailable.value) return;
-      reviewMenuOpen.value = false;
-      emit('quick-review', {
-        lensId,
-        selectedText: props.selectedText || '',
-        rawStart: props.rawStart,
-        rawEnd: props.rawEnd,
-        lineStart: props.lineStart,
-        lineEnd: props.lineEnd,
-      });
-      emit('close');
     };
 
     Vue.watch(() => props.visible, (nextVisible) => {
@@ -632,7 +580,6 @@ export default {
     return {
       tr,
       presets,
-      lenses,
       aiAvailable,
       job,
       isRunning,
@@ -643,7 +590,6 @@ export default {
       isNoChange,
       instruction,
       refineMode,
-      reviewMenuOpen,
       lastRequest,
       inputRef,
       runEdit,
@@ -655,7 +601,6 @@ export default {
       startRefine,
       discardEdit,
       handleEscape,
-      triggerQuickReview,
     };
   },
 };

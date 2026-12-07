@@ -3185,7 +3185,9 @@ describe('File Canvas and route-scoped composer references', () => {
     const editor = await selectPassage();
     const popover = () => wrapper.get('.canvas-inline-popover');
     const presets = () => popover().findAll('.canvas-inline-presets > button:not(.canvas-ref-btn)').map(item => item.text());
-    expect(presets()).toEqual(['polish', 'vivid', 'pace'].map(preset => t(`creation.inlineEdit.${preset}`)));
+    expect(popover().find('[role="menu"]').exists()).toBe(false);
+    expect(popover().text()).toContain(t('creation.inlineEdit.contextHint'));
+    expect(presets()).toEqual(['polish', 'vivid', 'pace', 'concise', 'expand', 'dialogue', 'proofread'].map(preset => t(`creation.inlineEdit.${preset}`)));
     await button(popover(), t('creation.inlineEdit.vivid')).trigger('click');
     await flushPromises();
     expect(start).toHaveBeenLastCalledWith(route.agentId, expect.objectContaining({
@@ -3210,7 +3212,7 @@ describe('File Canvas and route-scoped composer references', () => {
 
     await wrapper.setProps({ category: 'office_doc' });
     await selectPassage();
-    expect(presets()).toEqual(['concise', 'formal', 'bullets'].map(preset => t(`creation.inlineEdit.${preset}`)));
+    expect(presets()).toEqual(['concise', 'formal', 'bullets', 'clarify', 'polish', 'proofread'].map(preset => t(`creation.inlineEdit.${preset}`)));
     const submitCustom = async () => {
       const input = popover().get('input');
       await input.setValue('  Use plainer words  ');
@@ -3374,15 +3376,12 @@ describe('File Canvas and route-scoped composer references', () => {
     expect(wrapper.emitted('update:doc-status')).toEqual([['final']]);
   });
 
-  it('starts paragraph quick-review immediately for the selected text and lens', async () => {
+  it('reviews a selection only after opening the separate Review panel and requesting it', async () => {
     const { wire, wrapper, file, selectPassage } = await canvasAiFixture(({ op }) => (
       op === 'review_document' ? { jobId: 'paragraph', status: 'running', lenses: ['prose_craft'], scope: 'selection' } : {}
     ));
     await selectPassage();
-    const popover = wrapper.get('.canvas-inline-popover');
-    await button(popover, `${t('creation.inlineEdit.quickReview')} ▾`).trigger('click');
-    await button(popover, t('creation.review.lens.prose_craft'), '[role="menuitem"]').trigger('click');
-    await flushPromises();
+    await requestSelectionReview(wrapper);
     expect(wrapper.find('.canvas-inline-popover').exists()).toBe(false);
     const panel = wrapper.get('.canvas-review-panel');
     expect(panel.get('.canvas-review-header-title .canvas-badge').text()).toBe(t('creation.review.scopeSelection'));
@@ -3571,10 +3570,7 @@ describe('File Canvas and route-scoped composer references', () => {
     expect(hasMarkFinal(panel)).toBe(reason === 'edited content');
     if (reason === 'edited content') file.content += '\nUnreviewed edit';
     await selectPassage();
-    const popover = wrapper.get('.canvas-inline-popover');
-    await button(popover, `${t('creation.inlineEdit.quickReview')} ▾`).trigger('click');
-    await button(popover, t('creation.review.lens.prose_craft'), '[role="menuitem"]').trigger('click');
-    await flushPromises();
+    await requestSelectionReview(wrapper);
     event('review_complete', { jobId: 'selection-review', scope: 'selection', status: 'completed', annotations: [] });
     await Vue.nextTick();
     expect(panel.get('.canvas-review-list').text()).toContain(t('creation.review.noIssues'));
@@ -3960,12 +3956,23 @@ describe('File Canvas and route-scoped composer references', () => {
     }
   });
 
+  async function requestSelectionReview(wrapper) {
+    const trigger = wrapper.get('.canvas-review-trigger');
+    await trigger.trigger('click');
+    await flushPromises();
+    const panel = wrapper.get('.canvas-review-panel');
+    for (const lens of panel.findAll('.canvas-review-lens-chip')) {
+      if ((lens.text() === t('creation.review.lens.prose_craft')) !== (lens.attributes('aria-pressed') === 'true')) {
+        await lens.trigger('click');
+      }
+    }
+    await button(panel, t('creation.review.startSelection')).trigger('click');
+    await flushPromises();
+  }
+
   async function startSelectionReview(selectPassage, wrapper) {
     await selectPassage();
-    const popover = wrapper.get('.canvas-inline-popover');
-    await button(popover, `${t('creation.inlineEdit.quickReview')} ▾`).trigger('click');
-    await button(popover, t('creation.review.lens.prose_craft'), '[role="menuitem"]').trigger('click');
-    await flushPromises();
+    await requestSelectionReview(wrapper);
   }
 
   it('F2/F6: accepting and undoing a selection fix stays local and cannot authorize changed content', async () => {
@@ -4002,7 +4009,7 @@ describe('File Canvas and route-scoped composer references', () => {
       op === 'review_document' ? { jobId: 'selection', scope: 'selection', status: 'running' } : {}
     ), 'First line\nOld passage and untouched text\nLast line');
     await startSelectionReview(selectPassage, wrapper);
-    expect(wrapper.vm.quickReviewRequest).toMatchObject({ rawStart: 11, rawEnd: 22, lineStart: 2, lineEnd: 2 });
+    expect(wrapper.vm.reviewSelection).toMatchObject({ rawStart: 11, rawEnd: 22, lineStart: 2, lineEnd: 2 });
     event('review_complete', { jobId: 'selection', scope: 'selection', annotations: [{ ...blocker, quote: 'untouched text' }] });
     await Vue.nextTick();
     await button(wrapper, t('creation.review.acceptFix')).trigger('click');
@@ -5206,6 +5213,241 @@ describe('Folder Creation and Files in Workbench', () => {
     expect(wrapper.html()).not.toContain(external);
     expect(wrapper.html()).not.toContain(jsUrl);
     expect(objectUrl.mock.calls.map(([blob]) => blob.type)).not.toContain('image/svg+xml');
+  });
+
+  it('references one Source through the real composer without attaching its bytes or affecting another route', async () => {
+    const { default: ChatInput } = await import('../../web/components/ChatInput.js');
+    const { getCanvasContextRefs, clearAllCanvasContextRefs } = await import('../../web/utils/canvas-context.js');
+    clearAllCanvasContextRefs();
+    creations.byAgent[route.agentId].list = [{ id: 'atlas', rootDir, sessionId: route.sessionId }];
+    const sourceDir = rootDir + '/sources';
+    const sendFile = mockWorkbenchFiles(chat, {
+      [rootDir]: [{ name: 'README.md', type: 'file' }, { name: 'sources', type: 'directory' }],
+      [sourceDir]: [{ name: 'reference @writer.txt', type: 'file' }, { name: 'other.txt', type: 'file' }],
+    }, { [rootDir + '/README.md']: '# Atlas' });
+    const tab = render(CreationTab, { props: routeProps });
+    const sendFn = vi.fn(() => true);
+    const composer = render(ChatInput, { props: { canvasRouteKey: routeKey, sendFn } });
+    await flushPromises();
+    await tab.findAll('.creation-wb-tab')[3].trigger('click');
+    expect(composer.findAll('.canvas-context-chip')).toHaveLength(0);
+    const sourceRow = tab.findAll('.creation-wb-source-row').find(row => row.text().includes('reference @writer.txt'));
+    await sourceRow.get('.creation-wb-source-reference').trigger('click');
+    expect(composer.get('.canvas-chip-source .canvas-chip-name').text()).toBe('reference @writer.txt');
+    expect(getCanvasContextRefs('yeaft:agent-b:session-a')).toEqual([]);
+    expect(sendFile.mock.calls.some(([req]) => req.type === 'read_file' && req.filePath.startsWith(sourceDir))).toBe(false);
+    await composer.get('textarea').setValue('Use this to check the dates');
+    await composer.get('button.send-btn').trigger('click');
+    expect(sendFn).toHaveBeenCalledExactlyOnceWith(
+      '> [Creation Source — consult this file for the request] "' + sourceDir + '/reference \\u0040writer.txt"\n\nUse this to check the dates', undefined,
+    );
+    expect(getCanvasContextRefs(routeKey)).toEqual([]);
+  });
+
+  it('autosaves the latest buffer after typing pauses, including edits made while a save is in flight', async () => {
+    const path = `${rootDir}/README.md`;
+    creations.byAgent[route.agentId].list = [{ id: 'atlas', rootDir, sessionId: route.sessionId }];
+    const writes = [];
+    mockWorkbenchFiles(chat, { [rootDir]: [{ name: 'README.md', type: 'file' }] }, {}, request => {
+      if (request.type === 'read_file') return { type: 'file_content', content: 'Original', mtimeMs: 100, size: 8, contentHash: 'a'.repeat(64) };
+      if (request.type === 'write_file') { writes.push(request); return true; }
+    });
+    const tab = render(CreationTab, { props: routeProps });
+    await flushPromises();
+    const canvas = tab.getComponent(FileCanvasView);
+    await button(canvas, t('creation.canvas.edit')).trigger('click');
+    const editor = canvas.get('textarea');
+    vi.useFakeTimers();
+    try {
+      await editor.setValue('First');
+      await vi.advanceTimersByTimeAsync(500);
+      await editor.setValue('Newest');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(writes).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(writes).toEqual([expect.objectContaining({ filePath: path, content: 'Newest', expectedMtimeMs: 100, expectedSize: 8, expectedContentHash: 'a'.repeat(64), requireTextTarget: true })]);
+      expect(canvas.get('[data-save-state]').attributes('data-save-state')).toBe('saving');
+      await editor.setValue('Typed during the write');
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(writes).toHaveLength(1);
+      respondWorkbench(writes[0], { type: 'file_saved', success: true, mtimeMs: 200, size: 6, contentHash: 'b'.repeat(64) });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writes[1]).toMatchObject({ filePath: path, content: 'Typed during the write', expectedMtimeMs: 200, expectedSize: 6, expectedContentHash: 'b'.repeat(64) });
+      respondWorkbench(writes[1], { type: 'file_saved', success: true, mtimeMs: 300, size: 22, contentHash: 'c'.repeat(64) });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(canvas.get('[data-save-state]').attributes('data-save-state')).toBe('saved');
+      expect(canvas.props('file')).toMatchObject({ isDirty: false, savedContent: 'Typed during the write' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a conflicting auto-save draft and does not retry or force an overwrite', async () => {
+    const path = rootDir + '/README.md';
+    creations.byAgent[route.agentId].list = [{ id: 'atlas', rootDir, sessionId: route.sessionId }];
+    const writes = [];
+    mockWorkbenchFiles(chat, { [rootDir]: [{ name: 'README.md', type: 'file' }] }, {}, request => {
+      if (request.type === 'read_file') return { type: 'file_content', content: 'Original', mtimeMs: 100, size: 8, contentHash: 'a'.repeat(64) };
+      if (request.type === 'write_file') {
+        writes.push(request);
+        return { type: 'file_saved', success: false, errorCode: 'FILE_CONFLICT' };
+      }
+    });
+    const tab = render(CreationTab, { props: routeProps });
+    await flushPromises();
+    const canvas = tab.getComponent(FileCanvasView);
+    await button(canvas, t('creation.canvas.edit')).trigger('click');
+    vi.useFakeTimers();
+    try {
+      await canvas.get('textarea').setValue('Unsaved');
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(canvas.get('[data-save-state]').attributes('data-save-state')).toBe('conflict');
+      await canvas.get('textarea').setValue('Still unsaved');
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(writes).toEqual([expect.objectContaining({ filePath: path, expectedMtimeMs: 100, expectedSize: 8, expectedContentHash: 'a'.repeat(64) })]);
+      expect(canvas.props('file')).toMatchObject({ content: 'Still unsaved', savedContent: 'Original', isDirty: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['committed', 'not written', 'external change'])('reconciles an unacknowledged save after remount (%s)', async outcome => {
+    const path = rootDir + '/README.md';
+    const version = (content, mtimeMs) => ({ type: 'file_content', content, mtimeMs,
+      size: Buffer.byteLength(content), contentHash: createHash('sha256').update(content).digest('hex') });
+    const original = version('Original', 100);
+    const commits = version('Submitted edit', 200);
+    let disk = original;
+    const writes = [];
+    creations.byAgent[route.agentId].list = [{ id: 'atlas', rootDir, sessionId: route.sessionId }];
+    mockWorkbenchFiles(chat, { [rootDir]: [{ name: 'README.md', type: 'file' }] }, {}, req => {
+      if (req.type === 'read_file') return disk;
+      if (req.type === 'write_file') { writes.push(req); return true; }
+    });
+    let tab = render(CreationTab, { props: routeProps });
+    await flushPromises();
+    const canvas = tab.getComponent(FileCanvasView);
+    await button(canvas, t('creation.canvas.edit')).trigger('click');
+    vi.useFakeTimers();
+    try {
+      await canvas.get('textarea').setValue(commits.content);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(1);
+      await canvas.get('textarea').setValue('Newer draft');
+      if (outcome === 'committed') disk = commits;
+      if (outcome === 'external change') disk = version('Externally edited', 300);
+      chat.connectionState = 'reconnecting';
+      tab.unmount();
+      await vi.advanceTimersByTimeAsync(0);
+      const leave = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(leave);
+      expect(leave.defaultPrevented).toBe(true);
+      chat.connectionState = 'connected';
+      tab = render(CreationTab, { props: routeProps });
+      await vi.advanceTimersByTimeAsync(1050);
+      const draft = creations.getDocDraft(route.agentId, rootDir, path);
+      expect(draft.content).toBe('Newer draft');
+      if (outcome === 'external change') {
+        expect(writes).toHaveLength(1);
+        expect(draft).toMatchObject({ isDirty: true, diskChangedOnDisk: true });
+      } else {
+        expect(writes[1]).toMatchObject({ content: 'Newer draft', expectedContentHash: disk.contentHash });
+        respondWorkbench(writes[1], { ...version('Newer draft', 400), type: 'file_saved', success: true });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(draft).toMatchObject({ isDirty: false, savedContent: 'Newer draft' });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])('persists an undo to the old base when a save ACK was lost (during disk check: %s)', async duringProbe => {
+    const path = rootDir + '/README.md';
+    const original = { type: 'file_content', content: 'A', mtimeMs: 100, size: 1, contentHash: 'a'.repeat(64) };
+    const committed = { type: 'file_content', content: 'B', mtimeMs: 200, size: 1, contentHash: 'b'.repeat(64) };
+    let probe;
+    const writes = [];
+    creations.byAgent[route.agentId].list = [{ id: 'atlas', rootDir, sessionId: route.sessionId }];
+    mockWorkbenchFiles(chat, { [rootDir]: [{ name: 'README.md', type: 'file' }] }, {}, req => {
+      if (req.type === 'read_file') {
+        if (!writes.length) return original;
+        if (duringProbe) { probe = req; return true; }
+        return committed;
+      }
+      if (req.type === 'write_file') { writes.push(req); return true; }
+    });
+    const tab = render(CreationTab, { props: routeProps });
+    await flushPromises();
+    const canvas = tab.getComponent(FileCanvasView);
+    await button(canvas, t('creation.canvas.edit')).trigger('click');
+    const editor = canvas.get('textarea');
+    vi.useFakeTimers();
+    try {
+      await editor.setValue('B');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(1);
+      chat.connectionState = 'reconnecting';
+      await vi.advanceTimersByTimeAsync(0);
+      chat.connectionState = 'connected';
+      await vi.advanceTimersByTimeAsync(duringProbe ? 1000 : 0);
+      if (duringProbe) expect(probe).toBeDefined();
+      await editor.setValue('A');
+      const leave = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(leave);
+      expect(leave.defaultPrevented).toBe(true);
+      expect(canvas.find('[data-save-state="saved"]').exists()).toBe(false);
+      if (duringProbe) respondWorkbench(probe, committed);
+      await vi.advanceTimersByTimeAsync(1050);
+      expect(writes).toHaveLength(2);
+      expect(writes[1]).toMatchObject({ content: 'A', expectedContentHash: committed.contentHash });
+      respondWorkbench(writes[1], { ...original, type: 'file_saved', success: true, mtimeMs: 300 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(canvas.find('[data-save-state="saved"]').exists()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('resumes a queued auto-save on reconnect, but never writes against an old Agent without a content version', async () => {
+    const path = rootDir + '/README.md';
+    creations.byAgent[route.agentId].list = [{ id: 'atlas', rootDir, sessionId: route.sessionId }];
+    let hasHash = false;
+    const writes = [];
+    mockWorkbenchFiles(chat, { [rootDir]: [{ name: 'README.md', type: 'file' }] }, {}, request => {
+      if (request.type === 'read_file') return {
+        type: 'file_content', content: 'Original', mtimeMs: 100, size: 8, ...(hasHash ? { contentHash: 'a'.repeat(64) } : {}),
+      };
+      if (request.type === 'write_file') {
+        writes.push(request);
+        return { type: 'file_saved', success: true, mtimeMs: 200, size: 14, contentHash: 'b'.repeat(64) };
+      }
+    });
+    const tab = render(CreationTab, { props: routeProps });
+    await flushPromises();
+    const canvas = tab.getComponent(FileCanvasView);
+    await button(canvas, t('creation.canvas.edit')).trigger('click');
+    vi.useFakeTimers();
+    try {
+      await canvas.get('textarea').setValue('Keep this text');
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(writes).toHaveLength(0);
+      expect(canvas.get('[data-save-state]').attributes('data-save-state')).toBe('failed');
+      expect(canvas.get('.canvas-save-btn').element.disabled).toBe(false);
+      chat.connectionState = 'reconnecting';
+      await Vue.nextTick();
+      expect(canvas.get('[data-save-state]').attributes('data-save-state')).toBe('offline');
+      hasHash = true;
+      await openOverflowAction(tab, t('creation.workbench.refresh'));
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(writes).toHaveLength(0);
+      chat.connectionState = 'connected';
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(writes).toEqual([expect.objectContaining({ filePath: path, content: 'Keep this text', expectedContentHash: 'a'.repeat(64) })]);
+      expect(canvas.get('[data-save-state]').attributes('data-save-state')).toBe('saved');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('R2-F1: shares one live draft and save state across two Sessions on the same Creation', async () => {

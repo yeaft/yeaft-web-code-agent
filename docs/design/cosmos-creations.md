@@ -15,8 +15,9 @@
   - **文档**（`.md` / `.markdown` / `.mdx` / `.txt`）：Apple Pages 风格阅读/编辑双态切换、Markdown 标题目录（H1–H4 Heading TOC）、字数统计、字号缩放，以及阅读态/编辑态划词选区引用（自动匹配 `lineStart`–`lineEnd` 行号范围）；支持将工作区相对路径 Markdown 图片（如 `../images/cover.png`）解析为受权预览地址展示，并拦截文内相对文档/媒体链接以在 `CreationTab` 内直接跳转至对应文档、图片或视频视图。
   - **图片**（`.png` / `.jpg` / `.jpeg` / `.gif` / `.webp` / `.svg` / `.bmp` / `.avif`）：自适应/百分比缩放、全屏灯箱预览（`openImagePreview`）、基于不透明源（opaque-origin `data:image/svg+xml` + `<img>`）的安全 SVG 预览（`<SvgPreview>`，不作为活跃文档或同源 Blob 执行）及一键引用图片到对话。
   - **视频**（`.mp4` / `.webm` / `.mov` / `.m4v` / `.ogg` / `.ogv`）：基于 HTTP `Range` 的流式播放、倍速控制（`0.75x / 1x / 1.25x / 1.5x / 2x`）、时间戳书签标记（`videoMarkers`）及当前时间点/书签引用。
+- **编辑与保存**：编辑选区提供按类别排列的快捷改写；局部改写只使用选区和附近正文，不读 Sources，也不写入 Session 历史。文档审阅保留在独立面板。作品文稿停止输入约一秒后自动落盘，保存状态以 Agent 确认为准；冲突或断线保留草稿，可手动处理。
 - **Canvas → Session Composer 引用链路**（`web/utils/canvas-context.js` → `web/components/ChatInput.js`）：
-  - 引用条目按 `routeKey` 暂存并通过 `canvas-context-added` 事件投递到对应 Session 的 `ChatInput` 顶部 **Context Chips** 栏（支持单条移除）。
+  - 引用条目按 `routeKey` 暂存并通过 `canvas-context-added` 事件投递到对应 Session 的 `ChatInput` 顶部 **Context Chips** 栏（支持单条移除）。Sources 可逐文件引用，发送时传文件位置、由模型按需读取；上传资料不会自动把整个目录注入会话。
   - **按目标严格隔离与发送安全**：`ChatInput` 通过 `enableCanvasRefs` 与 `canvasRouteKey` 严格限定引用归属——`CosmosQuickComposer` 显式设置 `enableCanvasRefs=false`（不消费画布引用），`SplitPane` 显式传入当前分栏的 `canvasRouteKey`（`paneRouteKey`）；发送时经 `formatCanvasContextPrefix` 拼装为结构化上下文前缀，对引用文本中的 `@` 提及做零宽字符中和（`neutralizeSnippetMentions`，避免误触发 `@` 路由/提及），发送被接受后仅按快照 ID（`removeCanvasContextRefsByIds`）移除已消费条目，保留异步发送期间新增的引用；鉴权重置/登出时由 `web/stores/auth.js` 与 `creationsStore.clearAll()` 清空所有路由的缓存引用。
   - **输入区克制原则**：Session Composer 内不设任何 Creation 模式开关按钮，仅在存在引用项时渲染轻量 Context Chips。
 
@@ -120,6 +121,7 @@
   - Agent 侧校验 `namespaceKey` 与 `.namespace.json` 一致性，`ensure_workspace`、`initializeFolder` 与 `find_by_folder` 均采用 `lstatSync` + `O_NOFOLLOW` 及规范路径包含检查拒绝符号链接，并禁止 `rootDir` 与内部缓存树重叠；内部资产读写采用原子写入（`writeAtomic` + 硬链接发布）。
   - `delete_creation` 结合受保护工作区表（`protected_workspaces`）与 `rootDir` 重叠检测，仅清理 DB 记录与不重叠的内部已知缓存子目录（`sources` / `artifacts` / `assets`），所有磁盘工作区目录（包括外部目录与自动初始化的 `workspaces/<creationId>`）一律保留。
   - Agent Workbench 文件操作层（`agent/workbench/work-item-path.js` 与 `agent/workbench/file-ops.js`）强制执行基于 `creationId` 的工作区目录边界隔离（confinement），并在目录枚举中返回 `isSymlink` 与 `mtimeMs`；前端 `CreationTab` 在递归扫描时跳过符号链接条目，并在发出 Workbench 文件请求前校验相对路径名与根目录包含关系。
+  - 在 Linux 上，现有文件的保存通过同目录暂存后原子替换。保存保留文件属主、权限、访问 ACL 和可见的 `user.*` 扩展属性；无法保留可见元数据，或发现文件能力、完整性签名时，拒绝替换，保留旧文件。
 - **媒体流 HTTP 通道**：
   - `GET / HEAD /api/yeaft/creations/:agentId/:creationId/media/:mediaKind/:mediaId`（`requireSessionAuth`），经 `creation_media_read` / `creation_media_chunk` 拉取 1 MiB 有界分块，支持 HTTP `Range`（`200` / `206` / `416`）与背压取消；Server 侧强制 `X-Content-Type-Options: nosniff` 并对 SVG 施加 CSP `sandbox`。
   - Workbench 文件画布内的图片/视频预览复用 `/api/preview/:fileId` 受权预览通道，同样支持 HTTP `Range` 视频拖动播放。
