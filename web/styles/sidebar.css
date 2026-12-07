@@ -351,11 +351,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.agent-dropdown-update-version {
-  color: var(--accent-blue);
-  font-weight: 700;
-}
-
 .agent-dropdown-status {
   font-size: 10px;
   color: var(--accent-blue);

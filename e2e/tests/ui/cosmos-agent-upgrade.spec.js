@@ -712,12 +712,28 @@ test('Classic hides current upgrades and still supports a Windows single-Agent u
   const wire = await openCosmos(page, serverUrl, [c1], { classic: true });
   await page.locator('.agent-dropdown-trigger').click();
   const dropdown = page.locator('.agent-dropdown');
+  const version = dropdown.locator('.agent-dropdown-version');
   await expect(dropdown.getByText('C1', { exact: true })).toBeVisible();
+  await expect(version).toHaveText('v1.0.836');
   await expect(dropdown.getByRole('button', { name: 'Restart' })).toBeVisible();
   await expect(dropdown.locator('.agent-dropdown-upgrade-btn, .agent-dropdown-upgrade-all-option')).toHaveCount(0);
   wire.list([{ ...c1, upgradeAvailable: '1.0.837', upToDate: false }]);
   await expect(dropdown.getByRole('button', { name: 'Upgrade all' })).toBeVisible();
-  await dropdown.getByRole('button', { name: 'Update available: v1.0.837' }).click();
+  const upgrade = dropdown.getByRole('button', { name: 'Update available: v1.0.837' });
+  await expect(upgrade).toBeEnabled();
+  await expect(version).toHaveText('v1.0.836');
+  await upgrade.click();
   await page.locator('.app-dialog-confirm').click();
   await expect.poll(() => wire.requests.map(req => [req.agentId, req.type])).toEqual([['c1', 'upgrade_agent']]);
+
+  wire.ack(wire.requests[0], { version: '1.0.837' });
+  await page.waitForFunction(() => window.Pinia.useChatStore().agentOperations.c1?.upgrade?.acknowledged);
+  await page.locator('.agent-dropdown-trigger').click();
+  await expect(upgrade).toBeDisabled();
+  await expect(dropdown.getByText('Upgrading', { exact: true })).toBeVisible();
+  await expect(version).toHaveText('v1.0.836');
+
+  wire.list([{ ...c1, version: '1.0.837' }]);
+  await expect(version).toHaveText('v1.0.837');
+  await expect(dropdown.locator('.agent-dropdown-upgrade-btn, .agent-dropdown-upgrade-all-option')).toHaveCount(0);
 });
