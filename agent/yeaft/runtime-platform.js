@@ -119,6 +119,7 @@ export function renderRuntimePlatformPrompt(info = getRuntimePlatformInfo(), lan
       `默认命令 shell：${shell}`,
       `路径分隔符：${info.pathSeparator}`,
       '生成 Bash 工具命令时必须匹配当前系统；Windows 上优先使用 PowerShell/cmd 语法，不要默认输出 Linux-only 命令。',
+      ...(info.shellFamily === 'powershell' ? ['限制输出时优先用命令自带的选项；对会自行结束的外部命令使用 Select-Object -First 时加 -Wait，避免提前截断上游并导致非零退出。'] : []),
     ].join('\n');
   }
 
@@ -128,5 +129,6 @@ export function renderRuntimePlatformPrompt(info = getRuntimePlatformInfo(), lan
     `Default command shell: ${shell}`,
     `Path separator: ${info.pathSeparator}`,
     'When generating Bash tool commands, match this OS. On Windows, prefer PowerShell/cmd syntax instead of Linux-only commands.',
+    ...(info.shellFamily === 'powershell' ? ['Prefer commands\' own output limits. If using Select-Object -First on a finite external command, add -Wait to avoid stopping it early and causing a nonzero exit.'] : []),
   ].join('\n');
 }
