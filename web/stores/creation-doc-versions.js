@@ -9,9 +9,9 @@ import { useChatStore } from './chat.js';
 const { defineStore } = Pinia;
 
 const KEY_SEP = '\u001f';
-const STREAM_WATCHDOG_MS = 70_000;
+const RUNNING_POLL_MS = 20_000;
 const RUNNING_RECONCILE_DELAYS_MS = [1_500, 4_000, 10_000, 20_000];
-const streamWatchdogs = new Map();
+const runningPollTimers = new Map();
 const scopeReconcileTimers = new Map();
 const scopeReconcileAttempts = new Map();
 let versionStoreGen = 0;
@@ -26,6 +26,10 @@ export function archivedVersionsScopeKey(agentId, creationId, bindingRevision) {
 
 export function docVersionContentKey(agentId, creationId, bindingRevision, filePath, versionId) {
   return `${agentId}${KEY_SEP}${creationId}${KEY_SEP}${bindingRevision}${KEY_SEP}${filePath}${KEY_SEP}${versionId}`;
+}
+
+export function docVersionPrefsKey(agentId, creationId, bindingRevision) {
+  return `${agentId}${KEY_SEP}${creationId}${KEY_SEP}${bindingRevision}`;
 }
 
 export function supportsCreationDocVersions(chatStore, agentId) {
@@ -50,17 +54,17 @@ function createEmptyBucket() {
   };
 }
 
-function clearStreamWatchdog(key) {
-  const timer = streamWatchdogs.get(key);
+function clearRunningPoll(scopeKey) {
+  const timer = runningPollTimers.get(scopeKey);
   if (timer) {
     clearTimeout(timer);
-    streamWatchdogs.delete(key);
+    runningPollTimers.delete(scopeKey);
   }
 }
 
-function clearAllStreamWatchdogs() {
-  for (const timer of streamWatchdogs.values()) clearTimeout(timer);
-  streamWatchdogs.clear();
+function clearAllRunningPolls() {
+  for (const timer of runningPollTimers.values()) clearTimeout(timer);
+  runningPollTimers.clear();
 }
 
 function clearScopeReconcileTimer(scopeKey) {
@@ -107,8 +111,12 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
     streamsByKey: {},
     registeredBatches: {},
     activeListenersByScope: {},
+    presetsByAgent: {},
+    rememberedRefFilesByKey: {},
     headChangeNotice: null,
     headChangeSeq: 0,
+    sessionBatchNotice: null,
+    sessionBatchNoticeSeq: 0,
   }),
 
   actions: {
@@ -144,6 +152,89 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
     getStream(agentId, creationId, bindingRevision, filePath, versionId) {
       if (!agentId || !creationId || !bindingRevision || !filePath || !versionId) return null;
       return this.streamsByKey[docVersionContentKey(agentId, creationId, bindingRevision, filePath, versionId)] || null;
+    },
+
+    getPresetsState(agentId) {
+      if (!agentId) return { presets: [], lastUsedModels: [], loaded: false, loading: false };
+      return this.presetsByAgent[agentId] || { presets: [], lastUsedModels: [], loaded: false, loading: false };
+    },
+
+    getRememberedRefFiles(agentId, creationId, bindingRevision) {
+      if (!agentId || !creationId || !bindingRevision) return [];
+      return this.rememberedRefFilesByKey[docVersionPrefsKey(agentId, creationId, bindingRevision)] || [];
+    },
+
+    async loadPresets(agentId, creationId = '', bindingRevision = '') {
+      if (!agentId) return null;
+      const creationsStore = useCreationsStore();
+      const gen = versionStoreGen;
+      const prev = this.presetsByAgent[agentId] || { presets: [], lastUsedModels: [], loaded: false, loading: false };
+      this.presetsByAgent[agentId] = { ...prev, loading: true };
+      try {
+        const res = await creationsStore.request(agentId, 'list_doc_version_presets', {
+          ...(creationId ? { creationId } : {}),
+          ...(bindingRevision ? { expectedBindingRevision: bindingRevision } : {}),
+        });
+        if (gen !== versionStoreGen) return null;
+        this.presetsByAgent[agentId] = {
+          presets: Array.isArray(res?.presets) ? res.presets : [],
+          lastUsedModels: Array.isArray(res?.lastUsedModels) ? res.lastUsedModels : [],
+          loaded: true,
+          loading: false,
+        };
+        if (creationId && bindingRevision && Array.isArray(res?.rememberedRefFiles)) {
+          this.rememberedRefFilesByKey[docVersionPrefsKey(agentId, creationId, bindingRevision)] = res.rememberedRefFiles;
+        }
+        return res;
+      } catch (err) {
+        if (gen === versionStoreGen && this.presetsByAgent[agentId]) {
+          this.presetsByAgent[agentId] = { ...this.presetsByAgent[agentId], loading: false };
+        }
+        throw err;
+      }
+    },
+
+    async savePreset(agentId, { presetId = '', name, models = [], isDefault = false } = {}) {
+      if (!agentId) return null;
+      const creationsStore = useCreationsStore();
+      const gen = versionStoreGen;
+      const res = await creationsStore.request(agentId, 'save_doc_version_preset', {
+        ...(presetId ? { presetId } : {}),
+        name,
+        models,
+        isDefault: Boolean(isDefault),
+      });
+      if (gen !== versionStoreGen) return res;
+      if (res?.preset) {
+        const prev = this.presetsByAgent[agentId] || { presets: [], lastUsedModels: [], loaded: true, loading: false };
+        let list = prev.presets.slice();
+        if (res.preset.isDefault) {
+          list = list.map(p => (p.id === res.preset.id ? p : { ...p, isDefault: false }));
+        }
+        const idx = list.findIndex(p => p.id === res.preset.id);
+        if (idx >= 0) list[idx] = res.preset;
+        else list.unshift(res.preset);
+        list.sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault))
+          || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+        this.presetsByAgent[agentId] = { ...prev, presets: list, loaded: true };
+      }
+      return res;
+    },
+
+    async deletePreset(agentId, presetId) {
+      if (!agentId || !presetId) return null;
+      const creationsStore = useCreationsStore();
+      const gen = versionStoreGen;
+      const res = await creationsStore.request(agentId, 'delete_doc_version_preset', { presetId });
+      if (gen !== versionStoreGen) return res;
+      const prev = this.presetsByAgent[agentId];
+      if (prev) {
+        this.presetsByAgent[agentId] = {
+          ...prev,
+          presets: prev.presets.filter(p => p.id !== presetId),
+        };
+      }
+      return res;
     },
 
     registerOpenScope(agentId, creationId, bindingRevision, filePath) {
@@ -194,23 +285,24 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       scopeReconcileTimers.set(key, timer);
     },
 
-    _touchStreamWatchdog(streamKey, scope) {
-      clearStreamWatchdog(streamKey);
+    _ensureRunningPoll(scope) {
+      if (!scope?.agentId || !scope?.creationId || !scope?.bindingRevision || !scope?.filePath) return;
+      const scopeKey = docVersionsScopeKey(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath);
+      if (runningPollTimers.has(scopeKey)) return;
       const gen = versionStoreGen;
       const timer = setTimeout(() => {
-        streamWatchdogs.delete(streamKey);
+        runningPollTimers.delete(scopeKey);
         if (gen !== versionStoreGen) return;
-        const stream = this.streamsByKey[streamKey];
-        if (stream) {
-          this.streamsByKey[streamKey] = { ...stream, timedOut: true };
-        }
-        if (scope?.agentId && scope?.creationId && scope?.bindingRevision && scope?.filePath) {
-          void this.loadVersions(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath).catch(() => {
-            this._scheduleScopeReconcile(scope);
-          });
-        }
-      }, STREAM_WATCHDOG_MS);
-      streamWatchdogs.set(streamKey, timer);
+        const bucket = this.bucketsByKey[scopeKey];
+        if (!bucket?.versions?.some(v => v?.status === 'running')) return;
+        // Silent background reconciliation only — NEVER marks a long-thinking model timed out!
+        void this.loadVersions(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath).catch(() => {
+          if (gen === versionStoreGen && this.bucketsByKey[scopeKey]?.versions?.some(v => v?.status === 'running')) {
+            this._ensureRunningPoll(scope);
+          }
+        });
+      }, RUNNING_POLL_MS);
+      runningPollTimers.set(scopeKey, timer);
     },
 
     async loadVersions(agentId, creationId, bindingRevision, filePath, { cursor = null, append = false, checkApplyId = '' } = {}) {
@@ -245,19 +337,28 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
           if (!item?.id) continue;
           if (item.status === 'running') {
             hasRunning = true;
-            // Peer tabs that learn about a running version via list_doc_versions also
-            // need a watchdog so they reconcile even if a settled event is missed.
             const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, item.id);
-            if (!streamWatchdogs.has(sKey)) {
-              this._touchStreamWatchdog(sKey, { agentId, creationId, bindingRevision, filePath });
+            if (!this.streamsByKey[sKey]) {
+              const startedAt = Date.parse(item.createdAt) || Date.now();
+              this.streamsByKey[sKey] = {
+                text: '',
+                lastSeq: 0,
+                gap: false,
+                phase: 'thinking',
+                continuationRound: 0,
+                startedAt,
+                lastEventAt: Date.now(),
+              };
             }
             continue;
           }
           const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, item.id);
-          clearStreamWatchdog(sKey);
           if (Object.hasOwn(this.streamsByKey, sKey)) delete this.streamsByKey[sKey];
         }
-        if (!hasRunning) {
+        if (hasRunning) {
+          this._ensureRunningPoll({ agentId, creationId, bindingRevision, filePath });
+        } else {
+          clearRunningPoll(key);
           clearScopeReconcileTimer(key);
           scopeReconcileAttempts.delete(key);
         }
@@ -417,7 +518,6 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       const cKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, versionId);
       delete this.contentsByKey[cKey];
       delete this.streamsByKey[cKey];
-      clearStreamWatchdog(cKey);
       if (bindingRevision === expectedBindingRevision) {
         const bKey = docVersionsScopeKey(agentId, creationId, expectedBindingRevision, filePath);
         if (this.bucketsByKey[bKey]) {
@@ -465,8 +565,14 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
           ...(options.baseContent !== undefined ? { baseContent: options.baseContent } : {}),
           ...(options.selectionStart !== undefined ? { selectionStart: options.selectionStart } : {}),
           ...(options.selectionEnd !== undefined ? { selectionEnd: options.selectionEnd } : {}),
+          ...(options.selectionText !== undefined ? { selectionText: options.selectionText } : {}),
           ...(options.outline !== undefined ? { outline: options.outline } : {}),
           ...(options.extraContext ? { extraContext: options.extraContext } : {}),
+          ...(Array.isArray(options.referenceFiles) ? { referenceFiles: options.referenceFiles } : {}),
+          ...(Array.isArray(options.referenceAttachments) && options.referenceAttachments.length > 0
+            ? { referenceAttachments: options.referenceAttachments } : {}),
+          ...(options.useRememberedReferences !== undefined ? { useRememberedReferences: Boolean(options.useRememberedReferences) } : {}),
+          ...(options.presetName ? { presetName: options.presetName } : {}),
           models: options.models || [],
           ...(options.locale ? { locale: options.locale } : {}),
           ...(options.category ? { category: options.category } : {}),
@@ -474,15 +580,36 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
         if (gen !== versionStoreGen) return res;
         const bKey = docVersionsScopeKey(agentId, creationId, bindingRevision, filePath);
         const bucket = this._ensureBucket(bKey);
+        const nowTs = Date.now();
+        let hasRunning = false;
         for (const item of Array.isArray(res?.versions) ? res.versions : []) {
           bucket.versions = upsertVersionMeta(bucket.versions, item);
           if (item.status === 'running') {
+            hasRunning = true;
             const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, item.id);
             if (!this.streamsByKey[sKey]) {
-              this.streamsByKey[sKey] = { text: '', lastSeq: 0, gap: false, timedOut: false };
+              this.streamsByKey[sKey] = {
+                text: '',
+                lastSeq: 0,
+                gap: false,
+                phase: 'thinking',
+                continuationRound: 0,
+                startedAt: nowTs,
+                lastEventAt: nowTs,
+              };
             }
-            this._touchStreamWatchdog(sKey, { agentId, creationId, bindingRevision, filePath });
           }
+        }
+        if (hasRunning) {
+          this._ensureRunningPoll({ agentId, creationId, bindingRevision, filePath });
+        }
+        // Keep cached last-used models and remembered reference files synchronized
+        if (Array.isArray(options.models) && options.models.length > 0) {
+          const prevPresets = this.presetsByAgent[agentId] || { presets: [], lastUsedModels: [], loaded: false, loading: false };
+          this.presetsByAgent[agentId] = { ...prevPresets, lastUsedModels: options.models.slice() };
+        }
+        if (Array.isArray(options.referenceFiles)) {
+          this.rememberedRefFilesByKey[docVersionPrefsKey(agentId, creationId, bindingRevision)] = options.referenceFiles.slice();
         }
         bucket.loaded = true;
         bucket.revision += 1;
@@ -493,6 +620,52 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
         }
         throw error;
       }
+    },
+
+    async continueVersion(agentId, creationId, bindingRevision, filePath, versionId, { locale } = {}) {
+      const creationsStore = useCreationsStore();
+      const gen = versionStoreGen;
+      const res = await creationsStore.request(agentId, 'continue_doc_version', {
+        creationId,
+        expectedBindingRevision: bindingRevision,
+        filePath,
+        versionId,
+        ...(locale ? { locale } : {}),
+      });
+      if (gen !== versionStoreGen) return res;
+      if (res?.batchId) {
+        const batchKey = `${agentId}${KEY_SEP}${creationId}${KEY_SEP}${bindingRevision}${KEY_SEP}${filePath}${KEY_SEP}${res.batchId}`;
+        this.registeredBatches[batchKey] = {
+          agentId,
+          creationId,
+          bindingRevision,
+          filePath,
+          batchId: res.batchId,
+          createdAt: Date.now(),
+        };
+      }
+      const bKey = docVersionsScopeKey(agentId, creationId, bindingRevision, filePath);
+      const bucket = this._ensureBucket(bKey);
+      const nowTs = Date.now();
+      for (const item of Array.isArray(res?.versions) ? res.versions : []) {
+        bucket.versions = upsertVersionMeta(bucket.versions, item);
+        if (item.status === 'running') {
+          const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, item.id);
+          this.streamsByKey[sKey] = {
+            text: '',
+            lastSeq: 0,
+            gap: false,
+            phase: 'continuing',
+            continuationRound: 1,
+            startedAt: nowTs,
+            lastEventAt: nowTs,
+          };
+        }
+      }
+      this._ensureRunningPoll({ agentId, creationId, bindingRevision, filePath });
+      bucket.loaded = true;
+      bucket.revision += 1;
+      return res;
     },
 
     async cancelVersion(agentId, versionId) {
@@ -541,36 +714,85 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
         if (!knownRunning && (!batchKey || !this.registeredBatches[batchKey])) return;
 
         const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, versionId);
-        const prev = this.streamsByKey[sKey] || { text: '', lastSeq: 0, gap: false, timedOut: false };
+        const nowTs = Date.now();
+        const prev = this.streamsByKey[sKey] || {
+          text: '',
+          lastSeq: 0,
+          gap: false,
+          phase: 'thinking',
+          continuationRound: 0,
+          startedAt: nowTs,
+          lastEventAt: nowTs,
+        };
         if (seq <= prev.lastSeq) return; // Ignore duplicate or reordered frames.
         const gap = prev.gap || seq !== prev.lastSeq + 1;
+        const nextPhase = typeof payload.phase === 'string' && payload.phase
+          ? payload.phase
+          : (delta ? 'streaming' : prev.phase);
+        const nextContRound = Number.isInteger(payload.continuationRound)
+          ? payload.continuationRound
+          : prev.continuationRound;
         this.streamsByKey[sKey] = {
           text: gap ? prev.text : `${prev.text}${delta}`,
           lastSeq: seq,
           gap,
-          timedOut: false,
+          phase: nextPhase,
+          continuationRound: nextContRound,
+          startedAt: prev.startedAt || nowTs,
+          lastEventAt: nowTs,
         };
-        this._touchStreamWatchdog(sKey, { agentId, creationId, bindingRevision, filePath });
+        this._ensureRunningPoll({ agentId, creationId, bindingRevision, filePath });
         return;
       }
 
       if (eventType === 'doc_versions_changed') {
         const bKey = docVersionsScopeKey(agentId, creationId, bindingRevision, filePath);
         const scope = { agentId, creationId, bindingRevision, filePath };
+        if (payload.action === 'batch_started' && payload.batchId) {
+          const batchKey = `${agentId}${KEY_SEP}${creationId}${KEY_SEP}${bindingRevision}${KEY_SEP}${filePath}${KEY_SEP}${payload.batchId}`;
+          if (!this.registeredBatches[batchKey]) {
+            this.registeredBatches[batchKey] = {
+              agentId,
+              creationId,
+              bindingRevision,
+              filePath,
+              batchId: payload.batchId,
+              createdAt: Date.now(),
+            };
+          }
+          if (payload.triggeredBy === 'session') {
+            this.sessionBatchNoticeSeq += 1;
+            this.sessionBatchNotice = {
+              seq: this.sessionBatchNoticeSeq,
+              agentId,
+              creationId,
+              bindingRevision,
+              filePath,
+              batchId: payload.batchId,
+              mode: payload.mode || 'rewrite_doc',
+              versionCount: Number(payload.versionCount) || 0,
+              models: Array.isArray(payload.models) ? payload.models : [],
+              ts: Date.now(),
+            };
+            void this.loadVersions(agentId, creationId, bindingRevision, filePath).catch(() => {
+              this._scheduleScopeReconcile(scope, { resetAttempts: true });
+            });
+          }
+        }
         if (payload.versionId && payload.action === 'settled') {
           const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, payload.versionId);
-          clearStreamWatchdog(sKey);
           delete this.streamsByKey[sKey];
           delete this.contentsByKey[sKey];
-          // Optimistically reflect the committed terminal status on the cached row
-          // immediately, while still reconciling the full metadata list (with retry
-          // on transient errors) so the panel can never stay stuck in `running`.
           const bucket = this.bucketsByKey[bKey];
           if (bucket && typeof payload.status === 'string' && payload.status && payload.status !== 'running') {
             const idx = bucket.versions.findIndex(v => v?.id === payload.versionId);
             if (idx >= 0) {
               const next = bucket.versions.slice();
-              next[idx] = { ...next[idx], status: payload.status };
+              next[idx] = {
+                ...next[idx],
+                status: payload.status,
+                ...(payload.incomplete === true ? { incomplete: true } : {}),
+              };
               bucket.versions = next;
               bucket.revision += 1;
             }
@@ -598,6 +820,23 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       }
     },
 
+    requestFocusBatch({ agentId = '', creationId = '', bindingRevision = '', filePath = '', batchId = '', versionCount = 2, mode = 'rewrite_doc' } = {}) {
+      if (!creationId || !filePath || !batchId) return;
+      this.sessionBatchNoticeSeq += 1;
+      this.sessionBatchNotice = {
+        seq: this.sessionBatchNoticeSeq,
+        agentId,
+        creationId,
+        bindingRevision,
+        filePath,
+        batchId,
+        mode,
+        versionCount,
+        models: [],
+        ts: Date.now(),
+      };
+    },
+
     reconcileAfterReconnect(agentId = null) {
       const filterAgentId = agentId ? String(agentId).trim() : null;
       const scopesToRefresh = new Map();
@@ -618,12 +857,11 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       const tasks = [];
       for (const scope of scopesToRefresh.values()) {
         if (chatStore && !supportsCreationDocVersions(chatStore, scope.agentId)) continue;
-        // Only retire live stream buffers for scopes we are actively reconciling on
-        // this pass; never drop watchdogs before capability negotiation completes.
+        const scopeKey = docVersionsScopeKey(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath);
+        clearRunningPoll(scopeKey);
         const prefix = `${scope.agentId}${KEY_SEP}${scope.creationId}${KEY_SEP}${scope.bindingRevision}${KEY_SEP}${scope.filePath}${KEY_SEP}`;
         for (const sKey of Object.keys(this.streamsByKey)) {
           if (sKey.startsWith(prefix)) {
-            clearStreamWatchdog(sKey);
             delete this.streamsByKey[sKey];
           }
         }
@@ -638,7 +876,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
 
     clearAll() {
       versionStoreGen += 1;
-      clearAllStreamWatchdogs();
+      clearAllRunningPolls();
       clearAllScopeReconcileTimers();
       this.bucketsByKey = {};
       this.archivedByKey = {};
@@ -646,7 +884,10 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       this.streamsByKey = {};
       this.registeredBatches = {};
       this.activeListenersByScope = {};
+      this.presetsByAgent = {};
+      this.rememberedRefFilesByKey = {};
       this.headChangeNotice = null;
+      this.sessionBatchNotice = null;
     },
   },
 });

@@ -16,7 +16,7 @@ import {
 } from './qa-tools.js';
 import { parseDecisionJsonObject } from '../decision/prompts/shared.js';
 
-export const MAX_CONCURRENT_JOBS = 6;
+export const MAX_CONCURRENT_JOBS = 12;
 const MAX_LENS_CONCURRENCY = 4;
 const MODEL_TIMEOUT_MS = 60_000;
 const READING_QA_TIMEOUT_MS = 45_000;
@@ -584,11 +584,12 @@ export function createCreationAiAssistant({
     if (closing) fail('INVALID_STATE', 'Creation AI assistant is closed');
     if (activeJobs.size + requiredSlots > MAX_CONCURRENT_JOBS) fail('BUSY', 'Too many active creation AI jobs');
   }
-  function launch(options, { targetClientId, originSocket, isOriginActive }, work, onSettled, { jobId: customJobId } = {}) {
+  function launch(options, { targetClientId, originSocket, isOriginActive }, work, onSettled, { jobId: customJobId, durable = false } = {}) {
     const jobId = customJobId ? safeId(customJobId) : randomUUID();
     const controller = new AbortController();
+    const isDurable = Boolean(durable);
     const emit = (type, fields) => {
-      if (typeof isOriginActive === 'function' && !isOriginActive()) return;
+      if (!isDurable && typeof isOriginActive === 'function' && !isOriginActive()) return;
       publish({ type, jobId, creationId: options.creationId, filePath: options.filePath,
         ...fields, ...(targetClientId ? { _targetClientId: targetClientId } : {}) });
     };
@@ -598,7 +599,7 @@ export function createCreationAiAssistant({
         try { onSettled?.(); }
         finally { activeJobs.delete(jobId); }
       });
-    activeJobs.set(jobId, { controller, targetClientId, originSocket, isOriginActive, creationId: options.creationId, promise });
+    activeJobs.set(jobId, { controller, targetClientId, originSocket, isOriginActive, creationId: options.creationId, durable: isDurable, promise });
     return jobId;
   }
   function cancelMatchingJobs(matches) {
@@ -859,16 +860,17 @@ export function createCreationAiAssistant({
     cancelJob(jobId, { targetClientId } = {}) {
       safeId(jobId);
       const job = activeJobs.get(jobId);
-      if (job?.targetClientId && job.targetClientId !== targetClientId) fail('NOT_FOUND', 'AI job not found');
+      if (job && !job.durable && job.targetClientId && job.targetClientId !== targetClientId) fail('NOT_FOUND', 'AI job not found');
       const cancelled = !!job && !job.controller.signal.aborted;
       if (cancelled) job.controller.abort();
       return { jobId, cancelled };
     },
-    cancelClientJobs(targetClientId, { originSocket } = {}) {
+    cancelClientJobs(targetClientId, { originSocket, reason = 'revoked' } = {}) {
       if (typeof targetClientId !== 'string' || !targetClientId.length) return { cancelledCount: 0 };
+      const includeDurable = reason !== 'disconnect';
       if (originSocket) {
         // Socket-scoped tombstones are owned by the bridge, not this runtime.
-        return cancelMatchingJobs(job => job.targetClientId === targetClientId && job.originSocket === originSocket);
+        return cancelMatchingJobs(job => job.targetClientId === targetClientId && job.originSocket === originSocket && (includeDurable || !job.durable));
       }
       const now = Date.now();
       for (const [clientId, cancelledAt] of cancelledClients) {
@@ -878,10 +880,10 @@ export function createCreationAiAssistant({
       cancelledClients.delete(targetClientId);
       if (cancelledClients.size >= MAX_CANCELLED_CLIENTS) cancelledClients.delete(cancelledClients.keys().next().value);
       cancelledClients.set(targetClientId, now);
-      return cancelMatchingJobs(job => job.targetClientId === targetClientId);
+      return cancelMatchingJobs(job => job.targetClientId === targetClientId && (includeDurable || !job.durable));
     },
     cancelSocketJobs(socket) {
-      return cancelMatchingJobs(job => job.originSocket === socket);
+      return cancelMatchingJobs(job => job.originSocket === socket && !job.durable);
     },
     cancelCreationJobs(creationId) {
       return cancelMatchingJobs(job => job.creationId === creationId);
@@ -889,8 +891,8 @@ export function createCreationAiAssistant({
     assertCanStartSlots(meta = {}, requiredSlots = 1) {
       assertCanStart(meta, requiredSlots);
     },
-    launchManagedJob(options, meta, work, onSettled, { jobId } = {}) {
-      return launch(options, meta, work, onSettled, { jobId });
+    launchManagedJob(options, meta, work, onSettled, { jobId, durable = false } = {}) {
+      return launch(options, meta, work, onSettled, { jobId, durable });
     },
     getAdapter(options) {
       return adapterFactory({ yeaftDir, ...options });

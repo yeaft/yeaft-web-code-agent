@@ -30,6 +30,8 @@ import { handleClientSessionTurnRetry } from './session-turn-retry.js';
 import { handleClientScheduledTasks } from './client-scheduled-tasks.js';
 import { handleClientScheduledTaskReceipts } from './client-scheduled-task-receipts.js';
 import { recordPerfTraceEvent } from '../perf-trace.js';
+import { resolveAuthoritativeClientRole } from '../auth/client-session.js';
+import { getClientRelayId } from './client-creation.js';
 import {
   chatCatalogKey,
   yeaftCatalogKey,
@@ -2127,6 +2129,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           _candidateProjects: _untrustedCandidateProjects,
           _autoRouteCommitToken: _untrustedCommitToken,
           _shareOwnerId: _untrustedShareOwner,
+          _creationDocVersionsAuth: _untrustedCreationDocVersionsAuth,
           _knowledgeSessionIds: _untrustedKnowledgeIds,
           _requestClientId: _untrustedRequestClientId,
           collaboration: _publicCollaboration,
@@ -2236,6 +2239,15 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           rest._requestClientId = clientId;
           if (rest.type === 'yeaft_session_send' && deliveryReceipt === 1) rest.deliveryReceipt = 1;
           trackUserTurn(client.userId, Buffer.byteLength(JSON.stringify(msg)));
+          const canUseCreationDocVersions = relayAgent.capabilities?.includes('creation_doc_versions')
+            && (CONFIG.skipAuth || ['admin', 'pro'].includes(resolveAuthoritativeClientRole(client, { skipAuth: CONFIG.skipAuth, getUser: id => userDb.get?.(id), strict: true })));
+          if (canUseCreationDocVersions && (CONFIG.skipAuth || client.authenticated)) {
+            const ownerId = client.userId || client.username || 'local-development';
+            rest._creationDocVersionsAuth = {
+              ownerId,
+              targetClientId: getClientRelayId(client),
+            };
+          }
           const sessionId = typeof rest.sessionId === 'string' ? rest.sessionId.trim() : '';
           if (sessionId && client.userId) {
             const ownsActiveTarget = (wantsKnowledge || relayAgent.capabilities?.includes('session_discovery'))

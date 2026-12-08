@@ -13,12 +13,14 @@ const OPS = new Set([
   'create_node', 'get_node', 'update_node', 'reorder_nodes', 'delete_node', 'restore_revision',
   'list_proposals', 'get_proposal', 'resolve_proposal', 'get_thread', 'send_message', 'start_batch_run', 'control_run', 'export_creation',
   'inline_edit', 'review_document', 'reading_qa', 'cancel_ai_job', 'get_doc_states', 'set_doc_state', 'get_doc_review', 'update_review_annotation',
-  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'apply_doc_version',
+  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'continue_doc_version', 'apply_doc_version',
+  'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
 ]);
 const DOC_VERSION_OPS = new Set([
-  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'apply_doc_version',
+  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'continue_doc_version', 'apply_doc_version',
+  'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
 ]);
-const DOC_VERSION_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const DOC_VERSION_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
   list_doc_versions: new Set(['creationId', 'expectedBindingRevision', 'scope', 'filePath', 'cursor', 'limit', 'checkApplyId']),
   get_doc_version: new Set(['creationId', 'expectedBindingRevision', 'bindingRevision', 'filePath', 'versionId']),
@@ -26,13 +28,19 @@ const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
   delete_doc_version: new Set(['creationId', 'expectedBindingRevision', 'bindingRevision', 'filePath', 'versionId']),
   generate_doc_versions: new Set([
     'creationId', 'expectedBindingRevision', 'filePath', 'batchId', 'mode', 'prompt',
-    'baseContent', 'selectionStart', 'selectionEnd', 'outline', 'extraContext', 'models', 'locale', 'category',
+    'baseContent', 'selectionStart', 'selectionEnd', 'selectionText', 'outline',
+    'extraContext', 'referenceFiles', 'referenceAttachments', 'useRememberedReferences',
+    'models', 'presetName', 'locale', 'category',
   ]),
+  continue_doc_version: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'versionId', 'locale']),
   apply_doc_version: new Set([
     'creationId', 'expectedBindingRevision', 'filePath', 'versionId',
     'expectedMtimeMs', 'expectedSize', 'expectedContentHash', 'draftContent',
     'diskBackupLabel', 'draftBackupLabel', 'applyId',
   ]),
+  list_doc_version_presets: new Set(['creationId', 'expectedBindingRevision']),
+  save_doc_version_preset: new Set(['presetId', 'id', 'name', 'models', 'isDefault']),
+  delete_doc_version_preset: new Set(['presetId', 'id']),
 });
 const clientRelayIds = new WeakMap();
 export function getClientRelayId(client) {
@@ -43,7 +51,7 @@ export function getClientRelayId(client) {
 
 export const hasClientRelayId = (client, id) => typeof id === 'string' && id.length > 0 && clientRelayIds.get(client) === id;
 
-const AI_START_OPS = new Set(['inline_edit', 'review_document', 'reading_qa', 'generate_doc_versions']);
+const AI_START_OPS = new Set(['inline_edit', 'review_document', 'reading_qa', 'generate_doc_versions', 'continue_doc_version']);
 const UPLOAD_OPS = new Set(['create_creation', 'add_sources', 'send_message']);
 const MAX_PENDING_PER_CLIENT = 32;
 const MAX_PENDING = 1024;
@@ -80,7 +88,7 @@ export function createCreationRelay({
     clearInterval(aiSessionCheck);
     aiSessionCheck = undefined;
   }
-  function revokeClientCreationJobs(client) {
+  function revokeClientCreationJobs(client, reason = 'revoked') {
     const bindings = aiClientAgents.get(client);
     if (!bindings) return;
     aiClientAgents.delete(client);
@@ -90,7 +98,7 @@ export function createCreationRelay({
       if (!shouldSend()) continue;
       try {
         Promise.resolve(forward(agent, { type: 'creation_request', requestId: randomUUID(), op: 'cancel_client_ai_jobs',
-          payload: { targetClientId }, ownerId, targetClientId }, { shouldSend })).catch(() => {});
+          payload: { targetClientId, ...(reason === 'disconnect' ? { reason: 'disconnect' } : {}) }, ownerId, targetClientId }, { shouldSend })).catch(() => {});
       } catch { /* cancellation is best effort */ }
     }
   }
@@ -298,7 +306,7 @@ export function createCreationRelay({
             agent,
             ownerId,
             targetClientId,
-            requiresWorkbenchRole: op === 'generate_doc_versions',
+            requiresWorkbenchRole: op === 'generate_doc_versions' || op === 'continue_doc_version',
           });
         }
         sent = await forward(agent, { type: 'creation_request', requestId: serverRequestId, op, payload, ownerId, targetClientId,
@@ -367,7 +375,7 @@ export function createCreationRelay({
     },
     clearClient(client) {
       closedClients.add(client);
-      revokeClientCreationJobs(client);
+      revokeClientCreationJobs(client, 'disconnect');
       for (const [id, row] of pending) {
         if (row.client !== client) continue;
         if (row.fileIds?.length) {

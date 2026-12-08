@@ -1445,4 +1445,59 @@ describe('Staged upload intake quota', () => {
       throwingRelay.close();
     }
   });
+
+  it('forwards preset, continue, and reference-context fields with strict whitelist and distinguishes disconnect vs revocation cancellation', async () => {
+    agent.capabilities = ['creations', 'creation_workbench_files', 'creation_doc_versions'];
+    // Allow preset CRUD and reference context fields for pro/admin
+    await relay.request(client, msg({
+      requestId: 'preset-save',
+      op: 'save_doc_version_preset',
+      payload: { name: 'Novel Trio', isDefault: true, models: [{ modelRef: 'copilot/gemini-4-carbon', effort: 'high' }] },
+    }));
+    expect(JSON.parse(agent.ws.send.mock.lastCall[0])).toMatchObject({
+      op: 'save_doc_version_preset',
+      payload: { name: 'Novel Trio', isDefault: true },
+    });
+
+    await relay.request(client, msg({
+      requestId: 'gen-refs',
+      op: 'generate_doc_versions',
+      payload: {
+        creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md',
+        mode: 'rewrite_selection', selectionText: 'Old paragraph',
+        referenceFiles: ['docs/current-brief.md', 'chapters/STATE.md'],
+        referenceAttachments: [{ name: 'style.txt', content: 'Crisp prose' }],
+        models: [{ modelRef: 'copilot/deepseek-flash', effort: 'max' }],
+      },
+    }));
+    const genFrame = JSON.parse(agent.ws.send.mock.lastCall[0]);
+    expect(genFrame.payload.referenceFiles).toEqual(['docs/current-brief.md', 'chapters/STATE.md']);
+    expect(genFrame.payload.referenceAttachments).toEqual([{ name: 'style.txt', content: 'Crisp prose' }]);
+
+    // Reject unknown field on preset op
+    await relay.request(client, msg({
+      requestId: 'preset-bad',
+      op: 'save_doc_version_preset',
+      payload: { name: 'Bad', models: [], ownerId: 'spoof' },
+    }));
+    expect(frame(client)).toMatchObject({ ok: false, errorCode: 'invalid_request' });
+
+    // Non-pro user rejected on preset op
+    const basicClient = { ...browser('user-a'), role: 'free' };
+    await relay.request(basicClient, msg({
+      requestId: 'preset-free',
+      op: 'list_doc_version_presets',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1' },
+    }));
+    expect(frame(basicClient)).toMatchObject({ ok: false, errorCode: 'forbidden' });
+
+    // Disconnect passes reason='disconnect' so durable doc version jobs survive browser refresh
+    agent.ws.send.mockClear();
+    relay.clearClient(client);
+    const disconnectCancel = JSON.parse(agent.ws.send.mock.lastCall[0]);
+    expect(disconnectCancel).toMatchObject({
+      op: 'cancel_client_ai_jobs',
+      payload: { targetClientId: genFrame.targetClientId, reason: 'disconnect' },
+    });
+  });
 });

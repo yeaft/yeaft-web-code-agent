@@ -64,6 +64,7 @@ export const CONDITIONAL_BUILTIN_TOOL_NAMES = new Set([
   'JsRepl',
   'NotebookEdit',
   'ImageGeneration',
+  'CreationDocVersions',
 ]);
 
 // Bounded, intent-based tools whose exposure can remain stable across turns.
@@ -173,6 +174,7 @@ export function resolveActiveToolNames({
   imageGenerationConfigured = false,
   gitReadAlwaysVisible = false,
   peerTurnActive = false,
+  creationDocVersionsActive = false,
 } = {}) {
   const registered = new Set(Array.isArray(toolNames) ? toolNames : []);
   const active = new Set(ALWAYS_VISIBLE_TOOL_NAMES.filter(name => registered.has(name)));
@@ -221,6 +223,7 @@ export function resolveActiveToolNames({
   if (REPL_INTENT_RE.test(intentText)) active.add('JsRepl');
   if (NOTEBOOK_INTENT_RE.test(intentText)) active.add('NotebookEdit');
   if (imageGenerationConfigured && IMAGE_GENERATION_INTENT_RE.test(intentText)) active.add('ImageGeneration');
+  if (creationDocVersionsActive) active.add('CreationDocVersions');
 
   for (const name of matchedMcpTools(intentText, toolNames)) active.add(name);
 

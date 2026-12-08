@@ -180,6 +180,89 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
     async resolveWorkspaceRoot(ownerId, creationId) {
       return (await bridge.resolveWorkspaceBinding(ownerId, creationId))?.rootDir ?? null;
     },
+    async resolveCreationForSession(ownerId, { sessionId = null, workDir = null } = {}) {
+      if (!validOwner(ownerId)) return null;
+      try {
+        const current = readIdentity(ownerId);
+        const socket = context.ws;
+        return await serialize(async () => {
+          assertCurrent(current, socket);
+          if (context.creationBridge !== bridge) return null;
+          const cached = cacheIdentity && sameAgent(cacheIdentity, current) && scopes.get(ownerId);
+          if (cached) return cached.runtime.store.findBySessionId(sessionId, { workDir })?.creation ?? null;
+          const { createCreationStore } = await import('./store.js');
+          assertCurrent(current, socket);
+          if (context.creationBridge !== bridge) return null;
+          const store = createCreationStore({ ...storageOptions(current), readOnly: true });
+          try { return store.findBySessionId(sessionId, { workDir })?.creation ?? null; }
+          finally { store.close(); }
+        });
+      } catch { return null; }
+    },
+    async runForSession(ownerId, { targetClientId = undefined } = {}, op, payload = {}) {
+      const SESSION_ALLOWED_OPS = new Set([
+        'list_doc_versions', 'get_doc_version', 'create_doc_version',
+        'generate_doc_versions', 'continue_doc_version', 'cancel_ai_job',
+        'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
+      ]);
+      if (!validOwner(ownerId)) fail('INVALID_REQUEST', 'Creations session operation requires authenticated ownership');
+      if (!SESSION_ALLOWED_OPS.has(op)) fail('UNSUPPORTED', `Operation "${op}" is not available from session tools`);
+      const safeTarget = validTargetClientId(targetClientId) ? targetClientId : undefined;
+      const originSocket = context.ws;
+      const current = readIdentity(ownerId);
+      return serialize(async () => {
+        const scope = await serviceForOwner(current, originSocket);
+        if (closed) fail('INVALID_STATE', 'Creations is closed');
+        return scope.runtime.request({
+          op,
+          payload,
+          meta: {
+            ownerId,
+            ...(safeTarget ? { targetClientId: safeTarget } : {}),
+            originSocket,
+            triggeredBy: 'session',
+            isOriginActive: () => isScopeSocketActive(ownerId, scope, current, originSocket),
+          },
+        });
+      });
+    },
+    async waitForSessionVersionJobs(ownerId, versionIds = [], signal = null) {
+      if (!validOwner(ownerId) || !Array.isArray(versionIds) || versionIds.length === 0) return;
+      const current = readIdentity(ownerId);
+      const cached = !closed && cacheIdentity && sameAgent(cacheIdentity, current) && scopes.get(ownerId);
+      if (!cached) return;
+      const promises = versionIds.map(id => cached.runtime.aiAssistant?.waitForJob?.(id)).filter(Boolean);
+      if (promises.length === 0) return;
+      const all = Promise.allSettled(promises);
+      if (!signal) {
+        await all;
+        return;
+      }
+      if (signal.aborted) return;
+      let onAbort;
+      try {
+        await Promise.race([
+          all,
+          new Promise(resolve => {
+            onAbort = () => resolve();
+            signal.addEventListener('abort', onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
+      }
+    },
+    async getSessionModelCatalog(ownerId) {
+      if (!validOwner(ownerId)) return [];
+      const originSocket = context.ws;
+      const current = readIdentity(ownerId);
+      return serialize(async () => {
+        const scope = await serviceForOwner(current, originSocket);
+        if (closed) return [];
+        const configured = await scope.runtime.aiAssistant?.getAdapter?.({});
+        return Array.isArray(configured?.config?.availableModels) ? configured.config.availableModels : [];
+      });
+    },
     async request(msg) {
       if (msg?.type !== 'creation_request') return false;
       const response = { type: 'creation_response', requestId: correlation(msg), op: typeof msg.op === 'string' ? msg.op : '' };
@@ -196,11 +279,16 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
         const current = readIdentity(ownerId);
         let earlyCancelled = 0;
         if (op === 'cancel_client_ai_jobs') {
-          recordClientCancellation(originSocket, ownerId, targetClientId);
+          const reason = msg.payload?.reason === 'disconnect' ? 'disconnect' : 'revoked';
+          if (reason !== 'disconnect') {
+            recordClientCancellation(originSocket, ownerId, targetClientId);
+          } else {
+            recordClientCancellation(originSocket, ownerId, targetClientId);
+          }
           // Synchronously abort matching jobs in any already-cached runtime so
           // an active review cannot commit while the serialized queue is busy.
           const cached = !closed && cacheIdentity && sameAgent(cacheIdentity, current) && scopes.get(ownerId);
-          if (cached) earlyCancelled = cached.runtime.aiAssistant?.cancelClientJobs?.(targetClientId)?.cancelledCount || 0;
+          if (cached) earlyCancelled = cached.runtime.aiAssistant?.cancelClientJobs?.(targetClientId, { reason })?.cancelledCount || 0;
         }
         const checkClient = () => {
           if ((op === 'inline_edit' || op === 'review_document' || op === 'reading_qa' || op === 'generate_doc_versions') && isClientCancelled(originSocket, ownerId, targetClientId)) {
@@ -272,6 +360,25 @@ export async function resolveCreationWorkspaceBinding(ownerId, creationId, { con
 
 export async function resolveCreationWorkspaceRoot(ownerId, creationId, options) {
   return (await resolveCreationWorkspaceBinding(ownerId, creationId, options))?.rootDir ?? null;
+}
+
+export async function resolveCreationForSession(ownerId, sessionInfo, { context = ctx } = {}) {
+  return (await context?.creationBridge?.resolveCreationForSession(ownerId, sessionInfo)) ?? null;
+}
+
+export async function runCreationSessionOp(ownerId, sessionMeta, op, payload, { context = ctx } = {}) {
+  if (!context?.creationBridge?.runForSession) {
+    fail('INVALID_STATE', 'Creations bridge is unavailable');
+  }
+  return context.creationBridge.runForSession(ownerId, sessionMeta, op, payload);
+}
+
+export async function waitForCreationSessionJobs(ownerId, versionIds, signal, { context = ctx } = {}) {
+  return context?.creationBridge?.waitForSessionVersionJobs?.(ownerId, versionIds, signal);
+}
+
+export async function getCreationSessionModelCatalog(ownerId, { context = ctx } = {}) {
+  return (await context?.creationBridge?.getSessionModelCatalog?.(ownerId)) ?? [];
 }
 
 const bridge = createCreationBridge();

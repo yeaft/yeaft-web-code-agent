@@ -677,6 +677,17 @@ export default {
           <button type="button" class="creation-wb-banner-close" :aria-label="tr('common.close', 'Close')" @click="feedback = null">×</button>
         </div>
 
+        <!-- Session-Triggered Multi-Model Batch Banner (non-intrusive when editing another dirty doc) -->
+        <div v-if="sessionGenBanner" class="creation-wb-banner creation-wb-session-batch-banner" role="status">
+          <span>{{ tr('creation.versions.sessionBatchBanner', 'Session started {count} models on “{file}”', { count: sessionGenBanner.versionCount || 1, file: sessionGenBanner.fileName }) }}</span>
+          <div class="creation-wb-banner-actions">
+            <button type="button" class="btn-primary canvas-tool-compact" @click="openSessionGenBannerTarget">
+              {{ tr('creation.versions.sessionBatchOpenBtn', 'View comparison') }}
+            </button>
+            <button type="button" class="creation-wb-banner-close" :aria-label="tr('common.close', 'Close')" @click="sessionGenBanner = null">×</button>
+          </div>
+        </div>
+
         <!-- ==================== DOCUMENTS PANE ==================== -->
         <div
           v-show="activeModality === 'docs'"
@@ -786,6 +797,10 @@ export default {
               :show-promote-folder="false"
               :show-doc-tree-toggle="true"
               :doc-tree-open="docTreeOpen"
+              :workspace-files="workspaceTextFiles"
+              :read-workspace-file="readWorkspaceFileForRefs"
+              :current-content-hash="activeDocCurrentHash"
+              :external-focus-batch="canvasFocusBatch"
               :resolve-media-url="resolveCreationRelativeMediaUrl"
               :media-url-version="mediaPreviewVersion"
               @toggle-doc-tree="docTreeOpen = !docTreeOpen"
@@ -3793,9 +3808,126 @@ export default {
       { immediate: true },
     );
 
+    // Reference-file inventory + cached reader for multi-model Reference Context picker
+    const refReadCache = new Map();
+    const workspaceTextFiles = Vue.computed(() => {
+      const seen = new Set();
+      const out = [];
+      const add = (entry) => {
+        if (!entry) return;
+        const rel = entry.relPath || relativePath(entry.path, activeRootDir.value);
+        if (!rel || seen.has(rel)) return;
+        if (!DOC_EXTS.has(getExt(entry.name || rel))) return;
+        seen.add(rel);
+        out.push({ path: entry.path, relPath: rel, name: entry.name || rel.split('/').at(-1), size: Number(entry.size) || 0 });
+      };
+      for (const f of docFiles.value) add(f);
+      for (const f of sourceFiles.value) add(f);
+      return out;
+    });
+
+    const activeDocCurrentHash = Vue.computed(() => {
+      const draft = activeDocDraft.value;
+      if (!draft) return '';
+      if (draft.isDirty && draft.content !== draft.savedContent) {
+        return `dirty:${draft.bufferVersion || 0}:${(draft.content || '').length}`;
+      }
+      return draft.baseContentHash || '';
+    });
+
+    const readWorkspaceFileForRefs = async (relPath) => {
+      const rootDir = activeRootDir.value;
+      const bindingRevision = activeBindingRevision.value;
+      if (!rootDir || !relPath) return null;
+      const entry = workspaceTextFiles.value.find(f => f.relPath === relPath);
+      const fullPath = entry?.path || joinPath(rootDir, relPath);
+      const cacheKey = `${bindingRevision}:${relPath}:${entry?.size || 0}`;
+      if (refReadCache.has(cacheKey)) return refReadCache.get(cacheKey);
+      const opCtx = captureOp();
+      const msg = await sendCorrelatedRequest({
+        type: 'read_file',
+        filePath: fullPath,
+        ...(bindingRevision ? { expectedBindingRevision: bindingRevision } : {}),
+      }, { opCtx });
+      if (msg?.error || msg?.isBinary || msg?.binary || typeof msg?.content !== 'string') return null;
+      const result = { content: msg.content, chars: msg.content.length };
+      refReadCache.set(cacheKey, result);
+      return result;
+    };
+
+    const canvasFocusBatch = Vue.ref(null);
+    let canvasFocusSeq = 0;
+    const sessionGenBanner = Vue.ref(null);
+
+    const focusSessionBatchOnCanvas = async (notice) => {
+      if (!notice?.filePath || !notice?.batchId) return;
+      sessionGenBanner.value = null;
+      activeModality.value = 'docs';
+      const targetRel = normalizePath(notice.filePath);
+      let entry = docFiles.value.find(item => (
+        normalizePath(item.relPath || relativePath(item.path, activeRootDir.value)) === targetRel
+      ));
+      if (!entry && activeRootDir.value) {
+        await scanWorkspace({ reloadActiveDoc: false });
+        entry = docFiles.value.find(item => (
+          normalizePath(item.relPath || relativePath(item.path, activeRootDir.value)) === targetRel
+        ));
+      }
+      if (entry && entry.path !== activeDocPath.value) {
+        await openDocFile(entry, { select: true });
+      }
+      canvasFocusSeq += 1;
+      canvasFocusBatch.value = {
+        seq: canvasFocusSeq,
+        batchId: notice.batchId,
+        openCompare: (Number(notice.versionCount) || 0) >= 2,
+      };
+    };
+
+    const openSessionGenBannerTarget = () => {
+      if (!sessionGenBanner.value) return;
+      void focusSessionBatchOnCanvas(sessionGenBanner.value);
+    };
+
     // Synchronize peer editors when a whole-version apply updates the disk head
     // in another tab for the same `(agentId, creationId, bindingRevision, filePath)`.
+    let lastConsumedSessionBatchSeq = 0;
+    const handlePendingSessionBatchNotice = () => {
+      const notice = docVersionsStore?.sessionBatchNotice;
+      if (!notice || isDeactivated || disposed) return;
+      if (notice.seq <= lastConsumedSessionBatchSeq) return;
+      if (notice.agentId && notice.agentId !== props.agentId) return;
+      if (notice.creationId !== (activeCreation.value?.id || '')) return;
+      if (notice.bindingRevision && notice.bindingRevision !== (activeBindingRevision.value || '')) return;
+      lastConsumedSessionBatchSeq = notice.seq;
+      const targetRel = normalizePath(notice.filePath);
+      const currentRel = normalizePath(activePersistableDocPath.value || '');
+      const editingOtherDirtyDoc = Boolean(
+        activeDocDraft.value?.isDirty
+        && currentRel
+        && currentRel !== targetRel,
+      );
+      if (editingOtherDirtyDoc) {
+        sessionGenBanner.value = {
+          ...notice,
+          fileName: notice.filePath.split('/').at(-1) || notice.filePath,
+        };
+      } else {
+        void focusSessionBatchOnCanvas(notice);
+      }
+    };
+
     if (docVersionsStore) {
+      Vue.watch(
+        () => [docVersionsStore.sessionBatchNoticeSeq, activeCreation.value?.id, activeBindingRevision.value],
+        () => {
+          const notice = docVersionsStore.sessionBatchNotice;
+          if (!notice || (Date.now() - (notice.ts || 0)) > 15_000) return;
+          handlePendingSessionBatchNotice();
+        },
+        { immediate: true },
+      );
+
       Vue.watch(
         () => docVersionsStore.headChangeSeq,
         () => {
@@ -4009,6 +4141,12 @@ export default {
       applyVersionToActiveDoc,
       verifyUnconfirmedApplyOnActiveDoc,
       snapshotActiveDocFromDisk,
+      workspaceTextFiles,
+      activeDocCurrentHash,
+      readWorkspaceFileForRefs,
+      canvasFocusBatch,
+      sessionGenBanner,
+      openSessionGenBannerTarget,
       selectedImagePath,
       activeImageIndex,
       activeImageFile,

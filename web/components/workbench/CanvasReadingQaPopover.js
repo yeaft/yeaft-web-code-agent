@@ -135,8 +135,9 @@ export default {
     initialPreset: { type: String, default: '' },
     initialTitle: { type: String, default: '' },
     runTrigger: { type: Number, default: 0 },
+    canMultiModelRewrite: { type: Boolean, default: false },
   },
-  emits: ['close', 'quote-to-session', 'copy-selection', 'send-to-session', 'busy-change'],
+  emits: ['close', 'quote-to-session', 'copy-selection', 'send-to-session', 'busy-change', 'multi-model-rewrite'],
   template: `
     <div
       v-if="visible"
@@ -191,6 +192,14 @@ export default {
         >{{ tr(act.labelKey, act.id) }}</button>
 
         <span class="canvas-inline-divider" aria-hidden="true"></span>
+
+        <button
+          v-if="canMultiModelRewrite"
+          type="button"
+          class="canvas-inline-preset-btn"
+          @mousedown.prevent
+          @click="$emit('multi-model-rewrite')"
+        >{{ tr('creation.versions.multiModelRewriteBtn', 'Multi-model rewrite') }}</button>
 
         <button
           type="button"

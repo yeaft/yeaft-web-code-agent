@@ -3,6 +3,7 @@ import BrowserPanel from './BrowserPanel.js';
 import { normalizeBrowserAddress } from '../utils/browser-address.js';
 import NavigationIcon from './NavigationIcon.js';
 import { useCreationsStore } from '../stores/creations.js';
+import { useCreationDocVersionsStore } from '../stores/creation-doc-versions.js';
 import {
   workbenchConversationId,
   workbenchRouteKey,
@@ -238,6 +239,7 @@ export default {
   setup(props, { emit, expose }) {
     const chatStore = Pinia.useChatStore();
     const creationsStore = useCreationsStore();
+    const docVersionsStore = (() => { try { return useCreationDocVersionsStore(); } catch { return null; } })();
     const ownedState = Vue.reactive({ workbenchExpanded: false, workbenchMaximized: false });
     const ownedPanels = new Map();
     const ownedActions = {
@@ -667,6 +669,22 @@ export default {
         detail.accepted = true;
       }
     };
+
+    if (docVersionsStore) {
+      Vue.watch(
+        () => docVersionsStore.sessionBatchNoticeSeq,
+        () => {
+          const notice = docVersionsStore.sessionBatchNotice;
+          if (!notice || !activeRouteKey.value || !hasCreations.value) return;
+          if (notice.agentId && activeRoute.value?.agentId !== notice.agentId) return;
+          if (store.workbenchExpanded && activeCapability.value === 'creation') return;
+          openCreationWorkspaceTarget({
+            creationId: notice.creationId || '',
+            supersedePending: false,
+          });
+        },
+      );
+    }
 
     const consumePendingCreationTarget = () => {
       const target = creationsStore.pendingWorkbenchTarget;

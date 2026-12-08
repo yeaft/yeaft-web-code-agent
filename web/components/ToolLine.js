@@ -37,6 +37,12 @@ export default {
         @click="toggle" @keydown.enter.prevent="toggle" @keydown.space.prevent="toggle">
         <span class="tool-line-icon"><ToolGlyph :name="toolName" /></span>
         <span class="tool-line-text">{{ getToolOneLine(toolName, toolInput) }}</span>
+        <button
+          v-if="creationVersionAction"
+          type="button"
+          class="tool-line-action-btn"
+          @click.stop="openCreationVersionAction"
+        >{{ t('creation.versions.sessionBatchOpenBtn') || 'View comparison' }}</button>
         <span class="tool-line-status error" v-if="isError">\u2715</span>
         <span class="tool-line-status completed" v-else-if="hasResult">\u2713</span>
         <span class="tool-line-status running" v-else><span class="tool-dots"><span></span><span></span><span></span></span></span>
@@ -217,6 +223,11 @@ export default {
       if (toolName === 'RouteForward') {
         return formatRouteForwardToolLine(input, middleTruncate);
       }
+      if (toolName === 'CreationDocVersions') {
+        const action = input.action || 'versions';
+        const target = input.filePath || input.presetName || '';
+        return target ? `CreationDocVersions: ${action} · ${middleTruncate(target, 42)}` : `CreationDocVersions: ${action}`;
+      }
       // Synthetic tools — agent rewrites Claude Code's fake-user messages
       // into these blocks (see agent/claude.js).
       if (toolName === '__SubagentResult') {
@@ -249,10 +260,44 @@ export default {
       try { return JSON.stringify(input, null, 2); } catch { return String(input); }
     };
 
+    const creationVersionAction = Vue.computed(() => {
+      if (props.toolName !== 'CreationDocVersions' || !props.hasResult || props.isError || !props.toolResult) return null;
+      try {
+        const parsed = typeof props.toolResult === 'string' ? JSON.parse(props.toolResult) : props.toolResult;
+        if (parsed?.ok && parsed?.uiAction?.type === 'open_doc_versions' && parsed.uiAction.creationId && parsed.uiAction.filePath) {
+          return {
+            creationId: parsed.uiAction.creationId,
+            filePath: parsed.uiAction.filePath,
+            batchId: parsed.uiAction.batchId || parsed.batchId || '',
+            bindingRevision: parsed.bindingRevision || '',
+            mode: parsed.uiAction.mode || parsed.mode || 'rewrite_doc',
+            versionCount: Array.isArray(parsed.versions) ? parsed.versions.length : 2,
+          };
+        }
+      } catch { /* ignore unparseable tool results */ }
+      return null;
+    });
+
+    const openCreationVersionAction = async () => {
+      const act = creationVersionAction.value;
+      if (!act) return;
+      if (act.batchId && typeof globalThis.Pinia !== 'undefined') {
+        try {
+          const { useCreationDocVersionsStore } = await import('../stores/creation-doc-versions.js');
+          useCreationDocVersionsStore().requestFocusBatch(act);
+        } catch { /* ignore if Pinia unavailable */ }
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('workbench-open-creation', {
+          detail: { creationId: act.creationId, filePath: act.filePath, batchId: act.batchId },
+        }));
+      }
+    };
+
     return {
       isExpanded, isEditTool, hasDiff, hasExpandableContent, bashOutput,
       syntheticResultOutput, compactSummaryOutput, formattedTime,
-      collaborationOutput,
+      collaborationOutput, creationVersionAction, openCreationVersionAction, t,
       toggle, getToolOneLine, renderDiff, formatInput
     };
   }

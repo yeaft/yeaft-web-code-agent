@@ -7612,4 +7612,230 @@ describe('Creation document versions helpers & store', () => {
     listSpy.mockRestore();
     versions.clearAll();
   });
+
+  it('supports >70s reasoning without false timeout, batch grouping, paragraph alignment, reading-mode selection handoff, presets, reference soft warning, 3-column fusion, and Session-triggered linkage', async () => {
+    vi.useFakeTimers();
+    try {
+      const {
+        SOFT_REFERENCE_CHAR_WARNING,
+        alignBatchParagraphs,
+        computeReferenceChars,
+        groupVersionsIntoBatches,
+        locateSelectionInRawMarkdown,
+      } = await import('../../web/utils/creation-doc-versions.js');
+      const { useCreationDocVersionsStore } = await import('../../web/stores/creation-doc-versions.js');
+      const { useChatStore } = await import('../../web/stores/chat.js');
+      const { useCreationsStore } = await import('../../web/stores/creations.js');
+      const CanvasVersionsPanel = (await import('../../web/components/workbench/CanvasVersionsPanel.js')).default;
+      const CanvasVersionCompareStage = (await import('../../web/components/workbench/CanvasVersionCompareStage.js')).default;
+      const ToolLine = (await import('../../web/components/ToolLine.js')).default;
+
+      // 1. Reading-mode selection fallback locates formatted Markdown paragraph uniquely
+      const rawMd = '# Chapter 1\n\nThe **brass lantern** flickered in the `cold` wind.\n\nAnother paragraph.';
+      const located = locateSelectionInRawMarkdown(rawMd, 'The brass lantern flickered in the cold wind.');
+      expect(located).toBeTruthy();
+      expect(rawMd.slice(located.rawStart, located.rawEnd)).toBe('The **brass lantern** flickered in the `cold` wind.');
+
+      // 2. Batch grouping & aligned paragraph matrix
+      const grouped = groupVersionsIntoBatches([
+        { id: 'v2', batchId: 'b1', ordinal: 1, source: 'model', label: 'DeepSeek', createdAt: '2026-12-08T00:00:02Z' },
+        { id: 'v1', batchId: 'b1', ordinal: 0, source: 'model', label: 'Gemini', createdAt: '2026-12-08T00:00:01Z' },
+        { id: 'v3', batchId: 'b1', ordinal: 2, source: 'model', label: 'GPT', createdAt: '2026-12-08T00:00:03Z' },
+      ]);
+      expect(grouped).toHaveLength(1);
+      expect(grouped[0].versions.map(v => v.id)).toEqual(['v1', 'v2', 'v3']);
+      const rows = alignBatchParagraphs([
+        { id: 'v1', letter: 'A', label: 'Gemini', text: 'Para 1A\n\nPara 2A' },
+        { id: 'v2', letter: 'B', label: 'DeepSeek', text: 'Para 1B\n\nPara 2B' },
+      ]);
+      expect(rows).toHaveLength(2);
+      expect(rows[0].cells[0].block.text).toBe('Para 1A');
+      expect(rows[1].cells[1].block.text).toBe('Para 2B');
+
+      // 3. Reference char counting & soft warning threshold (5000 chars, no hard truncation)
+      expect(SOFT_REFERENCE_CHAR_WARNING).toBe(5000);
+      expect(computeReferenceChars({
+        refFileCharsMap: { 'docs/brief.md': 3200, 'chapters/STATE.md': 1500 },
+        selectedRefFiles: ['docs/brief.md', 'chapters/STATE.md'],
+        attachments: [{ name: 'extra.txt', content: 'x'.repeat(600) }],
+      })).toBe(5300);
+
+      // 4. Store does NOT falsely time out a running stream after >70s of reasoning silence,
+      //    and handles Session-triggered batch_started notifications smoothly!
+      const chat = useChatStore();
+      const creations = useCreationsStore();
+      const versions = useCreationDocVersionsStore();
+      versions.clearAll();
+      chat.creationDocVersionsSupported = true;
+      chat.currentAgent = 'ag-mm';
+      chat.yeaftAvailableModels = [
+        { id: 'gemini-4-carbon', ref: 'copilot/gemini-4-carbon', provider: 'copilot', protocol: 'openai-chat-completions', label: 'Gemini 4 Carbon', effortOptions: ['medium', 'high'] },
+        { id: 'deepseek-flash', ref: 'copilot/deepseek-flash', provider: 'copilot', protocol: 'openai-chat-completions', label: 'DeepSeek Flash', effortOptions: ['high', 'max'] },
+        { id: 'gpt-6.2-astra', ref: 'copilot/gpt-6.2-astra', provider: 'copilot', protocol: 'openai-responses', label: 'GPT-6.2 Astra', effortOptions: ['xhigh', 'max'] },
+      ];
+      chat.agents = [{
+        id: 'ag-mm',
+        online: true,
+        capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'],
+      }];
+      const reqSpy = vi.spyOn(creations, 'request').mockImplementation(async (_agentId, op, payload) => {
+        if (op === 'list_doc_versions') {
+          return {
+            versions: [
+              { id: 'v-a', batchId: 'b-sess', ordinal: 0, source: 'model', status: 'running', label: 'Gemini 4 Carbon', modelRef: 'copilot/gemini-4-carbon', effort: 'high', bindingRevision: 'rev-1', filePath: 'ch03.md', createdAt: '2026-12-08T01:00:00Z' },
+              { id: 'v-b', batchId: 'b-sess', ordinal: 1, source: 'model', status: 'running', label: 'DeepSeek Flash', modelRef: 'copilot/deepseek-flash', effort: 'max', bindingRevision: 'rev-1', filePath: 'ch03.md', createdAt: '2026-12-08T01:00:01Z' },
+            ],
+            nextCursor: null,
+            archivedCount: 0,
+          };
+        }
+        if (op === 'list_doc_version_presets') {
+          return {
+            presets: [{
+              id: 'p-trio', name: '三模型小说组', isDefault: true,
+              models: [
+                { modelRef: 'copilot/gemini-4-carbon', effort: 'high', label: 'Gemini 4 Carbon' },
+                { modelRef: 'copilot/deepseek-flash', effort: 'max', label: 'DeepSeek Flash' },
+                { modelRef: 'copilot/gpt-6.2-astra', effort: 'max', label: 'GPT-6.2 Astra' },
+              ],
+            }],
+            lastUsedModels: [],
+            rememberedRefFiles: ['docs/current-brief.md'],
+          };
+        }
+        if (op === 'generate_doc_versions') {
+          return {
+            batchId: payload.batchId,
+            bindingRevision: 'rev-1',
+            versions: payload.models.map((m, idx) => ({
+              id: `v-gen-${idx}`, batchId: payload.batchId, ordinal: idx, source: 'model', status: 'running',
+              label: m.label || m.modelRef, modelRef: m.modelRef, effort: m.effort || null,
+              bindingRevision: 'rev-1', filePath: payload.filePath, createdAt: '2026-12-08T01:00:00Z',
+            })),
+          };
+        }
+        return {};
+      });
+
+      versions.handleDocVersionEvent('ag-mm', 'doc_versions_changed', {
+        creationId: 'novel-1', bindingRevision: 'rev-1', filePath: 'ch03.md',
+        batchId: 'b-sess', action: 'batch_started', triggeredBy: 'session', versionCount: 2,
+      });
+      expect(versions.sessionBatchNotice?.batchId).toBe('b-sess');
+      versions.handleDocVersionEvent('ag-mm', 'doc_version_delta', {
+        creationId: 'novel-1', bindingRevision: 'rev-1', filePath: 'ch03.md',
+        batchId: 'b-sess', versionId: 'v-b', seq: 1, delta: '', phase: 'thinking',
+      });
+      // Advance 90 seconds with zero text deltas -> must NOT mark timedOut!
+      await vi.advanceTimersByTimeAsync(90_000);
+      const liveStream = versions.getStream('ag-mm', 'novel-1', 'rev-1', 'ch03.md', 'v-b');
+      expect(liveStream?.phase).toBe('thinking');
+      expect(liveStream?.timedOut).toBeUndefined();
+
+      // 5. CanvasVersionsPanel auto-hydrates default 3-model preset + remembered ref files,
+      //    shows soft warning when >5000 chars without truncating, and submits referenceFiles + referenceAttachments
+      const panel = render(CanvasVersionsPanel, {
+        props: {
+          visible: true,
+          agentId: 'ag-mm',
+          creationId: 'novel-1',
+          bindingRevision: 'rev-1',
+          filePath: 'ch03.md',
+          fileName: 'ch03.md',
+          content: 'Original chapter text.',
+          readingSelectionInfo: { rawStart: 0, rawEnd: 8, text: 'Original', exact: true },
+          workspaceFiles: [
+            { path: '/ws/docs/current-brief.md', relPath: 'docs/current-brief.md', name: 'current-brief.md', size: 12_000 },
+            { path: '/ws/chapters/STATE.md', relPath: 'chapters/STATE.md', name: 'STATE.md', size: 400 },
+          ],
+          readWorkspaceFile: async (rel) => ({ content: 'a'.repeat(rel.includes('brief') ? 5200 : 200), chars: rel.includes('brief') ? 5200 : 200 }),
+        },
+      });
+      await flushPromises();
+      panel.vm.openGenerateSubPanel();
+      await flushPromises();
+      expect(panel.vm.genMode).toBe('rewrite_selection');
+      expect(panel.vm.selectedModels).toHaveLength(3);
+      expect(panel.vm.selectedRefFiles).toEqual(['docs/current-brief.md']);
+      expect(panel.vm.totalRefChars).toBe(5200);
+      expect(panel.text()).toContain('5200');
+
+      // 6. CanvasVersionCompareStage renders 3 versions, allows paragraph cherry-picking into Fusion Draft,
+      //    and emits apply-fused-draft with assembled text
+      const verA = { id: 'c-a', batchId: 'b-cmp', ordinal: 0, source: 'model', status: 'ready', label: 'Gemini', modelRef: 'copilot/gemini-4-carbon', effort: 'high', bindingRevision: 'rev-1', filePath: 'ch03.md', wordCount: 4, baseContentHash: 'old-hash' };
+      const verB = { id: 'c-b', batchId: 'b-cmp', ordinal: 1, source: 'model', status: 'ready', label: 'DeepSeek', modelRef: 'copilot/deepseek-flash', effort: 'max', bindingRevision: 'rev-1', filePath: 'ch03.md', wordCount: 4, incomplete: true, baseContentHash: 'old-hash' };
+      const verC = { id: 'c-c', batchId: 'b-cmp', ordinal: 2, source: 'model', status: 'ready', label: 'GPT', modelRef: 'copilot/gpt-6.2-astra', effort: 'max', bindingRevision: 'rev-1', filePath: 'ch03.md', wordCount: 4, baseContentHash: 'old-hash' };
+      versions.contentsByKey[`ag-mm\u001fnovel-1\u001frev-1\u001fch03.md\u001fc-a`] = { version: verA, content: 'Opening A\n\nEnding A', loaded: true, loading: false, error: null };
+      versions.contentsByKey[`ag-mm\u001fnovel-1\u001frev-1\u001fch03.md\u001fc-b`] = { version: verB, content: 'Opening B\n\nEnding B', loaded: true, loading: false, error: null };
+      versions.contentsByKey[`ag-mm\u001fnovel-1\u001frev-1\u001fch03.md\u001fc-c`] = { version: verC, content: 'Opening C\n\nEnding C', loaded: true, loading: false, error: null };
+      const prevConfirm = window.confirm;
+      window.confirm = vi.fn(() => true);
+      const stage = render(CanvasVersionCompareStage, {
+        props: {
+          visible: true,
+          agentId: 'ag-mm',
+          creationId: 'novel-1',
+          bindingRevision: 'rev-1',
+          filePath: 'ch03.md',
+          fileName: 'ch03.md',
+          content: 'Edited chapter text',
+          currentContentHash: 'new-hash',
+          batch: {
+            kind: 'batch',
+            key: 'batch:b-cmp',
+            batchId: 'b-cmp',
+            mode: 'rewrite_doc',
+            baseContentHash: 'old-hash',
+            referenceMeta: [{ kind: 'workspace', path: 'docs/current-brief.md', name: 'current-brief.md', chars: 5200 }],
+            versions: [verA, verB, verC],
+          },
+        },
+      });
+      await flushPromises();
+      expect(stage.vm.isStaleBase).toBe(true);
+      expect(stage.find('.canvas-compare-stale-banner').exists()).toBe(true);
+      expect(stage.find('.canvas-versions-incomplete-pill').exists()).toBe(true);
+
+      // Switch to aligned paragraphs mode, pick paragraph 1 from A and paragraph 2 from B
+      stage.vm.stageMode = 'paragraphs';
+      await flushPromises();
+      const aligned = stage.vm.alignedRows;
+      stage.vm.togglePickParagraphCell(0, aligned[0].cells[0]);
+      stage.vm.togglePickParagraphCell(1, aligned[1].cells[1]);
+      await flushPromises();
+      expect(stage.vm.fusionText).toBe('Opening A\n\nEnding B');
+      stage.vm.emitApplyFusedDraft();
+      expect(stage.emitted('apply-fused-draft')?.[0]?.[0]?.content).toBe('Opening A\n\nEnding B');
+
+      // 7. ToolLine renders quick jump button for CreationDocVersions tool results
+      const openEvents = [];
+      const onOpen = ev => openEvents.push(ev.detail);
+      window.addEventListener('workbench-open-creation', onOpen);
+      const toolLine = render(ToolLine, {
+        props: {
+          toolName: 'CreationDocVersions',
+          toolInput: { action: 'generate', filePath: 'ch03.md' },
+          hasResult: true,
+          toolResult: JSON.stringify({
+            ok: true, batchId: 'b-tool', bindingRevision: 'rev-1',
+            versions: [{ id: 'x1' }, { id: 'x2' }, { id: 'x3' }],
+            uiAction: { type: 'open_doc_versions', creationId: 'novel-1', filePath: 'ch03.md', batchId: 'b-tool', mode: 'rewrite_doc' },
+          }),
+        },
+      });
+      const actionBtn = toolLine.find('.tool-line-action-btn');
+      expect(actionBtn.exists()).toBe(true);
+      await actionBtn.trigger('click');
+      await flushPromises();
+      expect(openEvents).toEqual([{ creationId: 'novel-1', filePath: 'ch03.md', batchId: 'b-tool' }]);
+      expect(versions.sessionBatchNotice?.batchId).toBe('b-tool');
+
+      window.removeEventListener('workbench-open-creation', onOpen);
+      window.confirm = prevConfirm;
+      reqSpy.mockRestore();
+      versions.clearAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

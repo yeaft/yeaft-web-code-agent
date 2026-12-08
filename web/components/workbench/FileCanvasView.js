@@ -10,7 +10,11 @@ import {
   STUDY_ASSISTANT_ACTIONS,
   buildStudyActionPrompt,
 } from '../../utils/creation-categories.js';
-import { spliceExcerptIntoDocument } from '../../utils/creation-doc-versions.js';
+import {
+  groupVersionsIntoBatches,
+  locateSelectionInRawMarkdown,
+  spliceExcerptIntoDocument,
+} from '../../utils/creation-doc-versions.js';
 import { useCreationsStore } from '../../stores/creations.js';
 import { useCreationDocVersionsStore, supportsCreationDocVersions } from '../../stores/creation-doc-versions.js';
 import { useChatStore } from '../../stores/chat.js';
@@ -19,6 +23,7 @@ import CanvasInlineEditPopover from './CanvasInlineEditPopover.js';
 import CanvasReadingQaPopover, { isAgentAiCapable } from './CanvasReadingQaPopover.js';
 import CanvasReviewPanel from './CanvasReviewPanel.js';
 import CanvasVersionsPanel from './CanvasVersionsPanel.js';
+import CanvasVersionCompareStage from './CanvasVersionCompareStage.js';
 
 const DOC_EXTS = new Set(['.md', '.markdown', '.mdx', '.txt']);
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.avif']);
@@ -543,7 +548,7 @@ export function applyTextReplacement(content, anchor) {
 
 export default {
   name: 'FileCanvasView',
-  components: { SvgPreview, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel, CanvasVersionsPanel },
+  components: { SvgPreview, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel, CanvasVersionsPanel, CanvasVersionCompareStage },
   props: {
     file: { type: Object, required: true },
     routeKey: { type: String, default: '' },
@@ -568,6 +573,10 @@ export default {
     mediaNav: { type: Object, default: null },
     showDocTreeToggle: { type: Boolean, default: false },
     docTreeOpen: { type: Boolean, default: false },
+    workspaceFiles: { type: Array, default: () => [] },
+    readWorkspaceFile: { type: Function, default: null },
+    currentContentHash: { type: String, default: '' },
+    externalFocusBatch: { type: Object, default: null },
   },
   emits: [
     'update:content',
@@ -982,6 +991,7 @@ export default {
               v-if="docMode === 'read'"
               :visible="activePopoverVisible"
               :can-copy-selection="copyableSelection"
+              :can-multi-model-rewrite="showVersionsButton"
               scope="selection"
               :top="activePopoverTop"
               :left="activePopoverLeft"
@@ -999,6 +1009,7 @@ export default {
               @quote-to-session="quoteActiveSelection"
               @copy-selection="copyActiveSelection"
               @send-to-session="onQaSendToSession"
+              @multi-model-rewrite="onReadingMultiModelRewrite"
             />
 
             <!-- Edit Mode Inline Quick Edit & Diff Replacement Popover -->
@@ -1082,6 +1093,7 @@ export default {
             :file-path="persistedDocKey"
             :file-name="file.name || ''"
             :content="file.content || ''"
+            :current-content-hash="currentContentHash"
             :category="category"
             :route-key="routeKey"
             :is-dirty="Boolean(file.isDirty)"
@@ -1090,6 +1102,10 @@ export default {
             :editor-cursor-valid="editorCursorValid"
             :editor-selection-valid="editorSelectionValid"
             :editor-selection-info="activeEditorRangeForVersions"
+            :reading-selection-info="readingSelectionForVersions"
+            :workspace-files="workspaceFiles"
+            :read-workspace-file="readWorkspaceFile"
+            :external-focus-batch="panelFocusBatch"
             :apply-in-flight="versionApplyInFlight"
             :can-quote-to-session="Boolean(selectionScope && routeKey)"
             @close="closeVersionsPanel"
@@ -1098,6 +1114,32 @@ export default {
             @quote-excerpt="onQuoteVersionExcerpt"
             @apply-version="$emit('apply-doc-version', $event)"
             @snapshot-disk-copy="$emit('snapshot-disk-version', $event)"
+            @open-compare-stage="onOpenCompareStage"
+            @continue-version="onContinueDocVersion"
+          />
+
+          <!-- Full-width 3-Model Side-by-Side Review & Fusion Overlay -->
+          <CanvasVersionCompareStage
+            :visible="compareStageOpen && Boolean(liveCompareBatch)"
+            :agent-id="agentId"
+            :creation-id="creationId"
+            :binding-revision="bindingRevision"
+            :file-path="persistedDocKey"
+            :file-name="file.name || ''"
+            :content="file.content || ''"
+            :current-content-hash="currentContentHash"
+            :batch="liveCompareBatch"
+            :has-disk-conflict="hasDiskConflict"
+            :editor-busy="editorPickBlocked"
+            :apply-in-flight="versionApplyInFlight"
+            @close="closeCompareStage"
+            @apply-version="$emit('apply-doc-version', $event)"
+            @apply-fused-draft="onApplyFusedDraft"
+            @save-fused-version="onSaveFusedVersion"
+            @continue-version="onContinueDocVersion"
+            @retry-candidate="onRetryCompareCandidate"
+            @cancel-version="onCancelCompareVersion"
+            @copy-excerpt="onCopyVersionExcerpt"
           />
 
           <!-- Multi-Lens Review Panel -->
@@ -2576,6 +2618,19 @@ export default {
       binaryDocument.value || props.versionApplyInFlight || props.file?.composingCount > 0 || props.file?.loading,
     ));
 
+    const readingSelectionForVersions = Vue.ref(null);
+    const panelFocusBatch = Vue.ref(null);
+    let panelFocusSeq = 0;
+    const compareStageOpen = Vue.ref(false);
+    const compareBatchKey = Vue.ref('');
+
+    const liveCompareBatch = Vue.computed(() => {
+      if (!compareStageOpen.value || !compareBatchKey.value || !docVersionsStore) return null;
+      const bucket = docVersionsStore.getBucket?.(props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value);
+      const groups = groupVersionsIntoBatches(bucket?.versions || []);
+      return groups.find(g => g.key === compareBatchKey.value || g.batchId === compareBatchKey.value) || null;
+    });
+
     const toggleVersions = () => {
       if (versionsOpen.value) {
         closeVersionsPanel();
@@ -2583,17 +2638,169 @@ export default {
       }
       reviewOpen.value = false;
       versionsNarrowTab.value = 'reference';
-      if (docMode.value !== 'edit') {
-        setDocMode('edit', { focusEditor: false });
-      }
       versionsOpen.value = true;
     };
 
     const closeVersionsPanel = () => {
       versionsOpen.value = false;
+      compareStageOpen.value = false;
+      compareBatchKey.value = '';
       versionsNarrowTab.value = 'draft';
       Vue.nextTick(() => versionsTriggerRef.value?.focus?.());
     };
+
+    const onReadingMultiModelRewrite = () => {
+      const content = props.file?.content || '';
+      const rawStart = activePopoverRawStart.value;
+      const rawEnd = activePopoverRawEnd.value;
+      const selectedText = activePopoverText.value || '';
+      if (!activePopoverAmbiguous.value && Number.isInteger(rawStart) && Number.isInteger(rawEnd) && rawEnd > rawStart && rawEnd <= content.length) {
+        readingSelectionForVersions.value = { rawStart, rawEnd, text: content.slice(rawStart, rawEnd), exact: true };
+      } else {
+        const located = locateSelectionInRawMarkdown(content, selectedText);
+        if (located) {
+          readingSelectionForVersions.value = {
+            rawStart: located.rawStart,
+            rawEnd: located.rawEnd,
+            text: located.matchedText,
+            exact: located.exact,
+          };
+        } else {
+          readingSelectionForVersions.value = null;
+          showCanvasNotice(tr('creation.versions.readingSelectionFallbackDoc', 'Selection spanned complex formatting; switch to Edit mode to pick exact range, or rewrite whole doc.'));
+        }
+      }
+      closeSelectionPopover();
+      reviewOpen.value = false;
+      versionsNarrowTab.value = 'reference';
+      versionsOpen.value = true;
+      panelFocusSeq += 1;
+      panelFocusBatch.value = { seq: panelFocusSeq, openSubPanel: 'generate' };
+    };
+
+    const onOpenCompareStage = ({ batch } = {}) => {
+      if (!batch?.key && !batch?.batchId) return;
+      compareBatchKey.value = batch.key || batch.batchId;
+      compareStageOpen.value = true;
+    };
+
+    const closeCompareStage = () => {
+      compareStageOpen.value = false;
+      compareBatchKey.value = '';
+    };
+
+    const onContinueDocVersion = async (ver) => {
+      if (!ver?.id || !docVersionsStore || !props.agentId || !props.creationId || !props.bindingRevision || !persistedDocKey.value) return;
+      try {
+        const res = await docVersionsStore.continueVersion(
+          props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value, ver.id,
+          { locale: getLocale() },
+        );
+        if (res?.batchId) {
+          panelFocusSeq += 1;
+          panelFocusBatch.value = { seq: panelFocusSeq, batchId: res.batchId, openCompare: false };
+          if (compareStageOpen.value) {
+            compareBatchKey.value = `batch:${res.batchId}`;
+          }
+        }
+        showCanvasNotice(tr('creation.versions.continuingNotice', 'Continuing generation…'));
+      } catch (err) {
+        showCanvasNotice(err?.message || tr('creation.versions.generateFailed', 'Failed to continue generation'));
+      }
+    };
+
+    const onRetryCompareCandidate = async (ver) => {
+      if (!ver?.modelRef || !docVersionsStore || !props.agentId || !props.creationId || !props.bindingRevision || !persistedDocKey.value) return;
+      try {
+        const res = await docVersionsStore.generateVersions(
+          props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value,
+          {
+            mode: ver.mode || 'rewrite_doc',
+            prompt: ver.prompt || '',
+            ...(ver.mode !== 'draft_from_outline' ? { baseContent: props.file?.content || '' } : {}),
+            ...(ver.mode === 'rewrite_selection' && Number.isInteger(ver.selectionStart) && Number.isInteger(ver.selectionEnd) ? {
+              selectionStart: ver.selectionStart,
+              selectionEnd: ver.selectionEnd,
+            } : {}),
+            models: [{ modelRef: ver.modelRef, ...(ver.effort ? { effort: ver.effort } : {}), label: ver.label }],
+            locale: getLocale(),
+            category: props.category,
+          },
+        );
+        if (res?.batchId) {
+          panelFocusSeq += 1;
+          panelFocusBatch.value = { seq: panelFocusSeq, batchId: res.batchId, openCompare: false };
+        }
+      } catch (err) {
+        showCanvasNotice(err?.message || tr('creation.versions.generateFailed', 'Retry failed'));
+      }
+    };
+
+    const onCancelCompareVersion = async (versionId) => {
+      if (!versionId || !docVersionsStore) return;
+      try {
+        await docVersionsStore.cancelVersion(props.agentId, versionId);
+      } catch (err) {
+        showCanvasNotice(err?.message || tr('creation.versions.cancelFailed', 'Failed to cancel'));
+      }
+    };
+
+    const onSaveFusedVersion = async ({ label, content: fusedContent } = {}) => {
+      if (!docVersionsStore || typeof fusedContent !== 'string') return;
+      try {
+        await docVersionsStore.createManualVersion(
+          props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value,
+          { label: label || tr('creation.versions.fusedLabelPrefix', 'Merged'), content: fusedContent },
+        );
+        showCanvasNotice(tr('creation.versions.fusedSavedNotice', 'Merged draft saved as a new version.'));
+      } catch (err) {
+        showCanvasNotice(err?.message || tr('creation.versions.saveFailed', 'Failed to save version'));
+      }
+    };
+
+    const onApplyFusedDraft = async ({ label, content: fusedContent } = {}) => {
+      if (!docVersionsStore || typeof fusedContent !== 'string') return;
+      try {
+        const created = await docVersionsStore.createManualVersion(
+          props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value,
+          { label: label || tr('creation.versions.fusedLabelPrefix', 'Merged'), content: fusedContent },
+        );
+        if (!created?.version?.id) throw new Error('Failed to stage merged version');
+        emit('apply-doc-version', {
+          version: created.version,
+          onDone: (ok, message) => {
+            if (ok) closeCompareStage();
+            if (message) showCanvasNotice(message);
+          },
+        });
+      } catch (err) {
+        showCanvasNotice(err?.message || tr('creation.versions.applyFailed', 'Failed to apply merged draft'));
+      }
+    };
+
+    // React to external triggers (e.g. Session conversation launched a multi-model batch!)
+    Vue.watch(
+      () => props.externalFocusBatch?.seq,
+      () => {
+        const trigger = props.externalFocusBatch;
+        if (!trigger) return;
+        reviewOpen.value = false;
+        versionsNarrowTab.value = 'reference';
+        versionsOpen.value = true;
+        panelFocusSeq += 1;
+        panelFocusBatch.value = { ...trigger, seq: panelFocusSeq };
+      },
+    );
+
+    // Clear stale reading selection or compare stage when switching files
+    Vue.watch(
+      () => [props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value],
+      () => {
+        readingSelectionForVersions.value = null;
+        compareStageOpen.value = false;
+        compareBatchKey.value = '';
+      },
+    );
 
     const onPickVersionExcerpt = (detail) => {
       if (!detail?.text || editorPickBlocked.value || hasDiskConflict.value) return;
@@ -3115,10 +3322,22 @@ export default {
       editorCursorValid,
       editorSelectionValid,
       activeEditorRangeForVersions,
+      readingSelectionForVersions,
+      panelFocusBatch,
+      compareStageOpen,
+      liveCompareBatch,
       editorPickBlocked,
       captureEditorCaret,
       toggleVersions,
       closeVersionsPanel,
+      onReadingMultiModelRewrite,
+      onOpenCompareStage,
+      closeCompareStage,
+      onContinueDocVersion,
+      onRetryCompareCandidate,
+      onCancelCompareVersion,
+      onSaveFusedVersion,
+      onApplyFusedDraft,
       onPickVersionExcerpt,
       onCopyVersionExcerpt,
       onQuoteVersionExcerpt,

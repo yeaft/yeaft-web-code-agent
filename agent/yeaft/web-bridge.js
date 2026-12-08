@@ -51,6 +51,8 @@ import {
 } from '../connection/upgrade-admission.js';
 import { sendToServer } from '../connection/buffer.js';
 import ctx from '../context.js';
+import { resolveCreationForSession } from './creations/bridge.js';
+import { createSessionDocVersionsHandler } from './creations/session-doc-versions-bridge.js';
 
 const DEBUG_HISTORY_CHUNK_BYTES = 512 * 1024;
 
@@ -6732,6 +6734,15 @@ async function dispatchAcceptedSessionSend({
         // Older Servers don't strip a browser-supplied _shareOwnerId.
         _shareOwnerId: ctx.serverCapabilities?.has('session_share_recall') && typeof msg._shareOwnerId === 'string'
           ? msg._shareOwnerId : null,
+        _creationDocVersionsAuth: ctx.serverCapabilities?.has('session_creation_doc_versions')
+          && msg._creationDocVersionsAuth && typeof msg._creationDocVersionsAuth === 'object'
+          && typeof msg._creationDocVersionsAuth.ownerId === 'string' && msg._creationDocVersionsAuth.ownerId
+          ? {
+              ownerId: msg._creationDocVersionsAuth.ownerId,
+              targetClientId: typeof msg._creationDocVersionsAuth.targetClientId === 'string'
+                ? msg._creationDocVersionsAuth.targetClientId : undefined,
+            }
+          : null,
         _knowledgeSessionIds: knowledgeSessionIds,
         _projectContext: msg.projectContext && typeof msg.projectContext === 'object'
           ? msg.projectContext
@@ -7351,6 +7362,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       delete retryEnvelopeBase._sessionCollaborateList;
       delete retryEnvelopeBase._sessionCollaborationTarget;
       delete retryEnvelopeBase._sessionCollaboration;
+      delete retryEnvelopeBase._creationDocVersions;
       let peerIsolationActive = Boolean(grant?.isolateTurn);
       let sawNonRootHumanContext = Boolean(retry?.history?.sawNonRootHumanContext);
       const canUseGrant = grant && sourceRow?.userAuthored === true && !sourceRow._unpersisted
@@ -7384,6 +7396,31 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         inboundEnvelope = { ...inboundEnvelope };
         delete inboundEnvelope._sessionCollaboration;
       }
+      let turnSessionMeta = null;
+      try { turnSessionMeta = sessionCoordinator?.group?.getMeta?.() || null; } catch { turnSessionMeta = null; }
+      const creationDocAuth = inboundEnvelope?._creationDocVersionsAuth || null;
+      if (creationDocAuth && sourceRow?.userAuthored === true && !sourceRow._unpersisted
+        && sourceRow.sessionId === sessionId && !inboundEnvelope?._sessionPeer) {
+        try {
+          const turnWorkDir = turnSessionMeta?.workDir || session?.cwd || null;
+          const linkedCreation = await resolveCreationForSession(creationDocAuth.ownerId, {
+            sessionId,
+            workDir: turnWorkDir,
+          });
+          if (linkedCreation?.id && linkedCreation?.rootDir) {
+            inboundEnvelope = {
+              ...inboundEnvelope,
+              _creationDocVersions: createSessionDocVersionsHandler({
+                ownerId: creationDocAuth.ownerId,
+                targetClientId: creationDocAuth.targetClientId,
+                sessionId,
+                workDir: turnWorkDir,
+                creation: linkedCreation,
+              }),
+            };
+          }
+        } catch { /* non-blocking: Creation lookup never breaks normal chat turns */ }
+      }
       const queryOpts = buildVpQueryOpts({
         vpId,
         sessionCoordinator,
@@ -7411,8 +7448,6 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         // projectSessionIds. Do not mirror internal sharing metadata into the
         // user-authored Session announcement shown to the model.
       }
-      let turnSessionMeta = null;
-      try { turnSessionMeta = sessionCoordinator?.group?.getMeta?.() || null; } catch { turnSessionMeta = null; }
       const projectRuntime = inboundEnvelope?._sessionPeer ? null : getProjectRuntimeForTurn(turnSessionMeta);
 
       vpEngine = getOrCreateVpEngine(sessionId, vpId, threadId);
