@@ -3535,7 +3535,7 @@ describe('Creation document versions (store, multi-model generation, and safe ap
     }
   });
 
-  it.skipIf(!supportsCreationWorkbenchFiles())('real filesystem apply_doc_version serializes against non-Creation handleWriteFile and preserves displaced bytes on concurrent external edit', async () => {
+  it.skipIf(!supportsCreationWorkbenchFiles())('real filesystem apply_doc_version atomically exchanges and preserves external atomic replacement, and retains a disk recovery copy when backup quota fails', async () => {
     const folder = join(realpathSync(dir), 'real-apply-folder');
     mkdirSync(folder);
     const targetFile = join(folder, 'ch1.md');
@@ -3549,30 +3549,68 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       versionId: 'cand-real', label: 'Candidate', content: 'Candidate applied\n',
     });
 
-    // Inject an external mutation right before `rename` runs inside CreationFiles.save
-    // to simulate an external editor racing the last micro-window before publication.
-    let injected = false;
-    rename.mockImplementationOnce(async (src, dst) => {
-      if (!injected) {
-        injected = true;
-        // Mutate the original inode via direct path before rename replaces the directory entry.
-        writeFileSync(targetFile, 'External concurrent edit!\n', 'utf8');
+    // Case 1: External editor performs an ATOMIC save (writes a new inode and renames
+    // it over `ch1.md`) right before our RENAME_EXCHANGE fires. Because RENAME_EXCHANGE
+    // swaps with the actual entry at `ch1.md`, the brand-new external inode is captured
+    // and persisted into version history as a concurrent auto-backup.
+    const realSpawn = (await vi.importActual('node:child_process')).spawn;
+    let atomicReplaced = false;
+    spawn.mockImplementation((cmd, args, opts) => {
+      if (!atomicReplaced && Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('RENAME_EXCHANGE'))) {
+        atomicReplaced = true;
+        const extTmp = join(folder, '.ext-editor-tmp');
+        writeFileSync(extTmp, 'External atomic replacement inode!\n', 'utf8');
+        renameSync(extTmp, targetFile);
       }
-      const actualFs = await vi.importActual('node:fs/promises');
-      return actualFs.rename(src, dst);
+      return realSpawn(cmd, args, opts);
     });
 
-    const res = await req('apply_doc_version', {
-      creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md',
-      versionId: 'cand-real', expectedContentHash: origHash, draftContent: 'Original on disk\n',
-    });
-    expect(res.applied).toBe(true);
-    expect(readFileSync(targetFile, 'utf8')).toBe('Candidate applied\n');
-    const listed = req('list_doc_versions', { creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md' });
-    const backupTexts = listed.versions
-      .filter(v => v.source === 'auto-backup')
-      .map(v => req('get_doc_version', { creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: v.id }).version.content);
-    expect(backupTexts).toContain('Original on disk\n');
-    expect(backupTexts).toContain('External concurrent edit!\n');
+    try {
+      const res = await req('apply_doc_version', {
+        creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md',
+        versionId: 'cand-real', applyId: 'apply-atomic-1', expectedContentHash: origHash, draftContent: 'Original on disk\n',
+      });
+      expect(res.applied).toBe(true);
+      expect(res.applyId).toBe('apply-atomic-1');
+      expect(readFileSync(targetFile, 'utf8')).toBe('Candidate applied\n');
+      const listed = req('list_doc_versions', { creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md' });
+      expect(listed.recentApplyIds).toContain('apply-atomic-1');
+      const backupTexts = listed.versions
+        .filter(v => v.source === 'auto-backup')
+        .map(v => req('get_doc_version', { creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: v.id }).version.content);
+      expect(backupTexts).toContain('Original on disk\n');
+      expect(backupTexts).toContain('External atomic replacement inode!\n');
+
+      // Case 2: Concurrent external atomic replacement when version quota is already full
+      // (30/30). Apply MUST NOT silently delete the displaced file or report clean success:
+      // it fails with FILE_CONFLICT and keeps the displaced bytes as a sibling recovery file.
+      const currentCount = req('list_doc_versions', { creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md', limit: 50 }).versions.length;
+      for (let i = currentCount; i < 30; i += 1) {
+        req('create_doc_version', {
+          creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md',
+          label: `QuotaFill ${i}`, content: `Quota filler body ${i}\n`,
+        });
+      }
+      const currentHash = createHash('sha256').update('Candidate applied\n', 'utf8').digest('hex');
+      let quotaRaceFired = false;
+      spawn.mockImplementation((cmd, args, opts) => {
+        if (!quotaRaceFired && Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('RENAME_EXCHANGE'))) {
+          quotaRaceFired = true;
+          const extTmp = join(folder, '.ext-editor-quota-tmp');
+          writeFileSync(extTmp, 'Unbacked concurrent bytes must survive!\n', 'utf8');
+          renameSync(extTmp, targetFile);
+        }
+        return realSpawn(cmd, args, opts);
+      });
+      await expect(req('apply_doc_version', {
+        creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md',
+        versionId: 'cand-real', expectedContentHash: currentHash, draftContent: 'Candidate applied\n',
+      })).rejects.toThrow(err('FILE_CONFLICT'));
+      const recoveryFiles = readdirSync(folder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
+      expect(recoveryFiles.length).toBe(1);
+      expect(readFileSync(join(folder, recoveryFiles[0]), 'utf8')).toBe('Unbacked concurrent bytes must survive!\n');
+    } finally {
+      spawn.mockImplementation(realSpawn);
+    }
   });
 });

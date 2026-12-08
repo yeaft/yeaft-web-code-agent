@@ -422,6 +422,7 @@ export async function writePinnedCreationTextFile({
   maxDiskBytes = Infinity,
   beforePublish,
   onConcurrentDisplaced,
+  exchangeImpl,
 }) {
   const encoded = Buffer.from(content, 'utf8');
   if (isBinaryFileContent(encoded)) {
@@ -429,6 +430,7 @@ export async function writePinnedCreationTextFile({
   }
   return withPinnedCreationBinding(binding, async files => {
     const targetPath = files.target(relFilePath, { strictDescendant: true });
+    let recoveredCopyPath = null;
     const postStat = await serializeCreationFileAccess(targetPath, () => files.save(targetPath, encoded, async (handle, preStat) => {
       if (expectedSize != null && Number.isFinite(Number(expectedSize)) && Number(preStat.size) !== Number(expectedSize)) {
         throw staleFile();
@@ -447,17 +449,48 @@ export async function writePinnedCreationTextFile({
       await beforePublish?.({ disk, preStat, targetPath });
     }, {
       allowCreate: false,
+      ...(exchangeImpl ? { exchangeImpl } : {}),
       onAfterPublish: typeof onConcurrentDisplaced === 'function'
-        ? async ({ displacedPath }) => {
+        ? async ({ displacedPath, displacedStat }) => {
             let handle;
+            let displaced = null;
+            let readError = null;
             try {
               handle = await open(displacedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-              const displaced = await readPinnedCreationTextFile(handle, { maxBytes: maxDiskBytes });
-              await onConcurrentDisplaced({ disk: displaced, targetPath });
-            } catch {
-              // Displaced inode may have been non-text/oversized; best-effort recovery.
+              displaced = await readPinnedCreationTextFile(handle, { maxBytes: maxDiskBytes });
+            } catch (error) {
+              readError = error;
             } finally {
               await handle?.close().catch(() => {});
+            }
+            const persistResult = displaced
+              ? await onConcurrentDisplaced({ disk: displaced, targetPath })
+              : { saved: false, error: readError };
+            if (!persistResult?.saved) {
+              // Never discard an unbacked concurrently-displaced file! Preserve it
+              // as a clearly named sibling recovery file inside the pinned directory
+              // and fail the apply with FILE_CONFLICT so the caller knows recovery
+              // is required instead of reporting clean success.
+              const dirAnchor = dirname(displacedPath);
+              const recoveryName = `${basename(targetPath)}.concurrent-backup-${Date.now()}`;
+              const recoveryAnchor = join(dirAnchor, recoveryName);
+              let moved = false;
+              try {
+                await rename(displacedPath, recoveryAnchor);
+                moved = true;
+                recoveredCopyPath = join(dirname(targetPath), recoveryName);
+              } catch {
+                // Fall back to keeping the original displaced temp path on disk.
+                recoveredCopyPath = join(dirname(targetPath), basename(displacedPath));
+              }
+              const err = Object.assign(
+                new Error(`Concurrent external file edit could not be stored in version history; displaced file preserved at "${basename(recoveredCopyPath)}".`),
+                { code: 'FILE_CONFLICT', recoveryPath: recoveredCopyPath, displacedStat },
+              );
+              if (!moved) {
+                throw Object.assign(err, { keepRecoveryFile: true });
+              }
+              throw err;
             }
           }
         : undefined,
@@ -467,6 +500,7 @@ export async function writePinnedCreationTextFile({
       mtimeMs: postStat.mtimeMs,
       size: postStat.size,
       contentHash: sha256(encoded),
+      ...(recoveredCopyPath ? { recoveryPath: recoveredCopyPath } : {}),
     };
   });
 }

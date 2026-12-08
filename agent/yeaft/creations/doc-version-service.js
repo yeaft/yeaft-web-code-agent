@@ -358,7 +358,11 @@ export function createDocVersionService({
         extraContext,
         baseContentHash,
         selectionRange,
-        models: rawModels.map(m => ({ modelRef: String(m?.modelRef || '').trim(), effort: m?.effort ?? null })),
+        models: rawModels.map(m => ({
+          modelRef: String(m?.modelRef || '').trim(),
+          effort: m?.effort ?? null,
+          label: typeof m?.label === 'string' ? m.label.trim() : '',
+        })),
       })).digest('hex');
 
       const existingReplay = store.all(`
@@ -625,6 +629,7 @@ export function createDocVersionService({
       const expectedBindingRevision = validateBindingRevision(payload.expectedBindingRevision, 'expectedBindingRevision');
       const filePath = validateDocVersionFilePath(payload.filePath, normalizeDocFilePath);
       const versionId = safeId(payload.versionId);
+      const applyId = payload.applyId != null && payload.applyId !== '' ? safeId(payload.applyId) : null;
 
       const expectedMtimeMs = payload.expectedMtimeMs;
       const expectedSize = payload.expectedSize;
@@ -692,7 +697,7 @@ export function createDocVersionService({
         },
         onConcurrentDisplaced: async ({ disk }) => {
           // An external writer modified the target in the micro-window between
-          // validation and rename. Preserve those exact displaced bytes too.
+          // validation and atomic exchange. Preserve those exact displaced bytes too.
           try {
             const extra = store.docVersions.ensureBackupSnapshots(id, {
               expectedBindingRevision,
@@ -707,14 +712,33 @@ export function createDocVersionService({
               createdIds: [...backupResult.createdIds, ...extra.createdIds],
               backupIds: [...new Set([...backupResult.backupIds, ...extra.backupIds])],
             };
+            return { saved: true };
           } catch (err) {
             console.warn('[CreationDocVersions] failed to record concurrently displaced bytes:', err?.message);
+            return { saved: false, error: err };
           }
         },
       });
 
+      if (applyId) {
+        try {
+          store.docVersions.recordApplyReceipt(id, {
+            expectedBindingRevision,
+            filePath,
+            applyId,
+            versionId,
+            contentHash: diskResult.contentHash,
+            diskBackupId: backupResult.backupIds?.[0] ?? null,
+            draftBackupId: backupResult.backupIds?.[1] ?? null,
+          });
+        } catch (err) {
+          console.warn('[CreationDocVersions] failed to record apply receipt:', err?.message);
+        }
+      }
+
       notifyChanged(id, expectedBindingRevision, filePath, {
         versionId,
+        ...(applyId ? { applyId } : {}),
         headChanged: true,
         contentHash: diskResult.contentHash,
         mtimeMs: diskResult.mtimeMs,
@@ -725,6 +749,7 @@ export function createDocVersionService({
 
       return {
         applied: true,
+        ...(applyId ? { applyId } : {}),
         bindingRevision: expectedBindingRevision,
         filePath,
         versionId,

@@ -31,7 +31,7 @@ const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
   apply_doc_version: new Set([
     'creationId', 'expectedBindingRevision', 'filePath', 'versionId',
     'expectedMtimeMs', 'expectedSize', 'expectedContentHash', 'draftContent',
-    'diskBackupLabel', 'draftBackupLabel',
+    'diskBackupLabel', 'draftBackupLabel', 'applyId',
   ]),
 });
 const clientRelayIds = new WeakMap();
@@ -51,7 +51,7 @@ const MAX_AGENT_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 /** Keep browser correlations private and bind each request to the exact Agent connection. */
 export function createCreationRelay({
-  agentMap = agents, send = (client, message) => sendToWebClient(client, message),
+  agentMap = agents, send = (client, message, options) => sendToWebClient(client, message, options),
   forward = (agent, message, options) => sendToAgent(agent, message, options),
   accessError = (...args) => resolveAgentAccessError(...args),
   isActive = id => userDb.isActive(id),
@@ -67,10 +67,12 @@ export function createCreationRelay({
   let aiSessionCheck;
   let inFlightBytes = 0;
   const active = client => !closedClients.has(client) && isClientSessionValid(client, { skipAuth: skipAuth(), isActive, getUser });
-  const effectiveRole = client => resolveAuthoritativeClientRole(client, { skipAuth: skipAuth(), getUser });
+  const effectiveRole = (client, { strict = false } = {}) => resolveAuthoritativeClientRole(
+    client, { skipAuth: skipAuth(), getUser, strict },
+  );
   const hasDocVersionRole = client => {
     if (skipAuth()) return true;
-    const role = effectiveRole(client);
+    const role = effectiveRole(client, { strict: true });
     return role === 'admin' || role === 'pro';
   };
   function stopAiSessionCheckIfIdle() {
@@ -134,7 +136,9 @@ export function createCreationRelay({
       aiSessionCheck.unref?.();
     }
   }
-  const reply = (client, agentId, requestId, op, value) => send(client, { type: 'creation_response', agentId, requestId, op, ...value });
+  const reply = (client, agentId, requestId, op, value, options) => send(
+    client, { type: 'creation_response', agentId, requestId, op, ...value }, options,
+  );
   function forget(id) {
     const row = pending.get(id);
     if (!row) return false;
@@ -328,18 +332,22 @@ export function createCreationRelay({
         for (const fileId of row.fileIds) uploads.delete(fileId);
       }
       if (!row.client) return true;
-      if (!active(row.client)) {
-        revokeClientCreationJobs(row.client);
+      const canDeliver = targetClient => {
+        if (!active(targetClient)) {
+          revokeClientCreationJobs(targetClient);
+          return false;
+        }
+        if (DOC_VERSION_OPS.has(row.op) && !hasDocVersionRole(targetClient)) return false;
+        if (accessError(agentId, targetClient.userId, effectiveRole(targetClient, { strict: DOC_VERSION_OPS.has(row.op) }))) return false;
         return true;
-      }
-      if (DOC_VERSION_OPS.has(row.op) && !hasDocVersionRole(row.client)) return true;
-      if (accessError(agentId, row.client.userId, effectiveRole(row.client))) return true;
+      };
+      if (!canDeliver(row.client)) return true;
       await reply(row.client, row.agentId, row.browserRequestId, row.op, msg.ok === true
         ? { ok: true, data: msg.data }
         : { ok: false,
           error: typeof msg.error === 'string' ? msg.error.slice(0, 500) : 'Creation request failed',
           errorCode: typeof msg.errorCode === 'string' && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(msg.errorCode) ? msg.errorCode : 'requestFailed',
-        });
+        }, { shouldSend: canDeliver });
       return true;
     },
     revokeClientCreationJobs,

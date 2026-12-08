@@ -59,6 +59,20 @@ CREATE TABLE IF NOT EXISTS creation_doc_version_batches (
 );
 CREATE INDEX IF NOT EXISTS creation_doc_version_batches_order
   ON creation_doc_version_batches(creation_id, created_at DESC, batch_id DESC);
+CREATE TABLE IF NOT EXISTS creation_doc_version_applies (
+  creation_id TEXT NOT NULL REFERENCES creations ON DELETE CASCADE,
+  binding_revision TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  apply_id TEXT NOT NULL,
+  version_id TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  draft_backup_id TEXT,
+  disk_backup_id TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (creation_id, binding_revision, file_path, apply_id)
+);
+CREATE INDEX IF NOT EXISTS creation_doc_version_applies_order
+  ON creation_doc_version_applies(creation_id, created_at DESC, apply_id DESC);
 `;
 
 const now = () => new Date().toISOString();
@@ -315,6 +329,14 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
         versions: pageRows.map(row => projectDocVersion(row, { includeContent: false })),
         nextCursor,
         ...(scope === 'current' ? { archivedCount } : {}),
+        ...(scope === 'current' && normalizedPath ? {
+          recentApplyIds: store.all(`
+            SELECT apply_id FROM creation_doc_version_applies
+            WHERE creation_id=? AND binding_revision=? AND file_path=?
+            ORDER BY created_at DESC, apply_id DESC
+            LIMIT 20
+          `, id, bindingRevision, normalizedPath).map(r => r.apply_id),
+        } : {}),
       };
     },
 
@@ -406,6 +428,7 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
       expectedBindingRevision,
       filePath,
       backups = [],
+      bypassQuota = false,
     } = {}) {
       const normalizedPath = validateDocVersionFilePath(filePath, normalizeDocFilePath);
       return store.transaction(() => {
@@ -437,7 +460,9 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
         }
         if (planned.length > 0) {
           const totalBytes = planned.reduce((sum, item) => sum + item.byteLength, 0);
-          checkQuotas(id, bindingRevision, normalizedPath, planned.length, totalBytes);
+          if (!bypassQuota) {
+            checkQuotas(id, bindingRevision, normalizedPath, planned.length, totalBytes);
+          }
           const baseTime = Date.now();
           planned.forEach((entry, index) => {
             const ts = new Date(baseTime + index).toISOString();
@@ -456,6 +481,42 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
           createdIds,
           backupIds: [...existingByHash.values()].map(item => item.id),
         };
+      });
+    },
+
+    recordApplyReceipt(creationId, {
+      expectedBindingRevision,
+      filePath,
+      applyId,
+      versionId,
+      contentHash,
+      diskBackupId = null,
+      draftBackupId = null,
+    } = {}) {
+      const normalizedPath = validateDocVersionFilePath(filePath, normalizeDocFilePath);
+      const safeApplyId = safeId(applyId);
+      const safeVersionId = safeId(versionId);
+      const safeHash = optionalSha256(contentHash, 'contentHash');
+      if (!safeHash) fail('INVALID_REQUEST', 'Invalid contentHash');
+      return store.transaction(() => {
+        const { id, bindingRevision } = assertCurrentBinding(creationId, expectedBindingRevision);
+        store.run(`
+          INSERT OR REPLACE INTO creation_doc_version_applies (
+            creation_id, binding_revision, file_path, apply_id, version_id, content_hash,
+            draft_backup_id, disk_backup_id, created_at
+          ) VALUES (?,?,?,?,?,?,?,?,?)
+        `, id, bindingRevision, normalizedPath, safeApplyId, safeVersionId, safeHash,
+        draftBackupId, diskBackupId, now());
+        store.run(`
+          DELETE FROM creation_doc_version_applies
+          WHERE creation_id=? AND rowid NOT IN (
+            SELECT rowid FROM creation_doc_version_applies
+            WHERE creation_id=?
+            ORDER BY created_at DESC, apply_id DESC
+            LIMIT 100
+          )
+        `, id, id);
+        return { recorded: true, applyId: safeApplyId };
       });
     },
 

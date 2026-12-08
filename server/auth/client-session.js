@@ -9,9 +9,11 @@ function normalizeAuthoritativeRole(rawRole) {
 /**
  * Resolve the client's current authoritative role from the user store when
  * available, keeping `client.role` synchronized so role downgrades take effect
- * on already-connected WebSockets without waiting for reconnect.
+ * on already-connected WebSockets without waiting for reconnect. When a lookup
+ * is available and throws, or returns no user record at all (while `strict` is
+ * enabled), fail closed so a stale cached privilege cannot survive revocation.
  */
-export function resolveAuthoritativeClientRole(client, { skipAuth = CONFIG.skipAuth, getUser = null } = {}) {
+export function resolveAuthoritativeClientRole(client, { skipAuth = CONFIG.skipAuth, getUser = null, strict = false } = {}) {
   if (!client) return null;
   if (skipAuth) return client.role || 'admin';
   const lookup = typeof getUser === 'function'
@@ -20,12 +22,21 @@ export function resolveAuthoritativeClientRole(client, { skipAuth = CONFIG.skipA
   if (client.userId && lookup) {
     try {
       const record = lookup(client.userId);
-      if (record && typeof record.role === 'string' && record.role) {
+      if (!record) {
+        if (strict) {
+          client.role = null;
+          return null;
+        }
+      } else if (typeof record.role === 'string' && record.role) {
         const nextRole = normalizeAuthoritativeRole(record.role);
         client.role = nextRole;
         return nextRole;
       }
-    } catch { /* fall through to cached role if lookup unavailable */ }
+    } catch {
+      // Fail closed if the authoritative user lookup throws: never retain cached privileges.
+      client.role = null;
+      return null;
+    }
   }
   return client.role ?? null;
 }

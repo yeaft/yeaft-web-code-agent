@@ -1379,4 +1379,70 @@ describe('Staged upload intake quota', () => {
       vi.useRealTimers();
     }
   });
+
+  it('blocks encrypted doc-version responses and events if role is downgraded mid-encryption and fails closed on user lookup errors', async () => {
+    const { generateSessionKey } = await import('../../server/encryption.js');
+    const encUser = { id: 'user-enc', username: 'enc-user', role: 'pro', deletion_state: 'active' };
+    state.users.set('enc-user', encUser);
+    const encAgentId = 'user-enc:agent-enc';
+    const encAgent = {
+      id: encAgentId, ownerId: 'user-enc', conversations: new Map(),
+      encryptOutbound: false,
+      capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'],
+      ws: socket(),
+    };
+    state.agents.set(encAgentId, encAgent);
+    const encClient = {
+      authenticated: true, userId: 'user-enc', username: 'enc-user', role: 'pro',
+      encryptOutbound: true, sessionKey: generateSessionKey(), ws: socket(),
+    };
+    state.webClients.set('enc-tab', encClient);
+
+    // Large payload (> 512 bytes) triggers async gzip inside encrypt() before ws.send.
+    await relay.request(encClient, msg({
+      agentId: encAgentId, requestId: 'enc-req-1', op: 'get_doc_version',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1' },
+    }));
+    const forwarded = JSON.parse(encAgent.ws.send.mock.lastCall[0]);
+
+    // Start response delivery, then demote the user synchronously before async gzip settles.
+    encClient.ws.send.mockClear();
+    const responsePromise = relay.response(encAgentId, encAgent, {
+      type: 'creation_response', requestId: forwarded.requestId, ok: true,
+      data: { version: { id: 'v1', content: 'sensitive prose '.repeat(80) } },
+    });
+    encUser.role = 'user';
+    await responsePromise;
+    expect(encClient.ws.send).not.toHaveBeenCalled();
+
+    // Same check for encrypted doc_versions_changed event downgraded mid-gzip.
+    encUser.role = 'pro';
+    encClient.role = 'pro';
+    encClient.ws.send.mockClear();
+    const eventPromise = handleAgentCreation(encAgentId, encAgent, {
+      type: 'creation_event', ownerId: 'user-enc',
+      event: { type: 'doc_versions_changed', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', note: 'x'.repeat(800) },
+    });
+    encUser.role = 'user';
+    await eventPromise;
+    expect(encClient.ws.send).not.toHaveBeenCalled();
+
+    // Authoritative lookup throwing must fail closed instead of falling back to stale client.role='pro'.
+    encClient.role = 'pro';
+    const throwingRelay = createCreationRelay({
+      getUser: () => { throw new Error('sqlite busy'); },
+    });
+    try {
+      encClient.ws.send.mockClear();
+      await throwingRelay.request(encClient, msg({
+        agentId: encAgentId, requestId: 'throw-req', op: 'list_doc_versions',
+        payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md' },
+      }));
+      // Encrypted response or rejection — verify Agent never received the forwarded request.
+      const forwardedIds = encAgent.ws.send.mock.calls.map(([raw]) => JSON.parse(raw).op);
+      expect(forwardedIds).not.toContain('list_doc_versions');
+    } finally {
+      throwingRelay.close();
+    }
+  });
 });

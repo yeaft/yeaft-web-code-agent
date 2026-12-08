@@ -7437,7 +7437,160 @@ describe('Creation document versions helpers & store', () => {
     });
     expect(versions.headChangeSeq).toBe(1);
     expect(versions.headChangeNotice).toMatchObject({ agentId: 'ag-v', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', contentHash: 'a'.repeat(64) });
+
+    // Reconnect failure schedules a bounded retry so a completed batch cannot stay stuck in 'running'
+    vi.useFakeTimers();
+    try {
+      versions.bucketsByKey[scopeKey] = {
+        versions: [{ id: 'v2', status: 'running', label: 'Model B' }],
+        nextCursor: null, archivedCount: 0, loading: false, loaded: true, error: null, revision: 1,
+      };
+      chat.creationDocVersionsSupported = true;
+      chat.agents = [{ id: 'ag-v', online: true, capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'] }];
+      loadSpy.mockReset();
+      loadSpy.mockRejectedValueOnce(new Error('offline on first reconnect'));
+      loadSpy.mockResolvedValueOnce({ versions: [{ id: 'v2', status: 'ready', label: 'Model B' }] });
+      await versions.reconcileAfterReconnect('ag-v');
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(loadSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
     loadSpy.mockRestore();
+    versions.clearAll();
+  });
+
+  it('recovers lost-ACK apply without losing an unbacked draft when disk equals candidate hash, and refreshes peer head without stealing activeDocPath', async () => {
+    const { default: CreationTab } = await import('../../web/components/workbench/CreationTab.js');
+    const { default: FileCanvasView } = await import('../../web/components/workbench/FileCanvasView.js');
+    const { useCreationDocVersionsStore } = await import('../../web/stores/creation-doc-versions.js');
+    const { useChatStore } = await import('../../web/stores/chat.js');
+    const { useCreationsStore } = await import('../../web/stores/creations.js');
+    const chat = useChatStore();
+    const creations = useCreationsStore();
+    const versions = useCreationDocVersionsStore();
+    versions.clearAll();
+
+    const rootDir = '/workspace/ver-recover';
+    const pathA = `${rootDir}/a.md`;
+    const pathB = `${rootDir}/b.md`;
+    const hashA = 'a'.repeat(64);
+    const hashB = 'b'.repeat(64);
+    const route = { runtimeProvider: 'yeaft', agentId: 'agent-v', sessionId: 'sess-v' };
+    const { workbenchRouteKey } = await import('../../web/utils/workbench-route.js');
+    const routeKey = workbenchRouteKey(route);
+    chat.currentAgent = route.agentId;
+    chat.currentView = 'yeaft';
+    chat.yeaftActiveSessionFilter = route.sessionId;
+    chat.connectionState = 'connected';
+    chat.authenticated = true;
+    chat.workbenchRouteProtocolSupported = true;
+    chat.creationDocVersionsSupported = true;
+    chat.agents = [{ id: route.agentId, online: true, capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'] }];
+    creations.byAgent[route.agentId] = {
+      loaded: true,
+      list: [{ id: 'book-v', title: 'Book', rootDir, sessionId: route.sessionId, workspaceBindingRevision: 'rev-1' }],
+    };
+
+    let diskA = { content: 'Original A', mtimeMs: 100, size: 10, contentHash: hashA };
+    let diskB = { content: 'Original B', mtimeMs: 100, size: 10, contentHash: hashB };
+    const readRequests = [];
+    chat.sendWsMessage = vi.fn(msg => {
+      const dispatch = detail => queueMicrotask(() => window.dispatchEvent(new CustomEvent('workbench-message', { detail })));
+      if (msg.type === 'list_directory') {
+        dispatch({
+          type: 'directory_listing', requestId: msg.requestId,
+          entries: [{ name: 'a.md', type: 'file' }, { name: 'b.md', type: 'file' }],
+        });
+        return true;
+      }
+      if (msg.type === 'read_file') {
+        readRequests.push(msg);
+        const rec = msg.filePath === pathB ? diskB : diskA;
+        dispatch({ type: 'file_content', requestId: msg.requestId, ...rec });
+        return true;
+      }
+      return true;
+    });
+
+    const wrapper = render(CreationTab, {
+      props: {
+        routeKey, runtimeProvider: 'yeaft', agentId: route.agentId, sessionId: route.sessionId,
+        conversationId: '_workbench', workDir: rootDir, workspaceGeneration: 'gen-1',
+      },
+    });
+    await flushPromises();
+
+    // 1. Open a.md, make an unsaved edit, then apply a version whose hash ALREADY equals disk (hashA),
+    //    and drop the ACK (ambiguous RPC). Must NOT throw ReferenceError; must set unconfirmedApply.
+    const draftA = creations.getDocDraft(route.agentId, rootDir, pathA);
+    expect(draftA).toBeTruthy();
+    draftA.content = 'My precious unsaved draft';
+    draftA.isDirty = true;
+    draftA.bufferVersion += 1;
+    const applySpy = vi.spyOn(versions, 'applyVersion').mockRejectedValueOnce(
+      Object.assign(new Error('timeout'), { errorCode: 'outcome_unknown', ambiguous: true }),
+    );
+    const listSpy = vi.spyOn(versions, 'loadVersions').mockResolvedValueOnce({
+      versions: [], recentApplyIds: [],
+    });
+
+    const canvas = wrapper.getComponent(FileCanvasView);
+    canvas.vm.$emit('apply-doc-version', {
+      version: { id: 'ver-same-as-disk', label: 'Same As Disk', contentHash: hashA },
+    });
+    await flushPromises();
+    expect(draftA.unconfirmedApply).toMatchObject({
+      versionId: 'ver-same-as-disk',
+      originalHash: hashA,
+      candidateHash: hashA,
+      hadUnsavedDraftDifferentFromDisk: true,
+    });
+    expect(draftA.diskChangedOnDisk).toBe(false);
+
+    // Reconcile when Agent never committed (recentApplyIds does NOT include applyId):
+    // even though diskHash === candidateHash === hashA, the unbacked draft MUST be preserved!
+    canvas.vm.$emit('verify-unconfirmed-apply');
+    await flushPromises();
+    expect(draftA.unconfirmedApply).toBeNull();
+    expect(draftA.content).toBe('My precious unsaved draft');
+    expect(draftA.isDirty).toBe(true);
+
+    // Now test lost ACK where Agent DID commit (recentApplyIds includes applyId):
+    // buffer updates cleanly to the applied content.
+    applySpy.mockRejectedValueOnce(
+      Object.assign(new Error('timeout'), { errorCode: 'outcome_unknown', ambiguous: true }),
+    );
+    canvas.vm.$emit('apply-doc-version', {
+      version: { id: 'ver-same-as-disk', label: 'Same As Disk', contentHash: hashA },
+    });
+    await flushPromises();
+    const committedApplyId = draftA.unconfirmedApply.applyId;
+    listSpy.mockResolvedValueOnce({ versions: [], recentApplyIds: [committedApplyId] });
+    canvas.vm.$emit('verify-unconfirmed-apply');
+    await flushPromises();
+    expect(draftA.unconfirmedApply).toBeNull();
+    expect(draftA.content).toBe('Original A');
+    expect(draftA.isDirty).toBe(false);
+
+    // 2. Switch active document to b.md, then receive a peer headChangeNotice for a.md
+    //    with same contentHash (hashA) but bumped mtimeMs (500). Must refresh a.md's
+    //    baseMtimeMs WITHOUT switching activeDocPath away from b.md!
+    await wrapper.vm.onDocTreeClick({ type: 'file', path: pathB, name: 'b.md', relPath: 'b.md' });
+    await flushPromises();
+    expect(wrapper.vm.activeDocPath).toBe(pathB);
+    diskA = { content: 'Original A', mtimeMs: 500, size: 10, contentHash: hashA };
+    versions.handleDocVersionEvent(route.agentId, 'doc_versions_changed', {
+      creationId: 'book-v', bindingRevision: 'rev-1', filePath: 'a.md',
+      headChanged: true, contentHash: hashA, mtimeMs: 500, size: 10, action: 'applied',
+    });
+    await flushPromises();
+    expect(wrapper.vm.activeDocPath).toBe(pathB);
+    expect(draftA.baseMtimeMs).toBe(500);
+
+    applySpy.mockRestore();
+    listSpy.mockRestore();
     versions.clearAll();
   });
 });

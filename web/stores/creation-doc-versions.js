@@ -624,7 +624,11 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       const tasks = [];
       for (const scope of scopesToRefresh.values()) {
         if (chatStore && !supportsCreationDocVersions(chatStore, scope.agentId)) continue;
-        tasks.push(this.loadVersions(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath).catch(() => {}));
+        tasks.push(
+          this.loadVersions(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath).catch(() => {
+            this._scheduleScopeReconcile(scope, { resetAttempts: true });
+          }),
+        );
       }
       return Promise.all(tasks);
     },

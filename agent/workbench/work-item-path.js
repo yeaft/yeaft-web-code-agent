@@ -183,6 +183,55 @@ function preserveFileMetadata(original, staged) {
   });
 }
 
+// Atomically exchange two entries in the same pinned parent directory via Linux
+// `renameat2(dirfd, oldname, dirfd, newname, RENAME_EXCHANGE)`. Unlike `rename`,
+// the actual entry displaced from `newname` is moved atomically to `oldname`
+// rather than unlinked, so even a concurrent external atomic save cannot be lost.
+const exchangeDirEntriesScript = `
+import ctypes, os, sys
+dirfd = 3
+src = sys.argv[1].encode('utf-8')
+dst = sys.argv[2].encode('utf-8')
+libc = ctypes.CDLL('libc.so.6', use_errno=True)
+RENAME_EXCHANGE = 2
+if hasattr(libc, 'renameat2'):
+    libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    libc.renameat2.restype = ctypes.c_int
+    ret = libc.renameat2(dirfd, src, dirfd, dst, RENAME_EXCHANGE)
+else:
+    import platform
+    nr = {'x86_64': 316, 'aarch64': 276, 'arm64': 276}.get(platform.machine())
+    if nr is None:
+        raise RuntimeError('renameat2 syscall unavailable on this architecture')
+    ret = libc.syscall(nr, dirfd, src, dirfd, dst, RENAME_EXCHANGE)
+if ret != 0:
+    err = ctypes.get_errno()
+    raise OSError(err, os.strerror(err))
+`;
+
+export function exchangePinnedDirEntries(parentHandle, srcName, dstName) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', exchangeDirEntriesScript, srcName, dstName], {
+      stdio: ['ignore', 'ignore', 'pipe', parentHandle.fd],
+    });
+    const fail = cause => reject(Object.assign(new Error('Could not atomically exchange file entries.', { cause }), {
+      code: 'FILE_CONFLICT',
+    }));
+    const timer = setTimeout(() => {
+      fail(new Error('Exchange helper timed out'));
+      child.kill('SIGKILL');
+    }, 5000);
+    let stderr = '';
+    child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
+    child.on('error', fail);
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) return resolve();
+      fail(new Error(stderr.trim() || `Exchange helper exited with ${signal ?? code}`));
+    });
+  });
+}
+
 async function noLinkStat(path) {
   const info = await lstat(path, inodeOptions).catch(error => {
     if (error.code !== 'ENOENT') throw error;
@@ -306,14 +355,15 @@ class CreationFiles {
     }, { create: createParents });
   }
 
-  async save(path, bytes, validate, { allowCreate, onAfterPublish } = {}) {
+  async save(path, bytes, validate, { allowCreate, onAfterPublish, exchangeImpl = exchangePinnedDirEntries } = {}) {
     return this.leaf(path, async (anchor, existing, verifyParent, parent) => {
       const missing = () => Object.assign(new Error('File no longer exists on disk.'), { code: 'FILE_CONFLICT' });
       if (!existing && !allowCreate) throw missing();
       if (existing && !existing.isFile()) throw outsideWorkspace('Expected a regular file in the Creation workspace.');
       const temp = join(dirname(anchor), `.creation-save-${randomUUID()}`);
       let original, staged, stagedInode, published;
-      let displacedLinkPath = null;
+      let exchangedDisplaced = false;
+      let retainDisplacedOnDisk = false;
       try {
         if (existing) {
           // Retain the old write-permission check, without mutating the inode.
@@ -359,33 +409,45 @@ class CreationFiles {
             if (!sameFileVersion(await verifyNamed(path, original, existing), existing)
               || !sameFileVersion(await noLinkStat(anchor), existing)) throw changed();
           } catch (error) { throw saveConflict(error); }
-          // Both names resolve under the held parent. Rename replaces the leaf
-          // without following links. When `verifyAfterPublish` is requested (e.g.
-          // version apply), capture a same-directory link to the exact displaced
-          // inode first so any concurrent external edit right before rename is
-          // still detectable and readable after rename (instead of silently lost).
           if (typeof onAfterPublish === 'function') {
-            displacedLinkPath = join(dirname(anchor), `.creation-displaced-${randomUUID()}`);
-            try {
-              await link(anchor, displacedLinkPath);
-            } catch (error) {
-              displacedLinkPath = null;
-              throw saveConflict(error);
-            }
-          }
-          await rename(temp, anchor);
-          published = true;
-          if (displacedLinkPath && typeof onAfterPublish === 'function') {
-            const displacedStat = await noLinkStat(displacedLinkPath).catch(() => null);
+            // Atomically exchange `temp` and `anchor` inside the pinned parent
+            // directory via `RENAME_EXCHANGE`: `anchor` receives `temp`, and `temp`
+            // now holds the EXACT entry that was at `anchor` at the instant of swap
+            // (even if an external editor atomically replaced `anchor` nanoseconds before).
+            await exchangeImpl(parent, basename(temp), basename(anchor));
+            published = true;
+            exchangedDisplaced = true;
+            const displacedStat = await noLinkStat(temp).catch(() => null);
             const originalAfter = await original.stat(inodeOptions).catch(() => null);
-            // If the displaced link points to a different inode/version than `existing`
-            // or the original inode mutated right before rename, notify the caller so
-            // it can preserve the concurrent bytes as an extra backup snapshot.
-            const displacedChanged = displacedStat
-              && (!sameFileVersion(displacedStat, existing) || (originalAfter && !sameFileVersion(originalAfter, existing)));
+            const displacedChanged = !displacedStat
+              || !sameFileVersion(displacedStat, existing)
+              || (originalAfter && !sameFileVersion(originalAfter, existing));
             if (displacedChanged) {
-              await onAfterPublish({ displacedPath: displacedLinkPath, displacedStat, original, originalAfter });
+              try {
+                const outcome = await onAfterPublish({
+                  displacedPath: temp,
+                  displacedStat,
+                  original,
+                  originalAfter,
+                  parentHandle: parent,
+                  anchorName: basename(anchor),
+                  targetPath: path,
+                });
+                if (outcome?.keepRecoveryFile === true) {
+                  retainDisplacedOnDisk = true;
+                }
+              } catch (err) {
+                if (err?.keepRecoveryFile === true) {
+                  retainDisplacedOnDisk = true;
+                }
+                throw err;
+              }
             }
+          } else {
+            // Both names resolve under the held parent. Rename replaces the leaf
+            // without following links. This is not a CAS against external writers.
+            await rename(temp, anchor);
+            published = true;
           }
         } else {
           // The path was absent at lookup; publish without replacing a new arrival.
@@ -394,10 +456,13 @@ class CreationFiles {
         }
         return result;
       } finally {
-        if (displacedLinkPath) {
-          await unlink(displacedLinkPath).catch(() => {});
-        }
-        if (staged && (!published || !existing)) {
+        if (exchangedDisplaced) {
+          // After RENAME_EXCHANGE, `temp` holds the displaced file, NOT `staged`.
+          // Remove it only when backups succeeded (or no concurrent edit occurred).
+          if (!retainDisplacedOnDisk) {
+            await unlink(temp).catch(() => {});
+          }
+        } else if (staged && (!published || !existing)) {
           const info = stagedInode ?? await staged.stat(inodeOptions).catch(() => null);
           if (sameInode(info, await noLinkStat(temp).catch(() => null))) await unlink(temp).catch(() => {});
         }

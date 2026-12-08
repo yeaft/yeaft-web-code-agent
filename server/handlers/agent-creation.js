@@ -1,4 +1,5 @@
 import { CONFIG } from '../config.js';
+import { resolveAuthoritativeClientRole } from '../auth/client-session.js';
 import { handleCreationMediaChunk } from '../creation-media-relay.js';
 import { forwardAgentEvent } from '../ws-utils.js';
 import { deliverCreationResponse, hasClientRelayId } from './client-creation.js';
@@ -24,9 +25,15 @@ export async function handleAgentCreation(agentId, agent, msg) {
         const targeted = PRIVATE_AI_EVENT_TYPES.has(event?.type) || targetClientId != null;
         if (targeted && (typeof targetClientId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(targetClientId))) return true;
         await forwardAgentEvent(agentId, { type: 'creation_event', agentId, event },
-          client => (CONFIG.skipAuth || (typeof ownerId === 'string' && ownerId.length > 0 && client.userId === ownerId))
-            && (!isDocVersionEvent || CONFIG.skipAuth || client.role === 'admin' || client.role === 'pro')
-            && (!targeted || hasClientRelayId(client, targetClientId)));
+          client => {
+            if (!CONFIG.skipAuth && !(typeof ownerId === 'string' && ownerId.length > 0 && client.userId === ownerId)) return false;
+            if (isDocVersionEvent && !CONFIG.skipAuth) {
+              const role = resolveAuthoritativeClientRole(client, { skipAuth: CONFIG.skipAuth, strict: true });
+              if (role !== 'admin' && role !== 'pro') return false;
+            }
+            if (targeted && !hasClientRelayId(client, targetClientId)) return false;
+            return true;
+          });
       }
       return true;
     case 'creation_media_chunk':
