@@ -209,8 +209,7 @@ ctx.refreshAgentCapabilities = async () => {
   return ctx.agentCapabilities;
 };
 
-// 确保依赖已安装。node-pty 已被 @homebridge/node-pty-prebuilt-multiarch
-// 取代（regular dep + 全平台预编译），不再需要 optionalDependency 的特判。
+// Check that the npm dependencies were installed.
 async function ensureDependencies() {
   const agentDir = new URL('.', import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1');
   const nodeModulesPath = join(agentDir, 'node_modules');

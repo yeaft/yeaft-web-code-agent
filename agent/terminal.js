@@ -7,10 +7,8 @@ import ctx from './context.js';
 import { getRuntimePlatformInfo } from './yeaft/runtime-platform.js';
 import { wrapInvocationInSystemdUserScope } from './yeaft/systemd-scope.js';
 
-// Package name of the PTY backend. We use the Homebridge prebuilt fork
-// because upstream node-pty ships no Linux prebuilds and falls back to
-// node-gyp + C++20, which silently fails on older toolchains. The fork
-// ships prebuilds for darwin/linux/win32 across x64/arm64 (incl. musl).
+// The Homebridge fork ships Node-API PTY binaries inside the npm tarball.
+// Supported installs do not need a per-Node-ABI download from GitHub.
 const PTY_PKG = '@homebridge/node-pty-prebuilt-multiarch';
 
 // Ensure spawn-helper has executable permission on Unix systems.
@@ -38,15 +36,37 @@ function ensureSpawnHelperPermissions() {
   }
 }
 
-// Load PTY backend. With the prebuilt fork this is essentially never
-// expected to fail at runtime — it's a regular `dependencies` entry and
-// every supported (platform, abi) combination ships a prebuilt binary.
-// We still catch and degrade so a single missing binary doesn't crash
-// the whole agent on an exotic host.
+function usesMusl() {
+  if (platform() !== 'linux') return false;
+  return process.report.getReport().sharedObjects.some(path => /\/(?:ld-musl-|libc\.musl-)/.test(path));
+}
+
+function loadMuslPty() {
+  const require = createRequire(import.meta.url);
+  const root = dirname(require.resolve(`${PTY_PKG}/package.json`));
+  const candidates = ['build/Release', 'build/Debug', `prebuilds/linux-musl-${arch()}`];
+  const dir = candidates.map(path => join(root, path)).find(path => existsSync(join(path, 'pty.node')));
+  if (!dir) throw new Error('No PTY binary for musl Linux');
+  const native = { dir, module: require(join(dir, 'pty.node')) };
+
+  // Homebridge 0.15.0 ships musl binaries but its loader chooses linux-${arch}
+  // even on musl. The glibc binary may load, then segfault at spawn. Redirect
+  // just this package's synchronous initialization; never rewrite node_modules.
+  const utils = require(join(root, 'lib', 'utils.js'));
+  const loadNativeModule = utils.loadNativeModule;
+  utils.loadNativeModule = name => name === 'pty' ? native : loadNativeModule(name);
+  try {
+    return require(PTY_PKG);
+  } finally {
+    utils.loadNativeModule = loadNativeModule;
+  }
+}
+
+// Report terminal capability only when the addon loads on this host.
 export async function loadNodePty() {
   if (ctx.nodePty !== null) return ctx.nodePty;
   try {
-    let pty = await import(PTY_PKG);
+    let pty = usesMusl() ? loadMuslPty() : await import(PTY_PKG);
     if (pty.default) pty = pty.default;
     ensureSpawnHelperPermissions();
     ctx.nodePty = pty;

@@ -103,11 +103,11 @@ if [ -z "$NODE" ]; then
   STAGING=$PREFIX/.download
   mkdir "$STAGING"
   SUMS=$STAGING/SHASUMS256.txt
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$SUMS" "https://nodejs.org/dist/latest-v$NODE_CHANNEL.x/SHASUMS256.txt" || fail 'could not download Node.js checksums'
+  curl -q -fsSL --proto '=https' --max-redirs 0 --tlsv1.2 --max-time 60 -o "$SUMS" "https://nodejs.org/dist/latest-v$NODE_CHANNEL.x/SHASUMS256.txt" || fail 'could not download Node.js checksums'
   FILE=$(awk -v suffix="-$PLATFORM-$NODE_ARCH.tar.gz" '$2 ~ /^node-v24\.[0-9]+\.[0-9]+-/ && substr($2,length($2)-length(suffix)+1)==suffix {print $2; exit}' "$SUMS")
   [ -n "$FILE" ] || fail 'no supported Node.js archive was listed by nodejs.org'
   VERSION=${FILE#node-}; VERSION=${VERSION%%-*}
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$STAGING/$FILE" "https://nodejs.org/dist/$VERSION/$FILE" || fail 'could not download Node.js'
+  curl -q -fsSL --proto '=https' --max-redirs 0 --tlsv1.2 --max-time 300 -o "$STAGING/$FILE" "https://nodejs.org/dist/$VERSION/$FILE" || fail 'could not download Node.js'
   EXPECTED=$(awk -v f="$FILE" '$2==f {print $1; exit}' "$SUMS")
   if command -v sha256sum >/dev/null 2>&1; then ACTUAL=$(sha256sum "$STAGING/$FILE" | awk '{print $1}');
   elif command -v shasum >/dev/null 2>&1; then ACTUAL=$(shasum -a 256 "$STAGING/$FILE" | awk '{print $1}');
@@ -129,7 +129,7 @@ printf 'Installing the Yeaft Agent in %s from %s...\n' "$PREFIX" "$REGISTRY"
 ONNXRUNTIME_NODE_INSTALL_CUDA="${ONNXRUNTIME_NODE_INSTALL_CUDA:-skip}" \
   PATH="$NODE_DIR:$PREFIX/bin:$PATH" "$NPM" --prefix "$PREFIX" --global install "$PACKAGE" \
   --registry="$REGISTRY" --@yeaft:registry="$REGISTRY" --prefer-online --prefer-offline=false --offline=false \
-  --no-audit --no-fund --loglevel=error || fail "npm could not install the Yeaft Agent from $REGISTRY"
+  --no-audit --no-fund --no-update-notifier --loglevel=error || fail "npm could not install the Yeaft Agent from $REGISTRY"
 CLI_JS=$PREFIX/lib/node_modules/@yeaft/webchat-agent/cli.js
 [ -f "$CLI_JS" ] || fail 'the installed package did not provide yeaft-agent'
 

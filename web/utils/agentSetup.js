@@ -30,16 +30,17 @@ export function getAgentInstallerCommand({
   const server = serverWsUrl || getServerWsUrl(locationLike);
   const baseUrl = getInstallerBaseUrl(locationLike);
 
+  // Buffer the entire download and check both curl's exit code and HTTP status.
+  // -q disables .curlrc (including redirects); -w appends three status digits.
+  const tls = baseUrl.startsWith('https:') ? ' --tlsv1.2' : '';
+  const download = `-q -fsS -m60 -w '%{http_code}'${tls}`;
   if (platform === 'powershell') {
-    const scriptUrl = escapePowerShellArgument(`${baseUrl}/installers/install.ps1`);
-    return `& { param($Server, $Secret) $tls = [Net.ServicePointManager]::SecurityProtocol; try { [Net.ServicePointManager]::SecurityProtocol = $tls -bor [Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing ${scriptUrl} -MaximumRedirection 0 -ErrorAction Stop).Content)) -Server $Server -Secret $Secret } finally { [Net.ServicePointManager]::SecurityProtocol = $tls } } -Server ${escapePowerShellArgument(server)} -Secret ${escapePowerShellArgument(agentSecret)}`;
+    const url = escapePowerShellArgument(`${baseUrl}/installers/install.ps1`);
+    return `& { $s=(curl.exe ${download} ${url}) -join [char]10; if ($LASTEXITCODE -or $s -notlike '?*200') { throw 'Installer download failed' }; & ([scriptblock]::Create($s.Substring(0,$s.Length-3))) -Server ${escapePowerShellArgument(server)} -Secret ${escapePowerShellArgument(agentSecret)} }`;
   }
 
-  const scriptUrl = escapePosixArgument(`${baseUrl}/installers/install.sh`);
-  const transport = baseUrl.startsWith('https:')
-    ? "--proto '=https' --proto-redir '=https' --tlsv1.2"
-    : "--proto '=http,https' --proto-redir '=http,https'";
-  return `(tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fSL ${transport} ${scriptUrl} -o "$tmp" && sh "$tmp" --server ${escapePosixArgument(server)} --secret ${escapePosixArgument(agentSecret)})`;
+  const url = escapePosixArgument(`${baseUrl}/installers/install.sh`);
+  return `(s=$(curl ${download} ${url}) && case "$s" in ?*200) sh -c "\${s%200}" install --server ${escapePosixArgument(server)} --secret ${escapePosixArgument(agentSecret)};; *) false;; esac)`;
 }
 
 export function getAgentInstallCommand() {

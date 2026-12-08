@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, symlinkSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { promisify } from 'node:util';
+import { getAgentInstallerCommand } from '../web/utils/agentSetup.js';
 
 const installer = resolve(import.meta.dirname, '../web/installers/install.sh');
 const temporaryDirectories = [];
@@ -59,7 +62,7 @@ function run(f, args = ['--server', 'wss://agent.example', '--secret', 'fixture-
 }
 function prefixes(f) { return readdirSync(join(f.home, '.yeaft/installations')).map(name => join(f.home, '.yeaft/installations', name)); }
 
-describe('isolated POSIX Agent installer (no live services or downloads)', () => {
+describe.skipIf(process.platform === 'win32')('isolated POSIX Agent installer (no live services or downloads)', () => {
   it('reuses Node/npm, isolates prefix/config, keeps secret out of CLI arguments and prints a working wrapper', () => {
     const f = fixture({ spaces: true });
     const secret = `a'"$;&secret`;
@@ -85,6 +88,36 @@ describe('isolated POSIX Agent installer (no live services or downloads)', () =>
     expect(r.stdout + r.stderr).not.toContain(secret);
   });
 
+  it('verifies a private Node archive before it can run when Node is unavailable', () => {
+    const f = fixture({ node: 'missing' });
+    executable(join(f.bin, 'curl'), `
+url=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) file=$2; shift 2 ;;
+    https://*) url=$1; shift ;;
+    *) shift ;;
+  esac
+done
+printf '%s\\n' "$url" >> "$FIXTURE_DOWNLOAD_LOG"
+case "$url" in
+  https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt)
+    printf '%064d  node-v24.1.0-linux-x64.tar.gz\\n' 0 > "$file" ;;
+  https://nodejs.org/dist/v24.1.0/node-v24.1.0-linux-x64.tar.gz)
+    printf 'not the published tarball' > "$file" ;;
+  *) exit 1 ;;
+esac`);
+    const r = run(f);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('Node.js checksum verification failed');
+    expect(readFileSync(join(f.root, 'downloads'), 'utf8').trim().split('\n')).toEqual([
+      'https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt',
+      'https://nodejs.org/dist/v24.1.0/node-v24.1.0-linux-x64.tar.gz',
+    ]);
+    expect(existsSync(f.npmLog)).toBe(false);
+    expect(prefixes(f)).toEqual([]);
+  });
+
   it('fails with the Yeaft registry error without retrying another registry or starting a service', () => {
     const f = fixture();
     const r = run(f, undefined, { FIXTURE_NPM_FAIL: '1' });
@@ -93,5 +126,98 @@ describe('isolated POSIX Agent installer (no live services or downloads)', () =>
     expect(readFileSync(f.npmLog, 'utf8').trim().split('\n')).toHaveLength(1);
     expect(existsSync(f.log)).toBe(false);
     expect(prefixes(f)).toEqual([]);
+  });
+});
+
+const windows = process.platform === 'win32';
+const secret = `fake'agent$credential;&`;
+const execute = promisify(execFile);
+const script = windows
+  ? "param($Server, $Secret)\n[Console]::WriteLine($Server)\n[Console]::WriteLine($Secret)\n"
+  : 'printf "%s\\n" "$2" "$4"\n';
+
+async function withBootstrap(handler, verify) {
+  const server = createServer(handler);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const location = new URL(`http://127.0.0.1:${server.address().port}`);
+    const command = getAgentInstallerCommand({
+      locationLike: location, platform: windows ? 'powershell' : 'posix', agentSecret: secret,
+    });
+    const run = () => windows
+      ? execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { timeout: 8000, windowsHide: true })
+      : execute('/bin/sh', ['-c', command], { timeout: 8000 });
+    await verify({ location, command, run });
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+describe('copied Agent installer command', () => {
+  it('passes the server and literal secret to a complete script, not in the HTTP request', async () => {
+    const requests = [];
+    await withBootstrap((req, res) => {
+      requests.push(req.url);
+      res.end(script);
+    }, async ({ location, command, run }) => {
+      expect(command.length).toBeLessThan(windows ? 365 : 250);
+      expect((await run()).stdout.trim().split(/\r?\n/)).toEqual([`ws://${location.host}`, secret]);
+      expect(requests).toEqual([`/installers/install.${windows ? 'ps1' : 'sh'}`]);
+    });
+  });
+
+  it('does not follow a redirect or execute its body', async () => {
+    let redirected = false;
+    await withBootstrap((req, res) => {
+      if (req.url === '/redirected') redirected = true;
+      else res.writeHead(302, { Location: '/redirected' });
+      res.end(script);
+    }, async ({ run }) => {
+      await expect(run()).rejects.toMatchObject({ stdout: '' });
+      expect(redirected).toBe(false);
+    });
+  });
+
+  it.each([206, 302, 204])('refuses an unexpected HTTP %i response', async status => {
+    await withBootstrap((_req, res) => {
+      res.writeHead(status, status === 206 ? { 'Content-Range': `bytes 0-${script.length - 1}/${script.length + 100}` } : {});
+      res.end(status === 204 ? undefined : script);
+    }, async ({ run }) => {
+      await expect(run()).rejects.toMatchObject({ stdout: '' });
+    });
+  });
+
+  it('never executes a partial script if the download fails', async () => {
+    await withBootstrap((_req, res) => {
+      res.writeHead(200, { 'Content-Length': Buffer.byteLength(script) + 100, Connection: 'close' });
+      res.end(script);
+    }, async ({ run }) => {
+      await expect(run()).rejects.toMatchObject({ stdout: '' });
+    });
+  });
+});
+
+describe('installed Agent PTY', () => {
+  it('opens a real terminal with the packaged native addon and delivers shell output', async () => {
+    const terminalModule = new URL('../agent/terminal.js', import.meta.url).href;
+    const smoke = `
+import { loadNodePty } from ${JSON.stringify(terminalModule)};
+const pty = await loadNodePty();
+if (!pty) throw new Error('PTY addon unavailable');
+const win = process.platform === 'win32';
+const argv = win ? ['/d', '/q', '/c'] : ['-c'];
+const term = pty.spawn(win ? process.env.ComSpec : '/bin/sh', [...argv, 'echo YEAFT_PTY_READY']);
+let output = '';
+const timer = setTimeout(() => { term.kill(); process.exit(1); }, 5000);
+term.onData(data => { output += data; });
+term.onExit(({ exitCode }) => {
+  clearTimeout(timer);
+  if (exitCode || !output.includes('YEAFT_PTY_READY')) process.exit(1);
+  process.exit(0);
+});`;
+    await execute(process.execPath, ['--input-type=module', '-e', smoke], { timeout: 8000, windowsHide: true });
   });
 });

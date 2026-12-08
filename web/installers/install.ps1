@@ -134,7 +134,7 @@ try {
     New-Item -ItemType Directory -Path $DownloadDir | Out-Null
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $SumsPath = Join-Path $DownloadDir 'SHASUMS256.txt'
-    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "https://nodejs.org/dist/latest-v$NodeChannel.x/SHASUMS256.txt" -OutFile $SumsPath
+    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "https://nodejs.org/dist/latest-v$NodeChannel.x/SHASUMS256.txt" -TimeoutSec 60 -OutFile $SumsPath
     $Match = Get-Content -LiteralPath $SumsPath | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+node-v24\.[0-9.]+-win-$NodeArch\.zip$" } | Select-Object -First 1
     if (-not $Match) { Stop-Install 'no supported Node.js archive was listed by nodejs.org' }
     $Parts = $Match -split '\s+', 2
@@ -144,7 +144,7 @@ try {
     $VersionMatch = [regex]::Match($File, '^node-v([0-9.]+)-')
     if (-not $VersionMatch.Success) { Stop-Install 'no supported Node.js archive was listed by nodejs.org' }
     $NodeVersion = $VersionMatch.Groups[1].Value
-    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "https://nodejs.org/dist/v$NodeVersion/$File" -OutFile $Archive
+    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "https://nodejs.org/dist/v$NodeVersion/$File" -TimeoutSec 300 -OutFile $Archive
     $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash.ToLowerInvariant()
     if ($Actual -ne $Expected) { Stop-Install 'Node.js checksum verification failed' }
     $Extracted = Join-Path $DownloadDir 'extracted'
@@ -171,7 +171,7 @@ try {
   try {
     if (-not $env:ONNXRUNTIME_NODE_INSTALL_CUDA) { $env:ONNXRUNTIME_NODE_INSTALL_CUDA = 'skip' }
     Write-Host "Installing the Yeaft Agent in $Prefix from $Registry..."
-    & $Node $NpmCli --prefix $Prefix --global=false install $Package pm2 "--registry=$Registry" "--@yeaft:registry=$Registry" --prefer-online --prefer-offline=false --offline=false --no-audit --no-fund --loglevel=error
+    & $Node $NpmCli --prefix $Prefix --global=false install $Package pm2 "--registry=$Registry" "--@yeaft:registry=$Registry" --prefer-online --prefer-offline=false --offline=false --no-audit --no-fund --no-update-notifier --loglevel=error
     if ($LASTEXITCODE -ne 0) { Stop-Install "npm could not install the Yeaft Agent from $Registry" }
   } finally {
     if ($null -ne $OriginalCuda) {
