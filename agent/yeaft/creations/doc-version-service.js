@@ -1531,6 +1531,14 @@ export function createDocVersionService({
       return reserved;
     },
 
+    cancelVersion(creationId, payload = {}) {
+      const { version } = store.docVersions.getDocVersion(creationId, payload);
+      if (version.status !== 'running' || version.source !== 'model') {
+        return { jobId: version.id, cancelled: false };
+      }
+      return aiAssistant.cancelJob(version.id);
+    },
+
     async applyVersion(creationId, payload = {}) {
       const id = safeId(creationId);
       const expectedBindingRevision = validateBindingRevision(payload.expectedBindingRevision, 'expectedBindingRevision');

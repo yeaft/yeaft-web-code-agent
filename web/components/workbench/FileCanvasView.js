@@ -2713,7 +2713,7 @@ export default {
     const onCancelCompareVersion = async (versionId) => {
       if (!versionId || !versionsStore) return;
       try {
-        await versionsStore.cancelVersion(props.agentId, versionId);
+        await versionsStore.cancelVersion(props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value, versionId);
       } catch (err) {
         showCanvasNotice(err?.message || tr('creation.versions.cancelFailed', 'Failed to cancel'));
       }

@@ -869,10 +869,10 @@ export function createCreationAiAssistant({
       });
       return { jobId, status: 'running', scope, category, lenses: lenses.map(({ id, label }) => ({ id, label })) };
     },
-    cancelJob(jobId, { targetClientId } = {}) {
+    cancelJob(jobId, { targetClientId, allowDurable = true } = {}) {
       safeId(jobId);
       const job = activeJobs.get(jobId);
-      if (job && !job.durable && job.targetClientId && job.targetClientId !== targetClientId) fail('NOT_FOUND', 'AI job not found');
+      if (job && (job.durable ? !allowDurable : job.targetClientId && job.targetClientId !== targetClientId)) fail('NOT_FOUND', 'AI job not found');
       const cancelled = !!job && !job.controller.signal.aborted;
       if (cancelled) job.controller.abort();
       return { jobId, cancelled };

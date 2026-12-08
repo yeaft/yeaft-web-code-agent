@@ -1469,12 +1469,45 @@ describe('Staged upload intake quota', () => {
     expect(reconnected.ws.send).toHaveBeenCalledTimes(1);
   });
 
+  it('does not revoke a generation grant when the browser closes during a relay send', async () => {
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const delivery = Promise.withResolvers();
+    const frames = [];
+    const racingRelay = createCreationRelay({ forward: (_agent, frame) => {
+      frames.push(frame);
+      return frame.op === 'generate_doc_versions' ? delivery.promise : true;
+    } });
+    try {
+      const sending = racingRelay.request(client, msg({ op: 'generate_doc_versions', payload: { creationId: 'c1', filePath: 'ch1.md' } }));
+      await vi.waitFor(() => expect(frames[0]).toMatchObject({ op: 'generate_doc_versions', grantId: expect.any(String) }));
+      racingRelay.clearClient(client);
+      delivery.resolve(false);
+      await sending;
+      expect(frames.filter(frame => frame.op === 'cancel_client_ai_jobs')).toEqual([
+        expect.objectContaining({ payload: { targetClientId: getClientRelayId(client), reason: 'disconnect' } }),
+      ]);
+    } finally { racingRelay.close(); }
+  });
+
+  it('requires the current version role and an explicit scope for candidate cancellation', async () => {
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const payload = { creationId: 'c1', filePath: 'chapter.md', expectedBindingRevision: 'rev-1', versionId: 'candidate' };
+    state.users.get('alice').role = 'user';
+    await relay.request(client, msg({ op: 'cancel_doc_version', payload }));
+    expect(frame(client)).toMatchObject({ ok: false, errorCode: 'forbidden' });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    state.users.get('alice').role = 'pro';
+    await relay.request(client, msg({ op: 'cancel_doc_version', payload }));
+    expect(frame(agent)).toMatchObject({ op: 'cancel_doc_version', payload });
+  });
+
   it('restores the full active preview through an authorized list and clears it at settlement', async () => {
     agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
     const request = (target, id = 'c1') => relay.request(target, msg({ op: 'list_doc_versions', payload: {
       creationId: id, filePath: 'ch1.md', expectedBindingRevision: 'rev-1',
     }}));
-    const context = { CONFIG: { yeaftDir: '/fixture', serverUrl: 'wss://relay.example' }, agentId, ws: agent.ws };
+    const context = { CONFIG: { yeaftDir: '/fixture', serverUrl: 'wss://relay.example' }, agentId, ws: agent.ws,
+      serverCapabilities: new Set(['session_creation_doc_versions']) };
     const phaseEvent = { creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', batchId: 'b1' };
     let publish;
     let status = 'running';
@@ -1493,7 +1526,11 @@ describe('Staged upload intake quota', () => {
     };
     try {
       expect((await list(client)).streams).toEqual([]);
+      context.serverCapabilities.clear();
       await publish({ ...phaseEvent, type: 'doc_version_delta', seq: 1, delta: 'First.', phase: 'streaming', _targetClientId: getClientRelayId(client) });
+      expect(frame(client).event.delta).toBe('First.');
+      expect(peer.ws.send).not.toHaveBeenCalled();
+      context.serverCapabilities.add('session_creation_doc_versions');
       await publish({ ...phaseEvent, type: 'doc_version_delta', seq: 2, delta: ' Second.', phase: 'continuing', continuationRound: 1 });
       state.webClients.delete('client');
       relay.clearClient(client);

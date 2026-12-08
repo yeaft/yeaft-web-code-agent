@@ -175,7 +175,8 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
         const eventSocket = scope.socket;
         const isCurrentEvent = () => isScopeSocketActive(ownerId, scope, current, eventSocket);
         if (isCurrentEvent()) {
-          const privateEvent = PRIVATE_AI_EVENT_TYPES.has(body.type);
+          const privateEvent = PRIVATE_AI_EVENT_TYPES.has(body.type)
+            || (body.type === 'doc_version_delta' && !context.serverCapabilities?.has('session_creation_doc_versions'));
           if (privateEvent && !validTargetClientId(targetClientId)) return;
           return send({ type: 'creation_event', ownerId, ...(privateEvent ? { targetClientId } : {}), event: body }, { isCurrent: isCurrentEvent });
         }
@@ -249,7 +250,7 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
     async runForSession(ownerId, { targetClientId, grantId, authorizationSocket } = {}, op, payload = {}) {
       const SESSION_ALLOWED_OPS = new Set([
         'list_doc_versions', 'get_doc_version', 'create_doc_version',
-        'generate_doc_versions', 'continue_doc_version', 'cancel_ai_job',
+        'generate_doc_versions', 'continue_doc_version', 'cancel_doc_version',
         'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
       ]);
       if (!validOwner(ownerId)) fail('INVALID_REQUEST', 'Creations session operation requires authenticated ownership');

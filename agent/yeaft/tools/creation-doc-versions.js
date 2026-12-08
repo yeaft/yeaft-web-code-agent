@@ -21,8 +21,8 @@ export const creationDocVersionsTool = defineTool({
         type: 'string',
         maxLength: 1024,
         description: {
-          en: 'Workspace-relative path to the target document (e.g. "chapters/ch03.md"). Required for generate, list, get, save_version, continue.',
-          zh: '目标文档相对工作区路径（如 "chapters/ch03.md"），generate/list/get/save_version/continue 必填。',
+          en: 'Workspace-relative path to the target document (e.g. "chapters/ch03.md"). Required for generate, list, get, save_version, continue, cancel.',
+          zh: '目标文档相对工作区路径（如 "chapters/ch03.md"），generate/list/get/save_version/continue/cancel 必填。',
         },
       },
       mode: {

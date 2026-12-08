@@ -3323,7 +3323,11 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       expect(replay.versions.map(v => v.id)).toEqual(ack.versions.map(v => v.id));
 
       // Cancel slow model C before releasing gate
-      customService.request({ op: 'cancel_ai_job', payload: { jobId: ack.versions[2].id }, meta: { targetClientId: 'client-1' } });
+      const scopedCancel = { creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[2].id };
+      expect(() => customService.request({ op: 'cancel_ai_job', payload: { jobId: scopedCancel.versionId },
+        meta: { targetClientId: 'client-1' } })).toThrow(err('NOT_FOUND'));
+      expect(() => customService.request({ op: 'cancel_doc_version', payload: { ...scopedCancel, filePath: 'another.md' } })).toThrow(err('NOT_FOUND'));
+      expect(customService.request({ op: 'cancel_doc_version', payload: scopedCancel })).toMatchObject({ cancelled: true });
       releaseSlow();
       await Promise.all(ack.versions.map(v => customService.aiAssistant.waitForJob(v.id)));
 

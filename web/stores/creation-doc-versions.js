@@ -697,29 +697,20 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       }
     },
 
-    async cancelVersion(agentId, versionId) {
+    async cancelVersion(agentId, creationId, bindingRevision, filePath, versionId) {
       if (!agentId || !versionId) return null;
       const creationsStore = useCreationsStore();
-      return creationsStore.cancelAiJob(agentId, versionId);
-    },
-
-    async cancelBatch(agentId, versionIds = []) {
-      const ids = Array.isArray(versionIds) ? versionIds.filter(Boolean).slice(0, 4) : [];
-      return Promise.allSettled(ids.map(id => this.cancelVersion(agentId, id)));
-    },
-
-    async applyVersion(agentId, creationId, bindingRevision, filePath, payload = {}) {
-      const creationsStore = useCreationsStore();
-      const res = await creationsStore.request(agentId, 'apply_doc_version', {
-        creationId,
-        expectedBindingRevision: bindingRevision,
-        filePath,
-        ...payload,
-      });
-      if (res?.applied) {
-        void this.loadVersions(agentId, creationId, bindingRevision, filePath).catch(() => {});
+      if (!supportsCreationDocVersions(useChatStore(), agentId, { enhanced: true })) {
+        return creationsStore.cancelAiJob(agentId, versionId);
       }
-      return res;
+      return creationsStore.request(agentId, 'cancel_doc_version', {
+        creationId, expectedBindingRevision: bindingRevision, filePath, versionId,
+      });
+    },
+
+    async cancelBatch(agentId, creationId, bindingRevision, filePath, versionIds) {
+      const ids = Array.isArray(versionIds) ? versionIds.filter(Boolean) : [];
+      return Promise.allSettled(ids.map(id => this.cancelVersion(agentId, creationId, bindingRevision, filePath, id)));
     },
 
     handleDocVersionEvent(agentId, eventType, payload = {}) {

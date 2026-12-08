@@ -14,15 +14,15 @@ const OPS = new Set([
   'create_node', 'get_node', 'update_node', 'reorder_nodes', 'delete_node', 'restore_revision',
   'list_proposals', 'get_proposal', 'resolve_proposal', 'get_thread', 'send_message', 'start_batch_run', 'control_run', 'export_creation',
   'inline_edit', 'review_document', 'reading_qa', 'cancel_ai_job', 'get_doc_states', 'set_doc_state', 'get_doc_review', 'update_review_annotation',
-  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'continue_doc_version', 'apply_doc_version',
+  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'continue_doc_version', 'cancel_doc_version', 'apply_doc_version',
   'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
 ]);
 const DOC_VERSION_OPS = new Set([
-  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'continue_doc_version', 'apply_doc_version',
+  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'continue_doc_version', 'cancel_doc_version', 'apply_doc_version',
   'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
 ]);
 const ENHANCED_DOC_VERSION_OPS = new Set([
-  'continue_doc_version', 'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
+  'continue_doc_version', 'cancel_doc_version', 'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
 ]);
 const ENHANCED_GENERATE_KEYS = new Set([
   'referenceFiles', 'referenceAttachments', 'selectionText', 'presetName', 'useRememberedReferences',
@@ -42,6 +42,7 @@ const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
     'models', 'presetName', 'locale', 'category',
   ]),
   continue_doc_version: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'versionId', 'batchId', 'locale']),
+  cancel_doc_version: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'versionId']),
   apply_doc_version: new Set([
     'creationId', 'expectedBindingRevision', 'filePath', 'versionId',
     'expectedMtimeMs', 'expectedSize', 'expectedContentHash', 'draftContent',
@@ -84,7 +85,8 @@ export function createCreationRelay({
   const closedClients = new WeakSet();
   let aiSessionCheck;
   let inFlightBytes = 0;
-  const active = client => !closedClients.has(client) && isClientSessionValid(client, { skipAuth: skipAuth(), isActive, getUser });
+  const authenticated = client => isClientSessionValid(client, { skipAuth: skipAuth(), isActive, getUser });
+  const active = client => !closedClients.has(client) && authenticated(client);
   const effectiveRole = (client, { strict = false } = {}) => resolveAuthoritativeClientRole(
     client, { skipAuth: skipAuth(), getUser, strict },
   );
@@ -261,7 +263,7 @@ export function createCreationRelay({
       const op = typeof msg.op === 'string' ? msg.op : '';
       const reject = (errorCode, error) => reply(client, agentId, browserRequestId, op, { ok: false, error, errorCode });
       if (!active(client)) {
-        revokeClientCreationJobs(client);
+        if (!closedClients.has(client)) revokeClientCreationJobs(client);
         if (client?.authenticated) await reject('forbidden', 'Authentication required');
         return true;
       }
@@ -421,13 +423,17 @@ export function createCreationRelay({
       } catch {
         // A thrown transport error does not prove a mutation was never delivered.
         const wasPending = forget(serverRequestId);
-        if (!active(client)) revokeClientCreationJobs(client);
+        if (!active(client)) {
+          if (!closedClients.has(client)) revokeClientCreationJobs(client);
+        }
         else if (wasPending) await reject('outcome_unknown', 'Agent delivery could not be confirmed; refresh before retrying');
         return true;
       }
       if (sent === false) {
         const wasPending = forget(serverRequestId);
-        if (!active(client)) revokeClientCreationJobs(client);
+        if (!active(client)) {
+          if (!closedClients.has(client)) revokeClientCreationJobs(client);
+        }
         else if (wasPending) {
           if (DOC_VERSION_OPS.has(op) && !hasDocVersionRole(client)) await reject('forbidden', 'Document versions require pro or admin role');
           else if (accessError(agentId, client.userId, effectiveRole(client)) === 'Agent access denied') await reject('forbidden', 'Agent access denied');
@@ -448,7 +454,7 @@ export function createCreationRelay({
       if (!row.client) return true;
       const canDeliver = targetClient => {
         if (!active(targetClient)) {
-          revokeClientCreationJobs(targetClient);
+          if (!closedClients.has(targetClient)) revokeClientCreationJobs(targetClient);
           return false;
         }
         if (DOC_VERSION_OPS.has(row.op) && !hasDocVersionRole(targetClient)) return false;

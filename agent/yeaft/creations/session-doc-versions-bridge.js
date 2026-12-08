@@ -177,7 +177,9 @@ export function createSessionDocVersionsHandler({
       if (ids.length === 0) {
         throw Object.assign(new Error('versionId or versionIds is required for action="cancel"'), { code: 'INVALID_REQUEST' });
       }
-      const results = await Promise.all(ids.map(jobId => runOp(ownerId, sessionMeta, 'cancel_ai_job', { jobId })));
+      const results = await Promise.all(ids.map(versionId => runOp(ownerId, sessionMeta, 'cancel_doc_version', {
+        creationId, expectedBindingRevision: bindingRevision, filePath: input.filePath, versionId,
+      })));
       return { ok: true, results };
     }
 

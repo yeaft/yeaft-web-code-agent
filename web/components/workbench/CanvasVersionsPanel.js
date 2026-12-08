@@ -1650,7 +1650,7 @@ export default {
 
     const cancelSingleVersion = async (versionId) => {
       try {
-        await versionsStore?.cancelVersion?.(props.agentId, versionId);
+        await versionsStore?.cancelVersion?.(props.agentId, props.creationId, props.bindingRevision, props.filePath, versionId);
       } catch (err) {
         setNotice(err?.message || tr('creation.versions.cancelFailed', 'Failed to cancel generation'), true);
       }
@@ -1658,7 +1658,7 @@ export default {
 
     const cancelRunningBatch = async () => {
       const ids = runningVersions.value.map(v => v.id);
-      if (ids.length) await versionsStore?.cancelBatch?.(props.agentId, ids);
+      if (ids.length) await versionsStore?.cancelBatch?.(props.agentId, props.creationId, props.bindingRevision, props.filePath, ids);
     };
 
     const onSelectGroupOrVersion = (key) => {

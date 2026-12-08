@@ -6325,6 +6325,7 @@ export function validateQuickSend(value, config) {
 
 async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnConfig, authorizedCollaboration = false, collaborationTransportSignal = null } = {}) {
   if (!msg || typeof msg !== 'object') return;
+  const creationDocVersionsAuth = readCreationDocVersionsAuth(msg);
   const { text } = msg;
   // PR #721: image-only send is allowed — text may be empty when the
   // user attached files only. The frontend synthesizes a placeholder
@@ -6493,7 +6494,7 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
   ingress.messageId = typeof msg.id === 'string' && msg.id ? msg.id : randomUUID();
   try {
     return await dispatchAcceptedSessionSend({
-      msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds,
+      msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds, creationDocVersionsAuth,
       tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject, deliveryRetry, collaboration,
     });
   } finally {
@@ -6503,7 +6504,7 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
 }
 
 async function dispatchAcceptedSessionSend({
-  msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds,
+  msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds, creationDocVersionsAuth,
   tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject, deliveryRetry, collaboration,
 }) {
   const ensureSessionStart = perfNowMs();
@@ -6734,7 +6735,7 @@ async function dispatchAcceptedSessionSend({
         // Older Servers don't strip a browser-supplied _shareOwnerId.
         _shareOwnerId: ctx.serverCapabilities?.has('session_share_recall') && typeof msg._shareOwnerId === 'string'
           ? msg._shareOwnerId : null,
-        _creationDocVersionsAuth: readCreationDocVersionsAuth(msg),
+        _creationDocVersionsAuth: creationDocVersionsAuth,
         _knowledgeSessionIds: knowledgeSessionIds,
         _projectContext: msg.projectContext && typeof msg.projectContext === 'object'
           ? msg.projectContext
