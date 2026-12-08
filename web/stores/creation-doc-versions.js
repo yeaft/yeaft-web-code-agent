@@ -709,8 +709,22 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
     },
 
     async cancelBatch(agentId, creationId, bindingRevision, filePath, versionIds) {
-      const ids = Array.isArray(versionIds) ? versionIds.filter(Boolean) : [];
+      const ids = Array.isArray(versionIds) ? versionIds.filter(Boolean).slice(0, 4) : [];
       return Promise.allSettled(ids.map(id => this.cancelVersion(agentId, creationId, bindingRevision, filePath, id)));
+    },
+
+    async applyVersion(agentId, creationId, bindingRevision, filePath, payload = {}) {
+      const creationsStore = useCreationsStore();
+      const res = await creationsStore.request(agentId, 'apply_doc_version', {
+        creationId,
+        expectedBindingRevision: bindingRevision,
+        filePath,
+        ...payload,
+      });
+      if (res?.applied) {
+        void this.loadVersions(agentId, creationId, bindingRevision, filePath).catch(() => {});
+      }
+      return res;
     },
 
     handleDocVersionEvent(agentId, eventType, payload = {}) {
