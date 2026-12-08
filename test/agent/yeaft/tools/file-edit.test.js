@@ -75,12 +75,25 @@ describe('FileEdit line endings', () => {
   it('requires a unique normalized match unless replace_all is explicit', async () => {
     const input = 'old\r\nend\r\nseparator\nold\r\nend\r\n';
     const single = await edit(input, 'old\nend', 'new\nend');
-    expect(single.result).toMatchObject({ errorEffect: 'none', occurrences: 2 });
+    expect(single.result).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/not unique/) });
     expect(single.content).toBe(input);
 
     const all = await edit(input, 'old\nend', 'new\nend', true);
     expect(all.result).toMatchObject({ success: true, replacements: 2 });
     expect(all.content).toBe('new\r\nend\r\nseparator\nnew\r\nend\r\n');
+  });
+
+  it.each([
+    ['newline-equivalent', 'a\r\na\r\na', 'a\na', 'x\r\na'],
+    ['exact', 'a\na\na', 'a\na', 'x\na'],
+  ])('rejects overlapping %s matches but keeps replace_all left to right', async (_, input, search, expected) => {
+    const single = await edit(input, search, 'x');
+    expect(single.result).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/not unique/) });
+    expect(single.content).toBe(input);
+
+    const all = await edit(input, search, 'x', true);
+    expect(all.result).toMatchObject({ success: true, replacements: 1 });
+    expect(all.content).toBe(expected);
   });
 
   it.each([

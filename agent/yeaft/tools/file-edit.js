@@ -11,7 +11,7 @@ import { readFile, writeFile } from 'fs/promises';
 import { existsSync } from 'fs';
 import { resolve } from 'path';
 
-function* findOccurrences(content, text, keepCrlfWhole = true) {
+function* findOccurrences(content, text, { replaceAll, keepCrlfWhole = true }) {
   const splitsCrlf = index => content[index - 1] === '\r' && content[index] === '\n';
   let offset = 0;
   while (true) {
@@ -23,37 +23,47 @@ function* findOccurrences(content, text, keepCrlfWhole = true) {
       continue;
     }
     yield { start, end };
-    offset = end;
+    offset = replaceAll ? end : start + 1;
   }
 }
 
-function* findEditRanges(content, oldString) {
-  const exact = findOccurrences(content, oldString);
-  const first = exact.next();
-  if (!first.done) {
-    yield first.value;
-    yield* exact;
-    return;
-  }
-  if (!oldString.includes('\n') || (!content.includes('\r\n') && !oldString.includes('\r\n'))) return;
-
-  // Normalize only for matching. Map boundaries back to the original text
-  // by counting skipped CRs strictly before each normalized offset.
+function originalOffsetMapper(content) {
+  // Boundaries arrive in order. Count skipped CRs strictly before each offset.
   const crlfs = content.matchAll(/\r\n/g);
   let next = crlfs.next().value;
   let skipped = 0;
-  const originalOffset = offset => {
+  return offset => {
     while (next && next.index - skipped < offset) {
       skipped++;
       next = crlfs.next().value;
     }
     return offset + skipped;
   };
-  const normalized = content.replace(/\r\n/g, '\n');
-  const needle = oldString.replace(/\r\n/g, '\n');
-  for (const { start, end } of findOccurrences(normalized, needle, false)) {
-    yield { start: originalOffset(start), end: originalOffset(end) };
+}
+
+// Return null for ambiguity. Only map ranges after ruling out overlaps in
+// single-edit mode; replace_all selects non-overlapping ranges left to right.
+function findEditRanges(content, oldString, replaceAll) {
+  let matches = findOccurrences(content, oldString, { replaceAll });
+  let first = matches.next();
+  const normalize = first.done && oldString.includes('\n')
+    && (content.includes('\r\n') || oldString.includes('\r\n'));
+  if (normalize) {
+    matches = findOccurrences(content.replace(/\r\n/g, '\n'), oldString.replace(/\r\n/g, '\n'), {
+      replaceAll, keepCrlfWhole: false,
+    });
+    first = matches.next();
   }
+  if (first.done) return [];
+  if (!replaceAll && !matches.next().done) return null;
+
+  return (function* () {
+    const offsetOf = normalize ? originalOffsetMapper(content) : offset => offset;
+    for (let match = first; !match.done; match = matches.next()) {
+      const { start, end } = match.value;
+      yield { start: offsetOf(start), end: offsetOf(end) };
+    }
+  })();
 }
 
 function replacementFormatter(content, newString) {
@@ -85,9 +95,9 @@ function replacementFormatter(content, newString) {
 export default defineTool({
   name: 'FileEdit',
   description: {
-    en: `Make surgical text replacements in an existing file.
+    en: `Make surgical text replacements in an existing UTF-8 text file.
 
-Replaces exact occurrences of old_string with new_string.
+Replaces matching occurrences of old_string with new_string.
 The old_string must be unique in the file unless replace_all is true.
 
 Guidelines:
@@ -97,9 +107,9 @@ Guidelines:
 - The edit fails if old_string is not found or is not unique; use replace_all: true to replace all occurrences
 - For broad or multi-section edits to an existing large file, apply focused section-by-section FileEdit calls (or split out new modules with FileWrite and wire them in via FileEdit) instead of rewriting the whole file with FileWrite
 - Use FileWrite only for creating new files or rewriting a short file in full`,
-    zh: `在已有文件中做精确文本替换。
+    zh: `在已有 UTF-8 文本文件中做精确替换。
 
-用 new_string 替换 old_string 的精确出现。old_string 在文件中必须唯一，除非设置 replace_all 为 true。
+用 new_string 替换匹配 old_string 的内容。old_string 在文件中必须唯一，除非设置 replace_all 为 true。
 
 使用指南：
 - 先读取文件相关区段，确保 old_string 与当前内容精确一致
@@ -165,13 +175,20 @@ Guidelines:
 
     try {
       const content = await readFile(absPath, 'utf-8');
+      const ranges = findEditRanges(content, old_string, replace_all);
+      if (ranges === null) {
+        return JSON.stringify({
+          errorEffect: 'none',
+          error: 'old_string found more than once — not unique. Use replace_all: true to replace all non-overlapping matches, or provide more context.',
+        });
+      }
+
       const formatReplacement = replacementFormatter(content, new_string);
       const pieces = [];
       let count = 0;
       let cursor = 0;
-      for (const { start, end } of findEditRanges(content, old_string)) {
+      for (const { start, end } of ranges) {
         count++;
-        if (count > 1 && !replace_all) continue;
         pieces.push(content.slice(cursor, start), formatReplacement(start, end));
         cursor = end;
       }
@@ -185,14 +202,6 @@ Guidelines:
           errorEffect: 'none',
           error: `old_string not found in file`,
           hint: `The exact text "${preview}" was not found in ${absPath}. Check whitespace and indentation.`,
-        });
-      }
-
-      if (count > 1 && !replace_all) {
-        return JSON.stringify({
-          errorEffect: 'none',
-          error: `old_string found ${count} times — not unique. Use replace_all: true to replace all occurrences, or provide more context to make it unique.`,
-          occurrences: count,
         });
       }
 
