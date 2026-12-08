@@ -48,6 +48,17 @@ CREATE INDEX IF NOT EXISTS creation_doc_versions_batch_lookup
 CREATE INDEX IF NOT EXISTS creation_doc_versions_hash_lookup
   ON creation_doc_versions(creation_id, binding_revision, file_path, content_hash)
   WHERE status = 'ready' AND content_hash IS NOT NULL;
+CREATE TABLE IF NOT EXISTS creation_doc_version_batches (
+  creation_id TEXT NOT NULL REFERENCES creations ON DELETE CASCADE,
+  binding_revision TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  batch_id TEXT NOT NULL,
+  request_digest TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (creation_id, binding_revision, file_path, batch_id)
+);
+CREATE INDEX IF NOT EXISTS creation_doc_version_batches_order
+  ON creation_doc_version_batches(creation_id, created_at DESC, batch_id DESC);
 `;
 
 const now = () => new Date().toISOString();
@@ -96,6 +107,14 @@ export function assertValidUtf8Text(content, maxBytes = LIMITS.docVersionBytes, 
   const bytes = Buffer.from(content, 'utf8');
   if (bytes.length > maxBytes) {
     fail('LIMIT_EXCEEDED', `${name} exceeds the ${Math.floor(maxBytes / 1024)} KiB limit`);
+  }
+  // Enforce the exact same binary-control-byte boundary as Workbench text reads
+  // and Canvas saves (allow TAB 9, LF 10, FF 12, CR 13; disallow all other < 32).
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    if (b < 32 && b !== 9 && b !== 10 && b !== 12 && b !== 13) {
+      fail('FILE_IS_BINARY', `${name} contains disallowed binary control bytes`);
+    }
   }
   return { bytes, byteLength: bytes.length, contentHash: createHash('sha256').update(bytes).digest('hex') };
 }
@@ -174,11 +193,9 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
 
   const assertCurrentBinding = (creationId, expectedBindingRevision) => {
     const { id, rec, bindingRevision } = getCreationRecord(creationId);
-    if (expectedBindingRevision !== undefined) {
-      validateBindingRevision(expectedBindingRevision, 'expectedBindingRevision');
-      if (bindingRevision !== expectedBindingRevision) {
-        fail('CONFLICT', 'Creation workspace binding changed; refresh before retrying');
-      }
+    validateBindingRevision(expectedBindingRevision, 'expectedBindingRevision');
+    if (bindingRevision !== expectedBindingRevision) {
+      fail('CONFLICT', 'Creation workspace binding changed; refresh before retrying');
     }
     return { id, rec, bindingRevision };
   };
@@ -469,8 +486,12 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
           WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
           ORDER BY ordinal ASC, created_at ASC, id ASC
         `, id, bindingRevision, normalizedPath, safeBatchId);
-        if (existingBatch.length > 0) {
-          const existingDigest = existingBatch[0].request_digest;
+        const existingReceipt = store.one(`
+          SELECT request_digest FROM creation_doc_version_batches
+          WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
+        `, id, bindingRevision, normalizedPath, safeBatchId);
+        if (existingBatch.length > 0 || existingReceipt) {
+          const existingDigest = existingReceipt?.request_digest ?? existingBatch[0]?.request_digest;
           if (safeDigest && existingDigest === safeDigest) {
             return {
               bindingRevision,
@@ -494,6 +515,23 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
         checkQuotas(id, bindingRevision, normalizedPath, candidates.length, candidates.length * reservedPerRow);
 
         const baseTime = Date.now();
+        if (safeDigest) {
+          store.run(`
+            INSERT INTO creation_doc_version_batches (
+              creation_id, binding_revision, file_path, batch_id, request_digest, created_at
+            ) VALUES (?,?,?,?,?,?)
+          `, id, bindingRevision, normalizedPath, safeBatchId, safeDigest, new Date(baseTime).toISOString());
+          // Keep batch receipt table bounded per Creation (retain newest 200).
+          store.run(`
+            DELETE FROM creation_doc_version_batches
+            WHERE creation_id=? AND rowid NOT IN (
+              SELECT rowid FROM creation_doc_version_batches
+              WHERE creation_id=?
+              ORDER BY created_at DESC, batch_id DESC
+              LIMIT 200
+            )
+          `, id, id);
+        }
         const versions = [];
         candidates.forEach((candidate, ordinal) => {
           const versionId = candidate.versionId ? safeId(candidate.versionId) : randomUUID();

@@ -306,13 +306,14 @@ class CreationFiles {
     }, { create: createParents });
   }
 
-  async save(path, bytes, validate, { allowCreate }) {
+  async save(path, bytes, validate, { allowCreate, onAfterPublish } = {}) {
     return this.leaf(path, async (anchor, existing, verifyParent, parent) => {
       const missing = () => Object.assign(new Error('File no longer exists on disk.'), { code: 'FILE_CONFLICT' });
       if (!existing && !allowCreate) throw missing();
       if (existing && !existing.isFile()) throw outsideWorkspace('Expected a regular file in the Creation workspace.');
       const temp = join(dirname(anchor), `.creation-save-${randomUUID()}`);
       let original, staged, stagedInode, published;
+      let displacedLinkPath = null;
       try {
         if (existing) {
           // Retain the old write-permission check, without mutating the inode.
@@ -359,15 +360,43 @@ class CreationFiles {
               || !sameFileVersion(await noLinkStat(anchor), existing)) throw changed();
           } catch (error) { throw saveConflict(error); }
           // Both names resolve under the held parent. Rename replaces the leaf
-          // without following links. This is not a CAS against external writers.
+          // without following links. When `verifyAfterPublish` is requested (e.g.
+          // version apply), capture a same-directory link to the exact displaced
+          // inode first so any concurrent external edit right before rename is
+          // still detectable and readable after rename (instead of silently lost).
+          if (typeof onAfterPublish === 'function') {
+            displacedLinkPath = join(dirname(anchor), `.creation-displaced-${randomUUID()}`);
+            try {
+              await link(anchor, displacedLinkPath);
+            } catch (error) {
+              displacedLinkPath = null;
+              throw saveConflict(error);
+            }
+          }
           await rename(temp, anchor);
+          published = true;
+          if (displacedLinkPath && typeof onAfterPublish === 'function') {
+            const displacedStat = await noLinkStat(displacedLinkPath).catch(() => null);
+            const originalAfter = await original.stat(inodeOptions).catch(() => null);
+            // If the displaced link points to a different inode/version than `existing`
+            // or the original inode mutated right before rename, notify the caller so
+            // it can preserve the concurrent bytes as an extra backup snapshot.
+            const displacedChanged = displacedStat
+              && (!sameFileVersion(displacedStat, existing) || (originalAfter && !sameFileVersion(originalAfter, existing)));
+            if (displacedChanged) {
+              await onAfterPublish({ displacedPath: displacedLinkPath, displacedStat, original, originalAfter });
+            }
+          }
         } else {
           // The path was absent at lookup; publish without replacing a new arrival.
           await link(temp, anchor);
+          published = true;
         }
-        published = true;
         return result;
       } finally {
+        if (displacedLinkPath) {
+          await unlink(displacedLinkPath).catch(() => {});
+        }
         if (staged && (!published || !existing)) {
           const info = stagedInode ?? await staged.stat(inodeOptions).catch(() => null);
           if (sameInode(info, await noLinkStat(temp).catch(() => null))) await unlink(temp).catch(() => {});

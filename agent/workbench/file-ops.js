@@ -421,8 +421,12 @@ export async function writePinnedCreationTextFile({
   expectedContentHash,
   maxDiskBytes = Infinity,
   beforePublish,
+  onConcurrentDisplaced,
 }) {
   const encoded = Buffer.from(content, 'utf8');
+  if (isBinaryFileContent(encoded)) {
+    throw Object.assign(new Error('Cannot write binary control bytes to a text Canvas document.'), { code: 'FILE_IS_BINARY' });
+  }
   return withPinnedCreationBinding(binding, async files => {
     const targetPath = files.target(relFilePath, { strictDescendant: true });
     const postStat = await serializeCreationFileAccess(targetPath, () => files.save(targetPath, encoded, async (handle, preStat) => {
@@ -441,7 +445,23 @@ export async function writePinnedCreationTextFile({
         throw staleFile();
       }
       await beforePublish?.({ disk, preStat, targetPath });
-    }, { allowCreate: false }));
+    }, {
+      allowCreate: false,
+      onAfterPublish: typeof onConcurrentDisplaced === 'function'
+        ? async ({ displacedPath }) => {
+            let handle;
+            try {
+              handle = await open(displacedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+              const displaced = await readPinnedCreationTextFile(handle, { maxBytes: maxDiskBytes });
+              await onConcurrentDisplaced({ disk: displaced, targetPath });
+            } catch {
+              // Displaced inode may have been non-text/oversized; best-effort recovery.
+            } finally {
+              await handle?.close().catch(() => {});
+            }
+          }
+        : undefined,
+    }));
     return {
       filePath: targetPath,
       mtimeMs: postStat.mtimeMs,
@@ -485,7 +505,8 @@ export async function handleWriteFile(msg) {
       });
     } else {
       resolved = await resolveWorkItemPath(msg, filePath, workDir);
-      await writeFile(resolved, encoded);
+      const lockPath = await realpath(resolved).catch(() => resolved);
+      await serializeCreationFileAccess(lockPath, () => writeFile(resolved, encoded));
     }
     return sendWorkbenchResult(ctx, msg, {
       ...reply, filePath: resolved, success: true,
@@ -892,13 +913,14 @@ export async function handleUploadToDir(msg) {
           const buffer = Buffer.from(file.data, 'base64');
           if (scope) {
             const dest = scope.target(join(targetDir, safeName), { strictDescendant: true });
-            await scope.file(dest, async handle => {
+            await serializeCreationFileAccess(dest, () => scope.file(dest, async handle => {
               await handle.truncate(0);
               await handle.writeFile(buffer);
-            }, { write: true });
+            }, { write: true }));
           } else {
             const dest = await resolveWorkItemPath(msg, join(targetDir, safeName), workDir);
-            await writeFile(dest, buffer);
+            const lockPath = await realpath(dest).catch(() => dest);
+            await serializeCreationFileAccess(lockPath, () => writeFile(dest, buffer));
           }
           saved.push(file.name);
         } catch (e) {

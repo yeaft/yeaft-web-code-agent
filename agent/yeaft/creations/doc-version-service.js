@@ -134,13 +134,24 @@ function validateModelCandidate({ candidate, catalog, adapter, config, promptTok
   const label = typeof candidate?.label === 'string' && candidate.label.trim()
     ? candidate.label.trim()
     : (catalogEntry?.label || resolvedId);
+  const mergedModelInfo = {
+    ...(catalogEntry || {}),
+    ...(policy || {}),
+    // Preserve per-model contextWindow / maxOutput overrides from the catalog
+    // when the router's runtime policy omits them.
+    ...(catalogEntry?.contextWindow !== undefined && policy?.contextWindow === undefined
+      ? { contextWindow: catalogEntry.contextWindow } : {}),
+    ...(catalogEntry?.maxOutput !== undefined && policy?.maxOutput === undefined
+      ? { maxOutput: catalogEntry.maxOutput } : {}),
+  };
+  const effectiveProtocol = policy?.protocol || catalogEntry?.protocol;
 
   const allowedEfforts = Array.isArray(catalogEntry?.effortOptions)
     ? catalogEntry.effortOptions
     : (Array.isArray(policy?.effortOptions)
       ? policy.effortOptions
       : getModelEffortOptions(resolvedId, {
-          protocol: policy?.protocol || catalogEntry?.protocol,
+          protocol: effectiveProtocol,
           supportsEffort: policy?.supportsEffort ?? catalogEntry?.supportsEffort,
           thinkingProtocol: policy?.thinkingProtocol,
           maxBudgetTokens: policy?.maxBudgetTokens ?? catalogEntry?.maxBudgetTokens,
@@ -152,19 +163,25 @@ function validateModelCandidate({ candidate, catalog, adapter, config, promptTok
   }
 
   const limit = value => Number.isFinite(value) && value > 0 ? value : Infinity;
-  const explicitOutput = config?.explicitMaxOutputTokens ?? config?.maxOutputTokens;
+  // Distinguish an explicit Agent ceiling (`explicitMaxOutputTokens`) from the
+  // default model's inferred `maxOutputTokens` so a small default model never
+  // truncates or rejects a larger candidate selected in multi-model batches.
+  const hasExplicitField = Boolean(config && Object.hasOwn(config, 'explicitMaxOutputTokens'));
+  const explicitOutput = hasExplicitField
+    ? config.explicitMaxOutputTokens
+    : config?.maxOutputTokens;
   const modelOutputLimit = resolveMaxOutputTokens(resolvedId, {
-    modelInfo: policy || catalogEntry || undefined,
-    maxOutputTokens: explicitOutput,
+    modelInfo: mergedModelInfo,
+    ...(Number.isFinite(explicitOutput) && explicitOutput > 0 ? { maxOutputTokens: explicitOutput } : {}),
   });
-  const effectiveMaxOutput = Math.min(limit(explicitOutput), limit(catalogEntry?.maxOutput), limit(modelOutputLimit));
+  const effectiveMaxOutput = Math.min(limit(explicitOutput), limit(modelOutputLimit));
   let plannedMaxTokens = effectiveMaxOutput > 0 && Number.isFinite(effectiveMaxOutput)
     ? Math.min(MAX_OUTPUT_TOKENS, effectiveMaxOutput)
     : MAX_OUTPUT_TOKENS;
 
-  if (effort && policy?.protocol === 'anthropic') {
+  if (effort && effectiveProtocol === 'anthropic') {
     const body = { max_tokens: plannedMaxTokens };
-    applyAnthropicThinking(body, policy.id, effort, policy);
+    applyAnthropicThinking(body, resolvedId, effort, mergedModelInfo);
     if (body.max_tokens > plannedMaxTokens) {
       if (body.max_tokens > effectiveMaxOutput) {
         fail('INVALID_REQUEST', `Effort "${effort}" exceeds the output token limit for "${resolvedRef}"`);
@@ -174,8 +191,7 @@ function validateModelCandidate({ candidate, catalog, adapter, config, promptTok
   }
 
   const contextWindow = resolveContextWindow(resolvedId, {
-    modelInfo: policy || catalogEntry || undefined,
-    maxContextTokens: config?.maxContextTokens,
+    modelInfo: mergedModelInfo,
   });
   if (Number.isFinite(contextWindow) && contextWindow > 0 && promptTokens + plannedMaxTokens > contextWindow) {
     fail('LIMIT_EXCEEDED', `Input is too large for "${resolvedRef}" context window. Switch to Selection mode or shorten the prompt.`);
@@ -336,6 +352,8 @@ export function createDocVersionService({
         expectedBindingRevision,
         filePath,
         mode,
+        locale,
+        category,
         instruction,
         extraContext,
         baseContentHash,
@@ -348,7 +366,11 @@ export function createDocVersionService({
         WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
         LIMIT 1
       `, id, expectedBindingRevision, filePath, batchId);
-      if (existingReplay.length > 0) {
+      const existingReceipt = store.one(`
+        SELECT batch_id FROM creation_doc_version_batches
+        WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
+      `, id, expectedBindingRevision, filePath, batchId);
+      if (existingReplay.length > 0 || existingReceipt) {
         return store.docVersions.reserveModelBatch(id, {
           expectedBindingRevision,
           filePath,
@@ -421,10 +443,11 @@ export function createDocVersionService({
             }
           };
 
-          aiAssistant.launchManagedJob(
-            { creationId: id, filePath },
-            meta,
-            async ({ signal, emit }) => {
+          try {
+            aiAssistant.launchManagedJob(
+              { creationId: id, filePath },
+              meta,
+              async ({ signal, emit }) => {
               const timeoutSignal = AbortSignal.timeout(MODEL_TIMEOUT_MS);
               const requestSignal = AbortSignal.any([signal, timeoutSignal]);
               let seq = 0;
@@ -510,6 +533,7 @@ export function createDocVersionService({
                 finalErrorCode = 'cancelled';
               }
 
+              let committedStatus = null;
               try {
                 const settled = store.docVersions.settleModelVersion(id, {
                   bindingRevision: expectedBindingRevision,
@@ -520,8 +544,10 @@ export function createDocVersionService({
                   errorCode: finalErrorCode,
                   requireCurrentBinding: finalStatus === 'ready',
                 });
-                if (!settled.committed && settled.reason === 'binding_changed') {
-                  store.docVersions.settleModelVersion(id, {
+                if (settled.committed) {
+                  committedStatus = settled.version?.status ?? finalStatus;
+                } else if (settled.reason === 'binding_changed') {
+                  const fallback = store.docVersions.settleModelVersion(id, {
                     bindingRevision: expectedBindingRevision,
                     filePath,
                     versionId: versionRow.id,
@@ -529,20 +555,46 @@ export function createDocVersionService({
                     errorCode: 'binding_changed',
                     requireCurrentBinding: false,
                   });
+                  if (fallback.committed) committedStatus = fallback.version?.status ?? 'cancelled';
                 }
-              } catch {
-                // Best effort fallback if Creation was deleted while running.
+              } catch (settleErr) {
+                // If settling a `ready` payload failed (e.g. validation/storage issue),
+                // try recording a lightweight terminal `failed` transition so the row
+                // and its byte reservation do not remain stuck in `running`.
+                if (finalStatus === 'ready') {
+                  try {
+                    const failedFallback = store.docVersions.settleModelVersion(id, {
+                      bindingRevision: expectedBindingRevision,
+                      filePath,
+                      versionId: versionRow.id,
+                      status: 'failed',
+                      errorCode: classifyVersionErrorCode(settleErr, signal, timeoutSignal),
+                      requireCurrentBinding: false,
+                    });
+                    if (failedFallback.committed) committedStatus = failedFallback.version?.status ?? 'failed';
+                  } catch (fallbackErr) {
+                    console.warn('[CreationDocVersions] failed to settle version row:', versionRow.id, fallbackErr?.message);
+                  }
+                } else if (settleErr?.code !== 'NOT_FOUND') {
+                  console.warn('[CreationDocVersions] failed to settle version row:', versionRow.id, settleErr?.message);
+                }
               }
-              notifyChanged(id, expectedBindingRevision, filePath, {
-                batchId,
-                versionId: versionRow.id,
-                status: finalStatus,
-                action: 'settled',
-              });
+              if (committedStatus) {
+                notifyChanged(id, expectedBindingRevision, filePath, {
+                  batchId,
+                  versionId: versionRow.id,
+                  status: committedStatus,
+                  action: 'settled',
+                });
+              }
             },
-            releaseSlot,
-            { jobId: versionRow.id },
-          );
+              releaseSlot,
+              { jobId: versionRow.id },
+            );
+          } catch (launchErr) {
+            releaseSlot();
+            throw launchErr;
+          }
           launchedIds.push(versionRow.id);
         }
       } catch (error) {
@@ -638,11 +690,35 @@ export function createDocVersionService({
             backups,
           });
         },
+        onConcurrentDisplaced: async ({ disk }) => {
+          // An external writer modified the target in the micro-window between
+          // validation and rename. Preserve those exact displaced bytes too.
+          try {
+            const extra = store.docVersions.ensureBackupSnapshots(id, {
+              expectedBindingRevision,
+              filePath,
+              backups: [{
+                label: `${payload.diskBackupLabel || 'Before apply (disk)'} (concurrent)`,
+                note: `Concurrent external edit displaced while applying "${fetched.version.label}"`,
+                content: disk.content,
+              }],
+            });
+            backupResult = {
+              createdIds: [...backupResult.createdIds, ...extra.createdIds],
+              backupIds: [...new Set([...backupResult.backupIds, ...extra.backupIds])],
+            };
+          } catch (err) {
+            console.warn('[CreationDocVersions] failed to record concurrently displaced bytes:', err?.message);
+          }
+        },
       });
 
       notifyChanged(id, expectedBindingRevision, filePath, {
         versionId,
         headChanged: true,
+        contentHash: diskResult.contentHash,
+        mtimeMs: diskResult.mtimeMs,
+        size: diskResult.size,
         backupIds: backupResult.backupIds,
         action: 'applied',
       });

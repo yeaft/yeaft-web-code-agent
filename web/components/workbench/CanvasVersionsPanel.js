@@ -323,7 +323,7 @@ export default {
                 · {{ formatShortTime(selectedVersion.createdAt) }}
               </span>
               <span v-if="selectedVersion.note" class="canvas-versions-meta-note">{{ selectedVersion.note }}</span>
-              <span v-if="selectedIsArchived" class="canvas-versions-archived-pill">{{ tr('creation.versions.archivedReadOnly', 'Previous workspace · read-only') }}</span>
+              <span v-if="selectedIsArchived" class="canvas-versions-archived-pill">{{ tr('creation.versions.archivedReadOnly', 'Previous workspace · excerpt/delete only') }}</span>
             </div>
 
             <div class="canvas-versions-meta-actions">
@@ -339,6 +339,7 @@ export default {
                 v-if="selectedVersion.status === 'ready'"
                 type="button"
                 class="canvas-tool-btn"
+                :disabled="!selectedContentLoaded"
                 @click="downloadSelectedVersion"
               >{{ tr('files.download', 'Download') }}</button>
               <button
@@ -642,6 +643,9 @@ export default {
     });
     const selectedContentLoading = Vue.computed(() => Boolean(selectedContentEntry.value?.loading));
     const selectedContentError = Vue.computed(() => selectedContentEntry.value?.error || '');
+    const selectedContentLoaded = Vue.computed(() => Boolean(
+      selectedContentEntry.value?.loaded && typeof selectedContentEntry.value?.content === 'string',
+    ));
     const selectedContentText = Vue.computed(() => (
       typeof selectedContentEntry.value?.content === 'string' ? selectedContentEntry.value.content : ''
     ));
@@ -1020,7 +1024,7 @@ export default {
 
     const downloadSelectedVersion = () => {
       const ver = selectedVersion.value;
-      if (!ver || ver.status !== 'ready') return;
+      if (!ver || ver.status !== 'ready' || !selectedContentLoaded.value) return;
       const text = selectedContentText.value;
       const safeLabel = String(ver.label || ver.id).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 48);
       const base = String(props.fileName || 'document.md');
@@ -1101,6 +1105,7 @@ export default {
       selectedKey,
       selectedContentLoading,
       selectedContentError,
+      selectedContentLoaded,
       selectedContentText,
       selectedStreamText,
       paragraphBlocks,

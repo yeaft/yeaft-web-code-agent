@@ -795,6 +795,7 @@ export default {
               @save="saveDoc()"
               @reload-from-disk="reloadActiveDocFromDisk"
               @overwrite-disk="overwriteActiveDocOnDisk"
+              @verify-unconfirmed-apply="verifyUnconfirmedApplyOnActiveDoc"
               @apply-doc-version="applyVersionToActiveDoc"
               @snapshot-disk-version="snapshotActiveDocFromDisk"
               @download="downloadFile(activeDocFile)"
@@ -1515,13 +1516,15 @@ export default {
       ...captureRoute(),
       epoch: workspaceEpoch,
       creationId: activeCreation.value?.id || '',
+      bindingRevision: activeBindingRevision.value || '',
       rootDir: activeRootDir.value,
       dirPath,
     });
 
     const isOpCurrent = ctx => isRouteCurrent(ctx)
       && ctx.epoch === workspaceEpoch && ctx.rootDir === activeRootDir.value
-      && ctx.creationId === (activeCreation.value?.id || '');
+      && ctx.creationId === (activeCreation.value?.id || '')
+      && (!ctx.bindingRevision || ctx.bindingRevision === (activeBindingRevision.value || ''));
 
     const revokeLocalBlobUrl = (url) => {
       if (typeof url === 'string' && localBlobUrls.has(url)) {
@@ -1711,7 +1714,7 @@ export default {
     const activeDocSaveState = Vue.computed(() => {
       const draft = activeDocDraft.value;
       if (!draft?.loaded || draft.isBinary || draft.loading) return '';
-      if (draft.diskChangedToBinary || draft.diskChangedOnDisk) return 'conflict';
+      if (draft.diskChangedToBinary || draft.diskChangedOnDisk || draft.unconfirmedApply || draft.bindingMismatch) return 'conflict';
       if (draft.saving || (draft.unconfirmedSave && draft.probingDisk)) return 'saving';
       if (!draft.isDirty && !draft.composingCount) return 'saved';
       if (liveStore.connectionState !== 'connected') return 'offline';
@@ -1874,6 +1877,8 @@ export default {
       draft.diskChangedOnDisk = false;
       draft.diskConflictError = false;
       draft.diskChangedToBinary = false;
+      draft.bindingMismatch = false;
+      draft.unconfirmedApply = null;
       draft.savedContent = content;
       draft.originalContent = content;
       draft.isDirty = draft.content !== content;
@@ -1881,15 +1886,107 @@ export default {
       draft.saveError = '';
     };
 
+    const isDraftPinnedToBinding = (draft, opCtx) => {
+      const expectedRev = opCtx?.bindingRevision || activeBindingRevision.value || '';
+      if (!expectedRev) return true;
+      if (draft?.creationId && opCtx?.creationId && draft.creationId !== opCtx.creationId) return false;
+      if (draft?.bindingRevision && draft.bindingRevision !== expectedRev) return false;
+      return true;
+    };
+
+    // Reconcile an unconfirmed whole-version apply (lost ACK) without offering
+    // destructive disk reload before checking what actually landed on disk.
+    const reconcileUnconfirmedApply = async (draft, opCtx) => {
+      const pending = draft?.unconfirmedApply;
+      if (!pending) return true;
+      if (draft.probingDisk || !isOpCurrent(opCtx)) return false;
+      draft.probingDisk = true;
+      try {
+        const msg = await sendCorrelatedRequest({
+          type: 'read_file',
+          filePath: draft.path,
+          ...(pending.bindingRevision ? { expectedBindingRevision: pending.bindingRevision } : {}),
+        }, { opCtx });
+        if (getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return false;
+        if (msg?.errorCode === 'FILE_CONFLICT') {
+          draft.bindingMismatch = true;
+          draft.unconfirmedApply = null;
+          draft.saveError = tr('creation.versions.bindingChangedDraftPreserved',
+            'Workspace binding changed; your draft is preserved for manual review.');
+          return false;
+        }
+        if (msg.error) throw new Error(msg.error);
+        if (msg.isBinary || msg.binary || typeof msg.content !== 'string') {
+          draft.diskChangedToBinary = true;
+          draft.unconfirmedApply = null;
+          return false;
+        }
+        const diskHash = fileContentHash(msg.contentHash);
+        if (pending.candidateHash && diskHash && diskHash === pending.candidateHash) {
+          // The apply committed on disk (so disk + draft backups were recorded first).
+          if (draft.bufferVersion === pending.capturedBufferVersion) {
+            draft.content = msg.content;
+            draft.bufferVersion = (draft.bufferVersion || 0) + 1;
+          }
+          acceptSavedDocumentVersion(draft, msg.content, msg);
+          if (pending.creationId && pending.bindingRevision && pending.relPath) {
+            void docVersionsStore?.loadVersions?.(
+              opCtx.agentId, pending.creationId, pending.bindingRevision, pending.relPath,
+            ).catch(() => {});
+          }
+          if (isOpCurrent(opCtx)) {
+            showFeedback(true, tr('creation.versions.appliedNotice', 'Applied “{label}”. Previous version backed up.', { label: pending.versionLabel }));
+          }
+          return true;
+        }
+        if (pending.originalHash && diskHash && diskHash === pending.originalHash) {
+          // The apply never replaced disk: preserve the user's draft intact and clear the ambiguous block.
+          draft.unconfirmedApply = null;
+          draft.saveError = '';
+          draft.baseMtimeMs = msg.mtimeMs ?? draft.baseMtimeMs;
+          draft.baseSize = msg.size ?? draft.baseSize;
+          draft.baseContentHash = diskHash;
+          if (isOpCurrent(opCtx)) {
+            showFeedback(true, tr('creation.versions.applyNotCommittedNotice', 'Apply did not change the file on disk. Your draft was preserved.'));
+          }
+          if (draft.isDirty && isOpCurrent(opCtx)) queueAutoSave(draft, opCtx);
+          return true;
+        }
+        // Disk now has a third, unrelated state — surface a genuine disk conflict.
+        draft.unconfirmedApply = null;
+        draft.diskChangedOnDisk = true;
+        draft.diskConflictError = true;
+        return false;
+      } catch (error) {
+        draft.saveError = error?.message || tr('creation.versions.applyOutcomeUnknown', 'Apply could not be confirmed. Refresh from disk before retrying.');
+        return false;
+      } finally {
+        draft.probingDisk = false;
+      }
+    };
+
     // After transport failure the write may already have committed. Compare a fresh
     // disk snapshot with both known versions; never rebase onto unrelated text.
     const recoverUnconfirmedSave = async (draft, opCtx) => {
       if (!draft.unconfirmedSave) return true;
       if (draft.probingDisk || !isOpCurrent(opCtx)) return false;
+      if (!isDraftPinnedToBinding(draft, opCtx)) {
+        draft.bindingMismatch = true;
+        return false;
+      }
       draft.probingDisk = true;
       try {
-        const msg = await sendCorrelatedRequest({ type: 'read_file', filePath: draft.path }, { opCtx });
+        const readBindingRevision = draft.bindingRevision || opCtx.bindingRevision;
+        const msg = await sendCorrelatedRequest({
+          type: 'read_file',
+          filePath: draft.path,
+          ...(readBindingRevision ? { expectedBindingRevision: readBindingRevision } : {}),
+        }, { opCtx });
         if (getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return false;
+        if (msg?.errorCode === 'FILE_CONFLICT') {
+          draft.bindingMismatch = true;
+          return false;
+        }
         if (msg.error) throw new Error(msg.error);
         if (msg.isBinary || msg.binary || typeof msg.content !== 'string') {
           draft.diskChangedToBinary = true;
@@ -1916,16 +2013,43 @@ export default {
       if (!entry?.path || !rootDir || !isOpCurrent(opCtx)) return;
       const draft = getOrCreateDraft(agentId, rootDir, entry.path, {
         agentId, rootDir, path: entry.path,
+        creationId: opCtx.creationId || '',
+        bindingRevision: opCtx.bindingRevision || '',
         fileType: 'text', loaded: false, loadError: null, loading: false, saving: false,
         isDirty: false, bufferVersion: 0, isBinary: false, diskChangedToBinary: false,
         baseMtimeMs: null, baseSize: null, baseContentHash: null, diskMtimeMs: null, diskSize: null,
         observedDiskMtimeMs: null, observedDiskSize: null,
-        diskChangedOnDisk: false, diskConflictError: false,
+        diskChangedOnDisk: false, diskConflictError: false, bindingMismatch: false, unconfirmedApply: null,
       });
       if (!draft) return;
       draft.name = entry.name || draft.name;
       draft.relPath = entry.relPath || draft.relPath || relativePath(entry.path, rootDir);
       activeDocPath.value = entry.path;
+
+      // Never silently reattach or auto-save a dirty draft captured under a previous
+      // workspace binding revision (e.g. after A -> B -> A rebind). Preserve the draft
+      // for explicit user review/overwrite/reload instead.
+      if (draft.loaded && !isDraftPinnedToBinding(draft, opCtx)) {
+        if (draft.isDirty) {
+          draft.bindingMismatch = true;
+          draft.diskChangedOnDisk = true;
+          draft.diskConflictError = true;
+          return;
+        }
+        // Clean buffer from an old binding can safely adopt the current binding on reload.
+        draft.creationId = opCtx.creationId || '';
+        draft.bindingRevision = opCtx.bindingRevision || '';
+        draft.bindingMismatch = false;
+        forceReload = true;
+      } else if (!draft.bindingRevision && opCtx.bindingRevision) {
+        draft.bindingRevision = opCtx.bindingRevision;
+        if (!draft.creationId && opCtx.creationId) draft.creationId = opCtx.creationId;
+      }
+
+      if (draft.unconfirmedApply) {
+        await reconcileUnconfirmedApply(draft, opCtx);
+        return;
+      }
 
       const probeOnly = Boolean(draft.isDirty);
       if (probeOnly && (draft.unconfirmedSave || draft.saving)) {
@@ -1954,8 +2078,23 @@ export default {
       } else draft.loading = true;
       draft.loadError = null;
       try {
-        const msg = await sendCorrelatedRequest({ type: 'read_file', filePath: entry.path }, { opCtx });
+        const readBindingRevision = draft.bindingRevision || opCtx.bindingRevision;
+        const msg = await sendCorrelatedRequest({
+          type: 'read_file',
+          filePath: entry.path,
+          ...(readBindingRevision ? { expectedBindingRevision: readBindingRevision } : {}),
+        }, { opCtx });
         if (getDraft(rootDir, entry.path, agentId) !== draft) return;
+        if (msg?.errorCode === 'FILE_CONFLICT') {
+          if (draft.isDirty) {
+            draft.bindingMismatch = true;
+            draft.diskChangedOnDisk = true;
+            draft.diskConflictError = true;
+          } else {
+            draft.loadError = msg.error || tr('creation.versions.bindingChangedDraftPreserved', 'Workspace binding changed; refresh before retrying.');
+          }
+          return;
+        }
         const preserveDraft = probeOnly || draft.isDirty || draft.bufferVersion !== versionAtRead;
         const binary = msg.isBinary === true || Boolean(msg.binary)
           || (!msg.error && typeof msg.content !== 'string');
@@ -1986,6 +2125,10 @@ export default {
           return;
         }
         draft.loaded = true;
+        draft.creationId = opCtx.creationId || draft.creationId || '';
+        draft.bindingRevision = opCtx.bindingRevision || draft.bindingRevision || '';
+        draft.bindingMismatch = false;
+        draft.unconfirmedApply = null;
         draft.isBinary = binary;
         draft.diskChangedToBinary = false;
         draft.diskChangedOnDisk = false;
@@ -2357,13 +2500,15 @@ export default {
     };
     const queueAutoSave = (draft, opCtx) => {
       stopAutoSave(draft);
-      if (!draft?.isDirty || draft.saveError || draft.diskChangedOnDisk || draft.diskChangedToBinary || draft.versionApplyPaused) return;
+      if (!draft?.isDirty || draft.saveError || draft.diskChangedOnDisk || draft.diskChangedToBinary
+        || draft.versionApplyPaused || draft.unconfirmedApply || draft.bindingMismatch || !isDraftPinnedToBinding(draft, opCtx)) return;
       const version = draft.bufferVersion;
       const send = async () => {
         stopAutoSave(draft);
         if (isDeactivated || !isOpCurrent(opCtx) || liveStore.connectionState !== 'connected'
           || getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft || draft.bufferVersion !== version
-          || !draft.isDirty || draft.saveError || draft.diskChangedOnDisk || draft.diskChangedToBinary || draft.versionApplyPaused) return;
+          || !draft.isDirty || draft.saveError || draft.diskChangedOnDisk || draft.diskChangedToBinary
+          || draft.versionApplyPaused || draft.unconfirmedApply || draft.bindingMismatch || !isDraftPinnedToBinding(draft, opCtx)) return;
         if (draft.saving || draft.probingDisk || draft.composingCount) {
           const stop = Vue.watch(() => Boolean(draft.saving || draft.probingDisk || draft.composingCount), busy => { if (!busy) void send(); });
           autoSaves.set(draft, stop);
@@ -2382,7 +2527,11 @@ export default {
       const opCtx = captureOp();
       if (isDeactivated || !opCtx.creationId || !isOpCurrent(opCtx)) return;
       for (const draft of docDrafts.value.values()) {
-        if (draft.isDirty && draft.loaded) {
+        if (draft.unconfirmedApply) {
+          void reconcileUnconfirmedApply(draft, opCtx);
+          continue;
+        }
+        if (draft.isDirty && draft.loaded && !draft.bindingMismatch && isDraftPinnedToBinding(draft, opCtx)) {
           draft.saveError = '';
           queueAutoSave(draft, opCtx);
         }
@@ -2417,7 +2566,7 @@ export default {
       draft.content = newContent;
       draft.bufferVersion = (draft.bufferVersion || 0) + 1;
       // The old base is not authoritative until a lost write ACK is reconciled.
-      draft.isDirty = draft.saving || Boolean(draft.unconfirmedSave) || newContent !== draft.savedContent;
+      draft.isDirty = draft.saving || Boolean(draft.unconfirmedSave) || Boolean(draft.unconfirmedApply) || newContent !== draft.savedContent;
       draft.saveError = '';
       probedPathsThisVisit.add(activeDocPath.value);
       queueAutoSave(draft, opCtx);
@@ -2427,6 +2576,10 @@ export default {
       const draft = activeDocDraft.value;
       const opCtx = captureOp();
       if (!draft || draft.saving || draft.composingCount) return;
+      if (draft.unconfirmedApply) {
+        const settled = await reconcileUnconfirmedApply(draft, opCtx);
+        if (!settled || !draft.isDirty) return;
+      }
       if (draft.unconfirmedSave && !options?.forceOverwrite && !await recoverUnconfirmedSave(draft, opCtx)) return;
       return writeDoc(draft, opCtx, options);
     };
@@ -2436,11 +2589,17 @@ export default {
         showFeedback(false, binaryDraftWarning());
         return;
       }
-      if (!draft.isDirty || draft.loading || draft.saving || draft.composingCount || draft.versionApplyPaused || typeof draft.content !== 'string'
+      if (!draft.isDirty || draft.loading || draft.saving || draft.composingCount || draft.versionApplyPaused || draft.unconfirmedApply || typeof draft.content !== 'string'
         || getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return;
       if (draft.probingDisk) {
         showFeedback(false, getLocale() === 'zh-CN'
           ? '正在检查磁盘上的文件，请稍后再保存。' : 'Checking the file on disk. Try saving again shortly.');
+        return;
+      }
+      if (!forceOverwrite && (draft.bindingMismatch || !isDraftPinnedToBinding(draft, opCtx))) {
+        draft.bindingMismatch = true;
+        draft.diskChangedOnDisk = true;
+        draft.diskConflictError = true;
         return;
       }
       if (draft.diskChangedOnDisk && !forceOverwrite) return;
@@ -2453,7 +2612,12 @@ export default {
       draft.saveError = '';
       draft.saving = true;
       try {
-        const expectedBindingRevision = activeBindingRevision.value;
+        // Non-forced writes stay pinned to the draft's original binding revision so a
+        // rebound workspace never silently accepts a stale buffer. Explicit force
+        // overwrite targets the currently active binding revision intentionally.
+        const expectedBindingRevision = forceOverwrite
+          ? (opCtx.bindingRevision || activeBindingRevision.value)
+          : (draft.bindingRevision || opCtx.bindingRevision || activeBindingRevision.value);
         const msg = await sendCorrelatedRequest({
           type: 'write_file',
           filePath: draft.path,
@@ -2482,6 +2646,10 @@ export default {
           draft.saveError = msg?.error || tr('creation.workbench.saveFailed', 'Failed to save');
           if (!automatic) report(false, draft.saveError);
         } else {
+          if (forceOverwrite && expectedBindingRevision) {
+            draft.bindingRevision = expectedBindingRevision;
+            draft.creationId = opCtx.creationId || draft.creationId || '';
+          }
           acceptSavedDocumentVersion(draft, submittedContent, msg);
           if (draft.isDirty && forceOverwrite && isOpCurrent(opCtx)) {
             // Edits made during a conflict resolution could not queue until its ACK.
@@ -2510,21 +2678,34 @@ export default {
       if (!draft || !isOpCurrent(opCtx) || draft.loading || draft.saving || draft.probingDisk
         || !draft.diskChangedOnDisk || draft.diskChangedToBinary) return;
       const entry = docFiles.value.find(file => file.path === activeDocPath.value) || draft;
-      const { isDirty, bufferVersion } = draft;
+      const { isDirty, bufferVersion, bindingMismatch, bindingRevision: prevRev, creationId: prevCid } = draft;
       draft.isDirty = false;
       draft.diskChangedOnDisk = false;
       draft.diskChangedToBinary = false;
+      draft.bindingMismatch = false;
+      draft.bindingRevision = opCtx.bindingRevision || draft.bindingRevision || '';
+      draft.creationId = opCtx.creationId || draft.creationId || '';
       if (await openDocFile(entry, { forceReload: true })) return;
       // A failed reload must not make the existing buffer look saved.
       if (draft.bufferVersion !== bufferVersion) return;
       draft.isDirty = isDirty;
       draft.diskChangedOnDisk = true;
+      draft.bindingMismatch = bindingMismatch;
+      draft.bindingRevision = prevRev;
+      draft.creationId = prevCid;
       const error = draft.loadError;
       draft.loadError = null;
       if (isOpCurrent(opCtx)) showFeedback(false, error || tr('files.readSendFailed', 'Failed to read file'));
     };
 
     const overwriteActiveDocOnDisk = () => saveDoc({ forceOverwrite: true });
+
+    const verifyUnconfirmedApplyOnActiveDoc = () => {
+      const draft = activeDocDraft.value;
+      const opCtx = captureOp();
+      if (!draft?.unconfirmedApply) return;
+      void reconcileUnconfirmedApply(draft, opCtx);
+    };
 
     // Read the latest file bytes on disk inside this Creation scope and save
     // them as a version snapshot without overwriting a dirty editor buffer.
@@ -2579,7 +2760,7 @@ export default {
         onDone?.(false, binaryDraftWarning());
         return;
       }
-      if (draft.diskChangedOnDisk) {
+      if (draft.diskChangedOnDisk || draft.unconfirmedApply || draft.bindingMismatch || !isDraftPinnedToBinding(draft, opCtx)) {
         onDone?.(false, tr('creation.versions.resolveConflictFirst', 'Resolve the disk conflict before applying a full version.'));
         return;
       }
@@ -2620,6 +2801,7 @@ export default {
 
         const capturedBufferVersion = draft.bufferVersion;
         const capturedDraftContent = draft.content;
+        const capturedOriginalHash = draft.baseContentHash;
         const res = await docVersionsStore.applyVersion(
           opCtx.agentId,
           opCtx.creationId,
@@ -2653,9 +2835,20 @@ export default {
         } else if (err?.errorCode === 'file_is_binary') {
           draft.diskChangedToBinary = true;
         } else if (creationStores.isAmbiguousRpcResult?.(err)) {
-          // ACK lost: do not auto-retry or overwrite the buffer; mark conflict-check needed.
-          draft.saveError = tr('creation.versions.applyOutcomeUnknown', 'Apply could not be confirmed. Refresh from disk before retrying.');
-          draft.diskChangedOnDisk = true;
+          // ACK lost: record unconfirmedApply separately instead of showing a
+          // destructive disk-conflict banner. Probing disk against the original
+          // and candidate hashes resolves safely without losing an unbacked draft.
+          draft.unconfirmedApply = {
+            creationId: opCtx.creationId,
+            bindingRevision,
+            relPath,
+            versionId: version.id,
+            versionLabel: version.label || version.id,
+            originalHash: capturedOriginalHash,
+            candidateHash: version.contentHash || null,
+            capturedBufferVersion,
+          };
+          draft.saveError = tr('creation.versions.applyOutcomeUnknown', 'Apply could not be confirmed. Check disk status before continuing.');
         }
         const message = err?.message || tr('creation.versions.applyFailed', 'Failed to apply version');
         if (isOpCurrent(opCtx)) showFeedback(false, message);
@@ -2663,7 +2856,8 @@ export default {
       } finally {
         draft.versionApplyPaused = false;
         applyingVersion.value = false;
-        if (draft.isDirty && !draft.saveError && !draft.diskChangedOnDisk && !draft.diskChangedToBinary && isOpCurrent(opCtx)) {
+        if (draft.isDirty && !draft.saveError && !draft.diskChangedOnDisk && !draft.diskChangedToBinary
+          && !draft.unconfirmedApply && !draft.bindingMismatch && isOpCurrent(opCtx)) {
           queueAutoSave(draft, opCtx);
         }
       }
@@ -3535,6 +3729,34 @@ export default {
       { immediate: true },
     );
 
+    // Synchronize peer editors when a whole-version apply updates the disk head
+    // in another tab for the same `(agentId, creationId, bindingRevision, filePath)`.
+    if (docVersionsStore) {
+      Vue.watch(
+        () => docVersionsStore.headChangeSeq,
+        () => {
+          const notice = docVersionsStore.headChangeNotice;
+          if (!notice || isDeactivated || disposed) return;
+          if (notice.agentId !== props.agentId) return;
+          if (notice.creationId !== (activeCreation.value?.id || '')) return;
+          if (notice.bindingRevision !== (activeBindingRevision.value || '')) return;
+          const matchingEntry = docFiles.value.find(entry => (
+            normalizePath(entry.relPath || relativePath(entry.path, activeRootDir.value)) === normalizePath(notice.filePath)
+          ));
+          if (!matchingEntry) return;
+          const draft = getDraft(activeRootDir.value, matchingEntry.path, props.agentId);
+          // Skip if this tab already applied and updated its base hash to the new head.
+          if (draft && notice.contentHash && draft.baseContentHash === notice.contentHash && !draft.unconfirmedApply) {
+            return;
+          }
+          // Refresh clean buffers or probe dirty buffers (preserving dirty edits).
+          if (matchingEntry.path === activeDocPath.value || draft?.loaded) {
+            void openDocFile(matchingEntry, { forceReload: true });
+          }
+        },
+      );
+    }
+
     // Watch active modality to lazily pump thumbnails when switching to Images
     Vue.watch(activeModality, (mod) => {
       if (mod !== 'sources' && !deletingSourcePath.value) {
@@ -3716,6 +3938,7 @@ export default {
       activeBindingRevision,
       applyingVersion,
       applyVersionToActiveDoc,
+      verifyUnconfirmedApplyOnActiveDoc,
       snapshotActiveDocFromDisk,
       selectedImagePath,
       activeImageIndex,

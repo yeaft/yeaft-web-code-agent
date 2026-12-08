@@ -10,7 +10,10 @@ const { defineStore } = Pinia;
 
 const KEY_SEP = '\u001f';
 const STREAM_WATCHDOG_MS = 70_000;
+const RUNNING_RECONCILE_DELAYS_MS = [1_500, 4_000, 10_000, 20_000];
 const streamWatchdogs = new Map();
+const scopeReconcileTimers = new Map();
+const scopeReconcileAttempts = new Map();
 let versionStoreGen = 0;
 
 export function docVersionsScopeKey(agentId, creationId, bindingRevision, filePath) {
@@ -60,6 +63,20 @@ function clearAllStreamWatchdogs() {
   streamWatchdogs.clear();
 }
 
+function clearScopeReconcileTimer(scopeKey) {
+  const timer = scopeReconcileTimers.get(scopeKey);
+  if (timer) {
+    clearTimeout(timer);
+    scopeReconcileTimers.delete(scopeKey);
+  }
+}
+
+function clearAllScopeReconcileTimers() {
+  for (const timer of scopeReconcileTimers.values()) clearTimeout(timer);
+  scopeReconcileTimers.clear();
+  scopeReconcileAttempts.clear();
+}
+
 function randomClientId(prefix) {
   const uuid = globalThis.crypto?.randomUUID?.();
   if (uuid) return `${prefix}-${uuid}`;
@@ -90,6 +107,8 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
     streamsByKey: {},
     registeredBatches: {},
     activeListenersByScope: {},
+    headChangeNotice: null,
+    headChangeSeq: 0,
   }),
 
   actions: {
@@ -145,7 +164,34 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       if (!key || !Object.hasOwn(this.activeListenersByScope, key)) return;
       const entry = this.activeListenersByScope[key];
       if (entry.count > 1) entry.count -= 1;
-      else delete this.activeListenersByScope[key];
+      else {
+        delete this.activeListenersByScope[key];
+        clearScopeReconcileTimer(key);
+        scopeReconcileAttempts.delete(key);
+      }
+    },
+
+    _scheduleScopeReconcile(scope, { delayMs = null, resetAttempts = false } = {}) {
+      if (!scope?.agentId || !scope?.creationId || !scope?.bindingRevision || !scope?.filePath) return;
+      const key = docVersionsScopeKey(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath);
+      if (resetAttempts) scopeReconcileAttempts.delete(key);
+      const attempt = scopeReconcileAttempts.get(key) || 0;
+      if (delayMs === null && attempt >= RUNNING_RECONCILE_DELAYS_MS.length) return;
+      const waitMs = delayMs ?? RUNNING_RECONCILE_DELAYS_MS[attempt];
+      clearScopeReconcileTimer(key);
+      const gen = versionStoreGen;
+      const timer = setTimeout(() => {
+        scopeReconcileTimers.delete(key);
+        if (gen !== versionStoreGen) return;
+        scopeReconcileAttempts.set(key, attempt + 1);
+        void this.loadVersions(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath).catch(() => {
+          if (gen !== versionStoreGen) return;
+          if (this.bucketsByKey[key]?.versions?.some(v => v?.status === 'running') || this.activeListenersByScope[key]) {
+            this._scheduleScopeReconcile(scope);
+          }
+        });
+      }, waitMs);
+      scopeReconcileTimers.set(key, timer);
     },
 
     _touchStreamWatchdog(streamKey, scope) {
@@ -159,7 +205,9 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
           this.streamsByKey[streamKey] = { ...stream, timedOut: true };
         }
         if (scope?.agentId && scope?.creationId && scope?.bindingRevision && scope?.filePath) {
-          void this.loadVersions(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath).catch(() => {});
+          void this.loadVersions(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath).catch(() => {
+            this._scheduleScopeReconcile(scope);
+          });
         }
       }, STREAM_WATCHDOG_MS);
       streamWatchdogs.set(streamKey, timer);
@@ -191,11 +239,26 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
           else merged.push(item);
         }
         // Clean up stream buffers for versions that have reached terminal status.
+        let hasRunning = false;
         for (const item of merged) {
-          if (!item?.id || item.status === 'running') continue;
+          if (!item?.id) continue;
+          if (item.status === 'running') {
+            hasRunning = true;
+            // Peer tabs that learn about a running version via list_doc_versions also
+            // need a watchdog so they reconcile even if a settled event is missed.
+            const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, item.id);
+            if (!streamWatchdogs.has(sKey)) {
+              this._touchStreamWatchdog(sKey, { agentId, creationId, bindingRevision, filePath });
+            }
+            continue;
+          }
           const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, item.id);
           clearStreamWatchdog(sKey);
           if (Object.hasOwn(this.streamsByKey, sKey)) delete this.streamsByKey[sKey];
+        }
+        if (!hasRunning) {
+          clearScopeReconcileTimer(key);
+          scopeReconcileAttempts.delete(key);
         }
         bucket.versions = merged;
         bucket.nextCursor = res?.nextCursor ?? null;
@@ -492,14 +555,44 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
 
       if (eventType === 'doc_versions_changed') {
         const bKey = docVersionsScopeKey(agentId, creationId, bindingRevision, filePath);
+        const scope = { agentId, creationId, bindingRevision, filePath };
         if (payload.versionId && payload.action === 'settled') {
           const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, payload.versionId);
           clearStreamWatchdog(sKey);
           delete this.streamsByKey[sKey];
           delete this.contentsByKey[sKey];
+          // Optimistically reflect the committed terminal status on the cached row
+          // immediately, while still reconciling the full metadata list (with retry
+          // on transient errors) so the panel can never stay stuck in `running`.
+          const bucket = this.bucketsByKey[bKey];
+          if (bucket && typeof payload.status === 'string' && payload.status && payload.status !== 'running') {
+            const idx = bucket.versions.findIndex(v => v?.id === payload.versionId);
+            if (idx >= 0) {
+              const next = bucket.versions.slice();
+              next[idx] = { ...next[idx], status: payload.status };
+              bucket.versions = next;
+              bucket.revision += 1;
+            }
+          }
+        }
+        if (payload.headChanged === true) {
+          this.headChangeSeq += 1;
+          this.headChangeNotice = {
+            seq: this.headChangeSeq,
+            agentId,
+            creationId,
+            bindingRevision,
+            filePath,
+            versionId: payload.versionId || null,
+            contentHash: payload.contentHash || null,
+            mtimeMs: payload.mtimeMs ?? null,
+            size: payload.size ?? null,
+          };
         }
         if (this.bucketsByKey[bKey] || this.activeListenersByScope[bKey]) {
-          void this.loadVersions(agentId, creationId, bindingRevision, filePath).catch(() => {});
+          void this.loadVersions(agentId, creationId, bindingRevision, filePath).catch(() => {
+            this._scheduleScopeReconcile(scope, { resetAttempts: true });
+          });
         }
       }
     },
@@ -539,12 +632,14 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
     clearAll() {
       versionStoreGen += 1;
       clearAllStreamWatchdogs();
+      clearAllScopeReconcileTimers();
       this.bucketsByKey = {};
       this.archivedByKey = {};
       this.contentsByKey = {};
       this.streamsByKey = {};
       this.registeredBatches = {};
       this.activeListenersByScope = {};
+      this.headChangeNotice = null;
     },
   },
 });

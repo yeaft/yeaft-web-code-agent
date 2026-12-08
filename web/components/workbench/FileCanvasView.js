@@ -576,6 +576,7 @@ export default {
     'save',
     'reload-from-disk',
     'overwrite-disk',
+    'verify-unconfirmed-apply',
     'apply-doc-version',
     'snapshot-disk-version',
     'download',
@@ -618,6 +619,14 @@ export default {
         <div v-if="file?.diskChangedToBinary" class="creation-wb-banner" role="alert"
           style="background: var(--warn-bg); color: var(--text-primary); border-inline-start: 3px solid var(--warn-text)">
           {{ binaryDraftWarning() }}
+        </div>
+        <div v-else-if="file?.unconfirmedApply" class="creation-wb-banner" style="flex-wrap: wrap;
+          background: var(--warn-bg); color: var(--text-primary); border-inline-start: 3px solid var(--warn-text)">
+          <span role="alert">{{ tr('creation.versions.applyOutcomeUnknown', 'Apply could not be confirmed. Check disk status before continuing.') }}</span>
+          <div class="canvas-toolbar-group" style="flex-wrap: wrap">
+            <button type="button" class="btn-secondary" :disabled="saving || file.probingDisk"
+              @click="$emit('verify-unconfirmed-apply')">{{ tr('creation.versions.verifyApplyBtn', 'Check disk status') }}</button>
+          </div>
         </div>
         <div v-else-if="file?.diskChangedOnDisk" class="creation-wb-banner" style="flex-wrap: wrap;
           background: var(--warn-bg); color: var(--text-primary); border-inline-start: 3px solid var(--warn-text)">
@@ -1443,7 +1452,7 @@ export default {
     const reloadFromDiskLabel = Vue.computed(() => isChinese.value ? '从磁盘重新加载' : 'Reload from disk');
     const overwriteDiskLabel = Vue.computed(() => isChinese.value ? '覆盖磁盘文件' : 'Overwrite disk');
     const hasDiskConflict = Vue.computed(() => Boolean(props.file?.diskChangedToBinary
-      || props.file?.diskChangedOnDisk || props.file?.probingDisk));
+      || props.file?.diskChangedOnDisk || props.file?.unconfirmedApply || props.file?.bindingMismatch || props.file?.probingDisk));
     const saveBlocked = Vue.computed(() => props.saving || hasDiskConflict.value);
     const isReviewSyncBlocked = Vue.computed(() => {
       if (!props.agentId || !props.creationId || !persistedDocKey.value) return false;

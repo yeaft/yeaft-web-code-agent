@@ -3413,4 +3413,166 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       await customService.close();
     }
   });
+
+  it('enforces required expectedBindingRevision, rejects binary control bytes, budgets candidates per-model rather than default model, preserves batch receipts after delete, and releases slot on partial launch failure', async () => {
+    const folder = join(realpathSync(dir), 'policy-folder');
+    mkdirSync(folder);
+    const events = [];
+    let capturedParams = null;
+    const fakeAdapter = {
+      getModelPolicy: ref => {
+        if (ref === 'p/big-claude') {
+          // Router policy intentionally omits contextWindow to verify catalog override is preserved.
+          return { id: 'claude-3-7-sonnet', protocol: 'anthropic', maxOutput: 64000, effortOptions: ['medium', 'high'] };
+        }
+        return { id: 'tiny-default', protocol: 'openai-responses', maxOutput: 1024, effortOptions: ['medium'] };
+      },
+      captureStream: async function* (params) {
+        capturedParams = params;
+        yield { type: 'text_delta', text: 'Big model output' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+    const customService = createCreationService({
+      yeaftDir: join(dir, 'policy-agent'),
+      emitEvent: ev => events.push(ev),
+      adapterFactory: async () => ({
+        adapter: fakeAdapter,
+        model: 'p/tiny-default',
+        config: {
+          // Default model inferred a tiny 1024 output cap, but no explicit Agent ceiling was set.
+          maxOutputTokens: 1024,
+          explicitMaxOutputTokens: null,
+          maxContextTokens: 8192,
+          availableModels: [
+            { id: 'tiny-default', ref: 'p/tiny-default', provider: 'p', label: 'Tiny', protocol: 'openai-responses', maxOutput: 1024, contextWindow: 8192 },
+            { id: 'claude-3-7-sonnet', ref: 'p/big-claude', provider: 'p', label: 'Big Claude', protocol: 'anthropic', maxOutput: 64000, contextWindow: 200000, effortOptions: ['medium', 'high'] },
+          ],
+        },
+        maxOutputFor: () => 1024,
+      }),
+    });
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'pol-book', title: 'Book', rootDir: folder } });
+      const rev = creation.workspaceBindingRevision;
+
+      // 1. Omitting expectedBindingRevision is rejected across all version RPCs.
+      expect(() => customService.request({ op: 'list_doc_versions', payload: { creationId: 'pol-book', filePath: 'ch1.md' } })).toThrow(err('INVALID_REQUEST'));
+      expect(() => customService.request({ op: 'create_doc_version', payload: { creationId: 'pol-book', filePath: 'ch1.md', label: 'NoRev', content: 'ok' } })).toThrow(err('INVALID_REQUEST'));
+      expect(() => customService.request({ op: 'get_doc_version', payload: { creationId: 'pol-book', filePath: 'ch1.md', versionId: 'v1' } })).toThrow(err('INVALID_REQUEST'));
+      expect(() => customService.request({ op: 'delete_doc_version', payload: { creationId: 'pol-book', filePath: 'ch1.md', versionId: 'v1' } })).toThrow(err('INVALID_REQUEST'));
+
+      // 2. Binary control bytes (e.g. \x00 or \x07) are rejected at snapshot admission so an editable doc cannot become binary.
+      expect(() => customService.request({
+        op: 'create_doc_version',
+        payload: { creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md', label: 'BadCtrl', content: 'hello\u0007world' },
+      })).toThrow(err('FILE_IS_BINARY'));
+
+      // 3. Large candidate with Anthropic manual thinking succeeds even when default model has 1024 output / 8192 context.
+      const ack = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-budget', mode: 'rewrite_doc', baseContent: 'Paragraph '.repeat(900),
+          prompt: 'Polish', locale: 'en', category: 'book',
+          models: [{ modelRef: 'p/big-claude', effort: 'high' }],
+        },
+        meta: { targetClientId: 'c1', isOriginActive: () => true },
+      });
+      await customService.aiAssistant.waitForJob(ack.versions[0].id);
+      const got = customService.request({ op: 'get_doc_version', payload: { creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[0].id } });
+      expect(got.version.status).toBe('ready');
+      expect(capturedParams.maxTokens).toBeGreaterThanOrEqual(8192);
+
+      // 4. Delete all candidate rows in batch-budget; replay with same batchId still detects replay/conflict (including locale/category changes).
+      customService.request({ op: 'delete_doc_version', payload: { creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[0].id } });
+      const sameReplay = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-budget', mode: 'rewrite_doc', baseContent: 'Paragraph '.repeat(900),
+          prompt: 'Polish', locale: 'en', category: 'book',
+          models: [{ modelRef: 'p/big-claude', effort: 'high' }],
+        },
+      });
+      expect(sameReplay.deduplicated).toBe(true);
+      await expect(customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-budget', mode: 'rewrite_doc', baseContent: 'Paragraph '.repeat(900),
+          prompt: 'Polish', locale: 'zh-CN', category: 'book',
+          models: [{ modelRef: 'p/big-claude', effort: 'high' }],
+        },
+      })).rejects.toThrow(err('CONFLICT'));
+
+      // 5. Partial launch failure on 2nd model releases slot and settles unlaunched row cleanly.
+      const origLaunch = customService.aiAssistant.launchManagedJob;
+      let callCount = 0;
+      customService.aiAssistant.launchManagedJob = (...args) => {
+        callCount += 1;
+        if (callCount === 2) throw new Error('simulated launch error');
+        return origLaunch(...args);
+      };
+      await expect(customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-fail-2nd', mode: 'rewrite_doc', baseContent: 'Short',
+          models: [{ modelRef: 'p/tiny-default' }, { modelRef: 'p/big-claude' }],
+        },
+      })).rejects.toThrow('simulated launch error');
+      customService.aiAssistant.launchManagedJob = origLaunch;
+      // Wait for first cancelled sibling to settle; then verify another batch can launch (no leaked global slot or stuck running row).
+      const afterFailList = customService.request({ op: 'list_doc_versions', payload: { creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md' } });
+      for (const v of afterFailList.versions) {
+        await customService.aiAssistant.waitForJob(v.id);
+      }
+      const afterSettle = customService.request({ op: 'list_doc_versions', payload: { creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md' } });
+      expect(afterSettle.versions.every(v => v.status !== 'running')).toBe(true);
+    } finally {
+      await customService.close();
+    }
+  });
+
+  it.skipIf(!supportsCreationWorkbenchFiles())('real filesystem apply_doc_version serializes against non-Creation handleWriteFile and preserves displaced bytes on concurrent external edit', async () => {
+    const folder = join(realpathSync(dir), 'real-apply-folder');
+    mkdirSync(folder);
+    const targetFile = join(folder, 'ch1.md');
+    writeFileSync(targetFile, 'Original on disk\n', 'utf8');
+    const origHash = createHash('sha256').update('Original on disk\n', 'utf8').digest('hex');
+
+    const { creation } = req('create_creation', { id: 'real-apply', title: 'Real', rootDir: folder });
+    const rev = creation.workspaceBindingRevision;
+    req('create_doc_version', {
+      creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md',
+      versionId: 'cand-real', label: 'Candidate', content: 'Candidate applied\n',
+    });
+
+    // Inject an external mutation right before `rename` runs inside CreationFiles.save
+    // to simulate an external editor racing the last micro-window before publication.
+    let injected = false;
+    rename.mockImplementationOnce(async (src, dst) => {
+      if (!injected) {
+        injected = true;
+        // Mutate the original inode via direct path before rename replaces the directory entry.
+        writeFileSync(targetFile, 'External concurrent edit!\n', 'utf8');
+      }
+      const actualFs = await vi.importActual('node:fs/promises');
+      return actualFs.rename(src, dst);
+    });
+
+    const res = await req('apply_doc_version', {
+      creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md',
+      versionId: 'cand-real', expectedContentHash: origHash, draftContent: 'Original on disk\n',
+    });
+    expect(res.applied).toBe(true);
+    expect(readFileSync(targetFile, 'utf8')).toBe('Candidate applied\n');
+    const listed = req('list_doc_versions', { creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md' });
+    const backupTexts = listed.versions
+      .filter(v => v.source === 'auto-backup')
+      .map(v => req('get_doc_version', { creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: v.id }).version.content);
+    expect(backupTexts).toContain('Original on disk\n');
+    expect(backupTexts).toContain('External concurrent edit!\n');
+  });
 });

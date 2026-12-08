@@ -7420,6 +7420,24 @@ describe('Creation document versions helpers & store', () => {
       creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', batchId: 'batch-1', versionId: 'v1', seq: 4, delta: 'Four',
     });
     expect(versions.getStream('ag-v', 'c1', 'rev-1', 'ch1.md', 'v1')).toMatchObject({ text: 'One Two', lastSeq: 4, gap: true });
+
+    // Settled event updates cached running status optimistically AND emits headChangeNotice on apply
+    const scopeKey = 'ag-v\u001fc1\u001frev-1\u001fch1.md';
+    versions.bucketsByKey[scopeKey] = {
+      versions: [{ id: 'v1', status: 'running', label: 'Model A' }],
+      nextCursor: null, archivedCount: 0, loading: false, loaded: true, error: null, revision: 1,
+    };
+    const loadSpy = vi.spyOn(versions, 'loadVersions').mockRejectedValueOnce(new Error('transient net err'));
+    versions.handleDocVersionEvent('ag-v', 'doc_versions_changed', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', status: 'ready', action: 'settled',
+    });
+    expect(versions.bucketsByKey[scopeKey].versions[0].status).toBe('ready');
+    versions.handleDocVersionEvent('ag-v', 'doc_versions_changed', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', headChanged: true, contentHash: 'a'.repeat(64), action: 'applied',
+    });
+    expect(versions.headChangeSeq).toBe(1);
+    expect(versions.headChangeNotice).toMatchObject({ agentId: 'ag-v', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', contentHash: 'a'.repeat(64) });
+    loadSpy.mockRestore();
     versions.clearAll();
   });
 });

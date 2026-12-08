@@ -17,14 +17,15 @@ export async function handleAgentCreation(agentId, agent, msg) {
     case 'creation_event':
       if (agent.capabilities?.includes('creations')) {
         const { ownerId, targetClientId, event } = msg;
-        if ((event?.type === 'doc_version_delta' || event?.type === 'doc_versions_changed')
-            && !agent.capabilities?.includes('creation_doc_versions')) {
+        const isDocVersionEvent = event?.type === 'doc_version_delta' || event?.type === 'doc_versions_changed';
+        if (isDocVersionEvent && !agent.capabilities?.includes('creation_doc_versions')) {
           return true;
         }
         const targeted = PRIVATE_AI_EVENT_TYPES.has(event?.type) || targetClientId != null;
         if (targeted && (typeof targetClientId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(targetClientId))) return true;
         await forwardAgentEvent(agentId, { type: 'creation_event', agentId, event },
           client => (CONFIG.skipAuth || (typeof ownerId === 'string' && ownerId.length > 0 && client.userId === ownerId))
+            && (!isDocVersionEvent || CONFIG.skipAuth || client.role === 'admin' || client.role === 'pro')
             && (!targeted || hasClientRelayId(client, targetClientId)));
       }
       return true;
