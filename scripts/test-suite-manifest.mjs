@@ -72,6 +72,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/agent/yeaft/vp-defaults.test.js",
   "test/agent/yeaft/vp-session-compat.test.js",
   "test/agent/yeaft/tools/apply-patch.test.js",
+  "test/agent/yeaft/tools/file-edit.test.js",
   "test/agent/yeaft/tools/git-read.test.js",
   "test/agent/yeaft/tools/history-search.test.js",
   "test/agent/yeaft/tools/view-image.test.js",

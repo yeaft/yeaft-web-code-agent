@@ -11,6 +11,77 @@ import { readFile, writeFile } from 'fs/promises';
 import { existsSync } from 'fs';
 import { resolve } from 'path';
 
+function* findOccurrences(content, text, keepCrlfWhole = true) {
+  const splitsCrlf = index => content[index - 1] === '\r' && content[index] === '\n';
+  let offset = 0;
+  while (true) {
+    const start = content.indexOf(text, offset);
+    if (start === -1) return;
+    const end = start + text.length;
+    if (keepCrlfWhole && (splitsCrlf(start) || splitsCrlf(end))) {
+      offset = start + 1;
+      continue;
+    }
+    yield { start, end };
+    offset = end;
+  }
+}
+
+function* findEditRanges(content, oldString) {
+  const exact = findOccurrences(content, oldString);
+  const first = exact.next();
+  if (!first.done) {
+    yield first.value;
+    yield* exact;
+    return;
+  }
+  if (!oldString.includes('\n') || (!content.includes('\r\n') && !oldString.includes('\r\n'))) return;
+
+  // Normalize only for matching. Map boundaries back to the original text
+  // by counting skipped CRs strictly before each normalized offset.
+  const crlfs = content.matchAll(/\r\n/g);
+  let next = crlfs.next().value;
+  let skipped = 0;
+  const originalOffset = offset => {
+    while (next && next.index - skipped < offset) {
+      skipped++;
+      next = crlfs.next().value;
+    }
+    return offset + skipped;
+  };
+  const normalized = content.replace(/\r\n/g, '\n');
+  const needle = oldString.replace(/\r\n/g, '\n');
+  for (const { start, end } of findOccurrences(normalized, needle, false)) {
+    yield { start: originalOffset(start), end: originalOffset(end) };
+  }
+}
+
+function replacementFormatter(content, newString) {
+  if (!newString.includes('\n')) return () => newString;
+
+  // Visit line endings once, even for replace_all. Preserve those in the
+  // replaced span in order; extra lines use the last one. Without one in the
+  // span, use the containing line's ending, then the previous line's, then LF.
+  const endings = content.matchAll(/\r?\n/g);
+  let next = endings.next().value;
+  let previous;
+  const advance = () => {
+    previous = next[0];
+    next = endings.next().value;
+  };
+  return (start, end) => {
+    while (next && next.index < start) advance();
+    let ending = next?.[0] ?? previous ?? '\n';
+    return newString.replace(/\r?\n/g, () => {
+      if (next && next.index < end) {
+        ending = next[0];
+        advance();
+      }
+      return ending;
+    });
+  };
+}
+
 export default defineTool({
   name: 'FileEdit',
   description: {
@@ -21,7 +92,8 @@ The old_string must be unique in the file unless replace_all is true.
 
 Guidelines:
 - Read the relevant section of the file first so old_string matches current content accurately
-- old_string must match EXACTLY (including whitespace and indentation)
+- Match whitespace and indentation exactly. Only if there is no exact match, LF and CRLF are treated as equivalent.
+- Replacements preserve the file's line endings, regardless of the OS.
 - The edit fails if old_string is not found or is not unique; use replace_all: true to replace all occurrences
 - For broad or multi-section edits to an existing large file, apply focused section-by-section FileEdit calls (or split out new modules with FileWrite and wire them in via FileEdit) instead of rewriting the whole file with FileWrite
 - Use FileWrite only for creating new files or rewriting a short file in full`,
@@ -31,7 +103,8 @@ Guidelines:
 
 使用指南：
 - 先读取文件相关区段，确保 old_string 与当前内容精确一致
-- old_string 必须完全匹配（包括空白和缩进）
+- 空白和缩进必须精确匹配；仅在没有精确匹配时，忽略 LF 与 CRLF 的差异
+- 替换时沿用文件原有的换行风格，不随操作系统改变
 - 若 old_string 找不到或不唯一，编辑失败；设置 replace_all: true 可替换全部匹配
 - 修改已有大文件的多处逻辑时，应按区块分批使用 FileEdit（或用 FileWrite 拆出新模块再用 FileEdit 接入），不要用 FileWrite 整文件重写
 - 仅在创建新文件或整份重写简短文件时使用 FileWrite`
@@ -80,7 +153,7 @@ Guidelines:
     // Guard even callers that bypass schema validation, before any filesystem IO.
     // An empty needle never advances the synchronous occurrence-counting loop.
     if (typeof old_string !== 'string' || old_string.length === 0) return JSON.stringify({ errorEffect: 'none', error: 'old_string must be non-empty text' });
-    if (new_string === undefined) return JSON.stringify({ errorEffect: 'none', error: 'new_string is required' });
+    if (typeof new_string !== 'string') return JSON.stringify({ errorEffect: 'none', error: 'new_string must be text' });
     if (old_string === new_string) return JSON.stringify({ errorEffect: 'none', error: 'old_string and new_string are identical' });
 
     const cwd = ctx?.cwd || process.cwd();
@@ -92,15 +165,15 @@ Guidelines:
 
     try {
       const content = await readFile(absPath, 'utf-8');
-
-      // Count occurrences
+      const formatReplacement = replacementFormatter(content, new_string);
+      const pieces = [];
       let count = 0;
-      let idx = 0;
-      while (true) {
-        idx = content.indexOf(old_string, idx);
-        if (idx === -1) break;
+      let cursor = 0;
+      for (const { start, end } of findEditRanges(content, old_string)) {
         count++;
-        idx += old_string.length;
+        if (count > 1 && !replace_all) continue;
+        pieces.push(content.slice(cursor, start), formatReplacement(start, end));
+        cursor = end;
       }
 
       if (count === 0) {
@@ -123,16 +196,11 @@ Guidelines:
         });
       }
 
-      // Perform replacement
-      let newContent;
-      if (replace_all) {
-        newContent = content.split(old_string).join(new_string);
-      } else {
-        // Replace only the first occurrence (which is guaranteed unique)
-        const replaceIdx = content.indexOf(old_string);
-        newContent = content.slice(0, replaceIdx) + new_string + content.slice(replaceIdx + old_string.length);
+      pieces.push(content.slice(cursor));
+      const newContent = pieces.join('');
+      if (newContent === content) {
+        return JSON.stringify({ errorEffect: 'none', error: 'Replacement would not change the file after preserving its line endings' });
       }
-
       await writeFile(absPath, newContent, 'utf-8');
 
       return JSON.stringify({
