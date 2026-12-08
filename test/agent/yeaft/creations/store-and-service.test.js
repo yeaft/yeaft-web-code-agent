@@ -3703,10 +3703,11 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       })).rejects.toThrow(err('UNSUPPORTED'));
       expect(readFileSync(luTarget, 'utf8')).toBe('Original lease-unsup\n');
 
-      // Case 6: Writer opens, writes, AND closes the displaced entry AFTER backup reading
-      // while our read lease is still held (immediately before the final lease check/unlink).
-      // Because the continuously-held lease breaks via SIGIO on open(), apply MUST reject
-      // with FILE_CONFLICT and retain the newer edit in a sibling recovery file.
+      // Case 6: Writer opens the displaced entry BETWEEN backup check and unlink, and writes
+      // AFTER recovery returns! Because on_sigio does NOT release the lease early, the kernel
+      // keeps the writer's open() blocked until UNLINK_IF_INTACT promotes the EXACT SAME INODE
+      // via RENAME_NOREPLACE and then releases the lease; subsequent writes land in the
+      // durably-named recovery file (zero lost bytes, no torn backup).
       const sneakyFolder = join(realpathSync(dir), 'sneaky-writer-folder');
       mkdirSync(sneakyFolder);
       const swTarget = join(sneakyFolder, 'ch1.md');
@@ -3718,8 +3719,8 @@ describe('Creation document versions (store, multi-model generation, and safe ap
         creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md',
         versionId: 'cand-sw', label: 'Candidate SW', content: 'Candidate sneaky\n',
       });
-      // Trigger a sneaky open+write+close on the displaced temp entry right after the
-      // read lease on the displaced inode is acquired (2nd F_SETLEASE call: 1st is preflight).
+      const actualFs = await vi.importActual('node:fs/promises');
+      let lateWriterOpenPromise = null;
       let leaseSpawnCount = 0;
       spawn.mockImplementation((cmd, args, opts) => {
         const child = realSpawn(cmd, args, opts);
@@ -3729,12 +3730,16 @@ describe('Creation document versions (store, multi-model generation, and safe ap
             const origWrite = child.stdin.write.bind(child.stdin);
             let injectedWrite = false;
             child.stdin.write = (chunk, ...rest) => {
-              if (!injectedWrite && String(chunk).includes('CHECK')) {
+              if (!injectedWrite && String(chunk).includes('UNLINK_IF_INTACT')) {
                 injectedWrite = true;
                 const displaced = readdirSync(sneakyFolder).find(n => n.startsWith('.creation-save-'));
                 if (displaced) {
-                  // External writer opens, writes, AND closes before CHECK executes!
-                  writeFileSync(join(sneakyFolder, displaced), 'Sneaky write-and-close edit!\n', 'utf8');
+                  // Start async writer open() right before UNLINK_IF_INTACT reaches the helper.
+                  // Kernel blocks this open() in break_lease and delivers SIGIO to the helper;
+                  // wait briefly so SIGIO lands before UNLINK_IF_INTACT is written.
+                  lateWriterOpenPromise = actualFs.open(join(sneakyFolder, displaced), constants.O_RDWR);
+                  setTimeout(() => origWrite(chunk, ...rest), 30);
+                  return true;
                 }
               }
               return origWrite(chunk, ...rest);
@@ -3747,15 +3752,87 @@ describe('Creation document versions (store, multi-model generation, and safe ap
         creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md',
         versionId: 'cand-sw', expectedContentHash: swHash, draftContent: 'Original sneaky\n',
       })).rejects.toThrow(err('FILE_CONFLICT'));
+      // Now finish writing through the writer FD AFTER apply/recovery already returned!
+      expect(lateWriterOpenPromise).toBeTruthy();
+      const lateWriterHandle = await lateWriterOpenPromise;
+      try {
+        await lateWriterHandle.write(Buffer.from('LATE-WRITER-AFTER-RECOVERY!\n'), 0, 28, 0);
+      } finally {
+        await lateWriterHandle.close();
+      }
       const swRecoveries = readdirSync(sneakyFolder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
       expect(swRecoveries.length).toBe(1);
-      expect(readFileSync(join(sneakyFolder, swRecoveries[0]), 'utf8')).toBe('Sneaky write-and-close edit!\n');
-      // Verify no torn/unverified backup version was persisted for the broken lease.
+      expect(readFileSync(join(sneakyFolder, swRecoveries[0]), 'utf8')).toBe('LATE-WRITER-AFTER-RECOVERY!\n');
+      // Exact backup set: only the pre-apply disk backup (no torn/extra backup version).
       const swListed = req('list_doc_versions', { creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md' });
       const swBackups = swListed.versions
         .filter(v => v.source === 'auto-backup')
         .map(v => req('get_doc_version', { creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md', versionId: v.id }).version.content);
-      expect(swBackups).not.toContain('Sneaky write-and-close edit!\n');
+      expect(swBackups).toEqual(['Original sneaky\n']);
+
+      // Case 7: Post-exchange EACCES when opening the displaced inode must RETAIN the exact
+      // displaced inode on disk (promoted via RENAME_NOREPLACE) instead of unlinking it in finally.
+      const eaccesFolder = join(realpathSync(dir), 'eacces-displaced-folder');
+      mkdirSync(eaccesFolder);
+      const eaTarget = join(eaccesFolder, 'ch1.md');
+      writeFileSync(eaTarget, 'Original ea\n', 'utf8');
+      const eaHash = createHash('sha256').update('Original ea\n', 'utf8').digest('hex');
+      const { creation: eaCreation } = req('create_creation', { id: 'real-ea', title: 'EA', rootDir: eaccesFolder });
+      const eaRev = eaCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-ea', expectedBindingRevision: eaRev, filePath: 'ch1.md',
+        versionId: 'cand-ea', label: 'Candidate EA', content: 'Candidate ea\n',
+      });
+      let eaReplacedIno = null;
+      let eaExchanged = false;
+      spawn.mockImplementation((cmd, args, opts) => {
+        if (!eaExchanged && Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('RENAME_EXCHANGE'))) {
+          eaExchanged = true;
+          const extTmp = join(eaccesFolder, '.ext-eacces-tmp');
+          writeFileSync(extTmp, 'Unreadable replaced inode bytes!\n', 'utf8');
+          eaReplacedIno = statSync(extTmp, { bigint: true }).ino;
+          renameSync(extTmp, eaTarget);
+        }
+        return realSpawn(cmd, args, opts);
+      });
+      // Simulate EACCES on opening the displaced `.creation-save-*` entry post-exchange.
+      let injectedEacces = false;
+      open.mockImplementation(async (p, flags, ...rest) => {
+        if (eaExchanged && !injectedEacces && String(p).includes('.creation-save-')) {
+          injectedEacces = true;
+          throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+        }
+        return actualFs.open(p, flags, ...rest);
+      });
+      try {
+        await expect(req('apply_doc_version', {
+          creationId: 'real-ea', expectedBindingRevision: eaRev, filePath: 'ch1.md',
+          versionId: 'cand-ea', expectedContentHash: eaHash, draftContent: 'Original ea\n',
+        })).rejects.toThrow(err('FILE_CONFLICT'));
+        const eaRecoveries = readdirSync(eaccesFolder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
+        expect(eaRecoveries.length).toBe(1);
+        const recoveredStat = statSync(join(eaccesFolder, eaRecoveries[0]), { bigint: true });
+        expect(recoveredStat.ino).toBe(eaReplacedIno);
+        expect(readFileSync(join(eaccesFolder, eaRecoveries[0]), 'utf8')).toBe('Unreadable replaced inode bytes!\n');
+      } finally {
+        open.mockImplementation(actualFs.open);
+      }
+
+      // Case 8: Helper closing stdin immediately after reporting terminal status must never
+      // emit an uncaught EPIPE error on the parent process.
+      const { acquireReadLease } = await import('../../../../agent/workbench/work-item-path.js');
+      const pipeTestFile = join(eaccesFolder, 'pipe-test.md');
+      writeFileSync(pipeTestFile, 'pipe', 'utf8');
+      const pipeHandle = await actualFs.open(pipeTestFile, constants.O_RDONLY);
+      spawn.mockImplementation((cmd, args, opts) => (
+        realSpawn('/usr/bin/python3', ['-c', 'import sys; sys.stdout.write("CONTENDED:11:EAGAIN\\n"); sys.stdout.flush(); sys.stdin.close(); sys.exit(1)'], opts)
+      ));
+      try {
+        const res = await acquireReadLease(pipeHandle);
+        expect(res).toMatchObject({ status: 'contended' });
+      } finally {
+        await pipeHandle.close();
+      }
     } finally {
       spawn.mockImplementation(realSpawn);
     }

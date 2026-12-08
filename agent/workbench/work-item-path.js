@@ -252,26 +252,89 @@ export function exchangePinnedDirEntries(parentHandle, srcName, dstName) {
   });
 }
 
-// Acquire and hold a Linux `F_RDLCK` read lease on fd 3 for the entire window
-// spanning snapshot read, backup persistence, and displaced-file unlink.
-// Linux blocks any conflicting `open(..., O_WRONLY/O_RDWR)` until the lease
-// holder handles `SIGIO` and releases the lease, establishing a kernel-enforced
-// happens-before barrier: no writer can open, write, and close without setting
-// `broken = True` before its `open()` even returns.
+// Atomically rename `srcName` -> `dstName` inside `parentHandle` with Linux
+// `renameat2(..., RENAME_NOREPLACE)` so recovery promotion NEVER follows a
+// symlink, NEVER truncates an existing file, and NEVER escapes the pinned dir.
+const renameNoReplaceScript = `
+import ctypes, errno, os, platform, sys
+dirfd = 3
+src = sys.argv[1].encode('utf-8')
+dst = sys.argv[2].encode('utf-8')
+libc = ctypes.CDLL(None, use_errno=True)
+RENAME_NOREPLACE = 1
+if hasattr(libc, 'renameat2'):
+    libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    libc.renameat2.restype = ctypes.c_int
+    ret = libc.renameat2(dirfd, src, dirfd, dst, RENAME_NOREPLACE)
+else:
+    nr = {'x86_64': 316, 'aarch64': 276, 'arm64': 276}.get(platform.machine())
+    if nr is None:
+        raise RuntimeError('renameat2 syscall unavailable on this architecture')
+    libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    libc.syscall.restype = ctypes.c_long
+    ret = libc.syscall(nr, dirfd, src, dirfd, dst, RENAME_NOREPLACE)
+if ret != 0:
+    err = ctypes.get_errno()
+    raise OSError(err, os.strerror(err))
+`;
+
+export function renamePinnedNoReplace(parentHandle, srcName, dstName) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', renameNoReplaceScript, srcName, dstName], {
+      stdio: ['ignore', 'ignore', 'pipe', parentHandle.fd],
+    });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error('No-replace rename helper timed out'));
+    }, 5000);
+    let stderr = '';
+    child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-1024); });
+    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) return resolve();
+      reject(new Error(stderr.trim() || `No-replace rename failed (${signal ?? code})`));
+    });
+  });
+}
+
+// Acquire and hold a Linux `F_RDLCK` read lease on fd 3 (optional pinned parent
+// dirfd on fd 4) across snapshot read, backup persistence, and final disposition.
+// Crucially, `on_sigio` sets `broken = True` WITHOUT releasing the lease early:
+// Linux keeps any conflicting `open(..., O_WRONLY/O_RDWR)` blocked in the kernel
+// until `UNLINK_IF_INTACT` either sees `broken == False` and unlinks `temp`
+// BEFORE any writer can enter, OR sees `broken == True` and promotes the EXACT
+// SAME INODE via `RENAME_NOREPLACE` BEFORE releasing the lease to let the writer
+// finish opening and writing to that durably-named inode.
 const holdReadLeaseScript = `
-import errno, fcntl, os, signal, sys
+import ctypes, errno, fcntl, os, platform, signal, sys
 F_SETLEASE = 1024
 F_GETLEASE = 1025
 F_RDLCK = 0
 F_UNLCK = 2
+RENAME_NOREPLACE = 1
 broken = False
 def on_sigio(_signum, _frame):
     global broken
     broken = True
-    try:
-        fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
-    except OSError:
-        pass
+def rename_noreplace(dirfd, src, dst):
+    libc = ctypes.CDLL(None, use_errno=True)
+    sb = src.encode('utf-8')
+    db = dst.encode('utf-8')
+    if hasattr(libc, 'renameat2'):
+        libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        libc.renameat2.restype = ctypes.c_int
+        ret = libc.renameat2(dirfd, sb, dirfd, db, RENAME_NOREPLACE)
+    else:
+        nr = {'x86_64': 316, 'aarch64': 276, 'arm64': 276}.get(platform.machine())
+        if nr is None:
+            raise OSError(errno.ENOSYS, 'renameat2 unavailable')
+        libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        libc.syscall.restype = ctypes.c_long
+        ret = libc.syscall(nr, dirfd, sb, dirfd, db, RENAME_NOREPLACE)
+    if ret != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
 signal.signal(signal.SIGIO, on_sigio)
 try:
     fcntl.fcntl(3, fcntl.F_SETOWN, os.getpid())
@@ -292,7 +355,8 @@ except OSError as e:
 sys.stdout.write('ACQUIRED\\n')
 sys.stdout.flush()
 for raw in sys.stdin:
-    cmd = raw.strip()
+    parts = raw.rstrip('\\r\\n').split('\\t')
+    cmd = parts[0]
     if cmd == 'CHECK':
         try:
             cur = fcntl.fcntl(3, F_GETLEASE)
@@ -301,6 +365,38 @@ for raw in sys.stdin:
         ok = (not broken) and (cur == F_RDLCK)
         sys.stdout.write('INTACT\\n' if ok else f'BROKEN:{broken}:{cur}\\n')
         sys.stdout.flush()
+    elif cmd == 'UNLINK_IF_INTACT' and len(parts) >= 3:
+        temp_name, rec_name = parts[1], parts[2]
+        try:
+            cur = fcntl.fcntl(3, F_GETLEASE)
+        except OSError:
+            cur = -1
+        if broken or cur != F_RDLCK:
+            try:
+                rename_noreplace(4, temp_name, rec_name)
+                out = f'RECOVERED:{rec_name}\\n'
+            except OSError:
+                out = f'RETAINED:{temp_name}\\n'
+            try:
+                fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
+            except OSError:
+                pass
+            sys.stdout.write(out)
+            sys.stdout.flush()
+            break
+        else:
+            try:
+                os.unlink(temp_name, dir_fd=4)
+                out = 'UNLINKED\\n'
+            except OSError:
+                out = f'RETAINED:{temp_name}\\n'
+            try:
+                fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
+            except OSError:
+                pass
+            sys.stdout.write(out)
+            sys.stdout.flush()
+            break
     elif cmd == 'RELEASE':
         try:
             fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
@@ -313,17 +409,22 @@ for raw in sys.stdin:
 
 /**
  * Hold an active Linux read lease (`F_SETLEASE / F_RDLCK`) on `handle` across
- * multiple async steps (snapshot read, backup persistence, and unlink).
- * Returns `{ status: 'acquired', checkIntact(), release() }` or
- * `{ status: 'contended' | 'unsupported' | 'error', reason }`.
+ * snapshot read, backup persistence, and final disposition. When `parentHandle`
+ * is passed (fd 4), `unlinkIfIntact(tempName, recoveryName)` atomically unlinks
+ * ONLY while the lease is still intact—or promotes the exact same inode via
+ * `RENAME_NOREPLACE` before releasing the lease to any waiting writer.
  */
-export function acquireReadLease(handle) {
+export function acquireReadLease(handle, parentHandle = null) {
   return new Promise(resolve => {
+    const stdio = parentHandle
+      ? ['pipe', 'pipe', 'pipe', handle.fd, parentHandle.fd]
+      : ['pipe', 'pipe', 'pipe', handle.fd];
     const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', holdReadLeaseScript], {
-      stdio: ['pipe', 'pipe', 'pipe', handle.fd],
+      stdio,
     });
     let settled = false;
     let closed = false;
+    let stdinBroken = false;
     let stdoutBuf = '';
     let stderr = '';
     const pendingLines = [];
@@ -333,6 +434,23 @@ export function acquireReadLease(handle) {
         const waiter = pendingLines.shift();
         clearTimeout(waiter.timer);
         waiter.resolve(`CLOSED:${reason}`);
+      }
+    };
+    // Never let an async EPIPE on child.stdin become an uncaught Agent error.
+    child.stdin?.on('error', err => {
+      stdinBroken = true;
+      failAll(err?.code || 'stdin_error');
+    });
+    const writeCmd = line => {
+      if (closed || stdinBroken || !child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+        return false;
+      }
+      try {
+        child.stdin.write(line);
+        return true;
+      } catch {
+        stdinBroken = true;
+        return false;
       }
     };
     const nextLine = (timeoutMs = 3000) => new Promise(res => {
@@ -388,32 +506,44 @@ export function acquireReadLease(handle) {
 
     const release = async () => {
       if (closed) return;
-      try {
-        child.stdin?.write('RELEASE\n');
+      if (writeCmd('RELEASE\n')) {
         await nextLine(1000);
-      } catch {}
+      }
       if (!closed) {
         try { child.kill('SIGKILL'); } catch {}
       }
     };
 
     const checkIntact = async () => {
-      if (closed) return false;
-      try {
-        child.stdin?.write('CHECK\n');
-        const line = await nextLine(2000);
-        return line === 'INTACT';
-      } catch {
-        return false;
+      if (closed || stdinBroken) return false;
+      if (!writeCmd('CHECK\n')) return false;
+      const line = await nextLine(2000);
+      return line === 'INTACT';
+    };
+
+    const unlinkIfIntact = async (tempName, recoveryName) => {
+      if (closed || stdinBroken) return { status: 'retained', name: tempName };
+      if (!writeCmd(`UNLINK_IF_INTACT\t${tempName}\t${recoveryName}\n`)) {
+        return { status: 'retained', name: tempName };
       }
+      const line = await nextLine(3000);
+      if (line === 'UNLINKED') return { status: 'unlinked' };
+      if (line.startsWith('RECOVERED:')) return { status: 'recovered', name: line.slice('RECOVERED:'.length) };
+      if (line.startsWith('RETAINED:')) return { status: 'retained', name: line.slice('RETAINED:'.length) };
+      return { status: 'retained', name: tempName };
     };
 
     void nextLine(3000).then(line => {
       if (line === 'ACQUIRED') {
-        settleAcquire({ status: 'acquired', checkIntact, release });
+        settleAcquire({ status: 'acquired', checkIntact, unlinkIfIntact, release });
         return;
       }
-      void release();
+      // Helper exits immediately after printing a terminal status (`CONTENDED`,
+      // `UNSUPPORTED`, `ERROR`). Never write `RELEASE` to a closing pipe; only
+      // kill if the helper somehow failed to exit cleanly.
+      if (line === 'TIMEOUT' && !closed) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
       if (line.startsWith('CONTENDED:')) {
         settleAcquire({ status: 'contended', reason: line.slice('CONTENDED:'.length) });
       } else if (line.startsWith('UNSUPPORTED:')) {
@@ -556,7 +686,11 @@ class CreationFiles {
       const temp = join(dirname(anchor), `.creation-save-${randomUUID()}`);
       let original, staged, stagedInode, published;
       let exchangedDisplaced = false;
-      let retainDisplacedOnDisk = false;
+      // After `RENAME_EXCHANGE`, default to RETAINING the displaced entry on disk;
+      // only an explicitly verified clean path may set `displacedCleared = true`
+      // (and unlink happens inside the read lease helper). Any unexpected open/stat
+      // error (e.g. EACCES on a replaced inode) keeps the displaced inode intact.
+      let displacedCleared = false;
       try {
         if (existing) {
           // Retain the old write-permission check, without mutating the inode.
@@ -653,9 +787,29 @@ class CreationFiles {
             const displacedStat = await noLinkStat(temp).catch(() => null);
             let displacedReadHandle = null;
             let displacedLease = null;
+            const recoveryName = `${basename(path)}.concurrent-backup-${Date.now()}-${randomUUID().slice(0, 8)}`;
+            const promoteToRecovery = async () => {
+              try {
+                await renamePinnedNoReplace(parent, basename(temp), recoveryName);
+                return join(dirname(path), recoveryName);
+              } catch {
+                return join(dirname(path), basename(temp));
+              }
+            };
             try {
-              displacedReadHandle = await open(temp, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-              displacedLease = await acquireReadLease(displacedReadHandle);
+              try {
+                displacedReadHandle = await open(temp, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+              } catch (openErr) {
+                // Cannot read the displaced inode (e.g. external replacement with
+                // restrictive mode -> EACCES). Retain the exact displaced inode under
+                // a non-clobbering sibling name and surface FILE_CONFLICT.
+                const keptPath = await promoteToRecovery();
+                throw Object.assign(
+                  new Error(`Displaced file could not be read for backup; preserved intact at "${basename(keptPath)}".`, { cause: openErr }),
+                  { code: 'FILE_CONFLICT', recoveryPath: keptPath },
+                );
+              }
+              displacedLease = await acquireReadLease(displacedReadHandle, parent);
               const displacedOpenWriter = displacedLease.status !== 'acquired';
               const displacedStatUnderLease = displacedLease.status === 'acquired'
                 ? await displacedReadHandle.stat(inodeOptions).catch(() => null)
@@ -667,72 +821,46 @@ class CreationFiles {
                 || (originalAfter && !sameFileVersion(originalAfter, existing))
                 || displacedOpenWriter;
               if (displacedChanged) {
-                try {
-                  const outcome = await onAfterPublish({
-                    displacedPath: temp,
-                    displacedHandle: displacedReadHandle,
-                    displacedStat: displacedStatUnderLease || displacedStat,
-                    originalAfter,
-                    displacedOpenWriter,
-                    displacedLease,
-                    parentHandle: parent,
-                    anchorName: basename(anchor),
-                    targetPath: path,
-                  });
-                  if (outcome?.keepRecoveryFile === true) {
-                    retainDisplacedOnDisk = true;
-                  }
-                } catch (err) {
-                  if (err?.keepRecoveryFile === true) {
-                    retainDisplacedOnDisk = true;
-                  }
-                  throw err;
-                }
+                await onAfterPublish({
+                  displacedPath: temp,
+                  displacedName: basename(temp),
+                  recoveryName,
+                  displacedHandle: displacedReadHandle,
+                  displacedStat: displacedStatUnderLease || displacedStat,
+                  originalAfter,
+                  displacedOpenWriter,
+                  displacedLease,
+                  parentHandle: parent,
+                  anchorName: basename(anchor),
+                  targetPath: path,
+                  promoteToRecovery,
+                });
               }
-              // Hold the read lease through unlink: check before unlink AND after
-              // unlink (Linux read leases survive unlink and break ONLY if a writer
-              // opened the inode). If broken before unlink, preserve `temp` intact;
-              // if broken right before unlink, spill the open inode to a sibling file.
-              if (!retainDisplacedOnDisk && displacedLease?.status === 'acquired') {
-                const intactBeforeUnlink = await displacedLease.checkIntact();
-                if (!intactBeforeUnlink) {
-                  retainDisplacedOnDisk = true;
-                  await onAfterPublish({
-                    displacedPath: temp,
-                    displacedHandle: displacedReadHandle,
-                    displacedStat: displacedStatUnderLease || displacedStat,
-                    originalAfter,
-                    displacedOpenWriter: true,
-                    displacedLease: { status: 'contended', checkIntact: async () => false },
-                    parentHandle: parent,
-                    anchorName: basename(anchor),
-                    targetPath: path,
-                  });
+              // Final disposition INSIDE the read-lease helper while the kernel
+              // still blocks any conflicting writer open: if the lease is unbroken,
+              // the helper unlinks `temp` and then releases the lease. If ANY writer
+              // tried to open `temp`, `SIGIO` set `broken = True` while keeping the
+              // writer blocked; the helper promotes the EXACT SAME INODE via
+              // `RENAME_NOREPLACE` and then releases the lease so the writer writes
+              // directly into the durably-named recovery file.
+              if (displacedLease?.status === 'acquired') {
+                const disp = await displacedLease.unlinkIfIntact(basename(temp), recoveryName);
+                if (disp.status === 'unlinked') {
+                  displacedCleared = true;
                 } else {
-                  await unlink(temp).catch(() => {});
-                  retainDisplacedOnDisk = true;
-                  const intactAfterUnlink = await displacedLease.checkIntact();
-                  if (!intactAfterUnlink) {
-                    await onAfterPublish({
-                      displacedPath: temp,
-                      displacedHandle: displacedReadHandle,
-                      displacedStat: displacedStatUnderLease || displacedStat,
-                      originalAfter,
-                      displacedOpenWriter: true,
-                      displacedUnlinked: true,
-                      displacedLease: { status: 'contended', checkIntact: async () => false },
-                      parentHandle: parent,
-                      anchorName: basename(anchor),
-                      targetPath: path,
-                    });
-                  }
+                  const keptPath = join(dirname(path), disp.name || basename(temp));
+                  throw Object.assign(
+                    new Error(`An external process opened the displaced file before cleanup; preserved recovery file at "${basename(keptPath)}".`),
+                    { code: 'FILE_CONFLICT', recoveryPath: keptPath },
+                  );
                 }
               }
             } catch (err) {
               if (err?.code) throw err;
-              retainDisplacedOnDisk = true;
-              throw Object.assign(new Error('Could not verify displaced file safety; preserved recovery copy on disk.', { cause: err }), {
+              const keptPath = await promoteToRecovery();
+              throw Object.assign(new Error(`Could not verify displaced file safety; preserved recovery copy at "${basename(keptPath)}".`, { cause: err }), {
                 code: 'FILE_CONFLICT',
+                recoveryPath: keptPath,
               });
             } finally {
               if (displacedLease?.status === 'acquired') {
@@ -754,11 +882,10 @@ class CreationFiles {
         return result;
       } finally {
         if (exchangedDisplaced) {
-          // After RENAME_EXCHANGE, `temp` holds the displaced file, NOT `staged`.
-          // Remove it only when backups succeeded (or no concurrent edit occurred).
-          if (!retainDisplacedOnDisk) {
-            await unlink(temp).catch(() => {});
-          }
+          // After RENAME_EXCHANGE, `temp` holds the displaced inode. Never unlink
+          // it here on error/recovery paths — clean disposal already unlinked it
+          // inside `unlinkIfIntact` while holding the read lease.
+          void displacedCleared;
         } else if (staged && (!published || !existing)) {
           const info = stagedInode ?? await staged.stat(inodeOptions).catch(() => null);
           if (sameInode(info, await noLinkStat(temp).catch(() => null))) await unlink(temp).catch(() => {});

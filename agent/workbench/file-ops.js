@@ -451,7 +451,7 @@ export async function writePinnedCreationTextFile({
       allowCreate: false,
       ...(exchangeImpl ? { exchangeImpl } : {}),
       onAfterPublish: typeof onConcurrentDisplaced === 'function'
-        ? async ({ displacedPath, displacedHandle, displacedStat, displacedOpenWriter = false, displacedUnlinked = false, displacedLease = null }) => {
+        ? async ({ displacedPath, displacedHandle, displacedStat, displacedOpenWriter = false, displacedLease = null, promoteToRecovery }) => {
             let ownedHandle = null;
             let displaced = null;
             let readError = null;
@@ -493,45 +493,19 @@ export async function writePinnedCreationTextFile({
               && await displacedLease.checkIntact(),
             );
             if (!persistResult?.saved || !stillIntactAfterPersist) {
-              // Never discard an unbacked OR actively-written concurrently-displaced
-              // file! Preserve it as a clearly named sibling recovery file inside
-              // the pinned directory and fail the apply with FILE_CONFLICT so the
-              // caller knows an external writer raced this file.
-              const dirAnchor = dirname(displacedPath);
-              const recoveryName = `${basename(targetPath)}.concurrent-backup-${Date.now()}`;
-              const recoveryAnchor = join(dirAnchor, recoveryName);
-              let moved = false;
-              if (displacedUnlinked && displacedHandle) {
-                // The entry was already unlinked right as a writer opened it; copy
-                // the open inode bytes into the sibling recovery file.
-                try {
-                  const raw = await displacedHandle.readFile();
-                  await writeFile(recoveryAnchor, raw);
-                  moved = true;
-                  recoveredCopyPath = join(dirname(targetPath), recoveryName);
-                } catch {
-                  recoveredCopyPath = join(dirname(targetPath), recoveryName);
-                }
-              } else {
-                try {
-                  await rename(displacedPath, recoveryAnchor);
-                  moved = true;
-                  recoveredCopyPath = join(dirname(targetPath), recoveryName);
-                } catch {
-                  // Fall back to keeping the original displaced temp path on disk.
-                  recoveredCopyPath = join(dirname(targetPath), basename(displacedPath));
-                }
-              }
-              const err = Object.assign(
+              // Never discard an unbacked OR actively-written displaced inode, and
+              // never copy/overwrite an arbitrary path. Promote the EXACT SAME INODE
+              // inside the pinned directory via `RENAME_NOREPLACE` (falling back to
+              // keeping the existing `.creation-save-*` entry intact on disk).
+              recoveredCopyPath = typeof promoteToRecovery === 'function'
+                ? await promoteToRecovery()
+                : join(dirname(targetPath), basename(displacedPath));
+              throw Object.assign(
                 new Error(!stillIntactAfterPersist
                   ? `An external process was still writing to the displaced file; preserved recovery copy at "${basename(recoveredCopyPath)}".`
                   : `Concurrent external file edit could not be stored in version history; displaced file preserved at "${basename(recoveredCopyPath)}".`),
                 { code: 'FILE_CONFLICT', recoveryPath: recoveredCopyPath, displacedStat },
               );
-              if (!moved) {
-                throw Object.assign(err, { keepRecoveryFile: true });
-              }
-              throw err;
             }
           }
         : undefined,
