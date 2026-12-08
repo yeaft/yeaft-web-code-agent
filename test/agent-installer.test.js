@@ -190,3 +190,25 @@ describe('copied Agent installer command', () => {
     });
   });
 });
+
+describe('installed Agent PTY', () => {
+  it('opens a real terminal with the packaged native addon and delivers shell output', async () => {
+    const terminalModule = new URL('../agent/terminal.js', import.meta.url).href;
+    const smoke = `
+import { loadNodePty } from ${JSON.stringify(terminalModule)};
+const pty = await loadNodePty();
+if (!pty) throw new Error('PTY addon unavailable');
+const win = process.platform === 'win32';
+const argv = win ? ['/d', '/q', '/c'] : ['-c'];
+const term = pty.spawn(win ? process.env.ComSpec : '/bin/sh', [...argv, 'echo YEAFT_PTY_READY']);
+let output = '';
+const timer = setTimeout(() => { term.kill(); process.exit(1); }, 5000);
+term.onData(data => { output += data; });
+term.onExit(({ exitCode }) => {
+  clearTimeout(timer);
+  if (exitCode || !output.includes('YEAFT_PTY_READY')) process.exit(1);
+  process.exit(0);
+});`;
+    await execute(process.execPath, ['--input-type=module', '-e', smoke], { timeout: 8000, windowsHide: true });
+  });
+});

@@ -36,11 +36,37 @@ function ensureSpawnHelperPermissions() {
   }
 }
 
+function usesMusl() {
+  if (platform() !== 'linux') return false;
+  return process.report.getReport().sharedObjects.some(path => /\/(?:ld-musl-|libc\.musl-)/.test(path));
+}
+
+function loadMuslPty() {
+  const require = createRequire(import.meta.url);
+  const root = dirname(require.resolve(`${PTY_PKG}/package.json`));
+  const candidates = ['build/Release', 'build/Debug', `prebuilds/linux-musl-${arch()}`];
+  const dir = candidates.map(path => join(root, path)).find(path => existsSync(join(path, 'pty.node')));
+  if (!dir) throw new Error('No PTY binary for musl Linux');
+  const native = { dir, module: require(join(dir, 'pty.node')) };
+
+  // Homebridge 0.15.0 ships musl binaries but its loader chooses linux-${arch}
+  // even on musl. The glibc binary may load, then segfault at spawn. Redirect
+  // just this package's synchronous initialization; never rewrite node_modules.
+  const utils = require(join(root, 'lib', 'utils.js'));
+  const loadNativeModule = utils.loadNativeModule;
+  utils.loadNativeModule = name => name === 'pty' ? native : loadNativeModule(name);
+  try {
+    return require(PTY_PKG);
+  } finally {
+    utils.loadNativeModule = loadNativeModule;
+  }
+}
+
 // Report terminal capability only when the addon loads on this host.
 export async function loadNodePty() {
   if (ctx.nodePty !== null) return ctx.nodePty;
   try {
-    let pty = await import(PTY_PKG);
+    let pty = usesMusl() ? loadMuslPty() : await import(PTY_PKG);
     if (pty.default) pty = pty.default;
     ensureSpawnHelperPermissions();
     ctx.nodePty = pty;
