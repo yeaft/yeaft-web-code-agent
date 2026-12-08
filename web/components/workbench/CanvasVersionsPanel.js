@@ -1,4 +1,4 @@
-import { useCreationDocVersionsStore, supportsCreationDocVersions } from '../../stores/creation-doc-versions.js';
+import { useCreationDocVersionsStore, supportsCreationDocVersions, isRetryableDocVersion } from '../../stores/creation-doc-versions.js';
 import { useChatStore } from '../../stores/chat.js';
 import { composerModelCatalog, buildModelSelectionRows } from '../../utils/modelRefs.js';
 import { computeInlineDiff } from '../../utils/creation-categories.js';
@@ -179,7 +179,7 @@ export default {
         <!-- Multi-Model Generate Form -->
         <section v-if="subPanel === 'generate'" class="canvas-versions-form canvas-versions-gen-form" :aria-label="tr('creation.versions.multiModel', 'Multi-model')">
           <!-- Saved Presets Bar -->
-          <div class="canvas-versions-presets-bar">
+          <div v-if="enhancedVersionsSupported" class="canvas-versions-presets-bar">
             <div class="canvas-versions-presets-head">
               <span class="canvas-versions-section-label">{{ tr('creation.versions.presetsTitle', 'Model presets') }}</span>
               <button
@@ -349,8 +349,12 @@ export default {
                 {{ tr('creation.versions.refsBoundaryHint', 'Injected identically into all models as read-only background reference (voice, characters, continuity — never copied or continued).') }}
               </div>
 
+              <p v-if="!enhancedVersionsSupported" class="canvas-versions-muted" role="status">
+                {{ tr('creation.versions.enhancedUpgrade', 'Upgrade the Agent to use reference files, presets, or retry and continue candidates.') }}
+              </p>
+
               <!-- Project Workspace Files Picker -->
-              <div class="canvas-versions-refs-sub">
+              <div v-if="enhancedVersionsSupported || selectedRefFiles.length" class="canvas-versions-refs-sub">
                 <div class="canvas-versions-refs-subhead">
                   <span class="canvas-versions-section-label">{{ tr('creation.versions.refProjectFiles', 'Project files') }} ({{ selectedRefFiles.length }}/{{ maxRefFiles }})</span>
                   <button
@@ -390,7 +394,7 @@ export default {
               </div>
 
               <!-- Local Temporary Attachments Upload / Dropzone -->
-              <div class="canvas-versions-refs-sub">
+              <div v-if="enhancedVersionsSupported || refAttachments.length" class="canvas-versions-refs-sub">
                 <div class="canvas-versions-refs-subhead">
                   <span class="canvas-versions-section-label">{{ tr('creation.versions.refAttachments', 'Temporary attachments') }} ({{ refAttachments.length }}/{{ maxRefAttachments }})</span>
                   <button
@@ -505,7 +509,7 @@ export default {
             :aria-selected="selectedVersion?.id === ver.id"
             @click="switchBatchCandidate(ver)"
           >
-            <span class="canvas-compare-letter">{{ letterFor(idx) }}</span>
+            <span class="canvas-compare-letter">{{ letterFor(ver.ordinal ?? idx) }}</span>
             <span class="canvas-versions-batch-tab-name" :title="ver.modelRef || ver.label">{{ ver.label }}</span>
             <span v-if="ver.effort" class="canvas-compare-effort">{{ ver.effort }}</span>
             <span v-if="ver.status === 'running'" class="spinner-mini" aria-hidden="true"></span>
@@ -581,9 +585,14 @@ export default {
                 v-if="selectedVersion.status === 'ready' && selectedVersion.incomplete && !selectedIsArchived"
                 type="button"
                 class="btn-secondary canvas-versions-btn"
-                :disabled="hasRunningVersions"
                 @click="requestContinueSelected"
               >{{ tr('creation.versions.continueBtn', 'Continue') }}</button>
+              <button
+                v-if="!selectedIsArchived && isRetryableDocVersion(selectedVersion)"
+                type="button"
+                class="btn-secondary canvas-versions-btn"
+                @click="requestContinueSelected"
+              >{{ tr('common.retry', 'Retry') }}</button>
               <button
                 v-if="selectedVersion.status === 'ready' && !selectedIsArchived"
                 type="button"
@@ -736,7 +745,7 @@ export default {
             >
               <div v-if="selectedVersion.incomplete" class="canvas-versions-incomplete-banner">
                 <span>{{ tr('creation.versions.incompleteNotice', 'Output reached the provider token limit and may be unfinished.') }}</span>
-                <button type="button" class="btn-secondary canvas-tool-compact" :disabled="hasRunningVersions" @click="requestContinueSelected">
+                <button type="button" class="btn-secondary canvas-tool-compact" @click="requestContinueSelected">
                   {{ tr('creation.versions.continueBtn', 'Continue') }}
                 </button>
               </div>
@@ -896,6 +905,7 @@ export default {
     };
 
     const versionsSupported = Vue.computed(() => supportsCreationDocVersions(chatStore, props.agentId));
+    const enhancedVersionsSupported = Vue.computed(() => supportsCreationDocVersions(chatStore, props.agentId, { enhanced: true }));
     const canOperate = Vue.computed(() => Boolean(
       versionsSupported.value && props.agentId && props.creationId && props.bindingRevision && props.filePath,
     ));
@@ -1031,7 +1041,7 @@ export default {
         const hit = versions.value.find(v => v?.id === target.id);
         if (hit) return hit;
       }
-      return versions.value[0] || null;
+      return runningVersions.value[0] || versions.value[0] || null;
     });
 
     const selectedIsArchived = Vue.computed(() => Boolean(
@@ -1042,7 +1052,7 @@ export default {
       const ver = selectedVersion.value;
       if (!ver || selectedIsArchived.value) return null;
       if (ver.batchId && ver.source === 'model') {
-        return versionGroups.value.find(g => g.kind === 'batch' && g.batchId === ver.batchId) || null;
+        return versionGroups.value.find(g => g.kind === 'batch' && g.batchId === (ver.reviewBatchId || ver.batchId)) || null;
       }
       return null;
     });
@@ -1093,7 +1103,7 @@ export default {
         props.agentId, props.creationId, ver.bindingRevision, ver.filePath, ver.id,
       ) || null;
     });
-    const selectedStreamText = Vue.computed(() => selectedStream.value?.text || '');
+    const selectedStreamText = Vue.computed(() => selectedStream.value?.text || selectedStream.value?.fallbackText || '');
     const selectedStreamHtml = Vue.computed(() => (
       selectedStreamText.value ? renderSafeVersionMarkdown(selectedStreamText.value) : ''
     ));
@@ -1174,7 +1184,7 @@ export default {
     };
 
     const hydratePresetsAndRefs = async () => {
-      if (!canOperate.value) return;
+      if (!canOperate.value || !enhancedVersionsSupported.value) return;
       try {
         const res = await versionsStore?.loadPresets?.(props.agentId, props.creationId, props.bindingRevision);
         if (!modelsHydrated.value && modelRows.value.length > 0) {
@@ -1226,7 +1236,7 @@ export default {
     };
 
     Vue.watch(
-      () => [props.visible, props.agentId, props.creationId, props.bindingRevision, props.filePath, versionsSupported.value],
+      () => [props.visible, props.agentId, props.creationId, props.bindingRevision, props.filePath],
       () => {
         selectedTarget.value = null;
         refSelection.text = '';
@@ -1236,6 +1246,20 @@ export default {
       },
       { immediate: true },
     );
+
+    // Capability renegotiation on the same document must not reset the
+    // selected candidate. Refresh the authenticated listener only.
+    Vue.watch(versionsSupported, syncOpenScope);
+    Vue.watch(enhancedVersionsSupported, supported => { if (supported) void hydratePresetsAndRefs(); });
+
+    // On a fresh open, focus the running batch once. Do not follow another
+    // candidate automatically as the initially selected candidate settles.
+    Vue.watch(() => [props.visible, runningVersions.value[0]?.id], () => {
+      const ver = runningVersions.value[0];
+      if (props.visible && ver && !selectedTarget.value) {
+        selectedTarget.value = { archived: false, id: ver.id, bindingRevision: ver.bindingRevision, filePath: ver.filePath };
+      }
+    }, { immediate: true });
 
     // Re-hydrate models if catalog finishes arriving after initial loadPresets
     Vue.watch(
@@ -1288,7 +1312,7 @@ export default {
       () => {
         const trigger = props.externalFocusBatch;
         if (!trigger?.batchId || !props.visible) return;
-        if (selectedVersion.value?.batchId === trigger.batchId) return;
+        if ((selectedVersion.value?.reviewBatchId || selectedVersion.value?.batchId) === trigger.batchId) return;
         const grp = versionGroups.value.find(g => g.kind === 'batch' && g.batchId === trigger.batchId);
         if (grp?.versions?.[0]) {
           selectedTarget.value = {
@@ -1340,7 +1364,7 @@ export default {
     };
 
     Vue.watch(
-      () => [selectedVersion.value?.id, selectedVersion.value?.status, selectedVersion.value?.bindingRevision, props.visible],
+      () => [selectedVersion.value?.id, selectedVersion.value?.status, selectedVersion.value?.bindingRevision, selectedVersion.value?.contentHash, props.visible, versionsSupported.value],
       () => {
         refSelection.text = '';
         ensureSelectedContentLoaded(false);
@@ -1599,7 +1623,9 @@ export default {
           });
         }
       } catch (err) {
-        setNotice(err?.message || tr('creation.versions.generateFailed', 'Failed to start version generation'), true);
+        setNotice(err?.errorCode === 'unsupported_capability'
+          ? tr('creation.versions.enhancedUpgrade', 'Upgrade the Agent to use reference files, presets, or retry and continue candidates.')
+          : err?.message || tr('creation.versions.generateFailed', 'Failed to start version generation'), true);
       } finally {
         startingBatch.value = false;
       }
@@ -1607,7 +1633,7 @@ export default {
 
     const requestContinueSelected = () => {
       const ver = selectedVersion.value;
-      if (!ver || ver.status !== 'ready' || !ver.incomplete) return;
+      if (!ver || (!isRetryableDocVersion(ver) && !(ver.status === 'ready' && ver.incomplete))) return;
       emit('continue-version', ver);
     };
 
@@ -1878,6 +1904,8 @@ export default {
     return {
       tr,
       maxBatchModels: MAX_BATCH_MODELS,
+      enhancedVersionsSupported,
+      isRetryableDocVersion,
       maxRefFiles: MAX_REF_FILES,
       maxRefAttachments: MAX_REF_ATTACHMENTS,
       softRefCharWarning: SOFT_REFERENCE_CHAR_WARNING,

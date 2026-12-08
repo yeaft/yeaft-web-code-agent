@@ -291,6 +291,8 @@ export function projectDocVersion(row, { includeContent = false } = {}) {
     createdAt: row.created_at,
     finishedAt: row.finished_at ?? null,
     ...(row.batch_id != null ? { batchId: row.batch_id } : {}),
+    ...(row.source_version_id != null ? { sourceVersionId: row.source_version_id } : {}),
+    ...(row.snapshot_batch_id && row.snapshot_batch_id !== row.batch_id ? { reviewBatchId: row.snapshot_batch_id } : {}),
     ...(row.ordinal != null ? { ordinal: Number(row.ordinal) } : {}),
     ...(row.model_ref != null ? { modelRef: row.model_ref } : {}),
     ...(row.effort != null ? { effort: row.effort } : {}),
@@ -448,7 +450,7 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
                byte_length, content_hash, word_count, created_at, finished_at,
                batch_id, ordinal, model_ref, effort, prompt, mode, base_content_hash, error_code,
                incomplete, incomplete_reason, continuation_rounds,
-               selection_start, selection_end, reference_meta, triggered_by
+               selection_start, selection_end, reference_meta, triggered_by, snapshot_batch_id, source_version_id
         FROM creation_doc_versions
         WHERE ${where.join(' AND ')}
         ORDER BY created_at DESC, id DESC
@@ -748,14 +750,16 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
         });
         if (replay) return replay;
 
+        let sourceOrdinal;
         if (sourceVersionId) {
           const source = store.one(`
-            SELECT snapshot_batch_id FROM creation_doc_versions
+            SELECT snapshot_batch_id, ordinal FROM creation_doc_versions
             WHERE creation_id=? AND binding_revision=? AND file_path=? AND id=?
           `, id, bindingRevision, normalizedPath, sourceVersionId);
           if (!source || (source.snapshot_batch_id ?? null) !== snapshotBatchId) {
             fail('CONFLICT', 'Source candidate changed or was deleted');
           }
+          sourceOrdinal = source.ordinal;
           const running = store.one(`
             SELECT * FROM creation_doc_versions
             WHERE creation_id=? AND binding_revision=? AND file_path=? AND source_version_id=? AND status='running'
@@ -770,7 +774,7 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
           SELECT COUNT(*) AS count FROM creation_doc_versions
           WHERE creation_id=? AND binding_revision=? AND file_path=? AND status='running'
         `, id, bindingRevision, normalizedPath);
-        if (runningInDoc.count > 0) {
+        if (!sourceVersionId && runningInDoc.count > 0) {
           fail('BUSY', 'A version generation batch is already running for this document');
         }
 
@@ -805,7 +809,7 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
           `, id, bindingRevision, normalizedPath, versionId, safeLabel, '', 'model', 'running',
           null, 0, reservedPerRow, null, 0, ts, null,
-          safeBatchId, ordinal, candidate.modelRef, candidate.effort ?? null, safePrompt, mode, safeBaseHash, null, safeDigest,
+          safeBatchId, sourceOrdinal ?? ordinal, candidate.modelRef, candidate.effort ?? null, safePrompt, mode, safeBaseHash, null, safeDigest,
           0, null, 0,
           safeSelStart, safeSelEnd, safeSelOriginal, null, safeRefMetaJson, safeTriggeredBy,
           inputJson ? safeBatchId : snapshotBatchId, sourceVersionId);

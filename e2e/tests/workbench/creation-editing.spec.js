@@ -42,7 +42,7 @@ Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveS
     { id: 'model-b', ref: 'provider/model-b', provider: 'provider', label: 'Model B', effortOptions: ['medium'] },
     { id: 'model-c', ref: 'provider/model-c', provider: 'provider', label: 'Model C', effortOptions: ['high', 'max'] },
   ] } },
-  agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files', 'creation_doc_versions'] }] });
+  agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced'] }] });
 window.sessionSends = [];
 window.editRequests = [];
 window.referenceNotes = () => addCanvasContextRef(routeKey, { kind: 'source', fileName: 'notes.md', filePath: workDir + '/sources/notes.md' });
@@ -377,6 +377,7 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
     const versions = new Map();
     const brief = 'Keep the narrator close to the scene.';
     const requests = [];
+    const retries = [];
     const scope = width <= 720 ? 'rewrite_selection' : 'rewrite_doc';
     const addVersion = ({ id, label, source = 'manual', status = 'ready', modelRef = null, content = '', ...meta }) => {
       const record = {
@@ -451,6 +452,7 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
               } : {}),
               label: m.label || m.modelRef,
               source: 'model',
+              status: idx === 1 ? 'failed' : 'ready',
               modelRef: m.modelRef,
               content: selection
                 ? p.baseContent.slice(0, p.selectionStart) + fragment + p.baseContent.slice(p.selectionEnd)
@@ -460,6 +462,16 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
             return meta;
           });
           return route.fulfill({ json: { ok: true, data: { batchId: p.batchId, bindingRevision: 'rev-story-1', deduplicated: false, versions: created } } });
+        }
+        if (msg.op === 'continue_doc_version') {
+          retries.push(p);
+          const original = versions.get(p.versionId);
+          const updated = addVersion({ ...original, status: 'ready', id: 'gen-2-retried',
+            batchId: p.batchId, reviewBatchId: original.batchId, sourceVersionId: original.id,
+            label: 'Model B — retried', createdAt: new Date(Date.now() + 1_000).toISOString(),
+          });
+          const { content: _content, ...meta } = updated;
+          return route.fulfill({ json: { ok: true, data: { batchId: p.batchId, versions: [meta] } } });
         }
         if (msg.op === 'apply_doc_version') {
           expect(p.expectedContentHash).toBe(contentHash(disk));
@@ -557,6 +569,13 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
       referenceAttachments: [{ name: 'voice.txt', content: 'Keep the prose terse.' }],
     });
     expect(disk).toBe(original);
+    const middleCard = stage.locator('.canvas-compare-card').nth(1);
+    await middleCard.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(middleCard).toContainText('Model B — retried');
+    await expect(stage.locator('.canvas-compare-card')).toHaveCount(3);
+    expect(retries).toHaveLength(1);
+    expect(retries[0]).toMatchObject({ versionId: 'gen-2', batchId: expect.any(String) });
+    expect(retries[0].batchId).not.toBe(requests[0].batchId);
 
     await stage.getByRole('tab', { name: 'Diff', exact: true }).click();
     await expect(stage.locator('.canvas-versions-diff-body')).toContainText('Sharper tension');

@@ -183,12 +183,13 @@ export function groupVersionsIntoBatches(versions) {
 
   for (const ver of list) {
     if (ver.batchId && ver.source === 'model') {
-      let group = byBatch.get(ver.batchId);
+      const reviewBatchId = ver.reviewBatchId || ver.batchId;
+      let group = byBatch.get(reviewBatchId);
       if (!group) {
         group = {
           kind: 'batch',
-          key: `batch:${ver.batchId}`,
-          batchId: ver.batchId,
+          key: `batch:${reviewBatchId}`,
+          batchId: reviewBatchId,
           createdAt: ver.createdAt || '',
           mode: ver.mode || 'rewrite_doc',
           prompt: ver.prompt || '',
@@ -197,7 +198,7 @@ export function groupVersionsIntoBatches(versions) {
           triggeredBy: ver.triggeredBy || 'ui',
           versions: [],
         };
-        byBatch.set(ver.batchId, group);
+        byBatch.set(reviewBatchId, group);
         groups.push(group);
       }
       group.versions.push(ver);
@@ -224,6 +225,16 @@ export function groupVersionsIntoBatches(versions) {
 
   for (const g of groups) {
     if (g.kind === 'batch') {
+      const bySlot = new Map();
+      for (const version of g.versions) {
+        const slot = version.ordinal ?? version.id;
+        const selected = bySlot.get(slot);
+        if (!selected || version.sourceVersionId === selected.id
+          || (selected.sourceVersionId !== version.id && String(version.createdAt || '') > String(selected.createdAt || ''))) {
+          bySlot.set(slot, version);
+        }
+      }
+      g.versions = [...bySlot.values()];
       g.versions.sort((a, b) => {
         const oa = Number.isFinite(a?.ordinal) ? a.ordinal : 999;
         const ob = Number.isFinite(b?.ordinal) ? b.ordinal : 999;
@@ -372,12 +383,7 @@ export function renderSafeVersionMarkdown(text) {
   } catch {
     html = `<p>${escapeHtmlBasic(raw).replace(/\n/g, '<br>')}</p>`;
   }
-  const clean = sanitizeCreationHtml(html);
-  return String(clean || '').replace(/<img\b[^>]*>/gi, tag => {
-    const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
-    const alt = (altMatch?.[1] || altMatch?.[2] || '').trim();
-    return alt ? `[${escapeHtmlBasic(alt)}]` : '';
-  });
+  return sanitizeCreationHtml(html, { stripImages: true });
 }
 
 /**

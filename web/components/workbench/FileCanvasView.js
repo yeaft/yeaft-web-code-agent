@@ -16,7 +16,7 @@ import {
   spliceExcerptIntoDocument,
 } from '../../utils/creation-doc-versions.js';
 import { useCreationsStore } from '../../stores/creations.js';
-import { useCreationDocVersionsStore, supportsCreationDocVersions } from '../../stores/creation-doc-versions.js';
+import { useCreationDocVersionsStore, supportsCreationDocVersions, isRetryableDocVersion } from '../../stores/creation-doc-versions.js';
 import { useChatStore } from '../../stores/chat.js';
 import SvgPreview from '../files/SvgPreview.js';
 import CanvasInlineEditPopover from './CanvasInlineEditPopover.js';
@@ -1120,7 +1120,7 @@ export default {
 
           <!-- Full-width 3-Model Side-by-Side Review & Fusion Overlay -->
           <CanvasVersionCompareStage
-            :visible="compareStageOpen && Boolean(liveCompareBatch)"
+            :visible="showVersionsButton && compareStageOpen && Boolean(liveCompareBatch)"
             :agent-id="agentId"
             :creation-id="creationId"
             :binding-revision="bindingRevision"
@@ -1137,7 +1137,7 @@ export default {
             @apply-fused-draft="onApplyFusedDraft"
             @save-fused-version="onSaveFusedVersion"
             @continue-version="onContinueDocVersion"
-            @retry-candidate="onRetryCompareCandidate"
+            @retry-candidate="onContinueDocVersion"
             @cancel-version="onCancelCompareVersion"
             @copy-excerpt="onCopyVersionExcerpt"
           />
@@ -2696,43 +2696,17 @@ export default {
           props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value, ver.id,
           { locale: getLocale() },
         );
-        if (res?.batchId) {
-          panelFocusSeq += 1;
-          panelFocusBatch.value = { seq: panelFocusSeq, batchId: res.batchId, openCompare: false };
-          if (compareStageOpen.value) {
-            compareBatchKey.value = `batch:${res.batchId}`;
-          }
-        }
-        showCanvasNotice(tr('creation.versions.continuingNotice', 'Continuing generation…'));
-      } catch (err) {
-        showCanvasNotice(err?.message || tr('creation.versions.generateFailed', 'Failed to continue generation'));
-      }
-    };
-
-    const onRetryCompareCandidate = async (ver) => {
-      if (!ver?.modelRef || !versionsStore || !props.agentId || !props.creationId || !props.bindingRevision || !persistedDocKey.value) return;
-      try {
-        const res = await versionsStore.generateVersions(
-          props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value,
-          {
-            mode: ver.mode || 'rewrite_doc',
-            prompt: ver.prompt || '',
-            ...(ver.mode !== 'draft_from_outline' ? { baseContent: props.file?.content || '' } : {}),
-            ...(ver.mode === 'rewrite_selection' && Number.isInteger(ver.selectionStart) && Number.isInteger(ver.selectionEnd) ? {
-              selectionStart: ver.selectionStart,
-              selectionEnd: ver.selectionEnd,
-            } : {}),
-            models: [{ modelRef: ver.modelRef, ...(ver.effort ? { effort: ver.effort } : {}), label: ver.label }],
-            locale: getLocale(),
-            category: props.category,
-          },
-        );
-        if (res?.batchId) {
-          panelFocusSeq += 1;
-          panelFocusBatch.value = { seq: panelFocusSeq, batchId: res.batchId, openCompare: false };
+        if (res) {
+          const reviewBatchId = res.versions?.[0]?.reviewBatchId || res.batchId;
+          if (reviewBatchId) onOpenCompareStage({ batch: { batchId: reviewBatchId } });
+          showCanvasNotice(isRetryableDocVersion(ver)
+            ? tr('creation.versions.retryingNotice', 'Retrying candidate…')
+            : tr('creation.versions.continuingNotice', 'Continuing generation…'));
         }
       } catch (err) {
-        showCanvasNotice(err?.message || tr('creation.versions.generateFailed', 'Retry failed'));
+        showCanvasNotice(err?.errorCode === 'unsupported_capability'
+          ? tr('creation.versions.enhancedUpgrade', 'Upgrade the Agent to use reference files, presets, or retry and continue candidates.')
+          : err?.message || tr('creation.versions.generateFailed', 'Failed to resume version generation'));
       }
     };
 
@@ -3351,7 +3325,6 @@ export default {
       onOpenCompareStage,
       closeCompareStage,
       onContinueDocVersion,
-      onRetryCompareCandidate,
       onCancelCompareVersion,
       onSaveFusedVersion,
       onApplyReviewedVersion,

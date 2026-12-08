@@ -1417,7 +1417,7 @@ export function createDocVersionService({
         expectedBindingRevision, filePath, versionId: sourceVersionId,
       });
       if (!src.modelRef) fail('INVALID_REQUEST', 'Only model-generated versions can be continued');
-      const retry = src.status === 'failed' || src.status === 'cancelled';
+      const retry = ['failed', 'cancelled', 'interrupted'].includes(src.status);
       if (!retry && (src.status !== 'ready' || !src.content?.trim())) {
         fail('INVALID_STATE', 'Only finished model candidates can be continued or retried');
       }
@@ -1504,7 +1504,11 @@ export function createDocVersionService({
       });
 
       if (reserved.deduplicated) return reserved;
-      notifyChanged(id, expectedBindingRevision, filePath, { batchId, action: 'batch_started', triggeredBy: meta?.triggeredBy === 'session' ? 'session' : 'ui' });
+      notifyChanged(id, expectedBindingRevision, filePath, {
+        batchId, reviewBatchId: reserved.versions[0]?.reviewBatchId,
+        action: 'batch_started', triggeredBy: meta?.triggeredBy === 'session' ? 'session' : 'ui',
+        mode: src.mode || 'rewrite_doc', versionCount: 1,
+      });
       try {
         launchVersion({ id, expectedBindingRevision, filePath, batchId, versionId, meta,
           adapter: configured.adapter, candidate: validated, prompts, locale,

@@ -10,6 +10,7 @@ const { defineStore } = Pinia;
 
 const KEY_SEP = '\u001f';
 const RUNNING_POLL_MS = 20_000;
+const LIVE_SNAPSHOT_POLL_MS = 3_000;
 const RUNNING_RECONCILE_DELAYS_MS = [1_500, 4_000, 10_000, 20_000];
 const runningPollTimers = new Map();
 const scopeReconcileTimers = new Map();
@@ -32,14 +33,32 @@ export function docVersionPrefsKey(agentId, creationId, bindingRevision) {
   return `${agentId}${KEY_SEP}${creationId}${KEY_SEP}${bindingRevision}`;
 }
 
-export function supportsCreationDocVersions(chatStore, agentId) {
+export function supportsCreationDocVersions(chatStore, agentId, { enhanced = false } = {}) {
   if (!agentId || !chatStore) return false;
   if (chatStore.creationDocVersionsSupported !== true) return false;
   const agents = Array.isArray(chatStore.agents) ? chatStore.agents : [];
   const agent = agents.find(candidate => candidate?.id === agentId)
     || (chatStore.currentAgentInfo?.id === agentId ? chatStore.currentAgentInfo : null);
   if (!agent || agent.online === false || agent.status === 'offline') return false;
-  return Array.isArray(agent.capabilities) && agent.capabilities.includes('creation_doc_versions');
+  return Array.isArray(agent.capabilities) && agent.capabilities.includes('creation_doc_versions')
+    && (!enhanced || agent.capabilities.includes('creation_doc_versions_enhanced'));
+}
+
+export function isRetryableDocVersion(version) {
+  return Boolean(version?.batchId && version?.modelRef
+    && ['failed', 'cancelled'].includes(version.status));
+}
+
+function requireEnhancedVersions(agentId) {
+  if (!supportsCreationDocVersions(useChatStore(), agentId, { enhanced: true })) {
+    throw Object.assign(new Error('Agent upgrade required for enhanced document versions'), {
+      errorCode: 'unsupported_capability',
+    });
+  }
+}
+
+function emptyStream(startedAt = Date.now()) {
+  return { text: '', lastSeq: 0, gap: false, phase: 'thinking', continuationRound: 0, startedAt, lastEventAt: Date.now() };
 }
 
 function createEmptyBucket() {
@@ -110,6 +129,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
     contentsByKey: {},
     streamsByKey: {},
     registeredBatches: {},
+    restartingByKey: {},
     activeListenersByScope: {},
     presetsByAgent: {},
     rememberedRefFilesByKey: {},
@@ -166,6 +186,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
 
     async loadPresets(agentId, creationId = '', bindingRevision = '') {
       if (!agentId) return null;
+      requireEnhancedVersions(agentId);
       const creationsStore = useCreationsStore();
       const gen = versionStoreGen;
       const prev = this.presetsByAgent[agentId] || { presets: [], lastUsedModels: [], loaded: false, loading: false };
@@ -196,6 +217,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
 
     async savePreset(agentId, { presetId = '', name, models = [], isDefault = false } = {}) {
       if (!agentId) return null;
+      requireEnhancedVersions(agentId);
       const creationsStore = useCreationsStore();
       const gen = versionStoreGen;
       const res = await creationsStore.request(agentId, 'save_doc_version_preset', {
@@ -223,6 +245,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
 
     async deletePreset(agentId, presetId) {
       if (!agentId || !presetId) return null;
+      requireEnhancedVersions(agentId);
       const creationsStore = useCreationsStore();
       const gen = versionStoreGen;
       const res = await creationsStore.request(agentId, 'delete_doc_version_preset', { presetId });
@@ -301,7 +324,8 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
             this._ensureRunningPoll(scope);
           }
         });
-      }, RUNNING_POLL_MS);
+      }, this.bucketsByKey[scopeKey]?.hasStreamSnapshots && this.activeListenersByScope[scopeKey]
+        ? LIVE_SNAPSHOT_POLL_MS : RUNNING_POLL_MS);
       runningPollTimers.set(scopeKey, timer);
     },
 
@@ -311,6 +335,8 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       const gen = versionStoreGen;
       const key = docVersionsScopeKey(agentId, creationId, bindingRevision, filePath);
       const bucket = this._ensureBucket(key);
+      const requestSeq = (bucket.requestSeq || 0) + 1;
+      bucket.requestSeq = requestSeq;
       bucket.loading = true;
       bucket.error = null;
       try {
@@ -323,58 +349,61 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
           ...(checkApplyId ? { checkApplyId } : {}),
         });
         if (gen !== versionStoreGen) return null;
+        if (requestSeq !== bucket.requestSeq) return res;
         const incoming = Array.isArray(res?.versions) ? res.versions : [];
         const merged = append ? [...bucket.versions] : [];
+        const liveSnapshots = new Map((Array.isArray(res?.streams) ? res.streams : [])
+          .filter(stream => typeof stream?.versionId === 'string').map(stream => [stream.versionId, stream]));
+        bucket.hasStreamSnapshots = Array.isArray(res?.streams);
         for (const item of incoming) {
           if (!item?.id) continue;
           const idx = merged.findIndex(existing => existing?.id === item.id);
           if (idx >= 0) merged[idx] = { ...merged[idx], ...item };
           else merged.push(item);
-        }
-        // Clean up stream buffers for versions that have reached terminal status.
-        let hasRunning = false;
-        for (const item of merged) {
-          if (!item?.id) continue;
+          const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, item.id);
           if (item.status === 'running') {
-            hasRunning = true;
-            const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, item.id);
-            if (!this.streamsByKey[sKey]) {
-              const startedAt = Date.parse(item.createdAt) || Date.now();
+            const previous = this.streamsByKey[sKey] || emptyStream(Date.parse(item.createdAt) || Date.now());
+            const snapshot = liveSnapshots.get(item.id);
+            // Snapshots arrive via an authorized exact-scope RPC. They replace
+            // (never append to) the live preview, and cannot undo newer deltas.
+            if (snapshot && snapshot.batchId === item.batchId && typeof snapshot.text === 'string'
+              && Number.isSafeInteger(snapshot.lastSeq) && snapshot.lastSeq >= previous.lastSeq) {
               this.streamsByKey[sKey] = {
-                text: '',
-                lastSeq: 0,
+                ...previous,
+                text: snapshot.text,
+                lastSeq: snapshot.lastSeq,
                 gap: false,
-                phase: 'thinking',
-                continuationRound: 0,
-                startedAt,
+                phase: snapshot.phase || previous.phase,
+                continuationRound: snapshot.continuationRound ?? previous.continuationRound,
                 lastEventAt: Date.now(),
               };
+            } else if (!this.streamsByKey[sKey]) {
+              this.streamsByKey[sKey] = previous;
             }
-            continue;
+          } else {
+            delete this.streamsByKey[sKey];
           }
-          const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, item.id);
-          if (Object.hasOwn(this.streamsByKey, sKey)) delete this.streamsByKey[sKey];
         }
-        if (hasRunning) {
+        bucket.versions = merged;
+        if (merged.some(item => item.status === 'running')) {
           this._ensureRunningPoll({ agentId, creationId, bindingRevision, filePath });
         } else {
           clearRunningPoll(key);
           clearScopeReconcileTimer(key);
           scopeReconcileAttempts.delete(key);
         }
-        bucket.versions = merged;
         bucket.nextCursor = res?.nextCursor ?? null;
         bucket.archivedCount = Number(res?.archivedCount || 0);
         bucket.loaded = true;
         bucket.revision += 1;
         return res;
       } catch (error) {
-        if (gen === versionStoreGen) {
+        if (gen === versionStoreGen && requestSeq === bucket.requestSeq) {
           bucket.error = error?.message || 'Failed to load versions';
         }
         throw error;
       } finally {
-        if (gen === versionStoreGen) bucket.loading = false;
+        if (gen === versionStoreGen && requestSeq === bucket.requestSeq) bucket.loading = false;
       }
     },
 
@@ -422,7 +451,9 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       if (!agentId || !creationId || !expectedBindingRevision || !filePath || !versionId) return null;
       const cKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, versionId);
       const existing = this.contentsByKey[cKey];
-      if (!force && existing?.loaded && typeof existing.content === 'string') {
+      const known = this.getBucket(agentId, creationId, expectedBindingRevision, filePath)?.versions?.find(item => item.id === versionId);
+      if (!force && existing?.loaded && typeof existing.content === 'string'
+        && (!known?.contentHash || existing.version?.contentHash === known.contentHash)) {
         return existing;
       }
       const creationsStore = useCreationsStore();
@@ -541,6 +572,10 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
     },
 
     async generateVersions(agentId, creationId, bindingRevision, filePath, options = {}) {
+      const enhanced = supportsCreationDocVersions(useChatStore(), agentId, { enhanced: true });
+      const usesEnhancedInput = options.referenceFiles?.length || options.referenceAttachments?.length
+        || options.useRememberedReferences === true || options.selectionText || options.presetName;
+      if (!enhanced && usesEnhancedInput) requireEnhancedVersions(agentId);
       const creationsStore = useCreationsStore();
       const gen = versionStoreGen;
       const batchId = options.batchId || randomClientId('vbatch');
@@ -565,13 +600,13 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
           ...(options.baseContent !== undefined ? { baseContent: options.baseContent } : {}),
           ...(options.selectionStart !== undefined ? { selectionStart: options.selectionStart } : {}),
           ...(options.selectionEnd !== undefined ? { selectionEnd: options.selectionEnd } : {}),
-          ...(options.selectionText !== undefined ? { selectionText: options.selectionText } : {}),
+          ...(options.selectionText ? { selectionText: options.selectionText } : {}),
           ...(options.outline !== undefined ? { outline: options.outline } : {}),
           ...(options.extraContext ? { extraContext: options.extraContext } : {}),
-          ...(Array.isArray(options.referenceFiles) ? { referenceFiles: options.referenceFiles } : {}),
+          ...(enhanced && Array.isArray(options.referenceFiles) ? { referenceFiles: options.referenceFiles } : {}),
           ...(Array.isArray(options.referenceAttachments) && options.referenceAttachments.length > 0
             ? { referenceAttachments: options.referenceAttachments } : {}),
-          ...(options.useRememberedReferences !== undefined ? { useRememberedReferences: Boolean(options.useRememberedReferences) } : {}),
+          ...(enhanced && options.useRememberedReferences !== undefined ? { useRememberedReferences: Boolean(options.useRememberedReferences) } : {}),
           ...(options.presetName ? { presetName: options.presetName } : {}),
           models: options.models || [],
           ...(options.locale ? { locale: options.locale } : {}),
@@ -608,7 +643,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
           const prevPresets = this.presetsByAgent[agentId] || { presets: [], lastUsedModels: [], loaded: false, loading: false };
           this.presetsByAgent[agentId] = { ...prevPresets, lastUsedModels: options.models.slice() };
         }
-        if (Array.isArray(options.referenceFiles)) {
+        if (enhanced && Array.isArray(options.referenceFiles)) {
           this.rememberedRefFilesByKey[docVersionPrefsKey(agentId, creationId, bindingRevision)] = options.referenceFiles.slice();
         }
         bucket.loaded = true;
@@ -623,49 +658,43 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
     },
 
     async continueVersion(agentId, creationId, bindingRevision, filePath, versionId, { locale } = {}) {
-      const creationsStore = useCreationsStore();
+      requireEnhancedVersions(agentId);
       const gen = versionStoreGen;
-      const res = await creationsStore.request(agentId, 'continue_doc_version', {
-        creationId,
-        expectedBindingRevision: bindingRevision,
-        filePath,
-        versionId,
-        ...(locale ? { locale } : {}),
-      });
-      if (gen !== versionStoreGen) return res;
-      if (res?.batchId) {
-        const batchKey = `${agentId}${KEY_SEP}${creationId}${KEY_SEP}${bindingRevision}${KEY_SEP}${filePath}${KEY_SEP}${res.batchId}`;
-        this.registeredBatches[batchKey] = {
-          agentId,
-          creationId,
-          bindingRevision,
-          filePath,
-          batchId: res.batchId,
-          createdAt: Date.now(),
-        };
-      }
+      const scope = { agentId, creationId, bindingRevision, filePath };
       const bKey = docVersionsScopeKey(agentId, creationId, bindingRevision, filePath);
+      const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, versionId);
+      if (this.restartingByKey[sKey]) return null;
+      const batchId = randomClientId('vbatch');
+      const batchKey = `${bKey}${KEY_SEP}${batchId}`;
       const bucket = this._ensureBucket(bKey);
-      const nowTs = Date.now();
-      for (const item of Array.isArray(res?.versions) ? res.versions : []) {
-        bucket.versions = upsertVersionMeta(bucket.versions, item);
-        if (item.status === 'running') {
-          const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, item.id);
-          this.streamsByKey[sKey] = {
-            text: '',
-            lastSeq: 0,
-            gap: false,
-            phase: 'continuing',
-            continuationRound: 1,
-            startedAt: nowTs,
-            lastEventAt: nowTs,
-          };
+      this.restartingByKey[sKey] = true;
+      this.registeredBatches[batchKey] = { ...scope, batchId, createdAt: Date.now() };
+      try {
+        const res = await useCreationsStore().request(agentId, 'continue_doc_version', {
+          creationId, expectedBindingRevision: bindingRevision, filePath, versionId, batchId,
+          ...(locale ? { locale } : {}),
+        });
+        if (gen !== versionStoreGen) return null;
+        // Retry creates an immutable descendant, not a fourth slot. The
+        // response can point at an already-running descendant from another tab.
+        const item = res?.versions?.find(candidate => candidate.sourceVersionId === versionId && candidate.batchId === res.batchId);
+        if (!item) throw new Error('Agent did not resume the requested document version');
+        if (!bucket.versions.some(existing => existing.id === item.id)) {
+          bucket.versions = upsertVersionMeta(bucket.versions, item);
+          bucket.revision += 1;
+        }
+        if (item.status === 'running') this._ensureRunningPoll(scope);
+        bucket.loaded = true;
+        return res;
+      } catch (error) {
+        if (gen === versionStoreGen) this._scheduleScopeReconcile(scope, { resetAttempts: true });
+        throw error;
+      } finally {
+        if (gen === versionStoreGen) {
+          delete this.restartingByKey[sKey];
+          delete this.registeredBatches[batchKey];
         }
       }
-      this._ensureRunningPoll({ agentId, creationId, bindingRevision, filePath });
-      bucket.loaded = true;
-      bucket.revision += 1;
-      return res;
     },
 
     async cancelVersion(agentId, versionId) {
@@ -710,20 +739,12 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
         const batchKey = batchId ? `${agentId}${KEY_SEP}${creationId}${KEY_SEP}${bindingRevision}${KEY_SEP}${filePath}${KEY_SEP}${batchId}` : '';
         const bKey = docVersionsScopeKey(agentId, creationId, bindingRevision, filePath);
         const bucket = this.bucketsByKey[bKey];
-        const knownRunning = bucket?.versions?.some(v => v?.id === versionId && v.status === 'running');
-        if (!knownRunning && (!batchKey || !this.registeredBatches[batchKey])) return;
-
         const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, versionId);
+        const version = bucket?.versions?.find(v => v?.id === versionId);
+        if (version?.batchId && version.batchId !== batchId) return;
+        if (version ? version.status !== 'running' : (!batchKey || !this.registeredBatches[batchKey])) return;
         const nowTs = Date.now();
-        const prev = this.streamsByKey[sKey] || {
-          text: '',
-          lastSeq: 0,
-          gap: false,
-          phase: 'thinking',
-          continuationRound: 0,
-          startedAt: nowTs,
-          lastEventAt: nowTs,
-        };
+        const prev = this.streamsByKey[sKey] || emptyStream(nowTs);
         if (seq <= prev.lastSeq) return; // Ignore duplicate or reordered frames.
         const gap = prev.gap || seq !== prev.lastSeq + 1;
         const nextPhase = typeof payload.phase === 'string' && payload.phase
@@ -733,6 +754,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
           ? payload.continuationRound
           : prev.continuationRound;
         this.streamsByKey[sKey] = {
+          ...prev,
           text: gap ? prev.text : `${prev.text}${delta}`,
           lastSeq: seq,
           gap,
@@ -768,7 +790,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
               creationId,
               bindingRevision,
               filePath,
-              batchId: payload.batchId,
+              batchId: payload.reviewBatchId || payload.batchId,
               mode: payload.mode || 'rewrite_doc',
               versionCount: Number(payload.versionCount) || 0,
               models: Array.isArray(payload.models) ? payload.models : [],
@@ -782,7 +804,6 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
         if (payload.versionId && payload.action === 'settled') {
           const sKey = docVersionContentKey(agentId, creationId, bindingRevision, filePath, payload.versionId);
           delete this.streamsByKey[sKey];
-          delete this.contentsByKey[sKey];
           const bucket = this.bucketsByKey[bKey];
           if (bucket && typeof payload.status === 'string' && payload.status && payload.status !== 'running') {
             const idx = bucket.versions.findIndex(v => v?.id === payload.versionId);
@@ -791,7 +812,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
               next[idx] = {
                 ...next[idx],
                 status: payload.status,
-                ...(payload.incomplete === true ? { incomplete: true } : {}),
+                ...(typeof payload.incomplete === 'boolean' ? { incomplete: payload.incomplete } : {}),
               };
               bucket.versions = next;
               bucket.revision += 1;
@@ -838,6 +859,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
     },
 
     reconcileAfterReconnect(agentId = null) {
+      const gen = versionStoreGen;
       const filterAgentId = agentId ? String(agentId).trim() : null;
       const scopesToRefresh = new Map();
       for (const [key, entry] of Object.entries(this.activeListenersByScope)) {
@@ -859,15 +881,9 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
         if (chatStore && !supportsCreationDocVersions(chatStore, scope.agentId)) continue;
         const scopeKey = docVersionsScopeKey(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath);
         clearRunningPoll(scopeKey);
-        const prefix = `${scope.agentId}${KEY_SEP}${scope.creationId}${KEY_SEP}${scope.bindingRevision}${KEY_SEP}${scope.filePath}${KEY_SEP}`;
-        for (const sKey of Object.keys(this.streamsByKey)) {
-          if (sKey.startsWith(prefix)) {
-            delete this.streamsByKey[sKey];
-          }
-        }
         tasks.push(
           this.loadVersions(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath).catch(() => {
-            this._scheduleScopeReconcile(scope, { resetAttempts: true });
+            if (gen === versionStoreGen) this._scheduleScopeReconcile(scope, { resetAttempts: true });
           }),
         );
       }
@@ -883,6 +899,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       this.contentsByKey = {};
       this.streamsByKey = {};
       this.registeredBatches = {};
+      this.restartingByKey = {};
       this.activeListenersByScope = {};
       this.presetsByAgent = {};
       this.rememberedRefFilesByKey = {};

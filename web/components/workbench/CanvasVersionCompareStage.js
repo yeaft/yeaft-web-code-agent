@@ -1,4 +1,4 @@
-import { useCreationDocVersionsStore } from '../../stores/creation-doc-versions.js';
+import { useCreationDocVersionsStore, isRetryableDocVersion } from '../../stores/creation-doc-versions.js';
 import { computeInlineDiff } from '../../utils/creation-categories.js';
 import {
   alignBatchParagraphs,
@@ -202,7 +202,7 @@ export default {
               @click="requestApplyWhole(item.version)"
             >{{ tr('creation.versions.applyWhole', 'Use whole') }}</button>
             <button
-              v-if="item.version.status === 'failed' || item.version.status === 'cancelled'"
+              v-if="isRetryableDocVersion(item.version)"
               type="button"
               class="canvas-tool-btn canvas-tool-compact"
               @click="$emit('retry-candidate', item.version)"
@@ -443,7 +443,8 @@ export default {
     ));
 
     const enrichedCandidates = Vue.computed(() => batchVersions.value.map((ver, idx) => {
-      const letter = LETTERS[idx] || String(idx + 1);
+      const ordinal = ver.ordinal ?? idx;
+      const letter = LETTERS[ordinal] || String(ordinal + 1);
       const entry = versionsStore?.getVersionContent?.(props.agentId, props.creationId, ver.bindingRevision, ver.filePath, ver.id) || null;
       const stream = ver.status === 'running'
         ? versionsStore?.getStream?.(props.agentId, props.creationId, ver.bindingRevision, ver.filePath, ver.id) || null
@@ -671,7 +672,7 @@ export default {
 
     // Load content for every ready candidate in the visible batch automatically
     Vue.watch(
-      () => [props.visible, props.agentId, props.creationId, props.bindingRevision, batchVersions.value.map(v => `${v.id}:${v.status}`).join(',')],
+      () => [props.visible, props.agentId, props.creationId, props.bindingRevision, batchVersions.value.map(v => `${v.id}:${v.status}:${v.contentHash || ''}`).join(',')],
       () => {
         if (!props.visible || !props.agentId || !props.creationId || !props.bindingRevision) return;
         for (const ver of batchVersions.value) {
@@ -795,6 +796,7 @@ export default {
       emitSaveFusedVersion,
       emitApplyFusedDraft,
       requestApplyWhole,
+      isRetryableDocVersion,
       runningStatusText,
       modeLabel,
       statusText,

@@ -202,7 +202,7 @@ export function createSessionDocVersionsHandler({
           creationId,
           bindingRevision,
           filePath: input.filePath,
-          batchId: started.batchId,
+          batchId: started.versions?.[0]?.reviewBatchId || started.batchId,
           completed: true,
           versions: refreshed.map(v => v && { ...v, content: undefined }),
         };
@@ -212,13 +212,13 @@ export function createSessionDocVersionsHandler({
         creationId,
         bindingRevision,
         filePath: input.filePath,
-        batchId: started.batchId,
+        batchId: started.versions?.[0]?.reviewBatchId || started.batchId,
         versions: started.versions,
         uiAction: {
           type: 'open_doc_versions',
           creationId,
           filePath: input.filePath,
-          batchId: started.batchId,
+          batchId: started.versions?.[0]?.reviewBatchId || started.batchId,
         },
       };
     }

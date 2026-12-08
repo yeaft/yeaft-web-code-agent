@@ -7691,7 +7691,7 @@ describe('Creation document versions helpers & store', () => {
       chat.agents = [{
         id: 'ag-mm',
         online: true,
-        capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'],
+        capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced'],
       }];
       const reqSpy = vi.spyOn(creations, 'request').mockImplementation(async (_agentId, op, payload) => {
         if (op === 'list_doc_versions') {
@@ -7851,6 +7851,149 @@ describe('Creation document versions helpers & store', () => {
       versions.clearAll();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('rehydrates exact-scope running snapshots on browser reopen and reconnect without dropping completed content or newer deltas', async () => {
+    const { useCreationDocVersionsStore } = await import('../../web/stores/creation-doc-versions.js');
+    const { useChatStore } = await import('../../web/stores/chat.js');
+    const { useCreationsStore } = await import('../../web/stores/creations.js');
+    const { groupVersionsIntoBatches } = await import('../../web/utils/creation-doc-versions.js');
+    const versions = useCreationDocVersionsStore();
+    versions.clearAll();
+    const chat = useChatStore();
+    chat.creationDocVersionsSupported = true;
+    chat.agents = [{ id: 'agent-live', online: true, capabilities: ['creation_doc_versions', 'creation_doc_versions_enhanced'] }];
+    const scope = ['agent-live', 'book', 'rev-1', 'chapter.md'];
+    const identity = { source: 'model', batchId: 'original-batch', bindingRevision: 'rev-1', filePath: 'chapter.md' };
+    const ready = { ...identity, id: 'done', status: 'ready', ordinal: 0, contentHash: 'done-hash' };
+    const running = { ...identity, id: 'live', status: 'running', ordinal: 1 };
+    const snapshot = (text, lastSeq) => ({ versionId: 'live', batchId: 'original-batch', text, lastSeq, phase: 'streaming' });
+    const list = streams => ({ versions: [running, ready], streams });
+    const request = vi.spyOn(useCreationsStore(), 'request')
+      .mockResolvedValueOnce(list([snapshot('Complete prefix', 3), { ...snapshot('different batch', 9), versionId: 'done' }]))
+      .mockResolvedValueOnce({ version: { ...ready, content: 'Completed sibling text' } })
+      .mockResolvedValueOnce(list([snapshot('stale prefix', 2)]))
+      .mockResolvedValueOnce(list([snapshot('Complete prefix plus after gap', 7)]));
+    vi.useFakeTimers();
+    try {
+      versions.registerOpenScope(...scope);
+      await versions.loadVersions(...scope);
+      expect(versions.getStream(...scope, 'live')).toMatchObject({ text: 'Complete prefix', lastSeq: 3 });
+      expect(versions.getStream(...scope, 'done')).toBeNull();
+      const completed = await versions.loadVersionContent(...scope, 'done');
+      const delta = (seq, text) => versions.handleDocVersionEvent(scope[0], 'doc_version_delta', {
+        creationId: scope[1], ...identity, versionId: 'live', seq, delta: text,
+      });
+      delta(4, ' plus');
+      await versions.reconcileAfterReconnect();
+      expect(versions.getStream(...scope, 'live')).toMatchObject({ text: 'Complete prefix plus', lastSeq: 4 });
+      delta(6, ' after gap');
+      expect(versions.getStream(...scope, 'live').gap).toBe(true);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(versions.getStream(...scope, 'live')).toMatchObject({ text: 'Complete prefix plus after gap', lastSeq: 7, gap: false });
+      const group = groupVersionsIntoBatches(versions.getBucket(...scope).versions)[0];
+      expect(group.versions.map(v => [v.id, v.ordinal])).toEqual([['done', 0], ['live', 1]]);
+      expect(await versions.loadVersionContent(...scope, 'done')).toEqual(completed);
+      expect(request).toHaveBeenCalledTimes(4);
+
+      let deliver;
+      request.mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+      const pending = versions.loadVersions(...scope);
+      useCreationsStore().clearAll(); // same reset used on authentication changes
+      deliver(list([snapshot('old owner text', 8)]));
+      await pending;
+      expect(versions.getBucket(...scope)).toBeNull();
+      expect(versions.getVersionContent(...scope, 'done')).toBeNull();
+      expect(versions.getStream(...scope, 'live')).toBeNull();
+    } finally {
+      versions.clearAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries a single candidate against its original batch and preserves early frames and sibling identity', async () => {
+    const { useCreationDocVersionsStore } = await import('../../web/stores/creation-doc-versions.js');
+    const { useChatStore } = await import('../../web/stores/chat.js');
+    const { useCreationsStore } = await import('../../web/stores/creations.js');
+    const { groupVersionsIntoBatches } = await import('../../web/utils/creation-doc-versions.js');
+    const versions = useCreationDocVersionsStore();
+    const chat = useChatStore();
+    chat.creationDocVersionsSupported = true;
+    chat.agents = [{ id: 'agent-retry', capabilities: ['creation_doc_versions', 'creation_doc_versions_enhanced'] }];
+    const scope = ['agent-retry', 'book-r', 'rev-1', 'chapter.md'];
+    const identity = { source: 'model', batchId: 'original-batch', bindingRevision: 'rev-1', filePath: 'chapter.md' };
+    const ready = { ...identity, id: 'done', status: 'ready', ordinal: 0 };
+    const failed = { ...identity, id: 'candidate', status: 'failed', ordinal: 1, modelRef: 'provider/model' };
+    const request = vi.spyOn(useCreationsStore(), 'request').mockResolvedValueOnce({ versions: [failed, ready] });
+    try {
+      await versions.loadVersions(...scope);
+      request.mockImplementationOnce(async (_agent, _op, { batchId }) => {
+        expect(batchId).not.toBe(failed.batchId);
+        const descendant = { ...failed, batchId, reviewBatchId: failed.batchId,
+          id: 'candidate-retry', sourceVersionId: failed.id, status: 'running' };
+        versions.handleDocVersionEvent(scope[0], 'doc_version_delta', {
+          ...identity, batchId, creationId: scope[1], versionId: descendant.id, seq: 1, delta: 'Early output',
+        });
+        return { batchId, versions: [descendant] };
+      });
+      await versions.continueVersion(...scope, failed.id, { locale: 'en' });
+      expect(request).toHaveBeenLastCalledWith(scope[0], 'continue_doc_version', {
+        creationId: scope[1], expectedBindingRevision: scope[2], filePath: scope[3], batchId: expect.any(String), versionId: failed.id, locale: 'en',
+      });
+      expect(versions.getStream(...scope, 'candidate-retry')).toMatchObject({ text: 'Early output', lastSeq: 1 });
+      const groups = groupVersionsIntoBatches(versions.getBucket(...scope).versions);
+      expect(groups.map(g => g.versions.map(v => [v.id, v.ordinal, v.status]))).toEqual([[['done', 0, 'ready'], ['candidate-retry', 1, 'running']]]);
+    } finally {
+      versions.clearAll();
+    }
+  });
+
+  it('omits empty enhanced fields on an old Agent but rejects real enhanced requests instead of dropping references', async () => {
+    const { useCreationDocVersionsStore } = await import('../../web/stores/creation-doc-versions.js');
+    const { useChatStore } = await import('../../web/stores/chat.js');
+    const { useCreationsStore } = await import('../../web/stores/creations.js');
+    const versions = useCreationDocVersionsStore();
+    const chat = useChatStore();
+    chat.creationDocVersionsSupported = true;
+    chat.agents = [{ id: 'agent-legacy', capabilities: ['creation_doc_versions'] }];
+    const scope = ['agent-legacy', 'book', 'rev-1', 'chapter.md'];
+    const request = vi.spyOn(useCreationsStore(), 'request').mockResolvedValue({ versions: [] });
+    try {
+      const options = { models: [{ modelRef: 'provider/model' }], referenceFiles: [], referenceAttachments: [],
+        useRememberedReferences: false, selectionText: '', extraContext: 'Notes supported by the legacy protocol' };
+      await versions.generateVersions(...scope, options);
+      expect(request).toHaveBeenLastCalledWith(scope[0], 'generate_doc_versions', {
+        creationId: scope[1], expectedBindingRevision: scope[2], filePath: scope[3],
+        batchId: expect.any(String), mode: 'rewrite_doc', prompt: '', models: options.models, extraContext: options.extraContext,
+      });
+      for (const extra of [{ referenceFiles: ['brief.md'] }, { referenceAttachments: [{ name: 'local.txt', content: 'Private' }] },
+        { useRememberedReferences: true }, { selectionText: 'A selection' }, { presetName: 'A preset' }]) {
+        await expect(versions.generateVersions(...scope, { ...options, ...extra })).rejects.toMatchObject({ errorCode: 'unsupported_capability' });
+      }
+      await expect(versions.continueVersion(...scope, 'failed')).rejects.toMatchObject({ errorCode: 'unsupported_capability' });
+      await expect(versions.loadPresets(scope[0], scope[1], scope[2])).rejects.toMatchObject({ errorCode: 'unsupported_capability' });
+      expect(request).toHaveBeenCalledTimes(1);
+      chat.agents[0].capabilities.push('creation_doc_versions_enhanced');
+      await versions.generateVersions(...scope, { ...options, referenceFiles: ['brief.md'] });
+      expect(request).toHaveBeenLastCalledWith(scope[0], 'generate_doc_versions', expect.objectContaining({ referenceFiles: ['brief.md'] }));
+    } finally {
+      versions.clearAll();
+    }
+  });
+
+  it('renders candidate image labels as plain text without inserting image nodes', async () => {
+    const { renderSafeVersionMarkdown } = await import('../../web/utils/creation-doc-versions.js');
+    const previousMarked = globalThis.marked;
+    globalThis.marked = { parse: text => text };
+    try {
+      const html = renderSafeVersionMarkdown('<p>Before <img alt="A > B &amp; &lt;b&gt;example&lt;/b&gt;" src="https://example.test/hidden"> after</p>');
+      const body = new DOMParser().parseFromString(html, 'text/html').body;
+      expect(body.querySelector('img, b')).toBeNull();
+      expect(body.textContent).toBe('Before [A > B & <b>example</b>] after');
+    } finally {
+      if (previousMarked === undefined) delete globalThis.marked;
+      else globalThis.marked = previousMarked;
     }
   });
 
