@@ -1489,6 +1489,36 @@ describe('Staged upload intake quota', () => {
     } finally { racingRelay.close(); }
   });
 
+  it('rechecks the linked Creation inside the serialized Session operation, after a queued relink', async () => {
+    const context = { CONFIG: { yeaftDir: '/fixture', serverUrl: 'wss://relay.example' }, agentId, ws: agent.ws };
+    const original = { id: 'book-original', workspaceBindingRevision: 'rev-original' };
+    const replacement = { id: 'book-new', workspaceBindingRevision: 'rev-new' };
+    let linked = original;
+    const run = vi.fn(({ op }) => {
+      if (op === 'update_creation') linked = replacement;
+      return { versions: [] };
+    });
+    const bridge = createCreationBridge({ context, send: vi.fn(), createService: () => ({
+      store: { findBySessionId: () => ({ creation: linked }) }, request: run, close: vi.fn(),
+    }) });
+    context.creationBridge = bridge;
+    const session = { sessionId: 'session_writer', workDir: '/novel', targetClientId: 'tab', grantId: 'grant', authorizationSocket: agent.ws };
+    const forLink = creation => ({ ...session, creationId: creation.id, bindingRevision: creation.workspaceBindingRevision });
+    const payload = { creationId: original.id, expectedBindingRevision: original.workspaceBindingRevision, filePath: 'chapter.md' };
+    try {
+      await bridge.runForSession('user-a', forLink(original), 'list_doc_versions', payload);
+      expect(await bridge.resolveCreationForSession('user-a', session)).toEqual(original);
+      const relink = bridge.request({ type: 'creation_request', requestId: 'relink', ownerId: 'user-a', op: 'update_creation' });
+      const stale = bridge.runForSession('user-a', forLink(original), 'list_doc_versions', payload);
+      await expect(stale).rejects.toMatchObject({ code: 'STALE' });
+      await relink;
+      expect(run.mock.calls.map(([request]) => request.op)).toEqual(['list_doc_versions', 'update_creation']);
+      await expect(bridge.runForSession('user-a', forLink(replacement), 'list_doc_versions', {
+        ...payload, creationId: replacement.id, expectedBindingRevision: replacement.workspaceBindingRevision,
+      })).resolves.toEqual({ versions: [] });
+    } finally { await bridge.close(); }
+  });
+
   it('requires the current version role and an explicit scope for candidate cancellation', async () => {
     agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
     const payload = { creationId: 'c1', filePath: 'chapter.md', expectedBindingRevision: 'rev-1', versionId: 'candidate' };

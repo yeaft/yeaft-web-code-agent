@@ -47,10 +47,11 @@ export function createSessionDocVersionsHandler({
     const action = typeof input?.action === 'string' ? input.action.trim() : '';
     const { creation, bindingRevision } = await requireLinkedCreation();
     const creationId = creation.id;
+    const runLinkedOp = (op, payload) => runOp(ownerId, { ...sessionMeta, creationId, bindingRevision }, op, payload);
 
     if (action === 'info') {
       const [presetData, catalog] = await Promise.all([
-        runOp(ownerId, sessionMeta, 'list_doc_version_presets', {
+        runLinkedOp('list_doc_version_presets', {
           creationId,
           expectedBindingRevision: bindingRevision,
         }),
@@ -77,7 +78,7 @@ export function createSessionDocVersionsHandler({
     }
 
     if (action === 'list_presets') {
-      const data = await runOp(ownerId, sessionMeta, 'list_doc_version_presets', {
+      const data = await runLinkedOp('list_doc_version_presets', {
         creationId,
         expectedBindingRevision: bindingRevision,
       });
@@ -85,7 +86,7 @@ export function createSessionDocVersionsHandler({
     }
 
     if (action === 'save_preset') {
-      const data = await runOp(ownerId, sessionMeta, 'save_doc_version_preset', {
+      const data = await runLinkedOp('save_doc_version_preset', {
         ...(input.presetId ? { presetId: input.presetId } : {}),
         name: input.presetName,
         models: input.models,
@@ -95,14 +96,14 @@ export function createSessionDocVersionsHandler({
     }
 
     if (action === 'delete_preset') {
-      const data = await runOp(ownerId, sessionMeta, 'delete_doc_version_preset', {
+      const data = await runLinkedOp('delete_doc_version_preset', {
         presetId: input.presetId,
       });
       return { ok: true, ...data };
     }
 
     if (action === 'list') {
-      const data = await runOp(ownerId, sessionMeta, 'list_doc_versions', {
+      const data = await runLinkedOp('list_doc_versions', {
         creationId,
         expectedBindingRevision: bindingRevision,
         scope: 'current',
@@ -120,7 +121,7 @@ export function createSessionDocVersionsHandler({
         throw Object.assign(new Error('versionId or versionIds is required for action="get"'), { code: 'INVALID_REQUEST' });
       }
       const fetched = await Promise.all(ids.map(async versionId => {
-        const res = await runOp(ownerId, sessionMeta, 'get_doc_version', {
+        const res = await runLinkedOp('get_doc_version', {
           creationId,
           expectedBindingRevision: bindingRevision,
           filePath: input.filePath,
@@ -148,7 +149,7 @@ export function createSessionDocVersionsHandler({
     }
 
     if (action === 'save_version') {
-      const data = await runOp(ownerId, sessionMeta, 'create_doc_version', {
+      const data = await runLinkedOp('create_doc_version', {
         creationId,
         expectedBindingRevision: bindingRevision,
         filePath: input.filePath,
@@ -177,14 +178,14 @@ export function createSessionDocVersionsHandler({
       if (ids.length === 0) {
         throw Object.assign(new Error('versionId or versionIds is required for action="cancel"'), { code: 'INVALID_REQUEST' });
       }
-      const results = await Promise.all(ids.map(versionId => runOp(ownerId, sessionMeta, 'cancel_doc_version', {
+      const results = await Promise.all(ids.map(versionId => runLinkedOp('cancel_doc_version', {
         creationId, expectedBindingRevision: bindingRevision, filePath: input.filePath, versionId,
       })));
       return { ok: true, results };
     }
 
     if (action === 'continue') {
-      const started = await runOp(ownerId, sessionMeta, 'continue_doc_version', {
+      const started = await runLinkedOp('continue_doc_version', {
         creationId,
         expectedBindingRevision: bindingRevision,
         filePath: input.filePath,
@@ -193,7 +194,7 @@ export function createSessionDocVersionsHandler({
       });
       if (input.waitForCompletion === true && Array.isArray(started?.versions) && started.versions.length > 0) {
         await waitJobs(ownerId, started.versions.map(v => v.id), signal);
-        const refreshed = await Promise.all(started.versions.map(v => runOp(ownerId, sessionMeta, 'get_doc_version', {
+        const refreshed = await Promise.all(started.versions.map(v => runLinkedOp('get_doc_version', {
           creationId,
           expectedBindingRevision: bindingRevision,
           filePath: input.filePath,
@@ -247,10 +248,10 @@ export function createSessionDocVersionsHandler({
         ...(input.extraContext ? { extraContext: input.extraContext } : {}),
         locale: 'zh-CN',
       };
-      const started = await runOp(ownerId, sessionMeta, 'generate_doc_versions', genPayload);
+      const started = await runLinkedOp('generate_doc_versions', genPayload);
       if (input.waitForCompletion === true && Array.isArray(started?.versions) && started.versions.length > 0) {
         await waitJobs(ownerId, started.versions.map(v => v.id), signal);
-        const settled = await Promise.all(started.versions.map(v => runOp(ownerId, sessionMeta, 'get_doc_version', {
+        const settled = await Promise.all(started.versions.map(v => runLinkedOp('get_doc_version', {
           creationId,
           expectedBindingRevision: bindingRevision,
           filePath: input.filePath,

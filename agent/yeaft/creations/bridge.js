@@ -247,7 +247,9 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
         });
       } catch { return null; }
     },
-    async runForSession(ownerId, { targetClientId, grantId, authorizationSocket } = {}, op, payload = {}) {
+    async runForSession(ownerId, {
+      targetClientId, grantId, authorizationSocket, sessionId, workDir, creationId, bindingRevision,
+    } = {}, op, payload = {}) {
       const SESSION_ALLOWED_OPS = new Set([
         'list_doc_versions', 'get_doc_version', 'create_doc_version',
         'generate_doc_versions', 'continue_doc_version', 'cancel_doc_version',
@@ -267,6 +269,14 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
         if (!isGrantActive()) fail('STALE', 'Creation access grant was revoked');
         const scope = await serviceForOwner(current, originSocket);
         if (closed || !isGrantActive()) fail('STALE', 'Creation access grant was revoked');
+        // Link changes do not always bump the workspace revision. Resolve
+        // again inside the same queue slot as the operation, before dispatch.
+        const linked = scope.runtime.store.findBySessionId(sessionId, { workDir })?.creation;
+        const currentBinding = linked?.workspaceBindingRevision ?? linked?.incarnation ?? linked?.createdAt;
+        if (!linked || linked.id !== creationId || currentBinding !== bindingRevision) {
+          fail('STALE', 'The Session’s linked Creation or workspace changed');
+        }
+        if (payload.creationId != null && payload.creationId !== creationId) fail('INVALID_REQUEST', 'Creation does not match the Session link');
         return scope.runtime.request({
           op,
           payload,
