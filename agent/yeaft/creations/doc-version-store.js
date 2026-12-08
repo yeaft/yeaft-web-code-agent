@@ -267,6 +267,7 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
       filePath,
       cursor,
       limit = LIMITS.docVersionPageSize,
+      checkApplyId,
     } = {}) {
       const { id, bindingRevision } = assertCurrentBinding(creationId, expectedBindingRevision);
       if (scope !== 'current' && scope !== 'archived') {
@@ -336,6 +337,12 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
             ORDER BY created_at DESC, apply_id DESC
             LIMIT 20
           `, id, bindingRevision, normalizedPath).map(r => r.apply_id),
+          ...(checkApplyId != null && checkApplyId !== '' ? {
+            applyReceiptFound: Boolean(store.one(`
+              SELECT 1 AS hit FROM creation_doc_version_applies
+              WHERE creation_id=? AND binding_revision=? AND file_path=? AND apply_id=?
+            `, id, bindingRevision, normalizedPath, safeId(checkApplyId))),
+          } : {}),
         } : {}),
       };
     },

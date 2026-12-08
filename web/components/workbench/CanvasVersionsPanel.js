@@ -712,7 +712,17 @@ export default {
         ) || '';
         void versionsStore?.loadVersions?.(
           props.agentId, props.creationId, props.bindingRevision, props.filePath,
-        ).catch(err => setNotice(err?.message || tr('creation.versions.loadFailed', 'Failed to load versions'), true));
+        ).catch(err => {
+          setNotice(err?.message || tr('creation.versions.loadFailed', 'Failed to load versions'), true);
+          if (runningVersions.value.length > 0) {
+            versionsStore?._scheduleScopeReconcile?.({
+              agentId: props.agentId,
+              creationId: props.creationId,
+              bindingRevision: props.bindingRevision,
+              filePath: props.filePath,
+            }, { resetAttempts: true });
+          }
+        });
       }
     };
 

@@ -184,28 +184,33 @@ function preserveFileMetadata(original, staged) {
 }
 
 // Atomically exchange two entries in the same pinned parent directory via Linux
-// `renameat2(dirfd, oldname, dirfd, newname, RENAME_EXCHANGE)`. Unlike `rename`,
-// the actual entry displaced from `newname` is moved atomically to `oldname`
-// rather than unlinked, so even a concurrent external atomic save cannot be lost.
+// `renameat2(dirfd, oldname, dirfd, newname, RENAME_EXCHANGE)`. Loading the
+// current process's own C library via `ctypes.CDLL(None, use_errno=True)` works
+// across both glibc and musl Linux hosts without assuming `libc.so.6`.
 const exchangeDirEntriesScript = `
-import ctypes, os, sys
+import ctypes, errno, os, platform, sys
 dirfd = 3
 src = sys.argv[1].encode('utf-8')
 dst = sys.argv[2].encode('utf-8')
-libc = ctypes.CDLL('libc.so.6', use_errno=True)
+libc = ctypes.CDLL(None, use_errno=True)
 RENAME_EXCHANGE = 2
 if hasattr(libc, 'renameat2'):
     libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     libc.renameat2.restype = ctypes.c_int
     ret = libc.renameat2(dirfd, src, dirfd, dst, RENAME_EXCHANGE)
 else:
-    import platform
     nr = {'x86_64': 316, 'aarch64': 276, 'arm64': 276}.get(platform.machine())
     if nr is None:
-        raise RuntimeError('renameat2 syscall unavailable on this architecture')
+        sys.stderr.write('UNSUPPORTED:renameat2 syscall unavailable on this architecture\\n')
+        sys.exit(2)
+    libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    libc.syscall.restype = ctypes.c_long
     ret = libc.syscall(nr, dirfd, src, dirfd, dst, RENAME_EXCHANGE)
 if ret != 0:
     err = ctypes.get_errno()
+    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        sys.stderr.write(f'UNSUPPORTED:renameat2 unsupported ({errno.errorcode.get(err, err)})\\n')
+        sys.exit(2)
     raise OSError(err, os.strerror(err))
 `;
 
@@ -214,20 +219,85 @@ export function exchangePinnedDirEntries(parentHandle, srcName, dstName) {
     const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', exchangeDirEntriesScript, srcName, dstName], {
       stdio: ['ignore', 'ignore', 'pipe', parentHandle.fd],
     });
-    const fail = cause => reject(Object.assign(new Error('Could not atomically exchange file entries.', { cause }), {
-      code: 'FILE_CONFLICT',
-    }));
+    const fail = (cause, code = 'FILE_CONFLICT', message = 'Could not atomically exchange file entries.') => reject(
+      Object.assign(new Error(message, { cause }), { code }),
+    );
     const timer = setTimeout(() => {
       fail(new Error('Exchange helper timed out'));
       child.kill('SIGKILL');
     }, 5000);
     let stderr = '';
     child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
-    child.on('error', fail);
+    child.on('error', err => fail(
+      err,
+      err?.code === 'ENOENT' ? 'UNSUPPORTED' : 'FILE_CONFLICT',
+      err?.code === 'ENOENT'
+        ? 'Atomic version apply is not supported on this Agent host (python3 unavailable).'
+        : 'Could not atomically exchange file entries.',
+    ));
     child.once('close', (code, signal) => {
       clearTimeout(timer);
       if (code === 0) return resolve();
-      fail(new Error(stderr.trim() || `Exchange helper exited with ${signal ?? code}`));
+      const trimmed = stderr.trim();
+      if (code === 2 || trimmed.startsWith('UNSUPPORTED:')) {
+        fail(
+          new Error(trimmed.replace(/^UNSUPPORTED:/, '') || 'Atomic exchange unsupported on this filesystem'),
+          'UNSUPPORTED',
+          'Atomic version apply is not supported on this filesystem.',
+        );
+        return;
+      }
+      fail(new Error(trimmed || `Exchange helper exited with ${signal ?? code}`));
+    });
+  });
+}
+
+// Check via Linux `fcntl(fd, F_SETLEASE, F_RDLCK)` whether any open write
+// descriptor still references this inode. `F_RDLCK` lease succeeds ONLY when no
+// process holds the inode open for writing; `EAGAIN` proves an active writer.
+// Any other failure (e.g. filesystem/kernel without leases) fails closed as
+// `exclusive: false` so the caller retains a recovery copy on disk.
+const probeNoOpenWriterScript = `
+import errno, fcntl, sys
+F_SETLEASE = 1024
+F_RDLCK = 0
+F_UNLCK = 2
+try:
+    fcntl.fcntl(3, F_SETLEASE, F_RDLCK)
+    try:
+        fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
+    except OSError:
+        pass
+    sys.exit(0)
+except OSError as e:
+    sys.stderr.write(f'{e.errno}:{errno.errorcode.get(e.errno, e.errno)}\\n')
+    sys.exit(1)
+`;
+
+export function probeDisplacedHasNoOpenWriter(handle) {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', probeNoOpenWriterScript], {
+      stdio: ['ignore', 'ignore', 'pipe', handle.fd],
+    });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish({ exclusive: false, reason: 'timeout' });
+    }, 3000);
+    let stderr = '';
+    child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-512); });
+    child.on('error', err => {
+      clearTimeout(timer);
+      finish({ exclusive: false, reason: err?.code || 'spawn_error' });
+    });
+    child.once('close', code => {
+      clearTimeout(timer);
+      finish(code === 0 ? { exclusive: true } : { exclusive: false, reason: stderr.trim() || `exit_${code}` });
     });
   });
 }
@@ -417,18 +487,34 @@ class CreationFiles {
             await exchangeImpl(parent, basename(temp), basename(anchor));
             published = true;
             exchangedDisplaced = true;
-            const displacedStat = await noLinkStat(temp).catch(() => null);
+            // Close our own O_RDWR descriptor on `original` before probing for
+            // any remaining open external writers on the displaced inode.
             const originalAfter = await original.stat(inodeOptions).catch(() => null);
+            await original.close().catch(() => {});
+            original = null;
+            const displacedStat = await noLinkStat(temp).catch(() => null);
+            let displacedOpenWriter = false;
+            let displacedReadHandle = null;
+            try {
+              displacedReadHandle = await open(temp, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+              const lease = await probeDisplacedHasNoOpenWriter(displacedReadHandle);
+              displacedOpenWriter = !lease.exclusive;
+            } catch {
+              displacedOpenWriter = true;
+            } finally {
+              await displacedReadHandle?.close().catch(() => {});
+            }
             const displacedChanged = !displacedStat
               || !sameFileVersion(displacedStat, existing)
-              || (originalAfter && !sameFileVersion(originalAfter, existing));
+              || (originalAfter && !sameFileVersion(originalAfter, existing))
+              || displacedOpenWriter;
             if (displacedChanged) {
               try {
                 const outcome = await onAfterPublish({
                   displacedPath: temp,
                   displacedStat,
-                  original,
                   originalAfter,
+                  displacedOpenWriter,
                   parentHandle: parent,
                   anchorName: basename(anchor),
                   targetPath: path,

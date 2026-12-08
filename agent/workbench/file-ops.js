@@ -6,7 +6,7 @@ import { join, basename, dirname, extname, isAbsolute, relative, resolve } from 
 import { platform } from 'os';
 import ctx from '../context.js';
 import { resolveAndValidatePath, BINARY_EXTENSIONS, VIDEO_EXTENSIONS } from './utils.js';
-import { hasCreationScope, resolveWorkItemPath, withCreationFiles, withPinnedCreationBinding } from './work-item-path.js';
+import { hasCreationScope, probeDisplacedHasNoOpenWriter, resolveWorkItemPath, withCreationFiles, withPinnedCreationBinding } from './work-item-path.js';
 import { sendWorkbenchResult } from './request-routing.js';
 
 export const MAX_WORKBENCH_PREVIEW_BYTES = 100 * 1024 * 1024;
@@ -451,13 +451,28 @@ export async function writePinnedCreationTextFile({
       allowCreate: false,
       ...(exchangeImpl ? { exchangeImpl } : {}),
       onAfterPublish: typeof onConcurrentDisplaced === 'function'
-        ? async ({ displacedPath, displacedStat }) => {
+        ? async ({ displacedPath, displacedStat, displacedOpenWriter = false }) => {
             let handle;
             let displaced = null;
             let readError = null;
+            let snapshotStable = false;
             try {
               handle = await open(displacedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+              const statBefore = await handle.stat({ bigint: true });
               displaced = await readPinnedCreationTextFile(handle, { maxBytes: maxDiskBytes });
+              const statAfter = await handle.stat({ bigint: true });
+              // Re-read once more and verify no external writer holds the inode open
+              // so an in-place writer that updated an already-scanned block cannot
+              // slip a torn snapshot past backup persistence.
+              const secondPass = await readPinnedCreationTextFile(handle, { maxBytes: maxDiskBytes });
+              const leaseAfter = await probeDisplacedHasNoOpenWriter(handle);
+              const sameMeta = statBefore.size === statAfter.size
+                && statBefore.mtimeNs === statAfter.mtimeNs
+                && statBefore.ctimeNs === statAfter.ctimeNs;
+              snapshotStable = !displacedOpenWriter
+                && leaseAfter.exclusive
+                && sameMeta
+                && secondPass.contentHash === displaced.contentHash;
             } catch (error) {
               readError = error;
             } finally {
@@ -466,11 +481,11 @@ export async function writePinnedCreationTextFile({
             const persistResult = displaced
               ? await onConcurrentDisplaced({ disk: displaced, targetPath })
               : { saved: false, error: readError };
-            if (!persistResult?.saved) {
-              // Never discard an unbacked concurrently-displaced file! Preserve it
-              // as a clearly named sibling recovery file inside the pinned directory
-              // and fail the apply with FILE_CONFLICT so the caller knows recovery
-              // is required instead of reporting clean success.
+            if (!persistResult?.saved || !snapshotStable) {
+              // Never discard an unbacked OR actively-written concurrently-displaced
+              // file! Preserve it as a clearly named sibling recovery file inside
+              // the pinned directory and fail the apply with FILE_CONFLICT so the
+              // caller knows an external writer raced this file.
               const dirAnchor = dirname(displacedPath);
               const recoveryName = `${basename(targetPath)}.concurrent-backup-${Date.now()}`;
               const recoveryAnchor = join(dirAnchor, recoveryName);
@@ -484,7 +499,9 @@ export async function writePinnedCreationTextFile({
                 recoveredCopyPath = join(dirname(targetPath), basename(displacedPath));
               }
               const err = Object.assign(
-                new Error(`Concurrent external file edit could not be stored in version history; displaced file preserved at "${basename(recoveredCopyPath)}".`),
+                new Error(!snapshotStable
+                  ? `An external process was still writing to the displaced file; preserved recovery copy at "${basename(recoveredCopyPath)}".`
+                  : `Concurrent external file edit could not be stored in version history; displaced file preserved at "${basename(recoveredCopyPath)}".`),
                 { code: 'FILE_CONFLICT', recoveryPath: recoveredCopyPath, displacedStat },
               );
               if (!moved) {

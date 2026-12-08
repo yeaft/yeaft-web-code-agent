@@ -31,6 +31,10 @@ export function resolveAuthoritativeClientRole(client, { skipAuth = CONFIG.skipA
         const nextRole = normalizeAuthoritativeRole(record.role);
         client.role = nextRole;
         return nextRole;
+      } else if (strict && Object.hasOwn(record, 'role')) {
+        // Explicit empty/null role on an existing user record fails closed in strict mode.
+        client.role = null;
+        return null;
       }
     } catch {
       // Fail closed if the authoritative user lookup throws: never retain cached privileges.

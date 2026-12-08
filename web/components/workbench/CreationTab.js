@@ -1909,7 +1909,10 @@ export default {
             ...(pending.bindingRevision ? { expectedBindingRevision: pending.bindingRevision } : {}),
           }, { opCtx }),
           pending.creationId && pending.bindingRevision && pending.relPath && docVersionsStore?.loadVersions
-            ? docVersionsStore.loadVersions(opCtx.agentId, pending.creationId, pending.bindingRevision, pending.relPath).catch(() => null)
+            ? docVersionsStore.loadVersions(
+                opCtx.agentId, pending.creationId, pending.bindingRevision, pending.relPath,
+                { checkApplyId: pending.applyId || '' },
+              ).catch(() => null)
             : Promise.resolve(null),
         ]);
         if (getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return false;
@@ -1929,8 +1932,8 @@ export default {
         const diskHash = fileContentHash(msg.contentHash);
         const receiptConfirmed = Boolean(
           pending.applyId
-          && Array.isArray(versionsRes?.recentApplyIds)
-          && versionsRes.recentApplyIds.includes(pending.applyId),
+          && (versionsRes?.applyReceiptFound === true
+            || (Array.isArray(versionsRes?.recentApplyIds) && versionsRes.recentApplyIds.includes(pending.applyId))),
         );
         const draftWasDifferentFromDisk = Boolean(pending.hadUnsavedDraftDifferentFromDisk);
         const hashProvesCommit = Boolean(
@@ -1980,7 +1983,11 @@ export default {
           // hash), the apply did not commit. When `versionsRes` could not be fetched
           // and originalHash === candidateHash while a different dirty draft exists,
           // do NOT drop unconfirmedApply yet—keep the retryable check banner.
-          if (!versionsRes && draftWasDifferentFromDisk && pending.candidateHash === pending.originalHash) {
+          // Also if disk mtime changed on a same-hash apply, keep it unresolved
+          // rather than falsely claiming the apply never ran.
+          const mtimeChanged = pending.originalMtimeMs != null && msg.mtimeMs != null
+            && Math.abs(msg.mtimeMs - pending.originalMtimeMs) > 2;
+          if (draftWasDifferentFromDisk && pending.candidateHash === pending.originalHash && (!versionsRes || mtimeChanged)) {
             draft.saveError = tr('creation.versions.applyOutcomeUnknown', 'Apply could not be confirmed. Check disk status before continuing.');
             return false;
           }
@@ -2815,6 +2822,7 @@ export default {
       let capturedBufferVersion = draft.bufferVersion;
       let capturedDraftContent = draft.content;
       let capturedOriginalHash = draft.baseContentHash;
+      let capturedOriginalMtimeMs = draft.baseMtimeMs;
       let applyId = '';
       let hadUnsavedDraftDifferentFromDisk = false;
       try {
@@ -2851,6 +2859,7 @@ export default {
         capturedBufferVersion = draft.bufferVersion;
         capturedDraftContent = draft.content;
         capturedOriginalHash = draft.baseContentHash;
+        capturedOriginalMtimeMs = draft.baseMtimeMs;
         hadUnsavedDraftDifferentFromDisk = Boolean(draft.isDirty && draft.content !== draft.savedContent);
         applyId = `apply-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`}`;
         const res = await docVersionsStore.applyVersion(
@@ -2898,6 +2907,7 @@ export default {
             versionId: version.id,
             versionLabel: version.label || version.id,
             originalHash: capturedOriginalHash,
+            originalMtimeMs: capturedOriginalMtimeMs,
             candidateHash: version.contentHash || null,
             capturedBufferVersion,
             hadUnsavedDraftDifferentFromDisk,

@@ -7438,20 +7438,39 @@ describe('Creation document versions helpers & store', () => {
     expect(versions.headChangeSeq).toBe(1);
     expect(versions.headChangeNotice).toMatchObject({ agentId: 'ag-v', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', contentHash: 'a'.repeat(64) });
 
-    // Reconnect failure schedules a bounded retry so a completed batch cannot stay stuck in 'running'
+    // Real reconnect flow: disconnect clears creationDocVersionsSupported -> auth_result sets
+    // _creationDocVersionsReconnectPending (without prematurely dropping watchdogs) -> first
+    // agent_list re-enables capability and reconciles -> failed list triggers bounded retry.
     vi.useFakeTimers();
     try {
+      const { handleAgentList } = await import('../../web/stores/helpers/handlers/agentHandler.js');
       versions.bucketsByKey[scopeKey] = {
         versions: [{ id: 'v2', status: 'running', label: 'Model B' }],
         nextCursor: null, archivedCount: 0, loading: false, loaded: true, error: null, revision: 1,
       };
-      chat.creationDocVersionsSupported = true;
-      chat.agents = [{ id: 'ag-v', online: true, capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'] }];
+      versions.streamsByKey['ag-v\u001fc1\u001frev-1\u001fch1.md\u001fv2'] = { text: 'partial', lastSeq: 1, gap: false, timedOut: false };
+      // Simulate disconnect state right after auth_result (capability not yet negotiated):
+      chat.creationDocVersionsSupported = false;
+      chat.agents = [];
+      chat._hasHandledAgentList = false;
+      chat._creationDocVersionsReconnectPending = true;
       loadSpy.mockReset();
       loadSpy.mockRejectedValueOnce(new Error('offline on first reconnect'));
       loadSpy.mockResolvedValueOnce({ versions: [{ id: 'v2', status: 'ready', label: 'Model B' }] });
+      // Early call before agent_list must NOT drop streams or call loadVersions:
       await versions.reconcileAfterReconnect('ag-v');
+      expect(loadSpy).toHaveBeenCalledTimes(0);
+      expect(versions.getStream('ag-v', 'c1', 'rev-1', 'ch1.md', 'v2')).toBeTruthy();
+      // Now the authenticated agent_list arrives with Server + Agent capability flags:
+      handleAgentList(chat, {
+        type: 'agent_list',
+        creationDocVersionsSupported: true,
+        agents: [{ id: 'ag-v', online: true, capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'] }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
       expect(loadSpy).toHaveBeenCalledTimes(1);
+      expect(chat._creationDocVersionsReconnectPending).toBe(false);
       await vi.advanceTimersByTimeAsync(1600);
       expect(loadSpy).toHaveBeenCalledTimes(2);
     } finally {

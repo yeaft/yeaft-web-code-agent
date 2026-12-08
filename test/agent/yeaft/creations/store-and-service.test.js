@@ -3609,6 +3609,72 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       const recoveryFiles = readdirSync(folder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
       expect(recoveryFiles.length).toBe(1);
       expect(readFileSync(join(folder, recoveryFiles[0]), 'utf8')).toBe('Unbacked concurrent bytes must survive!\n');
+
+      // Case 3: An external writer holds an open write FD on the displaced inode across
+      // RENAME_EXCHANGE and mutates an already-read block during backup reading. Because
+      // F_SETLEASE detects the open writer (and stability check catches the mutation),
+      // apply MUST reject with FILE_CONFLICT and preserve a named sibling recovery file
+      // rather than unlinking the displaced inode after a torn backup.
+      const openWriterFolder = join(realpathSync(dir), 'open-writer-folder');
+      mkdirSync(openWriterFolder);
+      const owTarget = join(openWriterFolder, 'ch1.md');
+      const initialBig = `${'A'.repeat(65 * 1024)}\n`;
+      writeFileSync(owTarget, initialBig, 'utf8');
+      const owHash = createHash('sha256').update(initialBig, 'utf8').digest('hex');
+      const { creation: owCreation } = req('create_creation', { id: 'real-ow', title: 'OW', rootDir: openWriterFolder });
+      const owRev = owCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-ow', expectedBindingRevision: owRev, filePath: 'ch1.md',
+        versionId: 'cand-ow', label: 'Candidate OW', content: 'Candidate OW applied\n',
+      });
+      // External process opens ch1.md read-write BEFORE exchange and keeps the FD open.
+      const extWriterHandle = await (await vi.importActual('node:fs/promises')).open(owTarget, constants.O_RDWR);
+      let writerMutated = false;
+      spawn.mockImplementation((cmd, args, opts) => {
+        if (!writerMutated && Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('F_SETLEASE'))) {
+          writerMutated = true;
+          // Modify the first block of the displaced inode while holding the write FD open.
+          void extWriterHandle.write(Buffer.from('LIVE-INPLACE-EDIT'), 0, 17, 0).catch(() => {});
+        }
+        return realSpawn(cmd, args, opts);
+      });
+      try {
+        await expect(req('apply_doc_version', {
+          creationId: 'real-ow', expectedBindingRevision: owRev, filePath: 'ch1.md',
+          versionId: 'cand-ow', expectedContentHash: owHash, draftContent: initialBig,
+        })).rejects.toThrow(err('FILE_CONFLICT'));
+        // Finish writing through the open FD; the preserved recovery file points to that exact inode!
+        await extWriterHandle.write(Buffer.from('FINAL-INPLACE-BYTES'), 0, 19, 0);
+        const owRecoveries = readdirSync(openWriterFolder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
+        expect(owRecoveries.length).toBe(1);
+        expect(readFileSync(join(openWriterFolder, owRecoveries[0]), 'utf8').startsWith('FINAL-INPLACE-BYTES')).toBe(true);
+      } finally {
+        await extWriterHandle.close().catch(() => {});
+      }
+
+      // Case 4: Unsupported filesystem (renameat2 exits 2 with UNSUPPORTED:) surfaces UNSUPPORTED, not FILE_CONFLICT.
+      const unsupFolder = join(realpathSync(dir), 'unsup-folder');
+      mkdirSync(unsupFolder);
+      const unsupTarget = join(unsupFolder, 'ch1.md');
+      writeFileSync(unsupTarget, 'Original unsup\n', 'utf8');
+      const unsupHash = createHash('sha256').update('Original unsup\n', 'utf8').digest('hex');
+      const { creation: unsupCreation } = req('create_creation', { id: 'real-unsup', title: 'Unsup', rootDir: unsupFolder });
+      const unsupRev = unsupCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-unsup', expectedBindingRevision: unsupRev, filePath: 'ch1.md',
+        versionId: 'cand-unsup', label: 'Candidate Unsup', content: 'Candidate unsup\n',
+      });
+      spawn.mockImplementation((cmd, args, opts) => {
+        if (Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('RENAME_EXCHANGE'))) {
+          return realSpawn('/usr/bin/python3', ['-c', 'import sys; sys.stderr.write("UNSUPPORTED:EOPNOTSUPP\\n"); sys.exit(2)'], opts);
+        }
+        return realSpawn(cmd, args, opts);
+      });
+      await expect(req('apply_doc_version', {
+        creationId: 'real-unsup', expectedBindingRevision: unsupRev, filePath: 'ch1.md',
+        versionId: 'cand-unsup', expectedContentHash: unsupHash, draftContent: 'Original unsup\n',
+      })).rejects.toThrow(err('UNSUPPORTED'));
+      expect(readFileSync(unsupTarget, 'utf8')).toBe('Original unsup\n');
     } finally {
       spawn.mockImplementation(realSpawn);
     }

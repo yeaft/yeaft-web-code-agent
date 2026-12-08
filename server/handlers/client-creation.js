@@ -20,7 +20,7 @@ const DOC_VERSION_OPS = new Set([
 ]);
 const DOC_VERSION_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
 const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
-  list_doc_versions: new Set(['creationId', 'expectedBindingRevision', 'scope', 'filePath', 'cursor', 'limit']),
+  list_doc_versions: new Set(['creationId', 'expectedBindingRevision', 'scope', 'filePath', 'cursor', 'limit', 'checkApplyId']),
   get_doc_version: new Set(['creationId', 'expectedBindingRevision', 'bindingRevision', 'filePath', 'versionId']),
   create_doc_version: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'versionId', 'label', 'note', 'content', 'source']),
   delete_doc_version: new Set(['creationId', 'expectedBindingRevision', 'bindingRevision', 'filePath', 'versionId']),

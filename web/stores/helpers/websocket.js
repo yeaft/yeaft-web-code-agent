@@ -425,6 +425,10 @@ export function connect(store) {
         store.startHeartbeat();
         if (store._creationsReconnectPending) {
           store._creationsReconnectPending = false;
+          // Defer document-versions reconciliation until the authenticated
+          // `agent_list` / `client_hello_ack` arrives on this socket so capability
+          // checks (`creationDocVersionsSupported` + `agent.capabilities`) are ready.
+          store._creationDocVersionsReconnectPending = true;
           try { globalThis.Pinia?.useCreationsStore?.()?.reconcileAfterReconnect?.(); } catch {}
         }
       }
@@ -470,6 +474,7 @@ export function connect(store) {
     store.workbenchRouteProtocolSupported = null;
     store.sessionDiscoverySupported = false;
     store.creationDocVersionsSupported = false;
+    store._creationDocVersionsReconnectPending = false;
     store.workCenterWorkbenchProtocolSupported = null;
     store.browserRuntimeProtocolSupported = null;
     store.browserRuntimeSetupProtocolSupported = null;

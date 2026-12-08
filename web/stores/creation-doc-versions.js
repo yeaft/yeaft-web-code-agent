@@ -213,7 +213,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
       streamWatchdogs.set(streamKey, timer);
     },
 
-    async loadVersions(agentId, creationId, bindingRevision, filePath, { cursor = null, append = false } = {}) {
+    async loadVersions(agentId, creationId, bindingRevision, filePath, { cursor = null, append = false, checkApplyId = '' } = {}) {
       if (!agentId || !creationId || !bindingRevision || !filePath) return null;
       const creationsStore = useCreationsStore();
       const gen = versionStoreGen;
@@ -228,6 +228,7 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
           scope: 'current',
           filePath,
           ...(cursor ? { cursor } : {}),
+          ...(checkApplyId ? { checkApplyId } : {}),
         });
         if (gen !== versionStoreGen) return null;
         const incoming = Array.isArray(res?.versions) ? res.versions : [];
@@ -613,17 +614,19 @@ export const useCreationDocVersionsStore = defineStore('creationDocVersions', {
           scopesToRefresh.set(key, { agentId: aId, creationId: cId, bindingRevision: bRev, filePath: fPath });
         }
       }
-      for (const [sKey] of Object.entries(this.streamsByKey)) {
-        const parts = sKey.split(KEY_SEP);
-        if (parts.length === 5 && (!filterAgentId || parts[0] === filterAgentId)) {
-          clearStreamWatchdog(sKey);
-          delete this.streamsByKey[sKey];
-        }
-      }
       const chatStore = (() => { try { return useChatStore(); } catch { return null; } })();
       const tasks = [];
       for (const scope of scopesToRefresh.values()) {
         if (chatStore && !supportsCreationDocVersions(chatStore, scope.agentId)) continue;
+        // Only retire live stream buffers for scopes we are actively reconciling on
+        // this pass; never drop watchdogs before capability negotiation completes.
+        const prefix = `${scope.agentId}${KEY_SEP}${scope.creationId}${KEY_SEP}${scope.bindingRevision}${KEY_SEP}${scope.filePath}${KEY_SEP}`;
+        for (const sKey of Object.keys(this.streamsByKey)) {
+          if (sKey.startsWith(prefix)) {
+            clearStreamWatchdog(sKey);
+            delete this.streamsByKey[sKey];
+          }
+        }
         tasks.push(
           this.loadVersions(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath).catch(() => {
             this._scheduleScopeReconcile(scope, { resetAttempts: true });
