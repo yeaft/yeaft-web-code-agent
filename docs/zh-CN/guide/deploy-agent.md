@@ -23,13 +23,13 @@ Agent 启动时会做能力检测，只把本机能跑通的后端暴露出来 �
 Linux / macOS 示例（将示例地址和 Secret 换成实际值）：
 
 ```sh
-(s=$(curl -q -fsSL --max-redirs 0 --max-time 60 --tlsv1.2 'https://your-server.com/installers/install.sh') && sh -c "$s" install --server 'wss://your-server.com' --secret 'YOUR_AGENT_SECRET')
+(s=$(curl -q -fsS -m60 -w '%{http_code}' --tlsv1.2 'https://your-server.com/installers/install.sh') && case "$s" in ?*200) sh -c "${s%200}" install --server 'wss://your-server.com' --secret 'YOUR_AGENT_SECRET';; *) false;; esac)
 ```
 
 Windows PowerShell 5.1+ 示例（使用系统自带的 `curl.exe`）：
 
 ```powershell
-& { $s=curl.exe -q -fsSL --max-redirs 0 --max-time 60 --tlsv1.2 'https://your-server.com/installers/install.ps1'; if ($LASTEXITCODE -or !$s) { throw 'Installer download failed' }; & ([scriptblock]::Create($s -join [char]10)) -Server 'wss://your-server.com' -Secret 'YOUR_AGENT_SECRET' }
+& { $s=(curl.exe -q -fsS -m60 -w '%{http_code}' --tlsv1.2 'https://your-server.com/installers/install.ps1') -join [char]10; if ($LASTEXITCODE -or $s -notlike '?*200') { throw 'Installer download failed' }; & ([scriptblock]::Create($s.Substring(0,$s.Length-3))) -Server 'wss://your-server.com' -Secret 'YOUR_AGENT_SECRET' }
 ```
 
 两个入口都先完整下载脚本再执行，不跟随重定向。也可以先下载、检查脚本，再使用相同参数执行；只运行你信任的服务器提供的脚本，公网部署使用 HTTPS。

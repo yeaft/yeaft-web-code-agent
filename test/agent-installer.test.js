@@ -163,7 +163,7 @@ describe('copied Agent installer command', () => {
       requests.push(req.url);
       res.end(script);
     }, async ({ location, command, run }) => {
-      expect(command.length).toBeLessThan(windows ? 320 : 220);
+      expect(command.length).toBeLessThan(windows ? 365 : 250);
       expect((await run()).stdout.trim().split(/\r?\n/)).toEqual([`ws://${location.host}`, secret]);
       expect(requests).toEqual([`/installers/install.${windows ? 'ps1' : 'sh'}`]);
     });
@@ -178,6 +178,15 @@ describe('copied Agent installer command', () => {
     }, async ({ run }) => {
       await expect(run()).rejects.toMatchObject({ stdout: '' });
       expect(redirected).toBe(false);
+    });
+  });
+
+  it.each([206, 302, 204])('refuses an unexpected HTTP %i response', async status => {
+    await withBootstrap((_req, res) => {
+      res.writeHead(status, status === 206 ? { 'Content-Range': `bytes 0-${script.length - 1}/${script.length + 100}` } : {});
+      res.end(status === 204 ? undefined : script);
+    }, async ({ run }) => {
+      await expect(run()).rejects.toMatchObject({ stdout: '' });
     });
   });
 
