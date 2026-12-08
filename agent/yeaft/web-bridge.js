@@ -6734,15 +6734,7 @@ async function dispatchAcceptedSessionSend({
         // Older Servers don't strip a browser-supplied _shareOwnerId.
         _shareOwnerId: ctx.serverCapabilities?.has('session_share_recall') && typeof msg._shareOwnerId === 'string'
           ? msg._shareOwnerId : null,
-        _creationDocVersionsAuth: ctx.serverCapabilities?.has('session_creation_doc_versions')
-          && msg._creationDocVersionsAuth && typeof msg._creationDocVersionsAuth === 'object'
-          && typeof msg._creationDocVersionsAuth.ownerId === 'string' && msg._creationDocVersionsAuth.ownerId
-          ? {
-              ownerId: msg._creationDocVersionsAuth.ownerId,
-              targetClientId: typeof msg._creationDocVersionsAuth.targetClientId === 'string'
-                ? msg._creationDocVersionsAuth.targetClientId : undefined,
-            }
-          : null,
+        _creationDocVersionsAuth: readCreationDocVersionsAuth(msg),
         _knowledgeSessionIds: knowledgeSessionIds,
         _projectContext: msg.projectContext && typeof msg.projectContext === 'object'
           ? msg.projectContext
@@ -7363,6 +7355,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       delete retryEnvelopeBase._sessionCollaborationTarget;
       delete retryEnvelopeBase._sessionCollaboration;
       delete retryEnvelopeBase._creationDocVersions;
+      delete retryEnvelopeBase._creationDocVersionsAuth;
       let peerIsolationActive = Boolean(grant?.isolateTurn);
       let sawNonRootHumanContext = Boolean(retry?.history?.sawNonRootHumanContext);
       const canUseGrant = grant && sourceRow?.userAuthored === true && !sourceRow._unpersisted
@@ -7399,7 +7392,8 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       let turnSessionMeta = null;
       try { turnSessionMeta = sessionCoordinator?.group?.getMeta?.() || null; } catch { turnSessionMeta = null; }
       const creationDocAuth = inboundEnvelope?._creationDocVersionsAuth || null;
-      if (creationDocAuth && sourceRow?.userAuthored === true && !sourceRow._unpersisted
+      const creationDocSocket = creationDocAuth && creationDocGrantSockets.get(creationDocAuth);
+      if (creationDocSocket && creationDocSocket === ctx.ws && sourceRow?.userAuthored === true && !sourceRow._unpersisted
         && sourceRow.sessionId === sessionId && !inboundEnvelope?._sessionPeer) {
         try {
           const turnWorkDir = turnSessionMeta?.workDir || session?.cwd || null;
@@ -7413,6 +7407,8 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
               _creationDocVersions: createSessionDocVersionsHandler({
                 ownerId: creationDocAuth.ownerId,
                 targetClientId: creationDocAuth.targetClientId,
+                grantId: creationDocAuth.grantId,
+                authorizationSocket: creationDocSocket,
                 sessionId,
                 workDir: turnWorkDir,
                 creation: linkedCreation,
@@ -8353,6 +8349,18 @@ export function handleYeaftAbortAll(msg = {}) {
   return { aborted, all: true };
 }
 
+const creationDocGrantSockets = new WeakMap();
+
+function readCreationDocVersionsAuth(msg) {
+  const auth = msg?._creationDocVersionsAuth;
+  if (!ctx.serverCapabilities?.has('session_creation_doc_versions') || !auth
+      || typeof auth.ownerId !== 'string' || !auth.ownerId || auth.ownerId.length > 128 || auth.ownerId.includes('\0')
+      || ![auth.targetClientId, auth.grantId].every(value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value))) return null;
+  const grant = { ownerId: auth.ownerId, targetClientId: auth.targetClientId, grantId: auth.grantId };
+  creationDocGrantSockets.set(grant, ctx.ws);
+  return grant;
+}
+
 /** Resume only an exact live checkpoint after a Server-authorized request. */
 export async function handleYeaftSessionRetry(msg = {}) {
   const { sessionId, turnId, requestId, retryToken, mode, _requestClientId, _dispatchId, _projectContext } = msg;
@@ -8377,7 +8385,8 @@ export async function handleYeaftSessionRetry(msg = {}) {
     publishSessionTurns(sessionId);
     return respond(false, 'This Session has changed; the failed request cannot be retried.');
   }
-  const envelope = { ...entry.envelope, _projectContext: authoritativeProject };
+  const envelope = { ...entry.envelope, _projectContext: authoritativeProject,
+    _creationDocVersionsAuth: readCreationDocVersionsAuth(msg) };
   const key = threadKey(sessionId, vpId, threadId);
   if (turnDeletionsInProgress.has(sessionId) || vpDrivers.has(key) || vpAborts.has(key)
       || vpInboxes.get(key)?.length || thread.pendingQueries.length) {

@@ -1446,8 +1446,101 @@ describe('Staged upload intake quota', () => {
     }
   });
 
+  it('rebroadcasts enhanced generation deltas after reconnect only to active owner tabs with version access', async () => {
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const original = getClientRelayId(client);
+    state.webClients.delete('client');
+    relay.clearClient(client);
+    const reconnected = browser('user-a');
+    state.webClients.set('reconnected', reconnected);
+    expect(getClientRelayId(reconnected)).not.toBe(original);
+    await handleAgentCreation(agentId, agent, {
+      type: 'creation_event', ownerId: 'user-a',
+      event: { type: 'doc_version_delta', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', seq: 5, delta: 'restored' },
+    });
+    expect(frame(reconnected).event.delta).toBe('restored');
+    expect(frame(peer).event.delta).toBe('restored');
+    expect(other.ws.send).not.toHaveBeenCalled();
+    state.users.get('alice').role = 'user';
+    await handleAgentCreation(agentId, agent, {
+      type: 'creation_event', ownerId: 'user-a',
+      event: { type: 'doc_version_delta', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', seq: 6, delta: 'not authorized' },
+    });
+    expect(reconnected.ws.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores the full active preview through an authorized list and clears it at settlement', async () => {
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const request = (target, id = 'c1') => relay.request(target, msg({ op: 'list_doc_versions', payload: {
+      creationId: id, filePath: 'ch1.md', expectedBindingRevision: 'rev-1',
+    }}));
+    const context = { CONFIG: { yeaftDir: '/fixture', serverUrl: 'wss://relay.example' }, agentId, ws: agent.ws };
+    const phaseEvent = { creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', batchId: 'b1' };
+    let publish;
+    let status = 'running';
+    const bridge = createCreationBridge({ context,
+      createService: ({ emitEvent }) => {
+        publish = emitEvent;
+        return { request: () => ({ bindingRevision: 'rev-1', versions: [{ id: 'v1', status, filePath: 'ch1.md' }] }), close: vi.fn() };
+      },
+      send: message => message.type === 'creation_response'
+        ? relay.response(agentId, agent, message) : handleAgentCreation(agentId, agent, message),
+    });
+    const list = async (target, id) => {
+      await request(target, id);
+      await bridge.request(frame(agent));
+      return frame(target).data;
+    };
+    try {
+      expect((await list(client)).streams).toEqual([]);
+      await publish({ ...phaseEvent, type: 'doc_version_delta', seq: 1, delta: 'First.', phase: 'streaming', _targetClientId: getClientRelayId(client) });
+      await publish({ ...phaseEvent, type: 'doc_version_delta', seq: 2, delta: ' Second.', phase: 'continuing', continuationRound: 1 });
+      state.webClients.delete('client');
+      relay.clearClient(client);
+      const reconnected = browser('user-a');
+      state.webClients.set('reconnected', reconnected);
+      expect((await list(reconnected)).streams).toEqual([{ versionId: 'v1', batchId: 'b1', lastSeq: 2,
+        text: 'First. Second.', phase: 'continuing', continuationRound: 1 }]);
+      expect((await list(reconnected, 'different-creation')).streams).toEqual([]);
+      await request(other);
+      expect(frame(other)).toMatchObject({ ok: false, errorCode: 'forbidden' });
+      status = 'ready';
+      await publish({ ...phaseEvent, type: 'doc_versions_changed', action: 'settled', status });
+      expect((await list(reconnected)).streams).toEqual([]);
+    } finally { await bridge.close(); }
+  });
+
+  it('does not silently ignore reference content against a legacy Agent', async () => {
+    agent.capabilities.push('creation_doc_versions');
+    await relay.request(client, msg({ op: 'generate_doc_versions', payload: {
+      creationId: 'c1', filePath: 'ch1.md', models: [{ modelRef: 'p/m' }], referenceFiles: ['brief.md'],
+    }}));
+    expect(frame(client)).toMatchObject({ ok: false, errorCode: 'unsupported_capability' });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+  });
+
+  it('keeps enhanced generation alive after browser close but revokes the grant when the detached auth token is revoked', async () => {
+    vi.useFakeTimers();
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const issued = issueSessionToken('alice');
+    const claims = verifyToken(issued);
+    expect(claims.valid).toBe(true);
+    Object.assign(client, { authToken: issued, authSessionId: claims.sid, authIssuedAt: claims.iat, authExpiresAt: claims.exp * 1_000 });
+    // These test tokens have a real expiry; no browser object remains after close.
+    await relay.request(client, msg({ op: 'generate_doc_versions', payload: { creationId: 'c1', filePath: 'ch1.md' } }));
+    const { grantId } = frame(agent);
+    expect(grantId).toBeTypeOf('string');
+    relay.clearClient(client);
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(frame(agent).payload).toMatchObject({ reason: 'disconnect' });
+    logout(issued);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(frame(agent)).toMatchObject({ op: 'cancel_client_ai_jobs', grantId });
+    expect(frame(agent).payload.reason).not.toBe('disconnect');
+  });
+
   it('forwards preset, continue, and reference-context fields with strict whitelist and distinguishes disconnect vs revocation cancellation', async () => {
-    agent.capabilities = ['creations', 'creation_workbench_files', 'creation_doc_versions'];
+    agent.capabilities = ['creations', 'creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced'];
     // Allow preset CRUD and reference context fields for pro/admin
     await relay.request(client, msg({
       requestId: 'preset-save',

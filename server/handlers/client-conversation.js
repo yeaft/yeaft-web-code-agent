@@ -30,8 +30,7 @@ import { handleClientSessionTurnRetry } from './session-turn-retry.js';
 import { handleClientScheduledTasks } from './client-scheduled-tasks.js';
 import { handleClientScheduledTaskReceipts } from './client-scheduled-task-receipts.js';
 import { recordPerfTraceEvent } from '../perf-trace.js';
-import { resolveAuthoritativeClientRole } from '../auth/client-session.js';
-import { getClientRelayId } from './client-creation.js';
+import { authorizeSessionCreationDocVersions, canAuthorizeSessionCreationDocVersions } from './client-creation.js';
 import {
   chatCatalogKey,
   yeaftCatalogKey,
@@ -2239,15 +2238,8 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           rest._requestClientId = clientId;
           if (rest.type === 'yeaft_session_send' && deliveryReceipt === 1) rest.deliveryReceipt = 1;
           trackUserTurn(client.userId, Buffer.byteLength(JSON.stringify(msg)));
-          const canUseCreationDocVersions = relayAgent.capabilities?.includes('creation_doc_versions')
-            && (CONFIG.skipAuth || ['admin', 'pro'].includes(resolveAuthoritativeClientRole(client, { skipAuth: CONFIG.skipAuth, getUser: id => userDb.get?.(id), strict: true })));
-          if (canUseCreationDocVersions && (CONFIG.skipAuth || client.authenticated)) {
-            const ownerId = client.userId || client.username || 'local-development';
-            rest._creationDocVersionsAuth = {
-              ownerId,
-              targetClientId: getClientRelayId(client),
-            };
-          }
+          const creationDocAuth = authorizeSessionCreationDocVersions(client, relayAgentId, relayAgent);
+          if (creationDocAuth) rest._creationDocVersionsAuth = creationDocAuth;
           const sessionId = typeof rest.sessionId === 'string' ? rest.sessionId.trim() : '';
           if (sessionId && client.userId) {
             const ownsActiveTarget = (wantsKnowledge || relayAgent.capabilities?.includes('session_discovery'))
@@ -2349,16 +2341,22 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           }
           let dispatched = false;
           try {
+            const creationGrantStillValid = () => !rest._creationDocVersionsAuth || canAuthorizeSessionCreationDocVersions(client, relayAgentId, relayAgent);
             if (sessionCollaboration) {
               dispatched = await sendToAgent(relayAgent, {
                 ...rest,
                 type: isAutoRouteSend ? 'yeaft_auto_route_send' : 'session_collaboration_authorized',
               }, {
                 // Encryption may yield. Do not send the original grant on a
-                // superseding connection or after ownership/capability changed.
+                // superseding connection or after ownership/capability/role changed.
                 shouldSend: () => agents.get(relayAgentId) === relayAgent
                   && client.userId === sessionCollaboration.ownerId
+                  && creationGrantStillValid()
                   && (requestsCollaboration ? canCollaborate(client, relayAgent) : canCollaborateNaturally(client, relayAgent)),
+              });
+            } else if (rest._creationDocVersionsAuth) {
+              dispatched = await sendToAgent(relayAgent, rest, {
+                shouldSend: () => agents.get(relayAgentId) === relayAgent && creationGrantStillValid(),
               });
             } else {
               dispatched = await forwardToAgent(relayAgentId, rest);

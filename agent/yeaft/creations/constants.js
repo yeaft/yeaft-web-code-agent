@@ -12,7 +12,6 @@ export const PRIVATE_AI_EVENT_TYPES = new Set([
   'inline_edit_delta', 'inline_edit_complete',
   'review_lens_complete', 'review_complete',
   'reading_qa_delta', 'reading_qa_tool', 'reading_qa_complete',
-  'doc_version_delta',
 ]);
 export const DOC_VERSION_SOURCES = Object.freeze(['manual', 'model', 'auto-backup']);
 export const DOC_VERSION_STATUSES = Object.freeze(['running', 'ready', 'failed', 'cancelled', 'interrupted']);

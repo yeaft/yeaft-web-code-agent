@@ -215,6 +215,23 @@ describe('native Session retry relay', () => {
     expect(genericAccess).not.toHaveBeenCalled();
   });
 
+  it('authorizes Creation tools again for the current requester, never from browser or cached role', async () => {
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const user = { id: 'owner', role: 'pro' };
+    vi.spyOn(userDb, 'get').mockReturnValue(user);
+    const forged = { ownerId: 'other', grantId: 'spoofed' };
+    await send('requester', { _creationDocVersionsAuth: forged });
+    expect(dispatchFor('requester')._creationDocVersionsAuth).toEqual({
+      ownerId: 'owner', targetClientId: expect.any(String), grantId: expect.not.stringMatching(/^spoofed$/),
+    });
+
+    user.role = 'user';
+    requester.role = 'pro'; // Cache is stale; a normal Session retry should still work.
+    await send('requester', { requestId: 'demoted', _creationDocVersionsAuth: forged });
+    expect(dispatchFor('requester')).toMatchObject({ type: 'session_turn_retry_authorized', requestId: 'demoted' });
+    expect(dispatchFor('requester')).not.toHaveProperty('_creationDocVersionsAuth');
+  });
+
   it('correlates invalid, inaccessible, unsupported, offline and failed-dispatch requests', async () => {
     const failure = (client, pattern, correlation = {}) => expect(client.ws.getLastMessage()).toEqual({
       type: RESULT, agentId: request.agentId, sessionId: request.sessionId, turnId: request.turnId, requestId: request.requestId,

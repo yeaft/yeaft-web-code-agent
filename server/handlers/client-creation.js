@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { CONFIG } from '../config.js';
 import { agents, pendingFiles } from '../context.js';
 import { isClientSessionValid, resolveAuthoritativeClientRole } from '../auth/client-session.js';
+import { isTokenRevoked } from '../auth/token.js';
 import { MAX_CREATION_IN_FLIGHT_BYTES, MAX_CREATION_IN_FLIGHT_BYTES_PER_USER, validateCreationAttachments } from '../creation-attachment-policy.js';
 import { userDb } from '../database.js';
 import { yeaftSessionDb } from '../db/yeaft-session-db.js';
@@ -20,6 +21,14 @@ const DOC_VERSION_OPS = new Set([
   'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'continue_doc_version', 'apply_doc_version',
   'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
 ]);
+const ENHANCED_DOC_VERSION_OPS = new Set([
+  'continue_doc_version', 'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
+]);
+const ENHANCED_GENERATE_KEYS = new Set([
+  'referenceFiles', 'referenceAttachments', 'selectionText', 'presetName', 'useRememberedReferences',
+]);
+const DURABLE_DOC_VERSION_OPS = new Set(['generate_doc_versions', 'continue_doc_version']);
+const MAX_DURABLE_GRANTS = 4096;
 const DOC_VERSION_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
   list_doc_versions: new Set(['creationId', 'expectedBindingRevision', 'scope', 'filePath', 'cursor', 'limit', 'checkApplyId']),
@@ -32,7 +41,7 @@ const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
     'extraContext', 'referenceFiles', 'referenceAttachments', 'useRememberedReferences',
     'models', 'presetName', 'locale', 'category',
   ]),
-  continue_doc_version: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'versionId', 'locale']),
+  continue_doc_version: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'versionId', 'batchId', 'locale']),
   apply_doc_version: new Set([
     'creationId', 'expectedBindingRevision', 'filePath', 'versionId',
     'expectedMtimeMs', 'expectedSize', 'expectedContentHash', 'draftContent',
@@ -71,6 +80,7 @@ export function createCreationRelay({
   const counts = new Map();
   const bytesByUser = new Map();
   const aiClientAgents = new Map();
+  const durableGrants = new Map();
   const closedClients = new WeakSet();
   let aiSessionCheck;
   let inFlightBytes = 0;
@@ -84,23 +94,131 @@ export function createCreationRelay({
     return role === 'admin' || role === 'pro';
   };
   function stopAiSessionCheckIfIdle() {
-    if (aiClientAgents.size) return;
+    if (aiClientAgents.size || durableGrants.size) return;
     clearInterval(aiSessionCheck);
     aiSessionCheck = undefined;
   }
+  function dispatchRevokeGrant(entry) {
+    const shouldSend = () => agentMap.get(entry.agentId) === entry.agent;
+    if (!shouldSend()) return;
+    try {
+      Promise.resolve(forward(entry.agent, {
+        type: 'creation_request',
+        requestId: randomUUID(),
+        op: 'cancel_client_ai_jobs',
+        payload: {
+          ...(entry.targetClientId ? { targetClientId: entry.targetClientId } : {}),
+          grantId: entry.grantId,
+        },
+        ownerId: entry.ownerId,
+        ...(entry.targetClientId ? { targetClientId: entry.targetClientId } : {}),
+        grantId: entry.grantId,
+      }, { shouldSend })).catch(() => {});
+    } catch { /* cancellation is best effort */ }
+  }
+  function isDurableGrantValid(entry) {
+    if (skipAuth()) return true;
+    if (entry.authToken && (entry.authExpiresAt <= now()
+        || isTokenRevoked(entry.authToken, entry.authSessionId, entry.authIssuedAt))) return false;
+    if (!entry.userId || !isActive(entry.userId)) return false;
+    const role = effectiveRole(entry, { strict: true });
+    return (role === 'admin' || role === 'pro') && !accessError(entry.agentId, entry.userId, role);
+  }
+  function ensureAiSessionCheckTimer() {
+    if (aiSessionCheck) return;
+    aiSessionCheck = setInterval(() => {
+      for (const trackedClient of aiClientAgents.keys()) {
+        const trackedBindings = aiClientAgents.get(trackedClient);
+        if (!active(trackedClient)) {
+          revokeClientCreationJobs(trackedClient, 'revoked');
+          continue;
+        }
+        if (!trackedBindings) continue;
+        const role = effectiveRole(trackedClient);
+        for (const [trackedAgentId, info] of trackedBindings) {
+          const roleBlocked = info.requiresWorkbenchRole && !skipAuth() && role !== 'admin' && role !== 'pro';
+          if (roleBlocked || accessError(trackedAgentId, trackedClient.userId, role)) {
+            trackedBindings.delete(trackedAgentId);
+            if (!trackedBindings.size) aiClientAgents.delete(trackedClient);
+            const shouldSend = () => agentMap.get(trackedAgentId) === info.agent;
+            if (shouldSend()) {
+              try {
+                Promise.resolve(forward(info.agent, {
+                  type: 'creation_request', requestId: randomUUID(), op: 'cancel_client_ai_jobs',
+                  payload: { targetClientId: info.targetClientId }, ownerId: info.ownerId, targetClientId: info.targetClientId,
+                }, { shouldSend })).catch(() => {});
+              } catch { /* cancellation is best effort */ }
+            }
+          }
+        }
+      }
+      for (const [key, entry] of durableGrants) {
+        if (agentMap.get(entry.agentId) !== entry.agent) {
+          durableGrants.delete(key);
+          continue;
+        }
+        if (!isDurableGrantValid(entry)) {
+          durableGrants.delete(key);
+          dispatchRevokeGrant(entry);
+        }
+      }
+      stopAiSessionCheckIfIdle();
+    }, 1000);
+    aiSessionCheck.unref?.();
+  }
+  function registerDurableGrant(client, agentId, agent, { ownerId, targetClientId }) {
+    const key = JSON.stringify([agentId, targetClientId]);
+    const existing = durableGrants.get(key);
+    if (existing?.agent === agent && existing.ownerId === ownerId && existing.authToken === (client.authToken || null)) {
+      return existing.grantId;
+    }
+    const grantId = randomUUID();
+    if (skipAuth()) return grantId;
+    if (!existing && durableGrants.size >= MAX_DURABLE_GRANTS) return null;
+    if (existing) dispatchRevokeGrant(existing);
+    durableGrants.set(key, {
+      grantId,
+      agentId,
+      agent,
+      ownerId,
+      userId: client.userId,
+      role: client.role,
+      authToken: client.authToken || null,
+      authSessionId: client.authSessionId,
+      authIssuedAt: client.authIssuedAt,
+      authExpiresAt: client.authExpiresAt,
+      targetClientId,
+    });
+    ensureAiSessionCheckTimer();
+    return grantId;
+  }
   function revokeClientCreationJobs(client, reason = 'revoked') {
     const bindings = aiClientAgents.get(client);
-    if (!bindings) return;
-    aiClientAgents.delete(client);
-    stopAiSessionCheckIfIdle();
-    for (const [agentId, { agent, ownerId, targetClientId }] of bindings) {
-      const shouldSend = () => agentMap.get(agentId) === agent;
-      if (!shouldSend()) continue;
-      try {
-        Promise.resolve(forward(agent, { type: 'creation_request', requestId: randomUUID(), op: 'cancel_client_ai_jobs',
-          payload: { targetClientId, ...(reason === 'disconnect' ? { reason: 'disconnect' } : {}) }, ownerId, targetClientId }, { shouldSend })).catch(() => {});
-      } catch { /* cancellation is best effort */ }
+    if (bindings) {
+      aiClientAgents.delete(client);
+      for (const [agentId, { agent, ownerId, targetClientId }] of bindings) {
+        const shouldSend = () => agentMap.get(agentId) === agent;
+        if (!shouldSend()) continue;
+        try {
+          Promise.resolve(forward(agent, { type: 'creation_request', requestId: randomUUID(), op: 'cancel_client_ai_jobs',
+            payload: { targetClientId, ...(reason === 'disconnect' ? { reason: 'disconnect' } : {}) }, ownerId, targetClientId }, { shouldSend })).catch(() => {});
+        } catch { /* cancellation is best effort */ }
+      }
     }
+    // On security revocation (NOT transient tab disconnect), also revoke durable & session grants
+    // associated with this client immediately.
+    if (reason !== 'disconnect') {
+      const clientRelayId = clientRelayIds.get(client);
+      for (const [key, entry] of durableGrants) {
+        const matchesClient = (clientRelayId && entry.targetClientId === clientRelayId)
+          || (client?.authToken && entry.authToken === client.authToken);
+        if (matchesClient) {
+          durableGrants.delete(key);
+          dispatchRevokeGrant(entry);
+        }
+      }
+    }
+    stopAiSessionCheckIfIdle();
   }
   function trackAiClient(client, agentId, binding) {
     let bindings = aiClientAgents.get(client);
@@ -111,38 +229,7 @@ export function createCreationRelay({
       ...binding,
       requiresWorkbenchRole: Boolean((sameAgent && prev.requiresWorkbenchRole) || binding.requiresWorkbenchRole),
     });
-    // HTTP logout or role downgrade can revoke an idle socket without another Creation frame.
-    if (!aiSessionCheck) {
-      aiSessionCheck = setInterval(() => {
-        for (const trackedClient of aiClientAgents.keys()) {
-          const trackedBindings = aiClientAgents.get(trackedClient);
-          if (!active(trackedClient)) {
-            revokeClientCreationJobs(trackedClient);
-            continue;
-          }
-          if (!trackedBindings) continue;
-          const role = effectiveRole(trackedClient);
-          for (const [trackedAgentId, info] of trackedBindings) {
-            const roleBlocked = info.requiresWorkbenchRole && !skipAuth() && role !== 'admin' && role !== 'pro';
-            if (roleBlocked || accessError(trackedAgentId, trackedClient.userId, role)) {
-              trackedBindings.delete(trackedAgentId);
-              if (!trackedBindings.size) aiClientAgents.delete(trackedClient);
-              const shouldSend = () => agentMap.get(trackedAgentId) === info.agent;
-              if (shouldSend()) {
-                try {
-                  Promise.resolve(forward(info.agent, {
-                    type: 'creation_request', requestId: randomUUID(), op: 'cancel_client_ai_jobs',
-                    payload: { targetClientId: info.targetClientId }, ownerId: info.ownerId, targetClientId: info.targetClientId,
-                  }, { shouldSend })).catch(() => {});
-                } catch { /* cancellation is best effort */ }
-              }
-            }
-          }
-          stopAiSessionCheckIfIdle();
-        }
-      }, 1000);
-      aiSessionCheck.unref?.();
-    }
+    ensureAiSessionCheckTimer();
   }
   const reply = (client, agentId, requestId, op, value, options) => send(
     client, { type: 'creation_response', agentId, requestId, op, ...value }, options,
@@ -205,6 +292,10 @@ export function createCreationRelay({
           await reject('unsupported_capability', 'Agent does not support Creation document versions');
           return true;
         }
+        if (ENHANCED_DOC_VERSION_OPS.has(op) && !agent.capabilities?.includes('creation_doc_versions_enhanced')) {
+          await reject('unsupported_capability', 'Agent upgrade required for enhanced Creation document version features');
+          return true;
+        }
       }
       if (pending.size >= MAX_PENDING || (counts.get(client) || 0) >= MAX_PENDING_PER_CLIENT) {
         await reject('busy', 'Too many pending Creation requests');
@@ -226,6 +317,11 @@ export function createCreationRelay({
         for (const key of Object.keys(source)) {
           if (!allowedKeys.has(key)) {
             await reject('invalid_request', `Unexpected field "${key}" in ${op}`);
+            return true;
+          }
+          if (op === 'generate_doc_versions' && ENHANCED_GENERATE_KEYS.has(key)
+            && !agent.capabilities?.includes('creation_doc_versions_enhanced')) {
+            await reject('unsupported_capability', `Agent upgrade required for "${key}" in ${op}`);
             return true;
           }
         }
@@ -301,15 +397,25 @@ export function createCreationRelay({
         if (entries.length) payload.files = entries.map(({ name, mimeType, buffer }) => ({
           name, mimeType, data: buffer.toString('base64'), size: buffer.length,
         }));
+        let durableGrantId = null;
+        if (DURABLE_DOC_VERSION_OPS.has(op) && agent.capabilities?.includes('creation_doc_versions_enhanced')) {
+          durableGrantId = registerDurableGrant(client, agentId, agent, { ownerId, targetClientId });
+          if (!durableGrantId) {
+            forget(serverRequestId);
+            await reject('busy', 'Too many active Creation generation authorizations');
+            return true;
+          }
+        }
         if (AI_START_OPS.has(op)) {
           trackAiClient(client, agentId, {
             agent,
             ownerId,
             targetClientId,
-            requiresWorkbenchRole: op === 'generate_doc_versions' || op === 'continue_doc_version',
+            requiresWorkbenchRole: DURABLE_DOC_VERSION_OPS.has(op),
           });
         }
         sent = await forward(agent, { type: 'creation_request', requestId: serverRequestId, op, payload, ownerId, targetClientId,
+          ...(durableGrantId ? { grantId: durableGrantId } : {}),
           ...(op === 'inline_edit' && modelSessionId ? { modelSessionId } : {}),
         }, { shouldSend });
       } catch {
@@ -359,11 +465,15 @@ export function createCreationRelay({
       return true;
     },
     revokeClientCreationJobs,
+    registerDurableGrant,
     clearAgent(agentId, agent) {
       for (const [client, bindings] of aiClientAgents) {
         if (bindings.get(agentId)?.agent !== agent) continue;
         bindings.delete(agentId);
         if (!bindings.size) aiClientAgents.delete(client);
+      }
+      for (const [key, entry] of durableGrants) {
+        if (entry.agentId === agentId && entry.agent === agent) durableGrants.delete(key);
       }
       stopAiSessionCheckIfIdle();
       for (const [id, row] of pending) {
@@ -399,6 +509,7 @@ export function createCreationRelay({
     close() {
       for (const id of pending.keys()) forget(id);
       aiClientAgents.clear();
+      durableGrants.clear();
       stopAiSessionCheckIfIdle();
     },
   };
@@ -410,3 +521,20 @@ export const deliverCreationResponse = (agentId, agent, msg) => relay.response(a
 export const revokeClientCreationJobs = client => relay.revokeClientCreationJobs(client);
 export const clearCreationRequestsForClient = client => relay.clearClient(client);
 export const clearCreationRequestsForAgent = (agentId, agent) => relay.clearAgent(agentId, agent);
+
+// Session send and retry share the same live authorization. A retry never
+// inherits the role or the relay identity stored with the failed turn.
+export function canAuthorizeSessionCreationDocVersions(client, agentId, agent) {
+  if (agents.get(agentId) !== agent || !agent?.capabilities?.includes('creation_doc_versions_enhanced')
+      || !isClientSessionValid(client)) return false;
+  const role = resolveAuthoritativeClientRole(client, { strict: true });
+  return (CONFIG.skipAuth || role === 'admin' || role === 'pro') && !resolveAgentAccessError(agentId, client.userId, role);
+}
+
+export function authorizeSessionCreationDocVersions(client, agentId, agent) {
+  if (!canAuthorizeSessionCreationDocVersions(client, agentId, agent)) return null;
+  const ownerId = client.userId || client.username || 'local-development';
+  const targetClientId = getClientRelayId(client);
+  const grantId = relay.registerDurableGrant(client, agentId, agent, { ownerId, targetClientId });
+  return grantId ? { ownerId, targetClientId, grantId } : null;
+}

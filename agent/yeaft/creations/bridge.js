@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto';
 import ctx from '../../context.js';
 import { sendToServer } from '../../connection/buffer.js';
 import { dispatchUpgradeGuardedWork, UPGRADE_ADMISSION_ERROR } from '../../connection/upgrade-admission.js';
-import { safeId, fail, PRIVATE_AI_EVENT_TYPES } from './constants.js';
+import { safeId, fail, LIMITS, PRIVATE_AI_EVENT_TYPES } from './constants.js';
 import { readMediaChunk } from './media.js';
 
 const MAX_NAMESPACES = 4;
 const MAX_CANCELLED_CLIENTS = 1024;
 const CANCELLED_CLIENT_TTL_MS = 5 * 60_000;
+const REVOKED_GRANT_TTL_MS = 2 * 60 * 60_000;
+const MAX_REVOKED_GRANTS = 4096;
 const validTargetClientId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 const PUBLIC_ERRORS = new Set(['INVALID_REQUEST', 'INVALID_STATE', 'LIMIT_EXCEEDED', 'INVALID_PATH', 'INVALID_RANGE',
   'BUSY', 'NOT_FOUND', 'CONFLICT', 'REVIEW_REQUIRED', 'LOCKED', 'UNSUPPORTED', 'STALE',
@@ -23,7 +25,26 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
   createService = async options => (await import('./service.js')).createCreationService(options) } = {}) {
   const scopes = new Map();
   const cancelledClientsBySocket = new WeakMap();
+  const revokedGrants = new Map();
+  const revokedClients = new Map();
   const clientKey = (ownerId, targetClientId) => `${ownerId}\0${targetClientId}`;
+  const grantKey = (ownerId, grantId) => `${ownerId}\0${grantId}`;
+  function recordTimedTombstone(map, key, ttlMs, maxSize) {
+    const now = Date.now();
+    for (const [k, exp] of map) {
+      if (exp > now) break;
+      map.delete(k);
+    }
+    map.delete(key);
+    if (map.size >= maxSize) map.delete(map.keys().next().value);
+    map.set(key, now + ttlMs);
+  }
+  const isGrantRevoked = (ownerId, grantId) => Boolean(
+    grantId && revokedGrants.get(grantKey(ownerId, grantId)) > Date.now(),
+  );
+  const isClientRevoked = (ownerId, targetClientId) => Boolean(
+    targetClientId && revokedClients.get(clientKey(ownerId, targetClientId)) > Date.now(),
+  );
   function recordClientCancellation(socket, ownerId, targetClientId) {
     if (!socket) return;
     let cancelled = cancelledClientsBySocket.get(socket);
@@ -88,12 +109,12 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
       detachSocketListener(scope);
       scope.socket = nextSocket;
       scope.socketClosed = false;
-      if (previousSocket) scope.runtime.aiAssistant?.cancelSocketJobs?.(previousSocket);
+      if (previousSocket) scope.runtime.aiAssistant?.cancelSocketJobs?.(previousSocket, { includeDurable: true });
       if (typeof nextSocket?.once === 'function' && typeof nextSocket?.off === 'function') {
         scope.onSocketClose = () => {
           scope.onSocketClose = undefined;
           scope.socketClosed = true;
-          scope.runtime.aiAssistant?.cancelSocketJobs?.(nextSocket);
+          scope.runtime.aiAssistant?.cancelSocketJobs?.(nextSocket, { includeDurable: true });
         };
         nextSocket.once('close', scope.onSocketClose);
       }
@@ -121,13 +142,39 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
     await pruneIdle(cached ? MAX_NAMESPACES : MAX_NAMESPACES - 1, ownerId);
     assertCurrent(current, socket);
     if (cached) return touchScope(ownerId, cached, socket);
-    const scope = {};
+    const scope = { versionStreams: new Map() };
+    const streamKey = ({ creationId, bindingRevision, filePath, versionId }) => JSON.stringify([creationId, bindingRevision, filePath, versionId]);
+    scope.listVersionStreams = (result, payload) => (result?.versions || []).flatMap(version => {
+      if (version.status !== 'running') return [];
+      const snapshot = scope.versionStreams.get(streamKey({ ...payload,
+        bindingRevision: result.bindingRevision || payload.expectedBindingRevision, filePath: version.filePath, versionId: version.id }));
+      if (!snapshot) return [];
+      const { bytes, ...preview } = snapshot;
+      return [preview];
+    });
     scope.runtime = await createService({ ...storageOptions(current),
       emitEvent: event => {
+        const { _targetClientId: targetClientId, ...body } = event;
+        if (body.type === 'doc_version_delta') {
+          const key = streamKey(body);
+          const previous = body.seq === 1 ? null : scope.versionStreams.get(key);
+          const delta = body.delta || '';
+          const bytes = (previous?.bytes || 0) + Buffer.byteLength(delta);
+          if ((body.seq === 1 || previous?.lastSeq === body.seq - 1) && bytes <= LIMITS.docVersionBytes) {
+            scope.versionStreams.delete(key);
+            while (scope.versionStreams.size >= LIMITS.docVersionMaxConcurrentRuns) {
+              scope.versionStreams.delete(scope.versionStreams.keys().next().value);
+            }
+            scope.versionStreams.set(key, { versionId: body.versionId, batchId: body.batchId,
+              lastSeq: body.seq, text: (previous?.text || '') + delta, bytes, phase: body.phase,
+              continuationRound: body.continuationRound || 0 });
+          }
+        } else if (body.type === 'doc_versions_changed' && body.action === 'settled') {
+          scope.versionStreams.delete(streamKey(body));
+        }
         const eventSocket = scope.socket;
         const isCurrentEvent = () => isScopeSocketActive(ownerId, scope, current, eventSocket);
         if (isCurrentEvent()) {
-          const { _targetClientId: targetClientId, ...body } = event;
           const privateEvent = PRIVATE_AI_EVENT_TYPES.has(body.type);
           if (privateEvent && !validTargetClientId(targetClientId)) return;
           return send({ type: 'creation_event', ownerId, ...(privateEvent ? { targetClientId } : {}), event: body }, { isCurrent: isCurrentEvent });
@@ -154,7 +201,7 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
   const bridge = {
     hasActiveWork: () => [...scopes.values()].some(scope => scope.runtime.hasActiveWork()),
     cancelSocketJobs(socket) {
-      for (const { runtime } of scopes.values()) runtime.aiAssistant?.cancelSocketJobs?.(socket);
+      for (const { runtime } of scopes.values()) runtime.aiAssistant?.cancelSocketJobs?.(socket, { includeDurable: true });
     },
     async resolveWorkspaceBinding(ownerId, creationId) {
       if (!validOwner(ownerId)) return null;
@@ -199,7 +246,7 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
         });
       } catch { return null; }
     },
-    async runForSession(ownerId, { targetClientId = undefined } = {}, op, payload = {}) {
+    async runForSession(ownerId, { targetClientId, grantId, authorizationSocket } = {}, op, payload = {}) {
       const SESSION_ALLOWED_OPS = new Set([
         'list_doc_versions', 'get_doc_version', 'create_doc_version',
         'generate_doc_versions', 'continue_doc_version', 'cancel_ai_job',
@@ -207,20 +254,28 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
       ]);
       if (!validOwner(ownerId)) fail('INVALID_REQUEST', 'Creations session operation requires authenticated ownership');
       if (!SESSION_ALLOWED_OPS.has(op)) fail('UNSUPPORTED', `Operation "${op}" is not available from session tools`);
-      const safeTarget = validTargetClientId(targetClientId) ? targetClientId : undefined;
-      const originSocket = context.ws;
+      if (!validTargetClientId(targetClientId) || !validTargetClientId(grantId)) {
+        fail('INVALID_REQUEST', 'Creation Session operation requires a current authorization');
+      }
+      const originSocket = authorizationSocket;
+      const isGrantActive = () => !closed && context.ws === originSocket && originSocket?.readyState === 1
+        && !isGrantRevoked(ownerId, grantId) && !isClientRevoked(ownerId, targetClientId);
+      if (!isGrantActive()) fail('STALE', 'Creation access grant was revoked');
       const current = readIdentity(ownerId);
       return serialize(async () => {
+        if (!isGrantActive()) fail('STALE', 'Creation access grant was revoked');
         const scope = await serviceForOwner(current, originSocket);
-        if (closed) fail('INVALID_STATE', 'Creations is closed');
+        if (closed || !isGrantActive()) fail('STALE', 'Creation access grant was revoked');
         return scope.runtime.request({
           op,
           payload,
           meta: {
             ownerId,
-            ...(safeTarget ? { targetClientId: safeTarget } : {}),
+            targetClientId,
+            grantId,
             originSocket,
             triggeredBy: 'session',
+            isGrantActive,
             isOriginActive: () => isScopeSocketActive(ownerId, scope, current, originSocket),
           },
         });
@@ -271,28 +326,37 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
         if (!response.requestId || !validOwner(msg.ownerId)) {
           fail('INVALID_REQUEST', 'Creations request requires authenticated ownership');
         }
-        const { ownerId, targetClientId } = msg;
-        if ((targetClientId !== undefined || response.op === 'cancel_client_ai_jobs') && !validTargetClientId(targetClientId)) {
+        const { ownerId, targetClientId, grantId } = msg;
+        if ((targetClientId !== undefined || (response.op === 'cancel_client_ai_jobs' && !msg.payload?.grantId)) && !validTargetClientId(targetClientId)) {
           fail('INVALID_REQUEST', 'Invalid target client identifier');
         }
+        const rawGrantId = grantId ?? msg.payload?.grantId;
+        if (rawGrantId !== undefined && !validTargetClientId(rawGrantId)) fail('INVALID_REQUEST', 'Invalid grant identifier');
+        const safeGrantId = rawGrantId;
+        const cancelledTarget = safeGrantId ? undefined : targetClientId;
         const { op } = response;
         const current = readIdentity(ownerId);
         let earlyCancelled = 0;
         if (op === 'cancel_client_ai_jobs') {
           const reason = msg.payload?.reason === 'disconnect' ? 'disconnect' : 'revoked';
+          if (cancelledTarget) recordClientCancellation(originSocket, ownerId, cancelledTarget);
           if (reason !== 'disconnect') {
-            recordClientCancellation(originSocket, ownerId, targetClientId);
-          } else {
-            recordClientCancellation(originSocket, ownerId, targetClientId);
+            if (cancelledTarget) recordTimedTombstone(revokedClients, clientKey(ownerId, cancelledTarget), REVOKED_GRANT_TTL_MS, MAX_REVOKED_GRANTS);
+            if (safeGrantId) recordTimedTombstone(revokedGrants, grantKey(ownerId, safeGrantId), REVOKED_GRANT_TTL_MS, MAX_REVOKED_GRANTS);
           }
           // Synchronously abort matching jobs in any already-cached runtime so
-          // an active review cannot commit while the serialized queue is busy.
+          // an active review or durable generation cannot commit while the serialized queue is busy.
           const cached = !closed && cacheIdentity && sameAgent(cacheIdentity, current) && scopes.get(ownerId);
-          if (cached) earlyCancelled = cached.runtime.aiAssistant?.cancelClientJobs?.(targetClientId, { reason })?.cancelledCount || 0;
+          if (cached) earlyCancelled = cached.runtime.aiAssistant?.cancelClientJobs?.(cancelledTarget, { reason, grantId: safeGrantId })?.cancelledCount || 0;
         }
+        const isGrantActive = () => !closed && context.ws === originSocket && originSocket?.readyState !== 3
+          && (!safeGrantId || !isGrantRevoked(ownerId, safeGrantId))
+          && (!targetClientId || !isClientRevoked(ownerId, targetClientId));
         const checkClient = () => {
-          if ((op === 'inline_edit' || op === 'review_document' || op === 'reading_qa' || op === 'generate_doc_versions') && isClientCancelled(originSocket, ownerId, targetClientId)) {
-            fail('STALE', 'Client connection was cancelled');
+          if (op === 'inline_edit' || op === 'review_document' || op === 'reading_qa' || op === 'generate_doc_versions' || op === 'continue_doc_version') {
+            if (isClientCancelled(originSocket, ownerId, targetClientId) || !isGrantActive()) {
+              fail('STALE', 'Client connection was cancelled');
+            }
           }
         };
         checkClient();
@@ -300,7 +364,7 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
           if (op === 'cancel_client_ai_jobs') {
             assertCurrent(current, originSocket);
             const scope = cacheIdentity && sameAgent(cacheIdentity, current) && scopes.get(ownerId);
-            const queued = scope ? scope.runtime.request({ op, payload: msg.payload ?? {}, meta: { targetClientId, originSocket } })
+            const queued = scope ? scope.runtime.request({ op, payload: { reason: msg.payload?.reason }, meta: { targetClientId: cancelledTarget, grantId: safeGrantId, originSocket } })
               : { cancelledCount: 0 };
             return { cancelledCount: earlyCancelled + (queued?.cancelledCount || 0) };
           }
@@ -308,11 +372,17 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
           const scope = await serviceForOwner(current, originSocket);
           if (closed) fail('INVALID_STATE', 'Creations is closed');
           checkClient(); // Cancellation may arrive while the namespace is opening.
-          return scope.runtime.request({ op, payload: msg.payload ?? {},
+          const payload = msg.payload ?? {};
+          const result = await scope.runtime.request({ op, payload,
             meta: { ownerId, targetClientId, originSocket,
+              ...(safeGrantId ? { grantId: safeGrantId } : {}),
+              isGrantActive,
               ...(op === 'inline_edit' ? { modelSessionId: msg.modelSessionId } : {}),
               isOriginActive: () => isScopeSocketActive(ownerId, scope, current, originSocket),
             } });
+          return op === 'list_doc_versions' && payload.scope !== 'archived'
+            ? { ...result, streams: scope.listVersionStreams(result, payload) }
+            : result;
         });
         response.ok = true;
       } catch (error) { Object.assign(response, { ok: false, ...safeError(error) }); }
