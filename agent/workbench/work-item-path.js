@@ -183,13 +183,14 @@ function preserveFileMetadata(original, staged) {
   });
 }
 
-// Atomically exchange two entries in the same pinned parent directory via Linux
-// `renameat2(dirfd, oldname, dirfd, newname, RENAME_EXCHANGE)`. Loading the
+// Atomically exchange two entries across pinned directories (srcDirfd/src <->
+// dstDirfd/dst) via Linux `renameat2(..., RENAME_EXCHANGE)`. Loading the
 // current process's own C library via `ctypes.CDLL(None, use_errno=True)` works
 // across both glibc and musl Linux hosts without assuming `libc.so.6`.
 const exchangeDirEntriesScript = `
 import ctypes, errno, os, platform, sys
-dirfd = 3
+src_dirfd = 3
+dst_dirfd = 4
 src = sys.argv[1].encode('utf-8')
 dst = sys.argv[2].encode('utf-8')
 libc = ctypes.CDLL(None, use_errno=True)
@@ -197,7 +198,7 @@ RENAME_EXCHANGE = 2
 if hasattr(libc, 'renameat2'):
     libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     libc.renameat2.restype = ctypes.c_int
-    ret = libc.renameat2(dirfd, src, dirfd, dst, RENAME_EXCHANGE)
+    ret = libc.renameat2(src_dirfd, src, dst_dirfd, dst, RENAME_EXCHANGE)
 else:
     nr = {'x86_64': 316, 'aarch64': 276, 'arm64': 276}.get(platform.machine())
     if nr is None:
@@ -205,7 +206,7 @@ else:
         sys.exit(2)
     libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     libc.syscall.restype = ctypes.c_long
-    ret = libc.syscall(nr, dirfd, src, dirfd, dst, RENAME_EXCHANGE)
+    ret = libc.syscall(nr, src_dirfd, src, dst_dirfd, dst, RENAME_EXCHANGE)
 if ret != 0:
     err = ctypes.get_errno()
     if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
@@ -214,10 +215,10 @@ if ret != 0:
     raise OSError(err, os.strerror(err))
 `;
 
-export function exchangePinnedDirEntries(parentHandle, srcName, dstName) {
+export function exchangePinnedDirEntries(srcDirHandle, srcName, dstName, dstDirHandle = srcDirHandle) {
   return new Promise((resolve, reject) => {
     const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', exchangeDirEntriesScript, srcName, dstName], {
-      stdio: ['ignore', 'ignore', 'pipe', parentHandle.fd],
+      stdio: ['ignore', 'ignore', 'pipe', srcDirHandle.fd, dstDirHandle.fd],
     });
     const fail = (cause, code = 'FILE_CONFLICT', message = 'Could not atomically exchange file entries.') => reject(
       Object.assign(new Error(message, { cause }), { code }),
@@ -252,12 +253,13 @@ export function exchangePinnedDirEntries(parentHandle, srcName, dstName) {
   });
 }
 
-// Atomically rename `srcName` -> `dstName` inside `parentHandle` with Linux
+// Atomically rename `srcDirHandle/srcName` -> `dstDirHandle/dstName` with Linux
 // `renameat2(..., RENAME_NOREPLACE)` so recovery promotion NEVER follows a
 // symlink, NEVER truncates an existing file, and NEVER escapes the pinned dir.
 const renameNoReplaceScript = `
 import ctypes, errno, os, platform, sys
-dirfd = 3
+src_dirfd = 3
+dst_dirfd = 4
 src = sys.argv[1].encode('utf-8')
 dst = sys.argv[2].encode('utf-8')
 libc = ctypes.CDLL(None, use_errno=True)
@@ -265,23 +267,23 @@ RENAME_NOREPLACE = 1
 if hasattr(libc, 'renameat2'):
     libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     libc.renameat2.restype = ctypes.c_int
-    ret = libc.renameat2(dirfd, src, dirfd, dst, RENAME_NOREPLACE)
+    ret = libc.renameat2(src_dirfd, src, dst_dirfd, dst, RENAME_NOREPLACE)
 else:
     nr = {'x86_64': 316, 'aarch64': 276, 'arm64': 276}.get(platform.machine())
     if nr is None:
         raise RuntimeError('renameat2 syscall unavailable on this architecture')
     libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     libc.syscall.restype = ctypes.c_long
-    ret = libc.syscall(nr, dirfd, src, dirfd, dst, RENAME_NOREPLACE)
+    ret = libc.syscall(nr, src_dirfd, src, dst_dirfd, dst, RENAME_NOREPLACE)
 if ret != 0:
     err = ctypes.get_errno()
     raise OSError(err, os.strerror(err))
 `;
 
-export function renamePinnedNoReplace(parentHandle, srcName, dstName) {
+export function renamePinnedNoReplace(srcDirHandle, srcName, dstName, dstDirHandle = srcDirHandle) {
   return new Promise((resolve, reject) => {
     const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', renameNoReplaceScript, srcName, dstName], {
-      stdio: ['ignore', 'ignore', 'pipe', parentHandle.fd],
+      stdio: ['ignore', 'ignore', 'pipe', srcDirHandle.fd, dstDirHandle.fd],
     });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
@@ -298,16 +300,25 @@ export function renamePinnedNoReplace(parentHandle, srcName, dstName) {
   });
 }
 
-// Acquire and hold a Linux `F_RDLCK` read lease on fd 3 (optional pinned parent
-// dirfd on fd 4) across snapshot read, backup persistence, and final disposition.
-// Crucially, `on_sigio` sets `broken = True` WITHOUT releasing the lease early:
-// Linux keeps any conflicting `open(..., O_WRONLY/O_RDWR)` blocked in the kernel
-// until `UNLINK_IF_INTACT` either sees `broken == False` and unlinks `temp`
-// BEFORE any writer can enter, OR sees `broken == True` and promotes the EXACT
-// SAME INODE via `RENAME_NOREPLACE` BEFORE releasing the lease to let the writer
-// finish opening and writing to that durably-named inode.
+// Acquire and hold a Linux `F_RDLCK` read lease on fd 3 (optional pinned staging
+// dirfd on fd 4 and parent dirfd on fd 5) across snapshot read, backup persistence,
+// and final disposition.
+//
+// Crucially:
+// 1. `on_sigio` sets `broken = True` WITHOUT releasing the lease early, so the
+//    kernel keeps any conflicting writer `open()` blocked until disposition runs.
+// 2. `UNLINK_IF_INTACT` verifies `lstat(slot_name, dir_fd=stage_fd)` still refers
+//    to the EXACT leased inode (`fstat(3)` dev+ino). If the leaf was replaced by a
+//    different inode, it NEVER unlinks the replacement and reports `REPLACED`.
+// 3. Before unlinking `slot_name`, it creates a private second hardlink (`guard`)
+//    inside the 0o700 staging dir (`nlink` 1 -> 2), unlinks `slot_name` (removing
+//    the name while keeping `nlink == 1` via `guard`), and RE-CHECKS `broken` &
+//    `F_GETLEASE` AFTER `slot_name` is gone. If a late writer resolved `slot_name`
+//    in the micro-window before `unlink`, `guard` is STILL linkable and is promoted
+//    into `parent_fd` via `RENAME_NOREPLACE` BEFORE releasing the lease, so the
+//    exact same inode stays durably named and receives all subsequent writes!
 const holdReadLeaseScript = `
-import ctypes, errno, fcntl, os, platform, signal, sys
+import ctypes, errno, fcntl, os, platform, signal, stat, sys
 F_SETLEASE = 1024
 F_GETLEASE = 1025
 F_RDLCK = 0
@@ -317,24 +328,35 @@ broken = False
 def on_sigio(_signum, _frame):
     global broken
     broken = True
-def rename_noreplace(dirfd, src, dst):
+def rename_noreplace(src_dirfd, src, dst_dirfd, dst):
     libc = ctypes.CDLL(None, use_errno=True)
     sb = src.encode('utf-8')
     db = dst.encode('utf-8')
     if hasattr(libc, 'renameat2'):
         libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
         libc.renameat2.restype = ctypes.c_int
-        ret = libc.renameat2(dirfd, sb, dirfd, db, RENAME_NOREPLACE)
+        ret = libc.renameat2(src_dirfd, sb, dst_dirfd, db, RENAME_NOREPLACE)
     else:
         nr = {'x86_64': 316, 'aarch64': 276, 'arm64': 276}.get(platform.machine())
         if nr is None:
             raise OSError(errno.ENOSYS, 'renameat2 unavailable')
         libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
         libc.syscall.restype = ctypes.c_long
-        ret = libc.syscall(nr, dirfd, sb, dirfd, db, RENAME_NOREPLACE)
+        ret = libc.syscall(nr, src_dirfd, sb, dst_dirfd, db, RENAME_NOREPLACE)
     if ret != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err))
+def lease_is_intact():
+    try:
+        cur = fcntl.fcntl(3, F_GETLEASE)
+    except OSError:
+        cur = -1
+    return (not broken) and (cur == F_RDLCK), cur
+def release_lease():
+    try:
+        fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
+    except OSError:
+        pass
 signal.signal(signal.SIGIO, on_sigio)
 try:
     fcntl.fcntl(3, fcntl.F_SETOWN, os.getpid())
@@ -352,56 +374,125 @@ except OSError as e:
         sys.stdout.write(f'ERROR:{e.errno}:{name}\\n')
     sys.stdout.flush()
     sys.exit(1)
+leased_st = os.fstat(3)
 sys.stdout.write('ACQUIRED\\n')
 sys.stdout.flush()
 for raw in sys.stdin:
     parts = raw.rstrip('\\r\\n').split('\\t')
     cmd = parts[0]
     if cmd == 'CHECK':
-        try:
-            cur = fcntl.fcntl(3, F_GETLEASE)
-        except OSError:
-            cur = -1
-        ok = (not broken) and (cur == F_RDLCK)
+        ok, cur = lease_is_intact()
         sys.stdout.write('INTACT\\n' if ok else f'BROKEN:{broken}:{cur}\\n')
         sys.stdout.flush()
-    elif cmd == 'UNLINK_IF_INTACT' and len(parts) >= 3:
-        temp_name, rec_name = parts[1], parts[2]
+    elif cmd == 'UNLINK_IF_INTACT' and len(parts) >= 4:
+        slot_name, guard_name, rec_name = parts[1], parts[2], parts[3]
+        # Verify the directory entry STILL points to the exact leased inode.
         try:
-            cur = fcntl.fcntl(3, F_GETLEASE)
+            cur_st = os.stat(slot_name, dir_fd=4, follow_symlinks=False)
         except OSError:
-            cur = -1
-        if broken or cur != F_RDLCK:
+            cur_st = None
+        if (cur_st is None or not stat.S_ISREG(cur_st.st_mode)
+                or cur_st.st_dev != leased_st.st_dev or cur_st.st_ino != leased_st.st_ino):
+            # The leaf was replaced by a different inode! NEVER unlink the new leaf.
+            if cur_st is not None:
+                try:
+                    rename_noreplace(4, slot_name, 5, rec_name)
+                    out = f'REPLACED_RECOVERED:{rec_name}\\n'
+                except OSError:
+                    out = f'REPLACED_RETAINED:{slot_name}\\n'
+            else:
+                out = f'REPLACED_RETAINED:{slot_name}\\n'
+            release_lease()
+            sys.stdout.write(out)
+            sys.stdout.flush()
+            break
+        ok, _ = lease_is_intact()
+        if not ok:
             try:
-                rename_noreplace(4, temp_name, rec_name)
+                rename_noreplace(4, slot_name, 5, rec_name)
                 out = f'RECOVERED:{rec_name}\\n'
             except OSError:
-                out = f'RETAINED:{temp_name}\\n'
-            try:
-                fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
-            except OSError:
-                pass
+                out = f'RETAINED:{slot_name}\\n'
+            release_lease()
             sys.stdout.write(out)
             sys.stdout.flush()
             break
+        # Guarded unlink protocol:
+        # 1) Create private guard hardlink (nlink 1 -> 2) inside 0o700 stage dir.
+        # 2) Verify guard inode == leased inode, then unlink slot_name (nlink 2 -> 1).
+        # 3) Re-check lease AFTER slot_name is gone! If a late writer resolved
+        #    slot_name right before unlink, it is blocked on our lease and broke it;
+        #    promote the EXACT SAME INODE via guard -> parent_fd/rec_name before
+        #    releasing the lease!
+        # 4) Only if lease is STILL intact after slot_name is gone, unlink guard.
+        try:
+            os.link(slot_name, guard_name, src_dir_fd=4, dst_dir_fd=4)
+        except OSError:
+            try:
+                rename_noreplace(4, slot_name, 5, rec_name)
+                out = f'RECOVERED:{rec_name}\\n'
+            except OSError:
+                out = f'RETAINED:{slot_name}\\n'
+            release_lease()
+            sys.stdout.write(out)
+            sys.stdout.flush()
+            break
+        try:
+            guard_st = os.stat(guard_name, dir_fd=4, follow_symlinks=False)
+        except OSError:
+            guard_st = None
+        if guard_st is None or guard_st.st_dev != leased_st.st_dev or guard_st.st_ino != leased_st.st_ino:
+            try:
+                os.unlink(guard_name, dir_fd=4)
+            except OSError:
+                pass
+            try:
+                rename_noreplace(4, slot_name, 5, rec_name)
+                out = f'REPLACED_RECOVERED:{rec_name}\\n'
+            except OSError:
+                out = f'REPLACED_RETAINED:{slot_name}\\n'
+            release_lease()
+            sys.stdout.write(out)
+            sys.stdout.flush()
+            break
+        # Optional test-only sync hook right AFTER branch selection and BEFORE os.unlink(slot_name).
+        if len(parts) >= 5 and parts[4] == 'SYNC_BEFORE_SLOT_UNLINK':
+            sys.stdout.write('READY_TO_UNLINK_SLOT\\n')
+            sys.stdout.flush()
+            for ack in sys.stdin:
+                if ack.strip() == 'CONTINUE':
+                    break
+        try:
+            os.unlink(slot_name, dir_fd=4)
+        except OSError:
+            try:
+                rename_noreplace(4, guard_name, 5, rec_name)
+                out = f'RECOVERED:{rec_name}\\n'
+            except OSError:
+                out = f'RETAINED:{guard_name}\\n'
+            release_lease()
+            sys.stdout.write(out)
+            sys.stdout.flush()
+            break
+        ok_after, _ = lease_is_intact()
+        if not ok_after:
+            try:
+                rename_noreplace(4, guard_name, 5, rec_name)
+                out = f'RECOVERED:{rec_name}\\n'
+            except OSError:
+                out = f'RETAINED:{guard_name}\\n'
         else:
             try:
-                os.unlink(temp_name, dir_fd=4)
+                os.unlink(guard_name, dir_fd=4)
                 out = 'UNLINKED\\n'
             except OSError:
-                out = f'RETAINED:{temp_name}\\n'
-            try:
-                fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
-            except OSError:
-                pass
-            sys.stdout.write(out)
-            sys.stdout.flush()
-            break
+                out = f'RETAINED:{guard_name}\\n'
+        release_lease()
+        sys.stdout.write(out)
+        sys.stdout.flush()
+        break
     elif cmd == 'RELEASE':
-        try:
-            fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
-        except OSError:
-            pass
+        release_lease()
         sys.stdout.write('RELEASED\\n')
         sys.stdout.flush()
         break
@@ -409,15 +500,16 @@ for raw in sys.stdin:
 
 /**
  * Hold an active Linux read lease (`F_SETLEASE / F_RDLCK`) on `handle` across
- * snapshot read, backup persistence, and final disposition. When `parentHandle`
- * is passed (fd 4), `unlinkIfIntact(tempName, recoveryName)` atomically unlinks
- * ONLY while the lease is still intact—or promotes the exact same inode via
- * `RENAME_NOREPLACE` before releasing the lease to any waiting writer.
+ * snapshot read, backup persistence, and final disposition. When `stageHandle`
+ * (fd 4) and `parentHandle` (fd 5) are passed, `unlinkIfIntact` verifies the
+ * leaf inode matches the leased FD, executes the guarded-unlink protocol, and
+ * promotes the exact inode via `RENAME_NOREPLACE` before releasing the lease on
+ * any contention or leaf swap.
  */
-export function acquireReadLease(handle, parentHandle = null) {
+export function acquireReadLease(handle, stageHandle = null, parentHandle = null) {
   return new Promise(resolve => {
-    const stdio = parentHandle
-      ? ['pipe', 'pipe', 'pipe', handle.fd, parentHandle.fd]
+    const stdio = stageHandle && parentHandle
+      ? ['pipe', 'pipe', 'pipe', handle.fd, stageHandle.fd, parentHandle.fd]
       : ['pipe', 'pipe', 'pipe', handle.fd];
     const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', holdReadLeaseScript], {
       stdio,
@@ -521,16 +613,18 @@ export function acquireReadLease(handle, parentHandle = null) {
       return line === 'INTACT';
     };
 
-    const unlinkIfIntact = async (tempName, recoveryName) => {
-      if (closed || stdinBroken) return { status: 'retained', name: tempName };
-      if (!writeCmd(`UNLINK_IF_INTACT\t${tempName}\t${recoveryName}\n`)) {
-        return { status: 'retained', name: tempName };
+    const unlinkIfIntact = async (slotName, guardName, recoveryName) => {
+      if (closed || stdinBroken) return { status: 'unknown', name: slotName };
+      if (!writeCmd(`UNLINK_IF_INTACT\t${slotName}\t${guardName}\t${recoveryName}\n`)) {
+        return { status: 'unknown', name: slotName };
       }
       const line = await nextLine(3000);
       if (line === 'UNLINKED') return { status: 'unlinked' };
       if (line.startsWith('RECOVERED:')) return { status: 'recovered', name: line.slice('RECOVERED:'.length) };
+      if (line.startsWith('REPLACED_RECOVERED:')) return { status: 'replaced_recovered', name: line.slice('REPLACED_RECOVERED:'.length) };
       if (line.startsWith('RETAINED:')) return { status: 'retained', name: line.slice('RETAINED:'.length) };
-      return { status: 'retained', name: tempName };
+      if (line.startsWith('REPLACED_RETAINED:')) return { status: 'replaced_retained', name: line.slice('REPLACED_RETAINED:'.length) };
+      return { status: 'unknown', name: slotName };
     };
 
     void nextLine(3000).then(line => {
@@ -683,13 +777,14 @@ class CreationFiles {
       const missing = () => Object.assign(new Error('File no longer exists on disk.'), { code: 'FILE_CONFLICT' });
       if (!existing && !allowCreate) throw missing();
       if (existing && !existing.isFile()) throw outsideWorkspace('Expected a regular file in the Creation workspace.');
-      const temp = join(dirname(anchor), `.creation-save-${randomUUID()}`);
+      const usePrivateStage = Boolean(existing && typeof onAfterPublish === 'function');
+      const stageDirName = usePrivateStage ? `.creation-stage-${randomUUID()}` : null;
+      const stageDirAnchor = usePrivateStage ? join(dirname(anchor), stageDirName) : null;
+      let stageDirHandle = null;
+      let stageDirCreated = false;
+      let temp = join(dirname(anchor), `.creation-save-${randomUUID()}`);
       let original, staged, stagedInode, published;
       let exchangedDisplaced = false;
-      // After `RENAME_EXCHANGE`, default to RETAINING the displaced entry on disk;
-      // only an explicitly verified clean path may set `displacedCleared = true`
-      // (and unlink happens inside the read lease helper). Any unexpected open/stat
-      // error (e.g. EACCES on a replaced inode) keeps the displaced inode intact.
       let displacedCleared = false;
       try {
         if (existing) {
@@ -704,6 +799,18 @@ class CreationFiles {
           }
         }
         await verifyParent();
+        if (usePrivateStage) {
+          // Create a private `0o700` staging directory inside the pinned parent so
+          // staged/displaced entries are isolated from the shared directory namespace.
+          await mkdir(stageDirAnchor, { mode: 0o700 });
+          stageDirCreated = true;
+          stageDirHandle = await open(stageDirAnchor, dirFlags());
+          const stageStat = await stageDirHandle.stat(inodeOptions);
+          if (!stageStat.isDirectory() || (stageStat.mode & 0o777n) !== 0o700n) {
+            throw changed();
+          }
+          temp = join(fdPath(stageDirHandle), `slot-${randomUUID()}`);
+        }
         // A new file gets its final permissions from the kernel in this parent.
         // Applying an umask-derived chmod later could widen its inherited ACL.
         staged = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
@@ -772,11 +879,12 @@ class CreationFiles {
               || !sameFileVersion(await noLinkStat(anchor), existing)) throw changed();
           } catch (error) { throw saveConflict(error); }
           if (typeof onAfterPublish === 'function') {
-            // Atomically exchange `temp` and `anchor` inside the pinned parent
-            // directory via `RENAME_EXCHANGE`: `anchor` receives `temp`, and `temp`
-            // now holds the EXACT entry that was at `anchor` at the instant of swap
-            // (even if an external editor atomically replaced `anchor` nanoseconds before).
-            await exchangeImpl(parent, basename(temp), basename(anchor));
+            // Atomically exchange `stageDirHandle/slot` and `parent/anchor` via
+            // `RENAME_EXCHANGE`: `anchor` receives the new candidate, and the
+            // private `0o700` staging slot receives the EXACT displaced entry.
+            const slotName = basename(temp);
+            const guardName = `guard-${randomUUID()}`;
+            await exchangeImpl(stageDirHandle, slotName, basename(anchor), parent);
             published = true;
             exchangedDisplaced = true;
             // Close our own O_RDWR descriptor on `original` before probing for
@@ -790,10 +898,10 @@ class CreationFiles {
             const recoveryName = `${basename(path)}.concurrent-backup-${Date.now()}-${randomUUID().slice(0, 8)}`;
             const promoteToRecovery = async () => {
               try {
-                await renamePinnedNoReplace(parent, basename(temp), recoveryName);
+                await renamePinnedNoReplace(stageDirHandle, slotName, recoveryName, parent);
                 return join(dirname(path), recoveryName);
               } catch {
-                return join(dirname(path), basename(temp));
+                return join(dirname(path), stageDirName, slotName);
               }
             };
             try {
@@ -809,7 +917,7 @@ class CreationFiles {
                   { code: 'FILE_CONFLICT', recoveryPath: keptPath },
                 );
               }
-              displacedLease = await acquireReadLease(displacedReadHandle, parent);
+              displacedLease = await acquireReadLease(displacedReadHandle, stageDirHandle, parent);
               const displacedOpenWriter = displacedLease.status !== 'acquired';
               const displacedStatUnderLease = displacedLease.status === 'acquired'
                 ? await displacedReadHandle.stat(inodeOptions).catch(() => null)
@@ -823,7 +931,7 @@ class CreationFiles {
               if (displacedChanged) {
                 await onAfterPublish({
                   displacedPath: temp,
-                  displacedName: basename(temp),
+                  displacedName: slotName,
                   recoveryName,
                   displacedHandle: displacedReadHandle,
                   displacedStat: displacedStatUnderLease || displacedStat,
@@ -836,21 +944,37 @@ class CreationFiles {
                   promoteToRecovery,
                 });
               }
-              // Final disposition INSIDE the read-lease helper while the kernel
-              // still blocks any conflicting writer open: if the lease is unbroken,
-              // the helper unlinks `temp` and then releases the lease. If ANY writer
-              // tried to open `temp`, `SIGIO` set `broken = True` while keeping the
-              // writer blocked; the helper promotes the EXACT SAME INODE via
-              // `RENAME_NOREPLACE` and then releases the lease so the writer writes
-              // directly into the durably-named recovery file.
+              // Guarded final disposition inside the read-lease helper: verifies
+              // inode identity (never deletes a replaced leaf), unlinks `slotName`
+              // while `guardName` preserves `nlink >= 1`, re-checks the lease AFTER
+              // `slotName` is gone, and promotes `guardName` via `RENAME_NOREPLACE`
+              // before releasing the lease if any late writer raced the unlink.
               if (displacedLease?.status === 'acquired') {
-                const disp = await displacedLease.unlinkIfIntact(basename(temp), recoveryName);
+                const disp = await displacedLease.unlinkIfIntact(slotName, guardName, recoveryName);
                 if (disp.status === 'unlinked') {
                   displacedCleared = true;
-                } else {
-                  const keptPath = join(dirname(path), disp.name || basename(temp));
+                } else if (disp.status === 'unknown') {
+                  // Helper reply timed out or closed: reconcile pinned dir state so
+                  // we never report a nonexistent recovery path.
+                  const recAnchor = join(dirname(anchor), recoveryName);
+                  const recExists = Boolean(await noLinkStat(recAnchor).catch(() => null));
+                  const slotExists = Boolean(await noLinkStat(temp).catch(() => null));
+                  const keptPath = recExists
+                    ? join(dirname(path), recoveryName)
+                    : (slotExists ? await promoteToRecovery() : null);
                   throw Object.assign(
-                    new Error(`An external process opened the displaced file before cleanup; preserved recovery file at "${basename(keptPath)}".`),
+                    new Error(keptPath
+                      ? `Could not confirm displaced file cleanup; preserved recovery file at "${basename(keptPath)}".`
+                      : 'Could not confirm displaced file cleanup; refresh and inspect workspace versions.'),
+                    { code: 'FILE_CONFLICT', ...(keptPath ? { recoveryPath: keptPath } : {}) },
+                  );
+                } else {
+                  const isInParent = disp.status === 'recovered' || disp.status === 'replaced_recovered';
+                  const keptPath = isInParent
+                    ? join(dirname(path), disp.name)
+                    : join(dirname(path), stageDirName, disp.name || slotName);
+                  throw Object.assign(
+                    new Error(`An external process opened or replaced the displaced file before cleanup; preserved recovery file at "${basename(keptPath)}".`),
                     { code: 'FILE_CONFLICT', recoveryPath: keptPath },
                   );
                 }
@@ -891,6 +1015,12 @@ class CreationFiles {
           if (sameInode(info, await noLinkStat(temp).catch(() => null))) await unlink(temp).catch(() => {});
         } else if (!published && stagedInode) {
           if (sameInode(stagedInode, await noLinkStat(temp).catch(() => null))) await unlink(temp).catch(() => {});
+        }
+        await stageDirHandle?.close().catch(() => {});
+        if (stageDirCreated && stageDirAnchor) {
+          // Only removes the private staging directory when empty (rmdir fails with
+          // ENOTEMPTY if any retained recovery entry lives inside, preserving it).
+          await rmdir(stageDirAnchor).catch(() => {});
         }
         // A directory sync failure after publication cannot undo the save.
         if (published) await parent.sync().catch(() => {});

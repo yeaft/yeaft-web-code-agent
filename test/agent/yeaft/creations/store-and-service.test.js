@@ -3703,11 +3703,12 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       })).rejects.toThrow(err('UNSUPPORTED'));
       expect(readFileSync(luTarget, 'utf8')).toBe('Original lease-unsup\n');
 
-      // Case 6: Writer opens the displaced entry BETWEEN backup check and unlink, and writes
-      // AFTER recovery returns! Because on_sigio does NOT release the lease early, the kernel
-      // keeps the writer's open() blocked until UNLINK_IF_INTACT promotes the EXACT SAME INODE
-      // via RENAME_NOREPLACE and then releases the lease; subsequent writes land in the
-      // durably-named recovery file (zero lost bytes, no torn backup).
+      // Case 6: Writer opens the displaced slot AFTER the helper has ALREADY chosen the
+      // clean branch (synchronized via SYNC_BEFORE_SLOT_UNLINK) and BEFORE `os.unlink(slot)`.
+      // Because the guarded-unlink protocol keeps `nlink >= 1` via `guard` and re-checks the
+      // lease AFTER `slot` is unlinked, the late writer's open() breaks the lease, `guard`
+      // promotes the EXACT SAME INODE via RENAME_NOREPLACE, and writes AFTER apply returns
+      // land cleanly in the durably-named recovery file.
       const sneakyFolder = join(realpathSync(dir), 'sneaky-writer-folder');
       mkdirSync(sneakyFolder);
       const swTarget = join(sneakyFolder, 'ch1.md');
@@ -3728,21 +3729,40 @@ describe('Creation document versions (store, multi-model generation, and safe ap
           leaseSpawnCount += 1;
           if (leaseSpawnCount === 2) {
             const origWrite = child.stdin.write.bind(child.stdin);
-            let injectedWrite = false;
+            let injectedSync = false;
             child.stdin.write = (chunk, ...rest) => {
-              if (!injectedWrite && String(chunk).includes('UNLINK_IF_INTACT')) {
-                injectedWrite = true;
-                const displaced = readdirSync(sneakyFolder).find(n => n.startsWith('.creation-save-'));
-                if (displaced) {
-                  // Start async writer open() right before UNLINK_IF_INTACT reaches the helper.
-                  // Kernel blocks this open() in break_lease and delivers SIGIO to the helper;
-                  // wait briefly so SIGIO lands before UNLINK_IF_INTACT is written.
-                  lateWriterOpenPromise = actualFs.open(join(sneakyFolder, displaced), constants.O_RDWR);
-                  setTimeout(() => origWrite(chunk, ...rest), 30);
-                  return true;
-                }
+              const s = String(chunk);
+              if (!injectedSync && s.startsWith('UNLINK_IF_INTACT\t')) {
+                injectedSync = true;
+                // Ask helper to pause right AFTER choosing clean branch & linking guard,
+                // and right BEFORE `os.unlink(slot_name)`.
+                return origWrite(`${s.trimEnd()}\tSYNC_BEFORE_SLOT_UNLINK\n`, ...rest);
               }
               return origWrite(chunk, ...rest);
+            };
+            let pausedOnce = false;
+            const origOn = child.stdout.on.bind(child.stdout);
+            child.stdout.on = (ev, listener) => {
+              if (ev === 'data') {
+                return origOn(ev, data => {
+                  const txt = String(data);
+                  if (!pausedOnce && txt.includes('READY_TO_UNLINK_SLOT')) {
+                    pausedOnce = true;
+                    const stageDir = readdirSync(sneakyFolder).find(n => n.startsWith('.creation-stage-'));
+                    const slotFile = stageDir ? readdirSync(join(sneakyFolder, stageDir)).find(n => n.startsWith('slot-')) : null;
+                    if (stageDir && slotFile) {
+                      // Open writer AFTER clean branch was chosen and BEFORE os.unlink(slot)!
+                      lateWriterOpenPromise = actualFs.open(join(sneakyFolder, stageDir, slotFile), constants.O_RDWR);
+                    }
+                    setTimeout(() => origWrite('CONTINUE\n'), 30);
+                    const remainder = txt.replace(/READY_TO_UNLINK_SLOT\r?\n/, '');
+                    if (remainder) listener(remainder);
+                    return;
+                  }
+                  listener(data);
+                });
+              }
+              return origOn(ev, listener);
             };
           }
         }
@@ -3798,7 +3818,7 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       // Simulate EACCES on opening the displaced `.creation-save-*` entry post-exchange.
       let injectedEacces = false;
       open.mockImplementation(async (p, flags, ...rest) => {
-        if (eaExchanged && !injectedEacces && String(p).includes('.creation-save-')) {
+        if (eaExchanged && !injectedEacces && String(p).includes('/slot-')) {
           injectedEacces = true;
           throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
         }
@@ -3833,6 +3853,57 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       } finally {
         await pipeHandle.close();
       }
+
+      // Case 9: Leaf swap after lease acquisition — if an external actor replaces the staged
+      // `slot-*` entry with a brand-new inode after the lease on the old inode is acquired,
+      // the helper MUST verify dev+ino, refuse to unlink the replacement, and preserve the
+      // replacement inode intact as a recovery file.
+      const swapFolder = join(realpathSync(dir), 'leaf-swap-folder');
+      mkdirSync(swapFolder);
+      const leafTarget = join(swapFolder, 'ch1.md');
+      writeFileSync(leafTarget, 'Original leaf\n', 'utf8');
+      const leafHash = createHash('sha256').update('Original leaf\n', 'utf8').digest('hex');
+      const { creation: leafCreation } = req('create_creation', { id: 'real-leaf', title: 'Leaf', rootDir: swapFolder });
+      const leafRev = leafCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-leaf', expectedBindingRevision: leafRev, filePath: 'ch1.md',
+        versionId: 'cand-leaf', label: 'Candidate Leaf', content: 'Candidate leaf\n',
+      });
+      let swappedIno = null;
+      let swapLeaseCount = 0;
+      spawn.mockImplementation((cmd, args, opts) => {
+        const child = realSpawn(cmd, args, opts);
+        if (Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('F_SETLEASE'))) {
+          swapLeaseCount += 1;
+          if (swapLeaseCount === 2) {
+            const origWrite = child.stdin.write.bind(child.stdin);
+            let swappedOnce = false;
+            child.stdin.write = (chunk, ...rest) => {
+              if (!swappedOnce && String(chunk).startsWith('UNLINK_IF_INTACT\t')) {
+                swappedOnce = true;
+                const stageDir = readdirSync(swapFolder).find(n => n.startsWith('.creation-stage-'));
+                const slotFile = stageDir ? readdirSync(join(swapFolder, stageDir)).find(n => n.startsWith('slot-')) : null;
+                if (stageDir && slotFile) {
+                  const replacementTmp = join(swapFolder, '.swap-replacement');
+                  writeFileSync(replacementTmp, 'Replacement leaf inode must NEVER be unlinked!\n', 'utf8');
+                  swappedIno = statSync(replacementTmp, { bigint: true }).ino;
+                  renameSync(replacementTmp, join(swapFolder, stageDir, slotFile));
+                }
+              }
+              return origWrite(chunk, ...rest);
+            };
+          }
+        }
+        return child;
+      });
+      await expect(req('apply_doc_version', {
+        creationId: 'real-leaf', expectedBindingRevision: leafRev, filePath: 'ch1.md',
+        versionId: 'cand-leaf', expectedContentHash: leafHash, draftContent: 'Original leaf\n',
+      })).rejects.toThrow(err('FILE_CONFLICT'));
+      const leafRecoveries = readdirSync(swapFolder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
+      expect(leafRecoveries.length).toBe(1);
+      expect(statSync(join(swapFolder, leafRecoveries[0]), { bigint: true }).ino).toBe(swappedIno);
+      expect(readFileSync(join(swapFolder, leafRecoveries[0]), 'utf8')).toBe('Replacement leaf inode must NEVER be unlinked!\n');
     } finally {
       spawn.mockImplementation(realSpawn);
     }
