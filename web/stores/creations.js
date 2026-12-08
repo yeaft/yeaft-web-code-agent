@@ -12,6 +12,7 @@ import { hasBufferedLiveYeaftSession } from './helpers/messageHandler.js';
 import { workbenchRouteKey, workbenchWorkspaceGeneration } from '../utils/workbench-route.js';
 import { defaultKindForCategory } from '../utils/creation-categories.js';
 import * as canvasContext from '../utils/canvas-context.js';
+import { useCreationDocVersionsStore } from './creation-doc-versions.js';
 
 const { defineStore } = Pinia;
 
@@ -3712,6 +3713,14 @@ export const useCreationsStore = defineStore('creations', {
           break;
         }
 
+        case 'doc_version_delta':
+        case 'doc_versions_changed': {
+          try {
+            useCreationDocVersionsStore().handleDocVersionEvent(agentId, event, payload);
+          } catch { /* ignore when store unavailable */ }
+          break;
+        }
+
         default:
           break;
       }
@@ -3878,6 +3887,10 @@ export const useCreationsStore = defineStore('creations', {
         })());
       }
 
+      try {
+        tasks.push(useCreationDocVersionsStore().reconcileAfterReconnect(filterAgentId).catch(() => {}));
+      } catch { /* ignore when store unavailable */ }
+
       await Promise.all(tasks);
     },
 
@@ -3925,6 +3938,9 @@ export const useCreationsStore = defineStore('creations', {
       this.kindFilter = 'all';
       this.searchQuery = '';
       this.igniteDraft = defaultIgniteDraft();
+      try {
+        useCreationDocVersionsStore().clearAll();
+      } catch { /* ignore when store unavailable */ }
     },
   },
 });

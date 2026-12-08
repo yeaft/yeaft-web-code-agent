@@ -3120,3 +3120,792 @@ describe('Creation categories and document review workflow', () => {
     }
   });
 });
+
+describe('Creation document versions (store, multi-model generation, and safe apply)', () => {
+  it('stores manual snapshots per binding revision, archives across A->B->A rebind, enforces quotas, and marks running rows interrupted on restart', () => {
+    const folderA = join(realpathSync(dir), 'v-folder-a');
+    const folderB = join(realpathSync(dir), 'v-folder-b');
+    mkdirSync(folderA);
+    mkdirSync(folderB);
+
+    const created = req('create_creation', { id: 'novel-v', title: 'Novel', rootDir: folderA });
+    const revA1 = created.creation.workspaceBindingRevision;
+    expect(typeof revA1).toBe('string');
+
+    // Reject unsupported extension and invalid path
+    expect(() => req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'cover.png', label: 'bad', content: 'x',
+    })).toThrow(err('INVALID_REQUEST'));
+
+    // Empty document and CRLF preserved verbatim
+    const emptySnap = req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-empty', label: 'Empty', content: '',
+    });
+    expect(emptySnap.version).toMatchObject({ id: 'ver-empty', byteLength: 0, wordCount: 0, status: 'ready', source: 'manual' });
+
+    const crlfBody = '# Chapter 1\r\n\r\nHello world.\r\n';
+    const snap1 = req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-1', label: 'Draft 1', note: 'first cut', content: crlfBody,
+    });
+    expect(snap1.deduplicated).toBe(false);
+    // Idempotent retry with same versionId + content succeeds without duplicating
+    const retry = req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-1', label: 'Draft 1', content: crlfBody,
+    });
+    expect(retry.deduplicated).toBe(true);
+    // Same versionId with different content fails with CONFLICT
+    expect(() => req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-1', label: 'Draft 1', content: 'different',
+    })).toThrow(err('CONFLICT'));
+
+    const fetched = req('get_doc_version', { creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-1' });
+    expect(fetched.version.content).toBe(crlfBody);
+    expect(fetched.archived).toBe(false);
+
+    // Rebind A -> B -> A: old versions stay archived under revA1, never re-attached to revA2
+    req('update_creation', { creationId: 'novel-v', patch: { rootDir: folderB } });
+    const backToA = req('update_creation', { creationId: 'novel-v', patch: { rootDir: folderA } });
+    const revA2 = backToA.creation.workspaceBindingRevision;
+    expect(revA2).not.toBe(revA1);
+
+    const currentList = req('list_doc_versions', { creationId: 'novel-v', expectedBindingRevision: revA2, filePath: 'ch1.md', scope: 'current' });
+    expect(currentList.versions).toEqual([]);
+    expect(currentList.archivedCount).toBe(2);
+
+    const archivedList = req('list_doc_versions', { creationId: 'novel-v', expectedBindingRevision: revA2, scope: 'archived' });
+    expect(archivedList.versions.map(v => v.id)).toEqual(expect.arrayContaining(['ver-1', 'ver-empty']));
+
+    const archivedGet = req('get_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA2, bindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-1',
+    });
+    expect(archivedGet.archived).toBe(true);
+    expect(archivedGet.version.content).toBe(crlfBody);
+
+    // Archived version can be explicitly deleted using its original bindingRevision
+    expect(req('delete_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA2, bindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-empty',
+    }).deleted).toBe(true);
+
+    // Simulate a running model row left behind across Agent restart -> marked interrupted on reopen
+    store.docVersions.reserveModelBatch('novel-v', {
+      expectedBindingRevision: revA2,
+      filePath: 'ch1.md',
+      batchId: 'batch-crash',
+      requestDigest: createHash('sha256').update('crash').digest('hex'),
+      candidates: [{ modelRef: 'openai/gpt-5', label: 'gpt-5', versionId: 'ver-running' }],
+    });
+    // Deleting a running version is rejected
+    expect(() => req('delete_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA2, filePath: 'ch1.md', versionId: 'ver-running',
+    })).toThrow(err('BUSY'));
+
+    const reopened = createCreationStore({ yeaftDir: dir });
+    try {
+      const afterRestart = reopened.docVersions.getDocVersion('novel-v', {
+        expectedBindingRevision: revA2, filePath: 'ch1.md', versionId: 'ver-running',
+      });
+      expect(afterRestart.version.status).toBe('interrupted');
+      expect(afterRestart.version.errorCode).toBe('interrupted');
+    } finally {
+      reopened.close();
+    }
+
+    // Enforce per-document 30-version quota without silently evicting existing versions
+    for (let i = 0; i < 29; i += 1) {
+      req('create_doc_version', {
+        creationId: 'novel-v', expectedBindingRevision: revA2, filePath: 'ch1.md', label: `Snap ${i}`, content: `Body ${i}`,
+      });
+    }
+    expect(() => req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA2, filePath: 'ch1.md', label: 'Overflow', content: 'Too many',
+    })).toThrow(err('LIMIT_EXCEEDED'));
+  });
+
+  it('generates multi-model candidate versions in parallel with mixed outcomes, selection assembly, idempotent batchId replay, and cancellation', async () => {
+    const folder = join(realpathSync(dir), 'gen-folder');
+    mkdirSync(folder);
+    const events = [];
+    let releaseSlow;
+    const slowGate = new Promise(resolve => { releaseSlow = resolve; });
+    const fakeAdapter = {
+      getModelPolicy: ref => ({
+        id: ref.split('/').at(-1),
+        protocol: 'openai-responses',
+        maxOutput: 8192,
+        effortOptions: ['medium', 'xhigh'],
+      }),
+      captureStream: async function* (params) {
+        if (params.model === 'p/model-a') {
+          yield { type: 'text_delta', text: 'Rewritten ' };
+          yield { type: 'text_delta', text: 'by A' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+          return;
+        }
+        if (params.model === 'p/model-b') {
+          throw new Error('upstream 500');
+        }
+        if (params.model === 'p/model-c') {
+          await slowGate;
+          params.signal?.throwIfAborted?.();
+          yield { type: 'text_delta', text: 'Slow C' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        }
+      },
+    };
+    const customService = createCreationService({
+      yeaftDir: join(dir, 'gen-agent'),
+      emitEvent: ev => events.push(ev),
+      adapterFactory: async () => ({
+        adapter: fakeAdapter,
+        model: 'p/model-a',
+        config: {
+          availableModels: [
+            { id: 'model-a', ref: 'p/model-a', provider: 'p', label: 'Model A', protocol: 'openai-responses', effortOptions: ['medium', 'xhigh'], maxOutput: 8192 },
+            { id: 'model-b', ref: 'p/model-b', provider: 'p', label: 'Model B', protocol: 'openai-responses', effortOptions: ['medium', 'xhigh'], maxOutput: 8192 },
+            { id: 'model-c', ref: 'p/model-c', provider: 'p', label: 'Model C', protocol: 'openai-responses', effortOptions: ['medium', 'xhigh'], maxOutput: 8192 },
+          ],
+        },
+        maxOutputFor: () => 8192,
+      }),
+    });
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'gen-book', title: 'Book', rootDir: folder } });
+      const rev = creation.workspaceBindingRevision;
+
+      // Reject unknown model and unsupported effort
+      await expect(customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          mode: 'rewrite_doc', baseContent: 'Base', models: [{ modelRef: 'p/unknown' }],
+        },
+      })).rejects.toThrow(err('INVALID_REQUEST'));
+      await expect(customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          mode: 'rewrite_doc', baseContent: 'Base', models: [{ modelRef: 'p/model-a', effort: 'ultra' }],
+        },
+      })).rejects.toThrow(err('INVALID_REQUEST'));
+
+      // Launch 3 models in rewrite_selection mode
+      const baseDoc = 'Intro.\n\nOld middle passage.\n\nOutro.';
+      const selStart = baseDoc.indexOf('Old middle passage.');
+      const selEnd = selStart + 'Old middle passage.'.length;
+      const ack = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-1', mode: 'rewrite_selection', baseContent: baseDoc,
+          selectionStart: selStart, selectionEnd: selEnd, prompt: 'Punchier',
+          models: [{ modelRef: 'p/model-a', effort: 'medium' }, { modelRef: 'p/model-b' }, { modelRef: 'p/model-c' }],
+        },
+        meta: { targetClientId: 'client-1', isOriginActive: () => true },
+      });
+      expect(ack.versions).toHaveLength(3);
+
+      // Idempotent replay with same batchId + digest returns existing rows without spawning new jobs
+      const replay = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-1', mode: 'rewrite_selection', baseContent: baseDoc,
+          selectionStart: selStart, selectionEnd: selEnd, prompt: 'Punchier',
+          models: [{ modelRef: 'p/model-a', effort: 'medium' }, { modelRef: 'p/model-b' }, { modelRef: 'p/model-c' }],
+        },
+        meta: { targetClientId: 'client-1', isOriginActive: () => true },
+      });
+      expect(replay.deduplicated).toBe(true);
+      expect(replay.versions.map(v => v.id)).toEqual(ack.versions.map(v => v.id));
+
+      // Cancel slow model C before releasing gate
+      customService.request({ op: 'cancel_ai_job', payload: { jobId: ack.versions[2].id }, meta: { targetClientId: 'client-1' } });
+      releaseSlow();
+      await Promise.all(ack.versions.map(v => customService.aiAssistant.waitForJob(v.id)));
+
+      const verA = customService.request({ op: 'get_doc_version', payload: { creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[0].id } });
+      const verB = customService.request({ op: 'get_doc_version', payload: { creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[1].id } });
+      const verC = customService.request({ op: 'get_doc_version', payload: { creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[2].id } });
+
+      expect(verA.version.status).toBe('ready');
+      expect(verA.version.content).toBe('Intro.\n\nRewritten by A\n\nOutro.');
+      expect(verB.version.status).toBe('failed');
+      expect(verB.version.content).toBeNull();
+      expect(verC.version.status).toBe('cancelled');
+      expect(verC.version.content).toBeNull();
+      expect(events.some(e => e.type === 'doc_version_delta' && e._targetClientId === 'client-1')).toBe(true);
+      expect(events.some(e => e.type === 'doc_versions_changed' && e.versionId === ack.versions[0].id)).toBe(true);
+    } finally {
+      await customService.close();
+    }
+  });
+
+  it('backs up both disk bytes and a different unsaved draft before applying a version, and never writes when backup quota fails', async () => {
+    const folder = join(realpathSync(dir), 'apply-folder');
+    mkdirSync(folder);
+    let diskText = 'Original disk text';
+    const writes = [];
+    const fakeWriteDiskFile = vi.fn(async ({ content, expectedContentHash, beforePublish }) => {
+      const diskHash = createHash('sha256').update(diskText).digest('hex');
+      if (expectedContentHash !== diskHash) {
+        throw Object.assign(new Error('File changed on disk'), { code: 'FILE_CONFLICT' });
+      }
+      await beforePublish?.({ disk: { content: diskText, contentHash: diskHash } });
+      diskText = content;
+      writes.push(content);
+      return { filePath: join(folder, 'ch1.md'), mtimeMs: 200, size: Buffer.byteLength(content), contentHash: createHash('sha256').update(content).digest('hex') };
+    });
+
+    const customService = createCreationService({ yeaftDir: join(dir, 'apply-agent'), writeDiskFile: fakeWriteDiskFile });
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'apply-book', title: 'Book', rootDir: folder } });
+      const rev = creation.workspaceBindingRevision;
+      const candidate = customService.request({
+        op: 'create_doc_version',
+        payload: { creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: 'cand-1', label: 'Model A', content: 'Candidate prose' },
+      });
+      expect(candidate.version.id).toBe('cand-1');
+
+      // Conflict check: wrong hash rejects without writing or creating backups
+      await expect(customService.request({
+        op: 'apply_doc_version',
+        payload: {
+          creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: 'cand-1',
+          expectedContentHash: createHash('sha256').update('stale').digest('hex'),
+          draftContent: 'Unsaved edits',
+        },
+      })).rejects.toThrow(err('FILE_CONFLICT'));
+      expect(writes).toHaveLength(0);
+
+      // Valid apply backs up both diskText and different draftContent, then replaces disk
+      const applied = await customService.request({
+        op: 'apply_doc_version',
+        payload: {
+          creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: 'cand-1',
+          expectedContentHash: createHash('sha256').update(diskText).digest('hex'),
+          draftContent: 'Unsaved edits',
+        },
+      });
+      expect(applied.applied).toBe(true);
+      expect(applied.createdBackupIds).toHaveLength(2);
+      expect(diskText).toBe('Candidate prose');
+      const listed = customService.request({ op: 'list_doc_versions', payload: { creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md' } });
+      expect(listed.versions.filter(v => v.source === 'auto-backup')).toHaveLength(2);
+
+      // Quota failure during backup must reject apply before touching disk
+      for (let i = 0; i < 27; i += 1) {
+        customService.request({
+          op: 'create_doc_version',
+          payload: { creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md', label: `Fill ${i}`, content: `Fill body ${i}` },
+        });
+      }
+      diskText = 'Brand new unbacked disk text';
+      await expect(customService.request({
+        op: 'apply_doc_version',
+        payload: {
+          creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: 'cand-1',
+          expectedContentHash: createHash('sha256').update(diskText).digest('hex'),
+          draftContent: diskText,
+        },
+      })).rejects.toThrow(err('LIMIT_EXCEEDED'));
+      expect(diskText).toBe('Brand new unbacked disk text');
+    } finally {
+      await customService.close();
+    }
+  });
+
+  it('enforces required expectedBindingRevision, rejects binary control bytes, budgets candidates per-model rather than default model, preserves batch receipts after delete, and releases slot on partial launch failure', async () => {
+    const folder = join(realpathSync(dir), 'policy-folder');
+    mkdirSync(folder);
+    const events = [];
+    let capturedParams = null;
+    const fakeAdapter = {
+      getModelPolicy: ref => {
+        if (ref === 'p/big-claude') {
+          // Router policy intentionally omits contextWindow to verify catalog override is preserved.
+          return { id: 'claude-3-7-sonnet', protocol: 'anthropic', maxOutput: 64000, effortOptions: ['medium', 'high'] };
+        }
+        return { id: 'tiny-default', protocol: 'openai-responses', maxOutput: 1024, effortOptions: ['medium'] };
+      },
+      captureStream: async function* (params) {
+        capturedParams = params;
+        yield { type: 'text_delta', text: 'Big model output' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+    const customService = createCreationService({
+      yeaftDir: join(dir, 'policy-agent'),
+      emitEvent: ev => events.push(ev),
+      adapterFactory: async () => ({
+        adapter: fakeAdapter,
+        model: 'p/tiny-default',
+        config: {
+          // Default model inferred a tiny 1024 output cap, but no explicit Agent ceiling was set.
+          maxOutputTokens: 1024,
+          explicitMaxOutputTokens: null,
+          maxContextTokens: 8192,
+          availableModels: [
+            { id: 'tiny-default', ref: 'p/tiny-default', provider: 'p', label: 'Tiny', protocol: 'openai-responses', maxOutput: 1024, contextWindow: 8192 },
+            { id: 'claude-3-7-sonnet', ref: 'p/big-claude', provider: 'p', label: 'Big Claude', protocol: 'anthropic', maxOutput: 64000, contextWindow: 200000, effortOptions: ['medium', 'high'] },
+          ],
+        },
+        maxOutputFor: () => 1024,
+      }),
+    });
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'pol-book', title: 'Book', rootDir: folder } });
+      const rev = creation.workspaceBindingRevision;
+
+      // 1. Omitting expectedBindingRevision is rejected across all version RPCs.
+      expect(() => customService.request({ op: 'list_doc_versions', payload: { creationId: 'pol-book', filePath: 'ch1.md' } })).toThrow(err('INVALID_REQUEST'));
+      expect(() => customService.request({ op: 'create_doc_version', payload: { creationId: 'pol-book', filePath: 'ch1.md', label: 'NoRev', content: 'ok' } })).toThrow(err('INVALID_REQUEST'));
+      expect(() => customService.request({ op: 'get_doc_version', payload: { creationId: 'pol-book', filePath: 'ch1.md', versionId: 'v1' } })).toThrow(err('INVALID_REQUEST'));
+      expect(() => customService.request({ op: 'delete_doc_version', payload: { creationId: 'pol-book', filePath: 'ch1.md', versionId: 'v1' } })).toThrow(err('INVALID_REQUEST'));
+
+      // 2. Binary control bytes (e.g. \x00 or \x07) are rejected at snapshot admission so an editable doc cannot become binary.
+      expect(() => customService.request({
+        op: 'create_doc_version',
+        payload: { creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md', label: 'BadCtrl', content: 'hello\u0007world' },
+      })).toThrow(err('FILE_IS_BINARY'));
+
+      // 3. Large candidate with Anthropic manual thinking succeeds even when default model has 1024 output / 8192 context.
+      const ack = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-budget', mode: 'rewrite_doc', baseContent: 'Paragraph '.repeat(900),
+          prompt: 'Polish', locale: 'en', category: 'book',
+          models: [{ modelRef: 'p/big-claude', effort: 'high' }],
+        },
+        meta: { targetClientId: 'c1', isOriginActive: () => true },
+      });
+      await customService.aiAssistant.waitForJob(ack.versions[0].id);
+      const got = customService.request({ op: 'get_doc_version', payload: { creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[0].id } });
+      expect(got.version.status).toBe('ready');
+      expect(capturedParams.maxTokens).toBeGreaterThanOrEqual(8192);
+
+      // 4. Delete all candidate rows in batch-budget; replay with same batchId still detects replay/conflict (including locale/category changes).
+      customService.request({ op: 'delete_doc_version', payload: { creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[0].id } });
+      const sameReplay = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-budget', mode: 'rewrite_doc', baseContent: 'Paragraph '.repeat(900),
+          prompt: 'Polish', locale: 'en', category: 'book',
+          models: [{ modelRef: 'p/big-claude', effort: 'high' }],
+        },
+      });
+      expect(sameReplay.deduplicated).toBe(true);
+      await expect(customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-budget', mode: 'rewrite_doc', baseContent: 'Paragraph '.repeat(900),
+          prompt: 'Polish', locale: 'zh-CN', category: 'book',
+          models: [{ modelRef: 'p/big-claude', effort: 'high' }],
+        },
+      })).rejects.toThrow(err('CONFLICT'));
+
+      // 5. Partial launch failure on 2nd model releases slot and settles unlaunched row cleanly.
+      const origLaunch = customService.aiAssistant.launchManagedJob;
+      let callCount = 0;
+      customService.aiAssistant.launchManagedJob = (...args) => {
+        callCount += 1;
+        if (callCount === 2) throw new Error('simulated launch error');
+        return origLaunch(...args);
+      };
+      await expect(customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-fail-2nd', mode: 'rewrite_doc', baseContent: 'Short',
+          models: [{ modelRef: 'p/tiny-default' }, { modelRef: 'p/big-claude' }],
+        },
+      })).rejects.toThrow('simulated launch error');
+      customService.aiAssistant.launchManagedJob = origLaunch;
+      // Wait for first cancelled sibling to settle; then verify another batch can launch (no leaked global slot or stuck running row).
+      const afterFailList = customService.request({ op: 'list_doc_versions', payload: { creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md' } });
+      for (const v of afterFailList.versions) {
+        await customService.aiAssistant.waitForJob(v.id);
+      }
+      const afterSettle = customService.request({ op: 'list_doc_versions', payload: { creationId: 'pol-book', expectedBindingRevision: rev, filePath: 'ch1.md' } });
+      expect(afterSettle.versions.every(v => v.status !== 'running')).toBe(true);
+    } finally {
+      await customService.close();
+    }
+  });
+
+  it.skipIf(!supportsCreationWorkbenchFiles())('real filesystem apply_doc_version atomically exchanges and preserves external atomic replacement, and retains a disk recovery copy when backup quota fails', async () => {
+    const folder = join(realpathSync(dir), 'real-apply-folder');
+    mkdirSync(folder);
+    const targetFile = join(folder, 'ch1.md');
+    writeFileSync(targetFile, 'Original on disk\n', 'utf8');
+    const origHash = createHash('sha256').update('Original on disk\n', 'utf8').digest('hex');
+
+    const { creation } = req('create_creation', { id: 'real-apply', title: 'Real', rootDir: folder });
+    const rev = creation.workspaceBindingRevision;
+    req('create_doc_version', {
+      creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md',
+      versionId: 'cand-real', label: 'Candidate', content: 'Candidate applied\n',
+    });
+
+    // Case 1: External editor performs an ATOMIC save (writes a new inode and renames
+    // it over `ch1.md`) right before our RENAME_EXCHANGE fires. Because RENAME_EXCHANGE
+    // swaps with the actual entry at `ch1.md`, the brand-new external inode is captured
+    // and persisted into version history as a concurrent auto-backup.
+    const realSpawn = (await vi.importActual('node:child_process')).spawn;
+    let atomicReplaced = false;
+    spawn.mockImplementation((cmd, args, opts) => {
+      if (!atomicReplaced && Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('RENAME_EXCHANGE'))) {
+        atomicReplaced = true;
+        const extTmp = join(folder, '.ext-editor-tmp');
+        writeFileSync(extTmp, 'External atomic replacement inode!\n', 'utf8');
+        renameSync(extTmp, targetFile);
+      }
+      return realSpawn(cmd, args, opts);
+    });
+
+    try {
+      const res = await req('apply_doc_version', {
+        creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md',
+        versionId: 'cand-real', applyId: 'apply-atomic-1', expectedContentHash: origHash, draftContent: 'Original on disk\n',
+      });
+      expect(res.applied).toBe(true);
+      expect(res.applyId).toBe('apply-atomic-1');
+      expect(readFileSync(targetFile, 'utf8')).toBe('Candidate applied\n');
+      const listed = req('list_doc_versions', { creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md' });
+      expect(listed.recentApplyIds).toContain('apply-atomic-1');
+      const backupTexts = listed.versions
+        .filter(v => v.source === 'auto-backup')
+        .map(v => req('get_doc_version', { creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: v.id }).version.content);
+      expect(backupTexts).toContain('Original on disk\n');
+      expect(backupTexts).toContain('External atomic replacement inode!\n');
+
+      // Case 2: Concurrent external atomic replacement when version quota is already full
+      // (30/30). Apply MUST NOT silently delete the displaced file or report clean success:
+      // it fails with FILE_CONFLICT and keeps the displaced bytes as a sibling recovery file.
+      const currentCount = req('list_doc_versions', { creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md', limit: 50 }).versions.length;
+      for (let i = currentCount; i < 30; i += 1) {
+        req('create_doc_version', {
+          creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md',
+          label: `QuotaFill ${i}`, content: `Quota filler body ${i}\n`,
+        });
+      }
+      const currentHash = createHash('sha256').update('Candidate applied\n', 'utf8').digest('hex');
+      let quotaRaceFired = false;
+      spawn.mockImplementation((cmd, args, opts) => {
+        if (!quotaRaceFired && Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('RENAME_EXCHANGE'))) {
+          quotaRaceFired = true;
+          const extTmp = join(folder, '.ext-editor-quota-tmp');
+          writeFileSync(extTmp, 'Unbacked concurrent bytes must survive!\n', 'utf8');
+          renameSync(extTmp, targetFile);
+        }
+        return realSpawn(cmd, args, opts);
+      });
+      await expect(req('apply_doc_version', {
+        creationId: 'real-apply', expectedBindingRevision: rev, filePath: 'ch1.md',
+        versionId: 'cand-real', expectedContentHash: currentHash, draftContent: 'Candidate applied\n',
+      })).rejects.toThrow(err('FILE_CONFLICT'));
+      const recoveryFiles = readdirSync(folder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
+      expect(recoveryFiles.length).toBe(1);
+      expect(readFileSync(join(folder, recoveryFiles[0]), 'utf8')).toBe('Unbacked concurrent bytes must survive!\n');
+
+      // Case 3: An external writer holds an open write FD on the displaced inode across
+      // RENAME_EXCHANGE and mutates an already-read block during backup reading. Because
+      // F_SETLEASE detects the open writer (and stability check catches the mutation),
+      // apply MUST reject with FILE_CONFLICT and preserve a named sibling recovery file
+      // rather than unlinking the displaced inode after a torn backup.
+      const openWriterFolder = join(realpathSync(dir), 'open-writer-folder');
+      mkdirSync(openWriterFolder);
+      const owTarget = join(openWriterFolder, 'ch1.md');
+      const initialBig = `${'A'.repeat(65 * 1024)}\n`;
+      writeFileSync(owTarget, initialBig, 'utf8');
+      const owHash = createHash('sha256').update(initialBig, 'utf8').digest('hex');
+      const { creation: owCreation } = req('create_creation', { id: 'real-ow', title: 'OW', rootDir: openWriterFolder });
+      const owRev = owCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-ow', expectedBindingRevision: owRev, filePath: 'ch1.md',
+        versionId: 'cand-ow', label: 'Candidate OW', content: 'Candidate OW applied\n',
+      });
+      // External process opens ch1.md read-write BEFORE exchange and keeps the FD open.
+      const extWriterHandle = await (await vi.importActual('node:fs/promises')).open(owTarget, constants.O_RDWR);
+      let owLeaseCalls = 0;
+      spawn.mockImplementation((cmd, args, opts) => {
+        if (Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('F_SETLEASE'))) {
+          owLeaseCalls += 1;
+          // 1st F_SETLEASE is preflight on `temp`; 2nd is on the displaced inode AFTER exchange.
+          if (owLeaseCalls === 2) {
+            void extWriterHandle.write(Buffer.from('LIVE-INPLACE-EDIT'), 0, 17, 0).catch(() => {});
+          }
+        }
+        return realSpawn(cmd, args, opts);
+      });
+      try {
+        await expect(req('apply_doc_version', {
+          creationId: 'real-ow', expectedBindingRevision: owRev, filePath: 'ch1.md',
+          versionId: 'cand-ow', expectedContentHash: owHash, draftContent: initialBig,
+        })).rejects.toThrow(err('FILE_CONFLICT'));
+        // Finish writing through the open FD; the preserved recovery file points to that exact inode!
+        await extWriterHandle.write(Buffer.from('FINAL-INPLACE-BYTES'), 0, 19, 0);
+        const owRecoveries = readdirSync(openWriterFolder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
+        expect(owRecoveries.length).toBe(1);
+        expect(readFileSync(join(openWriterFolder, owRecoveries[0]), 'utf8').startsWith('FINAL-INPLACE-BYTES')).toBe(true);
+      } finally {
+        await extWriterHandle.close().catch(() => {});
+      }
+
+      // Case 4: Unsupported filesystem (renameat2 exits 2 with UNSUPPORTED:) surfaces UNSUPPORTED, not FILE_CONFLICT.
+      const unsupFolder = join(realpathSync(dir), 'unsup-folder');
+      mkdirSync(unsupFolder);
+      const unsupTarget = join(unsupFolder, 'ch1.md');
+      writeFileSync(unsupTarget, 'Original unsup\n', 'utf8');
+      const unsupHash = createHash('sha256').update('Original unsup\n', 'utf8').digest('hex');
+      const { creation: unsupCreation } = req('create_creation', { id: 'real-unsup', title: 'Unsup', rootDir: unsupFolder });
+      const unsupRev = unsupCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-unsup', expectedBindingRevision: unsupRev, filePath: 'ch1.md',
+        versionId: 'cand-unsup', label: 'Candidate Unsup', content: 'Candidate unsup\n',
+      });
+      spawn.mockImplementation((cmd, args, opts) => {
+        if (Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('RENAME_EXCHANGE'))) {
+          return realSpawn('/usr/bin/python3', ['-c', 'import sys; sys.stderr.write("UNSUPPORTED:EOPNOTSUPP\\n"); sys.exit(2)'], opts);
+        }
+        return realSpawn(cmd, args, opts);
+      });
+      await expect(req('apply_doc_version', {
+        creationId: 'real-unsup', expectedBindingRevision: unsupRev, filePath: 'ch1.md',
+        versionId: 'cand-unsup', expectedContentHash: unsupHash, draftContent: 'Original unsup\n',
+      })).rejects.toThrow(err('UNSUPPORTED'));
+      expect(readFileSync(unsupTarget, 'utf8')).toBe('Original unsup\n');
+
+      // Case 5: Host supports RENAME_EXCHANGE, but F_SETLEASE returns EOPNOTSUPP.
+      // Preflight MUST fail with UNSUPPORTED BEFORE touching the live file on disk.
+      const leaseUnsupFolder = join(realpathSync(dir), 'lease-unsup-folder');
+      mkdirSync(leaseUnsupFolder);
+      const luTarget = join(leaseUnsupFolder, 'ch1.md');
+      writeFileSync(luTarget, 'Original lease-unsup\n', 'utf8');
+      const luHash = createHash('sha256').update('Original lease-unsup\n', 'utf8').digest('hex');
+      const { creation: luCreation } = req('create_creation', { id: 'real-lu', title: 'LU', rootDir: leaseUnsupFolder });
+      const luRev = luCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-lu', expectedBindingRevision: luRev, filePath: 'ch1.md',
+        versionId: 'cand-lu', label: 'Candidate LU', content: 'Candidate lease-unsup\n',
+      });
+      spawn.mockImplementation((cmd, args, opts) => {
+        if (Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('F_SETLEASE'))) {
+          return realSpawn('/usr/bin/python3', ['-c', 'import sys; sys.stdout.write("UNSUPPORTED:95:EOPNOTSUPP\\n"); sys.stdout.flush(); sys.exit(1)'], opts);
+        }
+        return realSpawn(cmd, args, opts);
+      });
+      await expect(req('apply_doc_version', {
+        creationId: 'real-lu', expectedBindingRevision: luRev, filePath: 'ch1.md',
+        versionId: 'cand-lu', expectedContentHash: luHash, draftContent: 'Original lease-unsup\n',
+      })).rejects.toThrow(err('UNSUPPORTED'));
+      expect(readFileSync(luTarget, 'utf8')).toBe('Original lease-unsup\n');
+
+      // Case 6: Writer opens the displaced slot AFTER the helper has ALREADY chosen the
+      // clean branch (synchronized via SYNC_BEFORE_SLOT_UNLINK) and BEFORE `os.unlink(slot)`.
+      // Because the guarded-unlink protocol keeps `nlink >= 1` via `guard` and re-checks the
+      // lease AFTER `slot` is unlinked, the late writer's open() breaks the lease, `guard`
+      // promotes the EXACT SAME INODE via RENAME_NOREPLACE, and writes AFTER apply returns
+      // land cleanly in the durably-named recovery file.
+      const sneakyFolder = join(realpathSync(dir), 'sneaky-writer-folder');
+      mkdirSync(sneakyFolder);
+      const swTarget = join(sneakyFolder, 'ch1.md');
+      writeFileSync(swTarget, 'Original sneaky\n', 'utf8');
+      const swHash = createHash('sha256').update('Original sneaky\n', 'utf8').digest('hex');
+      const { creation: swCreation } = req('create_creation', { id: 'real-sw', title: 'SW', rootDir: sneakyFolder });
+      const swRev = swCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md',
+        versionId: 'cand-sw', label: 'Candidate SW', content: 'Candidate sneaky\n',
+      });
+      const actualFs = await vi.importActual('node:fs/promises');
+      let lateWriterOpenPromise = null;
+      let leaseSpawnCount = 0;
+      spawn.mockImplementation((cmd, args, opts) => {
+        const child = realSpawn(cmd, args, opts);
+        if (Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('F_SETLEASE'))) {
+          leaseSpawnCount += 1;
+          if (leaseSpawnCount === 2) {
+            const origWrite = child.stdin.write.bind(child.stdin);
+            let injectedSync = false;
+            child.stdin.write = (chunk, ...rest) => {
+              const s = String(chunk);
+              if (!injectedSync && s.startsWith('UNLINK_IF_INTACT\t')) {
+                injectedSync = true;
+                // Ask helper to pause right AFTER choosing clean branch & linking guard,
+                // and right BEFORE `os.unlink(slot_name)`.
+                return origWrite(`${s.trimEnd()}\tSYNC_BEFORE_SLOT_UNLINK\n`, ...rest);
+              }
+              return origWrite(chunk, ...rest);
+            };
+            let pausedOnce = false;
+            const origOn = child.stdout.on.bind(child.stdout);
+            child.stdout.on = (ev, listener) => {
+              if (ev === 'data') {
+                return origOn(ev, data => {
+                  const txt = String(data);
+                  if (!pausedOnce && txt.includes('READY_TO_UNLINK_SLOT')) {
+                    pausedOnce = true;
+                    const stageDir = readdirSync(sneakyFolder).find(n => n.startsWith('.creation-stage-'));
+                    const slotFile = stageDir ? readdirSync(join(sneakyFolder, stageDir)).find(n => n.startsWith('slot-')) : null;
+                    if (stageDir && slotFile) {
+                      // Open writer AFTER clean branch was chosen and BEFORE os.unlink(slot)!
+                      lateWriterOpenPromise = actualFs.open(join(sneakyFolder, stageDir, slotFile), constants.O_RDWR);
+                    }
+                    setTimeout(() => origWrite('CONTINUE\n'), 30);
+                    const remainder = txt.replace(/READY_TO_UNLINK_SLOT\r?\n/, '');
+                    if (remainder) listener(remainder);
+                    return;
+                  }
+                  listener(data);
+                });
+              }
+              return origOn(ev, listener);
+            };
+          }
+        }
+        return child;
+      });
+      await expect(req('apply_doc_version', {
+        creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md',
+        versionId: 'cand-sw', expectedContentHash: swHash, draftContent: 'Original sneaky\n',
+      })).rejects.toThrow(err('FILE_CONFLICT'));
+      // Now finish writing through the writer FD AFTER apply/recovery already returned!
+      expect(lateWriterOpenPromise).toBeTruthy();
+      const lateWriterHandle = await lateWriterOpenPromise;
+      try {
+        await lateWriterHandle.write(Buffer.from('LATE-WRITER-AFTER-RECOVERY!\n'), 0, 28, 0);
+      } finally {
+        await lateWriterHandle.close();
+      }
+      const swRecoveries = readdirSync(sneakyFolder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
+      expect(swRecoveries.length).toBe(1);
+      expect(readFileSync(join(sneakyFolder, swRecoveries[0]), 'utf8')).toBe('LATE-WRITER-AFTER-RECOVERY!\n');
+      // Exact backup set: only the pre-apply disk backup (no torn/extra backup version).
+      const swListed = req('list_doc_versions', { creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md' });
+      const swBackups = swListed.versions
+        .filter(v => v.source === 'auto-backup')
+        .map(v => req('get_doc_version', { creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md', versionId: v.id }).version.content);
+      expect(swBackups).toEqual(['Original sneaky\n']);
+
+      // Case 7: Post-exchange EACCES when opening the displaced inode must RETAIN the exact
+      // displaced inode on disk (promoted via RENAME_NOREPLACE) instead of unlinking it in finally.
+      const eaccesFolder = join(realpathSync(dir), 'eacces-displaced-folder');
+      mkdirSync(eaccesFolder);
+      const eaTarget = join(eaccesFolder, 'ch1.md');
+      writeFileSync(eaTarget, 'Original ea\n', 'utf8');
+      const eaHash = createHash('sha256').update('Original ea\n', 'utf8').digest('hex');
+      const { creation: eaCreation } = req('create_creation', { id: 'real-ea', title: 'EA', rootDir: eaccesFolder });
+      const eaRev = eaCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-ea', expectedBindingRevision: eaRev, filePath: 'ch1.md',
+        versionId: 'cand-ea', label: 'Candidate EA', content: 'Candidate ea\n',
+      });
+      let eaReplacedIno = null;
+      let eaExchanged = false;
+      spawn.mockImplementation((cmd, args, opts) => {
+        if (!eaExchanged && Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('RENAME_EXCHANGE'))) {
+          eaExchanged = true;
+          const extTmp = join(eaccesFolder, '.ext-eacces-tmp');
+          writeFileSync(extTmp, 'Unreadable replaced inode bytes!\n', 'utf8');
+          eaReplacedIno = statSync(extTmp, { bigint: true }).ino;
+          renameSync(extTmp, eaTarget);
+        }
+        return realSpawn(cmd, args, opts);
+      });
+      // Simulate EACCES on opening the displaced `.creation-save-*` entry post-exchange.
+      let injectedEacces = false;
+      open.mockImplementation(async (p, flags, ...rest) => {
+        if (eaExchanged && !injectedEacces && String(p).includes('/slot-')) {
+          injectedEacces = true;
+          throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+        }
+        return actualFs.open(p, flags, ...rest);
+      });
+      try {
+        await expect(req('apply_doc_version', {
+          creationId: 'real-ea', expectedBindingRevision: eaRev, filePath: 'ch1.md',
+          versionId: 'cand-ea', expectedContentHash: eaHash, draftContent: 'Original ea\n',
+        })).rejects.toThrow(err('FILE_CONFLICT'));
+        const eaRecoveries = readdirSync(eaccesFolder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
+        expect(eaRecoveries.length).toBe(1);
+        const recoveredStat = statSync(join(eaccesFolder, eaRecoveries[0]), { bigint: true });
+        expect(recoveredStat.ino).toBe(eaReplacedIno);
+        expect(readFileSync(join(eaccesFolder, eaRecoveries[0]), 'utf8')).toBe('Unreadable replaced inode bytes!\n');
+      } finally {
+        open.mockImplementation(actualFs.open);
+      }
+
+      // Case 8: Helper closing stdin immediately after reporting terminal status must never
+      // emit an uncaught EPIPE error on the parent process.
+      const { acquireReadLease } = await import('../../../../agent/workbench/work-item-path.js');
+      const pipeTestFile = join(eaccesFolder, 'pipe-test.md');
+      writeFileSync(pipeTestFile, 'pipe', 'utf8');
+      const pipeHandle = await actualFs.open(pipeTestFile, constants.O_RDONLY);
+      spawn.mockImplementation((cmd, args, opts) => (
+        realSpawn('/usr/bin/python3', ['-c', 'import sys; sys.stdout.write("CONTENDED:11:EAGAIN\\n"); sys.stdout.flush(); sys.stdin.close(); sys.exit(1)'], opts)
+      ));
+      try {
+        const res = await acquireReadLease(pipeHandle);
+        expect(res).toMatchObject({ status: 'contended' });
+      } finally {
+        await pipeHandle.close();
+      }
+
+      // Case 9: Leaf swap after lease acquisition — if an external actor replaces the staged
+      // `slot-*` entry with a brand-new inode after the lease on the old inode is acquired,
+      // the helper MUST verify dev+ino, refuse to unlink the replacement, and preserve the
+      // replacement inode intact as a recovery file.
+      const swapFolder = join(realpathSync(dir), 'leaf-swap-folder');
+      mkdirSync(swapFolder);
+      const leafTarget = join(swapFolder, 'ch1.md');
+      writeFileSync(leafTarget, 'Original leaf\n', 'utf8');
+      const leafHash = createHash('sha256').update('Original leaf\n', 'utf8').digest('hex');
+      const { creation: leafCreation } = req('create_creation', { id: 'real-leaf', title: 'Leaf', rootDir: swapFolder });
+      const leafRev = leafCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-leaf', expectedBindingRevision: leafRev, filePath: 'ch1.md',
+        versionId: 'cand-leaf', label: 'Candidate Leaf', content: 'Candidate leaf\n',
+      });
+      let swappedIno = null;
+      let swapLeaseCount = 0;
+      spawn.mockImplementation((cmd, args, opts) => {
+        const child = realSpawn(cmd, args, opts);
+        if (Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('F_SETLEASE'))) {
+          swapLeaseCount += 1;
+          if (swapLeaseCount === 2) {
+            const origWrite = child.stdin.write.bind(child.stdin);
+            let swappedOnce = false;
+            child.stdin.write = (chunk, ...rest) => {
+              if (!swappedOnce && String(chunk).startsWith('UNLINK_IF_INTACT\t')) {
+                swappedOnce = true;
+                const stageDir = readdirSync(swapFolder).find(n => n.startsWith('.creation-stage-'));
+                const slotFile = stageDir ? readdirSync(join(swapFolder, stageDir)).find(n => n.startsWith('slot-')) : null;
+                if (stageDir && slotFile) {
+                  const replacementTmp = join(swapFolder, '.swap-replacement');
+                  writeFileSync(replacementTmp, 'Replacement leaf inode must NEVER be unlinked!\n', 'utf8');
+                  swappedIno = statSync(replacementTmp, { bigint: true }).ino;
+                  renameSync(replacementTmp, join(swapFolder, stageDir, slotFile));
+                }
+              }
+              return origWrite(chunk, ...rest);
+            };
+          }
+        }
+        return child;
+      });
+      await expect(req('apply_doc_version', {
+        creationId: 'real-leaf', expectedBindingRevision: leafRev, filePath: 'ch1.md',
+        versionId: 'cand-leaf', expectedContentHash: leafHash, draftContent: 'Original leaf\n',
+      })).rejects.toThrow(err('FILE_CONFLICT'));
+      const leafRecoveries = readdirSync(swapFolder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
+      expect(leafRecoveries.length).toBe(1);
+      expect(statSync(join(swapFolder, leafRecoveries[0]), { bigint: true }).ino).toBe(swappedIno);
+      expect(readFileSync(join(swapFolder, leafRecoveries[0]), 'utf8')).toBe('Replacement leaf inode must NEVER be unlinked!\n');
+    } finally {
+      spawn.mockImplementation(realSpawn);
+    }
+  });
+});

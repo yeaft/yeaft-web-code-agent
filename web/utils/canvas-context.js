@@ -71,9 +71,11 @@ export function isCanvasSelectionRef(ref) {
 }
 
 function normalizeRef(ref = {}, automatic = false) {
-  const kind = ['image', 'video', 'source'].includes(ref.kind) ? ref.kind : 'doc';
+  const kind = ['image', 'video', 'source', 'version'].includes(ref.kind) ? ref.kind : 'doc';
   const filePath = String(ref.filePath || '').trim();
   const fileName = String(ref.fileName || '').trim() || basenameOf(filePath) || 'untitled';
+  const versionId = kind === 'version' ? String(ref.versionId || '').trim() : '';
+  const versionLabel = kind === 'version' ? String(ref.versionLabel || '').trim() : '';
   const rawSnippet = typeof ref.snippet === 'string' ? ref.snippet : '';
   const text = automatic ? rawSnippet.replace(/\0/g, '') : rawSnippet;
   const snippet = automatic
@@ -99,6 +101,8 @@ function normalizeRef(ref = {}, automatic = false) {
   return {
     id: String(ref.id || `canvas-ref-${Date.now()}-${++refSequence}`),
     kind,
+    ...(versionId ? { versionId } : {}),
+    ...(versionLabel ? { versionLabel } : {}),
     ...(automatic ? {
       automatic: true, snippetTruncated: snippet.length < text.length,
       ...(Number.isInteger(ref.rawStart) && Number.isInteger(ref.rawEnd)
@@ -134,6 +138,7 @@ export function addCanvasContextRef(routeKey, ref) {
     !isCanvasSelectionRef(item)
     && item.kind === normalized.kind
     && item.filePath === normalized.filePath
+    && (item.versionId || '') === (normalized.versionId || '')
     && (item.snippet || '') === (normalized.snippet || '')
     && (item.timestampSec ?? null) === (normalized.timestampSec ?? null)
   ));
@@ -153,6 +158,32 @@ export function addCanvasContextRef(routeKey, ref) {
   }
 
   return target;
+}
+
+export function addVersionExcerptRef(routeKey, ref) {
+  if (!routeKey) return { ok: false, reason: 'no_session' };
+  const rawSnippet = String(ref?.snippet || '').replace(/\0/g, '').trim();
+  if (!rawSnippet) return { ok: false, reason: 'empty' };
+  if (rawSnippet.length > MAX_SNIPPET_LENGTH) {
+    return { ok: false, reason: 'too_long', maxLength: MAX_SNIPPET_LENGTH };
+  }
+  const key = normalizeRouteKey(routeKey);
+  const list = ensureList(key);
+  const explicitCount = list.filter(item => !isCanvasSelectionRef(item)).length;
+  const normalized = normalizeRef({ ...ref, kind: 'version', snippet: rawSnippet });
+  const duplicate = list.find(item => (
+    !isCanvasSelectionRef(item)
+    && item.kind === 'version'
+    && item.filePath === normalized.filePath
+    && (item.versionId || '') === (normalized.versionId || '')
+    && (item.snippet || '') === (normalized.snippet || '')
+  ));
+  if (duplicate) return { ok: true, ref: duplicate, duplicate: true };
+  if (explicitCount >= MAX_CANVAS_REFS) {
+    return { ok: false, reason: 'limit', maxRefs: MAX_CANVAS_REFS };
+  }
+  const added = addCanvasContextRef(routeKey, normalized);
+  return { ok: true, ref: added };
 }
 
 /** Stage the latest Creation selection for its own composer, without moving focus. */
@@ -285,6 +316,27 @@ export function formatCanvasContextPrefix(refs) {
       // Keep the actual path recoverable without creating Session @mentions.
       const path = JSON.stringify(ref.filePath || ref.fileName || 'file').replaceAll('@', '\\u0040');
       blocks.push(`> [Creation Source — consult this file for the request] ${path}`);
+      continue;
+    }
+    if (ref.kind === 'version') {
+      let lineRange = '';
+      if (ref.lineStart != null && ref.lineEnd != null && ref.lineEnd !== ref.lineStart) {
+        lineRange = ` (L${ref.lineStart}-L${ref.lineEnd})`;
+      } else if (ref.lineStart != null) {
+        lineRange = ` (L${ref.lineStart})`;
+      }
+      const vLabel = sanitizeHeaderField(ref.versionLabel || ref.versionId || 'version');
+      const vId = sanitizeHeaderField(ref.versionId || '');
+      const idTag = vId && vId !== vLabel ? ` [${vId}]` : '';
+      const header = `> [Creation Version Excerpt — text only, not a workspace file] \`${labelPath}\` · ${vLabel}${idTag}${lineRange}`;
+      if (ref.snippet) {
+        const lines = String(ref.snippet)
+          .split(/\r\n|\r|\n/)
+          .map(line => `> ${line}`);
+        blocks.push([header, ...lines].join('\n'));
+      } else {
+        blocks.push(header);
+      }
       continue;
     }
     if (ref.kind === 'image') {

@@ -82,6 +82,9 @@ export default {
           <span v-else-if="refItem.automatic || refItem.retainedSelection" class="canvas-chip-name">
             {{ $t(refItem.automatic ? 'creation.canvas.selectionContext' : 'creation.canvas.selectionKeptLabel') }} · {{ refItem.fileName }}
           </span>
+          <span v-else-if="refItem.kind === 'version'" class="canvas-chip-name">
+            {{ refItem.versionLabel || refItem.versionId }} · {{ refItem.fileName }}
+          </span>
           <span v-else class="canvas-chip-name">{{ refItem.fileName }}</span>
           <span v-if="canvasRefLocation(refItem)" class="canvas-chip-loc">{{ canvasRefLocation(refItem) }}</span>
           <span v-if="refItem.snippet" class="canvas-chip-snippet">{{ refItem.snippet }}</span>
@@ -513,6 +516,7 @@ export default {
     const canvasKindBadge = (kind) => {
       if (kind === 'image') return '🖼';
       if (kind === 'video') return '🎬';
+      if (kind === 'version') return '⧉';
       return '📄';
     };
     const canvasRefLocation = (ref) => {

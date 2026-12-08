@@ -9,6 +9,7 @@ import { clearSessionLoading, restorePanels } from '../session.js';
 import { maxDbMessageId } from '../messages.js';
 import { invalidateOfflineQueryProgress } from '../query-progress.js';
 import { invalidateOfflineYeaftTurnRetries } from '../yeaft-turn-retry.js';
+import { useCreationDocVersionsStore } from '../../creation-doc-versions.js';
 
 /**
  * Decide whether the current Yeaft agent just RESTARTED (a fresh process),
@@ -114,6 +115,9 @@ export function handleAgentList(store, msg) {
   const previousCurrentAgentOnline = !!(previousCurrentAgentId
     && previousAgents.some(a => a && a.id === previousCurrentAgentId && a.online));
   store.agents = nextAgents;
+  if (msg.creationDocVersionsSupported === true) {
+    store.creationDocVersionsSupported = true;
+  }
   // Agent-only disconnects leave the browser socket/generation intact. Retire
   // progress ownership now; an online inventory alone cannot re-authorize it.
   invalidateOfflineQueryProgress(store);
@@ -147,6 +151,12 @@ export function handleAgentList(store, msg) {
         try { globalThis.Pinia?.useCreationsStore?.()?.reconcileAfterReconnect?.(agent.id); } catch {}
       }
     }
+  } else if (store._creationDocVersionsReconnectPending) {
+    store._creationDocVersionsReconnectPending = false;
+    try {
+      const versionsStore = globalThis.Pinia?.useCreationDocVersionsStore?.() || useCreationDocVersionsStore();
+      void versionsStore?.reconcileAfterReconnect?.().catch(() => {});
+    } catch {}
   }
   for (const [agentId, operations] of Object.entries(store.agentOperations || {})) {
     const current = nextAgents.find(agent => agent.id === agentId);

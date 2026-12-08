@@ -24,6 +24,7 @@ vi.mock('../../server/config.js', () => ({
 vi.mock('../../server/auth.js', async () => ({ logout: (await import('../../server/auth/token.js')).logout }));
 vi.mock('../../server/database.js', () => ({ userDb: {
   isActive: id => [...state.users.values()].some(user => user.id === id && user.deletion_state === 'active'),
+  get: id => [...state.users.values()].find(user => user.id === id),
   getByUsername: username => state.users.get(username),
   getOrCreate: username => state.users.get(username),
   updateLogin: () => {},
@@ -1216,5 +1217,232 @@ describe('Staged upload intake quota', () => {
       .get(`/api/yeaft/creations/${agentId}/book/media/asset/export-markdown`)
       .set('Range', 'bytes=6000000-6000100');
     expect(res.status).toBe(409);
+  });
+
+  it('enforces capability, role, field whitelist, and targeted delta privacy for document version ops', async () => {
+    // Agent without creation_doc_versions capability is rejected with unsupported_capability
+    await relay.request(client, msg({
+      op: 'list_doc_versions',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md' },
+    }));
+    expect(frame(client)).toMatchObject({ ok: false, errorCode: 'unsupported_capability' });
+
+    agent.capabilities = ['creations', 'creation_workbench_files', 'creation_doc_versions'];
+
+    // Non-pro/admin user is rejected for version operations
+    const basicClient = { ...browser('user-a'), role: 'free' };
+    await relay.request(basicClient, msg({
+      op: 'list_doc_versions',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md' },
+    }));
+    expect(frame(basicClient)).toMatchObject({ ok: false, errorCode: 'forbidden' });
+
+    // Unexpected field (e.g. spoofed rootDir or ownerId) is rejected by strict key whitelist
+    await relay.request(client, msg({
+      op: 'create_doc_version',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md', content: 'hi', rootDir: '/etc' },
+    }));
+    expect(frame(client)).toMatchObject({ ok: false, errorCode: 'invalid_request' });
+
+    // Valid generate_doc_versions forwards and tracks client for disconnect cancellation
+    await relay.request(client, msg({
+      op: 'generate_doc_versions',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md', models: [{ modelRef: 'p/m1' }] },
+    }));
+    const forwarded = JSON.parse(agent.ws.send.mock.lastCall[0]);
+    expect(forwarded).toMatchObject({ type: 'creation_request', op: 'generate_doc_versions', ownerId: 'user-a' });
+    const targetClientId = forwarded.targetClientId;
+
+    // Private doc_version_delta routes ONLY to the initiating browser tab, never to peer or other owner
+    client.ws.send.mockClear();
+    peer.ws.send.mockClear();
+    other.ws.send.mockClear();
+    await handleAgentCreation(agentId, agent, {
+      type: 'creation_event',
+      ownerId: 'user-a',
+      targetClientId,
+      event: { type: 'doc_version_delta', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', seq: 1, delta: 'abc' },
+    });
+    expect(client.ws.send).toHaveBeenCalledTimes(1);
+    expect(peer.ws.send).not.toHaveBeenCalled();
+    expect(other.ws.send).not.toHaveBeenCalled();
+
+    // Missing targetClientId on private doc_version_delta is dropped
+    client.ws.send.mockClear();
+    await handleAgentCreation(agentId, agent, {
+      type: 'creation_event',
+      ownerId: 'user-a',
+      event: { type: 'doc_version_delta', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', seq: 2, delta: 'def' },
+    });
+    expect(client.ws.send).not.toHaveBeenCalled();
+
+    // Owner-scoped doc_versions_changed reaches same-owner tabs, never other owners
+    await handleAgentCreation(agentId, agent, {
+      type: 'creation_event',
+      ownerId: 'user-a',
+      event: { type: 'doc_versions_changed', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', action: 'settled' },
+    });
+    expect(client.ws.send).toHaveBeenCalledTimes(1);
+    expect(peer.ws.send).toHaveBeenCalledTimes(1);
+    expect(other.ws.send).not.toHaveBeenCalled();
+  });
+
+  it('revokes document-version access, responses, events, and active jobs immediately on authoritative role downgrade', async () => {
+    vi.useFakeTimers();
+    try {
+      agent.capabilities = ['creations', 'creation_workbench_files', 'creation_doc_versions'];
+      // Global ownerless Agent accessible only to admin.
+      const adminAgentId = 'global-agent';
+      const adminAgent = { id: adminAgentId, ownerId: null, conversations: new Map(), encryptOutbound: false, capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'], ws: socket() };
+      state.agents.set(adminAgentId, adminAgent);
+      const adminUser = { id: 'admin-1', username: 'admin-user', role: 'admin', deletion_state: 'active' };
+      state.users.set('admin-user', adminUser);
+      const adminClient = { authenticated: true, userId: 'admin-1', username: 'admin-user', role: 'admin', encryptOutbound: false, ws: socket() };
+      state.webClients.set('admin-tab', adminClient);
+
+      // Start a version generation job on the ownerless Agent, then send a non-version inline_edit
+      // to verify that `requiresWorkbenchRole` is preserved across subsequent AI ops.
+      await relay.request(adminClient, msg({
+        agentId: adminAgentId,
+        requestId: 'gen-req-1',
+        op: 'generate_doc_versions',
+        payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md', models: [{ modelRef: 'p/m1' }] },
+      }));
+      const genForwarded = JSON.parse(adminAgent.ws.send.mock.lastCall[0]);
+      const targetClientId = genForwarded.targetClientId;
+      await relay.request(adminClient, msg({
+        agentId: adminAgentId,
+        requestId: 'edit-req-2',
+        op: 'inline_edit',
+        payload: { creationId: 'c1', filePath: 'ch1.md', selectedText: 'hello' },
+      }));
+
+      // Demote admin to 'user' in authoritative DB while socket stays connected with cached role='admin'.
+      adminUser.role = 'user';
+
+      // 1. Existing socket can no longer dispatch doc_version or ownerless-Agent requests.
+      adminClient.ws.send.mockClear();
+      await relay.request(adminClient, msg({
+        agentId: adminAgentId,
+        requestId: 'after-demote',
+        op: 'list_doc_versions',
+        payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md' },
+      }));
+      expect(frame(adminClient)).toMatchObject({ ok: false, errorCode: 'forbidden' });
+
+      // 2. Late response for the pre-demotion request is dropped.
+      adminClient.ws.send.mockClear();
+      await relay.response(adminAgentId, adminAgent, { type: 'creation_response', requestId: genForwarded.requestId, ok: true, data: { versions: [] } });
+      expect(adminClient.ws.send).not.toHaveBeenCalled();
+
+      // 3. Targeted doc_version_delta & owner-scoped doc_versions_changed are dropped for demoted user.
+      adminClient.ws.send.mockClear();
+      await handleAgentCreation(adminAgentId, adminAgent, {
+        type: 'creation_event',
+        ownerId: 'admin-1',
+        targetClientId,
+        event: { type: 'doc_version_delta', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', seq: 1, delta: 'secret' },
+      });
+      expect(adminClient.ws.send).not.toHaveBeenCalled();
+
+      // 4. Periodic check cancels running jobs on the Agent when role is downgraded even on an owned Agent.
+      const proUser = { id: 'user-pro', username: 'pro-user', role: 'pro', deletion_state: 'active' };
+      state.users.set('pro-user', proUser);
+      const ownedAgentId = 'user-pro:owned-agent';
+      const ownedAgent = { id: ownedAgentId, ownerId: 'user-pro', conversations: new Map(), encryptOutbound: false, capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'], ws: socket() };
+      state.agents.set(ownedAgentId, ownedAgent);
+      const proClient = { authenticated: true, userId: 'user-pro', username: 'pro-user', role: 'pro', encryptOutbound: false, ws: socket() };
+      state.webClients.set('pro-tab', proClient);
+      await relay.request(proClient, msg({
+        agentId: ownedAgentId, requestId: 'pro-gen', op: 'generate_doc_versions',
+        payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md', models: [{ modelRef: 'p/m1' }] },
+      }));
+      // Subsequent non-version AI op must NOT clear requiresWorkbenchRole.
+      await relay.request(proClient, msg({
+        agentId: ownedAgentId, requestId: 'pro-edit', op: 'inline_edit',
+        payload: { creationId: 'c1', filePath: 'ch1.md', selectedText: 'hi' },
+      }));
+      ownedAgent.ws.send.mockClear();
+      proUser.role = 'user';
+      await vi.advanceTimersByTimeAsync(1100);
+      const cancelCalls = ownedAgent.ws.send.mock.calls.map(([raw]) => JSON.parse(raw)).filter(f => f.op === 'cancel_client_ai_jobs');
+      expect(cancelCalls.length).toBeGreaterThanOrEqual(1);
+      // And doc_versions_changed is not delivered to the demoted user even on their own Agent.
+      proClient.ws.send.mockClear();
+      await handleAgentCreation(ownedAgentId, ownedAgent, {
+        type: 'creation_event',
+        ownerId: 'user-pro',
+        event: { type: 'doc_versions_changed', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', action: 'settled' },
+      });
+      expect(proClient.ws.send).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('blocks encrypted doc-version responses and events if role is downgraded mid-encryption and fails closed on user lookup errors', async () => {
+    const { generateSessionKey } = await import('../../server/encryption.js');
+    const encUser = { id: 'user-enc', username: 'enc-user', role: 'pro', deletion_state: 'active' };
+    state.users.set('enc-user', encUser);
+    const encAgentId = 'user-enc:agent-enc';
+    const encAgent = {
+      id: encAgentId, ownerId: 'user-enc', conversations: new Map(),
+      encryptOutbound: false,
+      capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'],
+      ws: socket(),
+    };
+    state.agents.set(encAgentId, encAgent);
+    const encClient = {
+      authenticated: true, userId: 'user-enc', username: 'enc-user', role: 'pro',
+      encryptOutbound: true, sessionKey: generateSessionKey(), ws: socket(),
+    };
+    state.webClients.set('enc-tab', encClient);
+
+    // Large payload (> 512 bytes) triggers async gzip inside encrypt() before ws.send.
+    await relay.request(encClient, msg({
+      agentId: encAgentId, requestId: 'enc-req-1', op: 'get_doc_version',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1' },
+    }));
+    const forwarded = JSON.parse(encAgent.ws.send.mock.lastCall[0]);
+
+    // Start response delivery, then demote the user synchronously before async gzip settles.
+    encClient.ws.send.mockClear();
+    const responsePromise = relay.response(encAgentId, encAgent, {
+      type: 'creation_response', requestId: forwarded.requestId, ok: true,
+      data: { version: { id: 'v1', content: 'sensitive prose '.repeat(80) } },
+    });
+    encUser.role = 'user';
+    await responsePromise;
+    expect(encClient.ws.send).not.toHaveBeenCalled();
+
+    // Same check for encrypted doc_versions_changed event downgraded mid-gzip.
+    encUser.role = 'pro';
+    encClient.role = 'pro';
+    encClient.ws.send.mockClear();
+    const eventPromise = handleAgentCreation(encAgentId, encAgent, {
+      type: 'creation_event', ownerId: 'user-enc',
+      event: { type: 'doc_versions_changed', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', note: 'x'.repeat(800) },
+    });
+    encUser.role = 'user';
+    await eventPromise;
+    expect(encClient.ws.send).not.toHaveBeenCalled();
+
+    // Authoritative lookup throwing must fail closed instead of falling back to stale client.role='pro'.
+    encClient.role = 'pro';
+    const throwingRelay = createCreationRelay({
+      getUser: () => { throw new Error('sqlite busy'); },
+    });
+    try {
+      encClient.ws.send.mockClear();
+      await throwingRelay.request(encClient, msg({
+        agentId: encAgentId, requestId: 'throw-req', op: 'list_doc_versions',
+        payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md' },
+      }));
+      // Encrypted response or rejection — verify Agent never received the forwarded request.
+      const forwardedIds = encAgent.ws.send.mock.calls.map(([raw]) => JSON.parse(raw).op);
+      expect(forwardedIds).not.toContain('list_doc_versions');
+    } finally {
+      throwingRelay.close();
+    }
   });
 });

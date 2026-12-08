@@ -7350,3 +7350,266 @@ describe('Creation launchers in Classic and Cosmos', () => {
     expect(arg.promptBuilder([{ destRelPath: 'sources/papers-2' }])).toContain('sources/papers-2/');
   });
 });
+
+describe('Creation document versions helpers & store', () => {
+  it('splits paragraphs preserving fenced code blocks, splices excerpts without swallowing selection, and formats version quotes', async () => {
+    const { splitVersionParagraphs, spliceExcerptIntoDocument } = await import('../../web/utils/creation-doc-versions.js');
+    const { addVersionExcerptRef, formatCanvasContextPrefix, getCanvasContextRefs, clearCanvasContextRefs } = await import('../../web/utils/canvas-context.js');
+
+    const md = '# Title\r\n\r\nFirst para.\r\n\r\n```js\r\nconst a = 1;\r\n\r\nconst b = 2;\r\n```\r\n\r\nLast para.';
+    const blocks = splitVersionParagraphs(md);
+    expect(blocks).toHaveLength(4);
+    expect(blocks[2].isFence).toBe(true);
+    expect(blocks[2].text).toContain('const a = 1;');
+    expect(blocks[2].text).toContain('const b = 2;');
+    expect(md.slice(blocks[1].start, blocks[1].end)).toBe('First para.');
+
+    // Insert does not swallow an existing selection [0..5]; replaces only in replace mode
+    const inserted = spliceExcerptIntoDocument('Hello world', ' [picked]', { mode: 'insert', cursorStart: 0, cursorEnd: 5 });
+    expect(inserted.content).toBe('Hello [picked] world');
+    const replaced = spliceExcerptIntoDocument('Hello world', 'Greetings', { mode: 'replace', cursorStart: 0, cursorEnd: 5 });
+    expect(replaced.content).toBe('Greetings world');
+    const appended = spliceExcerptIntoDocument('Line 1\r\nLine 2', 'Line 3', { mode: 'append' });
+    expect(appended.content).toBe('Line 1\r\nLine 2\r\n\r\nLine 3');
+
+    // Version excerpt reference formats as text-only block with version label & neutralized @mentions
+    const routeKey = 'yeaft::agent-v::sess-v';
+    clearCanvasContextRefs(routeKey);
+    const overlong = addVersionExcerptRef(routeKey, { filePath: 'ch1.md', versionId: 'v1', versionLabel: 'Model A', snippet: 'a'.repeat(900) });
+    expect(overlong).toMatchObject({ ok: false, reason: 'too_long' });
+    const added = addVersionExcerptRef(routeKey, {
+      filePath: 'ch1.md', fileName: 'ch1.md', versionId: 'v1', versionLabel: 'Model A', snippet: 'Keep @alice sharp.', lineStart: 3, lineEnd: 4,
+    });
+    expect(added.ok).toBe(true);
+    const prefix = formatCanvasContextPrefix(getCanvasContextRefs(routeKey));
+    expect(prefix).toContain('[Creation Version Excerpt — text only, not a workspace file]');
+    expect(prefix).toContain('Model A [v1] (L3-L4)');
+    expect(prefix).toContain('@\u200Balice');
+    clearCanvasContextRefs(routeKey);
+  });
+
+  it('gates document versions on both Server and Agent capabilities and tracks sequence-fenced streams', async () => {
+    const { useCreationDocVersionsStore, supportsCreationDocVersions } = await import('../../web/stores/creation-doc-versions.js');
+    const { useChatStore } = await import('../../web/stores/chat.js');
+    const chat = useChatStore();
+    const versions = useCreationDocVersionsStore();
+    versions.clearAll();
+
+    chat.agents = [{ id: 'ag-v', online: true, capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'] }];
+    chat.creationDocVersionsSupported = false;
+    expect(supportsCreationDocVersions(chat, 'ag-v')).toBe(false);
+    chat.creationDocVersionsSupported = true;
+    expect(supportsCreationDocVersions(chat, 'ag-v')).toBe(true);
+    chat.agents = [{ id: 'ag-v', online: true, capabilities: ['creations', 'creation_workbench_files'] }];
+    expect(supportsCreationDocVersions(chat, 'ag-v')).toBe(false);
+
+    // Sequence deduplication & gap detection for streaming deltas
+    versions.registeredBatches['ag-v\u001fc1\u001frev-1\u001fch1.md\u001fbatch-1'] = { batchId: 'batch-1' };
+    versions.handleDocVersionEvent('ag-v', 'doc_version_delta', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', batchId: 'batch-1', versionId: 'v1', seq: 1, delta: 'One ',
+    });
+    versions.handleDocVersionEvent('ag-v', 'doc_version_delta', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', batchId: 'batch-1', versionId: 'v1', seq: 1, delta: 'DUP',
+    });
+    versions.handleDocVersionEvent('ag-v', 'doc_version_delta', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', batchId: 'batch-1', versionId: 'v1', seq: 2, delta: 'Two',
+    });
+    expect(versions.getStream('ag-v', 'c1', 'rev-1', 'ch1.md', 'v1')).toMatchObject({ text: 'One Two', lastSeq: 2, gap: false });
+    // Sequence gap freezes preview instead of corrupting text
+    versions.handleDocVersionEvent('ag-v', 'doc_version_delta', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', batchId: 'batch-1', versionId: 'v1', seq: 4, delta: 'Four',
+    });
+    expect(versions.getStream('ag-v', 'c1', 'rev-1', 'ch1.md', 'v1')).toMatchObject({ text: 'One Two', lastSeq: 4, gap: true });
+
+    // Settled event updates cached running status optimistically AND emits headChangeNotice on apply
+    const scopeKey = 'ag-v\u001fc1\u001frev-1\u001fch1.md';
+    versions.bucketsByKey[scopeKey] = {
+      versions: [{ id: 'v1', status: 'running', label: 'Model A' }],
+      nextCursor: null, archivedCount: 0, loading: false, loaded: true, error: null, revision: 1,
+    };
+    const loadSpy = vi.spyOn(versions, 'loadVersions').mockRejectedValueOnce(new Error('transient net err'));
+    versions.handleDocVersionEvent('ag-v', 'doc_versions_changed', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', status: 'ready', action: 'settled',
+    });
+    expect(versions.bucketsByKey[scopeKey].versions[0].status).toBe('ready');
+    versions.handleDocVersionEvent('ag-v', 'doc_versions_changed', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', headChanged: true, contentHash: 'a'.repeat(64), action: 'applied',
+    });
+    expect(versions.headChangeSeq).toBe(1);
+    expect(versions.headChangeNotice).toMatchObject({ agentId: 'ag-v', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', contentHash: 'a'.repeat(64) });
+
+    // Real reconnect flow: disconnect clears creationDocVersionsSupported -> auth_result sets
+    // _creationDocVersionsReconnectPending (without prematurely dropping watchdogs) -> first
+    // agent_list re-enables capability and reconciles -> failed list triggers bounded retry.
+    vi.useFakeTimers();
+    try {
+      const { handleAgentList } = await import('../../web/stores/helpers/handlers/agentHandler.js');
+      versions.bucketsByKey[scopeKey] = {
+        versions: [{ id: 'v2', status: 'running', label: 'Model B' }],
+        nextCursor: null, archivedCount: 0, loading: false, loaded: true, error: null, revision: 1,
+      };
+      versions.streamsByKey['ag-v\u001fc1\u001frev-1\u001fch1.md\u001fv2'] = { text: 'partial', lastSeq: 1, gap: false, timedOut: false };
+      // Simulate disconnect state right after auth_result (capability not yet negotiated):
+      chat.creationDocVersionsSupported = false;
+      chat.agents = [];
+      chat._hasHandledAgentList = false;
+      chat._creationDocVersionsReconnectPending = true;
+      loadSpy.mockReset();
+      loadSpy.mockRejectedValueOnce(new Error('offline on first reconnect'));
+      loadSpy.mockResolvedValueOnce({ versions: [{ id: 'v2', status: 'ready', label: 'Model B' }] });
+      // Early call before agent_list must NOT drop streams or call loadVersions:
+      await versions.reconcileAfterReconnect('ag-v');
+      expect(loadSpy).toHaveBeenCalledTimes(0);
+      expect(versions.getStream('ag-v', 'c1', 'rev-1', 'ch1.md', 'v2')).toBeTruthy();
+      // Now the authenticated agent_list arrives with Server + Agent capability flags:
+      handleAgentList(chat, {
+        type: 'agent_list',
+        creationDocVersionsSupported: true,
+        agents: [{ id: 'ag-v', online: true, capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'] }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      expect(chat._creationDocVersionsReconnectPending).toBe(false);
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(loadSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+    loadSpy.mockRestore();
+    versions.clearAll();
+  });
+
+  it('recovers lost-ACK apply without losing an unbacked draft when disk equals candidate hash, and refreshes peer head without stealing activeDocPath', async () => {
+    const { default: CreationTab } = await import('../../web/components/workbench/CreationTab.js');
+    const { default: FileCanvasView } = await import('../../web/components/workbench/FileCanvasView.js');
+    const { useCreationDocVersionsStore } = await import('../../web/stores/creation-doc-versions.js');
+    const { useChatStore } = await import('../../web/stores/chat.js');
+    const { useCreationsStore } = await import('../../web/stores/creations.js');
+    const chat = useChatStore();
+    const creations = useCreationsStore();
+    const versions = useCreationDocVersionsStore();
+    versions.clearAll();
+
+    const rootDir = '/workspace/ver-recover';
+    const pathA = `${rootDir}/a.md`;
+    const pathB = `${rootDir}/b.md`;
+    const hashA = 'a'.repeat(64);
+    const hashB = 'b'.repeat(64);
+    const route = { runtimeProvider: 'yeaft', agentId: 'agent-v', sessionId: 'sess-v' };
+    const { workbenchRouteKey } = await import('../../web/utils/workbench-route.js');
+    const routeKey = workbenchRouteKey(route);
+    chat.currentAgent = route.agentId;
+    chat.currentView = 'yeaft';
+    chat.yeaftActiveSessionFilter = route.sessionId;
+    chat.connectionState = 'connected';
+    chat.authenticated = true;
+    chat.workbenchRouteProtocolSupported = true;
+    chat.creationDocVersionsSupported = true;
+    chat.agents = [{ id: route.agentId, online: true, capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'] }];
+    creations.byAgent[route.agentId] = {
+      loaded: true,
+      list: [{ id: 'book-v', title: 'Book', rootDir, sessionId: route.sessionId, workspaceBindingRevision: 'rev-1' }],
+    };
+
+    let diskA = { content: 'Original A', mtimeMs: 100, size: 10, contentHash: hashA };
+    let diskB = { content: 'Original B', mtimeMs: 100, size: 10, contentHash: hashB };
+    const readRequests = [];
+    chat.sendWsMessage = vi.fn(msg => {
+      const dispatch = detail => queueMicrotask(() => window.dispatchEvent(new CustomEvent('workbench-message', { detail })));
+      if (msg.type === 'list_directory') {
+        dispatch({
+          type: 'directory_listing', requestId: msg.requestId,
+          entries: [{ name: 'a.md', type: 'file' }, { name: 'b.md', type: 'file' }],
+        });
+        return true;
+      }
+      if (msg.type === 'read_file') {
+        readRequests.push(msg);
+        const rec = msg.filePath === pathB ? diskB : diskA;
+        dispatch({ type: 'file_content', requestId: msg.requestId, ...rec });
+        return true;
+      }
+      return true;
+    });
+
+    const wrapper = render(CreationTab, {
+      props: {
+        routeKey, runtimeProvider: 'yeaft', agentId: route.agentId, sessionId: route.sessionId,
+        conversationId: '_workbench', workDir: rootDir, workspaceGeneration: 'gen-1',
+      },
+    });
+    await flushPromises();
+
+    // 1. Open a.md, make an unsaved edit, then apply a version whose hash ALREADY equals disk (hashA),
+    //    and drop the ACK (ambiguous RPC). Must NOT throw ReferenceError; must set unconfirmedApply.
+    const draftA = creations.getDocDraft(route.agentId, rootDir, pathA);
+    expect(draftA).toBeTruthy();
+    draftA.content = 'My precious unsaved draft';
+    draftA.isDirty = true;
+    draftA.bufferVersion += 1;
+    const applySpy = vi.spyOn(versions, 'applyVersion').mockRejectedValueOnce(
+      Object.assign(new Error('timeout'), { errorCode: 'outcome_unknown', ambiguous: true }),
+    );
+    const listSpy = vi.spyOn(versions, 'loadVersions').mockResolvedValueOnce({
+      versions: [], recentApplyIds: [],
+    });
+
+    const canvas = wrapper.getComponent(FileCanvasView);
+    canvas.vm.$emit('apply-doc-version', {
+      version: { id: 'ver-same-as-disk', label: 'Same As Disk', contentHash: hashA },
+    });
+    await flushPromises();
+    expect(draftA.unconfirmedApply).toMatchObject({
+      versionId: 'ver-same-as-disk',
+      originalHash: hashA,
+      candidateHash: hashA,
+      hadUnsavedDraftDifferentFromDisk: true,
+    });
+    expect(draftA.diskChangedOnDisk).toBe(false);
+
+    // Reconcile when Agent never committed (recentApplyIds does NOT include applyId):
+    // even though diskHash === candidateHash === hashA, the unbacked draft MUST be preserved!
+    canvas.vm.$emit('verify-unconfirmed-apply');
+    await flushPromises();
+    expect(draftA.unconfirmedApply).toBeNull();
+    expect(draftA.content).toBe('My precious unsaved draft');
+    expect(draftA.isDirty).toBe(true);
+
+    // Now test lost ACK where Agent DID commit (recentApplyIds includes applyId):
+    // buffer updates cleanly to the applied content.
+    applySpy.mockRejectedValueOnce(
+      Object.assign(new Error('timeout'), { errorCode: 'outcome_unknown', ambiguous: true }),
+    );
+    canvas.vm.$emit('apply-doc-version', {
+      version: { id: 'ver-same-as-disk', label: 'Same As Disk', contentHash: hashA },
+    });
+    await flushPromises();
+    const committedApplyId = draftA.unconfirmedApply.applyId;
+    listSpy.mockResolvedValueOnce({ versions: [], recentApplyIds: [committedApplyId] });
+    canvas.vm.$emit('verify-unconfirmed-apply');
+    await flushPromises();
+    expect(draftA.unconfirmedApply).toBeNull();
+    expect(draftA.content).toBe('Original A');
+    expect(draftA.isDirty).toBe(false);
+
+    // 2. Switch active document to b.md, then receive a peer headChangeNotice for a.md
+    //    with same contentHash (hashA) but bumped mtimeMs (500). Must refresh a.md's
+    //    baseMtimeMs WITHOUT switching activeDocPath away from b.md!
+    await wrapper.vm.onDocTreeClick({ type: 'file', path: pathB, name: 'b.md', relPath: 'b.md' });
+    await flushPromises();
+    expect(wrapper.vm.activeDocPath).toBe(pathB);
+    diskA = { content: 'Original A', mtimeMs: 500, size: 10, contentHash: hashA };
+    versions.handleDocVersionEvent(route.agentId, 'doc_versions_changed', {
+      creationId: 'book-v', bindingRevision: 'rev-1', filePath: 'a.md',
+      headChanged: true, contentHash: hashA, mtimeMs: 500, size: 10, action: 'applied',
+    });
+    await flushPromises();
+    expect(wrapper.vm.activeDocPath).toBe(pathB);
+    expect(draftA.baseMtimeMs).toBe(500);
+
+    applySpy.mockRestore();
+    listSpy.mockRestore();
+    versions.clearAll();
+  });
+});

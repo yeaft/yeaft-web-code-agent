@@ -10,7 +10,8 @@ const MAX_CANCELLED_CLIENTS = 1024;
 const CANCELLED_CLIENT_TTL_MS = 5 * 60_000;
 const validTargetClientId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 const PUBLIC_ERRORS = new Set(['INVALID_REQUEST', 'INVALID_STATE', 'LIMIT_EXCEEDED', 'INVALID_PATH', 'INVALID_RANGE',
-  'BUSY', 'NOT_FOUND', 'CONFLICT', 'REVIEW_REQUIRED', 'LOCKED', 'UNSUPPORTED', 'STALE']);
+  'BUSY', 'NOT_FOUND', 'CONFLICT', 'REVIEW_REQUIRED', 'LOCKED', 'UNSUPPORTED', 'STALE',
+  'FILE_CONFLICT', 'FILE_IS_BINARY', 'FILE_OUTSIDE_WORKSPACE', 'FILE_METADATA_UNAVAILABLE']);
 function safeError(error) {
   if (PUBLIC_ERRORS.has(error?.code)) return { errorCode: error.code.toLowerCase(), error: error.message };
   return { errorCode: 'outcome_unknown', error: 'Creation operation could not be confirmed; refresh and check Agent storage or model configuration' };
@@ -202,7 +203,7 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
           if (cached) earlyCancelled = cached.runtime.aiAssistant?.cancelClientJobs?.(targetClientId)?.cancelledCount || 0;
         }
         const checkClient = () => {
-          if ((op === 'inline_edit' || op === 'review_document' || op === 'reading_qa') && isClientCancelled(originSocket, ownerId, targetClientId)) {
+          if ((op === 'inline_edit' || op === 'review_document' || op === 'reading_qa' || op === 'generate_doc_versions') && isClientCancelled(originSocket, ownerId, targetClientId)) {
             fail('STALE', 'Client connection was cancelled');
           }
         };

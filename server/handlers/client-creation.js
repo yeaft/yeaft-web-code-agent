@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { CONFIG } from '../config.js';
 import { agents, pendingFiles } from '../context.js';
-import { isClientSessionValid } from '../auth/client-session.js';
+import { isClientSessionValid, resolveAuthoritativeClientRole } from '../auth/client-session.js';
 import { MAX_CREATION_IN_FLIGHT_BYTES, MAX_CREATION_IN_FLIGHT_BYTES_PER_USER, validateCreationAttachments } from '../creation-attachment-policy.js';
 import { userDb } from '../database.js';
 import { yeaftSessionDb } from '../db/yeaft-session-db.js';
@@ -13,7 +13,27 @@ const OPS = new Set([
   'create_node', 'get_node', 'update_node', 'reorder_nodes', 'delete_node', 'restore_revision',
   'list_proposals', 'get_proposal', 'resolve_proposal', 'get_thread', 'send_message', 'start_batch_run', 'control_run', 'export_creation',
   'inline_edit', 'review_document', 'reading_qa', 'cancel_ai_job', 'get_doc_states', 'set_doc_state', 'get_doc_review', 'update_review_annotation',
+  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'apply_doc_version',
 ]);
+const DOC_VERSION_OPS = new Set([
+  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'apply_doc_version',
+]);
+const DOC_VERSION_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
+  list_doc_versions: new Set(['creationId', 'expectedBindingRevision', 'scope', 'filePath', 'cursor', 'limit', 'checkApplyId']),
+  get_doc_version: new Set(['creationId', 'expectedBindingRevision', 'bindingRevision', 'filePath', 'versionId']),
+  create_doc_version: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'versionId', 'label', 'note', 'content', 'source']),
+  delete_doc_version: new Set(['creationId', 'expectedBindingRevision', 'bindingRevision', 'filePath', 'versionId']),
+  generate_doc_versions: new Set([
+    'creationId', 'expectedBindingRevision', 'filePath', 'batchId', 'mode', 'prompt',
+    'baseContent', 'selectionStart', 'selectionEnd', 'outline', 'extraContext', 'models', 'locale', 'category',
+  ]),
+  apply_doc_version: new Set([
+    'creationId', 'expectedBindingRevision', 'filePath', 'versionId',
+    'expectedMtimeMs', 'expectedSize', 'expectedContentHash', 'draftContent',
+    'diskBackupLabel', 'draftBackupLabel', 'applyId',
+  ]),
+});
 const clientRelayIds = new WeakMap();
 export function getClientRelayId(client) {
   let id = clientRelayIds.get(client);
@@ -23,7 +43,7 @@ export function getClientRelayId(client) {
 
 export const hasClientRelayId = (client, id) => typeof id === 'string' && id.length > 0 && clientRelayIds.get(client) === id;
 
-const AI_START_OPS = new Set(['inline_edit', 'review_document', 'reading_qa']);
+const AI_START_OPS = new Set(['inline_edit', 'review_document', 'reading_qa', 'generate_doc_versions']);
 const UPLOAD_OPS = new Set(['create_creation', 'add_sources', 'send_message']);
 const MAX_PENDING_PER_CLIENT = 32;
 const MAX_PENDING = 1024;
@@ -31,10 +51,12 @@ const MAX_AGENT_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 /** Keep browser correlations private and bind each request to the exact Agent connection. */
 export function createCreationRelay({
-  agentMap = agents, send = (client, message) => sendToWebClient(client, message),
+  agentMap = agents, send = (client, message, options) => sendToWebClient(client, message, options),
   forward = (agent, message, options) => sendToAgent(agent, message, options),
   accessError = (...args) => resolveAgentAccessError(...args),
-  isActive = id => userDb.isActive(id), skipAuth = () => CONFIG.skipAuth,
+  isActive = id => userDb.isActive(id),
+  getUser = typeof userDb?.get === 'function' ? id => userDb.get(id) : null,
+  skipAuth = () => CONFIG.skipAuth,
   timeoutMs = 45_000, uploads = pendingFiles, uploadTtlMs = CONFIG.fileCleanupInterval ?? 600_000, now = Date.now,
 } = {}) {
   const pending = new Map();
@@ -44,7 +66,15 @@ export function createCreationRelay({
   const closedClients = new WeakSet();
   let aiSessionCheck;
   let inFlightBytes = 0;
-  const active = client => !closedClients.has(client) && isClientSessionValid(client, { skipAuth: skipAuth(), isActive });
+  const active = client => !closedClients.has(client) && isClientSessionValid(client, { skipAuth: skipAuth(), isActive, getUser });
+  const effectiveRole = (client, { strict = false } = {}) => resolveAuthoritativeClientRole(
+    client, { skipAuth: skipAuth(), getUser, strict },
+  );
+  const hasDocVersionRole = client => {
+    if (skipAuth()) return true;
+    const role = effectiveRole(client, { strict: true });
+    return role === 'admin' || role === 'pro';
+  };
   function stopAiSessionCheckIfIdle() {
     if (aiClientAgents.size) return;
     clearInterval(aiSessionCheck);
@@ -67,18 +97,48 @@ export function createCreationRelay({
   function trackAiClient(client, agentId, binding) {
     let bindings = aiClientAgents.get(client);
     if (!bindings) aiClientAgents.set(client, bindings = new Map());
-    bindings.set(agentId, binding);
-    // HTTP logout can revoke an idle socket without another Creation frame.
+    const prev = bindings.get(agentId);
+    const sameAgent = prev && prev.agent === binding.agent;
+    bindings.set(agentId, {
+      ...binding,
+      requiresWorkbenchRole: Boolean((sameAgent && prev.requiresWorkbenchRole) || binding.requiresWorkbenchRole),
+    });
+    // HTTP logout or role downgrade can revoke an idle socket without another Creation frame.
     if (!aiSessionCheck) {
       aiSessionCheck = setInterval(() => {
         for (const trackedClient of aiClientAgents.keys()) {
-          if (!active(trackedClient)) revokeClientCreationJobs(trackedClient);
+          const trackedBindings = aiClientAgents.get(trackedClient);
+          if (!active(trackedClient)) {
+            revokeClientCreationJobs(trackedClient);
+            continue;
+          }
+          if (!trackedBindings) continue;
+          const role = effectiveRole(trackedClient);
+          for (const [trackedAgentId, info] of trackedBindings) {
+            const roleBlocked = info.requiresWorkbenchRole && !skipAuth() && role !== 'admin' && role !== 'pro';
+            if (roleBlocked || accessError(trackedAgentId, trackedClient.userId, role)) {
+              trackedBindings.delete(trackedAgentId);
+              if (!trackedBindings.size) aiClientAgents.delete(trackedClient);
+              const shouldSend = () => agentMap.get(trackedAgentId) === info.agent;
+              if (shouldSend()) {
+                try {
+                  Promise.resolve(forward(info.agent, {
+                    type: 'creation_request', requestId: randomUUID(), op: 'cancel_client_ai_jobs',
+                    payload: { targetClientId: info.targetClientId }, ownerId: info.ownerId, targetClientId: info.targetClientId,
+                  }, { shouldSend })).catch(() => {});
+                } catch { /* cancellation is best effort */ }
+              }
+            }
+          }
+          stopAiSessionCheckIfIdle();
         }
       }, 1000);
       aiSessionCheck.unref?.();
     }
   }
-  const reply = (client, agentId, requestId, op, value) => send(client, { type: 'creation_response', agentId, requestId, op, ...value });
+  const reply = (client, agentId, requestId, op, value, options) => send(
+    client, { type: 'creation_response', agentId, requestId, op, ...value }, options,
+  );
   function forget(id) {
     const row = pending.get(id);
     if (!row) return false;
@@ -114,7 +174,7 @@ export function createCreationRelay({
         await reject('invalid_request', 'Invalid Creation request');
         return true;
       }
-      const error = accessError(agentId, client.userId, client.role);
+      const error = accessError(agentId, client.userId, effectiveRole(client));
       const agent = agentMap.get(agentId);
       if (error || !agent) {
         await reject(error === 'Agent access denied' ? 'forbidden' : 'offline', error || 'Agent not found or offline');
@@ -127,6 +187,16 @@ export function createCreationRelay({
       if (op === 'import_source_folder' && !agent.capabilities?.includes('creation_import_source_folder')) {
         await reject('unsupported_capability', 'Agent does not support importing local source folders');
         return true;
+      }
+      if (DOC_VERSION_OPS.has(op)) {
+        if (!hasDocVersionRole(client)) {
+          await reject('forbidden', 'Document versions require pro or admin role');
+          return true;
+        }
+        if (!agent.capabilities?.includes('creation_doc_versions')) {
+          await reject('unsupported_capability', 'Agent does not support Creation document versions');
+          return true;
+        }
       }
       if (pending.size >= MAX_PENDING || (counts.get(client) || 0) >= MAX_PENDING_PER_CLIENT) {
         await reject('busy', 'Too many pending Creation requests');
@@ -142,6 +212,27 @@ export function createCreationRelay({
       }
       const source = msg.payload ?? {};
       const { files: _clientFiles, modelSessionId, ...payload } = source;
+      let payloadBudgetBytes = 0;
+      if (DOC_VERSION_OPS.has(op)) {
+        const allowedKeys = DOC_VERSION_ALLOWED_KEYS[op];
+        for (const key of Object.keys(source)) {
+          if (!allowedKeys.has(key)) {
+            await reject('invalid_request', `Unexpected field "${key}" in ${op}`);
+            return true;
+          }
+        }
+        let serializedBytes = 0;
+        try { serializedBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8'); }
+        catch {
+          await reject('invalid_request', 'Invalid Creation payload');
+          return true;
+        }
+        if (serializedBytes > DOC_VERSION_MAX_PAYLOAD_BYTES) {
+          await reject('limit_exceeded', 'Document version payload exceeds the relay size limit');
+          return true;
+        }
+        payloadBudgetBytes = serializedBytes;
+      }
       if (op === 'inline_edit' && modelSessionId !== undefined) {
         // Model config is readable for existing legacy IDs as well as new
         // session_* IDs; the exact catalog lookup still decides ownership.
@@ -173,14 +264,15 @@ export function createCreationRelay({
       const ownerId = client.userId || client.username || 'local-development';
       const userKey = ownerId;
       const userBytes = bytesByUser.get(userKey) || 0;
-      if (userBytes + uploadBytes > MAX_CREATION_IN_FLIGHT_BYTES_PER_USER
-          || inFlightBytes + uploadBytes > MAX_CREATION_IN_FLIGHT_BYTES) {
+      const totalInFlightRequestBytes = uploadBytes + payloadBudgetBytes;
+      if (userBytes + totalInFlightRequestBytes > MAX_CREATION_IN_FLIGHT_BYTES_PER_USER
+          || inFlightBytes + totalInFlightRequestBytes > MAX_CREATION_IN_FLIGHT_BYTES) {
         await reject('busy', 'Too many Creation attachment bytes in flight');
         return true;
       }
-      if (uploadBytes) {
-        bytesByUser.set(userKey, userBytes + uploadBytes);
-        inFlightBytes += uploadBytes;
+      if (totalInFlightRequestBytes) {
+        bytesByUser.set(userKey, userBytes + totalInFlightRequestBytes);
+        inFlightBytes += totalInFlightRequestBytes;
       }
       const timer = setTimeout(() => {
         const current = pending.get(serverRequestId);
@@ -189,16 +281,26 @@ export function createCreationRelay({
         }
       }, timeoutMs);
       timer.unref?.();
-      pending.set(serverRequestId, { client, agent, agentId, browserRequestId, op, timer, userKey, uploadBytes, fileIds });
+      pending.set(serverRequestId, { client, agent, agentId, browserRequestId, op, timer, userKey, uploadBytes: totalInFlightRequestBytes, fileIds });
       counts.set(client, (counts.get(client) || 0) + 1);
       const targetClientId = getClientRelayId(client);
-      const shouldSend = () => active(client) && !accessError(agentId, client.userId, client.role) && agentMap.get(agentId) === agent;
+      const shouldSend = () => active(client)
+        && (!DOC_VERSION_OPS.has(op) || hasDocVersionRole(client))
+        && !accessError(agentId, client.userId, effectiveRole(client))
+        && agentMap.get(agentId) === agent;
       let sent;
       try {
         if (entries.length) payload.files = entries.map(({ name, mimeType, buffer }) => ({
           name, mimeType, data: buffer.toString('base64'), size: buffer.length,
         }));
-        if (AI_START_OPS.has(op)) trackAiClient(client, agentId, { agent, ownerId, targetClientId });
+        if (AI_START_OPS.has(op)) {
+          trackAiClient(client, agentId, {
+            agent,
+            ownerId,
+            targetClientId,
+            requiresWorkbenchRole: op === 'generate_doc_versions',
+          });
+        }
         sent = await forward(agent, { type: 'creation_request', requestId: serverRequestId, op, payload, ownerId, targetClientId,
           ...(op === 'inline_edit' && modelSessionId ? { modelSessionId } : {}),
         }, { shouldSend });
@@ -213,7 +315,8 @@ export function createCreationRelay({
         const wasPending = forget(serverRequestId);
         if (!active(client)) revokeClientCreationJobs(client);
         else if (wasPending) {
-          if (accessError(agentId, client.userId, client.role) === 'Agent access denied') await reject('forbidden', 'Agent access denied');
+          if (DOC_VERSION_OPS.has(op) && !hasDocVersionRole(client)) await reject('forbidden', 'Document versions require pro or admin role');
+          else if (accessError(agentId, client.userId, effectiveRole(client)) === 'Agent access denied') await reject('forbidden', 'Agent access denied');
           else await reject('offline', 'Agent is offline; refresh before retrying');
         }
       }
@@ -229,17 +332,22 @@ export function createCreationRelay({
         for (const fileId of row.fileIds) uploads.delete(fileId);
       }
       if (!row.client) return true;
-      if (!active(row.client)) {
-        revokeClientCreationJobs(row.client);
+      const canDeliver = targetClient => {
+        if (!active(targetClient)) {
+          revokeClientCreationJobs(targetClient);
+          return false;
+        }
+        if (DOC_VERSION_OPS.has(row.op) && !hasDocVersionRole(targetClient)) return false;
+        if (accessError(agentId, targetClient.userId, effectiveRole(targetClient, { strict: DOC_VERSION_OPS.has(row.op) }))) return false;
         return true;
-      }
-      if (accessError(agentId, row.client.userId, row.client.role)) return true;
+      };
+      if (!canDeliver(row.client)) return true;
       await reply(row.client, row.agentId, row.browserRequestId, row.op, msg.ok === true
         ? { ok: true, data: msg.data }
         : { ok: false,
           error: typeof msg.error === 'string' ? msg.error.slice(0, 500) : 'Creation request failed',
           errorCode: typeof msg.errorCode === 'string' && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(msg.errorCode) ? msg.errorCode : 'requestFailed',
-        });
+        }, { shouldSend: canDeliver });
       return true;
     },
     revokeClientCreationJobs,

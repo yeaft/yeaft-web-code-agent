@@ -318,6 +318,11 @@ export async function handleClientWorkbench(clientId, client, msg, checkAgentAcc
       await denyWorkbenchRoute(client, msg);
       return true;
     }
+    if (msg.expectedBindingRevision !== undefined && (typeof msg.expectedBindingRevision !== 'string'
+        || !/^[A-Za-z0-9._:-]{1,128}$/.test(msg.expectedBindingRevision))) {
+      await denyWorkbenchRoute(client, msg);
+      return true;
+    }
     msg = { ...msg, creationId };
   }
   switch (msg.type) {

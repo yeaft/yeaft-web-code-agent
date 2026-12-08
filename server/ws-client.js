@@ -294,6 +294,7 @@ async function handleWebMessage(clientId, msg) {
     await sendToWebClient(client, {
       type: 'client_hello_ack',
       sessionDiscoverySupported: true,
+      creationDocVersionsSupported: true,
       workbenchRouteProtocol: client.workbenchRouteProtocol,
       browserRuntimeProtocol: client.browserRuntimeProtocol,
       browserRuntimeSetupProtocol: client.browserRuntimeSetupProtocol,

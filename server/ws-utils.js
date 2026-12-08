@@ -16,8 +16,8 @@ export function prepareWebClientSend(msg) {
   return client => sendWebMessage(client, msg, getPlaintext);
 }
 
-export function sendToWebClient(client, msg) {
-  return sendWebMessage(client, msg);
+export function sendToWebClient(client, msg, options = undefined) {
+  return sendWebMessage(client, msg, undefined, options);
 }
 
 // Send message to web client.
@@ -26,8 +26,10 @@ export function sendToWebClient(client, msg) {
 // flipped to false). Falls back to ciphertext for old clients that
 // haven't sent client_hello — back-compat. skipAuth still forces
 // plaintext for local dev visibility.
-async function sendWebMessage(client, msg, getPlaintext) {
+async function sendWebMessage(client, msg, getPlaintext, options = undefined) {
+  const shouldSend = typeof options?.shouldSend === 'function' ? options.shouldSend : null;
   if (client.ws.readyState !== WebSocket.OPEN || (client.authToken && !isClientSessionValid(client))) return;
+  if (shouldSend && !shouldSend(client)) return;
 
   // Plaintext path: dev mode OR new client that announced plaintext-ok.
   if (CONFIG.skipAuth || client.encryptOutbound === false) {
@@ -46,6 +48,7 @@ async function sendWebMessage(client, msg, getPlaintext) {
   try {
     const encrypted = await encrypt(msg, client.sessionKey);
     if (client.ws.readyState !== WebSocket.OPEN || (client.authToken && !isClientSessionValid(client))) return;
+    if (shouldSend && !shouldSend(client)) return;
     const payload = JSON.stringify(encrypted);
     trackMessageBytesSent(client.userId, payload.length, msg.type);
     if (msg.type === 'file_content') console.log(`[sendToWebClient] file_content encrypted, payload size=${payload.length}, compressed=${encrypted.z}`);
@@ -218,6 +221,7 @@ export async function sendAgentListToClient(client) {
     }));
   await sendToWebClient(client, {
     type: 'agent_list',
+    creationDocVersionsSupported: true,
     agents: agentList
   });
   try {
@@ -355,7 +359,12 @@ export async function forwardAgentEvent(agentId, msg, matchesRecipient = () => t
   for (const [, client] of webClients) {
     if (!isClientSessionValid(client)) continue;
     if (!verifyAgentOwnership(agentId, client.userId, client.role) || !matchesRecipient(client)) continue;
-    await sendToWebClient(client, msg);
+    await sendToWebClient(client, msg, {
+      // Re-check session validity, authoritative role, Agent ownership, and
+      // caller predicate immediately before ws.send so a role downgrade during
+      // async encryption/gzip cannot deliver a revoked frame.
+      shouldSend: c => isClientSessionValid(c) && verifyAgentOwnership(agentId, c.userId, c.role) && matchesRecipient(c),
+    });
   }
 }
 
