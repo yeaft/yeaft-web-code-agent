@@ -6,7 +6,7 @@ import { join, basename, dirname, extname, isAbsolute, relative, resolve } from 
 import { platform } from 'os';
 import ctx from '../context.js';
 import { resolveAndValidatePath, BINARY_EXTENSIONS, VIDEO_EXTENSIONS } from './utils.js';
-import { hasCreationScope, probeDisplacedHasNoOpenWriter, resolveWorkItemPath, withCreationFiles, withPinnedCreationBinding } from './work-item-path.js';
+import { hasCreationScope, resolveWorkItemPath, withCreationFiles, withPinnedCreationBinding } from './work-item-path.js';
 import { sendWorkbenchResult } from './request-routing.js';
 
 export const MAX_WORKBENCH_PREVIEW_BYTES = 100 * 1024 * 1024;
@@ -451,37 +451,48 @@ export async function writePinnedCreationTextFile({
       allowCreate: false,
       ...(exchangeImpl ? { exchangeImpl } : {}),
       onAfterPublish: typeof onConcurrentDisplaced === 'function'
-        ? async ({ displacedPath, displacedStat, displacedOpenWriter = false }) => {
-            let handle;
+        ? async ({ displacedPath, displacedHandle, displacedStat, displacedOpenWriter = false, displacedUnlinked = false, displacedLease = null }) => {
+            let ownedHandle = null;
             let displaced = null;
             let readError = null;
             let snapshotStable = false;
             try {
-              handle = await open(displacedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-              const statBefore = await handle.stat({ bigint: true });
-              displaced = await readPinnedCreationTextFile(handle, { maxBytes: maxDiskBytes });
-              const statAfter = await handle.stat({ bigint: true });
-              // Re-read once more and verify no external writer holds the inode open
-              // so an in-place writer that updated an already-scanned block cannot
-              // slip a torn snapshot past backup persistence.
-              const secondPass = await readPinnedCreationTextFile(handle, { maxBytes: maxDiskBytes });
-              const leaseAfter = await probeDisplacedHasNoOpenWriter(handle);
-              const sameMeta = statBefore.size === statAfter.size
-                && statBefore.mtimeNs === statAfter.mtimeNs
-                && statBefore.ctimeNs === statAfter.ctimeNs;
-              snapshotStable = !displacedOpenWriter
-                && leaseAfter.exclusive
-                && sameMeta
-                && secondPass.contentHash === displaced.contentHash;
+              // Only attempt to snapshot into version history when we hold an
+              // active, unbroken read lease proving no writer is open on the inode.
+              if (!displacedOpenWriter && displacedLease?.status === 'acquired') {
+                const handle = displacedHandle
+                  || (ownedHandle = await open(displacedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
+                const statBefore = await handle.stat({ bigint: true });
+                displaced = await readPinnedCreationTextFile(handle, { maxBytes: maxDiskBytes });
+                const statAfter = await handle.stat({ bigint: true });
+                // Check that the continuously-held read lease was NEVER broken
+                // across the read (catches any writer that opened, wrote, and even
+                // closed mid-read), AND verify metadata stayed identical.
+                const leaseIntact = await displacedLease.checkIntact();
+                const sameMeta = statBefore.size === statAfter.size
+                  && statBefore.mtimeNs === statAfter.mtimeNs
+                  && statBefore.ctimeNs === statAfter.ctimeNs;
+                snapshotStable = Boolean(leaseIntact && sameMeta);
+              }
             } catch (error) {
               readError = error;
             } finally {
-              await handle?.close().catch(() => {});
+              await ownedHandle?.close().catch(() => {});
             }
-            const persistResult = displaced
+            // Never persist an unverified/torn snapshot as a `ready` auto-backup version:
+            // only call `onConcurrentDisplaced` once `snapshotStable` is proved.
+            const persistResult = (snapshotStable && displaced)
               ? await onConcurrentDisplaced({ disk: displaced, targetPath })
               : { saved: false, error: readError };
-            if (!persistResult?.saved || !snapshotStable) {
+            // Re-check lease right after backup persistence in case a writer broke
+            // the lease while SQLite was writing the backup.
+            const stillIntactAfterPersist = Boolean(
+              snapshotStable
+              && persistResult?.saved
+              && displacedLease?.status === 'acquired'
+              && await displacedLease.checkIntact(),
+            );
+            if (!persistResult?.saved || !stillIntactAfterPersist) {
               // Never discard an unbacked OR actively-written concurrently-displaced
               // file! Preserve it as a clearly named sibling recovery file inside
               // the pinned directory and fail the apply with FILE_CONFLICT so the
@@ -490,16 +501,29 @@ export async function writePinnedCreationTextFile({
               const recoveryName = `${basename(targetPath)}.concurrent-backup-${Date.now()}`;
               const recoveryAnchor = join(dirAnchor, recoveryName);
               let moved = false;
-              try {
-                await rename(displacedPath, recoveryAnchor);
-                moved = true;
-                recoveredCopyPath = join(dirname(targetPath), recoveryName);
-              } catch {
-                // Fall back to keeping the original displaced temp path on disk.
-                recoveredCopyPath = join(dirname(targetPath), basename(displacedPath));
+              if (displacedUnlinked && displacedHandle) {
+                // The entry was already unlinked right as a writer opened it; copy
+                // the open inode bytes into the sibling recovery file.
+                try {
+                  const raw = await displacedHandle.readFile();
+                  await writeFile(recoveryAnchor, raw);
+                  moved = true;
+                  recoveredCopyPath = join(dirname(targetPath), recoveryName);
+                } catch {
+                  recoveredCopyPath = join(dirname(targetPath), recoveryName);
+                }
+              } else {
+                try {
+                  await rename(displacedPath, recoveryAnchor);
+                  moved = true;
+                  recoveredCopyPath = join(dirname(targetPath), recoveryName);
+                } catch {
+                  // Fall back to keeping the original displaced temp path on disk.
+                  recoveredCopyPath = join(dirname(targetPath), basename(displacedPath));
+                }
               }
               const err = Object.assign(
-                new Error(!snapshotStable
+                new Error(!stillIntactAfterPersist
                   ? `An external process was still writing to the displaced file; preserved recovery copy at "${basename(recoveredCopyPath)}".`
                   : `Concurrent external file edit could not be stored in version history; displaced file preserved at "${basename(recoveredCopyPath)}".`),
                 { code: 'FILE_CONFLICT', recoveryPath: recoveredCopyPath, displacedStat },

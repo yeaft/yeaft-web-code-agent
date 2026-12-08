@@ -252,52 +252,175 @@ export function exchangePinnedDirEntries(parentHandle, srcName, dstName) {
   });
 }
 
-// Check via Linux `fcntl(fd, F_SETLEASE, F_RDLCK)` whether any open write
-// descriptor still references this inode. `F_RDLCK` lease succeeds ONLY when no
-// process holds the inode open for writing; `EAGAIN` proves an active writer.
-// Any other failure (e.g. filesystem/kernel without leases) fails closed as
-// `exclusive: false` so the caller retains a recovery copy on disk.
-const probeNoOpenWriterScript = `
-import errno, fcntl, sys
+// Acquire and hold a Linux `F_RDLCK` read lease on fd 3 for the entire window
+// spanning snapshot read, backup persistence, and displaced-file unlink.
+// Linux blocks any conflicting `open(..., O_WRONLY/O_RDWR)` until the lease
+// holder handles `SIGIO` and releases the lease, establishing a kernel-enforced
+// happens-before barrier: no writer can open, write, and close without setting
+// `broken = True` before its `open()` even returns.
+const holdReadLeaseScript = `
+import errno, fcntl, os, signal, sys
 F_SETLEASE = 1024
+F_GETLEASE = 1025
 F_RDLCK = 0
 F_UNLCK = 2
-try:
-    fcntl.fcntl(3, F_SETLEASE, F_RDLCK)
+broken = False
+def on_sigio(_signum, _frame):
+    global broken
+    broken = True
     try:
         fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
     except OSError:
         pass
-    sys.exit(0)
+signal.signal(signal.SIGIO, on_sigio)
+try:
+    fcntl.fcntl(3, fcntl.F_SETOWN, os.getpid())
+except OSError:
+    pass
+try:
+    fcntl.fcntl(3, F_SETLEASE, F_RDLCK)
 except OSError as e:
-    sys.stderr.write(f'{e.errno}:{errno.errorcode.get(e.errno, e.errno)}\\n')
+    name = errno.errorcode.get(e.errno, str(e.errno))
+    if e.errno in (errno.EAGAIN, errno.EACCES):
+        sys.stdout.write(f'CONTENDED:{e.errno}:{name}\\n')
+    elif e.errno in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL, errno.EPERM):
+        sys.stdout.write(f'UNSUPPORTED:{e.errno}:{name}\\n')
+    else:
+        sys.stdout.write(f'ERROR:{e.errno}:{name}\\n')
+    sys.stdout.flush()
     sys.exit(1)
+sys.stdout.write('ACQUIRED\\n')
+sys.stdout.flush()
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if cmd == 'CHECK':
+        try:
+            cur = fcntl.fcntl(3, F_GETLEASE)
+        except OSError:
+            cur = -1
+        ok = (not broken) and (cur == F_RDLCK)
+        sys.stdout.write('INTACT\\n' if ok else f'BROKEN:{broken}:{cur}\\n')
+        sys.stdout.flush()
+    elif cmd == 'RELEASE':
+        try:
+            fcntl.fcntl(3, F_SETLEASE, F_UNLCK)
+        except OSError:
+            pass
+        sys.stdout.write('RELEASED\\n')
+        sys.stdout.flush()
+        break
 `;
 
-export function probeDisplacedHasNoOpenWriter(handle) {
+/**
+ * Hold an active Linux read lease (`F_SETLEASE / F_RDLCK`) on `handle` across
+ * multiple async steps (snapshot read, backup persistence, and unlink).
+ * Returns `{ status: 'acquired', checkIntact(), release() }` or
+ * `{ status: 'contended' | 'unsupported' | 'error', reason }`.
+ */
+export function acquireReadLease(handle) {
   return new Promise(resolve => {
+    const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', holdReadLeaseScript], {
+      stdio: ['pipe', 'pipe', 'pipe', handle.fd],
+    });
     let settled = false;
-    const finish = result => {
+    let closed = false;
+    let stdoutBuf = '';
+    let stderr = '';
+    const pendingLines = [];
+
+    const failAll = reason => {
+      while (pendingLines.length) {
+        const waiter = pendingLines.shift();
+        clearTimeout(waiter.timer);
+        waiter.resolve(`CLOSED:${reason}`);
+      }
+    };
+    const nextLine = (timeoutMs = 3000) => new Promise(res => {
+      const nl = stdoutBuf.indexOf('\n');
+      if (nl >= 0) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        return res(line);
+      }
+      if (closed) return res('CLOSED');
+      const timer = setTimeout(() => {
+        const idx = pendingLines.findIndex(p => p.timer === timer);
+        if (idx >= 0) pendingLines.splice(idx, 1);
+        res('TIMEOUT');
+      }, timeoutMs);
+      pendingLines.push({ resolve: res, timer });
+    });
+
+    child.stdout?.setEncoding('utf8').on('data', chunk => {
+      stdoutBuf += chunk;
+      for (;;) {
+        const nl = stdoutBuf.indexOf('\n');
+        if (nl < 0) break;
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (pendingLines.length) {
+          const waiter = pendingLines.shift();
+          clearTimeout(waiter.timer);
+          waiter.resolve(line);
+        }
+      }
+    });
+    child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-512); });
+
+    const settleAcquire = result => {
       if (settled) return;
       settled = true;
       resolve(result);
     };
-    const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', probeNoOpenWriterScript], {
-      stdio: ['ignore', 'ignore', 'pipe', handle.fd],
-    });
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      finish({ exclusive: false, reason: 'timeout' });
-    }, 3000);
-    let stderr = '';
-    child.stderr?.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-512); });
     child.on('error', err => {
-      clearTimeout(timer);
-      finish({ exclusive: false, reason: err?.code || 'spawn_error' });
+      closed = true;
+      failAll(err?.code || 'spawn_error');
+      settleAcquire({
+        status: err?.code === 'ENOENT' ? 'unsupported' : 'error',
+        reason: err?.code || 'spawn_error',
+      });
     });
     child.once('close', code => {
-      clearTimeout(timer);
-      finish(code === 0 ? { exclusive: true } : { exclusive: false, reason: stderr.trim() || `exit_${code}` });
+      closed = true;
+      failAll(`exit_${code}`);
+      settleAcquire({ status: 'error', reason: stderr.trim() || `exit_${code}` });
+    });
+
+    const release = async () => {
+      if (closed) return;
+      try {
+        child.stdin?.write('RELEASE\n');
+        await nextLine(1000);
+      } catch {}
+      if (!closed) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    };
+
+    const checkIntact = async () => {
+      if (closed) return false;
+      try {
+        child.stdin?.write('CHECK\n');
+        const line = await nextLine(2000);
+        return line === 'INTACT';
+      } catch {
+        return false;
+      }
+    };
+
+    void nextLine(3000).then(line => {
+      if (line === 'ACQUIRED') {
+        settleAcquire({ status: 'acquired', checkIntact, release });
+        return;
+      }
+      void release();
+      if (line.startsWith('CONTENDED:')) {
+        settleAcquire({ status: 'contended', reason: line.slice('CONTENDED:'.length) });
+      } else if (line.startsWith('UNSUPPORTED:')) {
+        settleAcquire({ status: 'unsupported', reason: line.slice('UNSUPPORTED:'.length) });
+      } else {
+        settleAcquire({ status: 'error', reason: line || stderr.trim() || 'lease_failed' });
+      }
     });
   });
 }
@@ -463,10 +586,45 @@ class CreationFiles {
         }
         const written = await staged.stat(inodeOptions);
         const mode = (existing?.mode ?? stagedInode.mode) & 0o777n;
-        if (original) await preserveFileMetadata(original, staged);
+        if (original) {
+          try {
+            await preserveFileMetadata(original, staged);
+          } catch (metaErr) {
+            if (typeof onAfterPublish === 'function' && metaErr?.cause?.code === 'ENOENT') {
+              throw Object.assign(
+                new Error('Atomic version apply is not supported on this Agent host (python3 unavailable).', { cause: metaErr }),
+                { code: 'UNSUPPORTED' },
+              );
+            }
+            throw metaErr;
+          }
+        }
         await staged.sync();
         const stagedVersion = await staged.stat(inodeOptions);
         const result = await staged.stat();
+
+        if (original && typeof onAfterPublish === 'function') {
+          // Preflight BEFORE `validate` (before backups) and BEFORE `exchangeImpl`
+          // (before touching the live file): verify this filesystem/kernel supports
+          // `F_SETLEASE` on a read-only handle to the staged file.
+          await staged.close().catch(() => {});
+          staged = null;
+          let preflightHandle = null;
+          try {
+            preflightHandle = await open(temp, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+            const leaseSupport = await acquireReadLease(preflightHandle);
+            if (leaseSupport.status === 'acquired') {
+              await leaseSupport.release();
+            } else if (leaseSupport.status === 'unsupported' || leaseSupport.status === 'error') {
+              throw Object.assign(
+                new Error(`Atomic version apply is not supported on this filesystem (file leases unavailable: ${leaseSupport.reason}).`),
+                { code: 'UNSUPPORTED' },
+              );
+            }
+          } finally {
+            await preflightHandle?.close().catch(() => {});
+          }
+        }
 
         if (original) await validate(original, existing);
         await verifyParent();
@@ -493,41 +651,94 @@ class CreationFiles {
             await original.close().catch(() => {});
             original = null;
             const displacedStat = await noLinkStat(temp).catch(() => null);
-            let displacedOpenWriter = false;
             let displacedReadHandle = null;
+            let displacedLease = null;
             try {
               displacedReadHandle = await open(temp, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-              const lease = await probeDisplacedHasNoOpenWriter(displacedReadHandle);
-              displacedOpenWriter = !lease.exclusive;
-            } catch {
-              displacedOpenWriter = true;
-            } finally {
-              await displacedReadHandle?.close().catch(() => {});
-            }
-            const displacedChanged = !displacedStat
-              || !sameFileVersion(displacedStat, existing)
-              || (originalAfter && !sameFileVersion(originalAfter, existing))
-              || displacedOpenWriter;
-            if (displacedChanged) {
-              try {
-                const outcome = await onAfterPublish({
-                  displacedPath: temp,
-                  displacedStat,
-                  originalAfter,
-                  displacedOpenWriter,
-                  parentHandle: parent,
-                  anchorName: basename(anchor),
-                  targetPath: path,
-                });
-                if (outcome?.keepRecoveryFile === true) {
-                  retainDisplacedOnDisk = true;
+              displacedLease = await acquireReadLease(displacedReadHandle);
+              const displacedOpenWriter = displacedLease.status !== 'acquired';
+              const displacedStatUnderLease = displacedLease.status === 'acquired'
+                ? await displacedReadHandle.stat(inodeOptions).catch(() => null)
+                : displacedStat;
+              const displacedChanged = !displacedStat
+                || !displacedStatUnderLease
+                || !sameFileVersion(displacedStat, existing)
+                || !sameFileVersion(displacedStatUnderLease, existing)
+                || (originalAfter && !sameFileVersion(originalAfter, existing))
+                || displacedOpenWriter;
+              if (displacedChanged) {
+                try {
+                  const outcome = await onAfterPublish({
+                    displacedPath: temp,
+                    displacedHandle: displacedReadHandle,
+                    displacedStat: displacedStatUnderLease || displacedStat,
+                    originalAfter,
+                    displacedOpenWriter,
+                    displacedLease,
+                    parentHandle: parent,
+                    anchorName: basename(anchor),
+                    targetPath: path,
+                  });
+                  if (outcome?.keepRecoveryFile === true) {
+                    retainDisplacedOnDisk = true;
+                  }
+                } catch (err) {
+                  if (err?.keepRecoveryFile === true) {
+                    retainDisplacedOnDisk = true;
+                  }
+                  throw err;
                 }
-              } catch (err) {
-                if (err?.keepRecoveryFile === true) {
-                  retainDisplacedOnDisk = true;
-                }
-                throw err;
               }
+              // Hold the read lease through unlink: check before unlink AND after
+              // unlink (Linux read leases survive unlink and break ONLY if a writer
+              // opened the inode). If broken before unlink, preserve `temp` intact;
+              // if broken right before unlink, spill the open inode to a sibling file.
+              if (!retainDisplacedOnDisk && displacedLease?.status === 'acquired') {
+                const intactBeforeUnlink = await displacedLease.checkIntact();
+                if (!intactBeforeUnlink) {
+                  retainDisplacedOnDisk = true;
+                  await onAfterPublish({
+                    displacedPath: temp,
+                    displacedHandle: displacedReadHandle,
+                    displacedStat: displacedStatUnderLease || displacedStat,
+                    originalAfter,
+                    displacedOpenWriter: true,
+                    displacedLease: { status: 'contended', checkIntact: async () => false },
+                    parentHandle: parent,
+                    anchorName: basename(anchor),
+                    targetPath: path,
+                  });
+                } else {
+                  await unlink(temp).catch(() => {});
+                  retainDisplacedOnDisk = true;
+                  const intactAfterUnlink = await displacedLease.checkIntact();
+                  if (!intactAfterUnlink) {
+                    await onAfterPublish({
+                      displacedPath: temp,
+                      displacedHandle: displacedReadHandle,
+                      displacedStat: displacedStatUnderLease || displacedStat,
+                      originalAfter,
+                      displacedOpenWriter: true,
+                      displacedUnlinked: true,
+                      displacedLease: { status: 'contended', checkIntact: async () => false },
+                      parentHandle: parent,
+                      anchorName: basename(anchor),
+                      targetPath: path,
+                    });
+                  }
+                }
+              }
+            } catch (err) {
+              if (err?.code) throw err;
+              retainDisplacedOnDisk = true;
+              throw Object.assign(new Error('Could not verify displaced file safety; preserved recovery copy on disk.', { cause: err }), {
+                code: 'FILE_CONFLICT',
+              });
+            } finally {
+              if (displacedLease?.status === 'acquired') {
+                await displacedLease.release().catch(() => {});
+              }
+              await displacedReadHandle?.close().catch(() => {});
             }
           } else {
             // Both names resolve under the held parent. Rename replaces the leaf
@@ -551,6 +762,8 @@ class CreationFiles {
         } else if (staged && (!published || !existing)) {
           const info = stagedInode ?? await staged.stat(inodeOptions).catch(() => null);
           if (sameInode(info, await noLinkStat(temp).catch(() => null))) await unlink(temp).catch(() => {});
+        } else if (!published && stagedInode) {
+          if (sameInode(stagedInode, await noLinkStat(temp).catch(() => null))) await unlink(temp).catch(() => {});
         }
         // A directory sync failure after publication cannot undo the save.
         if (published) await parent.sync().catch(() => {});

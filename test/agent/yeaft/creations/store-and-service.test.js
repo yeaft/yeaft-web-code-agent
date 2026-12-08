@@ -3629,12 +3629,14 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       });
       // External process opens ch1.md read-write BEFORE exchange and keeps the FD open.
       const extWriterHandle = await (await vi.importActual('node:fs/promises')).open(owTarget, constants.O_RDWR);
-      let writerMutated = false;
+      let owLeaseCalls = 0;
       spawn.mockImplementation((cmd, args, opts) => {
-        if (!writerMutated && Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('F_SETLEASE'))) {
-          writerMutated = true;
-          // Modify the first block of the displaced inode while holding the write FD open.
-          void extWriterHandle.write(Buffer.from('LIVE-INPLACE-EDIT'), 0, 17, 0).catch(() => {});
+        if (Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('F_SETLEASE'))) {
+          owLeaseCalls += 1;
+          // 1st F_SETLEASE is preflight on `temp`; 2nd is on the displaced inode AFTER exchange.
+          if (owLeaseCalls === 2) {
+            void extWriterHandle.write(Buffer.from('LIVE-INPLACE-EDIT'), 0, 17, 0).catch(() => {});
+          }
         }
         return realSpawn(cmd, args, opts);
       });
@@ -3675,6 +3677,85 @@ describe('Creation document versions (store, multi-model generation, and safe ap
         versionId: 'cand-unsup', expectedContentHash: unsupHash, draftContent: 'Original unsup\n',
       })).rejects.toThrow(err('UNSUPPORTED'));
       expect(readFileSync(unsupTarget, 'utf8')).toBe('Original unsup\n');
+
+      // Case 5: Host supports RENAME_EXCHANGE, but F_SETLEASE returns EOPNOTSUPP.
+      // Preflight MUST fail with UNSUPPORTED BEFORE touching the live file on disk.
+      const leaseUnsupFolder = join(realpathSync(dir), 'lease-unsup-folder');
+      mkdirSync(leaseUnsupFolder);
+      const luTarget = join(leaseUnsupFolder, 'ch1.md');
+      writeFileSync(luTarget, 'Original lease-unsup\n', 'utf8');
+      const luHash = createHash('sha256').update('Original lease-unsup\n', 'utf8').digest('hex');
+      const { creation: luCreation } = req('create_creation', { id: 'real-lu', title: 'LU', rootDir: leaseUnsupFolder });
+      const luRev = luCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-lu', expectedBindingRevision: luRev, filePath: 'ch1.md',
+        versionId: 'cand-lu', label: 'Candidate LU', content: 'Candidate lease-unsup\n',
+      });
+      spawn.mockImplementation((cmd, args, opts) => {
+        if (Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('F_SETLEASE'))) {
+          return realSpawn('/usr/bin/python3', ['-c', 'import sys; sys.stdout.write("UNSUPPORTED:95:EOPNOTSUPP\\n"); sys.stdout.flush(); sys.exit(1)'], opts);
+        }
+        return realSpawn(cmd, args, opts);
+      });
+      await expect(req('apply_doc_version', {
+        creationId: 'real-lu', expectedBindingRevision: luRev, filePath: 'ch1.md',
+        versionId: 'cand-lu', expectedContentHash: luHash, draftContent: 'Original lease-unsup\n',
+      })).rejects.toThrow(err('UNSUPPORTED'));
+      expect(readFileSync(luTarget, 'utf8')).toBe('Original lease-unsup\n');
+
+      // Case 6: Writer opens, writes, AND closes the displaced entry AFTER backup reading
+      // while our read lease is still held (immediately before the final lease check/unlink).
+      // Because the continuously-held lease breaks via SIGIO on open(), apply MUST reject
+      // with FILE_CONFLICT and retain the newer edit in a sibling recovery file.
+      const sneakyFolder = join(realpathSync(dir), 'sneaky-writer-folder');
+      mkdirSync(sneakyFolder);
+      const swTarget = join(sneakyFolder, 'ch1.md');
+      writeFileSync(swTarget, 'Original sneaky\n', 'utf8');
+      const swHash = createHash('sha256').update('Original sneaky\n', 'utf8').digest('hex');
+      const { creation: swCreation } = req('create_creation', { id: 'real-sw', title: 'SW', rootDir: sneakyFolder });
+      const swRev = swCreation.workspaceBindingRevision;
+      req('create_doc_version', {
+        creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md',
+        versionId: 'cand-sw', label: 'Candidate SW', content: 'Candidate sneaky\n',
+      });
+      // Trigger a sneaky open+write+close on the displaced temp entry right after the
+      // read lease on the displaced inode is acquired (2nd F_SETLEASE call: 1st is preflight).
+      let leaseSpawnCount = 0;
+      spawn.mockImplementation((cmd, args, opts) => {
+        const child = realSpawn(cmd, args, opts);
+        if (Array.isArray(args) && args.some(a => typeof a === 'string' && a.includes('F_SETLEASE'))) {
+          leaseSpawnCount += 1;
+          if (leaseSpawnCount === 2) {
+            const origWrite = child.stdin.write.bind(child.stdin);
+            let injectedWrite = false;
+            child.stdin.write = (chunk, ...rest) => {
+              if (!injectedWrite && String(chunk).includes('CHECK')) {
+                injectedWrite = true;
+                const displaced = readdirSync(sneakyFolder).find(n => n.startsWith('.creation-save-'));
+                if (displaced) {
+                  // External writer opens, writes, AND closes before CHECK executes!
+                  writeFileSync(join(sneakyFolder, displaced), 'Sneaky write-and-close edit!\n', 'utf8');
+                }
+              }
+              return origWrite(chunk, ...rest);
+            };
+          }
+        }
+        return child;
+      });
+      await expect(req('apply_doc_version', {
+        creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md',
+        versionId: 'cand-sw', expectedContentHash: swHash, draftContent: 'Original sneaky\n',
+      })).rejects.toThrow(err('FILE_CONFLICT'));
+      const swRecoveries = readdirSync(sneakyFolder).filter(name => name.startsWith('ch1.md.concurrent-backup-'));
+      expect(swRecoveries.length).toBe(1);
+      expect(readFileSync(join(sneakyFolder, swRecoveries[0]), 'utf8')).toBe('Sneaky write-and-close edit!\n');
+      // Verify no torn/unverified backup version was persisted for the broken lease.
+      const swListed = req('list_doc_versions', { creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md' });
+      const swBackups = swListed.versions
+        .filter(v => v.source === 'auto-backup')
+        .map(v => req('get_doc_version', { creationId: 'real-sw', expectedBindingRevision: swRev, filePath: 'ch1.md', versionId: v.id }).version.content);
+      expect(swBackups).not.toContain('Sneaky write-and-close edit!\n');
     } finally {
       spawn.mockImplementation(realSpawn);
     }
