@@ -234,7 +234,7 @@ export default {
               </div>
               <div class="canvas-compare-col-tools">
                 <button
-                  v-if="item.displayText"
+                  v-if="fusionTextForCandidate(item)"
                   type="button"
                   class="canvas-tool-btn canvas-tool-compact"
                   @click.stop="addWholeToFusion(item)"
@@ -309,7 +309,7 @@ export default {
                     <span class="canvas-compare-letter">{{ cell.letter }}</span>
                     <span class="canvas-versions-muted">{{ cell.label }}</span>
                     <button
-                      v-if="cell.block"
+                      v-if="cell.block && (!isSelectionBatch || fragmentOnly) && fusionTextForCandidate(enrichedCandidates[cIdx])"
                       type="button"
                       class="canvas-tool-btn canvas-tool-compact"
                       :class="{ active: isCellPicked(row.rowIndex, cell.versionId) }"
@@ -516,7 +516,9 @@ export default {
     );
 
     const togglePickParagraphCell = (rowIndex, cell) => {
-      if (!cell?.block?.text) return;
+      if (!cell?.block?.text || (isSelectionBatch.value && !fragmentOnly.value)) return;
+      const candidate = enrichedCandidates.value.find(item => item.version.id === cell.versionId);
+      if (!fusionTextForCandidate(candidate)) return;
       const existingIdx = fusionItems.value.findIndex(
         item => item.rowIndex === rowIndex && item.versionId === cell.versionId,
       );
@@ -547,8 +549,14 @@ export default {
       rebuildFusionTextFromItems();
     };
 
+    const fusionTextForCandidate = (item) => {
+      if (item?.version?.status !== 'ready') return '';
+      return isSelectionBatch.value ? (item.candidateFragment || '') : item.fullContent;
+    };
+
     const addWholeToFusion = (item) => {
-      if (!item?.displayText) return;
+      const text = fusionTextForCandidate(item);
+      if (!text) return;
       fusionItems.value = [
         ...fusionItems.value,
         {
@@ -556,8 +564,8 @@ export default {
           rowIndex: null,
           versionId: item.version.id,
           letter: item.letter,
-          text: item.displayText,
-          preview: item.displayText.replace(/\s+/g, ' ').slice(0, 36),
+          text,
+          preview: text.replace(/\s+/g, ' ').slice(0, 36),
         },
       ];
       fusionOpen.value = true;
@@ -593,7 +601,7 @@ export default {
       const end = firstReady?.version?.selectionEnd;
       const orig = originalSelectionText.value;
       const doc = props.content || '';
-      if (Number.isInteger(start) && Number.isInteger(end) && orig && doc.slice(start, end) === orig) {
+      if (!isStaleBase.value && Number.isInteger(start) && Number.isInteger(end) && orig && doc.slice(start, end) === orig) {
         return { ok: true, content: doc.slice(0, start) + fused + doc.slice(end), isSelectionSplice: true };
       }
       if (orig) {
@@ -605,32 +613,35 @@ export default {
       return { ok: false, reason: 'selection_changed', content: fused, isSelectionSplice: true };
     };
 
-    const emitSaveFusedVersion = () => {
-      if (!fusionText.value.trim()) return;
+    const validatedFusionDocument = () => {
+      if (!fusionText.value.trim()) return null;
       const built = buildFinalFusedDocument();
-      const contentToSave = built.ok ? built.content : fusionText.value;
+      if (built.ok) return built.content;
+      const msg = tr(
+        'creation.versions.selectionChangedBeforeFuseApply',
+        'The original passage can no longer be located safely. Copy the merged passage or generate new candidates from the current document.',
+      );
+      if (typeof window !== 'undefined' && typeof window.alert === 'function') window.alert(msg);
+      return null;
+    };
+
+    const emitSaveFusedVersion = () => {
+      const content = validatedFusionDocument();
+      if (content === null) return;
       const label = `${tr('creation.versions.fusedLabelPrefix', 'Merged')} ${new Date().toTimeString().slice(0, 5)}`;
-      emit('save-fused-version', { label, content: contentToSave });
+      emit('save-fused-version', { label, content });
     };
 
     const emitApplyFusedDraft = () => {
-      if (!fusionText.value.trim()) return;
-      const built = buildFinalFusedDocument();
-      if (!built.ok) {
-        const msg = tr(
-          'creation.versions.selectionChangedBeforeFuseApply',
-          'The original selected passage has changed in the document and cannot be safely spliced automatically. Save it as a new version or copy it manually.',
-        );
-        if (typeof window !== 'undefined' && typeof window.alert === 'function') window.alert(msg);
-        return;
-      }
+      const content = validatedFusionDocument();
+      if (content === null) return;
       const confirmMsg = isStaleBase.value
         ? tr('creation.versions.confirmApplyStale', 'The document changed after generation started. Apply this merged draft anyway? Your current file and draft will be backed up first.')
         : tr('creation.versions.confirmApplyFused', 'Apply the merged draft to this document? Your current file and any unsaved edits will be backed up as versions first.');
       const confirmed = typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(confirmMsg) : true;
       if (!confirmed) return;
       const label = `${tr('creation.versions.fusedLabelPrefix', 'Merged')} ${new Date().toTimeString().slice(0, 5)}`;
-      emit('apply-fused-draft', { label, content: built.content });
+      emit('apply-fused-draft', { label, content });
     };
 
     const requestApplyWhole = (ver) => {
@@ -776,6 +787,7 @@ export default {
       selectCandidateTab,
       isCellPicked,
       togglePickParagraphCell,
+      fusionTextForCandidate,
       addWholeToFusion,
       moveFusionItem,
       removeFusionItem,

@@ -7556,6 +7556,21 @@ describe('Creation document versions helpers & store', () => {
     });
 
     const canvas = wrapper.getComponent(FileCanvasView);
+    const staging = deferred();
+    const stageSpy = vi.spyOn(versions, 'createManualVersion').mockReturnValueOnce(staging.promise);
+    const pendingFusion = canvas.vm.onApplyFusedDraft({ content: 'Merged before the next edit' });
+    await flushPromises();
+    expect(stageSpy).toHaveBeenCalledOnce();
+    draftA.content = 'New typing while the version was saved';
+    draftA.bufferVersion += 1;
+    staging.resolve({ version: { id: 'staged-fusion', label: 'Merged' } });
+    await pendingFusion;
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(draftA.content).toBe('New typing while the version was saved');
+    stageSpy.mockRestore();
+    draftA.content = 'My precious unsaved draft';
+    draftA.bufferVersion += 1;
+
     canvas.vm.$emit('apply-doc-version', {
       version: { id: 'ver-same-as-disk', label: 'Same As Disk', contentHash: hashA },
     });
@@ -7836,6 +7851,53 @@ describe('Creation document versions helpers & store', () => {
       versions.clearAll();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('keeps selection fusion limited to the captured passage and never saves a fragment as a whole chapter', async () => {
+    const { useCreationDocVersionsStore, docVersionContentKey } = await import('../../web/stores/creation-doc-versions.js');
+    const CanvasVersionCompareStage = (await import('../../web/components/workbench/CanvasVersionCompareStage.js')).default;
+    const versions = useCreationDocVersionsStore();
+    const original = 'Original passage';
+    const head = 'Before\n\n';
+    const tail = '\n\nAfter';
+    const fragment = 'New passage';
+    const scope = { agentId: 'ag-fuse', creationId: 'book-fuse', bindingRevision: 'rev-fuse', filePath: 'chapter.md' };
+    const candidate = {
+      id: 'candidate-fuse', status: 'ready', label: 'Candidate A', mode: 'rewrite_selection',
+      filePath: scope.filePath, bindingRevision: scope.bindingRevision,
+      selectionStart: head.length, selectionEnd: head.length + original.length,
+      selectionOriginal: original, candidateFragment: fragment,
+    };
+    const key = docVersionContentKey(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath, candidate.id);
+    versions.contentsByKey[key] = { version: candidate, content: head + fragment + tail, loaded: true };
+    const prevConfirm = window.confirm;
+    const prevAlert = window.alert;
+    window.confirm = vi.fn(() => true);
+    window.alert = vi.fn();
+    const stage = render(CanvasVersionCompareStage, { props: {
+      ...scope, visible: true, content: head + original + tail,
+      batch: { key: 'batch:fuse', mode: 'rewrite_selection', versions: [candidate] },
+    } });
+    try {
+      // In full-document view, the candidate still contributes only its selected passage.
+      stage.vm.fragmentOnly = false;
+      await flushPromises();
+      stage.vm.addWholeToFusion(stage.vm.enrichedCandidates[0]);
+      expect(stage.vm.fusionText).toBe(fragment);
+      stage.vm.emitApplyFusedDraft();
+      expect(stage.emitted('apply-fused-draft')?.[0]?.[0]?.content).toBe(head + fragment + tail);
+
+      // After the original passage disappears, the fragment is not a full-document version.
+      await stage.setProps({ content: head + 'Manually edited passage' + tail });
+      stage.vm.emitSaveFusedVersion();
+      stage.vm.emitApplyFusedDraft();
+      expect(stage.emitted('save-fused-version')).toBeUndefined();
+      expect(stage.emitted('apply-fused-draft')).toHaveLength(1);
+    } finally {
+      window.confirm = prevConfirm;
+      window.alert = prevAlert;
+      versions.clearAll();
     }
   });
 });

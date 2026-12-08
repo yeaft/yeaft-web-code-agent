@@ -1112,7 +1112,7 @@ export default {
             @pick-excerpt="onPickVersionExcerpt"
             @copy-excerpt="onCopyVersionExcerpt"
             @quote-excerpt="onQuoteVersionExcerpt"
-            @apply-version="$emit('apply-doc-version', $event)"
+            @apply-version="onApplyReviewedVersion"
             @snapshot-disk-copy="$emit('snapshot-disk-version', $event)"
             @open-compare-stage="onOpenCompareStage"
             @continue-version="onContinueDocVersion"
@@ -1133,7 +1133,7 @@ export default {
             :editor-busy="editorPickBlocked"
             :apply-in-flight="versionApplyInFlight"
             @close="closeCompareStage"
-            @apply-version="$emit('apply-doc-version', $event)"
+            @apply-version="onApplyReviewedVersion"
             @apply-fused-draft="onApplyFusedDraft"
             @save-fused-version="onSaveFusedVersion"
             @continue-version="onContinueDocVersion"
@@ -2625,8 +2625,8 @@ export default {
     const compareBatchKey = Vue.ref('');
 
     const liveCompareBatch = Vue.computed(() => {
-      if (!compareStageOpen.value || !compareBatchKey.value || !docVersionsStore) return null;
-      const bucket = docVersionsStore.getBucket?.(props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value);
+      if (!compareStageOpen.value || !compareBatchKey.value || !versionsStore) return null;
+      const bucket = versionsStore.getBucket?.(props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value);
       const groups = groupVersionsIntoBatches(bucket?.versions || []);
       return groups.find(g => g.key === compareBatchKey.value || g.batchId === compareBatchKey.value) || null;
     });
@@ -2690,9 +2690,9 @@ export default {
     };
 
     const onContinueDocVersion = async (ver) => {
-      if (!ver?.id || !docVersionsStore || !props.agentId || !props.creationId || !props.bindingRevision || !persistedDocKey.value) return;
+      if (!ver?.id || !versionsStore || !props.agentId || !props.creationId || !props.bindingRevision || !persistedDocKey.value) return;
       try {
-        const res = await docVersionsStore.continueVersion(
+        const res = await versionsStore.continueVersion(
           props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value, ver.id,
           { locale: getLocale() },
         );
@@ -2710,9 +2710,9 @@ export default {
     };
 
     const onRetryCompareCandidate = async (ver) => {
-      if (!ver?.modelRef || !docVersionsStore || !props.agentId || !props.creationId || !props.bindingRevision || !persistedDocKey.value) return;
+      if (!ver?.modelRef || !versionsStore || !props.agentId || !props.creationId || !props.bindingRevision || !persistedDocKey.value) return;
       try {
-        const res = await docVersionsStore.generateVersions(
+        const res = await versionsStore.generateVersions(
           props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value,
           {
             mode: ver.mode || 'rewrite_doc',
@@ -2737,18 +2737,18 @@ export default {
     };
 
     const onCancelCompareVersion = async (versionId) => {
-      if (!versionId || !docVersionsStore) return;
+      if (!versionId || !versionsStore) return;
       try {
-        await docVersionsStore.cancelVersion(props.agentId, versionId);
+        await versionsStore.cancelVersion(props.agentId, versionId);
       } catch (err) {
         showCanvasNotice(err?.message || tr('creation.versions.cancelFailed', 'Failed to cancel'));
       }
     };
 
     const onSaveFusedVersion = async ({ label, content: fusedContent } = {}) => {
-      if (!docVersionsStore || typeof fusedContent !== 'string') return;
+      if (!versionsStore || typeof fusedContent !== 'string') return;
       try {
-        await docVersionsStore.createManualVersion(
+        await versionsStore.createManualVersion(
           props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value,
           { label: label || tr('creation.versions.fusedLabelPrefix', 'Merged'), content: fusedContent },
         );
@@ -2758,16 +2758,33 @@ export default {
       }
     };
 
+    const captureApplyView = () => ({
+      agentId: props.agentId,
+      creationId: props.creationId,
+      bindingRevision: props.bindingRevision,
+      filePath: persistedDocKey.value,
+      routeKey: props.routeKey,
+      content: props.file?.content || '',
+      baseContentHash: props.file?.baseContentHash || '',
+      bufferVersion: props.file?.bufferVersion,
+    });
+
+    const onApplyReviewedVersion = (detail) => {
+      emit('apply-doc-version', { ...detail, reviewedView: captureApplyView() });
+    };
+
     const onApplyFusedDraft = async ({ label, content: fusedContent } = {}) => {
-      if (!docVersionsStore || typeof fusedContent !== 'string') return;
+      if (!versionsStore || typeof fusedContent !== 'string') return;
+      const reviewedView = captureApplyView();
       try {
-        const created = await docVersionsStore.createManualVersion(
-          props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value,
+        const created = await versionsStore.createManualVersion(
+          reviewedView.agentId, reviewedView.creationId, reviewedView.bindingRevision, reviewedView.filePath,
           { label: label || tr('creation.versions.fusedLabelPrefix', 'Merged'), content: fusedContent },
         );
         if (!created?.version?.id) throw new Error('Failed to stage merged version');
         emit('apply-doc-version', {
           version: created.version,
+          reviewedView,
           onDone: (ok, message) => {
             if (ok) closeCompareStage();
             if (message) showCanvasNotice(message);
@@ -3337,6 +3354,7 @@ export default {
       onRetryCompareCandidate,
       onCancelCompareVersion,
       onSaveFusedVersion,
+      onApplyReviewedVersion,
       onApplyFusedDraft,
       onPickVersionExcerpt,
       onCopyVersionExcerpt,

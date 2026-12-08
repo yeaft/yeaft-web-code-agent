@@ -2812,13 +2812,33 @@ export default {
     // Safe full-version apply: pause auto-save & editing on this draft, wait for
     // IME / in-flight saves, reconcile unconfirmed writes, then invoke the
     // Agent's atomic backup-then-rename RPC without mutating the editor first.
-    const applyVersionToActiveDoc = async ({ version, onDone } = {}) => {
+    const applyVersionToActiveDoc = async ({ version, reviewedView, onDone } = {}) => {
       const draft = activeDocDraft.value;
       const opCtx = captureOp();
       const bindingRevision = activeBindingRevision.value;
       const relPath = activePersistableDocPath.value;
       if (!version?.id || !draft || !opCtx.creationId || !bindingRevision || !relPath || !docVersionsStore) {
         onDone?.(false, tr('creation.versions.applyFailed', 'Failed to apply version'));
+        return;
+      }
+      const isReviewedViewCurrent = () => !reviewedView || (
+        draft === activeDocDraft.value
+        && reviewedView.routeKey === opCtx.routeKey
+        && reviewedView.agentId === opCtx.agentId
+        && reviewedView.creationId === opCtx.creationId
+        && reviewedView.bindingRevision === bindingRevision
+        && reviewedView.filePath === relPath
+        && reviewedView.content === draft.content
+        && reviewedView.baseContentHash === draft.baseContentHash
+        && reviewedView.bufferVersion === draft.bufferVersion
+      );
+      const rejectChangedReview = () => {
+        const message = tr('creation.versions.reviewChangedBeforeApply', 'The document changed after you chose Apply. Review the current document before applying again.');
+        showFeedback(false, message);
+        onDone?.(false, message);
+      };
+      if (!isReviewedViewCurrent()) {
+        rejectChangedReview();
         return;
       }
       if (applyingVersion.value || draft.versionApplyPaused) return;
@@ -2864,6 +2884,10 @@ export default {
         }
         if (draft.diskChangedOnDisk || draft.diskChangedToBinary) {
           onDone?.(false, tr('creation.versions.resolveConflictFirst', 'Resolve the disk conflict before applying a full version.'));
+          return;
+        }
+        if (!isReviewedViewCurrent()) {
+          rejectChangedReview();
           return;
         }
         if (!draft.baseContentHash) {
