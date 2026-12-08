@@ -3120,3 +3120,297 @@ describe('Creation categories and document review workflow', () => {
     }
   });
 });
+
+describe('Creation document versions (store, multi-model generation, and safe apply)', () => {
+  it('stores manual snapshots per binding revision, archives across A->B->A rebind, enforces quotas, and marks running rows interrupted on restart', () => {
+    const folderA = join(realpathSync(dir), 'v-folder-a');
+    const folderB = join(realpathSync(dir), 'v-folder-b');
+    mkdirSync(folderA);
+    mkdirSync(folderB);
+
+    const created = req('create_creation', { id: 'novel-v', title: 'Novel', rootDir: folderA });
+    const revA1 = created.creation.workspaceBindingRevision;
+    expect(typeof revA1).toBe('string');
+
+    // Reject unsupported extension and invalid path
+    expect(() => req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'cover.png', label: 'bad', content: 'x',
+    })).toThrow(err('INVALID_REQUEST'));
+
+    // Empty document and CRLF preserved verbatim
+    const emptySnap = req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-empty', label: 'Empty', content: '',
+    });
+    expect(emptySnap.version).toMatchObject({ id: 'ver-empty', byteLength: 0, wordCount: 0, status: 'ready', source: 'manual' });
+
+    const crlfBody = '# Chapter 1\r\n\r\nHello world.\r\n';
+    const snap1 = req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-1', label: 'Draft 1', note: 'first cut', content: crlfBody,
+    });
+    expect(snap1.deduplicated).toBe(false);
+    // Idempotent retry with same versionId + content succeeds without duplicating
+    const retry = req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-1', label: 'Draft 1', content: crlfBody,
+    });
+    expect(retry.deduplicated).toBe(true);
+    // Same versionId with different content fails with CONFLICT
+    expect(() => req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-1', label: 'Draft 1', content: 'different',
+    })).toThrow(err('CONFLICT'));
+
+    const fetched = req('get_doc_version', { creationId: 'novel-v', expectedBindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-1' });
+    expect(fetched.version.content).toBe(crlfBody);
+    expect(fetched.archived).toBe(false);
+
+    // Rebind A -> B -> A: old versions stay archived under revA1, never re-attached to revA2
+    req('update_creation', { creationId: 'novel-v', patch: { rootDir: folderB } });
+    const backToA = req('update_creation', { creationId: 'novel-v', patch: { rootDir: folderA } });
+    const revA2 = backToA.creation.workspaceBindingRevision;
+    expect(revA2).not.toBe(revA1);
+
+    const currentList = req('list_doc_versions', { creationId: 'novel-v', expectedBindingRevision: revA2, filePath: 'ch1.md', scope: 'current' });
+    expect(currentList.versions).toEqual([]);
+    expect(currentList.archivedCount).toBe(2);
+
+    const archivedList = req('list_doc_versions', { creationId: 'novel-v', expectedBindingRevision: revA2, scope: 'archived' });
+    expect(archivedList.versions.map(v => v.id)).toEqual(expect.arrayContaining(['ver-1', 'ver-empty']));
+
+    const archivedGet = req('get_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA2, bindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-1',
+    });
+    expect(archivedGet.archived).toBe(true);
+    expect(archivedGet.version.content).toBe(crlfBody);
+
+    // Archived version can be explicitly deleted using its original bindingRevision
+    expect(req('delete_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA2, bindingRevision: revA1, filePath: 'ch1.md', versionId: 'ver-empty',
+    }).deleted).toBe(true);
+
+    // Simulate a running model row left behind across Agent restart -> marked interrupted on reopen
+    store.docVersions.reserveModelBatch('novel-v', {
+      expectedBindingRevision: revA2,
+      filePath: 'ch1.md',
+      batchId: 'batch-crash',
+      requestDigest: createHash('sha256').update('crash').digest('hex'),
+      candidates: [{ modelRef: 'openai/gpt-5', label: 'gpt-5', versionId: 'ver-running' }],
+    });
+    // Deleting a running version is rejected
+    expect(() => req('delete_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA2, filePath: 'ch1.md', versionId: 'ver-running',
+    })).toThrow(err('BUSY'));
+
+    const reopened = createCreationStore({ yeaftDir: dir });
+    try {
+      const afterRestart = reopened.docVersions.getDocVersion('novel-v', {
+        expectedBindingRevision: revA2, filePath: 'ch1.md', versionId: 'ver-running',
+      });
+      expect(afterRestart.version.status).toBe('interrupted');
+      expect(afterRestart.version.errorCode).toBe('interrupted');
+    } finally {
+      reopened.close();
+    }
+
+    // Enforce per-document 30-version quota without silently evicting existing versions
+    for (let i = 0; i < 29; i += 1) {
+      req('create_doc_version', {
+        creationId: 'novel-v', expectedBindingRevision: revA2, filePath: 'ch1.md', label: `Snap ${i}`, content: `Body ${i}`,
+      });
+    }
+    expect(() => req('create_doc_version', {
+      creationId: 'novel-v', expectedBindingRevision: revA2, filePath: 'ch1.md', label: 'Overflow', content: 'Too many',
+    })).toThrow(err('LIMIT_EXCEEDED'));
+  });
+
+  it('generates multi-model candidate versions in parallel with mixed outcomes, selection assembly, idempotent batchId replay, and cancellation', async () => {
+    const folder = join(realpathSync(dir), 'gen-folder');
+    mkdirSync(folder);
+    const events = [];
+    let releaseSlow;
+    const slowGate = new Promise(resolve => { releaseSlow = resolve; });
+    const fakeAdapter = {
+      getModelPolicy: ref => ({
+        id: ref.split('/').at(-1),
+        protocol: 'openai-responses',
+        maxOutput: 8192,
+        effortOptions: ['medium', 'xhigh'],
+      }),
+      captureStream: async function* (params) {
+        if (params.model === 'p/model-a') {
+          yield { type: 'text_delta', text: 'Rewritten ' };
+          yield { type: 'text_delta', text: 'by A' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+          return;
+        }
+        if (params.model === 'p/model-b') {
+          throw new Error('upstream 500');
+        }
+        if (params.model === 'p/model-c') {
+          await slowGate;
+          params.signal?.throwIfAborted?.();
+          yield { type: 'text_delta', text: 'Slow C' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        }
+      },
+    };
+    const customService = createCreationService({
+      yeaftDir: join(dir, 'gen-agent'),
+      emitEvent: ev => events.push(ev),
+      adapterFactory: async () => ({
+        adapter: fakeAdapter,
+        model: 'p/model-a',
+        config: {
+          availableModels: [
+            { id: 'model-a', ref: 'p/model-a', provider: 'p', label: 'Model A', protocol: 'openai-responses', effortOptions: ['medium', 'xhigh'], maxOutput: 8192 },
+            { id: 'model-b', ref: 'p/model-b', provider: 'p', label: 'Model B', protocol: 'openai-responses', effortOptions: ['medium', 'xhigh'], maxOutput: 8192 },
+            { id: 'model-c', ref: 'p/model-c', provider: 'p', label: 'Model C', protocol: 'openai-responses', effortOptions: ['medium', 'xhigh'], maxOutput: 8192 },
+          ],
+        },
+        maxOutputFor: () => 8192,
+      }),
+    });
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'gen-book', title: 'Book', rootDir: folder } });
+      const rev = creation.workspaceBindingRevision;
+
+      // Reject unknown model and unsupported effort
+      await expect(customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          mode: 'rewrite_doc', baseContent: 'Base', models: [{ modelRef: 'p/unknown' }],
+        },
+      })).rejects.toThrow(err('INVALID_REQUEST'));
+      await expect(customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          mode: 'rewrite_doc', baseContent: 'Base', models: [{ modelRef: 'p/model-a', effort: 'ultra' }],
+        },
+      })).rejects.toThrow(err('INVALID_REQUEST'));
+
+      // Launch 3 models in rewrite_selection mode
+      const baseDoc = 'Intro.\n\nOld middle passage.\n\nOutro.';
+      const selStart = baseDoc.indexOf('Old middle passage.');
+      const selEnd = selStart + 'Old middle passage.'.length;
+      const ack = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-1', mode: 'rewrite_selection', baseContent: baseDoc,
+          selectionStart: selStart, selectionEnd: selEnd, prompt: 'Punchier',
+          models: [{ modelRef: 'p/model-a', effort: 'medium' }, { modelRef: 'p/model-b' }, { modelRef: 'p/model-c' }],
+        },
+        meta: { targetClientId: 'client-1', isOriginActive: () => true },
+      });
+      expect(ack.versions).toHaveLength(3);
+
+      // Idempotent replay with same batchId + digest returns existing rows without spawning new jobs
+      const replay = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md',
+          batchId: 'batch-1', mode: 'rewrite_selection', baseContent: baseDoc,
+          selectionStart: selStart, selectionEnd: selEnd, prompt: 'Punchier',
+          models: [{ modelRef: 'p/model-a', effort: 'medium' }, { modelRef: 'p/model-b' }, { modelRef: 'p/model-c' }],
+        },
+        meta: { targetClientId: 'client-1', isOriginActive: () => true },
+      });
+      expect(replay.deduplicated).toBe(true);
+      expect(replay.versions.map(v => v.id)).toEqual(ack.versions.map(v => v.id));
+
+      // Cancel slow model C before releasing gate
+      customService.request({ op: 'cancel_ai_job', payload: { jobId: ack.versions[2].id }, meta: { targetClientId: 'client-1' } });
+      releaseSlow();
+      await Promise.all(ack.versions.map(v => customService.aiAssistant.waitForJob(v.id)));
+
+      const verA = customService.request({ op: 'get_doc_version', payload: { creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[0].id } });
+      const verB = customService.request({ op: 'get_doc_version', payload: { creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[1].id } });
+      const verC = customService.request({ op: 'get_doc_version', payload: { creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[2].id } });
+
+      expect(verA.version.status).toBe('ready');
+      expect(verA.version.content).toBe('Intro.\n\nRewritten by A\n\nOutro.');
+      expect(verB.version.status).toBe('failed');
+      expect(verB.version.content).toBeNull();
+      expect(verC.version.status).toBe('cancelled');
+      expect(verC.version.content).toBeNull();
+      expect(events.some(e => e.type === 'doc_version_delta' && e._targetClientId === 'client-1')).toBe(true);
+      expect(events.some(e => e.type === 'doc_versions_changed' && e.versionId === ack.versions[0].id)).toBe(true);
+    } finally {
+      await customService.close();
+    }
+  });
+
+  it('backs up both disk bytes and a different unsaved draft before applying a version, and never writes when backup quota fails', async () => {
+    const folder = join(realpathSync(dir), 'apply-folder');
+    mkdirSync(folder);
+    let diskText = 'Original disk text';
+    const writes = [];
+    const fakeWriteDiskFile = vi.fn(async ({ content, expectedContentHash, beforePublish }) => {
+      const diskHash = createHash('sha256').update(diskText).digest('hex');
+      if (expectedContentHash !== diskHash) {
+        throw Object.assign(new Error('File changed on disk'), { code: 'FILE_CONFLICT' });
+      }
+      await beforePublish?.({ disk: { content: diskText, contentHash: diskHash } });
+      diskText = content;
+      writes.push(content);
+      return { filePath: join(folder, 'ch1.md'), mtimeMs: 200, size: Buffer.byteLength(content), contentHash: createHash('sha256').update(content).digest('hex') };
+    });
+
+    const customService = createCreationService({ yeaftDir: join(dir, 'apply-agent'), writeDiskFile: fakeWriteDiskFile });
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'apply-book', title: 'Book', rootDir: folder } });
+      const rev = creation.workspaceBindingRevision;
+      const candidate = customService.request({
+        op: 'create_doc_version',
+        payload: { creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: 'cand-1', label: 'Model A', content: 'Candidate prose' },
+      });
+      expect(candidate.version.id).toBe('cand-1');
+
+      // Conflict check: wrong hash rejects without writing or creating backups
+      await expect(customService.request({
+        op: 'apply_doc_version',
+        payload: {
+          creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: 'cand-1',
+          expectedContentHash: createHash('sha256').update('stale').digest('hex'),
+          draftContent: 'Unsaved edits',
+        },
+      })).rejects.toThrow(err('FILE_CONFLICT'));
+      expect(writes).toHaveLength(0);
+
+      // Valid apply backs up both diskText and different draftContent, then replaces disk
+      const applied = await customService.request({
+        op: 'apply_doc_version',
+        payload: {
+          creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: 'cand-1',
+          expectedContentHash: createHash('sha256').update(diskText).digest('hex'),
+          draftContent: 'Unsaved edits',
+        },
+      });
+      expect(applied.applied).toBe(true);
+      expect(applied.createdBackupIds).toHaveLength(2);
+      expect(diskText).toBe('Candidate prose');
+      const listed = customService.request({ op: 'list_doc_versions', payload: { creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md' } });
+      expect(listed.versions.filter(v => v.source === 'auto-backup')).toHaveLength(2);
+
+      // Quota failure during backup must reject apply before touching disk
+      for (let i = 0; i < 27; i += 1) {
+        customService.request({
+          op: 'create_doc_version',
+          payload: { creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md', label: `Fill ${i}`, content: `Fill body ${i}` },
+        });
+      }
+      diskText = 'Brand new unbacked disk text';
+      await expect(customService.request({
+        op: 'apply_doc_version',
+        payload: {
+          creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: 'cand-1',
+          expectedContentHash: createHash('sha256').update(diskText).digest('hex'),
+          draftContent: diskText,
+        },
+      })).rejects.toThrow(err('LIMIT_EXCEEDED'));
+      expect(diskText).toBe('Brand new unbacked disk text');
+    } finally {
+      await customService.close();
+    }
+  });
+});

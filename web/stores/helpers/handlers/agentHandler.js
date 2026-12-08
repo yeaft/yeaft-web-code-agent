@@ -114,6 +114,9 @@ export function handleAgentList(store, msg) {
   const previousCurrentAgentOnline = !!(previousCurrentAgentId
     && previousAgents.some(a => a && a.id === previousCurrentAgentId && a.online));
   store.agents = nextAgents;
+  if (msg.creationDocVersionsSupported === true) {
+    store.creationDocVersionsSupported = true;
+  }
   // Agent-only disconnects leave the browser socket/generation intact. Retire
   // progress ownership now; an online inventory alone cannot re-authorize it.
   invalidateOfflineQueryProgress(store);

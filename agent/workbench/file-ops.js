@@ -6,7 +6,7 @@ import { join, basename, dirname, extname, isAbsolute, relative, resolve } from 
 import { platform } from 'os';
 import ctx from '../context.js';
 import { resolveAndValidatePath, BINARY_EXTENSIONS, VIDEO_EXTENSIONS } from './utils.js';
-import { hasCreationScope, resolveWorkItemPath, withCreationFiles } from './work-item-path.js';
+import { hasCreationScope, resolveWorkItemPath, withCreationFiles, withPinnedCreationBinding } from './work-item-path.js';
 import { sendWorkbenchResult } from './request-routing.js';
 
 export const MAX_WORKBENCH_PREVIEW_BYTES = 100 * 1024 * 1024;
@@ -79,7 +79,7 @@ async function canonicalWorkbenchReadPath(msg, filePath, workDir) {
 
 const creationFileAccess = new Map();
 
-async function serializeCreationFileAccess(path, action) {
+export async function serializeCreationFileAccess(path, action) {
   // The canonical pathname, not the Creation ID, identifies the target. Keep
   // validation, mutation and the resulting stat inside the same critical section.
   const result = (creationFileAccess.get(path) ?? Promise.resolve()).then(action);
@@ -372,6 +372,83 @@ async function validateCreationFileContents(handle, requireTextTarget, expectedC
   try { decoder?.decode(); } catch { binary = true; }
   if (hash && hash.digest('hex') !== expectedContentHash) throw staleFile();
   if (binary) throw Object.assign(new Error('Cannot overwrite a binary file from text Canvas.'), { code: 'FILE_IS_BINARY' });
+}
+
+export async function readPinnedCreationTextFile(handle, { maxBytes = Infinity } = {}) {
+  const chunks = [];
+  const hash = createHash('sha256');
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const chunk = Buffer.alloc(64 * 1024);
+  let total = 0;
+  for (let offset = 0; ;) {
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+    if (!bytesRead) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      throw Object.assign(new Error(`File exceeds the ${Math.floor(maxBytes / 1024)} KiB limit.`), { code: 'LIMIT_EXCEEDED' });
+    }
+    const slice = Buffer.from(chunk.subarray(0, bytesRead));
+    if (hasBinaryControlBytes(slice)) {
+      throw Object.assign(new Error('Cannot overwrite a binary file from text Canvas.'), { code: 'FILE_IS_BINARY' });
+    }
+    try { decoder.decode(slice, { stream: true }); } catch {
+      throw Object.assign(new Error('Cannot overwrite a binary file from text Canvas.'), { code: 'FILE_IS_BINARY' });
+    }
+    hash.update(slice);
+    chunks.push(slice);
+    offset += bytesRead;
+  }
+  try { decoder.decode(); } catch {
+    throw Object.assign(new Error('Cannot overwrite a binary file from text Canvas.'), { code: 'FILE_IS_BINARY' });
+  }
+  const buffer = Buffer.concat(chunks, total);
+  return { buffer, content: buffer.toString('utf8'), byteLength: total, contentHash: hash.digest('hex') };
+}
+
+/**
+ * Atomically replace an existing text document inside a pre-verified Creation
+ * workspace binding, sharing the exact per-path lock and metadata preservation
+ * pipeline as `handleWriteFile`. Caller-provided `beforePublish` receives the
+ * opened disk bytes after mtime/size/hash/text checks pass and must commit any
+ * backups before rename proceeds.
+ */
+export async function writePinnedCreationTextFile({
+  binding,
+  relFilePath,
+  content,
+  expectedMtimeMs,
+  expectedSize,
+  expectedContentHash,
+  maxDiskBytes = Infinity,
+  beforePublish,
+}) {
+  const encoded = Buffer.from(content, 'utf8');
+  return withPinnedCreationBinding(binding, async files => {
+    const targetPath = files.target(relFilePath, { strictDescendant: true });
+    const postStat = await serializeCreationFileAccess(targetPath, () => files.save(targetPath, encoded, async (handle, preStat) => {
+      if (expectedSize != null && Number.isFinite(Number(expectedSize)) && Number(preStat.size) !== Number(expectedSize)) {
+        throw staleFile();
+      }
+      if (expectedMtimeMs != null && Number.isFinite(Number(expectedMtimeMs))
+        && Math.abs(Number(preStat.mtimeNs) / 1e6 - Number(expectedMtimeMs)) > 2) {
+        throw staleFile();
+      }
+      if (typeof expectedContentHash !== 'string' || !/^[0-9a-f]{64}$/.test(expectedContentHash)) {
+        throw staleFile();
+      }
+      const disk = await readPinnedCreationTextFile(handle, { maxBytes: maxDiskBytes });
+      if (disk.contentHash !== expectedContentHash) {
+        throw staleFile();
+      }
+      await beforePublish?.({ disk, preStat, targetPath });
+    }, { allowCreate: false }));
+    return {
+      filePath: targetPath,
+      mtimeMs: postStat.mtimeMs,
+      size: postStat.size,
+      contentHash: sha256(encoded),
+    };
+  });
 }
 
 export async function handleWriteFile(msg) {

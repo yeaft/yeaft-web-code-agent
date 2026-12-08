@@ -218,6 +218,7 @@ export async function sendAgentListToClient(client) {
     }));
   await sendToWebClient(client, {
     type: 'agent_list',
+    creationDocVersionsSupported: true,
     agents: agentList
   });
   try {

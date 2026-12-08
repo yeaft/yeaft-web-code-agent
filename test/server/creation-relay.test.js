@@ -1217,4 +1217,72 @@ describe('Staged upload intake quota', () => {
       .set('Range', 'bytes=6000000-6000100');
     expect(res.status).toBe(409);
   });
+
+  it('enforces capability, role, field whitelist, and targeted delta privacy for document version ops', async () => {
+    // Agent without creation_doc_versions capability is rejected with unsupported_capability
+    await relay.request(client, msg({
+      op: 'list_doc_versions',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md' },
+    }));
+    expect(frame(client)).toMatchObject({ ok: false, errorCode: 'unsupported_capability' });
+
+    agent.capabilities = ['creations', 'creation_workbench_files', 'creation_doc_versions'];
+
+    // Non-pro/admin user is rejected for version operations
+    const basicClient = { ...browser('user-a'), role: 'free' };
+    await relay.request(basicClient, msg({
+      op: 'list_doc_versions',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md' },
+    }));
+    expect(frame(basicClient)).toMatchObject({ ok: false, errorCode: 'forbidden' });
+
+    // Unexpected field (e.g. spoofed rootDir or ownerId) is rejected by strict key whitelist
+    await relay.request(client, msg({
+      op: 'create_doc_version',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md', content: 'hi', rootDir: '/etc' },
+    }));
+    expect(frame(client)).toMatchObject({ ok: false, errorCode: 'invalid_request' });
+
+    // Valid generate_doc_versions forwards and tracks client for disconnect cancellation
+    await relay.request(client, msg({
+      op: 'generate_doc_versions',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md', models: [{ modelRef: 'p/m1' }] },
+    }));
+    const forwarded = JSON.parse(agent.ws.send.mock.lastCall[0]);
+    expect(forwarded).toMatchObject({ type: 'creation_request', op: 'generate_doc_versions', ownerId: 'user-a' });
+    const targetClientId = forwarded.targetClientId;
+
+    // Private doc_version_delta routes ONLY to the initiating browser tab, never to peer or other owner
+    client.ws.send.mockClear();
+    peer.ws.send.mockClear();
+    other.ws.send.mockClear();
+    await handleAgentCreation(agentId, agent, {
+      type: 'creation_event',
+      ownerId: 'user-a',
+      targetClientId,
+      event: { type: 'doc_version_delta', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', seq: 1, delta: 'abc' },
+    });
+    expect(client.ws.send).toHaveBeenCalledTimes(1);
+    expect(peer.ws.send).not.toHaveBeenCalled();
+    expect(other.ws.send).not.toHaveBeenCalled();
+
+    // Missing targetClientId on private doc_version_delta is dropped
+    client.ws.send.mockClear();
+    await handleAgentCreation(agentId, agent, {
+      type: 'creation_event',
+      ownerId: 'user-a',
+      event: { type: 'doc_version_delta', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', seq: 2, delta: 'def' },
+    });
+    expect(client.ws.send).not.toHaveBeenCalled();
+
+    // Owner-scoped doc_versions_changed reaches same-owner tabs, never other owners
+    await handleAgentCreation(agentId, agent, {
+      type: 'creation_event',
+      ownerId: 'user-a',
+      event: { type: 'doc_versions_changed', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', action: 'settled' },
+    });
+    expect(client.ws.send).toHaveBeenCalledTimes(1);
+    expect(peer.ws.send).toHaveBeenCalledTimes(1);
+    expect(other.ws.send).not.toHaveBeenCalled();
+  });
 });

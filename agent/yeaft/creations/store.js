@@ -11,6 +11,7 @@ import {
 } from './constants.js';
 import { parseSource, searchTerms, sniffSourceMimeType } from './source-parser.js';
 import { openWindowsOutput, validateWindowsName, windowsFileId, windowsVolumePath, withWindowsDirectory } from './windows-directory.js';
+import { DOC_VERSIONS_SCHEMA, createDocVersionStore } from './doc-version-store.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS creations (id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, data TEXT NOT NULL);
@@ -397,11 +398,16 @@ export class CreationStore {
             this.db.exec('DROP TABLE creation_doc_review_attempts');
           }
           this.db.exec(SCHEMA);
+          this.db.exec(DOC_VERSIONS_SCHEMA);
           if (!this.all('PRAGMA table_info(creations)').some(column => column.name === 'cache_dir')) {
             this.db.exec('ALTER TABLE creations ADD COLUMN cache_dir TEXT');
           }
           this.#migrateSharedLegacyCache();
         });
+        this.docVersions = createDocVersionStore(this, { normalizeDocFilePath, bindingRevOf });
+        this.docVersions.markInterruptedOnStartup();
+      } else {
+        this.docVersions = createDocVersionStore(this, { normalizeDocFilePath, bindingRevOf });
       }
     } catch (error) { this.db.close(); throw error; }
   }
@@ -561,6 +567,7 @@ export class CreationStore {
       ORDER BY status='running' DESC,rowid DESC LIMIT 1`, row.id));
     const { ownsWorkspace, workspaceIdentity, boundRootIdentity, pendingBindTarget, pendingBindIdentity, ...rec } = data(row);
     return { ...rec, category: rec.category ?? inferCategoryFromKind(rec.kind), sessionId: rec.sessionId ?? null, projectId: rec.projectId ?? null, rootDir: rec.rootDir ?? null,
+      workspaceBindingRevision: bindingRevOf(rec),
       summary: rec.description || rec.mission || '', celestial: rec.placement, updatedAt: row.updated_at, ...counts, ...totals, hasReadableContent: counts.readableUnitCount > 0,
       activeRunStatus: active?.status ?? null, activeRunProgress: active?.progress?.total > 0 ? active.progress.completed / active.progress.total : null };
   }
@@ -982,7 +989,16 @@ export class CreationStore {
     try {
       const record = data(this.#creation(id));
       if (record?.rootDir == null) return null;
-      return { rootDir: this.#recordedWorkspace(id, record), boundRootIdentity: record.boundRootIdentity ?? null };
+      const binding = { rootDir: this.#recordedWorkspace(id, record), boundRootIdentity: record.boundRootIdentity ?? null };
+      // Keep bindingRevision non-enumerable so existing callers/tests inspecting
+      // `{ rootDir, boundRootIdentity }` remain byte-compatible while version-aware
+      // code can still verify the authoritative binding revision.
+      Object.defineProperty(binding, 'bindingRevision', {
+        value: bindingRevOf(record),
+        enumerable: false,
+        configurable: true,
+      });
+      return binding;
     } catch (error) {
       if (['NOT_FOUND', 'INVALID_REQUEST', 'INVALID_PATH'].includes(error.code)) return null;
       throw error;

@@ -7,6 +7,7 @@ const PRIVATE_AI_EVENT_TYPES = new Set([
   'inline_edit_delta', 'inline_edit_complete',
   'review_lens_complete', 'review_complete',
   'reading_qa_delta', 'reading_qa_tool', 'reading_qa_complete',
+  'doc_version_delta',
 ]);
 
 export async function handleAgentCreation(agentId, agent, msg) {
@@ -16,6 +17,10 @@ export async function handleAgentCreation(agentId, agent, msg) {
     case 'creation_event':
       if (agent.capabilities?.includes('creations')) {
         const { ownerId, targetClientId, event } = msg;
+        if ((event?.type === 'doc_version_delta' || event?.type === 'doc_versions_changed')
+            && !agent.capabilities?.includes('creation_doc_versions')) {
+          return true;
+        }
         const targeted = PRIVATE_AI_EVENT_TYPES.has(event?.type) || targetClientId != null;
         if (targeted && (typeof targetClientId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(targetClientId))) return true;
         await forwardAgentEvent(agentId, { type: 'creation_event', agentId, event },

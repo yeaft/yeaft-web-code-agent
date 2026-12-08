@@ -8,3 +8,5 @@ export { createCreationService } from './service.js';
 export { createCreationBridge, handleCreationRequest, handleCreationMediaRead, shutdownCreations } from './bridge.js';
 export * from './categories.js';
 export * from './ai-assistant.js';
+export * from './doc-version-store.js';
+export * from './doc-version-service.js';

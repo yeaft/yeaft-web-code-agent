@@ -35,7 +35,7 @@ const CANCELLED_CLIENT_TTL_MS = 5 * 60_000;
 const MAX_CANCELLED_CLIENTS = 1024;
 const SEVERITIES = ['blocker', 'suggestion', 'praise'];
 
-async function defaultAdapterFactory({ yeaftDir, modelSessionId }) {
+export async function defaultAdapterFactory({ yeaftDir, modelSessionId }) {
   const [{ loadConfig }, { createLLMAdapter }] = await Promise.all([import('../config.js'), import('../llm/adapter.js')]);
   const base = loadConfig({ dir: yeaftDir });
   const config = modelSessionId
@@ -258,7 +258,7 @@ function parseLensResponse(raw, { jobId, lens, snapshot }) {
 }
 
 // A provider that ignores abort must not keep a job, the bridge, or shutdown alive.
-async function abortable(signal, run) {
+export async function abortable(signal, run) {
   signal.throwIfAborted();
   let abort;
   try {
@@ -294,7 +294,7 @@ function boundedEffort(adapter, model, effort, maxTokens, sessionOutputLimit) {
   return { effort, effortSource: 'user' };
 }
 
-async function modelText({ adapter, model, maxOutputFor }, options, prompts, signal, onDelta) {
+export async function modelText({ adapter, model, maxOutputFor }, options, prompts, signal, onDelta) {
   model = options.model ?? model;
   const resolvedMaxOutput = maxOutputFor?.(model);
   const maxTokens = resolvedMaxOutput > 0 ? Math.min(MAX_OUTPUT_TOKENS, resolvedMaxOutput) : MAX_OUTPUT_TOKENS;
@@ -575,17 +575,17 @@ export function createCreationAiAssistant({
   const publish = event => {
     try { Promise.resolve(emitEvent(event)).catch(() => {}); } catch { /* transport is best effort */ }
   };
-  function assertCanStart({ targetClientId, originSocket, isOriginActive }) {
+  function assertCanStart({ targetClientId, originSocket, isOriginActive }, requiredSlots = 1) {
     const cancelledAt = originSocket ? undefined : cancelledClients.get(targetClientId);
     if (cancelledAt !== undefined && Date.now() - cancelledAt < CANCELLED_CLIENT_TTL_MS) {
       fail('STALE', 'Client connection was cancelled');
     }
     if (typeof isOriginActive === 'function' && !isOriginActive()) fail('STALE', 'Agent connection changed');
     if (closing) fail('INVALID_STATE', 'Creation AI assistant is closed');
-    if (activeJobs.size >= MAX_CONCURRENT_JOBS) fail('BUSY', 'Too many active creation AI jobs');
+    if (activeJobs.size + requiredSlots > MAX_CONCURRENT_JOBS) fail('BUSY', 'Too many active creation AI jobs');
   }
-  function launch(options, { targetClientId, originSocket, isOriginActive }, work, onSettled) {
-    const jobId = randomUUID();
+  function launch(options, { targetClientId, originSocket, isOriginActive }, work, onSettled, { jobId: customJobId } = {}) {
+    const jobId = customJobId ? safeId(customJobId) : randomUUID();
     const controller = new AbortController();
     const emit = (type, fields) => {
       if (typeof isOriginActive === 'function' && !isOriginActive()) return;
@@ -885,6 +885,15 @@ export function createCreationAiAssistant({
     },
     cancelCreationJobs(creationId) {
       return cancelMatchingJobs(job => job.creationId === creationId);
+    },
+    assertCanStartSlots(meta = {}, requiredSlots = 1) {
+      assertCanStart(meta, requiredSlots);
+    },
+    launchManagedJob(options, meta, work, onSettled, { jobId } = {}) {
+      return launch(options, meta, work, onSettled, { jobId });
+    },
+    getAdapter(options) {
+      return adapterFactory({ yeaftDir, ...options });
     },
     hasActiveWork: () => activeJobs.size > 0,
     waitForJob: jobId => activeJobs.get(jobId)?.promise,

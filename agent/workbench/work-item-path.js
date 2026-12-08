@@ -22,14 +22,25 @@ async function lookupCreationRoot(msg, lookupRoot = resolveCreationWorkspaceBind
   if (!creationId || typeof msg._requestUserId !== 'string' || !msg._requestUserId.trim()) {
     throw outsideWorkspace(unavailable);
   }
+  const expectedBindingRevision = msg.expectedBindingRevision;
+  if (expectedBindingRevision !== undefined && (typeof expectedBindingRevision !== 'string'
+    || !/^[A-Za-z0-9._:-]{1,128}$/.test(expectedBindingRevision))) {
+    throw Object.assign(new Error('Invalid expectedBindingRevision.'), { code: 'INVALID_REQUEST' });
+  }
   try {
     const result = await lookupRoot(msg._requestUserId, creationId);
-    const { rootDir, boundRootIdentity = null } = typeof result === 'string' ? { rootDir: result } : (result ?? {});
+    const { rootDir, boundRootIdentity = null, bindingRevision = null } = typeof result === 'string'
+      ? { rootDir: result }
+      : (result ?? {});
     // The Agent records canonical paths; do not accept a replaced ancestor.
     if (typeof rootDir !== 'string' || !isAbsolute(rootDir) || !(await lstat(rootDir)).isDirectory()
       || await realpath(rootDir) !== rootDir) throw outsideWorkspace(unavailable);
-    return { rootDir, boundRootIdentity };
-  } catch {
+    if (expectedBindingRevision !== undefined && bindingRevision !== expectedBindingRevision) {
+      throw Object.assign(new Error('Creation workspace binding changed.'), { code: 'FILE_CONFLICT' });
+    }
+    return { rootDir, boundRootIdentity, bindingRevision };
+  } catch (error) {
+    if (error?.code === 'FILE_CONFLICT' || error?.code === 'INVALID_REQUEST') throw error;
     throw outsideWorkspace(unavailable);
   }
 }
@@ -450,11 +461,14 @@ export function supportsCreationWorkbenchFiles() {
 }
 
 /** Run a scoped file operation, holding the canonical workspace root open. */
-export async function withCreationFiles(msg, action) {
+export async function withPinnedCreationBinding(binding, action) {
   if (!supportsCreationWorkbenchFiles()) {
     throw outsideWorkspace('Safe Creation workspace file access is not supported on this platform.');
   }
-  const { rootDir, boundRootIdentity } = await lookupCreationRoot(msg);
+  const { rootDir, boundRootIdentity = null } = binding ?? {};
+  if (typeof rootDir !== 'string' || !isAbsolute(rootDir)) {
+    throw outsideWorkspace('Creation workspace is unavailable.');
+  }
   let handle;
   try {
     try {
@@ -470,4 +484,13 @@ export async function withCreationFiles(msg, action) {
     }
     return await action(new CreationFiles(rootDir, handle));
   } finally { await handle?.close(); }
+}
+
+/** Run a scoped file operation, holding the canonical workspace root open. */
+export async function withCreationFiles(msg, action) {
+  if (!supportsCreationWorkbenchFiles()) {
+    throw outsideWorkspace('Safe Creation workspace file access is not supported on this platform.');
+  }
+  const binding = await lookupCreationRoot(msg);
+  return withPinnedCreationBinding(binding, action);
 }

@@ -13,7 +13,27 @@ const OPS = new Set([
   'create_node', 'get_node', 'update_node', 'reorder_nodes', 'delete_node', 'restore_revision',
   'list_proposals', 'get_proposal', 'resolve_proposal', 'get_thread', 'send_message', 'start_batch_run', 'control_run', 'export_creation',
   'inline_edit', 'review_document', 'reading_qa', 'cancel_ai_job', 'get_doc_states', 'set_doc_state', 'get_doc_review', 'update_review_annotation',
+  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'apply_doc_version',
 ]);
+const DOC_VERSION_OPS = new Set([
+  'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'apply_doc_version',
+]);
+const DOC_VERSION_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
+  list_doc_versions: new Set(['creationId', 'expectedBindingRevision', 'scope', 'filePath', 'cursor', 'limit']),
+  get_doc_version: new Set(['creationId', 'expectedBindingRevision', 'bindingRevision', 'filePath', 'versionId']),
+  create_doc_version: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'versionId', 'label', 'note', 'content', 'source']),
+  delete_doc_version: new Set(['creationId', 'expectedBindingRevision', 'bindingRevision', 'filePath', 'versionId']),
+  generate_doc_versions: new Set([
+    'creationId', 'expectedBindingRevision', 'filePath', 'batchId', 'mode', 'prompt',
+    'baseContent', 'selectionStart', 'selectionEnd', 'outline', 'extraContext', 'models', 'locale', 'category',
+  ]),
+  apply_doc_version: new Set([
+    'creationId', 'expectedBindingRevision', 'filePath', 'versionId',
+    'expectedMtimeMs', 'expectedSize', 'expectedContentHash', 'draftContent',
+    'diskBackupLabel', 'draftBackupLabel',
+  ]),
+});
 const clientRelayIds = new WeakMap();
 export function getClientRelayId(client) {
   let id = clientRelayIds.get(client);
@@ -23,7 +43,7 @@ export function getClientRelayId(client) {
 
 export const hasClientRelayId = (client, id) => typeof id === 'string' && id.length > 0 && clientRelayIds.get(client) === id;
 
-const AI_START_OPS = new Set(['inline_edit', 'review_document', 'reading_qa']);
+const AI_START_OPS = new Set(['inline_edit', 'review_document', 'reading_qa', 'generate_doc_versions']);
 const UPLOAD_OPS = new Set(['create_creation', 'add_sources', 'send_message']);
 const MAX_PENDING_PER_CLIENT = 32;
 const MAX_PENDING = 1024;
@@ -72,7 +92,30 @@ export function createCreationRelay({
     if (!aiSessionCheck) {
       aiSessionCheck = setInterval(() => {
         for (const trackedClient of aiClientAgents.keys()) {
-          if (!active(trackedClient)) revokeClientCreationJobs(trackedClient);
+          const trackedBindings = aiClientAgents.get(trackedClient);
+          if (!active(trackedClient)) {
+            revokeClientCreationJobs(trackedClient);
+            continue;
+          }
+          if (!trackedBindings) continue;
+          for (const [trackedAgentId, info] of trackedBindings) {
+            const roleBlocked = info.requiresWorkbenchRole && !skipAuth()
+              && trackedClient.role !== 'admin' && trackedClient.role !== 'pro';
+            if (roleBlocked || accessError(trackedAgentId, trackedClient.userId, trackedClient.role)) {
+              trackedBindings.delete(trackedAgentId);
+              if (!trackedBindings.size) aiClientAgents.delete(trackedClient);
+              const shouldSend = () => agentMap.get(trackedAgentId) === info.agent;
+              if (shouldSend()) {
+                try {
+                  Promise.resolve(forward(info.agent, {
+                    type: 'creation_request', requestId: randomUUID(), op: 'cancel_client_ai_jobs',
+                    payload: { targetClientId: info.targetClientId }, ownerId: info.ownerId, targetClientId: info.targetClientId,
+                  }, { shouldSend })).catch(() => {});
+                } catch { /* cancellation is best effort */ }
+              }
+            }
+          }
+          stopAiSessionCheckIfIdle();
         }
       }, 1000);
       aiSessionCheck.unref?.();
@@ -128,6 +171,16 @@ export function createCreationRelay({
         await reject('unsupported_capability', 'Agent does not support importing local source folders');
         return true;
       }
+      if (DOC_VERSION_OPS.has(op)) {
+        if (!skipAuth() && client.role !== 'admin' && client.role !== 'pro') {
+          await reject('forbidden', 'Document versions require pro or admin role');
+          return true;
+        }
+        if (!agent.capabilities?.includes('creation_doc_versions')) {
+          await reject('unsupported_capability', 'Agent does not support Creation document versions');
+          return true;
+        }
+      }
       if (pending.size >= MAX_PENDING || (counts.get(client) || 0) >= MAX_PENDING_PER_CLIENT) {
         await reject('busy', 'Too many pending Creation requests');
         return true;
@@ -142,6 +195,27 @@ export function createCreationRelay({
       }
       const source = msg.payload ?? {};
       const { files: _clientFiles, modelSessionId, ...payload } = source;
+      let payloadBudgetBytes = 0;
+      if (DOC_VERSION_OPS.has(op)) {
+        const allowedKeys = DOC_VERSION_ALLOWED_KEYS[op];
+        for (const key of Object.keys(source)) {
+          if (!allowedKeys.has(key)) {
+            await reject('invalid_request', `Unexpected field "${key}" in ${op}`);
+            return true;
+          }
+        }
+        let serializedBytes = 0;
+        try { serializedBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8'); }
+        catch {
+          await reject('invalid_request', 'Invalid Creation payload');
+          return true;
+        }
+        if (serializedBytes > DOC_VERSION_MAX_PAYLOAD_BYTES) {
+          await reject('limit_exceeded', 'Document version payload exceeds the relay size limit');
+          return true;
+        }
+        payloadBudgetBytes = serializedBytes;
+      }
       if (op === 'inline_edit' && modelSessionId !== undefined) {
         // Model config is readable for existing legacy IDs as well as new
         // session_* IDs; the exact catalog lookup still decides ownership.
@@ -173,14 +247,15 @@ export function createCreationRelay({
       const ownerId = client.userId || client.username || 'local-development';
       const userKey = ownerId;
       const userBytes = bytesByUser.get(userKey) || 0;
-      if (userBytes + uploadBytes > MAX_CREATION_IN_FLIGHT_BYTES_PER_USER
-          || inFlightBytes + uploadBytes > MAX_CREATION_IN_FLIGHT_BYTES) {
+      const totalInFlightRequestBytes = uploadBytes + payloadBudgetBytes;
+      if (userBytes + totalInFlightRequestBytes > MAX_CREATION_IN_FLIGHT_BYTES_PER_USER
+          || inFlightBytes + totalInFlightRequestBytes > MAX_CREATION_IN_FLIGHT_BYTES) {
         await reject('busy', 'Too many Creation attachment bytes in flight');
         return true;
       }
-      if (uploadBytes) {
-        bytesByUser.set(userKey, userBytes + uploadBytes);
-        inFlightBytes += uploadBytes;
+      if (totalInFlightRequestBytes) {
+        bytesByUser.set(userKey, userBytes + totalInFlightRequestBytes);
+        inFlightBytes += totalInFlightRequestBytes;
       }
       const timer = setTimeout(() => {
         const current = pending.get(serverRequestId);
@@ -189,7 +264,7 @@ export function createCreationRelay({
         }
       }, timeoutMs);
       timer.unref?.();
-      pending.set(serverRequestId, { client, agent, agentId, browserRequestId, op, timer, userKey, uploadBytes, fileIds });
+      pending.set(serverRequestId, { client, agent, agentId, browserRequestId, op, timer, userKey, uploadBytes: totalInFlightRequestBytes, fileIds });
       counts.set(client, (counts.get(client) || 0) + 1);
       const targetClientId = getClientRelayId(client);
       const shouldSend = () => active(client) && !accessError(agentId, client.userId, client.role) && agentMap.get(agentId) === agent;
@@ -198,7 +273,14 @@ export function createCreationRelay({
         if (entries.length) payload.files = entries.map(({ name, mimeType, buffer }) => ({
           name, mimeType, data: buffer.toString('base64'), size: buffer.length,
         }));
-        if (AI_START_OPS.has(op)) trackAiClient(client, agentId, { agent, ownerId, targetClientId });
+        if (AI_START_OPS.has(op)) {
+          trackAiClient(client, agentId, {
+            agent,
+            ownerId,
+            targetClientId,
+            requiresWorkbenchRole: op === 'generate_doc_versions',
+          });
+        }
         sent = await forward(agent, { type: 'creation_request', requestId: serverRequestId, op, payload, ownerId, targetClientId,
           ...(op === 'inline_edit' && modelSessionId ? { modelSessionId } : {}),
         }, { shouldSend });

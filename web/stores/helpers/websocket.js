@@ -266,6 +266,7 @@ export function connect(store) {
   store.idleAgentUpgradeSupported = false;
   store.workbenchRouteProtocolSupported = null;
   store.sessionDiscoverySupported = false;
+  store.creationDocVersionsSupported = false;
   store.workCenterWorkbenchProtocolSupported = null;
   store.browserRuntimeProtocolSupported = null;
   store.browserRuntimeSetupProtocolSupported = null;
@@ -468,6 +469,7 @@ export function connect(store) {
     store.yeaftSessionInventoryCompleteSupported = null;
     store.workbenchRouteProtocolSupported = null;
     store.sessionDiscoverySupported = false;
+    store.creationDocVersionsSupported = false;
     store.workCenterWorkbenchProtocolSupported = null;
     store.browserRuntimeProtocolSupported = null;
     store.browserRuntimeSetupProtocolSupported = null;

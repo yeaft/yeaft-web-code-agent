@@ -7350,3 +7350,76 @@ describe('Creation launchers in Classic and Cosmos', () => {
     expect(arg.promptBuilder([{ destRelPath: 'sources/papers-2' }])).toContain('sources/papers-2/');
   });
 });
+
+describe('Creation document versions helpers & store', () => {
+  it('splits paragraphs preserving fenced code blocks, splices excerpts without swallowing selection, and formats version quotes', async () => {
+    const { splitVersionParagraphs, spliceExcerptIntoDocument } = await import('../../web/utils/creation-doc-versions.js');
+    const { addVersionExcerptRef, formatCanvasContextPrefix, getCanvasContextRefs, clearCanvasContextRefs } = await import('../../web/utils/canvas-context.js');
+
+    const md = '# Title\r\n\r\nFirst para.\r\n\r\n```js\r\nconst a = 1;\r\n\r\nconst b = 2;\r\n```\r\n\r\nLast para.';
+    const blocks = splitVersionParagraphs(md);
+    expect(blocks).toHaveLength(4);
+    expect(blocks[2].isFence).toBe(true);
+    expect(blocks[2].text).toContain('const a = 1;');
+    expect(blocks[2].text).toContain('const b = 2;');
+    expect(md.slice(blocks[1].start, blocks[1].end)).toBe('First para.');
+
+    // Insert does not swallow an existing selection [0..5]; replaces only in replace mode
+    const inserted = spliceExcerptIntoDocument('Hello world', ' [picked]', { mode: 'insert', cursorStart: 0, cursorEnd: 5 });
+    expect(inserted.content).toBe('Hello [picked] world');
+    const replaced = spliceExcerptIntoDocument('Hello world', 'Greetings', { mode: 'replace', cursorStart: 0, cursorEnd: 5 });
+    expect(replaced.content).toBe('Greetings world');
+    const appended = spliceExcerptIntoDocument('Line 1\r\nLine 2', 'Line 3', { mode: 'append' });
+    expect(appended.content).toBe('Line 1\r\nLine 2\r\n\r\nLine 3');
+
+    // Version excerpt reference formats as text-only block with version label & neutralized @mentions
+    const routeKey = 'yeaft::agent-v::sess-v';
+    clearCanvasContextRefs(routeKey);
+    const overlong = addVersionExcerptRef(routeKey, { filePath: 'ch1.md', versionId: 'v1', versionLabel: 'Model A', snippet: 'a'.repeat(900) });
+    expect(overlong).toMatchObject({ ok: false, reason: 'too_long' });
+    const added = addVersionExcerptRef(routeKey, {
+      filePath: 'ch1.md', fileName: 'ch1.md', versionId: 'v1', versionLabel: 'Model A', snippet: 'Keep @alice sharp.', lineStart: 3, lineEnd: 4,
+    });
+    expect(added.ok).toBe(true);
+    const prefix = formatCanvasContextPrefix(getCanvasContextRefs(routeKey));
+    expect(prefix).toContain('[Creation Version Excerpt — text only, not a workspace file]');
+    expect(prefix).toContain('Model A [v1] (L3-L4)');
+    expect(prefix).toContain('@\u200Balice');
+    clearCanvasContextRefs(routeKey);
+  });
+
+  it('gates document versions on both Server and Agent capabilities and tracks sequence-fenced streams', async () => {
+    const { useCreationDocVersionsStore, supportsCreationDocVersions } = await import('../../web/stores/creation-doc-versions.js');
+    const { useChatStore } = await import('../../web/stores/chat.js');
+    const chat = useChatStore();
+    const versions = useCreationDocVersionsStore();
+    versions.clearAll();
+
+    chat.agents = [{ id: 'ag-v', online: true, capabilities: ['creations', 'creation_workbench_files', 'creation_doc_versions'] }];
+    chat.creationDocVersionsSupported = false;
+    expect(supportsCreationDocVersions(chat, 'ag-v')).toBe(false);
+    chat.creationDocVersionsSupported = true;
+    expect(supportsCreationDocVersions(chat, 'ag-v')).toBe(true);
+    chat.agents = [{ id: 'ag-v', online: true, capabilities: ['creations', 'creation_workbench_files'] }];
+    expect(supportsCreationDocVersions(chat, 'ag-v')).toBe(false);
+
+    // Sequence deduplication & gap detection for streaming deltas
+    versions.registeredBatches['ag-v\u001fc1\u001frev-1\u001fch1.md\u001fbatch-1'] = { batchId: 'batch-1' };
+    versions.handleDocVersionEvent('ag-v', 'doc_version_delta', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', batchId: 'batch-1', versionId: 'v1', seq: 1, delta: 'One ',
+    });
+    versions.handleDocVersionEvent('ag-v', 'doc_version_delta', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', batchId: 'batch-1', versionId: 'v1', seq: 1, delta: 'DUP',
+    });
+    versions.handleDocVersionEvent('ag-v', 'doc_version_delta', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', batchId: 'batch-1', versionId: 'v1', seq: 2, delta: 'Two',
+    });
+    expect(versions.getStream('ag-v', 'c1', 'rev-1', 'ch1.md', 'v1')).toMatchObject({ text: 'One Two', lastSeq: 2, gap: false });
+    // Sequence gap freezes preview instead of corrupting text
+    versions.handleDocVersionEvent('ag-v', 'doc_version_delta', {
+      creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', batchId: 'batch-1', versionId: 'v1', seq: 4, delta: 'Four',
+    });
+    expect(versions.getStream('ag-v', 'c1', 'rev-1', 'ch1.md', 'v1')).toMatchObject({ text: 'One Two', lastSeq: 4, gap: true });
+    versions.clearAll();
+  });
+});

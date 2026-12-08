@@ -417,6 +417,7 @@ export function handleMessage(store, msg) {
 
     case 'client_hello_ack':
       store.sessionDiscoverySupported = msg.sessionDiscoverySupported === true;
+      store.creationDocVersionsSupported = msg.creationDocVersionsSupported === true;
       store.workbenchRouteProtocolSupported = msg.workbenchRouteProtocol === 1;
       store.workCenterWorkbenchProtocolSupported = LEGACY_PRODUCT_SURFACES_ENABLED && msg.workCenterWorkbenchProtocol === 1;
       store.browserRuntimeProtocolSupported = msg.browserRuntimeProtocol === 1;
@@ -458,6 +459,7 @@ export function handleMessage(store, msg) {
         // only after Server confirms it processed our client_hello.
         store.workbenchRouteProtocolSupported = false;
         store.sessionDiscoverySupported = false;
+        store.creationDocVersionsSupported = false;
         store.workCenterWorkbenchProtocolSupported = false;
         store.browserRuntimeProtocolSupported = false;
         store.browserRuntimeSetupProtocolSupported = false;

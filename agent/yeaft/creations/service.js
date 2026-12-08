@@ -1,5 +1,6 @@
 import { bindingRevOf, compactProposal, createCreationStore, normalizeDocFilePath } from './store.js';
 import { createCreationAiAssistant } from './ai-assistant.js';
+import { createDocVersionService } from './doc-version-service.js';
 import { createCreationRunner } from './runner.js';
 import { readMediaChunk } from './media.js';
 import { boundedText, fail, LIMITS } from './constants.js';
@@ -10,7 +11,7 @@ const object = (value, name) => {
 };
 
 export function createCreationService({ yeaftDir, storageRoot, namespaceKey, namespaceBinding,
-  store = createCreationStore({ yeaftDir, storageRoot, namespaceKey, namespaceBinding }), emitEvent = () => {}, mediaUrlFor, engineFactory, adapterFactory, bootId } = {}) {
+  store = createCreationStore({ yeaftDir, storageRoot, namespaceKey, namespaceBinding }), emitEvent = () => {}, mediaUrlFor, engineFactory, adapterFactory, writeDiskFile, bootId } = {}) {
   const publish = event => {
     try { Promise.resolve(emitEvent(event)).catch(() => {}); } catch { /* transport never rolls back writes */ }
   };
@@ -18,6 +19,14 @@ export function createCreationService({ yeaftDir, storageRoot, namespaceKey, nam
   try { runner = createCreationRunner({ store, yeaftDir, emitEvent: publish, mediaUrlFor, engineFactory, bootId }); }
   catch (error) { store.close(); throw error; }
   const aiAssistant = createCreationAiAssistant({ yeaftDir, store, emitEvent: publish, adapterFactory });
+  const docVersions = createDocVersionService({
+    store,
+    aiAssistant,
+    emitEvent: publish,
+    normalizeDocFilePath,
+    bindingRevOf,
+    ...(writeDiskFile ? { writeDiskFile } : {}),
+  });
   let closing = null;
   const emit = (type, creationId, fields) => publish({ type, creationId, ...fields });
   const summaryChanged = id => emit('creation_upserted', id, { creation: store.getCreation(id) });
@@ -138,6 +147,12 @@ export function createCreationService({ yeaftDir, storageRoot, namespaceKey, nam
       emit('doc_review_updated', id, { filePath, review });
       return { review };
     },
+    list_doc_versions: (id, p) => docVersions.listVersions(id, p),
+    get_doc_version: (id, p) => docVersions.getVersion(id, p),
+    create_doc_version: (id, p) => docVersions.createVersion(id, p),
+    delete_doc_version: (id, p) => docVersions.deleteVersion(id, p),
+    generate_doc_versions: (id, p, meta) => docVersions.generateVersions(id, p, meta),
+    apply_doc_version: (id, p) => docVersions.applyVersion(id, p),
     add_sources: (id, p) => {
       const sources = store.addSources(id, p).map(source => media(source, 'source'));
       for (const source of sources) emit('source_added', id, { source });
@@ -268,13 +283,17 @@ export function createCreationService({ yeaftDir, storageRoot, namespaceKey, nam
   };
 
   return {
-    store, runner, aiAssistant,
+    store, runner, aiAssistant, docVersions,
     hasActiveWork: () => runner.hasActiveWork() || aiAssistant.hasActiveWork(),
     request({ op, payload = {}, meta = {} }) {
       if (closing) fail('INVALID_STATE', 'Creations is closed');
       if (typeof op !== 'string' || !Object.hasOwn(ops, op)) fail('UNSUPPORTED', 'Unknown Creations operation');
       object(payload, 'Creations payload');
-      return boundedResponse(ops[op](payload.creationId ?? (op === 'create_creation' ? undefined : payload.id), payload, meta));
+      const result = ops[op](payload.creationId ?? (op === 'create_creation' ? undefined : payload.id), payload, meta);
+      if (result && typeof result.then === 'function') {
+        return result.then(boundedResponse);
+      }
+      return boundedResponse(result);
     },
     handleMediaRead(msg) {
       if (closing) fail('INVALID_STATE', 'Creations is closed');

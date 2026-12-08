@@ -2,7 +2,7 @@ import { canonicalizeCreationUrl, isSafeCreationUrl, isSafeSameOriginPreviewUrl,
 import { openImagePreview } from '../../utils/imagePreview.js';
 import { getLocale } from '../../utils/i18n.js';
 import {
-  addCanvasContextRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection,
+  addCanvasContextRef, addVersionExcerptRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection,
   retainCanvasSelection, isCanvasSelectionRef, MAX_CANVAS_REFS, MAX_RETAINED_SELECTIONS, formatTimestampLabel,
 } from '../../utils/canvas-context.js';
 import {
@@ -10,12 +10,15 @@ import {
   STUDY_ASSISTANT_ACTIONS,
   buildStudyActionPrompt,
 } from '../../utils/creation-categories.js';
+import { spliceExcerptIntoDocument } from '../../utils/creation-doc-versions.js';
 import { useCreationsStore } from '../../stores/creations.js';
+import { useCreationDocVersionsStore, supportsCreationDocVersions } from '../../stores/creation-doc-versions.js';
 import { useChatStore } from '../../stores/chat.js';
 import SvgPreview from '../files/SvgPreview.js';
 import CanvasInlineEditPopover from './CanvasInlineEditPopover.js';
 import CanvasReadingQaPopover, { isAgentAiCapable } from './CanvasReadingQaPopover.js';
 import CanvasReviewPanel from './CanvasReviewPanel.js';
+import CanvasVersionsPanel from './CanvasVersionsPanel.js';
 
 const DOC_EXTS = new Set(['.md', '.markdown', '.mdx', '.txt']);
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.avif']);
@@ -540,7 +543,7 @@ export function applyTextReplacement(content, anchor) {
 
 export default {
   name: 'FileCanvasView',
-  components: { SvgPreview, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel },
+  components: { SvgPreview, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel, CanvasVersionsPanel },
   props: {
     file: { type: Object, required: true },
     routeKey: { type: String, default: '' },
@@ -553,6 +556,7 @@ export default {
     mediaUrlVersion: { type: Number, default: 0 },
     agentId: { type: String, default: '' },
     creationId: { type: String, default: '' },
+    bindingRevision: { type: String, default: '' },
     selectionScope: { type: String, default: '' },
     selectionCopyEnabled: { type: Boolean, default: true },
     modelSessionId: { type: String, default: '' },
@@ -560,6 +564,7 @@ export default {
     category: { type: String, default: 'book' },
     docStatus: { type: String, default: 'draft' },
     autoSaveState: { type: String, default: '' },
+    versionApplyInFlight: { type: Boolean, default: false },
     mediaNav: { type: Object, default: null },
     showDocTreeToggle: { type: Boolean, default: false },
     docTreeOpen: { type: Boolean, default: false },
@@ -571,6 +576,8 @@ export default {
     'save',
     'reload-from-disk',
     'overwrite-disk',
+    'apply-doc-version',
+    'snapshot-disk-version',
     'download',
     'open-in-files',
     'promote-folder',
@@ -736,6 +743,20 @@ export default {
             </div>
 
             <button
+              v-if="showVersionsButton"
+              ref="versionsTriggerRef"
+              type="button"
+              class="canvas-tool-btn canvas-versions-trigger"
+              :class="{ active: versionsOpen }"
+              :aria-pressed="versionsOpen"
+              @click="toggleVersions"
+            >
+              <span aria-hidden="true">⧉</span>
+              <span>{{ tr('creation.versions.trigger', 'Versions') }}</span>
+              <span v-if="docVersionCount > 0" class="canvas-badge">{{ docVersionCount }}</span>
+            </button>
+
+            <button
               type="button"
               class="canvas-tool-btn canvas-review-trigger"
               :class="{ active: reviewOpen }"
@@ -878,7 +899,27 @@ export default {
           >×</button>
         </div>
 
-        <div class="canvas-doc-layout">
+        <!-- Narrow / 320px compare pane switcher when Versions is open -->
+        <div v-if="versionsOpen" class="canvas-versions-narrow-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            class="canvas-seg-btn"
+            :class="{ active: versionsNarrowTab === 'draft' }"
+            :aria-selected="versionsNarrowTab === 'draft'"
+            @click="versionsNarrowTab = 'draft'"
+          >{{ tr('creation.versions.tabDraft', 'Draft') }}</button>
+          <button
+            type="button"
+            role="tab"
+            class="canvas-seg-btn"
+            :class="{ active: versionsNarrowTab === 'reference' }"
+            :aria-selected="versionsNarrowTab === 'reference'"
+            @click="versionsNarrowTab = 'reference'"
+          >{{ tr('creation.versions.tabReference', 'Reference') }}</button>
+        </div>
+
+        <div class="canvas-doc-layout" :class="{ 'has-versions-open': versionsOpen, 'is-narrow-ref': versionsOpen && versionsNarrowTab === 'reference' }">
           <CanvasReadingQaPopover
             :visible="studyQaPanel.visible"
             scope="document"
@@ -1016,9 +1057,39 @@ export default {
                 @select="onEditorSelectionChange"
                 @mouseup="onEditorSelectionChange"
                 @keyup="onEditorSelectionChange"
+                @click="captureEditorCaret"
+                @blur="captureEditorCaret"
+                :disabled="versionApplyInFlight"
               ></textarea>
             </div>
           </div>
+
+          <!-- Document Versions & Compare Panel (mutually exclusive with Review) -->
+          <CanvasVersionsPanel
+            :visible="versionsOpen"
+            :agent-id="agentId"
+            :creation-id="creationId"
+            :binding-revision="bindingRevision"
+            :file-path="persistedDocKey"
+            :file-name="file.name || ''"
+            :content="file.content || ''"
+            :category="category"
+            :route-key="routeKey"
+            :is-dirty="Boolean(file.isDirty)"
+            :has-disk-conflict="hasDiskConflict"
+            :editor-busy="editorPickBlocked"
+            :editor-cursor-valid="editorCursorValid"
+            :editor-selection-valid="editorSelectionValid"
+            :editor-selection-info="activeEditorRangeForVersions"
+            :apply-in-flight="versionApplyInFlight"
+            :can-quote-to-session="Boolean(selectionScope && routeKey)"
+            @close="closeVersionsPanel"
+            @pick-excerpt="onPickVersionExcerpt"
+            @copy-excerpt="onCopyVersionExcerpt"
+            @quote-excerpt="onQuoteVersionExcerpt"
+            @apply-version="$emit('apply-doc-version', $event)"
+            @snapshot-disk-copy="$emit('snapshot-disk-version', $event)"
+          />
 
           <!-- Multi-Lens Review Panel -->
           <CanvasReviewPanel
@@ -1351,6 +1422,8 @@ export default {
     };
 
     const creationsStore = useSafeCreationsStore();
+    const versionsStore = (() => { try { return useCreationDocVersionsStore(); } catch { return null; } })();
+    const chatStore = (() => { try { return useChatStore(); } catch { return null; } })();
     const workflowStatuses = Array.isArray(DOC_WORKFLOW_STATUSES) && DOC_WORKFLOW_STATUSES.length > 0
       ? DOC_WORKFLOW_STATUSES
       : FALLBACK_DOC_STATUSES;
@@ -1582,6 +1655,9 @@ export default {
     // --- Document state ---
     const docMode = Vue.ref('read');
     const reviewOpen = Vue.ref(false);
+    const versionsOpen = Vue.ref(false);
+    const versionsNarrowTab = Vue.ref('draft');
+    const versionsTriggerRef = Vue.ref(null);
     const reviewSelection = Vue.ref(null);
     const undoSnapshot = Vue.ref(null);
     const undoInFlight = Vue.ref(false);
@@ -1634,6 +1710,19 @@ export default {
     const persistedDocKey = Vue.computed(() => (
       props.persistedDocPath !== undefined ? props.persistedDocPath : reviewFilePath.value
     ));
+
+    const showVersionsButton = Vue.computed(() => Boolean(
+      props.creationId
+      && props.bindingRevision
+      && persistedDocKey.value
+      && supportsCreationDocVersions(chatStore, props.agentId),
+    ));
+
+    const docVersionCount = Vue.computed(() => {
+      if (!showVersionsButton.value) return 0;
+      const b = versionsStore?.getBucket?.(props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value);
+      return Array.isArray(b?.versions) ? b.versions.length : 0;
+    });
 
     const openAnnotationCount = Vue.computed(() => {
       if (!props.agentId || !props.creationId || !persistedDocKey.value) return 0;
@@ -1856,13 +1945,13 @@ export default {
       }
     };
 
-    const setDocMode = (mode) => {
+    const setDocMode = (mode, { focusEditor = true } = {}) => {
       if (binaryDocument.value) return;
       if (docMode.value !== mode) clearStagedSelection();
       docMode.value = mode;
       hideSelectionBar();
       hideEditorSelection();
-      if (mode === 'edit') {
+      if (mode === 'edit' && focusEditor) {
         Vue.nextTick(() => editorRef.value?.focus());
       }
     };
@@ -2205,6 +2294,7 @@ export default {
     };
 
     const onEditorSelectionChange = () => {
+      captureEditorCaret();
       const textarea = editorRef.value;
       if (!textarea) return;
       const startNorm = textarea.selectionStart ?? 0;
@@ -2434,7 +2524,168 @@ export default {
       }
     };
 
+    // Track verified main-editor caret / selection range before blur so picking
+    // from a reference version inserts at the exact confirmed spot without
+    // relying on stale offsets.
+    const savedCaret = Vue.ref(null);
+    const captureEditorCaret = () => {
+      if (docMode.value !== 'edit') return;
+      const textarea = editorRef.value;
+      if (!textarea) return;
+      const startNorm = textarea.selectionStart ?? 0;
+      const endNorm = textarea.selectionEnd ?? 0;
+      const rawContent = props.file?.content || '';
+      const rawStart = normalizedOffsetToRawOffset(rawContent, startNorm);
+      const rawEnd = normalizedOffsetToRawOffset(rawContent, endNorm);
+      savedCaret.value = {
+        routeKey: props.routeKey,
+        bindingRevision: props.bindingRevision,
+        filePath: reviewFilePath.value,
+        bufferVersion: props.file?.bufferVersion ?? null,
+        content: rawContent,
+        rawStart,
+        rawEnd,
+      };
+    };
+    const isSavedCaretCurrent = () => {
+      const c = savedCaret.value;
+      if (!c || docMode.value !== 'edit') return false;
+      return c.routeKey === props.routeKey
+        && c.bindingRevision === props.bindingRevision
+        && c.filePath === reviewFilePath.value
+        && c.content === (props.file?.content || '')
+        && (c.bufferVersion == null || c.bufferVersion === (props.file?.bufferVersion ?? null));
+    };
+    const editorCursorValid = Vue.computed(() => isSavedCaretCurrent());
+    const editorSelectionValid = Vue.computed(() => Boolean(
+      isSavedCaretCurrent() && savedCaret.value && savedCaret.value.rawEnd > savedCaret.value.rawStart,
+    ));
+    const activeEditorRangeForVersions = Vue.computed(() => (
+      editorSelectionValid.value ? { rawStart: savedCaret.value.rawStart, rawEnd: savedCaret.value.rawEnd } : null
+    ));
+    const editorPickBlocked = Vue.computed(() => Boolean(
+      binaryDocument.value || props.versionApplyInFlight || props.file?.composingCount > 0 || props.file?.loading,
+    ));
+
+    const toggleVersions = () => {
+      if (versionsOpen.value) {
+        closeVersionsPanel();
+        return;
+      }
+      reviewOpen.value = false;
+      versionsNarrowTab.value = 'reference';
+      if (docMode.value !== 'edit') {
+        setDocMode('edit', { focusEditor: false });
+      }
+      versionsOpen.value = true;
+    };
+
+    const closeVersionsPanel = () => {
+      versionsOpen.value = false;
+      versionsNarrowTab.value = 'draft';
+      Vue.nextTick(() => versionsTriggerRef.value?.focus?.());
+    };
+
+    const onPickVersionExcerpt = (detail) => {
+      if (!detail?.text || editorPickBlocked.value || hasDiskConflict.value) return;
+      const prevContent = props.file?.content || '';
+      const mode = detail.mode || 'append';
+      if (mode === 'insert' && !editorCursorValid.value) {
+        showCanvasNotice(tr('creation.versions.placeCursorFirst', 'Click in the editor to set a cursor position first'));
+        return;
+      }
+      if (mode === 'replace' && !editorSelectionValid.value) {
+        showCanvasNotice(tr('creation.versions.selectTargetFirst', 'Select text in the main draft to replace'));
+        return;
+      }
+      const caret = savedCaret.value;
+      const spliced = spliceExcerptIntoDocument(prevContent, detail.text, {
+        mode,
+        cursorStart: caret?.rawStart ?? prevContent.length,
+        cursorEnd: caret?.rawEnd ?? prevContent.length,
+      });
+      if (spliced.content === prevContent) return;
+      undoSnapshot.value = {
+        docPath: reviewFilePath.value,
+        persistedDocPath: persistedDocKey.value,
+        agentId: props.agentId,
+        creationId: props.creationId,
+        prevContent,
+        expectedPostContent: spliced.content,
+        annotationId: null,
+        isDurable: false,
+        reviewJobId: '',
+        label: tr('creation.versions.excerptAppliedNotice', 'Excerpt added to draft'),
+      };
+      emit('update:content', spliced.content);
+      if (docMode.value !== 'edit') docMode.value = 'edit';
+      savedCaret.value = {
+        routeKey: props.routeKey,
+        bindingRevision: props.bindingRevision,
+        filePath: reviewFilePath.value,
+        bufferVersion: null,
+        content: spliced.content,
+        rawStart: spliced.nextCursorEnd,
+        rawEnd: spliced.nextCursorEnd,
+      };
+      showCanvasNotice(tr('creation.versions.excerptAppliedNotice', 'Excerpt added to draft'));
+    };
+
+    const onCopyVersionExcerpt = async (detail) => {
+      const text = detail?.text || '';
+      if (!text) return;
+      let copied = false;
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        }
+      } catch { copied = false; }
+      if (!copied && typeof document !== 'undefined') {
+        try {
+          const helper = document.createElement('textarea');
+          helper.value = text;
+          helper.setAttribute('readonly', '');
+          helper.style.position = 'fixed';
+          helper.style.opacity = '0';
+          document.body.appendChild(helper);
+          helper.select();
+          copied = document.execCommand('copy');
+          document.body.removeChild(helper);
+        } catch { copied = false; }
+      }
+      showCanvasNotice(copied
+        ? tr('common.copied', 'Copied')
+        : tr('creation.canvas.selectionCopyFailed', 'Could not access the clipboard.'));
+    };
+
+    const onQuoteVersionExcerpt = (detail) => {
+      if (!detail?.text || !detail?.version) return;
+      const result = addVersionExcerptRef(props.selectionScope ? props.routeKey : '', {
+        filePath: persistedDocKey.value || props.file?.path || '',
+        fileName: props.file?.name || '',
+        versionId: detail.version.id,
+        versionLabel: detail.version.label,
+        snippet: detail.text,
+        lineStart: detail.lineStart,
+        lineEnd: detail.lineEnd,
+      });
+      if (!result.ok) {
+        if (result.reason === 'too_long') {
+          showCanvasNotice(tr('creation.versions.quoteTooLong', 'Selection is too long to quote (max {count} chars).', { count: result.maxLength || 800 }));
+        } else if (result.reason === 'limit') {
+          showCanvasNotice(tr('creation.versions.quoteLimit', 'Reference slots are full (max {count}). Remove one in chat first.', { count: result.maxRefs || 6 }));
+        } else {
+          showCanvasNotice(tr('creation.versions.quoteNoSession', 'No active session available to quote into.'));
+        }
+        return;
+      }
+      showCanvasNotice(tr('creation.readingQa.quotedNotice', 'Added to session input'));
+      emit('referenced', result.ref);
+    };
+
     const toggleReview = () => {
+      if (!reviewOpen.value) versionsOpen.value = false;
       const rawStart = activePopoverRawStart.value;
       const rawEnd = activePopoverRawEnd.value;
       const selectedText = activePopoverText.value;
@@ -2770,6 +3021,7 @@ export default {
     Vue.watch(() => props.file?.path, () => {
       clearStagedSelection();
       closeAllMenus();
+      savedCaret.value = null;
       activeHeadingIndex.value = 0;
       closeStudyQaPanel();
       popoverLocked.value = false;
@@ -2846,6 +3098,21 @@ export default {
       activeHeadingIndex,
       tocListRef,
       reviewOpen,
+      versionsOpen,
+      versionsNarrowTab,
+      versionsTriggerRef,
+      showVersionsButton,
+      docVersionCount,
+      editorCursorValid,
+      editorSelectionValid,
+      activeEditorRangeForVersions,
+      editorPickBlocked,
+      captureEditorCaret,
+      toggleVersions,
+      closeVersionsPanel,
+      onPickVersionExcerpt,
+      onCopyVersionExcerpt,
+      onQuoteVersionExcerpt,
       reviewFilePath,
       persistedDocKey,
       reviewSelection,
