@@ -596,19 +596,18 @@ export default {
     const buildFinalFusedDocument = () => {
       const fused = fusionText.value;
       if (!isSelectionBatch.value) return { ok: true, content: fused, isSelectionSplice: false };
-      // For selection rewrites, splice into the original document range (verifying original match)
-      const firstReady = enrichedCandidates.value.find(c => Number.isInteger(c.version.selectionStart) && Number.isInteger(c.version.selectionEnd));
-      const start = firstReady?.version?.selectionStart;
-      const end = firstReady?.version?.selectionEnd;
-      const orig = originalSelectionText.value;
+      // Compare against a copy of the exact base reconstructed from the
+      // candidate, not an asynchronous hash or a repeated phrase elsewhere.
       const doc = props.content || '';
-      if (!isStaleBase.value && Number.isInteger(start) && Number.isInteger(end) && orig && doc.slice(start, end) === orig) {
-        return { ok: true, content: doc.slice(0, start) + fused + doc.slice(end), isSelectionSplice: true };
-      }
-      if (orig) {
-        const at = doc.indexOf(orig);
-        if (at >= 0 && doc.indexOf(orig, at + 1) < 0) {
-          return { ok: true, content: doc.slice(0, at) + fused + doc.slice(at + orig.length), isSelectionSplice: true };
+      for (const item of enrichedCandidates.value) {
+        const { selectionStart: start, selectionEnd: end } = item.version;
+        const { candidateFragment: fragment, selectionOriginal: original, fullContent } = item;
+        if (item.version.status !== 'ready' || !Number.isInteger(start) || !Number.isInteger(end)
+          || typeof fragment !== 'string' || !original || doc.slice(start, end) !== original) continue;
+        const prefix = doc.slice(0, start);
+        const suffix = doc.slice(end);
+        if (prefix + fragment + suffix === fullContent) {
+          return { ok: true, content: prefix + fused + suffix, isSelectionSplice: true };
         }
       }
       return { ok: false, reason: 'selection_changed', content: fused, isSelectionSplice: true };
@@ -620,7 +619,7 @@ export default {
       if (built.ok) return built.content;
       const msg = tr(
         'creation.versions.selectionChangedBeforeFuseApply',
-        'The original passage can no longer be located safely. Copy the merged passage or generate new candidates from the current document.',
+        'The original document changed or cannot be verified. Copy the merged passage, or select the passage again and generate from the current document.',
       );
       if (typeof window !== 'undefined' && typeof window.alert === 'function') window.alert(msg);
       return null;

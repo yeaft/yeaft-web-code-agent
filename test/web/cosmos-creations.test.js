@@ -8003,7 +8003,7 @@ describe('Creation document versions helpers & store', () => {
     const versions = useCreationDocVersionsStore();
     const original = 'Original passage';
     const head = 'Before\n\n';
-    const tail = '\n\nAfter';
+    const tail = '\n\nAfter\n\nOriginal passage';
     const fragment = 'New passage';
     const scope = { agentId: 'ag-fuse', creationId: 'book-fuse', bindingRevision: 'rev-fuse', filePath: 'chapter.md' };
     const candidate = {
@@ -8031,7 +8031,7 @@ describe('Creation document versions helpers & store', () => {
       stage.vm.emitApplyFusedDraft();
       expect(stage.emitted('apply-fused-draft')?.[0]?.[0]?.content).toBe(head + fragment + tail);
 
-      // After the original passage disappears, the fragment is not a full-document version.
+      // Editing the selected occurrence must not retarget the identical passage later in the chapter.
       await stage.setProps({ content: head + 'Manually edited passage' + tail });
       stage.vm.emitSaveFusedVersion();
       stage.vm.emitApplyFusedDraft();
