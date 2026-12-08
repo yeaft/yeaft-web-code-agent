@@ -20,19 +20,19 @@ function trimForToolReturn(text) {
 export function createSessionDocVersionsHandler({
   ownerId,
   targetClientId,
+  grantId,
+  authorizationSocket,
   sessionId,
   workDir,
-  creation: initialCreation = null,
   resolveCreation = resolveCreationForSession,
   runOp = runCreationSessionOp,
   waitJobs = waitForCreationSessionJobs,
   getCatalog = getCreationSessionModelCatalog,
 } = {}) {
-  const sessionMeta = { sessionId, workDir, targetClientId };
+  const sessionMeta = { sessionId, workDir, targetClientId, grantId, authorizationSocket };
 
   async function requireLinkedCreation() {
-    const fresh = await resolveCreation(ownerId, { sessionId, workDir });
-    const creation = fresh || initialCreation;
+    const creation = await resolveCreation(ownerId, { sessionId, workDir });
     if (!creation?.id) {
       throw Object.assign(new Error('No Creation is linked to this Session'), { code: 'NOT_FOUND' });
     }
@@ -128,10 +128,15 @@ export function createSessionDocVersionsHandler({
         });
         const v = res?.version;
         if (!v) return null;
+        const derivedFragment = typeof v.candidateFragment === 'string'
+          ? v.candidateFragment
+          : (typeof v.content === 'string' && Number.isInteger(v.selectionStart) && Number.isInteger(v.fragmentLength)
+            ? v.content.slice(v.selectionStart, v.selectionStart + v.fragmentLength)
+            : undefined);
         return {
           ...v,
           ...(typeof v.content === 'string' ? { content: trimForToolReturn(v.content) } : {}),
-          ...(typeof v.candidateFragment === 'string' ? { candidateFragment: trimForToolReturn(v.candidateFragment) } : {}),
+          ...(typeof derivedFragment === 'string' ? { candidateFragment: trimForToolReturn(derivedFragment) } : {}),
         };
       }));
       return {

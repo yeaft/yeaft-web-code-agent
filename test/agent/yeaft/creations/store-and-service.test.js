@@ -3913,6 +3913,135 @@ describe('Creation document versions (store, multi-model generation, and safe ap
     }
   });
 
+  it('retries and continues from the immutable original selection and reference bytes after restart', async () => {
+    const folder = join(realpathSync(dir), 'immutable-refs');
+    mkdirSync(folder);
+    const refPath = join(folder, 'brief.txt');
+    writeFileSync(refPath, 'ORIGINAL PROJECT BRIEF');
+    const calls = [];
+    const retryGate = Promise.withResolvers();
+    const adapter = {
+      getModelPolicy: () => ({ id: 'm', protocol: 'openai-responses', maxOutput: 16_384 }),
+      async *captureStream(params) {
+        calls.push(params);
+        if (calls.length === 1) throw new Error('failed before any text');
+        if (calls.length === 2) {
+          await retryGate.promise;
+          yield { type: 'text_delta', text: 'Partial passage.' };
+          throw new Error('failed after text');
+        }
+        yield { type: 'text_delta', text: 'Partial passage. New ending.' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+    const open = () => createCreationService({
+      yeaftDir: join(dir, 'agent-immutable-refs'),
+      adapterFactory: async () => ({ adapter, config: { availableModels: [{ id: 'm', ref: 'p/m' }] } }),
+    });
+    let customService = open();
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'immutable', title: 'Snapshot', rootDir: folder } });
+      const scope = { creationId: 'immutable', expectedBindingRevision: creation.workspaceBindingRevision, filePath: 'chapter.md' };
+      const req = (op, attrs = {}) => customService.request({ op, payload: { ...scope, ...attrs } });
+      const get = versionId => req('get_doc_version', { versionId }).version;
+      const wait = ({ versions }) => customService.aiAssistant.waitForJob(versions[0].id);
+      const initial = await req('generate_doc_versions', {
+        mode: 'rewrite_selection', baseContent: 'Before. Original selection. After.', selectionText: 'Original selection.',
+        referenceFiles: ['brief.txt'], referenceAttachments: [{ name: 'voice.txt', content: 'ORIGINAL ATTACHMENT' }], models: [{ modelRef: 'p/m' }],
+      });
+      await wait(initial);
+      const originalId = initial.versions[0].id;
+      expect(get(originalId)).toMatchObject({ status: 'failed', content: null });
+      expect(JSON.stringify(get(originalId))).not.toContain('ORIGINAL ATTACHMENT');
+      writeFileSync(refPath, 'REPLACEMENT BRIEF');
+      await customService.close();
+      customService = open();
+
+      const [retry, replay, coalesced] = await Promise.all(['retry-batch', 'retry-batch', 'second-click'].map(batchId =>
+        req('continue_doc_version', { versionId: originalId, batchId })));
+      expect(retry.batchId).toBe('retry-batch');
+      for (const duplicate of [replay, coalesced]) {
+        expect(duplicate).toMatchObject({ batchId: retry.batchId, deduplicated: true, versions: [{ id: retry.versions[0].id }] });
+      }
+      retryGate.resolve();
+      await wait(retry);
+      const retryId = retry.versions[0].id;
+      expect(await req('continue_doc_version', { versionId: originalId, batchId: 'second-click' }))
+        .toMatchObject({ batchId: retry.batchId, deduplicated: true, versions: [{ id: retryId }] });
+      expect(calls).toHaveLength(2);
+      expect(calls[1].messages).toEqual(calls[0].messages);
+      expect(calls[1].messages[0].content).toContain('ORIGINAL PROJECT BRIEF');
+      expect(calls[1].messages[0].content).toContain('ORIGINAL ATTACHMENT');
+      expect(get(retryId)).toMatchObject({ status: 'ready', incomplete: true, incompleteReason: 'stream_interrupted',
+        content: 'Before. Partial passage. After.', candidateFragment: 'Partial passage.' });
+
+      // Removing the original result must not remove input still referenced by its children.
+      req('delete_doc_version', { versionId: originalId });
+      const continued = await req('continue_doc_version', { versionId: retryId, batchId: 'continue-batch' });
+      await wait(continued);
+      expect(calls).toHaveLength(3);
+      expect(calls[2].messages[0]).toEqual(calls[0].messages[0]);
+      expect(calls[2].messages[1]).toEqual({ role: 'assistant', content: 'Partial passage.' });
+      expect(get(continued.versions[0].id)).toMatchObject({ status: 'ready', content: 'Before. Partial passage. New ending. After.' });
+    } finally {
+      retryGate.resolve();
+      await customService.close();
+    }
+  });
+
+  it.each(['provider failure', 'user cancel', 'initial user cancel', 'grant revocation'])('settles buffered continuation text on %s', async (outcome) => {
+    const folder = join(realpathSync(dir), 'checkpoint');
+    mkdirSync(folder);
+    const waiting = Promise.withResolvers();
+    const providerGate = Promise.withResolvers();
+    let grantActive = true;
+    let providerRounds = 0;
+    const adapter = {
+      getModelPolicy: () => ({ id: 'm', protocol: 'openai-responses', maxOutput: 16_384 }),
+      async *captureStream() {
+        if (++providerRounds === 1 && outcome !== 'initial user cancel') {
+          yield { type: 'text_delta', text: 'First sentence.' };
+          yield { type: 'stop', stopReason: 'max_tokens' };
+          return;
+        }
+        yield { type: 'text_delta', text: 'First sentence. New prose.' };
+        waiting.resolve();
+        await providerGate.promise;
+        throw new Error('provider dropped the stream');
+      },
+    };
+    const customService = createCreationService({
+      yeaftDir: join(dir, 'agent-checkpoint'),
+      adapterFactory: async () => ({ adapter, config: { availableModels: [{ id: 'm', ref: 'p/m' }] } }),
+    });
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'checkpoint', title: 'Checkpoint', rootDir: folder } });
+      const scope = { creationId: 'checkpoint', expectedBindingRevision: creation.workspaceBindingRevision, filePath: 'chapter.md' };
+      const meta = { targetClientId: 'checkpoint-tab', grantId: 'checkpoint-grant', isGrantActive: () => grantActive };
+      const batch = await customService.request({ op: 'generate_doc_versions', payload: { ...scope, baseContent: 'Original', models: [{ modelRef: 'p/m' }] }, meta });
+      const versionId = batch.versions[0].id;
+      await waiting.promise;
+      if (outcome === 'grant revocation') {
+        grantActive = false;
+        expect(customService.aiAssistant.cancelClientJobs(null, { grantId: meta.grantId }).cancelledCount).toBe(1);
+      } else if (outcome.endsWith('user cancel')) {
+        expect(customService.aiAssistant.cancelJob(versionId, meta).cancelled).toBe(true);
+      }
+      providerGate.resolve();
+      await customService.aiAssistant.waitForJob(versionId);
+      const { version } = customService.request({ op: 'get_doc_version', payload: { ...scope, versionId } });
+      if (outcome === 'grant revocation') {
+        expect(version).toMatchObject({ status: 'cancelled', content: null });
+      } else {
+        expect(version).toMatchObject({ status: 'ready', incomplete: true, content: 'First sentence. New prose.',
+          incompleteReason: outcome.endsWith('user cancel') ? 'cancelled' : 'continuation_failed' });
+      }
+    } finally {
+      providerGate.resolve();
+      await customService.close();
+    }
+  });
+
   it('dedupes exact and whitespace-boundary suffix/prefix overlap on continuation', () => {
     const prev = 'Rain hammered against the stone window. She reached for the brass lamp.';
     expect(dedupeContinuationOverlap(prev, 'the brass lamp. Outside, thunder rolled.')).toEqual({
@@ -3954,9 +4083,13 @@ describe('Creation document versions (store, multi-model generation, and safe ap
           msgCount: params.messages.length,
         });
         if (params.model === 'copilot/deepseek-flash') {
-          yield { type: 'thinking_delta', text: 'pondering chapter arc...' };
-          await new Promise(resolve => setTimeout(resolve, 90_000));
-          params.signal?.throwIfAborted?.();
+          if (!params.messages[0].content.includes('exhausted its token limit during reasoning')) {
+            yield { type: 'thinking_delta', text: 'pondering chapter arc...' };
+            await new Promise(resolve => setTimeout(resolve, 90_000));
+            params.signal?.throwIfAborted?.();
+            yield { type: 'stop', stopReason: 'max_tokens' };
+            return;
+          }
           yield { type: 'text_delta', text: 'DeepSeek finished cleanly after 90 seconds of reasoning.' };
           yield { type: 'stop', stopReason: 'end_turn' };
           return;
@@ -4030,6 +4163,8 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       expect(deepSeekCall.maxTokens).toBe(32_768);
       expect(deepSeekCall.effort).toBe('max');
       expect(deepSeekCall.effortSource).toBe('user');
+      expect(seenParams.filter(p => p.model === 'copilot/deepseek-flash')).toHaveLength(2);
+      expect(verDeepSeek.continuationRounds).toBe(1);
 
       expect(verGpt.status).toBe('ready');
       expect(verGpt.content).toBe('First half of chapter. The wind howled across the ridge. Dawn finally broke over the valley.');

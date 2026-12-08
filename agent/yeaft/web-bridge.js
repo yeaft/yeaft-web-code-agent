@@ -7411,7 +7411,6 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
                 authorizationSocket: creationDocSocket,
                 sessionId,
                 workDir: turnWorkDir,
-                creation: linkedCreation,
               }),
             };
           }

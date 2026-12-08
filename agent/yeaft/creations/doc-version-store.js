@@ -42,7 +42,9 @@ CREATE TABLE IF NOT EXISTS creation_doc_versions (
   selection_start INTEGER,
   selection_end INTEGER,
   selection_original TEXT,
-  candidate_fragment TEXT,
+  fragment_length INTEGER,
+  snapshot_batch_id TEXT,
+  source_version_id TEXT,
   reference_meta TEXT,
   triggered_by TEXT,
   PRIMARY KEY (creation_id, binding_revision, file_path, id)
@@ -63,11 +65,21 @@ CREATE TABLE IF NOT EXISTS creation_doc_version_batches (
   file_path TEXT NOT NULL,
   batch_id TEXT NOT NULL,
   request_digest TEXT NOT NULL,
+  canonical_batch_id TEXT,
   created_at TEXT NOT NULL,
   PRIMARY KEY (creation_id, binding_revision, file_path, batch_id)
 );
 CREATE INDEX IF NOT EXISTS creation_doc_version_batches_order
   ON creation_doc_version_batches(creation_id, created_at DESC, batch_id DESC);
+CREATE TABLE IF NOT EXISTS creation_doc_version_inputs (
+  creation_id TEXT NOT NULL REFERENCES creations ON DELETE CASCADE,
+  binding_revision TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  batch_id TEXT NOT NULL,
+  input_json TEXT NOT NULL,
+  byte_length INTEGER NOT NULL,
+  PRIMARY KEY (creation_id, binding_revision, file_path, batch_id)
+);
 CREATE TABLE IF NOT EXISTS creation_doc_version_applies (
   creation_id TEXT NOT NULL REFERENCES creations ON DELETE CASCADE,
   binding_revision TEXT NOT NULL,
@@ -107,7 +119,9 @@ const DOC_VERSION_EXTRA_COLUMNS = Object.freeze([
   ['selection_start', 'INTEGER'],
   ['selection_end', 'INTEGER'],
   ['selection_original', 'TEXT'],
-  ['candidate_fragment', 'TEXT'],
+  ['fragment_length', 'INTEGER'],
+  ['snapshot_batch_id', 'TEXT'],
+  ['source_version_id', 'TEXT'],
   ['reference_meta', 'TEXT'],
   ['triggered_by', 'TEXT'],
 ]);
@@ -118,6 +132,9 @@ export function migrateDocVersionsSchema(db) {
     if (!existing.has(col)) {
       db.exec(`ALTER TABLE creation_doc_versions ADD COLUMN ${col} ${def}`);
     }
+  }
+  if (!db.prepare('PRAGMA table_info(creation_doc_version_batches)').all().some(c => c.name === 'canonical_batch_id')) {
+    db.exec('ALTER TABLE creation_doc_version_batches ADD COLUMN canonical_batch_id TEXT');
   }
 }
 
@@ -286,13 +303,21 @@ export function projectDocVersion(row, { includeContent = false } = {}) {
     ...(Number(row.continuation_rounds || 0) > 0 ? { continuationRounds: Number(row.continuation_rounds) } : {}),
     ...(row.selection_start != null ? { selectionStart: Number(row.selection_start) } : {}),
     ...(row.selection_end != null ? { selectionEnd: Number(row.selection_end) } : {}),
+    ...(row.fragment_length != null ? { fragmentLength: Number(row.fragment_length) } : {}),
     ...(refMeta && refMeta.length > 0 ? { referenceMeta: refMeta } : {}),
     ...(row.triggered_by != null ? { triggeredBy: row.triggered_by } : {}),
   };
   if (includeContent) {
     record.content = row.status === 'ready' ? (row.content ?? '') : null;
     if (row.selection_original != null) record.selectionOriginal = row.selection_original;
-    if (row.candidate_fragment != null) record.candidateFragment = row.candidate_fragment;
+    // Derive candidateFragment from assembled content without duplicating multi-MB payloads on the wire.
+    if (record.content != null && Number.isInteger(record.selectionStart) && Number.isInteger(record.fragmentLength)
+      && record.selectionStart + record.fragmentLength <= record.content.length
+      && Number(row.byte_length || 0) <= 512 * 1024) {
+      record.candidateFragment = record.content.slice(record.selectionStart, record.selectionStart + record.fragmentLength);
+    } else if (typeof row.candidate_fragment === 'string') {
+      record.candidateFragment = row.candidate_fragment;
+    }
   }
   return record;
 }
@@ -317,39 +342,57 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
 
   const checkQuotas = (creationId, bindingRevision, filePath, addCount, addBytes) => {
     const docStats = store.one(`
-      SELECT COUNT(*) AS count, COALESCE(SUM(byte_length + reserved_bytes), 0) AS bytes
+      SELECT COUNT(*) AS count, COALESCE(SUM(byte_length + reserved_bytes + CASE WHEN status = 'ready' THEN COALESCE(length(CAST(selection_original AS BLOB)), 0) ELSE 0 END), 0) AS bytes
       FROM creation_doc_versions
       WHERE creation_id=? AND binding_revision=? AND file_path=?
     `, creationId, bindingRevision, filePath);
     if (docStats.count + addCount > LIMITS.docVersionPerDocCount) {
       fail('LIMIT_EXCEEDED', `Document version limit reached (${LIMITS.docVersionPerDocCount} per document). Delete older versions first.`);
     }
-    if (docStats.bytes + addBytes > LIMITS.docVersionPerDocBytes) {
+    const docInputBytes = store.one(`SELECT COALESCE(SUM(byte_length), 0) AS bytes FROM creation_doc_version_inputs WHERE creation_id=? AND binding_revision=? AND file_path=?`, creationId, bindingRevision, filePath).bytes;
+    if (docStats.bytes + docInputBytes + addBytes > LIMITS.docVersionPerDocBytes) {
       fail('LIMIT_EXCEEDED', `Document version storage limit reached (${Math.floor(LIMITS.docVersionPerDocBytes / (1024 * 1024))} MiB per document). Delete older versions first.`);
     }
 
     const creationStats = store.one(`
-      SELECT COUNT(*) AS count, COALESCE(SUM(byte_length + reserved_bytes), 0) AS bytes
+      SELECT COUNT(*) AS count, COALESCE(SUM(byte_length + reserved_bytes + CASE WHEN status = 'ready' THEN COALESCE(length(CAST(selection_original AS BLOB)), 0) ELSE 0 END), 0) AS bytes
       FROM creation_doc_versions
       WHERE creation_id=?
     `, creationId);
     if (creationStats.count + addCount > LIMITS.docVersionPerCreationCount) {
       fail('LIMIT_EXCEEDED', `Creation version limit reached (${LIMITS.docVersionPerCreationCount} per Creation). Delete older versions first.`);
     }
-    if (creationStats.bytes + addBytes > LIMITS.docVersionPerCreationBytes) {
+    const creationInputBytes = store.one(`SELECT COALESCE(SUM(byte_length), 0) AS bytes FROM creation_doc_version_inputs WHERE creation_id=?`, creationId).bytes;
+    if (creationStats.bytes + creationInputBytes + addBytes > LIMITS.docVersionPerCreationBytes) {
       fail('LIMIT_EXCEEDED', `Creation version storage limit reached (${Math.floor(LIMITS.docVersionPerCreationBytes / (1024 * 1024))} MiB per Creation). Delete older versions first.`);
     }
 
     const nsStats = store.one(`
-      SELECT COUNT(*) AS count, COALESCE(SUM(byte_length + reserved_bytes), 0) AS bytes
+      SELECT COUNT(*) AS count, COALESCE(SUM(byte_length + reserved_bytes + CASE WHEN status = 'ready' THEN COALESCE(length(CAST(selection_original AS BLOB)), 0) ELSE 0 END), 0) AS bytes
       FROM creation_doc_versions
     `);
     if (nsStats.count + addCount > LIMITS.docVersionNamespaceCount) {
       fail('LIMIT_EXCEEDED', `Workspace version limit reached (${LIMITS.docVersionNamespaceCount} total). Delete older versions first.`);
     }
-    if (nsStats.bytes + addBytes > LIMITS.docVersionNamespaceBytes) {
+    const nsInputBytes = store.one(`SELECT COALESCE(SUM(byte_length), 0) AS bytes FROM creation_doc_version_inputs`).bytes;
+    if (nsStats.bytes + nsInputBytes + addBytes > LIMITS.docVersionNamespaceBytes) {
       fail('LIMIT_EXCEEDED', `Workspace version storage limit reached (${Math.floor(LIMITS.docVersionNamespaceBytes / (1024 * 1024))} MiB total). Delete older versions first.`);
     }
+  };
+
+  const recordBatchReceipt = (id, bindingRevision, filePath, batchId, requestDigest, canonicalBatchId = null) => {
+    store.run(`
+      INSERT INTO creation_doc_version_batches (
+        creation_id, binding_revision, file_path, batch_id, request_digest, canonical_batch_id, created_at
+      ) VALUES (?,?,?,?,?,?,?)
+    `, id, bindingRevision, filePath, batchId, requestDigest, canonicalBatchId, now());
+    store.run(`
+      DELETE FROM creation_doc_version_batches
+      WHERE creation_id=? AND rowid NOT IN (
+        SELECT rowid FROM creation_doc_version_batches
+        WHERE creation_id=? ORDER BY rowid DESC LIMIT 200
+      )
+    `, id, id);
   };
 
   return {
@@ -630,6 +673,37 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
       });
     },
 
+    getModelInput(creationId, { bindingRevision, filePath, versionId }) {
+      // Internal only. Never project prompt bodies or attachment bytes onto the wire.
+      const row = store.one(`
+        SELECT i.batch_id, i.input_json
+        FROM creation_doc_versions AS v JOIN creation_doc_version_inputs AS i
+          ON i.creation_id=v.creation_id AND i.binding_revision=v.binding_revision
+          AND i.file_path=v.file_path AND i.batch_id=v.snapshot_batch_id
+        WHERE v.creation_id=? AND v.binding_revision=? AND v.file_path=? AND v.id=?
+      `, creationId, bindingRevision, filePath, versionId);
+      return row ? { batchId: row.batch_id, ...JSON.parse(row.input_json) } : null;
+    },
+
+    findBatchReplay(creationId, { expectedBindingRevision, filePath, batchId, requestDigest }) {
+      const { id, bindingRevision } = assertCurrentBinding(creationId, expectedBindingRevision);
+      const receipt = store.one(`
+        SELECT request_digest, canonical_batch_id FROM creation_doc_version_batches
+        WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
+      `, id, bindingRevision, filePath, batchId);
+      const canonicalBatchId = receipt?.canonical_batch_id ?? batchId;
+      const rows = store.all(`
+        SELECT * FROM creation_doc_versions
+        WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
+        ORDER BY ordinal ASC, created_at ASC, id ASC
+      `, id, bindingRevision, filePath, canonicalBatchId);
+      if (!rows.length && !receipt) return null;
+      if (!requestDigest || (receipt?.request_digest ?? rows[0]?.request_digest) !== requestDigest) {
+        fail('CONFLICT', 'Batch identifier already exists with different parameters');
+      }
+      return { bindingRevision, batchId: canonicalBatchId, deduplicated: true, versions: rows.map(row => projectDocVersion(row)) };
+    },
+
     reserveModelBatch(creationId, {
       expectedBindingRevision,
       filePath,
@@ -642,6 +716,9 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
       selectionEnd = null,
       selectionOriginal = null,
       referenceMeta = null,
+      originalInput = null,
+      snapshotBatchId = null,
+      sourceVersionId = null,
       triggeredBy = 'ui',
       candidates = [],
     } = {}) {
@@ -666,26 +743,27 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
 
       return store.transaction(() => {
         const { id, bindingRevision } = assertCurrentBinding(creationId, expectedBindingRevision);
-        const existingBatch = store.all(`
-          SELECT * FROM creation_doc_versions
-          WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
-          ORDER BY ordinal ASC, created_at ASC, id ASC
-        `, id, bindingRevision, normalizedPath, safeBatchId);
-        const existingReceipt = store.one(`
-          SELECT request_digest FROM creation_doc_version_batches
-          WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
-        `, id, bindingRevision, normalizedPath, safeBatchId);
-        if (existingBatch.length > 0 || existingReceipt) {
-          const existingDigest = existingReceipt?.request_digest ?? existingBatch[0]?.request_digest;
-          if (safeDigest && existingDigest === safeDigest) {
-            return {
-              bindingRevision,
-              batchId: safeBatchId,
-              deduplicated: true,
-              versions: existingBatch.map(row => projectDocVersion(row, { includeContent: false })),
-            };
+        const replay = this.findBatchReplay(id, {
+          expectedBindingRevision, filePath: normalizedPath, batchId: safeBatchId, requestDigest: safeDigest,
+        });
+        if (replay) return replay;
+
+        if (sourceVersionId) {
+          const source = store.one(`
+            SELECT snapshot_batch_id FROM creation_doc_versions
+            WHERE creation_id=? AND binding_revision=? AND file_path=? AND id=?
+          `, id, bindingRevision, normalizedPath, sourceVersionId);
+          if (!source || (source.snapshot_batch_id ?? null) !== snapshotBatchId) {
+            fail('CONFLICT', 'Source candidate changed or was deleted');
           }
-          fail('CONFLICT', 'Batch identifier already exists with different parameters');
+          const running = store.one(`
+            SELECT * FROM creation_doc_versions
+            WHERE creation_id=? AND binding_revision=? AND file_path=? AND source_version_id=? AND status='running'
+          `, id, bindingRevision, normalizedPath, sourceVersionId);
+          if (running) {
+            recordBatchReceipt(id, bindingRevision, normalizedPath, safeBatchId, safeDigest, running.batch_id);
+            return { bindingRevision, batchId: running.batch_id, deduplicated: true, versions: [projectDocVersion(running)] };
+          }
         }
 
         const runningInDoc = store.one(`
@@ -696,27 +774,20 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
           fail('BUSY', 'A version generation batch is already running for this document');
         }
 
-        const reservedPerRow = LIMITS.docVersionBytes;
-        checkQuotas(id, bindingRevision, normalizedPath, candidates.length, candidates.length * reservedPerRow);
+        const selOrigBytes = safeSelOriginal ? Buffer.byteLength(safeSelOriginal, 'utf8') : 0;
+        const reservedPerRow = LIMITS.docVersionBytes + selOrigBytes;
+        const inputJson = originalInput ? JSON.stringify(originalInput) : null;
+        const inputBytes = inputJson ? Buffer.byteLength(inputJson, 'utf8') : 0;
+        checkQuotas(id, bindingRevision, normalizedPath, candidates.length, candidates.length * reservedPerRow + inputBytes);
+        if (inputJson) {
+          store.run(`
+            INSERT INTO creation_doc_version_inputs (creation_id, binding_revision, file_path, batch_id, input_json, byte_length)
+            VALUES (?,?,?,?,?,?)
+          `, id, bindingRevision, normalizedPath, safeBatchId, inputJson, inputBytes);
+        }
 
         const baseTime = Date.now();
-        if (safeDigest) {
-          store.run(`
-            INSERT INTO creation_doc_version_batches (
-              creation_id, binding_revision, file_path, batch_id, request_digest, created_at
-            ) VALUES (?,?,?,?,?,?)
-          `, id, bindingRevision, normalizedPath, safeBatchId, safeDigest, new Date(baseTime).toISOString());
-          // Keep batch receipt table bounded per Creation (retain newest 200).
-          store.run(`
-            DELETE FROM creation_doc_version_batches
-            WHERE creation_id=? AND rowid NOT IN (
-              SELECT rowid FROM creation_doc_version_batches
-              WHERE creation_id=?
-              ORDER BY created_at DESC, batch_id DESC
-              LIMIT 200
-            )
-          `, id, id);
-        }
+        if (safeDigest) recordBatchReceipt(id, bindingRevision, normalizedPath, safeBatchId, safeDigest);
         const versions = [];
         candidates.forEach((candidate, ordinal) => {
           const versionId = candidate.versionId ? safeId(candidate.versionId) : randomUUID();
@@ -729,13 +800,15 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
               content, byte_length, reserved_bytes, content_hash, word_count, created_at, finished_at,
               batch_id, ordinal, model_ref, effort, prompt, mode, base_content_hash, error_code, request_digest,
               incomplete, incomplete_reason, continuation_rounds,
-              selection_start, selection_end, selection_original, candidate_fragment, reference_meta, triggered_by
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+              selection_start, selection_end, selection_original, fragment_length, reference_meta, triggered_by,
+              snapshot_batch_id, source_version_id
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
           `, id, bindingRevision, normalizedPath, versionId, safeLabel, '', 'model', 'running',
           null, 0, reservedPerRow, null, 0, ts, null,
           safeBatchId, ordinal, candidate.modelRef, candidate.effort ?? null, safePrompt, mode, safeBaseHash, null, safeDigest,
           0, null, 0,
-          safeSelStart, safeSelEnd, safeSelOriginal, null, safeRefMetaJson, safeTriggeredBy);
+          safeSelStart, safeSelEnd, safeSelOriginal, null, safeRefMetaJson, safeTriggeredBy,
+          inputJson ? safeBatchId : snapshotBatchId, sourceVersionId);
           const row = store.one(`
             SELECT * FROM creation_doc_versions
             WHERE creation_id=? AND binding_revision=? AND file_path=? AND id=?
@@ -752,7 +825,7 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
       versionId,
       status,
       content = null,
-      candidateFragment = null,
+      fragmentLength = null,
       incomplete = false,
       incompleteReason = null,
       continuationRounds = 0,
@@ -767,12 +840,14 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
       validateBindingRevision(bindingRevision, 'bindingRevision');
 
       let readyMeta = null;
-      let safeFragment = null;
+      let safeFragLen = null;
       if (status === 'ready') {
         readyMeta = assertValidUtf8Text(content, LIMITS.docVersionBytes, 'version content');
-        if (candidateFragment != null) {
-          assertValidUtf8Text(candidateFragment, LIMITS.docVersionBytes, 'candidate fragment');
-          safeFragment = candidateFragment;
+        if (fragmentLength != null) {
+          if (!Number.isSafeInteger(fragmentLength) || fragmentLength < 0 || fragmentLength > content.length) {
+            fail('INVALID_REQUEST', 'Invalid candidate fragment length');
+          }
+          safeFragLen = fragmentLength;
         }
       }
       const safeIncomplete = status === 'ready' && Boolean(incomplete) ? 1 : 0;
@@ -798,18 +873,18 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
           const wordCount = countCanvasWords(content);
           store.run(`
             UPDATE creation_doc_versions
-            SET status='ready', content=?, candidate_fragment=?, byte_length=?, reserved_bytes=0,
+            SET status='ready', content=?, fragment_length=?, byte_length=?, reserved_bytes=0,
                 content_hash=?, word_count=?, finished_at=?, error_code=NULL,
                 incomplete=?, incomplete_reason=?, continuation_rounds=?
             WHERE creation_id=? AND binding_revision=? AND file_path=? AND id=? AND status='running'
-          `, content, safeFragment, readyMeta.byteLength, readyMeta.contentHash, wordCount, finishedAt,
+          `, content, safeFragLen, readyMeta.byteLength, readyMeta.contentHash, wordCount, finishedAt,
           safeIncomplete, safeIncompleteReason, safeRounds,
           current.id, bindingRevision, normalizedPath, safeVersionId);
         } else {
           const safeErrorCode = typeof errorCode === 'string' && /^[a-z0-9_]{1,64}$/.test(errorCode) ? errorCode : status;
           store.run(`
             UPDATE creation_doc_versions
-            SET status=?, content=NULL, candidate_fragment=NULL, byte_length=0, reserved_bytes=0,
+            SET status=?, content=NULL, selection_original=NULL, fragment_length=NULL, byte_length=0, reserved_bytes=0,
                 content_hash=NULL, word_count=0, finished_at=?, error_code=?,
                 incomplete=0, incomplete_reason=NULL, continuation_rounds=?
             WHERE creation_id=? AND binding_revision=? AND file_path=? AND id=? AND status='running'
@@ -965,7 +1040,7 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
           ? validateBindingRevision(targetBinding, 'bindingRevision')
           : currentBinding;
         const existing = store.one(`
-          SELECT status FROM creation_doc_versions
+          SELECT status, snapshot_batch_id FROM creation_doc_versions
           WHERE creation_id=? AND binding_revision=? AND file_path=? AND id=?
         `, id, effectiveBinding, normalizedPath, safeVersionId);
         if (!existing) {
@@ -978,6 +1053,15 @@ export function createDocVersionStore(store, { normalizeDocFilePath, bindingRevO
           DELETE FROM creation_doc_versions
           WHERE creation_id=? AND binding_revision=? AND file_path=? AND id=?
         `, id, effectiveBinding, normalizedPath, safeVersionId);
+        if (existing.snapshot_batch_id) {
+          store.run(`
+            DELETE FROM creation_doc_version_inputs
+            WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
+              AND NOT EXISTS (SELECT 1 FROM creation_doc_versions
+                WHERE creation_id=? AND binding_revision=? AND file_path=? AND snapshot_batch_id=?)
+          `, id, effectiveBinding, normalizedPath, existing.snapshot_batch_id,
+          id, effectiveBinding, normalizedPath, existing.snapshot_batch_id);
+        }
         return { deleted: true, versionId: safeVersionId, bindingRevision: currentBinding };
       });
     },

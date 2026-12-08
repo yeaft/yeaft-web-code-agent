@@ -10,7 +10,7 @@ import {
   safeId,
 } from './constants.js';
 import { inferCategoryFromKind, normalizeCategory } from './categories.js';
-import { abortable } from './ai-assistant.js';
+import { abortable, CREATION_GRANT_REVOKED } from './ai-assistant.js';
 import { capturePinnedWorkspaceBinding, supportsPinnedQaWorkspace } from './qa-tools.js';
 import {
   assertValidUtf8Text,
@@ -28,8 +28,9 @@ const THINKING_HEARTBEAT_MS = 2000;
 const DEFAULT_FALLBACK_MAX_OUTPUT_TOKENS = 32_768;
 const MIN_OUTPUT_HEADROOM_TOKENS = 512;
 const MAX_CONTINUATION_ROUNDS = 3;
-const CONTINUATION_OVERLAP_BUFFER_CHARS = 320;
 const CONTINUATION_OVERLAP_SCAN_CHARS = 600;
+const CONTINUATION_OVERLAP_BUFFER_CHARS = CONTINUATION_OVERLAP_SCAN_CHARS;
+const FATAL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const MODEL_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$/;
 const EFFORT_RE = /^(?:minimal|low|medium|high|xhigh|max|ultra)$/;
 const NORMAL_STOP_REASONS = new Set(['end_turn', 'stop_sequence', 'stop']);
@@ -41,9 +42,9 @@ const FD_PATH = fd => `/proc/self/fd/${fd}`;
 // Process-wide cap across owner namespaces for version generation model calls.
 let activeGlobalVersionRuns = 0;
 
-function unwrapOutputFence(text, reference = '') {
+function unwrapOutputFence(text, preserveFence) {
   if (typeof text !== 'string') return '';
-  if (reference.includes('```')) return text;
+  if (preserveFence) return text;
   const match = /^```[^`\r\n]*\r?\n(?:([\s\S]*?)\r?\n)?```$/.exec(text.trim());
   const body = match?.[1] ?? '';
   return match && !body.includes('```') ? body : text;
@@ -121,7 +122,12 @@ function readRegularFileFromFd(fd, maxBytes, label) {
       fail('FILE_IS_BINARY', `${label} is a binary file and cannot be used as text context`);
     }
   }
-  const text = rawBytes.toString('utf8');
+  let text;
+  try {
+    text = FATAL_UTF8_DECODER.decode(rawBytes);
+  } catch {
+    fail('INVALID_REQUEST', `${label} is not valid UTF-8 text`);
+  }
   if (!text.isWellFormed()) {
     fail('INVALID_REQUEST', `${label} is not valid UTF-8 text`);
   }
@@ -586,6 +592,7 @@ async function generateCandidateWithContinuation({
   onDelta,
   onPhase,
   seedText = '',
+  maxAllowedBytes = LIMITS.docVersionBytes,
   maxContinuationRounds = MAX_CONTINUATION_ROUNDS,
 }) {
   let accumulated = String(seedText || '');
@@ -607,29 +614,48 @@ async function generateCandidateWithContinuation({
 
   if (!seedText) {
     onPhase?.('thinking', { continuationRound: 0 });
-    let sawFirstText = false;
-    const first = await runSingleGenerationRound({
-      adapter,
-      modelRef: candidate.modelRef,
-      effort: candidate.effort,
-      maxTokens: candidate.plannedMaxTokens,
-      system: prompts.system,
-      messages: [{ role: 'user', content: prompts.user }],
-      requestIdentity,
-      signal,
-      maxAllowedBytes: LIMITS.docVersionBytes,
-      initialBytes: 0,
-      onTextDelta: delta => {
-        if (!sawFirstText) {
-          sawFirstText = true;
-          onPhase?.('streaming', { continuationRound: 0 });
-        }
-        onDelta?.(delta);
-      },
-      onThinkingHeartbeat: () => {
-        if (!sawFirstText) onPhase?.('thinking', { continuationRound: 0 });
-      },
-    });
+    const runInitialRound = async (user, round, maxTokens) => {
+      let emitted = '';
+      try {
+        return await runSingleGenerationRound({
+          adapter, modelRef: candidate.modelRef, effort: candidate.effort,
+          maxTokens, system: prompts.system, messages: [{ role: 'user', content: user }],
+          requestIdentity, signal, maxAllowedBytes,
+          onTextDelta: delta => {
+            if (!emitted) onPhase?.('streaming', { continuationRound: round });
+            emitted += delta;
+            onDelta?.(delta);
+          },
+          onThinkingHeartbeat: () => {
+            if (!emitted) onPhase?.(round ? 'continuing' : 'thinking', { continuationRound: round });
+          },
+        });
+      } catch (error) {
+        if (!emitted.trim() || error?.code === 'INVALID_MODEL_RESPONSE') throw error;
+        return {
+          text: emitted,
+          incompleteReason: signal.aborted ? 'cancelled'
+            : error?.code === 'LIMIT_EXCEEDED' ? 'size_limit' : 'stream_interrupted',
+        };
+      }
+    };
+    let first = await runInitialRound(prompts.user, 0, candidate.plannedMaxTokens);
+    // Reasoning alone may consume the entire first turn. Retry once with a direct prose cue.
+    if (TRUNCATED_STOP_REASONS.has(first.stopReason) && !first.text.trim()) {
+      const retryPrompt = locale === 'zh-CN'
+        ? '你的上一轮回复在推理阶段就耗尽了输出上限，尚未输出任何正文。请直接输出最终正文文本，不要再花费过多篇幅进行前置思考，也不要输出解释。'
+        : 'Your previous turn exhausted its token limit during reasoning before emitting any prose. Output the requested text directly now without lengthy preamble or meta commentary.';
+      const user = `${prompts.user}\n\n${retryPrompt}`;
+      const retryMaxTokens = computeRoundMaxTokens([{ role: 'user', content: user }]);
+      if (retryMaxTokens >= MIN_OUTPUT_HEADROOM_TOKENS) {
+        continuationRounds = 1;
+        onPhase?.('continuing', { continuationRound: 1 });
+        first = await runInitialRound(user, 1, retryMaxTokens);
+      }
+    }
+    if (first.incompleteReason) {
+      return { text: first.text, incomplete: true, incompleteReason: first.incompleteReason, continuationRounds };
+    }
     accumulated = first.text;
     totalBytes = first.totalBytes;
 
@@ -637,7 +663,7 @@ async function generateCandidateWithContinuation({
       fail('INVALID_MODEL_RESPONSE', `Model response ended abnormally (${first.stopReason})`);
     }
     if (!TRUNCATED_STOP_REASONS.has(first.stopReason)) {
-      return { text: accumulated, incomplete: false, incompleteReason: null, continuationRounds: 0 };
+      return { text: accumulated, incomplete: false, incompleteReason: null, continuationRounds };
     }
     // Truncated at provider per-turn output limit — proceed to seamless continuation
     incomplete = true;
@@ -648,10 +674,14 @@ async function generateCandidateWithContinuation({
     incompleteReason = 'max_tokens';
   }
 
-  for (let round = 1; round <= maxContinuationRounds; round += 1) {
-    signal.throwIfAborted();
+  for (let round = continuationRounds + 1; round <= maxContinuationRounds; round += 1) {
+    if (signal.aborted) {
+      if (accumulated.length === seedText.length) signal.throwIfAborted();
+      incompleteReason = 'cancelled';
+      break;
+    }
     if (!accumulated.trim()) break;
-    if (totalBytes >= LIMITS.docVersionBytes - 512) {
+    if (totalBytes >= maxAllowedBytes - 512) {
       incomplete = true;
       incompleteReason = 'size_limit';
       break;
@@ -696,7 +726,7 @@ async function generateCandidateWithContinuation({
         messages: continuationMessages,
         requestIdentity,
         signal,
-        maxAllowedBytes: LIMITS.docVersionBytes,
+        maxAllowedBytes,
         initialBytes: totalBytes,
         onTextDelta: delta => {
           if (!prefixFlushed) {
@@ -737,10 +767,17 @@ async function generateCandidateWithContinuation({
       incomplete = true;
       incompleteReason = 'max_tokens';
     } catch (err) {
-      if (signal.aborted) throw err;
-      // Preserve all text generated so far rather than discarding a near-complete chapter!
+      // Even if interruption happens during overlap buffering, keep the new prose.
+      if (err?.code !== 'INVALID_MODEL_RESPONSE') flushPrefixBuffer();
+      if (accumulated.length === seedText.length && !emittedFromRound.trim()) throw err;
+      if (emittedFromRound) {
+        accumulated += emittedFromRound;
+        totalBytes = Buffer.byteLength(accumulated, 'utf8');
+        continuationRounds += 1;
+      }
       incomplete = true;
-      incompleteReason = err?.code === 'LIMIT_EXCEEDED' ? 'size_limit' : 'continuation_failed';
+      incompleteReason = signal.aborted ? 'cancelled'
+        : err?.code === 'LIMIT_EXCEEDED' ? 'size_limit' : 'continuation_failed';
       break;
     }
   }
@@ -769,6 +806,189 @@ export function createDocVersionService({
       ...extra,
     });
   };
+
+  function launchVersion({ id, expectedBindingRevision, filePath, batchId, versionId, meta,
+    adapter, candidate, prompts, locale, prefix = '', suffix = '', isSelection = false,
+    preserveFence = false, seedText = '', previousRounds = 0 }) {
+    const maxAllowedBytes = LIMITS.docVersionBytes - Buffer.byteLength(prefix, 'utf8') - Buffer.byteLength(suffix, 'utf8');
+    activeGlobalVersionRuns += 1;
+    const releaseSlot = () => { activeGlobalVersionRuns -= 1; };
+    try {
+      aiAssistant.launchManagedJob(
+        { creationId: id, filePath },
+        meta,
+        async ({ signal, emit }) => {
+          let seq = 0;
+          let deltaBuf = '';
+          let flushTimer = null;
+          let currentPhase = seedText ? 'continuing' : 'thinking';
+          let currentContRound = seedText ? 1 : 0;
+          const flushDeltas = (forcePhaseEvent = false) => {
+            if (flushTimer) {
+              clearTimeout(flushTimer);
+              flushTimer = null;
+            }
+            if (!deltaBuf && !forcePhaseEvent) return;
+            const chunk = deltaBuf;
+            deltaBuf = '';
+            seq += 1;
+            emit('doc_version_delta', {
+              bindingRevision: expectedBindingRevision,
+              batchId,
+              versionId,
+              seq,
+              delta: chunk,
+              phase: currentPhase,
+              ...(currentContRound > 0 ? { continuationRound: currentContRound } : {}),
+            });
+          };
+          const onDelta = delta => {
+            if (!delta) return;
+            deltaBuf += delta;
+            if (deltaBuf.length >= DELTA_FLUSH_CHARS) {
+              flushDeltas(false);
+            } else if (!flushTimer) {
+              flushTimer = setTimeout(() => flushDeltas(false), DELTA_FLUSH_MS);
+              flushTimer.unref?.();
+            }
+          };
+          const onPhase = (phase, info = {}) => {
+            currentPhase = phase;
+            if (Number.isInteger(info.continuationRound)) {
+              currentContRound = info.continuationRound;
+            }
+            flushDeltas(true);
+          };
+
+          const requestIdentity = {
+            instanceScope: 'creations-doc-versions',
+            ownerScope: typeof meta.ownerId === 'string' && meta.ownerId ? meta.ownerId : 'local',
+            sessionId: `docver:${versionId}`,
+            vpId: 'doc-version',
+            threadId: batchId,
+          };
+
+          if (seedText) { onDelta(seedText); flushDeltas(false); }
+
+          let finalStatus = 'failed';
+          let finalContent = null;
+          let finalFragmentLen = null;
+          let finalIncomplete = false;
+          let finalIncompleteReason = null;
+          let finalContinuationRounds = previousRounds;
+          let finalErrorCode = null;
+          try {
+            const genResult = await generateCandidateWithContinuation({
+              adapter,
+              candidate,
+              prompts,
+              locale,
+              requestIdentity,
+              signal,
+              onDelta,
+              onPhase,
+              seedText,
+              maxAllowedBytes,
+            });
+            flushDeltas(false);
+            const cleaned = seedText ? genResult.text : unwrapOutputFence(genResult.text, preserveFence);
+            if (!cleaned.trim()) fail('INVALID_MODEL_RESPONSE', 'Model returned empty output');
+            const assembled = `${prefix}${cleaned}${suffix}`;
+            assertValidUtf8Text(assembled, LIMITS.docVersionBytes, 'generated version');
+            finalStatus = 'ready';
+            finalContent = assembled;
+            finalFragmentLen = isSelection ? cleaned.length : null;
+            finalIncomplete = Boolean(genResult.incomplete || signal.aborted);
+            finalIncompleteReason = signal.aborted ? 'cancelled' : genResult.incompleteReason || null;
+            finalContinuationRounds += genResult.continuationRounds || 0;
+          } catch (error) {
+            flushDeltas(false);
+            finalStatus = signal.aborted ? 'cancelled' : 'failed';
+            finalErrorCode = classifyVersionErrorCode(error, signal);
+          } finally {
+            if (flushTimer) {
+              clearTimeout(flushTimer);
+              flushTimer = null;
+            }
+            deltaBuf = '';
+          }
+
+          const grantStillActive = signal.reason?.code !== CREATION_GRANT_REVOKED
+            && (typeof meta.isGrantActive !== 'function' || meta.isGrantActive());
+          if (!grantStillActive) {
+            finalStatus = 'cancelled';
+            finalContent = null;
+            finalFragmentLen = null;
+            finalIncomplete = false;
+            finalIncompleteReason = null;
+            finalErrorCode = 'cancelled';
+          }
+
+          let committedStatus = null;
+          try {
+            const settled = store.docVersions.settleModelVersion(id, {
+              bindingRevision: expectedBindingRevision,
+              filePath,
+              versionId,
+              status: finalStatus,
+              content: finalContent,
+              fragmentLength: finalFragmentLen,
+              incomplete: finalIncomplete,
+              incompleteReason: finalIncompleteReason,
+              continuationRounds: finalContinuationRounds,
+              errorCode: finalErrorCode,
+              requireCurrentBinding: finalStatus === 'ready',
+            });
+            if (settled.committed) {
+              committedStatus = settled.version?.status ?? finalStatus;
+            } else if (settled.reason === 'binding_changed') {
+              const fallback = store.docVersions.settleModelVersion(id, {
+                bindingRevision: expectedBindingRevision,
+                filePath,
+                versionId,
+                status: 'cancelled',
+                errorCode: 'binding_changed',
+                requireCurrentBinding: false,
+              });
+              if (fallback.committed) committedStatus = fallback.version?.status ?? 'cancelled';
+            }
+          } catch (settleErr) {
+            if (finalStatus === 'ready') {
+              try {
+                const failedFallback = store.docVersions.settleModelVersion(id, {
+                  bindingRevision: expectedBindingRevision,
+                  filePath,
+                  versionId,
+                  status: 'failed',
+                  errorCode: classifyVersionErrorCode(settleErr, signal),
+                  requireCurrentBinding: false,
+                });
+                if (failedFallback.committed) committedStatus = failedFallback.version?.status ?? 'failed';
+              } catch (fallbackErr) {
+                console.warn('[CreationDocVersions] failed to settle version row:', versionId, fallbackErr?.message);
+              }
+            } else if (settleErr?.code !== 'NOT_FOUND') {
+              console.warn('[CreationDocVersions] failed to settle version row:', versionId, settleErr?.message);
+            }
+          }
+          if (committedStatus) {
+            notifyChanged(id, expectedBindingRevision, filePath, {
+              batchId,
+              versionId,
+              status: committedStatus,
+              incomplete: committedStatus === 'ready' && finalIncomplete,
+              action: 'settled',
+            });
+          }
+        },
+        releaseSlot,
+        { jobId: versionId, durable: true },
+      );
+    } catch (error) {
+      releaseSlot();
+      throw error;
+    }
+  }
 
   return {
     listVersions(creationId, payload = {}) {
@@ -866,6 +1086,7 @@ export function createDocVersionService({
 
       let baseContent = '';
       let baseContentHash = null;
+      let outlineHash = null;
       let selectionRange = null;
       let selectionOriginal = null;
       let outline = '';
@@ -902,7 +1123,12 @@ export function createDocVersionService({
         }
       } else {
         outline = boundedText(payload.outline ?? '', LIMITS.docVersionInputBytes, 'outline', { required: true });
-        baseContentHash = sha256Utf8(outline);
+        outlineHash = sha256Utf8(outline);
+        // Outline mode drafts fresh prose; keep document baseContentHash null (or hash of baseContent if explicitly supplied)
+        // so UI stale-base comparisons never falsely compare the outline hash against document bytes.
+        baseContentHash = typeof payload.baseContent === 'string' && payload.baseContent.length > 0
+          ? assertValidUtf8Text(payload.baseContent, LIMITS.docVersionBytes, 'base document').contentHash
+          : null;
       }
 
       // Resolve unified reference context (project files + temporary attachments) once
@@ -1039,6 +1265,7 @@ export function createDocVersionService({
         instruction,
         extraContext,
         baseContentHash,
+        ...(outlineHash ? { outlineHash } : {}),
         selectionRange,
         references: referenceItems.map(r => ({ kind: r.kind, path: r.path ?? null, name: r.name, hash: r.hash })),
         models: rawModels.map(m => ({
@@ -1048,35 +1275,11 @@ export function createDocVersionService({
         })),
       })).digest('hex');
 
-      const existingReplay = store.all(`
-        SELECT id FROM creation_doc_versions
-        WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
-        LIMIT 1
-      `, id, expectedBindingRevision, filePath, batchId);
-      const existingReceipt = store.one(`
-        SELECT batch_id FROM creation_doc_version_batches
-        WHERE creation_id=? AND binding_revision=? AND file_path=? AND batch_id=?
-      `, id, expectedBindingRevision, filePath, batchId);
-      if (existingReplay.length > 0 || existingReceipt) {
-        return store.docVersions.reserveModelBatch(id, {
-          expectedBindingRevision,
-          filePath,
-          batchId,
-          requestDigest,
-          prompt: instruction,
-          mode,
-          baseContentHash,
-          selectionStart: selectionRange?.start ?? null,
-          selectionEnd: selectionRange?.end ?? null,
-          selectionOriginal,
-          referenceMeta,
-          triggeredBy,
-          candidates: rawModels.map((m, idx) => ({
-            modelRef: String(m?.modelRef || '').trim() || `model-${idx}`,
-            effort: m?.effort ?? null,
-          })),
-        });
-      }
+      const findReplay = () => store.docVersions.findBatchReplay(id, {
+        expectedBindingRevision, filePath, batchId, requestDigest,
+      });
+      const replay = findReplay();
+      if (replay) return replay;
 
       aiAssistant.assertCanStartSlots(meta, rawModels.length);
       if (activeGlobalVersionRuns + rawModels.length > LIMITS.docVersionMaxConcurrentRuns) {
@@ -1101,12 +1304,23 @@ export function createDocVersionService({
         return { ...validated, versionId: randomUUID() };
       });
 
-      // Re-check slots after awaiting adapter initialization.
+      aiAssistant.assertCanStartSlots(meta, 0);
+      const racedReplay = findReplay();
+      if (racedReplay) return racedReplay;
+      // Re-check slots and grant revocation after awaiting adapter initialization.
       aiAssistant.assertCanStartSlots(meta, validatedCandidates.length);
       if (activeGlobalVersionRuns + validatedCandidates.length > LIMITS.docVersionMaxConcurrentRuns) {
         fail('BUSY', `Too many concurrent model version generations (max ${LIMITS.docVersionMaxConcurrentRuns})`);
       }
 
+      const originalInput = {
+        prompts,
+        locale,
+        prefix: selectionRange ? baseContent.slice(0, selectionRange.start) : '',
+        suffix: selectionRange ? baseContent.slice(selectionRange.end) : '',
+        preserveFence: (selectionOriginal ?? baseContent).includes('```'),
+        selectionOriginal,
+      };
       const reserved = store.docVersions.reserveModelBatch(id, {
         expectedBindingRevision,
         filePath,
@@ -1119,6 +1333,7 @@ export function createDocVersionService({
         selectionEnd: selectionRange?.end ?? null,
         selectionOriginal,
         referenceMeta,
+        originalInput,
         triggeredBy,
         candidates: validatedCandidates,
       });
@@ -1152,191 +1367,11 @@ export function createDocVersionService({
         for (let i = 0; i < validatedCandidates.length; i += 1) {
           const candidate = validatedCandidates[i];
           const versionRow = reserved.versions[i];
-          activeGlobalVersionRuns += 1;
-          let slotReleased = false;
-          const releaseSlot = () => {
-            if (!slotReleased) {
-              slotReleased = true;
-              activeGlobalVersionRuns = Math.max(0, activeGlobalVersionRuns - 1);
-            }
-          };
-
-          try {
-            aiAssistant.launchManagedJob(
-              { creationId: id, filePath },
-              meta,
-              async ({ signal, emit }) => {
-                let seq = 0;
-                let deltaBuf = '';
-                let flushTimer = null;
-                let currentPhase = 'thinking';
-                let currentContRound = 0;
-                const flushDeltas = (forcePhaseEvent = false) => {
-                  if (flushTimer) {
-                    clearTimeout(flushTimer);
-                    flushTimer = null;
-                  }
-                  if (!deltaBuf && !forcePhaseEvent) return;
-                  const chunk = deltaBuf;
-                  deltaBuf = '';
-                  seq += 1;
-                  emit('doc_version_delta', {
-                    bindingRevision: expectedBindingRevision,
-                    batchId,
-                    versionId: versionRow.id,
-                    seq,
-                    delta: chunk,
-                    phase: currentPhase,
-                    ...(currentContRound > 0 ? { continuationRound: currentContRound } : {}),
-                  });
-                };
-                const onDelta = delta => {
-                  if (!delta) return;
-                  deltaBuf += delta;
-                  if (deltaBuf.length >= DELTA_FLUSH_CHARS) {
-                    flushDeltas(false);
-                  } else if (!flushTimer) {
-                    flushTimer = setTimeout(() => flushDeltas(false), DELTA_FLUSH_MS);
-                    flushTimer.unref?.();
-                  }
-                };
-                const onPhase = (phase, info = {}) => {
-                  currentPhase = phase;
-                  if (Number.isInteger(info.continuationRound)) {
-                    currentContRound = info.continuationRound;
-                  }
-                  flushDeltas(true);
-                };
-
-                const requestIdentity = {
-                  instanceScope: 'creations-doc-versions',
-                  ownerScope: typeof meta.ownerId === 'string' && meta.ownerId ? meta.ownerId : 'local',
-                  sessionId: `docver:${versionRow.id}`,
-                  vpId: 'doc-version',
-                  threadId: batchId,
-                };
-
-                let finalStatus = 'failed';
-                let finalContent = null;
-                let finalFragment = null;
-                let finalIncomplete = false;
-                let finalIncompleteReason = null;
-                let finalContinuationRounds = 0;
-                let finalErrorCode = null;
-                try {
-                  const genResult = await generateCandidateWithContinuation({
-                    adapter: configured.adapter,
-                    candidate,
-                    prompts,
-                    locale,
-                    requestIdentity,
-                    signal,
-                    onDelta,
-                    onPhase,
-                  });
-                  flushDeltas(false);
-                  signal.throwIfAborted();
-                  const cleaned = unwrapOutputFence(genResult.text, mode === 'rewrite_selection'
-                    ? baseContent.slice(selectionRange.start, selectionRange.end)
-                    : baseContent);
-                  if (!cleaned.trim()) {
-                    fail('INVALID_MODEL_RESPONSE', 'Model returned empty output');
-                  }
-                  const assembled = mode === 'rewrite_selection'
-                    ? baseContent.slice(0, selectionRange.start) + cleaned + baseContent.slice(selectionRange.end)
-                    : cleaned;
-                  assertValidUtf8Text(assembled, LIMITS.docVersionBytes, 'generated version');
-                  finalStatus = 'ready';
-                  finalContent = assembled;
-                  finalFragment = mode === 'rewrite_selection' ? cleaned : null;
-                  finalIncomplete = Boolean(genResult.incomplete);
-                  finalIncompleteReason = genResult.incompleteReason || null;
-                  finalContinuationRounds = genResult.continuationRounds || 0;
-                } catch (error) {
-                  flushDeltas(false);
-                  finalStatus = signal.aborted ? 'cancelled' : 'failed';
-                  finalErrorCode = classifyVersionErrorCode(error, signal);
-                } finally {
-                  if (flushTimer) {
-                    clearTimeout(flushTimer);
-                    flushTimer = null;
-                  }
-                  deltaBuf = '';
-                }
-
-                if (finalStatus === 'ready' && signal.aborted) {
-                  finalStatus = 'cancelled';
-                  finalContent = null;
-                  finalFragment = null;
-                  finalIncomplete = false;
-                  finalIncompleteReason = null;
-                  finalErrorCode = 'cancelled';
-                }
-
-                let committedStatus = null;
-                try {
-                  const settled = store.docVersions.settleModelVersion(id, {
-                    bindingRevision: expectedBindingRevision,
-                    filePath,
-                    versionId: versionRow.id,
-                    status: finalStatus,
-                    content: finalContent,
-                    candidateFragment: finalFragment,
-                    incomplete: finalIncomplete,
-                    incompleteReason: finalIncompleteReason,
-                    continuationRounds: finalContinuationRounds,
-                    errorCode: finalErrorCode,
-                    requireCurrentBinding: finalStatus === 'ready',
-                  });
-                  if (settled.committed) {
-                    committedStatus = settled.version?.status ?? finalStatus;
-                  } else if (settled.reason === 'binding_changed') {
-                    const fallback = store.docVersions.settleModelVersion(id, {
-                      bindingRevision: expectedBindingRevision,
-                      filePath,
-                      versionId: versionRow.id,
-                      status: 'cancelled',
-                      errorCode: 'binding_changed',
-                      requireCurrentBinding: false,
-                    });
-                    if (fallback.committed) committedStatus = fallback.version?.status ?? 'cancelled';
-                  }
-                } catch (settleErr) {
-                  if (finalStatus === 'ready') {
-                    try {
-                      const failedFallback = store.docVersions.settleModelVersion(id, {
-                        bindingRevision: expectedBindingRevision,
-                        filePath,
-                        versionId: versionRow.id,
-                        status: 'failed',
-                        errorCode: classifyVersionErrorCode(settleErr, signal),
-                        requireCurrentBinding: false,
-                      });
-                      if (failedFallback.committed) committedStatus = failedFallback.version?.status ?? 'failed';
-                    } catch (fallbackErr) {
-                      console.warn('[CreationDocVersions] failed to settle version row:', versionRow.id, fallbackErr?.message);
-                    }
-                  } else if (settleErr?.code !== 'NOT_FOUND') {
-                    console.warn('[CreationDocVersions] failed to settle version row:', versionRow.id, settleErr?.message);
-                  }
-                }
-                if (committedStatus) {
-                  notifyChanged(id, expectedBindingRevision, filePath, {
-                    batchId,
-                    versionId: versionRow.id,
-                    status: committedStatus,
-                    incomplete: finalIncomplete,
-                    action: 'settled',
-                  });
-                }
-              },
-              releaseSlot,
-              { jobId: versionRow.id, durable: true },
-            );
-          } catch (launchErr) {
-            releaseSlot();
-            throw launchErr;
-          }
+          launchVersion({ id, expectedBindingRevision, filePath, batchId, versionId: versionRow.id, meta,
+            adapter: configured.adapter, candidate, prompts, locale,
+            prefix: originalInput.prefix, suffix: originalInput.suffix,
+            isSelection: mode === 'rewrite_selection', preserveFence: originalInput.preserveFence,
+          });
           launchedIds.push(versionRow.id);
         }
       } catch (error) {
@@ -1370,35 +1405,47 @@ export function createDocVersionService({
       const expectedBindingRevision = validateBindingRevision(payload.expectedBindingRevision, 'expectedBindingRevision');
       const filePath = validateDocVersionFilePath(payload.filePath, normalizeDocFilePath);
       const sourceVersionId = safeId(payload.versionId);
-      const locale = payload.locale === 'zh-CN' || payload.locale === 'en' ? payload.locale : 'en';
-
-      const fetched = store.docVersions.getDocVersion(id, {
-        expectedBindingRevision,
-        bindingRevision: expectedBindingRevision,
-        filePath,
-        versionId: sourceVersionId,
+      const batchId = payload.batchId != null && payload.batchId !== '' ? safeId(payload.batchId) : randomUUID();
+      const requestDigest = createHash('sha256').update(`cont:${sourceVersionId}:${batchId}`).digest('hex');
+      const findReplay = () => store.docVersions.findBatchReplay(id, {
+        expectedBindingRevision, filePath, batchId, requestDigest,
       });
-      if (fetched.archived) fail('INVALID_REQUEST', 'Archived versions cannot be continued');
-      const src = fetched.version;
-      if (src.status !== 'ready' || typeof src.content !== 'string' || !src.content.trim()) {
-        fail('INVALID_STATE', 'Only completed versions with content can be continued');
+      const replay = findReplay();
+      if (replay) return replay;
+
+      const { version: src } = store.docVersions.getDocVersion(id, {
+        expectedBindingRevision, filePath, versionId: sourceVersionId,
+      });
+      if (!src.modelRef) fail('INVALID_REQUEST', 'Only model-generated versions can be continued');
+      const retry = src.status === 'failed' || src.status === 'cancelled';
+      if (!retry && (src.status !== 'ready' || !src.content?.trim())) {
+        fail('INVALID_STATE', 'Only finished model candidates can be continued or retried');
       }
-      if (!src.modelRef) {
-        fail('INVALID_REQUEST', 'Only model-generated versions can be continued');
+      const input = store.docVersions.getModelInput(id, {
+        bindingRevision: expectedBindingRevision, filePath, versionId: sourceVersionId,
+      });
+      if (!input && (retry || src.referenceMeta?.length)) {
+        fail('INVALID_STATE', 'Original generation input is unavailable; start a new generation to select reference materials again');
       }
+      const locale = input?.locale ?? (payload.locale === 'zh-CN' ? 'zh-CN' : 'en');
 
       const creation = store.getCreation(id);
       const category = normalizeCategory(creation.category ?? inferCategoryFromKind(creation.kind));
       const fileName = filePath.split('/').at(-1) || filePath;
-      const isSelection = src.mode === 'rewrite_selection'
-        && Number.isInteger(src.selectionStart)
-        && typeof src.candidateFragment === 'string';
-      const seedText = isSelection ? src.candidateFragment : src.content;
-      const prefix = isSelection ? src.content.slice(0, src.selectionStart) : '';
-      const suffix = isSelection ? src.content.slice(src.selectionStart + src.candidateFragment.length) : '';
+      const srcFragLen = Number.isInteger(src.fragmentLength)
+        ? src.fragmentLength
+        : (typeof src.candidateFragment === 'string' ? src.candidateFragment.length : null);
+      const isSelection = src.mode === 'rewrite_selection';
+      if (isSelection && !retry && (!Number.isInteger(src.selectionStart) || !Number.isInteger(srcFragLen)
+        || src.selectionStart + srcFragLen > src.content.length)) {
+        fail('INVALID_STATE', 'Original selection boundaries are unavailable');
+      }
+      const seedText = retry ? '' : isSelection ? src.content.slice(src.selectionStart, src.selectionStart + srcFragLen) : src.content;
+      const prefix = input?.prefix ?? (isSelection ? src.content.slice(0, src.selectionStart) : '');
+      const suffix = input?.suffix ?? (isSelection ? src.content.slice(src.selectionStart + srcFragLen) : '');
 
       const lang = locale === 'zh-CN' ? 'Simplified Chinese (zh-CN)' : 'English (en)';
-      const prompts = {
+      const prompts = input?.prompts ?? {
         system: `You are a skilled writer and editor for the ${category} category. Continue the unfinished text cleanly in ${lang} until it reaches a natural, complete ending. Never repeat already written passages and include no preamble or meta commentary.`,
         user: JSON.stringify({
           fileName,
@@ -1420,7 +1467,7 @@ export function createDocVersionService({
         candidate: {
           modelRef: src.modelRef,
           effort: src.effort ?? null,
-          label: `${src.label} (cont.)`,
+          label: src.label,
         },
         catalog,
         adapter: configured?.adapter,
@@ -1428,155 +1475,43 @@ export function createDocVersionService({
         promptTokens,
       });
 
-      const batchId = randomUUID();
+      aiAssistant.assertCanStartSlots(meta, 0);
+      const racedReplay = findReplay();
+      if (racedReplay) return racedReplay;
+      // Post-await admission & grant revocation fence (parity with generateVersions).
+      aiAssistant.assertCanStartSlots(meta, 1);
+      if (activeGlobalVersionRuns + 1 > LIMITS.docVersionMaxConcurrentRuns) {
+        fail('BUSY', `Too many concurrent model version generations (max ${LIMITS.docVersionMaxConcurrentRuns})`);
+      }
+
       const versionId = randomUUID();
       const reserved = store.docVersions.reserveModelBatch(id, {
         expectedBindingRevision,
         filePath,
         batchId,
-        requestDigest: createHash('sha256').update(`cont:${sourceVersionId}:${batchId}`).digest('hex'),
+        requestDigest,
+        sourceVersionId,
+        snapshotBatchId: input?.batchId ?? null,
         prompt: src.prompt || '',
         mode: src.mode || 'rewrite_doc',
         baseContentHash: src.baseContentHash ?? null,
         selectionStart: isSelection ? src.selectionStart : null,
         selectionEnd: isSelection ? src.selectionEnd : null,
-        selectionOriginal: isSelection ? (src.selectionOriginal ?? null) : null,
+        selectionOriginal: isSelection ? (input?.selectionOriginal ?? src.selectionOriginal ?? null) : null,
         referenceMeta: src.referenceMeta ?? null,
         triggeredBy: meta?.triggeredBy === 'session' ? 'session' : 'ui',
         candidates: [{ ...validated, versionId }],
       });
 
+      if (reserved.deduplicated) return reserved;
       notifyChanged(id, expectedBindingRevision, filePath, { batchId, action: 'batch_started', triggeredBy: meta?.triggeredBy === 'session' ? 'session' : 'ui' });
-
-      activeGlobalVersionRuns += 1;
-      let slotReleased = false;
-      const releaseSlot = () => {
-        if (!slotReleased) {
-          slotReleased = true;
-          activeGlobalVersionRuns = Math.max(0, activeGlobalVersionRuns - 1);
-        }
-      };
-
       try {
-        aiAssistant.launchManagedJob(
-          { creationId: id, filePath },
-          meta,
-          async ({ signal, emit }) => {
-            let seq = 0;
-            let deltaBuf = '';
-            let flushTimer = null;
-            let currentPhase = 'continuing';
-            let currentContRound = 1;
-            const flushDeltas = (forcePhaseEvent = false) => {
-              if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-              if (!deltaBuf && !forcePhaseEvent) return;
-              const chunk = deltaBuf;
-              deltaBuf = '';
-              seq += 1;
-              emit('doc_version_delta', {
-                bindingRevision: expectedBindingRevision,
-                batchId,
-                versionId,
-                seq,
-                delta: chunk,
-                phase: currentPhase,
-                continuationRound: currentContRound,
-              });
-            };
-            const onDelta = delta => {
-              if (!delta) return;
-              deltaBuf += delta;
-              if (deltaBuf.length >= DELTA_FLUSH_CHARS) flushDeltas(false);
-              else if (!flushTimer) {
-                flushTimer = setTimeout(() => flushDeltas(false), DELTA_FLUSH_MS);
-                flushTimer.unref?.();
-              }
-            };
-            const onPhase = (phase, info = {}) => {
-              currentPhase = phase;
-              if (Number.isInteger(info.continuationRound)) currentContRound = info.continuationRound;
-              flushDeltas(true);
-            };
-            // Seed client stream preview with already-written text first
-            onDelta(seedText);
-            flushDeltas(false);
-
-            let finalStatus = 'failed';
-            let finalContent = null;
-            let finalFragment = null;
-            let finalIncomplete = false;
-            let finalIncompleteReason = null;
-            let finalContinuationRounds = src.continuationRounds || 0;
-            let finalErrorCode = null;
-            try {
-              const genResult = await generateCandidateWithContinuation({
-                adapter: configured.adapter,
-                candidate: validated,
-                prompts,
-                locale,
-                requestIdentity: {
-                  instanceScope: 'creations-doc-versions',
-                  ownerScope: typeof meta.ownerId === 'string' && meta.ownerId ? meta.ownerId : 'local',
-                  sessionId: `docver:${versionId}`,
-                  vpId: 'doc-version',
-                  threadId: batchId,
-                },
-                signal,
-                onDelta,
-                onPhase,
-                seedText,
-              });
-              flushDeltas(false);
-              signal.throwIfAborted();
-              const assembled = isSelection ? `${prefix}${genResult.text}${suffix}` : genResult.text;
-              assertValidUtf8Text(assembled, LIMITS.docVersionBytes, 'continued version');
-              finalStatus = 'ready';
-              finalContent = assembled;
-              finalFragment = isSelection ? genResult.text : null;
-              finalIncomplete = Boolean(genResult.incomplete);
-              finalIncompleteReason = genResult.incompleteReason || null;
-              finalContinuationRounds = (src.continuationRounds || 0) + (genResult.continuationRounds || 0);
-            } catch (error) {
-              flushDeltas(false);
-              finalStatus = signal.aborted ? 'cancelled' : 'failed';
-              finalErrorCode = classifyVersionErrorCode(error, signal);
-            } finally {
-              if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-              deltaBuf = '';
-            }
-
-            let committedStatus = null;
-            try {
-              const settled = store.docVersions.settleModelVersion(id, {
-                bindingRevision: expectedBindingRevision,
-                filePath,
-                versionId,
-                status: finalStatus,
-                content: finalContent,
-                candidateFragment: finalFragment,
-                incomplete: finalIncomplete,
-                incompleteReason: finalIncompleteReason,
-                continuationRounds: finalContinuationRounds,
-                errorCode: finalErrorCode,
-                requireCurrentBinding: finalStatus === 'ready',
-              });
-              if (settled.committed) committedStatus = settled.version?.status ?? finalStatus;
-            } catch { /* ignore */ }
-            if (committedStatus) {
-              notifyChanged(id, expectedBindingRevision, filePath, {
-                batchId,
-                versionId,
-                status: committedStatus,
-                incomplete: finalIncomplete,
-                action: 'settled',
-              });
-            }
-          },
-          releaseSlot,
-          { jobId: versionId, durable: true },
-        );
+        launchVersion({ id, expectedBindingRevision, filePath, batchId, versionId, meta,
+          adapter: configured.adapter, candidate: validated, prompts, locale,
+          prefix, suffix, isSelection, seedText, preserveFence: input?.preserveFence,
+          previousRounds: retry ? 0 : src.continuationRounds || 0,
+        });
       } catch (err) {
-        releaseSlot();
         try {
           store.docVersions.settleModelVersion(id, {
             bindingRevision: expectedBindingRevision,

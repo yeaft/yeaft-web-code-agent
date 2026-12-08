@@ -356,6 +356,25 @@ describe('Creation AI assistant', () => {
     expect(await done[2]).toMatchObject({ status: 'cancelled' });
   });
 
+  it('revokes durable jobs by grant across sockets without touching another grant on the same client', async () => {
+    const { events } = create({ call: vi.fn() });
+    const oldSocket = {};
+    const newSocket = {};
+    const start = (grantId, originSocket) => assistant.launchManagedJob(
+      { creationId: 'made', filePath: 'chapter.md' },
+      { targetClientId: 'shared-tab', grantId, originSocket },
+      ({ signal, emit }) => { emit('test_delta', {}); return signal.aborted; },
+      null,
+      { durable: true },
+    );
+    const jobs = [start('revoked', oldSocket), start('revoked', newSocket), start('other', newSocket)];
+    const done = jobs.map(assistant.waitForJob);
+    expect(assistant.cancelClientJobs('shared-tab', { originSocket: oldSocket, reason: 'disconnect' }).cancelledCount).toBe(0);
+    expect(assistant.cancelClientJobs('shared-tab', { originSocket: newSocket, grantId: 'revoked' }).cancelledCount).toBe(2);
+    expect(await Promise.all(done)).toEqual([true, true, false]);
+    expect(events.map(e => e.jobId)).toEqual([jobs[2]]);
+  });
+
   it('fences late-decoded starts after a client cancellation, before calling the provider or writing SQLite', () => {
     const call = vi.fn();
     const { store, creationId, events, review } = createServiceWithProvider(call);
