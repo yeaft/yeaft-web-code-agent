@@ -1445,4 +1445,219 @@ describe('Staged upload intake quota', () => {
       throwingRelay.close();
     }
   });
+
+  it('rebroadcasts enhanced generation deltas after reconnect only to active owner tabs with version access', async () => {
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const original = getClientRelayId(client);
+    state.webClients.delete('client');
+    relay.clearClient(client);
+    const reconnected = browser('user-a');
+    state.webClients.set('reconnected', reconnected);
+    expect(getClientRelayId(reconnected)).not.toBe(original);
+    await handleAgentCreation(agentId, agent, {
+      type: 'creation_event', ownerId: 'user-a',
+      event: { type: 'doc_version_delta', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', seq: 5, delta: 'restored' },
+    });
+    expect(frame(reconnected).event.delta).toBe('restored');
+    expect(frame(peer).event.delta).toBe('restored');
+    expect(other.ws.send).not.toHaveBeenCalled();
+    state.users.get('alice').role = 'user';
+    await handleAgentCreation(agentId, agent, {
+      type: 'creation_event', ownerId: 'user-a',
+      event: { type: 'doc_version_delta', creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', seq: 6, delta: 'not authorized' },
+    });
+    expect(reconnected.ws.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not revoke a generation grant when the browser closes during a relay send', async () => {
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const delivery = Promise.withResolvers();
+    const frames = [];
+    const racingRelay = createCreationRelay({ forward: (_agent, frame) => {
+      frames.push(frame);
+      return frame.op === 'generate_doc_versions' ? delivery.promise : true;
+    } });
+    try {
+      const sending = racingRelay.request(client, msg({ op: 'generate_doc_versions', payload: { creationId: 'c1', filePath: 'ch1.md' } }));
+      await vi.waitFor(() => expect(frames[0]).toMatchObject({ op: 'generate_doc_versions', grantId: expect.any(String) }));
+      racingRelay.clearClient(client);
+      delivery.resolve(false);
+      await sending;
+      expect(frames.filter(frame => frame.op === 'cancel_client_ai_jobs')).toEqual([
+        expect.objectContaining({ payload: { targetClientId: getClientRelayId(client), reason: 'disconnect' } }),
+      ]);
+    } finally { racingRelay.close(); }
+  });
+
+  it('rechecks the linked Creation inside the serialized Session operation, after a queued relink', async () => {
+    const context = { CONFIG: { yeaftDir: '/fixture', serverUrl: 'wss://relay.example' }, agentId, ws: agent.ws };
+    const original = { id: 'book-original', workspaceBindingRevision: 'rev-original' };
+    const replacement = { id: 'book-new', workspaceBindingRevision: 'rev-new' };
+    let linked = original;
+    const run = vi.fn(({ op }) => {
+      if (op === 'update_creation') linked = replacement;
+      return { versions: [] };
+    });
+    const bridge = createCreationBridge({ context, send: vi.fn(), createService: () => ({
+      store: { findBySessionId: () => ({ creation: linked }) }, request: run, close: vi.fn(),
+    }) });
+    context.creationBridge = bridge;
+    const session = { sessionId: 'session_writer', workDir: '/novel', targetClientId: 'tab', grantId: 'grant', authorizationSocket: agent.ws };
+    const forLink = creation => ({ ...session, creationId: creation.id, bindingRevision: creation.workspaceBindingRevision });
+    const payload = { creationId: original.id, expectedBindingRevision: original.workspaceBindingRevision, filePath: 'chapter.md' };
+    try {
+      await bridge.runForSession('user-a', forLink(original), 'list_doc_versions', payload);
+      expect(await bridge.resolveCreationForSession('user-a', session)).toEqual(original);
+      const relink = bridge.request({ type: 'creation_request', requestId: 'relink', ownerId: 'user-a', op: 'update_creation' });
+      const stale = bridge.runForSession('user-a', forLink(original), 'list_doc_versions', payload);
+      await expect(stale).rejects.toMatchObject({ code: 'STALE' });
+      await relink;
+      expect(run.mock.calls.map(([request]) => request.op)).toEqual(['list_doc_versions', 'update_creation']);
+      await expect(bridge.runForSession('user-a', forLink(replacement), 'list_doc_versions', {
+        ...payload, creationId: replacement.id, expectedBindingRevision: replacement.workspaceBindingRevision,
+      })).resolves.toEqual({ versions: [] });
+    } finally { await bridge.close(); }
+  });
+
+  it('requires the current version role and an explicit scope for candidate cancellation', async () => {
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const payload = { creationId: 'c1', filePath: 'chapter.md', expectedBindingRevision: 'rev-1', versionId: 'candidate' };
+    state.users.get('alice').role = 'user';
+    await relay.request(client, msg({ op: 'cancel_doc_version', payload }));
+    expect(frame(client)).toMatchObject({ ok: false, errorCode: 'forbidden' });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    state.users.get('alice').role = 'pro';
+    await relay.request(client, msg({ op: 'cancel_doc_version', payload }));
+    expect(frame(agent)).toMatchObject({ op: 'cancel_doc_version', payload });
+  });
+
+  it('restores the full active preview through an authorized list and clears it at settlement', async () => {
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const request = (target, id = 'c1') => relay.request(target, msg({ op: 'list_doc_versions', payload: {
+      creationId: id, filePath: 'ch1.md', expectedBindingRevision: 'rev-1',
+    }}));
+    const context = { CONFIG: { yeaftDir: '/fixture', serverUrl: 'wss://relay.example' }, agentId, ws: agent.ws,
+      serverCapabilities: new Set(['session_creation_doc_versions']) };
+    const phaseEvent = { creationId: 'c1', bindingRevision: 'rev-1', filePath: 'ch1.md', versionId: 'v1', batchId: 'b1' };
+    let publish;
+    let status = 'running';
+    const bridge = createCreationBridge({ context,
+      createService: ({ emitEvent }) => {
+        publish = emitEvent;
+        return { request: () => ({ bindingRevision: 'rev-1', versions: [{ id: 'v1', status, filePath: 'ch1.md' }] }), close: vi.fn() };
+      },
+      send: message => message.type === 'creation_response'
+        ? relay.response(agentId, agent, message) : handleAgentCreation(agentId, agent, message),
+    });
+    const list = async (target, id) => {
+      await request(target, id);
+      await bridge.request(frame(agent));
+      return frame(target).data;
+    };
+    try {
+      expect((await list(client)).streams).toEqual([]);
+      context.serverCapabilities.clear();
+      await publish({ ...phaseEvent, type: 'doc_version_delta', seq: 1, delta: 'First.', phase: 'streaming', _targetClientId: getClientRelayId(client) });
+      expect(frame(client).event.delta).toBe('First.');
+      expect(peer.ws.send).not.toHaveBeenCalled();
+      context.serverCapabilities.add('session_creation_doc_versions');
+      await publish({ ...phaseEvent, type: 'doc_version_delta', seq: 2, delta: ' Second.', phase: 'continuing', continuationRound: 1 });
+      state.webClients.delete('client');
+      relay.clearClient(client);
+      const reconnected = browser('user-a');
+      state.webClients.set('reconnected', reconnected);
+      expect((await list(reconnected)).streams).toEqual([{ versionId: 'v1', batchId: 'b1', lastSeq: 2,
+        text: 'First. Second.', phase: 'continuing', continuationRound: 1 }]);
+      expect((await list(reconnected, 'different-creation')).streams).toEqual([]);
+      await request(other);
+      expect(frame(other)).toMatchObject({ ok: false, errorCode: 'forbidden' });
+      status = 'ready';
+      await publish({ ...phaseEvent, type: 'doc_versions_changed', action: 'settled', status });
+      expect((await list(reconnected)).streams).toEqual([]);
+    } finally { await bridge.close(); }
+  });
+
+  it('does not silently ignore reference content against a legacy Agent', async () => {
+    agent.capabilities.push('creation_doc_versions');
+    await relay.request(client, msg({ op: 'generate_doc_versions', payload: {
+      creationId: 'c1', filePath: 'ch1.md', models: [{ modelRef: 'p/m' }], referenceFiles: ['brief.md'],
+    }}));
+    expect(frame(client)).toMatchObject({ ok: false, errorCode: 'unsupported_capability' });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+  });
+
+  it('keeps enhanced generation alive after browser close but revokes the grant when the detached auth token is revoked', async () => {
+    vi.useFakeTimers();
+    agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
+    const issued = issueSessionToken('alice');
+    const claims = verifyToken(issued);
+    expect(claims.valid).toBe(true);
+    Object.assign(client, { authToken: issued, authSessionId: claims.sid, authIssuedAt: claims.iat, authExpiresAt: claims.exp * 1_000 });
+    // These test tokens have a real expiry; no browser object remains after close.
+    await relay.request(client, msg({ op: 'generate_doc_versions', payload: { creationId: 'c1', filePath: 'ch1.md' } }));
+    const { grantId } = frame(agent);
+    expect(grantId).toBeTypeOf('string');
+    relay.clearClient(client);
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(frame(agent).payload).toMatchObject({ reason: 'disconnect' });
+    logout(issued);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(frame(agent)).toMatchObject({ op: 'cancel_client_ai_jobs', grantId });
+    expect(frame(agent).payload.reason).not.toBe('disconnect');
+  });
+
+  it('forwards preset, continue, and reference-context fields with strict whitelist and distinguishes disconnect vs revocation cancellation', async () => {
+    agent.capabilities = ['creations', 'creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced'];
+    // Allow preset CRUD and reference context fields for pro/admin
+    await relay.request(client, msg({
+      requestId: 'preset-save',
+      op: 'save_doc_version_preset',
+      payload: { name: 'Novel Trio', isDefault: true, models: [{ modelRef: 'copilot/gemini-4-carbon', effort: 'high' }] },
+    }));
+    expect(JSON.parse(agent.ws.send.mock.lastCall[0])).toMatchObject({
+      op: 'save_doc_version_preset',
+      payload: { name: 'Novel Trio', isDefault: true },
+    });
+
+    await relay.request(client, msg({
+      requestId: 'gen-refs',
+      op: 'generate_doc_versions',
+      payload: {
+        creationId: 'c1', expectedBindingRevision: 'rev-1', filePath: 'ch1.md',
+        mode: 'rewrite_selection', selectionText: 'Old paragraph',
+        referenceFiles: ['docs/current-brief.md', 'chapters/STATE.md'],
+        referenceAttachments: [{ name: 'style.txt', content: 'Crisp prose' }],
+        models: [{ modelRef: 'copilot/deepseek-flash', effort: 'max' }],
+      },
+    }));
+    const genFrame = JSON.parse(agent.ws.send.mock.lastCall[0]);
+    expect(genFrame.payload.referenceFiles).toEqual(['docs/current-brief.md', 'chapters/STATE.md']);
+    expect(genFrame.payload.referenceAttachments).toEqual([{ name: 'style.txt', content: 'Crisp prose' }]);
+
+    // Reject unknown field on preset op
+    await relay.request(client, msg({
+      requestId: 'preset-bad',
+      op: 'save_doc_version_preset',
+      payload: { name: 'Bad', models: [], ownerId: 'spoof' },
+    }));
+    expect(frame(client)).toMatchObject({ ok: false, errorCode: 'invalid_request' });
+
+    // Non-pro user rejected on preset op
+    const basicClient = { ...browser('user-a'), role: 'free' };
+    await relay.request(basicClient, msg({
+      requestId: 'preset-free',
+      op: 'list_doc_version_presets',
+      payload: { creationId: 'c1', expectedBindingRevision: 'rev-1' },
+    }));
+    expect(frame(basicClient)).toMatchObject({ ok: false, errorCode: 'forbidden' });
+
+    // Disconnect passes reason='disconnect' so durable doc version jobs survive browser refresh
+    agent.ws.send.mockClear();
+    relay.clearClient(client);
+    const disconnectCancel = JSON.parse(agent.ws.send.mock.lastCall[0]);
+    expect(disconnectCancel).toMatchObject({
+      op: 'cancel_client_ai_jobs',
+      payload: { targetClientId: genFrame.targetClientId, reason: 'disconnect' },
+    });
+  });
 });

@@ -81,6 +81,7 @@ import { jsRepl, jsReplReset } from './js-repl.js';
 import notebookEdit from './notebook-edit.js';
 import imageGeneration from './image-generation.js';
 import viewImage from './view-image.js';
+import creationDocVersions from './creation-doc-versions.js';
 
 /**
  * Session built-in tools, flattened into a single array. Person-only
@@ -141,6 +142,7 @@ export const allTools = [
   notebookEdit,
   imageGeneration,
   viewImage,
+  creationDocVersions,
 ];
 
 /**

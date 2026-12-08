@@ -14,6 +14,10 @@ import { handleCopyFiles, handleCreateFile, handleDeleteFiles, handleListDirecto
   from '../../../../agent/workbench/file-ops.js';
 import { BUFFERABLE_TYPES } from '../../../../agent/connection/buffer.js';
 import { createCreationBridge, createCreationService, createCreationStore, parseSource } from '../../../../agent/yeaft/creations/index.js';
+import { dedupeContinuationOverlap } from '../../../../agent/yeaft/creations/doc-version-service.js';
+import { createSessionDocVersionsHandler } from '../../../../agent/yeaft/creations/session-doc-versions-bridge.js';
+import creationDocVersionsTool from '../../../../agent/yeaft/tools/creation-doc-versions.js';
+import { resolveActiveToolNames } from '../../../../agent/yeaft/tools/activation.js';
 
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal();
@@ -3319,7 +3323,11 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       expect(replay.versions.map(v => v.id)).toEqual(ack.versions.map(v => v.id));
 
       // Cancel slow model C before releasing gate
-      customService.request({ op: 'cancel_ai_job', payload: { jobId: ack.versions[2].id }, meta: { targetClientId: 'client-1' } });
+      const scopedCancel = { creationId: 'gen-book', expectedBindingRevision: rev, filePath: 'ch1.md', versionId: ack.versions[2].id };
+      expect(() => customService.request({ op: 'cancel_ai_job', payload: { jobId: scopedCancel.versionId },
+        meta: { targetClientId: 'client-1' } })).toThrow(err('NOT_FOUND'));
+      expect(() => customService.request({ op: 'cancel_doc_version', payload: { ...scopedCancel, filePath: 'another.md' } })).toThrow(err('NOT_FOUND'));
+      expect(customService.request({ op: 'cancel_doc_version', payload: scopedCancel })).toMatchObject({ cancelled: true });
       releaseSlow();
       await Promise.all(ack.versions.map(v => customService.aiAssistant.waitForJob(v.id)));
 
@@ -3906,6 +3914,516 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       expect(readFileSync(join(swapFolder, leafRecoveries[0]), 'utf8')).toBe('Replacement leaf inode must NEVER be unlinked!\n');
     } finally {
       spawn.mockImplementation(realSpawn);
+    }
+  });
+
+  it('retries and continues from the immutable original selection and reference bytes after restart', async () => {
+    const folder = join(realpathSync(dir), 'immutable-refs');
+    mkdirSync(folder);
+    const refPath = join(folder, 'brief.txt');
+    writeFileSync(refPath, 'ORIGINAL PROJECT BRIEF');
+    const calls = [];
+    const retryGate = Promise.withResolvers();
+    const adapter = {
+      getModelPolicy: () => ({ id: 'm', protocol: 'openai-responses', maxOutput: 16_384 }),
+      async *captureStream(params) {
+        calls.push(params);
+        if (calls.length === 1) throw new Error('failed before any text');
+        if (calls.length === 2) {
+          await retryGate.promise;
+          yield { type: 'text_delta', text: 'Partial passage.' };
+          throw new Error('failed after text');
+        }
+        yield { type: 'text_delta', text: 'Partial passage. New ending.' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+    const open = () => createCreationService({
+      yeaftDir: join(dir, 'agent-immutable-refs'),
+      adapterFactory: async () => ({ adapter, config: { availableModels: [{ id: 'm', ref: 'p/m' }] } }),
+    });
+    let customService = open();
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'immutable', title: 'Snapshot', rootDir: folder } });
+      const scope = { creationId: 'immutable', expectedBindingRevision: creation.workspaceBindingRevision, filePath: 'chapter.md' };
+      const req = (op, attrs = {}) => customService.request({ op, payload: { ...scope, ...attrs } });
+      const get = versionId => req('get_doc_version', { versionId }).version;
+      const wait = ({ versions }) => customService.aiAssistant.waitForJob(versions[0].id);
+      const initial = await req('generate_doc_versions', {
+        mode: 'rewrite_selection', baseContent: 'Before. Original selection. After.', selectionText: 'Original selection.',
+        referenceFiles: ['brief.txt'], referenceAttachments: [{ name: 'voice.txt', content: 'ORIGINAL ATTACHMENT' }], models: [{ modelRef: 'p/m' }],
+      });
+      await wait(initial);
+      const originalId = initial.versions[0].id;
+      expect(get(originalId)).toMatchObject({ status: 'failed', content: null });
+      expect(JSON.stringify(get(originalId))).not.toContain('ORIGINAL ATTACHMENT');
+      writeFileSync(refPath, 'REPLACEMENT BRIEF');
+      await customService.close();
+      customService = open();
+
+      const [retry, replay, coalesced] = await Promise.all(['retry-batch', 'retry-batch', 'second-click'].map(batchId =>
+        req('continue_doc_version', { versionId: originalId, batchId })));
+      expect(retry.batchId).toBe('retry-batch');
+      for (const duplicate of [replay, coalesced]) {
+        expect(duplicate).toMatchObject({ batchId: retry.batchId, deduplicated: true, versions: [{ id: retry.versions[0].id }] });
+      }
+      retryGate.resolve();
+      await wait(retry);
+      const retryId = retry.versions[0].id;
+      expect(await req('continue_doc_version', { versionId: originalId, batchId: 'second-click' }))
+        .toMatchObject({ batchId: retry.batchId, deduplicated: true, versions: [{ id: retryId }] });
+      expect(calls).toHaveLength(2);
+      expect(calls[1].messages).toEqual(calls[0].messages);
+      expect(calls[1].messages[0].content).toContain('ORIGINAL PROJECT BRIEF');
+      expect(calls[1].messages[0].content).toContain('ORIGINAL ATTACHMENT');
+      expect(get(retryId)).toMatchObject({ status: 'ready', incomplete: true, incompleteReason: 'stream_interrupted',
+        content: 'Before. Partial passage. After.', candidateFragment: 'Partial passage.' });
+
+      // Removing the original result must not remove input still referenced by its children.
+      req('delete_doc_version', { versionId: originalId });
+      const continued = await req('continue_doc_version', { versionId: retryId, batchId: 'continue-batch' });
+      await wait(continued);
+      expect(calls).toHaveLength(3);
+      expect(calls[2].messages[0]).toEqual(calls[0].messages[0]);
+      expect(calls[2].messages[1]).toEqual({ role: 'assistant', content: 'Partial passage.' });
+      expect(get(continued.versions[0].id)).toMatchObject({ status: 'ready', content: 'Before. Partial passage. New ending. After.' });
+    } finally {
+      retryGate.resolve();
+      await customService.close();
+    }
+  });
+
+  it.each(['provider failure', 'user cancel', 'initial user cancel', 'grant revocation'])('settles buffered continuation text on %s', async (outcome) => {
+    const folder = join(realpathSync(dir), 'checkpoint');
+    mkdirSync(folder);
+    const waiting = Promise.withResolvers();
+    const providerGate = Promise.withResolvers();
+    let grantActive = true;
+    let providerRounds = 0;
+    const adapter = {
+      getModelPolicy: () => ({ id: 'm', protocol: 'openai-responses', maxOutput: 16_384 }),
+      async *captureStream() {
+        if (++providerRounds === 1 && outcome !== 'initial user cancel') {
+          yield { type: 'text_delta', text: 'First sentence.' };
+          yield { type: 'stop', stopReason: 'max_tokens' };
+          return;
+        }
+        yield { type: 'text_delta', text: 'First sentence. New prose.' };
+        waiting.resolve();
+        await providerGate.promise;
+        throw new Error('provider dropped the stream');
+      },
+    };
+    const customService = createCreationService({
+      yeaftDir: join(dir, 'agent-checkpoint'),
+      adapterFactory: async () => ({ adapter, config: { availableModels: [{ id: 'm', ref: 'p/m' }] } }),
+    });
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'checkpoint', title: 'Checkpoint', rootDir: folder } });
+      const scope = { creationId: 'checkpoint', expectedBindingRevision: creation.workspaceBindingRevision, filePath: 'chapter.md' };
+      const meta = { targetClientId: 'checkpoint-tab', grantId: 'checkpoint-grant', isGrantActive: () => grantActive };
+      const batch = await customService.request({ op: 'generate_doc_versions', payload: { ...scope, baseContent: 'Original', models: [{ modelRef: 'p/m' }] }, meta });
+      const versionId = batch.versions[0].id;
+      await waiting.promise;
+      if (outcome === 'grant revocation') {
+        grantActive = false;
+        expect(customService.aiAssistant.cancelClientJobs(null, { grantId: meta.grantId }).cancelledCount).toBe(1);
+      } else if (outcome.endsWith('user cancel')) {
+        expect(customService.aiAssistant.cancelJob(versionId, meta).cancelled).toBe(true);
+      }
+      providerGate.resolve();
+      await customService.aiAssistant.waitForJob(versionId);
+      const { version } = customService.request({ op: 'get_doc_version', payload: { ...scope, versionId } });
+      if (outcome === 'grant revocation') {
+        expect(version).toMatchObject({ status: 'cancelled', content: null });
+      } else {
+        expect(version).toMatchObject({ status: 'ready', incomplete: true, content: 'First sentence. New prose.',
+          incompleteReason: outcome.endsWith('user cancel') ? 'cancelled' : 'continuation_failed' });
+      }
+    } finally {
+      providerGate.resolve();
+      await customService.close();
+    }
+  });
+
+  it('dedupes exact and whitespace-boundary suffix/prefix overlap on continuation', () => {
+    const prev = 'Rain hammered against the stone window. She reached for the brass lamp.';
+    expect(dedupeContinuationOverlap(prev, 'the brass lamp. Outside, thunder rolled.')).toEqual({
+      deduped: ' Outside, thunder rolled.',
+      strippedChars: 'the brass lamp.'.length,
+    });
+    expect(dedupeContinuationOverlap(prev, '\n\nShe reached for the brass lamp.\nThe wick caught.')).toEqual({
+      deduped: '\nThe wick caught.',
+      strippedChars: '\n\nShe reached for the brass lamp.'.length,
+    });
+    expect(dedupeContinuationOverlap(prev, 'Completely fresh paragraph.')).toEqual({
+      deduped: 'Completely fresh paragraph.',
+      strippedChars: 0,
+    });
+  });
+
+  it('survives >60s high-effort reasoning without premature timeout, passes real maxOutput > 8192, and auto-continues truncated output without duplicating text', async () => {
+    vi.useFakeTimers();
+    const folder = join(realpathSync(dir), 'novel-long');
+    mkdirSync(folder);
+    const events = [];
+    const seenParams = [];
+    let geminiRounds = 0;
+
+    const fakeAdapter = {
+      getModelPolicy: ref => ({
+        id: ref.split('/').at(-1),
+        protocol: 'openai-responses',
+        maxOutput: 32_768,
+        contextWindow: 200_000,
+        effortOptions: ['medium', 'high', 'max'],
+      }),
+      captureStream: async function* (params) {
+        seenParams.push({
+          model: params.model,
+          effort: params.effort,
+          effortSource: params.effortSource,
+          maxTokens: params.maxTokens,
+          msgCount: params.messages.length,
+        });
+        if (params.model === 'copilot/deepseek-flash') {
+          if (!params.messages[0].content.includes('exhausted its token limit during reasoning')) {
+            yield { type: 'thinking_delta', text: 'pondering chapter arc...' };
+            await new Promise(resolve => setTimeout(resolve, 90_000));
+            params.signal?.throwIfAborted?.();
+            yield { type: 'stop', stopReason: 'max_tokens' };
+            return;
+          }
+          yield { type: 'text_delta', text: 'DeepSeek finished cleanly after 90 seconds of reasoning.' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+          return;
+        }
+        if (params.model === 'copilot/gpt-6.2-astra') {
+          if (params.messages.length === 1) {
+            yield { type: 'text_delta', text: 'First half of chapter. The wind howled across the ridge.' };
+            yield { type: 'stop', stopReason: 'max_tokens' };
+            return;
+          }
+          yield { type: 'text_delta', text: 'The wind howled across the ridge. Dawn finally broke over the valley.' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+          return;
+        }
+        if (params.model === 'copilot/gemini-4-carbon') {
+          geminiRounds += 1;
+          yield { type: 'text_delta', text: geminiRounds === 1 ? 'Gemini part 1.' : ` Gemini part ${geminiRounds}.` };
+          yield { type: 'stop', stopReason: 'max_tokens' };
+        }
+      },
+    };
+
+    const customService = createCreationService({
+      yeaftDir: join(dir, 'agent-long'),
+      emitEvent: ev => events.push(ev),
+      adapterFactory: async () => ({
+        adapter: fakeAdapter,
+        model: 'copilot/gemini-4-carbon',
+        config: {
+          availableModels: [
+            { id: 'gemini-4-carbon', ref: 'copilot/gemini-4-carbon', provider: 'copilot', label: 'Gemini 4 Carbon', protocol: 'openai-responses', effortOptions: ['medium', 'high'], maxOutput: 32_768, contextWindow: 200_000 },
+            { id: 'deepseek-flash', ref: 'copilot/deepseek-flash', provider: 'copilot', label: 'DeepSeek Flash', protocol: 'openai-responses', effortOptions: ['high', 'max'], maxOutput: 32_768, contextWindow: 200_000 },
+            { id: 'gpt-6.2-astra', ref: 'copilot/gpt-6.2-astra', provider: 'copilot', label: 'GPT-6.2 Astra', protocol: 'openai-responses', effortOptions: ['high', 'max'], maxOutput: 65_536, contextWindow: 200_000 },
+          ],
+        },
+      }),
+    });
+
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'long-novel', title: 'Long Novel', rootDir: folder } });
+      const rev = creation.workspaceBindingRevision;
+      const ack = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'long-novel',
+          expectedBindingRevision: rev,
+          filePath: 'ch01.md',
+          mode: 'rewrite_doc',
+          baseContent: 'Draft chapter one.',
+          prompt: 'Write full chapter',
+          models: [
+            { modelRef: 'copilot/gemini-4-carbon', effort: 'high' },
+            { modelRef: 'copilot/deepseek-flash', effort: 'max' },
+            { modelRef: 'copilot/gpt-6.2-astra', effort: 'max' },
+          ],
+        },
+        meta: { targetClientId: 'tab-1', ownerId: 'owner-1', isOriginActive: () => true },
+      });
+
+      await vi.advanceTimersByTimeAsync(95_000);
+      await Promise.all(ack.versions.map(v => customService.aiAssistant.waitForJob(v.id)));
+
+      const verGemini = customService.request({ op: 'get_doc_version', payload: { creationId: 'long-novel', expectedBindingRevision: rev, filePath: 'ch01.md', versionId: ack.versions[0].id } }).version;
+      const verDeepSeek = customService.request({ op: 'get_doc_version', payload: { creationId: 'long-novel', expectedBindingRevision: rev, filePath: 'ch01.md', versionId: ack.versions[1].id } }).version;
+      const verGpt = customService.request({ op: 'get_doc_version', payload: { creationId: 'long-novel', expectedBindingRevision: rev, filePath: 'ch01.md', versionId: ack.versions[2].id } }).version;
+
+      expect(verDeepSeek.status).toBe('ready');
+      expect(verDeepSeek.content).toBe('DeepSeek finished cleanly after 90 seconds of reasoning.');
+      expect(verDeepSeek.incomplete).toBeUndefined();
+      const deepSeekCall = seenParams.find(p => p.model === 'copilot/deepseek-flash');
+      expect(deepSeekCall.maxTokens).toBe(32_768);
+      expect(deepSeekCall.effort).toBe('max');
+      expect(deepSeekCall.effortSource).toBe('user');
+      expect(seenParams.filter(p => p.model === 'copilot/deepseek-flash')).toHaveLength(2);
+      expect(verDeepSeek.continuationRounds).toBe(1);
+
+      expect(verGpt.status).toBe('ready');
+      expect(verGpt.content).toBe('First half of chapter. The wind howled across the ridge. Dawn finally broke over the valley.');
+      expect(verGpt.incomplete).toBeUndefined();
+      expect(verGpt.continuationRounds).toBe(1);
+
+      expect(verGemini.status).toBe('ready');
+      expect(verGemini.incomplete).toBe(true);
+      expect(verGemini.incompleteReason).toBe('max_tokens');
+      expect(verGemini.continuationRounds).toBe(3);
+      expect(verGemini.content).toContain('Gemini part 1.');
+      expect(verGemini.content).toContain('Gemini part 4.');
+      expect(events.some(e => e.type === 'doc_version_delta' && e.phase === 'thinking')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      await customService.close();
+    }
+  });
+
+  it('injects unified boundary-isolated project reference files + temporary attachments identically across all models, remembers refs, and rejects escapes/symlinks', async () => {
+    const folder = join(realpathSync(dir), 'novel-refs');
+    mkdirSync(join(folder, 'docs'), { recursive: true });
+    mkdirSync(join(folder, 'chapters'), { recursive: true });
+    writeFileSync(join(folder, 'docs', 'current-brief.md'), 'Chapter 3 brief: tense rooftop duel.');
+    writeFileSync(join(folder, 'chapters', 'STATE.md'), 'Hero injury: sprained left wrist.');
+    writeFileSync(join(folder, 'chapters', 'ch03.md'), 'Intro paragraph.\n\nOld combat beat.\n\nEnding beat.');
+    const outsideSecret = join(realpathSync(dir), 'secret.txt');
+    writeFileSync(outsideSecret, 'TOP SECRET');
+    symlinkSync(outsideSecret, join(folder, 'docs', 'escape-link.md'));
+
+    const capturedPrompts = [];
+    const fakeAdapter = {
+      getModelPolicy: ref => ({ id: ref.split('/').at(-1), protocol: 'openai-responses', maxOutput: 16_384, contextWindow: 128_000, effortOptions: ['high'] }),
+      captureStream: async function* (params) {
+        capturedPrompts.push({ model: params.model, system: params.system, user: params.messages[0].content });
+        yield { type: 'text_delta', text: `Rewritten beat by ${params.model}` };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+
+    const customService = createCreationService({
+      yeaftDir: join(dir, 'agent-refs'),
+      adapterFactory: async () => ({
+        adapter: fakeAdapter,
+        model: 'p/m1',
+        config: {
+          availableModels: [
+            { id: 'm1', ref: 'p/m1', provider: 'p', label: 'M1', protocol: 'openai-responses', effortOptions: ['high'], maxOutput: 16_384 },
+            { id: 'm2', ref: 'p/m2', provider: 'p', label: 'M2', protocol: 'openai-responses', effortOptions: ['high'], maxOutput: 16_384 },
+          ],
+        },
+      }),
+    });
+
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'ref-novel', title: 'Ref Novel', rootDir: folder } });
+      const rev = creation.workspaceBindingRevision;
+
+      await expect(customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'ref-novel', expectedBindingRevision: rev, filePath: 'chapters/ch03.md',
+          mode: 'rewrite_doc', referenceFiles: ['../secret.txt'], models: [{ modelRef: 'p/m1' }],
+        },
+      })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+      await expect(customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'ref-novel', expectedBindingRevision: rev, filePath: 'chapters/ch03.md',
+          mode: 'rewrite_doc', referenceFiles: ['docs/escape-link.md'], models: [{ modelRef: 'p/m1' }],
+        },
+      })).rejects.toMatchObject({ code: 'INVALID_PATH' });
+
+      const ack = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'ref-novel',
+          expectedBindingRevision: rev,
+          filePath: 'chapters/ch03.md',
+          mode: 'rewrite_selection',
+          selectionText: 'Old combat beat.',
+          prompt: 'Raise tension',
+          referenceFiles: ['docs/current-brief.md', 'chapters/STATE.md'],
+          referenceAttachments: [{ name: 'voice-sample.txt', content: 'Short, punchy sentences.' }],
+          models: [{ modelRef: 'p/m1', effort: 'high' }, { modelRef: 'p/m2' }],
+        },
+        meta: { targetClientId: 'tab-ref', ownerId: 'owner-1', isOriginActive: () => true },
+      });
+      await Promise.all(ack.versions.map(v => customService.aiAssistant.waitForJob(v.id)));
+
+      expect(capturedPrompts).toHaveLength(2);
+      expect(capturedPrompts[0].system).toBe(capturedPrompts[1].system);
+      expect(capturedPrompts[0].user).toBe(capturedPrompts[1].user);
+      expect(capturedPrompts[0].system).toContain('<<<REFERENCE_CONTEXT_START>>>');
+      expect(capturedPrompts[0].system).toContain('Never copy them verbatim');
+      expect(capturedPrompts[0].user).toContain('Project file: docs/current-brief.md');
+      expect(capturedPrompts[0].user).toContain('Hero injury: sprained left wrist.');
+      expect(capturedPrompts[0].user).toContain('Temporary attachment: voice-sample.txt');
+
+      const got = customService.request({
+        op: 'get_doc_version',
+        payload: { creationId: 'ref-novel', expectedBindingRevision: rev, filePath: 'chapters/ch03.md', versionId: ack.versions[0].id },
+      }).version;
+      expect(got.candidateFragment).toBe('Rewritten beat by p/m1');
+      expect(got.selectionOriginal).toBe('Old combat beat.');
+      expect(got.content).toBe('Intro paragraph.\n\nRewritten beat by p/m1\n\nEnding beat.');
+      expect(got.referenceMeta).toHaveLength(3);
+
+      const prefs = customService.request({
+        op: 'list_doc_version_presets',
+        payload: { creationId: 'ref-novel', expectedBindingRevision: rev },
+      });
+      expect(prefs.rememberedRefFiles).toEqual(['docs/current-brief.md', 'chapters/STATE.md']);
+      expect(prefs.lastUsedModels).toEqual([
+        { modelRef: 'p/m1', effort: 'high', label: 'M1' },
+        { modelRef: 'p/m2', label: 'M2' },
+      ]);
+    } finally {
+      await customService.close();
+    }
+  });
+
+  it('persists model+effort presets, supports durable jobs across disconnect vs revocation, and drives full CreationDocVersions Session tool flow', async () => {
+    const folder = join(realpathSync(dir), 'session-novel');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'ch02.md'), 'Chapter 2 opening.\n\nMiddle scene.\n\nChapter 2 closing.');
+    writeFileSync(join(folder, 'STATE.md'), 'Timeline: midnight.');
+
+    let releaseJob;
+    const jobGate = new Promise(resolve => { releaseJob = resolve; });
+    let holdFirstBatch = true;
+
+    const fakeAdapter = {
+      getModelPolicy: ref => ({ id: ref.split('/').at(-1), protocol: 'openai-responses', maxOutput: 16_384, contextWindow: 128_000, effortOptions: ['high', 'max'] }),
+      captureStream: async function* (params) {
+        if (holdFirstBatch) {
+          await jobGate;
+          params.signal?.throwIfAborted?.();
+        }
+        yield { type: 'text_delta', text: `Output from ${params.model}` };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      },
+    };
+
+    const customService = createCreationService({
+      yeaftDir: join(dir, 'agent-sess'),
+      adapterFactory: async () => ({
+        adapter: fakeAdapter,
+        model: 'copilot/gemini-4-carbon',
+        config: {
+          availableModels: [
+            { id: 'gemini-4-carbon', ref: 'copilot/gemini-4-carbon', provider: 'copilot', label: 'Gemini', protocol: 'openai-responses', effortOptions: ['high'], maxOutput: 16_384 },
+            { id: 'deepseek-flash', ref: 'copilot/deepseek-flash', provider: 'copilot', label: 'DeepSeek', protocol: 'openai-responses', effortOptions: ['max'], maxOutput: 16_384 },
+            { id: 'gpt-6.2-astra', ref: 'copilot/gpt-6.2-astra', provider: 'copilot', label: 'GPT', protocol: 'openai-responses', effortOptions: ['max'], maxOutput: 16_384 },
+          ],
+        },
+      }),
+    });
+
+    try {
+      const { creation } = customService.request({
+        op: 'create_creation',
+        payload: { id: 'sess-novel', title: 'Session Novel', rootDir: folder, sessionId: 'session_novel_1' },
+      });
+      const rev = creation.workspaceBindingRevision;
+      expect(customService.store.findBySessionId('session_novel_1').creation?.id).toBe('sess-novel');
+
+      const durableBatch = await customService.request({
+        op: 'generate_doc_versions',
+        payload: {
+          creationId: 'sess-novel', expectedBindingRevision: rev, filePath: 'ch02.md',
+          mode: 'rewrite_doc', models: [{ modelRef: 'copilot/gemini-4-carbon', effort: 'high' }],
+        },
+        meta: { targetClientId: 'tab-a', ownerId: 'owner-1', isOriginActive: () => true },
+      });
+      const disconnectRes = customService.request({
+        op: 'cancel_client_ai_jobs',
+        payload: { targetClientId: 'tab-a', reason: 'disconnect' },
+        meta: { targetClientId: 'tab-a' },
+      });
+      expect(disconnectRes.cancelledCount).toBe(0);
+      releaseJob();
+      await customService.aiAssistant.waitForJob(durableBatch.versions[0].id);
+      const settled = customService.request({
+        op: 'get_doc_version',
+        payload: { creationId: 'sess-novel', expectedBindingRevision: rev, filePath: 'ch02.md', versionId: durableBatch.versions[0].id },
+      }).version;
+      expect(settled.status).toBe('ready');
+
+      holdFirstBatch = false;
+
+      expect(resolveActiveToolNames({ toolNames: ['FileRead', 'CreationDocVersions'], prompt: 'fix a bug' }).has('CreationDocVersions')).toBe(false);
+      expect(resolveActiveToolNames({ toolNames: ['FileRead', 'CreationDocVersions'], prompt: 'hello', creationDocVersionsActive: true }).has('CreationDocVersions')).toBe(true);
+
+      const handler = createSessionDocVersionsHandler({
+        ownerId: 'owner-1',
+        targetClientId: 'tab-session',
+        sessionId: 'session_novel_1',
+        workDir: folder,
+        resolveCreation: async () => customService.store.findBySessionId('session_novel_1').creation,
+        runOp: async (_owner, _meta, op, payload) => customService.request({
+          op, payload, meta: { ownerId: 'owner-1', targetClientId: 'tab-session', triggeredBy: 'session', isOriginActive: () => true },
+        }),
+        waitJobs: async (_owner, ids) => { await Promise.all(ids.map(id => customService.aiAssistant.waitForJob(id))); },
+        getCatalog: async () => (await customService.aiAssistant.getAdapter({})).config.availableModels,
+      });
+
+      const toolCtx = { inboundEnvelope: { _creationDocVersions: handler } };
+      const savedPreset = JSON.parse(await creationDocVersionsTool.execute({
+        action: 'save_preset',
+        presetName: '三模型小说组',
+        isDefault: true,
+        models: [
+          { modelRef: 'copilot/gemini-4-carbon', effort: 'high' },
+          { modelRef: 'copilot/deepseek-flash', effort: 'max' },
+          { modelRef: 'copilot/gpt-6.2-astra', effort: 'max' },
+        ],
+      }, toolCtx));
+      expect(savedPreset.ok).toBe(true);
+      expect(savedPreset.preset.isDefault).toBe(true);
+
+      const genRes = JSON.parse(await creationDocVersionsTool.execute({
+        action: 'generate',
+        filePath: 'ch02.md',
+        selectionText: 'Middle scene.',
+        prompt: 'Add suspense',
+        referenceFiles: ['STATE.md'],
+        waitForCompletion: true,
+      }, toolCtx));
+      expect(genRes.ok).toBe(true);
+      expect(genRes.completed).toBe(true);
+      expect(genRes.versions).toHaveLength(3);
+      expect(genRes.versions.every(v => v.status === 'ready')).toBe(true);
+      expect(genRes.uiAction).toMatchObject({ type: 'open_doc_versions', creationId: 'sess-novel', filePath: 'ch02.md', batchId: genRes.batchId });
+
+      const getRes = JSON.parse(await creationDocVersionsTool.execute({
+        action: 'get',
+        filePath: 'ch02.md',
+        versionIds: genRes.versions.map(v => v.id),
+      }, toolCtx));
+      expect(getRes.ok).toBe(true);
+      expect(getRes.versions).toHaveLength(3);
+      expect(getRes.versions[0].candidateFragment).toBe('Output from copilot/gemini-4-carbon');
+
+      const fuseRes = JSON.parse(await creationDocVersionsTool.execute({
+        action: 'save_version',
+        filePath: 'ch02.md',
+        label: '三版融合稿',
+        content: 'Chapter 2 opening.\n\nFused middle scene.\n\nChapter 2 closing.',
+      }, toolCtx));
+      expect(fuseRes.ok).toBe(true);
+      expect(fuseRes.version.label).toBe('三版融合稿');
+    } finally {
+      await customService.close();
     }
   });
 });

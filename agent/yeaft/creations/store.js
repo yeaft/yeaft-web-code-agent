@@ -11,7 +11,7 @@ import {
 } from './constants.js';
 import { parseSource, searchTerms, sniffSourceMimeType } from './source-parser.js';
 import { openWindowsOutput, validateWindowsName, windowsFileId, windowsVolumePath, withWindowsDirectory } from './windows-directory.js';
-import { DOC_VERSIONS_SCHEMA, createDocVersionStore } from './doc-version-store.js';
+import { DOC_VERSIONS_SCHEMA, createDocVersionStore, migrateDocVersionsSchema } from './doc-version-store.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS creations (id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, data TEXT NOT NULL);
@@ -399,6 +399,7 @@ export class CreationStore {
           }
           this.db.exec(SCHEMA);
           this.db.exec(DOC_VERSIONS_SCHEMA);
+          migrateDocVersionsSchema(this.db);
           if (!this.all('PRAGMA table_info(creations)').some(column => column.name === 'cache_dir')) {
             this.db.exec('ALTER TABLE creations ADD COLUMN cache_dir TEXT');
           }
@@ -1835,6 +1836,23 @@ export class CreationStore {
       ORDER BY (json_extract(c.data,'$.rootDir') IS ?) DESC,(j.target_dir IS NOT NULL) DESC,c.updated_at DESC,c.id LIMIT 1`,
       canonical, canonical, canonical, canonical);
     return { creation: row ? this.#summary(row) : null };
+  }
+  findBySessionId(sessionId, { workDir = null } = {}) {
+    const cleanSessionId = optionalLinkId(sessionId, 'sessionId');
+    if (cleanSessionId) {
+      const row = this.one(`SELECT * FROM creations
+        WHERE json_extract(data,'$.sessionId')=?
+        ORDER BY updated_at DESC, id LIMIT 1`, cleanSessionId);
+      if (row) return { creation: this.#summary(row) };
+    }
+    if (typeof workDir === 'string' && workDir.trim()) {
+      try {
+        return this.findByFolder(workDir);
+      } catch {
+        return { creation: null };
+      }
+    }
+    return { creation: null };
   }
 
   listSources(id) { return this.all('SELECT data FROM creation_sources WHERE creation_id=? ORDER BY rowid', safeId(id)).map(data); }

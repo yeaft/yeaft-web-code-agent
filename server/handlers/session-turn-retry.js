@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { hasLegacyWorkCenterRuntime, LEGACY_WORK_CENTER_UPGRADE } from '../retired-features.js';
+import { isClientSessionValid } from '../auth/client-session.js';
+import { authorizeSessionCreationDocVersions, canAuthorizeSessionCreationDocVersions } from './client-creation.js';
 import { CONFIG } from '../config.js';
 import { agents, webClients } from '../context.js';
 import { userDb, yeaftProjectDb, yeaftSessionDb } from '../database.js';
@@ -46,7 +48,7 @@ export async function handleClientSessionTurnRetry(clientId, client, msg) {
   // Reserve aliases too so they cannot fall through to the generic relay.
   if ([AUTHORIZED_RETRY, SESSION_RETRY_RESULT, 'unify_session_retry_result', 'unify_session_retry'].includes(msg.type)) return true;
   if (msg.type !== RETRY) return false;
-  if (!client.authenticated || !client.userId) return true;
+  if (!isClientSessionValid(client) || !client.userId) return true;
 
   const { agentId, sessionId, turnId, mode, requestId, retryToken } = msg;
   const reply = {
@@ -94,8 +96,13 @@ export async function handleClientSessionTurnRetry(clientId, client, msg) {
     pending.set(key, entry);
     try {
       const projectContext = yeaftProjectDb.contextForSession(client.userId, agentId, sessionId) || { sessionIds: [] };
+      const creationDocAuth = authorizeSessionCreationDocVersions(client, agentId, agent);
       if (await sendToAgent(agent, { type: AUTHORIZED_RETRY, agentId, sessionId, turnId, mode, requestId, retryToken,
-        _requestClientId: clientId, _dispatchId: entry.dispatchId, _projectContext: projectContext })) return true;
+        _requestClientId: clientId, _dispatchId: entry.dispatchId, _projectContext: projectContext,
+        ...(creationDocAuth ? { _creationDocVersionsAuth: creationDocAuth } : {}),
+      }, { shouldSend: () => agents.get(agentId) === agent && webClients.get(clientId) === client
+        && isClientSessionValid(client) && ownsSession(entry.userId, agentId, agent, sessionId) && client.userId === entry.userId
+        && (!creationDocAuth || canAuthorizeSessionCreationDocVersions(client, agentId, agent)) })) return true;
     } catch { /* Settle failed dispatch with the original correlation. */ }
     if (forget(key, entry)) await reject('The selected Agent is offline or delivery could not be confirmed.');
   }

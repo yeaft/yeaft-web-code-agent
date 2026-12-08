@@ -12,7 +12,6 @@ export const PRIVATE_AI_EVENT_TYPES = new Set([
   'inline_edit_delta', 'inline_edit_complete',
   'review_lens_complete', 'review_complete',
   'reading_qa_delta', 'reading_qa_tool', 'reading_qa_complete',
-  'doc_version_delta',
 ]);
 export const DOC_VERSION_SOURCES = Object.freeze(['manual', 'model', 'auto-backup']);
 export const DOC_VERSION_STATUSES = Object.freeze(['running', 'ready', 'failed', 'cancelled', 'interrupted']);
@@ -27,12 +26,15 @@ export const LIMITS = Object.freeze({
   nodeBytes: 512 * 1024, nodes: 500, treeDepth: 12, canon: 500, docStates: 500, proposalCount: 1000,
   mediaRangeBytes: 1024 * 1024, promptBytes: 32 * 1024, responseChars: 256 * 1024,
   batchNodes: 100, threadHistory: 12, turnTimeoutMs: 10 * 60 * 1000,
-  docVersionBytes: 512 * 1024, docVersionPerDocCount: 30, docVersionPerDocBytes: 8 * 1024 * 1024,
-  docVersionPerCreationCount: 300, docVersionPerCreationBytes: 64 * 1024 * 1024,
-  docVersionNamespaceCount: 2000, docVersionNamespaceBytes: 256 * 1024 * 1024,
-  docVersionLabelBytes: 256, docVersionNoteBytes: 2 * 1024, docVersionPromptBytes: 4 * 1024,
-  docVersionSelectionBytes: 32 * 1024, docVersionContextBytes: 16 * 1024, docVersionInputBytes: 96 * 1024,
-  docVersionMaxModelsPerBatch: 4, docVersionPageSize: 20, docVersionMaxConcurrentRuns: 6,
+  docVersionBytes: 2 * 1024 * 1024, docVersionPerDocCount: 30, docVersionPerDocBytes: 32 * 1024 * 1024,
+  docVersionPerCreationCount: 300, docVersionPerCreationBytes: 256 * 1024 * 1024,
+  docVersionNamespaceCount: 2000, docVersionNamespaceBytes: 1024 * 1024 * 1024,
+  docVersionLabelBytes: 256, docVersionNoteBytes: 2 * 1024, docVersionPromptBytes: 16 * 1024,
+  docVersionSelectionBytes: 256 * 1024, docVersionContextBytes: 512 * 1024, docVersionInputBytes: 4 * 1024 * 1024,
+  docVersionMaxRefFiles: 12, docVersionMaxRefAttachments: 8,
+  docVersionRefFileBytes: 512 * 1024, docVersionTotalRefBytes: 2 * 1024 * 1024,
+  docVersionMaxPresets: 20, docVersionPresetNameBytes: 128,
+  docVersionMaxModelsPerBatch: 4, docVersionPageSize: 20, docVersionMaxConcurrentRuns: 8,
 });
 
 export function defaultCelestialPlacement(kind, index = 0) {

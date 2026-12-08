@@ -765,6 +765,38 @@ it('takes a routed human supplement into the same execution even when its tool b
   expect(events('vp_turn_end').filter(f => f.vpId === 'omni').at(-1)?.event.stopReason).toBe('tool_handoff');
 });
 
+it('reopens Creation access on retry only when the current relay grants it', async () => {
+  let requests = 0;
+  const { sessionId } = setup({ async *stream() {
+    if (++requests <= 2) throw Object.assign(new LLMAuthError('gateway unavailable', 401), { providerFailure: false });
+    yield { type: 'text_delta', text: 'Recovered.' };
+    yield { type: 'stop', stopReason: 'end_turn' };
+  } }, ['omni'], { llmRetry: { maxRetries: 0 } });
+  ctx.serverCapabilities.add('session_turn_retry');
+  ctx.serverCapabilities.add('session_creation_doc_versions');
+  const resolveCreationForSession = vi.fn(async () => null);
+  ctx.creationBridge = { resolveCreationForSession };
+  const auth = { ownerId: 'owner-current', targetClientId: 'initial-tab', grantId: 'original-grant' };
+  await bridge.handleYeaftSessionSend({ sessionId, id: 'creation-retry', text: 'Review the candidates', _creationDocVersionsAuth: auth });
+  await bridge.__testDrainVpDrivers();
+  expect(resolveCreationForSession).toHaveBeenCalledTimes(1);
+  const failed = () => events('session_turns').filter(frame => frame.sessionId === sessionId).at(-1)?.event.retryableTurns[0];
+  const retry = (requestId, grant) => {
+    const { turnId, retryToken } = failed();
+    return bridge.handleYeaftSessionRetry({ sessionId, turnId, retryToken, mode: 'plain', requestId,
+      _requestClientId: 'new-tab', _dispatchId: requestId, _projectContext: { sessionIds: [] },
+      ...(grant ? { _creationDocVersionsAuth: grant } : {}),
+    });
+  };
+  await retry('no-current-grant');
+  await bridge.__testDrainVpDrivers();
+  expect(resolveCreationForSession).toHaveBeenCalledTimes(1);
+  await retry('new-current-grant', { ...auth, targetClientId: 'new-tab', grantId: 'current-grant' });
+  await bridge.__testDrainVpDrivers();
+  expect(resolveCreationForSession).toHaveBeenCalledTimes(2);
+  expect(requests).toBe(3);
+});
+
 it('retries the same failed turn in both modes, retains completed tools and fences stale clicks', async () => {
   const requests = [];
   const output = 'HEAD_EVIDENCE\n' + 'Long output 存档. '.repeat(900) + '\nTAIL_EVIDENCE';

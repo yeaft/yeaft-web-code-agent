@@ -16,7 +16,8 @@ import {
 } from './qa-tools.js';
 import { parseDecisionJsonObject } from '../decision/prompts/shared.js';
 
-export const MAX_CONCURRENT_JOBS = 6;
+export const MAX_CONCURRENT_JOBS = 12;
+export const CREATION_GRANT_REVOKED = 'creation_grant_revoked';
 const MAX_LENS_CONCURRENCY = 4;
 const MODEL_TIMEOUT_MS = 60_000;
 const READING_QA_TIMEOUT_MS = 45_000;
@@ -575,20 +576,23 @@ export function createCreationAiAssistant({
   const publish = event => {
     try { Promise.resolve(emitEvent(event)).catch(() => {}); } catch { /* transport is best effort */ }
   };
-  function assertCanStart({ targetClientId, originSocket, isOriginActive }, requiredSlots = 1) {
+  function assertCanStart({ targetClientId, originSocket, isOriginActive, isGrantActive }, requiredSlots = 1) {
     const cancelledAt = originSocket ? undefined : cancelledClients.get(targetClientId);
     if (cancelledAt !== undefined && Date.now() - cancelledAt < CANCELLED_CLIENT_TTL_MS) {
       fail('STALE', 'Client connection was cancelled');
     }
+    if (typeof isGrantActive === 'function' && !isGrantActive()) fail('STALE', 'Creation access grant was revoked');
     if (typeof isOriginActive === 'function' && !isOriginActive()) fail('STALE', 'Agent connection changed');
     if (closing) fail('INVALID_STATE', 'Creation AI assistant is closed');
     if (activeJobs.size + requiredSlots > MAX_CONCURRENT_JOBS) fail('BUSY', 'Too many active creation AI jobs');
   }
-  function launch(options, { targetClientId, originSocket, isOriginActive }, work, onSettled, { jobId: customJobId } = {}) {
+  function launch(options, { targetClientId, originSocket, isOriginActive, isGrantActive, grantId }, work, onSettled, { jobId: customJobId, durable = false } = {}) {
     const jobId = customJobId ? safeId(customJobId) : randomUUID();
     const controller = new AbortController();
+    const isDurable = Boolean(durable);
     const emit = (type, fields) => {
-      if (typeof isOriginActive === 'function' && !isOriginActive()) return;
+      if (controller.signal.reason?.code === CREATION_GRANT_REVOKED || (typeof isGrantActive === 'function' && !isGrantActive())) return;
+      if (!isDurable && typeof isOriginActive === 'function' && !isOriginActive()) return;
       publish({ type, jobId, creationId: options.creationId, filePath: options.filePath,
         ...fields, ...(targetClientId ? { _targetClientId: targetClientId } : {}) });
     };
@@ -598,14 +602,23 @@ export function createCreationAiAssistant({
         try { onSettled?.(); }
         finally { activeJobs.delete(jobId); }
       });
-    activeJobs.set(jobId, { controller, targetClientId, originSocket, isOriginActive, creationId: options.creationId, promise });
+    activeJobs.set(jobId, {
+      controller,
+      targetClientId,
+      originSocket,
+      isOriginActive,
+      grantId: typeof grantId === 'string' && grantId ? grantId : null,
+      creationId: options.creationId,
+      durable: isDurable,
+      promise,
+    });
     return jobId;
   }
-  function cancelMatchingJobs(matches) {
+  function cancelMatchingJobs(matches, abortReason) {
     let cancelledCount = 0;
     for (const job of activeJobs.values()) {
       if (matches(job) && !job.controller.signal.aborted) {
-        job.controller.abort();
+        job.controller.abort(abortReason);
         cancelledCount++;
       }
     }
@@ -856,32 +869,44 @@ export function createCreationAiAssistant({
       });
       return { jobId, status: 'running', scope, category, lenses: lenses.map(({ id, label }) => ({ id, label })) };
     },
-    cancelJob(jobId, { targetClientId } = {}) {
+    cancelJob(jobId, { targetClientId, allowDurable = true } = {}) {
       safeId(jobId);
       const job = activeJobs.get(jobId);
-      if (job?.targetClientId && job.targetClientId !== targetClientId) fail('NOT_FOUND', 'AI job not found');
+      if (job && (job.durable ? !allowDurable : job.targetClientId && job.targetClientId !== targetClientId)) fail('NOT_FOUND', 'AI job not found');
       const cancelled = !!job && !job.controller.signal.aborted;
       if (cancelled) job.controller.abort();
       return { jobId, cancelled };
     },
-    cancelClientJobs(targetClientId, { originSocket } = {}) {
-      if (typeof targetClientId !== 'string' || !targetClientId.length) return { cancelledCount: 0 };
+    cancelClientJobs(targetClientId, { originSocket, reason = 'revoked', grantId = null } = {}) {
+      const includeDurable = reason !== 'disconnect';
+      const hasGrant = typeof grantId === 'string' && grantId.length > 0;
+      const hasClient = typeof targetClientId === 'string' && targetClientId.length > 0;
+      if (!hasClient && !hasGrant) return { cancelledCount: 0 };
+      const abortReason = includeDurable
+        ? Object.assign(new Error('Creation access grant was revoked'), { code: CREATION_GRANT_REVOKED })
+        : undefined;
+      const matchesTarget = job => includeDurable && hasGrant
+        ? job.grantId === grantId
+        : hasClient && job.targetClientId === targetClientId;
       if (originSocket) {
         // Socket-scoped tombstones are owned by the bridge, not this runtime.
-        return cancelMatchingJobs(job => job.targetClientId === targetClientId && job.originSocket === originSocket);
+        // Note: on revocation (`includeDurable === true`), match across socket reconnects too.
+        return cancelMatchingJobs(job => matchesTarget(job)
+          && (includeDurable || (job.originSocket === originSocket && !job.durable)), abortReason);
       }
-      const now = Date.now();
-      for (const [clientId, cancelledAt] of cancelledClients) {
-        if (now - cancelledAt >= CANCELLED_CLIENT_TTL_MS) cancelledClients.delete(clientId);
+      if (hasClient && !(includeDurable && hasGrant)) {
+        const now = Date.now();
+        for (const [clientId, cancelledAt] of cancelledClients) {
+          if (now - cancelledAt >= CANCELLED_CLIENT_TTL_MS) cancelledClients.delete(clientId);
+        }
+        cancelledClients.delete(targetClientId);
+        if (cancelledClients.size >= MAX_CANCELLED_CLIENTS) cancelledClients.delete(cancelledClients.keys().next().value);
+        cancelledClients.set(targetClientId, now);
       }
-      // Refresh insertion order so capacity eviction always drops the oldest tombstone.
-      cancelledClients.delete(targetClientId);
-      if (cancelledClients.size >= MAX_CANCELLED_CLIENTS) cancelledClients.delete(cancelledClients.keys().next().value);
-      cancelledClients.set(targetClientId, now);
-      return cancelMatchingJobs(job => job.targetClientId === targetClientId);
+      return cancelMatchingJobs(job => matchesTarget(job) && (includeDurable || !job.durable), abortReason);
     },
-    cancelSocketJobs(socket) {
-      return cancelMatchingJobs(job => job.originSocket === socket);
+    cancelSocketJobs(socket, { includeDurable = false } = {}) {
+      return cancelMatchingJobs(job => job.originSocket === socket && (includeDurable || !job.durable));
     },
     cancelCreationJobs(creationId) {
       return cancelMatchingJobs(job => job.creationId === creationId);
@@ -889,8 +914,8 @@ export function createCreationAiAssistant({
     assertCanStartSlots(meta = {}, requiredSlots = 1) {
       assertCanStart(meta, requiredSlots);
     },
-    launchManagedJob(options, meta, work, onSettled, { jobId } = {}) {
-      return launch(options, meta, work, onSettled, { jobId });
+    launchManagedJob(options, meta, work, onSettled, { jobId, durable = false } = {}) {
+      return launch(options, meta, work, onSettled, { jobId, durable });
     },
     getAdapter(options) {
       return adapterFactory({ yeaftDir, ...options });

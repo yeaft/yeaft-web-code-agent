@@ -2632,6 +2632,9 @@ export class Engine {
       && typeof inboundEnvelope?._sessionCollaborate === 'function'
       && !sessionPeerTurn;
     const allowsSessionList = allowsSessionCollaboration && typeof inboundEnvelope?._sessionCollaborateList === 'function';
+    const allowsCreationDocVersions = !isSubAgent && !vpPersona?.subAgent && scenario === 'chat'
+      && typeof inboundEnvelope?._creationDocVersions === 'function'
+      && !sessionPeerTurn;
     const explicitLegacyCollaboration = allowsSessionCollaboration && Boolean(inboundEnvelope?._sessionCollaborationTarget);
     const registeredToolNames = (this.#toolRegistry
       ? this.#toolRegistry.getToolNames({
@@ -2643,6 +2646,7 @@ export class Engine {
         && (name !== 'SharedKnowledgeSearch' || knowledgeSessionIds?.length > 0)
         && (name !== 'SessionList' || allowsSessionList)
         && (name !== 'SessionCollaborate' || allowsSessionCollaboration)
+        && (name !== 'CreationDocVersions' || allowsCreationDocVersions)
         && (name !== 'RouteForward' || !explicitLegacyCollaboration) && !sessionPeerTurn);
     const registeredToolNameSet = new Set(registeredToolNames);
     const resolveCurrentActiveToolNames = () => this.#toolRegistry
@@ -2661,6 +2665,7 @@ export class Engine {
           imageGenerationConfigured: typeof this.#config?.imageApiUrl === 'string'
             && this.#config.imageApiUrl.trim().length > 0,
           peerTurnActive: Boolean(peerTurnContext),
+          creationDocVersionsActive: allowsCreationDocVersions,
         })
       : new Set(registeredToolNames);
     const discoveredToolNames = resume?.discoveredToolNames ?? new Set();

@@ -51,6 +51,8 @@ import {
 } from '../connection/upgrade-admission.js';
 import { sendToServer } from '../connection/buffer.js';
 import ctx from '../context.js';
+import { resolveCreationForSession } from './creations/bridge.js';
+import { createSessionDocVersionsHandler } from './creations/session-doc-versions-bridge.js';
 
 const DEBUG_HISTORY_CHUNK_BYTES = 512 * 1024;
 
@@ -6323,6 +6325,7 @@ export function validateQuickSend(value, config) {
 
 async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnConfig, authorizedCollaboration = false, collaborationTransportSignal = null } = {}) {
   if (!msg || typeof msg !== 'object') return;
+  const creationDocVersionsAuth = readCreationDocVersionsAuth(msg);
   const { text } = msg;
   // PR #721: image-only send is allowed — text may be empty when the
   // user attached files only. The frontend synthesizes a placeholder
@@ -6491,7 +6494,7 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
   ingress.messageId = typeof msg.id === 'string' && msg.id ? msg.id : randomUUID();
   try {
     return await dispatchAcceptedSessionSend({
-      msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds,
+      msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds, creationDocVersionsAuth,
       tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject, deliveryRetry, collaboration,
     });
   } finally {
@@ -6501,7 +6504,7 @@ async function runYeaftSessionSend(msg, { reportToSession = true, validatedTurnC
 }
 
 async function dispatchAcceptedSessionSend({
-  msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds,
+  msg, text, mentions, quote, sessionId, yeaftDir, perfTraceId, perfStart, ingress, knowledgeSessionIds, creationDocVersionsAuth,
   tracePerf, traceDuration, turnConfig, sceneId, sessionHandle, sessionRoot, sessionMetaForRuntime, reject, deliveryRetry, collaboration,
 }) {
   const ensureSessionStart = perfNowMs();
@@ -6732,6 +6735,7 @@ async function dispatchAcceptedSessionSend({
         // Older Servers don't strip a browser-supplied _shareOwnerId.
         _shareOwnerId: ctx.serverCapabilities?.has('session_share_recall') && typeof msg._shareOwnerId === 'string'
           ? msg._shareOwnerId : null,
+        _creationDocVersionsAuth: creationDocVersionsAuth,
         _knowledgeSessionIds: knowledgeSessionIds,
         _projectContext: msg.projectContext && typeof msg.projectContext === 'object'
           ? msg.projectContext
@@ -7351,6 +7355,8 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       delete retryEnvelopeBase._sessionCollaborateList;
       delete retryEnvelopeBase._sessionCollaborationTarget;
       delete retryEnvelopeBase._sessionCollaboration;
+      delete retryEnvelopeBase._creationDocVersions;
+      delete retryEnvelopeBase._creationDocVersionsAuth;
       let peerIsolationActive = Boolean(grant?.isolateTurn);
       let sawNonRootHumanContext = Boolean(retry?.history?.sawNonRootHumanContext);
       const canUseGrant = grant && sourceRow?.userAuthored === true && !sourceRow._unpersisted
@@ -7384,6 +7390,33 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         inboundEnvelope = { ...inboundEnvelope };
         delete inboundEnvelope._sessionCollaboration;
       }
+      let turnSessionMeta = null;
+      try { turnSessionMeta = sessionCoordinator?.group?.getMeta?.() || null; } catch { turnSessionMeta = null; }
+      const creationDocAuth = inboundEnvelope?._creationDocVersionsAuth || null;
+      const creationDocSocket = creationDocAuth && creationDocGrantSockets.get(creationDocAuth);
+      if (creationDocSocket && creationDocSocket === ctx.ws && sourceRow?.userAuthored === true && !sourceRow._unpersisted
+        && sourceRow.sessionId === sessionId && !inboundEnvelope?._sessionPeer) {
+        try {
+          const turnWorkDir = turnSessionMeta?.workDir || session?.cwd || null;
+          const linkedCreation = await resolveCreationForSession(creationDocAuth.ownerId, {
+            sessionId,
+            workDir: turnWorkDir,
+          });
+          if (linkedCreation?.id && linkedCreation?.rootDir) {
+            inboundEnvelope = {
+              ...inboundEnvelope,
+              _creationDocVersions: createSessionDocVersionsHandler({
+                ownerId: creationDocAuth.ownerId,
+                targetClientId: creationDocAuth.targetClientId,
+                grantId: creationDocAuth.grantId,
+                authorizationSocket: creationDocSocket,
+                sessionId,
+                workDir: turnWorkDir,
+              }),
+            };
+          }
+        } catch { /* non-blocking: Creation lookup never breaks normal chat turns */ }
+      }
       const queryOpts = buildVpQueryOpts({
         vpId,
         sessionCoordinator,
@@ -7411,8 +7444,6 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         // projectSessionIds. Do not mirror internal sharing metadata into the
         // user-authored Session announcement shown to the model.
       }
-      let turnSessionMeta = null;
-      try { turnSessionMeta = sessionCoordinator?.group?.getMeta?.() || null; } catch { turnSessionMeta = null; }
       const projectRuntime = inboundEnvelope?._sessionPeer ? null : getProjectRuntimeForTurn(turnSessionMeta);
 
       vpEngine = getOrCreateVpEngine(sessionId, vpId, threadId);
@@ -8318,6 +8349,18 @@ export function handleYeaftAbortAll(msg = {}) {
   return { aborted, all: true };
 }
 
+const creationDocGrantSockets = new WeakMap();
+
+function readCreationDocVersionsAuth(msg) {
+  const auth = msg?._creationDocVersionsAuth;
+  if (!ctx.serverCapabilities?.has('session_creation_doc_versions') || !auth
+      || typeof auth.ownerId !== 'string' || !auth.ownerId || auth.ownerId.length > 128 || auth.ownerId.includes('\0')
+      || ![auth.targetClientId, auth.grantId].every(value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value))) return null;
+  const grant = { ownerId: auth.ownerId, targetClientId: auth.targetClientId, grantId: auth.grantId };
+  creationDocGrantSockets.set(grant, ctx.ws);
+  return grant;
+}
+
 /** Resume only an exact live checkpoint after a Server-authorized request. */
 export async function handleYeaftSessionRetry(msg = {}) {
   const { sessionId, turnId, requestId, retryToken, mode, _requestClientId, _dispatchId, _projectContext } = msg;
@@ -8342,7 +8385,8 @@ export async function handleYeaftSessionRetry(msg = {}) {
     publishSessionTurns(sessionId);
     return respond(false, 'This Session has changed; the failed request cannot be retried.');
   }
-  const envelope = { ...entry.envelope, _projectContext: authoritativeProject };
+  const envelope = { ...entry.envelope, _projectContext: authoritativeProject,
+    _creationDocVersionsAuth: readCreationDocVersionsAuth(msg) };
   const key = threadKey(sessionId, vpId, threadId);
   if (turnDeletionsInProgress.has(sessionId) || vpDrivers.has(key) || vpAborts.has(key)
       || vpInboxes.get(key)?.length || thread.pendingQueries.length) {

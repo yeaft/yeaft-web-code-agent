@@ -148,7 +148,7 @@ function sanitizeClassValue(raw) {
     .join(' ');
 }
 
-function sanitizeNode(node, doc) {
+function sanitizeNode(node, doc, options = {}) {
   if (!node) return null;
   if (node.nodeType === 3) {
     return doc.createTextNode(node.nodeValue || '');
@@ -162,10 +162,15 @@ function sanitizeNode(node, doc) {
     return null;
   }
 
+  if (tag === 'img' && options.stripImages === true) {
+    const alt = String(node.getAttribute?.('alt') || '').trim();
+    return alt ? doc.createTextNode(`[${alt}]`) : null;
+  }
+
   if (!ALLOWED_TAGS.has(tag)) {
     const frag = doc.createDocumentFragment();
     for (const child of Array.from(node.childNodes || [])) {
-      const cleanChild = sanitizeNode(child, doc);
+      const cleanChild = sanitizeNode(child, doc, options);
       if (cleanChild) frag.appendChild(cleanChild);
     }
     return frag;
@@ -210,7 +215,7 @@ function sanitizeNode(node, doc) {
   }
 
   for (const child of Array.from(node.childNodes || [])) {
-    const cleanChild = sanitizeNode(child, doc);
+    const cleanChild = sanitizeNode(child, doc, options);
     if (cleanChild) el.appendChild(cleanChild);
   }
 
@@ -219,8 +224,10 @@ function sanitizeNode(node, doc) {
 
 /**
  * Sanitize HTML string using a strict DOMParser allowlist.
+ * Pass `{ stripImages: true }` to replace `<img>` nodes with plain-text alt
+ * labels inside the DOM before serialization (never regex-rewriting HTML).
  */
-export function sanitizeCreationHtml(html) {
+export function sanitizeCreationHtml(html, options = {}) {
   const input = String(html ?? '');
   if (!input) return '';
 
@@ -229,15 +236,19 @@ export function sanitizeCreationHtml(html) {
   }
 
   try {
-    const parser = new DOMParser();
-    const parsed = parser.parseFromString(input, 'text/html');
-    const outDoc = parsed.implementation
-      ? parsed.implementation.createHTMLDocument('')
-      : document;
+    let inputNodes;
+    if (options.stripImages === true) {
+      // A template's contents stay inert even while parsing resource URLs.
+      const template = document.createElement('template');
+      template.innerHTML = input;
+      inputNodes = template.content.childNodes;
+    } else {
+      inputNodes = new DOMParser().parseFromString(input, 'text/html').body?.childNodes;
+    }
+    const outDoc = document.implementation.createHTMLDocument('');
     const container = outDoc.createElement('div');
-
-    for (const child of Array.from(parsed.body?.childNodes || [])) {
-      const cleanChild = sanitizeNode(child, outDoc);
+    for (const child of Array.from(inputNodes || [])) {
+      const cleanChild = sanitizeNode(child, outDoc, options);
       if (cleanChild) container.appendChild(cleanChild);
     }
     return container.innerHTML;
