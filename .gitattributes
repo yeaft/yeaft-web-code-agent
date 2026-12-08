@@ -1,1 +1,2 @@
 agent/browser-runtime/extension/** text eol=lf
+web/installers/install.sh text eol=lf

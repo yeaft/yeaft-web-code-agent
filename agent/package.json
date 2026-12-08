@@ -65,7 +65,7 @@
     "ext": "js"
   },
   "dependencies": {
-    "@homebridge/node-pty-prebuilt-multiarch": "^0.13.1",
+    "@homebridge/node-pty-prebuilt-multiarch": "0.15.0",
     "@puppeteer/browsers": "2.13.0",
     "bcrypt": "^6.0.0",
     "compression": "^1.8.1",

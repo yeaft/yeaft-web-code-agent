@@ -23,16 +23,16 @@ With no Agent online and no conversation open, the home page shows only setup gu
 Linux / macOS example (replace the sample host and Secret):
 
 ```sh
-(tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fSL --proto '=https' --proto-redir '=https' --tlsv1.2 'https://your-server.com/installers/install.sh' -o "$tmp" && sh "$tmp" --server 'wss://your-server.com' --secret 'YOUR_AGENT_SECRET')
+(s=$(curl -q -fsSL --max-redirs 0 --max-time 60 --tlsv1.2 'https://your-server.com/installers/install.sh') && sh -c "$s" install --server 'wss://your-server.com' --secret 'YOUR_AGENT_SECRET')
 ```
 
-Windows PowerShell 5.1+ example:
+Windows PowerShell 5.1+ example (uses the built-in `curl.exe`):
 
 ```powershell
-& { param($Server, $Secret) $tls = [Net.ServicePointManager]::SecurityProtocol; try { [Net.ServicePointManager]::SecurityProtocol = $tls -bor [Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing 'https://your-server.com/installers/install.ps1' -MaximumRedirection 0 -ErrorAction Stop).Content)) -Server $Server -Secret $Secret } finally { [Net.ServicePointManager]::SecurityProtocol = $tls } } -Server 'wss://your-server.com' -Secret 'YOUR_AGENT_SECRET'
+& { $s=curl.exe -q -fsSL --max-redirs 0 --max-time 60 --tlsv1.2 'https://your-server.com/installers/install.ps1'; if ($LASTEXITCODE -or !$s) { throw 'Installer download failed' }; & ([scriptblock]::Create($s -join [char]10)) -Server 'wss://your-server.com' -Secret 'YOUR_AGENT_SECRET' }
 ```
 
-Both commands download the complete script before executing it. You can also download and inspect it first, then run it with the same arguments. Only execute scripts from a server you trust; use HTTPS for public deployments.
+Both commands download the complete script before executing it and refuse redirects. You can also download and inspect it first, then run it with the same arguments. Only execute scripts from a server you trust; use HTTPS for public deployments.
 
 Installation behavior:
 
@@ -53,7 +53,7 @@ Logs are in `~/.config/yeaft-agent/instances/<instance>/logs/upgrade.log` (or `~
 
 ## Manual npm installation
 
-The one-line installer, `yeaft-agent upgrade`, and Web UI Agent upgrades use `https://pkg.yeaft.com/` for the Agent package with no npmjs fallback. The scoped option below also overrides an existing `@yeaft:registry` setting without modifying npm configuration. Uncached third-party dependencies may still need the registry's npmjs upstream.
+The one-line installer, `yeaft-agent upgrade`, and Web UI Agent upgrades use `https://pkg.yeaft.com/` for the Agent package with no npmjs fallback. The scoped option below also overrides an existing `@yeaft:registry` setting without modifying npm configuration. Uncached third-party dependencies may still need the registry's npmjs upstream. The terminal add-on ships its prebuilt binaries in the npm package, so supported platforms no longer download them from GitHub.
 
 Linux / macOS (POSIX shell):
 

@@ -7,10 +7,8 @@ import ctx from './context.js';
 import { getRuntimePlatformInfo } from './yeaft/runtime-platform.js';
 import { wrapInvocationInSystemdUserScope } from './yeaft/systemd-scope.js';
 
-// Package name of the PTY backend. We use the Homebridge prebuilt fork
-// because upstream node-pty ships no Linux prebuilds and falls back to
-// node-gyp + C++20, which silently fails on older toolchains. The fork
-// ships prebuilds for darwin/linux/win32 across x64/arm64 (incl. musl).
+// The Homebridge fork ships Node-API PTY binaries inside the npm tarball.
+// Supported installs do not need a per-Node-ABI download from GitHub.
 const PTY_PKG = '@homebridge/node-pty-prebuilt-multiarch';
 
 // Ensure spawn-helper has executable permission on Unix systems.
@@ -38,11 +36,7 @@ function ensureSpawnHelperPermissions() {
   }
 }
 
-// Load PTY backend. With the prebuilt fork this is essentially never
-// expected to fail at runtime — it's a regular `dependencies` entry and
-// every supported (platform, abi) combination ships a prebuilt binary.
-// We still catch and degrade so a single missing binary doesn't crash
-// the whole agent on an exotic host.
+// Report terminal capability only when the addon loads on this host.
 export async function loadNodePty() {
   if (ctx.nodePty !== null) return ctx.nodePty;
   try {

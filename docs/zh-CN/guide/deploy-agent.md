@@ -23,16 +23,16 @@ Agent 启动时会做能力检测，只把本机能跑通的后端暴露出来 �
 Linux / macOS 示例（将示例地址和 Secret 换成实际值）：
 
 ```sh
-(tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fSL --proto '=https' --proto-redir '=https' --tlsv1.2 'https://your-server.com/installers/install.sh' -o "$tmp" && sh "$tmp" --server 'wss://your-server.com' --secret 'YOUR_AGENT_SECRET')
+(s=$(curl -q -fsSL --max-redirs 0 --max-time 60 --tlsv1.2 'https://your-server.com/installers/install.sh') && sh -c "$s" install --server 'wss://your-server.com' --secret 'YOUR_AGENT_SECRET')
 ```
 
-Windows PowerShell 5.1+ 示例：
+Windows PowerShell 5.1+ 示例（使用系统自带的 `curl.exe`）：
 
 ```powershell
-& { param($Server, $Secret) $tls = [Net.ServicePointManager]::SecurityProtocol; try { [Net.ServicePointManager]::SecurityProtocol = $tls -bor [Net.SecurityProtocolType]::Tls12; & ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing 'https://your-server.com/installers/install.ps1' -MaximumRedirection 0 -ErrorAction Stop).Content)) -Server $Server -Secret $Secret } finally { [Net.ServicePointManager]::SecurityProtocol = $tls } } -Server 'wss://your-server.com' -Secret 'YOUR_AGENT_SECRET'
+& { $s=curl.exe -q -fsSL --max-redirs 0 --max-time 60 --tlsv1.2 'https://your-server.com/installers/install.ps1'; if ($LASTEXITCODE -or !$s) { throw 'Installer download failed' }; & ([scriptblock]::Create($s -join [char]10)) -Server 'wss://your-server.com' -Secret 'YOUR_AGENT_SECRET' }
 ```
 
-两个入口都先完整下载脚本再执行。也可以先下载、检查脚本，再使用相同参数执行；只运行你信任的服务器提供的脚本，公网部署使用 HTTPS。
+两个入口都先完整下载脚本再执行，不跟随重定向。也可以先下载、检查脚本，再使用相同参数执行；只运行你信任的服务器提供的脚本，公网部署使用 HTTPS。
 
 安装行为：
 
@@ -53,7 +53,7 @@ Web UI 升级会先启动独立的 systemd 用户级升级服务，确认升级�
 
 ## 手动 npm 安装
 
-一键安装、`yeaft-agent upgrade` 和 Web UI 的 Agent 升级都通过 `https://pkg.yeaft.com/` 获取 Agent 包，不回退到 npmjs。下面的作用域参数会覆盖现有的 `@yeaft:registry` 设置，不改写 npm 配置。尚未缓存的第三方依赖仍可能需要镜像访问 npmjs 上游。
+一键安装、`yeaft-agent upgrade` 和 Web UI 的 Agent 升级都通过 `https://pkg.yeaft.com/` 获取 Agent 包，不回退到 npmjs。下面的作用域参数会覆盖现有的 `@yeaft:registry` 设置，不改写 npm 配置。尚未缓存的第三方依赖仍可能需要镜像访问 npmjs 上游。终端组件的预编译二进制随 npm 包分发，受支持的平台不再从 GitHub 下载。
 
 Linux / macOS（POSIX shell）：
 
