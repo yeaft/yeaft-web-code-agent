@@ -682,6 +682,15 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
           }
 
           const type = event?.type;
+          // A structured policy rejection takes precedence over any partial
+          // tool batch, including when sent as a top-level SSE error event.
+          if (type === 'error' || type === 'response.failed' || type === 'response.error') {
+            const policyError = classifyPolicyError(0, event.response?.error || event.error || event);
+            if (policyError) {
+              yield unusable({ type: 'error', error: policyError, retryable: false });
+              return;
+            }
+          }
 
           if (type === 'response.output_item.done') {
             const item = event.item;
@@ -864,12 +873,6 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
           } else if (type === 'response.failed' || type === 'response.error') {
             sawTerminalEvent = true;
             // `response.error` is a compatibility alias for older proxies.
-            // A policy rejection takes precedence over any partial tool batch.
-            const policyError = classifyPolicyError(0, event.response?.error || event.error);
-            if (policyError) {
-              yield unusable({ type: 'error', error: policyError, retryable: false });
-              return;
-            }
             let rejected = toolInputError || (malformedStream && hasToolItems()
               ? new LLMToolInputError('OpenAI returned a malformed tool stream') : null);
             // Failed responses may omit item.done and carry completed calls only

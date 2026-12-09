@@ -353,6 +353,35 @@ describe('OpenAI Chat Completions protocol adapter & continuity', () => {
     expect(() => createProviderState({ context: ctx(), items })).toThrow(/request identity/);
   });
 
+  it.each(['malformed', 'disconnected'])('keeps the content_filter verdict with a %s stream trailer', async trailer => {
+    const verdict = { choices: [{ index: 0, finish_reason: 'content_filter', delta: { tool_calls: [{
+      index: 0, id: 'call-withheld', type: 'function', function: { name: 'Probe', arguments: '{}' },
+    }] } }] };
+    const body = new TextEncoder().encode(`data: ${JSON.stringify(verdict)}\n\n`);
+    let sent = false;
+    const fetch = vi.fn(async () => new Response(new ReadableStream({
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(body);
+        } else if (trailer === 'malformed') {
+          controller.enqueue(new TextEncoder().encode('data: {invalid\n\n'));
+          controller.close();
+        } else {
+          controller.error(new TypeError('terminated'));
+        }
+      },
+    }), { headers: { 'content-type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetch);
+    const adapter = new OpenAIChatCompletionsAdapter({ apiKey: 'fixture', baseUrl: 'https://gateway.invalid/v1' });
+    const events = await collect(adapter.stream({ model: 'gemini-4-neon', messages: [{ role: 'user', content: 'Hello.' }] }));
+    expect(events.filter(event => ['tool_call', 'error', 'stop'].includes(event.type))).toEqual([
+      expect.objectContaining({ type: 'stop', stopReason: 'refusal', stopDetails: expect.objectContaining({
+        type: 'content_filter', blocked: 'response', withheldToolCalls: 1,
+      }) }),
+    ]);
+  });
+
   it('does not retry without prompt_cache_key when a structured policy error names that field', async () => {
     const fetch = vi.fn(async () => new Response(JSON.stringify({ error: {
       code: 'content_filter', param: 'prompt_cache_key', message: 'Unknown parameter: prompt_cache_key',

@@ -180,11 +180,11 @@ describe('Responses retries failed streams without replaying tools', () => {
     }
   });
 
-  it('treats a structured Responses policy failure as terminal even if it includes a broken tool batch', async () => {
-    const fetch = vi.fn(async () => sse([...truncated, {
-      type: 'response.failed', response: { status: 'failed', output: [{ ...responsesTool('terminal', '{'), status: 'completed' }],
-        error: { code: 'content_policy_violation', message: 'do not echo this fixture' } },
-    }]));
+  it.each(['response.failed', 'error'])('treats a structured Responses %s policy failure as terminal even with incomplete tools', async type => {
+    const error = { code: 'content_policy_violation', message: 'do not echo this fixture' };
+    const terminal = type === 'error' ? { type, ...error }
+      : { type, response: { status: 'failed', output: [{ ...responsesTool('terminal', '{'), status: 'completed' }], error } };
+    const fetch = vi.fn(async () => sse([...truncated, terminal]));
     vi.stubGlobal('fetch', fetch);
     const { engine, execute } = createEngine();
     const seen = await collect(engine.query({ prompt: 'Use Tool', manualRetry: {} }));
