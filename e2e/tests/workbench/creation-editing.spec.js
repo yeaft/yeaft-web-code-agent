@@ -31,10 +31,18 @@ Pinia.useVpStore = useVpStore;
 Pinia.useSessionsStore = useSessionsStore;
 const chat = useChatStore(pinia);
 const creations = useCreationsStore(pinia);
+const query = new URLSearchParams(location.search);
+Object.assign(useAuthStore(pinia), { isAuthenticated: true, userId: query.get('account') || 'writer-user' });
 const route = { runtimeProvider: 'yeaft', agentId: 'writer', sessionId: 'drafting' };
 const routeKey = workbenchRouteKey(route);
 const workDir = ${JSON.stringify(workDir)};
-creations.byAgent.writer = { loaded: true, list: [{ id: 'story', title: 'Story', category: 'book', rootDir: workDir, sessionId: 'drafting', workspaceBindingRevision: 'rev-story-1' }] };
+creations.byAgent.writer = { loaded: true, list: [
+  { id: 'story', title: 'Story', category: 'book', rootDir: workDir, sessionId: 'drafting', workspaceBindingRevision: query.get('binding') || 'rev-story-1' },
+  { id: 'other', title: 'Other Story', category: 'book', rootDir: '/workspace/other', workspaceBindingRevision: 'rev-other-1' },
+] };
+window.openCreationTarget = creationId => window.dispatchEvent(new CustomEvent('workbench-creation-target', {
+  detail: { agentId: route.agentId, routeKey, creationId },
+}));
 Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveSessionFilter: 'drafting',
   connectionState: 'connected', authenticated: true, workbenchRouteProtocolSupported: true, creationDocVersionsSupported: true,
   yeaftStatusByAgent: { writer: { availableModels: [
@@ -98,6 +106,67 @@ app.config.globalProperties.$t = t;
 document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme');
 app.mount('#app');
 </script></body></html>`;
+
+test('Creation resumes the last workspace, document and mode without overriding explicit opens', async ({ page }) => {
+  const origin = 'https://creation-resume.test';
+  let chapterAvailable = true;
+  const reads = [];
+  await page.route(`${origin}/**`, async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/') return route.fulfill({ body: harness, contentType: 'text/html' });
+    if (path === '/workbench') {
+      const request = route.request().postDataJSON();
+      if (request.type === 'list_directory') {
+        const entries = [{ name: 'README.md', type: 'file' }];
+        if (chapterAvailable) entries.push({ name: 'Chapter 2.md', type: 'file' });
+        return route.fulfill({ json: { entries } });
+      }
+      if (request.type === 'read_file') {
+        reads.push(request.filePath);
+        const content = `# ${request.filePath.split('/').at(-1)}\n\nFrom ${request.workDir}`;
+        return route.fulfill({ json: { content, mtimeMs: 100, size: Buffer.byteLength(content), contentHash: contentHash(content) } });
+      }
+      return route.fulfill({ json: {} });
+    }
+    const types = { js: 'text/javascript', css: 'text/css' };
+    try { await route.fulfill({ body: await readFile(new URL(`../../../web${path}`, import.meta.url)), contentType: types[path.split('.').at(-1)] }); }
+    catch { await route.fulfill({ status: 404, body: '' }); }
+  });
+  await page.setViewportSize({ width: 1100, height: 850 });
+  await page.goto(origin);
+  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
+  await page.evaluate(() => window.openCreationTarget('other'));
+  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/other');
+  await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const editor = page.locator('.canvas-doc-editor');
+  await expect(editor).toHaveValue('# Chapter 2.md\n\nFrom /workspace/other');
+
+  reads.length = 0;
+  await page.reload();
+  await expect(editor).toHaveValue('# Chapter 2.md\n\nFrom /workspace/other');
+  expect(reads).toEqual(['/workspace/other/Chapter 2.md']);
+  await page.getByRole('tab', { name: /Sources/ }).click();
+  await page.reload();
+  await expect(page.getByRole('tab', { name: /Sources/ })).toHaveAttribute('aria-selected', 'true');
+
+  await page.goto(`${origin}/?account=someone-else`);
+  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
+  await page.goto(origin);
+  await expect(page.getByRole('tab', { name: /Sources/ })).toHaveAttribute('aria-selected', 'true');
+  await page.evaluate(() => window.openCreationTarget('story'));
+  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
+  await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
+  await expect(page.locator('.canvas-doc-content')).toContainText('Chapter 2.md');
+
+  await page.goto(`${origin}/?binding=rev-story-2`);
+  await expect(page.locator('.canvas-doc-content')).toContainText('README.md');
+  chapterAvailable = false;
+  reads.length = 0;
+  await page.goto(origin);
+  await expect(page.locator('.canvas-doc-content')).toContainText('README.md');
+  expect(reads).toEqual(['/workspace/story/README.md']);
+});
 
 for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
   test(`Creation quick actions and auto-save in ${theme} at ${width}px`, async ({ page, context }) => {
@@ -569,6 +638,9 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
       referenceAttachments: [{ name: 'voice.txt', content: 'Keep the prose terse.' }],
     });
     expect(disk).toBe(original);
+    await page.reload();
+    await expect(stage).toBeVisible();
+    await expect(stage.locator('.canvas-compare-card')).toHaveCount(3);
     const middleCard = stage.locator('.canvas-compare-card').nth(1);
     await middleCard.getByRole('button', { name: 'Retry', exact: true }).click();
     await expect(middleCard).toContainText('Model B — retried');

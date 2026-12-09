@@ -11,11 +11,13 @@
  * `requestId` so `CreationTab` never interferes with `FilesTab`.
  */
 import { useChatStore } from '../../stores/chat.js';
+import { useAuthStore } from '../../stores/auth.js';
 import { useCreationsStore, sendInitialCreationPrompt } from '../../stores/creations.js';
 import { useCreationDocVersionsStore } from '../../stores/creation-doc-versions.js';
 import * as creationStores from '../../stores/creations.js';
 import { isSafeSameOriginPreviewUrl } from '../cosmos/creations/sanitize.js';
-import { createRouteBoundWorkbenchStore, workbenchRouteKey } from '../../utils/workbench-route.js';
+import { createRouteBoundWorkbenchStore, workbenchRouteKey, workbenchWorkspaceGeneration } from '../../utils/workbench-route.js';
+import { creationResumeKey, readCreationResume, writeCreationResume } from '../../utils/creation-resume.js';
 import { CREATION_CATEGORIES, resolveCreationCategory } from '../../utils/creation-categories.js';
 import FileCanvasView, { binaryDraftWarning } from './FileCanvasView.js';
 import { getLocale } from '../../utils/i18n.js';
@@ -38,6 +40,7 @@ const DOC_EXTS = new Set(['.md', '.markdown', '.mdx', '.txt']);
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.avif']);
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogg', '.ogv']);
 
+const CREATION_MODALITIES = new Set(['docs', 'images', 'videos', 'sources']);
 const SCAN_MAX_DEPTH = 4;
 const SCAN_MAX_ENTRIES = 600;
 const THUMB_CONCURRENCY = 4;
@@ -801,6 +804,7 @@ export default {
               :read-workspace-file="readWorkspaceFileForRefs"
               :current-content-hash="activeDocCurrentHash"
               :external-focus-batch="canvasFocusBatch"
+              :resume-view-key="workspaceResumeKey ? workspaceResumeKey + ':canvas' : ''"
               :resolve-media-url="resolveCreationRelativeMediaUrl"
               :media-url-version="mediaPreviewVersion"
               @toggle-doc-tree="docTreeOpen = !docTreeOpen"
@@ -1168,6 +1172,11 @@ export default {
   `,
   setup(props) {
     const chatStore = useChatStore();
+    const auth = useAuthStore();
+    const browserOwnerId = Vue.computed(() => auth.isAuthenticated ? auth.userId : null);
+    const routeResumeKey = Vue.computed(() => creationResumeKey(browserOwnerId.value, 'route', props.workspaceGeneration || props.routeKey));
+    const workspaceResumeKey = Vue.ref('');
+    let pendingResume = null;
     const liveStore = Vue.inject('workbench-store', null) || chatStore;
     const creationsStore = useCreationsStore();
     const docVersionsStore = (() => { try { return useCreationDocVersionsStore(); } catch { return null; } })();
@@ -1515,6 +1524,7 @@ export default {
     };
 
     const captureRoute = () => ({
+      ownerId: browserOwnerId.value,
       agentId: props.agentId,
       sessionId: props.sessionId,
       routeKey: props.routeKey,
@@ -1522,7 +1532,7 @@ export default {
       liveRouteKey: workbenchRouteKey(liveStore.activeSessionRoute),
     });
 
-    const isRouteCurrent = ctx => !disposed
+    const isRouteCurrent = ctx => !disposed && ctx.ownerId === browserOwnerId.value
       && ctx.agentId === props.agentId && ctx.sessionId === props.sessionId
       && ctx.routeKey === props.routeKey && ctx.gen === props.workspaceGeneration
       && ctx.liveRouteKey === workbenchRouteKey(liveStore.activeSessionRoute);
@@ -2477,13 +2487,28 @@ export default {
           if (node.type === 'folder') expandedDocFolders.add(node.relPath);
         }
 
-        // Document selection / safe refresh (NEVER discard dirty docs or on partial/errored scans)
-        const targetSelect = selectPath
-          ? foundDocs.find(d => normalizePath(d.path) === normalizePath(selectPath))
-          : null;
+        // Restore only from this scan's authorized inventory; browser preferences
+        // are never used as file request paths. An explicit target always wins.
+        const resume = pendingResume;
+        if (resume && (!scanHadErrors || foundDocs.length || foundImages.length || foundVideos.length)) {
+          pendingResume = null;
+        }
+        if (resume?.mediaPath && activeModality.value === resume.modality) {
+          if (resume.modality === 'images' && !selectedImagePath.value) {
+            void selectImageAt(foundImages.findIndex(item => item.relPath === resume.mediaPath));
+          } else if (resume.modality === 'videos' && !selectedVideoPath.value) {
+            void selectVideoAt(foundVideos.findIndex(item => item.relPath === resume.mediaPath));
+          }
+        }
 
-        if (targetSelect) {
-          await openDocFile(targetSelect);
+        // Document selection / safe refresh (NEVER discard dirty docs or on partial/errored scans)
+        const explicitDoc = selectPath && foundDocs.find(d => normalizePath(d.path) === normalizePath(selectPath));
+        const resumedDoc = !activeDocPath.value && resume?.docPath && foundDocs.find(d => d.relPath === resume.docPath);
+        if (explicitDoc || resumedDoc) {
+          const entry = explicitDoc || resumedDoc;
+          const parents = entry.relPath.split('/').slice(0, -1);
+          parents.forEach((_, index) => expandedDocFolders.add(parents.slice(0, index + 1).join('/')));
+          await openDocFile(entry, { forceReload: Boolean(resumedDoc) });
         } else if (activeDocPath.value) {
           const currentDraft = getDraft(rootDir, activeDocPath.value);
           const stillExists = foundDocs.find(d => d.path === activeDocPath.value);
@@ -2606,6 +2631,7 @@ export default {
     Vue.watch(() => liveStore.connectionState, (state) => {
       if (state === 'connected') {
         resumeAutoSaves();
+        if (pendingResume && !isDeactivated) void scanWorkspace();
         return;
       }
       // Server drops pending reply correlations on socket close. Settle them now
@@ -3482,7 +3508,11 @@ export default {
       // 2. Resolve target Creation / folder.
       if (autoResolve) {
         if (activeRootDir.value || showingSwitcher.value) return { accepted: false };
-        if (props.sessionId) {
+        const rememberedId = readCreationResume(routeResumeKey.value)?.creationId;
+        if (rememberedId) {
+          resolvedCreation = list.find(c => c?.id === rememberedId && String(c.rootDir || '').trim()) || null;
+        }
+        if (!resolvedCreation && props.sessionId) {
           resolvedCreation = list.find(c => c && c.sessionId === props.sessionId) || null;
         }
         if (!resolvedCreation && props.workDir) {
@@ -3563,7 +3593,9 @@ export default {
 
       const nextNormRoot = normalizePath(recordedRoot);
       const prevNormRoot = normalizePath(activeRootDir.value);
-      const changed = prevNormRoot !== nextNormRoot || activeCreation.value?.id !== resolvedCreation.id;
+      const bindingRevision = resolvedCreation.workspaceBindingRevision || resolvedCreation.incarnation || resolvedCreation.createdAt || '';
+      const changed = prevNormRoot !== nextNormRoot || activeCreation.value?.id !== resolvedCreation.id
+        || activeBindingRevision.value !== bindingRevision;
       if (changed && prevNormRoot && confirmDirty && dirtyDrafts(prevNormRoot).length) {
         const confirmed = typeof window.confirm === 'function'
           ? window.confirm(tr('creation.workbench.unsavedSwitchConfirm', 'You have unsaved document changes in this Creation. Switch anyway?'))
@@ -3574,6 +3606,13 @@ export default {
       if (changed) resetWorkspace();
       activeCreation.value = resolvedCreation;
       activeRootDir.value = recordedRoot;
+      if (changed) {
+        const bindingKey = workbenchWorkspaceGeneration(String(bindingRevision || 'legacy'), nextNormRoot);
+        workspaceResumeKey.value = creationResumeKey(ctx.ownerId, 'workspace', agentId, resolvedCreation.id, bindingKey);
+        pendingResume = readCreationResume(workspaceResumeKey.value);
+        if (CREATION_MODALITIES.has(pendingResume?.modality)) activeModality.value = pendingResume.modality;
+      }
+      writeCreationResume(routeResumeKey.value, { creationId: resolvedCreation.id });
       showingSwitcher.value = false;
       acceptActivation();
       const opCtx = captureOp();
@@ -3630,6 +3669,9 @@ export default {
       }
       activeCreation.value = null;
       activeRootDir.value = '';
+      workspaceResumeKey.value = '';
+      pendingResume = null;
+      activeModality.value = 'docs';
       activeDocPath.value = '';
       selectedImagePath.value = '';
       selectedVideoPath.value = '';
@@ -3780,7 +3822,7 @@ export default {
     };
 
     Vue.watch(() => [props.routeKey, props.agentId, props.sessionId, props.workspaceGeneration], registerTabRoute);
-    Vue.watch(() => [props.agentId, props.sessionId, props.routeKey, props.workspaceGeneration], () => {
+    Vue.watch(() => [props.agentId, props.sessionId, props.routeKey, props.workspaceGeneration, browserOwnerId.value], () => {
       resetWorkspace();
       showingSwitcher.value = false;
       void activateTarget({ autoResolve: true });
@@ -3982,6 +4024,18 @@ export default {
       );
     }
 
+    Vue.watch([activeModality, activeDocPath, selectedImagePath, selectedVideoPath], () => {
+      const opCtx = captureOp();
+      if (isDeactivated || !isOpCurrent(opCtx) || !workspaceResumeKey.value) return;
+      const modality = activeModality.value;
+      const mediaPath = modality === 'images' ? selectedImagePath.value : modality === 'videos' ? selectedVideoPath.value : '';
+      writeCreationResume(workspaceResumeKey.value, {
+        modality,
+        docPath: relativePath(activeDocPath.value, opCtx.rootDir) || pendingResume?.docPath || '',
+        mediaPath: relativePath(mediaPath, opCtx.rootDir) || (pendingResume?.modality === modality ? pendingResume.mediaPath : ''),
+      });
+    }, { flush: 'post' });
+
     // Watch active modality to lazily pump thumbnails when switching to Images
     Vue.watch(activeModality, (mod) => {
       if (mod !== 'sources' && !deletingSourcePath.value) {
@@ -4107,6 +4161,7 @@ export default {
       miniDialogInputRef,
       activeCreation,
       activeRootDir,
+      workspaceResumeKey,
       showingSwitcher,
       showOnboarding,
       loadingCreations,
