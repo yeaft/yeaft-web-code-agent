@@ -36,6 +36,7 @@ Creation 正文选区会以「当前选区」显示在同一会话的输入框�
   1. **新建 Creation（New Creation）**：唤起 `CreationCreateModal` 创建并初始化目录；
   2. **将当前目录作为 Creation 打开（Open Current Folder as Creation）**：经 `find_by_folder` 查找已有绑定或新建绑定；
   3. **打开当前 Agent 已有 Creation（Existing Creations）**：选中后若为旧版纯 DB 记录，自动幂等调用 `ensure_workspace` 落盘后再打开。
+- **回到上次位置**：同一浏览器按登录账号和工作台路由记住上次打开的 Creation，按 Agent、Creation 和工作区绑定记住上次的视图、文件、读写模式及打开的版本对照批次。刷新或重新打开时只使用当前可访问的工作区和文件；已删除的目标回退到默认视图，显式打开的目标优先。这些偏好不保存正文或未提交的选区，也不同步到其他设备。
 - **回合完成自动刷新**：监听当前 Session 的执行状态变化，在 Agent 完成一轮回复（turn completion）后防抖自动重扫文件夹，实时呈现新产出或修改的文档与媒体文件。
 
 ## 3. 真实 Session / Project 联动与 Per-Agent 工作区持久化
