@@ -112,6 +112,8 @@ function parseToolInput(argumentsJson) {
 }
 
 function classifyStreamErrorPayload(payload, response) {
+  const policyError = classifyPolicyError(0, payload);
+  if (policyError) return policyError;
   const providerError = payload?.error && typeof payload.error === 'object' ? payload.error : payload;
   const explicitCode = typeof providerError?.code === 'string' && providerError.code.trim()
     ? providerError.code.trim()

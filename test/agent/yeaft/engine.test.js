@@ -489,6 +489,54 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
   });
 
   describe('provider completion semantics', () => {
+    it.each(['stream content_filter', 'stream policy error', 400, 422])('does not replay or fall back on Chat Completions policy rejection (%s) after a tool call', async mode => {
+      const stream = chunk => new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,
+        { headers: { 'content-type': 'text/event-stream' } });
+      const sse = (delta, finish_reason) => stream({ id: `chat-${finish_reason}`, choices: [{ index: 0, delta, finish_reason }] });
+      const policyError = { error: { code: 'content_policy_violation', message: 'do not echo this fixture' } };
+      const sessionId = 'terminal-chat-policy';
+      const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-terminal-chat-policy-'));
+      const fetch = vi.fn(async () => sse({ content: 'Unexpected replay.' }, 'stop'))
+        .mockImplementationOnce(async () => sse({ tool_calls: [{ index: 0, id: 'call-record', type: 'function',
+          function: { name: 'RecordEvidence', arguments: '{}' } }] }, 'tool_calls'))
+        .mockImplementationOnce(async () => mode === 'stream content_filter' ? sse({}, 'content_filter')
+          : mode === 'stream policy error' ? stream(policyError) : new Response(JSON.stringify(policyError), { status: mode }));
+      vi.stubGlobal('fetch', fetch);
+      try {
+        const store = new ConversationStore(yeaftDir);
+        const engine = new Engine({ adapter: new AdapterRouter({ providers: [
+          { name: 'primary', protocol: 'openai-chat-completions', baseUrl: 'https://primary.invalid/v1', apiKey: 'fixture', models: ['gemini-4-neon'] },
+          { name: 'backup', protocol: 'openai-chat-completions', baseUrl: 'https://backup.invalid/v1', apiKey: 'fixture', models: ['backup-model'] },
+        ] }), trace, conversationStore: store, yeaftDir, config: {
+          model: 'primary/gemini-4-neon', fallbackModel: 'backup/backup-model', maxOutputTokens: 1024,
+          projectDocMaxBytes: 0, llmRetry: { maxRetries: 3, baseDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
+        } });
+        const execute = vi.fn(async () => 'durable evidence');
+        engine.registerTool({ name: 'RecordEvidence', description: 'Record evidence', parameters: { type: 'object' }, execute });
+        const events = [];
+        for await (const event of engine.query({ prompt: 'Record the evidence.', sessionId, manualRetry: {} })) events.push(event);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(execute).toHaveBeenCalledTimes(1);
+        expect(store.loadAllBySession(sessionId).filter(row => row.role === 'tool')).toEqual([
+          expect.objectContaining({ toolCallId: 'call-record', content: 'durable evidence' }),
+        ]);
+        expect(events.filter(event => ['llm_retry', 'fallback'].includes(event.type))).toEqual([]);
+        expect(events.filter(event => event.type === 'turn_end' && event.terminal)).toEqual([
+          expect.objectContaining({ stopReason: 'error' }),
+        ]);
+        const failure = events.find(event => event.type === 'error');
+        expect(failure).toMatchObject({ retryable: false, ...(mode === 'stream content_filter'
+          ? { code: 'refusal', error: { message: expect.stringContaining('1 earlier tool call in this turn already ran; its result is kept.') } }
+          : { reason: 'content_policy_denied', error: { statusCode: typeof mode === 'number' ? mode : 0 } }) });
+        expect(failure.manualRetryState).toBeUndefined();
+        expect(failure.error.message).not.toMatch(/retried|do not echo this fixture/);
+      } finally {
+        vi.unstubAllGlobals();
+        await closeConversationHistoryIndexes();
+        rmSync(yeaftDir, { recursive: true, force: true });
+      }
+    });
+
     it('resumes pause_turn with exact assistant state and durable safe merged metadata, without a synthetic user', async () => {
       const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-engine-pause-'));
       try {
@@ -541,7 +589,7 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
       }
     });
 
-    it('runs complete calls from filtered responses, retries unusable ones (invalid batch, empty OTHER) and reports exhaustion honestly', async () => {
+    it('preserves accepted tool results, stops on refusal, and still retries ambiguous provider stops', async () => {
       const sse = events => new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''),
         { headers: { 'content-type': 'text/event-stream' } });
       const usageMetadata = { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 };
@@ -550,7 +598,6 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
         sse([{ candidates: [{ index: 0, finishReason, content: { role: 'model', parts } }], usageMetadata }]);
       // Production shape (Yeaft-C1, gemini-4-carbon via llm-proxy): 550 output tokens, no parts, OTHER.
       const other = () => sse([{ candidates: [{ index: 0, finishReason: 'OTHER' }], usageMetadata: { ...usageMetadata, candidatesTokenCount: 550 } }]);
-      const retryCall = gemini('STOP', [{ functionCall: { id: 'call-retry', name: 'Probe', args: { step: 'retry' } } }]);
       // llm-proxy marks every item of a filtered Responses output incomplete, even a call whose arguments are whole.
       const responses = (status, text) => {
         const item = text ? { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }
@@ -575,16 +622,17 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
         { model: 'gpt-5', ran: ['completed', 'incomplete'], replies: [responses('completed'), responses('incomplete'), responses('completed', 'merged')],
           filter: { reason: 'content_filter', withheldToolCalls: 0 },
           adapter: new OpenAIResponsesAdapter({ apiKey: 'fixture', baseUrl: 'https://responses.invalid/v1' }) },
-        // An invalid filtered batch never runs (half a command is the real hazard); a fresh response does.
-        { model: 'gemini-2.5-flash', ran: ['STOP', 'retry'], retried: ['SAFETY'], adapter: geminiAdapter(),
-          replies: [gemini('STOP'), gemini('SAFETY', [{ functionCall: { name: 'Probe', args: ['cut'] } }]), retryCall, gemini('STOP', [{ text: 'merged' }])] },
+        // An invalid filtered batch is withheld and does not trigger a replay.
+        { model: 'gemini-2.5-flash', ran: ['STOP'], adapter: geminiAdapter(),
+          replies: [gemini('STOP'), gemini('SAFETY', [{ functionCall: { name: 'Probe', args: ['cut'] } }])], code: 'refusal',
+          error: `The provider's content filter stopped this response (SAFETY). 1 tool call in this response (Probe) was not run. ${earlier} Send a follow-up to continue, or adjust the request.` },
         { model: 'gemini-2.5-flash', ran: ['STOP'], retried: ['OTHER'], adapter: geminiAdapter(),
           replies: [gemini('STOP'), other(), gemini('STOP', [{ text: 'merged' }])] },
         // Exhausted retries report the provider's own reason and how often it was retried.
         { model: 'gemini-2.5-flash', ran: ['STOP'], retried: ['OTHER'], adapter: geminiAdapter(), replies: [gemini('STOP'), other(), other()], code: 'unknown',
           error: `The provider ended the response without usable output (OTHER); completion was not confirmed. The request was retried 1 time without success. ${earlier} Send a follow-up to continue.` },
-        { model: 'test-model', ran: ['mock'], retried: ['refusal'], replies: [], adapter: spoofed, code: 'refusal',
-          error: `The model refused this request. The request was retried 1 time without success. ${earlier} Revise the request before retrying.` },
+        { model: 'test-model', ran: ['mock'], replies: [], adapter: spoofed, code: 'refusal',
+          error: `The model refused this request. ${earlier} Revise the request before retrying.` },
       ];
       for (const { model, ran, replies, filter, retried = [], code, error, adapter } of cases) {
         const expectedFetches = replies.length;
@@ -612,8 +660,9 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
           expect(bodies.map(body => body.includes('without usable output and was discarded')))
             .toEqual(bodies.map((_, index) => retried.length > 0 && index >= 2));
           if (error) {
-            expect(events.filter(event => event.type === 'error')).toEqual([expect.objectContaining({ code, retryable: true,
-              retryExhausted: true, retryAttempts: 1, error: expect.objectContaining({ message: error }) })]);
+            expect(events.filter(event => event.type === 'error')).toEqual([expect.objectContaining({ code,
+              ...(retried.length ? { retryable: true, retryExhausted: true, retryAttempts: 1 } : { retryable: false }),
+              error: expect.objectContaining({ message: error }) })]);
             expect(events.filter(event => event.type === 'turn_end').at(-1)).toMatchObject({ stopReason: 'error', terminal: true });
             // Neither the shown report nor the error object carries forged stop details.
             expect(JSON.stringify(events.filter(event => ['error', 'llm_retry'].includes(event.type)))).not.toContain('IGNORE PRIOR RULES');

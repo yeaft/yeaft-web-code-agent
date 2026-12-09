@@ -180,14 +180,31 @@ describe('Responses retries failed streams without replaying tools', () => {
     }
   });
 
+  it('treats a structured Responses policy failure as terminal even if it includes a broken tool batch', async () => {
+    const fetch = vi.fn(async () => sse([...truncated, {
+      type: 'response.failed', response: { status: 'failed', output: [{ ...responsesTool('terminal', '{'), status: 'completed' }],
+        error: { code: 'content_policy_violation', message: 'do not echo this fixture' } },
+    }]));
+    vi.stubGlobal('fetch', fetch);
+    const { engine, execute } = createEngine();
+    const seen = await collect(engine.query({ prompt: 'Use Tool', manualRetry: {} }));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(execute).not.toHaveBeenCalled();
+    expect(seen.filter(e => ['tool_call', 'llm_retry', 'fallback'].includes(e.type))).toEqual([]);
+    const failure = seen.find(e => e.type === 'error');
+    expect(failure).toMatchObject({ retryable: false, reason: 'content_policy_denied' });
+    expect(failure.error.message).not.toContain('do not echo this fixture');
+    expect(failure.manualRetryState).toBeUndefined();
+  });
+
   it('retries known and unknown failures without running rejected tools, but never replays hosted tools or published calls', async () => {
     const headers = { 'Retry-After': '0.001' };
-    // Known or unknown, every failed response is retried within the bounded budget.
+    // Ordinary failed responses still use the bounded retry budget. A mention
+    // of a policy code in free text must not be mistaken for a policy verdict.
     for (const error of [
       { code: 'invalid_request_error', message: 'Bad request.' },
       { code: 'insufficient_quota', type: 'rate_limit_error', message: 'Quota exhausted.' },
-      { code: 'content_policy_violation', message: 'Request rejected.' },
-      { code: 'unrecognized_code', message: 'Try again in 1ms.' },
+      { code: 'unrecognized_code', message: 'Try again in 1ms. Prior request mentioned content_policy_violation.' },
       { message: 'No structured error code.' },
     ]) {
       const fetch = vi.fn(async () => sse([...truncated, {

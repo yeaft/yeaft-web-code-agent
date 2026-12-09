@@ -188,8 +188,8 @@ function failedProviderStopMessage({ stopReason, stopDetails, providerReason = n
 
 /**
  * The provider answered, but the response cannot be used: a failed stop such as
- * a refusal, a content filter or an unknown/missing reason. Nothing from it ran
- * or was kept, so the query retries it like a transient failure.
+ * a refusal, a content filter or an unknown/missing reason. The query retries
+ * ambiguous failures, but never an explicit policy rejection.
  */
 class LLMFailedResponseError extends LLMServerError {
   /** @param {Parameters<typeof failedProviderStopMessage>[0] & { replayUnsafe?: boolean }} stop */
@@ -217,16 +217,21 @@ class LLMFailedResponseError extends LLMServerError {
   }
 }
 
+function isProviderPolicyRejection(err) {
+  return err instanceof LLMPolicyError || (err instanceof LLMFailedResponseError
+    && (err.code === 'refusal' || err.stop.stopDetails !== null));
+}
+
 /**
- * Every failure of the provider exchange may be retried, known or unknown, as
- * long as replay cannot repeat work: adapters flag responses in which the
- * provider itself ran tools, and the caller excludes published tool calls.
+ * A provider failure can be retried only if it is not an explicit policy
+ * rejection and replay cannot repeat work. Adapters flag responses in which
+ * the provider ran tools; the caller excludes published tool calls.
  * Request-shape rejections would repeat identically and keep their dedicated
  * recovery; a temporary 403 keeps its slower schedule; local failures (budgets,
  * state invariants, compaction) are not provider failures.
  */
 function isReplayableProviderFailure(err) {
-  if (!err || typeof err !== 'object' || err.replayUnsafe === true) return false;
+  if (!err || typeof err !== 'object' || err.replayUnsafe === true || isProviderPolicyRejection(err)) return false;
   if (err instanceof LLMContextError || err instanceof LLMRequestTooLargeError || err instanceof LLMImageLimitError
     || err instanceof LLMInvalidRequestError
     || err instanceof ProviderStateError || (err instanceof LLMAuthError && err.temporary === true)) return false;
@@ -387,8 +392,6 @@ const MAX_REQUEST_BODY_RECOVERY_ATTEMPTS = 3;
 // but stays far below the half-window a rollover seed may occupy.
 const LOCAL_HANDOFF_MIN_BYTES = 4 * 1024;
 const LOCAL_HANDOFF_MAX_BYTES = 64 * 1024;
-const POLICY_RECOVERY_PROMPT =
-  'Continue this authorized code review, but describe security findings abstractly. Do not repeat credential-like or exploit payloads, secrets, tokens, or step-by-step misuse instructions. Preserve the technical conclusion, evidence location, severity, and remediation.';
 
 // Accept legacy namespaced commands and Claude Code-style bare skill commands.
 // Project-tier skills are shown as /<skill-name>; /yeaft-skills:<name> and
@@ -3037,7 +3040,6 @@ export class Engine {
       retryPolicy.maxRequestRetryTimeMs ? retryPolicy.maxRequestRetryTimeMs : undefined
     );
     const hasFinalPublication = () => lastPersistedAssistantTextMessage?.presentation?.phase === 'final';
-    let contentPolicyRecoveryAttempts = resume?.contentPolicyRecoveryAttempts ?? 0;
     let contextOverflowRecoveryAttempts = 0;
     // A provider can know about framing/tokenizer overhead that our monotonic
     // estimator cannot. Each real overflow retries the same unexecuted request
@@ -4217,8 +4219,8 @@ export class Engine {
         }
         // A stream that ends without a terminal stop was cut, and a failed stop
         // (refusal, content filter, unknown reason, context window) produced
-        // nothing usable. Neither is a completion: both go to the retry and
-        // recovery path below, which also keeps task-result escrow for replay.
+        // nothing usable. Neither is a completion. The error path decides
+        // whether it can retry and keeps earlier tool results either way.
         if (!sawProviderStop) {
           const error = new LLMServerError('Provider stream ended without a stop event; completion was not confirmed.', 0);
           error.code = 'unknown';
@@ -4763,7 +4765,6 @@ export class Engine {
           },
         });
 
-        const earlyIsContentPolicy = err instanceof LLMPolicyError;
         const earlyIsContextOverflow = err instanceof LLMContextError;
         // A completed tool_call has already crossed the streaming boundary to
         // the caller. Replaying that request would publish a duplicate call and
@@ -4793,29 +4794,6 @@ export class Engine {
             errorName: err.name,
             statusCode: err.statusCode ?? null,
             message: 'Provider rejected the context; retrying with a smaller request copy.',
-          };
-          yield { type: 'turn_end', turnNumber, stopReason: 'llm_retry', threadId };
-          continue;
-        }
-        if (earlyIsContentPolicy && canReplayProviderRequest && !pendingServerOperation && contentPolicyRecoveryAttempts === 0) {
-          contentPolicyRecoveryAttempts = 1;
-          endAttemptTrace('llm_retry');
-          if (responseText) prepareRetryContinuation();
-          retryLifecycle.pendingContinuation = {
-            role: 'user',
-            content: POLICY_RECOVERY_PROMPT,
-            userAuthored: false,
-          };
-          yield {
-            type: 'llm_retry',
-            attempt: 1,
-            maxRetries: 1,
-            delayMs: 0,
-            reason: 'content_policy_recovery',
-            recoveryMode: 'continue',
-            errorName: err.name,
-            statusCode: err.statusCode ?? 422,
-            message: 'Provider content-safety rejection; retrying once with sensitive examples abstracted.',
           };
           yield { type: 'turn_end', turnNumber, stopReason: 'llm_retry', threadId };
           continue;
@@ -4984,8 +4962,7 @@ export class Engine {
         const canResume = manualRetry && canReplayProviderRequest && !pendingServerOperation
           && !hasFinalPublication() && !queryProgress.hasUncertainMutation && !this.#pendingAsyncTaskIds.size
           && !this.#acceptedAsyncTaskResults.size && !this.#pendingTaskResultUpdates.length
-          && !this.#pendingTaskResultMessages.length && !(err instanceof LLMPolicyError)
-          && err.code !== 'refusal' && !err.stop?.stopDetails
+          && !this.#pendingTaskResultMessages.length && !isProviderPolicyRejection(err)
           && (retryEligible || err instanceof LLMAuthError || err instanceof LLMContextError
             || err instanceof LLMRequestTooLargeError || err instanceof LLMImageLimitError
             || err instanceof LLMInvalidRequestError
@@ -5096,11 +5073,7 @@ export class Engine {
         } else if (err instanceof LLMRequestTooLargeError || err instanceof LLMImageLimitError) {
           errorEvent.reason = err.reasonCode;
         } else if (err instanceof LLMPolicyError) {
-          // One sanitized recovery, then the ordinary retries.
-          errorEvent.reason = 'content_policy_denied';
-          errorEvent.retryExhausted = contentPolicyRecoveryAttempts >= 1;
-          errorEvent.retryAttempts = contentPolicyRecoveryAttempts + consecutiveRetryableErrors;
-          errorEvent.maxRetries = 1 + (retryEligible && canReplayProviderRequest ? retryPolicy.maxRetries : 0);
+          errorEvent.reason = err.reasonCode;
         } else if (retryEligible && canReplayProviderRequest) {
           errorEvent.retryExhausted = consecutiveRetryableErrors >= retryPolicy.maxRetries;
           errorEvent.retryAttempts = consecutiveRetryableErrors;
@@ -5132,7 +5105,7 @@ export class Engine {
             turnNumber, continueTurns, consecutiveEmptyMaxTokens, pauseContinueTurns, toolLoopTurns, fullResponseText,
             displayImageAnchorMessage, lastPersistedAssistantMessage, lastPersistedAssistantTextMessage,
             currentModel, primaryModelAtLastBoundary, lastSuccessfulModel, lastSuccessfulEffort,
-            cumulativeInputTokens, cumulativeOutputTokens, contentPolicyRecoveryAttempts, providerContextScale,
+            cumulativeInputTokens, cumulativeOutputTokens, providerContextScale,
           };
         }
         yield errorEvent;

@@ -1,4 +1,4 @@
-import { LLMAbortError, LLMRequestTooLargeError, classifyFetchError, fetchWithHeadersTimeout, serializeModelRequestBody } from './adapter.js';
+import { LLMAbortError, LLMRequestTooLargeError, classifyFetchError, classifyPolicyError, fetchWithHeadersTimeout, serializeModelRequestBody } from './adapter.js';
 
 function fieldPathRegex(field, body) {
   if (field === 'include') {
@@ -170,6 +170,8 @@ export async function fetchWithPromptCacheFallback({ url, headers, body, signal,
   let strippedParallel = false;
   let strippedInclude = false;
   while (!response.ok) {
+    // A policy rejection is terminal even if the body mentions a cache field.
+    if (classifyPolicyError(response.status, errorBody)) break;
     const activeFields = [];
     if (!strippedCache && withoutCache) activeFields.push(field);
     if (!strippedParallel && withoutParallelToolCalls) activeFields.push('parallel_tool_calls');

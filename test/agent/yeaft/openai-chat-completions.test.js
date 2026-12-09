@@ -353,6 +353,18 @@ describe('OpenAI Chat Completions protocol adapter & continuity', () => {
     expect(() => createProviderState({ context: ctx(), items })).toThrow(/request identity/);
   });
 
+  it('does not retry without prompt_cache_key when a structured policy error names that field', async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ error: {
+      code: 'content_filter', param: 'prompt_cache_key', message: 'Unknown parameter: prompt_cache_key',
+    } }), { status: 400 }));
+    vi.stubGlobal('fetch', fetch);
+    const adapter = new OpenAIChatCompletionsAdapter({ apiKey: 'fixture', baseUrl: 'https://gateway.invalid/v1' });
+    await expect(collect(adapter.stream({ model: 'gemini-4-neon', requestIdentity: identity,
+      messages: [{ role: 'user', content: 'Hello.' }] }))).rejects.toMatchObject({ reasonCode: 'content_policy_denied' });
+    expect(JSON.parse(fetch.mock.calls[0][1].body).prompt_cache_key).toBeTruthy();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('handles multimodal tool results, prompt_cache_key fallback, control reentry, refusal, and rejects truncated/malformed tool batches', async () => {
     const requests = [];
     const fetchMock = vi.fn(async (_url, init) => {
