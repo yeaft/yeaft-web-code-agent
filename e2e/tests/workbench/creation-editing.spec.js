@@ -21,6 +21,7 @@ import { useAuthStore } from '/stores/auth.js';
 import { useVpStore } from '/stores/vp.js';
 import { useSessionsStore } from '/stores/sessions.js';
 import { useCreationsStore } from '/stores/creations.js';
+import { useCreationDocVersionsStore } from '/stores/creation-doc-versions.js';
 import { workbenchRouteKey, workbenchWorkspaceGeneration } from '/utils/workbench-route.js';
 import translations from '/i18n/en.js';
 const pinia = Pinia.createPinia();
@@ -31,10 +32,18 @@ Pinia.useVpStore = useVpStore;
 Pinia.useSessionsStore = useSessionsStore;
 const chat = useChatStore(pinia);
 const creations = useCreationsStore(pinia);
+const query = new URLSearchParams(location.search);
+Object.assign(useAuthStore(pinia), { isAuthenticated: true, userId: query.get('account') || 'writer-user' });
 const route = { runtimeProvider: 'yeaft', agentId: 'writer', sessionId: 'drafting' };
 const routeKey = workbenchRouteKey(route);
 const workDir = ${JSON.stringify(workDir)};
-creations.byAgent.writer = { loaded: true, list: [{ id: 'story', title: 'Story', category: 'book', rootDir: workDir, sessionId: 'drafting', workspaceBindingRevision: 'rev-story-1' }] };
+creations.byAgent.writer = { loaded: true, list: [
+  { id: 'story', title: 'Story', category: 'book', rootDir: workDir, sessionId: 'drafting', workspaceBindingRevision: query.get('binding') || 'rev-story-1' },
+  { id: 'other', title: 'Other Story', category: 'book', rootDir: '/workspace/other', workspaceBindingRevision: 'rev-other-1' },
+] };
+window.openCreationTarget = creationId => window.dispatchEvent(new CustomEvent('workbench-creation-target', {
+  detail: { agentId: route.agentId, routeKey, creationId },
+}));
 Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveSessionFilter: 'drafting',
   connectionState: 'connected', authenticated: true, workbenchRouteProtocolSupported: true, creationDocVersionsSupported: true,
   yeaftStatusByAgent: { writer: { availableModels: [
@@ -45,6 +54,9 @@ Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveS
   agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced'] }] });
 window.sessionSends = [];
 window.editRequests = [];
+window.focusSessionBatch = (batchId, versionCount, filePath = 'README.md') => useCreationDocVersionsStore(pinia).requestFocusBatch({
+  agentId: route.agentId, creationId: 'story', bindingRevision: 'rev-story-1', filePath, batchId, versionCount,
+});
 window.referenceNotes = () => addCanvasContextRef(routeKey, { kind: 'source', fileName: 'notes.md', filePath: workDir + '/sources/notes.md' });
 window.setSessionProcessing = async value => {
   chat.yeaftProcessingSessions[yeaftSessionIdentityKey(route.agentId, route.sessionId)] = value;
@@ -84,6 +96,9 @@ const app = Vue.createApp({ setup() {
   window.setPanelVisible = visible => { panelVisible.value = visible; };
   const routeProps = { ...route, routeKey, workDir, conversationId: '_workbench:' + routeKey,
     workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) };
+  if (query.has('open')) Vue.provide('workbench-creation-target', {
+    ...routeProps, seq: 1, creationId: query.get('open'),
+  });
   provideCanvasComposerDraft(chat, draftKey);
   return () => [Vue.h(Vue.KeepAlive, null, { default: () => creationRouteVisible.value
     ? Vue.withDirectives(Vue.h(CapabilityHost, { key: routeKey, routeProps, activeCapability: activeCapability.value,
@@ -98,6 +113,84 @@ app.config.globalProperties.$t = t;
 document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme');
 app.mount('#app');
 </script></body></html>`;
+
+test('Creation resumes the last workspace, document and mode without overriding explicit opens', async ({ page }) => {
+  const origin = 'https://creation-resume.test';
+  let chapterAvailable = true;
+  let chapterReadable = true;
+  const reads = [];
+  await page.route(`${origin}/**`, async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/') return route.fulfill({ body: harness, contentType: 'text/html' });
+    if (path === '/workbench') {
+      const request = route.request().postDataJSON();
+      if (request.type === 'list_directory') {
+        const entries = [{ name: 'README.md', type: 'file' }];
+        if (chapterAvailable) entries.push({ name: 'Chapter 2.md', type: 'file' });
+        return route.fulfill({ json: { entries } });
+      }
+      if (request.type === 'read_file') {
+        reads.push(request.filePath);
+        if (!chapterReadable && request.filePath.endsWith('/Chapter 2.md')) return route.fulfill({ json: { error: 'Document could not be read' } });
+        const content = `# ${request.filePath.split('/').at(-1)}\n\nFrom ${request.workDir}`;
+        return route.fulfill({ json: { content, mtimeMs: 100, size: Buffer.byteLength(content), contentHash: contentHash(content) } });
+      }
+      return route.fulfill({ json: {} });
+    }
+    const types = { js: 'text/javascript', css: 'text/css' };
+    try { await route.fulfill({ body: await readFile(new URL(`../../../web${path}`, import.meta.url)), contentType: types[path.split('.').at(-1)] }); }
+    catch { await route.fulfill({ status: 404, body: '' }); }
+  });
+  await page.setViewportSize({ width: 1100, height: 850 });
+  await page.goto(origin);
+  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
+  await page.evaluate(() => window.openCreationTarget('other'));
+  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/other');
+  await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const editor = page.locator('.canvas-doc-editor');
+  await expect(editor).toHaveValue('# Chapter 2.md\n\nFrom /workspace/other');
+
+  reads.length = 0;
+  await page.reload();
+  await expect(editor).toHaveValue('# Chapter 2.md\n\nFrom /workspace/other');
+  expect(reads).toEqual(['/workspace/other/Chapter 2.md']);
+  await page.getByRole('tab', { name: /Sources/ }).click();
+  await page.reload();
+  await expect(page.getByRole('tab', { name: /Sources/ })).toHaveAttribute('aria-selected', 'true');
+
+  await page.goto(`${origin}/?account=someone-else`);
+  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
+  await page.goto(origin);
+  await expect(page.getByRole('tab', { name: /Sources/ })).toHaveAttribute('aria-selected', 'true');
+  await page.goto(`${origin}/?open=story`);
+  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
+  await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
+  await expect(page.locator('.canvas-doc-content')).toContainText('Chapter 2.md');
+
+  await page.setViewportSize({ width: 320, height: 850 });
+  chapterReadable = false;
+  await page.reload();
+  const error = page.getByRole('alert').filter({ hasText: 'Document could not be read' });
+  await expect(error).toBeVisible();
+  await error.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(error).toBeVisible();
+  await error.getByRole('button', { name: 'Show folders', exact: true }).click();
+  await page.getByRole('button', { name: 'README.md', exact: true }).click();
+  await expect(page.locator('.canvas-doc-content')).toContainText('README.md');
+  await page.getByRole('button', { name: 'Show folders', exact: true }).click();
+  chapterReadable = true;
+  await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
+  await expect(page.locator('.canvas-doc-content')).toContainText('Chapter 2.md');
+
+  await page.goto(`${origin}/?binding=rev-story-2`);
+  await expect(page.locator('.canvas-doc-content')).toContainText('README.md');
+  chapterAvailable = false;
+  reads.length = 0;
+  await page.goto(origin);
+  await expect(page.locator('.canvas-doc-content')).toContainText('README.md');
+  expect(reads).toEqual(['/workspace/story/README.md']);
+});
 
 for (const [theme, width] of [['light', 1040], ['dark', 320]]) {
   test(`Creation quick actions and auto-save in ${theme} at ${width}px`, async ({ page, context }) => {
@@ -378,6 +471,9 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
     const brief = 'Keep the narrator close to the scene.';
     const requests = [];
     const retries = [];
+    let releaseBriefRead;
+    let holdBriefRead = false;
+    const briefReadGate = new Promise(resolve => { releaseBriefRead = resolve; });
     const scope = width <= 720 ? 'rewrite_selection' : 'rewrite_doc';
     const addVersion = ({ id, label, source = 'manual', status = 'ready', modelRef = null, content = '', ...meta }) => {
       const record = {
@@ -410,7 +506,9 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
           return route.fulfill({ json: { type: 'directory_listing', entries: [{ name: 'README.md', type: 'file' }, { name: 'brief.md', type: 'file' }] } });
         }
         if (msg.type === 'read_file') {
-          const text = msg.filePath.endsWith('/brief.md') ? brief : disk;
+          const isBrief = msg.filePath.endsWith('/brief.md');
+          if (isBrief && holdBriefRead) await briefReadGate;
+          const text = isBrief ? brief : disk;
           return route.fulfill({ json: { type: 'file_content', content: text, mtimeMs, size: Buffer.byteLength(text), contentHash: contentHash(text) } });
         }
         if (msg.type === 'write_file') {
@@ -424,8 +522,8 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
         const msg = route.request().postDataJSON();
         const p = msg.payload || {};
         if (msg.op === 'list_doc_versions') {
-          const list = [...versions.values()].reverse().map(({ content: _c, ...meta }) => meta);
-          return route.fulfill({ json: { ok: true, data: { bindingRevision: 'rev-story-1', scope: 'current', filePath: 'README.md', versions: list, nextCursor: null, archivedCount: 0 } } });
+          const list = [...versions.values()].reverse().filter(ver => ver.filePath === p.filePath).map(({ content: _c, ...meta }) => meta);
+          return route.fulfill({ json: { ok: true, data: { bindingRevision: 'rev-story-1', scope: 'current', filePath: p.filePath, versions: list, nextCursor: null, archivedCount: 0 } } });
         }
         if (msg.op === 'get_doc_version') {
           const ver = versions.get(p.versionId);
@@ -569,6 +667,18 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
       referenceAttachments: [{ name: 'voice.txt', content: 'Keep the prose terse.' }],
     });
     expect(disk).toBe(original);
+    await page.reload();
+    await expect(stage).toBeVisible();
+    await expect(stage.locator('.canvas-compare-card')).toHaveCount(3);
+
+    // An explicit Session result must supersede the remembered compare stage.
+    addVersion({ id: 'session-single', batchId: 'session-new', label: 'Fresh Session result', source: 'model', content: 'New single-model draft.' });
+    await page.evaluate(() => window.focusSessionBatch('session-new', 1));
+    await expect(stage).toBeHidden();
+    await expect(panel).toContainText('Fresh Session result');
+    await expect(panel.getByText('New single-model draft.', { exact: true })).toBeVisible();
+    await page.evaluate(batchId => window.focusSessionBatch(batchId, 3), requests[0].batchId);
+    await expect(stage).toBeVisible();
     const middleCard = stage.locator('.canvas-compare-card').nth(1);
     await middleCard.getByRole('button', { name: 'Retry', exact: true }).click();
     await expect(middleCard).toContainText('Model B — retried');
@@ -592,5 +702,20 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
       ? original.replace(originalPassage, generated)
       : `# Chapter 1\n\n${generated}`);
     expect([...versions.values()].some(entry => entry.source === 'auto-backup' && entry.content === original)).toBe(true);
+
+    // Keep the target read pending until the requested batch is already cached.
+    for (const ordinal of [0, 1]) addVersion({ id: `brief-${ordinal}`, filePath: 'brief.md',
+      batchId: 'brief-compare', ordinal, label: `Brief candidate ${ordinal + 1}`, source: 'model', content: 'Reviewed brief.' });
+    holdBriefRead = true;
+    const briefVersions = page.waitForResponse(res => res.url().endsWith('/creation-rpc')
+      && res.request().postDataJSON().op === 'list_doc_versions'
+      && res.request().postDataJSON().payload.filePath === 'brief.md');
+    await page.evaluate(() => window.focusSessionBatch('brief-compare', 2, 'brief.md'));
+    await briefVersions;
+    await expect(page.getByRole('status').filter({ hasText: 'Loading file' })).toBeVisible();
+    releaseBriefRead();
+    await expect(stage).toBeVisible();
+    await expect(stage.locator('.canvas-compare-card')).toHaveCount(2);
+    await expect(stage.locator('.canvas-compare-card').first()).toContainText('Brief candidate 1');
   });
 }

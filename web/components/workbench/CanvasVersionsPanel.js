@@ -1278,34 +1278,6 @@ export default {
       },
     );
 
-    // Handle external triggers (Session-started batch OR Reading-mode "Multi-model rewrite")
-    Vue.watch(
-      () => props.externalFocusBatch?.seq,
-      () => {
-        const trigger = props.externalFocusBatch;
-        if (!trigger || !props.visible) return;
-        if (trigger.openSubPanel === 'generate') {
-          openGenerateSubPanel();
-          return;
-        }
-        if (trigger.batchId) {
-          subPanel.value = '';
-          const grp = versionGroups.value.find(g => g.kind === 'batch' && g.batchId === trigger.batchId);
-          if (grp?.versions?.[0]) {
-            selectedTarget.value = {
-              archived: false,
-              id: grp.versions[0].id,
-              bindingRevision: props.bindingRevision,
-              filePath: props.filePath,
-            };
-            if (trigger.openCompare) {
-              emit('open-compare-stage', { batch: grp });
-            }
-          }
-        }
-      },
-    );
-
     // Auto-select newly arrived session batch once versions load
     Vue.watch(
       () => versions.value.map(v => `${v.id}:${v.batchId || ''}`).join(','),
@@ -1362,6 +1334,35 @@ export default {
       }
       void hydratePresetsAndRefs();
     };
+
+    // Handle external triggers (Session-started batch OR Reading-mode "Multi-model rewrite")
+    Vue.watch(
+      () => props.externalFocusBatch?.seq,
+      () => {
+        const trigger = props.externalFocusBatch;
+        if (!trigger || !props.visible) return;
+        if (trigger.openSubPanel === 'generate') {
+          openGenerateSubPanel();
+          return;
+        }
+        if (trigger.batchId) {
+          subPanel.value = '';
+          const grp = versionGroups.value.find(g => g.kind === 'batch' && g.batchId === trigger.batchId);
+          if (grp?.versions?.[0]) {
+            selectedTarget.value = {
+              archived: false,
+              id: grp.versions[0].id,
+              bindingRevision: props.bindingRevision,
+              filePath: props.filePath,
+            };
+            if (trigger.openCompare) {
+              emit('open-compare-stage', { batch: grp });
+            }
+          }
+        }
+      },
+      { immediate: true },
+    );
 
     Vue.watch(
       () => [selectedVersion.value?.id, selectedVersion.value?.status, selectedVersion.value?.bindingRevision, selectedVersion.value?.contentHash, props.visible, versionsSupported.value],

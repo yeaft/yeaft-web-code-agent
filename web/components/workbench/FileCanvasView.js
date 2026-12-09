@@ -1,6 +1,7 @@
 import { canonicalizeCreationUrl, isSafeCreationUrl, isSafeSameOriginPreviewUrl, sanitizeCreationHtml } from '../cosmos/creations/sanitize.js';
 import { openImagePreview } from '../../utils/imagePreview.js';
 import { getLocale } from '../../utils/i18n.js';
+import { readCreationResume, writeCreationResume } from '../../utils/creation-resume.js';
 import {
   addCanvasContextRef, addVersionExcerptRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection,
   retainCanvasSelection, isCanvasSelectionRef, MAX_CANVAS_REFS, MAX_RETAINED_SELECTIONS, formatTimestampLabel,
@@ -577,6 +578,7 @@ export default {
     readWorkspaceFile: { type: Function, default: null },
     currentContentHash: { type: String, default: '' },
     externalFocusBatch: { type: Object, default: null },
+    resumeViewKey: { type: String, default: '' },
   },
   emits: [
     'update:content',
@@ -584,6 +586,7 @@ export default {
     'update:doc-status',
     'save',
     'reload-from-disk',
+    'retry-read',
     'overwrite-disk',
     'verify-unconfirmed-apply',
     'apply-doc-version',
@@ -609,6 +612,10 @@ export default {
       </div>
       <div v-else-if="file.loadError" class="canvas-state canvas-state-error" role="alert">
         <span>{{ file.loadError }}</span>
+        <div v-if="showDocTreeToggle" class="canvas-state-actions">
+          <button type="button" class="btn-secondary" @click="$emit('retry-read')">{{ $t('common.retry') }}</button>
+          <button v-if="!docTreeOpen" type="button" class="btn-secondary" @click="$emit('toggle-doc-tree')">{{ $t('files.showTree') }}</button>
+        </div>
       </div>
 
       <div v-else-if="binaryDocument" class="canvas-state" role="status">
@@ -918,7 +925,7 @@ export default {
         </div>
 
         <!-- Narrow / 320px compare pane switcher when Versions is open -->
-        <div v-if="versionsOpen" class="canvas-versions-narrow-tabs" role="tablist">
+        <div v-if="showVersionsButton && versionsOpen" class="canvas-versions-narrow-tabs" role="tablist">
           <button
             type="button"
             role="tab"
@@ -937,7 +944,7 @@ export default {
           >{{ tr('creation.versions.tabReference', 'Reference') }}</button>
         </div>
 
-        <div class="canvas-doc-layout" :class="{ 'has-versions-open': versionsOpen, 'is-narrow-ref': versionsOpen && versionsNarrowTab === 'reference' }">
+        <div class="canvas-doc-layout" :class="{ 'has-versions-open': showVersionsButton && versionsOpen, 'is-narrow-ref': showVersionsButton && versionsOpen && versionsNarrowTab === 'reference' }">
           <CanvasReadingQaPopover
             :visible="studyQaPanel.visible"
             scope="document"
@@ -1086,7 +1093,7 @@ export default {
 
           <!-- Document Versions & Compare Panel (mutually exclusive with Review) -->
           <CanvasVersionsPanel
-            :visible="versionsOpen"
+            :visible="showVersionsButton && versionsOpen"
             :agent-id="agentId"
             :creation-id="creationId"
             :binding-revision="bindingRevision"
@@ -2769,28 +2776,54 @@ export default {
       }
     };
 
+    Vue.watch(
+      [() => props.agentId, () => props.creationId, () => props.bindingRevision, () => props.resumeViewKey, persistedDocKey],
+      () => {
+        readingSelectionForVersions.value = null;
+        compareStageOpen.value = false;
+        compareBatchKey.value = '';
+        if (!persistedDocKey.value) return;
+        const saved = readCreationResume(props.resumeViewKey);
+        if (saved?.filePath !== persistedDocKey.value) return;
+        docMode.value = saved.mode === 'edit' ? 'edit' : 'read';
+        reviewOpen.value = false;
+        versionsOpen.value = saved.versionsOpen === true;
+        versionsNarrowTab.value = versionsOpen.value ? 'reference' : 'draft';
+        const batchKey = typeof saved.batchKey === 'string' ? saved.batchKey : '';
+        if (versionsOpen.value && batchKey) {
+          compareBatchKey.value = batchKey;
+          compareStageOpen.value = true;
+        }
+      },
+      { immediate: true },
+    );
+
+    Vue.watch(
+      [() => props.resumeViewKey, persistedDocKey, docMode, versionsOpen, compareBatchKey],
+      ([key, filePath, mode, open, batchKey], [previousKey]) => {
+        if (!key || key !== previousKey || !filePath) return;
+        writeCreationResume(key, { filePath, mode, versionsOpen: open, batchKey: open ? batchKey : '' });
+      },
+      { flush: 'post' },
+    );
+
     // React to external triggers (e.g. Session conversation launched a multi-model batch!)
     Vue.watch(
       () => props.externalFocusBatch?.seq,
       () => {
         const trigger = props.externalFocusBatch;
-        if (!trigger) return;
+        if (!trigger || (trigger.filePath && trigger.filePath !== persistedDocKey.value)) return;
+        closeCompareStage();
         reviewOpen.value = false;
         versionsNarrowTab.value = 'reference';
         versionsOpen.value = true;
         panelFocusSeq += 1;
         panelFocusBatch.value = { ...trigger, seq: panelFocusSeq };
+        if (trigger.batchId && versionsStore) {
+          void versionsStore.loadVersions(props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value).catch(() => {});
+        }
       },
-    );
-
-    // Clear stale reading selection or compare stage when switching files
-    Vue.watch(
-      () => [props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value],
-      () => {
-        readingSelectionForVersions.value = null;
-        compareStageOpen.value = false;
-        compareBatchKey.value = '';
-      },
+      { immediate: true },
     );
 
     const onPickVersionExcerpt = (detail) => {
