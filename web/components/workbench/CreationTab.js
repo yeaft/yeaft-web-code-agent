@@ -808,6 +808,7 @@ export default {
               :resolve-media-url="resolveCreationRelativeMediaUrl"
               :media-url-version="mediaPreviewVersion"
               @toggle-doc-tree="docTreeOpen = !docTreeOpen"
+              @retry-read="retryActiveDocRead"
               @update:content="onDocContentUpdate"
               @composition-change="onDocCompositionChange"
               @update:doc-status="onDocStatusChange"
@@ -2764,6 +2765,11 @@ export default {
       }
     };
 
+    const retryActiveDocRead = () => {
+      const entry = docFiles.value.find(file => file.path === activeDocPath.value);
+      if (entry && activeDocDraft.value?.loadError) void openDocFile(entry, { forceReload: true });
+    };
+
     const reloadActiveDocFromDisk = async () => {
       const draft = activeDocDraft.value;
       const opCtx = captureOp();
@@ -3669,6 +3675,9 @@ export default {
       }
       activeCreation.value = null;
       activeRootDir.value = '';
+      canvasFocusSeq += 1;
+      canvasFocusBatch.value = null;
+      sessionGenBanner.value = null;
       workspaceResumeKey.value = '';
       pendingResume = null;
       activeModality.value = 'docs';
@@ -3927,6 +3936,9 @@ export default {
 
     const focusSessionBatchOnCanvas = async (notice) => {
       if (!notice?.filePath || !notice?.batchId) return;
+      const opCtx = captureOp();
+      const seq = ++canvasFocusSeq;
+      const isFocusCurrent = () => !isDeactivated && isOpCurrent(opCtx) && canvasFocusSeq === seq;
       sessionGenBanner.value = null;
       activeModality.value = 'docs';
       const targetRel = normalizePath(notice.filePath);
@@ -3934,17 +3946,17 @@ export default {
         normalizePath(item.relPath || relativePath(item.path, activeRootDir.value)) === targetRel
       ));
       if (!entry && activeRootDir.value) {
-        await scanWorkspace({ reloadActiveDoc: false });
+        await scanWorkspace({ opCtx });
+        if (!isFocusCurrent()) return;
         entry = docFiles.value.find(item => (
           normalizePath(item.relPath || relativePath(item.path, activeRootDir.value)) === targetRel
         ));
       }
-      if (entry && entry.path !== activeDocPath.value) {
-        await openDocFile(entry, { select: true });
-      }
-      canvasFocusSeq += 1;
+      if (!entry || !isFocusCurrent()) return;
+      if (entry.path !== activeDocPath.value) void openDocFile(entry);
       canvasFocusBatch.value = {
-        seq: canvasFocusSeq,
+        seq,
+        filePath: entry.relPath,
         batchId: notice.batchId,
         openCompare: (Number(notice.versionCount) || 0) >= 2,
       };
@@ -4257,6 +4269,7 @@ export default {
       onDocContentUpdate,
       onDocCompositionChange,
       saveDoc,
+      retryActiveDocRead,
       reloadActiveDocFromDisk,
       overwriteActiveDocOnDisk,
       selectImageAt,

@@ -21,6 +21,7 @@ import { useAuthStore } from '/stores/auth.js';
 import { useVpStore } from '/stores/vp.js';
 import { useSessionsStore } from '/stores/sessions.js';
 import { useCreationsStore } from '/stores/creations.js';
+import { useCreationDocVersionsStore } from '/stores/creation-doc-versions.js';
 import { workbenchRouteKey, workbenchWorkspaceGeneration } from '/utils/workbench-route.js';
 import translations from '/i18n/en.js';
 const pinia = Pinia.createPinia();
@@ -53,6 +54,9 @@ Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveS
   agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced'] }] });
 window.sessionSends = [];
 window.editRequests = [];
+window.focusSessionBatch = (batchId, versionCount) => useCreationDocVersionsStore(pinia).requestFocusBatch({
+  agentId: route.agentId, creationId: 'story', bindingRevision: 'rev-story-1', filePath: 'README.md', batchId, versionCount,
+});
 window.referenceNotes = () => addCanvasContextRef(routeKey, { kind: 'source', fileName: 'notes.md', filePath: workDir + '/sources/notes.md' });
 window.setSessionProcessing = async value => {
   chat.yeaftProcessingSessions[yeaftSessionIdentityKey(route.agentId, route.sessionId)] = value;
@@ -110,6 +114,7 @@ app.mount('#app');
 test('Creation resumes the last workspace, document and mode without overriding explicit opens', async ({ page }) => {
   const origin = 'https://creation-resume.test';
   let chapterAvailable = true;
+  let chapterReadable = true;
   const reads = [];
   await page.route(`${origin}/**`, async route => {
     const path = new URL(route.request().url()).pathname;
@@ -123,6 +128,7 @@ test('Creation resumes the last workspace, document and mode without overriding 
       }
       if (request.type === 'read_file') {
         reads.push(request.filePath);
+        if (!chapterReadable && request.filePath.endsWith('/Chapter 2.md')) return route.fulfill({ json: { error: 'Document could not be read' } });
         const content = `# ${request.filePath.split('/').at(-1)}\n\nFrom ${request.workDir}`;
         return route.fulfill({ json: { content, mtimeMs: 100, size: Buffer.byteLength(content), contentHash: contentHash(content) } });
       }
@@ -156,6 +162,21 @@ test('Creation resumes the last workspace, document and mode without overriding 
   await expect(page.getByRole('tab', { name: /Sources/ })).toHaveAttribute('aria-selected', 'true');
   await page.evaluate(() => window.openCreationTarget('story'));
   await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
+  await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
+  await expect(page.locator('.canvas-doc-content')).toContainText('Chapter 2.md');
+
+  await page.setViewportSize({ width: 320, height: 850 });
+  chapterReadable = false;
+  await page.reload();
+  const error = page.getByRole('alert').filter({ hasText: 'Document could not be read' });
+  await expect(error).toBeVisible();
+  await error.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(error).toBeVisible();
+  await error.getByRole('button', { name: 'Show folders', exact: true }).click();
+  await page.getByRole('button', { name: 'README.md', exact: true }).click();
+  await expect(page.locator('.canvas-doc-content')).toContainText('README.md');
+  await page.getByRole('button', { name: 'Show folders', exact: true }).click();
+  chapterReadable = true;
   await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
   await expect(page.locator('.canvas-doc-content')).toContainText('Chapter 2.md');
 
@@ -641,6 +662,15 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
     await page.reload();
     await expect(stage).toBeVisible();
     await expect(stage.locator('.canvas-compare-card')).toHaveCount(3);
+
+    // An explicit Session result must supersede the remembered compare stage.
+    addVersion({ id: 'session-single', batchId: 'session-new', label: 'Fresh Session result', source: 'model', content: 'New single-model draft.' });
+    await page.evaluate(() => window.focusSessionBatch('session-new', 1));
+    await expect(stage).toBeHidden();
+    await expect(panel).toContainText('Fresh Session result');
+    await expect(panel.getByText('New single-model draft.', { exact: true })).toBeVisible();
+    await page.evaluate(batchId => window.focusSessionBatch(batchId, 3), requests[0].batchId);
+    await expect(stage).toBeVisible();
     const middleCard = stage.locator('.canvas-compare-card').nth(1);
     await middleCard.getByRole('button', { name: 'Retry', exact: true }).click();
     await expect(middleCard).toContainText('Model B — retried');

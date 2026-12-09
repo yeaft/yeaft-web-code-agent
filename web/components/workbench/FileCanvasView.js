@@ -586,6 +586,7 @@ export default {
     'update:doc-status',
     'save',
     'reload-from-disk',
+    'retry-read',
     'overwrite-disk',
     'verify-unconfirmed-apply',
     'apply-doc-version',
@@ -611,6 +612,10 @@ export default {
       </div>
       <div v-else-if="file.loadError" class="canvas-state canvas-state-error" role="alert">
         <span>{{ file.loadError }}</span>
+        <div v-if="showDocTreeToggle" class="canvas-state-actions">
+          <button type="button" class="btn-secondary" @click="$emit('retry-read')">{{ $t('common.retry') }}</button>
+          <button v-if="!docTreeOpen" type="button" class="btn-secondary" @click="$emit('toggle-doc-tree')">{{ $t('files.showTree') }}</button>
+        </div>
       </div>
 
       <div v-else-if="binaryDocument" class="canvas-state" role="status">
@@ -2807,13 +2812,18 @@ export default {
       () => props.externalFocusBatch?.seq,
       () => {
         const trigger = props.externalFocusBatch;
-        if (!trigger) return;
+        if (!trigger || (trigger.filePath && trigger.filePath !== persistedDocKey.value)) return;
+        closeCompareStage();
         reviewOpen.value = false;
         versionsNarrowTab.value = 'reference';
         versionsOpen.value = true;
         panelFocusSeq += 1;
         panelFocusBatch.value = { ...trigger, seq: panelFocusSeq };
+        if (trigger.batchId && versionsStore) {
+          void versionsStore.loadVersions(props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value).catch(() => {});
+        }
       },
+      { immediate: true },
     );
 
     const onPickVersionExcerpt = (detail) => {
