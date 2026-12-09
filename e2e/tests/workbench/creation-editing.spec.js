@@ -54,8 +54,8 @@ Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveS
   agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced'] }] });
 window.sessionSends = [];
 window.editRequests = [];
-window.focusSessionBatch = (batchId, versionCount) => useCreationDocVersionsStore(pinia).requestFocusBatch({
-  agentId: route.agentId, creationId: 'story', bindingRevision: 'rev-story-1', filePath: 'README.md', batchId, versionCount,
+window.focusSessionBatch = (batchId, versionCount, filePath = 'README.md') => useCreationDocVersionsStore(pinia).requestFocusBatch({
+  agentId: route.agentId, creationId: 'story', bindingRevision: 'rev-story-1', filePath, batchId, versionCount,
 });
 window.referenceNotes = () => addCanvasContextRef(routeKey, { kind: 'source', fileName: 'notes.md', filePath: workDir + '/sources/notes.md' });
 window.setSessionProcessing = async value => {
@@ -96,6 +96,9 @@ const app = Vue.createApp({ setup() {
   window.setPanelVisible = visible => { panelVisible.value = visible; };
   const routeProps = { ...route, routeKey, workDir, conversationId: '_workbench:' + routeKey,
     workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) };
+  if (query.has('open')) Vue.provide('workbench-creation-target', {
+    ...routeProps, seq: 1, creationId: query.get('open'),
+  });
   provideCanvasComposerDraft(chat, draftKey);
   return () => [Vue.h(Vue.KeepAlive, null, { default: () => creationRouteVisible.value
     ? Vue.withDirectives(Vue.h(CapabilityHost, { key: routeKey, routeProps, activeCapability: activeCapability.value,
@@ -160,7 +163,7 @@ test('Creation resumes the last workspace, document and mode without overriding 
   await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
   await page.goto(origin);
   await expect(page.getByRole('tab', { name: /Sources/ })).toHaveAttribute('aria-selected', 'true');
-  await page.evaluate(() => window.openCreationTarget('story'));
+  await page.goto(`${origin}/?open=story`);
   await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
   await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
   await expect(page.locator('.canvas-doc-content')).toContainText('Chapter 2.md');
@@ -468,6 +471,9 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
     const brief = 'Keep the narrator close to the scene.';
     const requests = [];
     const retries = [];
+    let releaseBriefRead;
+    let holdBriefRead = false;
+    const briefReadGate = new Promise(resolve => { releaseBriefRead = resolve; });
     const scope = width <= 720 ? 'rewrite_selection' : 'rewrite_doc';
     const addVersion = ({ id, label, source = 'manual', status = 'ready', modelRef = null, content = '', ...meta }) => {
       const record = {
@@ -500,7 +506,9 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
           return route.fulfill({ json: { type: 'directory_listing', entries: [{ name: 'README.md', type: 'file' }, { name: 'brief.md', type: 'file' }] } });
         }
         if (msg.type === 'read_file') {
-          const text = msg.filePath.endsWith('/brief.md') ? brief : disk;
+          const isBrief = msg.filePath.endsWith('/brief.md');
+          if (isBrief && holdBriefRead) await briefReadGate;
+          const text = isBrief ? brief : disk;
           return route.fulfill({ json: { type: 'file_content', content: text, mtimeMs, size: Buffer.byteLength(text), contentHash: contentHash(text) } });
         }
         if (msg.type === 'write_file') {
@@ -514,8 +522,8 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
         const msg = route.request().postDataJSON();
         const p = msg.payload || {};
         if (msg.op === 'list_doc_versions') {
-          const list = [...versions.values()].reverse().map(({ content: _c, ...meta }) => meta);
-          return route.fulfill({ json: { ok: true, data: { bindingRevision: 'rev-story-1', scope: 'current', filePath: 'README.md', versions: list, nextCursor: null, archivedCount: 0 } } });
+          const list = [...versions.values()].reverse().filter(ver => ver.filePath === p.filePath).map(({ content: _c, ...meta }) => meta);
+          return route.fulfill({ json: { ok: true, data: { bindingRevision: 'rev-story-1', scope: 'current', filePath: p.filePath, versions: list, nextCursor: null, archivedCount: 0 } } });
         }
         if (msg.op === 'get_doc_version') {
           const ver = versions.get(p.versionId);
@@ -694,5 +702,20 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
       ? original.replace(originalPassage, generated)
       : `# Chapter 1\n\n${generated}`);
     expect([...versions.values()].some(entry => entry.source === 'auto-backup' && entry.content === original)).toBe(true);
+
+    // Keep the target read pending until the requested batch is already cached.
+    for (const ordinal of [0, 1]) addVersion({ id: `brief-${ordinal}`, filePath: 'brief.md',
+      batchId: 'brief-compare', ordinal, label: `Brief candidate ${ordinal + 1}`, source: 'model', content: 'Reviewed brief.' });
+    holdBriefRead = true;
+    const briefVersions = page.waitForResponse(res => res.url().endsWith('/creation-rpc')
+      && res.request().postDataJSON().op === 'list_doc_versions'
+      && res.request().postDataJSON().payload.filePath === 'brief.md');
+    await page.evaluate(() => window.focusSessionBatch('brief-compare', 2, 'brief.md'));
+    await briefVersions;
+    await expect(page.getByRole('status').filter({ hasText: 'Loading file' })).toBeVisible();
+    releaseBriefRead();
+    await expect(stage).toBeVisible();
+    await expect(stage.locator('.canvas-compare-card')).toHaveCount(2);
+    await expect(stage.locator('.canvas-compare-card').first()).toContainText('Brief candidate 1');
   });
 }
