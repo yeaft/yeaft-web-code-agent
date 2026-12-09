@@ -1177,6 +1177,9 @@ export default {
     const browserOwnerId = Vue.computed(() => auth.isAuthenticated ? auth.userId : null);
     const routeResumeKey = Vue.computed(() => creationResumeKey(browserOwnerId.value, 'route', props.workspaceGeneration || props.routeKey));
     const workspaceResumeKey = Vue.ref('');
+    const canvasFocusBatch = Vue.ref(null);
+    let canvasFocusSeq = 0;
+    const sessionGenBanner = Vue.ref(null);
     let pendingResume = null;
     const liveStore = Vue.inject('workbench-store', null) || chatStore;
     const creationsStore = useCreationsStore();
@@ -3929,10 +3932,6 @@ export default {
       refReadCache.set(cacheKey, result);
       return result;
     };
-
-    const canvasFocusBatch = Vue.ref(null);
-    let canvasFocusSeq = 0;
-    const sessionGenBanner = Vue.ref(null);
 
     const focusSessionBatchOnCanvas = async (notice) => {
       if (!notice?.filePath || !notice?.batchId) return;
