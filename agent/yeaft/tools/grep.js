@@ -1019,6 +1019,14 @@ Guidelines:
 
       const regexPlan = prepareGrepPattern(pattern, options);
       options.regexPlan = regexPlan;
+      // A small single file with a literal pattern and no glob/context needs
+      // neither PATH probing nor an isolate: no regex backtracking and bounded
+      // per-line work. Keep arbitrary patterns and directory scans isolated.
+      if (stat.isFile() && stat.size <= 64 * 1024 && regexPlan.useRipgrep
+          && !options.glob && !options.context && !options.before && !options.after) {
+        stage = 'JavaScript match verification';
+        return await waitForAbortable(renderNodeGrep(pattern, absPath, options, headLimit), signal);
+      }
       let rgCommand = null;
       if (regexPlan.useRipgrep) {
         stage = 'ripgrep discovery';

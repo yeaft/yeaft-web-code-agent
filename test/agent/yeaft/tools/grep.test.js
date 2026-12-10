@@ -63,6 +63,13 @@ describe('Grep scan reliability', () => {
     expect(fallback).toBe(accelerated);
   });
 
+  it('handles a bounded literal single-file read without a ripgrep PATH probe', async () => {
+    writeFileSync(join(cwd, '--notes.txt'), 'needle one\nneedle needle two\n');
+    expect(await grep.execute({ pattern: 'needle', path: '--notes.txt', output_mode: 'count' }, { cwd })).toBe('--notes.txt:3');
+    expect(resolveManagedCliCommand).not.toHaveBeenCalled();
+    expect(runProcess).not.toHaveBeenCalled();
+  });
+
   it('stops a synchronous JavaScript regex when the search budget expires', async () => {
     writeFileSync(join(cwd, 'slow.txt'), `${'a'.repeat(28)}!\n`);
     // Real worker and regex; compress only the outer search deadline.
