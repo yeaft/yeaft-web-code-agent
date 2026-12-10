@@ -3,6 +3,7 @@
  * Delegates to sub-handlers for complex message types.
  */
 
+import { acceptYeaftToolStats } from './tool-stats.js';
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../../utils/legacy-product-surfaces.js';
 import { acceptSessionDiscoveryResponse } from './session-discovery.js';
 import { acceptPersonResponse } from './digital-person.js';
@@ -722,45 +723,9 @@ export function handleMessage(store, msg) {
       break;
     }
 
-    // 2026-05-16: tool-usage stats reply from the agent. The agent
-    // emits this as a BARE top-level message (see
-    // `agent/yeaft/web-bridge.js#handleYeaftFetchToolStats` —
-    // `sendToServer({type:'yeaft_tool_stats', ...})` — NOT wrapped in
-    // a `yeaft_output` envelope), so we MUST route it from the
-    // top-level switch. A previous version put the case inside
-    // `handleYeaftOutput`'s inner `switch (event.type)`, which was
-    // unreachable for this protocol shape — the reply was silently
-    // dropped, the 10-second timeout in `fetchYeaftToolStats` always
-    // fired, and the drawer rendered "Tool stats are unavailable
-    // right now" even though the agent had answered in <100ms.
-    //
-    // Server may also synthesize a fast-fail reply with
-    // `{snapshot:{}, registered:[], unused:[], notice}` when no
-    // agent is selected / available / online — see
-    // `server/handlers/client-conversation.js#emptyYeaftToolStats`.
-    // Both paths land here; the store distinguishes via `notice`.
-    case 'yeaft_tool_stats': {
-      if (store._fetchYeaftToolStatsTimer) {
-        clearTimeout(store._fetchYeaftToolStatsTimer);
-        store._fetchYeaftToolStatsTimer = null;
-      }
-      // `typeof [] === 'object'` — be specific about plain-object so an
-      // accidental array payload doesn't surface as numeric-keyed rows.
-      const rawSnap = msg?.snapshot;
-      const snapshot = rawSnap && typeof rawSnap === 'object' && !Array.isArray(rawSnap)
-        ? rawSnap
-        : {};
-      store.yeaftToolStats = {
-        snapshot,
-        registered: Array.isArray(msg?.registered) ? msg.registered : [],
-        unused: Array.isArray(msg?.unused) ? msg.unused : [],
-        error: typeof msg?.error === 'string' ? msg.error : null,
-        notice: typeof msg?.notice === 'string' ? msg.notice : null,
-        fetchedAt: Date.now(),
-      };
-      store.yeaftToolStatsLoading = false;
+    case 'yeaft_tool_stats':
+      acceptYeaftToolStats(store, msg);
       break;
-    }
 
     // Hydrate the Yeaft debug panel from the persistent file-backed trace.
     // The agent replies via a bare top-level `yeaft_debug_history` message

@@ -14,6 +14,7 @@ import {
   discardPendingAutoRouteProjectDispatch,
   syncProjectContextsToAgents,
 } from './client-conversation.js';
+import { relayToolStats } from './tool-stats.js';
 import { routeSessionTurnRetryResult, SESSION_RETRY_RESULT } from './session-turn-retry.js';
 
 
@@ -1310,21 +1311,7 @@ export async function handleAgentOutput(agentId, agent, msg) {
     }
 
     case 'yeaft_tool_stats':
-      // 2026-05-13: relay tool-call counters from the agent to the web
-      // client that requested them. Whitelist `snapshot`/`registered`/
-      // `unused` so a future schema bump can't leak unrelated fields,
-      // and tolerate a `error` field for graceful failure replies.
-      for (const [, c] of webClients) {
-        if (c.authenticated && (CONFIG.skipAuth || c.userId === agent.ownerId)) {
-          await sendToWebClient(c, {
-            type: 'yeaft_tool_stats',
-            ...(msg.snapshot && typeof msg.snapshot === 'object' ? { snapshot: msg.snapshot } : { snapshot: {} }),
-            ...(Array.isArray(msg.registered) ? { registered: msg.registered } : { registered: [] }),
-            ...(Array.isArray(msg.unused) ? { unused: msg.unused } : { unused: [] }),
-            ...(msg.error != null ? { error: msg.error } : {}),
-          });
-        }
-      }
+      await relayToolStats(agentId, agent, msg);
       break;
 
     case 'session_list_updated': {

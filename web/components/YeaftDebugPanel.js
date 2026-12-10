@@ -56,6 +56,12 @@ export default {
     };
   },
   watch: {
+    toolStatsReady(ready) {
+      if (ready) this.ensureToolStats();
+    },
+    toolStatsAgentId() {
+      this.ensureToolStats();
+    },
     // Turn-level debug: when the detail round-trip lands for the clicked
     // turn (or the panel switches to a new turn), auto-expand it so the
     // user immediately sees the trace instead of a collapsed header.
@@ -189,11 +195,18 @@ export default {
         ? this.$t('yeaft.debugHistoryTruncated')
         : '';
     },
+    toolStatsAgentId() {
+      return this.store?.yeaftDebugPanel?.agentId || null;
+    },
+    toolStatsReady() {
+      return !!(this.store?.authenticated && this.store._hasHandledAgentList
+        && this.store.agents.some(agent => agent.id === this.toolStatsAgentId && agent.online));
+    },
     toolStats() {
-      return this.store?.yeaftToolStats || null;
+      return this.store?.yeaftToolStatsByAgent?.get(this.toolStatsAgentId)?.data || null;
     },
     toolStatsLoading() {
-      return !!this.store?.yeaftToolStatsLoading;
+      return !!this.store?.yeaftToolStatsByAgent?.get(this.toolStatsAgentId)?.pending;
     },
     dateWindowsAvailable() {
       return hasDateWindows(this.toolStats);
@@ -606,9 +619,7 @@ export default {
     },
     setActiveTab(tab) {
       this.activeTab = tab === 'toolStats' ? tab : 'requests';
-      if (this.activeTab === 'toolStats' && !this.toolStats && !this.toolStatsLoading) {
-        this.refreshToolStats();
-      }
+      this.ensureToolStats();
       // Turn-level debug: switching to the request tab does NOT boot a
       // history browser. The panel renders the turn the user clicked via
       // the turn debug action; with no selection it shows the empty-state hint.
@@ -622,10 +633,13 @@ export default {
         search,
       });
     },
-    refreshToolStats() {
-      if (this.store && typeof this.store.fetchYeaftToolStats === 'function') {
-        this.store.fetchYeaftToolStats();
+    ensureToolStats() {
+      if (this.activeTab === 'toolStats' && this.toolStatsReady && !this.toolStats && !this.toolStatsLoading) {
+        this.refreshToolStats();
       }
+    },
+    refreshToolStats() {
+      if (this.toolStatsAgentId) this.store?.fetchYeaftToolStats?.(this.toolStatsAgentId);
     },
     formatPct(rate) {
       if (!Number.isFinite(rate) || rate === 0) return '0%';

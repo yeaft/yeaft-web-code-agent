@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 
 export class MockAgent {
-  constructor(serverUrl, agentName = 'test-agent') {
+  constructor(serverUrl, agentName = 'test-agent', extraCapabilities = []) {
     this.serverUrl = serverUrl;
     this.agentName = agentName;
+    this.extraCapabilities = extraCapabilities;
     this.clientId = `e2e-${randomUUID()}`;
     this.ws = null;
     this.agentId = null;
@@ -31,6 +32,7 @@ export class MockAgent {
       'browser_webrtc',
       'browser_capture_tab',
       'plaintext-ok',
+      ...this.extraCapabilities,
     ];
     const params = new URLSearchParams({
       type: 'agent',

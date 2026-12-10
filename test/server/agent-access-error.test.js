@@ -385,3 +385,100 @@ it('relays pause only from the authenticated owner of the explicit active Sessio
     agents.delete(agentId);
   }
 });
+
+describe('tool stats relay', () => {
+  const originalSkipAuth = CONFIG.skipAuth;
+  const capability = 'tool_stats_request_correlation';
+  const type = 'yeaft_tool_stats';
+  const snapshot = { Bash: { callCount: 9 } };
+  const addAgent = (id, capabilities = []) => {
+    const agent = createMockAgent({ ownerId: 'owner', capabilities, encryptOutbound: false });
+    agents.set(id, agent);
+    return agent;
+  };
+  const addClient = (id, userId = 'owner') => {
+    const client = createMockWebClient({ userId, currentAgent: 'a', encryptOutbound: false });
+    webClients.set(id, client);
+    return client;
+  };
+  const request = (clientId, agentId, requestId) => handleClientConversation(clientId, webClients.get(clientId), {
+    type: 'yeaft_fetch_tool_stats', agentId, requestId, _requestClientId: 'other-tab',
+  }, () => { throw Error('unexpected generic relay'); });
+  const reply = (id, agent, frame = {}) => handleAgentOutput(id, agent, { type, snapshot, ...frame });
+  const tagged = (agent, overrides = {}) => {
+    const { requestId, _requestClientId } = agent.ws.getLastMessage();
+    return { requestId, _requestClientId, ...overrides };
+  };
+
+  beforeEach(() => {
+    CONFIG.skipAuth = false;
+    vi.spyOn(userDb, 'isActive').mockReturnValue(true);
+  });
+  afterEach(() => {
+    agents.clear();
+    webClients.clear();
+    CONFIG.skipAuth = originalSkipAuth;
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('routes only verified Agent/nonce/target matches to the requesting tab, never to another owner', async () => {
+    const a = addAgent('a', [capability]);
+    const b = addAgent('b', [capability]);
+    const caller = addClient('caller');
+    const anotherTab = addClient('other-tab');
+    const otherOwner = addClient('other-owner', 'outsider');
+    await request('other-owner', 'a', 'denied');
+    expect(otherOwner.ws.getLastMessage()).toMatchObject({ type, agentId: 'a', requestId: 'denied', snapshot: {}, notice: expect.any(String) });
+    expect(a.ws.getSentMessages()).toHaveLength(0);
+    await request('caller', 'b', 'browser-request');
+    const frame = tagged(b);
+    expect(frame._requestClientId).toBe('caller');
+    expect(frame.requestId).not.toBe('browser-request');
+    await reply('a', a, { ...frame, agentId: 'b' });
+    await reply('b', b, { ...frame, _requestClientId: 'other-tab' });
+    await reply('b', b); // Modern Agent cannot downgrade this request to legacy.
+    expect(caller.ws.getSentMessages()).toEqual([]);
+    await reply('b', b, { ...frame, agentId: 'a' });
+    await reply('b', b, frame);
+    expect(caller.ws.getSentMessages()).toEqual([{ type, agentId: 'b', requestId: 'browser-request', snapshot, registered: [], unused: [] }]);
+    expect(anotherTab.ws.getSentMessages()).toEqual([]);
+    expect(otherOwner.ws.getSentMessages()).toHaveLength(1);
+  });
+
+  it('rejects a replaced Agent socket and an older nonce after a newer request', async () => {
+    const old = addAgent('a', [capability]);
+    const caller = addClient('caller');
+    await request('caller', 'a', 'old-socket');
+    const oldSocket = tagged(old);
+    const current = addAgent('a', [capability]);
+    await request('caller', 'a', 'old-request');
+    const oldRequest = tagged(current);
+    await request('caller', 'a', 'current-request');
+    await reply('a', old, oldSocket);
+    await reply('a', current, oldRequest);
+    expect(caller.ws.getSentMessages()).toEqual([]);
+    await reply('a', current, tagged(current));
+    expect(caller.ws.getSentMessages()).toHaveLength(1);
+    expect(caller.ws.getLastMessage()).toMatchObject({ agentId: 'a', requestId: 'current-request' });
+  });
+
+  it('serializes an old Agent across tabs and drains its late reply before reusing the slot', async () => {
+    vi.useFakeTimers();
+    const legacy = addAgent('a');
+    const first = addClient('caller');
+    const second = addClient('other-tab');
+    await request('caller', undefined, undefined); // Old browser uses its selected Agent.
+    vi.advanceTimersByTime(10_001);
+    await request('other-tab', 'a', 'busy');
+    expect(second.ws.getLastMessage()).toMatchObject({ requestId: 'busy', snapshot: {}, notice: expect.any(String) });
+    expect(legacy.ws.getSentMessages()).toHaveLength(1);
+    await reply('a', legacy);
+    expect(first.ws.getSentMessages()).toEqual([]);
+    expect(second.ws.getSentMessages()).toHaveLength(1);
+    await request('caller', undefined, undefined);
+    await reply('a', legacy);
+    expect(first.ws.getSentMessages()).toEqual([{ type, agentId: 'a', requestId: null, snapshot, registered: [], unused: [] }]);
+    expect(second.ws.getSentMessages()).toHaveLength(1);
+  });
+});

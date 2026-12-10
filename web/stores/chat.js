@@ -1,3 +1,4 @@
+import { fetchYeaftToolStats } from './helpers/tool-stats.js';
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../utils/legacy-product-surfaces.js';
 import { useAuthStore } from './auth.js';
 import { availableSessionHistoryRows, sameSessionRoute, sessionNavigationHistory } from '../utils/session-navigation-history.js';
@@ -1252,17 +1253,9 @@ export const useChatStore = defineStore('chat', {
     yeaftYeaftDir: null,          // agent 的 ~/.yeaft 绝对路径（session_ready 携带）— Yeaft workbench 的默认 workDir
     yeaftActiveTasksBySession: {}, // { [`${agentId}\u001f${sessionId}`]: { [taskId]: task snapshot } }
     yeaftStoppingTasksById: {}, // { [`${agentId}\u001f${sessionId}::${taskId}`]: true }
-    // 2026-05-13: tool-call usage stats for the Yeaft debug drawer.
-    // Populated by `fetchYeaftToolStats()` → backend → `yeaft_tool_stats`
-    // case in handleYeaftOutput. Shape:
-    //   { snapshot: {[name]: {callCount, errorCount, errorRate, avgMs,
-    //                          p50Ms, p95Ms, lastCalledAt, lastError}},
-    //     registered: string[],   // all built-in tool names
-    //     unused: string[],       // registered & callCount==0
-    //     error: string|null,
-    //     fetchedAt: number }
-    yeaftToolStats: null,
-    yeaftToolStatsLoading: false,
+    yeaftToolStatsByAgent: new Map(), // agentId -> { data, pending }
+    _yeaftToolStatsOnlySeenAgent: null, // false once more than one Agent is known
+    _yeaftToolStatsTaggedServer: false,
     // feat-6af5f9f1 PR B: debug panel data refactor.
     //
     //   Turn = one user prompt + all AI responses (top level)
@@ -3651,35 +3644,8 @@ export const useChatStore = defineStore('chat', {
     leaveYeaft() {
       this.activateChatView({ persistPreference: true });
     },
-    /**
-     * 2026-05-13: ask the agent for the latest tool-call usage stats.
-     * Round-trip: web → server → agent (handleYeaftFetchToolStats) →
-     * web (`yeaft_tool_stats` case writes to this.yeaftToolStats).
-     * Used by the YeaftDebugDrawer "Tool Stats" panel.
-     */
-    fetchYeaftToolStats() {
-      if (!this.currentAgent) return;
-      this.yeaftToolStatsLoading = true;
-      this.sendWsMessage({
-        type: 'yeaft_fetch_tool_stats',
-        agentId: this.currentAgent,
-      });
-      // Guard against silent drops (agent down, relay loss). Without a
-      // timeout the drawer spinner runs forever; surface the failure to
-      // the user so they at least know to retry / reload.
-      if (this._fetchYeaftToolStatsTimer) clearTimeout(this._fetchYeaftToolStatsTimer);
-      this._fetchYeaftToolStatsTimer = setTimeout(() => {
-        if (this.yeaftToolStatsLoading) {
-          this.yeaftToolStatsLoading = false;
-          this.yeaftToolStats = {
-            ...(this.yeaftToolStats || { snapshot: {}, registered: [], unused: [] }),
-            error: null,
-            notice: 'Tool stats are unavailable right now. Try again after the agent reconnects.',
-            fetchedAt: Date.now(),
-          };
-        }
-        this._fetchYeaftToolStatsTimer = null;
-      }, 10_000);
+    fetchYeaftToolStats(agentId) {
+      fetchYeaftToolStats(this, agentId);
     },
     /**
      * Hydrate the Yeaft debug panel from the persistent file-backed trace.
@@ -7388,12 +7354,6 @@ export const useChatStore = defineStore('chat', {
           // Compatibility with older Agents: Dream is no longer a Web feature.
           // Drop these frames without rendering or accumulating their contents.
           break;
-        // 2026-05-16: `yeaft_tool_stats` is NOT a `yeaft_output` event —
-        // the agent emits it as a bare top-level message via
-        // `sendToServer({type:'yeaft_tool_stats', ...})`. Routing lives
-        // in `helpers/messageHandler.js`. The previous case here was
-        // unreachable and is intentionally removed to prevent future
-        // confusion about which switch owns this protocol.
       }
     },
 

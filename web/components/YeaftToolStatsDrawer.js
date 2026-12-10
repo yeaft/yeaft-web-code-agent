@@ -1,17 +1,7 @@
 /**
  * YeaftToolStatsDrawer — slide-in drawer showing tool-call usage stats.
  *
- * Reads `yeaftToolStats` from the chat store (populated by
- * `fetchYeaftToolStats()` → `yeaft_tool_stats` WS round-trip). Two
- * views via tab toggle:
- *
- *   • "All tools" — ranked by lifetime call count (desc), compares
- *     lifetime/recent errors with expandable latency and recent reasons.
- *   • "Unused"    — built-in tools that have NEVER been called.
- *
- * Pure data renderer — refresh action calls `chatStore.fetchYeaftToolStats()`
- * which pings the agent; the response lands in store state via the
- * yeaft_tool_stats case in chat.js.
+ * Renders tool usage for the supplied Agent (or the current Agent, when standalone).
  *
  * Designed as a controlled component: parent owns `modelValue` (open
  * state). Mount it inside YeaftPage and bind a toolbar button to it.
@@ -27,6 +17,7 @@ export default {
   name: 'YeaftToolStatsDrawer',
   props: {
     modelValue: { type: Boolean, default: false },
+    agentId: { type: String, default: null },
   },
   emits: ['update:modelValue'],
   data() {
@@ -40,11 +31,18 @@ export default {
       const useChat = window.Pinia?.useChatStore;
       return useChat ? useChat() : null;
     },
+    statsAgentId() {
+      return this.agentId || this.chatStore?.currentAgent || null;
+    },
+    statsReady() {
+      return !!(this.chatStore?.authenticated && this.chatStore._hasHandledAgentList
+        && this.chatStore.agents.some(agent => agent.id === this.statsAgentId && agent.online));
+    },
     stats() {
-      return this.chatStore?.yeaftToolStats || null;
+      return this.chatStore?.yeaftToolStatsByAgent?.get(this.statsAgentId)?.data || null;
     },
     loading() {
-      return !!(this.chatStore?.yeaftToolStatsLoading);
+      return !!this.chatStore?.yeaftToolStatsByAgent?.get(this.statsAgentId)?.pending;
     },
     dateWindowsAvailable() {
       return hasDateWindows(this.stats);
@@ -70,9 +68,10 @@ export default {
       this.$emit('update:modelValue', false);
     },
     refresh() {
-      if (this.chatStore && typeof this.chatStore.fetchYeaftToolStats === 'function') {
-        this.chatStore.fetchYeaftToolStats();
-      }
+      if (this.statsAgentId) this.chatStore?.fetchYeaftToolStats?.(this.statsAgentId);
+    },
+    ensureStats() {
+      if (this.modelValue && this.statsReady && !this.stats && !this.loading) this.refresh();
     },
     recentReasons(row) {
       return Object.entries(row.recent?.errorReasons || {})
@@ -104,12 +103,9 @@ export default {
     },
   },
   watch: {
-    modelValue(now, prev) {
-      // First open with no data → auto-fetch.
-      if (now && !prev && !this.stats && !this.loading) {
-        this.refresh();
-      }
-    },
+    modelValue: { immediate: true, handler: 'ensureStats' },
+    statsAgentId: 'ensureStats',
+    statsReady: 'ensureStats',
   },
   template: `
     <div v-if="modelValue" class="tool-stats-drawer-backdrop" @click.self="close">
