@@ -38,15 +38,26 @@ function fingerprint(value) {
   return createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
 }
 
+// Only this registry's pre-dispatch gates issue this disposition. A tool's
+// output, error name/message or upstream permission response is not a denial.
+class ChildToolDispatchDenied extends Error {}
+
+export function isChildToolDispatchDenied(error) {
+  return error instanceof ChildToolDispatchDenied;
+}
+
 /**
  * Structural child-only fence, including aliases and MCP hot registration. The
  * synchronous reservation precedes execute(), so parallel calls cannot overshoot.
  * Parent Active Tool Set checks remain independent and must not be bypassed.
  */
 export class SubAgentToolRegistry extends ToolRegistry {
-  constructor({ allows = () => true, agent = null } = {}) {
+  #isPolicyBlocked;
+
+  constructor({ allows = () => true, isPolicyBlocked = () => false, agent = null } = {}) {
     super();
     this.allows = allows;
+    this.#isPolicyBlocked = isPolicyBlocked;
     this.agent = agent;
     this.recentFingerprints = [];
   }
@@ -54,6 +65,14 @@ export class SubAgentToolRegistry extends ToolRegistry {
   register(tool) {
     if (this.allows(tool)) super.register(tool);
     return this;
+  }
+
+  getPolicyDenial(name) {
+    const tool = this.get(name);
+    if (tool ? !this.allows(tool) : this.#isPolicyBlocked(name)) {
+      return new ChildToolDispatchDenied(`Child tool policy does not allow "${name}"`);
+    }
+    return null;
   }
 
   /** Provider-boundary guidance: leave the original tool results untouched. */
@@ -113,8 +132,10 @@ export class SubAgentToolRegistry extends ToolRegistry {
   }
 
   async execute(name, input, ctx = {}) {
+    const denial = this.getPolicyDenial(name);
+    if (denial) throw denial;
     const tool = this.get(name);
-    if (!tool || !this.allows(tool)) throw new Error(`Unknown or disallowed child tool: ${name}`);
+    if (!tool) throw new Error(`Unknown child tool: ${name}`);
     const agent = this.agent;
     if (!agent) return super.execute(name, input, ctx);
     // Serial dispatch can resume after a tool_start yield; never start a write
@@ -122,7 +143,7 @@ export class SubAgentToolRegistry extends ToolRegistry {
     const signal = agent.abortController?.signal;
     if (signal?.aborted) throw new Error(String(signal.reason || 'Sub-agent aborted'));
     if (agent.finalizationRequested) {
-      throw new Error('Parent requested finalization; no further child tools may execute');
+      throw new ChildToolDispatchDenied('Parent requested finalization; no further child tools may execute');
     }
     const stats = agent.execution || (agent.execution = createExecutionStats());
     const limit = agent.budget?.max_tool_calls;
@@ -130,7 +151,7 @@ export class SubAgentToolRegistry extends ToolRegistry {
       // Fence dispatch without aborting already reserved parallel calls. The
       // next provider boundary gets one tool-free response with their evidence.
       agent.toolBudgetReason ||= `max_tool_calls (${limit}) reached`;
-      throw new Error(`${agent.toolBudgetReason}; no further tools may execute. Return findings from the available evidence.`);
+      throw new ChildToolDispatchDenied(`${agent.toolBudgetReason}; no further tools may execute. Return findings from the available evidence.`);
     }
     stats.toolCalls += 1;
     if (agent.liveness) agent.liveness.toolUseCount = stats.toolCalls;

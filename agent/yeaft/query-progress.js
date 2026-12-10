@@ -124,8 +124,14 @@ export class QueryProgress {
     return `Blocked unchanged failed call to ${call.name} after ${failure.count} equivalent failures. This call was NOT executed. Use the earlier error to correct the arguments or choose a different supported path. If an earlier operation timed out or disconnected, its side effects may already have happened: verify the target state before retrying. Otherwise report the concrete blocker. Previous failed call: ${failure.callId}.`;
   }
 
-  observe({ call, output, isError = false, readOnly = false, executed = true, reused = false, skipped = false, policy = 'warn', pendingOutcome = false }) {
+  observe({ call, output, isError = false, readOnly = false, executed = true, reused = false, skipped = false,
+    dispatchDenied = false, policy = 'warn', pendingOutcome = false }) {
     if (skipped) return;
+    // Nothing ran, but repeated denied batches still need the no-progress guard.
+    if (dispatchDenied) {
+      this.#batch.failed = true;
+      return;
+    }
     if (executed) this.#state.toolExecutions += 1;
     if (reused) this.#state.reusedCalls += 1;
     if (isError) this.#state.failedCalls += 1;
