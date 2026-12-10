@@ -41,8 +41,8 @@ function originalOffsetMapper(content) {
   };
 }
 
-// Return null for ambiguity. Only map ranges after ruling out overlaps in
-// single-edit mode; replace_all selects non-overlapping ranges left to right.
+// Report only the first two matches on ambiguity. replace_all selects
+// non-overlapping ranges left to right.
 function findEditRanges(content, oldString, replaceAll) {
   let matches = findOccurrences(content, oldString, { replaceAll });
   let first = matches.next();
@@ -54,16 +54,34 @@ function findEditRanges(content, oldString, replaceAll) {
     });
     first = matches.next();
   }
-  if (first.done) return [];
-  if (!replaceAll && !matches.next().done) return null;
+  if (first.done) return {};
 
-  return (function* () {
-    const offsetOf = normalize ? originalOffsetMapper(content) : offset => offset;
+  const offsetOf = normalize ? originalOffsetMapper(content) : offset => offset;
+  if (!replaceAll) {
+    const second = matches.next();
+    if (!second.done) return { ambiguousAt: [offsetOf(first.value.start), offsetOf(second.value.start)] };
+  }
+  const ranges = (function* () {
     for (let match = first; !match.done; match = matches.next()) {
       const { start, end } = match.value;
       yield { start: offsetOf(start), end: offsetOf(end) };
     }
   })();
+  return { ranges };
+}
+
+function describeMatchStarts(content, offsets) {
+  let line = 1;
+  let lineStart = 0;
+  let newline = content.indexOf('\n');
+  return offsets.map(offset => {
+    while (newline !== -1 && newline < offset) {
+      line++;
+      lineStart = newline + 1;
+      newline = content.indexOf('\n', lineStart);
+    }
+    return `line ${line}, column ${offset - lineStart + 1}`;
+  }).join(' and ');
 }
 
 function replacementFormatter(content, newString) {
@@ -95,29 +113,16 @@ function replacementFormatter(content, newString) {
 export default defineTool({
   name: 'FileEdit',
   description: {
-    en: `Make surgical text replacements in an existing UTF-8 text file.
+    en: `Use FileEdit for a single focused change in an existing UTF-8 file. Use ApplyPatch for several related changes or files.
 
-Replaces matching occurrences of old_string with new_string.
-The old_string must be unique in the file unless replace_all is true.
+Use one recent FileRead of the relevant lines. Copy the smallest unique old_string verbatim, without FileRead line numbers or prefixes. Keep whitespace and indentation exact. Add adjacent lines only if needed for uniqueness.
 
-Guidelines:
-- Read the relevant section of the file first so old_string matches current content accurately
-- Match whitespace and indentation exactly. Only if there is no exact match, LF and CRLF are treated as equivalent.
-- Replacements preserve the file's line endings, regardless of the OS.
-- The edit fails if old_string is not found or is not unique; use replace_all: true to replace all occurrences
-- For broad or multi-section edits to an existing large file, apply focused section-by-section FileEdit calls (or split out new modules with FileWrite and wire them in via FileEdit) instead of rewriting the whole file with FileWrite
-- Use FileWrite only for creating new files or rewriting a short file in full`,
-    zh: `在已有 UTF-8 文本文件中做精确替换。
+Set replace_all: true only when every matching occurrence should change. LF and CRLF are equivalent only if there is no exact match; replacements preserve the file's line endings. Use FileWrite only to create a file or fully rewrite a short file.`,
+    zh: `已有 UTF-8 文本文件的单处修改优先使用 FileEdit；多处关联修改或跨文件修改使用 ApplyPatch。
 
-用 new_string 替换匹配 old_string 的内容。old_string 在文件中必须唯一，除非设置 replace_all 为 true。
+用一次近期的 FileRead 读取相关行，原样复制最短且唯一的 old_string，不要带上 FileRead 的行号或前缀。空白和缩进必须精确；仅在需要消除歧义时带上相邻行。
 
-使用指南：
-- 先读取文件相关区段，确保 old_string 与当前内容精确一致
-- 空白和缩进必须精确匹配；仅在没有精确匹配时，忽略 LF 与 CRLF 的差异
-- 替换时沿用文件原有的换行风格，不随操作系统改变
-- 若 old_string 找不到或不唯一，编辑失败；设置 replace_all: true 可替换全部匹配
-- 修改已有大文件的多处逻辑时，应按区块分批使用 FileEdit（或用 FileWrite 拆出新模块再用 FileEdit 接入），不要用 FileWrite 整文件重写
-- 仅在创建新文件或整份重写简短文件时使用 FileWrite`
+只有确实要改动所有匹配项时才设置 replace_all: true。仅在没有精确匹配时将 LF 和 CRLF 视为等价；替换时保留原文件的换行风格。仅在新建文件或完整重写短文件时使用 FileWrite。`
   },
   parameters: {
     type: 'object',
@@ -133,8 +138,8 @@ Guidelines:
         type: 'string',
         minLength: 1,
         description: {
-          en: 'The exact text to find and replace',
-          zh: '要查找并替换的精确文本',
+          en: 'Exact current text from FileRead, without display prefixes; include enough context for one match',
+          zh: '从 FileRead 原样复制的当前文本（不含显示前缀）；保留足够上下文使匹配唯一',
         },
       },
       new_string: {
@@ -159,12 +164,15 @@ Guidelines:
   isDestructive: () => false,
   async execute(input, ctx) {
     const { file_path, old_string, new_string, replace_all = false } = input;
-    if (!file_path) return JSON.stringify({ errorEffect: 'none', error: 'file_path is required' });
+    if (typeof file_path !== 'string' || !file_path) return JSON.stringify({ errorEffect: 'none', error: 'file_path is required' });
     // Guard even callers that bypass schema validation, before any filesystem IO.
     // An empty needle never advances the synchronous occurrence-counting loop.
     if (typeof old_string !== 'string' || old_string.length === 0) return JSON.stringify({ errorEffect: 'none', error: 'old_string must be non-empty text' });
     if (typeof new_string !== 'string') return JSON.stringify({ errorEffect: 'none', error: 'new_string must be text' });
-    if (old_string === new_string) return JSON.stringify({ errorEffect: 'none', error: 'old_string and new_string are identical' });
+    const target = JSON.stringify(file_path.length > 160 ? `${file_path.slice(0, 160)}…` : file_path);
+    if (old_string === new_string) return JSON.stringify({
+      errorEffect: 'none', error: `old_string and new_string are identical for ${target}. Supply the intended change or omit the edit.`,
+    });
 
     const cwd = ctx?.cwd || process.cwd();
     const absPath = resolve(cwd, file_path);
@@ -175,11 +183,20 @@ Guidelines:
 
     try {
       const content = await readFile(absPath, 'utf-8');
-      const ranges = findEditRanges(content, old_string, replace_all);
-      if (ranges === null) {
+      const { ranges, ambiguousAt } = findEditRanges(content, old_string, replace_all);
+      if (ambiguousAt) {
         return JSON.stringify({
           errorEffect: 'none',
-          error: 'old_string found more than once — not unique. Use replace_all: true to replace all non-overlapping matches, or provide more context.',
+          error: `old_string is not unique in ${target}; first matches start at ${describeMatchStarts(content, ambiguousAt)}.`,
+          hint: 'Use FileRead at the intended match and include more exact context. Set replace_all: true only if every non-overlapping match should change.',
+        });
+      }
+
+      if (!ranges) {
+        return JSON.stringify({
+          errorEffect: 'none',
+          error: `old_string not found in ${target}.`,
+          hint: 'Use FileRead on the relevant lines and copy the exact current text, including indentation but not display prefixes.',
         });
       }
 
@@ -193,22 +210,13 @@ Guidelines:
         cursor = end;
       }
 
-      if (count === 0) {
-        // Provide context for debugging
-        const preview = old_string.length > 100
-          ? old_string.slice(0, 100) + '...'
-          : old_string;
-        return JSON.stringify({
-          errorEffect: 'none',
-          error: `old_string not found in file`,
-          hint: `The exact text "${preview}" was not found in ${absPath}. Check whitespace and indentation.`,
-        });
-      }
-
       pieces.push(content.slice(cursor));
       const newContent = pieces.join('');
       if (newContent === content) {
-        return JSON.stringify({ errorEffect: 'none', error: 'Replacement would not change the file after preserving its line endings' });
+        return JSON.stringify({
+          errorEffect: 'none',
+          error: `Replacement would not change ${target} after preserving its line endings. Supply a text change or omit the edit.`,
+        });
       }
       await writeFile(absPath, newContent, 'utf-8');
 

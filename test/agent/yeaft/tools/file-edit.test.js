@@ -72,15 +72,19 @@ describe('FileEdit line endings', () => {
     expect(content).toBe('old\r\nend\nnew\nend\n');
   });
 
-  it('requires a unique normalized match unless replace_all is explicit', async () => {
-    const input = 'old\r\nend\r\nseparator\nold\r\nend\r\n';
+  it('reports both normalized match positions unless replace_all is explicit', async () => {
+    const input = '  old\r\nend\r\nseparator\n\told\r\nend\r\n';
     const single = await edit(input, 'old\nend', 'new\nend');
-    expect(single.result).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/not unique/) });
+    expect(single.result).toMatchObject({
+      errorEffect: 'none',
+      error: expect.stringMatching(/not unique in "source\.txt".*line 1, column 3 and line 4, column 2/),
+      hint: expect.stringMatching(/FileRead.*only if every/),
+    });
     expect(single.content).toBe(input);
 
     const all = await edit(input, 'old\nend', 'new\nend', true);
     expect(all.result).toMatchObject({ success: true, replacements: 2 });
-    expect(all.content).toBe('new\r\nend\r\nseparator\nnew\r\nend\r\n');
+    expect(all.content).toBe('  new\r\nend\r\nseparator\n\tnew\r\nend\r\n');
   });
 
   it.each([
@@ -107,7 +111,26 @@ describe('FileEdit line endings', () => {
 
   it('does not silently convert existing newlines in an EOL-only edit', async () => {
     const { result, content } = await edit('old\r\nend', 'old\r\nend', 'old\nend');
-    expect(result).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/line endings/) });
+    expect(result).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/not change "source\.txt".*line endings.*omit the edit/) });
     expect(content).toBe('old\r\nend');
+  });
+
+  it('suggests rereading when a multiline edit is stale without echoing either text', async () => {
+    const original = 'before\r\n  CURRENT_SECRET\r\n  end\r\n';
+    const { result, content } = await edit(original, '  STALE_SECRET\n  end', '  REPLACEMENT_SECRET\n  end');
+    expect(result).toMatchObject({
+      errorEffect: 'none',
+      error: expect.stringMatching(/not found in "source\.txt"/),
+      hint: expect.stringMatching(/FileRead.*indentation.*display prefixes/),
+    });
+    expect(JSON.stringify(result)).not.toContain('SECRET');
+    expect(content).toBe(original);
+  });
+
+  it('rejects identical input before looking up the file and bounds the path in the error', async () => {
+    const file_path = `missing/${'x'.repeat(200)}.txt`;
+    const result = JSON.parse(await fileEdit.execute({ file_path, old_string: 'old', new_string: 'old' }, { cwd }));
+    expect(result).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/identical for "missing\/x+…".*omit the edit/) });
+    expect(result.error).not.toContain(file_path);
   });
 });

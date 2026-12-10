@@ -23,6 +23,18 @@ function patchError(message, lineNumber) {
   return new Error(`${message}${suffix}`);
 }
 
+function displayPath(file) {
+  return JSON.stringify(file.length > 160 ? `${file.slice(0, 160)}…` : file);
+}
+
+function hunkError(message, file, lineNumber, hint) {
+  return new Error(`${message} in ${displayPath(file)} (hunk at patch line ${lineNumber}). ${hint}`);
+}
+
+const REREAD_CONTEXT = 'Use FileRead on the relevant lines, then copy the exact current context and indentation.';
+const ADD_OR_REMOVE_HUNK = 'Start added lines with + and deleted lines with -, or omit this hunk.';
+const CHECK_UNIFIED_RANGES = 'Check the declared line counts, or use a context-anchored patch with bare @@.';
+
 function normalizeRelativePatchPath(rawPath, prefix, lineNumber, { allowDevNull = false } = {}) {
   let filePath = rawPath;
   if (!filePath) throw patchError('Patch target path is empty', lineNumber);
@@ -64,11 +76,13 @@ function parsePatchTarget(line, prefix, lineNumber) {
   return normalizeRelativePatchPath(target.trim(), prefix, lineNumber, { allowDevNull: true });
 }
 
-function parseHunkHeader(line, lineNumber) {
+function parseHunkHeader(line, file, lineNumber) {
   const match = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?\r?$/);
-  if (!match) throw patchError('Malformed hunk header', lineNumber);
+  const headerError = message => hunkError(message, file, lineNumber, CHECK_UNIFIED_RANGES);
+  if (!match) throw headerError('Malformed hunk header');
 
   const hunk = {
+    lineNumber,
     oldStart: Number.parseInt(match[1], 10),
     oldCount: match[2] == null ? 1 : Number.parseInt(match[2], 10),
     newStart: Number.parseInt(match[3], 10),
@@ -76,13 +90,13 @@ function parseHunkHeader(line, lineNumber) {
     lines: [],
   };
   if (![hunk.oldStart, hunk.oldCount, hunk.newStart, hunk.newCount].every(Number.isSafeInteger)) {
-    throw patchError('Hunk ranges must be safe integers', lineNumber);
+    throw headerError('Hunk ranges must be safe integers');
   }
   if (hunk.oldStart === 0 && hunk.oldCount !== 0) {
-    throw patchError('A non-empty old range must start at line 1 or later', lineNumber);
+    throw headerError('A non-empty old range must start at line 1 or later');
   }
   if (hunk.newStart === 0 && hunk.newCount !== 0) {
-    throw patchError('A non-empty new range must start at line 1 or later', lineNumber);
+    throw headerError('A non-empty new range must start at line 1 or later');
   }
   return hunk;
 }
@@ -106,7 +120,7 @@ function validateParsedFile(fileDiff, lineNumber) {
     throw patchError('File rename patches are not supported', lineNumber);
   }
   if (fileDiff.hunks.length === 0) {
-    throw patchError(`Patch for ${fileDiff.file} has no hunks`, lineNumber);
+    throw patchError(`Patch for ${displayPath(fileDiff.file)} has no hunks; add a hunk with a change or omit this file`, lineNumber);
   }
 
   let previousOldEnd = 0;
@@ -115,10 +129,10 @@ function validateParsedFile(fileDiff, lineNumber) {
     const oldIndex = oldLineIndex(hunk);
     const newIndex = newLineIndex(hunk);
     if (oldIndex < previousOldEnd) {
-      throw patchError(`Patch hunks for ${fileDiff.file} overlap or are out of order`, lineNumber);
+      throw hunkError('Patch hunks overlap or are out of order', fileDiff.file, hunk.lineNumber, CHECK_UNIFIED_RANGES);
     }
     if (newIndex !== oldIndex + cumulativeDelta) {
-      throw patchError(`New line range for ${fileDiff.file} is inconsistent with earlier hunks`, lineNumber);
+      throw hunkError('New line range is inconsistent with earlier hunks', fileDiff.file, hunk.lineNumber, CHECK_UNIFIED_RANGES);
     }
     previousOldEnd = oldIndex + hunk.oldCount;
     cumulativeDelta += hunk.newCount - hunk.oldCount;
@@ -146,7 +160,7 @@ function parseContextPatch(lines) {
       return files;
     }
     const match = header.match(CONTEXT_FILE_HEADER);
-    if (!match) throw patchError(`Unsupported or unexpected patch header: ${header}`, i);
+    if (!match) throw patchError('Unsupported or unexpected patch header; expected a file header or *** End Patch', i);
     const [, operation, rawPath] = match;
     if (operation === 'Delete') throw patchError('File deletion patches are not supported', i);
     if (rawPath !== rawPath.trim()) throw patchError('Unexpected whitespace at the edge of a patch target path', i);
@@ -156,6 +170,7 @@ function parseContextPatch(lines) {
     seenFiles.add(file);
     const add = operation === 'Add';
     const fileDiff = { format: 'context', file, oldFile: add ? null : file, newFile: file, hunks: [] };
+    const fileLine = i;
     if (lines[i]?.startsWith('*** Move to:')) throw patchError('File rename patches are not supported', i + 1);
 
     while (i < lines.length && !lines[i].startsWith('***')) {
@@ -165,7 +180,7 @@ function parseContextPatch(lines) {
       if (!add && /^@@(?: |$)/.test(lines[i])) {
         anchor = lines[i++].slice(3) || null;
       } else if (fileDiff.hunks.length) {
-        throw patchError('Expected an @@ hunk header', i + 1);
+        throw hunkError('Expected an @@ hunk header', file, i + 1, 'Start each new update hunk with bare @@.');
       }
       const entries = [];
       while (i < lines.length) {
@@ -180,14 +195,17 @@ function parseContextPatch(lines) {
         i++;
       }
       if (!entries.some(entry => entry.type !== ' ')) {
-        throw patchError('Hunk contains no additions or deletions', headerIndex + 1);
+        throw hunkError('Hunk contains no additions or deletions', file, headerIndex + 1,
+          add ? 'Include at least one + content line, or omit this file.' : ADD_OR_REMOVE_HUNK);
       }
       const eof = !add && lines[i] === END_OF_FILE;
       if (eof) i++;
-      fileDiff.hunks.push({ anchor, eof, lines: entries });
+      fileDiff.hunks.push({ anchor, eof, lineNumber: headerIndex + 1, lines: entries });
       if (eof || add) break;
     }
-    if (!fileDiff.hunks.length) throw patchError(`Patch for ${file} has no hunks`, i + 1);
+    if (!fileDiff.hunks.length) {
+      throw patchError(`Patch for ${displayPath(file)} has no hunks; ${add ? 'include + content' : 'include an @@ hunk with a change'} or omit this file`, fileLine);
+    }
     files.push(fileDiff);
   }
   throw patchError(`Missing ${END_PATCH}`, lines.length);
@@ -259,8 +277,7 @@ function parseUnifiedPatch(lines) {
     }
 
     if (i >= lines.length || !lines[i].replace(/\r$/, '').startsWith('--- ')) {
-      const unexpected = i < lines.length ? lines[i].replace(/\r$/, '') : '<end of patch>';
-      throw patchError(`Unsupported or unexpected patch header: ${unexpected}`, i + 1);
+      throw patchError('Unsupported or unexpected patch header; for authored patches, start with *** Begin Patch', i + 1);
     }
 
     const oldFile = parsePatchTarget(lines[i], 'a', i + 1);
@@ -295,21 +312,22 @@ function parseUnifiedPatch(lines) {
       if (current === '' || current.startsWith('--- ')
         || /^diff --git /.test(current)) break;
       if (!current.startsWith('@@ ')) {
-        throw patchError(`Unsupported or unexpected patch content: ${current}`, i + 1);
+        throw patchError(`Unsupported or unexpected patch content in ${displayPath(file)}; ${CHECK_UNIFIED_RANGES}`, i + 1);
       }
 
-      const hunk = parseHunkHeader(current, i + 1);
+      const hunk = parseHunkHeader(current, file, i + 1);
+      const rangeError = message => hunkError(`${message} near patch line ${i + 1}`, file, hunk.lineNumber, CHECK_UNIFIED_RANGES);
       i++;
       let oldCount = 0;
       let newCount = 0;
       let changed = false;
 
       while (oldCount < hunk.oldCount || newCount < hunk.newCount) {
-        if (i >= lines.length) throw patchError('Hunk ended before its declared ranges', i + 1);
+        if (i >= lines.length) throw rangeError('Hunk ended before its declared ranges');
         const rawDiffLine = lines[i].replace(/\r$/, '');
         const type = rawDiffLine[0];
         if (![' ', '+', '-'].includes(type)) {
-          throw patchError('Hunk ended before its declared ranges', i + 1);
+          throw rangeError('Hunk ended before its declared ranges');
         }
 
         const entry = { type, text: rawDiffLine.slice(1), noNewline: false };
@@ -317,7 +335,7 @@ function parseUnifiedPatch(lines) {
         if (type !== '-') newCount++;
         if (type !== ' ') changed = true;
         if (oldCount > hunk.oldCount || newCount > hunk.newCount) {
-          throw patchError('Hunk body exceeds its declared ranges', i + 1);
+          throw rangeError('Hunk body exceeds its declared ranges');
         }
         hunk.lines.push(entry);
         i++;
@@ -328,7 +346,7 @@ function parseUnifiedPatch(lines) {
         }
       }
 
-      if (!changed) throw patchError('Hunk contains no additions or deletions', i);
+      if (!changed) throw hunkError('Hunk contains no additions or deletions', file, hunk.lineNumber, ADD_OR_REMOVE_HUNK);
       const oldEntries = hunk.lines.filter(entry => entry.type !== '+');
       const newEntries = hunk.lines.filter(entry => entry.type !== '-');
       const markedEntries = hunk.lines.filter(entry => entry.noNewline);
@@ -376,7 +394,8 @@ function applyHunks(content, fileDiff) {
   for (const hunk of fileDiff.hunks) {
     const start = oldLineIndex(hunk);
     if (start > source.lines.length || start + hunk.oldCount > source.lines.length) {
-      throw new Error(`Hunk source range is outside ${fileDiff.file}`);
+      throw hunkError(`Hunk source range is outside the file (${source.lines.length} lines)`,
+        fileDiff.file, hunk.lineNumber, `${REREAD_CONTEXT} ${CHECK_UNIFIED_RANGES}`);
     }
 
     if (hunk.oldCount === 0 && start > 0 && !source.terminators[start - 1]) {
@@ -385,19 +404,17 @@ function applyHunks(content, fileDiff) {
     const actual = source.lines.slice(start, start + hunk.oldCount);
     for (let index = 0; index < hunk.oldLines.length; index++) {
       if (actual[index] !== hunk.oldLines[index]) {
-        throw new Error(
-          `Hunk context mismatch in ${fileDiff.file} at line ${start + index + 1}: `
-          + `expected ${JSON.stringify(hunk.oldLines[index])}, found ${JSON.stringify(actual[index])}`,
-        );
+        throw hunkError(`Hunk context mismatch at file line ${start + index + 1}`,
+          fileDiff.file, hunk.lineNumber, REREAD_CONTEXT);
       }
     }
 
     const oldTouchesEof = start + hunk.oldCount === source.lines.length;
     if (hunk.oldNoNewline && (!oldTouchesEof || source.endsWithNewline)) {
-      throw new Error(`Old no-newline marker does not match ${fileDiff.file}`);
+      throw hunkError('Old no-newline marker does not match the file', fileDiff.file, hunk.lineNumber, REREAD_CONTEXT);
     }
     if (oldTouchesEof && hunk.oldCount > 0 && !hunk.oldNoNewline && !source.endsWithNewline) {
-      throw new Error(`Expected a newline at end of ${fileDiff.file}`);
+      throw hunkError('Expected a newline at end of file', fileDiff.file, hunk.lineNumber, REREAD_CONTEXT);
     }
 
     if (hunk.newNoNewline && (!oldTouchesEof || hunk !== fileDiff.hunks.at(-1))) {
@@ -492,18 +509,21 @@ async function writePlan(cwd, plan, signal) {
   } finally { await handle.close(); }
 }
 
-function findUniqueContext(lines, pattern, from, file, { anchor = false, eof = false } = {}) {
+function findUniqueContext(lines, pattern, from, file, lineNumber, { anchor = false, eof = false } = {}) {
   let match = -1;
   const last = lines.length - pattern.length;
   for (let start = eof ? Math.max(last, from) : from; start <= last; start++) {
     if (!pattern.every((line, offset) => line === lines[start + offset])) continue;
     if (match !== -1) {
-      throw new Error(`Ambiguous patch ${anchor ? 'anchor' : 'hunk'} in ${file}; include more context or refine the @@ anchor`);
+      throw hunkError(`Ambiguous patch ${anchor ? 'anchor' : 'hunk'} (matches at file lines ${match + 1} and ${start + 1})`,
+        file, lineNumber, anchor ? 'Use a unique exact @@ anchor or bare @@ with unique hunk context.'
+          : 'Include more exact context or add a unique @@ anchor before the hunk.');
     }
     match = start;
   }
   if (match === -1) {
-    throw new Error(`${anchor ? 'Anchor' : 'Hunk'} context not found${eof ? ' at end of file' : ''} in ${file}: ${JSON.stringify(pattern[0])}`);
+    throw hunkError(`${anchor ? 'Anchor' : 'Hunk'} context not found ${eof ? 'at end of file' : `from file line ${from + 1}`}`,
+      file, lineNumber, REREAD_CONTEXT);
   }
   return match;
 }
@@ -522,15 +542,16 @@ function applyContextHunks(content, { file, hunks }) {
   const emitOriginal = index => emit(source.lines[index], source.terminators[index]);
 
   for (const hunk of hunks) {
-    const { anchor, eof, lines } = hunk;
+    const { anchor, eof, lineNumber, lines } = hunk;
     const oldLines = lines.filter(entry => entry.type !== '+').map(entry => entry.text);
-    const from = anchor === null ? cursor : findUniqueContext(source.lines, [anchor], cursor, file, { anchor: true }) + 1;
+    const from = anchor === null ? cursor : findUniqueContext(source.lines, [anchor], cursor, file, lineNumber, { anchor: true }) + 1;
     if (oldLines.length === 0 && !eof && anchor === null && source.lines.length > 0) {
-      throw new Error(`Hunk in ${file} has no context lines; include a @@ anchor or ${END_OF_FILE}`);
+      throw hunkError('Hunk has no context lines', file, lineNumber,
+        `Include an exact context line or @@ anchor, or use ${END_OF_FILE} to append.`);
     }
     const start = oldLines.length === 0
       ? (eof ? source.lines.length : from)
-      : findUniqueContext(source.lines, oldLines, from, file, { eof });
+      : findUniqueContext(source.lines, oldLines, from, file, lineNumber, { eof });
     while (cursor < start) emitOriginal(cursor++);
     const atUnterminatedEnd = start + oldLines.length === source.lines.length
       && source.lines.length > 0 && !source.endsWithNewline && hunk === hunks.at(-1);
@@ -589,14 +610,19 @@ async function preparePatch(cwd, fileDiffs) {
     }
 
     const content = exists ? await readFile(absPath, 'utf8') : '';
+    const updated = fileDiff.format === 'context'
+      ? applyContextHunks(content, fileDiff)
+      : applyHunks(content, fileDiff);
+    if (exists && updated === content) {
+      throw patchError(`Patch for ${displayPath(fileDiff.file)} would not change the file; omit this file or make the intended change`,
+        fileDiff.hunks[0].lineNumber);
+    }
     plans.push({
       ...fileDiff,
       absPath,
       identities,
       original: content,
-      content: fileDiff.format === 'context'
-        ? applyContextHunks(content, fileDiff)
-        : applyHunks(content, fileDiff),
+      content: updated,
     });
   }
   return plans;
@@ -605,50 +631,42 @@ async function preparePatch(cwd, fileDiffs) {
 export default defineTool({
   name: 'ApplyPatch',
   description: {
-    en: `Apply a context-anchored patch (no line numbers) or standard unified diff to one or more files.
+    en: `Apply several related edits in one or more files. For a single focused edit, prefer FileEdit using one recent FileRead of the relevant lines.
 
-The complete patch is parsed and all original context/deletion lines are matched before any file is written. Multiple hunks per file and multiple files are supported. Targets must be relative paths that stay within the working directory.
+Write a context-anchored patch with bare @@ (no line numbers or counts). Copy exact current text and indentation from a recent FileRead, without its line numbers or prefixes. Prefix each unchanged context line with one space, each deletion with -, and each addition with +. Include a change in every hunk and enough exact context for a unique match.
 
-Supported formats:
-1. Context-anchored patch (preferred for multi-edit / multi-file changes — no line numbers needed):
-   *** Begin Patch
-   *** Update File: path/to/file.js
-   @@
-    context line
-   -old line
-   +new line
-   *** Add File: path/to/new-file.js
-   +new content
-   *** End Patch
-2. Standard unified diff (--- a/file, +++ b/file, @@ -old +new @@ hunks; /dev/null for new files)
+*** Begin Patch
+*** Update File: src/settings.js
+@@
+ const defaults = {
+-  retries: 1,
++  retries: 2,
+ };
+*** Add File: src/notice.txt
++New notice
+*** End Patch
 
-Guidelines:
-- Include exact, unambiguous current context. Context patches reject padded paths and conflicting targets (including case or Unicode spelling aliases). Invalid patches make no changes
-- Use ordered hunks under one header per file. An optional @@ anchor is an exact line before the hunk; *** End of File requires the hunk to reach EOF. No file deletion or rename
-- Symlink targets/ancestors are rejected and checked again before writing; this is not a sandbox against hostile concurrent filesystem mutation
-- Validation is all-or-nothing, but filesystem writes are not transactional: a runtime I/O failure can leave earlier files changed and the failed file partially written`,
-    zh: `将补丁应用到一个或多个文件。同时支持无行号上下文锚点补丁和标准 unified diff。
+Use one header per file, with hunks in source order. If needed, put a unique exact preceding line after @@ as an anchor, or use *** End of File to require that a hunk reaches EOF. Use paths relative to the working directory; no symlinks, deletes or renames. Already-generated standard unified diffs are accepted; do not hand-count their ranges.
 
-写入任何文件前，会完整解析补丁并匹配全部原上下文和删除行。支持同文件多个块和跨文件补丁。目标必须是工作目录内的相对路径。
+Validation finishes before any write. Runtime I/O failures can still leave partial changes.`,
+    zh: `在一个或多个文件中应用多处关联修改。单处修改优先使用 FileEdit，先用一次近期的 FileRead 读取相关行。
 
-支持格式：
-1. 上下文锚点补丁（多处/多文件修改优先推荐，无需手算行号）：
-   *** Begin Patch
-   *** Update File: path/to/file.js
-   @@
-    上下文行
-   -旧行
-   +新行
-   *** Add File: path/to/new-file.js
-   +新文件内容
-   *** End Patch
-2. 标准 unified diff（--- a/file、+++ b/file、@@ -old +new @@ 块；新文件用 /dev/null）
+编写上下文锚点补丁时使用不带行号或行数的裸 @@。从近期的 FileRead 原样复制当前文本和缩进，不要带行号或显示前缀。未修改的上下文行以一个空格开头，删除行以 - 开头，新增行以 + 开头。每块都必须有改动，并带上足够的精确上下文使匹配唯一。
 
-使用指南：
-- 上下文必须精确且无歧义。上下文补丁拒绝带首尾空白的路径和冲突目标（包括仅大小写或 Unicode 规范化不同的路径）；无效补丁不会产生修改
-- 同一文件使用一个文件头和多个有序块。@@ 后可写变更块之前的精确锚点行；*** End of File 要求变更块到达文件末尾。不支持删除或重命名文件
-- 拒绝符号链接目标和祖先，写入前再次检查；这不等同于防御恶意并发文件系统修改的 sandbox
-- 验证是全有或全无的，但文件系统写入不是事务：运行时 I/O 失败可能保留之前已写入的文件，失败文件也可能只写入一部分`
+*** Begin Patch
+*** Update File: src/settings.js
+@@
+ const defaults = {
+-  retries: 1,
++  retries: 2,
+ };
+*** Add File: src/notice.txt
++新通知
+*** End Patch
+
+每个文件只用一个文件头，块按原文件顺序排列。必要时可在 @@ 后写块之前唯一且精确的一行作为锚点，或用 *** End of File 要求块到达 EOF。路径相对于工作目录；不支持符号链接、删除文件或重命名。接受已生成的标准 unified diff，无需手算行号或行数。
+
+验证全部通过后才开始写入。运行时 I/O 失败仍可能造成部分写入。`
   },
   parameters: {
     type: 'object',
@@ -656,8 +674,8 @@ Guidelines:
       patch: {
         type: 'string',
         description: {
-          en: 'Patch content in context-anchored (*** Begin Patch ... *** End Patch) or standard unified diff format',
-          zh: '上下文锚点格式（*** Begin Patch ... *** End Patch）或标准 unified diff 格式的补丁内容',
+          en: 'Complete context-anchored patch from *** Begin Patch to *** End Patch; use bare @@ for update hunks',
+          zh: '从 *** Begin Patch 到 *** End Patch 的完整上下文锚点补丁；更新块使用裸 @@',
         },
       },
     },
