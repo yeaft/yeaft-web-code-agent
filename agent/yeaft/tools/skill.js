@@ -15,6 +15,40 @@
 
 import { defineTool } from './types.js';
 
+const MAX_NAME_SUGGESTIONS = 5;
+const normalizeName = name => name.toLowerCase().replace(/[\s._-]+/g, '');
+
+// The strings differ at the first mismatch. Check one insertion, deletion,
+// substitution or adjacent transposition without fuzzy-matching whole prompts.
+function isOneTypo(a, b) {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  if (a.length < b.length) return a.slice(i) === b.slice(i + 1);
+  if (a.length > b.length) return a.slice(i + 1) === b.slice(i);
+  return a.slice(i + 1) === b.slice(i + 1)
+    || (a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2));
+}
+
+function suggestNames(skillManager, requestedName) {
+  if (typeof requestedName !== 'string') return [];
+  const query = normalizeName(requestedName);
+  if (!query) return [];
+  // list() is the effective catalog, after precedence and platform filtering.
+  const matches = [];
+  for (const { name } of skillManager.list()) {
+    const candidate = normalizeName(name);
+    if (candidate === query) matches.push({ name, rank: 0 });
+    else if (query.length >= 3 && candidate.startsWith(query)) matches.push({ name, rank: 1 });
+    else if (query.length >= 5 && isOneTypo(query, candidate)) matches.push({ name, rank: 2 });
+    else if (query.length >= 3 && candidate.includes(query)) matches.push({ name, rank: 3 });
+  }
+  return matches
+    .sort((a, b) => a.rank - b.rank || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .slice(0, MAX_NAME_SUGGESTIONS)
+    .map(({ name }) => name);
+}
+
 export default defineTool({
   name: 'Skill',
   description: {
@@ -56,8 +90,8 @@ Actions:
       name: {
         type: 'string',
         description: {
-          en: 'Skill name (for "view"/"load" action)',
-          zh: 'Skill 名称（用于 "view"/"load" 动作）',
+          en: 'Exact catalog skill name (for "view"/"load" action)',
+          zh: '技能目录中的准确名称（用于 "view"/"load" 动作）',
         },
       },
       query: {
@@ -124,9 +158,13 @@ Actions:
         }
         const result = skillManager.view(input.name, input.filePath);
         if (!result) {
+          const suggestions = suggestNames(skillManager, input.name);
           return JSON.stringify({
             error: `Skill "${input.name}" not found`,
-            available: skillManager.list().map(s => s.name),
+            suggestions,
+            next_steps: suggestions.length
+              ? 'If a suggestion matches your intent, retry with that exact name. Otherwise use Skill search with task keywords or list by category.'
+              : 'Use Skill search with task keywords or list by category to discover the exact name.',
           });
         }
 
