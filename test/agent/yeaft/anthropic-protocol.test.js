@@ -281,6 +281,29 @@ describe('Session debug trace deletion', () => {
     return loop;
   }
 
+  it('replays explicit skipped tool outcomes without guessing on legacy traces', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'debug-tool-outcome-'));
+    const writer = new DebugTrace(dir);
+    const reader = new DebugTrace(dir);
+    try {
+      const loop = record(writer, 'session', 'turn', 'message'); // Legacy call without outcome.
+      const output = 'Project rules reloaded; this call was not executed.';
+      writer.logTool(loop, { toolName: 'Bash', toolCallId: 'blocked', isError: true, toolOutcome: 'skipped', toolOutput: output });
+      writer.logTool(loop, { toolName: 'Bash', toolCallId: 'legacy', isError: true, toolOutput: output });
+      writer.finalizeQuery('turn', { sessionId: 'session' });
+      await writer.close();
+      const detail = await reader.fetchTurnDebug({ sessionId: 'session', turnId: 'turn' });
+      const tools = detail.turns[0].tools;
+      expect(tools.find(tool => tool.callId === 'blocked')).toMatchObject({ toolOutcome: 'skipped', isError: true });
+      expect(tools.find(tool => tool.callId === 'legacy')).toMatchObject({ isError: true });
+      expect(tools.find(tool => tool.callId === 'legacy')).not.toHaveProperty('toolOutcome');
+    } finally {
+      await writer.close();
+      await reader.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('removes full persisted request directories and live/queued payloads without touching neighboring traces', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'debug-delete-'));
     const trace = new DebugTrace(dir);

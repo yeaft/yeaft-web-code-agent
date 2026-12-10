@@ -700,6 +700,7 @@ function summarizeTrace(trace, detailsLoaded = false) {
       toolOutput: t.toolOutput == null ? null : String(t.toolOutput),
       durationMs: t.durationMs || 0,
       isError: !!t.isError,
+      ...(t.toolOutcome == null ? {} : { toolOutcome: t.toolOutcome }),
     })) : [],
     detailsLoaded,
   };
@@ -820,6 +821,7 @@ function traceToolToLegacy(trace, tool) {
     duration_ms: tool.durationMs || 0,
     is_error: tool.isError ? 1 : 0,
     suppressed: !!tool.suppressed,
+    ...(tool.toolOutcome == null ? {} : { tool_outcome: tool.toolOutcome }),
     created_at: tool.createdAt || trace.openedAt || 0,
   };
 }
@@ -1124,6 +1126,7 @@ export class DebugTrace {
     durationMs = null,
     isError = false,
     suppressed = false,
+    toolOutcome = null,
   } = {}) {
     const id = randomUUID();
     const ctx = this.#turnIndex.get(turnId);
@@ -1142,6 +1145,7 @@ export class DebugTrace {
       durationMs: Number(durationMs || 0),
       isError: !!isError,
       suppressed: !!suppressed,
+      ...(toolOutcome == null ? {} : { toolOutcome }),
       createdAt: Date.now(),
     };
     trace.tools.push(tool);

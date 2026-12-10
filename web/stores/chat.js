@@ -6223,6 +6223,7 @@ export const useChatStore = defineStore('chat', {
             name: event.name || '?',
             durationMs: event.durationMs || 0,
             isError: !!event.isError,
+            ...(['skipped', 'reused'].includes(event.toolOutcome) ? { toolOutcome: event.toolOutcome } : {}),
           }];
           this.yeaftDebugTurnsById = {
             ...this.yeaftDebugTurnsById,

@@ -8,7 +8,10 @@ import { liveSessionToolsByExecution } from '../../web/stores/helpers/session-to
 import { sessionActivityRows } from '../../web/stores/helpers/session-activity.js';
 import { sessionExecutionKey } from '../../web/stores/helpers/yeaft-session-identity.js';
 import VpTimelinePane from '../../web/components/VpTimelinePane.js';
+import YeaftDebugPanel from '../../web/components/YeaftDebugPanel.js';
+import YeaftToolStatsDrawer from '../../web/components/YeaftToolStatsDrawer.js';
 import en from '../../web/i18n/en.js';
+import zhCN from '../../web/i18n/zh-CN.js';
 import { applySubAgentUsage } from '../../web/stores/helpers/sub-agent-usage.js';
 import { normalizeQueryProgress } from '../../web/stores/helpers/query-progress.js';
 import { createI18n } from '../../web/utils/i18n.js';
@@ -1029,3 +1032,39 @@ describe('session turn pause/resume status controls', () => {
     }
   });
 });
+
+for (const [label, Component, dict] of [
+  ['debug panel', YeaftDebugPanel, en], ['drawer', YeaftToolStatsDrawer, zhCN],
+]) {
+  it(`shows skips and recent periods in the ${label} and keeps legacy snapshots readable`, async () => {
+    const lifetime = { callCount: 1, errorCount: 1, errorRate: 1, avgMs: 4, p50Ms: 4, p95Ms: 4 };
+    const store = Vue.reactive({ yeaftToolStats: { snapshot: { Bash: { ...lifetime, skippedCount: 3, windows: {
+      7: { callCount: 0, errorCount: 0, skippedCount: 2, errorRate: null },
+      30: { callCount: 1, errorCount: 1, skippedCount: 3, errorRate: 1 },
+    } } } } });
+    const property = Component === YeaftDebugPanel ? 'store' : 'chatStore';
+    const page = mount({ ...Component, computed: { ...Component.computed, [property]: () => store } }, {
+      props: Component === YeaftToolStatsDrawer ? { modelValue: true } : {},
+      global: { config: { globalProperties: { $t: key => dict[key] || key } } },
+    });
+    const row = Component === YeaftDebugPanel ? 'tbody tr' : 'summary';
+    try {
+      if (Component === YeaftDebugPanel) await page.get('[role="tab"]').trigger('click');
+      expect(page.text()).toContain(dict['yeaft.toolStats.col.skipped']);
+      expect(page.get(row).text()).toContain('100.0%');
+      await page.get('select').setValue('7');
+      expect(page.get(row).text()).toContain('2');
+      expect(page.get(row).text()).not.toContain('%');
+      expect(page.get(row).text()).toContain('–');
+      await page.get('select').setValue('30');
+      expect(page.get(row).text()).toContain('100.0%');
+      store.yeaftToolStats = { snapshot: { Bash: lifetime } };
+      await Vue.nextTick();
+      expect(page.find('select').exists()).toBe(false);
+      expect(page.get(row).text()).toContain('100.0%');
+      expect(page.get(row).text()).toContain('–'); // Unknown skip count, not zero.
+    } finally {
+      page.unmount();
+    }
+  });
+}

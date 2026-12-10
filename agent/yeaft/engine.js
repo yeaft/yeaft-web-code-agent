@@ -81,7 +81,7 @@ import { resolveThinking } from './router/thinking.js';
 import { findEffortModelEntry, normalizeRoutedEffort } from './sessions/session-config.js';
 import { approxTokens, computeBudget } from './memory/budget.js';
 import { sessionPeerHistoryText, SESSION_PEER_TRIGGER } from './sessions/session-collaboration.js';
-import { COLLAB_TOOL_POLICY, isToolErrorOutput, toolValidationError, localizeVisibleText, normalizeToolOutput, truncateToolResultIfNeeded } from './tools/registry.js';
+import { COLLAB_TOOL_POLICY, ToolExecutionTimeoutError, isToolErrorOutput, toolValidationError, localizeVisibleText, normalizeToolOutput, truncateToolResultIfNeeded } from './tools/registry.js';
 import {
   BACKGROUND_TASK_TOOL_NAMES,
   CONDITIONAL_BUILTIN_TOOL_NAMES,
@@ -5991,12 +5991,14 @@ export class Engine {
             : queryProgress.blocked(tc)) : null;
 
         let output;
+        let skippedDispatch = false;
         let displayImages = [];
         let modelImages = [];
         let isError = false;
         let reusedReadOnlyResult = false;
         let reusedReadOnlyCallId = null;
         let toolErrorOutput = null;
+        let statsErrorCode = null;
         let fatalToolError = null;
         let cacheableTool = false;
         let duplicateKey = null;
@@ -6045,6 +6047,7 @@ export class Engine {
         const needsProjectDocReload = reloadedProjectDocContext.text !== projectDocContext.text;
 
         if (abortSkipped) {
+          skippedDispatch = true;
           output = `Skipped ${tc.name} because the turn was aborted before this tool started.`;
           isError = true;
           yield {
@@ -6058,6 +6061,7 @@ export class Engine {
             threadId: this.currentThreadId,
           };
         } else if (skipped) {
+          skippedDispatch = true;
           const source = activeToolBatchBarrier.sourceToolName || 'a preceding tool';
           const sourceId = activeToolBatchBarrier.sourceToolCallId
             ? ` (${activeToolBatchBarrier.sourceToolCallId})`
@@ -6078,18 +6082,24 @@ export class Engine {
             threadId: this.currentThreadId,
           };
         } else if (!hasTool) {
-          const registered = this.#toolRegistry?.has(tc.name) || this.#tools.has(tc.name);
+          const registeredTool = this.#toolRegistry?.get(tc.name) || this.#tools.get(tc.name);
+          const registered = Boolean(registeredTool);
+          // The policy/host-filtered catalogue is separate from activation.
+          // Unknown and merely unactivated (e.g. undiscovered) calls are misuse.
+          skippedDispatch = Boolean(!readyParallelExecution && registered && !registeredToolNameSet.has(registeredTool.name || tc.name));
           output = registered
             ? `Error: tool "${tc.name}" is not active for this request`
             : `Error: unknown tool "${tc.name}"`;
           isError = true;
           yield { type: 'tool_end', id: tc.id, name: tc.name, output, isError: true, threadId: this.currentThreadId };
         } else if (failureBlock) {
+          skippedDispatch = true;
           output = failureBlock;
           isError = true;
           yield { type: 'tool_start', id: tc.id, name: tc.name, input: tc.input, threadId: this.currentThreadId };
           yield { type: 'tool_end', id: tc.id, name: tc.name, output, isError: true, suppressed: true, threadId: this.currentThreadId };
         } else if (needsProjectDocReload) {
+          skippedDispatch = true;
           projectDocSource = freshProjectDocSource;
           projectDocLoadedPathHints = nextProjectDocPathHints;
           projectDocContext = reloadedProjectDocContext;
@@ -6112,6 +6122,7 @@ export class Engine {
           };
           yield { type: 'tool_end', id: tc.id, name: tc.name, output, isError: true, skipped: true, threadId: this.currentThreadId };
         } else if (duplicateCallSuppressed) {
+          skippedDispatch = true;
           suppressionCount += 1;
           queryDuplicateSuppressions.set(duplicateCallKey, suppressionCount);
           const dupInfo = this.#execLog.dupInfo({
@@ -6170,7 +6181,10 @@ export class Engine {
               }
               const pauseBeforeToolDispatch = pauseCheckpoint?.();
               if (pauseBeforeToolDispatch) await pauseBeforeToolDispatch;
-              if (signal?.aborted) throw new LLMAbortError();
+              if (signal?.aborted) {
+                skippedDispatch = true;
+                throw new LLMAbortError();
+              }
               const callToolCtx = toolContextForCall(tc);
               if (this.#toolRegistry) {
                 toolErrorOutput = this.#toolRegistry.get(tc.name)?.errorOutput || null;
@@ -6238,6 +6252,7 @@ export class Engine {
             output = `Error: ${err.message}`;
             isError = true;
             yield { type: 'tool_end', id: tc.id, name: tc.name, output, isError: true, threadId: this.currentThreadId };
+            if (err instanceof ToolExecutionTimeoutError) statsErrorCode = 'timeout';
             if (err?.fatalToolTimeout === true) fatalToolError = err;
           }
         }
@@ -6292,6 +6307,12 @@ export class Engine {
         });
         const toolDurationMs = readyParallelExecution?.durationMs ?? (Date.now() - toolStartTime);
 
+        // Protocol errors (isError) can also describe gate denials. The
+        // disposition is classified at the call boundary, never from prose.
+        const toolOutcome = skippedDispatch ? 'skipped'
+          : (reusedReadOnlyResult || readyParallelExecution?.shared) ? 'reused'
+          : isError ? 'failed' : 'succeeded';
+
         // feat-6af5f9f1 PR B: emit a structured `tool_exec` event for the
         // debug panel. Keep raw output here; the model-facing tool
         // message below is deliberately truncated for context budget.
@@ -6304,24 +6325,25 @@ export class Engine {
           name: tc.name,
           durationMs: toolDurationMs,
           isError,
+          toolOutcome,
           suppressed: duplicateCallSuppressed || Boolean(failureBlock),
           toolOutput: output,
           ...(reusedReadOnlyResult ? { reused: true, reusedCallId: reusedReadOnlyCallId } : {}),
-          ...(skipped ? { skipped: true } : {}),
+          ...(toolOutcome === 'skipped' ? { skipped: true } : {}),
           ...(displayImages.length > 0 ? { displayImageCount: displayImages.length } : {}),
         };
 
         // 2026-05-13: feed the per-tool counters. Stays best-effort — a
         // stats sink that throws shouldn't crash the engine. `record`
         // already swallows internal write errors.
-        if (!skipped && !duplicateCallSuppressed && !failureBlock && !reusedReadOnlyResult && !readyParallelExecution?.shared
-            && this.#toolStats && typeof this.#toolStats.record === 'function') {
+        if (toolOutcome !== 'reused' && this.#toolStats && typeof this.#toolStats.record === 'function') {
           try {
             this.#toolStats.record({
               name: tc.name,
               durationMs: toolDurationMs,
-              isError,
-              errorMessage: isError && typeof output === 'string' ? output.slice(0, 500) : null,
+              outcome: toolOutcome,
+              errorCode: statsErrorCode,
+              errorMessage: toolOutcome === 'failed' && typeof output === 'string' ? output.slice(0, 500) : null,
             });
           } catch { /* swallow */ }
         }
@@ -6334,6 +6356,7 @@ export class Engine {
           toolOutput: output,
           durationMs: toolDurationMs,
           isError,
+          toolOutcome,
           suppressed: duplicateCallSuppressed,
           skipped,
           reused: reusedReadOnlyResult,

@@ -21,6 +21,8 @@
  * no-build-step frontend can't share JS modules with `agent/`; keep the
  * two definitions byte-identical when tweaking either side.
  */
+import { hasDateWindows, rankedToolStatRows } from './yeaft-tool-stats-helpers.js';
+
 export default {
   name: 'YeaftToolStatsDrawer',
   props: {
@@ -29,7 +31,8 @@ export default {
   emits: ['update:modelValue'],
   data() {
     return {
-      activeTab: 'all', // 'all' | 'unused'
+      activeTab: 'all',
+      statsPeriod: 'lifetime', // 'all' | 'unused'
     };
   },
   computed: {
@@ -43,48 +46,14 @@ export default {
     loading() {
       return !!(this.chatStore?.yeaftToolStatsLoading);
     },
-    /**
-     * Ranked rows for the "All tools" tab, sorted by callCount desc.
-     *
-     * 2026-05-16: when the snapshot is empty (fresh install / no
-     * recorded calls yet) but the agent has reported its registered
-     * tool list, fall back to rendering every registered tool with
-     * zero counters. This matches user intent — "show me the tools,
-     * with zeroes if needed" — instead of the previous behaviour
-     * which rendered just an "(no tool calls recorded yet)" placeholder
-     * row and made the panel feel broken.
-     *
-     * Tools that DO have snapshot rows take precedence over the
-     * registered fallback (we don't double-render a name).
-     */
+    dateWindowsAvailable() {
+      return hasDateWindows(this.stats);
+    },
+    effectiveStatsPeriod() {
+      return this.dateWindowsAvailable ? this.statsPeriod : 'lifetime';
+    },
     rankedRows() {
-      const snap = this.stats?.snapshot || {};
-      const rows = Object.entries(snap).map(([name, rec]) => ({ name, ...rec }));
-      const seen = new Set(rows.map(r => r.name));
-      const registered = Array.isArray(this.stats?.registered) ? this.stats.registered : [];
-      for (const name of registered) {
-        if (typeof name !== 'string' || !name || seen.has(name)) continue;
-        rows.push({
-          name,
-          callCount: 0,
-          errorCount: 0,
-          errorRate: 0,
-          avgMs: 0,
-          p50Ms: 0,
-          p95Ms: 0,
-          lastCalledAt: null,
-          lastError: null,
-        });
-        seen.add(name);
-      }
-      rows.sort((a, b) => {
-        const diff = (b.callCount || 0) - (a.callCount || 0);
-        if (diff !== 0) return diff;
-        // Stable tie-break on name so the registered-only rows have
-        // a deterministic order.
-        return a.name.localeCompare(b.name);
-      });
-      return rows;
+      return rankedToolStatRows(this.stats, this.effectiveStatsPeriod);
     },
     unusedRows() {
       return Array.isArray(this.stats?.unused) ? this.stats.unused : [];
@@ -184,7 +153,15 @@ export default {
             -->
             <div v-if="stats.notice" class="tool-stats-banner">{{ stats.notice }}</div>
             <div v-if="activeTab === 'all'" class="tool-stats-list">
-              <p class="tool-stats-window-note">{{ $t ? $t('yeaft.toolStats.windowNote') : 'Recent: up to the last 100 calls per tool collected since this feature was enabled; not a time window. Historical totals are unchanged.' }}</p>
+              <label v-if="dateWindowsAvailable">
+                {{ $t('yeaft.toolStats.period') }}
+                <select v-model="statsPeriod">
+                  <option value="lifetime">{{ $t('yeaft.toolStats.lifetime') }}</option>
+                  <option value="7">{{ $t('yeaft.toolStats.last7Days') }}</option>
+                  <option value="30">{{ $t('yeaft.toolStats.last30Days') }}</option>
+                </select>
+              </label>
+              <p class="tool-stats-window-note">{{ $t(effectiveStatsPeriod === 'lifetime' ? 'yeaft.toolStats.lifetimeNote' : 'yeaft.toolStats.dateWindowNote') }}</p>
               <div v-if="rankedRows.length === 0" class="tool-stats-empty-row">
                 {{ $t ? $t('yeaft.toolStats.empty') : '(no tool calls recorded yet)' }}
               </div>
@@ -193,11 +170,12 @@ export default {
                   <span class="tool-stats-name">{{ row.name }}</span>
                   <span class="tool-stats-comparison">
                     <span class="tool-stats-lifetime">
-                      <span class="tool-stats-period">{{ $t ? $t('yeaft.toolStats.lifetime') : 'Lifetime' }}</span>
-                      <strong>{{ formatPct(row.errorRate) }}</strong>
-                      <span>{{ row.errorCount }} / {{ row.callCount }} {{ $t ? $t('yeaft.toolStats.errorsCalls') : 'errors / calls' }}</span>
+                      <span class="tool-stats-period">{{ $t(effectiveStatsPeriod === 'lifetime' ? 'yeaft.toolStats.lifetime' : effectiveStatsPeriod === '7' ? 'yeaft.toolStats.last7Days' : 'yeaft.toolStats.last30Days') }}</span>
+                      <strong>{{ row.callCount ? formatPct(row.errorRate) : "–" }}</strong>
+                      <span>{{ row.errorCount ?? "–" }} / {{ row.callCount ?? "–" }} {{ $t('yeaft.toolStats.errorsCalls') }}</span>
+                      <span>{{ $t('yeaft.toolStats.col.skipped') }}: {{ row.skippedCount ?? "–" }}</span>
                     </span>
-                    <span class="tool-stats-recent">
+                    <span v-if="effectiveStatsPeriod === 'lifetime'" class="tool-stats-recent">
                       <span class="tool-stats-period">{{ $t ? $t('yeaft.toolStats.recent') : 'Recent' }}</span>
                       <template v-if="row.recent && row.recent.callCount > 0">
                         <strong>{{ formatPct(row.recent.errorRate) }}</strong>
@@ -208,13 +186,14 @@ export default {
                   </span>
                 </summary>
                 <div class="tool-stats-detail">
-                  <div class="tool-stats-latency">
+                  <div v-if="effectiveStatsPeriod === 'lifetime' && row.callCount" class="tool-stats-latency">
                     <span>p50 {{ formatMs(row.p50Ms) }}</span>
                     <span>p95 {{ formatMs(row.p95Ms) }}</span>
                     <span>{{ $t ? $t('yeaft.toolStats.col.avg') : 'Avg' }} {{ formatMs(row.avgMs) }}</span>
                     <span>{{ $t ? $t('yeaft.toolStats.col.last') : 'Last' }} {{ formatLastCalled(row.lastCalledAt) }}</span>
                   </div>
-                  <div class="tool-stats-period">{{ $t ? $t('yeaft.toolStats.recentReasons') : 'Recent error reasons / codes' }}</div>
+                  <div class="tool-stats-period">{{ $t('yeaft.toolStats.recentReasons') }}</div>
+                  <p class="tool-stats-window-note">{{ $t('yeaft.toolStats.windowNote') }}</p>
                   <ul v-if="recentReasons(row).length" class="tool-stats-reasons">
                     <li v-for="[reason, count] in recentReasons(row)" :key="reason"><span>{{ reasonLabel(reason) }}</span><strong>{{ count }}</strong></li>
                   </ul>

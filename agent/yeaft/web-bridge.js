@@ -6131,6 +6131,7 @@ function handleEngineEvent(event, hctx) {
         name: event.name,
         durationMs: event.durationMs,
         isError: event.isError,
+        toolOutcome: event.toolOutcome,
       }, envelope);
       break;
 

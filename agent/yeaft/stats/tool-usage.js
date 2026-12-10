@@ -5,7 +5,7 @@
  * Purpose: answer "which tools are defined but never called?" and
  * "which tools dominate latency / error rate?" without dragging a
  * full APM stack in. The engine emits `tool_exec` events containing
- * `{name, durationMs, isError}` after every tool call — `record()` is
+ * `{name, durationMs, outcome}` after every tool call — `record()` is
  * the hook point.
  *
  * Storage shape (JSON file):
@@ -19,7 +19,9 @@
  *       totalDurationMs: number,
  *       durations: number[],   // ring of last N durations for p50/p95
  *       lastCalledAt: ISO8601 string,
- *       lastError: string | null,
+ *       skippedCount: number,     // not in the reliability/latency denominator
+ *       legacyCallCount: number,  // calls recorded without an explicit outcome
+ *       days: Record<number, {callCount, errorCount, skippedCount}>, // last 30 UTC dates
  *       recentOutcomes: (null | string)[] // last 100: null=success, safe reason=error
  *     }
  *   }
@@ -46,6 +48,24 @@ const DEFAULT_FLUSH_EVERY_N = 20;
 const DEFAULT_FLUSH_INTERVAL_MS = 30_000;
 const SCHEMA_VERSION = 1;
 const RECENT_WINDOW_SIZE = 100;
+const DAY_MS = 86_400_000;
+const WINDOW_DAYS = [7, 30];
+const MAX_DAYS = Math.max(...WINDOW_DAYS);
+
+const utcDay = (now) => Math.floor(now / DAY_MS);
+const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const emptyCounts = () => ({ callCount: 0, errorCount: 0, skippedCount: 0 });
+
+function readDays(days, today) {
+  const out = Object.create(null);
+  for (let day = today - MAX_DAYS + 1; day <= today; day++) {
+    const row = days?.[day];
+    if (!row || typeof row !== 'object') continue;
+    const callCount = count(row.callCount);
+    out[day] = { callCount, errorCount: Math.min(callCount, count(row.errorCount)), skippedCount: count(row.skippedCount) };
+  }
+  return out;
+}
 
 // Fixed vocabulary: never persist arbitrary messages, paths, URLs or provider
 // strings as category keys. Unknown structured codes fall back to a category.
@@ -87,13 +107,16 @@ function errorReason(errorMessage, errorCode) {
 }
 
 function readToolRecord(rec, ringSize) {
+  const callCount = Number(rec.callCount) || 0;
   return {
-    callCount: Number(rec.callCount) || 0,
+    callCount,
     errorCount: Number(rec.errorCount) || 0,
+    skippedCount: count(rec.skippedCount),
+    legacyCallCount: Math.min(callCount, count(rec.legacyCallCount ?? callCount)),
+    days: readDays(rec.days, utcDay(Date.now())),
     totalDurationMs: Number(rec.totalDurationMs) || 0,
     durations: Array.isArray(rec.durations) ? rec.durations.slice(-ringSize) : [],
     lastCalledAt: typeof rec.lastCalledAt === 'string' ? rec.lastCalledAt : null,
-    lastError: typeof rec.lastError === 'string' ? rec.lastError : null,
     // Old durations/lastError cannot tell us which calls failed. Never infer
     // recent outcomes from lifetime counters on legacy files.
     recentOutcomes: Array.isArray(rec.recentOutcomes)
@@ -113,7 +136,9 @@ function emptyToolRecord() {
     totalDurationMs: 0,
     durations: [],
     lastCalledAt: null,
-    lastError: null,
+    skippedCount: 0,
+    legacyCallCount: 0,
+    days: Object.create(null),
     recentOutcomes: [],
   };
 }
@@ -203,37 +228,43 @@ export class ToolUsageStats {
   }
 
   /**
-   * Record a single tool execution. Updates in-memory counters and
-   * may trigger a throttled persist.
+   * Record a classified attempt. Only an explicit skipped outcome excludes a
+   * rejected call from the failure rate. A missing/unknown outcome retains the
+   * legacy isError accounting. Error text is read only to select an allowlisted
+   * reason; never store it or use it to infer the disposition.
    *
-   * `errorCode` is optional structured metadata; `isError` alone controls
-   * failure accounting. Category extraction never changes that outcome.
-   *
-   * @param {{ name: string, durationMs?: number, isError?: boolean, errorMessage?: string|null, errorCode?: string|null }} args
+   * @param {{ name: string, durationMs?: number, outcome?: 'succeeded'|'failed'|'skipped', isError?: boolean, errorMessage?: string|null, errorCode?: string|null }} args
    */
-  record({ name, durationMs = 0, isError = false, errorMessage = null, errorCode = null } = {}) {
+  record({ name, durationMs = 0, outcome, isError = false, errorMessage = null, errorCode = null } = {}) {
     if (typeof name !== 'string' || !name) return;
-    const dur = Math.max(0, Number(durationMs) || 0);
-    let rec = this.#tools[name];
-    if (!rec) {
-      rec = emptyToolRecord();
-      this.#tools[name] = rec;
+    const now = Date.now();
+    const rec = this.#tools[name] ??= emptyToolRecord();
+    const skipped = outcome === 'skipped';
+    const legacy = !skipped && outcome !== 'failed' && outcome !== 'succeeded';
+    const failed = legacy ? isError : outcome === 'failed';
+    if (!legacy) {
+      const today = utcDay(now);
+      if (!rec.days[today]) rec.days = readDays(rec.days, today);
+      const day = rec.days[today] ??= emptyCounts();
+      if (skipped) day.skippedCount += 1;
+      else {
+        day.callCount += 1;
+        if (failed) day.errorCount += 1;
+      }
     }
-    rec.callCount += 1;
-    rec.totalDurationMs += dur;
-    rec.durations.push(dur);
-    if (rec.durations.length > this.#ringSize) {
-      rec.durations.splice(0, rec.durations.length - this.#ringSize);
-    }
-    rec.lastCalledAt = new Date().toISOString();
-    rec.recentOutcomes.push(isError ? errorReason(errorMessage, errorCode) : null);
-    if (rec.recentOutcomes.length > RECENT_WINDOW_SIZE) {
-      rec.recentOutcomes.splice(0, rec.recentOutcomes.length - RECENT_WINDOW_SIZE);
-    }
-    if (isError) {
-      rec.errorCount += 1;
-      if (typeof errorMessage === 'string' && errorMessage) {
-        rec.lastError = errorMessage.slice(0, 500);
+    if (skipped) rec.skippedCount += 1;
+    else {
+      const dur = Math.max(0, Number(durationMs) || 0);
+      if (legacy) rec.legacyCallCount += 1;
+      rec.callCount += 1;
+      if (failed) rec.errorCount += 1;
+      rec.totalDurationMs += dur;
+      rec.durations.push(dur);
+      if (rec.durations.length > this.#ringSize) rec.durations.splice(0, rec.durations.length - this.#ringSize);
+      rec.lastCalledAt = new Date(now).toISOString();
+      rec.recentOutcomes.push(failed ? errorReason(errorMessage, errorCode) : null);
+      if (rec.recentOutcomes.length > RECENT_WINDOW_SIZE) {
+        rec.recentOutcomes.splice(0, rec.recentOutcomes.length - RECENT_WINDOW_SIZE);
       }
     }
     this.#recordsSinceFlush += 1;
@@ -311,16 +342,18 @@ export class ToolUsageStats {
   }
 
   /**
-   * Snapshot for CLI/UI rendering. Existing counters/errorRate remain lifetime
-   * values; recent is based only on recorded outcomes, never historical totals.
+   * Snapshot for CLI/UI rendering. Lifetime includes original legacy counts;
+   * rolling UTC-date counters contain only explicitly classified attempts.
+   * Recent sample reasons come from the last bounded ring of counted calls.
    * Its reason counters sum to recent.errorCount and its rate is null when
    * there are no samples (including legacy files with no recentOutcomes).
    *
-   * @returns {Record<string, {callCount: number, errorCount: number, errorRate: number, avgMs: number, p50Ms: number, p95Ms: number, lastCalledAt: string|null, lastError: string|null, recent: {windowSize: number, callCount: number, errorCount: number, errorRate: number|null, errorReasons: Record<string, number>}}> }
+   * @returns {Record<string, {callCount: number, errorCount: number, errorRate: number, avgMs: number, p50Ms: number, p95Ms: number, lastCalledAt: string|null, skippedCount: number, legacyCallCount: number, windows: Record<number, {callCount: number, errorCount: number, skippedCount: number, errorRate: number|null}>, recent: {windowSize: number, callCount: number, errorCount: number, errorRate: number|null, errorReasons: Record<string, number>}}> }
    */
   snapshot() {
     /** @type {Record<string, any>} */
     const out = Object.create(null);
+    const today = utcDay(Date.now());
     for (const [name, rec] of Object.entries(this.#tools)) {
       const sorted = rec.durations.slice().sort((a, b) => a - b);
       const avg = rec.callCount > 0 ? rec.totalDurationMs / rec.callCount : 0;
@@ -332,6 +365,17 @@ export class ToolUsageStats {
         errorReasons[reason] = (errorReasons[reason] || 0) + 1;
       }
       const recentCalls = rec.recentOutcomes.length;
+      const windows = Object.fromEntries(WINDOW_DAYS.map(size => {
+        const totals = emptyCounts();
+        for (let day = today - size + 1; day <= today; day++) {
+          const row = rec.days[day];
+          if (!row) continue;
+          totals.callCount += row.callCount;
+          totals.errorCount += row.errorCount;
+          totals.skippedCount += row.skippedCount;
+        }
+        return [size, { ...totals, errorRate: totals.callCount > 0 ? totals.errorCount / totals.callCount : null }];
+      }));
       out[name] = {
         callCount: rec.callCount,
         errorCount: rec.errorCount,
@@ -340,7 +384,9 @@ export class ToolUsageStats {
         p50Ms: Math.round(percentile(sorted, 50)),
         p95Ms: Math.round(percentile(sorted, 95)),
         lastCalledAt: rec.lastCalledAt,
-        lastError: rec.lastError,
+        skippedCount: rec.skippedCount,
+        legacyCallCount: rec.legacyCallCount,
+        windows,
         recent: {
           windowSize: RECENT_WINDOW_SIZE,
           callCount: recentCalls,
@@ -355,7 +401,7 @@ export class ToolUsageStats {
 
   /**
    * From a list of registered tool names, return the ones that have
-   * NEVER been recorded (call count == 0 or absent). Useful for the
+   * never had an attempt recorded (including skips). Useful for the
    * `yeaft-stats --unused` CLI mode — surfaces dead/defined-but-unused
    * tools.
    *
@@ -367,7 +413,7 @@ export class ToolUsageStats {
     const out = [];
     for (const name of registeredNames) {
       const rec = this.#tools[name];
-      if (!rec || rec.callCount === 0) out.push(name);
+      if (!rec || (rec.callCount === 0 && rec.skippedCount === 0)) out.push(name);
     }
     return out.sort();
   }
