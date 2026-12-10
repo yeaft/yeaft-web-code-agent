@@ -6,6 +6,7 @@
 
 - `GitRead` 将严格 schema 常见的空占位参数视为省略；非 `log` 操作忽略 schema 范围内的整数 `limit`（1～50），不再只兼容默认值 20。越界或非整数值、未知字段、有实际语义的跨 operation 参数及危险 revision/path 仍被拒绝。校验错误明确标注尚未执行，并给出最小调用示例。同一 query 中同参数的确定性校验错误重复两次后，Engine 提醒改正参数；网络、测试、运行时失败不被误判成参数错误。
 - `GitRead` 的 Git 非零退出、超时、捕获阶段截断及退出未确认使用有界 JSON error envelope；Engine 据此标记 `tool_end.isError`，不再把文本中的失败退出码算成功。诊断包含 operation、失败阶段、实际 cwd 与 stderr；显示层裁剪已成功完成的输出仍是成功，不能与因捕获上限终止混淆。
+- 范围较大的 `GitRead diff` 可先用 `diff_format: "summary"` 获取相对仓库根目录的有界变更路径清单，再用 `paths` 读取指定补丁；省略格式仍读取补丁。补丁触及捕获上限时，在剩余预算内尝试附上同一范围的真实路径样本。`Grep` 则应先指定已存在的文件或最小相关目录：`head_limit` 仅限制展示，不能当作扫描预算；内部截止时间早于工具的外层超时，超时不会返回「无匹配」。
 - `GitRead show` 先通过固定 `rev-parse --verify --end-of-options <revision>^{commit}` 解析唯一 commit，再按 SHA 读取；支持 tag，拒绝范围、tree、blob 等对象。`log` 保留有界范围读取。只有 status 和默认工作区 diff 检查并覆盖内容 filter，log/show/显式 base...head diff 只读对象，不做无意义的 filter 查询。
 - 主 Agent 的 `GitRead` schema 随 Git、diff、review、提交、分支等近期意图激活；未匹配时仍可通过 `DiscoverTools` 获取。reviewer 子 Agent 始终可见已授权的 GitRead，不要求 Bash，也不因使命正文缺少关键词而隐藏；激活不突破 registry/allowlist。`EnterWorktree`／`ExitWorktree` 只随工作树意图或显式发现激活。已激活的部分意图型内置工具在同一 Session、VP、线程和工作目录的存活 Engine 内保持可见；任务、协作、对端与插件仍按现有规则动态激活。
 - `Bash` 与 `ExitWorktree` 的相对工作路径以执行上下文的 `cwd` 为基准，而不是服务进程目录。Bash 失败结果包含解析后的目录；权限、目录隔离和终止确认不因此放宽。

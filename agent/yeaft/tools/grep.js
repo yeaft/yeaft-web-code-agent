@@ -9,8 +9,8 @@ import { defineTool } from './types.js';
 import { spawn } from 'child_process';
 import { lstat, readdir, readFile } from 'fs/promises';
 import { StringDecoder } from 'string_decoder';
-import { existsSync } from 'fs';
 import { basename, dirname, resolve, join, relative, extname } from 'path';
+import { Worker } from 'node:worker_threads';
 import { managedCliToolReady, resolveManagedCliCommand } from '../managed-cli.js';
 import { runProcess } from './process-runner.js';
 import {
@@ -37,6 +37,11 @@ const MAX_LINE_BYTES = 16 * 1024;
 const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_CANDIDATE_BYTES = 16 * 1024 * 1024;
 const FALLBACK_CONCURRENCY = 4;
+// Stay below the registry's 90 s timeout, including rg termination overhead.
+const SEARCH_TIMEOUT_MS = 75_000;
+const RIPGREP_TIMEOUT_MS = 55_000;
+const CLI_READY_TIMEOUT_MS = 1_000;
+const NARROW_SEARCH_HINT = 'Use an existing file or smaller directory in path, and add a glob or type filter when useful. head_limit only limits displayed results.';
 
 /** Binary extensions to skip. */
 const BINARY_EXTS = new Set([
@@ -526,7 +531,7 @@ export async function listRipgrepCandidatePaths(
   throwIfAborted(options.signal);
   const searchStat = await lstat(searchPath);
   const baseDir = searchStat.isDirectory() ? searchPath : dirname(searchPath);
-  const target = searchStat.isDirectory() ? '.' : basename(searchPath);
+  const target = searchStat.isDirectory() ? '.' : `./${basename(searchPath)}`;
   const args = [
     '--no-config',
     '--files-with-matches',
@@ -542,11 +547,14 @@ export async function listRipgrepCandidatePaths(
     cwd: baseDir,
     env: createRipgrepEnv(),
     signal: options.signal,
-    timeoutMs: 120_000,
+    timeoutMs: RIPGREP_TIMEOUT_MS,
     maxBytes: MAX_CANDIDATE_BYTES,
     preserveCarriageReturns: true,
+    requireExitConfirmation: true,
   });
-  if (result.timedOut) throw new SearchBackendLimitError('rg timed out');
+  if (result.timedOut) {
+    throw new SearchBackendLimitError(result.terminationError ? `ripgrep candidate scan timed out; ${result.terminationError}` : 'ripgrep candidate scan timed out');
+  }
   if (result.truncated) {
     throw new SearchBackendLimitError('rg candidate output exceeded the tool limit');
   }
@@ -734,7 +742,10 @@ export async function nodeGrep(pattern, searchPath, options) {
       return;
     }
     throwIfAborted(options.signal);
-    entries.sort((left, right) => compareSearchPaths(left.name, right.name));
+    entries.sort((left, right) => compareSearchPaths(
+      left.isDirectory() ? `${left.name}/` : left.name,
+      right.isDirectory() ? `${right.name}/` : right.name,
+    ));
     let pendingFiles = [];
 
     async function flushFiles() {
@@ -786,10 +797,40 @@ export async function nodeGrep(pattern, searchPath, options) {
     }
   } else if (rootStat.isDirectory()) await searchDir(searchPath);
   else addFileRecords(await collectFileRecords(searchPath));
+  throwIfAborted(options.signal);
   const result = output.toString();
   return options.structured
     ? { output: result, records, resultCount, truncated: output.truncated }
     : result;
+}
+
+export async function renderNodeGrep(pattern, searchPath, options, headLimit) {
+  const { output, records, resultCount, truncated } = await nodeGrep(pattern, searchPath, options);
+  if (records.length === 0 && !output.trim()) return '(no matches)';
+  if (truncated) return output.trim();
+  const sortedRecords = [...records].sort(compareGrepRecords);
+  const visibleMatches = sortedRecords.filter(record => record.kind !== 'context').slice(0, headLimit);
+  return renderSelectedRecords(sortedRecords, visibleMatches, options, resultCount > headLimit);
+}
+
+async function runNodeSearch(pattern, searchPath, { signal, ...options }, headLimit) {
+  throwIfAborted(signal);
+  // RegExp.exec is synchronous: an AbortSignal on the tool thread cannot
+  // interrupt a single expensive match. Keep verification and rendering in
+  // an isolate so timeout/cancellation can stop both the scan and its CPU work.
+  const worker = new Worker(new URL('./grep-worker.js', import.meta.url), {
+    workerData: { pattern, searchPath, options, headLimit },
+  });
+  const result = new Promise((resolve, reject) => {
+    worker.once('message', ({ output, error }) => error ? reject(new Error(error)) : resolve(output));
+    worker.once('error', reject);
+    worker.once('exit', code => reject(new Error(`Grep verifier exited before returning results (${code})`)));
+  });
+  try {
+    return await waitForAbortable(result, signal);
+  } finally {
+    void worker.terminate().catch(() => {});
+  }
 }
 
 export default defineTool({
@@ -808,7 +849,8 @@ Guidelines:
 - Uses the JavaScript RegExp syntax supported by the running Node.js version
 - Escape special characters such as \\. and \\{
 - Skips symlinks, binary files, invalid UTF-8, and text files larger than 16 MiB
-- Use glob or type filters and the smallest useful head_limit to narrow the search
+- Start with an existing file or the smallest relevant directory in path. Use glob or type to filter eligible files; head_limit limits displayed results, not scan time
+- If a search times out, retry on a smaller path; timeouts are not evidence of no matches
 - Inspect one focused search before broadening or trying alternatives; do not repeat a successful equivalent search
 - Skips common large directories such as node_modules and .git
 - Results are limited to 250 matches by default`,
@@ -825,7 +867,8 @@ Guidelines:
 - 使用当前 Node.js 版本支持的 JavaScript RegExp 语法
 - 特殊字符需转义，如 \\.、\\{
 - 跳过符号链接、二进制、无效 UTF-8 和超过 16 MiB 的文本文件
-- 用 glob 或 type 过滤，并设置满足需要的最小 head_limit 来缩小搜索范围
+- 先在 path 指定已存在的文件或最小的相关目录，用 glob 或 type 过滤文件；head_limit 只限制展示数，不限制扫描时间
+- 超时时缩小 path 后重试；超时不代表没有匹配
 - 先检查一个聚焦搜索的结果，再决定是否扩大或尝试其他搜索；不要重复成功的等价搜索
 - 跳过 node_modules、.git 等常见大目录
 - 默认结果限制 250 条`
@@ -843,8 +886,8 @@ Guidelines:
       path: {
         type: 'string',
         description: {
-          en: 'File or directory to search (default: cwd)',
-          zh: '要搜索的文件或目录（默认当前工作目录）',
+          en: 'Existing file or smallest relevant directory, relative to cwd or absolute (default: cwd)',
+          zh: '已存在的文件或最小的相关目录，可用相对于工作目录的路径或绝对路径（默认当前工作目录）',
         },
       },
       output_mode: {
@@ -915,8 +958,8 @@ Guidelines:
         type: 'integer',
         minimum: 1,
         description: {
-          en: 'Limit output to first N results (default: 250)',
-          zh: '限制输出前 N 条结果（默认 250）',
+          en: 'Limit displayed results to first N (default: 250); does not limit scan time',
+          zh: '限制展示前 N 条结果（默认 250），不限制扫描时间',
         },
       },
     },
@@ -940,11 +983,10 @@ Guidelines:
     const headLimit = Math.min(head_limit, 10000);
 
     const cwd = ctx?.cwd || process.cwd();
-    const absPath = searchPath ? resolve(cwd, searchPath) : cwd;
-
-    if (!existsSync(absPath)) {
-      return JSON.stringify({ error: `Path not found: ${absPath}` });
-    }
+    const absPath = resolve(cwd, searchPath || '.');
+    const deadline = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
+    const signal = AbortSignal.any([deadline, ...(ctx?.signal ? [ctx.signal] : [])]);
+    let stage = 'path validation';
 
     const options = {
       caseInsensitive: case_insensitive,
@@ -959,57 +1001,63 @@ Guidelines:
       multiline,
       maxResults: headLimit + 1,
       byteBudget: SEARCH_RESULT_BYTES,
-      cwd: absPath,
-      signal: ctx?.signal,
+      signal,
       structured: true,
     };
 
     try {
-      throwIfAborted(ctx?.signal);
+      throwIfAborted(signal);
+      let stat;
+      try {
+        stat = await waitForAbortable(lstat(absPath), signal);
+      } catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+        return formatGrepError(`Path not found: ${JSON.stringify(absPath)} (cwd: ${JSON.stringify(cwd)}). Check the path with ListDir before retrying.`);
+      }
+      if (stat.isSymbolicLink()) return '(no matches)';
+      if (!stat.isDirectory() && !stat.isFile()) return formatGrepError(`Path is not a file or directory: ${JSON.stringify(absPath)}`);
+
       const regexPlan = prepareGrepPattern(pattern, options);
       options.regexPlan = regexPlan;
-      let result;
       let rgCommand = null;
       if (regexPlan.useRipgrep) {
+        stage = 'ripgrep discovery';
         rgCommand = resolveManagedCliCommand('rg', { yeaftDir: ctx?.yeaftDir });
         if (!rgCommand) {
-          await waitForAbortable(managedCliToolReady(ctx?.managedCliReady, 'rg'), ctx?.signal);
+          const readiness = AbortSignal.any([signal, AbortSignal.timeout(CLI_READY_TIMEOUT_MS)]);
+          try {
+            await waitForAbortable(managedCliToolReady(ctx?.managedCliReady, 'rg'), readiness);
+          } catch {
+            // Installation is optional and may continue independently of this search.
+            throwIfAborted(signal);
+          }
           rgCommand = resolveManagedCliCommand('rg', { yeaftDir: ctx?.yeaftDir });
         }
       }
 
       if (rgCommand) {
+        stage = 'ripgrep candidate scan';
         try {
-          const candidatePaths = await listRipgrepCandidatePaths(rgCommand, absPath, {
+          options.candidatePaths = await waitForAbortable(listRipgrepCandidatePaths(rgCommand, absPath, {
             ...options,
             pattern,
-          });
-          result = await nodeGrep(pattern, absPath, { ...options, candidatePaths });
+          }), signal);
         } catch (error) {
-          if (isAbortError(error) || error instanceof SearchBackendLimitError) throw error;
-          result = await nodeGrep(pattern, absPath, options);
+          if (isAbortError(error) || error instanceof SearchBackendLimitError || error.name === 'ProcessTerminationError') throw error;
+          // For an unavailable/broken accelerator, scan the original scope.
         }
-      } else {
-        result = await nodeGrep(pattern, absPath, options);
       }
-
-      const {
-        output = '', records = [], resultCount = 0, truncated = false,
-      } = result || {};
-      if (records.length === 0 && !output.trim()) return '(no matches)';
-      if (truncated) return output.trim();
-      const sortedRecords = [...records].sort(compareGrepRecords);
-      const visibleMatches = sortedRecords
-        .filter(record => record.kind !== 'context')
-        .slice(0, headLimit);
-      return renderSelectedRecords(
-        sortedRecords,
-        visibleMatches,
-        options,
-        resultCount > headLimit,
-      );
+      stage = 'JavaScript match verification';
+      const output = options.candidatePaths?.length === 0
+        ? '(no matches)'
+        : await runNodeSearch(pattern, absPath, options, headLimit);
+      throwIfAborted(signal);
+      return output;
     } catch (err) {
+      throwIfAborted(ctx?.signal);
+      if (deadline.aborted) return formatGrepError(`Search timed out during ${stage}. ${NARROW_SEARCH_HINT}`);
       if (isAbortError(err)) throw err;
+      if (err instanceof SearchBackendLimitError) return formatGrepError(`${err.message}. ${NARROW_SEARCH_HINT}`);
       return formatGrepError(err.message);
     }
   },
