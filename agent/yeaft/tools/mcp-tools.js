@@ -43,8 +43,8 @@ const WORKIQ_ASK_REGISTRY_TIMEOUT_MS = WORKIQ_ASK_RPC_TIMEOUT_MS + 5_000;
 
 const ADAPTER_DESCRIPTIONS = new Map([
   ['node_repl__js', 'Run JavaScript in a persistent REPL. Top-level bindings survive calls: reuse them, reassign mutable bindings, or use a block for temporary declarations. Not a Node shell: use only supported REPL APIs; process is unavailable. Do not replay failed cells.'],
-  ['workiq__ask', 'Ask WorkIQ a focused question about Microsoft 365 work data. Keep the returned references for retrieve/fetch. Wait for the result; a timeout does not confirm that WorkIQ stopped. Do not replay blindly.'],
-  ['workiq__retrieve', 'Retrieve WorkIQ results using the exact IDs or references requested by the schema, from prior connector results. Do not invent references. Use the authorized WorkIQ account; if access is denied, report it instead of bypassing it.'],
+  ['workiq__ask', 'Delegate a focused Microsoft 365 question to WorkIQ. Prefer retrieve for source evidence when available. Keep returned references for fetch. A timeout does not confirm that WorkIQ stopped; do not replay blindly.'],
+  ['workiq__retrieve', 'Search for Microsoft 365 work evidence with a focused natural-language query and any required source or strategy fields. Keep returned references for fetch and synthesize locally. Report access denial; do not bypass it.'],
   ['workiq__fetch', 'Fetch a specific item using its exact reference from a prior WorkIQ result, in the format required by the schema. Do not guess IDs or fetch through another route on access denial. Use the authorized WorkIQ account.'],
 ]);
 

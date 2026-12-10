@@ -146,7 +146,7 @@ describe('targeted MCP tool adapters', () => {
     const controller = new AbortController();
     const call = registry.execute(ask, {}, { signal: controller.signal }).catch(err => err);
     const { id } = child.messages.at(-1);
-    const sibling = registry.execute('mcp__workiq__retrieve', { id: 'fixture-result-id' });
+    const sibling = registry.execute('mcp__workiq__retrieve', { query: 'Find the synthetic fixture' });
     controller.abort();
     expect(await call).toMatchObject({ name: 'AbortError', message: expect.stringContaining('Server completion is unknown') });
     expect(child.messages.at(-1)).toMatchObject({ method: 'notifications/cancelled', params: { requestId: id } });
@@ -158,15 +158,17 @@ describe('targeted MCP tool adapters', () => {
 
   it('exposes targeted schema-preserving guidance and keeps other RPCs on their original budget', async () => {
     const inputSchema = { type: 'object', properties: { reference: { type: 'string' } } };
+    const retrieveSchema = { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] };
     const { registry, child } = await connectAdapter('workiq', [
-      { name: 'retrieve' }, { name: 'fetch', inputSchema }, { name: 'other', description: 'Other tool' },
+      { name: 'retrieve', inputSchema: retrieveSchema }, { name: 'fetch', inputSchema }, { name: 'other', description: 'Other tool' },
     ]);
     const other = 'mcp__workiq__other';
     const fetch = registry.get('mcp__workiq__fetch');
     const retrieve = registry.get('mcp__workiq__retrieve');
     expect(fetch.parameters).toEqual(inputSchema);
     expect(fetch.description).toMatch(/exact reference.*authorized WorkIQ account/);
-    expect(retrieve.description).toMatch(/prior connector results.*access is denied/);
+    expect(retrieve.parameters).toEqual(retrieveSchema);
+    expect(retrieve.description).toMatch(/natural-language query.*returned references for fetch/);
     expect(fetch.timeoutMs).toBeUndefined();
     expect(retrieve.timeoutMs).toBeUndefined();
     expect(registry.get(other)).toMatchObject({ description: 'Other tool' });
