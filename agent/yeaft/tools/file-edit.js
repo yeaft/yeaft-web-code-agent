@@ -113,12 +113,12 @@ function replacementFormatter(content, newString) {
 export default defineTool({
   name: 'FileEdit',
   description: {
-    en: `Use FileEdit for a single focused change in an existing UTF-8 file. Use ApplyPatch for several related changes or files.
+    en: `Use FileEdit for a focused change in an existing UTF-8 file. Apply broad edits to an existing large file section-by-section; use ApplyPatch when several related changes need validation together.
 
 Use one recent FileRead of the relevant lines. Copy the smallest unique old_string verbatim, without FileRead line numbers or prefixes. Keep whitespace and indentation exact. Add adjacent lines only if needed for uniqueness.
 
 Set replace_all: true only when every matching occurrence should change. LF and CRLF are equivalent only if there is no exact match; replacements preserve the file's line endings. Use FileWrite only to create a file or fully rewrite a short file.`,
-    zh: `已有 UTF-8 文本文件的单处修改优先使用 FileEdit；多处关联修改或跨文件修改使用 ApplyPatch。
+    zh: `已有 UTF-8 文本文件的局部修改优先用 FileEdit。修改已有大文件时按区块分批处理；多处改动需要一并校验时用 ApplyPatch。
 
 用一次近期的 FileRead 读取相关行，原样复制最短且唯一的 old_string，不要带上 FileRead 的行号或前缀。空白和缩进必须精确；仅在需要消除歧义时带上相邻行。
 
