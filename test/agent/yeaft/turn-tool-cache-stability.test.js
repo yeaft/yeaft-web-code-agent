@@ -11,10 +11,11 @@ import { LLMServerError } from '../../../agent/yeaft/llm/adapter.js';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
 import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
 import { createProviderContext, providerProjectionDigest } from '../../../agent/yeaft/llm/provider-state.js';
-import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
+import { ToolRegistry, isToolErrorOutput } from '../../../agent/yeaft/tools/registry.js';
 import { ALWAYS_VISIBLE_TOOL_NAMES, resolveActiveToolNames } from '../../../agent/yeaft/tools/activation.js';
 import { renderSessionScene } from '../../../agent/yeaft/sessions/scene-prompts.js';
 import { parseSkill, SkillManager } from '../../../agent/yeaft/skills.js';
+import skillTool from '../../../agent/yeaft/tools/skill.js';
 
 async function collect(gen) {
   const events = [];
@@ -1220,7 +1221,7 @@ describe('Engine turn tool-list cache stability', () => {
   });
 });
 
-describe('Skill frontmatter YAML block scalars and relevant-skill matching', () => {
+describe('Skill frontmatter and name discovery', () => {
   const tmpDirs = [];
   afterEach(() => {
     while (tmpDirs.length) rmSync(tmpDirs.pop(), { recursive: true, force: true });
@@ -1266,6 +1267,48 @@ describe('Skill frontmatter YAML block scalars and relevant-skill matching', () 
     ].join('\n'));
     expect(emptyBlockSkill.description).toBe('');
     expect(emptyBlockSkill.category).toBe('misc');
+  });
+
+  it('suggests a bounded set of canonical names on exact lookup miss without loading an ambiguous skill', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'yeaft-skill-suggestions-'));
+    tmpDirs.push(root);
+    const user = join(root, 'user');
+    const project = join(root, 'project');
+    mkdirSync(user);
+    mkdirSync(project);
+    function add(dir, name, body = 'fixture', metadata = '') {
+      writeFileSync(join(dir, `${name}.md`), `---\nname: ${name}\n${metadata}---\n${body}\n`);
+    }
+    add(user, 'code-review', 'user version');
+    add(project, 'code-review', 'project version');
+    add(user, 'code_review');
+    add(user, 'code-revision');
+    for (let i = 0; i < 12; i++) add(user, `code-review-addon-${i}`);
+    add(user, 'unrelated');
+    const otherPlatform = process.platform === 'win32' ? 'linux' : 'windows';
+    add(user, 'code-review-other-platform', 'fixture', `platforms: [${otherPlatform}]\n`);
+    const mgr = new SkillManager([user, project], { userDir: user, tierByDir: { [user]: 'user', [project]: 'project' } });
+    mgr.load();
+    const ctx = { skillManager: mgr };
+
+    for (const action of ['view', 'load']) {
+      const output = await skillTool.execute({ action, name: 'CODE REVIEW' }, ctx);
+      expect(isToolErrorOutput(output)).toBe(true);
+      const miss = JSON.parse(output);
+      expect(miss.error).toBe('Skill "CODE REVIEW" not found');
+      expect(miss.suggestions).toHaveLength(5);
+      expect(miss.suggestions.slice(0, 2)).toEqual(['code-review', 'code_review']);
+      expect(new Set(miss.suggestions).size).toBe(5);
+      for (const key of ['available', 'content', 'name']) expect(miss).not.toHaveProperty(key);
+    }
+    const typo = JSON.parse(await skillTool.execute({ action: 'view', name: 'code-reveiw' }, ctx));
+    expect(typo.suggestions).toEqual(['code-review', 'code_review']);
+    for (const name of ['zzzz', '---', 'code-review-other-platform']) {
+      const unknown = JSON.parse(await skillTool.execute({ action: 'view', name }, ctx));
+      expect(unknown).toMatchObject({ error: `Skill "${name}" not found`, suggestions: [], next_steps: expect.stringMatching(/search/) });
+    }
+    const exact = JSON.parse(await skillTool.execute({ action: 'view', name: 'code-review' }, ctx));
+    expect(exact).toMatchObject({ name: 'code-review', content: 'project version' });
   });
 
   it('does not mass-match unrelated skills when a prompt contains pipe or punctuation characters', () => {

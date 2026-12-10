@@ -2,7 +2,7 @@
 /**
  * yeaft-stats — CLI entry for tool-call usage statistics.
  *
- * Reads `~/.yeaft/stats/tool-usage.json` and renders a table (default),
+ * Reads instance tool statistics and renders a table (default),
  * lists tools that have never been called (`--unused`), or dumps raw
  * JSON (`--json`).
  *
@@ -10,13 +10,11 @@
  *   yeaft-stats               # ranked table by call count (desc)
  *   yeaft-stats --unused      # tools registered but never called
  *   yeaft-stats --json        # raw snapshot (pipe-friendly)
- *   yeaft-stats --reset       # delete the stats file
+ *   yeaft-stats --reset       # delete current and legacy stats files
  *   yeaft-stats --yeaft-dir=/path
  *   yeaft-stats --help
  */
 
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { ToolUsageStats } from '../yeaft/stats/tool-usage.js';
 import { allTools } from '../yeaft/tools/index.js';
 import { formatMs, formatPct, formatLastCalled } from '../yeaft/stats/format.js';
@@ -46,7 +44,7 @@ Usage:
   yeaft-stats               Ranked table by call count (desc)
   yeaft-stats --unused      Tools registered but never called
   yeaft-stats --json        Raw JSON snapshot (pipe-friendly)
-  yeaft-stats --reset       Delete the stats file
+  yeaft-stats --reset       Delete current and legacy stats files
   yeaft-stats --yeaft-dir=/path
   yeaft-stats --help        Show this message`);
 }
@@ -63,7 +61,7 @@ function padLeft(s, n) {
 
 function printTable(snapshot) {
   const entries = Object.entries(snapshot)
-    .sort((a, b) => b[1].callCount - a[1].callCount);
+    .sort((a, b) => (b[1].callCount + b[1].skippedCount) - (a[1].callCount + a[1].skippedCount));
   if (entries.length === 0) {
     console.log('(no tool calls recorded yet)');
     return;
@@ -73,12 +71,14 @@ function printTable(snapshot) {
     { key: 'calls', label: 'calls', width: 7, align: 'r' },
     { key: 'errors', label: 'errors', width: 7, align: 'r' },
     { key: 'errRate', label: 'err%', width: 6, align: 'r' },
+    { key: 'skipped', label: 'skipped', width: 7, align: 'r' },
     { key: 'p50', label: 'p50', width: 8, align: 'r' },
     { key: 'p95', label: 'p95', width: 8, align: 'r' },
     { key: 'avg', label: 'avg', width: 8, align: 'r' },
     { key: 'last', label: 'last', width: 12, align: 'l' },
   ];
   const header = cols.map(c => (c.align === 'r' ? padLeft(c.label, c.width) : padRight(c.label, c.width))).join('  ');
+  if (entries.some(([, rec]) => rec.legacyCallCount > 0)) console.log('Includes historical calls recorded before skips could be identified.');
   console.log(header);
   console.log('-'.repeat(header.length));
   for (const [name, rec] of entries) {
@@ -86,11 +86,12 @@ function printTable(snapshot) {
       padRight(name.slice(0, cols[0].width), cols[0].width),
       padLeft(rec.callCount, cols[1].width),
       padLeft(rec.errorCount, cols[2].width),
-      padLeft(formatPct(rec.errorRate), cols[3].width),
-      padLeft(formatMs(rec.p50Ms), cols[4].width),
-      padLeft(formatMs(rec.p95Ms), cols[5].width),
-      padLeft(formatMs(rec.avgMs), cols[6].width),
-      padRight(formatLastCalled(rec.lastCalledAt), cols[7].width),
+      padLeft(rec.callCount ? formatPct(rec.errorRate) : '-', cols[3].width),
+      padLeft(rec.skippedCount, cols[4].width),
+      padLeft(rec.callCount ? formatMs(rec.p50Ms) : '-', cols[5].width),
+      padLeft(rec.callCount ? formatMs(rec.p95Ms) : '-', cols[6].width),
+      padLeft(rec.callCount ? formatMs(rec.avgMs) : '-', cols[7].width),
+      padRight(formatLastCalled(rec.lastCalledAt), cols[8].width),
     ].join('  ');
     console.log(row);
   }
@@ -119,9 +120,8 @@ async function main() {
     process.exit(0);
   }
 
-  const yeaftDir = opts.yeaftDir || join(homedir(), '.yeaft');
-  const statsPath = join(yeaftDir, 'stats', 'tool-usage.json');
-  const stats = new ToolUsageStats({ path: statsPath });
+  const stats = new ToolUsageStats({ yeaftDir: opts.yeaftDir || undefined });
+  const statsPath = stats.path;
 
   if (opts.reset) {
     await stats.reset();

@@ -1,3 +1,4 @@
+import { resetYeaftToolStats } from './tool-stats.js';
 // WebSocket connection, heartbeat, reconnect helpers
 
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../../utils/legacy-product-surfaces.js';
@@ -247,6 +248,7 @@ export function connect(store) {
     store._sidebarCatalogAuthUnsubscribe = authStore.$subscribe(() => {
       if (!sidebarCatalogAuthIsCurrent(store, authStore)) {
         clearSidebarSessionCatalog(store);
+        resetYeaftToolStats(store);
         bindScheduledTaskNotificationOwner(store, authStore.userId || (authStore.skipAuth ? 'local' : null));
         store.sessionCatalogMutationRequests = {};
       }
@@ -258,6 +260,7 @@ export function connect(store) {
   // stale empty/content state while the new authenticated snapshot is pending.
   clearTimeout(store._legacyYeaftSessionHydrateTimer);
   store._legacyYeaftSessionHydrateTimer = null;
+  resetYeaftToolStats(store);
   store._hasHandledAgentList = false;
   store._hasHandledYeaftSessionHydrate = false;
   store.yeaftSessionInventoryCompleteSupported = null;
@@ -297,6 +300,7 @@ export function connect(store) {
     store.ws.onclose = null;
     store.ws.close();
     store.ws = null;
+    resetYeaftToolStats(store);
     interruptSessionSends(store);
   }
 

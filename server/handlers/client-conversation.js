@@ -25,6 +25,7 @@ import {
 import { forwardCliConversationStart } from './cli-conversation-start.js';
 import { ownedAgentSessionIds } from './session-discovery.js';
 import { routeSessionPin } from './session-pin-router.js';
+import { requestToolStats } from './tool-stats.js';
 import { handleClientSessionTurnDelete } from './session-turn-delete.js';
 import { handleClientSessionTurnRetry } from './session-turn-retry.js';
 import { handleClientScheduledTasks } from './client-scheduled-tasks.js';
@@ -117,17 +118,6 @@ function resolveAmbientSessionCollaboration(client, agentId, agent, msg, { autoR
 
 function isRetiredCollabSessionId(id) {
   return typeof id === 'string' && id.startsWith('cr' + 'ew_');
-}
-
-function emptyYeaftToolStats(reason = '') {
-  const payload = {
-    type: 'yeaft_tool_stats',
-    snapshot: {},
-    registered: [],
-    unused: [],
-  };
-  if (reason) payload.notice = reason;
-  return payload;
 }
 
 function emptyYeaftPluginCatalog(error = null) {
@@ -1958,6 +1948,15 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
       break;
     }
 
+    case 'yeaft_fetch_tool_stats':
+    case 'unify_fetch_tool_stats':
+      await requestToolStats(clientId, client, msg);
+      break;
+
+    case 'yeaft_tool_stats':
+    case 'unify_tool_stats':
+      return true; // Agent-only response.
+
     default: {
       // task-fix: generic relay for all `yeaft_*` messages so any new
       // agent-router case (yeaft_vp_*, yeaft_user_memory_*, yeaft_*_group,
@@ -2013,8 +2012,6 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
             await sendYeaftSessionSendError(client, msg, relayAgentId);
           } else if (relayType === 'yeaft_ask_user_answer') {
             await sendAskUserAgentUnavailable(client, msg, relayAgentId);
-          } else if (relayType === 'yeaft_fetch_tool_stats') {
-            await sendToWebClient(client, emptyYeaftToolStats('No agent selected.'));
           } else if (relayType === 'yeaft_dream_trigger') {
             await sendToWebClient(client, skippedYeaftDreamResult(msg, 'no-agent-selected'));
           } else if (relayType === 'yeaft_vp_subscribe') {
@@ -2038,8 +2035,6 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
               sessionAccessError === 'Agent access denied' ? 'agent_access_denied' : 'agent_unavailable');
           } else if (relayType === 'yeaft_ask_user_answer') {
             await sendAskUserAgentUnavailable(client, msg, relayAgentId);
-          } else if (relayType === 'yeaft_fetch_tool_stats') {
-            await sendToWebClient(client, emptyYeaftToolStats('Agent is not available.'));
           } else if (relayType === 'yeaft_dream_trigger') {
             await sendToWebClient(client, skippedYeaftDreamResult(msg, 'agent-not-available'));
           } else if (relayType === 'yeaft_vp_subscribe') {
@@ -2091,10 +2086,6 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
           }
           if (relayType === 'yeaft_ask_user_answer') {
             await sendAskUserAgentUnavailable(client, msg, relayAgentId);
-            return true;
-          }
-          if (relayType === 'yeaft_fetch_tool_stats') {
-            await sendToWebClient(client, emptyYeaftToolStats('Agent is offline.'));
             return true;
           }
           if (relayType === 'yeaft_dream_trigger') {

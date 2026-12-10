@@ -1,17 +1,18 @@
 /**
  * tool-usage.js — ToolUsageStats: per-tool call/error/latency counters
- * with throttled persistence to ~/.yeaft/stats/tool-usage.json.
+ * with throttled persistence to <yeaftDir>/stats/tool-usage.v2.json.
  *
  * Purpose: answer "which tools are defined but never called?" and
  * "which tools dominate latency / error rate?" without dragging a
  * full APM stack in. The engine emits `tool_exec` events containing
- * `{name, durationMs, isError}` after every tool call — `record()` is
+ * `{name, durationMs, outcome}` after every tool call — `record()` is
  * the hook point.
  *
  * Storage shape (JSON file):
  * ```
  * {
- *   schema: 1,
+ *   schema: 2,
+ *   legacyCheckpoint: { "<name>": {callCount, errorCount, totalDurationMs, blocked?} },
  *   tools: {
  *     "<name>": {
  *       callCount: number,
@@ -19,7 +20,9 @@
  *       totalDurationMs: number,
  *       durations: number[],   // ring of last N durations for p50/p95
  *       lastCalledAt: ISO8601 string,
- *       lastError: string | null,
+ *       skippedCount: number,     // not in the reliability/latency denominator
+ *       legacyCallCount: number,  // calls recorded without an explicit outcome
+ *       days: Record<number, {callCount, errorCount, skippedCount}>, // last 30 UTC dates
  *       recentOutcomes: (null | string)[] // last 100: null=success, safe reason=error
  *     }
  *   }
@@ -37,15 +40,50 @@
  * tool is slow" signal — not a billing-grade SLO.
  */
 
-import { promises as fsp, existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { promises as fsp, readFileSync } from 'node:fs';
+import { dirname, extname, join } from 'node:path';
 import { homedir } from 'node:os';
 
 const DEFAULT_RING_SIZE = 100;
 const DEFAULT_FLUSH_EVERY_N = 20;
 const DEFAULT_FLUSH_INTERVAL_MS = 30_000;
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const RECENT_WINDOW_SIZE = 100;
+const DAY_MS = 86_400_000;
+const WINDOW_DAYS = [7, 30];
+const MAX_DAYS = Math.max(...WINDOW_DAYS);
+
+const utcDay = (now) => Math.floor(now / DAY_MS);
+const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const nonnegative = (value) => Number.isFinite(value) && value >= 0;
+const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const emptyCounts = () => ({ callCount: 0, errorCount: 0, skippedCount: 0 });
+
+function parseStats(raw, schema) {
+  const parsed = JSON.parse(raw);
+  if (!isRecord(parsed?.tools)) return null;
+  return parsed.schema === schema || (schema === 1 && parsed.schema == null) ? parsed : null;
+}
+
+function legacyTotals(row) {
+  if (!isRecord(row) || count(row.callCount) !== row.callCount ||
+      count(row.errorCount) !== row.errorCount || row.errorCount > row.callCount ||
+      !nonnegative(row.totalDurationMs)) return null;
+  const { callCount, errorCount, totalDurationMs } = row;
+  return { callCount, errorCount, totalDurationMs };
+}
+
+function readDays(days, today) {
+  const out = Object.create(null);
+  for (let day = today - MAX_DAYS + 1; day <= today; day++) {
+    const row = days?.[day];
+    if (!row || typeof row !== 'object') continue;
+    const callCount = count(row.callCount);
+    out[day] = { callCount, errorCount: Math.min(callCount, count(row.errorCount)), skippedCount: count(row.skippedCount) };
+  }
+  return out;
+}
 
 // Fixed vocabulary: never persist arbitrary messages, paths, URLs or provider
 // strings as category keys. Unknown structured codes fall back to a category.
@@ -87,23 +125,22 @@ function errorReason(errorMessage, errorCode) {
 }
 
 function readToolRecord(rec, ringSize) {
+  const callCount = count(rec.callCount);
   return {
-    callCount: Number(rec.callCount) || 0,
-    errorCount: Number(rec.errorCount) || 0,
-    totalDurationMs: Number(rec.totalDurationMs) || 0,
-    durations: Array.isArray(rec.durations) ? rec.durations.slice(-ringSize) : [],
+    callCount,
+    errorCount: Math.min(callCount, count(rec.errorCount)),
+    skippedCount: count(rec.skippedCount),
+    legacyCallCount: Math.min(callCount, count(rec.legacyCallCount ?? callCount)),
+    days: readDays(rec.days, utcDay(Date.now())),
+    totalDurationMs: nonnegative(rec.totalDurationMs) ? rec.totalDurationMs : 0,
+    durations: Array.isArray(rec.durations) ? rec.durations.slice(-ringSize).filter(nonnegative) : [],
     lastCalledAt: typeof rec.lastCalledAt === 'string' ? rec.lastCalledAt : null,
-    lastError: typeof rec.lastError === 'string' ? rec.lastError : null,
     // Old durations/lastError cannot tell us which calls failed. Never infer
     // recent outcomes from lifetime counters on legacy files.
     recentOutcomes: Array.isArray(rec.recentOutcomes)
       ? rec.recentOutcomes.slice(-RECENT_WINDOW_SIZE).map(value => value === null ? null : safeReason(value) || 'other')
       : [],
   };
-}
-
-function defaultStatsPath() {
-  return join(homedir(), '.yeaft', 'stats', 'tool-usage.json');
 }
 
 function emptyToolRecord() {
@@ -113,7 +150,9 @@ function emptyToolRecord() {
     totalDurationMs: 0,
     durations: [],
     lastCalledAt: null,
-    lastError: null,
+    skippedCount: 0,
+    legacyCallCount: 0,
+    days: Object.create(null),
     recentOutcomes: [],
   };
 }
@@ -130,6 +169,8 @@ function percentile(sortedAsc, p) {
 export class ToolUsageStats {
   /** @type {string} */
   #path;
+  #legacyPath;
+  #legacyCheckpoint = Object.create(null);
   /** @type {Record<string, ReturnType<typeof emptyToolRecord>>} */
   #tools;
   /** @type {number} */
@@ -146,12 +187,17 @@ export class ToolUsageStats {
   #flushInFlight;
 
   constructor({
-    path = defaultStatsPath(),
+    yeaftDir = process.env.YEAFT_DIR || join(homedir(), '.yeaft'),
+    path = join(yeaftDir, 'stats', 'tool-usage.json'),
     ringSize = DEFAULT_RING_SIZE,
     flushEveryN = DEFAULT_FLUSH_EVERY_N,
     flushIntervalMs = DEFAULT_FLUSH_INTERVAL_MS,
   } = {}) {
-    this.#path = path;
+    // `path` still identifies the schema-1 location, including custom paths.
+    // Never write there: a downgraded writer discards fields it doesn't know.
+    this.#legacyPath = path;
+    const ext = extname(path);
+    this.#path = `${path.slice(0, path.length - ext.length)}.v${SCHEMA_VERSION}${ext}`;
     this.#tools = Object.create(null);
     this.#ringSize = ringSize;
     this.#flushEveryN = flushEveryN;
@@ -162,24 +208,13 @@ export class ToolUsageStats {
   }
 
   /**
-   * Synchronous load — best-effort. If the file doesn't exist or is
-   * corrupt, start fresh. Caller decides when to call this (usually
-   * once at session boot).
+   * Best-effort, read-only load. Call before recording (usually at boot).
    */
   loadSync() {
-    try {
-      if (!existsSync(this.#path)) return;
-      const raw = readFileSync(this.#path, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && parsed.tools && typeof parsed.tools === 'object') {
-        for (const [name, rec] of Object.entries(parsed.tools)) {
-          if (!rec || typeof rec !== 'object') continue;
-          this.#tools[name] = readToolRecord(rec, this.#ringSize);
-        }
-      }
-    } catch {
-      // Best-effort: a corrupt file shouldn't crash the agent. Start fresh.
-    }
+    const read = (path, schema) => {
+      try { return parseStats(readFileSync(path, 'utf8'), schema); } catch { return null; }
+    };
+    this.#loadSnapshots(read(this.#path, SCHEMA_VERSION), read(this.#legacyPath, 1));
   }
 
   /**
@@ -187,53 +222,105 @@ export class ToolUsageStats {
    * async I/O. Same best-effort semantics.
    */
   async load() {
-    try {
-      if (!existsSync(this.#path)) return;
-      const raw = await fsp.readFile(this.#path, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && parsed.tools && typeof parsed.tools === 'object') {
-        for (const [name, rec] of Object.entries(parsed.tools)) {
-          if (!rec || typeof rec !== 'object') continue;
-          this.#tools[name] = readToolRecord(rec, this.#ringSize);
+    const read = async (path, schema) => {
+      try { return parseStats(await fsp.readFile(path, 'utf8'), schema); } catch { return null; }
+    };
+    const [current, legacy] = await Promise.all([read(this.#path, SCHEMA_VERSION), read(this.#legacyPath, 1)]);
+    this.#loadSnapshots(current, legacy);
+  }
+
+  #loadSnapshots(current, legacy) {
+    // Rebuild from the committed pair on every read, so a read-only reload
+    // before the next flush sees the same totals, not another delta.
+    const tools = Object.create(null);
+    const checkpoint = Object.create(null);
+    for (const [name, row] of Object.entries(current?.tools ?? {})) {
+      if (isRecord(row)) tools[name] = readToolRecord(row, this.#ringSize);
+    }
+    for (const [name, row] of Object.entries(current?.legacyCheckpoint ?? {})) {
+      const totals = legacyTotals(row);
+      if (totals) checkpoint[name] = row.blocked === true ? { ...totals, blocked: true } : totals;
+    }
+    for (const [name, row] of Object.entries(legacy?.tools ?? {})) {
+      const totals = legacyTotals(row);
+      if (!totals) continue;
+      const prior = checkpoint[name];
+      if (prior?.blocked) continue;
+
+      const source = readToolRecord(row, this.#ringSize);
+      if (!prior && !tools[name]) {
+        // Includes already-classified history from the pre-fix schema-1
+        // writer. True schema-1 rows have no taxonomy and remain legacy.
+        tools[name] = source;
+      } else {
+        const calls = totals.callCount - (prior?.callCount ?? 0);
+        const errors = totals.errorCount - (prior?.errorCount ?? 0);
+        const duration = totals.totalDurationMs - (prior?.totalDurationMs ?? 0);
+        if (prior && (calls < 0 || errors < 0 || errors > calls || duration < 0 || (calls === 0 && duration !== 0))) {
+          // A reset/rewind has no generation marker. Keep the previously
+          // imported data and do not guess where that stream continues.
+          checkpoint[name] = { ...prior, blocked: true };
+          continue;
+        }
+        if (calls > 0) {
+          const dest = tools[name] ??= emptyToolRecord();
+          dest.callCount += calls;
+          dest.legacyCallCount += calls;
+          dest.errorCount += errors;
+          dest.totalDurationMs += duration;
+          dest.durations = [...dest.durations, ...source.durations.slice(-calls)].slice(-this.#ringSize);
+          dest.recentOutcomes = [...dest.recentOutcomes, ...source.recentOutcomes.slice(-calls)].slice(-RECENT_WINDOW_SIZE);
+          const destTime = Date.parse(dest.lastCalledAt);
+          if (Date.parse(source.lastCalledAt) > (Number.isNaN(destTime) ? -Infinity : destTime)) {
+            dest.lastCalledAt = source.lastCalledAt;
+          }
         }
       }
-    } catch {
-      // Best-effort.
+      checkpoint[name] = totals;
     }
+    this.#tools = tools;
+    this.#legacyCheckpoint = checkpoint;
   }
 
   /**
-   * Record a single tool execution. Updates in-memory counters and
-   * may trigger a throttled persist.
+   * Record a classified attempt. Only an explicit skipped outcome excludes a
+   * rejected call from the failure rate. A missing/unknown outcome retains the
+   * legacy isError accounting. Error text is read only to select an allowlisted
+   * reason; never store it or use it to infer the disposition.
    *
-   * `errorCode` is optional structured metadata; `isError` alone controls
-   * failure accounting. Category extraction never changes that outcome.
-   *
-   * @param {{ name: string, durationMs?: number, isError?: boolean, errorMessage?: string|null, errorCode?: string|null }} args
+   * @param {{ name: string, durationMs?: number, outcome?: 'succeeded'|'failed'|'skipped', isError?: boolean, errorMessage?: string|null, errorCode?: string|null }} args
    */
-  record({ name, durationMs = 0, isError = false, errorMessage = null, errorCode = null } = {}) {
+  record({ name, durationMs = 0, outcome, isError = false, errorMessage = null, errorCode = null } = {}) {
     if (typeof name !== 'string' || !name) return;
-    const dur = Math.max(0, Number(durationMs) || 0);
-    let rec = this.#tools[name];
-    if (!rec) {
-      rec = emptyToolRecord();
-      this.#tools[name] = rec;
+    const now = Date.now();
+    const rec = this.#tools[name] ??= emptyToolRecord();
+    const skipped = outcome === 'skipped';
+    const legacy = !skipped && outcome !== 'failed' && outcome !== 'succeeded';
+    const failed = legacy ? isError : outcome === 'failed';
+    if (!legacy) {
+      const today = utcDay(now);
+      if (!rec.days[today]) rec.days = readDays(rec.days, today);
+      const day = rec.days[today] ??= emptyCounts();
+      if (skipped) day.skippedCount += 1;
+      else {
+        day.callCount += 1;
+        if (failed) day.errorCount += 1;
+      }
     }
-    rec.callCount += 1;
-    rec.totalDurationMs += dur;
-    rec.durations.push(dur);
-    if (rec.durations.length > this.#ringSize) {
-      rec.durations.splice(0, rec.durations.length - this.#ringSize);
-    }
-    rec.lastCalledAt = new Date().toISOString();
-    rec.recentOutcomes.push(isError ? errorReason(errorMessage, errorCode) : null);
-    if (rec.recentOutcomes.length > RECENT_WINDOW_SIZE) {
-      rec.recentOutcomes.splice(0, rec.recentOutcomes.length - RECENT_WINDOW_SIZE);
-    }
-    if (isError) {
-      rec.errorCount += 1;
-      if (typeof errorMessage === 'string' && errorMessage) {
-        rec.lastError = errorMessage.slice(0, 500);
+    if (skipped) rec.skippedCount += 1;
+    else {
+      const parsedDuration = Number(durationMs);
+      const dur = nonnegative(parsedDuration) ? parsedDuration : 0;
+      if (legacy) rec.legacyCallCount += 1;
+      rec.callCount += 1;
+      if (failed) rec.errorCount += 1;
+      rec.totalDurationMs += dur;
+      rec.durations.push(dur);
+      if (rec.durations.length > this.#ringSize) rec.durations.splice(0, rec.durations.length - this.#ringSize);
+      rec.lastCalledAt = new Date(now).toISOString();
+      rec.recentOutcomes.push(failed ? errorReason(errorMessage, errorCode) : null);
+      if (rec.recentOutcomes.length > RECENT_WINDOW_SIZE) {
+        rec.recentOutcomes.splice(0, rec.recentOutcomes.length - RECENT_WINDOW_SIZE);
       }
     }
     this.#recordsSinceFlush += 1;
@@ -258,11 +345,11 @@ export class ToolUsageStats {
    * in-flight write captured a *snapshot* taken before this call, so it
    * may not include the latest record), then schedules a fresh singleton
    * flush so the on-disk state matches the in-memory state at the moment
-   * this method resolves. `#flushInFlight` is the only path that ever
-   * opens a writer on `${path}.tmp`, so two writers never race.
+   * this method resolves. Recheck after each wait so simultaneous calls
+   * also serialize on this instance.
    */
   async flush() {
-    if (this.#flushInFlight) {
+    while (this.#flushInFlight) {
       try { await this.#flushInFlight; } catch { /* swallow */ }
     }
     this.#startFlush();
@@ -283,6 +370,7 @@ export class ToolUsageStats {
       schema: SCHEMA_VERSION,
       writtenAt: new Date().toISOString(),
       tools: this.#tools,
+      legacyCheckpoint: this.#legacyCheckpoint,
     };
     const json = JSON.stringify(payload, null, 2);
     // Capture the records-since-flush count at write-start. Any records
@@ -298,7 +386,7 @@ export class ToolUsageStats {
       // mkdir failure (perm denied, etc.) — abort silently.
       return;
     }
-    const tmpPath = `${this.#path}.tmp`;
+    const tmpPath = `${this.#path}.${randomUUID()}.tmp`;
     try {
       await fsp.writeFile(tmpPath, json, 'utf8');
       await fsp.rename(tmpPath, this.#path);
@@ -311,16 +399,18 @@ export class ToolUsageStats {
   }
 
   /**
-   * Snapshot for CLI/UI rendering. Existing counters/errorRate remain lifetime
-   * values; recent is based only on recorded outcomes, never historical totals.
+   * Snapshot for CLI/UI rendering. Lifetime includes original legacy counts;
+   * rolling UTC-date counters contain only explicitly classified attempts.
+   * Recent sample reasons come from the last bounded ring of counted calls.
    * Its reason counters sum to recent.errorCount and its rate is null when
    * there are no samples (including legacy files with no recentOutcomes).
    *
-   * @returns {Record<string, {callCount: number, errorCount: number, errorRate: number, avgMs: number, p50Ms: number, p95Ms: number, lastCalledAt: string|null, lastError: string|null, recent: {windowSize: number, callCount: number, errorCount: number, errorRate: number|null, errorReasons: Record<string, number>}}> }
+   * @returns {Record<string, {callCount: number, errorCount: number, errorRate: number, avgMs: number, p50Ms: number, p95Ms: number, lastCalledAt: string|null, skippedCount: number, legacyCallCount: number, windows: Record<number, {callCount: number, errorCount: number, skippedCount: number, errorRate: number|null}>, recent: {windowSize: number, callCount: number, errorCount: number, errorRate: number|null, errorReasons: Record<string, number>}}> }
    */
   snapshot() {
     /** @type {Record<string, any>} */
     const out = Object.create(null);
+    const today = utcDay(Date.now());
     for (const [name, rec] of Object.entries(this.#tools)) {
       const sorted = rec.durations.slice().sort((a, b) => a - b);
       const avg = rec.callCount > 0 ? rec.totalDurationMs / rec.callCount : 0;
@@ -332,6 +422,17 @@ export class ToolUsageStats {
         errorReasons[reason] = (errorReasons[reason] || 0) + 1;
       }
       const recentCalls = rec.recentOutcomes.length;
+      const windows = Object.fromEntries(WINDOW_DAYS.map(size => {
+        const totals = emptyCounts();
+        for (let day = today - size + 1; day <= today; day++) {
+          const row = rec.days[day];
+          if (!row) continue;
+          totals.callCount += row.callCount;
+          totals.errorCount += row.errorCount;
+          totals.skippedCount += row.skippedCount;
+        }
+        return [size, { ...totals, errorRate: totals.callCount > 0 ? totals.errorCount / totals.callCount : null }];
+      }));
       out[name] = {
         callCount: rec.callCount,
         errorCount: rec.errorCount,
@@ -340,7 +441,9 @@ export class ToolUsageStats {
         p50Ms: Math.round(percentile(sorted, 50)),
         p95Ms: Math.round(percentile(sorted, 95)),
         lastCalledAt: rec.lastCalledAt,
-        lastError: rec.lastError,
+        skippedCount: rec.skippedCount,
+        legacyCallCount: rec.legacyCallCount,
+        windows,
         recent: {
           windowSize: RECENT_WINDOW_SIZE,
           callCount: recentCalls,
@@ -355,7 +458,7 @@ export class ToolUsageStats {
 
   /**
    * From a list of registered tool names, return the ones that have
-   * NEVER been recorded (call count == 0 or absent). Useful for the
+   * never had an attempt recorded (including skips). Useful for the
    * `yeaft-stats --unused` CLI mode — surfaces dead/defined-but-unused
    * tools.
    *
@@ -367,7 +470,7 @@ export class ToolUsageStats {
     const out = [];
     for (const name of registeredNames) {
       const rec = this.#tools[name];
-      if (!rec || rec.callCount === 0) out.push(name);
+      if (!rec || (rec.callCount === 0 && rec.skippedCount === 0)) out.push(name);
     }
     return out.sort();
   }
@@ -378,14 +481,20 @@ export class ToolUsageStats {
   }
 
   /**
-   * Reset everything — clears in-memory counters and removes the file.
+   * Reset both on-disk sources as well as the in-memory counters.
    * Used by the `yeaft-stats --reset` CLI mode.
    */
   async reset() {
+    while (this.#flushInFlight) await this.#flushInFlight;
+    // Remove the legacy source first; otherwise a failed unlink there
+    // could make already imported history reappear on the next load.
+    for (const path of [this.#legacyPath, this.#path]) {
+      try { await fsp.unlink(path); } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+    }
     this.#tools = Object.create(null);
+    this.#legacyCheckpoint = Object.create(null);
     this.#recordsSinceFlush = 0;
     this.#lastFlushAt = 0;
-    try { await fsp.unlink(this.#path); } catch { /* swallow */ }
   }
 }
 

@@ -1,10 +1,11 @@
 import { resolve } from 'node:path';
-import { realpath } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import { defineTool } from './types.js';
 import { runProcess } from './process-runner.js';
 
 const MAX_RESULT_BYTES = 30 * 1024;
 const MAX_CAPTURE_BYTES = 64 * 1024;
+const MAX_RECOVERY_BYTES = 4 * 1024;
 const MAX_PATHS = 50;
 const MAX_VALUE_LENGTH = 4096;
 const DEFAULT_LOG_LIMIT = 20;
@@ -55,14 +56,15 @@ function errorOutput(message, operation) {
 }
 
 // Some strict-schema providers require every property. Treat empty
-// placeholders as omitted. limit is harmless catalogue metadata outside log:
+// placeholders and the default patch format as omitted. limit is harmless catalogue metadata outside log:
 // providers may fill any schema-valid value, not just the default of 20.
 // Unknown keys and substantive revision/path fields remain operation-specific.
 function normalizeInput(input) {
   const result = { ...input };
-  for (const key of ['cwd', 'base', 'head', 'revision', 'paths', 'limit']) {
+  for (const key of ['cwd', 'base', 'head', 'revision', 'paths', 'limit', 'diff_format']) {
     if (result[key] === null || result[key] === undefined
-        || (['cwd', 'base', 'head', 'revision'].includes(key) && result[key] === '')
+        || (['cwd', 'base', 'head', 'revision', 'diff_format'].includes(key) && result[key] === '')
+        || (key === 'diff_format' && result[key] === 'patch')
         || (key === 'paths' && Array.isArray(result[key]) && result[key].length === 0)
         || (key === 'limit' && result.operation !== 'log'
           && Number.isInteger(result[key]) && result[key] >= 1 && result[key] <= MAX_LOG_LIMIT)) {
@@ -119,13 +121,16 @@ export function buildGitReadArgs(input) {
   }
 
   if (operation === 'diff') {
-    const error = unexpectedInput(input, new Set(['operation', 'cwd', 'base', 'head', 'paths']))
+    const error = unexpectedInput(input, new Set(['operation', 'cwd', 'base', 'head', 'paths', 'diff_format']))
       || validatePaths(input.paths)
       || (input.base !== undefined ? validateValue(input.base, 'base') : null)
       || (input.head !== undefined ? validateValue(input.head, 'head') : null);
     if (error) return { error };
     if (input.head !== undefined && input.base === undefined) {
       return { error: 'head requires base' };
+    }
+    if (input.diff_format !== undefined && input.diff_format !== 'summary') {
+      return { error: 'diff_format must be patch or summary' };
     }
     const revision = input.base === undefined
       ? 'HEAD'
@@ -134,6 +139,7 @@ export function buildGitReadArgs(input) {
       args: [
         ...COMMON_ARGS,
         'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=dirty',
+        ...(input.diff_format === 'summary' ? ['--name-status', '-z', '--no-renames', '--no-relative'] : []),
         revision, '--', ...(input.paths || []),
       ],
     };
@@ -177,13 +183,35 @@ function takeUtf8(text, maxBytes) {
   return buffer.subarray(0, end).toString('utf8');
 }
 
-function formatSuccess(operation, result, resolvedCwd) {
+const DIFF_PATH_HINT = 'Use diff_format:"summary" with the same range, then request a patch with specific paths. Summary paths are repository-root relative: use the root as cwd or translate paths to your current cwd.';
+
+// Name-status -z returns alternating status and path fields with no quoting.
+// Format only complete records; never suggest a partially captured path.
+function formatDiffInventory(stdout, maxBytes) {
+  const fields = stdout.split('\0');
+  const records = [];
+  let bytes = 0;
+  let omitted = false;
+  for (let index = 0; index + 2 < fields.length; index += 2) {
+    const entry = `${fields[index]}\t${JSON.stringify(fields[index + 1])}`;
+    bytes += Buffer.byteLength(entry, 'utf8') + 1;
+    if (bytes > maxBytes) {
+      omitted = true;
+      break;
+    }
+    records.push(entry);
+  }
+  return { text: records.join('\n'), omitted };
+}
+
+function formatSuccess(operation, result, resolvedCwd, { diffSummary, outputOmitted }) {
   const sections = [];
   if (result.stdout) sections.push(`STDOUT:\n${result.stdout}`);
   if (result.stderr) sections.push(`STDERR:\n${result.stderr}`);
   const body = sections.join('\n');
   const baseHeader = truncated => [
     `operation: ${operation}`,
+    ...(diffSummary ? ['diffFormat: summary (paths relative to repository root; renames shown as add/delete)'] : []),
     `resolvedCwd: ${JSON.stringify(takeUtf8(resolvedCwd ?? '', 1024))}`,
     ...(Buffer.byteLength(resolvedCwd || '', 'utf8') > 1024 ? ['cwdTruncated: true'] : []),
     `exitCode: ${result.code}`,
@@ -191,9 +219,9 @@ function formatSuccess(operation, result, resolvedCwd) {
     `truncated: ${truncated}`,
   ].join('\n');
   const initial = `${baseHeader(false)}\n\n${body || '(no output)'}`;
-  if (Buffer.byteLength(initial, 'utf8') <= MAX_RESULT_BYTES) return initial;
+  if (!outputOmitted && Buffer.byteLength(initial, 'utf8') <= MAX_RESULT_BYTES) return initial;
 
-  const marker = '\n\n[Output truncated by GitRead; narrow the revision or paths.]';
+  const marker = `\n\n[Output truncated by GitRead; ${operation === 'diff' && !diffSummary ? DIFF_PATH_HINT : 'narrow the revision or paths.'}]`;
   const header = `${baseHeader(true)}\n\n`;
   const bodyBudget = Math.max(
     0,
@@ -233,9 +261,11 @@ function boundedFailure(fields, output = '') {
   return serialized;
 }
 
-export function formatGitReadResult(operation, result, { resolvedCwd, stage = operation } = {}) {
+export function formatGitReadResult(operation, result, { resolvedCwd, stage = operation, diffSummary = false, recovery } = {}) {
+  const inventory = diffSummary ? formatDiffInventory(result.stdout || '', MAX_RESULT_BYTES - 2048) : null;
+  if (inventory) result = { ...result, stdout: inventory.text };
   if (result.code === 0 && !result.timedOut && !result.truncated && !result.terminationError) {
-    return formatSuccess(operation, result, resolvedCwd);
+    return formatSuccess(operation, result, resolvedCwd, { diffSummary, outputOmitted: inventory?.omitted });
   }
   const code = result.terminationError ? 'git_exit_unconfirmed'
     : result.timedOut ? 'git_timeout'
@@ -249,13 +279,29 @@ export function formatGitReadResult(operation, result, { resolvedCwd, stage = op
   }[code];
   // Put stderr first so a long partial diff cannot hide Git's explanation.
   const output = [result.terminationError, result.stderr && `STDERR:\n${result.stderr}`,
+    recovery && `CHANGED PATHS (sample, relative to repository root):\n${recovery}`,
     result.stdout && `STDOUT:\n${result.stdout}`].filter(Boolean).join('\n');
   return boundedFailure({
     error, errorEffect: 'none', code, operation, stage, resolvedCwd,
     exitCode: result.truncated || result.terminationError ? null : (result.code ?? null),
     timedOut: Boolean(result.timedOut), truncated: Boolean(result.truncated),
+    ...(code === 'git_output_limit' && stage === 'diff' ? {
+      hint: diffSummary ? 'Narrow the revision range or use paths relative to cwd. Listed summary paths are relative to the repository root.' : DIFF_PATH_HINT,
+    } : {}),
     ...(result.terminationError || code === 'git_exit_unconfirmed' ? { terminationConfirmed: false } : {}),
   }, output);
+}
+
+function invalidCwd(operation, cwd, code, error) {
+  return boundedFailure({
+    error, errorEffect: 'none', code, operation, stage: 'resolve_cwd', resolvedCwd: cwd,
+    hint: 'Use a directory in the execution repository or a linked worktree. Omit cwd if execution is already in the correct directory; if execution itself is outside Git, select a repository working directory first.',
+  });
+}
+
+function isNotRepository(result) {
+  return [128, 129].includes(result?.code) && !result.timedOut && !result.truncated && !result.terminationError
+    && /^(?:fatal|warning): not a git repository\b/im.test(result.stderr);
 }
 
 const gitReadTool = defineTool({
@@ -265,7 +311,7 @@ const gitReadTool = defineTool({
 
 Supported operations are intentionally limited:
 - status: compact branch and working-tree status.
-- diff: tracked changes against HEAD by default, or an explicit base...head range; optional paths narrow the result.
+- diff: tracked changes against HEAD by default, or an explicit base...head range. For broad changes, start with diff_format:"summary" (changed path inventory), then request a patch (default) with specific paths.
 - show: exactly one commit (HEAD by default; tags are peeled to commits), optionally narrowed by paths. Ranges and non-commit objects are rejected.
 - log: a compact bounded commit list (20 entries by default, maximum 50).
 
@@ -276,7 +322,7 @@ GitRead never fetches, writes Git state, or creates worktrees. It disables pager
 
 操作范围刻意限制为：
 - status：紧凑显示分支和工作区状态。
-- diff：默认显示相对 HEAD 的已跟踪改动，也可指定 base...head；可用 paths 缩小范围。
+- diff：默认显示相对 HEAD 的已跟踪改动，也可指定 base...head。范围较大时先用 diff_format:"summary" 列出变更路径，再用 paths 读取指定路径的补丁（默认格式）。
 - show：显示唯一提交（默认 HEAD；tag 解析到 commit），可用 paths 缩小范围。拒绝范围及非 commit 对象。
 - log：紧凑且有界的提交列表（默认 20 条，最多 50 条）。
 
@@ -297,9 +343,10 @@ GitRead 不 fetch、不写 Git 状态、不创建 worktree。它禁用 pager、e
         type: 'array',
         maxItems: MAX_PATHS,
         items: { type: 'string', minLength: 1, maxLength: MAX_VALUE_LENGTH },
-        description: 'diff/show only; empty/omitted means all paths',
+        description: 'diff/show only; relative to cwd. Empty/omitted means all paths',
       },
       limit: { type: 'integer', minimum: 1, maximum: MAX_LOG_LIMIT, description: 'Maximum log entries, default 20. Ignored by status/diff/show for strict-schema compatibility. Empty optional fields are treated as omitted.' },
+      diff_format: { type: 'string', enum: ['', 'patch', 'summary'], description: 'Empty/omitted means patch. For operations other than diff leave empty. Start with summary for broad diffs; it lists change codes and repository-root-relative paths.' },
     },
     required: ['operation'],
   },
@@ -334,19 +381,31 @@ GitRead 不 fetch、不写 Git 状态、不创建 worktree。它禁用 pager、e
           GIT_NO_LAZY_FETCH: '1',
           GIT_OPTIONAL_LOCKS: '0',
           GIT_TERMINAL_PROMPT: '0',
+          LC_ALL: 'C', // Stable not-a-repository diagnostic across locales.
           NO_COLOR: '1',
         },
       };
-      const read = (command, args, readCwd = cwd) => {
+      const read = (command, args, readCwd = cwd, preserveCarriageReturns = false) => {
         const remaining = TIMEOUT_MS - (Date.now() - startedAt);
         if (remaining <= 0) {
           throw Object.assign(new Error('Git read timed out'), { code: 'git_timeout', timedOut: true });
         }
-        return run(command, args, { ...options, cwd: readCwd, timeoutMs: remaining });
+        return run(command, args, { ...options, cwd: readCwd, timeoutMs: remaining, preserveCarriageReturns });
       };
-      if (cwd !== contextCwd) {
-        stage = 'resolve_cwd';
-        cwd = await realpath(cwd);
+      stage = 'resolve_cwd';
+      const hasOverride = cwd !== contextCwd;
+      try {
+        if (hasOverride) cwd = await realpath(cwd);
+        if (!(await stat(cwd)).isDirectory()) {
+          return invalidCwd(input.operation, cwd, 'git_invalid_cwd', 'cwd must be a directory');
+        }
+      } catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+        return invalidCwd(input.operation, cwd, 'git_invalid_cwd', 'cwd does not exist or is not a directory');
+      }
+      // Outside a repo, git diff can fall back to --no-index. Prove repo
+      // membership for diff even when cwd is the execution directory.
+      if (hasOverride || input.operation === 'diff') {
         const commonDirectory = async directory => {
           const result = await read('git', [
             ...COMMON_ARGS, 'rev-parse', '--git-common-dir',
@@ -361,12 +420,8 @@ GitRead 不 fetch、不写 Git 状态、不创建 worktree。它禁用 pager、e
           return realpath(resolve(directory, value));
         };
         const owner = await commonDirectory(contextCwd);
-        if (await commonDirectory(cwd) !== owner) {
-          return boundedFailure({
-            error: 'cwd must belong to the execution repository or one of its linked worktrees',
-            errorEffect: 'none', code: 'git_cwd_outside_repository', operation: input.operation,
-            stage, resolvedCwd: cwd,
-          });
+        if (hasOverride && await commonDirectory(cwd) !== owner) {
+          return invalidCwd(input.operation, cwd, 'git_cwd_outside_repository', 'cwd does not belong to the execution repository');
         }
       }
       // Only these operations inspect worktree bytes. Object-only reads must
@@ -384,6 +439,9 @@ GitRead 不 fetch、不写 Git 状态、不创建 worktree。它禁用 pager、e
         const resolved = await read('git', [
           ...COMMON_ARGS, 'rev-parse', '--verify', '--end-of-options', `${input.revision || 'HEAD'}^{commit}`,
         ]);
+        if (isNotRepository(resolved)) {
+          return invalidCwd(input.operation, cwd, 'git_cwd_outside_repository', 'cwd is not inside a Git repository');
+        }
         if (resolved.code !== 0 || resolved.truncated || resolved.timedOut || resolved.terminationError) {
           return formatGitReadResult(input.operation, resolved, { resolvedCwd: cwd, stage });
         }
@@ -394,10 +452,32 @@ GitRead 不 fetch、不写 Git 状态、不创建 worktree。它禁用 pager、e
         args = buildGitReadArgs({ ...input, revision: commit }).args;
       }
       stage = input.operation;
-      const result = await read('git', [...overrides, ...args]);
-      return formatGitReadResult(input.operation, result, { resolvedCwd: cwd, stage });
+      const diffSummary = input.diff_format === 'summary';
+      const result = await read('git', [...overrides, ...args], cwd, diffSummary);
+      if (isNotRepository(result)) {
+        return invalidCwd(input.operation, cwd, 'git_cwd_outside_repository', 'cwd is not inside a Git repository');
+      }
+      let recovery;
+      if (input.operation === 'diff' && !diffSummary && result.truncated && !result.timedOut && !result.terminationError) {
+        // A capture stop may occur in the first file's patch. Ask Git for
+        // changed paths using the same revisions, pathspecs, safety flags and deadline.
+        try {
+          const inventory = buildGitReadArgs({ ...input, diff_format: 'summary' });
+          const summary = await read('git', [...overrides, ...inventory.args], cwd, true);
+          if (!summary.timedOut && !summary.terminationError && (summary.code === 0 || summary.truncated)) {
+            recovery = formatDiffInventory(summary.stdout, MAX_RECOVERY_BYTES).text;
+          }
+        } catch (error) {
+          if (error?.name === 'AbortError') throw error;
+          // Keep the original capture-limit error if recovery cannot run.
+        }
+      }
+      return formatGitReadResult(input.operation, result, { resolvedCwd: cwd, stage, diffSummary, recovery });
     } catch (error) {
       if (error?.name === 'AbortError') throw error;
+      if (isNotRepository(error?.result)) {
+        return invalidCwd(input.operation, cwd, 'git_cwd_outside_repository', 'Execution directory or cwd is not inside a Git repository');
+      }
       if (error?.result) {
         return formatGitReadResult(input.operation, error.result, { resolvedCwd: cwd, stage });
       }

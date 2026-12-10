@@ -79,7 +79,7 @@ const LAST_RESULT_MAX_CHARS = 8 * 1024;
  */
 export function buildChildToolRegistry(parentRegistry, { agent = null } = {}) {
   const policy = createChildToolPolicy(parentRegistry, agent);
-  const child = new SubAgentToolRegistry({ agent, allows: policy.allows });
+  const child = new SubAgentToolRegistry({ agent, allows: policy.allows, isPolicyBlocked: policy.isPolicyBlocked });
   policy.refresh(child);
   if (agent) agent.refreshToolPolicy = () => policy.refresh(child);
   return child;

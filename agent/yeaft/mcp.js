@@ -264,13 +264,14 @@ class MCPServerConnection extends EventEmitter {
    * @param {string} toolName — original tool name (without server prefix)
    * @param {object} args — tool arguments
    * @param {number} [timeoutMs] — timeout in milliseconds
+   * @param {{signal?: AbortSignal}} [options] — opt into request-scoped cancellation
    * @returns {Promise<object>}
    */
-  async callTool(toolName, args = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  async callTool(toolName, args = {}, timeoutMs = DEFAULT_TIMEOUT_MS, options) {
     const result = await this.#rpcCall('tools/call', {
       name: toolName,
       arguments: args,
-    }, timeoutMs);
+    }, timeoutMs, options);
 
     return result;
   }
@@ -278,29 +279,58 @@ class MCPServerConnection extends EventEmitter {
   /**
    * Send a JSON-RPC request and wait for response.
    */
-  async #rpcCall(method, params, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  async #rpcCall(method, params, timeoutMs = DEFAULT_TIMEOUT_MS, options) {
     if (this.failure) throw this.failure;
     const id = randomUUID();
     const message = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+    const signal = options?.signal;
+    const tool = options && `${this.#name}__${params.name}`;
+    if (signal?.aborted) {
+      throw new DOMException(`MCP tool "${tool}" was cancelled before dispatch.`, 'AbortError');
+    }
 
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         this.#pendingRequests.delete(id);
-        reject(new Error(`RPC call "${method}" to "${this.#name}" timed out (${timeoutMs}ms)`));
+      };
+      const cancel = (err, reason) => {
+        const pending = this.#pendingRequests.get(id);
+        if (!pending) return;
+        pending.reject(err);
+        // Cancellation is advisory; do not replay the request or kill the shared server.
+        if (this.ready && !this.failure) {
+          try {
+            this.#rpcNotify('notifications/cancelled', { requestId: id, reason });
+          } catch { /* retain the original cancellation/timeout result */ }
+        }
+      };
+      const onAbort = () => cancel(new DOMException(
+        `Stopped waiting for MCP tool "${tool}" because the turn was cancelled. Server completion is unknown; do not replay blindly.`,
+        'AbortError',
+      ), 'Client turn cancelled');
+      const timer = setTimeout(() => {
+        const message = `RPC call "${method}" to "${this.#name}" timed out (${timeoutMs}ms)`;
+        if (options) {
+          cancel(new Error(`${message}: no reply received for "${tool}". Server completion is unknown; do not replay blindly.`),
+            'Client reply deadline exceeded');
+        } else {
+          this.#pendingRequests.get(id)?.reject(new Error(message));
+        }
       }, timeoutMs);
 
       this.#pendingRequests.set(id, {
         resolve: (result) => {
-          clearTimeout(timer);
-          this.#pendingRequests.delete(id);
+          cleanup();
           resolve(result);
         },
         reject: (err) => {
-          clearTimeout(timer);
-          this.#pendingRequests.delete(id);
+          cleanup();
           reject(err);
         },
       });
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       try {
         this.#write(message);
@@ -557,9 +587,10 @@ export class MCPManager {
    * @param {string} fullToolName — e.g. "github__list_prs"
    * @param {object} [args={}] — tool arguments
    * @param {number} [timeoutMs] — timeout
+   * @param {{signal?: AbortSignal}} [options] — opt into request-scoped cancellation
    * @returns {Promise<object>}
    */
-  async callTool(fullToolName, args = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  async callTool(fullToolName, args = {}, timeoutMs = DEFAULT_TIMEOUT_MS, options) {
     const entry = this.#toolIndex.get(fullToolName);
     if (!entry) {
       throw new Error(`MCP tool "${fullToolName}" not found. Available: ${[...this.#toolIndex.keys()].join(', ') || '(none)'}`);
@@ -570,7 +601,7 @@ export class MCPManager {
       throw new Error(`MCP server "${server.name}" is not ready`);
     }
 
-    return server.callTool(tool.originalName, args, timeoutMs);
+    return server.callTool(tool.originalName, args, timeoutMs, options);
   }
 
   /**

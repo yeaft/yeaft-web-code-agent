@@ -30,6 +30,8 @@ import { splitTokenBreakdown, apportionToBuckets, apportionRequestInput, formatC
 const INITIAL_REQUEST_HISTORY_LIMIT = 1;
 const SEARCH_REQUEST_HISTORY_LIMIT = 5;
 
+import { hasDateWindows, rankedToolStatRows } from './yeaft-tool-stats-helpers.js';
+
 export default {
   name: 'YeaftDebugPanel',
   emits: ['close'],
@@ -49,10 +51,17 @@ export default {
       // moment they start a search, restored when they clear it. Without
       // this, search would clobber their carefully curated open turns.
       _expandSnapshot: null,
-      activeTab: 'requests', // 'toolStats' | 'requests'
+      activeTab: 'requests',
+      statsPeriod: 'lifetime', // 'toolStats' | 'requests'
     };
   },
   watch: {
+    toolStatsReady(ready) {
+      if (ready) this.ensureToolStats();
+    },
+    toolStatsAgentId() {
+      this.ensureToolStats();
+    },
     // Turn-level debug: when the detail round-trip lands for the clicked
     // turn (or the panel switches to a new turn), auto-expand it so the
     // user immediately sees the trace instead of a collapsed header.
@@ -186,37 +195,27 @@ export default {
         ? this.$t('yeaft.debugHistoryTruncated')
         : '';
     },
+    toolStatsAgentId() {
+      return this.store?.yeaftDebugPanel?.agentId || null;
+    },
+    toolStatsReady() {
+      return !!(this.store?.authenticated && this.store._hasHandledAgentList
+        && this.store.agents.some(agent => agent.id === this.toolStatsAgentId && agent.online));
+    },
     toolStats() {
-      return this.store?.yeaftToolStats || null;
+      return this.store?.yeaftToolStatsByAgent?.get(this.toolStatsAgentId)?.data || null;
     },
     toolStatsLoading() {
-      return !!this.store?.yeaftToolStatsLoading;
+      return !!this.store?.yeaftToolStatsByAgent?.get(this.toolStatsAgentId)?.pending;
+    },
+    dateWindowsAvailable() {
+      return hasDateWindows(this.toolStats);
+    },
+    effectiveStatsPeriod() {
+      return this.dateWindowsAvailable ? this.statsPeriod : 'lifetime';
     },
     rankedToolRows() {
-      const snap = this.toolStats?.snapshot || {};
-      const rows = Object.entries(snap).map(([name, rec]) => ({ name, ...rec }));
-      const seen = new Set(rows.map(r => r.name));
-      const registered = Array.isArray(this.toolStats?.registered) ? this.toolStats.registered : [];
-      for (const name of registered) {
-        if (typeof name !== 'string' || !name || seen.has(name)) continue;
-        rows.push({
-          name,
-          callCount: 0,
-          errorCount: 0,
-          errorRate: 0,
-          avgMs: 0,
-          p50Ms: 0,
-          p95Ms: 0,
-          lastCalledAt: null,
-          lastError: null,
-        });
-        seen.add(name);
-      }
-      rows.sort((a, b) => {
-        const diff = (b.callCount || 0) - (a.callCount || 0);
-        return diff !== 0 ? diff : a.name.localeCompare(b.name);
-      });
-      return rows;
+      return rankedToolStatRows(this.toolStats, this.effectiveStatsPeriod);
     },
     unusedToolRows() {
       return Array.isArray(this.toolStats?.unused) ? this.toolStats.unused : [];
@@ -538,6 +537,8 @@ export default {
         hasResult,
         isRunning: !hasResult,
         isError: !!result?.isError,
+        skipped: result?.toolOutcome === 'skipped',
+        reused: result?.toolOutcome === 'reused',
         durationMs: result?.durationMs || 0,
         toolOutput: result?.toolOutput == null ? null : String(result.toolOutput),
       };
@@ -553,11 +554,13 @@ export default {
       this.expandedToolDetails = { ...this.expandedToolDetails, [key]: !this.expandedToolDetails[key] };
     },
     toolStatusClass(tool) {
-      if (tool?.isRunning) return 'running';
+      if (tool?.isRunning || tool?.skipped || tool?.reused) return 'running';
       return tool?.isError ? 'err' : 'ok';
     },
     toolStatusLabel(tool) {
       if (tool?.isRunning) return this.$t ? this.$t('yeaft.debugToolRunning') : 'running';
+      if (tool?.skipped) return this.$t('yeaft.toolStats.col.skipped');
+      if (tool?.reused) return this.$t('yeaft.debugToolReused');
       return tool?.isError ? '✗' : '✓';
     },
     toolInputText(tool) {
@@ -616,9 +619,7 @@ export default {
     },
     setActiveTab(tab) {
       this.activeTab = tab === 'toolStats' ? tab : 'requests';
-      if (this.activeTab === 'toolStats' && !this.toolStats && !this.toolStatsLoading) {
-        this.refreshToolStats();
-      }
+      this.ensureToolStats();
       // Turn-level debug: switching to the request tab does NOT boot a
       // history browser. The panel renders the turn the user clicked via
       // the turn debug action; with no selection it shows the empty-state hint.
@@ -632,10 +633,13 @@ export default {
         search,
       });
     },
-    refreshToolStats() {
-      if (this.store && typeof this.store.fetchYeaftToolStats === 'function') {
-        this.store.fetchYeaftToolStats();
+    ensureToolStats() {
+      if (this.activeTab === 'toolStats' && this.toolStatsReady && !this.toolStats && !this.toolStatsLoading) {
+        this.refreshToolStats();
       }
+    },
+    refreshToolStats() {
+      if (this.toolStatsAgentId) this.store?.fetchYeaftToolStats?.(this.toolStatsAgentId);
     },
     formatPct(rate) {
       if (!Number.isFinite(rate) || rate === 0) return '0%';
@@ -899,6 +903,15 @@ export default {
         <div v-else-if="!toolStats" class="tool-stats-empty">{{ $t('yeaft.toolStats.notLoaded') }}</div>
         <template v-else>
           <div v-if="toolStats.notice" class="tool-stats-banner">{{ toolStats.notice }}</div>
+          <label v-if="dateWindowsAvailable">
+            {{ $t('yeaft.toolStats.period') }}
+            <select v-model="statsPeriod">
+              <option value="lifetime">{{ $t('yeaft.toolStats.lifetime') }}</option>
+              <option value="7">{{ $t('yeaft.toolStats.last7Days') }}</option>
+              <option value="30">{{ $t('yeaft.toolStats.last30Days') }}</option>
+            </select>
+          </label>
+          <p class="tool-stats-window-note">{{ $t(effectiveStatsPeriod === 'lifetime' ? 'yeaft.toolStats.lifetimeNote' : 'yeaft.toolStats.dateWindowNote') }}</p>
           <div class="yeaft-debug-tool-stats-table-wrap">
             <table class="tool-stats-table">
               <thead>
@@ -906,26 +919,32 @@ export default {
                   <th>{{ $t('yeaft.toolStats.col.name') }}</th>
                   <th class="num">{{ $t('yeaft.toolStats.col.calls') }}</th>
                   <th class="num">{{ $t('yeaft.toolStats.col.errors') }}</th>
+                  <th class="num">{{ $t('yeaft.toolStats.col.skipped') }}</th>
                   <th class="num">{{ $t('yeaft.toolStats.col.errRate') }}</th>
-                  <th class="num">{{ $t('yeaft.toolStats.col.p50') }}</th>
-                  <th class="num">{{ $t('yeaft.toolStats.col.p95') }}</th>
-                  <th class="num">{{ $t('yeaft.toolStats.col.avg') }}</th>
-                  <th>{{ $t('yeaft.toolStats.col.last') }}</th>
+                  <template v-if="effectiveStatsPeriod === 'lifetime'">
+                    <th class="num">{{ $t('yeaft.toolStats.col.p50') }}</th>
+                    <th class="num">{{ $t('yeaft.toolStats.col.p95') }}</th>
+                    <th class="num">{{ $t('yeaft.toolStats.col.avg') }}</th>
+                    <th>{{ $t('yeaft.toolStats.col.last') }}</th>
+                  </template>
                 </tr>
               </thead>
               <tbody>
                 <tr v-if="rankedToolRows.length === 0">
-                  <td colspan="8" class="tool-stats-empty-row">{{ $t('yeaft.toolStats.empty') }}</td>
+                  <td :colspan="effectiveStatsPeriod === 'lifetime' ? 9 : 5" class="tool-stats-empty-row">{{ $t('yeaft.toolStats.empty') }}</td>
                 </tr>
                 <tr v-for="row in rankedToolRows" :key="row.name">
                   <td class="tool-stats-name">{{ row.name }}</td>
-                  <td class="num">{{ row.callCount }}</td>
-                  <td class="num">{{ row.errorCount }}</td>
-                  <td class="num">{{ formatPct(row.errorRate) }}</td>
-                  <td class="num">{{ formatMs(row.p50Ms) }}</td>
-                  <td class="num">{{ formatMs(row.p95Ms) }}</td>
-                  <td class="num">{{ formatMs(row.avgMs) }}</td>
-                  <td class="tool-stats-last">{{ formatLastCalled(row.lastCalledAt) }}</td>
+                  <td class="num">{{ row.callCount ?? "–" }}</td>
+                  <td class="num">{{ row.errorCount ?? "–" }}</td>
+                  <td class="num">{{ row.skippedCount ?? "–" }}</td>
+                  <td class="num">{{ row.callCount ? formatPct(row.errorRate) : "–" }}</td>
+                  <template v-if="effectiveStatsPeriod === 'lifetime'">
+                    <td class="num">{{ row.callCount ? formatMs(row.p50Ms) : "–" }}</td>
+                    <td class="num">{{ row.callCount ? formatMs(row.p95Ms) : "–" }}</td>
+                    <td class="num">{{ row.callCount ? formatMs(row.avgMs) : "–" }}</td>
+                    <td class="tool-stats-last">{{ row.lastCalledAt ? formatLastCalled(row.lastCalledAt) : "–" }}</td>
+                  </template>
                 </tr>
               </tbody>
             </table>
@@ -1098,7 +1117,7 @@ export default {
                       <span class="yeaft-debug-tool-num">#{{ ti + 1 }}</span>
                       <span class="yeaft-debug-tool-name">{{ t.name }}</span>
                       <span class="yeaft-debug-tool-status" :class="toolStatusClass(t)">{{ toolStatusLabel(t) }}</span>
-                      <span class="yeaft-debug-tool-time">{{ t.isRunning ? '—' : formatMs(t.durationMs) }}</span>
+                      <span class="yeaft-debug-tool-time">{{ t.isRunning || t.skipped || t.reused ? '—' : formatMs(t.durationMs) }}</span>
                       <button class="yeaft-debug-copy-btn small" @click="copyToolInput(turn, t)">copy in</button>
                       <button class="yeaft-debug-copy-btn small" @click="copyToolOutput(turn, t)">copy out</button>
                       <button class="yeaft-debug-copy-btn small" @click="toggleToolDetail(turn.turnId, loop.loopNumber, t, ti)">

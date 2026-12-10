@@ -91,7 +91,7 @@ function unregisterTool(registry, tool) {
  *
  * @param {import('../tools/registry.js').ToolRegistry|null} parentRegistry
  * @param {object|null} agent
- * @returns {{ allows(tool: object): boolean, refresh(childRegistry: import('../tools/registry.js').ToolRegistry): void }}
+ * @returns {{ allows(tool: object): boolean, isPolicyBlocked(name: string): boolean, refresh(childRegistry: import('../tools/registry.js').ToolRegistry): void }}
  */
 export function createChildToolPolicy(parentRegistry, agent) {
   const preset = agent?.personaData || getPersona(agent?.persona);
@@ -117,6 +117,13 @@ export function createChildToolPolicy(parentRegistry, agent) {
     return false;
   };
 
+  // Check the parent catalogue without adding denied tools to child discovery.
+  // An unknown name or a permitted but not-yet-active tool is not a policy block.
+  const isPolicyBlocked = (name) => {
+    const tool = canonicalTool(parentRegistry, name);
+    return tool != null && !allows(tool);
+  };
+
   const refresh = (childRegistry) => {
     if (!childRegistry
         || typeof childRegistry.getAllTools !== 'function'
@@ -135,5 +142,5 @@ export function createChildToolPolicy(parentRegistry, agent) {
     }
   };
 
-  return { allows, refresh };
+  return { allows, isPolicyBlocked, refresh };
 }

@@ -600,14 +600,14 @@ async function runREPL(config, args) {
           // the dedicated entry for richer rendering / --unused mode.
           if (session.toolStats && typeof session.toolStats.snapshot === 'function') {
             const snap = session.toolStats.snapshot();
-            const entries = Object.entries(snap).sort((a, b) => b[1].callCount - a[1].callCount);
+            const entries = Object.entries(snap).sort((a, b) => (b[1].callCount + b[1].skippedCount) - (a[1].callCount + a[1].skippedCount));
             if (entries.length === 0) {
               console.log(`  Tool calls: (none recorded yet)`);
             } else {
               console.log(`  Tool calls (top 10 by count):`);
               for (const [name, rec] of entries.slice(0, 10)) {
-                const errPct = rec.callCount > 0 ? ((rec.errorCount / rec.callCount) * 100).toFixed(1) : '0';
-                console.log(`    ${name.padEnd(28)}  ${String(rec.callCount).padStart(5)} calls  ${errPct.padStart(5)}% err  p50=${rec.p50Ms}ms p95=${rec.p95Ms}ms`);
+                const reliability = rec.callCount ? `${(rec.errorRate * 100).toFixed(1)}% err  p50=${rec.p50Ms}ms p95=${rec.p95Ms}ms` : '-';
+                console.log(`    ${name.padEnd(28)}  ${String(rec.callCount).padStart(5)} calls  ${rec.skippedCount} skipped  ${reliability}`);
               }
             }
           }

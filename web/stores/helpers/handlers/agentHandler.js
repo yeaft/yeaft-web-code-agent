@@ -3,6 +3,7 @@
  * The most complex handler — includes auto-restore and reconnection logic.
  */
 
+import { updateYeaftToolStatsAgents } from '../tool-stats.js';
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../../../utils/legacy-product-surfaces.js';
 import { isRecentlyClosed, stopProcessingWatchdog } from '../watchdog.js';
 import { clearSessionLoading, restorePanels } from '../session.js';
@@ -114,6 +115,7 @@ export function handleAgentList(store, msg) {
   const previousCurrentAgentId = store.currentAgent || null;
   const previousCurrentAgentOnline = !!(previousCurrentAgentId
     && previousAgents.some(a => a && a.id === previousCurrentAgentId && a.online));
+  updateYeaftToolStatsAgents(store, nextAgents);
   store.agents = nextAgents;
   if (msg.creationDocVersionsSupported === true) {
     store.creationDocVersionsSupported = true;

@@ -35,6 +35,19 @@ import { defineTool } from './types.js';
  */
 const MAX_DESCRIPTION_LENGTH = 256;
 
+// Flattened tools normally hit the 30s RPC deadline before the 90s registry guard.
+// The ask RPC owns its longer deadline. Leave the registry watchdog as a backstop
+// so the request-scoped cancellation and the accurate RPC error reach the model first.
+const WORKIQ_ASK_RPC_TIMEOUT_MS = 120_000;
+const WORKIQ_ASK_REGISTRY_TIMEOUT_MS = WORKIQ_ASK_RPC_TIMEOUT_MS + 5_000;
+
+const ADAPTER_DESCRIPTIONS = new Map([
+  ['node_repl__js', 'Run JavaScript in a persistent REPL. Top-level bindings survive calls: reuse them, reassign mutable bindings, or use a block for temporary declarations. Not a Node shell: use only supported REPL APIs; process is unavailable. Do not replay failed cells.'],
+  ['workiq__ask', 'Delegate a focused Microsoft 365 question to WorkIQ. Prefer retrieve for source evidence when available. Keep returned references for fetch. A timeout does not confirm that WorkIQ stopped; do not replay blindly.'],
+  ['workiq__retrieve', 'Search for Microsoft 365 work evidence with a focused natural-language query and any required source or strategy fields. Keep returned references for fetch and synthesize locally. Report access denial; do not bypass it.'],
+  ['workiq__fetch', 'Fetch a specific item using its exact reference from a prior WorkIQ result, in the format required by the schema. Do not guess IDs or fetch through another route on access denial. Use the authorized WorkIQ account.'],
+]);
+
 /**
  * Truncate a description for the tool catalogue.
  * @param {string} desc
@@ -68,6 +81,35 @@ function formatMcpResult(result) {
   } catch {
     return String(result);
   }
+}
+
+function formatWorkIqResult(result) {
+  const content = Array.isArray(result?.content) ? result.content : [];
+  const links = content.filter(part => part?.type === 'resource_link');
+  if (!links.length && result?.structuredContent == null) return formatMcpResult(result);
+  // Text can coexist with opaque identifiers and resource links needed by later calls.
+  const textParts = content.filter(part => part?.type === 'text');
+  if (!textParts.length) return formatMcpResult(result);
+  return JSON.stringify({
+    structuredContent: result.structuredContent,
+    resourceLinks: links.length ? links : undefined,
+    text: textParts.map(part => part.text).join('\n'),
+  }, null, 2);
+}
+
+function annotateReplError(err) {
+  const message = err.message;
+  let hint;
+  if (/Identifier .+ has already been declared/i.test(message)) {
+    hint = 'Top-level bindings persist. Reuse the binding, reassign only if mutable, or use a fresh name or block for new declarations.';
+  } else if (/\bprocess is (?:not defined|not available|not supported|unsupported)\b/i.test(message)) {
+    hint = 'Use the documented REPL APIs instead of process. Do not try to recover host access from inside the REPL.';
+  } else if (/\bkernel\b.{0,40}\b(?:crashed|died|exited|terminated|disconnected|not running|unavailable)\b/i.test(message)
+      || /^MCP server "node_repl" (?:closed|stdout closed|stdin closed|is not ready)\b/i.test(message)
+      || /^RPC call "tools\/call" to "node_repl" timed out\b/i.test(message)) {
+    hint = 'REPL state and prior effects are unknown. Do not replay cells or assume bindings survived. Verify any external effects and only continue once the REPL is available.';
+  }
+  return hint ? new Error(`${message}\n${hint}`, { cause: err }) : err;
 }
 
 // ─── Flatten builder (preferred surface) ───────────────────
@@ -104,16 +146,24 @@ export function buildMcpFlattenedTools(mcpManager) {
     // expects the full `server__tool` name.
     const fullName = t.name;
     const flattenedName = `mcp__${fullName}`;
+    const adapterName = typeof t.server === 'string' && fullName.startsWith(`${t.server}__`)
+      ? `${t.server.toLowerCase()}${fullName.slice(t.server.length)}`
+      : '';
+    const adapterDescription = ADAPTER_DESCRIPTIONS.get(adapterName);
+    const isWorkIqAsk = adapterName === 'workiq__ask';
+    const isWorkIq = Boolean(adapterDescription) && adapterName.startsWith('workiq__');
+    const isRepl = adapterName === 'node_repl__js';
 
     return defineTool({
       name: flattenedName,
       mcpServer: t.server,
       description: truncateDescription(
-        t.description || `MCP tool ${fullName.split('__').slice(1).join('__')} from server ${t.server}`
+        adapterDescription || t.description || `MCP tool ${fullName.split('__').slice(1).join('__')} from server ${t.server}`
       ),
       parameters: t.inputSchema || { type: 'object', properties: {} },
+      timeoutMs: isWorkIqAsk ? WORKIQ_ASK_REGISTRY_TIMEOUT_MS : undefined,
       errorOutput: null,
-      async execute(input = {}, _ctx) {
+      async execute(input = {}, ctx) {
         // Look up the manager fresh on each call. We deliberately don't
         // close over a server reference — hot-reload may have replaced
         // the connection since registration.
@@ -126,12 +176,17 @@ export function buildMcpFlattenedTools(mcpManager) {
         if (!mcpManager || typeof mcpManager.callTool !== 'function') {
           throw new Error(`MCP manager not available for ${flattenedName}`);
         }
-        const result = await mcpManager.callTool(fullName, input || {});
-        const output = formatMcpResult(result);
-        if (result && typeof result === 'object' && result.isError === true) {
-          throw new Error(output || `MCP tool ${fullName} failed`);
+        try {
+          const result = isWorkIqAsk
+            ? await mcpManager.callTool(fullName, input || {}, WORKIQ_ASK_RPC_TIMEOUT_MS, { signal: ctx?.signal })
+            : await mcpManager.callTool(fullName, input || {});
+          if (result?.isError === true) {
+            throw new Error(formatMcpResult(result) || `MCP tool ${fullName} failed`);
+          }
+          return isWorkIq ? formatWorkIqResult(result) : formatMcpResult(result);
+        } catch (err) {
+          throw isRepl ? annotateReplError(err) : err;
         }
-        return output;
       },
     });
   });

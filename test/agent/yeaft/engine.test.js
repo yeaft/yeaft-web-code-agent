@@ -19,7 +19,9 @@ import { persistYeaftAttachments } from '../../../agent/yeaft/attachments.js';
 import { imageDimensionsFromBase64 } from '../../../agent/yeaft/image-dimensions.js';
 import { providerProjectionDigest } from '../../../agent/yeaft/llm/provider-state.js';
 import { defineTool } from '../../../agent/yeaft/tools/types.js';
-import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
+import { buildMcpFlattenedTools } from '../../../agent/yeaft/tools/mcp-tools.js';
+import { ToolUsageStats } from '../../../agent/yeaft/stats/tool-usage.js';
+import { COLLAB_TOOL_POLICY, ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import viewImage from '../../../agent/yeaft/tools/view-image.js';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
 import { GeminiAdapter } from '../../../agent/yeaft/llm/gemini.js';
@@ -1464,11 +1466,13 @@ RELEASE_BODY`;
           onRequest(requests.length, workDir);
           yield* responses[requests.length - 1];
         } };
-        const engine = new Engine({ adapter, trace, config: { model: 'test-model', maxOutputTokens: 1024 } });
+        const toolStats = new ToolUsageStats({ path: join(workDir, 'stats.json') });
+        const engine = new Engine({ adapter, trace, toolStats, config: { model: 'test-model', maxOutputTokens: 1024 } });
         for (const tool of tools) engine.registerTool(tool);
         const events = [];
         for await (const event of engine.query({ prompt: 'inspect repository', workDir })) events.push(event);
-        return { events, requests };
+        await toolStats.flush();
+        return { events, requests, stats: toolStats.snapshot() };
       } finally {
         rmSync(workDir, { recursive: true, force: true });
       }
@@ -1481,13 +1485,17 @@ RELEASE_BODY`;
         ['ApplyPatch', { patch: '--- a/web/deleted.js\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n' }, 'WEB_BODY'],
         ['Bash', { command: 'echo changed > web/file.js', cwd: 'agent' }, 'WEB_BODY'],
         ['Bash', { command: 'git status --short; echo changed > file' }, 'WORK_CENTER_BODY'],
+        ['mcp__ado__update_work_item', {}, 'WORK_CENTER_BODY'],
       ]) {
         let executions = 0;
-        const { events, requests } = await runWithDoc(document(), [
+        const { events, requests, stats } = await runWithDoc(document(), [
           [call('first', name, input), call('same-batch', name, input), toolStop],
           [call('retry', name, input), toolStop], done,
         ], [{ name, execute: async () => { executions++; return 'ok'; } }]);
         expect(executions, name).toBe(1);
+        expect(stats[name]).toMatchObject({ callCount: 1, errorCount: 0, skippedCount: 2, legacyCallCount: 0 });
+        expect(events.filter(event => event.type === 'tool_exec').map(event => [event.callId, event.toolOutcome, event.isError]), name)
+          .toEqual([['first', 'skipped', true], ['same-batch', 'skipped', true], ['retry', 'succeeded', false]]);
         expect(events.filter(event => event.type === 'tool_end').map(event => [event.id, event.isError, event.skipped]), name)
           .toEqual([['first', true, true], ['same-batch', true, true], ['retry', false, undefined]]);
         expect(String(requests[0].system), name).not.toContain(body);
@@ -1495,6 +1503,56 @@ RELEASE_BODY`;
         const notice = events.find(event => event.type === 'tool_end').output;
         expect(notice, name).not.toContain(input.command || 'impossible command marker');
         if (name === 'Bash' && !input.cwd) expect(notice).toContain('the Bash write');
+      }
+    });
+
+    it('records policy denials for RouteForward and ADO separately from runtime errors and tool misuse', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'tool-policy-metrics-'));
+      const toolStats = new ToolUsageStats({ path: join(root, 'stats.json') });
+      try {
+        const route = vi.fn(() => new Promise(() => {}));
+        const mcp = vi.fn(async () => ({ isError: true, content: [{ type: 'text', text: 'Permission denied upstream' }] }));
+        const ado = buildMcpFlattenedTools({ listTools: () => [{ name: 'ado__update_work_item', server: 'ado' }], callTool: mcp })[0];
+        const registry = new ToolRegistry();
+        registry.register(defineTool({ name: 'RouteForward', description: 'Test handoff', timeoutMs: 5, sideEffectScope: 'run', execute: route }));
+        registry.register(ado);
+        let policy = { mcpServers: [] };
+        const config = { model: 'test-model', maxOutputTokens: 1024, projectDocMaxBytes: 0, get plugins() { return policy; } };
+        const engine = new Engine({ adapter: mockAdapter, trace, toolStats, config, toolRegistry: registry });
+        async function run(collabToolPolicy, names) {
+          mockAdapter.pushResponse([...names.map((name, id) => ({ type: 'tool_call', name, id: String(id), input: {} })),
+            { type: 'stop', stopReason: 'tool_use' }]);
+          mockAdapter.pushResponse(done);
+          const dispositions = [];
+          for await (const event of engine.query({ prompt: 'handoff', workDir: root, collabToolPolicy })) {
+            if (event.type === 'tool_exec') dispositions.push([event.name, event.toolOutcome, event.isError]);
+          }
+          return dispositions;
+        }
+        expect(await run(COLLAB_TOOL_POLICY.SINGLE_VP, ['RouteForward', ado.name])).toEqual([
+          ['RouteForward', 'skipped', true], [ado.name, 'skipped', true],
+        ]);
+        expect(route).not.toHaveBeenCalled();
+        expect(mcp).not.toHaveBeenCalled();
+        policy = { mcpServers: ['ado'] };
+        expect(await run(COLLAB_TOOL_POLICY.MULTI_VP, ['RouteForward', ado.name, 'unknown_tool'])).toEqual([
+          ['RouteForward', 'failed', true], [ado.name, 'failed', true], ['unknown_tool', 'failed', true],
+        ]);
+        expect(route).toHaveBeenCalledTimes(1);
+        expect(mcp).not.toHaveBeenCalled(); // Allowed, but not discovered: misuse, not a policy block.
+        expect(toolStats.snapshot().RouteForward).toMatchObject({ callCount: 1, errorCount: 1, skippedCount: 1,
+          recent: { errorReasons: { timeout: 1 } } });
+        // Use the real MCP wrapper without discovery setup to exercise an upstream
+        // permission response; it is an executed tool failure, not a local gate.
+        const { stats } = await runWithDoc(null, [[call('ado-error', ado.name), toolStop], done], [ado]);
+        expect(mcp).toHaveBeenCalledTimes(1);
+        expect(stats[ado.name]).toMatchObject({ callCount: 1, errorCount: 1, skippedCount: 0,
+          recent: { errorReasons: { permission: 1 } } });
+        expect(toolStats.snapshot()[ado.name]).toMatchObject({ callCount: 1, errorCount: 1, skippedCount: 1 });
+        expect(toolStats.snapshot().unknown_tool).toMatchObject({ callCount: 1, errorCount: 1, skippedCount: 0 });
+      } finally {
+        await toolStats.flush();
+        rmSync(root, { recursive: true, force: true });
       }
     });
   });

@@ -7,7 +7,7 @@
  *
  * Status semantics returned:
  *   - completed / closed / failed / abandoned (terminal): include
- *     `error` (when applicable), final `result`, and outputFile path
+ *     `agentError` (when applicable), final `result`, and outputFile path
  *     for re-reading. We also drain the agent's queued re-entry
  *     notification so the engine doesn't redeliver it on the next user
  *     turn.
@@ -28,6 +28,7 @@
  * lastEventType) so the model can distinguish "stuck" from "still
  * working" and can Read the log directly when it needs the full
  * timeline.
+ * Top-level `error` is reserved for failures of the wait itself.
  */
 
 import { defineTool } from './types.js';
@@ -60,7 +61,7 @@ function nextStepsFor(status, opts = {}) {
       'as an ordinary successful completion.'
     );
   }
-  if (opts.incomplete) {
+  if (opts.incomplete && status !== STATUS.FAILED) {
     return 'Sub-agent lifecycle ended with incomplete evidence. Inspect outcome and final_report; do not present partial verdict text as a completed review.';
   }
   if (opts.timedOut && opts.stale) {
@@ -110,7 +111,7 @@ function nextStepsFor(status, opts = {}) {
       );
     case STATUS.FAILED:
       return (
-        'Sub-agent failed — see `error`. Decide whether to retry with a ' +
+        'Sub-agent execution failed — see `agentError`. Decide whether to retry with a ' +
         'fresh SpawnAgent, adjust the mission, or report the failure to ' +
         'the user. Do NOT end your turn silently.'
       );
@@ -178,7 +179,7 @@ function buildEnvelope(agent, { timedOut = false } = {}) {
     status,
     lifecycle: describeAgentLifecycle(agent),
     outcome: describeAgentOutcome(agent),
-    error: agent.error || null,
+    agentError: agent.error || null,
     outputFile: agent.outputFile || null,
     liveness,
     stale: liveness.stale,
@@ -217,7 +218,7 @@ function buildEnvelope(agent, { timedOut = false } = {}) {
     env.alreadyCollected = true;
     env.next_steps = 'This unchanged reply was already collected. Reuse resultRef; read outputFile only if you need the original evidence. Do not wait again for this reply. PromptAgent queues new work; CloseAgent finalizes idle work.';
     // Preserve lifecycle/outcome and live diagnostics, not duplicate evidence.
-    if (env.error) env.error = env.error.slice(0, 400);
+    if (env.agentError) env.agentError = env.agentError.slice(0, 400);
     delete env.partial_output;
     delete env.final_report;
   } else {
@@ -236,6 +237,8 @@ Returns JSON with explicit \`status\`, latest \`result\` text, \`liveness\`
 counters (actual toolUseCount, provider usageTokens, outputChars, msSinceLastEvent, recentTools), the
 durable \`outputFile\` path you can Read at any time, and a status-specific
 \`next_steps\` directive telling you what to call next.
+\`agentError\` is a child execution diagnostic, not a failure to collect its reply.
+Only a top-level \`error\` means the wait itself failed.
 
 Status semantics:
   • completed / closed / failed / abandoned  → terminal. The sub-agent will
@@ -281,6 +284,7 @@ PromptAgent 后若非 stale/stalled 的有界等待超时，必须在同一父�
 若信封显示 stale/stalled，应停止盲目等待并检查 outputFile；它只是诊断，不会取消任务，也不能证明
 provider 或工具已经卡死。仅在确实要取消时使用 CloseAgent。
 
+agentError 是子 Agent 执行的诊断信息，不代表收集回复失败；顶层 error 才表示等待调用本身失败。
 WaitAgent 已收集且未变化的回复仅返回 alreadyCollected=true 和 resultRef，不重印结果。
 PromptAgent 会产生新的可收集 revision，即使回复文本相同；生命周期和 liveness 仍实时返回。
 

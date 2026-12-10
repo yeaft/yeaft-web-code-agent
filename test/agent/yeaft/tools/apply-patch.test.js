@@ -59,9 +59,21 @@ describe('ApplyPatch', () => {
     }, { cwd }));
 
     expect(result.errorEffect).toBe('none');
-    expect(result.error).toMatch(/second\.txt/);
+    expect(result.error).toMatch(/file line 1.*second\.txt.*hunk at patch line 8.*FileRead/);
+    expect(result.error).not.toMatch(/stale|actual/);
+    expect(fsp.mkdir).not.toHaveBeenCalled();
     expect(readFileSync(first, 'utf8')).toBe('one\n');
     expect(readFileSync(second, 'utf8')).toBe('actual\n');
+  });
+
+  it('identifies invalid unified ranges without echoing hunk text', async () => {
+    const file = join(cwd, 'source.txt');
+    writeFileSync(file, 'original\n');
+    const patch = ['--- a/source.txt', '+++ b/source.txt', '@@ -1,2 +1 @@', '-SECRET', '+changed'].join('\n');
+    const result = parseResult(await applyPatch.execute({ patch }, { cwd }));
+    expect(result).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/source\.txt.*hunk at patch line 3.*line counts.*bare @@/) });
+    expect(result.error).not.toContain('SECRET');
+    expect(readFileSync(file, 'utf8')).toBe('original\n');
   });
 
   it.skipIf(process.platform === 'win32')('rejects target and ancestor symlinks without changing any source', async () => {
@@ -227,8 +239,25 @@ describe('ApplyPatch', () => {
       }, { cwd }));
 
       expect(result.errorEffect).toBe('none');
-      expect(result.error).toMatch(/Ambiguous patch hunk/);
+      expect(result.error).toMatch(/Ambiguous patch hunk.*file lines 1 and 3.*dup\.js.*hunk at patch line 3.*exact context/);
       expect(readFileSync(file, 'utf8')).toBe('return 1;\nfoo();\nreturn 1;\n');
+    });
+
+    it.each([
+      ['an empty hunk', ['@@', '-two', '+TWO', '@@'], /no additions or deletions.*second\.txt.*patch line 8.*omit this hunk/],
+      ['a byte-identical replacement', ['@@', '-two', '+two'], /second\.txt.*would not change the file.*patch line 5/],
+    ])('does not create an earlier file when a later block has %s', async (_, second, error) => {
+      writeFileSync(join(cwd, 'second.txt'), 'two\r\n');
+      const patch = [
+        '*** Begin Patch', '*** Add File: nested/first.txt', '+content',
+        '*** Update File: second.txt', ...second, '*** End Patch',
+      ].join('\n');
+      const result = parseResult(await applyPatch.execute({ patch }, { cwd }));
+      expect(result.errorEffect).toBe('none');
+      expect(result.error).toMatch(error);
+      expect(fsp.mkdir).not.toHaveBeenCalled();
+      expect(readdirSync(cwd)).toEqual(['second.txt']);
+      expect(readFileSync(join(cwd, 'second.txt'), 'utf8')).toBe('two\r\n');
     });
 
     it.each([
@@ -287,6 +316,8 @@ describe('ApplyPatch', () => {
         ].join('\n'),
       }, { cwd }));
       expect(stale.errorEffect).toBe('none');
+      expect(stale.error).toMatch(/context not found.*second\.txt.*hunk at patch line 7.*FileRead/);
+      expect(stale.error).not.toContain('missing');
       expect(readFileSync(first, 'utf8')).toBe('one\n');
 
       const del = parseResult(await applyPatch.execute({

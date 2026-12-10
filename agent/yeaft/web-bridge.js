@@ -6131,6 +6131,7 @@ function handleEngineEvent(event, hctx) {
         name: event.name,
         durationMs: event.durationMs,
         isError: event.isError,
+        toolOutcome: event.toolOutcome,
       }, envelope);
       break;
 
@@ -8611,7 +8612,18 @@ export async function handleYeaftDreamTrigger(msg = {}) {
  * missing, we still reply with an empty snapshot so the UI can render
  * a placeholder rather than spin forever.
  */
-export async function handleYeaftFetchToolStats(_msg = {}) {
+export async function handleYeaftFetchToolStats(msg = {}) {
+  const socket = ctx.ws;
+  const routing = { requestId: msg.requestId, _requestClientId: msg._requestClientId };
+  // Old Servers forward requestId but strip response envelope fields. Carry
+  // the echo inside their registered-array projection only for that route;
+  // older browsers ignore non-string entries when rendering tool names.
+  const legacyEcho = !msg._requestClientId && ctx.agentId && typeof msg.requestId === 'string'
+    && /^toolstats_[0-9a-f-]{36}$/.test(msg.requestId)
+    ? { toolStatsCorrelation: { agentId: ctx.agentId, requestId: msg.requestId } } : null;
+  const reply = payload => sendToServer({ type: 'yeaft_tool_stats', ...routing, ...payload,
+    ...(legacyEcho ? { registered: [...payload.registered, legacyEcho] } : {}),
+  }, { isCurrent: () => ctx.ws === socket });
   let snapshot = {};
   let registered = [];
   let unused = [];
@@ -8632,17 +8644,14 @@ export async function handleYeaftFetchToolStats(_msg = {}) {
       unused = session.toolStats.getRegisteredButUncalled(registered);
     }
   } catch (err) {
-    sendToServer({
-      type: 'yeaft_tool_stats',
+    return reply({
       snapshot: {},
       registered: [],
       unused: [],
       error: err && err.message ? err.message : String(err),
     });
-    return;
   }
-  sendToServer({
-    type: 'yeaft_tool_stats',
+  return reply({
     snapshot,
     registered,
     unused,
