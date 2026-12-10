@@ -7,6 +7,8 @@ import {
   __resetMcpConnectionPoolForTests,
   createMCPManager,
 } from '../../../agent/yeaft/mcp.js';
+import { buildMcpFlattenedTools } from '../../../agent/yeaft/tools/mcp-tools.js';
+import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 
 vi.mock('child_process', () => ({ spawn: vi.fn() }));
 
@@ -55,10 +57,10 @@ class FakeChild extends EventEmitter {
     this.stdout.emit('data', JSON.stringify({ jsonrpc: '2.0', id: request.id, result, error }) + '\n');
   }
 
-  async initialize() {
+  async initialize(tools = [{ name: 'echo' }]) {
     this.reply('initialize', {});
     await this.waitForWrite('tools/list');
-    this.reply('tools/list', { tools: [{ name: 'echo' }] });
+    this.reply('tools/list', { tools });
   }
 }
 
@@ -81,6 +83,119 @@ afterEach(async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+async function connectAdapter(name, tools) {
+  const manager = new MCPManager();
+  const connected = manager.connect({ ...config, name });
+  const child = children.at(-1);
+  await child.initialize(tools);
+  await connected;
+  const registry = new ToolRegistry().registerAll(buildMcpFlattenedTools(manager));
+  return { registry, child };
+}
+
+describe('targeted MCP tool adapters', () => {
+  const ask = 'mcp__workiq__ask';
+  const repl = 'mcp__node_repl__js';
+
+  it('lets WorkIQ ask finish beyond the old RPC and registry deadlines, without losing result references', async () => {
+    const { registry, child } = await connectAdapter('workiq', [{ name: 'ask' }]);
+    const controller = new AbortController();
+    const input = { question: 'fixture question' };
+    const call = registry.execute(ask, input, { signal: controller.signal }).catch(err => err);
+    expect(child.messages.at(-1).params).toEqual({ name: 'ask', arguments: input });
+    await vi.advanceTimersByTimeAsync(95_000);
+    const resourceLink = { type: 'resource_link', name: 'Example', uri: 'example://item' };
+    child.reply('tools/call', {
+      content: [{ type: 'text', text: 'fixture answer' }, resourceLink],
+      structuredContent: { resultId: 'fixture-result-id' },
+    });
+    expect(JSON.parse(await call)).toEqual({
+      text: 'fixture answer', structuredContent: { resultId: 'fixture-result-id' }, resourceLinks: [resourceLink],
+    });
+    controller.abort();
+    expect(child.messages.filter(msg => msg.method === 'notifications/cancelled')).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('reports the ask RPC reply deadline, cancels only that request, and never retries it', async () => {
+    const { registry, child } = await connectAdapter('workiq', [{ name: 'ask' }]);
+    const input = { question: 'fixture timeout' };
+    const call = registry.execute(ask, input).catch(err => err);
+    const { id } = child.messages.at(-1);
+    await vi.advanceTimersByTimeAsync(120_000);
+    const error = await call;
+    expect(error.message).toMatch(/RPC call "tools\/call" to "workiq" timed out \(120000ms\).*Server completion is unknown/);
+    expect(child.messages.at(-1)).toEqual({
+      jsonrpc: '2.0', method: 'notifications/cancelled',
+      params: { requestId: id, reason: 'Client reply deadline exceeded' },
+    });
+    child.reply('tools/call', { late: true });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(child.messages.filter(msg => msg.method === 'tools/call')).toHaveLength(1);
+  });
+
+  it('does not dispatch a pre-cancelled ask and leaves a sibling WorkIQ request running after abort', async () => {
+    const { registry, child } = await connectAdapter('workiq', [{ name: 'ask' }, { name: 'retrieve' }]);
+    await expect(registry.execute(ask, {}, { signal: AbortSignal.abort() })).rejects.toMatchObject({
+      name: 'AbortError', message: expect.stringContaining('before dispatch'),
+    });
+    expect(child.messages.some(msg => msg.method === 'tools/call')).toBe(false);
+    const controller = new AbortController();
+    const call = registry.execute(ask, {}, { signal: controller.signal }).catch(err => err);
+    const { id } = child.messages.at(-1);
+    const sibling = registry.execute('mcp__workiq__retrieve', { id: 'fixture-result-id' });
+    controller.abort();
+    expect(await call).toMatchObject({ name: 'AbortError', message: expect.stringContaining('Server completion is unknown') });
+    expect(child.messages.at(-1)).toMatchObject({ method: 'notifications/cancelled', params: { requestId: id } });
+    child.reply('tools/call', { content: [{ type: 'text', text: 'retrieved' }] });
+    await expect(sibling).resolves.toBe('retrieved');
+    expect(vi.getTimerCount()).toBe(0);
+    expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  it('exposes targeted schema-preserving guidance and keeps other RPCs on their original budget', async () => {
+    const inputSchema = { type: 'object', properties: { reference: { type: 'string' } } };
+    const { registry, child } = await connectAdapter('workiq', [
+      { name: 'retrieve' }, { name: 'fetch', inputSchema }, { name: 'other', description: 'Other tool' },
+    ]);
+    const other = 'mcp__workiq__other';
+    const fetch = registry.get('mcp__workiq__fetch');
+    const retrieve = registry.get('mcp__workiq__retrieve');
+    expect(fetch.parameters).toEqual(inputSchema);
+    expect(fetch.description).toMatch(/exact reference.*authorized WorkIQ account/);
+    expect(retrieve.description).toMatch(/prior connector results.*access is denied/);
+    expect(fetch.timeoutMs).toBeUndefined();
+    expect(retrieve.timeoutMs).toBeUndefined();
+    expect(registry.get(other)).toMatchObject({ description: 'Other tool' });
+    const call = registry.execute(other, {}).catch(err => err);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect((await call).message).toBe('RPC call "tools/call" to "workiq" timed out (30000ms)');
+    expect(child.messages.at(-1).method).toBe('tools/call');
+  });
+
+  it.each([
+    ["SyntaxError: Identifier 'fixture' has already been declared", 'Top-level bindings persist', false],
+    ['ReferenceError: process is not defined', 'Use the documented REPL APIs', false],
+    ['node_repl kernel crashed', 'Do not replay cells or assume bindings survived', true],
+    ['Unexpected token', null, false],
+  ])('preserves REPL error %s and only adds supported guidance', async (message, hint, rpcError) => {
+    const { registry, child } = await connectAdapter('node_repl', [{ name: 'js' }]);
+    expect(registry.get(repl).description).toMatch(/bindings survive calls.*process is unavailable.*Do not replay/);
+    const call = registry.execute(repl, {}).catch(err => err);
+    if (rpcError) child.reply('tools/call', undefined, { message });
+    else child.reply('tools/call', { isError: true, content: [{ type: 'text', text: message }] });
+    const error = await call;
+    if (hint) {
+      expect(error.message).toContain(message);
+      expect(error.message).toContain(hint);
+      expect(error.cause.message).toContain(message);
+    } else expect(error.message).toBe(message);
+    expect(child.messages.filter(msg => msg.method === 'tools/call')).toHaveLength(1);
+    expect(child.kill).not.toHaveBeenCalled();
+  });
 });
 
 describe('MCP client stdio lifecycle', () => {
