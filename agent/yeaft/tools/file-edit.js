@@ -122,7 +122,7 @@ Set replace_all: true only when every matching occurrence should change. LF and 
 
 用一次近期的 FileRead 读取相关行，原样复制最短且唯一的 old_string，不要带上 FileRead 的行号或前缀。空白和缩进必须精确；仅在需要消除歧义时带上相邻行。
 
-只有确实要改动所有匹配项时才设置 replace_all: true。仅在没有精确匹配时将 LF 和 CRLF 视为等价；替换时保留原文件的换行风格。仅在新建文件或完整重写短文件时使用 FileWrite。`
+只有确实要改动所有匹配项时才设置 replace_all: true。仅在没有精确匹配时将 LF 和 CRLF 视为等价；替换时保留原文件的换行风格。仅在新建文件或完整重写简短文件时使用 FileWrite。`
   },
   parameters: {
     type: 'object',
