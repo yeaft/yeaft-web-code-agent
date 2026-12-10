@@ -2,7 +2,7 @@
 /**
  * yeaft-stats — CLI entry for tool-call usage statistics.
  *
- * Reads `~/.yeaft/stats/tool-usage.json` and renders a table (default),
+ * Reads instance tool statistics and renders a table (default),
  * lists tools that have never been called (`--unused`), or dumps raw
  * JSON (`--json`).
  *
@@ -10,13 +10,11 @@
  *   yeaft-stats               # ranked table by call count (desc)
  *   yeaft-stats --unused      # tools registered but never called
  *   yeaft-stats --json        # raw snapshot (pipe-friendly)
- *   yeaft-stats --reset       # delete the stats file
+ *   yeaft-stats --reset       # delete current and legacy stats files
  *   yeaft-stats --yeaft-dir=/path
  *   yeaft-stats --help
  */
 
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { ToolUsageStats } from '../yeaft/stats/tool-usage.js';
 import { allTools } from '../yeaft/tools/index.js';
 import { formatMs, formatPct, formatLastCalled } from '../yeaft/stats/format.js';
@@ -46,7 +44,7 @@ Usage:
   yeaft-stats               Ranked table by call count (desc)
   yeaft-stats --unused      Tools registered but never called
   yeaft-stats --json        Raw JSON snapshot (pipe-friendly)
-  yeaft-stats --reset       Delete the stats file
+  yeaft-stats --reset       Delete current and legacy stats files
   yeaft-stats --yeaft-dir=/path
   yeaft-stats --help        Show this message`);
 }
@@ -122,9 +120,8 @@ async function main() {
     process.exit(0);
   }
 
-  const yeaftDir = opts.yeaftDir || join(homedir(), '.yeaft');
-  const statsPath = join(yeaftDir, 'stats', 'tool-usage.json');
-  const stats = new ToolUsageStats({ path: statsPath });
+  const stats = new ToolUsageStats({ yeaftDir: opts.yeaftDir || undefined });
+  const statsPath = stats.path;
 
   if (opts.reset) {
     await stats.reset();
