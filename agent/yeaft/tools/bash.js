@@ -205,6 +205,20 @@ async function runCommand(command, { cwd, timeout, signal, runtimePlatform, runP
   };
 }
 
+// Advisory only: command text is not a complete PowerShell AST, and a real
+// command failure can have the same exit code. Never rewrite or replay it.
+function shortPowerShellPipelineHint(command, platform, result) {
+  if (platform.shellFamily !== 'powershell' || result.exitCode !== 1 || result.timedOut
+      || result.terminationError || !result.stdout?.trim() || result.stderr?.trim()) return undefined;
+  const stages = command.matchAll(/\|[^\S\r\n]*(?:Select-Object|select)\b([^|;'"`\r\n]*)(?=[|;\r\n]|$)/gi);
+  for (const [, args] of stages) {
+    if (/(?:^|\s)-First(?=\s|:|$)/i.test(args) && !/(?:^|\s)-Wait(?=\s|:|$)/i.test(args)) {
+      return 'PowerShell Select-Object -First may have stopped the upstream command early. This does not prove the command succeeded. For a finite read-only check, prefer the upstream command’s own limit (for example git log -1), or add -Wait. Inspect any side effects before retrying.';
+    }
+  }
+  return undefined;
+}
+
 const bashTool = defineTool({
   name: 'Bash',
   description: {
@@ -217,6 +231,7 @@ the configured Windows shell (PowerShell by default, or cmd when configured).
 Guidelines:
 - Commands run in the working directory (cwd from context)
 - Match command syntax to the Agent OS shown in the runtime_platform prompt
+- In PowerShell prefer CLI-native output limits (e.g. git log -1 instead of piping to Select-Object -First 1). If a finite external command needs that pipeline, use Select-Object -First N -Wait to avoid ending the upstream command early.
 - Timeout defaults to 2 minutes (max 10 minutes)
 - Large outputs retain a bounded head/tail (256KB per stream); capture limits do not stop the command. Use background tasks for persistent full logs
 - Use absolute paths when possible
@@ -232,6 +247,7 @@ Guidelines:
 
 使用指南：
 - 命令在工作目录中执行（上下文中的 cwd）
+- PowerShell 优先用 CLI 自带的输出限制（例如用 git log -1，不接 Select-Object -First 1）。对会自行结束的外部命令必须用管道时，加 -Wait，避免提前结束上游命令。
 - 默认超时 2 分钟（最大 10 分钟）
 - 大输出有界保留首尾（每个流 256KB），不因输出上限终止命令；需要持久完整日志时使用后台任务
 - 尽量使用绝对路径
@@ -245,9 +261,11 @@ Guidelines:
   descriptionByProtocol: {
     anthropic: {
       en: `Run a non-interactive command in the Agent cwd and shell (see runtime_platform; PowerShell or cmd on Windows). No stdin. Timeout: 2 min default, 10 min max. stdout/stderr are captured separately with bounded head/tail.
+In PowerShell prefer CLI-native output limits (e.g. git log -1), or use Select-Object -First N -Wait for finite external commands.
 Put independent read-only tool calls in the same response. Combine related shell checks in one command when no model decision is needed between steps. For verification, run focused assertions for the requested behavior, not just diagnostic prints; preserve exit status and show only useful evidence.
 Keep short commands (tens of seconds) and start/check/test/cleanup flows in one foreground call. Use background=true for longer finite jobs or concurrent work; when automatic delivery is promised, continue independent work or end your response to wait without polling. Set background=true and persistent=true for dev servers or watchers that must not wake the model. Inspect termination status before retrying.`,
       zh: `在 Agent 的工作目录用当前 Shell 执行命令（见 runtime_platform；Windows 使用 PowerShell 或 cmd）。不支持 stdin；默认超时 2 分钟、最多 10 分钟；分别保留 stdout/stderr 的头尾。
+PowerShell 优先使用命令自带的输出限制（例如 git log -1）；对会自行结束的外部命令用 Select-Object -First N 时加 -Wait。
 同一轮发出彼此独立的只读工具调用。不需要模型在中间做决定时，把相关 Shell 检查合在一条命令里。验证时用针对用户要求的断言，而不是只打印诊断信息；保留退出状态，只输出有用证据。
 几十秒内的短命令和启服、探活、测试、清理闭环用一次前台调用。耗时较长或可并行的一次性任务用 background=true；如果会自动回传结果，先做其他独立工作或结束当前回复等待，不要轮询。开发服务器或 watcher 同时设置 background=true 和 persistent=true，退出不唤回模型；超时后先确认进程清理状态再重试。`,
     },
@@ -437,6 +455,7 @@ Keep short commands (tens of seconds) and start/check/test/cleanup flows in one 
           terminationError: result.terminationError || null,
           cwd,
           output: output || '(no output)',
+          hint: shortPowerShellPipelineHint(command, runtimePlatform, result),
           replaySafe: false,
         });
       }

@@ -8,7 +8,7 @@ export function createWebResearchState() {
   return {
     searches: [],
     fetches: new Map(),
-    authorizationFailures: new Map(),
+    terminalFetchFailures: new Map(),
     inFlight: new Map(),
     completedCalls: 0,
   };
@@ -118,7 +118,7 @@ export async function withWebDeadline(signal, work, timeoutMs = WEB_REQUEST_TIME
   }
 }
 
-/** Share only active identical calls. Settled errors/cancellation are NEVER cached. */
+/** Share only active identical calls; reuse of settled evidence belongs to the caller. */
 export async function shareWebRequest(state, key, signal, work) {
   signal?.throwIfAborted();
   if (!state) return work();

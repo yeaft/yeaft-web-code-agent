@@ -11,6 +11,10 @@ import {
   shareWebRequest, webFetchKey, webHttpFailure, webRequestFailure, withWebDeadline,
 } from '../web-research.js';
 
+// Only confirmed access/missing responses are reusable across response formats,
+// and only within this query. Never memoize transport, timeout or 5xx failures.
+const TERMINAL_HTTP_STATUSES = new Set([401, 403, 404, 410]);
+
 /** Strip HTML tags and normalize whitespace for readability. */
 function htmlToText(html) {
   // Remove common site chrome before applying the caller's length budget.
@@ -51,6 +55,7 @@ Use this to read documentation, articles, or any web page.
 
 Guidelines:
 - Provide the full URL including protocol (https://)
+- Use an exact URL from the user, a search result or official documentation; do not guess paths. After 401/403/404/410, find a different verified URL or report the access barrier; changing output format will not retry that URL in this query.
 - Fetch one authoritative relevant page first; inspect it before fetching alternatives
 - Set max_length to the smallest useful content budget. Large pages are truncated; use a more targeted source rather than repeatedly fetching the same URL
 - For APIs, the raw response body is returned as-is
@@ -61,6 +66,7 @@ Guidelines:
 
 使用指南：
 - 提供完整 URL 含协议（https://）
+- 使用用户、搜索结果或官方文档给出的确切 URL，不要猜路径。遇到 401/403/404/410，换成已核对的其他网址或如实说明访问限制；本轮仅修改输出格式不会重新请求该 URL。
 - 先抓取一个最权威、最相关的页面；检查结果后再决定是否抓取备选页面
 - 将 max_length 设为满足需要的最小内容预算。大页面会截断；应改用更定向的来源，而不是重复抓取同一 URL
 - 对 API 请求，原始响应体原样返回
@@ -125,6 +131,10 @@ Guidelines:
       if (prior) return attachResearchGuidance(prior, research, {
         reused: true, reuseReason: 'This URL and response mode already succeeded in this query. Use polling:true only for requested live status checks.',
       });
+      const priorFailure = !polling && research?.terminalFetchFailures.get(canonicalUrl);
+      if (priorFailure) return attachResearchGuidance(priorFailure, research, {
+        reused: true, reuseReason: 'No new request was sent. This URL already returned this HTTP status in the current query; response formatting cannot change access or URL validity.',
+      });
       const output = await shareWebRequest(research, JSON.stringify(['fetch', key, polling]), signal, async () => {
         let result;
         try {
@@ -150,18 +160,13 @@ Guidelines:
           result = { ...webRequestFailure(error, signal), url: visibleUrl };
         }
         recordWebResearchCall(research);
-        const previousAuth = research?.authorizationFailures.get(canonicalUrl);
-        if (previousAuth && result.error) {
-          result.priorAuthorizationFailure = previousAuth;
-          result.hint += ' This same URL previously denied access in this query; check public access before retrying.';
-        }
         const output = JSON.stringify(result);
         if (research) {
           if (!result.error) {
             setBounded(research.fetches, key, output);
-            research.authorizationFailures.delete(canonicalUrl);
-          } else if ([401, 403].includes(result.status)) {
-            setBounded(research.authorizationFailures, canonicalUrl, { status: result.status, url: result.url });
+            research.terminalFetchFailures.delete(canonicalUrl);
+          } else if (TERMINAL_HTTP_STATUSES.has(result.status)) {
+            setBounded(research.terminalFetchFailures, canonicalUrl, output);
           }
         }
         return output;

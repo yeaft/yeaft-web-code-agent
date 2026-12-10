@@ -57,7 +57,7 @@
 - 项目规则复核针对工作区写入，而不是所有有副作用的工具。EnterWorktree、CloseAgent 等生命周期调用不因空路径触发虚假复核；Bash 命令文本不作为文件路径。未知扩展工具及不在精确只读白名单内的 Bash 仍保守处理，真实 FileEdit/FileWrite/ApplyPatch 写入及同批次隔离不放宽。规则选择元数据变化、但模型已看到的正文未变时，不制造一次失败重试。
 - `ViewImage` 复用附件读取的 Session ownership、符号链接和大小边界，允许读取当前 Session 在实例目录下的附件，不把整个实例的 Session 根目录加入白名单。项目图片与宿主显式 allowlist 的既有契约保持；缺失文件、其他 Session 和访问拒绝仍是真实失败。
 - WebSearch/WebFetch 的 deadline 同时约束请求和响应体读取，并合并调用方取消信号；搜索取消后不再尝试其他 backend。后端明确返回的零结果是成功；bot challenge、未知 HTML 和外部 HTTP 拒绝不能伪装成零结果。
-- 网页证据账本仅属于当前 query，跨 loop 共享、跨用户 turn/Session/子 Engine 不复用。只复用成功结果和共享进行中的相同请求，503、取消和其他失败可在后续调用重试。搜索只 trim 首尾空白，不合并大小写、C++、site:、否定词或引号变体；相似查询只提示证据缺口，不强制阻断。WebFetch 的 URL identity 忽略 fragment，但保留查询参数、响应模式和长度预算；`polling: true` 绕过已完成结果复用。
+- 网页证据账本仅属于当前 query，跨 loop 共享、跨用户 turn/Session/子 Engine 不复用。共享进行中的相同请求；成功结果按 URL、响应模式和长度预算复用。WebFetch 确认收到 401/403/404/410 后，本轮同一 URL 复用原 HTTP 错误（明确没有再发请求），换输出格式不会改变访问结果；503、取消和其他失败不缓存。URL 忽略 fragment，但保留查询参数；用户要求轮询实时状态时，`polling: true` 绕过已完成结果复用。搜索只 trim 首尾空白，不合并大小写、C++、site:、否定词或引号变体；相似查询只提示证据缺口，不强制阻断。
 - 401/403 提示只针对具体 URL，不封锁整台 host。重复研究给出有界收敛提示，不增加默认硬预算或新的摘要 LLM。外部访问限制仍如实返回，不绕过认证、反爬或服务商限制。
 - 地图展示使用 provider-specific 契约：OSM 仅需 `{ provider: 'openstreetmap' }`，由浏览器生成官方 embed；Google 必须提供官方 `pb` share URL。合法旧 OSM embed 规范化为 provider-only，任意或携带凭据的 URL 仍拒绝。
 
