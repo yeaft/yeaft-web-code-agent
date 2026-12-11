@@ -2983,6 +2983,14 @@ function button(wrapper, label, selector = 'button') {
   return match;
 }
 
+// Creation topbar tabs by view; empty media views are not rendered, so positions shift.
+function creationTab(wrapper, modality) {
+  const label = t(`creation.workbench.${modality}`);
+  const match = wrapper.findAll('.creation-wb-tab').find(tab => tab.get('span').text() === label);
+  expect(match, `Missing Creation tab ${label}`).toBeDefined();
+  return match;
+}
+
 // Creation documents open in Edit; tests that inspect rendered Markdown switch to Read.
 async function showReading(wrapper) {
   const read = wrapper.find('.canvas-segmented .canvas-seg-btn');
@@ -3007,6 +3015,12 @@ async function openCanvasOverflowAction(wrapper, label) {
   });
   expect(item, `Missing Canvas menu action: ${label}`).toBeDefined();
   await item.trigger('click');
+}
+
+// Font size and word count sit at the top of the document "···" menu.
+async function openCanvasTypography(wrapper) {
+  await wrapper.get(`[aria-label="${t('creation.canvas.moreActions')}"]`).trigger('click');
+  return wrapper.get(`.canvas-more-menu [role="group"][aria-label="${t('creation.canvas.typography')}"]`);
 }
 
 async function registerBrowserStores() {
@@ -3143,13 +3157,16 @@ describe('File Canvas and route-scoped composer references', () => {
     expect(toolbar.find(`[title="${t('creation.canvas.toc')}"]`).exists()).toBe(false);
     expect(toolbar.find('.canvas-status-pill').exists()).toBe(false);
     expect(toolbar.find('.canvas-word-count, .canvas-zoom-readout, .canvas-ref-btn').exists()).toBe(false);
-    const aa = button(toolbar, 'Aa');
-    await aa.trigger('click');
-    const typography = toolbar.get('.canvas-typography-popover');
+    // Typography is an occasional setting: no toolbar button of its own.
+    expect(toolbar.findAll('button').map(item => item.text())).not.toContain('Aa');
+    const typography = await openCanvasTypography(wrapper);
     expect(typography.get('.canvas-word-count').text()).toBe('3 words');
     expect(typography.get('.canvas-zoom-readout').text()).toBe('16px');
-    await typography.get(`[title="${t('git.zoomIn')}"]`).trigger('click');
+    await typography.get(`[role="menuitem"][aria-label="${t('git.zoomIn')}"]`).trigger('click');
     expect(typography.get('.canvas-zoom-readout').text()).toBe('17px');
+    // Adjusting the size keeps the menu open for the next step.
+    expect(wrapper.find('.canvas-more-menu').exists()).toBe(true);
+    await wrapper.get(`[aria-label="${t('creation.canvas.moreActions')}"]`).trigger('click');
     expect(toolbar.findAll('button').map(item => item.text())).not.toContain(t('creation.canvas.openInFiles'));
     await openCanvasOverflowAction(wrapper, t('creation.canvas.referenceFile'));
     expect(context.getCanvasContextRefs(routeKey)).toMatchObject([{ kind: 'doc', filePath: file.path }]);
@@ -3163,6 +3180,11 @@ describe('File Canvas and route-scoped composer references', () => {
     expect(wrapper.emitted('update:doc-status')).toEqual([['review']]);
     await wrapper.setProps({ docStatus: 'review' });
     expect(status.classes()).toContain('is-review');
+    // A chapter with only its title has nothing to navigate; Contents appears from two headings.
+    await wrapper.setProps({ file: { ...file, content: '# Chapter 1\n\nBody' } });
+    expect(toolbar.find(`[title="${t('creation.canvas.toc')}"]`).exists()).toBe(false);
+    await wrapper.setProps({ file: { ...file, content: '# Chapter 1\n\nBody\n\n## Scene 2\n\nMore' } });
+    expect(toolbar.find(`[title="${t('creation.canvas.toc')}"]`).exists()).toBe(true);
     localStorage.removeItem('yeaft.canvas.docFontSize');
   });
 
@@ -3184,8 +3206,7 @@ describe('File Canvas and route-scoped composer references', () => {
       await wrapper.get('.canvas-doc-tree-toggle').trigger('click');
       expect(wrapper.emitted('toggle-doc-tree')).toEqual([[]]);
 
-      await button(wrapper.get('.canvas-toolbar'), 'Aa').trigger('click');
-      const typography = wrapper.get('.canvas-typography-popover');
+      const typography = await openCanvasTypography(wrapper);
       await typography.get(`[title="${t('git.zoomIn')}"]`).trigger('click');
       await typography.get(`[title="${t('git.zoomIn')}"]`).trigger('click');
       expect(reader.element.style.fontSize).toBe('18px');
@@ -4820,12 +4841,9 @@ describe('Folder Creation and Files in Workbench', () => {
     expect(wrapper.findAll('.creation-wb-topbar')).toHaveLength(1);
     const topbar = () => wrapper.get('.creation-wb-topbar');
     expect(topbar().get('.creation-wb-title-trigger').text()).toBe('Atlas');
-    expect(topbar().findAll('[role="tab"]').map(tab => tab.text())).toEqual([
-      t('creation.workbench.docs'),
-      t('creation.workbench.images'),
-      t('creation.workbench.videos'),
-      t('creation.workbench.sources'),
-    ]);
+    // A book without media keeps empty Images / Videos views out of the topbar.
+    const tabLabels = () => topbar().findAll('[role="tab"]').map(tab => tab.text());
+    expect(tabLabels()).toEqual([t('creation.workbench.docs'), t('creation.workbench.sources')]);
     expect(topbar().findAll('.creation-wb-tab-count')).toHaveLength(0);
     expect(wrapper.get('.creation-wb-doc-tree-head').findAll('button').map(item => item.attributes('aria-label')))
       .toEqual([t('files.hideTree')]);
@@ -4856,6 +4874,15 @@ describe('Folder Creation and Files in Workbench', () => {
     }) }));
     await more().trigger('click');
     expect(categories().get('[aria-checked="true"]').text()).toBe(t('creation.category.office_doc'));
+    // Media Creations always show their media views, even while empty.
+    await button(categories(), t('creation.category.media'), '[role="radio"]').trigger('click');
+    await flushPromises();
+    expect(tabLabels()).toEqual([
+      t('creation.workbench.docs'),
+      t('creation.workbench.images'),
+      t('creation.workbench.videos'),
+      t('creation.workbench.sources'),
+    ]);
   });
 
   it('toggles the document tree from the Canvas toolbar without rendering a collapsed side rail', async () => {
@@ -4947,7 +4974,7 @@ describe('Folder Creation and Files in Workbench', () => {
     await flushPromises();
 
     // Sources tab shows count of all files under sources/ (including non-md PDFs)
-    const sourcesTab = wrapper.findAll('.creation-wb-tab')[3];
+    const sourcesTab = creationTab(wrapper, 'sources');
     expect(sourcesTab.get('span').text()).toBe(t('creation.workbench.sources'));
     expect(sourcesTab.get('.creation-wb-tab-count').text()).toBe('2');
 
@@ -5304,7 +5331,7 @@ describe('Folder Creation and Files in Workbench', () => {
     });
     const wrapper = render(CreationTab, { props: routeProps });
     await flushPromises();
-    await wrapper.findAll('.creation-wb-tab')[2].trigger('click');
+    await creationTab(wrapper, 'videos').trigger('click');
     await wrapper.get('.creation-wb-video-card').trigger('click');
     await flushPromises();
     const requests = () => send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'video_metadata');
@@ -5381,7 +5408,7 @@ describe('Folder Creation and Files in Workbench', () => {
     const sendFn = vi.fn(() => true);
     const composer = render(ChatInput, { props: { canvasRouteKey: routeKey, sendFn } });
     await flushPromises();
-    await tab.findAll('.creation-wb-tab')[3].trigger('click');
+    await creationTab(tab, 'sources').trigger('click');
     expect(composer.findAll('.canvas-context-chip')).toHaveLength(0);
     const sourceRow = tab.findAll('.creation-wb-source-row').find(row => row.text().includes('reference @writer.txt'));
     await sourceRow.get('.creation-wb-source-reference').trigger('click');
@@ -6543,8 +6570,8 @@ describe('Folder Creation and Files in Workbench', () => {
   });
 
   it.each([
-    [1, 'image', 'png', '.creation-wb-image-card'],
-    [2, 'video', 'mp4', '.creation-wb-video-card'],
+    ['images', 'image', 'png', '.creation-wb-image-card'],
+    ['videos', 'video', 'mp4', '.creation-wb-video-card'],
   ])('keeps the selection in tab %s (%s) by path after a rescan prepends a file', async (tab, kind, ext, card) => {
     const initial = `Z-selected.${ext}`;
     const added = `A-prepended.${ext}`;
@@ -6557,7 +6584,7 @@ describe('Folder Creation and Files in Workbench', () => {
     });
     const wrapper = render(CreationTab, { props: routeProps });
     await flushPromises();
-    await wrapper.findAll('.creation-wb-tab')[tab].trigger('click');
+    await creationTab(wrapper, tab).trigger('click');
     await flushPromises();
     await wrapper.get(card).trigger('click');
     await flushPromises();

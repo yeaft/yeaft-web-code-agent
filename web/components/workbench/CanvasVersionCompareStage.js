@@ -93,11 +93,31 @@ export default {
           <button
             v-if="batchRefMeta.length > 0"
             type="button"
-            class="canvas-compare-ref-pill"
+            class="canvas-tool-btn canvas-compare-ref-pill"
+            :class="{ active: showRefDetails }"
             :aria-expanded="showRefDetails"
             @click="showRefDetails = !showRefDetails"
           >{{ tr('creation.versions.refBadge', 'Refs: {count} ({chars} chars)', { count: batchRefMeta.length, chars: batchRefTotalChars }) }}</button>
           <span v-if="batch.prompt" class="canvas-compare-prompt-chip" :title="batch.prompt">{{ batch.prompt }}</span>
+          <!-- Candidates that produced no text stay visible with their recovery action. -->
+          <span v-if="problemCandidates.length" class="canvas-fuse-problems" role="status">
+            <span
+              v-for="item in problemCandidates"
+              :key="item.version.id"
+              class="canvas-fuse-problem"
+              :title="item.version.label + ' · ' + statusText(item.version.status, item.version.errorCode)"
+            >
+              <span class="canvas-compare-letter">{{ item.letter }}</span>
+              <span class="canvas-fuse-problem-label">{{ item.version.label }}</span>
+              <span class="canvas-compare-error-text">{{ statusText(item.version.status) }}</span>
+              <button
+                v-if="isRetryableDocVersion(item.version)"
+                type="button"
+                class="canvas-tool-btn canvas-tool-compact"
+                @click="$emit('retry-candidate', item.version)"
+              >{{ tr('common.retry', 'Retry') }}</button>
+            </span>
+          </span>
         </div>
         <div class="canvas-compare-header-right">
           <div class="canvas-compare-seg" role="tablist">
@@ -150,21 +170,6 @@ export default {
         <summary>{{ tr('creation.versions.originalSelectionLabel', 'Original selected passage ({chars} chars)', { chars: originalSelectionText.length }) }}</summary>
         <div class="canvas-compare-orig-body">{{ originalSelectionText }}</div>
       </details>
-
-      <!-- Candidates that produced no text stay visible with their recovery action. -->
-      <div v-if="problemCandidates.length" class="canvas-fuse-problems" role="status">
-        <span v-for="item in problemCandidates" :key="item.version.id" class="canvas-fuse-problem">
-          <span class="canvas-compare-letter">{{ item.letter }}</span>
-          <span class="canvas-fuse-problem-label">{{ item.version.label }}</span>
-          <span class="canvas-compare-error-text">{{ statusText(item.version.status, item.version.errorCode) }}</span>
-          <button
-            v-if="isRetryableDocVersion(item.version)"
-            type="button"
-            class="canvas-tool-btn canvas-tool-compact"
-            @click="$emit('retry-candidate', item.version)"
-          >{{ tr('common.retry', 'Retry') }}</button>
-        </span>
-      </div>
 
       <!-- Candidate switcher: always in Diff, narrow screens only in Compare & merge. -->
       <div
@@ -342,7 +347,7 @@ export default {
                     @click="startEdit(row.rowIndex, $event)"
                   >{{ row.result.text }}</div>
                   <div v-else class="canvas-fuse-placeholder" @click="startEdit(row.rowIndex)">
-                    {{ row.result.kind === 'edit' ? tr('creation.versions.fuseRemoved', 'Removed from the merge') : tr('creation.versions.fuseEmptyCell', 'Pick a paragraph on the left') }}
+                    {{ row.result.kind === 'edit' ? tr('creation.versions.fuseRemoved', 'Removed from the merge') : tr('creation.versions.fuseEmptyCell', 'Not picked yet: click this paragraph in any version') }}
                   </div>
                 </template>
               </div>

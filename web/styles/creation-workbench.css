@@ -2151,13 +2151,37 @@
 
 /* ==================== Narrow Container Responsive (<= 680px) ==================== */
 @container creation-wb (max-width: 680px) {
-  .creation-wb-topbar {
+  /* Four views need a row of their own; Docs + Sources still fit beside the title. */
+  .creation-wb-topbar.has-media-tabs {
     flex-wrap: wrap;
     row-gap: var(--space-1);
   }
 
   .creation-wb-title-trigger {
     max-width: 65%;
+  }
+
+  .creation-wb-topbar.has-media-tabs .creation-wb-tabs {
+    order: 3;
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .creation-wb-topbar.has-media-tabs .creation-wb-tab {
+    flex: 1;
+    justify-content: center;
+  }
+
+  .creation-wb-media-bar {
+    flex-wrap: wrap;
+    row-gap: var(--space-1);
+  }
+}
+
+@container creation-wb (max-width: 440px) {
+  .creation-wb-topbar {
+    flex-wrap: wrap;
+    row-gap: var(--space-1);
   }
 
   .creation-wb-topbar .creation-wb-tabs {
@@ -2169,11 +2193,6 @@
   .creation-wb-topbar .creation-wb-tab {
     flex: 1;
     justify-content: center;
-  }
-
-  .creation-wb-media-bar {
-    flex-wrap: wrap;
-    row-gap: var(--space-1);
   }
 }
 

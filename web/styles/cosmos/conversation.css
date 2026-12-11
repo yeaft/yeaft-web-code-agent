@@ -2063,23 +2063,10 @@
   color: #8df0cb;
 }
 
+/* Review is a regular toolbar toggle; hover and active come from .canvas-tool-btn. */
 .cosmos-workbench-host .canvas-review-trigger {
   border-radius: 999px;
   padding: 0 10px;
-  background: rgba(var(--p-accent-rgb), 0.12);
-  border: 1px solid rgba(var(--p-accent-rgb), 0.28);
-  color: var(--p-ink);
-}
-
-.cosmos-workbench-host .canvas-review-trigger:hover:not(:disabled) {
-  background: rgba(var(--p-accent-rgb), 0.20);
-  border-color: rgba(var(--p-accent-rgb), 0.46);
-}
-
-.cosmos-workbench-host .canvas-review-trigger.active {
-  background: rgba(var(--p-accent-rgb), 0.24);
-  border-color: rgba(var(--p-accent-rgb), 0.54);
-  color: var(--p-ink);
 }
 
 .cosmos-workbench-host .canvas-ref-btn {
@@ -2216,7 +2203,6 @@
 .cosmos-workbench-host .canvas-toc-rail,
 .cosmos-workbench-host .canvas-selection-bar,
 .cosmos-workbench-host .canvas-inline-popover,
-.cosmos-workbench-host .canvas-typography-popover,
 .cosmos-workbench-host .canvas-more-menu,
 .cosmos-workbench-host .canvas-media-loading-overlay {
   background: rgba(var(--p-tint-rgb), 0.92);

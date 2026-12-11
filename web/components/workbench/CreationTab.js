@@ -461,7 +461,7 @@ export default {
       <!-- ==================== ACTIVE WORKSPACE VIEW ==================== -->
       <div v-else class="creation-wb-workspace">
         <!-- Unified 40px Workspace Topbar (Title Switcher + Segmented Tabs + [+]/[···]) -->
-        <header class="creation-wb-topbar">
+        <header class="creation-wb-topbar" :class="{ 'has-media-tabs': showImagesTab || showVideosTab }">
           <button
             type="button"
             class="creation-wb-title-trigger"
@@ -490,6 +490,7 @@ export default {
               <span v-if="docFiles.length > 0" class="creation-wb-tab-count">{{ docFiles.length }}</span>
             </button>
             <button
+              v-if="showImagesTab"
               type="button"
               role="tab"
               class="creation-wb-tab"
@@ -501,6 +502,7 @@ export default {
               <span v-if="imageFiles.length > 0" class="creation-wb-tab-count">{{ imageFiles.length }}</span>
             </button>
             <button
+              v-if="showVideosTab"
               type="button"
               role="tab"
               class="creation-wb-tab"
@@ -1637,6 +1639,12 @@ export default {
     });
 
     const activeCategory = Vue.computed(() => resolveCreationCategory(activeCreation.value));
+    // Empty media views stay out of the topbar unless they are the point of the
+    // Creation or currently open; "+" still uploads media, which reveals them.
+    const showImagesTab = Vue.computed(() => imageFiles.value.length > 0
+      || activeModality.value === 'images' || activeCategory.value === 'media');
+    const showVideosTab = Vue.computed(() => videoFiles.value.length > 0
+      || activeModality.value === 'videos' || activeCategory.value === 'media');
     const activeBindingRevision = Vue.computed(() => (
       activeCreation.value?.workspaceBindingRevision
       || activeCreation.value?.incarnation
@@ -4183,6 +4191,8 @@ export default {
       agentCreations,
       activeTitle,
       activeCategory,
+      showImagesTab,
+      showVideosTab,
       activeSwatchClass,
       activeDocStatus,
       activeModality,

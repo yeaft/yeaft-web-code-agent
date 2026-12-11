@@ -89,7 +89,11 @@
   min-width: 0;
 }
 
+/* Grows into whatever its line leaves, so a wrapped group stays right-aligned and
+   only breaks apart when it no longer fits a full line. */
 .canvas-toolbar-right {
+  flex: 1 1 auto;
+  justify-content: flex-end;
   margin-left: auto;
 }
 
@@ -114,7 +118,7 @@
   font-weight: 500;
   line-height: 1;
   padding: 5px 10px;
-  min-height: 24px;
+  min-height: 22px;
   border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background var(--duration-fast) var(--ease-out),
@@ -171,10 +175,10 @@
   color: var(--text-primary);
 }
 
+/* Open / on state: a filled surface, no outline (one look for every toggle). */
 .canvas-tool-btn.active {
   background: var(--session-active);
   color: var(--text-primary);
-  border-color: var(--border-color);
 }
 
 .canvas-tool-btn:disabled {
@@ -247,6 +251,20 @@
 
 .canvas-auto-save-state:is([data-save-state="failed"], [data-save-state="conflict"]) {
   color: var(--error-text);
+}
+
+/* Narrow panes keep the toolbar on fewer rows: the steady "Saved" state is
+   announced but not shown; saving, offline and failure states stay visible. */
+@container canvas-pane (max-width: 640px) {
+  .canvas-auto-save-state[data-save-state="saved"] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
 }
 
 .canvas-save-btn {
@@ -857,11 +875,11 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  height: 26px;
+  height: 28px;
   padding: 0 var(--space-2);
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-color);
-  background: var(--bg-elevated);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-secondary);
   font-family: inherit;
   font-size: var(--font-size-2xs);
@@ -879,10 +897,14 @@
   color: var(--text-primary);
 }
 
+/* Draft is the default and reads like the other toolbar buttons; review and final are tinted. */
 .canvas-status-pill.is-draft {
-  background: var(--bg-sidebar);
-  border-color: var(--border-color);
   color: var(--text-secondary);
+}
+
+.canvas-status-pill.is-draft:hover {
+  background: var(--sidebar-hover);
+  color: var(--text-primary);
 }
 
 .canvas-status-pill.is-review {
@@ -905,51 +927,19 @@
   outline-offset: 1px;
 }
 
-.canvas-review-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  min-height: 28px;
-  padding: 0 var(--space-2);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-sm);
-  background: var(--bg-elevated);
-  color: var(--text-primary);
-  font-family: inherit;
-  font-size: var(--font-size-xs);
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background var(--duration-fast) var(--ease-out),
-              border-color var(--duration-fast) var(--ease-out),
-              color var(--duration-fast) var(--ease-out);
-}
-
-.canvas-review-trigger:hover:not(:disabled) {
-  background: var(--sidebar-hover);
-  border-color: var(--text-muted);
-}
-
-.canvas-review-trigger.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-blue);
-  color: var(--accent-blue);
-}
-
 .canvas-popover-wrap {
   position: relative;
   display: inline-flex;
   align-items: center;
 }
 
-.canvas-typography-popover,
 .canvas-more-menu {
   position: absolute;
   top: calc(100% + var(--space-1));
   right: 0;
   z-index: 45;
   min-width: 196px;
-  padding: var(--space-2);
+  padding: var(--space-1);
   border-radius: var(--radius-md);
   border: 1px solid var(--border-color);
   background: var(--bg-elevated);
@@ -957,13 +947,23 @@
   box-shadow: var(--shadow-md);
   display: flex;
   flex-direction: column;
-  gap: var(--space-1-5);
+  gap: 2px;
 }
 
-.canvas-more-menu {
-  min-width: 176px;
-  padding: var(--space-1);
-  gap: 2px;
+.canvas-more-menu > .canvas-tool-btn {
+  justify-content: flex-start;
+  width: 100%;
+}
+
+/* Font size and word count, first row of the document "···" menu */
+.canvas-typography-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 2px 2px var(--space-1);
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border-light);
 }
 
 .canvas-media-nav-inline {
@@ -1474,7 +1474,6 @@
 
 .cosmos-workbench-host .canvas-selection-bar,
 .cosmos-workbench-host .canvas-inline-popover,
-.cosmos-workbench-host .canvas-typography-popover,
 .cosmos-workbench-host .canvas-more-menu {
   background: var(--bg-elevated);
   border-color: var(--border-color);
@@ -2578,24 +2577,32 @@
   flex-shrink: 0;
 }
 
+/* Same look as the compare-stage candidate tabs: no outline, the chosen one filled. */
 .canvas-versions-batch-tab {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px var(--space-2);
+  min-height: 28px;
+  padding: 0 var(--space-2);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-color);
-  background: var(--bg-elevated);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-secondary);
   font-size: var(--font-size-2xs);
   cursor: pointer;
   flex-shrink: 0;
   max-width: 170px;
+  transition: background var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out);
+}
+
+.canvas-versions-batch-tab:hover {
+  background: var(--sidebar-hover);
+  color: var(--text-primary);
 }
 
 .canvas-versions-batch-tab.active {
-  border-color: var(--accent-blue);
-  background: var(--accent-soft);
+  background: var(--session-active);
   color: var(--text-primary);
   font-weight: 600;
 }
@@ -2694,30 +2701,23 @@
   min-width: 0;
 }
 
+.canvas-compare-header-right {
+  flex: 1 1 auto;
+  justify-content: flex-end;
+}
+
 .canvas-compare-title {
   font-size: var(--font-size-sm);
   color: var(--text-primary);
 }
 
-.canvas-compare-mode-pill,
-.canvas-compare-ref-pill {
+/* Batch facts read as plain text; only the references toggle is a (ghost) button. */
+.canvas-compare-mode-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px var(--space-2);
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-color);
-  background: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: var(--font-size-2xs);
-}
-
-.canvas-compare-ref-pill {
-  cursor: pointer;
-}
-
-.canvas-compare-ref-pill:hover {
-  border-color: var(--accent-blue);
-  color: var(--text-primary);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
 }
 
 .canvas-compare-prompt-chip {
@@ -2729,14 +2729,15 @@
   white-space: nowrap;
 }
 
+/* Same control as the Read / Edit switch */
 .canvas-compare-seg {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--bg-sidebar);
-  border: 1px solid var(--border-light);
+  border: 1px solid var(--border-color);
 }
 
 .canvas-compare-sync-toggle {
@@ -2866,16 +2867,13 @@
   border: 0;
 }
 
-/* Compare & merge: candidates without text keep their recovery action */
+/* Compare & merge: candidates without text keep their recovery action in the header */
 .canvas-fuse-problems {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
-  gap: var(--space-1-5) var(--space-4);
-  padding: var(--space-1-5) var(--space-3);
-  border-bottom: 1px solid var(--border-light);
-  background: var(--bg-workbench);
+  gap: var(--space-1) var(--space-3);
+  min-width: 0;
   font-size: var(--font-size-xs);
-  flex-shrink: 0;
 }
 
 .canvas-fuse-problem {
@@ -2883,10 +2881,11 @@
   align-items: center;
   gap: var(--space-1-5);
   min-width: 0;
+  max-width: 100%;
 }
 
 .canvas-fuse-problem-label {
-  max-width: 220px;
+  max-width: 150px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2896,7 +2895,7 @@
 /* Candidate switcher: always for Diff, narrow screens for Compare & merge */
 .canvas-fuse-tabs {
   display: none;
-  gap: var(--space-1-5);
+  gap: 2px;
   padding: var(--space-1-5) var(--space-3);
   border-bottom: 1px solid var(--border-light);
   overflow-x: auto;
@@ -2908,26 +2907,34 @@
   display: flex;
 }
 
+/* Candidate tabs look like the Creation view tabs: no outline, the chosen one filled. */
 .canvas-fuse-tab {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1-5);
-  min-height: 32px;
+  min-height: 28px;
   max-width: 220px;
-  padding: 0 var(--space-2-5);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-pill);
-  background: var(--bg-elevated);
+  padding: 0 var(--space-2);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--text-secondary);
   font-family: inherit;
   font-size: var(--font-size-xs);
+  font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out);
+}
+
+.canvas-fuse-tab:hover {
+  background: var(--sidebar-hover);
+  color: var(--text-primary);
 }
 
 .canvas-fuse-tab.active {
-  border-color: var(--accent-blue);
-  background: var(--accent-soft);
+  background: var(--session-active);
   color: var(--text-primary);
 }
 
@@ -3025,7 +3032,6 @@
 }
 
 .canvas-fuse-base-btn.active {
-  border-color: var(--accent-blue);
   background: var(--accent-soft);
   color: var(--accent-blue);
 }
@@ -3151,6 +3157,28 @@
   margin-bottom: var(--space-1);
 }
 
+/* An unpicked paragraph is one line: the hint, then Edit at its end. */
+.canvas-fuse-result.is-empty {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+}
+
+.canvas-fuse-result.is-empty > .canvas-fuse-result-meta {
+  order: 2;
+  margin: 0;
+}
+
+.canvas-fuse-result.is-empty > .canvas-fuse-placeholder {
+  flex: 1;
+  min-width: 0;
+}
+
+.canvas-fuse-result.is-empty > .canvas-fuse-editor {
+  flex: 1;
+}
+
 .canvas-fuse-source {
   color: var(--accent-blue);
   font-size: var(--font-size-2xs);
@@ -3259,8 +3287,10 @@
 
 .canvas-fuse-footer-actions {
   display: flex;
+  flex: 1 1 auto;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-1-5);
   margin-left: auto;
 }
