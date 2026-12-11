@@ -805,6 +805,7 @@ export default {
               :current-content-hash="activeDocCurrentHash"
               :external-focus-batch="canvasFocusBatch"
               :resume-view-key="workspaceResumeKey ? workspaceResumeKey + ':canvas' : ''"
+              default-doc-mode="edit"
               :resolve-media-url="resolveCreationRelativeMediaUrl"
               :media-url-version="mediaPreviewVersion"
               @toggle-doc-tree="docTreeOpen = !docTreeOpen"

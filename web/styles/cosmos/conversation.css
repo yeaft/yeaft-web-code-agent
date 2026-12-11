@@ -2239,6 +2239,11 @@
   background: rgb(var(--p-tint-rgb));
 }
 
+/* Rows scroll under the sticky candidate header; keep it opaque for the same reason. */
+.cosmos-workbench-host .canvas-fuse-head {
+  background: rgb(var(--p-tint-rgb));
+}
+
 .cosmos-workbench-host .quick-open-dialog,
 .cosmos-workbench-host .folder-picker-dialog {
   max-width: calc(100% - 24px);

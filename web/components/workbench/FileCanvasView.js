@@ -16,6 +16,7 @@ import {
   locateSelectionInRawMarkdown,
   spliceExcerptIntoDocument,
 } from '../../utils/creation-doc-versions.js';
+import { fusionStateIsEmpty, loadFusionDraft } from '../../utils/creation-fusion.js';
 import { useCreationsStore } from '../../stores/creations.js';
 import { useCreationDocVersionsStore, supportsCreationDocVersions, isRetryableDocVersion } from '../../stores/creation-doc-versions.js';
 import { useChatStore } from '../../stores/chat.js';
@@ -579,6 +580,8 @@ export default {
     currentContentHash: { type: String, default: '' },
     externalFocusBatch: { type: Object, default: null },
     resumeViewKey: { type: String, default: '' },
+    /** Mode for documents without a remembered one: Creation writes, Files reads. */
+    defaultDocMode: { type: String, default: 'read' },
   },
   emits: [
     'update:content',
@@ -779,6 +782,23 @@ export default {
               <span aria-hidden="true">⧉</span>
               <span>{{ tr('creation.versions.trigger', 'Versions') }}</span>
               <span v-if="docVersionCount > 0" class="canvas-badge">{{ docVersionCount }}</span>
+            </button>
+
+            <button
+              v-if="fuseEntryBatch"
+              type="button"
+              class="canvas-tool-btn canvas-fuse-trigger"
+              :class="{ active: compareStageOpen && Boolean(liveCompareBatch), 'has-draft': Boolean(fuseEntryDraft) }"
+              :aria-pressed="compareStageOpen && Boolean(liveCompareBatch)"
+              :title="tr('creation.versions.fuseEntryTitle', 'Open the latest multi-model batch to compare and merge paragraph by paragraph')"
+              @click="toggleFuseStage"
+            >
+              <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                <path d="M4 3.5v4.5c0 2 1.5 3 3 3.5l3 1M16 3.5v4.5c0 2-1.5 3-3 3.5l-3 1M10 3.5v13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>{{ fuseEntryDraft ? tr('creation.versions.fuseResumeEntry', 'Resume merge') : tr('creation.versions.fuseEntry', 'Compare & merge') }}</span>
+              <span v-if="fuseEntryRunning" class="spinner-mini" aria-hidden="true"></span>
+              <span v-else class="canvas-badge">{{ fuseEntryBadge }}</span>
             </button>
 
             <button
@@ -1069,7 +1089,7 @@ export default {
             </article>
 
             <!-- Edit mode -->
-            <div v-else class="canvas-doc-editor-wrap">
+            <div v-else class="canvas-doc-editor-wrap" @focusout="rememberDocPosition" @keyup="rememberDocPosition">
               <textarea
                 ref="editorRef"
                 class="canvas-doc-editor"
@@ -1077,6 +1097,7 @@ export default {
                 v-model="editableContent"
                 :placeholder="$t('creation.canvas.docPlaceholder')"
                 spellcheck="false"
+                @scroll="rememberDocPosition"
                 @compositionstart="setEditorComposing(true)"
                 @compositionend="setEditorComposing(false)"
                 @change="setEditorComposing(false)"
@@ -1139,6 +1160,7 @@ export default {
             :has-disk-conflict="hasDiskConflict"
             :editor-busy="editorPickBlocked"
             :apply-in-flight="versionApplyInFlight"
+            :draft-key="liveCompareBatch ? fuseDraftKeyFor(liveCompareBatch.key) : ''"
             @close="closeCompareStage"
             @apply-version="onApplyReviewedVersion"
             @apply-fused-draft="onApplyFusedDraft"
@@ -1147,6 +1169,7 @@ export default {
             @retry-candidate="onContinueDocVersion"
             @cancel-version="onCancelCompareVersion"
             @copy-excerpt="onCopyVersionExcerpt"
+            @draft-change="fuseDraftRev += 1"
           />
 
           <!-- Multi-Lens Review Panel -->
@@ -1711,7 +1734,7 @@ export default {
     }
 
     // --- Document state ---
-    const docMode = Vue.ref('read');
+    const docMode = Vue.ref(props.defaultDocMode === 'edit' ? 'edit' : 'read');
     const reviewOpen = Vue.ref(false);
     const versionsOpen = Vue.ref(false);
     const versionsNarrowTab = Vue.ref('draft');
@@ -2001,6 +2024,7 @@ export default {
       if (tocOpen.value) {
         updateActiveHeading();
       }
+      rememberDocPosition();
     };
 
     const setDocMode = (mode, { focusEditor = true } = {}) => {
@@ -2696,6 +2720,74 @@ export default {
       compareBatchKey.value = '';
     };
 
+    // --- One-click Compare & merge entry ---
+    const fuseDraftRev = Vue.ref(0);
+    const rememberedBatchKey = Vue.ref('');
+    const fuseDraftKeyFor = batchKey => (
+      props.resumeViewKey && persistedDocKey.value && batchKey
+        ? `${props.resumeViewKey}:fusion:${JSON.stringify([persistedDocKey.value, batchKey])}`
+        : ''
+    );
+    const reviewableBatches = Vue.computed(() => {
+      if (!showVersionsButton.value || !versionsStore) return [];
+      const bucket = versionsStore.getBucket?.(props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value);
+      return groupVersionsIntoBatches(bucket?.versions || [])
+        .filter(group => group.kind === 'batch' && group.versions.length >= 2);
+    });
+    // The batch last worked on wins; otherwise the newest one.
+    const fuseEntryBatch = Vue.computed(() => {
+      const groups = reviewableBatches.value;
+      const remembered = rememberedBatchKey.value;
+      return (remembered && groups.find(group => group.key === remembered || group.batchId === remembered)) || groups[0] || null;
+    });
+    const fuseEntryDraft = Vue.computed(() => {
+      void fuseDraftRev.value;
+      const key = fuseEntryBatch.value ? fuseDraftKeyFor(fuseEntryBatch.value.key) : '';
+      const draft = key ? loadFusionDraft(key) : null;
+      return draft && !fusionStateIsEmpty(draft.state) ? draft : null;
+    });
+    const fuseEntryRunning = Vue.computed(() => Boolean(fuseEntryBatch.value?.versions.some(v => v?.status === 'running')));
+    const fuseEntryBadge = Vue.computed(() => {
+      const progress = fuseEntryDraft.value?.progress;
+      if (progress?.total) return `${progress.done}/${progress.total}`;
+      return String(fuseEntryBatch.value?.versions.filter(v => v?.status === 'ready').length || 0);
+    });
+    const toggleFuseStage = () => {
+      if (compareStageOpen.value && liveCompareBatch.value) {
+        closeCompareStage();
+        return;
+      }
+      const batch = fuseEntryBatch.value;
+      if (!batch) return;
+      reviewOpen.value = false;
+      closeAllMenus();
+      onOpenCompareStage({ batch });
+    };
+    Vue.watch(liveCompareBatch, (batch) => {
+      if (batch?.key) rememberedBatchKey.value = batch.key;
+    });
+
+    // Keep this document's version list live so the entry knows about new batches
+    // without opening the Versions panel first.
+    let docVersionsScopeKey = '';
+    Vue.watch(
+      () => [showVersionsButton.value, props.agentId, props.creationId, props.bindingRevision, persistedDocKey.value],
+      ([enabled, agentId, creationId, bindingRevision, filePath]) => {
+        if (docVersionsScopeKey) {
+          versionsStore?.unregisterOpenScope?.(docVersionsScopeKey);
+          docVersionsScopeKey = '';
+        }
+        if (!enabled || !versionsStore) return;
+        docVersionsScopeKey = versionsStore.registerOpenScope?.(agentId, creationId, bindingRevision, filePath) || '';
+        Promise.resolve(versionsStore.loadVersions?.(agentId, creationId, bindingRevision, filePath)).catch(() => {});
+      },
+      { immediate: true },
+    );
+    Vue.onBeforeUnmount(() => {
+      if (docVersionsScopeKey) versionsStore?.unregisterOpenScope?.(docVersionsScopeKey);
+      docVersionsScopeKey = '';
+    });
+
     const onContinueDocVersion = async (ver) => {
       if (!ver?.id || !versionsStore || !props.agentId || !props.creationId || !props.bindingRevision || !persistedDocKey.value) return;
       try {
@@ -2754,7 +2846,7 @@ export default {
       emit('apply-doc-version', { ...detail, reviewedView: captureApplyView() });
     };
 
-    const onApplyFusedDraft = async ({ label, content: fusedContent } = {}) => {
+    const onApplyFusedDraft = async ({ label, content: fusedContent, onApplied } = {}) => {
       if (!versionsStore || typeof fusedContent !== 'string') return;
       const reviewedView = captureApplyView();
       try {
@@ -2767,7 +2859,11 @@ export default {
           version: created.version,
           reviewedView,
           onDone: (ok, message) => {
-            if (ok) closeCompareStage();
+            if (ok) {
+              onApplied?.();
+              fuseDraftRev.value += 1;
+              closeCompareStage();
+            }
             if (message) showCanvasNotice(message);
           },
         });
@@ -2776,36 +2872,128 @@ export default {
       }
     };
 
+    // --- Resume: mode is per workspace; panels, merge stage and reading
+    // position are per document, so returning continues where work stopped.
+    const MAX_RESUMED_DOCS = 40;
+    const docResumeOf = (saved, filePath) => {
+      const entry = saved?.docs?.[filePath];
+      if (entry && typeof entry === 'object') return entry;
+      if (saved?.filePath !== filePath) return null;
+      // Earlier format: one document, the stage only reopened with the panel.
+      const batchKey = typeof saved.batchKey === 'string' ? saved.batchKey : '';
+      return { versionsOpen: saved.versionsOpen === true, compareOpen: saved.versionsOpen === true && Boolean(batchKey), batchKey };
+    };
+    const writeDocResume = (key, filePath, patch) => {
+      if (!key || !filePath) return;
+      const saved = readCreationResume(key) || {};
+      const docs = saved.docs && typeof saved.docs === 'object' && !Array.isArray(saved.docs) ? { ...saved.docs } : {};
+      docs[filePath] = { ...(docs[filePath] || docResumeOf(saved, filePath) || {}), ...patch, at: Date.now() };
+      const names = Object.keys(docs);
+      if (names.length > MAX_RESUMED_DOCS) {
+        names.sort((a, b) => (Number(docs[a]?.at) || 0) - (Number(docs[b]?.at) || 0))
+          .slice(0, names.length - MAX_RESUMED_DOCS)
+          .forEach((name) => { delete docs[name]; });
+      }
+      const { versionsOpen: _open, batchKey: _batch, ...rest } = saved;
+      writeCreationResume(key, { ...rest, filePath, mode: docMode.value, docs });
+    };
+
+    let pendingDocPosition = null;
+    let positionTimer = null;
+    let positionTarget = null;
+    const captureDocPosition = () => {
+      const position = {};
+      if (docScrollRef.value) position.readTop = Math.max(0, Math.round(docScrollRef.value.scrollTop || 0));
+      const editor = editorRef.value;
+      if (docMode.value === 'edit' && editor) {
+        position.editTop = Math.max(0, Math.round(editor.scrollTop || 0));
+        if (Number.isInteger(editor.selectionStart) && Number.isInteger(editor.selectionEnd)) {
+          position.selStart = editor.selectionStart;
+          position.selEnd = editor.selectionEnd;
+        }
+      }
+      return position;
+    };
+    const flushDocPosition = () => {
+      clearTimeout(positionTimer);
+      positionTimer = null;
+      const target = positionTarget;
+      positionTarget = null;
+      if (target?.position) writeDocResume(target.key, target.filePath, target.position);
+    };
+    const rememberDocPosition = () => {
+      if (pendingDocPosition || !props.resumeViewKey || !persistedDocKey.value || props.file?.loading) return;
+      positionTarget = { key: props.resumeViewKey, filePath: persistedDocKey.value, position: captureDocPosition() };
+      clearTimeout(positionTimer);
+      positionTimer = setTimeout(flushDocPosition, 400);
+    };
+    const applyPendingDocPosition = () => {
+      const position = pendingDocPosition;
+      if (!position || props.file?.loading || typeof props.file?.content !== 'string') return;
+      Vue.nextTick(() => {
+        if (pendingDocPosition !== position) return;
+        pendingDocPosition = null;
+        const editor = editorRef.value;
+        if (docMode.value === 'edit' && editor) {
+          const length = editor.value.length;
+          if (Number.isInteger(position.selStart) && Number.isInteger(position.selEnd)
+            && position.selStart <= position.selEnd && position.selEnd <= length) {
+            try { editor.setSelectionRange(position.selStart, position.selEnd); } catch { /* detached */ }
+          }
+          if (Number.isFinite(position.editTop)) editor.scrollTop = position.editTop;
+        }
+        if (docScrollRef.value && Number.isFinite(position.readTop)) docScrollRef.value.scrollTop = position.readTop;
+      });
+    };
+
     Vue.watch(
       [() => props.agentId, () => props.creationId, () => props.bindingRevision, () => props.resumeViewKey, persistedDocKey],
       () => {
+        flushDocPosition();
         readingSelectionForVersions.value = null;
         compareStageOpen.value = false;
         compareBatchKey.value = '';
+        rememberedBatchKey.value = '';
+        pendingDocPosition = null;
         if (!persistedDocKey.value) return;
         const saved = readCreationResume(props.resumeViewKey);
-        if (saved?.filePath !== persistedDocKey.value) return;
-        docMode.value = saved.mode === 'edit' ? 'edit' : 'read';
+        // Only the current format records a deliberate mode; older entries saved
+        // the previous Read default, so they fall back to `defaultDocMode`.
+        if (saved?.docs && (saved.mode === 'edit' || saved.mode === 'read')) docMode.value = saved.mode;
+        else if (saved) docMode.value = props.defaultDocMode === 'edit' ? 'edit' : 'read';
+        const doc = docResumeOf(saved, persistedDocKey.value);
         reviewOpen.value = false;
-        versionsOpen.value = saved.versionsOpen === true;
+        versionsOpen.value = doc?.versionsOpen === true;
         versionsNarrowTab.value = versionsOpen.value ? 'reference' : 'draft';
-        const batchKey = typeof saved.batchKey === 'string' ? saved.batchKey : '';
-        if (versionsOpen.value && batchKey) {
+        const batchKey = typeof doc?.batchKey === 'string' ? doc.batchKey : '';
+        rememberedBatchKey.value = batchKey;
+        if (doc?.compareOpen === true && batchKey) {
           compareBatchKey.value = batchKey;
           compareStageOpen.value = true;
+        }
+        if (doc && (Number.isFinite(doc.readTop) || Number.isFinite(doc.editTop))) {
+          pendingDocPosition = {
+            readTop: doc.readTop, editTop: doc.editTop, selStart: doc.selStart, selEnd: doc.selEnd,
+          };
+          applyPendingDocPosition();
         }
       },
       { immediate: true },
     );
+    Vue.watch([() => props.file?.loading, () => typeof props.file?.content === 'string', docMode], applyPendingDocPosition);
 
     Vue.watch(
-      [() => props.resumeViewKey, persistedDocKey, docMode, versionsOpen, compareBatchKey],
-      ([key, filePath, mode, open, batchKey], [previousKey]) => {
+      [() => props.resumeViewKey, persistedDocKey, docMode, versionsOpen, compareStageOpen, () => liveCompareBatch.value?.key || compareBatchKey.value],
+      ([key, filePath, , open, compareOpen, batchKey], [previousKey]) => {
         if (!key || key !== previousKey || !filePath) return;
-        writeCreationResume(key, { filePath, mode, versionsOpen: open, batchKey: open ? batchKey : '' });
+        const patch = { versionsOpen: open, compareOpen: Boolean(compareOpen && batchKey) };
+        // Closing the stage keeps the batch so the entry resumes the same merge.
+        if (batchKey) patch.batchKey = batchKey;
+        writeDocResume(key, filePath, patch);
       },
       { flush: 'post' },
     );
+    Vue.onBeforeUnmount(flushDocPosition);
 
     // React to external triggers (e.g. Session conversation launched a multi-model batch!)
     Vue.watch(
@@ -3357,6 +3545,14 @@ export default {
       onReadingMultiModelRewrite,
       onOpenCompareStage,
       closeCompareStage,
+      fuseDraftRev,
+      fuseDraftKeyFor,
+      fuseEntryBatch,
+      fuseEntryDraft,
+      fuseEntryRunning,
+      fuseEntryBadge,
+      toggleFuseStage,
+      rememberDocPosition,
       onContinueDocVersion,
       onCancelCompareVersion,
       onSaveFusedVersion,
