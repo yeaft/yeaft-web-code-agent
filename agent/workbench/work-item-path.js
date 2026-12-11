@@ -4,6 +4,8 @@ import { constants, existsSync } from 'node:fs';
 import { link, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { resolveCreationWorkspaceBinding } from '../yeaft/creations/bridge.js';
+import { supportsWindowsNativeFiles } from '../yeaft/creations/windows-directory.js';
+import { withWindowsCreationBinding } from './creation-files-windows.js';
 
 function outsideWorkspace(message) {
   return Object.assign(new Error(message), { code: 'FILE_OUTSIDE_WORKSPACE' });
@@ -1106,7 +1108,12 @@ class CreationFiles {
   }
 }
 
+/**
+ * Linux pins directories through /proc/self/fd; Windows uses handle-relative
+ * NtCreateFile opens (creation-files-windows.js). Other platforms fail closed.
+ */
 export function supportsCreationWorkbenchFiles() {
+  if (process.platform === 'win32') return supportsWindowsNativeFiles();
   return Boolean(constants.O_NOFOLLOW) && process.platform === 'linux' && existsSync('/proc/self/fd');
 }
 
@@ -1115,6 +1122,7 @@ export async function withPinnedCreationBinding(binding, action) {
   if (!supportsCreationWorkbenchFiles()) {
     throw outsideWorkspace('Safe Creation workspace file access is not supported on this platform.');
   }
+  if (process.platform === 'win32') return withWindowsCreationBinding(binding, action);
   const { rootDir, boundRootIdentity = null } = binding ?? {};
   if (typeof rootDir !== 'string' || !isAbsolute(rootDir)) {
     throw outsideWorkspace('Creation workspace is unavailable.');

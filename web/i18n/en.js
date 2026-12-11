@@ -1729,6 +1729,7 @@ export default {
   'workbench.available': 'Available',
   'workbench.enableRequired': 'Enable required',
   'workbench.unavailable': 'Unavailable on this Agent',
+  'workbench.creationUnsupported': "This Agent's version or OS doesn't support Creations",
   'workbench.capabilityUnavailable': 'The selected Agent does not provide this capability.',
   'workbench.browserUnavailable': 'Browser is disabled by the administrator or unsupported by this Agent. Upgrade the Agent or ask an administrator to enable Browser routes.',
   'workbench.browserReadyHint': 'Enter an HTTP or HTTPS address to view a web page here.',

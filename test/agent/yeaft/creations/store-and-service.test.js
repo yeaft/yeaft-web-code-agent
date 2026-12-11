@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { mkdir, open, rename } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -15,6 +15,7 @@ import { handleCopyFiles, handleCreateFile, handleDeleteFiles, handleListDirecto
 import { BUFFERABLE_TYPES } from '../../../../agent/connection/buffer.js';
 import { createCreationBridge, createCreationService, createCreationStore, parseSource } from '../../../../agent/yeaft/creations/index.js';
 import { dedupeContinuationOverlap } from '../../../../agent/yeaft/creations/doc-version-service.js';
+import { buildDefaultReadingQaTools } from '../../../../agent/yeaft/creations/qa-tools.js';
 import { createSessionDocVersionsHandler } from '../../../../agent/yeaft/creations/session-doc-versions-bridge.js';
 import creationDocVersionsTool from '../../../../agent/yeaft/tools/creation-doc-versions.js';
 import { resolveActiveToolNames } from '../../../../agent/yeaft/tools/activation.js';
@@ -2082,7 +2083,11 @@ describe('Creation-scoped Workbench files', () => {
   });
 
   it('advertises scoped I/O only when the required platform primitives exist', () => {
-    expect(supportsCreationWorkbenchFiles()).toBe(Boolean(constants.O_NOFOLLOW) && process.platform === 'linux' && existsSync('/proc/self/fd'));
+    const linux = Boolean(constants.O_NOFOLLOW) && process.platform === 'linux' && existsSync('/proc/self/fd');
+    // Windows uses handle-relative NtCreateFile access (koffi) instead of /proc/self/fd.
+    expect(supportsCreationWorkbenchFiles()).toBe(process.platform === 'win32' || linux);
+    if (process.platform === 'win32') return;
+    // Reporting win32 without the Windows system libraries never enables it.
     const platform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'win32' });
     try { expect(supportsCreationWorkbenchFiles()).toBe(false); }
@@ -2619,6 +2624,237 @@ print(json.dumps({name: os.getxattr(path, name).hex() for name in os.listxattr(p
         expect(await invoke(handler, { ...args, ...payload })).toMatchObject({ errorCode: 'FILE_OUTSIDE_WORKSPACE' });
       }
     }
+  });
+});
+
+// Windows pins every directory from the drive root down and opens one child
+// at a time relative to it (NtCreateFile, no reparse). These run on Windows
+// hosts; Linux CI covers the /proc/self/fd implementation above.
+describe.runIf(process.platform === 'win32')('Creation-scoped Workbench files on Windows', () => {
+  const owner = 'owner-win';
+  const creationId = 'win-files';
+  const sha = text => createHash('sha256').update(text, 'utf8').digest('hex');
+  let root;
+  let outside;
+  let bridge;
+  let savedContext;
+  let replies;
+  let msg;
+
+  beforeEach(async () => {
+    const base = realpathSync.native(dir);
+    root = join(base, 'workspace');
+    outside = join(base, 'outside');
+    mkdirSync(join(root, 'docs'), { recursive: true });
+    mkdirSync(outside);
+    writeFileSync(join(root, 'docs', 'note.md'), 'inside');
+    writeFileSync(join(outside, 'secret.md'), 'outside');
+    savedContext = Object.fromEntries(['CONFIG', 'agentId', 'creationBridge', 'sendToServer'].map(key => [key, ctx[key]]));
+    replies = [];
+    Object.assign(ctx, {
+      CONFIG: { yeaftDir: dir, serverUrl: 'wss://workbench.example', workDir: outside },
+      agentId: 'workbench-agent', sendToServer: async reply => { replies.push(reply); return 'sent'; },
+    });
+    bridge = createCreationBridge({ send: reply => replies.push(reply) });
+    await bridge.request({ type: 'creation_request', ownerId: owner, requestId: 'setup', op: 'create_creation',
+      payload: { id: creationId, rootDir: root, initializeFolder: true } });
+    expect(replies.pop()).toMatchObject({ ok: true });
+    // A junction to a folder outside the workspace, created after binding.
+    symlinkSync(outside, join(root, 'external'), 'junction');
+    msg = { creationId, _requestUserId: owner, workDir: outside, rootDir: outside };
+  });
+
+  afterEach(async () => {
+    try { await bridge?.close(); }
+    finally { Object.assign(ctx, savedContext); }
+  });
+
+  async function invoke(handler, args = {}) {
+    await handler({ ...msg, ...args });
+    return replies.pop();
+  }
+
+  it('advertises the workbench and lists, reads and saves inside the bound folder', async () => {
+    expect(supportsCreationWorkbenchFiles()).toBe(true);
+    const listing = await invoke(handleListDirectory);
+    expect(listing.dirPath).toBe(root);
+    const names = listing.entries.map(entry => entry.name);
+    expect(names).toEqual(expect.arrayContaining(['docs', 'sources', 'README.md']));
+    expect(names).not.toContain('external');
+
+    const note = join(root, 'docs', 'note.md');
+    const read = await invoke(handleReadFile, { filePath: 'docs/note.md' });
+    expect(read).toMatchObject({ content: 'inside', size: 6, contentHash: sha('inside') });
+    const saved = await invoke(handleWriteFile, { filePath: 'docs/note.md', content: '新的内容', requireTextTarget: true,
+      expectedSize: read.size, expectedMtimeMs: read.mtimeMs, expectedContentHash: read.contentHash });
+    expect(saved).toMatchObject({ success: true, size: Buffer.byteLength('新的内容'), contentHash: sha('新的内容') });
+    expect(readFileSync(note, 'utf8')).toBe('新的内容');
+    expect(saved.mtimeMs).toBe(statSync(note).mtimeMs);
+    expect(readdirSync(join(root, 'docs'))).toEqual(['note.md']);
+
+    // The old hash no longer matches: nothing is written.
+    expect(await invoke(handleWriteFile, { filePath: 'docs/note.md', content: 'stale', expectedContentHash: read.contentHash }))
+      .toMatchObject({ success: false, errorCode: 'FILE_CONFLICT' });
+    expect(readFileSync(note, 'utf8')).toBe('新的内容');
+  });
+
+  it('creates, copies and deletes entries but never the workspace root', async () => {
+    expect(await invoke(handleCreateFile, { filePath: 'drafts/ch1.md' })).toMatchObject({ success: true });
+    expect(await invoke(handleCreateFile, { filePath: 'drafts/ch1.md' })).toMatchObject({ success: false, errorCode: 'EEXIST' });
+    expect(await invoke(handleCreateFile, { filePath: 'drafts/parts', isDirectory: true })).toMatchObject({ success: true });
+    expect(await invoke(handleCopyFiles, { paths: ['docs'], destination: 'drafts' })).toMatchObject({ success: true, copiedCount: 1 });
+    expect(readFileSync(join(root, 'drafts', 'docs', 'note.md'), 'utf8')).toBe('inside');
+    expect(await invoke(handleDeleteFiles, { paths: ['drafts'] })).toMatchObject({ success: true, deletedCount: 1 });
+    expect(existsSync(join(root, 'drafts'))).toBe(false);
+    expect(await invoke(handleDeleteFiles, { paths: ['.'] })).toMatchObject({ success: false, deletedCount: 0 });
+    expect(readFileSync(join(root, 'docs', 'note.md'), 'utf8')).toBe('inside');
+  });
+
+  it('refuses junction, parent and stream escapes for every operation', async () => {
+    expect(await invoke(handleReadFile, { filePath: 'external/secret.md' })).toMatchObject({ errorCode: 'FILE_OUTSIDE_WORKSPACE' });
+    expect(await invoke(handleWriteFile, { filePath: 'external/secret.md', content: 'pwned' }))
+      .toMatchObject({ success: false, errorCode: 'FILE_OUTSIDE_WORKSPACE' });
+    expect(await invoke(handleListDirectory, { dirPath: 'external' })).toMatchObject({ entries: [], errorCode: 'FILE_OUTSIDE_WORKSPACE' });
+    expect(await invoke(handleCreateFile, { filePath: 'external/new.md' })).toMatchObject({ success: false, errorCode: 'FILE_OUTSIDE_WORKSPACE' });
+    expect(await invoke(handleDeleteFiles, { paths: ['external'] })).toMatchObject({ success: false, deletedCount: 0 });
+    expect(await invoke(handleCopyFiles, { paths: ['external'], destination: 'docs' })).toMatchObject({ success: false, copiedCount: 0 });
+    expect(await invoke(handleReadFile, { filePath: '../outside/secret.md' })).toMatchObject({ errorCode: 'FILE_OUTSIDE_WORKSPACE' });
+    expect(await invoke(handleReadFile, { filePath: 'docs/note.md:Zone.Identifier' })).toMatchObject({ errorCode: 'INVALID_PATH' });
+    expect(readdirSync(outside)).toEqual(['secret.md']);
+    expect(readFileSync(join(outside, 'secret.md'), 'utf8')).toBe('outside');
+    expect(lstatSync(join(root, 'external')).isSymbolicLink()).toBe(true);
+  });
+
+  it('refuses to replace a file another program is writing, and keeps its ACL and streams on save', async () => {
+    const note = join(root, 'docs', 'note.md');
+    writeFileSync(`${note}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n');
+    expect(spawnSync('icacls', [note, '/grant', '*S-1-5-32-545:(R)']).status).toBe(0);
+    const acl = () => spawnSync('icacls', [note], { encoding: 'utf8' }).stdout.replace(note, '').trim();
+    const before = acl();
+    expect(before).toContain('BUILTIN\\Users:(R)');
+    const writer = openSync(note, 'r+');
+    try {
+      expect(await invoke(handleWriteFile, { filePath: 'docs/note.md', content: 'blocked' }))
+        .toMatchObject({ success: false, errorCode: 'FILE_CONFLICT' });
+    } finally { closeSync(writer); }
+    expect(readFileSync(note, 'utf8')).toBe('inside');
+    expect(await invoke(handleWriteFile, { filePath: 'docs/note.md', content: 'saved' })).toMatchObject({ success: true });
+    expect(readFileSync(note, 'utf8')).toBe('saved');
+    expect(readFileSync(`${note}:Zone.Identifier`, 'utf8')).toContain('ZoneId=3');
+    expect(acl()).toBe(before);
+    expect(readdirSync(join(root, 'docs'))).toEqual(['note.md']);
+  });
+
+  it('applies a document version after backing up the replaced bytes, and not while another program writes', async () => {
+    const folder = join(realpathSync.native(dir), 'apply-win');
+    mkdirSync(folder);
+    const target = join(folder, 'ch1.md');
+    writeFileSync(target, 'Original on disk\n');
+    const { creation } = req('create_creation', { id: 'apply-win', title: 'Win', rootDir: folder, initializeFolder: true });
+    const scope = { creationId: 'apply-win', expectedBindingRevision: creation.workspaceBindingRevision, filePath: 'ch1.md' };
+    req('create_doc_version', { ...scope, versionId: 'cand', label: 'Candidate', content: 'Candidate applied\n' });
+    const apply = extra => req('apply_doc_version', { ...scope, versionId: 'cand',
+      expectedContentHash: sha('Original on disk\n'), draftContent: 'Original on disk\n', ...extra });
+
+    const writer = openSync(target, 'r+');
+    try {
+      await expect(apply()).rejects.toThrow(err('FILE_CONFLICT'));
+    } finally { closeSync(writer); }
+    expect(readFileSync(target, 'utf8')).toBe('Original on disk\n');
+
+    expect(await apply({ applyId: 'apply-win-1' })).toMatchObject({ applied: true, applyId: 'apply-win-1' });
+    expect(readFileSync(target, 'utf8')).toBe('Candidate applied\n');
+    const listed = req('list_doc_versions', scope);
+    expect(listed.recentApplyIds).toContain('apply-win-1');
+    const backups = listed.versions.filter(v => v.source === 'auto-backup')
+      .map(v => req('get_doc_version', { ...scope, versionId: v.id }).version.content);
+    expect(backups).toContain('Original on disk\n');
+    expect(readdirSync(folder).filter(name => name.startsWith('.creation-') || name.includes('concurrent-backup'))).toEqual([]);
+  });
+
+  it('gives reading Q&A ListDir, FileRead and Grep tools that never cross a junction', async () => {
+    writeFileSync(join(outside, 'secret.md'), 'inside the other folder');
+    const binding = await resolveCreationWorkspaceBinding(owner, creationId);
+    const { defs, hasLocalTools } = await buildDefaultReadingQaTools({
+      workspaceBinding: binding, config: { search: { disableWebResearch: true } },
+    });
+    expect(hasLocalTools).toBe(true);
+    const tool = name => defs.find(def => def.name === name);
+    const listed = JSON.parse(await tool('ListDir').execute({ path: '.' }));
+    expect(listed.entries.map(entry => entry.path)).toEqual(expect.arrayContaining(['docs/', 'README.md']));
+    expect(listed.entries.map(entry => entry.path)).not.toContain('external/');
+    expect(JSON.parse(await tool('FileRead').execute({ file_path: 'docs/note.md' })).content).toBe('1: inside');
+    expect(JSON.parse(await tool('Grep').execute({ pattern: 'inside' })).matches)
+      .toEqual([{ path: 'docs/note.md', line: 1, text: 'inside' }]);
+    await expect(tool('FileRead').execute({ file_path: 'external/secret.md' })).rejects.toThrow();
+    await expect(tool('ListDir').execute({ path: 'external' })).rejects.toThrow();
+  });
+
+  it('imports a source folder into sources/ without following junctions', () => {
+    const source = join(realpathSync.native(dir), 'research');
+    mkdirSync(join(source, 'notes'), { recursive: true });
+    writeFileSync(join(source, 'a.md'), 'alpha');
+    writeFileSync(join(source, 'notes', 'b.md'), 'beta');
+    symlinkSync(outside, join(source, 'escape'), 'junction');
+    const folder = join(realpathSync.native(dir), 'import-win');
+    mkdirSync(folder);
+    // The source folder must not overlap the Agent's private storage.
+    const importService = createCreationService({ yeaftDir: join(dir, 'yeaft-private-win') });
+    try {
+      const request = (op, payload) => importService.request({ op, payload });
+      const { creation } = request('create_creation', { id: 'import-win', rootDir: folder, initializeFolder: true, autoPlan: false });
+      const first = request('import_source_folder', { creationId: creation.id, sourceDir: source, importKey: 'win:a' });
+      expect(first.imported).toMatchObject({ folderName: 'research', destRelPath: 'sources/research', copiedFiles: 2, skippedFiles: 1 });
+      expect(readFileSync(join(folder, 'sources', 'research', 'notes', 'b.md'), 'utf8')).toBe('beta');
+      expect(existsSync(join(folder, 'sources', 'research', 'escape'))).toBe(false);
+      expect(request('import_source_folder', { creationId: creation.id, sourceDir: source, importKey: 'win:a' }).imported)
+        .toMatchObject({ folderName: 'research' });
+      expect(request('import_source_folder', { creationId: creation.id, sourceDir: source }).imported)
+        .toMatchObject({ folderName: 'research-2', copiedFiles: 2 });
+      expect(readdirSync(outside)).toEqual(['secret.md']);
+    } finally { importService.close(); }
+  });
+
+  it('reads the base document and reference files for multi-model drafts, refusing junctions', async () => {
+    const folder = join(realpathSync.native(dir), 'refs-win');
+    mkdirSync(join(folder, 'chapters'), { recursive: true });
+    writeFileSync(join(folder, 'chapters', 'ch03.md'), 'Old combat beat.');
+    writeFileSync(join(folder, 'chapters', 'STATE.md'), 'Hero injury: sprained left wrist.');
+    writeFileSync(join(outside, 'secret.md'), 'TOP-SECRET-7731');
+    symlinkSync(outside, join(folder, 'linked'), 'junction');
+    const prompts = [];
+    const customService = createCreationService({
+      yeaftDir: join(dir, 'agent-refs-win'),
+      adapterFactory: async () => ({
+        adapter: {
+          getModelPolicy: ref => ({ id: ref.split('/').at(-1), protocol: 'openai-responses', maxOutput: 16_384, contextWindow: 128_000, effortOptions: ['high'] }),
+          captureStream: async function* (params) {
+            prompts.push(params.messages[0].content);
+            yield { type: 'text_delta', text: 'Rewritten beat' };
+            yield { type: 'stop', stopReason: 'end_turn' };
+          },
+        },
+        model: 'p/m1',
+        config: { availableModels: [{ id: 'm1', ref: 'p/m1', provider: 'p', label: 'M1', protocol: 'openai-responses', effortOptions: ['high'], maxOutput: 16_384 }] },
+      }),
+    });
+    try {
+      const { creation } = customService.request({ op: 'create_creation', payload: { id: 'refs-win', title: 'Refs', rootDir: folder, initializeFolder: true } });
+      const payload = { creationId: 'refs-win', expectedBindingRevision: creation.workspaceBindingRevision,
+        filePath: 'chapters/ch03.md', mode: 'rewrite_doc', models: [{ modelRef: 'p/m1' }] };
+      await expect(customService.request({ op: 'generate_doc_versions', payload: { ...payload, referenceFiles: ['linked/secret.md'] } }))
+        .rejects.toMatchObject({ code: 'INVALID_PATH' });
+      const ack = await customService.request({
+        op: 'generate_doc_versions',
+        payload: { ...payload, referenceFiles: ['chapters/STATE.md'] },
+        meta: { targetClientId: 'tab-win', ownerId: 'owner-1', isOriginActive: () => true },
+      });
+      await Promise.all(ack.versions.map(v => customService.aiAssistant.waitForJob(v.id)));
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain('Old combat beat.');
+      expect(prompts[0]).toContain('Hero injury: sprained left wrist.');
+      expect(prompts[0]).not.toContain('TOP-SECRET-7731');
+    } finally { await customService.close(); }
   });
 });
 
@@ -3543,7 +3779,7 @@ describe('Creation document versions (store, multi-model generation, and safe ap
     }
   });
 
-  it.skipIf(!supportsCreationWorkbenchFiles())('real filesystem apply_doc_version atomically exchanges and preserves external atomic replacement, and retains a disk recovery copy when backup quota fails', async () => {
+  it.runIf(process.platform === 'linux' && supportsCreationWorkbenchFiles())('real filesystem apply_doc_version atomically exchanges and preserves external atomic replacement, and retains a disk recovery copy when backup quota fails', async () => {
     const folder = join(realpathSync(dir), 'real-apply-folder');
     mkdirSync(folder);
     const targetFile = join(folder, 'ch1.md');

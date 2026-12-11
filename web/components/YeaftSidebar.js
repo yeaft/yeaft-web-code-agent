@@ -178,7 +178,7 @@ export default {
           <button
             type="button"
             class="sidebar-creations-add-btn"
-            :disabled="creationCapableOnlineAgents.length === 0"
+            :disabled="creationAuthoringAgents.length === 0"
             :title="tr('creation.sidebar.new', 'New Creation')"
             :aria-label="tr('creation.sidebar.new', 'New Creation')"
             @click="openCreationCreate"
@@ -416,12 +416,20 @@ export default {
         return false;
       });
     },
+    // New Creations need an Agent that can open the workspace files; existing
+    // ones are still listed for every Agent with the base capability.
+    creationAuthoringAgents() {
+      // Same rule as CreationCreateModal's eligible Agents.
+      return this.creationCapableOnlineAgents.filter(agent => (
+        Array.isArray(agent.capabilities) && agent.capabilities.includes('creation_workbench_files')
+      ));
+    },
     defaultCreationAgentId() {
       const current = this.chatStore?.currentAgent || '';
-      if (current && this.creationCapableOnlineAgents.some((a) => a.id === current)) {
+      if (current && this.creationAuthoringAgents.some((a) => a.id === current)) {
         return current;
       }
-      return this.creationCapableOnlineAgents[0]?.id || current || '';
+      return this.creationAuthoringAgents[0]?.id || current || '';
     },
     sidebarCreations() {
       const cStore = this.creationsStore;
