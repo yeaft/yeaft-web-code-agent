@@ -261,7 +261,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     creationsStore = useCreationsStore();
 
     webClient = { authenticated: true, userId: 'alice', role: 'user' };
-    agentA = { id: 'agent-a', ownerId: 'alice', capabilities: ['creations'] };
+    agentA = { id: 'agent-a', ownerId: 'alice', capabilities: ['creations', 'creation_workbench_files'] };
     adapterFactory = vi.fn();
     const agentMap = new Map();
     const services = new Map();
@@ -344,7 +344,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     });
 
     agentMap.set(agentA.id, agentA);
-    agentMap.set('agent-b', { id: 'agent-b', capabilities: ['creations'] });
+    agentMap.set('agent-b', { id: 'agent-b', capabilities: ['creations', 'creation_workbench_files'] });
     services.set('agent-a', serviceA);
     services.set('agent-b', serviceB);
 
@@ -706,7 +706,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
 
   it.each(['CreationCreateModal', 'CosmosGalaxyOverlay'])('%s retries a partial creation without duplicating the Project or workspace', async launcher => {
     await registerBrowserStores();
-    chatStore.agents = [{ id: 'agent-a', name: 'Alpha', online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: 'agent-a', name: 'Alpha', online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     chatStore.currentAgent = 'agent-a';
     await creationsStore.selectGalaxyAgent('agent-a');
     let sessionAttempts = 0;
@@ -813,7 +813,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const { default: CreationCreateModal } = await import('../../web/components/workbench/CreationCreateModal.js');
     const agentId = route.agentId;
     chatStore.currentAgent = agentId;
-    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     const oldProject = { id: 'old-project', name: 'Maps' };
     const oldSession = { id: 'old-session', name: 'Other Session', agentId };
     const project = { id: 'committed-project', name: 'Maps' };
@@ -869,7 +869,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     sessions.applySnapshotUpsert({ id: 'existing-session', name: 'Existing Session' }, route.agentId);
     const { default: CosmosGalaxyOverlay } = await import('../../web/components/cosmos/creations/CosmosGalaxyOverlay.js');
     chatStore.currentAgent = route.agentId;
-    chatStore.agents = [{ id: route.agentId, online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: route.agentId, online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     await creationsStore.selectGalaxyAgent(route.agentId);
     const linkStarted = deferred();
     let heldLink = false;
@@ -923,7 +923,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     await registerBrowserStores();
     const { default: CreationCreateModal } = await import('../../web/components/workbench/CreationCreateModal.js');
     chatStore.currentAgent = route.agentId;
-    chatStore.agents = [{ id: route.agentId, online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: route.agentId, online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     let linkAttempts = 0;
     const send = interceptSocket(chatStore, request => {
       if (request.type === 'yeaft_create_session') return sessionAck(chatStore, request, 'create', { session: { id: 'saved-session' } });
@@ -974,7 +974,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const { default: CreationCreateModal } = await import('../../web/components/workbench/CreationCreateModal.js');
     const { agentId } = route;
     chatStore.currentAgent = agentId;
-    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     const projects = [];
     const inventory = [];
     const send = interceptSocket(chatStore, msg => {
@@ -1079,7 +1079,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const { default: CosmosGalaxyOverlay } = await import('../../web/components/cosmos/creations/CosmosGalaxyOverlay.js');
     const { agentId } = route;
     chatStore.currentAgent = agentId;
-    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     await creationsStore.selectGalaxyAgent(agentId);
     const hold = request => ['yeaft_project_mutation', 'yeaft_create_session'].includes(request.type)
       || request.op === 'create_creation';
@@ -1140,7 +1140,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const { default: CosmosGalaxyOverlay } = await import('../../web/components/cosmos/creations/CosmosGalaxyOverlay.js');
     const { agentId } = route;
     chatStore.currentAgent = agentId;
-    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     await creationsStore.selectGalaxyAgent(agentId);
     const project = deferred();
     const send = interceptSocket(chatStore, msg => {
@@ -1198,7 +1198,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const { default: CosmosGalaxyOverlay } = await import('../../web/components/cosmos/creations/CosmosGalaxyOverlay.js');
     const { agentId } = route;
     chatStore.currentAgent = agentId;
-    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     await creationsStore.selectGalaxyAgent(agentId);
     const session = deferred();
     const rejoin = deferred();
@@ -1265,7 +1265,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     await registerBrowserStores();
     const { default: CreationCreateModal } = await import('../../web/components/workbench/CreationCreateModal.js');
     chatStore.currentAgent = route.agentId;
-    chatStore.agents = [{ id: route.agentId, online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: route.agentId, online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     const committed = deferred();
     let droppedAck = false;
     const send = interceptSocket(chatStore, msg => {
@@ -1323,7 +1323,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const { default: CosmosGalaxyOverlay } = await import('../../web/components/cosmos/creations/CosmosGalaxyOverlay.js');
     const { agentId } = route;
     chatStore.currentAgent = agentId;
-    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: agentId, online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     await creationsStore.selectGalaxyAgent(agentId);
     const committed = deferred();
     const handleResponse = creationsStore.handleCreationResponse;
@@ -1765,7 +1765,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const wrapper = mount(CosmosGalaxyOverlay, {
       props: {
         visible: true,
-        agents: [{ id: 'agent-a', name: 'Alpha', online: true, capabilities: ['creations'] }],
+        agents: [{ id: 'agent-a', name: 'Alpha', online: true, capabilities: ['creations', 'creation_workbench_files'] }],
       },
       global: { mocks: { $t } },
     });
@@ -1874,8 +1874,8 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const { sessions } = await registerBrowserStores();
     const { default: CosmosGalaxyOverlay } = await import('../../web/components/cosmos/creations/CosmosGalaxyOverlay.js');
     const agents = [
-      { id: 'agent-a', name: 'Alpha', online: true, capabilities: ['creations'] },
-      { id: 'agent-b', name: 'Beta', online: true, capabilities: ['creations'] },
+      { id: 'agent-a', name: 'Alpha', online: true, capabilities: ['creations', 'creation_workbench_files'] },
+      { id: 'agent-b', name: 'Beta', online: true, capabilities: ['creations', 'creation_workbench_files'] },
     ];
     chatStore.agents = agents;
     const sessionStarted = deferred();
@@ -1924,7 +1924,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const { creationDetailKey } = await import('../../web/stores/creations.js');
     const { default: CosmosPage } = await import('../../web/components/cosmos/CosmosPage.js');
     const agentId = 'agent-a';
-    chatStore.agents = [{ id: agentId, name: 'Alpha', online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: agentId, name: 'Alpha', online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     const { creation } = await creationsStore.createCreation(agentId, { title: 'Unlinked Atlas' });
     await creationsStore.selectGalaxyAgent(agentId);
     expect(creationsStore.activeCreation).toBeNull();
@@ -1972,7 +1972,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     const agentId = 'agent-a';
     const deletedId = 'deleted-session';
     const replacementId = 'live-replacement';
-    chatStore.agents = [{ id: agentId, name: 'Alpha', online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: agentId, name: 'Alpha', online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     chatStore.connectionState = 'connected';
     const creation = serviceA.store.createCreation({ title: 'Recover Atlas', initializeFolder: true, sessionId: deletedId });
     await creationsStore.selectGalaxyAgent(agentId);
@@ -2631,7 +2631,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
   it.each(['leave Galaxy and return', 'close the drawer'])('fences a pending Galaxy Creation open when users %s', async action => {
     const { sessions } = await registerBrowserStores();
     const { default: CosmosPage } = await import('../../web/components/cosmos/CosmosPage.js');
-    chatStore.agents = [{ id: 'agent-a', name: 'Alpha', online: true, capabilities: ['creations'] }];
+    chatStore.agents = [{ id: 'agent-a', name: 'Alpha', online: true, capabilities: ['creations', 'creation_workbench_files'] }];
     const ready = serviceA.store.createCreation({ title: 'Open now', initializeFolder: true, sessionId: 'ready-session' });
     sessions.applySnapshotUpsert({ id: ready.sessionId, workDir: ready.rootDir }, 'agent-a');
     const slow = serviceA.store.createCreation({ title: 'Open slowly', initializeFolder: true });
@@ -2895,7 +2895,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
     });
     const wrapper = render(CosmosGalaxyOverlay, { props: {
       visible: true,
-      agents: ['agent-a', 'agent-b'].map(id => ({ id, online: true, capabilities: ['creations'] })),
+      agents: ['agent-a', 'agent-b'].map(id => ({ id, online: true, capabilities: ['creations', 'creation_workbench_files'] })),
     } });
     await flushPromises();
 
@@ -5122,9 +5122,14 @@ describe('Folder Creation and Files in Workbench', () => {
 
   it('refuses a Creation Workbench open when the Agent only offers Files and the Creation API', async () => {
     const { default: WorkbenchPanel } = await import('../../web/components/WorkbenchPanel.js');
-    chat.agents[0].capabilities = ['file_editor', 'creations'];
+    // Like an Agent build without safe Creation file access: Files works, Creation does not.
+    chat.agents[0].capabilities = ['file_editor', 'creations', 'workbench_session_routes'];
     const wrapper = render(WorkbenchPanel, { props: { ownerRoute: route, ownerWorkDir: rootDir } });
     expect(wrapper.get('[data-workbench-capability="creation"]').classes()).toContain('unavailable');
+    expect(wrapper.get('[data-workbench-capability="files"]').classes()).not.toContain('unavailable');
+    // Say why, instead of a generic "unavailable on this Agent".
+    expect(wrapper.get('[data-workbench-capability="creation"]').text()).toContain(t('workbench.creationUnsupported'));
+    expect(wrapper.get('[data-workbench-capability="files"]').text()).not.toContain(t('workbench.creationUnsupported'));
     const detail = { routeKey, rootDir, maximize: true };
     expect(chat.workbenchMaximized).toBe(false);
     fireWindowEvent('workbench-open-creation', detail);
@@ -6749,8 +6754,8 @@ describe('Folder Creation and Files in Workbench', () => {
 });
 
 describe('Creation launchers in Classic and Cosmos', () => {
-  const alpha = { id: 'user_1700000000000_a3f:Alpha', online: true, capabilities: ['creations', 'file_editor', 'workbench_session_routes'] };
-  const beta = { id: 'user_1700000000000_b4f:Beta', name: 'Beta Studio', online: true, capabilities: ['creations'] };
+  const alpha = { id: 'user_1700000000000_a3f:Alpha', online: true, capabilities: ['creations', 'creation_workbench_files', 'file_editor', 'workbench_session_routes'] };
+  const beta = { id: 'user_1700000000000_b4f:Beta', name: 'Beta Studio', online: true, capabilities: ['creations', 'creation_workbench_files'] };
   const project = { id: 'maps', name: 'Map Project' };
   const linkedSession = { id: 'mapping', name: 'Mapping Session', workDir: rootDir };
   const atlas = { id: 'atlas', title: 'Field Atlas', kind: 'book', agentId: alpha.id, projectId: project.id, sessionId: linkedSession.id, rootDir };
@@ -7154,6 +7159,28 @@ describe('Creation launchers in Classic and Cosmos', () => {
     const modal = wrapper.getComponent(CreationCreateModal);
     expect(modal.get('[role="dialog"]').isVisible()).toBe(true);
     expect(modal.findAllComponents({ name: 'ModernSelect' })[0].props('modelValue')).toBe(alpha.id);
+  });
+
+  it('only creates on Agents that can open Creation files, but still lists Creations on older Agents', async () => {
+    // An older Agent advertises Creations but cannot open their workspace files.
+    const older = { ...beta, capabilities: ['creations'] };
+    chat.agents = [{ ...alpha, online: false }, older];
+    chat.currentAgent = older.id;
+    const { default: YeaftSidebar } = await import('../../web/components/YeaftSidebar.js');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: async () => ({ version: '1.0.0' }) }));
+    const sidebar = render(YeaftSidebar, { stubs: { Teleport: true } });
+    await flushPromises();
+    const section = sidebar.get('.sidebar-creations');
+    expect(section.get('.sidebar-creations-count').text()).toBe('1');
+    expect(section.get('.sidebar-creations-add-btn').element.disabled).toBe(true);
+
+    chat.agents = [alpha, older];
+    const modal = render(CreationCreateModal, { stubs: { Teleport: true } });
+    const agentSelect = modal.findAllComponents({ name: 'ModernSelect' })[0];
+    expect(agentSelect.props('modelValue')).toBe(alpha.id);
+    expect(agentSelect.props('options').find(option => option.value === older.id))
+      .toMatchObject({ disabled: true, badge: t('creation.create.noCreationsCap') });
+    expect(agentSelect.props('options').find(option => option.value === alpha.id)).toMatchObject({ disabled: false, badge: '' });
   });
 
   it('supports Design and Study categories, builds deep-research study prompts with uploaded files, and browses Agent folders via FolderPickerDialog', async () => {
