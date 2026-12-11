@@ -10,7 +10,11 @@ import {
   LIMITS, boundedText, decodeBase64, defaultCelestialPlacement, fail, safeId,
 } from './constants.js';
 import { parseSource, searchTerms, sniffSourceMimeType } from './source-parser.js';
-import { openWindowsOutput, validateWindowsName, windowsFileId, windowsVolumePath, withWindowsDirectory } from './windows-directory.js';
+import {
+  WINDOWS_ACCESS, WINDOWS_SHARE, deleteWindowsEntry, inspectWindowsChild, openWindowsChild, openWindowsDirectoryPath,
+  openWindowsOutput, supportsWindowsNativeFiles, validateWindowsName, windowsFileId, windowsFinalPath, windowsVolumePath,
+  withWindowsDirectory,
+} from './windows-directory.js';
 import { DOC_VERSIONS_SCHEMA, createDocVersionStore, migrateDocVersionsSchema } from './doc-version-store.js';
 
 const SCHEMA = `
@@ -185,10 +189,103 @@ const rootIdentityOf = stat => ({ dev: String(stat.dev), ino: String(stat.ino),
 const matchesRootIdentity = (stat, identity) => String(stat.dev) === identity.dev && String(stat.ino) === identity.ino;
 
 function requirePinnedWorkspace() {
-  if (!fs.constants.O_NOFOLLOW || !fs.constants.O_DIRECTORY || process.platform !== 'linux' || !fs.existsSync('/proc/self/fd')) {
+  if (process.platform === 'win32' ? !supportsWindowsNativeFiles()
+    : !fs.constants.O_NOFOLLOW || !fs.constants.O_DIRECTORY || process.platform !== 'linux' || !fs.existsSync('/proc/self/fd')) {
     fail('UNSUPPORTED', 'External workspace materialization requires pinned directory handles');
   }
 }
+
+// Directory-relative primitives for importing a source folder. Linux names a
+// child under /proc/self/fd/<held dir>; Windows opens it relative to the held
+// handle with NtCreateFile and never follows a reparse point.
+const LINUX_IMPORT_FS = {
+  openRoot(path) {
+    const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try { return { fd, real: fs.realpathSync(fdPath(fd)) }; } catch (error) { fs.closeSync(fd); throw error; }
+  },
+  opendir: fd => fs.opendirSync(fdPath(fd)),
+  openChildDir: (fd, name) => fs.openSync(`${fdPath(fd)}/${name}`,
+    fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW),
+  openChildFile: (fd, name) => fs.openSync(`${fdPath(fd)}/${name}`,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0)),
+  createChildFile: (fd, name) => fs.openSync(`${fdPath(fd)}/${name}`, CREATE_EXCLUSIVE, 0o600),
+  // Create a private directory and prove the opened one is still that empty directory.
+  mkdirOwned(parentFd, name, expectedUid) {
+    const path = `${fdPath(parentFd)}/${name}`;
+    fs.mkdirSync(path, { mode: 0o700 });
+    let fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if ((expectedUid !== null && stat.uid !== expectedUid) || fs.readdirSync(fdPath(fd)).length !== 0) {
+        fail('INVALID_PATH', 'Destination import folder was modified concurrently');
+      }
+      const held = fd;
+      fd = undefined;
+      return { fd: held, stat };
+    } finally { if (fd !== undefined) fs.closeSync(fd); }
+  },
+  lstatChild: (fd, name) => fs.lstatSync(`${fdPath(fd)}/${name}`, { bigint: true, throwIfNoEntry: false }),
+  // Remove `name` only when it is still the entry this import created.
+  removeChild(fd, name, expected, directory) {
+    const target = `${fdPath(fd)}/${name}`;
+    const stat = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (!stat || !(directory ? stat.isDirectory() : stat.isFile()) || !sameInode(stat, expected)) return false;
+    if (directory) fs.rmdirSync(target); else fs.unlinkSync(target);
+    return true;
+  },
+  fsyncDir: fd => fs.fsyncSync(fd),
+};
+
+const WINDOWS_IMPORT_FS = {
+  openRoot(path) {
+    const { fd, path: real } = openWindowsDirectoryPath(path);
+    return { fd, real };
+  },
+  // The held directory and its parents cannot be renamed, so its final path is stable.
+  opendir: fd => fs.opendirSync(windowsFinalPath(fd)),
+  openChildDir: (fd, name) => openWindowsChild(fd, name, {
+    directory: true, access: WINDOWS_ACCESS.READ, share: WINDOWS_SHARE.READ | WINDOWS_SHARE.WRITE,
+  }).fd,
+  openChildFile: (fd, name) => openWindowsChild(fd, name, { access: WINDOWS_ACCESS.READ, share: WINDOWS_SHARE.ALL }).fd,
+  createChildFile: (fd, name) => openWindowsChild(fd, name, {
+    access: WINDOWS_ACCESS.READ | WINDOWS_ACCESS.WRITE, share: WINDOWS_SHARE.READ, exclusive: true,
+  }).fd,
+  mkdirOwned(parentFd, name) {
+    // FILE_CREATE returns the directory it just created; no other entry can be substituted.
+    const { fd } = openWindowsChild(parentFd, name, {
+      directory: true, exclusive: true, access: WINDOWS_ACCESS.READ, share: WINDOWS_SHARE.READ | WINDOWS_SHARE.WRITE,
+    });
+    try {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      stat.windowsFileId = windowsFileId(fd);
+      return { fd, stat };
+    } catch (error) { fs.closeSync(fd); throw error; }
+  },
+  lstatChild(fd, name) {
+    const entry = inspectWindowsChild(fd, name);
+    if (!entry) return undefined;
+    return entry.reparse ? { isDirectory: () => false, isFile: () => false } : entry.stat;
+  },
+  removeChild(parentFd, name, expected, directory) {
+    let fd;
+    try {
+      ({ fd } = openWindowsChild(parentFd, name, { directory, access: WINDOWS_ACCESS.DELETE, share: WINDOWS_SHARE.ALL }));
+    } catch (error) {
+      if (['ENOENT', 'ELOOP', 'ENOTDIR', 'EISDIR'].includes(error.code)) return false;
+      throw error;
+    }
+    try {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!sameInode(stat, expected) || (expected.windowsFileId && windowsFileId(fd) !== expected.windowsFileId)) return false;
+      deleteWindowsEntry(fd);
+      return true;
+    } finally { fs.closeSync(fd); }
+  },
+  // Windows directory handles opened for reading cannot be flushed; entries are journaled by NTFS/ReFS.
+  fsyncDir: () => {},
+};
+
+const importFs = () => (process.platform === 'win32' ? WINDOWS_IMPORT_FS : LINUX_IMPORT_FS);
 
 function workspaceBytesMatch(fd, stat, expected, prefix = false) {
   if (!stat.isFile() || stat.size > BigInt(expected.length) || (!prefix && stat.size !== BigInt(expected.length))) return false;
@@ -1927,24 +2024,23 @@ export class CreationStore {
     }
 
     const resolvedSrc = folderPath(sourceDir);
-    const DIR_FLAGS = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
-    const FILE_FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0);
+    const ops = importFs();
 
     // Open and pin the source root directory handle first.
     let srcRootFd;
+    let srcReal;
     try {
-      srcRootFd = fs.openSync(resolvedSrc, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+      ({ fd: srcRootFd, real: srcReal } = ops.openRoot(resolvedSrc));
     } catch (error) {
       if (error.code === 'ENOENT') fail('NOT_FOUND', 'Source folder does not exist');
       if (error.code === 'ENOTDIR') fail('INVALID_REQUEST', 'Source path must be a directory');
-      if (['EACCES', 'EPERM', 'ENAMETOOLONG', 'EINVAL', 'ELOOP'].includes(error.code)) {
+      if (['EACCES', 'EPERM', 'ENAMETOOLONG', 'EINVAL', 'ELOOP', 'INVALID_PATH'].includes(error.code)) {
         fail('INVALID_PATH', 'Source folder path is invalid or not readable');
       }
       throw error;
     }
 
     try {
-      const srcReal = fs.realpathSync(fdPath(srcRootFd));
       const rootReal = fs.realpathSync(rootDir);
       const protectedRoots = [this.yeaftDir, this.creationsRoot, this.root]
         .filter(Boolean)
@@ -1975,18 +2071,17 @@ export class CreationStore {
           // If a previous attempt with the same importKey crashed mid-copy, fail closed if
           // its directory still exists and cannot be reconciled cleanly, or clear stale pending row.
           if (priorPending?.folderName && priorPending?.destIdentity) {
-            const prevPath = `${fdPath(sourcesFd)}/${priorPending.folderName}`;
-            const prevStat = fs.lstatSync(prevPath, { bigint: true, throwIfNoEntry: false });
+            const prevStat = ops.lstatChild(sourcesFd, priorPending.folderName);
             if (prevStat?.isDirectory() && matchesRootIdentity(prevStat, priorPending.destIdentity)) {
               // Remove empty prior directory if untouched; otherwise refuse silent duplicate.
-              try {
-                fs.rmdirSync(prevPath);
-              } catch {
+              let removed = false;
+              try { removed = ops.removeChild(sourcesFd, priorPending.folderName, prevStat, true); } catch { /* not empty */ }
+              if (!removed) {
                 fail('CONFLICT', `Previous interrupted import left partial folder "sources/${priorPending.folderName}"; remove it before retrying`);
               }
             }
             // Always fsync sourcesFd before retiring a pending receipt, even if the directory is already absent.
-            fs.fsyncSync(sourcesFd);
+            ops.fsyncDir(sourcesFd);
             this.transaction(() => this.run('DELETE FROM creation_source_folder_imports WHERE creation_id=? AND import_key=?', id, importKey));
           }
 
@@ -2002,24 +2097,6 @@ export class CreationStore {
           let totalBytes = 0;
           let visitedEntries = 0;
           let visitedDirs = 0;
-
-          const openOwnedDir = (dirPath) => {
-            let fd;
-            try {
-              fd = fs.openSync(dirPath, DIR_FLAGS);
-              const stat = fs.fstatSync(fd, { bigint: true });
-              if ((expectedUid !== null && stat.uid !== expectedUid) || fs.readdirSync(fdPath(fd)).length !== 0) {
-                fail('INVALID_PATH', 'Destination import folder was modified concurrently');
-              }
-              const held = fd;
-              fd = undefined;
-              return { fd: held, stat };
-            } finally {
-              if (fd !== undefined) {
-                try { fs.closeSync(fd); } catch { /* ignore */ }
-              }
-            }
-          };
 
           const closeOwnedHandles = () => {
             for (const item of ownedDirs) {
@@ -2037,7 +2114,7 @@ export class CreationStore {
           const verifyDest = () => {
             checkSources();
             if (!folderName || !destStat) return;
-            const live = fs.lstatSync(`${fdPath(sourcesFd)}/${folderName}`, { bigint: true, throwIfNoEntry: false });
+            const live = ops.lstatChild(sourcesFd, folderName);
             if (!live?.isDirectory() || !sameInode(live, destStat)) {
               fail('INVALID_PATH', 'Destination import folder changed during copy');
             }
@@ -2048,9 +2125,7 @@ export class CreationStore {
             for (const item of [...ownedFiles].reverse()) {
               try {
                 if (item.parentFd === undefined) continue;
-                const target = `${fdPath(item.parentFd)}/${item.name}`;
-                const stat = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
-                if (stat?.isFile() && sameInode(stat, item.stat)) fs.unlinkSync(target);
+                ops.removeChild(item.parentFd, item.name, item.stat, false);
               } catch { /* best-effort rollback */ }
             }
             for (const item of [...ownedDirs].reverse()) {
@@ -2060,9 +2135,7 @@ export class CreationStore {
                   item.fd = undefined;
                 }
                 if (item.parentFd === undefined) continue;
-                const target = `${fdPath(item.parentFd)}/${item.name}`;
-                const stat = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
-                if (stat?.isDirectory() && sameInode(stat, item.stat)) fs.rmdirSync(target);
+                ops.removeChild(item.parentFd, item.name, item.stat, true);
               } catch { /* best-effort rollback */ }
             }
             if (destFd !== undefined) {
@@ -2071,14 +2144,13 @@ export class CreationStore {
             }
             if (!folderName || !destStat) return true;
             try {
-              const rootTarget = `${fdPath(sourcesFd)}/${folderName}`;
-              const stat = fs.lstatSync(rootTarget, { bigint: true, throwIfNoEntry: false });
+              const stat = ops.lstatChild(sourcesFd, folderName);
               if (stat) {
                 if (!stat.isDirectory() || !sameInode(stat, destStat)) return false;
-                fs.rmdirSync(rootTarget);
-                if (fs.lstatSync(rootTarget, { throwIfNoEntry: false })) return false;
+                if (!ops.removeChild(sourcesFd, folderName, destStat, true)) return false;
+                if (ops.lstatChild(sourcesFd, folderName)) return false;
               }
-              fs.fsyncSync(sourcesFd);
+              ops.fsyncDir(sourcesFd);
               return true;
             } catch {
               return false;
@@ -2095,7 +2167,7 @@ export class CreationStore {
             }
             let dir;
             try {
-              dir = fs.opendirSync(fdPath(srcDirFd));
+              dir = ops.opendir(srcDirFd);
             } catch (error) {
               if (error.code === 'EACCES' || error.code === 'EPERM') fail('INVALID_PATH', 'Source subdirectory is not readable');
               throw error;
@@ -2120,9 +2192,10 @@ export class CreationStore {
                   let childDstFd;
                   try {
                     try {
-                      childSrcFd = fs.openSync(`${fdPath(srcDirFd)}/${entry.name}`, DIR_FLAGS);
+                      childSrcFd = ops.openChildDir(srcDirFd, entry.name);
                     } catch (error) {
-                      if (error.code === 'ELOOP' || error.code === 'ENOTDIR' || error.code === 'ENOENT') {
+                      // INVALID_PATH: a Windows name that cannot be opened safely (e.g. a device alias).
+                      if (['ELOOP', 'ENOTDIR', 'ENOENT', 'INVALID_PATH'].includes(error.code)) {
                         skippedFiles += 1;
                         continue;
                       }
@@ -2132,9 +2205,7 @@ export class CreationStore {
                       throw error;
                     }
                     verifyDest();
-                    const childDstPath = `${fdPath(dstDirFd)}/${entry.name}`;
-                    fs.mkdirSync(childDstPath, { mode: 0o700 });
-                    const { fd: openedChildFd, stat: childStat } = openOwnedDir(childDstPath);
+                    const { fd: openedChildFd, stat: childStat } = ops.mkdirOwned(dstDirFd, entry.name, expectedUid);
                     childDstFd = openedChildFd;
                     ownedDirs.push({ parentFd: dstDirFd, name: entry.name, stat: childStat, fd: childDstFd });
                     copyDirPinned(childSrcFd, childDstFd, depth + 1);
@@ -2154,9 +2225,9 @@ export class CreationStore {
                 let dstFileFd;
                 try {
                   try {
-                    srcFileFd = fs.openSync(`${fdPath(srcDirFd)}/${entry.name}`, FILE_FLAGS);
+                    srcFileFd = ops.openChildFile(srcDirFd, entry.name);
                   } catch (error) {
-                    if (error.code === 'ELOOP' || error.code === 'ENOENT' || error.code === 'ENXIO') {
+                    if (['ELOOP', 'ENOENT', 'ENXIO', 'INVALID_PATH'].includes(error.code)) {
                       skippedFiles += 1;
                       continue;
                     }
@@ -2188,7 +2259,7 @@ export class CreationStore {
                     fail('LIMIT_EXCEEDED', `Source folder exceeds maximum total size (${Math.round(LIMITS.importFolderMaxBytes / (1024 * 1024))} MB)`);
                   }
                   verifyDest();
-                  dstFileFd = fs.openSync(`${fdPath(dstDirFd)}/${entry.name}`, CREATE_EXCLUSIVE, 0o600);
+                  dstFileFd = ops.createChildFile(dstDirFd, entry.name);
                   const dstFileStat = fs.fstatSync(dstFileFd, { bigint: true });
                   ownedFiles.push({ parentFd: dstDirFd, name: entry.name, stat: dstFileStat });
                   fs.writeFileSync(dstFileFd, bytes);
@@ -2210,18 +2281,17 @@ export class CreationStore {
             checkSources();
             for (let index = 1; index <= 999; index += 1) {
               const candidateName = index === 1 ? baseName : `${baseName}-${index}`;
-              const candidateFdPath = `${fdPath(sourcesFd)}/${candidateName}`;
+              let opened;
               try {
-                fs.mkdirSync(candidateFdPath, { mode: 0o700 });
+                opened = ops.mkdirOwned(sourcesFd, candidateName, expectedUid);
               } catch (error) {
                 if (error.code === 'EEXIST') continue;
                 if (error.code === 'EACCES' || error.code === 'EPERM') fail('INVALID_PATH', 'Workspace sources directory is not writable');
                 throw error;
               }
-              const { fd: openedFd, stat: openedStat } = openOwnedDir(candidateFdPath);
               folderName = candidateName;
-              destFd = openedFd;
-              destStat = openedStat;
+              destFd = opened.fd;
+              destStat = opened.stat;
               break;
             }
             if (!folderName || destFd === undefined) fail('CONFLICT', 'Too many imported folders with the same name');
@@ -2243,10 +2313,10 @@ export class CreationStore {
             // Sync directories bottom-up while handles remain open so rollback can still operate on sync/commit failure.
             verifyDest();
             for (const item of [...ownedDirs].reverse()) {
-              if (item.fd !== undefined) fs.fsyncSync(item.fd);
+              if (item.fd !== undefined) ops.fsyncDir(item.fd);
             }
-            fs.fsyncSync(destFd);
-            fs.fsyncSync(sourcesFd);
+            ops.fsyncDir(destFd);
+            ops.fsyncDir(sourcesFd);
 
             const importedResult = {
               creationId: id,

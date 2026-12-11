@@ -351,12 +351,12 @@ export default {
     const canOpenBrowser = Vue.computed(() => Boolean(activeRouteKey.value));
     const hasBrowser = canOpenBrowser;
 
-    const capabilityCard = (id, titleKey, available, ready = available) => ({
+    const capabilityCard = (id, titleKey, available, ready = available, unavailableKey = 'workbench.unavailable') => ({
       id,
       titleKey,
       available,
       ready,
-      statusKey: !available ? 'workbench.unavailable'
+      statusKey: !available ? unavailableKey
         : ready ? 'workbench.available'
           : 'workbench.enableRequired',
     });
@@ -364,7 +364,9 @@ export default {
       capabilityCard('terminal', 'workbench.terminal', hasTerminal.value),
       capabilityCard('git', 'workbench.git', hasExplorer.value),
       capabilityCard('files', 'workbench.files', hasExplorer.value),
-      capabilityCard('creation', 'workbench.creation', hasCreations.value),
+      // The Agent is reachable but its version or OS lacks safe Creation file access.
+      capabilityCard('creation', 'workbench.creation', hasCreations.value, hasCreations.value,
+        hasExplorer.value ? 'workbench.creationUnsupported' : 'workbench.unavailable'),
       capabilityCard(
         'browser',
         'workbench.browser',

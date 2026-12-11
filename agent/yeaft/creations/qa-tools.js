@@ -5,6 +5,9 @@ import path from 'node:path';
 import net from 'node:net';
 import { setImmediate } from 'node:timers/promises';
 import { Agent } from 'undici';
+import {
+  WINDOWS_ACCESS, WINDOWS_SHARE, openWindowsChild, supportsWindowsNativeFiles, withWindowsDirectory,
+} from './windows-directory.js';
 
 export const QA_TOOL_RESULT_MAX_BYTES = 12 * 1024;
 const MAX_FETCH_RAW_BYTES = 64 * 1024;
@@ -30,7 +33,8 @@ const BINARY_EXTS = new Set([
 ]);
 
 const fdPath = fd => `/proc/self/fd/${fd}`;
-const CHILD_OPEN_SKIP_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP']);
+const CHILD_OPEN_SKIP_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP', 'EBUSY', 'INVALID_PATH']);
+const isWindows = () => process.platform === 'win32';
 
 class WorkspaceDriftError extends Error {
   constructor(message) {
@@ -40,19 +44,65 @@ class WorkspaceDriftError extends Error {
 }
 
 export function supportsPinnedQaWorkspace() {
+  if (isWindows()) return supportsWindowsNativeFiles();
   return Boolean(fsConstants.O_NOFOLLOW) && Boolean(fsConstants.O_DIRECTORY)
     && process.platform === 'linux' && fs.existsSync('/proc/self/fd');
+}
+
+// One child at a time, relative to a held directory and without following links.
+// Linux resolves names under /proc/self/fd; Windows opens them with NtCreateFile.
+function openChildFileSync(dirFd, name) {
+  if (isWindows()) return openWindowsChild(dirFd, name, { access: WINDOWS_ACCESS.READ, share: WINDOWS_SHARE.ALL }).fd;
+  return fs.openSync(`${fdPath(dirFd)}/${name}`, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
+}
+
+function openChildDirSync(dirFd, name) {
+  if (isWindows()) {
+    return openWindowsChild(dirFd, name, {
+      directory: true, access: WINDOWS_ACCESS.READ, share: WINDOWS_SHARE.READ | WINDOWS_SHARE.WRITE,
+    }).fd;
+  }
+  return fs.openSync(`${fdPath(dirFd)}/${name}`, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY);
+}
+
+// A held Windows directory (and its ancestors) cannot be renamed, so its
+// canonical path names exactly that directory while the handle is open.
+function openDirSync(dirFd, canonical) {
+  return fs.opendirSync(isWindows() ? canonical : fdPath(dirFd));
+}
+
+function captureWindowsWorkspaceBinding(binding) {
+  const expected = binding.boundRootIdentity ?? null;
+  try {
+    return withWindowsDirectory(binding.rootDir, binding.rootDir, { rootIdentity: expected ?? undefined }, (_fd, _check, canonical, stat) => {
+      let closed = false;
+      // The root handle cannot outlive this call; each tool call pins the
+      // root chain again and re-checks this identity before any access.
+      return {
+        rootDir: canonical,
+        boundRootIdentity: expected
+          ?? { dev: String(stat.dev), ino: String(stat.ino), windowsFileId: stat.windowsFileId },
+        rootStat: stat,
+        isClosed: () => closed,
+        close: () => { closed = true; },
+      };
+    });
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Synchronously open and pin the canonical workspace root directory descriptor
  * at job-acceptance time, keeping `rootFd` held open until `close()` is called
  * on job settlement so the OS cannot reuse the inode while the job is active.
+ * On Windows the binding carries the verified root identity instead of a fd.
  */
 export function capturePinnedWorkspaceBinding(binding) {
   if (!binding?.rootDir || !supportsPinnedQaWorkspace()) return null;
   const rootDir = binding.rootDir;
   if (typeof rootDir !== 'string' || !path.isAbsolute(rootDir) || rootDir.includes('\0')) return null;
+  if (isWindows()) return captureWindowsWorkspaceBinding(binding);
   const dirFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY;
   let fd;
   try {
@@ -483,6 +533,17 @@ async function withPinnedDirectory(binding, segments, use) {
   if (typeof rootDir !== 'string' || !path.isAbsolute(rootDir) || rootDir.includes('\0')) {
     throw new Error('Invalid workspace root');
   }
+  if (isWindows()) {
+    // Every directory from the drive root down stays held without delete
+    // sharing, so none can be renamed or swapped for a junction meanwhile.
+    return withWindowsDirectory(rootDir, path.join(rootDir, ...segments),
+      { rootIdentity: binding.boundRootIdentity ?? undefined, matchCase: true },
+      (dirFd, check, canonical, rootStat) => use(dirFd, canonical, {
+        rootStat,
+        verifyAncestors: check,
+        verifyHandle: () => {},
+      }));
+  }
   const dirFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY;
   const handles = [];
   const verify = ({ fd, canonical, stat }) => {
@@ -558,8 +619,8 @@ async function withPinnedDirectory(binding, segments, use) {
 
 async function listWorkspaceDirPinned(binding, rawRelPath = '.') {
   const segments = splitRelativeSegments(rawRelPath);
-  return withPinnedDirectory(binding, segments, async (dirFd) => {
-    const dir = fs.opendirSync(fdPath(dirFd));
+  return withPinnedDirectory(binding, segments, async (dirFd, canonical) => {
+    const dir = openDirSync(dirFd, canonical);
     const entries = [];
     let scanned = 0;
     let truncated = false;
@@ -598,8 +659,7 @@ async function readWorkspaceFilePinned(binding, rawRelPath, { offset = 0, limit 
     throw new Error('Binary files cannot be read as text');
   }
   return withPinnedDirectory(binding, segments.slice(0, -1), async (parentFd) => {
-    const flags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0);
-    const fd = fs.openSync(`${fdPath(parentFd)}/${fileName}`, flags);
+    const fd = openChildFileSync(parentFd, fileName);
     try {
       const st = fs.fstatSync(fd);
       if (!st.isFile()) throw new Error('Target is not a regular file');
@@ -643,8 +703,6 @@ async function grepWorkspaceLiteralPinned(binding, query, { relPath = '.', caseI
   let entriesVisited = 0;
   let filesScanned = 0;
   let truncated = false;
-  const dirFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_DIRECTORY;
-  const fileFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0);
 
   async function walkPinnedDir(dirFd, canonicalDir, relPrefix, depth, { verifyAncestors, verifyHandle, activeStack }) {
     if (dirsVisited >= MAX_GREP_DIRS || entriesVisited >= MAX_GREP_ENTRIES
@@ -658,7 +716,7 @@ async function grepWorkspaceLiteralPinned(binding, query, { relPath = '.', caseI
     };
     checkAll();
     dirsVisited++;
-    const dir = fs.opendirSync(fdPath(dirFd));
+    const dir = openDirSync(dirFd, canonicalDir);
     const childDirs = [];
     try {
       while (entriesVisited < MAX_GREP_ENTRIES && filesScanned < MAX_GREP_FILES && matches.length < MAX_GREP_MATCHES) {
@@ -686,7 +744,7 @@ async function grepWorkspaceLiteralPinned(binding, query, { relPath = '.', caseI
         filesScanned++;
         let fd;
         try {
-          fd = fs.openSync(`${fdPath(dirFd)}/${d.name}`, fileFlags);
+          fd = openChildFileSync(dirFd, d.name);
           const st = fs.fstatSync(fd);
           if (!st.isFile() || st.size === 0 || st.size > MAX_GREP_FILE_BYTES) continue;
           const buf = Buffer.allocUnsafe(st.size);
@@ -735,7 +793,7 @@ async function grepWorkspaceLiteralPinned(binding, query, { relPath = '.', caseI
       let pushed = false;
       try {
         try {
-          childFd = fs.openSync(`${fdPath(dirFd)}/${child.name}`, dirFlags);
+          childFd = openChildDirSync(dirFd, child.name);
         } catch (openErr) {
           if (CHILD_OPEN_SKIP_CODES.has(openErr?.code)) continue;
           throw openErr;

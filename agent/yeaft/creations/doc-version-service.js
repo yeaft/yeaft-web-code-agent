@@ -12,6 +12,7 @@ import {
 import { inferCategoryFromKind, normalizeCategory } from './categories.js';
 import { abortable, CREATION_GRANT_REVOKED } from './ai-assistant.js';
 import { capturePinnedWorkspaceBinding, supportsPinnedQaWorkspace } from './qa-tools.js';
+import { WINDOWS_ACCESS, WINDOWS_SHARE, openWindowsChild, withWindowsDirectory } from './windows-directory.js';
 import {
   assertValidUtf8Text,
   sha256Utf8,
@@ -138,6 +139,37 @@ function readRegularFileFromFd(fd, maxBytes, label) {
   };
 }
 
+// Windows: hold every directory from the drive root down (no delete sharing)
+// and open each child relative to its parent without following reparse points.
+function readPinnedWindowsTextFile(binding, segments, relPath, maxBytes, label) {
+  const leaf = segments[segments.length - 1];
+  let inLeaf = false;
+  try {
+    return withWindowsDirectory(binding.rootDir, path.join(binding.rootDir, ...segments.slice(0, -1)),
+      { rootIdentity: binding.boundRootIdentity ?? undefined, matchCase: true }, (dirFd) => {
+        inLeaf = true;
+        let fd;
+        try {
+          fd = openWindowsChild(dirFd, leaf, { access: WINDOWS_ACCESS.READ, share: WINDOWS_SHARE.ALL }).fd;
+        } catch (err) {
+          if (err?.code === 'ENOENT') fail('NOT_FOUND', `File not found in workspace: ${relPath}`);
+          if (err?.code === 'ELOOP' || err?.code === 'INVALID_PATH') fail('INVALID_PATH', `Symbolic links are not permitted: ${relPath}`);
+          throw err;
+        }
+        try {
+          return readRegularFileFromFd(fd, maxBytes, label);
+        } finally {
+          try { fs.closeSync(fd); } catch { /* ignore */ }
+        }
+      });
+  } catch (err) {
+    if (inLeaf) throw err;
+    if (err?.code === 'ENOENT') fail('NOT_FOUND', `Reference file not found: ${relPath}`);
+    if (err?.code === 'INVALID_PATH' || err?.code === 'ENOTDIR') fail('INVALID_PATH', `Invalid reference path: ${relPath}`);
+    throw err;
+  }
+}
+
 function readPinnedWorkspaceTextFile(binding, relPath, maxBytes, label) {
   if (!binding?.rootDir) {
     fail('INVALID_STATE', 'Creation workspace is unavailable');
@@ -145,6 +177,9 @@ function readPinnedWorkspaceTextFile(binding, relPath, maxBytes, label) {
   const segments = relPath.split('/').filter(Boolean);
   if (segments.length === 0) {
     fail('INVALID_REQUEST', `Invalid file path: ${relPath}`);
+  }
+  if (process.platform === 'win32' && supportsPinnedQaWorkspace()) {
+    return readPinnedWindowsTextFile(binding, segments, relPath, maxBytes, label);
   }
   if (supportsPinnedQaWorkspace()) {
     const pinned = capturePinnedWorkspaceBinding(binding);

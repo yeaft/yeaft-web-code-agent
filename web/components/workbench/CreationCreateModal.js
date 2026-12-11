@@ -589,7 +589,8 @@ export default {
       const rawAgents = Array.isArray(chatStore.agents) ? chatStore.agents : [];
       const mapped = rawAgents.map(ag => {
         const caps = Array.isArray(ag.capabilities) ? ag.capabilities : [];
-        const hasCreationCap = caps.includes('creations');
+        // A Creation is only usable where the Agent can open its workspace files.
+        const hasCreationCap = caps.includes('creations') && caps.includes('creation_workbench_files');
         const hasImportFolderCap = caps.includes('creation_import_source_folder');
         const online = Boolean(ag.online);
         return {

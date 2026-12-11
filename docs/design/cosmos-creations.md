@@ -71,7 +71,9 @@ Creation 正文选区会以「当前选区」显示在同一会话的输入框�
 
 Windows Agent 可以在本机已有的项目目录中初始化 Creation，包括与 Agent 数据目录不同盘的项目。初始化会补齐 `docs/`、`images/`、`videos/`、`sources/`；已有 README 保留，重名但内容不同的素材另存，不会覆盖。删除 Creation 不会删除用户提供的目录。
 
-Windows 实现使用可选依赖 `koffi` 调用系统目录句柄接口，按父句柄逐级打开子项，不跟随重解析点（包括 junction）。仅支持普通本地固定盘和大小写不敏感的目录；UNC、映射盘、目录链接以及缺少原生依赖的安装会拒绝初始化，不会退回不安全的路径写入。支持范围是创建、绑定与恢复外部工作区；Creation 面板的专用文件读写和整目录素材导入仍要求 Linux。
+Windows 实现使用可选依赖 `koffi` 调用系统目录句柄接口，按父句柄逐级打开子项，不跟随重解析点（包括 junction）。仅支持普通本地固定盘和大小写不敏感的目录；UNC、映射盘、目录链接以及缺少原生依赖的安装会拒绝初始化，不会退回不安全的路径写入。
+
+Creation 面板的文件读写、文档版本、整篇采用、阅读问答的本地工具和整目录素材导入在 Windows 上与 Linux 行为一致（`agent/workbench/creation-files-windows.js`）。每次操作从盘符根起逐级持有不共享删除的目录句柄，期间路径上的目录无法被改名或替换为 junction；子项相对父句柄以 `NtCreateFile` + `OBJ_DONT_REPARSE` 打开，遇到重解析点即拒绝。缺少 `koffi` 的 Agent 不上报 `creation_workbench_files`，前端不会让用户在其上新建 Creation，并在工作台说明原因。
 
 在 `agent/yeaft/creations/store.js` 与 `agent/yeaft/creations/service.js` 中：
 
@@ -131,6 +133,7 @@ Windows 实现使用可选依赖 `koffi` 调用系统目录句柄接口，按父
   - `delete_creation` 结合受保护工作区表（`protected_workspaces`）与 `rootDir` 重叠检测，仅清理 DB 记录与不重叠的内部已知缓存子目录（`sources` / `artifacts` / `assets`），所有磁盘工作区目录（包括外部目录与自动初始化的 `workspaces/<creationId>`）一律保留。
   - Agent Workbench 文件操作层（`agent/workbench/work-item-path.js` 与 `agent/workbench/file-ops.js`）强制执行基于 `creationId` 的工作区目录边界隔离（confinement），并在目录枚举中返回 `isSymlink` 与 `mtimeMs`；前端 `CreationTab` 在递归扫描时跳过符号链接条目，并在发出 Workbench 文件请求前校验相对路径名与根目录包含关系。
   - 在 Linux 上，现有文件的保存通过同目录暂存后原子替换。保存保留文件属主、权限、访问 ACL 和可见的 `user.*` 扩展属性；无法保留可见元数据，或发现文件能力、完整性签名时，拒绝替换，保留旧文件。
+  - 在 Windows 上，保存从校验到替换全程以「只共享读取」持有原文件：其他程序既不能写入，也不能改名或覆盖它；若已有程序以写方式打开，保存直接返回 `FILE_CONFLICT`。Windows 没有 `RENAME_EXCHANGE`，因此先按句柄把仍被锁住的原文件移到同目录的临时名，再以不覆盖方式发布新文件；若恰有程序在这一瞬间新建同名文件，双方都保留（原文件改名为 `*.concurrent-backup-*`）并返回 `FILE_CONFLICT`。新文件保留原文件的 DACL（含自动继承标记）、所有者、备用数据流、隐藏/系统/存档属性和创建时间，任一项无法回读一致即拒绝替换。
 - **媒体流 HTTP 通道**：
   - `GET / HEAD /api/yeaft/creations/:agentId/:creationId/media/:mediaKind/:mediaId`（`requireSessionAuth`），经 `creation_media_read` / `creation_media_chunk` 拉取 1 MiB 有界分块，支持 HTTP `Range`（`200` / `206` / `416`）与背压取消；Server 侧强制 `X-Content-Type-Options: nosniff` 并对 SVG 施加 CSP `sandbox`。
   - Workbench 文件画布内的图片/视频预览复用 `/api/preview/:fileId` 受权预览通道，同样支持 HTTP `Range` 视频拖动播放。
