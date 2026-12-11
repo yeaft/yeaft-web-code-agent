@@ -28,6 +28,19 @@ vi.mock('node:child_process', async importOriginal => {
   const cp = await importOriginal();
   return { ...cp, spawn: vi.fn(cp.spawn) };
 });
+// Pass-through; a Windows test can act between a lookup and the next open.
+const windowsHooks = vi.hoisted(() => ({ afterInspect: null }));
+vi.mock('../../../../agent/yeaft/creations/windows-directory.js', async importOriginal => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    inspectWindowsChild: (dirFd, name) => {
+      const entry = actual.inspectWindowsChild(dirFd, name);
+      windowsHooks.afterInspect?.(name, entry);
+      return entry;
+    },
+  };
+});
 
 let dir;
 let service;
@@ -2692,10 +2705,40 @@ describe.runIf(process.platform === 'win32')('Creation-scoped Workbench files on
     expect(saved.mtimeMs).toBe(statSync(note).mtimeMs);
     expect(readdirSync(join(root, 'docs'))).toEqual(['note.md']);
 
+    // Autosave chains saves from the previous reply, with no read in between.
+    let previous = saved;
+    for (const content of ['第二次保存', '第三次保存']) {
+      previous = await invoke(handleWriteFile, { filePath: 'docs/note.md', content, requireTextTarget: true,
+        expectedSize: previous.size, expectedMtimeMs: previous.mtimeMs, expectedContentHash: previous.contentHash });
+      expect(previous).toMatchObject({ success: true, contentHash: sha(content) });
+      expect(readFileSync(note, 'utf8')).toBe(content);
+    }
+
     // The old hash no longer matches: nothing is written.
     expect(await invoke(handleWriteFile, { filePath: 'docs/note.md', content: 'stale', expectedContentHash: read.contentHash }))
       .toMatchObject({ success: false, errorCode: 'FILE_CONFLICT' });
-    expect(readFileSync(note, 'utf8')).toBe('新的内容');
+    expect(readFileSync(note, 'utf8')).toBe('第三次保存');
+  });
+
+  it('accepts a ChangeTime-only change (e.g. an endpoint DLP stamp) between lookup and the locked open', async () => {
+    const note = join(root, 'docs', 'note.md');
+    const read = await invoke(handleReadFile, { filePath: 'docs/note.md' });
+    let stamped = false;
+    windowsHooks.afterInspect = name => {
+      if (name !== 'note.md') return;
+      windowsHooks.afterInspect = null;
+      stamped = true;
+      // Toggling an attribute changes only ChangeTime, like a filter adding an EA.
+      expect(spawnSync('attrib', ['+H', note]).status).toBe(0);
+      expect(spawnSync('attrib', ['-H', note]).status).toBe(0);
+    };
+    try {
+      expect(await invoke(handleWriteFile, { filePath: 'docs/note.md', content: 'after a stamp',
+        expectedSize: read.size, expectedMtimeMs: read.mtimeMs, expectedContentHash: read.contentHash }))
+        .toMatchObject({ success: true });
+    } finally { windowsHooks.afterInspect = null; }
+    expect(stamped).toBe(true);
+    expect(readFileSync(note, 'utf8')).toBe('after a stamp');
   });
 
   it('creates, copies and deletes entries but never the workspace root', async () => {
@@ -2769,6 +2812,13 @@ describe.runIf(process.platform === 'win32')('Creation-scoped Workbench files on
     const backups = listed.versions.filter(v => v.source === 'auto-backup')
       .map(v => req('get_doc_version', { ...scope, versionId: v.id }).version.content);
     expect(backups).toContain('Original on disk\n');
+
+    // A second apply right after the first, with no read in between.
+    req('create_doc_version', { ...scope, versionId: 'cand2', label: 'Second', content: 'Second candidate\n' });
+    expect(await req('apply_doc_version', { ...scope, versionId: 'cand2', applyId: 'apply-win-2',
+      expectedContentHash: sha('Candidate applied\n'), draftContent: 'Candidate applied\n' }))
+      .toMatchObject({ applied: true, applyId: 'apply-win-2' });
+    expect(readFileSync(target, 'utf8')).toBe('Second candidate\n');
     expect(readdirSync(folder).filter(name => name.startsWith('.creation-') || name.includes('concurrent-backup'))).toEqual([]);
   });
 

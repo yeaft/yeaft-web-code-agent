@@ -36,8 +36,12 @@ function statOf(fd) {
   return stat;
 }
 
+// Same file and same content version. ChangeTime is deliberately not compared:
+// filters such as Microsoft Purview Endpoint DLP stamp an extended attribute
+// (a ChangeTime-only change) the first time a modified file is opened for data
+// access, i.e. by the locked open itself. Content is re-validated under the lock.
 const sameFileVersion = (a, b) => a?.isFile() && b?.isFile() && a.windowsFileId === b.windowsFileId
-  && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+  && a.size === b.size && a.mtimeNs === b.mtimeNs;
 
 /**
  * The subset of fs/promises FileHandle that Creation file operations use,
