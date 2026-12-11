@@ -110,6 +110,7 @@ export default {
               <span class="canvas-compare-letter">{{ item.letter }}</span>
               <span class="canvas-fuse-problem-label">{{ item.version.label }}</span>
               <span class="canvas-compare-error-text">{{ statusText(item.version.status) }}</span>
+              <span v-if="item.version.errorCode" class="canvas-sr-only">({{ item.version.errorCode }})</span>
               <button
                 v-if="isRetryableDocVersion(item.version)"
                 type="button"

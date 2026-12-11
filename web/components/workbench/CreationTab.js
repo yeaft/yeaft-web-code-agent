@@ -1797,7 +1797,7 @@ export default {
       if (uploadTargetSubdir.value === 'images') return 'image/*';
       if (uploadTargetSubdir.value === 'videos') return 'video/*';
       if (uploadTargetSubdir.value === 'sources') return '';
-      return 'image/*,video/*,.md,.txt';
+      return 'image/*,video/*';
     });
 
     // ==================== Recursive Folder Scanner ====================
@@ -3201,10 +3201,11 @@ export default {
       addMenuOpen.value = false;
       if (target === 'images' || target === 'videos' || target === 'sources') {
         uploadTargetSubdir.value = target;
-      } else if (activeModality.value === 'sources') {
-        uploadTargetSubdir.value = 'sources';
+      } else if (activeModality.value === 'sources' || activeModality.value === 'images' || activeModality.value === 'videos') {
+        uploadTargetSubdir.value = activeModality.value;
       } else {
-        uploadTargetSubdir.value = activeModality.value === 'videos' ? 'videos' : 'images';
+        // From Docs, "Upload media" takes images and videos; each file goes to its own folder.
+        uploadTargetSubdir.value = 'media';
       }
       const opCtx = captureOp(joinPath(activeRootDir.value, uploadTargetSubdir.value));
       uploadPickerContext = opCtx;
@@ -3306,75 +3307,109 @@ export default {
       }
     };
 
+    // "Upload media" from Docs: videos go to videos/, images to images/.
+    const mediaSubdirFor = (file) => {
+      const ext = getExt(file?.name || '');
+      const type = String(file?.type || '');
+      if (VIDEO_EXTS.has(ext) || type.startsWith('video/')) return 'videos';
+      if (IMAGE_EXTS.has(ext) || type.startsWith('image/')) return 'images';
+      return '';
+    };
+
+    const readUploadFile = file => new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const bytes = new Uint8Array(reader.result);
+        let binary = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+        }
+        resolve({ name: file.name, data: btoa(binary) });
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsArrayBuffer(file);
+    });
+
     const onUploadInputChange = async (event) => {
       const selected = Array.from(event.target?.files || []);
       if (event.target) event.target.value = '';
-      const subdir = uploadTargetSubdir.value;
-      const opCtx = uploadPickerContext || captureOp(joinPath(activeRootDir.value, subdir));
+      const target = uploadTargetSubdir.value;
+      const opCtx = uploadPickerContext || captureOp(joinPath(activeRootDir.value, target));
       uploadPickerContext = null;
       if (!selected.length || !opCtx.rootDir || uploading.value || !isOpCurrent(opCtx)) return;
-      const { dirPath: targetDir, rootDir } = opCtx;
-      if (!isSafeRelativeChildName(subdir)) {
-        showFeedback(false, tr('creation.workbench.invalidPath', 'Invalid upload folder'));
-        return;
+      const { rootDir } = opCtx;
+
+      const bySubdir = new Map();
+      for (const file of selected) {
+        const subdir = target === 'media' ? mediaSubdirFor(file) : target;
+        if (!subdir) continue;
+        if (!bySubdir.has(subdir)) bySubdir.set(subdir, []);
+        bySubdir.get(subdir).push(file);
       }
-      if (!isPathInsideRoot(targetDir, rootDir)) {
-        showFeedback(false, tr('creation.workbench.invalidPath', 'Upload destination must stay inside the Creation folder'));
+      if (!bySubdir.size) {
+        showFeedback(false, tr('creation.workbench.uploadMediaTypes', 'Choose image or video files'));
         return;
       }
 
-      const safeSelected = selected.filter(file => (
-        file
-        && isSafeRelativeChildName(file.name)
-        && !String(file.name).includes('/')
-        && !String(file.name).includes('\\')
-        && isPathInsideRoot(joinPath(targetDir, file.name), rootDir)
-      ));
-      if (!safeSelected.length) {
-        showFeedback(false, tr('creation.workbench.invalidPath', 'Invalid filename for upload'));
-        return;
+      const batches = [];
+      for (const [subdir, files] of bySubdir) {
+        const targetDir = joinPath(rootDir, subdir);
+        if (!isSafeRelativeChildName(subdir)) {
+          showFeedback(false, tr('creation.workbench.invalidPath', 'Invalid upload folder'));
+          return;
+        }
+        if (!isPathInsideRoot(targetDir, rootDir)) {
+          showFeedback(false, tr('creation.workbench.invalidPath', 'Upload destination must stay inside the Creation folder'));
+          return;
+        }
+        const safeFiles = files.filter(file => (
+          file
+          && isSafeRelativeChildName(file.name)
+          && !String(file.name).includes('/')
+          && !String(file.name).includes('\\')
+          && isPathInsideRoot(joinPath(targetDir, file.name), rootDir)
+        ));
+        if (!safeFiles.length) {
+          showFeedback(false, tr('creation.workbench.invalidPath', 'Invalid filename for upload'));
+          return;
+        }
+        batches.push({ targetDir, files: safeFiles });
       }
 
       uploading.value = true;
+      let uploadedAny = false;
       try {
-        const filesPayload = await Promise.all(safeSelected.map(file => new Promise((resolve) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const bytes = new Uint8Array(reader.result);
-            let binary = '';
-            const chunk = 0x8000;
-            for (let i = 0; i < bytes.length; i += chunk) {
-              binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-            }
-            resolve({ name: file.name, data: btoa(binary) });
-          };
-          reader.onerror = () => resolve(null);
-          reader.readAsArrayBuffer(file);
-        })));
-        const validFiles = filesPayload.filter(Boolean);
-        if (!validFiles.length || !isOpCurrent(opCtx)) return;
+        for (const { targetDir, files } of batches) {
+          const validFiles = (await Promise.all(files.map(readUploadFile))).filter(Boolean);
+          if (!isOpCurrent(opCtx)) return;
+          if (!validFiles.length) continue;
 
-        // Ensure target subdir exists (ignore error if already exists)
-        try {
-          await sendCorrelatedRequest({
-            type: 'create_file',
-            filePath: targetDir,
-            isDirectory: true,
-          }, { timeoutMs: 10000, opCtx });
-        } catch {}
+          // Ensure target subdir exists (ignore error if already exists)
+          try {
+            await sendCorrelatedRequest({
+              type: 'create_file',
+              filePath: targetDir,
+              isDirectory: true,
+            }, { timeoutMs: 10000, opCtx });
+          } catch {}
 
-        if (!isOpCurrent(opCtx)) return;
-        const msg = await sendCorrelatedRequest({
-          type: 'upload_to_dir',
-          files: validFiles,
-          dirPath: targetDir,
-        }, { timeoutMs: 30000, opCtx });
+          if (!isOpCurrent(opCtx)) return;
+          const msg = await sendCorrelatedRequest({
+            type: 'upload_to_dir',
+            files: validFiles,
+            dirPath: targetDir,
+          }, { timeoutMs: 30000, opCtx });
 
-        if (!isOpCurrent(opCtx)) return;
-        if (msg.success === false || msg.error) {
-          showFeedback(false, msg.error || tr('creation.workbench.uploadFailed', 'Upload failed'));
-          return;
+          if (!isOpCurrent(opCtx)) return;
+          if (msg.success === false || msg.error) {
+            showFeedback(false, msg.error || tr('creation.workbench.uploadFailed', 'Upload failed'));
+            if (uploadedAny) await scanWorkspace({ opCtx });
+            return;
+          }
+          uploadedAny = true;
         }
+        if (!uploadedAny) return;
         showFeedback(true, tr('creation.workbench.uploaded', 'Uploaded'));
         await scanWorkspace({ opCtx });
       } catch (err) {

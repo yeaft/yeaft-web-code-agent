@@ -5267,6 +5267,57 @@ describe('Folder Creation and Files in Workbench', () => {
     expect(wrapper.vm.uploading).toBe(false);
   });
 
+  it('uploads videos and images from Docs into their own folders while the media views are hidden', async () => {
+    creations.byAgent[route.agentId].list = [{ id: 'book', title: 'Book', category: 'book', rootDir, sessionId: route.sessionId }];
+    vi.stubGlobal('FileReader', class {
+      readAsArrayBuffer() {
+        this.result = new Uint8Array([1]).buffer;
+        queueMicrotask(() => this.onload());
+      }
+    });
+    const listings = { [rootDir]: [] };
+    const send = mockWorkbenchFiles(chat, listings, {}, request => {
+      if (request.type === 'create_file') return { type: 'file_created', success: true };
+      if (request.type === 'upload_to_dir') {
+        const name = request.dirPath.slice(rootDir.length + 1);
+        if (!listings[rootDir].some(entry => entry.name === name)) listings[rootDir].push({ name, type: 'directory' });
+        listings[request.dirPath] = request.files.map(file => ({ name: file.name, type: 'file' }));
+        return { type: 'files_uploaded', success: true };
+      }
+      if (request.type === 'video_metadata') return { type: 'video_metadata', videoStream: true, previewUrl: '/api/preview/clip.mp4' };
+    });
+    const wrapper = render(CreationTab, { props: routeProps });
+    await flushPromises();
+    const tabLabels = () => wrapper.findAll('.creation-wb-tab').map(tab => tab.get('span').text());
+    expect(tabLabels()).toEqual([t('creation.workbench.docs'), t('creation.workbench.sources')]);
+
+    await wrapper.get(`[aria-label="${t('creation.workbench.addMenu')}"]`).trigger('click');
+    await button(wrapper.get('.creation-wb-add-menu'), t('creation.workbench.uploadMedia'), '[role="menuitem"]').trigger('click');
+    await flushPromises();
+    const input = wrapper.get('input[type="file"]');
+    expect(input.attributes('accept')).toBe('image/*,video/*');
+    Object.defineProperty(input.element, 'files', { value: [
+      new File(['v'], 'clip.mp4', { type: 'video/mp4' }),
+      new File(['i'], 'cover.png', { type: 'image/png' }),
+      new File(['t'], 'notes.txt', { type: 'text/plain' }),
+    ] });
+    await input.trigger('change');
+    await flushPromises();
+
+    const uploads = send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'upload_to_dir');
+    expect(uploads.map(msg => [msg.dirPath, msg.files.map(file => file.name)])).toEqual([
+      [`${rootDir}/videos`, ['clip.mp4']],
+      [`${rootDir}/images`, ['cover.png']],
+    ]);
+    expect(tabLabels()).toEqual([
+      t('creation.workbench.docs'),
+      t('creation.workbench.images'),
+      t('creation.workbench.videos'),
+      t('creation.workbench.sources'),
+    ]);
+    expect(creationTab(wrapper, 'videos').get('.creation-wb-tab-count').text()).toBe('1');
+  });
+
   it.each(['bound', 'denied', 'missing root'])('opens an unregistered Files folder only after its binding is %s', async outcome => {
     const folder = '/workspace/imported';
     const creation = { id: 'durable-binding', title: 'Imported', rootDir: folder };

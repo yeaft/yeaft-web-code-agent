@@ -716,7 +716,7 @@ export default {
                 @click="toggleStatusMenu"
               >{{ docStatusLabel(normalizedDocStatus) }} ▾</button>
 
-              <div v-if="statusMenuOpen" class="canvas-more-menu" role="menu">
+              <div v-if="statusMenuOpen" class="canvas-more-menu canvas-status-menu" role="menu">
                 <button
                   v-for="st in workflowStatuses"
                   :key="st"

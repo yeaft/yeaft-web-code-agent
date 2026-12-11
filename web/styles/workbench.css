@@ -171,6 +171,13 @@
   }
 }
 
+/* Phones show the panel full-screen, so there is nothing to resize. */
+@media (max-width: 768px) {
+  .resize-handle {
+    display: none;
+  }
+}
+
 /* Workbench Content */
 .workbench-content {
   display: flex;

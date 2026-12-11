@@ -955,6 +955,13 @@
   width: 100%;
 }
 
+/* The status pill sits on the left, so its menu opens rightwards. */
+.canvas-more-menu.canvas-status-menu {
+  left: 0;
+  right: auto;
+  min-width: 140px;
+}
+
 /* Font size and word count, first row of the document "···" menu */
 .canvas-typography-row {
   display: flex;

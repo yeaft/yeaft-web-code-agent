@@ -1068,7 +1068,7 @@ for (const theme of ['light', 'dark']) {
     await expect(toolbar.getByRole('button', { name: 'Aa', exact: true })).toHaveCount(0);
     const rowTops = () => toolbar.evaluate(bar => [...bar.querySelectorAll('button')]
       .filter(btn => btn.offsetParent).map(btn => Math.round(btn.getBoundingClientRect().top + btn.offsetHeight / 2)));
-    const singleRow = tops => Math.max(...tops) - Math.min(...tops) <= 2;
+    const singleRow = tops => tops.length >= 5 && Math.max(...tops) - Math.min(...tops) <= 2;
     expect(singleRow(await rowTops())).toBe(true);
 
     // Font size lives in the "···" menu now.
