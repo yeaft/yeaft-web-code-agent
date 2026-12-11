@@ -694,7 +694,7 @@ export default {
             </div>
 
             <button
-              v-if="isMarkdown && headings.length > 1"
+              v-if="isMarkdown && headings.length > 1 && !compareStageVisible"
               type="button"
               class="canvas-tool-btn"
               :class="{ active: tocOpen }"
@@ -2647,6 +2647,10 @@ export default {
     const compareStageVisible = Vue.computed(() => Boolean(
       showVersionsButton.value && compareStageOpen.value && liveCompareBatch.value,
     ));
+    // The outline navigates the document the stage covers; close it rather than leave it buried.
+    Vue.watch(compareStageVisible, (visible) => {
+      if (visible) tocOpen.value = false;
+    });
 
     const toggleVersions = () => {
       if (versionsOpen.value) {
