@@ -719,3 +719,91 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
     await expect(stage.locator('.canvas-compare-card').first()).toContainText('Brief candidate 1');
   });
 }
+
+// Cosmos maps workbench surfaces to sheer glass tokens; full-pane overlays must still hide what is underneath.
+const cosmosStyles = '<link rel="stylesheet" href="/styles/variables.css"><link rel="stylesheet" href="/styles/canvas.css"><link rel="stylesheet" href="/styles/creation-workbench.css">';
+const cosmosHarness = harness
+  .replace(cosmosStyles, '<link rel="stylesheet" href="/styles/index.css"><style>.cosmos-workbench-host > #app {flex:1;min-height:0}</style>')
+  .replace('<body><div id="app"></div>', '<body><aside class="cosmos-drawer is-workbench-split" data-planet-theme="earth" style="--c-panel-w:100vw;animation:none"><div class="cosmos-drawer-body is-workbench-split"><div class="cosmos-drawer-chat">Planet chat</div><div class="cosmos-workbench-host"><div id="app"></div></div></div></aside>');
+
+for (const width of [1440, 1920]) {
+  test(`Creation compare stage covers the editor and Versions panel inside the Cosmos drawer at ${width}px`, async ({ page }) => {
+    expect(cosmosHarness).toContain('href="/styles/index.css"');
+    expect(cosmosHarness).toContain('<div class="cosmos-workbench-host"><div id="app"></div>');
+    const disk = '# Chapter 1\n\nUNDERLYING EDITOR TEXT that must stay hidden behind the compare stage.';
+    const versions = ['Carbon High', 'DeepSeek Flash Max', 'Neon XHigh'].map((label, ordinal) => {
+      const content = `# Chapter 1\n\nCandidate ${ordinal + 1} from ${label}.`;
+      return {
+        id: `cand-${ordinal + 1}`, creationId: 'story', bindingRevision: 'rev-story-1', filePath: 'README.md',
+        batchId: 'cosmos-batch', ordinal, mode: 'rewrite_doc', label, source: 'model', status: 'ready',
+        modelRef: `provider/model-${ordinal + 1}`, effort: 'high', byteLength: Buffer.byteLength(content),
+        contentHash: contentHash(content), wordCount: 6, baseContentHash: contentHash(disk),
+        createdAt: new Date(Date.now() + ordinal).toISOString(), finishedAt: new Date().toISOString(), content,
+      };
+    });
+    await page.setViewportSize({ width, height: 900 });
+    const origin = 'https://creation-cosmos.test';
+    await page.route(`${origin}/**`, async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/') return route.fulfill({ body: cosmosHarness, contentType: 'text/html' });
+      if (path === '/workbench') {
+        const msg = route.request().postDataJSON();
+        if (msg.type === 'list_directory') return route.fulfill({ json: { type: 'directory_listing', entries: [{ name: 'README.md', type: 'file' }] } });
+        if (msg.type === 'read_file') {
+          return route.fulfill({ json: { type: 'file_content', content: disk, mtimeMs: 100, size: Buffer.byteLength(disk), contentHash: contentHash(disk) } });
+        }
+        return route.fulfill({ json: {} });
+      }
+      if (path === '/creation-rpc') {
+        const msg = route.request().postDataJSON();
+        const p = msg.payload || {};
+        if (msg.op === 'list_doc_versions') {
+          const list = p.filePath === 'README.md' ? versions.map(({ content: _c, ...meta }) => meta).reverse() : [];
+          return route.fulfill({ json: { ok: true, data: { bindingRevision: 'rev-story-1', scope: 'current', filePath: p.filePath, versions: list, nextCursor: null, archivedCount: 0 } } });
+        }
+        if (msg.op === 'get_doc_version') {
+          return route.fulfill({ json: { ok: true, data: { version: versions.find(ver => ver.id === p.versionId), archived: false, bindingRevision: 'rev-story-1' } } });
+        }
+        return route.fulfill({ json: { ok: true, data: {} } });
+      }
+      const types = { js: 'text/javascript', css: 'text/css' };
+      try { await route.fulfill({ body: await readFile(new URL(`../../../web${path}`, import.meta.url)), contentType: types[path.split('.').at(-1)] }); }
+      catch { await route.fulfill({ status: 404, body: '' }); }
+    });
+    await page.goto(`${origin}/?theme=dark`);
+
+    await page.locator('.canvas-versions-trigger').click();
+    const panel = page.locator('.canvas-versions-panel');
+    await expect(panel).toBeVisible();
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(page.locator('.canvas-doc-editor')).toHaveValue(/UNDERLYING EDITOR TEXT/);
+    await page.evaluate(() => window.focusSessionBatch('cosmos-batch', 3));
+    const stage = page.getByRole('dialog', { name: 'Multi-model side-by-side review' });
+    await expect(stage).toBeVisible();
+    await expect(stage.locator('.canvas-compare-card')).toHaveCount(3);
+    await expect(stage.locator('.canvas-compare-col.is-focused')).toContainText('Candidate 1 from Carbon High.');
+
+    const coverage = await page.evaluate(() => {
+      const stageEl = document.querySelector('.canvas-compare-stage');
+      const stageBox = stageEl.getBoundingClientRect();
+      const alpha = color => {
+        const match = color.match(/rgba?\(([^)]+)\)/);
+        if (!match) return 0;
+        const parts = match[1].split(/[\s,/]+/).filter(Boolean);
+        return parts.length > 3 ? Number(parts[3]) : 1;
+      };
+      const probes = ['.canvas-doc-editor', '.canvas-versions-panel'].map(selector => {
+        const box = document.querySelector(selector).getBoundingClientRect();
+        const x = Math.max(box.left, stageBox.left) + 12;
+        const y = Math.max(box.top, stageBox.top) + Math.min(box.height, stageBox.height) / 2;
+        return { selector, covered: Boolean(document.elementFromPoint(x, y)?.closest('.canvas-compare-stage')) };
+      });
+      return { backgroundAlpha: alpha(getComputedStyle(stageEl).backgroundColor), probes };
+    });
+    expect(coverage.probes).toEqual([
+      { selector: '.canvas-doc-editor', covered: true },
+      { selector: '.canvas-versions-panel', covered: true },
+    ]);
+    expect(coverage.backgroundAlpha).toBe(1);
+  });
+}
