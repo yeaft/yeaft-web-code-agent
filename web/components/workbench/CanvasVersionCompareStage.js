@@ -445,6 +445,7 @@ export default {
     const scrollRef = Vue.ref(null);
     const nowTick = Vue.ref(Date.now());
     let editorEl = null;
+    let editingBase = null;
     let tickTimer = null;
     let noticeTimer = null;
 
@@ -604,6 +605,8 @@ export default {
       mutate(next);
       history.value = [...history.value, cloneState(fusion.value)].slice(-MAX_UNDO);
       fusion.value = next;
+      // Keep the saved view current even if the batch switches before the next render.
+      if (targetLive()) snapshotForSave();
     };
     const undo = () => {
       if (!history.value.length) return;
@@ -611,6 +614,7 @@ export default {
       fusion.value = list.pop();
       history.value = list;
       stageNotice.value = '';
+      if (targetLive()) snapshotForSave();
     };
 
     const cellAt = (rowIndex, versionId) => alignedRows.value[rowIndex]?.cells.find(cell => cell.versionId === versionId) || null;
@@ -681,24 +685,29 @@ export default {
       if (editingRow.value >= 0 && editingRow.value !== rowIndex) commitEdit();
       activeRow.value = rowIndex;
       editingRow.value = rowIndex;
-      editingText.value = resolved.value[rowIndex]?.text || '';
+      const current = resolved.value[rowIndex];
+      editingText.value = current?.text || '';
+      // Captured now so the edit can still be saved after the rows are gone (close, reload).
+      editingBase = { text: current?.text || '', wasEdit: current?.kind === 'edit', anchor: anchorTextOf(rowIndex) };
     };
     const commitEdit = () => {
       const rowIndex = editingRow.value;
       if (rowIndex < 0) return;
       editingRow.value = -1;
       editorEl = null;
-      const current = resolved.value[rowIndex];
+      const base = editingBase;
+      editingBase = null;
       const text = editingText.value;
-      if (!current || text === current.text) return;
-      if (current.kind !== 'edit' && !text.trim() && !current.text) return;
+      if (!base || text === base.text) return;
+      if (!base.wasEdit && !text.trim() && !base.text) return;
       commit((state) => {
         delete state.picks[rowIndex];
-        state.edits[rowIndex] = { text, anchor: anchorTextOf(rowIndex) };
+        state.edits[rowIndex] = { text, anchor: base.anchor };
       });
     };
     const cancelEdit = () => {
       editingRow.value = -1;
+      editingBase = null;
       editorEl = null;
     };
     const revertEdit = (rowIndex) => {
@@ -842,8 +851,9 @@ export default {
           if (persistKey) clearFusionDraft(persistKey);
           fusion.value = emptyFusionState();
           history.value = [];
-          lastSaved = '';
-          emitDraftChange();
+          const snapshot = snapshotForSave();
+          lastSaved = snapshot ? JSON.stringify(snapshot) : '';
+          emitDraftChange(snapshot);
         },
       });
     };
@@ -877,47 +887,62 @@ export default {
     let stateSig = '';
     let saveTimer = null;
     let lastSaved = '';
-    let lastProgress = null;
+    let lastSnapshot = null;
 
-    // Closing the stage drops the batch before the final save; keep what the
-    // writer last saw so the toolbar can show real progress.
-    Vue.watch(progress, (next) => { if (next.total && props.batch) lastProgress = next; });
-    const currentProgress = () => (progress.value.total ? progress.value : (lastProgress || progress.value));
+    // The draft in memory belongs to `hydratedTarget`. While the stage closes or
+    // switches batch, rows and candidates already describe something else, so
+    // nothing may be re-mapped, measured or saved from them for this draft.
+    const currentTarget = () => (props.batch?.key ? `${props.draftKey || ''}\u0000${props.batch.key}` : '');
+    const targetLive = () => Boolean(hydratedTarget) && currentTarget() === hydratedTarget;
 
-    const emitDraftChange = () => {
-      const shown = currentProgress();
+    const snapshotForSave = () => {
+      if (!targetLive()) return lastSnapshot;
+      lastSnapshot = {
+        sig: stateSig,
+        state: fusion.value,
+        mode: stageMode.value,
+        activeRow: activeRow.value,
+        focusedId: focusedId.value,
+        progress: progress.value.total ? progress.value : (lastSnapshot?.progress || progress.value),
+      };
+      return lastSnapshot;
+    };
+
+    const emitDraftChange = (snapshot = lastSnapshot) => {
+      const shown = snapshot?.progress || progress.value;
       emit('draft-change', {
         key: persistKey,
-        hasDraft: !fusionStateIsEmpty(fusion.value),
+        hasDraft: !fusionStateIsEmpty(snapshot?.state || fusion.value),
         done: shown.done,
         total: shown.total,
       });
     };
 
-    const snapshotForSave = () => ({
-      sig: stateSig,
-      state: fusion.value,
-      mode: stageMode.value,
-      activeRow: activeRow.value,
-      focusedId: focusedId.value,
-      progress: currentProgress(),
-    });
+    // Commit a row editor that is still open (reload, unmount, batch switch).
+    const flushOpenEdit = () => {
+      if (editingRow.value < 0) return;
+      const live = targetLive();
+      commitEdit();
+      if (!live && lastSnapshot) lastSnapshot = { ...lastSnapshot, state: fusion.value };
+    };
 
     const persistNow = () => {
       clearTimeout(saveTimer);
       saveTimer = null;
       if (!hydrated || !persistKey) return;
       const snapshot = snapshotForSave();
+      if (!snapshot) return;
       const serialized = JSON.stringify(snapshot);
       if (serialized === lastSaved) return;
       lastSaved = serialized;
       // Nothing chosen yet (or the merge was applied/cleared): keep no draft.
       if (fusionStateIsEmpty(snapshot.state)) clearFusionDraft(persistKey);
       else saveFusionDraft(persistKey, snapshot);
-      emitDraftChange();
+      emitDraftChange(snapshot);
     };
     const schedulePersist = () => {
-      if (!hydrated || !persistKey) return;
+      if (!hydrated || !persistKey || !targetLive()) return;
+      snapshotForSave();
       clearTimeout(saveTimer);
       saveTimer = setTimeout(persistNow, SAVE_DEBOUNCE_MS);
     };
@@ -939,7 +964,7 @@ export default {
     };
 
     const hydrateIfReady = () => {
-      if (hydrated || !hydratedTarget || !pickReady.value || !alignedRows.value.length) return;
+      if (hydrated || !targetLive() || !pickReady.value || !alignedRows.value.length) return;
       // Rows must belong to this batch's candidates before a stored draft is mapped onto them.
       const rowIds = alignInput.value.map(item => item.id).join('\u0000');
       if (rowIds !== columnCandidates.value.map(item => item.version.id).join('\u0000')) return;
@@ -952,29 +977,30 @@ export default {
       }
       stateSig = alignmentSig.value;
       hydrated = true;
-      lastSaved = draft ? JSON.stringify(snapshotForSave()) : '';
+      const snapshot = snapshotForSave();
+      lastSaved = draft ? JSON.stringify(snapshot) : '';
       const restoreRow = Math.min(activeRow.value, alignedRows.value.length - 1);
       if (restoreRow > 0) {
         Vue.nextTick(() => {
           scrollRef.value?.querySelector?.(`.canvas-fuse-row[data-row="${restoreRow}"]`)?.scrollIntoView?.({ block: 'center' });
         });
       }
-      emitDraftChange();
+      emitDraftChange(snapshot);
     };
 
     const resetForTarget = () => {
-      persistNow();
       clearTimeout(noticeTimer);
       fusion.value = emptyFusionState();
       history.value = [];
       stageNotice.value = '';
       editingRow.value = -1;
+      editingBase = null;
       showRefDetails.value = false;
       fragmentOnly.value = true;
       hydrated = false;
       stateSig = '';
       lastSaved = '';
-      lastProgress = null;
+      lastSnapshot = null;
       persistKey = props.draftKey || '';
       pendingDraft = loadFusionDraft(persistKey);
       stageMode.value = pendingDraft?.mode || 'fuse';
@@ -994,11 +1020,16 @@ export default {
       ([batchKey, draftKey]) => {
         // Closing the stage clears the batch; keep the draft in memory and on disk.
         if (!batchKey) {
+          flushOpenEdit();
           persistNow();
           return;
         }
         const target = `${draftKey}\u0000${batchKey}`;
         if (target === hydratedTarget) return;
+        // Save the previous batch's draft first: its key and last snapshot still
+        // apply, while rows already show the new batch.
+        flushOpenEdit();
+        persistNow();
         hydratedTarget = target;
         resetForTarget();
       },
@@ -1006,6 +1037,8 @@ export default {
     );
 
     Vue.watch([pickReady, alignmentSig, () => alignedRows.value.length], () => {
+      // Rows of another batch (switching, closing) must never touch this draft.
+      if (!targetLive()) return;
       if (!hydrated) {
         hydrateIfReady();
         return;
@@ -1016,9 +1049,12 @@ export default {
       }
     });
 
-    Vue.watch([fusion, stageMode, activeRow, focusedId], schedulePersist, { deep: true });
+    Vue.watch([fusion, stageMode, activeRow, focusedId, progress], schedulePersist, { deep: true });
 
-    const onPageHide = () => persistNow();
+    const onPageHide = () => {
+      flushOpenEdit();
+      persistNow();
+    };
     const onVisibility = () => { if (typeof document !== 'undefined' && document.visibilityState === 'hidden') persistNow(); };
 
     // --- Timers: live elapsed + throttled stream alignment ---
@@ -1062,6 +1098,7 @@ export default {
       if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     });
     Vue.onBeforeUnmount(() => {
+      flushOpenEdit();
       persistNow();
       if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
       clearTimeout(noticeTimer);

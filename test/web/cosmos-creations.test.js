@@ -8148,6 +8148,73 @@ describe('Creation document versions helpers & store', () => {
       versions.clearAll();
     }
   });
+
+  it('keeps each batch merge intact across close and direct batch switches, and saves an open row edit', async () => {
+    const { useCreationDocVersionsStore, docVersionContentKey } = await import('../../web/stores/creation-doc-versions.js');
+    const { loadFusionDraft } = await import('../../web/utils/creation-fusion.js');
+    const CanvasVersionCompareStage = (await import('../../web/components/workbench/CanvasVersionCompareStage.js')).default;
+    const versions = useCreationDocVersionsStore();
+    const scope = { agentId: 'ag-switch', creationId: 'book-switch', bindingRevision: 'rev-switch', filePath: 'chapter.md' };
+    const candidate = (batchId, id, ordinal, content) => {
+      const version = { id, ordinal, status: 'ready', label: `Model ${ordinal + 1}`, source: 'model', batchId,
+        filePath: scope.filePath, bindingRevision: scope.bindingRevision };
+      // Both batches were opened before, so their text is already cached when the stage switches.
+      versions.contentsByKey[docVersionContentKey(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath, id)] = {
+        version, content, loaded: true, loading: false,
+      };
+      return version;
+    };
+    const batchX = { key: 'batch:bx', mode: 'rewrite_doc', versions: [
+      candidate('bx', 'x-a', 0, 'One A.\n\nTwo A.\n\nThree A.'),
+      candidate('bx', 'x-b', 1, 'One B.\n\nTwo B.\n\nThree B.'),
+    ] };
+    const batchY = { key: 'batch:by', mode: 'rewrite_doc', versions: [
+      candidate('by', 'y-a', 0, 'Alpha first.\n\nAlpha second.'),
+      candidate('by', 'y-b', 1, 'Beta first.\n\nBeta second.\n\nBeta third.\n\nBeta fourth.'),
+    ] };
+    const keyFor = name => `test:creation-fusion:switch:${name}`;
+    for (const name of ['x', 'y']) localStorage.removeItem(keyFor(name));
+    const stage = render(CanvasVersionCompareStage, { props: { ...scope, visible: true, content: 'Doc', draftKey: keyFor('x'), batch: batchX } });
+    try {
+      await flushPromises();
+      stage.vm.toggleBase('x-a');
+      stage.vm.togglePick(1, 'x-b');
+      await flushPromises();
+      const mergedX = stage.vm.fusionText;
+      expect(mergedX).toBe('One A.\n\nTwo B.\n\nThree A.');
+      const savedX = { base: 'x-a', picks: { 1: { versionId: 'x-b', text: 'Two B.' } }, edits: {} };
+
+      // Close, then open another batch whose rows differ.
+      await stage.setProps({ batch: null, draftKey: '' });
+      await flushPromises();
+      await stage.setProps({ batch: batchY, draftKey: keyFor('y') });
+      await flushPromises();
+      expect(loadFusionDraft(keyFor('x'))).toMatchObject({ state: savedX, progress: { done: 3, total: 3 } });
+      expect(stage.vm.draftEmpty).toBe(true);
+
+      // Switch straight back while a row editor is still open on Y.
+      stage.vm.toggleBase('y-b');
+      stage.vm.startEdit(0);
+      stage.vm.editingText = 'My own opening.';
+      await stage.setProps({ batch: batchX, draftKey: keyFor('x') });
+      await flushPromises();
+      expect(loadFusionDraft(keyFor('y'))).toMatchObject({
+        state: { base: 'y-b', picks: {}, edits: { 0: { text: 'My own opening.' } } }, progress: { done: 4, total: 4 },
+      });
+      expect(loadFusionDraft(keyFor('x')).state).toEqual(savedX);
+      expect(stage.vm.fusionText).toBe(mergedX);
+
+      // Leaving with an open row editor keeps the typed words.
+      stage.vm.startEdit(2);
+      stage.vm.editingText = 'Ending rewritten.';
+      stage.unmount();
+      expect(loadFusionDraft(keyFor('x')).state.edits[2].text).toBe('Ending rewritten.');
+      expect(loadFusionDraft(keyFor('x')).state.picks).toEqual(savedX.picks);
+    } finally {
+      for (const name of ['x', 'y']) localStorage.removeItem(keyFor(name));
+      versions.clearAll();
+    }
+  });
 });
 
 describe('Creation compare & merge alignment and drafts', () => {
