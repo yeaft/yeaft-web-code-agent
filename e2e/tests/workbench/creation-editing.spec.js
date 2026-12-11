@@ -973,10 +973,11 @@ for (const width of [1440, 1920]) {
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
     await expect(page.locator('.canvas-doc-editor')).toHaveValue(/UNDERLYING EDITOR TEXT/);
     await page.evaluate(() => window.focusSessionBatch('cosmos-batch', 3));
-    const stage = page.getByRole('dialog', { name: 'Multi-model side-by-side review' });
+    const stage = page.getByRole('dialog', { name: 'Multi-model compare & merge' });
     await expect(stage).toBeVisible();
-    await expect(stage.locator('.canvas-compare-card')).toHaveCount(3);
-    await expect(stage.locator('.canvas-compare-col.is-focused')).toContainText('Candidate 1 from Carbon High.');
+    await expect(stage.locator('.canvas-fuse-col-head')).toHaveCount(3);
+    const beat = stage.locator('.canvas-fuse-row', { hasText: 'Candidate 1 from Carbon High.' });
+    await expect(beat).toContainText('Candidate 3 from Neon XHigh.');
 
     const coverage = await page.evaluate(() => {
       const stageEl = document.querySelector('.canvas-compare-stage');
@@ -993,12 +994,17 @@ for (const width of [1440, 1920]) {
         const y = Math.max(box.top, stageBox.top) + Math.min(box.height, stageBox.height) / 2;
         return { selector, covered: Boolean(document.elementFromPoint(x, y)?.closest('.canvas-compare-stage')) };
       });
-      return { backgroundAlpha: alpha(getComputedStyle(stageEl).backgroundColor), probes };
+      return {
+        backgroundAlpha: alpha(getComputedStyle(stageEl).backgroundColor),
+        headerAlpha: alpha(getComputedStyle(document.querySelector('.canvas-fuse-head')).backgroundColor),
+        probes,
+      };
     });
     expect(coverage.probes).toEqual([
       { selector: '.canvas-doc-editor', covered: true },
       { selector: '.canvas-versions-panel', covered: true },
     ]);
     expect(coverage.backgroundAlpha).toBe(1);
+    expect(coverage.headerAlpha).toBe(1);
   });
 }
