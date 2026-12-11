@@ -1008,3 +1008,113 @@ for (const width of [1440, 1920]) {
     expect(coverage.headerAlpha).toBe(1);
   });
 }
+
+// Classic split: the Creation sits in the real workbench panel shell, whose left edge resizes the panel.
+const panelHarness = harness
+  .replace(cosmosStyles, '<link rel="stylesheet" href="/styles/index.css"><style>.workbench-panel .test-composer{display:none}</style>')
+  .replace('<body><div id="app"></div>', '<body style="display:flex"><main style="flex:1;min-width:0">Session chat</main><div class="workbench-panel expanded" style="width:720px;flex-shrink:0"><div class="workbench-content"><div id="app"></div></div><div class="resize-handle"></div></div>');
+
+for (const theme of ['light', 'dark']) {
+  test(`Creation keeps the panel edge draggable and its chrome compact during compare & merge in ${theme}`, async ({ page }) => {
+    expect(panelHarness).toContain('<div class="resize-handle"></div>');
+    expect(panelHarness).toContain('href="/styles/index.css"');
+    const disk = mergeChapter.original;
+    const versions = [['cand-a', 'Carbon High', mergeChapter.a], ['cand-b', 'DeepSeek Flash Max', mergeChapter.b],
+      ['cand-c', 'GPT-6.2 Astra Max', ''], ['cand-d', 'Neon XHigh', mergeChapter.d]].map(([id, label, content], ordinal) => ({
+      id, creationId: 'story', bindingRevision: 'rev-story-1', filePath: 'README.md', batchId: 'merge-batch', ordinal,
+      mode: 'rewrite_doc', label, source: 'model', status: content ? 'ready' : 'failed', errorCode: content ? undefined : 'model_failed',
+      modelRef: `p/${id}`, effort: 'max', byteLength: Buffer.byteLength(content), contentHash: contentHash(content),
+      wordCount: content.length, baseContentHash: contentHash('an older draft'),
+      createdAt: new Date(Date.now() + ordinal).toISOString(), finishedAt: new Date().toISOString(), content,
+    }));
+    await page.setViewportSize({ width: 1200, height: 900 });
+    const origin = 'https://creation-panel.test';
+    await page.route(`${origin}/**`, async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/') return route.fulfill({ body: panelHarness, contentType: 'text/html' });
+      if (path === '/workbench') {
+        const msg = route.request().postDataJSON();
+        if (msg.type === 'list_directory') return route.fulfill({ json: { entries: [{ name: 'README.md', type: 'file' }] } });
+        if (msg.type === 'read_file') {
+          return route.fulfill({ json: { content: disk, mtimeMs: 100, size: Buffer.byteLength(disk), contentHash: contentHash(disk) } });
+        }
+        return route.fulfill({ json: {} });
+      }
+      if (path === '/creation-rpc') {
+        const msg = route.request().postDataJSON();
+        const p = msg.payload || {};
+        if (msg.op === 'list_doc_versions') {
+          const list = p.filePath === 'README.md' ? versions.map(({ content: _c, ...meta }) => meta).reverse() : [];
+          return route.fulfill({ json: { ok: true, data: { bindingRevision: 'rev-story-1', scope: 'current', filePath: p.filePath, versions: list, nextCursor: null, archivedCount: 0 } } });
+        }
+        if (msg.op === 'get_doc_version') {
+          return route.fulfill({ json: { ok: true, data: { version: versions.find(ver => ver.id === p.versionId), archived: false, bindingRevision: 'rev-story-1' } } });
+        }
+        return route.fulfill({ json: { ok: true, data: {} } });
+      }
+      const types = { js: 'text/javascript', css: 'text/css' };
+      try { await route.fulfill({ body: await readFile(new URL(`../../../web${path}`, import.meta.url)), contentType: types[path.split('.').at(-1)] }); }
+      catch { await route.fulfill({ status: 404, body: '' }); }
+    });
+    await page.goto(`${origin}/?theme=${theme}`);
+    const shot = async name => {
+      if (process.env.CREATION_SHOTS_DIR) await page.screenshot({ path: `${process.env.CREATION_SHOTS_DIR}/${name}-${theme}.png` });
+    };
+    await expect(page.locator('.canvas-doc-editor')).toHaveValue(disk);
+
+    // Empty media views stay out of the way; the document toolbar fits on one row.
+    await expect(page.locator('.creation-wb-tabs [role="tab"]')).toHaveText([/Docs/, /Sources/]);
+    const toolbar = page.locator('.canvas-toolbar');
+    await expect(toolbar.getByRole('button', { name: 'Aa', exact: true })).toHaveCount(0);
+    const rowTops = () => toolbar.evaluate(bar => [...bar.querySelectorAll('button')]
+      .filter(btn => btn.offsetParent).map(btn => Math.round(btn.getBoundingClientRect().top + btn.offsetHeight / 2)));
+    const singleRow = tops => tops.length >= 5 && Math.max(...tops) - Math.min(...tops) <= 2;
+    expect(singleRow(await rowTops())).toBe(true);
+
+    // Font size lives in the "···" menu now.
+    await toolbar.getByRole('button', { name: 'More', exact: true }).click();
+    const typography = page.getByRole('group', { name: 'Typography' });
+    await expect(typography.locator('.canvas-zoom-readout')).toHaveText('16px');
+    await typography.getByRole('menuitem', { name: 'Zoom in', exact: true }).click();
+    await expect(typography.locator('.canvas-zoom-readout')).toHaveText('17px');
+    await page.keyboard.press('Escape');
+    await expect(typography).toHaveCount(0);
+
+    await page.locator('.canvas-versions-trigger').click();
+    await expect(page.locator('.canvas-versions-narrow-tabs')).toBeVisible();
+    await page.locator('.canvas-fuse-trigger').click();
+    const stage = page.getByRole('dialog', { name: 'Multi-model compare & merge' });
+    await expect(stage).toBeVisible();
+    await expect(stage.getByRole('tab', { name: /DeepSeek Flash Max/ })).toBeVisible();
+    // The Draft / Reference switcher is covered by the stage, so it goes away.
+    await expect(page.locator('.canvas-versions-narrow-tabs')).toHaveCount(0);
+    // The failed candidate and its Retry share the header row instead of taking a row of their own.
+    const failed = stage.locator('.canvas-compare-header .canvas-fuse-problem');
+    await expect(failed).toContainText('GPT-6.2 Astra Max');
+    await expect(failed).toHaveAttribute('title', /model_failed/);
+    await expect(failed.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+    expect(singleRow(await rowTops())).toBe(true);
+    await shot('panel-compare');
+
+    // Every point along the panel's left edge reaches the resize handle, including over the
+    // Creation topbar, the compare stage and its footer.
+    const edge = await page.evaluate(() => {
+      const panel = document.querySelector('.workbench-panel').getBoundingClientRect();
+      const misses = [];
+      for (let y = Math.ceil(panel.top) + 1; y < panel.bottom - 1; y += 8) {
+        for (const dx of [2, 5]) {
+          const hit = document.elementFromPoint(panel.left + dx, y);
+          if (!hit?.classList.contains('resize-handle')) misses.push({ dx, y, hit: hit?.className || hit?.tagName || null });
+        }
+      }
+      const handle = document.querySelector('.resize-handle');
+      return { misses, cursor: getComputedStyle(handle).cursor, width: handle.getBoundingClientRect().width };
+    });
+    expect(edge.misses).toEqual([]);
+    expect(edge.cursor).toBe('col-resize');
+    expect(edge.width).toBeGreaterThanOrEqual(6);
+    await stage.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(stage).toBeHidden();
+    await expect(page.locator('.canvas-versions-narrow-tabs')).toBeVisible();
+  });
+}

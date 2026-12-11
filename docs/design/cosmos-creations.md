@@ -12,7 +12,7 @@
 
 - **归属入口**：集成在 `Workbench -> Files`（`web/components/FilesTab.js`）内，按文件扩展名（`isCanvasSupportedFile`）自动识别并允许切换进入画布视图（`web/components/workbench/FileCanvasView.js`、`web/styles/canvas.css`）。
 - **支持的文件类型与能力**：
-  - **文档**（`.md` / `.markdown` / `.mdx` / `.txt`）：Apple Pages 风格阅读/编辑双态切换、Markdown 标题目录（H1–H4 Heading TOC）、字数统计、字号缩放，以及阅读态/编辑态划词选区引用（自动匹配 `lineStart`–`lineEnd` 行号范围）；支持将工作区相对路径 Markdown 图片（如 `../images/cover.png`）解析为受权预览地址展示，并拦截文内相对文档/媒体链接以在 `CreationTab` 内直接跳转至对应文档、图片或视频视图。
+  - **文档**（`.md` / `.markdown` / `.mdx` / `.txt`）：Apple Pages 风格阅读/编辑双态切换、Markdown 标题目录（H1–H4 Heading TOC，文档至少有两个标题时才显示入口）、字数统计与字号缩放（收在工具栏「···」菜单首行），以及阅读态/编辑态划词选区引用（自动匹配 `lineStart`–`lineEnd` 行号范围）；支持将工作区相对路径 Markdown 图片（如 `../images/cover.png`）解析为受权预览地址展示，并拦截文内相对文档/媒体链接以在 `CreationTab` 内直接跳转至对应文档、图片或视频视图。
   - **图片**（`.png` / `.jpg` / `.jpeg` / `.gif` / `.webp` / `.svg` / `.bmp` / `.avif`）：自适应/百分比缩放、全屏灯箱预览（`openImagePreview`）、基于不透明源（opaque-origin `data:image/svg+xml` + `<img>`）的安全 SVG 预览（`<SvgPreview>`，不作为活跃文档或同源 Blob 执行）及一键引用图片到对话。
   - **视频**（`.mp4` / `.webm` / `.mov` / `.m4v` / `.ogg` / `.ogv`）：基于 HTTP `Range` 的流式播放、倍速控制（`0.75x / 1x / 1.25x / 1.5x / 2x`）、时间戳书签标记（`videoMarkers`）及当前时间点/书签引用。
 - **编辑与保存**：编辑选区提供按类别排列的快捷改写；局部改写只使用选区和附近正文，不读 Sources，也不写入 Session 历史。文档审阅保留在独立面板。作品文稿停止输入约一秒后自动落盘，保存状态以 Agent 确认为准；冲突或断线保留草稿，可手动处理。
@@ -27,11 +27,13 @@ Creation 正文选区会以「当前选区」显示在同一会话的输入框�
 
 - **归属入口**：作为 `WorkbenchPanel`（`web/components/WorkbenchPanel.js`、`web/components/WorkbenchCapabilityHost.js`）的一等能力（capability `'creation'`，与 `terminal` / `git` / `files` 并列），由 `web/components/workbench/CreationTab.js`（样式 `web/styles/creation-workbench.css`）承载。
 - **文件夹组织与画布复用**：
-  - 递归扫描绑定的真实工作区文件夹（跳过 `.git`、`node_modules`、`.yeaft`、`dist`、`__pycache__`、`.DS_Store` 以及所有符号链接条目 `isSymlink` / `type === 'symlink'`，深度上限 4、条目上限 600），按 **Documents（多级目录树 `buildDocTree`）**、**Images**、**Videos** 三个视图组织文件。
+  - 递归扫描绑定的真实工作区文件夹（跳过 `.git`、`node_modules`、`.yeaft`、`dist`、`__pycache__`、`.DS_Store` 以及所有符号链接条目 `isSymlink` / `type === 'symlink'`，深度上限 4、条目上限 600），按 **Documents（多级目录树 `buildDocTree`）**、**Images**、**Videos**、**Sources** 视图组织文件。Images / Videos 只在工作区有对应文件、该视图正打开或 Creation 属于 `media` 类别时出现在顶栏；空的媒体视图不占位。在文档视图里点「+ → 上传媒体」可以同时选图片和视频，按文件类型分别存进 `images/` 和 `videos/`，上传后对应视图出现。
   - 直接复用 `FileCanvasView` 完成文档读写、图片预览、视频播放及向当前 Session 的上下文引用；图片网格与预览对 SVG 统一使用不透明源 `<SvgPreview>`。
   - **严格请求关联与单调围栏**：所有 Workbench WS 文件请求（`list_directory`、`read_file`、`write_file`、`create_file`、`video_metadata`、`upload_to_dir`）均经由 `createRouteBoundWorkbenchStore` 绑定路由并强制校验唯一 `requestId`（拒绝无 ID 或不匹配的回复），避免与 `FilesTab` 互相干扰；工作区激活与扫描统一由单调递增围栏（`activationEpoch` + `routeKey` + `workspaceGeneration`）保护，丢弃过期异步回调。
   - **路径校验、草稿保护与媒体刷新**：发起新建/上传等 Workbench 请求前强制执行相对名称校验（`isSafeRelativeChildName`）与根目录包含校验（`isPathInsideRoot`），并携带 `creationId` 由 Agent 侧强制隔离；文档编辑采用按 `${rootDir}::${docPath}` 隔离的草稿缓冲（`docDrafts`），在切换文档、局部刷新及保存失败时均保留未保存改动（切换 Creation 或关闭 Workbench `'creation'` 能力标签页时均触发未保存脏草稿拦截确认）；图片与视频采用基于路径的选中态（`selectedImagePath` / `selectedVideoPath`），重扫时比对 `size` 与 `mtimeMs` 并在文件变更时自动失效重建预览缓存。
-  - **窄面板容器响应**：`CreationTab`（`@container creation-wb (max-width: 680px)`）与 `FileCanvasView`（`@container canvas-pane (max-width: 640px)`）通过 CSS Container Queries 在窄分屏面板下自动将文档目录树折叠为浮层抽屉、将 Markdown TOC 栏折叠至正文上方，确保正文编辑区可读。
+  - **窄面板容器响应**：`CreationTab`（`@container creation-wb (max-width: 680px)`）与 `FileCanvasView`（`@container canvas-pane (max-width: 640px)`）通过 CSS Container Queries 在窄分屏面板下自动将文档目录树折叠为浮层抽屉、将 Markdown TOC 栏折叠至正文上方，确保正文编辑区可读。顶栏有四个视图时在 `<= 680px` 换到单独一行，只有「文档 / 资料」时到 `<= 440px` 才换行；`<= 640px` 时不显示常态的「已保存」文字（保存中、离线和失败仍显示）。
+  - **多模型对照融合层**：打开时覆盖文档区，「合成稿 / 参考版本」窄屏切换随之隐藏；未产出文本的候选和「重试」放在对照层标题行。工具栏、候选标签和版本列表的按钮统一为无边框文字按钮，打开 / 选中态用填充底色表示。
+  - **调整宽度**：经典布局下 Workbench 左边缘整条都可拖拽（`.resize-handle` 位于 Creation 顶栏与对照层之上、菜单与弹窗之下）。
 - **三选一文件夹引导（Onboarding）**：当当前 Session 尚未绑定 Creation 或用户切换工作区时，提供三种入口：
   1. **新建 Creation（New Creation）**：唤起 `CreationCreateModal` 创建并初始化目录；
   2. **将当前目录作为 Creation 打开（Open Current Folder as Creation）**：经 `find_by_folder` 查找已有绑定或新建绑定；

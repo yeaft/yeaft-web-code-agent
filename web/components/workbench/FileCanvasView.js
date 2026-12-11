@@ -694,7 +694,7 @@ export default {
             </div>
 
             <button
-              v-if="isMarkdown && headings.length > 0"
+              v-if="isMarkdown && headings.length > 1"
               type="button"
               class="canvas-tool-btn"
               :class="{ active: tocOpen }"
@@ -716,7 +716,7 @@ export default {
                 @click="toggleStatusMenu"
               >{{ docStatusLabel(normalizedDocStatus) }} ▾</button>
 
-              <div v-if="statusMenuOpen" class="canvas-more-menu" role="menu">
+              <div v-if="statusMenuOpen" class="canvas-more-menu canvas-status-menu" role="menu">
                 <button
                   v-for="st in workflowStatuses"
                   :key="st"
@@ -829,40 +829,7 @@ export default {
               :title="$t('common.save') + ' (Ctrl+S)'"
             >{{ $t('common.save') }}</button>
 
-            <!-- Typography Popover (Aa) -->
-            <div class="canvas-popover-wrap" @click.stop>
-              <button
-                type="button"
-                class="canvas-tool-btn"
-                :class="{ active: typographyOpen }"
-                :aria-expanded="typographyOpen"
-                :title="tr('creation.canvas.typography', 'Typography')"
-                @click="toggleTypographyMenu"
-              >Aa</button>
-
-              <div v-if="typographyOpen" class="canvas-typography-popover" role="dialog" :aria-label="tr('creation.canvas.typography', 'Typography')">
-                <div class="canvas-font-controls" role="group">
-                  <button
-                    type="button"
-                    class="canvas-tool-btn canvas-tool-compact"
-                    :disabled="docFontSize <= 12"
-                    @click="adjustFontSize(-1)"
-                    :title="$t('git.zoomOut')"
-                  >A−</button>
-                  <span class="canvas-zoom-readout">{{ docFontSize }}px</span>
-                  <button
-                    type="button"
-                    class="canvas-tool-btn canvas-tool-compact"
-                    :disabled="docFontSize >= 24"
-                    @click="adjustFontSize(1)"
-                    :title="$t('git.zoomIn')"
-                  >A+</button>
-                </div>
-                <span class="canvas-word-count">{{ $t('creation.canvas.wordCount', { count: wordCount }) }}</span>
-              </div>
-            </div>
-
-            <!-- More Actions Menu (···) -->
+            <!-- More Actions Menu (···): typography and occasional actions -->
             <div class="canvas-popover-wrap" @click.stop>
               <button
                 type="button"
@@ -875,6 +842,30 @@ export default {
               >···</button>
 
               <div v-if="moreMenuOpen" class="canvas-more-menu" role="menu">
+                <div class="canvas-typography-row" role="group" :aria-label="tr('creation.canvas.typography', 'Typography')">
+                  <div class="canvas-font-controls">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="canvas-tool-btn canvas-tool-compact"
+                      :disabled="docFontSize <= 12"
+                      @click="adjustFontSize(-1)"
+                      :title="$t('git.zoomOut')"
+                      :aria-label="$t('git.zoomOut')"
+                    >A−</button>
+                    <span class="canvas-zoom-readout">{{ docFontSize }}px</span>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="canvas-tool-btn canvas-tool-compact"
+                      :disabled="docFontSize >= 24"
+                      @click="adjustFontSize(1)"
+                      :title="$t('git.zoomIn')"
+                      :aria-label="$t('git.zoomIn')"
+                    >A+</button>
+                  </div>
+                  <span class="canvas-word-count">{{ $t('creation.canvas.wordCount', { count: wordCount }) }}</span>
+                </div>
                 <button
                   type="button"
                   role="menuitem"
@@ -944,8 +935,8 @@ export default {
           >×</button>
         </div>
 
-        <!-- Narrow / 320px compare pane switcher when Versions is open -->
-        <div v-if="showVersionsButton && versionsOpen" class="canvas-versions-narrow-tabs" role="tablist">
+        <!-- Narrow / 320px pane switcher when Versions is open; the compare stage covers both panes -->
+        <div v-if="showVersionsButton && versionsOpen && !compareStageVisible" class="canvas-versions-narrow-tabs" role="tablist">
           <button
             type="button"
             role="tab"
@@ -1148,7 +1139,7 @@ export default {
 
           <!-- Full-width 3-Model Side-by-Side Review & Fusion Overlay -->
           <CanvasVersionCompareStage
-            :visible="showVersionsButton && compareStageOpen && Boolean(liveCompareBatch)"
+            :visible="compareStageVisible"
             :agent-id="agentId"
             :creation-id="creationId"
             :binding-revision="bindingRevision"
@@ -1544,7 +1535,6 @@ export default {
 
     // --- Toolbar Popover / Menu state ---
     const statusMenuOpen = Vue.ref(false);
-    const typographyOpen = Vue.ref(false);
     const moreMenuOpen = Vue.ref(false);
     const studyMenuOpen = Vue.ref(false);
     const tocOpen = Vue.ref(false);
@@ -1553,7 +1543,6 @@ export default {
 
     const closeAllMenus = () => {
       statusMenuOpen.value = false;
-      typographyOpen.value = false;
       moreMenuOpen.value = false;
       studyMenuOpen.value = false;
       tocOpen.value = false;
@@ -1696,12 +1685,6 @@ export default {
       const next = !statusMenuOpen.value;
       closeAllMenus();
       statusMenuOpen.value = next;
-    };
-
-    const toggleTypographyMenu = () => {
-      const next = !typographyOpen.value;
-      closeAllMenus();
-      typographyOpen.value = next;
     };
 
     const toggleMoreMenu = () => {
@@ -2661,6 +2644,9 @@ export default {
       const groups = groupVersionsIntoBatches(bucket?.versions || []);
       return groups.find(g => g.key === compareBatchKey.value || g.batchId === compareBatchKey.value) || null;
     });
+    const compareStageVisible = Vue.computed(() => Boolean(
+      showVersionsButton.value && compareStageOpen.value && liveCompareBatch.value,
+    ));
 
     const toggleVersions = () => {
       if (versionsOpen.value) {
@@ -3504,14 +3490,12 @@ export default {
       isSvgText,
       // Menus
       statusMenuOpen,
-      typographyOpen,
       moreMenuOpen,
       studyMenuOpen,
       studyAssistantActions: STUDY_ASSISTANT_ACTIONS,
       closeAllMenus,
       toggleTocMenu,
       toggleStatusMenu,
-      toggleTypographyMenu,
       toggleMoreMenu,
       toggleStudyMenu,
       triggerStudyAction,
@@ -3537,6 +3521,7 @@ export default {
       readingSelectionForVersions,
       panelFocusBatch,
       compareStageOpen,
+      compareStageVisible,
       liveCompareBatch,
       editorPickBlocked,
       captureEditorCaret,

@@ -130,22 +130,35 @@
   }
 }
 
-/* Resize Handle */
+/* Resize Handle: the whole left edge, inside the panel (its overflow clips
+   anything outside). It sits above sticky tool content such as the Creation
+   topbar (40) and compare stage (45); menus (>= 120) and modals stay above. */
 .resize-handle {
   position: absolute;
   top: 0;
-  left: -3px;
+  bottom: 0;
+  left: 0;
   width: 6px;
-  height: 100%;
   cursor: col-resize;
-  z-index: 10;
-  transition: background 0.15s;
+  z-index: 50;
   touch-action: none;
 }
 
+.resize-handle::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3px;
+  background: transparent;
+  transition: background 0.15s;
+  pointer-events: none;
+}
+
 /* Session and Digital Person dividers share neutral interaction feedback. */
-.resize-handle:hover,
-.resize-handle:active,
+.resize-handle:hover::after,
+.resize-handle:active::after,
 .person-workspace > .pane-resize-handle:hover::after,
 .person-workspace > .pane-resize-handle.is-dragging::after,
 .person-workspace > .pane-resize-handle:focus-visible::after {
@@ -154,8 +167,14 @@
 
 @media (pointer: coarse) {
   .resize-handle {
-    width: 20px;
-    left: -10px;
+    width: 14px;
+  }
+}
+
+/* Phones show the panel full-screen, so there is nothing to resize. */
+@media (max-width: 768px) {
+  .resize-handle {
+    display: none;
   }
 }
 
