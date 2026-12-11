@@ -2232,6 +2232,13 @@
   background: rgba(2, 6, 15, 0.46);
 }
 
+/* The multi-model compare stage covers the whole document pane (editor + Versions panel).
+   Its base backing is --bg-main, which is transparent here; any translucency lets the
+   covered text ghost through, so use the opaque planet tint. */
+.cosmos-workbench-host .canvas-compare-stage {
+  background: rgb(var(--p-tint-rgb));
+}
+
 .cosmos-workbench-host .quick-open-dialog,
 .cosmos-workbench-host .folder-picker-dialog {
   max-width: calc(100% - 24px);
