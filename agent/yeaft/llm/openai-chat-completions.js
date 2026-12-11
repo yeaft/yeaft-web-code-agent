@@ -112,6 +112,8 @@ function parseToolInput(argumentsJson) {
 }
 
 function classifyStreamErrorPayload(payload, response) {
+  const policyError = classifyPolicyError(0, payload);
+  if (policyError) return policyError;
   const providerError = payload?.error && typeof payload.error === 'object' ? payload.error : payload;
   const explicitCode = typeof providerError?.code === 'string' && providerError.code.trim()
     ? providerError.code.trim()
@@ -786,6 +788,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
       if (chunk?.id) responseId = chunk.id;
       if (chunk?.model) responseModel = chunk.model;
       if (chunk?.usage) usage = chunk.usage;
+      if (finishReason === 'content_filter') return; // Only usage/error can follow a filter verdict.
 
       const choices = Array.isArray(chunk?.choices) ? chunk.choices : [];
       if (choices.length === 0) return;
@@ -869,11 +872,16 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
 
     try {
       while (true) {
-        const { done, value } = await readStreamChunkWithIdleTimeout(reader, {
-          signal,
-          idleMs,
-          providerLabel: 'Chat Completions',
-        });
+        let chunk;
+        try {
+          chunk = await readStreamChunkWithIdleTimeout(reader, { signal, idleMs, providerLabel: 'Chat Completions' });
+        } catch (error) {
+          if (finishReason !== 'content_filter' || signal?.aborted || error instanceof LLMAbortError) throw error;
+          // Losing trailing usage does not erase the provider's final verdict.
+          streamError = error;
+          break;
+        }
+        const { done, value } = chunk;
         if (signal?.aborted) throw new LLMAbortError();
         if (done) break;
         const chunkText = decoder.decode(value, { stream: true });
@@ -899,7 +907,8 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
 
       if (signal?.aborted) throw new LLMAbortError();
 
-      if (streamError) {
+      const filtered = finishReason === 'content_filter';
+      if (streamError && !filtered) {
         if (usage) yield buildUsageEvent(usage);
         const retryable = !replayUnsafe && (streamError instanceof LLMRateLimitError || streamError instanceof LLMServerError);
         yield unusable({ type: 'error', error: streamError, retryable });
@@ -917,7 +926,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
         },
       };
 
-      if (malformedStream) {
+      if (malformedStream && !filtered) {
         if (toolInputError || hasAnyTools()) {
           yield unusable({ type: 'error', error: new LLMToolInputError('Chat Completions returned a malformed tool stream'), retryable: false });
           return;
@@ -945,10 +954,9 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
         function: { name: slot.name, arguments: slot.arguments },
       }));
 
-      const filtered = finishReason === 'content_filter';
       if (filtered) {
         let calls = [];
-        let runnable = !toolInputError && orderedSlots.length > 0;
+        let runnable = !streamError && !malformedStream && !toolInputError && orderedSlots.length > 0;
         if (runnable) {
           try { calls = projectChatToolCalls(rawCalls, false); } catch (err) {
             if (!(err instanceof LLMToolInputError)) throw err;

@@ -5473,7 +5473,7 @@ function maybeTransitionVpStatus(hctx, state, errorDetail = null) {
   }
 }
 
-const CONTENT_POLICY_ERROR_MESSAGE = 'Provider blocked this request for content-safety reasons after one safe recovery attempt. Continue and ask the VP to avoid repeating sensitive payloads, credentials, tokens, or exploit samples.';
+const CONTENT_POLICY_ERROR_MESSAGE = 'The provider blocked this request under its content-safety policy. Adjust the request before trying again.';
 
 const STREAM_TEXT_BATCH_MAX_CHARS = 200;
 const STREAM_TEXT_BATCH_MAX_MS = 200;

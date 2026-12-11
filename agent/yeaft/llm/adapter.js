@@ -185,10 +185,10 @@ export function classifyAuthError(statusCode, responseBody = '', details = {}) {
   });
 }
 
-/** Provider content-safety rejection (commonly 422) — eligible for one sanitized recovery. */
+/** Explicit provider content-safety rejection; not a transient request failure. */
 export class LLMPolicyError extends Error {
-  constructor(_providerMessage, statusCode = 422, details = {}) {
-    super('The LLM provider blocked this request under its content-safety policy. Continue and avoid repeating sensitive payloads or credential-like examples.');
+  constructor(statusCode = 422, details = {}) {
+    super('The LLM provider blocked this request under its content-safety policy. Adjust the request before retrying.');
     this.name = 'LLMPolicyError';
     this.statusCode = statusCode;
     this.reasonCode = 'content_policy_denied';
@@ -198,14 +198,24 @@ export class LLMPolicyError extends Error {
 }
 
 const CONTENT_POLICY_RE = /(?:content (?:was )?flagged|content[-_ ]?safety|cybersecurity risk|safety policy|safety system|content[_ -]?filter|policy[_ -]?violation)/i;
+const CONTENT_POLICY_CODE_RE = /^(?:content_filter|content_policy_violation|responsibleai_policy_violation)$/i;
 
+/** status 0 denotes an error in the response body/stream after HTTP success. */
 export function classifyPolicyError(statusCode, responseBody = '', details = {}) {
-  const status = Number(statusCode) || 0;
-  const signals = providerErrorSignals(responseBody);
-  if (status !== 422 || (!CONTENT_POLICY_RE.test(signals.code) && !CONTENT_POLICY_RE.test(signals.message))) {
-    return null;
+  const status = Number(statusCode);
+  if (status !== 0 && status !== 400 && status !== 422) return null;
+  const parsed = parseProviderErrorBody(responseBody);
+  const error = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+  const code = error?.code || error?.type || error?.reason;
+  const explicit = typeof code === 'string' && CONTENT_POLICY_CODE_RE.test(code.trim());
+  // Preserve the known 422 message convention. For other statuses, reflected
+  // text mentioning moderation is not proof of a provider policy decision.
+  if (!explicit) {
+    if (status !== 422) return null;
+    const signals = providerErrorSignals(responseBody);
+    if (!CONTENT_POLICY_RE.test(signals.code) && !CONTENT_POLICY_RE.test(signals.message)) return null;
   }
-  return new LLMPolicyError(signals.message, status, details);
+  return new LLMPolicyError(status, details);
 }
 
 /** Model token window rejected the request. HTTP body limits are separate. */

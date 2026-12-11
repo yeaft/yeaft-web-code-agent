@@ -552,7 +552,9 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     if (response.headers?.get('content-type')?.includes('application/json')) {
       const result = await response.json();
       const items = Array.isArray(result.output) ? result.output : [];
-      if (result.status === 'failed') throw new LLMServerError('OpenAI JSON response failed', 0);
+      if (result.status === 'failed') {
+        throw classifyPolicyError(0, result.error) || new LLMServerError('OpenAI JSON response failed', 0);
+      }
       const filtered = isContentFilterStop(result);
       let calls = [];
       if (filtered) {
@@ -588,7 +590,6 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
         cacheReadTokens: usage.input_tokens_details?.cached_tokens || 0, cacheWriteTokens: 0,
         cacheTokensAreIncludedInInput: true,
               ...reasoningUsage(usage, 'openai-responses') };
-      if (result.status === 'failed') throw new LLMServerError('OpenAI JSON response failed', 0);
       yield filtered ? (calls.length > 0 ? contentFilterStop(items, body.tools, { ran: true }) : unusable(contentFilterStop(items, body.tools)))
         : unusable({ type: 'stop', stopReason: this.#mapStopReason(result, false) });
       return;
@@ -681,6 +682,15 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
           }
 
           const type = event?.type;
+          // A structured policy rejection takes precedence over any partial
+          // tool batch, including when sent as a top-level SSE error event.
+          if (type === 'error' || type === 'response.failed' || type === 'response.error') {
+            const policyError = classifyPolicyError(0, event.response?.error || event.error || event);
+            if (policyError) {
+              yield unusable({ type: 'error', error: policyError, retryable: false });
+              return;
+            }
+          }
 
           if (type === 'response.output_item.done') {
             const item = event.item;
@@ -1002,6 +1012,8 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
 
     const result = await response.json();
     const items = Array.isArray(result.output) ? result.output : [];
+    const policyError = result.status === 'failed' ? classifyPolicyError(0, result.error) : null;
+    if (policyError) throw policyError;
     // A filtered response's calls are withheld: never validated or bound as replay state.
     const filtered = isContentFilterStop(result);
     if (!filtered) projectToolCalls(items, result.status === 'incomplete', codecs);
