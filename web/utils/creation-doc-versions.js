@@ -246,35 +246,6 @@ export function groupVersionsIntoBatches(versions) {
   return groups;
 }
 
-/**
- * Align paragraph blocks across multiple candidate versions by paragraph slot
- * index so reviewers can compare and cherry-pick row by row.
- *
- * @param {Array<{ id: string, letter: string, label: string, text: string }>} candidates
- * @returns {Array<{ rowIndex: number, cells: Array<{ versionId: string, letter: string, label: string, block: object|null }> }>}
- */
-export function alignBatchParagraphs(candidates) {
-  const list = Array.isArray(candidates) ? candidates : [];
-  const splitList = list.map(c => ({
-    ...c,
-    blocks: splitVersionParagraphs(c?.text || ''),
-  }));
-  const maxRows = splitList.reduce((max, c) => Math.max(max, c.blocks.length), 0);
-  const rows = [];
-  for (let i = 0; i < maxRows; i += 1) {
-    rows.push({
-      rowIndex: i,
-      cells: splitList.map(c => ({
-        versionId: c.id,
-        letter: c.letter,
-        label: c.label,
-        block: c.blocks[i] || null,
-      })),
-    });
-  }
-  return rows;
-}
-
 function stripInlineMarkdownForMatch(text) {
   return String(text || '')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')

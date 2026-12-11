@@ -2545,11 +2545,14 @@ test.describe('Yeaft Cosmos UI', () => {
     await wbHost.locator('.workbench-capability-card[data-workbench-capability="creation"]').click();
     await expect(wbHost.locator('.creation-wb-root')).toBeVisible({ timeout: 5000 });
 
-    const docOrExisting = wbHost.locator('.canvas-doc-content, .creation-wb-existing-card').first();
+    const docOrExisting = wbHost.locator('.canvas-doc-editor, .canvas-doc-content, .creation-wb-existing-card').first();
     await expect(docOrExisting).toBeVisible({ timeout: 8000 });
-    if (await wbHost.locator('.canvas-doc-content').count() === 0) {
+    if (await wbHost.locator('.canvas-doc-editor, .canvas-doc-content').count() === 0) {
       await wbHost.locator('.creation-wb-existing-card').first().click();
     }
+    // Creation documents open in Edit; this check covers the reading surface.
+    await expect(wbHost.locator('.canvas-doc-editor')).toBeVisible({ timeout: 8000 });
+    await wbHost.locator('.canvas-segmented .canvas-seg-btn').first().click();
     await expect(wbHost.locator('.canvas-doc-content')).toContainText('中医学习', { timeout: 8000 });
 
     // Click Widen button to enter split view (Chat left + Creation Workbench right)

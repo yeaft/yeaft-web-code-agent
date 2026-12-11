@@ -114,7 +114,7 @@ document.documentElement.dataset.theme = new URLSearchParams(location.search).ge
 app.mount('#app');
 </script></body></html>`;
 
-test('Creation resumes the last workspace, document and mode without overriding explicit opens', async ({ page }) => {
+test('Creation opens in Edit and resumes the last workspace, document and mode without overriding explicit opens', async ({ page }) => {
   const origin = 'https://creation-resume.test';
   let chapterAvailable = true;
   let chapterReadable = true;
@@ -143,30 +143,37 @@ test('Creation resumes the last workspace, document and mode without overriding 
   });
   await page.setViewportSize({ width: 1100, height: 850 });
   await page.goto(origin);
-  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
-  await page.evaluate(() => window.openCreationTarget('other'));
-  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/other');
-  await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
-  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   const editor = page.locator('.canvas-doc-editor');
+  const reader = page.locator('.canvas-doc-content');
+  // Creation documents open ready to write.
+  await expect(editor).toHaveValue(/From \/workspace\/story/);
+  await page.evaluate(() => window.openCreationTarget('other'));
+  await expect(editor).toHaveValue(/From \/workspace\/other/);
+  await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
   await expect(editor).toHaveValue('# Chapter 2.md\n\nFrom /workspace/other');
+  await page.getByRole('button', { name: 'Read', exact: true }).click();
+  await expect(reader).toContainText('From /workspace/other');
 
   reads.length = 0;
   await page.reload();
-  await expect(editor).toHaveValue('# Chapter 2.md\n\nFrom /workspace/other');
+  // The chosen mode and document come back after a reload.
+  await expect(reader).toContainText('Chapter 2.md');
+  await expect(editor).toHaveCount(0);
   expect(reads).toEqual(['/workspace/other/Chapter 2.md']);
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(editor).toHaveValue('# Chapter 2.md\n\nFrom /workspace/other');
   await page.getByRole('tab', { name: /Sources/ }).click();
   await page.reload();
   await expect(page.getByRole('tab', { name: /Sources/ })).toHaveAttribute('aria-selected', 'true');
 
   await page.goto(`${origin}/?account=someone-else`);
-  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
+  await expect(editor).toHaveValue(/From \/workspace\/story/);
   await page.goto(origin);
   await expect(page.getByRole('tab', { name: /Sources/ })).toHaveAttribute('aria-selected', 'true');
   await page.goto(`${origin}/?open=story`);
-  await expect(page.locator('.canvas-doc-content')).toContainText('From /workspace/story');
+  await expect(editor).toHaveValue(/From \/workspace\/story/);
   await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
-  await expect(page.locator('.canvas-doc-content')).toContainText('Chapter 2.md');
+  await expect(editor).toHaveValue(/Chapter 2\.md/);
 
   await page.setViewportSize({ width: 320, height: 850 });
   chapterReadable = false;
@@ -177,18 +184,18 @@ test('Creation resumes the last workspace, document and mode without overriding 
   await expect(error).toBeVisible();
   await error.getByRole('button', { name: 'Show folders', exact: true }).click();
   await page.getByRole('button', { name: 'README.md', exact: true }).click();
-  await expect(page.locator('.canvas-doc-content')).toContainText('README.md');
+  await expect(editor).toHaveValue(/README\.md/);
   await page.getByRole('button', { name: 'Show folders', exact: true }).click();
   chapterReadable = true;
   await page.getByRole('button', { name: 'Chapter 2.md', exact: true }).click();
-  await expect(page.locator('.canvas-doc-content')).toContainText('Chapter 2.md');
+  await expect(editor).toHaveValue(/Chapter 2\.md/);
 
   await page.goto(`${origin}/?binding=rev-story-2`);
-  await expect(page.locator('.canvas-doc-content')).toContainText('README.md');
+  await expect(editor).toHaveValue(/README\.md/);
   chapterAvailable = false;
   reads.length = 0;
   await page.goto(origin);
-  await expect(page.locator('.canvas-doc-content')).toContainText('README.md');
+  await expect(editor).toHaveValue(/README\.md/);
   expect(reads).toEqual(['/workspace/story/README.md']);
 });
 
@@ -657,10 +664,14 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
     });
     await expect(panel.locator('.canvas-versions-ref-chip-name')).toHaveText('voice.txt');
     await panel.getByRole('button', { name: 'Generate 3 versions', exact: true }).click();
-    const stage = page.getByRole('dialog', { name: 'Multi-model side-by-side review' });
+    const stage = page.getByRole('dialog', { name: 'Multi-model compare & merge' });
     await expect(stage).toBeVisible();
-    await expect(stage.locator('.canvas-compare-card')).toHaveCount(3);
-    await expect(stage.locator('.canvas-compare-card').nth(2)).toContainText('max');
+    // Two candidates produced text; the failed one keeps its Retry next to the grid.
+    const columns = stage.locator('.canvas-fuse-col-head');
+    const failed = stage.locator('.canvas-fuse-problem');
+    await expect(columns).toHaveCount(2);
+    await expect(failed).toHaveCount(1);
+    await expect(columns.nth(1)).toContainText('max');
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({
       mode: scope, baseContent: original, referenceFiles: ['brief.md'],
@@ -669,7 +680,8 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
     expect(disk).toBe(original);
     await page.reload();
     await expect(stage).toBeVisible();
-    await expect(stage.locator('.canvas-compare-card')).toHaveCount(3);
+    await expect(columns).toHaveCount(2);
+    await expect(failed).toHaveCount(1);
 
     // An explicit Session result must supersede the remembered compare stage.
     addVersion({ id: 'session-single', batchId: 'session-new', label: 'Fresh Session result', source: 'model', content: 'New single-model draft.' });
@@ -679,10 +691,10 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
     await expect(panel.getByText('New single-model draft.', { exact: true })).toBeVisible();
     await page.evaluate(batchId => window.focusSessionBatch(batchId, 3), requests[0].batchId);
     await expect(stage).toBeVisible();
-    const middleCard = stage.locator('.canvas-compare-card').nth(1);
-    await middleCard.getByRole('button', { name: 'Retry', exact: true }).click();
-    await expect(middleCard).toContainText('Model B — retried');
-    await expect(stage.locator('.canvas-compare-card')).toHaveCount(3);
+    await failed.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(failed).toHaveCount(0);
+    await expect(columns).toHaveCount(3);
+    await expect(columns.nth(1)).toContainText('Model B — retried');
     expect(retries).toHaveLength(1);
     expect(retries[0]).toMatchObject({ versionId: 'gen-2', batchId: expect.any(String) });
     expect(retries[0].batchId).not.toBe(requests[0].batchId);
@@ -691,8 +703,9 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
     await expect(stage.locator('.canvas-versions-diff-body')).toContainText('Sharper tension');
     if (scope === 'rewrite_selection') {
       expect(requests[0].baseContent.slice(requests[0].selectionStart, requests[0].selectionEnd)).toBe(originalPassage);
-      await stage.getByRole('tab', { name: 'Paragraph fuse', exact: true }).click();
-      await stage.locator('.canvas-compare-para-cell').first().getByRole('button', { name: '+ Pick', exact: true }).click();
+      await stage.getByRole('tab', { name: 'Compare & merge', exact: true }).click();
+      await stage.locator('.canvas-fuse-cell[role="button"]').first().click();
+      await expect(stage.locator('.canvas-fuse-cell[aria-pressed="true"]')).toHaveCount(1);
       await stage.getByRole('button', { name: 'Apply merged draft', exact: true }).click();
     } else {
       await stage.getByRole('button', { name: 'Use whole version', exact: true }).first().click();
@@ -715,8 +728,190 @@ for (const [theme, width] of [['light', 1120], ['dark', 320]]) {
     await expect(page.getByRole('status').filter({ hasText: 'Loading file' })).toBeVisible();
     releaseBriefRead();
     await expect(stage).toBeVisible();
-    await expect(stage.locator('.canvas-compare-card')).toHaveCount(2);
-    await expect(stage.locator('.canvas-compare-card').first()).toContainText('Brief candidate 1');
+    await expect(columns).toHaveCount(2);
+    await expect(columns.first()).toContainText('Brief candidate 1');
+  });
+}
+
+const mergeChapter = {
+  original: ['天黑前，林墨和大宝在院门口看天。', '雨桐喊他们进屋吃饭。'].join('\n\n'),
+  a: [
+    '天快黑了，西边的山头只剩一道暗红的边。',
+    '陆大宝蹲在院门口，仰头看着天，脖子都仰酸了。',
+    '林墨站在他身边，目光落在远处的晒谷场上。',
+    '“墨子，看啥呢？”陆大宝揉着后颈问。',
+    '林墨收回目光，神色平静：“大宝哥，咱们可能碰上个好机会。”',
+    '林雨桐从灶房探出头来，鼻尖上蹭了一道灰：“哥，吃饭了！”',
+    '林墨顺手接过她手里的粗瓷碟子，曲指在她鼻尖上点了一下：“蹭灰了。进屋，边吃边聊。”',
+    '林雨桐抬起手背往鼻尖上一抹，吐了下舌头，跟着两个哥哥进了屋。',
+  ].join('\n\n'),
+  b: [
+    '天快黑了，头顶只有两片灰扑扑的秋云慢吞吞往南飘，连只归巢的山雀都没有。',
+    '陆大宝仰得脖子发酸，低下头揉了揉后颈：“墨子，看啥呢？”',
+    '林墨收回目光，转头看他，平静道：“大宝哥，咱们可能碰上个好机会。”',
+    '灶房门帘一掀，林雨桐端着碟子出来，鼻尖上蹭了道灰：“开饭啦！”',
+    '林墨接过碟子，点了点她的鼻尖：“蹭灰了。进屋，边吃边聊。”',
+  ].join('\n\n'),
+  d: [
+    '天色暗下来，西山顶上最后一点红也褪了。',
+    '陆大宝仰得脖子发酸，低下头揉了揉后颈，侧脸问：“墨子，看啥呢？”',
+    '林墨收回目光，转头看向身旁的大宝哥，神色平静。',
+    '“大宝哥，咱们可能碰上个好机会。”',
+    '“哥！吃饭了！”林雨桐在屋里喊。',
+    '林墨应了一声，和大宝一前一后进了屋。',
+  ].join('\n\n'),
+};
+
+for (const [theme, width] of [['light', 1440], ['dark', 1440], ['dark', 320]]) {
+  test(`Creation compare & merge opens in one click and resumes a half-finished merge in ${theme} at ${width}px`, async ({ page }) => {
+    const narrow = width <= 720;
+    let disk = mergeChapter.original;
+    let mtimeMs = 100;
+    const versions = new Map();
+    const addVersion = ({ id, content = '', status = 'ready', ...meta }) => {
+      const record = {
+        id, creationId: 'story', bindingRevision: 'rev-story-1', filePath: 'README.md', note: '', status,
+        byteLength: Buffer.byteLength(content), contentHash: contentHash(content), wordCount: content.length,
+        createdAt: new Date(Date.now() + versions.size * 10).toISOString(), finishedAt: new Date().toISOString(),
+        ...meta, content,
+      };
+      versions.set(id, record);
+      return record;
+    };
+    const model = { source: 'model', batchId: 'merge-batch', mode: 'rewrite_doc', baseContentHash: contentHash(disk), prompt: '加强画面感' };
+    addVersion({ ...model, id: 'cand-a', ordinal: 0, label: 'Carbon High', effort: 'high', modelRef: 'p/carbon', content: mergeChapter.a });
+    addVersion({ ...model, id: 'cand-b', ordinal: 1, label: 'DeepSeek Flash Max', effort: 'max', modelRef: 'p/deepseek', content: mergeChapter.b });
+    addVersion({ ...model, id: 'cand-c', ordinal: 2, label: 'GPT-6.2 Astra Max', effort: 'max', modelRef: 'p/gpt', status: 'failed', errorCode: 'model_failed' });
+    addVersion({ ...model, id: 'cand-d', ordinal: 3, label: 'Neon XHigh', effort: 'xhigh', modelRef: 'p/neon', content: mergeChapter.d });
+
+    await page.setViewportSize({ width, height: 900 });
+    const origin = 'https://creation-merge.test';
+    await page.route(`${origin}/**`, async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/') return route.fulfill({ body: harness, contentType: 'text/html' });
+      if (path === '/workbench') {
+        const msg = route.request().postDataJSON();
+        if (msg.type === 'list_directory') return route.fulfill({ json: { entries: [{ name: 'README.md', type: 'file' }] } });
+        if (msg.type === 'read_file') {
+          return route.fulfill({ json: { content: disk, mtimeMs, size: Buffer.byteLength(disk), contentHash: contentHash(disk) } });
+        }
+        return route.fulfill({ json: {} });
+      }
+      if (path === '/creation-rpc') {
+        const msg = route.request().postDataJSON();
+        const p = msg.payload || {};
+        if (msg.op === 'list_doc_versions') {
+          const list = [...versions.values()].reverse().filter(ver => ver.filePath === p.filePath).map(({ content: _c, ...meta }) => meta);
+          return route.fulfill({ json: { ok: true, data: { bindingRevision: 'rev-story-1', scope: 'current', filePath: p.filePath, versions: list, nextCursor: null, archivedCount: 0 } } });
+        }
+        if (msg.op === 'get_doc_version') {
+          return route.fulfill({ json: { ok: true, data: { version: versions.get(p.versionId), archived: false, bindingRevision: 'rev-story-1' } } });
+        }
+        if (msg.op === 'create_doc_version') {
+          const { content: _c, ...meta } = addVersion({ id: p.versionId || `merged-${versions.size}`, label: p.label, source: 'manual', content: p.content });
+          return route.fulfill({ json: { ok: true, data: { version: meta, deduplicated: false, bindingRevision: 'rev-story-1' } } });
+        }
+        if (msg.op === 'apply_doc_version') {
+          expect(p.expectedContentHash).toBe(contentHash(disk));
+          addVersion({ id: `bak-${versions.size}`, label: 'Backup', source: 'auto-backup', content: disk });
+          disk = versions.get(p.versionId).content;
+          mtimeMs += 100;
+          return route.fulfill({ json: { ok: true, data: {
+            applied: true, bindingRevision: 'rev-story-1', filePath: 'README.md', versionId: p.versionId,
+            content: disk, mtimeMs, size: Buffer.byteLength(disk), contentHash: contentHash(disk), backupIds: [], createdBackupIds: [],
+          } } });
+        }
+        return route.fulfill({ json: { ok: true, data: {} } });
+      }
+      const file = new URL(`../../../web${path}`, import.meta.url);
+      const types = { js: 'text/javascript', css: 'text/css' };
+      try { await route.fulfill({ body: await readFile(file), contentType: types[path.split('.').at(-1)] }); }
+      catch { await route.fulfill({ status: 404, body: '' }); }
+    });
+    await page.addInitScript(() => { window.confirm = () => true; });
+    await page.goto(`${origin}/?theme=${theme}`);
+    const shot = async name => {
+      if (process.env.CREATION_SHOTS_DIR) {
+        await page.screenshot({ path: `${process.env.CREATION_SHOTS_DIR}/${name}-${theme}-${width}.png` });
+      }
+    };
+
+    // Creation opens ready to write, and the latest batch is one click away.
+    const editor = page.locator('.canvas-doc-editor');
+    await expect(editor).toHaveValue(mergeChapter.original);
+    const entry = page.locator('.canvas-fuse-trigger');
+    await expect(entry).toContainText('Compare & merge');
+    await expect(entry).toContainText('3');
+    await entry.click();
+    const stage = page.getByRole('dialog', { name: 'Multi-model compare & merge' });
+    await expect(stage).toBeVisible();
+    await expect(stage.locator('.canvas-fuse-col-head')).toHaveCount(3);
+    await expect(stage.locator('.canvas-fuse-problem')).toContainText('GPT-6.2 Astra Max');
+
+    // Rows follow the story, not paragraph numbers: every model's “opportunity” line sits in one row.
+    const beat = stage.locator('.canvas-fuse-row', { hasText: '林墨收回目光，神色平静' });
+    await expect(beat).toHaveCount(1);
+    await expect(beat.locator('.canvas-fuse-cell').nth(1)).toContainText('转头看他');
+    await expect(beat.locator('.canvas-fuse-cell').nth(2)).toContainText('转头看向身旁的大宝哥');
+    await expect(beat.locator('.canvas-fuse-cell').nth(2)).toContainText('咱们可能碰上个好机会');
+
+    await stage.locator('.canvas-fuse-col-head').first().getByRole('button', { name: 'Use as base', exact: true }).click();
+    const progress = stage.locator('.canvas-fuse-progress');
+    await expect(progress).toContainText('8/8 paragraphs merged');
+    const dishRow = stage.locator('.canvas-fuse-row', { hasText: '粗瓷碟子' });
+    if (narrow) await stage.getByRole('tab', { name: /DeepSeek Flash Max/ }).click();
+    const pickedB = dishRow.locator('.canvas-fuse-cell').nth(1);
+    await pickedB.click();
+    await expect(pickedB).toHaveAttribute('aria-pressed', 'true');
+    await expect(dishRow.locator('.canvas-fuse-result')).toContainText('B · picked');
+
+    const firstResult = stage.locator('.canvas-fuse-row').first().locator('.canvas-fuse-result');
+    await firstResult.getByRole('button', { name: 'Edit merged paragraph 1', exact: true }).click();
+    const rowEditor = stage.getByRole('textbox', { name: 'Edit merged paragraph 1' });
+    await rowEditor.fill('暮色压下来，西山只剩一线红。');
+    await rowEditor.press('Control+Enter');
+    await expect(firstResult).toContainText('Edited');
+    await expect(firstResult).toContainText('暮色压下来');
+
+    if (!narrow) {
+      // Keyboard: move down a beat and press 3 to take D's version of it.
+      const dinnerRow = stage.locator('.canvas-fuse-row', { hasText: '林雨桐从灶房探出头来' });
+      await beat.locator('.canvas-fuse-cell').first().focus();
+      await page.keyboard.press('ArrowDown');
+      await page.keyboard.press('3');
+      await expect(dinnerRow.locator('.canvas-fuse-cell').nth(2)).toHaveAttribute('aria-pressed', 'true');
+      await page.keyboard.press('Control+z');
+      await expect(dinnerRow.locator('.canvas-fuse-cell').nth(2)).toHaveAttribute('aria-pressed', 'false');
+    }
+    await shot('merge');
+
+    // Leaving halfway keeps the merge; the toolbar offers to resume it.
+    await stage.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(stage).toBeHidden();
+    await expect(entry).toContainText('Resume merge');
+    await expect(entry).toContainText('8/8');
+    await page.reload();
+    await expect(editor).toHaveValue(mergeChapter.original);
+    await expect(entry).toContainText('Resume merge');
+    await shot('toolbar');
+    await entry.click();
+    await expect(pickedB).toHaveAttribute('aria-pressed', 'true');
+    await expect(firstResult).toContainText('暮色压下来');
+
+    // Reloading with the stage open reopens it in place.
+    await page.reload();
+    await expect(stage).toBeVisible();
+    await expect(pickedB).toHaveAttribute('aria-pressed', 'true');
+
+    await stage.getByRole('button', { name: 'Apply merged draft', exact: true }).click();
+    await expect.poll(() => disk).toMatch(/^暮色压下来，西山只剩一线红。\n\n陆大宝蹲在院门口/);
+    expect(disk).toContain('林墨接过碟子，点了点她的鼻尖');
+    expect(disk).not.toContain('粗瓷碟子');
+    expect(disk.endsWith('跟着两个哥哥进了屋。')).toBe(true);
+    await expect(stage).toBeHidden();
+    await expect(editor).toHaveValue(disk);
+    await expect(entry).toContainText('Compare & merge');
+    await expect(entry).not.toContainText('Resume');
   });
 }
 

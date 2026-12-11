@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { createHash, webcrypto } from 'node:crypto';
 import { mkdtempSync, rmSync, readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1645,6 +1645,7 @@ describe('Cosmos Creations — End-to-End Web Store <-> Server Relay <-> Agent S
       ]) {
         await wrapper.get(`.creation-wb-tree-row[title="docs/${name}.md"]`).trigger('click');
         await flushPromises();
+        await showReading(wrapper);
         expect(wrapper.get('.file-canvas-view').findAll('h2').map(el => el.text())).toContain(heading);
         expect(wrapper.get('.file-canvas-view').text()).toContain(body);
       }
@@ -2982,6 +2983,15 @@ function button(wrapper, label, selector = 'button') {
   return match;
 }
 
+// Creation documents open in Edit; tests that inspect rendered Markdown switch to Read.
+async function showReading(wrapper) {
+  const read = wrapper.find('.canvas-segmented .canvas-seg-btn');
+  if (read.exists() && !read.classes().includes('active')) {
+    await read.trigger('click');
+    await flushPromises();
+  }
+}
+
 async function openOverflowAction(wrapper, label) {
   await wrapper.get(`[aria-label="${t('creation.workbench.moreActions')}"]`).trigger('click');
   await button(wrapper.get('.creation-wb-more-menu'), label, '[role="menuitem"]').trigger('click');
@@ -3097,6 +3107,34 @@ describe('File Canvas and route-scoped composer references', () => {
     }
     return { store, wire, sessionSend, file, wrapper, event, selectPassage };
   }
+
+  it('opens Creation documents in Edit, drops the old implicit Read default and remembers the chosen mode', async () => {
+    const key = 'yeaft.creation.resume:test-canvas-mode';
+    // Earlier releases saved the Read default on every change; it is not a deliberate choice.
+    localStorage.setItem(key, JSON.stringify({ filePath: 'a.md', mode: 'read', versionsOpen: false, batchKey: '' }));
+    const file = { name: 'a.md', path: '/atlas/a.md', relPath: 'a.md', content: 'Alpha' };
+    const props = { file, routeKey, resumeViewKey: key, defaultDocMode: 'edit' };
+    try {
+      const first = render(FileCanvasView, { translate: interpolateTranslation, props });
+      await flushPromises();
+      expect(first.find('.canvas-doc-editor').exists()).toBe(true);
+      await button(first.get('.canvas-toolbar'), t('creation.canvas.read')).trigger('click');
+      await flushPromises();
+      expect(JSON.parse(localStorage.getItem(key))).toMatchObject({ mode: 'read', filePath: 'a.md', docs: { 'a.md': expect.any(Object) } });
+      first.unmount();
+
+      const again = render(FileCanvasView, { translate: interpolateTranslation, props });
+      await flushPromises();
+      expect(again.find('.canvas-doc-content').exists()).toBe(true);
+      expect(again.find('.canvas-doc-editor').exists()).toBe(false);
+
+      // Files keeps its reading default.
+      const files = render(FileCanvasView, { translate: interpolateTranslation, props: { file, routeKey } });
+      expect(files.find('.canvas-doc-content').exists()).toBe(true);
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
 
   it('keeps headingless documents uncluttered and exposes typography, references and workflow controls', async () => {
     const file = { name: 'notes.md', path: '/atlas/notes.md', content: 'Three plain words' };
@@ -6552,6 +6590,7 @@ describe('Folder Creation and Files in Workbench', () => {
     const wrapper = render(CreationTab, { props: { ...routeProps, workDir: repo,
       workspaceGeneration: workbenchWorkspaceGeneration(routeKey, repo) } });
     await flushPromises();
+    await showReading(wrapper);
     expect(wrapper.vm.docFiles.map(file => file.path)).toEqual(expect.arrayContaining([literal, nested]));
     const canvas = wrapper.getComponent(FileCanvasView);
     expect(canvas.props('file').path).toBe(readme);
@@ -6560,6 +6599,7 @@ describe('Folder Creation and Files in Workbench', () => {
       .toEqual([['evil', undefined, undefined], ['evil', undefined, undefined]]);
     await draftLink.trigger('click');
     await flushPromises();
+    await showReading(wrapper);
     expect(canvas.props('file').path).toBe(literal);
     expect(canvas.get('h1').text()).toBe('Literal backslash');
     expect(send.mock.calls.map(([msg]) => msg).filter(msg => msg.type === 'read_file').map(msg => msg.filePath))
@@ -6667,6 +6707,7 @@ describe('Folder Creation and Files in Workbench', () => {
     await flushPromises();
     expect(wrapper.get('video').attributes('data-canvas-path')).toBe(`${rootDir}/intro.mp4`);
     await tabs[0].trigger('click');
+    await showReading(wrapper);
     expect(wrapper.getComponent(FileCanvasView).get('h1').text()).toBe('Atlas overview');
     expect(wrapper.find('.creation-wb-tree-row[title="chapters/part-1/opening.md"]').exists()).toBe(false);
     await wrapper.get('.creation-wb-tree-row.is-folder[title="chapters/part-1"]').trigger('click');
@@ -6674,6 +6715,7 @@ describe('Folder Creation and Files in Workbench', () => {
     await flushPromises();
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'read_file', filePath: chapter, workbenchRoute: route }));
     const canvas = wrapper.getComponent(FileCanvasView);
+    await showReading(canvas);
     expect(canvas.get('h1').text()).toBe('Opening chapter');
     await button(canvas, t('creation.canvas.edit')).trigger('click');
     await canvas.get('textarea').setValue('# Revised chapter');
@@ -7633,11 +7675,11 @@ describe('Creation document versions helpers & store', () => {
     try {
       const {
         SOFT_REFERENCE_CHAR_WARNING,
-        alignBatchParagraphs,
         computeReferenceChars,
         groupVersionsIntoBatches,
         locateSelectionInRawMarkdown,
       } = await import('../../web/utils/creation-doc-versions.js');
+      const { alignBatchParagraphs } = await import('../../web/utils/creation-paragraph-align.js');
       const { useCreationDocVersionsStore } = await import('../../web/stores/creation-doc-versions.js');
       const { useChatStore } = await import('../../web/stores/chat.js');
       const { useCreationsStore } = await import('../../web/stores/creations.js');
@@ -7811,12 +7853,11 @@ describe('Creation document versions helpers & store', () => {
       expect(stage.find('.canvas-compare-stale-banner').exists()).toBe(true);
       expect(stage.find('.canvas-versions-incomplete-pill').exists()).toBe(true);
 
-      // Switch to aligned paragraphs mode, pick paragraph 1 from A and paragraph 2 from B
-      stage.vm.stageMode = 'paragraphs';
-      await flushPromises();
-      const aligned = stage.vm.alignedRows;
-      stage.vm.togglePickParagraphCell(0, aligned[0].cells[0]);
-      stage.vm.togglePickParagraphCell(1, aligned[1].cells[1]);
+      // Compare & merge is the default: pick paragraph 1 from A and paragraph 2 from B
+      expect(stage.vm.stageMode).toBe('fuse');
+      expect(stage.vm.alignedRows).toHaveLength(2);
+      stage.vm.togglePick(0, 'c-a');
+      stage.vm.togglePick(1, 'c-b');
       await flushPromises();
       expect(stage.vm.fusionText).toBe('Opening A\n\nEnding B');
       stage.vm.emitApplyFusedDraft();
@@ -8023,10 +8064,11 @@ describe('Creation document versions helpers & store', () => {
       batch: { key: 'batch:fuse', mode: 'rewrite_selection', versions: [candidate] },
     } });
     try {
-      // In full-document view, the candidate still contributes only its selected passage.
+      // Even with the diff showing the full chapter, the candidate contributes only its selected passage.
       stage.vm.fragmentOnly = false;
       await flushPromises();
-      stage.vm.addWholeToFusion(stage.vm.enrichedCandidates[0]);
+      stage.vm.toggleBase(candidate.id);
+      await flushPromises();
       expect(stage.vm.fusionText).toBe(fragment);
       stage.vm.emitApplyFusedDraft();
       expect(stage.emitted('apply-fused-draft')?.[0]?.[0]?.content).toBe(head + fragment + tail);
@@ -8042,5 +8084,265 @@ describe('Creation document versions helpers & store', () => {
       window.alert = prevAlert;
       versions.clearAll();
     }
+  });
+
+  it('resumes a half-finished merge on the same story beats and clears it once applied', async () => {
+    const { useCreationDocVersionsStore, docVersionContentKey } = await import('../../web/stores/creation-doc-versions.js');
+    const CanvasVersionCompareStage = (await import('../../web/components/workbench/CanvasVersionCompareStage.js')).default;
+    const versions = useCreationDocVersionsStore();
+    const scope = { agentId: 'ag-resume', creationId: 'book-resume', bindingRevision: 'rev-resume', filePath: 'chapter.md' };
+    const candidate = (id, ordinal, content) => {
+      const version = { id, ordinal, status: 'ready', label: `Model ${ordinal + 1}`, source: 'model', batchId: 'b-resume',
+        filePath: scope.filePath, bindingRevision: scope.bindingRevision };
+      versions.contentsByKey[docVersionContentKey(scope.agentId, scope.creationId, scope.bindingRevision, scope.filePath, id)] = {
+        version, content, loaded: true, loading: false,
+      };
+      return version;
+    };
+    const a = candidate('v-a', 0, 'Rain on the glass.\n\nShe opened the door.\n\nThe hall was dark.');
+    const b = candidate('v-b', 1, 'A soft rain tapped the glass.\n\nCold air rushed in as she opened the door.\n\nInside, a lamp flickered.\n\nThe hall was dark and silent.');
+    const draftKey = 'test:creation-fusion:resume';
+    localStorage.removeItem(draftKey);
+    const props = { ...scope, visible: true, content: 'Old chapter', draftKey,
+      batch: { key: 'batch:b-resume', mode: 'rewrite_doc', versions: [a, b] } };
+    const prevConfirm = window.confirm;
+    window.confirm = vi.fn(() => true);
+    try {
+      const first = render(CanvasVersionCompareStage, { props });
+      await flushPromises();
+      // B has more paragraphs, so it anchors the rows; A's shorter paragraphs land on the same beats.
+      const cell = (row, id) => row.cells.find(c => c.versionId === id)?.block?.text || '';
+      const doorRow = first.vm.alignedRows.findIndex(row => cell(row, 'v-b').includes('opened the door'));
+      expect(cell(first.vm.alignedRows[doorRow], 'v-a')).toBe('She opened the door.');
+      expect(cell(first.vm.alignedRows[3], 'v-a')).toBe('The hall was dark.');
+
+      first.vm.toggleBase('v-b');
+      first.vm.togglePick(doorRow, 'v-a');
+      await flushPromises();
+      const merged = first.vm.fusionText;
+      expect(merged).toBe('A soft rain tapped the glass.\n\nShe opened the door.\n\nInside, a lamp flickered.\n\nThe hall was dark and silent.');
+      expect(first.vm.progress).toEqual({ done: 4, total: 4 });
+      first.unmount();
+
+      const second = render(CanvasVersionCompareStage, { props });
+      await flushPromises();
+      expect(second.vm.fusion.base).toBe('v-b');
+      expect(second.vm.fusionText).toBe(merged);
+      expect(second.vm.activeRow).toBe(doorRow);
+      expect(second.emitted('draft-change')?.at(-1)?.[0]).toMatchObject({ hasDraft: true, done: 4, total: 4 });
+
+      second.vm.clearFusion();
+      expect(second.vm.fusionText).toBe('');
+      second.vm.undo();
+      expect(second.vm.fusionText).toBe(merged);
+
+      second.vm.emitApplyFusedDraft();
+      const [[payload]] = second.emitted('apply-fused-draft');
+      expect(payload.content).toBe(merged);
+      payload.onApplied();
+      expect(localStorage.getItem(draftKey)).toBeNull();
+      expect(second.vm.draftEmpty).toBe(true);
+    } finally {
+      window.confirm = prevConfirm;
+      localStorage.removeItem(draftKey);
+      versions.clearAll();
+    }
+  });
+});
+
+describe('Creation compare & merge alignment and drafts', () => {
+  let alignBatchParagraphs;
+  let clearFusionDraft;
+  let composeFusionText;
+  let emptyFusionState;
+  let fusionAlignmentSignature;
+  let loadFusionDraft;
+  let remapFusionState;
+  let resolveFusionRows;
+  let saveFusionDraft;
+  beforeAll(async () => {
+    ({ alignBatchParagraphs } = await import('../../web/utils/creation-paragraph-align.js'));
+    ({
+      clearFusionDraft, composeFusionText, emptyFusionState, fusionAlignmentSignature,
+      loadFusionDraft, remapFusionState, resolveFusionRows, saveFusionDraft,
+    } = await import('../../web/utils/creation-fusion.js'));
+  });
+
+  const A = [
+    '天快黑了，西边的山头只剩一道暗红的边。',
+    '陆大宝蹲在院门口，仰头看着天，脖子都仰酸了。',
+    '林墨站在他身边，目光落在远处的晒谷场上。',
+    '“墨子，看啥呢？”陆大宝揉着后颈问。',
+    '林墨收回目光，神色平静：“大宝哥，咱们可能碰上个好机会。”',
+    '林雨桐从灶房探出头来，鼻尖上蹭了一道灰：“哥，吃饭了！”',
+    '林墨顺手接过她手里的粗瓷碟子，曲指在她鼻尖上点了一下：“蹭灰了。进屋，边吃边聊。”',
+    '林雨桐抬起手背往鼻尖上一抹，吐了下舌头，跟着两个哥哥进了屋。',
+  ].join('\n\n');
+  const B = [
+    '天快黑了，头顶只有两片灰扑扑的秋云慢吞吞往南飘，连只归巢的山雀都没有。',
+    '陆大宝仰得脖子发酸，低下头揉了揉后颈：“墨子，看啥呢？”',
+    '林墨收回目光，转头看他，平静道：“大宝哥，咱们可能碰上个好机会。”',
+    '灶房门帘一掀，林雨桐端着碟子出来，鼻尖上蹭了道灰：“开饭啦！”',
+    '林墨接过碟子，点了点她的鼻尖：“蹭灰了。进屋，边吃边聊。”',
+  ].join('\n\n');
+  const D = [
+    '天色暗下来，西山顶上最后一点红也褪了。',
+    '陆大宝仰得脖子发酸，低下头揉了揉后颈，侧脸问：“墨子，看啥呢？”',
+    '林墨收回目光，转头看向身旁的大宝哥，神色平静。',
+    '“大宝哥，咱们可能碰上个好机会。”',
+    '“哥！吃饭了！”林雨桐在屋里喊。',
+    '林墨应了一声，和大宝一前一后进了屋。',
+  ].join('\n\n');
+
+  const candidates = () => [
+    { id: 'a', letter: 'A', text: A, stable: true },
+    { id: 'b', letter: 'B', text: B, stable: true },
+    { id: 'd', letter: 'D', text: D, stable: true },
+  ];
+  const cellText = (row, id) => row.cells.find(cell => cell.versionId === id)?.block?.text || '';
+  const rowWith = (rows, id, needle) => rows.find(row => cellText(row, id).includes(needle));
+
+  describe('content-based paragraph alignment', () => {
+    it('keeps every model on the same story beat when paragraph counts differ', () => {
+      const rows = alignBatchParagraphs(candidates());
+      // The candidate with the most paragraphs anchors the rows.
+      expect(rows).toHaveLength(8);
+      expect(rows.every(row => row.anchorId === 'a')).toBe(true);
+      // Openings share no wording; position decides, so they still start together.
+      expect(cellText(rows[0], 'b')).toContain('头顶只有两片灰扑扑的秋云');
+      expect(cellText(rows[0], 'd')).toContain('天色暗下来');
+
+      const opportunity = rowWith(rows, 'a', '好机会');
+      expect(cellText(opportunity, 'b')).toContain('好机会');
+      // D split this beat into narration + dialogue; both stay in the same row.
+      expect(cellText(opportunity, 'd')).toContain('林墨收回目光');
+      expect(cellText(opportunity, 'd')).toContain('好机会');
+
+      const dish = rowWith(rows, 'a', '粗瓷碟子');
+      expect(cellText(dish, 'b')).toContain('蹭灰了');
+      const dinnerCall = rowWith(rows, 'a', '吃饭了');
+      expect(cellText(dinnerCall, 'b')).toContain('开饭啦');
+      expect(cellText(dinnerCall, 'd')).toContain('吃饭了');
+
+      // Order inside each candidate is preserved and nothing is dropped.
+      for (const [id, text] of [['b', B], ['d', D]]) {
+        const joined = rows.map(row => cellText(row, id)).filter(Boolean).join('\n\n');
+        expect(joined).toBe(text);
+      }
+    });
+
+    it('prefers finished candidates as the anchor so streaming output never reshuffles rows', () => {
+      const streaming = `${D}\n\n多出来的一段。\n\n再多一段。\n\n还有一段。`;
+      const rows = alignBatchParagraphs([
+        { id: 'a', text: A, stable: true },
+        { id: 'live', text: streaming, stable: false },
+      ]);
+      expect(rows.every(row => row.anchorId === 'a')).toBe(true);
+      expect(rows).toHaveLength(8);
+    });
+
+    it('aligns long chapters quickly', () => {
+      const chapter = (seed, n) => Array.from({ length: n }, (_, i) => (
+        `第${i}段：${seed}${'林墨大宝雨桐'[i % 3]}在${['村口', '晒谷场', '灶房', '山脚'][i % 4]}说起第${i * 7}件事。`
+      )).join('\n\n');
+      const started = performance.now();
+      const rows = alignBatchParagraphs([
+        { id: 'a', text: chapter('甲', 320) },
+        { id: 'b', text: chapter('乙', 290) },
+        { id: 'c', text: chapter('丙', 300) },
+        { id: 'd', text: chapter('丁', 310) },
+      ]);
+      expect(rows).toHaveLength(320);
+      expect(performance.now() - started).toBeLessThan(1500);
+    });
+  });
+
+  describe('merge draft', () => {
+    it('fills rows from a base, lets picks and edits override, and reproduces a single version exactly', () => {
+      const rows = alignBatchParagraphs(candidates());
+      const usable = new Set(['a', 'b', 'd']);
+      const sources = new Map(candidates().map(c => [c.id, c.text]));
+
+      const baseOnly = { ...emptyFusionState(), base: 'a' };
+      expect(composeFusionText(resolveFusionRows(rows, baseOnly, usable), sources)).toBe(A);
+
+      const dishRow = rowWith(rows, 'a', '粗瓷碟子').rowIndex;
+      const state = {
+        base: 'a',
+        picks: { [dishRow]: { versionId: 'b', text: cellText(rows[dishRow], 'b') } },
+        edits: { 0: { text: '暮色压下来。\n', anchor: cellText(rows[0], 'a') } },
+      };
+      const resolved = resolveFusionRows(rows, state, usable);
+      expect(resolved[0]).toMatchObject({ kind: 'edit', text: '暮色压下来。' });
+      expect(resolved[dishRow]).toMatchObject({ kind: 'pick', versionId: 'b' });
+      expect(resolved[1].kind).toBe('base');
+      const merged = composeFusionText(resolved, sources);
+      expect(merged.startsWith('暮色压下来。\n\n陆大宝蹲在院门口')).toBe(true);
+      expect(merged).toContain('林墨接过碟子，点了点她的鼻尖');
+      expect(merged).not.toContain('粗瓷碟子');
+
+      // An emptied row is removed from the merge instead of falling back to the base.
+      const removed = resolveFusionRows(rows, { ...state, edits: { 1: { text: '' } } }, usable);
+      expect(composeFusionText(removed, sources)).not.toContain('陆大宝蹲在院门口');
+    });
+
+    it('keeps picked words when candidates are re-aligned', () => {
+      const rows = alignBatchParagraphs(candidates());
+      const dishRow = rowWith(rows, 'a', '粗瓷碟子').rowIndex;
+      const picked = cellText(rows[dishRow], 'b');
+      const state = { base: 'd', picks: { [dishRow]: { versionId: 'b', text: picked } }, edits: {} };
+
+      // A gains an extra opening paragraph: rows shift but the pick follows its text.
+      const longerA = `开篇新增的一段。\n\n${A}`;
+      const next = alignBatchParagraphs([{ id: 'a', text: longerA }, { id: 'b', text: B }, { id: 'd', text: D }]);
+      const moved = remapFusionState(state, next);
+      expect(moved.base).toBe('d');
+      const [row] = Object.keys(moved.picks).map(Number);
+      expect(moved.picks[row].text).toBe(picked);
+      expect(cellText(next[row], 'b')).toBe(picked);
+
+      // A pick whose text is gone becomes an edit so the words are never lost.
+      const rewritten = alignBatchParagraphs([{ id: 'a', text: A }, { id: 'b', text: B.replace('点了点她的鼻尖', '弹了下她的鼻尖') }]);
+      const kept = remapFusionState(state, rewritten);
+      expect(Object.values(kept.edits).map(edit => edit.text)).toContain(picked);
+      expect(kept.base).toBe('');
+    });
+
+    it('signature changes only when finished text changes', () => {
+      const one = fusionAlignmentSignature([{ id: 'a', text: 'x' }], 'doc');
+      expect(fusionAlignmentSignature([{ id: 'a', text: 'x' }], 'doc')).toBe(one);
+      expect(fusionAlignmentSignature([{ id: 'a', text: 'y' }], 'doc')).not.toBe(one);
+    });
+  });
+
+  describe('merge draft storage', () => {
+    beforeEach(() => localStorage.clear());
+
+    it('round-trips drafts and evicts the least recently used beyond the cap', () => {
+      const draft = {
+        sig: 's', state: { base: 'a', picks: { 3: { versionId: 'b', text: 'B3' } }, edits: { 1: { text: 'mine' } } },
+        mode: 'fuse', activeRow: 3, focusedId: 'b', progress: { done: 2, total: 9 },
+      };
+      expect(saveFusionDraft('k:0', draft)).toBe(true);
+      expect(loadFusionDraft('k:0')).toMatchObject({
+        sig: 's', mode: 'fuse', activeRow: 3, focusedId: 'b', progress: { done: 2, total: 9 },
+        state: { base: 'a', picks: { 3: { versionId: 'b', text: 'B3' } }, edits: { 1: { text: 'mine', anchor: '' } } },
+      });
+      for (let i = 1; i <= 24; i += 1) saveFusionDraft(`k:${i}`, draft);
+      expect(loadFusionDraft('k:0')).toBeNull();
+      expect(loadFusionDraft('k:24')).not.toBeNull();
+      clearFusionDraft('k:24');
+      expect(loadFusionDraft('k:24')).toBeNull();
+      expect(loadFusionDraft('')).toBeNull();
+    });
+
+    it('ignores malformed stored data', () => {
+      localStorage.setItem('bad', '{not json');
+      localStorage.setItem('old', JSON.stringify({ v: 0, state: {} }));
+      expect(loadFusionDraft('bad')).toBeNull();
+      expect(loadFusionDraft('old')).toBeNull();
+      localStorage.setItem('mixed', JSON.stringify({ v: 1, state: { picks: { x: { versionId: 'a', text: 't' }, 2: { versionId: 5 } }, edits: { '-1': { text: 'n' } } } }));
+      expect(loadFusionDraft('mixed').state).toEqual(emptyFusionState());
+    });
   });
 });
