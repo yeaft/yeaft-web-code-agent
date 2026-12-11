@@ -921,11 +921,40 @@ const cosmosHarness = harness
   .replace(cosmosStyles, '<link rel="stylesheet" href="/styles/index.css"><style>.cosmos-workbench-host > #app {flex:1;min-height:0}</style>')
   .replace('<body><div id="app"></div>', '<body><aside class="cosmos-drawer is-workbench-split" data-planet-theme="earth" style="--c-panel-w:100vw;animation:none"><div class="cosmos-drawer-body is-workbench-split"><div class="cosmos-drawer-chat">Planet chat</div><div class="cosmos-workbench-host"><div id="app"></div></div></div></aside>');
 
+// Toolbar menus drop down over the document area, which the open compare stage covers; they must
+// open above the stage and stay clickable.
+async function expectToolbarMenusAboveStage(page, shot = async () => {}) {
+  const toolbar = page.locator('.canvas-toolbar');
+  const topmost = selector => page.evaluate(sel => [...document.querySelectorAll(`${sel} [role="menuitem"]`)].map(item => {
+    const box = item.getBoundingClientRect();
+    return Boolean(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest(sel));
+  }), selector);
+
+  await toolbar.locator('.canvas-status-pill').click();
+  const statusMenu = page.locator('.canvas-status-menu');
+  await expect(statusMenu.getByRole('menuitem', { name: 'In review', exact: true })).toBeVisible();
+  const statusHits = await topmost('.canvas-status-menu');
+  expect(statusHits.length).toBeGreaterThanOrEqual(3);
+  expect(statusHits.every(Boolean)).toBe(true);
+  await shot('status-menu');
+  await statusMenu.getByRole('menuitem', { name: 'In review', exact: true }).click();
+  await expect(statusMenu).toHaveCount(0);
+  await expect(toolbar.locator('.canvas-status-pill')).toHaveText(/In review/);
+
+  const more = toolbar.getByRole('button', { name: 'More', exact: true });
+  await more.click();
+  const moreHits = await topmost('.canvas-more-menu');
+  expect(moreHits.length).toBeGreaterThanOrEqual(3);
+  expect(moreHits.every(Boolean)).toBe(true);
+  await more.click();
+  await expect(page.locator('.canvas-more-menu')).toHaveCount(0);
+}
+
 for (const width of [1440, 1920]) {
   test(`Creation compare stage covers the editor and Versions panel inside the Cosmos drawer at ${width}px`, async ({ page }) => {
     expect(cosmosHarness).toContain('href="/styles/index.css"');
     expect(cosmosHarness).toContain('<div class="cosmos-workbench-host"><div id="app"></div>');
-    const disk = '# Chapter 1\n\nUNDERLYING EDITOR TEXT that must stay hidden behind the compare stage.';
+    const disk = '# Chapter 1\n\nUNDERLYING EDITOR TEXT that must stay hidden behind the compare stage.\n\n## Scene 2\n\nMore covered text.';
     const versions = ['Carbon High', 'DeepSeek Flash Max', 'Neon XHigh'].map((label, ordinal) => {
       const content = `# Chapter 1\n\nCandidate ${ordinal + 1} from ${label}.`;
       return {
@@ -972,9 +1001,15 @@ for (const width of [1440, 1920]) {
     await expect(panel).toBeVisible();
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
     await expect(page.locator('.canvas-doc-editor')).toHaveValue(/UNDERLYING EDITOR TEXT/);
+    // The outline navigates the document underneath, so it closes and its button goes away under the stage.
+    const outline = page.locator('.canvas-toolbar').getByRole('button', { name: /Outline/ });
+    await outline.click();
+    await expect(page.locator('.canvas-toc-rail')).toBeVisible();
     await page.evaluate(() => window.focusSessionBatch('cosmos-batch', 3));
     const stage = page.getByRole('dialog', { name: 'Multi-model compare & merge' });
     await expect(stage).toBeVisible();
+    await expect(outline).toHaveCount(0);
+    await expect(page.locator('.canvas-toc-rail')).toHaveCount(0);
     await expect(stage.locator('.canvas-fuse-col-head')).toHaveCount(3);
     const beat = stage.locator('.canvas-fuse-row', { hasText: 'Candidate 1 from Carbon High.' });
     await expect(beat).toContainText('Candidate 3 from Neon XHigh.');
@@ -1006,6 +1041,9 @@ for (const width of [1440, 1920]) {
     ]);
     expect(coverage.backgroundAlpha).toBe(1);
     expect(coverage.headerAlpha).toBe(1);
+
+    await expectToolbarMenusAboveStage(page);
+    await expect(stage).toBeVisible();
   });
 }
 
@@ -1095,6 +1133,8 @@ for (const theme of ['light', 'dark']) {
     await expect(failed.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
     expect(singleRow(await rowTops())).toBe(true);
     await shot('panel-compare');
+    await expectToolbarMenusAboveStage(page, name => shot(`panel-${name}`));
+    await expect(stage).toBeVisible();
 
     // Every point along the panel's left edge reaches the resize handle, including over the
     // Creation topbar, the compare stage and its footer.

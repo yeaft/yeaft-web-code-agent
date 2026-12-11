@@ -279,9 +279,12 @@
   color: var(--accent-fg);
 }
 
-/* --- Document Canvas Layout --- */
+/* --- Document Canvas Layout ---
+   Its own stacking layer: overlays inside it (compare stage, outline, popovers) cover the
+   document, while toolbar dropdowns (status, ···) that drop over it still paint on top. */
 .canvas-doc-layout {
   position: relative;
+  isolation: isolate;
   display: flex;
   flex: 1;
   min-height: 0;
