@@ -1727,7 +1727,7 @@ export default {
   'workbench.available': '可用',
   'workbench.enableRequired': '需要启用',
   'workbench.unavailable': '当前 Agent 不可用',
-  'workbench.creationUnsupported': '此 Agent 的版本或系统不支持创作',
+  'workbench.creationUnsupported': 'Agent 版本或系统不支持',
   'workbench.capabilityUnavailable': '所选 Agent 未提供此能力。',
   'workbench.browserUnavailable': '浏览器已被管理员关闭，或当前 Agent 不支持。请升级 Agent，或让管理员开启浏览器路由。',
   'workbench.browserReadyHint': '输入 HTTP 或 HTTPS 地址，在这里查看网页。',
