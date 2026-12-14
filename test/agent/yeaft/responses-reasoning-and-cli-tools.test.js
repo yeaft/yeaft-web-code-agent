@@ -64,7 +64,7 @@ describe('openai-responses High effort', () => {
   it.each(['call', 'stream'])('keeps explicit Astra High distinct on %s, including final request overrides', async method => {
     const fetch = vi.fn(async () => method === 'call'
       ? jsonResponse({ id: 'resp_1', status: 'completed', output: [] })
-      : new Response('event: response.completed\ndata: {"response":{"id":"resp_1","status":"completed","output":[]}}\n\n', {
+      : new Response('event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}\n\n', {
         headers: { 'content-type': 'text/event-stream' },
       }));
     vi.stubGlobal('fetch', fetch);
