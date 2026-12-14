@@ -285,8 +285,10 @@ describe('sub-agent model, effort, scene, and machine protocol', () => {
     }
   });
 
-  it('keeps Chat High in Person catalogs, pinned children, and SpawnAgent selections', async () => {
-    const id = 'chat-alias', model = `proxy/${id}`, protocol = 'openai-chat-completions';
+  it.each([
+    ['openai-chat-completions', 'chat-alias'], ['openai-responses', 'gpt-6.3-astra'],
+  ])('keeps %s High in Person catalogs, pinned children, and SpawnAgent selections', async (protocol, id) => {
+    const model = `proxy/${id}`;
     const config = mkCatalogConfig({ model, primaryModel: model, providers: [{ name: 'proxy', protocol, models: [id] }],
       availableModels: [{ id, ref: model, protocol, effortOptions: ['medium', 'high', 'xhigh'], contextWindow: 128000, maxOutput: 4096 }] });
     const stream = vi.fn(async function* () { yield { type: 'stop', stopReason: 'end_turn' }; });
@@ -312,9 +314,10 @@ describe('sub-agent model, effort, scene, and machine protocol', () => {
     expect(resolve('reviewer', { config: { ...config, subAgentPersonaEfforts: { reviewer: 'low' } } }))
       .toMatchObject({ ok: false, error: expect.stringContaining('without increasing it') });
     expect(formatSubAgentModelCatalogNotice({ ...config, availableModels: [] })).toContain('reviewer → high');
-    // A literal High from a Chat/Gemini route doesn't mean X-High if a
-    // fallback model speaks Responses instead; keep it a real ceiling.
-    expect(resolveSubAgentEffort({ targetEffort: 'high', model: 'gpt-5.4', protocol: 'openai-responses' }))
+    const fallback = { targetEffort: 'high', model: 'gpt-6.3-astra', protocol: 'openai-responses' };
+    expect(resolveSubAgentEffort(fallback)).toMatchObject({ effective: 'high', cap: 'high' });
+    // A narrowed fallback route must not escalate High to X-High.
+    expect(resolveSubAgentEffort({ ...fallback, effortContext: { effortOptions: ['medium', 'xhigh'] } }))
       .toMatchObject({ effective: 'medium', cap: 'high' });
   });
 
