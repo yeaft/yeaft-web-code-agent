@@ -49,9 +49,9 @@ describe('Yeaft session-scoped model config', () => {
     const config = { availableModels, model: id, primaryModel: availableModels[1].ref };
     for (const [model, input, expected] of [
       [undefined, 'high', 'high'], [availableModels[1].ref, 'low', 'medium'],
-      [availableModels[0].ref, 'high', 'xhigh'], [availableModels[2].ref, 'low', 'low'],
+      [availableModels[0].ref, 'high', 'high'], [availableModels[2].ref, 'low', 'low'],
     ]) {
-      const sessionId = `configured-${expected}`;
+      const sessionId = `configured-${model?.replace('/', '-') || 'inherited'}`;
       createSession(sessionsRoot(root), { id: sessionId, roster: ['omni'] }).close();
       const saved = saveSessionConfig(root, sessionId, { model, modelEffort: input }, config);
       expect(saved.modelEffort).toBe(expected);
@@ -78,7 +78,7 @@ describe('Yeaft session-scoped model config', () => {
       expect(String(fetch.mock.calls[0][0])).toBe('https://chat.invalid/v1/chat/completions');
       expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({ model: 'unlisted-alias', reasoning_effort: 'high' });
       // A listed model on the first row still uses Responses, even with a stale public catalog.
-      expect(resolveSessionConfig(config, { ...selection, model: 'proxy/listed-responses' }).modelEffort).toBe('xhigh');
+      expect(resolveSessionConfig(config, { ...selection, model: 'proxy/listed-responses' }).modelEffort).toBe('high');
     } finally { fetch.mockRestore(); }
   });
 

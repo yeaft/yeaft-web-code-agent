@@ -436,7 +436,7 @@ export function resolveCatalogEffort(model, effort) {
   const options = model?.effortOptions || [];
   if (model?.effortProtocol === 'gemini') return resolveGeminiEffort(model.id, effort, options);
   if (model?.protocol === 'openai-chat-completions') return resolveChatEffort(model.id, effort, options);
-  const value = normalizeEffort(effort);
+  const value = model?.protocol === 'openai-responses' ? normalizeOpenAIReasoningEffort(effort) : normalizeEffort(effort);
   return options.includes(value) ? value : null;
 }
 
@@ -457,12 +457,13 @@ export const ANTHROPIC_THINKING_BUDGETS = {
  * translation. Unsupported values are dropped; the adapter MUST NOT error.
  *
  * @param {Effort} effort
- * @returns {'medium' | 'xhigh' | 'max' | 'ultra' | null}
+ * @returns {'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | null}
  */
 export function mapEffortToOpenAIReasoning(effort) {
   if (!effort) return null;
   switch (effort) {
     case 'medium': return 'medium';
+    case 'high': return 'high';
     case 'xhigh': return 'xhigh';
     case 'max': return 'max';
     case 'ultra': return 'ultra';
@@ -472,18 +473,17 @@ export function mapEffortToOpenAIReasoning(effort) {
 
 // Effort is an API contract, not a model-name allowlist. Compatible gateways
 // can expose new IDs/aliases without requiring a Yeaft release.
-export const OPENAI_REASONING_EFFORT_OPTIONS = Object.freeze(['medium', 'xhigh', 'max', 'ultra']);
-const CHAT_EFFORT_OPTIONS = Object.freeze(['medium', 'high', 'xhigh', 'max', 'ultra']);
+export const OPENAI_REASONING_EFFORT_OPTIONS = Object.freeze(['medium', 'high', 'xhigh', 'max', 'ultra']);
 // This Chat Completions endpoint rejects reasoning_effort above high on Carbon.
 // Do not infer a limit for other Gemini IDs or routes from a shared prefix.
 const hasChatHighCeiling = model => geminiModelId(model) === 'gemini-4-carbon';
-export function normalizeChatEffort(effort) {
+export function normalizeOpenAIReasoningEffort(effort) {
   return effort === 'high' ? effort : normalizeEffort(effort);
 }
 
 /** Resolve persisted intent against the actual allowed wire tiers; never enable omitted effort. */
 export function resolveChatEffort(model, effort, options) {
-  const value = normalizeChatEffort(effort);
+  const value = normalizeOpenAIReasoningEffort(effort);
   if (hasChatHighCeiling(model) && ['xhigh', 'max', 'ultra'].includes(value)) {
     return ['high', 'medium'].find(level => options.includes(level)) ?? null;
   }
@@ -505,8 +505,8 @@ export function normalizeEffortOptions(options, preserveNative = false) {
 export function configuredEffortOptions(options, model, protocol) {
   const wire = typeof protocol === 'string' ? protocol.trim() : '';
   if (!wire) return normalizeEffortOptions(options, true);
-  if (['openai-chat-completions', 'chat-completions', 'openai'].includes(wire)) {
-    return normalizeEffortOptions(options, normalizeChatEffort);
+  if (['openai-responses', 'openai-chat-completions', 'chat-completions', 'openai'].includes(wire)) {
+    return normalizeEffortOptions(options, normalizeOpenAIReasoningEffort);
   }
   return normalizeEffortOptions(options, wire === 'gemini' && Boolean(getGeminiThinkingProfile(model)?.levels));
 }
@@ -567,13 +567,13 @@ export function getThinkingCapability(model, context = {}) {
   const manual = protocol === 'anthropic' && context.thinkingProtocol === 'anthropic';
   const thinkingProtocol = isOpenAI ? 'openai-reasoning'
     : manual ? 'anthropic' : 'anthropic-adaptive';
-  const apiOptions = isChat ? (hasChatHighCeiling(model) ? ['medium', 'high'] : CHAT_EFFORT_OPTIONS)
-    : isOpenAI ? OPENAI_REASONING_EFFORT_OPTIONS
+  const apiOptions = isOpenAI ? (isChat && hasChatHighCeiling(model) ? ['medium', 'high'] : OPENAI_REASONING_EFFORT_OPTIONS)
     : manual ? ANTHROPIC_MANUAL_EFFORT_OPTIONS : ANTHROPIC_ADAPTIVE_EFFORT_OPTIONS;
-  const overrides = normalizeEffortOptions(context.effortOptions, isChat ? normalizeChatEffort : undefined);
+  const overrides = normalizeEffortOptions(context.effortOptions, isOpenAI ? normalizeOpenAIReasoningEffort : undefined);
   const effortOptions = overrides ? apiOptions.filter(value => overrides.includes(value)) : [...apiOptions];
   if (!effortOptions.length) return disabled;
-  const configuredDefault = isChat ? resolveChatEffort(model, context.defaultEffort, effortOptions) : normalizeEffort(context.defaultEffort);
+  const configuredDefault = isChat ? resolveChatEffort(model, context.defaultEffort, effortOptions)
+    : isOpenAI ? normalizeOpenAIReasoningEffort(context.defaultEffort) : normalizeEffort(context.defaultEffort);
   const defaultEffort = configuredDefault || (thinkingProtocol === 'anthropic-adaptive' ? 'xhigh' : null);
   return {
     supportsThinking: true,

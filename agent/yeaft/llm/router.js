@@ -22,7 +22,7 @@
 import { LLMAdapter, LLMAuthError, MAX_STREAM_IDLE_TIMEOUT_MS } from './adapter.js';
 import { requestImagePolicy } from './request-image-policy.js';
 import { cloneGeminiOptions } from './gemini-options.js';
-import { configuredEffortOptions, getThinkingCapability, normalizeEffort, parseModelRef, resolveChatEffort, resolveGeminiEffort } from '../models.js';
+import { configuredEffortOptions, getThinkingCapability, normalizeEffort, normalizeOpenAIReasoningEffort, parseModelRef, resolveChatEffort, resolveGeminiEffort } from '../models.js';
 import {
   GITHUB_COPILOT_BASE_URL,
   GITHUB_COPILOT_CREDENTIAL_PROVIDER,
@@ -178,7 +178,7 @@ export function filterEffortForModel(params, context = {}) {
   } else if (context.protocol === 'gemini') {
     supported = resolveGeminiEffort(modelId, params.effort, options);
   } else {
-    const norm = normalizeEffort(params.effort);
+    const norm = cap.thinkingProtocol === 'openai-reasoning' ? normalizeOpenAIReasoningEffort(params.effort) : normalizeEffort(params.effort);
     supported = options.includes(norm) ? norm : null;
   }
   if (!supported) {

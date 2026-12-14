@@ -324,7 +324,8 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
       for (const [protocol, query, expected] of [
         ['openai-chat-completions', { prompt: '/high hello' }, 'high'],
         ['openai-chat-completions', { prompt: '/high hello', userEffort: 'low' }, 'medium'],
-        ['openai-responses', { prompt: '/high hello' }, 'xhigh'],
+        ['openai-responses', { prompt: '/high hello' }, 'high'],
+        ['anthropic', { prompt: '/high hello' }, 'xhigh'],
         ['gemini', { prompt: 'hello', userEffort: 'low' }, 'low'],
       ]) {
         const engine = new Engine({ adapter: mockAdapter, trace, config: { model, projectDocMaxBytes: 0,

@@ -23,7 +23,7 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { writeAtomic } from '../storage/index.js';
 import { isGitHubCopilotProvider } from '../llm/known-providers.js';
-import { getGeminiThinkingProfile, normalizeChatEffort, normalizeEffort, parseModelRef } from '../models.js';
+import { getGeminiThinkingProfile, normalizeOpenAIReasoningEffort, normalizeEffort, parseModelRef } from '../models.js';
 import { AdapterRouter, normalizeProtocolName } from '../llm/router.js';
 import { loadConfig } from '../config.js';
 import { isSessionSceneId } from './scene-ids.js';
@@ -65,11 +65,10 @@ export function usesNativeGeminiLevels(model, entry, protocol = null) {
     && Boolean(getGeminiThinkingProfile(model)?.levels);
 }
 
-// Preserve intent until the wire route is known; Chat High is literal, but
-// Chat Low/Minimal still use legacy aliases (unlike native Gemini levels).
+// OpenAI High is literal; Low/Minimal still use legacy aliases (unlike Gemini).
 export function normalizeRoutedEffort(effort, model, entry, protocol) {
   const route = normalizeProtocolName(entry?.protocol || protocol || entry?.effortProtocol);
-  if (route === 'openai-chat-completions') return normalizeChatEffort(effort);
+  if (route === 'openai-chat-completions' || route === 'openai-responses') return normalizeOpenAIReasoningEffort(effort);
   return normalizeEffort(effort, usesNativeGeminiLevels(model, entry, route));
 }
 

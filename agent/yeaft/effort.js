@@ -21,7 +21,7 @@
  */
 
 import {
-  normalizeEffort, normalizeChatEffort, resolveChatEffort, getThinkingCapability, getModelEffortOptions, thinkingBudgetForEffort,
+  normalizeEffort, normalizeOpenAIReasoningEffort, resolveChatEffort, getThinkingCapability, getModelEffortOptions, thinkingBudgetForEffort,
 } from './models.js';
 
 /**
@@ -143,7 +143,8 @@ export function stepDownRetryEffort(effort, { model, protocol, effortContext = {
   if (!capability.supportsThinking || capability.thinkingProtocol === 'none') return null;
   const native = capability.thinkingProtocol === 'gemini' && capability.maxBudgetTokens === null;
   const current = ctx.protocol === 'openai-chat-completions'
-    ? resolveChatEffort(model, effort, capability.effortOptions) : normalizeEffort(effort, native);
+    ? resolveChatEffort(model, effort, capability.effortOptions)
+    : capability.thinkingProtocol === 'openai-reasoning' ? normalizeOpenAIReasoningEffort(effort) : normalizeEffort(effort, native);
   if (!current) return null;
   const currentRank = effortRank(current);
   const floorRank = effortRank('medium');
@@ -156,8 +157,7 @@ export function stepDownRetryEffort(effort, { model, protocol, effortContext = {
 
 /** Copy only durable decision fields; never retain a mutable request/config object. */
 export function snapshotEffortDecision(decision = null) {
-  // On the wire a literal High can be a Gemini level or a Chat Completions
-  // tier. Responses/adaptive already normalized their legacy High on capture.
+  // Literal High is a Gemini or OpenAI wire tier, not an alias for X-High.
   const native = decision?.wireMode === 'thinking-level' || decision?.nativeEffortCap === true;
   const normalize = value => decision?.wireMode === 'reasoning-effort' && value === 'high' ? value : normalizeEffort(value, native);
   return Object.freeze({
@@ -240,12 +240,12 @@ function manualEffortForBudget(model, budget) {
 /** Normalize retired tiers after extraBody, without mutating caller-owned objects. */
 export function normalizeEffortPayload(body, protocol) {
   if (protocol === 'openai-chat-completions') {
-    const effort = normalizeChatEffort(body.reasoning_effort);
+    const effort = normalizeOpenAIReasoningEffort(body.reasoning_effort);
     if (effort) body.reasoning_effort = effort;
     return;
   }
   const key = protocol === 'anthropic' ? 'output_config' : 'reasoning';
-  const effort = normalizeEffort(body[key]?.effort);
+  const effort = protocol === 'openai-responses' ? normalizeOpenAIReasoningEffort(body[key]?.effort) : normalizeEffort(body[key]?.effort);
   if (effort && effort !== body[key].effort) body[key] = { ...body[key], effort };
 }
 
@@ -261,10 +261,10 @@ export function captureEffortDecision({ body = {}, model, protocol, effortContex
     return snapshotEffortDecision({ ...base, effective: null, wireMode: 'unsupported' });
   }
   if (protocol === 'openai-responses') {
-    const effective = normalizeEffort(body.reasoning?.effort);
+    const effective = normalizeOpenAIReasoningEffort(body.reasoning?.effort);
     if (effective) return snapshotEffortDecision({ ...base, effective, wireMode: 'reasoning-effort', thinkingEnabled: true });
   } else if (protocol === 'openai-chat-completions') {
-    const effective = normalizeChatEffort(body.reasoning_effort);
+    const effective = normalizeOpenAIReasoningEffort(body.reasoning_effort);
     if (effective) return snapshotEffortDecision({ ...base, effective, wireMode: 'reasoning-effort', thinkingEnabled: true });
   } else if (body.thinking?.type === 'enabled') {
     const budgetTokens = body.thinking.budget_tokens;

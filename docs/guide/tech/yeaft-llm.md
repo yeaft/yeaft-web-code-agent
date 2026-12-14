@@ -82,13 +82,14 @@ export class LLMAdapter {
 - Supports thinking blocks (with signature)
 - Supports prompt caching (`cache_control`)
 - Supports fine-grained tool_use
-- Effort follows the effective API, not a model-ID allowlist: `anthropic` exposes `medium / xhigh / max` and defaults to adaptive thinking with `output_config.effort`; `openai-responses` exposes `medium / xhigh / max / ultra` and sends `reasoning.effort`. New models and gateway aliases do not require a Yeaft update to show effort. Protocol resolution remains model override → provider override → ID inference → Responses default.
+- Effort follows the effective API, not a model-ID allowlist: `anthropic` exposes `medium / xhigh / max` and defaults to adaptive thinking with `output_config.effort`; `openai-responses` exposes `medium / high / xhigh / max / ultra` and sends `reasoning.effort`. New models and gateway aliases do not require a Yeaft update to show effort. Protocol resolution remains model override → provider override → ID inference → Responses default.
 - These are the tiers Yeaft exposes for each API, not a guarantee that every upstream model or gateway accepts all of them. Unsupported combinations fail explicitly upstream rather than silently switching tiers. A model entry can narrow them with `effortOptions: ["medium", "xhigh"]` or disable effort with `supportsEffort: false`. For legacy Anthropic models requiring manual thinking, explicitly set `thinkingProtocol: "anthropic"` and optionally `maxBudgetTokens`; manual budgets are no longer guessed from model names. Explicit Session choices do not require the automatic-thinking feature flag.
-- Legacy `minimal` / `low` selections normalize to `medium`, and `high` to `xhigh`, at read and request boundaries without rewriting history. Lightweight automatic scenarios use `medium`; Work Center retains its `medium / xhigh` policy subset. Child effort is capped at `medium`, the highest retained tier below the previous ceiling, rather than being raised to `xhigh`; an unrepresentable safe tier fails explicitly before dispatch.
+- Legacy `minimal` / `low` selections normalize to `medium` at read and request boundaries (except on native Gemini level routes), without rewriting history. Anthropic still reads legacy `high` as `xhigh`. Lightweight automatic scenarios use `medium`; Work Center retains its `medium / xhigh` policy subset. Child effort is capped at `medium`, the highest retained tier below the previous ceiling, rather than being raised to `xhigh`; an unrepresentable safe tier fails explicitly before dispatch.
 
 ### OpenAIResponsesAdapter (`openai-responses.js`)
 - Targets OpenAI Responses API `/v1/responses`
 - Supports reasoning models (o1 / o3 / o4 / gpt-5)
+- **High** is distinct from **X-High**. On GPT-6.3 Astra and other Responses routes where High is enabled, it sends `reasoning.effort: "high"`.
 - Thinking surfaces via reasoning summary
 - Tool calls use `tools` + `function_call` format
 

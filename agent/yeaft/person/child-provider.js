@@ -1,7 +1,7 @@
 import { EFFORT_LEVELS, snapshotEffortDecision } from '../effort.js';
 import { inferProtocolFromModelId } from '../llm/router.js';
 import { applyAnthropicThinking } from '../llm/anthropic.js';
-import { normalizeChatEffort, normalizeEffort, parseModelRef } from '../models.js';
+import { normalizeOpenAIReasoningEffort, normalizeEffort, parseModelRef } from '../models.js';
 import { fail } from './contracts.js';
 
 const rank = effort => EFFORT_LEVELS.indexOf(normalizeEffort(effort, true));
@@ -63,7 +63,7 @@ export function createPersonChildProvider(provider, selection, instanceConfig = 
   const { modelId, providerName } = parseModelRef(model);
   const metadata = config.availableModels?.find(item => (item.ref || item.id) === model) || {};
   const protocol = entry.protocol || metadata.protocol || inferProtocolFromModelId(modelId);
-  const normalize = protocol === 'openai-chat-completions' ? normalizeChatEffort : value => normalizeEffort(value, protocol === 'gemini');
+  const normalize = ['openai-chat-completions', 'openai-responses'].includes(protocol) ? normalizeOpenAIReasoningEffort : value => normalizeEffort(value, protocol === 'gemini');
   const efforts = [...new Set((entry.efforts || []).map(normalize).filter(Boolean))];
   const effort = normalize(selected.effort);
   if (selected.effort != null && !effort) fail('MODEL_SELECTION');

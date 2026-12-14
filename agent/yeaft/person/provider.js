@@ -3,7 +3,7 @@ import { createLLMAdapter } from '../llm/adapter.js';
 import { applyAnthropicThinking } from '../llm/anthropic.js';
 import { inferProtocolFromModelId, normalizeModelEntry, normalizeProtocolName } from '../llm/router.js';
 import { normalizeKnownProviderForRuntime } from '../llm/known-providers.js';
-import { normalizeChatEffort, normalizeEffort, resolveContextWindow, resolveMaxOutputTokens } from '../models.js';
+import { normalizeOpenAIReasoningEffort, normalizeEffort, resolveContextWindow, resolveMaxOutputTokens } from '../models.js';
 import { bindProviderState, providerStateBytes, MAX_PROVIDER_STATE_BYTES } from '../llm/provider-state.js';
 import { utf8PrefixWithinBytes } from '../utf8.js';
 import { bytes, digest, fail, LIMITS, PersonError } from './contracts.js';
@@ -107,7 +107,7 @@ export async function createPersonProvider({ yeaftDir, config: suppliedConfig, a
     const explicitImages = m.supportsImages ?? rawModel?.supportsImages ?? rawProvider?.supportsImages;
     const protocol = normalizeProtocolName(routedModel?.protocol) || normalizeProtocolName(routedProvider?.protocol) || normalizeProtocolName(m.protocol) || inferProtocolFromModelId(m.id) || 'openai-responses';
     const effortContext = { ...m, protocol, thinkingProtocol: m.effortProtocol || m.thinkingProtocol };
-    const normalize = protocol === 'openai-chat-completions' ? normalizeChatEffort : effort => normalizeEffort(effort, protocol === 'gemini');
+    const normalize = ['openai-chat-completions', 'openai-responses'].includes(protocol) ? normalizeOpenAIReasoningEffort : effort => normalizeEffort(effort, protocol === 'gemini');
     const efforts = effortEnabled ? [...new Set((m.effortOptions || []).map(normalize).filter(Boolean))].filter(e => {
       // Manual thinking can silently expand native max_tokens. Use the exact
       // adapter rules to admit only combinations that fit this model's reserve;
