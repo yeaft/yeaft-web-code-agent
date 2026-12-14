@@ -37,7 +37,7 @@ const pendingRequest = store => store.sendWsMessage.mock.calls.at(-1)[0];
 describe('Chat Completions effort choices', () => {
   const carbon = { id: 'gemini-4-carbon', provider: 'chat', protocol: 'openai-chat-completions', effortOptions: ['medium', 'high'] };
   const generic = { ...carbon, id: 'generic', effortOptions: ['medium', 'high', 'xhigh', 'max', 'ultra'] };
-  const responses = { ...carbon, provider: 'responses', protocol: 'openai-responses', effortOptions: ['medium', 'xhigh', 'max', 'ultra'] };
+  const responses = { ...carbon, provider: 'responses', protocol: 'openai-responses', effortOptions: ['medium', 'high', 'xhigh', 'max', 'ultra'] };
 
   it('selects Carbon High by default and displays saved effort using the actual wire protocol', () => {
     const rows = buildModelSelectionRows([carbon, generic, responses]);
@@ -49,7 +49,7 @@ describe('Chat Completions effort choices', () => {
       expect(getSessionEffortDisplay({}, effort, { ...carbon, effortOptions: ['medium'] })).toBe('medium');
     }
     expect(getSessionEffortDisplay({}, 'high', generic)).toBe('high');
-    expect(getSessionEffortDisplay({}, 'high', responses)).toBe('xhigh');
+    expect(getSessionEffortDisplay({}, 'high', responses)).toBe('high');
   });
 
   it('loads, switches and saves Quick Send efforts against the provider-qualified model', async () => {
@@ -58,7 +58,7 @@ describe('Chat Completions effort choices', () => {
     wrapper = mount(QuickSendSettings, { props: { agentId: 'a' }, global: { mocks: { $t: key => en[key] || key } } });
     store.llmConfig.a = config(pendingRequest(store).requestId, { availableModels: [responses, carbon, generic], quickSends: [
       { id: '1', name: 'Carbon', model: 'chat/gemini-4-carbon', effort: 'xhigh' },
-      { id: '2', name: 'Legacy', model: 'responses/gemini-4-carbon', effort: 'high' },
+      { id: '2', name: 'Responses', model: 'responses/gemini-4-carbon', effort: 'xhigh' },
     ] });
     await Vue.nextTick();
     const vm = wrapper.vm;
@@ -67,6 +67,17 @@ describe('Chat Completions effort choices', () => {
     expect(vm.effortsFor(vm.draft[1])).toEqual(['medium', 'high']);
     vm.save();
     expect(pendingRequest(store).config.quickSends.map(item => item.effort)).toEqual(['high', 'high']);
+  });
+});
+
+describe('Responses effort choices', () => {
+  it('shows Astra High separately from X-High and preserves the saved selection', () => {
+    const astra = { id: 'gpt-6.3-astra', provider: 'proxy', protocol: 'openai-responses', effortOptions: ['medium', 'high', 'xhigh', 'max', 'ultra'] };
+    expect(buildModelSelectionRows([astra])[0]).toMatchObject({ efforts: astra.effortOptions, defaultEffort: 'xhigh' });
+    for (const modelEffort of ['high', 'xhigh']) {
+      expect(getSessionEffortDisplay({ config: { modelEffort } }, '', astra)).toBe(modelEffort);
+    }
+    expect(buildModelSelectionRows([{ ...astra, effortOptions: ['medium', 'xhigh'] }])[0].efforts).toEqual(['medium', 'xhigh']);
   });
 });
 

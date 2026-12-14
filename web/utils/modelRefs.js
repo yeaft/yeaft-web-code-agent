@@ -49,6 +49,7 @@ const EFFORT_RANK = Object.freeze({
 });
 
 const isChat = model => model?.protocol === 'openai-chat-completions';
+const hasOpenAIHigh = model => isChat(model) || model?.protocol === 'openai-responses';
 const isChatCarbon = model => isChat(model) && model.id?.toLowerCase().split('/').at(-1) === 'gemini-4-carbon';
 
 const GEMINI_NATIVE_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
@@ -73,7 +74,7 @@ export function getSelectableModelEfforts(options, model = null) {
   const values = normalizeEffortList(options).filter(effort => !Array.isArray(model?.effortMenuOptions) || model.effortMenuOptions.includes(effort));
   if (hasNativeGeminiLevels(model)) return values.filter(effort => ['medium', 'high', 'xhigh'].includes(effort));
   if (isChatCarbon(model)) return values.filter(effort => effort === 'medium' || effort === 'high');
-  return values.filter(effort => Object.hasOwn(EFFORT_RANK, effort) || (isChat(model) && effort === 'high'));
+  return values.filter(effort => Object.hasOwn(EFFORT_RANK, effort) || (hasOpenAIHigh(model) && effort === 'high'));
 }
 
 export function getDefaultModelEffort(options, model = null) {
@@ -94,7 +95,7 @@ export function normalizeModelEffort(effort, model = null) {
   if (isChatCarbon(model) && ['xhigh', 'max', 'ultra'].includes(effort)) {
     return ['high', 'medium'].find(value => model.effortOptions?.includes(value)) || '';
   }
-  if (effort === 'high') return isChat(model) ? 'high' : 'xhigh';
+  if (effort === 'high') return hasOpenAIHigh(model) ? 'high' : 'xhigh';
   return Object.hasOwn(EFFORT_RANK, effort) ? effort : '';
 }
 

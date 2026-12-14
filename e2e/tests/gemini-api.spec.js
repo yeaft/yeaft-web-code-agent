@@ -138,7 +138,8 @@ test(`Gemini configuration discovery and Session roundtrip (${theme}, ${width}px
     return { ...model, ref: `google/${model.id}`, provider: 'google', label: model.id, effortProtocol: thinkingProtocol, effortOptions, defaultEffort, ...geminiEffortCatalog(model.id, capability) };
   });
   const chat = { id: 'gemini-4-carbon', protocol: 'openai-chat-completions', provider: 'chat', label: 'Carbon via Chat', ref: 'chat/gemini-4-carbon' };
-  catalog.push({ ...chat, effortOptions: getThinkingCapability(chat.id, chat).effortOptions });
+  const astra = { id: 'gpt-6.3-astra', protocol: 'openai-responses', provider: 'proxy', label: 'GPT-6.3 Astra', ref: 'proxy/gpt-6.3-astra' };
+  for (const model of [chat, astra]) catalog.push({ ...model, effortOptions: getThinkingCapability(model.id, model).effortOptions });
   mockAgent.send({ type: 'yeaft_output', event: { type: 'yeaft_status', model: catalog[0].ref,
     catalogEpoch: 'gemini-e2e', catalogRevision: 1, catalogRefreshedAt: Date.now(), availableModels: catalog } });
   await expect.poll(() => page.evaluate(() => window.Pinia.useChatStore().sidebarSessionCatalog.some(row => row.routeRef.sessionId === 'ordinary-session'))).toBe(true);
@@ -200,6 +201,13 @@ test(`Gemini configuration discovery and Session roundtrip (${theme}, ${width}px
   await expect.poll(() => state.inventory.sessions.get('ordinary-session').config).toMatchObject({ model: chat.ref, modelEffort: 'high' });
   await chooseEffort(['Medium', 'High'], 'Medium', 'medium');
   await chooseEffort(['Medium', 'High'], 'High', 'high');
+
+  await modelTrigger.press('Enter');
+  await modelMenu.getByRole('menuitemradio', { name: /GPT-6\.3 Astra/ }).click();
+  await expect.poll(() => state.inventory.sessions.get('ordinary-session').config?.model).toBe(astra.ref);
+  const astraLevels = ['Medium', 'High', 'X-High', 'Max', 'Ultra'];
+  await chooseEffort(astraLevels, 'High', 'high');
+  await chooseEffort(astraLevels, 'X-High', 'xhigh');
 
   await page.screenshot({ path: testInfo.outputPath(`${mode}-session-${theme}-${width}.png`) });
   expect(externalRequests).toEqual([]);

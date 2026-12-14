@@ -45,7 +45,7 @@ function createTempYeaftDir(configObj = null) {
 }
 
 describe('protocol-qualified Quick Send configuration', () => {
-  it('round-trips inherited Chat High, honors per-model overrides, and repairs old Carbon presets', () => {
+  it('round-trips OpenAI High, honors per-model overrides, and repairs old Carbon presets', () => {
     const id = 'gemini-4-carbon';
     const providers = [{ name: 'chat', protocol: 'openai-chat-completions', baseUrl: 'https://chat.invalid/v1', models: [
       id, { id: 'generic', effortOptions: ['high'] }, { id: 'overridden', protocol: 'openai-responses', effortOptions: ['high'] },
@@ -54,15 +54,15 @@ describe('protocol-qualified Quick Send configuration', () => {
       id: `preset-${i}`, name: model, model, effort: ['xhigh', 'high', 'high'][i],
     }));
     const dir = createTempYeaftDir({ providers, quickSends });
-    expect(getLlmConfig(dir).quickSends.map(item => item.effort)).toEqual(['high', 'xhigh', 'high']);
+    expect(getLlmConfig(dir).quickSends.map(item => item.effort)).toEqual(['high', 'high', 'high']);
     const updated = updateLlmConfig({ providers, quickSends }, dir);
     expect(updated.error).toBeUndefined();
-    expect(updated.quickSends.map(item => item.effort)).toEqual(['high', 'xhigh', 'high']);
+    expect(updated.quickSends.map(item => item.effort)).toEqual(['high', 'high', 'high']);
     const expected = [
       { protocol: 'openai-chat-completions', effortOptions: ['medium', 'high'] },
       { protocol: 'openai-chat-completions', effortOptions: ['high'] },
-      { protocol: 'openai-responses', effortOptions: ['xhigh'] },
-      { protocol: 'openai-responses', effortOptions: ['medium', 'xhigh', 'max', 'ultra'] },
+      { protocol: 'openai-responses', effortOptions: ['high'] },
+      { protocol: 'openai-responses', effortOptions: ['medium', 'high', 'xhigh', 'max', 'ultra'] },
     ];
     expect(updated.availableModels).toMatchObject(expected);
     expect(loadConfig({ dir }).availableModels).toMatchObject(expected);

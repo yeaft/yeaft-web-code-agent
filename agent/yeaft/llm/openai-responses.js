@@ -51,7 +51,7 @@ import {
   contentFilterStopDetails,
 } from './adapter.js';
 import {
-  normalizeEffort,
+  normalizeOpenAIReasoningEffort,
   getModelEffortOptions,
   getThinkingCapability,
   mapEffortToOpenAIReasoning,
@@ -479,7 +479,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
 
     // The adapter's wire API owns effort, including for unknown model aliases.
     // Explicit capability overrides may disable or narrow the available tiers.
-    const normEffort = normalizeEffort(effort);
+    const normEffort = normalizeOpenAIReasoningEffort(effort);
     if ((thinkingV1Enabled() || effortSource === 'user') && normEffort) {
       const cap = getThinkingCapability(model, { ...effortContext, protocol: 'openai-responses' });
       const supportedEfforts = getModelEffortOptions(model, { ...effortContext, protocol: 'openai-responses' });
@@ -958,7 +958,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     if (translatedTools) body.tools = translatedTools;
 
     // Mirror stream()'s thinking injection for non-streaming side queries.
-    const normEffort = normalizeEffort(effort);
+    const normEffort = normalizeOpenAIReasoningEffort(effort);
     if ((thinkingV1Enabled() || effortSource === 'user') && normEffort) {
       const cap = getThinkingCapability(model, { ...effortContext, protocol: 'openai-responses' });
       const supportedEfforts = getModelEffortOptions(model, { ...effortContext, protocol: 'openai-responses' });

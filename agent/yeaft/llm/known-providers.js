@@ -111,7 +111,8 @@ function requestPolicyOverrides(entry) {
   if (['anthropic', 'anthropic-adaptive', 'openai-reasoning', 'none'].includes(entry?.thinkingProtocol)) {
     out.thinkingProtocol = entry.thinkingProtocol;
   }
-  const effortOptions = normalizeEffortOptions(entry?.effortOptions);
+  // Preserve native levels until the effective wire protocol is known.
+  const effortOptions = normalizeEffortOptions(entry?.effortOptions, true);
   if (effortOptions) out.effortOptions = effortOptions;
   if (Number.isFinite(entry?.maxBudgetTokens) && entry.maxBudgetTokens > 0) {
     out.maxBudgetTokens = Math.floor(entry.maxBudgetTokens);

@@ -10,6 +10,9 @@ import {
   applyResponsesContinuity,
 } from '../../../agent/yeaft/llm/provider-state.js';
 import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
+import { stepDownRetryEffort } from '../../../agent/yeaft/effort.js';
+import { githubCopilotModelEntries } from '../../../agent/yeaft/llm/known-providers.js';
+import { filterEffortForModel, normalizeModelEntry } from '../../../agent/yeaft/llm/router.js';
 import { loadSession } from '../../../agent/yeaft/session.js';
 import { CLI_PEER_TOOL_NAMES, CLI_NON_INTERACTIVE_UI_TOOL_NAMES } from '../../../agent/yeaft/cli.js';
 import { createFullRegistry } from '../../../agent/yeaft/tools/index.js';
@@ -42,6 +45,45 @@ const identity = {
   vpId: 'vp-1',
   threadId: 'main',
 };
+
+describe('openai-responses High effort', () => {
+  it('preserves the managed catalog override and treats High as its own retry tier', () => {
+    const model = 'gpt-6.3-astra';
+    const protocol = 'openai-responses';
+    const [managed] = githubCopilotModelEntries([{ id: model, effortOptions: ['high'] }]);
+    const entry = normalizeModelEntry(managed, protocol);
+    expect(entry).toMatchObject({ id: model, protocol, effortOptions: ['high'] });
+    const params = { model, effortSource: 'user' };
+    expect(filterEffortForModel({ ...params, effort: 'high' }, { protocol, entry }).effort).toBe('high');
+    expect(filterEffortForModel({ ...params, effort: 'xhigh' }, { protocol, entry })).not.toHaveProperty('effort');
+    expect(stepDownRetryEffort('xhigh', { model, protocol })).toBe('high');
+    expect(stepDownRetryEffort('high', { model, protocol })).toBe('medium');
+    expect(stepDownRetryEffort('xhigh', { model, protocol, effortContext: { effortOptions: ['medium', 'xhigh'] } })).toBe('medium');
+  });
+
+  it.each(['call', 'stream'])('keeps explicit Astra High distinct on %s, including final request overrides', async method => {
+    const fetch = vi.fn(async () => method === 'call'
+      ? jsonResponse({ id: 'resp_1', status: 'completed', output: [] })
+      : new Response('event: response.completed\ndata: {"response":{"id":"resp_1","status":"completed","output":[]}}\n\n', {
+        headers: { 'content-type': 'text/event-stream' },
+      }));
+    vi.stubGlobal('fetch', fetch);
+    const adapter = new OpenAIResponsesAdapter({ apiKey: 'test-key', baseUrl: 'https://gateway.invalid/v1' });
+    const onEffortDecision = vi.fn();
+    const params = { model: 'gpt-6.3-astra', messages: [{ role: 'user', content: 'Hello' }], effortSource: 'user', onEffortDecision };
+    const request = opts => method === 'call' ? adapter.call({ ...params, ...opts }) : collect(adapter.stream({ ...params, ...opts }));
+
+    await request({ effort: 'high', effortContext: { effortOptions: ['high'] } });
+    await request({ effort: 'xhigh' });
+    await request({ effort: 'high', effortContext: { effortOptions: ['xhigh'] } });
+    await request({ extraBody: { reasoning: { effort: 'high', summary: 'auto' } } });
+    await request({ effort: 'xhigh', effortConstraint: { targetEffort: 'high' } });
+    expect(fetch.mock.calls.map(([, options]) => JSON.parse(options.body).reasoning)).toEqual([
+      { effort: 'high' }, { effort: 'xhigh' }, undefined, { effort: 'high', summary: 'auto' }, { effort: 'high' },
+    ]);
+    expect(onEffortDecision.mock.calls.map(([decision]) => decision.effective)).toEqual(['high', 'xhigh', null, 'high', 'high']);
+  });
+});
 
 describe('custom openai-responses gateway nativeReasoningState', () => {
   it('enables nativeReasoningState by default on non-translation custom gateways and supports round-trip replay when encrypted reasoning is returned', () => {
