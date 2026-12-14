@@ -5,6 +5,42 @@ import { createVpStatusBroker } from '../../../agent/yeaft/vp-status-broker.js';
 import { OTHER_SESSION, pane, SESSION, sessionTurnsFixture } from '../../helpers/session-turns.js';
 
 test.use({ serverEnv: { SERVE_DIST: 'true', YEAFT_LOCAL_RUN: 'true' } });
+test('Latest stays outside the message action hit area with Workbench open', async ({ chatPage: page, mockAgent }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const wire = await sessionTurnsFixture(page, mockAgent);
+  const chat = page.locator('.yeaft-page .chat-container');
+  const latest = page.locator('.yeaft-page .scroll-to-latest');
+  const toggle = page.locator('.yeaft-workbench-toggle');
+  const fullWidth = (await chat.boundingBox()).width;
+  await toggle.click();
+  await expect.poll(async () => (await chat.boundingBox()).width).toBeLessThan(fullWidth - 100);
+  const turn = await wire.send('Review the opening scene. '.repeat(24).trim());
+  wire.delta(turn, 'Long response paragraph.\n\n'.repeat(90));
+  const actions = chat.locator('.message-user-actions').last();
+  await expect(actions).toBeAttached();
+  await expect.poll(() => chat.evaluate(el => el.scrollHeight > el.clientHeight * 2)).toBe(true);
+  for (const width of [1400, 1600, 320]) {
+    if (width !== 1400) {
+      if (width === 1600) await toggle.click();
+      await page.setViewportSize({ width, height: 740 });
+    }
+    await chat.press('Home');
+    await expect(latest).not.toHaveClass(/is-hidden/);
+    await expect.poll(async () => {
+      const box = await chat.boundingBox();
+      const button = await latest.boundingBox();
+      const rightGap = box.x + box.width - button.x - button.width;
+      const below = button.y >= box.y + box.height - 0.5;
+      return rightGap >= 0 && rightGap <= 32 && below === (width !== 1600);
+    }).toBe(true);
+    await actions.locator('button').first().click({ trial: true });
+    const height = await chat.evaluate(el => el.clientHeight);
+    await latest.click();
+    await expect(latest).toHaveClass(/is-hidden/);
+    expect(await chat.evaluate(el => el.clientHeight)).toBe(height);
+  }
+});
+
 test('response status follows the latest message and stays with its own turn when lanes split', async ({ chatPage: page, mockAgent }, info) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   const wire = await sessionTurnsFixture(page, mockAgent);
@@ -216,7 +252,7 @@ test('a timed-out parallel turn keeps a named status at the conversation tail af
   expect((await retryBar.boundingBox()).height).toBeGreaterThan(await scroller.evaluate(el => el.clientHeight));
   await scroller.press('Home');
   await expect(failure).not.toBeInViewport();
-  await scroller.locator('.scroll-to-latest').click();
+  await page.locator('.yeaft-page .scroll-to-latest').click();
   await expect(failure).toBeInViewport({ ratio: 0.99 });
 });
 

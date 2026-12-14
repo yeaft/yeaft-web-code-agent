@@ -230,23 +230,22 @@ export default {
         <component v-if="animation" :is="animation.component" :clock-key="waitClockKey" />
         <template v-else><span></span><span></span><span></span></template>
       </div>
-
-      <nav v-if="store.activeConversationId" class="transcript-navigation" :aria-label="$t('message.navigation')">
-        <button
-          v-if="activeLongResponseOriginId"
-          type="button"
-          class="transcript-navigation-btn response-origin-btn"
-          @click="jumpToOrigin(activeLongResponseOriginId)"
-          :title="$t('message.backToCurrentTurn')"
-          :aria-label="$t('message.backToCurrentTurn')"
-        >
-          {{ $t('message.currentTurn') }}
-        </button>
-        <button type="button" class="transcript-navigation-btn scroll-to-latest" :class="{ 'is-hidden': isAtBottom }" @click="scrollToLatest">
-          {{ $t('message.scrollToLatest') }}
-        </button>
-      </nav>
     </main>
+    <nav v-if="store.activeConversationId" class="transcript-navigation" :aria-label="$t('message.navigation')">
+      <button
+        v-if="activeLongResponseOriginId"
+        type="button"
+        class="transcript-navigation-btn response-origin-btn"
+        @click="jumpToOrigin(activeLongResponseOriginId)"
+        :title="$t('message.backToCurrentTurn')"
+        :aria-label="$t('message.backToCurrentTurn')"
+      >
+        {{ $t('message.currentTurn') }}
+      </button>
+      <button type="button" class="transcript-navigation-btn scroll-to-latest" :class="{ 'is-hidden': isAtBottom }" @click="scrollToLatest">
+        {{ $t('message.scrollToLatest') }}
+      </button>
+    </nav>
   `,
   props: {
     toolsInStatus: { type: Boolean, default: false },
