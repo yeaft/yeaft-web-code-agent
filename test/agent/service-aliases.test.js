@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { parseLocalServiceArgs } from '../../agent/local-service.js';
 import { winRestart } from '../../agent/service/windows.js';
 import { execFileSync, execSync } from 'child_process';
 import { tmpdir } from 'node:os';
@@ -228,6 +229,12 @@ describe('local Agent aliases', () => {
     renameAgent('one', '原名', 'later-id');
     renameAgent('one', '原名', 'new display');
     configured('later-id', 'installed later');
+    const data = join(root, '.yeaft', 'installations', 'later-id', 'data');
+    writeFileSync(getConfigPath('later-id'), JSON.stringify({ instanceId: 'later-id', yeaftDir: data }));
+    const suffix = ['--name', 'later-id', '--yeaft-dir', data];
+    expect(resolveRestartInstanceId(suffix)).toBe('later-id');
+    expect(() => resolveRestartInstanceId(['--name', 'one', ...suffix])).toThrow(/different instances/);
+    expect(parseLocalServiceArgs(['--name', 'new display'], {}, { restart: true }).name).toBe('one');
     const ambiguous = runCli('restart', '--name', 'later-id', '--name', 'one');
     expect(ambiguous.status).toBe(1);
     expect(ambiguous.stdout).toBe('');

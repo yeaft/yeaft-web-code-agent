@@ -63,6 +63,7 @@ function agentUrl(id = 'agent-1') {
 }
 
 function authenticate(socket, {
+  displayAlias,
   secret = 'owner-secret',
   version = '1.0.0',
   capabilities = ['plaintext-ok'],
@@ -72,6 +73,7 @@ function authenticate(socket, {
     type: 'auth',
     tempId: challenge.tempId,
     secret,
+    displayAlias,
     capabilities,
     version,
   });
@@ -116,6 +118,14 @@ afterEach(() => {
 });
 
 describe('Agent connection replacement fence', () => {
+  it('registers the alias separately from the original proxy route', async () => {
+    const socket = new MockWebSocket(WS_OPEN);
+    handleAgentConnection(socket, agentUrl());
+    authenticate(socket, { displayAlias: '办公室 PC' });
+    await settleMessages();
+    expect(agents.get('agent-1')).toMatchObject({ name: '办公室 PC', proxyName: 'Agent', instanceId: 'agent-1' });
+  });
+
   it('retires the old socket and ignores its messages after a replacement registers', async () => {
     const oldSocket = new MockWebSocket(WS_OPEN);
     const newSocket = new MockWebSocket(WS_OPEN);

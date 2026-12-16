@@ -33,7 +33,7 @@ export function connect(WebSocketImpl = WebSocket) {
   const params = new URLSearchParams({
     type: 'agent',
     id: instanceId,
-    name: ctx.displayAlias || ctx.CONFIG.agentName,
+    name: ctx.CONFIG.agentName,
     instanceId,
     workDir: ctx.CONFIG.workDir,
     platform: process.platform,
@@ -94,6 +94,7 @@ export function connect(WebSocketImpl = WebSocket) {
           type: 'auth',
           tempId: msg.tempId,
           secret: ctx.CONFIG.agentSecret,
+          ...(ctx.displayAlias ? { displayAlias: ctx.displayAlias } : {}),
           capabilities: ctx.agentCapabilities,
           version: ctx.agentVersion,
           platform: process.platform,

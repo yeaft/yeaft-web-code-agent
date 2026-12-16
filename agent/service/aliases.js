@@ -1,7 +1,7 @@
 /* Agent display-name history, shared by all instances of the current OS user. */
 import { lstatSync, mkdirSync, readFileSync, readdirSync } from 'fs';
-import { join } from 'path';
-import { platform } from 'os';
+import { join, relative } from 'path';
+import { homedir, platform } from 'os';
 import { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_INSTANCE_ID, getConfigDir, getDefaultYeaftDir, loadServiceConfig, resolveServiceInstanceId, validateInstanceId,
@@ -168,6 +168,20 @@ function resolveRestartName(rawName) {
 
 /** Resolve --name through local alias history only for the service restart command. */
 export function resolveRestartInstanceId(args = [], env = process.env) {
+  // Released one-click wrappers append --name <fixed ID> --yeaft-dir <owned root>.
+  // Treat only this verified suffix as an ID. User-supplied names must still resolve to it.
+  const last = args.lastIndexOf('--name');
+  const fixed = last >= 0 && args[last + 2] === '--yeaft-dir' && safeInstanceId(args[last + 1]);
+  const data = fixed && loadServiceConfig(fixed)?.yeaftDir;
+  if (data && args[last + 3] && !relative(data, args[last + 3])
+      && !relative(data, join(homedir(), '.yeaft', 'installations', fixed, 'data'))) {
+    const userArgs = args.slice(0, last);
+    if ((userArgs.includes('--name') || userArgs.includes('--instance'))
+        && resolveRestartInstanceId(userArgs, env) !== fixed) {
+      throw aliasError('NAME_CONFLICT', 'Restart arguments target different instances');
+    }
+    return fixed;
+  }
   let target;
   return resolveServiceInstanceId(args, env, {
     management: true,

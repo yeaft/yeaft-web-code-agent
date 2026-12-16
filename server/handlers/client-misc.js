@@ -1,3 +1,4 @@
+import { validAgentAlias } from '../agent-alias.js';
 import {
   agents,
   deleteAgentSettingsRequest,
@@ -99,7 +100,7 @@ export async function handleClientMisc(clientId, client, msg, checkAgentAccess) 
         break;
       }
       const name = typeof msg.name === 'string' ? msg.name.trim() : '';
-      if (name.length > 64 || !/^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._-]*$/u.test(name)) {
+      if (!validAgentAlias(name)) {
         await reject('INVALID_NAME');
         break;
       }

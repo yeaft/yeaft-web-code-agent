@@ -88,13 +88,17 @@ async function waitForServer(url, server, timeoutMs = 15000) {
   throw new Error(`Local server did not become ready at ${url}`);
 }
 
+export function matchesLocalAgent(item, name) {
+  return (item.instanceId || item.id || item.name || item.agentName) === name;
+}
+
 async function waitForAgent(wsUrl, name, agent, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (agent.exitCode !== null) throw new Error(`Local agent exited with code ${agent.exitCode}`);
     try {
       const agents = await readAgentList(wsUrl);
-      if (agents.some(item => item.name === name || item.agentName === name)) return;
+      if (agents.some(item => matchesLocalAgent(item, name))) return;
     } catch {
       // Agent is still connecting.
     }

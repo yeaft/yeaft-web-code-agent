@@ -1,3 +1,4 @@
+import { resolveRestartInstanceId } from './service/aliases.js';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import { execSync } from 'child_process';
 import { homedir, platform } from 'os';
@@ -19,7 +20,8 @@ const SYSTEMD_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 /** Parse local service identity, runtime port, and resolved persistent data root. */
 export function parseLocalServiceArgs(args, env = process.env, options = {}) {
   const parsed = {
-    name: resolveServiceInstanceId(args, env),
+    name: options.restart && args.includes('--name')
+      ? resolveRestartInstanceId(args, env) : resolveServiceInstanceId(args, env),
     port: DEFAULT_PORT,
     yeaftDir: null,
   };
@@ -198,7 +200,7 @@ function controlLinux(command, name) {
 }
 
 export async function handleLocalServiceCommand(command, args = []) {
-  const identity = parseLocalServiceArgs(args);
+  const identity = parseLocalServiceArgs(args, process.env, { restart: command === 'restart' });
   if (platform() !== 'linux') {
     throw new Error(`Local managed service is currently supported on Linux only (current platform: ${platform()}). Use \`yeaft-agent local --background\` on this platform.`);
   }

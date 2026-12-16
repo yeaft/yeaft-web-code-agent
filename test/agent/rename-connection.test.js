@@ -24,6 +24,7 @@ it('persists a rename before ACK and re-registers the same instance and workDir 
   const instanceId = 'box-001';
   ctx.CONFIG = Object.freeze({ serverUrl: 'ws://localhost', instanceId, agentName: 'original', workDir: root, disallowedTools: [] });
   class Socket extends EventEmitter {
+    send(frame) { this.auth = JSON.parse(frame); }
     constructor(url) { super(); this.params = new URL(url).searchParams; }
   }
   ctx.ws = null;
@@ -40,6 +41,8 @@ it('persists a rename before ACK and re-registers the same instance and workDir 
   expect(sendToServer).toHaveBeenCalledTimes(2);
   expect(sendToServer).toHaveBeenLastCalledWith(expect.objectContaining({ success: false, error: 'INVALID_NAME' }), expect.any(Object));
   connect(Socket);
-  expect(Object.fromEntries(ctx.ws.params)).toMatchObject({ name: request.name, instanceId, id: instanceId, workDir: root });
+  ctx.ws.emit('message', JSON.stringify({ type: 'auth_required', tempId: 'challenge' }));
+  expect(ctx.ws.auth.displayAlias).toBe(request.name);
+  expect(Object.fromEntries(ctx.ws.params)).toMatchObject({ name: 'original', instanceId, id: instanceId, workDir: root });
   expect(ctx.CONFIG.agentName).toBe('original');
 });

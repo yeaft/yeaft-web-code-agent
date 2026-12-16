@@ -4,6 +4,7 @@ import { CONFIG } from './config.js';
 import { verifyAgent } from './auth.js';
 
 import { encodeKey } from './encryption.js';
+import { validAgentAlias } from './agent-alias.js';
 import { agents, pendingAgentConnections, takeAgentSettingsRequestsForAgent, webClients } from './context.js';
 import { agentInventoryDb, userDb } from './database.js';
 import {
@@ -209,6 +210,7 @@ export function handleAgentConnection(ws, url, { maxPayload } = {}) {
             agentPlatform,
             maxPayload,
             peerPublicKey,
+            msg.displayAlias,
           );
           pruneAgentConnectionGenerations();
         }
@@ -332,7 +334,7 @@ function handleAgentDisconnect(agentId, agentName, ws) {
   broadcastAgentList();
 }
 
-function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, capabilities = [], capabilityMetadataProvided = false, ownerId = null, ownerUsername = null, agentVersion = null, instanceId = null, agentPlatform = null, maxPayload, peerPublicKey = null) {
+function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, capabilities = [], capabilityMetadataProvided = false, ownerId = null, ownerUsername = null, agentVersion = null, instanceId = null, agentPlatform = null, maxPayload, peerPublicKey = null, displayAlias = null) {
   // 如果是重连，保留 conversations；否则（server 重启）创建空 Map
   const existingAgent = agents.get(agentId);
   const conversations = existingAgent?.conversations || new Map();
@@ -363,7 +365,9 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
   if (existingAgent) clearCosmicWebAiRequestsForAgent(agentId, existingAgent);
   agents.set(agentId, {
     ws,
-    name: agentName,
+    // Proxy links use the original registration name, never a mutable display alias.
+    proxyName: agentName,
+    name: validAgentAlias(displayAlias) ? displayAlias : agentName,
     instanceId,
     workDir,
     conversations,

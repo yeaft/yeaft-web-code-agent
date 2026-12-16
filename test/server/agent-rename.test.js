@@ -5,6 +5,8 @@ import { handleAgentSync } from '../../server/handlers/agent-sync.js';
 import { sendToAgent, sendToWebClient, broadcastAgentList } from '../../server/ws-utils.js';
 import { agentInventoryDb } from '../../server/database.js';
 
+vi.mock('../../server/workbench-route.js', () => ({ resolveWorkbenchRequest: vi.fn() }));
+vi.mock('../../server/auth/client-session.js', () => ({ isClientSessionValid: vi.fn() }));
 vi.mock('../../server/config.js', () => ({ CONFIG: { skipAuth: false } }));
 vi.mock('../../server/database.js', () => ({ agentInventoryDb: { upsert: vi.fn() }, sessionDb: {}, userStatsDb: {} }));
 vi.mock('../../server/ws-utils.js', () => ({
@@ -76,4 +78,16 @@ it('does not publish a conflict, an unexpected name or a superseded socket resul
   await handleAgentSync(agentId, agent, response);
   expect(broadcastAgentList).not.toHaveBeenCalled();
   expect(agent.name).toBe('old');
+});
+
+it('never routes proxy traffic by a mutable display name or an ambiguous legacy link', async () => {
+  const { findAgentByName } = await vi.importActual('../../server/ws-utils.js');
+  agent.proxyName = 'old';
+  agent.name = 'other';
+  agents.set('second', { proxyName: 'other', name: 'new' });
+  expect(findAgentByName('other').id).toBe('second');
+  expect(findAgentByName('old').id).toBe(agentId);
+  expect(findAgentByName('new')).toBeNull();
+  agents.set('third', { proxyName: 'old', name: 'third' });
+  expect(findAgentByName('old')).toBeNull();
 });
