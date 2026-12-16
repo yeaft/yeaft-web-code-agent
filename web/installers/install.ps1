@@ -47,6 +47,8 @@ function Invoke-Probe([string]$Executable, [string]$Arguments) {
     $Process.StartInfo.UseShellExecute = $false
     $Process.StartInfo.CreateNoWindow = $true
     $Process.StartInfo.RedirectStandardOutput = $true
+    # Node writes UTF-8 to a pipe regardless of the console code page.
+    $Process.StartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
     $Process.StartInfo.RedirectStandardError = $true
     if (-not $Process.Start()) { return }
     $OutputTask = $Process.StandardOutput.ReadToEndAsync()

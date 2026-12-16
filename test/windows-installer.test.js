@@ -24,7 +24,7 @@ for (const name of ['pm2/bin/pm2', '.bin/pm2.cmd', '@yeaft/webchat-agent/cli.js'
 for (const shell of ['powershell.exe', 'pwsh.exe']) {
   const available = process.platform === 'win32' && !spawnSync(shell, ['-NoProfile', '-Command', 'exit']).error;
   it.skipIf(!available)(`${shell}: skips broken PATH entries, installs and fails safely without closing the host`, () => {
-    const root = mkdtempSync(join(tmpdir(), 'yeaft test '));
+    const root = mkdtempSync(join(tmpdir(), 'yeaft \u6d4b\u8bd5 '));
     try {
       for (const dir of ['broken', 'working']) {
         const bin = join(root, dir, 'node_modules/npm/bin');
@@ -35,6 +35,7 @@ for (const shell of ['powershell.exe', 'pwsh.exe']) {
       const script = `
         $ErrorActionPreference = 'Stop'
         $env:PATH = "$env:USERPROFILE\\broken;$env:USERPROFILE\\working"
+        [Console]::OutputEncoding = [Text.Encoding]::ASCII
         $before = $env:PATH
         $install = [scriptblock]::Create((Get-Content -Raw web/installers/install.ps1))
         function Invoke-WebRequest { throw 'fixture-only' }
@@ -48,6 +49,16 @@ for (const shell of ['powershell.exe', 'pwsh.exe']) {
           } else { Set-Content $OutFile 'corrupt' }
         }
         try { & $install -Server wss://example.invalid -Secret fixture-only } catch { Write-Output $_.Exception.Message }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = Join-Path $env:USERPROFILE 'node.zip'
+        [IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $env:USERPROFILE 'working'), $zip, [IO.Compression.CompressionLevel]::NoCompression, $true)
+        $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($zip))).Replace('-', '')
+        function Invoke-WebRequest($Uri, $OutFile) {
+          if ($Uri -like '*/SHASUMS256.txt') {
+            @('x64','arm64') | ForEach-Object { "$hash  node-v24.0.0-win-$_.zip" } | Set-Content $OutFile
+          } else { Copy-Item $zip $OutFile }
+        }
+        & $install -Server wss://example.invalid -Secret fixture-only
         Write-Output 'still running'
       `;
       const run = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', script], {
@@ -55,7 +66,7 @@ for (const shell of ['powershell.exe', 'pwsh.exe']) {
         env: { ...process.env, USERPROFILE: root, APPDATA: join(root, 'Roaming'), AGENT_SECRET: '' },
       });
       expect(run.status, run.stdout + run.stderr).toBe(0);
-      expect(run.stdout).toContain('was installed');
+      expect(run.stdout.match(/was installed/g)).toHaveLength(2);
       expect(run.stdout).toContain('installation failed while downloading private Node.js');
       expect(run.stdout).toContain('Node.js checksum verification failed');
       expect(run.stdout).toContain('still running');
