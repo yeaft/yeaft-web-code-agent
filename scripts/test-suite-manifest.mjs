@@ -3,6 +3,7 @@ const TEST_FILE_PATTERN = /\.(?:test|spec)\.(?:[cm]?[jt]sx?)$/;
 
 export const CORE_TEST_FILES = Object.freeze([
   "test/agent-installer.test.js",
+  "test/windows-installer.test.js",
   "test/agent-package-bin.test.js",
   "test/publish-agent-npm.test.js",
   "test/agent/file-reference-resolver.test.js",
