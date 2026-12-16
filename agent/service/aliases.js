@@ -1,5 +1,5 @@
 /* Agent display-name history, shared by all instances of the current OS user. */
-import { lstatSync, mkdirSync, readFileSync, readdirSync } from 'fs';
+import { lstatSync, realpathSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { isAbsolute, join, relative, resolve } from 'path';
 import { homedir, platform } from 'os';
 import { DatabaseSync } from 'node:sqlite';
@@ -52,7 +52,8 @@ function dataKey(id, { local, yeaftDir }) {
     if (dir && !isAbsolute(dir) && OS !== 'win32') {
       // systemd and launchd start in the configured workDir, not the caller's cwd.
       const cwd = config.workDir || homedir();
-      if (isAbsolute(cwd)) dir = resolve(cwd, dir);
+      // chdir follows symlinks before the service resolves any '..' segments.
+      if (isAbsolute(cwd)) dir = resolve(realpathSync.native(cwd), dir);
     }
   }
   // A running Agent knows its own cwd. A management CLI cannot infer a different
@@ -60,7 +61,8 @@ function dataKey(id, { local, yeaftDir }) {
   if (!yeaftDir && dir && !isAbsolute(dir)) {
     throw aliasError('NAME_CONFLICT', 'Cannot verify the service data root. Specify the exact instance ID.');
   }
-  const absolute = resolve(dir || getDefaultYeaftDir(id));
+  let absolute = resolve(dir || getDefaultYeaftDir(id));
+  if (lstatSync(absolute, { throwIfNoEntry: false })) absolute = realpathSync.native(absolute);
   return JSON.stringify([instanceIdKey(id), OS === 'win32' ? absolute.toLowerCase() : absolute]);
 }
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFile, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, symlinkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { parseLocalServiceArgs } from '../../agent/local-service.js';
 import { winRestart } from '../../agent/service/windows.js';
 import { execFileSync, execSync } from 'child_process';
@@ -276,9 +276,30 @@ it('separates local and remote services sharing an ID and fences replaced data r
 it.runIf(process.platform !== 'win32')('resolves a relative data root against the service working directory, never the restart caller', () => {
   const path = configured('desk', 'desk');
   const install = workDir => writeFileSync(path, JSON.stringify({ instanceId: 'desk', workDir, yeaftDir: 'data' }));
+  mkdirSync(join(root, 'old'));
+  mkdirSync(join(root, 'new'));
   install(join(root, 'old'));
   renameAgent('desk', 'desk', 'Office PC', { yeaftDir: join(root, 'old', 'data') });
   expect(resolveRestartInstanceId(['--name', 'Office PC'])).toBe('desk');
   install(join(root, 'new'));
+  expect(() => resolveRestartInstanceId(['--name', 'Office PC'])).toThrow(/data root/);
+});
+
+it.runIf(process.platform === 'linux')('resolves parent segments from the physical service cwd after a symlink switch', () => {
+  const old = join(root, 'old', 'work');
+  const next = join(root, 'new', 'work');
+  mkdirSync(old, { recursive: true });
+  mkdirSync(next, { recursive: true });
+  const path = configured('desk', 'desk');
+  const install = workDir => writeFileSync(path, JSON.stringify({ instanceId: 'desk', workDir, yeaftDir: '../data' }));
+  install(old);
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e',
+    'import { renameAgent } from ' + JSON.stringify(aliasesUrl) + '; renameAgent("desk", "desk", "Office PC", { yeaftDir: "../data" })'],
+    { cwd: old, encoding: 'utf8', timeout: 8000 });
+  expect(result.status, result.stderr).toBe(0);
+  expect(resolveRestartInstanceId(['--name', 'Office PC'])).toBe('desk');
+  const linked = join(root, 'old', 'current');
+  symlinkSync(next, linked);
+  install(linked);
   expect(() => resolveRestartInstanceId(['--name', 'Office PC'])).toThrow(/data root/);
 });
