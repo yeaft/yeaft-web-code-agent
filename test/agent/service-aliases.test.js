@@ -115,7 +115,7 @@ describe('local Agent aliases', () => {
     expect(renameAgent('two', 'shared', 'second')).toBe('second');
     expect(readAgentAlias('one')).toBe('first');
     expect(readAgentAlias('two')).toBe('second');
-    expect(resolveRestartInstanceId(['--name', 'shared'])).toBe('shared');
+    expect(() => resolveRestartInstanceId(['--name', 'shared'])).toThrow(/ambiguous/);
   });
 
   it('allows renaming a later installation even if its ID is already another instance’s alias', () => {
@@ -234,7 +234,7 @@ describe('local Agent aliases', () => {
     const suffix = ['--name', 'later-id', '--yeaft-dir', data];
     expect(resolveRestartInstanceId(suffix)).toBe('later-id');
     expect(() => resolveRestartInstanceId(['--name', 'one', ...suffix])).toThrow(/different instances/);
-    expect(parseLocalServiceArgs(['--name', 'new display'], {}, { restart: true }).name).toBe('one');
+    expect(() => parseLocalServiceArgs(['--name', 'new display'], {}, { restart: true })).toThrow();
     const ambiguous = runCli('restart', '--name', 'later-id', '--name', 'one');
     expect(ambiguous.status).toBe(1);
     expect(ambiguous.stdout).toBe('');
@@ -245,4 +245,30 @@ describe('local Agent aliases', () => {
       expect(exact.stdout.trim().split(/\r?\n/)).toEqual(['service loaded', JSON.stringify({ id })]);
     }
   });
+});
+
+it('rejects a later original display name colliding with an existing alias', () => {
+  renameAgent('one', 'one', 'labhost');
+  configured('default', 'labhost');
+  renameAgent('default', 'labhost', 'new name');
+  expect(() => resolveRestartInstanceId(['--name', 'labhost'])).toThrow(/ambiguous/);
+  expect(resolveRestartInstanceId(['--instance', 'default'])).toBe('default');
+});
+
+it('separates local and remote services sharing an ID and fences replaced data roots', () => {
+  const id = 'desk';
+  const config = configured(id, id);
+  const local = { local: true, yeaftDir: join(root, 'local') };
+  writeFileSync(join(getConfigDir(id), 'local.json'), JSON.stringify({ name: id, yeaftDir: local.yeaftDir }));
+  renameAgent(id, id, 'remote office');
+  renameAgent(id, id, 'local office', local);
+  expect(readAgentAlias(id, local)).toBe('local office');
+  expect(readAgentAlias(id)).toBe('remote office');
+  expect(parseLocalServiceArgs(['--name', 'local office'], {}, { restart: true }).name).toBe(id);
+  expect(() => parseLocalServiceArgs(['--name', 'remote office'], {}, { restart: true })).toThrow();
+  expect(() => resolveRestartInstanceId(['--name', 'local office'])).toThrow();
+  writeFileSync(config, JSON.stringify({ instanceId: id, yeaftDir: join(root, 'replaced') }));
+  expect(readAgentAlias(id)).toBe('');
+  expect(() => resolveRestartInstanceId(['--name', 'remote office'])).toThrow(/data root/);
+  expect(resolveRestartInstanceId(['--name', id])).toBe(id);
 });

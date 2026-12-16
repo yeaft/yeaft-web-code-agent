@@ -137,6 +137,7 @@ if (!process.env.WORK_DIR && !fileConfig.workDir) {
 }
 
 const CONFIG = {
+  local: IS_LOCAL_RUN,
   instanceId: INSTANCE_ID,
   serverUrl: process.env.SERVER_URL || fileConfig.serverUrl,
   agentName: AGENT_NAME,

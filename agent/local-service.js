@@ -21,7 +21,7 @@ const SYSTEMD_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 export function parseLocalServiceArgs(args, env = process.env, options = {}) {
   const parsed = {
     name: options.restart && args.includes('--name')
-      ? resolveRestartInstanceId(args, env) : resolveServiceInstanceId(args, env),
+      ? resolveRestartInstanceId(args, env, { local: true }) : resolveServiceInstanceId(args, env),
     port: DEFAULT_PORT,
     yeaftDir: null,
   };

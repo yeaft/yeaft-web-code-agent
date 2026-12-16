@@ -400,7 +400,7 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
       if (socket !== ctx.ws || !msg.requestId) return;
       const reply = { type: 'rename_agent_result', requestId: msg.requestId, success: false };
       try {
-        ctx.displayAlias = renameAgent(ctx.CONFIG.instanceId, ctx.CONFIG.agentName, msg.name);
+        ctx.displayAlias = renameAgent(ctx.CONFIG.instanceId, ctx.CONFIG.agentName, msg.name, ctx.CONFIG);
         reply.name = ctx.displayAlias;
         reply.success = true;
       } catch (error) {

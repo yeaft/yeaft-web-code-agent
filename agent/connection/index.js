@@ -29,7 +29,7 @@ export function connect(WebSocketImpl = WebSocket) {
   // Old configs without instanceId still use agentName for backward-compatible identity.
   const instanceId = ctx.CONFIG.instanceId || ctx.CONFIG.agentName;
   // Keep config unchanged: the default workDir and legacy identity depend on agentName.
-  ctx.displayAlias = ctx.CONFIG.instanceId ? readAgentAlias(instanceId) : '';
+  ctx.displayAlias = ctx.CONFIG.instanceId ? readAgentAlias(instanceId, ctx.CONFIG) : '';
   const params = new URLSearchParams({
     type: 'agent',
     id: instanceId,

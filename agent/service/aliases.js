@@ -1,6 +1,6 @@
 /* Agent display-name history, shared by all instances of the current OS user. */
 import { lstatSync, mkdirSync, readFileSync, readdirSync } from 'fs';
-import { join, relative } from 'path';
+import { join, relative, resolve } from 'path';
 import { homedir, platform } from 'os';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -12,16 +12,16 @@ import { getLaunchdPlistPath } from './macos.js';
 const ALIAS_NAME = /^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._-]*$/u;
 const OS = platform();
 
-function aliasPath() {
-  return join(getConfigDir(DEFAULT_INSTANCE_ID), 'aliases.db');
+function aliasPath(local) {
+  return join(getConfigDir(DEFAULT_INSTANCE_ID), local ? 'local-aliases.db' : 'aliases.db');
 }
 
 function aliasError(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
-function openAliasReader() {
-  const path = aliasPath();
+function openAliasReader(local) {
+  const path = aliasPath(local);
   if (!lstatSync(path, { throwIfNoEntry: false })) return null;
   return new DatabaseSync(path, { readOnly: true });
 }
@@ -38,6 +38,19 @@ function instanceIdKey(id) {
   // The literal "default" has a separate data root, even on Windows.
   if (id === DEFAULT_INSTANCE_ID) return '';
   return OS === 'win32' ? id.toLowerCase() : id;
+}
+
+// CLI selects the installed data root, not an inherited YEAFT_DIR from another service.
+function dataKey(id, { local, yeaftDir }) {
+  let dir = yeaftDir;
+  if (!dir && local) {
+    const path = join(getConfigDir(id), 'local.json');
+    if (lstatSync(path, { throwIfNoEntry: false })) dir = JSON.parse(readFileSync(path, 'utf8')).yeaftDir;
+  } else if (!dir) {
+    dir = loadServiceConfig(id)?.yeaftDir;
+  }
+  const absolute = resolve(dir || getDefaultYeaftDir(id));
+  return JSON.stringify([instanceIdKey(id), OS === 'win32' ? absolute.toLowerCase() : absolute]);
 }
 
 function hasLocalInstance(id) {
@@ -81,13 +94,13 @@ function installedDisplayNames() {
 }
 
 /** Return the current display alias for a stable local instance ID, or ''. */
-export function readAgentAlias(instanceId) {
+export function readAgentAlias(instanceId, scope = {}) {
   try {
     const id = validateInstanceId(instanceId);
-    const db = openAliasReader();
+    const db = openAliasReader(scope.local);
     if (!db) return '';
     try {
-      return db.prepare('SELECT name FROM current_alias WHERE instance_key = ?').get(instanceIdKey(id))?.name || '';
+      return db.prepare('SELECT name FROM current_alias WHERE instance_key = ?').get(dataKey(id, scope))?.name || '';
     } finally {
       db.close();
     }
@@ -97,37 +110,37 @@ export function readAgentAlias(instanceId) {
 }
 
 /** Reserve the new name and unambiguous old names without changing identity or files. */
-export function renameAgent(instanceId, originalName, name) {
+export function renameAgent(instanceId, originalName, name, scope = {}) {
   const normalized = typeof name === 'string' ? name.trim() : '';
   if (!normalized || normalized.length > 64 || !ALIAS_NAME.test(normalized)) {
     throw aliasError('INVALID_NAME', 'Agent name must be 1–64 characters, start with a letter or number, and contain only letters, numbers, marks, spaces, dots, underscores, or dashes');
   }
 
   const id = validateInstanceId(instanceId);
-  const key = instanceIdKey(id);
+  const key = dataKey(id, scope);
   const original = typeof originalName === 'string' ? originalName.trim() : '';
   const names = new Set([id, original, normalized].filter(Boolean));
   mkdirSync(getConfigDir(DEFAULT_INSTANCE_ID), { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(aliasPath());
+  const db = new DatabaseSync(aliasPath(scope.local));
   try {
     // SQLite serializes name claims across processes and rolls back on failure or crash.
     db.exec(`PRAGMA busy_timeout = 3000; BEGIN IMMEDIATE;
-      CREATE TABLE IF NOT EXISTS alias_history (name TEXT PRIMARY KEY, instance_id TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS alias_history (name TEXT PRIMARY KEY, instance_id TEXT NOT NULL, data_key TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS current_alias (instance_key TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;`);
-    const lookup = db.prepare('SELECT instance_id FROM alias_history WHERE name = ?');
-    const claim = db.prepare('INSERT INTO alias_history (name, instance_id) VALUES (?, ?)');
-    const installed = installedDisplayNames();
+    const lookup = db.prepare('SELECT data_key FROM alias_history WHERE name = ?');
+    const claim = db.prepare('INSERT INTO alias_history (name, instance_id, data_key) VALUES (?, ?, ?)');
+    const installed = scope.local ? [] : installedDisplayNames();
     for (const candidate of names) {
-      const owner = lookup.get(candidate)?.instance_id;
+      const owner = lookup.get(candidate)?.data_key;
       const candidateId = safeInstanceId(candidate);
-      if ((owner && !sameInstance(owner, id))
+      if ((owner && owner !== key)
         || (candidateId && !sameInstance(candidateId, id) && hasLocalInstance(candidateId))
         || installed.some(([otherId, otherName]) => !sameInstance(otherId, id) && otherName === candidate)) {
         // Pre-existing conflicts must not prevent switching to a unique name.
         if (candidate !== normalized) continue;
         throw aliasError('NAME_CONFLICT', `Agent name ${JSON.stringify(candidate)} belongs to another local instance`);
       }
-      if (!owner) claim.run(candidate, id);
+      if (!owner) claim.run(candidate, id, key);
     }
     db.prepare(`INSERT INTO current_alias (instance_key, name) VALUES (?, ?)
       ON CONFLICT (instance_key) DO UPDATE SET name = excluded.name`).run(key, normalized);
@@ -138,28 +151,41 @@ export function renameAgent(instanceId, originalName, name) {
   }
 }
 
-function resolveRestartName(rawName) {
+function resolveRestartName(rawName, local) {
   const name = rawName.trim();
   const id = safeInstanceId(rawName);
-  let owner;
-  const db = openAliasReader();
+  let history;
+  const db = openAliasReader(local);
   if (db) {
     try {
       // A failed first write may leave an empty DB; it owns no names yet.
       if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'alias_history'").get()) {
-        owner = db.prepare('SELECT instance_id FROM alias_history WHERE name = ?').get(name)?.instance_id;
+        history = db.prepare('SELECT instance_id, data_key FROM alias_history WHERE name = ?').get(name);
       }
     } finally {
       db.close();
     }
   }
-  if (owner) owner = validateInstanceId(owner);
+  let owner = history && validateInstanceId(history.instance_id);
+  if (owner && !sameInstance(name, owner) && history.data_key !== dataKey(owner, { local })) {
+    throw aliasError('NAME_CONFLICT', 'Alias belongs to a different data root. Specify the exact instance ID.');
+  }
+  // An installation added after a rename can introduce a second original label.
+  if (!local) {
+    for (const [otherId, label] of installedDisplayNames()) {
+      if (label !== name) continue;
+      if (owner && !sameInstance(owner, otherId)) {
+        throw aliasError('NAME_CONFLICT', 'Restart name is ambiguous. Use --instance <id> directly.');
+      }
+      owner = otherId;
+    }
+  }
   if (id && hasLocalInstance(id)) {
     if (owner && !sameInstance(id, owner)) {
       throw aliasError('NAME_CONFLICT', `Restart name ${JSON.stringify(name)} is ambiguous: it matches instance ${JSON.stringify(id)} and an alias of ${JSON.stringify(owner)}. Run the CLI directly with --instance <id> and no --name.`);
     }
     // PM2 names preserve case, whereas a Windows config path usually does not.
-    const persistedId = OS === 'win32' ? loadServiceConfig(id)?.instanceId : null;
+    const persistedId = !local && OS === 'win32' ? loadServiceConfig(id)?.instanceId : null;
     if (persistedId && safeInstanceId(persistedId) === persistedId && sameInstance(persistedId, id)) return persistedId;
     return owner || id;
   }
@@ -167,11 +193,11 @@ function resolveRestartName(rawName) {
 }
 
 /** Resolve --name through local alias history only for the service restart command. */
-export function resolveRestartInstanceId(args = [], env = process.env) {
+export function resolveRestartInstanceId(args = [], env = process.env, { local = false } = {}) {
   // Released one-click wrappers append --name <fixed ID> --yeaft-dir <owned root>.
   // Treat only this verified suffix as an ID. User-supplied names must still resolve to it.
   const last = args.lastIndexOf('--name');
-  const fixed = last >= 0 && args[last + 2] === '--yeaft-dir' && safeInstanceId(args[last + 1]);
+  const fixed = !local && last >= 0 && args[last + 2] === '--yeaft-dir' && safeInstanceId(args[last + 1]);
   const data = fixed && loadServiceConfig(fixed)?.yeaftDir;
   if (data && args[last + 3] && !relative(data, args[last + 3])
       && !relative(data, join(homedir(), '.yeaft', 'installations', fixed, 'data'))) {
@@ -186,7 +212,7 @@ export function resolveRestartInstanceId(args = [], env = process.env) {
   return resolveServiceInstanceId(args, env, {
     management: true,
     resolveName(rawName) {
-      const id = resolveRestartName(rawName);
+      const id = resolveRestartName(rawName, local);
       if (target !== undefined && id !== target) {
         throw aliasError('NAME_CONFLICT', `Restart --name values target different instances (${JSON.stringify(target)} and ${JSON.stringify(id)}). Run the CLI directly with --instance <id> and no --name.`);
       }
