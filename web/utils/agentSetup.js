@@ -30,15 +30,24 @@ export function getAgentInstallerCommand({
   const server = serverWsUrl || getServerWsUrl(locationLike);
   const baseUrl = getInstallerBaseUrl(locationLike);
 
+  if (platform === 'powershell') {
+    const url = escapePowerShellArgument(`${baseUrl}/installers/install.ps1`);
+    // GetAsync buffers the entire response within HttpClient.Timeout, unlike
+    // Invoke-WebRequest's version-dependent timeout and short-read behavior.
+    return [
+      "& {$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Net.Http;",
+      "$c=[Net.Http.HttpClient]::new([Net.Http.HttpClientHandler]@{AllowAutoRedirect=$false});",
+      `try{$c.Timeout='0:1:0'; $r=$c.GetAsync(${url}).GetAwaiter().GetResult();`,
+      "try{if($r.StatusCode -ne 200){throw ('Installer HTTP '+[int]$r.StatusCode)}; $s=$r.Content.ReadAsStringAsync().GetAwaiter().GetResult()}finally{$r.Dispose()}",
+      "}finally{$c.Dispose()}; if(!$s){throw 'Empty installer'};",
+      `& ([scriptblock]::Create($s)) -Server ${escapePowerShellArgument(server)} -Secret ${escapePowerShellArgument(agentSecret)}}`,
+    ].join(' ');
+  }
+
   // Buffer the entire download and check both curl's exit code and HTTP status.
   // -q disables .curlrc (including redirects); -w appends three status digits.
   const tls = baseUrl.startsWith('https:') ? ' --tlsv1.2' : '';
   const download = `-q -fsS -m60 -w '%{http_code}'${tls}`;
-  if (platform === 'powershell') {
-    const url = escapePowerShellArgument(`${baseUrl}/installers/install.ps1`);
-    return `& { $s=(curl.exe ${download} ${url}) -join [char]10; if ($LASTEXITCODE -or $s -notlike '?*200') { throw 'Installer download failed' }; & ([scriptblock]::Create($s.Substring(0,$s.Length-3))) -Server ${escapePowerShellArgument(server)} -Secret ${escapePowerShellArgument(agentSecret)} }`;
-  }
-
   const url = escapePosixArgument(`${baseUrl}/installers/install.sh`);
   return `(s=$(curl ${download} ${url}) && case "$s" in ?*200) sh -c "\${s%200}" install --server ${escapePosixArgument(server)} --secret ${escapePosixArgument(agentSecret)};; *) false;; esac)`;
 }

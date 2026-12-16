@@ -11,10 +11,12 @@ $NodeChannel = 24
 $Registry = 'https://pkg.yeaft.com/'
 $Package = '@yeaft/webchat-agent@latest'
 $Prefix = $null
-$NpmCli = $null
 $OwnedPrefix = $false
 $ServiceInstallAttempted = $false
-$InstallFailed = $false
+$Failure = $null
+$Stage = 'checking installation arguments'
+$ProgressPreference = 'SilentlyContinue'
+$PSNativeCommandUseErrorActionPreference = $false
 $OriginalPath = $env:PATH
 $OriginalTls = [Net.ServicePointManager]::SecurityProtocol
 $SavedEnvironment = @{}
@@ -35,10 +37,38 @@ Node >=22.5.0. Installs the Agent from https://pkg.yeaft.com/; no npmjs fallback
 '@
 }
 function Stop-Install([string]$Message) { throw $Message }
-function Test-Node([string]$NodePath) {
-  # No embedded double quotes: Windows PowerShell 5.1 strips them in native argv.
-  & $NodePath --no-warnings -e 'const v=process.versions.node.split(String.fromCharCode(46)).map(Number);if(v[0]<22||(v[0]===22&&v[1]<5))process.exit(1);require(String.fromCharCode(110,111,100,101,58,115,113,108,105,116,101))' *> $null
-  return $LASTEXITCODE -eq 0
+# Probe each PATH entry separately. A broken version-manager shim must not
+# prevent a later installation (or the private runtime) from being used.
+function Invoke-Probe([string]$Executable, [string]$Arguments) {
+  $Process = New-Object Diagnostics.Process
+  try {
+    $Process.StartInfo.FileName = $Executable
+    $Process.StartInfo.Arguments = $Arguments
+    $Process.StartInfo.UseShellExecute = $false
+    $Process.StartInfo.CreateNoWindow = $true
+    $Process.StartInfo.RedirectStandardOutput = $true
+    # Node writes UTF-8 to a pipe regardless of the console code page.
+    $Process.StartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $Process.StartInfo.RedirectStandardError = $true
+    if (-not $Process.Start()) { return }
+    $OutputTask = $Process.StandardOutput.ReadToEndAsync()
+    $ErrorTask = $Process.StandardError.ReadToEndAsync()
+    if (-not $Process.WaitForExit(15000)) { $Process.Kill(); return }
+    if ($Process.ExitCode -eq 0 -and $OutputTask.Wait(1000)) { return $OutputTask.Result.Trim() }
+  } catch { return } finally { $Process.Dispose() }
+}
+function Get-Runtime([string]$Executable) {
+  try {
+    $Probe = '-p "require(''node:sqlite''); JSON.stringify([process.execPath,process.versions.node,process.arch])"'
+    $Info = Invoke-Probe $Executable $Probe | ConvertFrom-Json
+    if (-not $Info -or $Info.Count -ne 3 -or [version]$Info[1] -lt [version]'22.5.0' -or
+        $Info[2] -notin @('x64','arm64') -or -not [IO.Path]::IsPathRooted($Info[0])) { return }
+    $Entry = Join-Path (Split-Path -Parent $Info[0]) 'node_modules\npm\bin\npm-cli.js'
+    if (-not (Test-Path -LiteralPath $Entry -PathType Leaf)) { return }
+    $NpmVersion = Invoke-Probe $Info[0] ('"' + $Entry + '" --version')
+    if (-not $NpmVersion -or $NpmVersion -notmatch '^\d+\.\d+\.\d+$') { return }
+    return @{ Node = $Info[0]; Version = $Info[1]; Cli = $Entry; NpmVersion = $NpmVersion }
+  } catch { return }
 }
 function Quote-PowerShellLiteral([string]$Value) { return "'" + $Value.Replace("'", "''") + "'" }
 
@@ -60,24 +90,17 @@ try {
   if (-not $UserHome) { Stop-Install 'HOME is required to allocate the Agent installation' }
   if ($UserHome -match "[\r\n]" -or $env:APPDATA -match "[\r\n]") { Stop-Install 'arguments must not contain line breaks' }
 
-  $Node = $null
-  $Npm = $null
-  $DownloadedRuntime = $false
-  $NodeCommand = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue
-  if (-not $NodeCommand) { $NodeCommand = Get-Command node -CommandType Application -ErrorAction SilentlyContinue }
-  if ($NodeCommand -and (Test-Node $NodeCommand.Source)) {
-    # A PATH npm.cmd may use a different adjacent node.exe (nvm/Volta/shims).
-    # Resolve Node's actual executable and require its own npm JS entry point.
-    $CandidateNode = (& $NodeCommand.Source --no-warnings -p 'process.execPath' 2>$null | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0 -and [IO.Path]::IsPathRooted($CandidateNode)) {
-      $NpmCandidate = Join-Path (Split-Path -Parent $CandidateNode) 'node_modules\npm\bin\npm-cli.js'
-      if ((Test-Path -LiteralPath $NpmCandidate) -and (Test-Node $CandidateNode)) {
-        & $CandidateNode $NpmCandidate --version *> $null
-        if ($LASTEXITCODE -eq 0) { $Node = $CandidateNode; $NpmCli = $NpmCandidate }
-      }
-    }
+  $Stage = 'checking Node.js and npm'
+  Write-Host "[1/5] $Stage..."
+  $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0;$OriginalPath"
+  $Selected = $null
+  foreach ($Command in (Get-Command node.exe -CommandType Application -All -ErrorAction SilentlyContinue)) {
+    $Selected = Get-Runtime $Command.Source
+    if ($Selected) { break }
   }
 
+  $Stage = 'creating a private installation directory (check profile permissions and free space)'
+  Write-Host '[2/5] Preparing installation directory...'
   $Root = Join-Path $UserHome '.yeaft\installations'
   $InstancesRoot = Join-Path $UserHome '.yeaft\instances'
   $HostPart = ([Environment]::MachineName.ToLowerInvariant() -replace '[^a-z0-9._-]', '-').Trim('-')
@@ -119,7 +142,9 @@ try {
   & icacls.exe $Prefix '/inheritance:r' '/grant:r' "${CurrentUserAcl}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' *> $null
   if ($LASTEXITCODE -ne 0) { Stop-Install 'could not restrict installation directory permissions' }
 
-  if (-not $Node) {
+  if (-not $Selected) {
+    $Stage = 'downloading private Node.js 24 (check HTTPS access to nodejs.org)'
+    Write-Host "[3/5] No compatible Node.js/npm pair found; $Stage..."
     $Architecture = $null
     try { $Architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch {}
     if ([string]::IsNullOrWhiteSpace($Architecture)) {
@@ -145,33 +170,41 @@ try {
     if (-not $VersionMatch.Success) { Stop-Install 'no supported Node.js archive was listed by nodejs.org' }
     $NodeVersion = $VersionMatch.Groups[1].Value
     Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "https://nodejs.org/dist/v$NodeVersion/$File" -TimeoutSec 300 -OutFile $Archive
-    $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash.ToLowerInvariant()
+    $Stage = 'verifying the Node.js archive'
+    $Sha = [Security.Cryptography.SHA256]::Create()
+    try {
+      $Stream = [IO.File]::OpenRead($Archive)
+      try { $Actual = [BitConverter]::ToString($Sha.ComputeHash($Stream)).Replace('-', '') }
+      finally { $Stream.Dispose() }
+    } finally { $Sha.Dispose() }
     if ($Actual -ne $Expected) { Stop-Install 'Node.js checksum verification failed' }
+    $Stage = 'unpacking Node.js (check free space and profile permissions)'
     $Extracted = Join-Path $DownloadDir 'extracted'
-    Expand-Archive -LiteralPath $Archive -DestinationPath $Extracted
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($Archive, $Extracted)
     $NodeFolder = Get-ChildItem -LiteralPath $Extracted -Directory | Select-Object -First 1
     if (-not $NodeFolder) { Stop-Install 'could not unpack Node.js' }
     $Runtime = Join-Path $Prefix 'runtime'
     Move-Item -LiteralPath $NodeFolder.FullName -Destination $Runtime
     Remove-Item -LiteralPath $DownloadDir -Recurse -Force
-    $Node = Join-Path $Runtime 'node.exe'
-    $Npm = Join-Path $Runtime 'npm.cmd'
-    $NpmCli = Join-Path $Runtime 'node_modules\npm\bin\npm-cli.js'
-    $DownloadedRuntime = $true
-    if (-not (Test-Node $Node)) { Stop-Install 'downloaded Node.js does not meet the minimum version' }
+    $Selected = Get-Runtime (Join-Path $Runtime 'node.exe')
+    if (-not $Selected) { Stop-Install 'downloaded Node.js or npm failed its runtime check' }
+  } else {
+    Write-Host '[3/5] Using installed runtime.'
   }
-
+  $Node = $Selected.Node
+  $NpmCli = $Selected.Cli
+  Write-Host "Node.js v$($Selected.Version), npm $($Selected.NpmVersion)"
+  $Stage = 'installing packages (check HTTPS access to pkg.yeaft.com and free space)'
   $NodeDir = Split-Path -Parent $Node
   $LocalBin = Join-Path $Prefix 'node_modules\.bin'
-  $env:PATH = "$NodeDir;$Prefix;$LocalBin;$OriginalPath"
-  & $Node $NpmCli --version *> $null
-  if ($LASTEXITCODE -ne 0) { Stop-Install 'the selected Node.js does not provide a working npm' }
+  $env:PATH = "$NodeDir;$Prefix;$LocalBin;$env:PATH"
   # Default to CPU native dependencies without changing the caller or service environment.
   $OriginalCuda = Get-Item -LiteralPath 'Env:ONNXRUNTIME_NODE_INSTALL_CUDA' -ErrorAction SilentlyContinue
   try {
     if (-not $env:ONNXRUNTIME_NODE_INSTALL_CUDA) { $env:ONNXRUNTIME_NODE_INSTALL_CUDA = 'skip' }
-    Write-Host "Installing the Yeaft Agent in $Prefix from $Registry..."
-    & $Node $NpmCli --prefix $Prefix --global=false install $Package pm2 "--registry=$Registry" "--@yeaft:registry=$Registry" --prefer-online --prefer-offline=false --offline=false --no-audit --no-fund --no-update-notifier --loglevel=error
+    Write-Host "[4/5] Installing the Yeaft Agent in $Prefix from $Registry..."
+    & $Node $NpmCli --prefix $Prefix --global=false --bin-links=true --include=optional install $Package pm2 "--registry=$Registry" "--@yeaft:registry=$Registry" --prefer-online --prefer-offline=false --offline=false --no-audit --no-fund --no-update-notifier --loglevel=error
     if ($LASTEXITCODE -ne 0) { Stop-Install "npm could not install the Yeaft Agent from $Registry" }
   } finally {
     if ($null -ne $OriginalCuda) {
@@ -183,10 +216,13 @@ try {
 
   $Cli = Join-Path $Prefix 'node_modules\@yeaft\webchat-agent\cli.js'
   $Pm2 = Join-Path $Prefix 'node_modules\pm2\bin\pm2'
-  if (-not (Test-Path -LiteralPath $Cli) -or -not (Test-Path -LiteralPath $Pm2)) {
+  if (-not (Test-Path -LiteralPath $Cli) -or -not (Test-Path -LiteralPath $Pm2) -or
+      -not (Test-Path -LiteralPath (Join-Path $LocalBin 'pm2.cmd'))) {
     Stop-Install 'the installed package did not provide the required CLI and PM2 runtime'
   }
 
+  $Stage = 'registering and starting the Windows user service'
+  Write-Host "[5/5] $Stage..."
   $WorkDir = Join-Path $Prefix 'workspace'
   $YeaftDir = Join-Path $Prefix 'data'
   New-Item -ItemType Directory -Path $WorkDir | Out-Null
@@ -202,6 +238,7 @@ try {
   & $Node $Cli install --name $Name --yeaft-dir $YeaftDir --work-dir $WorkDir *> $null
   if ($LASTEXITCODE -ne 0) { Stop-Install 'the Agent service could not be installed' }
 
+  $Stage = 'finalizing startup and management files (check Startup folder permissions)'
   # The published Windows service writes a bare "pm2 resurrect" line. Repair
   # only this newly allocated instance startup file, retaining its tray line.
   $StartupPath = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\yeaft-agent-$Name.bat"
@@ -246,7 +283,7 @@ exit `$code
   Set-Content -LiteralPath (Join-Path $Prefix 'management-command') -Value $Manager
   Write-Host "Manage it with:`n  powershell -NoProfile -ExecutionPolicy Bypass -File $(Quote-PowerShellLiteral $Manager) status"
 } catch {
-  $InstallFailed = $true
+  $Reason = $_.Exception.Message
   if ($OwnedPrefix -and -not $ServiceInstallAttempted -and $Prefix -and
       (Test-Path -LiteralPath (Join-Path $Prefix '.installer-owned'))) {
     Remove-Item -LiteralPath $Prefix -Recurse -Force -ErrorAction SilentlyContinue
@@ -258,13 +295,13 @@ exit `$code
     'could not allocate a unique Agent name','could not identify the current Windows user',
     'could not restrict installation directory permissions',
     'no supported Node.js archive was listed by nodejs.org','Node.js checksum verification failed',
-    'could not unpack Node.js','downloaded Node.js does not meet the minimum version',
+    'could not unpack Node.js','downloaded Node.js or npm failed its runtime check',
     "npm could not install the Yeaft Agent from $Registry",'the selected Node.js does not provide a working npm',
     'the installed package did not provide the required CLI and PM2 runtime',
     'the Agent service could not be installed','the Agent startup file was not created'
   )
-  $Message = if ($SafeMessages -contains $_.Exception.Message) { $_.Exception.Message } else { 'an unexpected operation failed; no existing Agent was changed' }
-  [Console]::Error.WriteLine("Yeaft Agent installation failed: $Message")
+  $Message = if ($SafeMessages -ccontains $Reason) { $Reason } else { 'operation failed' }
+  $Failure = "Yeaft Agent installation failed while $($Stage): $Message"
 } finally {
   $env:PATH = $OriginalPath
   [Net.ServicePointManager]::SecurityProtocol = $OriginalTls
@@ -273,4 +310,4 @@ exit `$code
     else { Remove-Item -LiteralPath "Env:$Key" -ErrorAction SilentlyContinue }
   }
 }
-if ($InstallFailed) { exit 1 }
+if ($Failure) { throw $Failure }

@@ -26,13 +26,13 @@ Linux / macOS example (replace the sample host and Secret):
 (s=$(curl -q -fsS -m60 -w '%{http_code}' --tlsv1.2 'https://your-server.com/installers/install.sh') && case "$s" in ?*200) sh -c "${s%200}" install --server 'wss://your-server.com' --secret 'YOUR_AGENT_SECRET';; *) false;; esac)
 ```
 
-Windows PowerShell 5.1+ example (uses the built-in `curl.exe`):
+Windows PowerShell 5.1 or PowerShell 7 example (uses the built-in .NET HTTP client, no `curl.exe` required):
 
 ```powershell
-& { $s=(curl.exe -q -fsS -m60 -w '%{http_code}' --tlsv1.2 'https://your-server.com/installers/install.ps1') -join [char]10; if ($LASTEXITCODE -or $s -notlike '?*200') { throw 'Installer download failed' }; & ([scriptblock]::Create($s.Substring(0,$s.Length-3))) -Server 'wss://your-server.com' -Secret 'YOUR_AGENT_SECRET' }
+& {$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Net.Http; $c=[Net.Http.HttpClient]::new([Net.Http.HttpClientHandler]@{AllowAutoRedirect=$false}); try{$c.Timeout='0:1:0'; $r=$c.GetAsync('https://your-server.com/installers/install.ps1').GetAwaiter().GetResult(); try{if($r.StatusCode -ne 200){throw ('Installer HTTP '+[int]$r.StatusCode)}; $s=$r.Content.ReadAsStringAsync().GetAwaiter().GetResult()}finally{$r.Dispose()} }finally{$c.Dispose()}; if(!$s){throw 'Empty installer'}; & ([scriptblock]::Create($s)) -Server 'wss://your-server.com' -Secret 'YOUR_AGENT_SECRET'}
 ```
 
-Both commands download the complete script before executing it and refuse redirects. You can also download and inspect it first, then run it with the same arguments. Only execute scripts from a server you trust; use HTTPS for public deployments. If `curl.exe` is unavailable on Windows, download `/installers/install.ps1` in your browser and run it with the same `-Server` and `-Secret` arguments.
+Both commands execute the installer only after a complete HTTP 200 download, with a 60-second download timeout. Neither follows redirects nor sends the Secret with the download request. You can also download and inspect the script first, then run it with the same arguments. Only execute scripts from a server you trust; use HTTPS for public deployments.
 
 Installation behavior:
 

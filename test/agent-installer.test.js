@@ -132,11 +132,16 @@ esac`);
 const windows = process.platform === 'win32';
 const secret = `fake'agent$credential;&`;
 const execute = promisify(execFile);
+const shells = windows ? ['powershell.exe'] : ['/bin/sh'];
+const psArgs = ['-NoProfile', '-NonInteractive', '-Command'];
+if (windows && spawnSync('pwsh.exe', [...psArgs, 'exit 0'], { timeout: 5000, windowsHide: true }).status === 0) {
+  shells.push('pwsh.exe');
+}
 const script = windows
   ? "param($Server, $Secret)\n[Console]::WriteLine($Server)\n[Console]::WriteLine($Secret)\n"
   : 'printf "%s\\n" "$2" "$4"\n';
 
-async function withBootstrap(handler, verify) {
+async function withBootstrap(shell, handler, verify) {
   const server = createServer(handler);
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -147,57 +152,88 @@ async function withBootstrap(handler, verify) {
     const command = getAgentInstallerCommand({
       locationLike: location, platform: windows ? 'powershell' : 'posix', agentSecret: secret,
     });
-    const run = () => windows
-      ? execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { timeout: 8000, windowsHide: true })
-      : execute('/bin/sh', ['-c', command], { timeout: 8000 });
+    const run = (source = command) => windows
+      ? execute(shell, [...psArgs, source], { timeout: 8000, windowsHide: true })
+      : execute(shell, ['-c', source], { timeout: 8000 });
     await verify({ location, command, run });
   } finally {
-    await new Promise(resolve => server.close(resolve));
+    await new Promise(resolve => {
+      server.close(resolve);
+      server.closeAllConnections();
+    });
   }
 }
 
-describe('copied Agent installer command', () => {
+describe.each(shells)('copied Agent installer command (%s)', shell => {
   it('passes the server and literal secret to a complete script, not in the HTTP request', async () => {
     const requests = [];
-    await withBootstrap((req, res) => {
-      requests.push(req.url);
-      res.end(script);
+    await withBootstrap(shell, (req, res) => {
+      const request = { method: req.method, url: req.url, headers: req.rawHeaders, body: '' };
+      requests.push(request);
+      req.on('data', chunk => { request.body += chunk; });
+      req.on('end', () => res.end(script));
     }, async ({ location, command, run }) => {
-      expect(command.length).toBeLessThan(windows ? 365 : 250);
+      expect(command).not.toMatch(/[\r\n]/);
+      expect(command.length).toBeLessThan(windows ? 600 : 250);
+      if (windows) expect(command).not.toContain('curl.exe');
       expect((await run()).stdout.trim().split(/\r?\n/)).toEqual([`ws://${location.host}`, secret]);
-      expect(requests).toEqual([`/installers/install.${windows ? 'ps1' : 'sh'}`]);
+      expect(requests).toEqual([{
+        method: 'GET', url: `/installers/install.${windows ? 'ps1' : 'sh'}`, headers: expect.any(Array), body: '',
+      }]);
+      expect(requests[0].headers.join('\n')).not.toContain(secret);
     });
   });
 
   it('does not follow a redirect or execute its body', async () => {
     let redirected = false;
-    await withBootstrap((req, res) => {
+    await withBootstrap(shell, (req, res) => {
       if (req.url === '/redirected') redirected = true;
       else res.writeHead(302, { Location: '/redirected' });
       res.end(script);
     }, async ({ run }) => {
-      await expect(run()).rejects.toMatchObject({ stdout: '' });
+      await expect(run()).rejects.toMatchObject({ code: expect.any(Number), stdout: '' });
       expect(redirected).toBe(false);
     });
   });
 
-  it.each([206, 302, 204])('refuses an unexpected HTTP %i response', async status => {
-    await withBootstrap((_req, res) => {
+  it.each([206, 302, 204, 404])('refuses an unexpected HTTP %i response', async status => {
+    await withBootstrap(shell, (_req, res) => {
       res.writeHead(status, status === 206 ? { 'Content-Range': `bytes 0-${script.length - 1}/${script.length + 100}` } : {});
       res.end(status === 204 ? undefined : script);
     }, async ({ run }) => {
-      await expect(run()).rejects.toMatchObject({ stdout: '' });
+      await expect(run()).rejects.toMatchObject({ code: expect.any(Number), stdout: '' });
     });
   });
 
-  it('never executes a partial script if the download fails', async () => {
-    await withBootstrap((_req, res) => {
-      res.writeHead(200, { 'Content-Length': Buffer.byteLength(script) + 100, Connection: 'close' });
-      res.end(script);
+  it.each(['length', 'chunked'])('never executes a partial script (%s framing)', async framing => {
+    await withBootstrap(shell, (_req, res) => {
+      if (framing === 'length') {
+        res.writeHead(200, { 'Content-Length': Buffer.byteLength(script) + 100, Connection: 'close' });
+        res.end(script);
+      } else {
+        res.writeHead(200, { 'Transfer-Encoding': 'chunked' });
+        // Close after sending a valid script-sized chunk but before the final zero-sized chunk.
+        res.write(script, () => res.socket.end());
+      }
     }, async ({ run }) => {
-      await expect(run()).rejects.toMatchObject({ stdout: '' });
+      await expect(run()).rejects.toMatchObject({ code: expect.any(Number), stdout: '' });
     });
   });
+
+  it.skipIf(!windows)('applies a deadline to the entire download, even while bytes arrive', async () => {
+    let started = false;
+    await withBootstrap(shell, (_req, res) => {
+      started = true;
+      res.writeHead(200);
+      res.write(script);
+      const drip = setInterval(() => res.write(' '), 100);
+      res.once('close', () => clearInterval(drip));
+    }, async ({ command, run }) => {
+      expect(command).toContain("$c.Timeout='0:1:0'");
+      await expect(run(command.replace("'0:1:0'", "'0:0:1'"))).rejects.toMatchObject({ code: expect.any(Number), killed: false, stdout: '' });
+      expect(started).toBe(true);
+    });
+  }, 10000);
 });
 
 describe('installed Agent PTY', () => {
