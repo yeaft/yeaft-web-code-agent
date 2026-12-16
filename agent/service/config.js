@@ -72,7 +72,7 @@ export function validateInstanceId(instanceId) {
   return normalized;
 }
 
-function readIdentityArgs(args = []) {
+function readIdentityArgs(args = [], resolveName = validateInstanceId) {
   let deprecatedInstanceId = null;
   let explicitName = null;
   for (let i = 0; i < args.length; i++) {
@@ -83,7 +83,7 @@ function readIdentityArgs(args = []) {
       throw new Error(`${arg} requires a value`);
     }
     if (arg === '--name') {
-      explicitName = validateInstanceId(next);
+      explicitName = resolveName(next);
     } else {
       deprecatedInstanceId = validateInstanceId(next);
     }
@@ -123,7 +123,7 @@ export function shouldLoadLegacyLocalConfig(env = process.env) {
 }
 
 export function resolveServiceInstanceId(args = [], env = process.env, options = {}) {
-  const { deprecatedInstanceId, explicitName } = readIdentityArgs(args);
+  const { deprecatedInstanceId, explicitName } = readIdentityArgs(args, options.resolveName);
   if (explicitName) return explicitName;
   if (deprecatedInstanceId) return deprecatedInstanceId;
   if (env.YEAFT_AGENT_INSTANCE) return validateInstanceId(env.YEAFT_AGENT_INSTANCE);

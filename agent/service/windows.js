@@ -1,9 +1,10 @@
 /*
  * Service — Windows (pm2) platform implementation
  */
-import { execSync, spawn } from 'child_process';
+import { execFileSync, execSync, spawn } from 'child_process';
 import { existsSync, mkdirSync, writeFileSync, readFileSync, unlinkSync } from 'fs';
-import { join, dirname } from 'path';
+import { join, dirname, relative } from 'path';
+import { homedir } from 'os';
 import { getConfigDir, getLogDir, getNodePath, getCliPath, getPm2AppName, loadServiceConfig, DEFAULT_INSTANCE_ID } from './config.js';
 import { buildUpgradeInstallCommand } from '../upgrade-command.js';
 
@@ -165,6 +166,19 @@ export function winStop(instanceId = DEFAULT_INSTANCE_ID) {
 }
 
 export function winRestart(instanceId = DEFAULT_INSTANCE_ID) {
+  // One-click installations own a private PM2 daemon. A global CLI must not
+  // accidentally register a second copy of this instance in the default daemon.
+  const config = loadServiceConfig(instanceId);
+  const prefix = join(homedir(), '.yeaft', 'installations', instanceId);
+  const home = join(prefix, 'pm2');
+  if ((!process.env.PM2_HOME || relative(home, process.env.PM2_HOME)) && config?.yeaftDir
+      && !relative(join(prefix, 'data'), config.yeaftDir) && existsSync(join(prefix, '.complete'))) {
+    const pm2 = join(prefix, 'node_modules', 'pm2', 'bin', 'pm2');
+    execFileSync(process.execPath, [pm2, 'restart', getPm2AppName(instanceId)], {
+      env: { ...process.env, PM2_HOME: home }, stdio: 'inherit', timeout: 60000,
+    });
+    return;
+  }
   registerCurrentAgent(instanceId);
 }
 

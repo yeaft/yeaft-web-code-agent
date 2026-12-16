@@ -5,6 +5,7 @@
  *   ⚠️ DO NOT introduce greedy `text.replace(/---ROUTE---[\s\S]*$/g, '')`
  *      style strips on routed message payloads.
  */
+import { renameAgent } from '../service/aliases.js';
 import ctx from '../context.js';
 import { decodeKey } from '../encryption.js';
 import { handleTerminalCreate, handleTerminalInput, handleTerminalResize, handleTerminalClose } from '../terminal.js';
@@ -394,6 +395,20 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
       ctx.proxyPorts = msg.ports || [];
       sendToServer({ type: 'proxy_ports_update', ports: ctx.proxyPorts });
       break;
+
+    case 'rename_agent': {
+      if (socket !== ctx.ws || !msg.requestId) return;
+      const reply = { type: 'rename_agent_result', requestId: msg.requestId, success: false };
+      try {
+        ctx.displayAlias = renameAgent(ctx.CONFIG.instanceId, ctx.CONFIG.agentName, msg.name);
+        reply.name = ctx.displayAlias;
+        reply.success = true;
+      } catch (error) {
+        reply.error = ['INVALID_NAME', 'NAME_CONFLICT'].includes(error.code) ? error.code : 'SAVE_FAILED';
+      }
+      await sendToServer(reply, { isCurrent: () => ctx.ws === socket });
+      break;
+    }
 
     case 'restart_agent':
       await handleRestartAgent({ requestId: msg.requestId, clientId: msg.clientId });

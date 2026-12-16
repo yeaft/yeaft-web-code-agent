@@ -29,6 +29,7 @@ import { clearLocalCosmosPreferences } from '../cosmos/constants.js';
 
 // Helper modules
 import * as wsHelpers from './helpers/websocket.js';
+import * as agentRenameHelpers from './helpers/agent-rename.js';
 import {
   canRetrySessionSend,
   confirmSessionSendsFromTurns,
@@ -8032,6 +8033,10 @@ export const useChatStore = defineStore('chat', {
       return this.requestWorkCenterFeatureSettings('update', agentId, settings);
     },
 
+    renameAgent(agentId, name) {
+      return agentRenameHelpers.renameAgent(this, agentId, name);
+    },
+
     restartAgent(agentId) {
       if (!agentId || this.agentOperations?.[agentId]?.restart?.pending) return false;
       const requestId = `restart-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -10278,6 +10283,7 @@ export const useChatStore = defineStore('chat', {
       wsHelpers.resetConnectionNotice(this);
       this.sessionKey = null;
       this.agents = [];
+      agentRenameHelpers.interruptAgentRenames(this);
       this.clearPluginState();
       this.clearPendingAutoRoutes('logout');
       interruptSessionSends(this, { clearPayloads: true });

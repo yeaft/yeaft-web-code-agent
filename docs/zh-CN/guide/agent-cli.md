@@ -86,6 +86,15 @@ yeaft-agent upgrade --name worker-a
 yeaft-agent restart --name worker-a
 ```
 
+升级 Server 和 Agent 后，在 **Agent 设置** 里选择在线 Agent，点击 **重命名**。支持中文和空格。保存后立即显示新名称，无需重启，不会移动会话、文件或服务配置。例如将 worker-a 改为「办公室电脑」后，在 Agent 所在机器上，用安装时的系统账户和新版 CLI 执行以下任意一条命令，都能重启同一个已安装的服务：
+
+```bash
+yeaft-agent restart --name worker-a
+yeaft-agent restart --name "办公室电脑"
+```
+
+历次不冲突的名字都可以用于重启。遇到重名时，直接用 CLI 执行 `restart --instance worker-a` 指定实例。其他服务管理命令仍使用原始实例 ID。
+
 ### 原生 LLM 配置
 
 每个 `llm` command 都接受 `--config <path>`。未传时 CLI 固定修改 `~/.yeaft/config.json`；这个 subcommand 不会通过 `--name`、`--yeaft-dir` 或 `YEAFT_DIR` 选择 config。

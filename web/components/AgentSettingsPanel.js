@@ -1,4 +1,5 @@
 import { confirmDialog } from '../utils/dialog.js';
+import { supportsAgentRename, validateAgentName } from '../stores/helpers/agent-rename.js';
 import LlmTab from './LlmTab.js';
 import ModernSelect from './ModernSelect.js';
 import QuickSendSettings from './QuickSendSettings.js';
@@ -21,6 +22,17 @@ const DEFAULT_TELEMETRY = Object.freeze({
   traceTextMaxBytes: 262144,
 });
 
+const RENAME_ERRORS = {
+  INVALID_NAME: 'invalidName',
+  NAME_CONFLICT: 'nameConflict',
+  SAVE_FAILED: 'saveFailed',
+  UNSUPPORTED: 'unsupported',
+  OFFLINE: 'offline',
+  DISCONNECTED: 'disconnected',
+  PENDING: 'pending',
+  TIMEOUT: 'timeout',
+};
+
 export default {
   name: 'AgentSettingsPanel',
   components: { LlmTab, ModernSelect, QuickSendSettings },
@@ -35,7 +47,7 @@ export default {
   provide() { return { cosmosSettingsPlanet: Vue.computed(() => this.planetTheme) }; },
   template: `
     <div class="settings-overlay" :class="{ 'cosmos-settings-surface': planetTheme }" :data-planet-theme="planetTheme" @click.self="closePanel">
-      <section ref="dialog" class="agent-settings-dialog" role="dialog" aria-modal="true" tabindex="-1" :aria-label="$t('agentSettings.title')">
+      <section ref="dialog" class="agent-settings-dialog" role="dialog" aria-modal="true" tabindex="-1" :aria-label="$t('agentSettings.title')" @keydown="onDialogKeydown">
         <button class="settings-close agent-settings-close" type="button" :aria-label="$t('common.close')" @click="closePanel">&times;</button>
 
         <div class="agent-settings-body">
@@ -45,7 +57,12 @@ export default {
               <span>{{ $t(planetTheme === 'system' ? 'cosmos.scale.solar' : 'cosmos.planets.' + planetTheme + '.name') }}</span>
             </div>
             <div class="agent-settings-agent-picker">
-              <span class="agent-settings-picker-label">{{ $t('agentSettings.agentList') }}</span>
+              <div class="agent-settings-picker-heading">
+                <span class="agent-settings-picker-label">{{ $t('agentSettings.agentList') }}</span>
+                <button v-if="canRenameAgent && !renameEditing" ref="renameButton" class="btn-ghost" type="button" @click="beginRename">
+                  {{ $t('agentSettings.rename.action') }}
+                </button>
+              </div>
               <ModernSelect
                 :model-value="selectedAgentId"
                 :options="agentOptions"
@@ -55,6 +72,22 @@ export default {
                 :menu-min-width="200"
                 @update:model-value="selectAgent"
               />
+              <form v-if="renameEditing" ref="renameForm" class="agent-settings-rename" @submit.prevent="saveRename">
+                <label>
+                  <span>{{ $t('agentSettings.rename.name') }}</span>
+                  <input ref="renameInput" v-model="renameDraft" type="text" autocomplete="off"
+                         :readonly="renameSaving" :aria-invalid="renameError === 'INVALID_NAME' || renameError === 'NAME_CONFLICT'"
+                         @input="renameError = ''">
+                </label>
+                <p v-if="renameErrorText" class="agent-settings-inline-message error" role="alert">{{ renameErrorText }}</p>
+                <div class="agent-settings-rename-actions">
+                  <button type="submit" class="btn-primary" :disabled="renameSaving || !canRenameAgent">
+                    {{ renameSaving ? $t('common.saving') : $t('common.save') }}
+                  </button>
+                  <button type="button" class="btn-ghost" :disabled="renameSaving" @click="cancelRename">{{ $t('common.cancel') }}</button>
+                </div>
+              </form>
+              <p v-if="renameSaved" class="agent-settings-inline-message" role="status">{{ $t('agentSettings.rename.saved') }}</p>
             </div>
 
             <nav :aria-label="$t('agentSettings.categories')">
@@ -225,6 +258,12 @@ export default {
     return {
       activeCategory: ['operations', 'trace', 'llm', 'quick-send'].includes(this.initialCategory) ? this.initialCategory : 'operations',
       selectedAgentId: null,
+      renameEditing: false,
+      renameDraft: '',
+      renameSaving: false,
+      renameError: '',
+      renameSaved: false,
+      renameGeneration: 0,
       telemetryDraft: { ...DEFAULT_TELEMETRY },
       telemetryLoading: false,
       telemetrySaving: false,
@@ -255,6 +294,11 @@ export default {
       }));
     },
     selectedAgent() { return this.agents.find(agent => agent.id === this.selectedAgentId) || null; },
+    canRenameAgent() { return this.selectedAgent?.online === true && supportsAgentRename(this.selectedAgent); },
+    renameErrorText() {
+      const error = this.renameError || (!this.selectedAgent?.online ? 'OFFLINE' : !this.canRenameAgent ? 'UNSUPPORTED' : '');
+      return error ? this.$t('agentSettings.rename.' + (Object.hasOwn(RENAME_ERRORS, error) ? RENAME_ERRORS[error] : 'failed')) : '';
+    },
     planetTheme() { return this.agentToPlanet ? this.agentToPlanet[this.selectedAgentId] || 'system' : null; },
     upgradeReason() { return this.upgradeReasons?.[this.selectedAgentId] || ''; },
     operations() { return this.store.agentOperations?.[this.selectedAgentId] || {}; },
@@ -303,7 +347,6 @@ export default {
   },
   mounted() {
     this.previousFocus = document.activeElement;
-    document.addEventListener('keydown', this.onDialogKeydown);
     this.$nextTick(() => {
       const focusWorkCenter = this.store.legacyProductSurfacesEnabled && this.initialSection === 'work-center';
       const target = focusWorkCenter
@@ -314,7 +357,7 @@ export default {
     });
   },
   beforeUnmount() {
-    document.removeEventListener('keydown', this.onDialogKeydown);
+    this.renameGeneration += 1;
     const previous = this.previousFocus;
     this.$nextTick(() => { if (previous?.isConnected) previous.focus?.(); });
   },
@@ -350,7 +393,12 @@ export default {
   },
   methods: {
     selectAgent(agentId) {
-      if (this.selectedAgentId !== agentId) this.selectedAgentId = agentId;
+      if (this.selectedAgentId !== agentId) {
+        const hadRenameFocus = this.$refs.renameForm?.contains(document.activeElement);
+        this.selectedAgentId = agentId;
+        this.resetRename();
+        if (hadRenameFocus) this.focusRenameButton();
+      }
       this.telemetryGeneration += 1;
       this.telemetryLoading = false;
       this.telemetrySaving = false;
@@ -369,6 +417,56 @@ export default {
       this.llmMessageError = false;
       const selected = this.agents.find(agent => agent.id === agentId);
       if (agentId && selected?.online) this.loadTelemetry();
+    },
+    resetRename() {
+      this.renameGeneration += 1;
+      this.renameEditing = false;
+      this.renameSaving = false;
+      this.renameError = '';
+      this.renameSaved = false;
+    },
+    beginRename() {
+      this.resetRename();
+      this.renameDraft = this.selectedAgent.name || this.selectedAgent.id;
+      this.renameEditing = true;
+      this.$nextTick(() => {
+        this.$refs.renameInput?.focus();
+        this.$refs.renameInput?.select();
+      });
+    },
+    focusRenameButton() {
+      this.$nextTick(() => (this.$refs.renameButton || this.$refs.dialog)?.focus());
+    },
+    cancelRename() {
+      if (this.renameSaving) return;
+      this.resetRename();
+      this.focusRenameButton();
+    },
+    async saveRename() {
+      if (!this.canRenameAgent || this.renameSaving) return;
+      const name = validateAgentName(this.renameDraft);
+      this.$refs.renameInput?.focus();
+      if (name === null) {
+        this.renameError = 'INVALID_NAME';
+        return;
+      }
+      if (name === this.selectedAgent.name) {
+        this.cancelRename();
+        return;
+      }
+      const generation = this.renameGeneration;
+      this.renameSaving = true;
+      this.renameError = '';
+      const result = await this.store.renameAgent(this.selectedAgentId, name);
+      if (generation !== this.renameGeneration) return;
+      this.renameSaving = false;
+      if (!result.success) {
+        this.renameError = result.error || 'FAILED';
+        return;
+      }
+      this.resetRename();
+      this.renameSaved = true;
+      this.focusRenameButton();
     },
     onLlmMessage(message, isError = false) {
       this.llmMessage = message;
@@ -472,11 +570,13 @@ export default {
       this.$emit('close');
     },
     onDialogKeydown(event) {
-      if (event.defaultPrevented || document.querySelector('.app-dialog-overlay')) return;
+      if (event.isComposing && event.key === 'Escape') event.stopPropagation();
+      if (event.defaultPrevented || event.isComposing || document.querySelector('.app-dialog-overlay')) return;
       if (event.target && !this.$refs.dialog?.contains(event.target)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
-        this.closePanel();
+        if (this.renameEditing) this.cancelRename();
+        else this.closePanel();
         return;
       }
       if (event.key !== 'Tab') return;

@@ -150,7 +150,7 @@ function printHelp() {
     yeaft-agent uninstall [options]    Remove system service
     yeaft-agent start [options]        Start installed service
     yeaft-agent stop [options]         Stop installed service
-    yeaft-agent restart [options]      Restart installed service
+    yeaft-agent restart [--name <name>] Restart installed service by ID or local alias
     yeaft-agent status [options]       Show service status
     yeaft-agent logs [options]         View service logs (follow mode)
     yeaft-agent doctor                 Diagnose service configuration
@@ -495,14 +495,25 @@ function parseLlmArgs(args) {
 }
 
 async function handleServiceCommand(command, args) {
-  warnDeprecatedInstanceArg(args);
+  if (command !== 'restart') warnDeprecatedInstanceArg(args);
+  let restartInstanceId;
+  if (command === 'restart') {
+    try {
+      const { resolveRestartInstanceId } = await import('./service/aliases.js');
+      restartInstanceId = resolveRestartInstanceId(args);
+    } catch (error) {
+      console.error(`Error: ${error.message}`);
+      process.exitCode = 1;
+      return;
+    }
+  }
   const service = await import('./service.js');
   switch (command) {
     case 'install':   await service.install(args); break;
     case 'uninstall': await service.uninstall(args); break;
     case 'start':     await service.start(args); break;
     case 'stop':      await service.stop(args); break;
-    case 'restart':   await service.restart(args); break;
+    case 'restart':   await service.restart([], restartInstanceId); break;
     case 'status':    await service.status(args); break;
     case 'logs':      await service.logs(args); break;
   }

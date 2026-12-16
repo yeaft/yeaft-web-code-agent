@@ -11,6 +11,7 @@ import { maxDbMessageId } from '../messages.js';
 import { invalidateOfflineQueryProgress } from '../query-progress.js';
 import { invalidateOfflineYeaftTurnRetries } from '../yeaft-turn-retry.js';
 import { useCreationDocVersionsStore } from '../../creation-doc-versions.js';
+import { interruptAgentRenames } from '../agent-rename.js';
 
 /**
  * Decide whether the current Yeaft agent just RESTARTED (a fresh process),
@@ -94,6 +95,7 @@ export function handleAgentList(store, msg) {
   const nextOnlineAgentIds = new Set(
     nextAgents.filter(agent => agent?.id && agent.online).map(agent => agent.id),
   );
+  interruptAgentRenames(store, nextOnlineAgentIds);
   // The browser↔Server socket remains connected when an Agent process alone
   // drops. Settle requests owned by that Agent on the online→offline edge so a
   // durable copy cannot leave its source Composer locked forever. Cold-start
@@ -559,7 +561,7 @@ export function handleAgentSelected(store, msg) {
   const isSameAgent = store.currentAgent === msg.agentId;
   const agentInfo = {
     id: msg.agentId,
-    name: msg.agentName,
+    name: store.agents?.find(agent => agent.id === msg.agentId)?.name ?? msg.agentName,
     workDir: msg.workDir,
     capabilities: msg.capabilities || ['terminal', 'file_editor', 'background_tasks'],
     ...(msg.capabilityMetadataProvided === true ? { capabilityMetadataProvided: true } : {}),
