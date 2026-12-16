@@ -200,7 +200,9 @@ export function handleProxyWsAgentMessage(msg) {
 
 // Handle WebSocket upgrade for proxy connections
 export async function handleProxyWebSocketUpgrade(req, socket, head, match) {
-  const agentName = match[1];
+  let agentName;
+  try { agentName = decodeURIComponent(match[1]); }
+  catch { socket.destroy(); return; }
   const port = parseInt(match[2]);
   const path = match[3] || '/';
 

@@ -1,3 +1,4 @@
+import { validAgentAlias } from '../agent-alias.js';
 import {
   agents,
   deleteAgentSettingsRequest,
@@ -37,7 +38,8 @@ async function forwardRegisteredAgentRequest({ client, clientId, agentId, operat
   const agent = agents.get(agentId);
   const allowLegacyReply = !guardedAgent && (!Array.isArray(agent?.capabilities)
     || !agent.capabilities.includes('settings_request_correlation'));
-  const details = guardedAgent ? { upgradeSocket: guardedAgent.ws } : undefined;
+  const details = operation === 'rename' ? { agent: guardedAgent, name: message.name }
+    : guardedAgent ? { upgradeSocket: guardedAgent.ws } : undefined;
   if (!registerAgentSettingsRequest({ agentId, operation, requestId, clientId, allowLegacyReply, details })) {
     await sendToWebClient(client, { type: responseType, agentId, requestId, error: 'Request rejected: too many pending requests or duplicate requestId.' });
     return false;
@@ -83,6 +85,29 @@ export async function handleClientMisc(clientId, client, msg, checkAgentAccess) 
         ...(Number.isSafeInteger(msg.probeId) ? { probeId: msg.probeId } : {}),
       });
       break;
+
+    case 'rename_agent': {
+      const { agentId, requestId } = msg;
+      if (typeof agentId !== 'string' || !agentId || typeof requestId !== 'string' || !requestId || requestId.length > 128) break;
+      const reject = error => sendToWebClient(client, { type: 'rename_agent_result', agentId, requestId, success: false, error });
+      const agent = agents.get(agentId);
+      if (!await checkAgentAccess(agentId) || !agent || agents.get(agentId) !== agent) {
+        await reject('UNAVAILABLE');
+        break;
+      }
+      if (!agent.capabilities?.includes('agent_rename')) {
+        await reject('UNSUPPORTED');
+        break;
+      }
+      const name = typeof msg.name === 'string' ? msg.name.trim() : '';
+      if (!validAgentAlias(name)) {
+        await reject('INVALID_NAME');
+        break;
+      }
+      await forwardRegisteredAgentRequest({ client, clientId, agentId, requestId, operation: 'rename', guardedAgent: agent,
+        message: { type: 'rename_agent', requestId, name }, responseType: 'rename_agent_result' });
+      break;
+    }
 
     case 'restart_agent': {
       const restartAgentId = msg.agentId;

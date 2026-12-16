@@ -4,7 +4,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { launchLocalInBackground, runLocal } from '../../agent/local-run.js';
+import { launchLocalInBackground, matchesLocalAgent, runLocal } from '../../agent/local-run.js';
 
 function fakeChild() {
   const child = new EventEmitter();
@@ -31,6 +31,11 @@ async function freeLoopbackPort() {
 }
 
 describe('yeaft local child processes', () => {
+  it('probes the stable local identity after a display rename', () => {
+    expect(matchesLocalAgent({ instanceId: 'desk', name: '办公室' }, 'desk')).toBe(true);
+    expect(matchesLocalAgent({ id: 'other', name: 'desk' }, 'desk')).toBe(false);
+  });
+
   let dir = null;
 
   afterEach(() => {

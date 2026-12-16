@@ -16,6 +16,7 @@ import { getSystemdServicePath, linuxInstall, linuxUninstall, linuxStart, linuxS
 import { getLaunchdPlistPath, macInstall, macUninstall, macStart, macStop, macRestart, macStatus, macLogs } from './macos.js';
 import { winInstall, winUninstall, winStart, winStop, winRestart, winStatus, winLogs } from './windows.js';
 import { doctor } from './doctor.js';
+import { resolveRestartInstanceId } from './aliases.js';
 
 export {
   getConfigDir, getLogDir, getConfigPath,
@@ -137,8 +138,7 @@ export function stop(args = []) {
   else if (os === 'win32') winStop(instanceId);
 }
 
-export function restart(args = []) {
-  const instanceId = resolveServiceInstanceId(args, process.env, { management: true });
+export function restart(args = [], instanceId = resolveRestartInstanceId(args)) {
   ensureInstalled(instanceId);
   if (os === 'linux') linuxRestart(instanceId);
   else if (os === 'darwin') macRestart(instanceId);

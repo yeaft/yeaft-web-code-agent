@@ -412,12 +412,13 @@ export async function forwardToAgent(agentId, msg) {
 
 // 通过 agent name 查找 agent
 export function findAgentByName(agentName) {
+  let match = null;
   for (const [id, agent] of agents) {
-    if (agent.name === agentName || id === agentName) {
-      return { id, agent };
-    }
+    if ((agent.proxyName ?? agent.name) !== agentName && id !== agentName) continue;
+    if (match) return null;
+    match = { id, agent };
   }
-  return null;
+  return match;
 }
 
 /**

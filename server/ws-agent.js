@@ -4,6 +4,7 @@ import { CONFIG } from './config.js';
 import { verifyAgent } from './auth.js';
 
 import { encodeKey } from './encryption.js';
+import { validAgentAlias } from './agent-alias.js';
 import { agents, pendingAgentConnections, takeAgentSettingsRequestsForAgent, webClients } from './context.js';
 import { agentInventoryDb, userDb } from './database.js';
 import {
@@ -209,6 +210,7 @@ export function handleAgentConnection(ws, url, { maxPayload } = {}) {
             agentPlatform,
             maxPayload,
             peerPublicKey,
+            msg.displayAlias,
           );
           pruneAgentConnectionGenerations();
         }
@@ -309,7 +311,7 @@ function handleAgentDisconnect(agentId, agentName, ws) {
       continue;
     }
     const responseTypes = {
-      restart: 'restart_agent_ack', dream: 'dream_enabled_changed', upgrade: 'upgrade_agent_ack',
+      rename: 'rename_agent_result', restart: 'restart_agent_ack', dream: 'dream_enabled_changed', upgrade: 'upgrade_agent_ack',
       'plugins:load': 'yeaft_plugins', 'plugins:update': 'yeaft_plugins_updated',
       'telemetry:load': 'telemetry_settings', 'telemetry:update': 'telemetry_settings_updated',
     };
@@ -332,7 +334,7 @@ function handleAgentDisconnect(agentId, agentName, ws) {
   broadcastAgentList();
 }
 
-function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, capabilities = [], capabilityMetadataProvided = false, ownerId = null, ownerUsername = null, agentVersion = null, instanceId = null, agentPlatform = null, maxPayload, peerPublicKey = null) {
+function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, capabilities = [], capabilityMetadataProvided = false, ownerId = null, ownerUsername = null, agentVersion = null, instanceId = null, agentPlatform = null, maxPayload, peerPublicKey = null, displayAlias = null) {
   // 如果是重连，保留 conversations；否则（server 重启）创建空 Map
   const existingAgent = agents.get(agentId);
   const conversations = existingAgent?.conversations || new Map();
@@ -363,7 +365,9 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
   if (existingAgent) clearCosmicWebAiRequestsForAgent(agentId, existingAgent);
   agents.set(agentId, {
     ws,
-    name: agentName,
+    // Proxy links use the original registration name, never a mutable display alias.
+    proxyName: agentName,
+    name: validAgentAlias(displayAlias) ? displayAlias : agentName,
     instanceId,
     workDir,
     conversations,
@@ -410,6 +414,10 @@ function completeAgentRegistration(ws, agentId, agentName, workDir, sessionKey, 
         if (pending.details && client.userId === pending.details.userId) {
           void sendCliConversationStartRejection(client, agentId, pending.operation, pending.details, 'agent_unavailable');
         }
+        continue;
+      }
+      if (pending.operation === 'rename') {
+        void sendToWebClient(client, { type: 'rename_agent_result', agentId, requestId: pending.requestId, success: false, error: 'UNAVAILABLE' });
         continue;
       }
       void sendToWebClient(client, { type: 'upgrade_agent_ack', agentId, requestId: pending.requestId,
@@ -487,6 +495,7 @@ async function handleAgentMessage(agentId, msg, ws, frameBytes) {
     'conversation_list', 'conversation_created', 'conversation_resumed', 'conversation_start_rejected',
     'agent_sync_complete', 'sync_sessions', 'proxy_response', 'proxy_response_chunk',
     'proxy_response_end', 'proxy_ports_update', 'proxy_ws_opened', 'proxy_ws_message',
+    'rename_agent_result',
     'proxy_ws_closed', 'proxy_ws_error', 'restart_agent_ack', 'upgrade_agent_ack',
     'directory_listing', 'folders_list', 'models_list', 'yeaft_output', 'yeaft_session_output', 'session_output', 'yeaft_session_routed', 'yeaft_auto_route_commit_project', 'yeaft_asset_put',
     'yeaft_history_chunk', 'yeaft_history_outline', 'yeaft_history_search_result', 'yeaft_history_window', 'yeaft_session_retry_result', 'slash_commands_update', 'agent_metrics',

@@ -36,6 +36,25 @@
   padding: 0 0 18px;
 }
 
+.agent-settings-picker-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.agent-settings-rename {
+  display: grid;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.agent-settings-rename-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
 .agent-settings-picker-label {
   display: block;
   margin: 0 4px 7px;
@@ -132,6 +151,9 @@
   gap: 16px;
   margin-bottom: 22px;
 }
+
+.agent-settings-identity > div { min-width: 0; }
+.agent-settings-identity h3 { overflow-wrap: anywhere; }
 
 .agent-settings-identity h3,
 .agent-settings-section h4 {
@@ -287,14 +309,16 @@
   padding-top: 14px;
 }
 
-.agent-settings-input-grid span {
+.agent-settings-input-grid span,
+.agent-settings-rename label span {
   display: block;
   margin-bottom: 6px;
   color: var(--text-muted);
   font-size: 11px;
 }
 
-.agent-settings-input-grid input {
+.agent-settings-input-grid input,
+.agent-settings-rename input {
   width: 100%;
   box-sizing: border-box;
   min-height: 38px;
@@ -306,7 +330,8 @@
   font: inherit;
 }
 
-.agent-settings-input-grid input:focus {
+.agent-settings-input-grid input:focus,
+.agent-settings-rename input:focus {
   border-color: var(--accent-blue);
   outline: none;
 }
@@ -455,6 +480,7 @@
   .agent-settings-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
   .agent-settings-nav { padding: 10px 46px 8px 10px; border-right: 0; border-bottom: 1px solid var(--border-color); }
   .agent-settings-agent-picker { padding: 0 0 8px; }
+  .cosmos-settings-surface .agent-settings-picker-heading { padding-inline-end: 44px; }
   .agent-settings-picker-label { margin-left: 2px; }
   .agent-settings-nav nav { flex-direction: row; overflow-x: auto; }
   .agent-settings-nav-item { width: auto; min-width: max-content; }

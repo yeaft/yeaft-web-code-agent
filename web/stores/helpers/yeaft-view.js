@@ -142,6 +142,7 @@ export function applyEnterYeaftTransition(store) {
  *   _yeaftTransitionActive: boolean,
  *   _savedActiveConversations: string[] | null,
  *   _savedChatIdentity: { agentId: string | null, agentInfo: object | null, workDir: string | null } | null,
+ *   agents?: { id: string, name?: string }[],
  * }} store
  * @returns {{ agentId: string | null, agentInfo: object | null, workDir: string | null } | null}
  */
@@ -151,7 +152,10 @@ export function applyLeaveYeaftTransition(store) {
   store.activeConversations = store._savedActiveConversations || [];
   if (chatIdentity) {
     store.currentAgent = chatIdentity.agentId;
-    store.currentAgentInfo = chatIdentity.agentInfo;
+    const liveName = store.agents?.find(agent => agent.id === chatIdentity.agentId)?.name;
+    // Restore Chat-specific state without restoring a pre-rename label.
+    store.currentAgentInfo = chatIdentity.agentInfo && liveName && liveName !== chatIdentity.agentInfo.name
+      ? { ...chatIdentity.agentInfo, name: liveName } : chatIdentity.agentInfo;
     store.currentWorkDir = chatIdentity.workDir;
   }
   store._savedActiveConversations = null;

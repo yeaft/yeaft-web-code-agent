@@ -19,10 +19,21 @@ const numberMetric = (value) => {
 async function sendAgentSettingsReply(agentId, agent, operation, msg, payload) {
   const pending = consumeAgentSettingsRequest({
     agentId, operation, requestId: msg.requestId,
-    matches: request => !request.details?.upgradeSocket || request.details.upgradeSocket === agent.ws,
+    matches: request => operation === 'rename'
+      ? agents.get(agentId) === agent && request.details?.agent === agent && (!msg.success || request.details.name === msg.name)
+      : !request.details?.upgradeSocket || request.details.upgradeSocket === agent.ws,
     upgradeHandoff: operation === 'upgrade' && msg.success === true && !msg.alreadyLatest && msg.pendingRestart === true,
   });
   if (!pending) return false;
+  if (operation === 'rename' && payload.success) {
+    agent.name = msg.name;
+    try {
+      agentInventoryDb.upsert({ ...agent, id: agentId });
+    } catch (error) {
+      console.error(`[AgentInventory] Failed to persist name for ${agentId}:`, error.message);
+    }
+    await broadcastAgentList();
+  }
   if (!msg.requestId) payload.requestId = pending.requestId;
   const client = webClients.get(pending.clientId);
   if (!client?.authenticated || (!CONFIG.skipAuth
@@ -205,6 +216,16 @@ export async function handleAgentSync(agentId, agent, msg) {
         a.proxyPorts = msg.ports || [];
         await broadcastAgentList();
       }
+      break;
+    }
+
+    case 'rename_agent_result': {
+      const result = msg.success === true ? { success: true, name: msg.name } : {
+        success: false, error: ['INVALID_NAME', 'NAME_CONFLICT'].includes(msg.error) ? msg.error : 'SAVE_FAILED',
+      };
+      await sendAgentSettingsReply(agentId, agent, 'rename', msg, {
+        type: 'rename_agent_result', agentId, requestId: msg.requestId, ...result,
+      });
       break;
     }
 

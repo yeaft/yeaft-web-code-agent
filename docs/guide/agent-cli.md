@@ -68,6 +68,15 @@ yeaft-agent upgrade --name worker-a
 yeaft-agent restart --name worker-a
 ```
 
+In **Agent settings**, select an online Agent and choose **Rename**. Update the Server and Agent first. The new name appears without restarting or moving sessions, files or service configuration. Names can include Chinese characters and spaces. On the Agent machine, use the same OS account and an updated CLI. Both commands below restart the same installed service after renaming worker-a to Office PC:
+
+```bash
+yeaft-agent restart --name worker-a
+yeaft-agent restart --name "Office PC"
+```
+
+Earlier unique names remain valid for restart. If a name becomes ambiguous, use the CLI directly with `restart --instance worker-a`. Other service commands still use the original instance ID.
+
 ### Native LLM configuration
 
 Every `llm` command accepts `--config <path>`. Without it, the CLI always edits `~/.yeaft/config.json`; `--name`, `--yeaft-dir`, and `YEAFT_DIR` do not select a config for this subcommand.

@@ -1,4 +1,5 @@
 import WebSocket from 'ws';
+import { readAgentAlias } from '../service/aliases.js';
 import ctx from '../context.js';
 import { sendToServer, parseMessage } from './buffer.js';
 import { startAgentHeartbeat, stopAgentHeartbeat, scheduleReconnect } from './heartbeat.js';
@@ -27,6 +28,8 @@ export function connect(WebSocketImpl = WebSocket) {
   // instanceId is the stable local service identity; agentName is display-only.
   // Old configs without instanceId still use agentName for backward-compatible identity.
   const instanceId = ctx.CONFIG.instanceId || ctx.CONFIG.agentName;
+  // Keep config unchanged: the default workDir and legacy identity depend on agentName.
+  ctx.displayAlias = ctx.CONFIG.instanceId ? readAgentAlias(instanceId, ctx.CONFIG) : '';
   const params = new URLSearchParams({
     type: 'agent',
     id: instanceId,
@@ -91,6 +94,7 @@ export function connect(WebSocketImpl = WebSocket) {
           type: 'auth',
           tempId: msg.tempId,
           secret: ctx.CONFIG.agentSecret,
+          ...(ctx.displayAlias ? { displayAlias: ctx.displayAlias } : {}),
           capabilities: ctx.agentCapabilities,
           version: ctx.agentVersion,
           platform: process.platform,

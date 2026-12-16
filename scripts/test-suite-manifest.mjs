@@ -3,6 +3,9 @@ const TEST_FILE_PATTERN = /\.(?:test|spec)\.(?:[cm]?[jt]sx?)$/;
 
 export const CORE_TEST_FILES = Object.freeze([
   "test/agent-installer.test.js",
+  "test/agent/service-aliases.test.js",
+  "test/server/agent-rename.test.js",
+  "test/agent/rename-connection.test.js",
   "test/windows-installer.test.js",
   "test/agent-package-bin.test.js",
   "test/publish-agent-npm.test.js",
@@ -126,6 +129,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/web/scheduled-task-ui.test.js",
   "test/web/safe-message-markdown.test.js",
   "test/web/stores/auth-session-refresh.test.js",
+  "test/web/stores/agent-rename.test.js",
   "test/web/stores/load-more-yeaft-history.test.js",
   "test/web/stores/websocket-auth-token-race.test.js",
   "test/web/waiting-hoops.test.js",
@@ -147,6 +151,7 @@ export const E2E_TEST_FILES = Object.freeze([
   "e2e/tests/ui/boss-key.spec.js",
   "e2e/tests/ui/llm-routing-settings.spec.js",
   "e2e/tests/ui/mobile-settings.spec.js",
+  "e2e/tests/ui/agent-rename.spec.js",
   "e2e/tests/gemini-api.spec.js",
   "e2e/tests/ui/failed-turn-retry.spec.js",
   "e2e/tests/ui/query-progress.spec.js",

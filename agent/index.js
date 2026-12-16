@@ -137,6 +137,7 @@ if (!process.env.WORK_DIR && !fileConfig.workDir) {
 }
 
 const CONFIG = {
+  local: IS_LOCAL_RUN,
   instanceId: INSTANCE_ID,
   serverUrl: process.env.SERVER_URL || fileConfig.serverUrl,
   agentName: AGENT_NAME,
@@ -169,7 +170,7 @@ ctx.saveConfig = saveConfig;
 ctx.peerService = new PeerService({
   sendToServer: (msg) => ctx.sendToServer?.(msg),
   getSelfAgentId: () => ctx.agentId || ctx.AGENT_ID || null,
-  getSelfAgentName: () => ctx.CONFIG?.agentName || 'local-agent',
+  getSelfAgentName: () => ctx.displayAlias || ctx.CONFIG?.agentName || 'local-agent',
   getYeaftDir: () => ctx.CONFIG?.yeaftDir || '',
   getWorkDir: () => ctx.CONFIG?.workDir || process.cwd(),
 });
@@ -188,7 +189,7 @@ async function detectCapabilities() {
   // flip `agent.encryptOutbound = false`, stopping outbound encryption
   // to this peer. Old servers ignore the unknown capability token.
   const capabilities = ['scheduled_tasks', 'scheduled_task_month_days', 'background_tasks', 'file_editor', 'ping_session', 'plaintext-ok', 'workbench_session_routes', 'workbench_request_correlation', 'workbench_terminal_cleanup_fence', 'workbench_file_content_chunks', 'workbench_video_stream', 'session_history_search', 'session_discovery', 'session_shared_knowledge', 'session_auto_route', 'session_history_outline', 'session_history_window_prefetch', 'session_fork_from_turn', 'session_fork_while_running', 'session_merge', 'session_delete_turn', 'session_turn_retry', 'session_turn_pause', 'session_send_retry', 'session_scenes', 'session_collaboration', 'session_collaboration_natural', 'file_reference_resolution', 'response_image_preview', 'yeaft_plugins', 'yeaft_managed_skills', 'settings_request_correlation', 'tool_stats_request_correlation', 'cosmic_web_briefing', 'cosmic_web_research', 'cosmic_web_follow_up', 'cosmic_web_radar', 'cosmic_web_cancel'];
-  capabilities.push('creations', 'session_attachment_refs', 'conversation_start_correlation', 'peer_agent_collab', getAgentUpgradeCapability());
+  capabilities.push('agent_rename', 'creations', 'session_attachment_refs', 'conversation_start_correlation', 'peer_agent_collab', getAgentUpgradeCapability());
   if (supportsIdleRemoteUpgrade()) capabilities.push(IDLE_REMOTE_UPGRADE_CAPABILITY);
   if (supportsCreationWorkbenchFiles()) capabilities.push('creation_workbench_files', 'creation_import_source_folder', 'creation_doc_versions', 'creation_doc_versions_enhanced');
   // Scenes added after 'session_scenes' shipped are advertised one by one.

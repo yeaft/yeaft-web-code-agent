@@ -59,7 +59,7 @@ export function adaptLegacySidebarSessionCatalog(store, sessions = []) {
     return true;
   }).map((row, index) => ({
     ...row,
-    agentName: row.agentName || agents.get(row.routeRef.agentId)?.name || '',
+    agentName: agents.get(row.routeRef.agentId)?.name || row.agentName || '',
     availability: agents.get(row.routeRef.agentId)?.online ? 'online' : 'offline',
     workDir: row.workDir || '',
     hidden: false,
@@ -74,9 +74,15 @@ export function sidebarSessionCatalogRows(store, sessions = []) {
   }
   // Unknown is not legacy: cold sockets must wait for authority. Reconnects
   // may show the previous identity-fenced read model, but cannot mutate it.
-  return store.sessionCatalog.length > 0 || store.sessionCatalogLoaded
+  const rows = store.sessionCatalog.length > 0 || store.sessionCatalogLoaded
     ? store.sessionCatalog
     : store.sidebarLegacySessionCatalog;
+  // Keep offline labels from the cache, but don't let it mask a live rename.
+  const names = new Map((store.agents || []).map(agent => [agent.id, agent.name]));
+  return rows.map(row => {
+    const name = names.get(row.routeRef?.agentId);
+    return name && name !== row.agentName ? { ...row, agentName: name } : row;
+  });
 }
 
 export function sidebarSessionCatalogIsLoading(store, sessions = []) {

@@ -22,6 +22,7 @@ import { applyDebugRawRequestDelta } from '../../components/yeaft-debug-helpers.
 import { readLastViewedYeaftSession } from './yeaft-session-identity.js';
 import { legacySidebarCatalogReady, sidebarCatalogAuthIsCurrent } from './sidebar-session-catalog.js';
 import { handleAgentList, handleAgentSelected } from './handlers/agentHandler.js';
+import { handleAgentRenameResult } from './agent-rename.js';
 import {
   handleConversationCreated,
   handleConversationResumed,
@@ -505,6 +506,10 @@ export function handleMessage(store, msg) {
       // Work Center projects live scheduler changes through work_center_event.
       // Routine inventory frames also carry latency/status updates, so refreshing
       // here turns every broadcast into a visible loading → empty/content cycle.
+      break;
+
+    case 'rename_agent_result':
+      handleAgentRenameResult(store, msg);
       break;
 
     case 'yeaft_session_hydrate': {

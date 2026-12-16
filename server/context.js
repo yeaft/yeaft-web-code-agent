@@ -101,7 +101,7 @@ function agentSettingsRequestKey(agentId, requestId) {
 
 function pruneAgentSettingsRequests(now = Date.now()) {
   for (const [key, pending] of pendingAgentSettingsRequests) {
-    if (!pending || pending.expiresAt <= now || !webClients.has(pending.clientId)) {
+    if (!pending || pending.expiresAt <= now || (pending.operation !== 'rename' && !webClients.has(pending.clientId))) {
       pendingAgentSettingsRequests.delete(key);
     }
   }
@@ -117,7 +117,7 @@ export function registerAgentSettingsRequest({ agentId, operation, requestId, cl
   let clientPending = 0;
   for (const pending of pendingAgentSettingsRequests.values()) {
     if (pending?.clientId === clientId) clientPending++;
-    if (allowLegacyReply && pending?.agentId === agentId && pending?.operation === operation) return false;
+    if ((allowLegacyReply || operation === 'rename') && pending?.agentId === agentId && pending?.operation === operation) return false;
   }
   if (clientPending >= AGENT_SETTINGS_REQUEST_MAX_PENDING_PER_CLIENT
       || pendingAgentSettingsRequests.size >= AGENT_SETTINGS_REQUEST_MAX_PENDING) return false;
@@ -173,7 +173,10 @@ export function deleteAgentSettingsRequest({ agentId, requestId, clientId = null
 export function clearAgentSettingsRequestsForClient(clientId) {
   if (!clientId) return;
   for (const [key, pending] of pendingAgentSettingsRequests) {
-    if (pending?.clientId === clientId) pendingAgentSettingsRequests.delete(key);
+    if (pending?.clientId !== clientId) continue;
+    // A committed rename still has to reach other tabs if its requester closes.
+    if (pending.operation === 'rename') pending.clientId = null;
+    else pendingAgentSettingsRequests.delete(key);
   }
 }
 

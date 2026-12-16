@@ -6,6 +6,7 @@ import { useAuthStore } from '../auth.js';
 import { encrypt, decrypt, isEncrypted } from '../../utils/encryption.js';
 import { clearSessionLoading } from './session.js';
 import { interruptSessionSends } from './yeaft-send-delivery.js';
+import { interruptAgentRenames } from './agent-rename.js';
 import { interruptYeaftHistoryLoads } from './yeaft-history-load.js';
 import { bindScheduledTaskNotificationOwner } from './scheduled-tasks.js';
 import {
@@ -305,6 +306,7 @@ export function connect(store) {
   }
 
   store.authenticated = false;
+  interruptAgentRenames(store);
   store._wsCorrelatedHeartbeat = false;
   store.connectionState = store.reconnectAttempts > 0 ? 'reconnecting' : 'connecting';
   syncConnectionNotice(store);
@@ -453,6 +455,7 @@ export function connect(store) {
     store._wsConnectTimer = null;
     store.ws = null;
     interruptSessionSends(store);
+    interruptAgentRenames(store);
     console.log('[WS] Disconnected:', event.code, event.reason);
     store.interruptYeaftTurnDeletions?.();
     store.interruptYeaftTurnRetries?.();
