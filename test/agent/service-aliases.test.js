@@ -272,3 +272,13 @@ it('separates local and remote services sharing an ID and fences replaced data r
   expect(() => resolveRestartInstanceId(['--name', 'remote office'])).toThrow(/data root/);
   expect(resolveRestartInstanceId(['--name', id])).toBe(id);
 });
+
+it.runIf(process.platform !== 'win32')('resolves a relative data root against the service working directory, never the restart caller', () => {
+  const path = configured('desk', 'desk');
+  const install = workDir => writeFileSync(path, JSON.stringify({ instanceId: 'desk', workDir, yeaftDir: 'data' }));
+  install(join(root, 'old'));
+  renameAgent('desk', 'desk', 'Office PC', { yeaftDir: join(root, 'old', 'data') });
+  expect(resolveRestartInstanceId(['--name', 'Office PC'])).toBe('desk');
+  install(join(root, 'new'));
+  expect(() => resolveRestartInstanceId(['--name', 'Office PC'])).toThrow(/data root/);
+});
