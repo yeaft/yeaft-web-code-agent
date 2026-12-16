@@ -26,13 +26,13 @@ Linux / macOS 示例（将示例地址和 Secret 换成实际值）：
 (s=$(curl -q -fsS -m60 -w '%{http_code}' --tlsv1.2 'https://your-server.com/installers/install.sh') && case "$s" in ?*200) sh -c "${s%200}" install --server 'wss://your-server.com' --secret 'YOUR_AGENT_SECRET';; *) false;; esac)
 ```
 
-Windows PowerShell 5.1+ 示例（使用系统自带的 `curl.exe`）：
+Windows PowerShell 5.1 或 PowerShell 7 示例（使用内置的 .NET HTTP 客户端，不需要 `curl.exe`）：
 
 ```powershell
-& { $s=(curl.exe -q -fsS -m60 -w '%{http_code}' --tlsv1.2 'https://your-server.com/installers/install.ps1') -join [char]10; if ($LASTEXITCODE -or $s -notlike '?*200') { throw 'Installer download failed' }; & ([scriptblock]::Create($s.Substring(0,$s.Length-3))) -Server 'wss://your-server.com' -Secret 'YOUR_AGENT_SECRET' }
+& {$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Net.Http; $c=[Net.Http.HttpClient]::new([Net.Http.HttpClientHandler]@{AllowAutoRedirect=$false}); try{$c.Timeout='0:1:0'; $r=$c.GetAsync('https://your-server.com/installers/install.ps1').GetAwaiter().GetResult(); try{if($r.StatusCode -ne 200){throw ('Installer HTTP '+[int]$r.StatusCode)}; $s=$r.Content.ReadAsStringAsync().GetAwaiter().GetResult()}finally{$r.Dispose()} }finally{$c.Dispose()}; if(!$s){throw 'Empty installer'}; & ([scriptblock]::Create($s)) -Server 'wss://your-server.com' -Secret 'YOUR_AGENT_SECRET'}
 ```
 
-两个入口都先完整下载脚本再执行，不跟随重定向。也可以先下载、检查脚本，再使用相同参数执行；只运行你信任的服务器提供的脚本，公网部署使用 HTTPS。
+两条命令都只在 60 秒内收到 HTTP 200 并完整下载脚本后执行，不跟随重定向，下载请求也不携带 Secret。也可以先下载、检查脚本，再使用相同参数执行；只运行你信任的服务器提供的脚本，公网部署使用 HTTPS。
 
 安装行为：
 
