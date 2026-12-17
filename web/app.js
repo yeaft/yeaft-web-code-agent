@@ -79,7 +79,7 @@ const App = {
       bossKeyCovered.value = bossKeyCoverStorage(owner);
     }, { immediate: true, flush: 'sync' });
 
-    function closeOldSurfaces({ history = false } = {}) {
+    function closeOldSurfaces() {
       // An explicit jump (including to the current route or to Loading)
       // supersedes any deferred create/restore/fork navigation.
       chatStore.sessionBranchNavigationGeneration++;
@@ -95,7 +95,7 @@ const App = {
       chatStore.pendingUnifiedSessionSettings = null;
       chatStore.closeBtw();
       chatStore.activeRightPanel = null;
-      if (!history && chatStore.workbenchExpanded) chatStore.toggleWorkbench();
+      // Closing here would save the outgoing Workbench as manually closed.
     }
 
     function canOpenSessionJump(row) {
@@ -114,7 +114,7 @@ const App = {
       if (chatStore.uiMode === 'cosmos' && cosmosPage.value) {
         if (!cosmosPage.value.openSessionJump(row, { history })) return false;
       } else {
-        const navigationFrom = history ? chatStore.visibleSessionNavigationOrigin() : null;
+        const navigationFrom = bossKeyCovered.value ? null : chatStore.visibleSessionNavigationOrigin();
         if (!chatStore.openCatalogSession(row, { navigationFrom })) return false;
         if (chatStore.uiMode === 'cosmos') initialCosmosSession.value = row;
         else if (!history) classicSurfaceEpoch.value++;
@@ -144,7 +144,7 @@ const App = {
         const row = rows.find(candidate => sameSessionRoute(candidate.routeRef, route));
         if (!row || !canOpenSessionJump(row)) return false;
         initialCosmosSession.value = null;
-        closeOldSurfaces({ history: true });
+        closeOldSurfaces();
         return openSessionJump(row, { history: true });
       });
     }
