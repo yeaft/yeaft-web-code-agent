@@ -5,7 +5,7 @@ import { tmpdir } from 'os';
 import { createRequire } from 'node:module';
 import { SubAgentToolRegistry } from '../../../agent/yeaft/sub-agent/execution-control.js';
 import { Engine } from '../../../agent/yeaft/engine.js';
-import { selectProjectDocContext } from '../../../agent/yeaft/sessions/project-doc.js';
+import { selectProjectDocContext, shellProjectDocPreload } from '../../../agent/yeaft/sessions/project-doc.js';
 import { AdapterRouter, filterEffortForModel, normalizeModelEntry } from '../../../agent/yeaft/llm/router.js';
 import { WorkCenterResourceAdapter } from '../../../agent/yeaft/work-center/resource-control.js';
 import { withUsageAccounting } from '../../../agent/yeaft/llm/usage-accounting.js';
@@ -1458,7 +1458,7 @@ WORK_CENTER_BODY
 ## Release
 RELEASE_BODY`;
 
-    async function runWithDoc(source, responses, tools, onRequest = () => {}, prompt = 'inspect repository') {
+    async function runWithDoc(source, responses, tools, onRequest = () => {}, prompt = 'inspect repository', modelInfo) {
       const workDir = mkdtempSync(join(tmpdir(), 'yeaft-project-doc-gate-'));
       try {
         if (source != null) writeFileSync(join(workDir, 'CLAUDE.md'), source);
@@ -1469,7 +1469,7 @@ RELEASE_BODY`;
           yield* responses[requests.length - 1];
         } };
         const toolStats = new ToolUsageStats({ path: join(workDir, 'stats.json') });
-        const engine = new Engine({ adapter, trace, toolStats, config: { model: 'test-model', maxOutputTokens: 1024 } });
+        const engine = new Engine({ adapter, trace, toolStats, config: { model: 'test-model', maxOutputTokens: 1024, modelInfo } });
         for (const tool of tools) engine.registerTool(tool);
         const events = [];
         for await (const event of engine.query({ prompt, workDir })) events.push(event);
@@ -1482,11 +1482,28 @@ RELEASE_BODY`;
 
     it('uses recent structured shell calls, not tool prose, and keeps non-shell requests scoped', () => {
       const recent = [{ role: 'assistant', toolCalls: [{ name: 'Bash' }] }];
-      const select = (messages, shellAvailable = true) => selectProjectDocContext(document(), { messages, shellAvailable });
+      const context = selectProjectDocContext(document());
+      const select = messages => shellProjectDocPreload(document(), context, 'continue', messages);
       expect(select(recent).scoped).toBe(false);
-      expect(select(recent, false).scoped).toBe(true);
-      expect(select([{ role: 'tool', content: 'Bash npm test' }]).scoped).toBe(true);
-      expect(select([...recent, ...Array(6).fill({ role: 'user', content: 'continue' })]).scoped).toBe(true);
+      expect(context.scoped).toBe(true);
+      expect(select([{ role: 'tool', content: 'Bash npm test' }])).toBeNull();
+      expect(select([...recent, ...Array(6).fill({ role: 'user', content: 'continue' })])).toBeNull();
+    });
+
+    it('keeps the user request instead of speculative rules and stops if required rules cannot fit', async () => {
+      const source = document().replace(/(Stable instruction\.\n)+/, 'Core instruction.\n')
+        .replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(30000));
+      const shell = id => call(id, 'Bash', { command: 'npm test' });
+      const execute = vi.fn(async () => 'ok');
+      const prompt = 'fix agent regression KEEP_THIS_REQUEST';
+      const { requests, events } = await runWithDoc(source, [
+        [shell('first'), toolStop], [shell('retry'), toolStop], done,
+      ], [{ name: 'Bash', execute }], undefined, prompt, { contextWindow: 8192, maxOutput: 1024 });
+      expect(requests[0].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
+      expect(String(requests[0].system).includes('WORK_CENTER_BODY')).toBe(false);
+      expect(requests).toHaveLength(1);
+      expect(events.find(e => e.type === 'error')?.error?.message).toMatch(/project rules/i);
+      expect(execute).not.toHaveBeenCalled();
     });
 
     it('includes shell rules before a coding task issues its first batch, but fences subsequent source changes', async () => {

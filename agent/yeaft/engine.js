@@ -31,6 +31,7 @@ import {
   readProjectDoc,
   pickProjectDocFile,
   selectProjectDocContext,
+  shellProjectDocPreload,
   projectDocPathHintsFromToolCall,
   projectDocToolCallNeedsWriteReview,
   projectDocWriteScopesNeedingReload,
@@ -2760,9 +2761,12 @@ export class Engine {
       messages,
       pathHints: projectDocLoadedPathHints,
       forcedScopes: resume?.projectDocScopes,
-      shellAvailable: activeToolNames.has('Bash'),
       language: this.#config.language || 'en',
     });
+    // Keep speculative rules out of the write gate until the request actually
+    // carrying them succeeds. A retry may use a smaller route or tighter budget.
+    let shellPreload = activeToolNames.has('Bash')
+      ? shellProjectDocPreload(projectDocSource, projectDocContext, prompt, messages) : null;
     let { resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
       skillManager: this.#skillManager,
       prompt,
@@ -2776,7 +2780,7 @@ export class Engine {
     const includeSubAgentCatalogNotice = !isSubAgent && !vpPersona?.subAgent
       && activeToolNames?.has('SpawnAgent');
     let promptNotices = [];
-    const buildCurrentSystemPrompt = () => {
+    const buildCurrentSystemPrompt = (doc = projectDocContext) => {
       const effectivePromptNotices = [...promptNotices];
       if (explicitLegacyCollaboration) {
         const target = JSON.stringify(inboundEnvelope._sessionCollaborationTarget);
@@ -2803,7 +2807,7 @@ export class Engine {
         projectInstruction,
         projectLabel,
         workCenterInstructions,
-        projectDoc: projectDocContext.text,
+        projectDoc: doc.text,
         promptNotices: effectivePromptNotices,
         explicitSkillName,
         resolvedSkillContent,
@@ -3428,6 +3432,7 @@ export class Engine {
       let requestDebugMessages = [];
       let requestInputBreakdown = null;
       let requestPrefixSnapshot = null;
+      let requestPreload = null;
       let providerRequestPolicy = null;
       let lastSentWireMessages = null;
       let lastSentHistoryMessageCount = 0;
@@ -3619,7 +3624,7 @@ export class Engine {
           wireMessages = [...prefix, ...trimWireMedia(wireMessages.slice(frozenLength), tailBudget)];
         }
 
-        const currentSystemInstructions = systemPrompt;
+        let currentSystemInstructions = systemPrompt;
         let requestToolDefs = toolDefs;
         let runtimeInstructionUpdate = null;
         if (signedAnthropicPrefix) {
@@ -3832,7 +3837,29 @@ export class Engine {
           }
           wireMessages.push(runtimeInstructionUpdate);
         }
-        if (missingDeliveries.length > 0 || runtimeInstructionUpdate) fittedRequest = fitRequest(wireMessages);
+        // Optional preloading must not displace messages, tool schemas, delivery
+        // notes or the output reserve. Never edit frozen provider instructions.
+        if (shellPreload && !signedAnthropicPrefix && !pendingServerOperation && !progressReporting
+            && requestToolDefs.some(tool => tool.name === 'Bash')) {
+          const expanded = buildCurrentSystemPrompt(shellPreload) + (executionPolicy?.prompt ? `\n\n${executionPolicy.prompt}` : '');
+          const tokens = estimateMessagesTokens(expanded, []);
+          if (tokens + toolSchemaTokens + configuredOutputReserve + estimateHistoryMessagesTokens(wireMessages) <= fitOptions.contextWindow) {
+            requestPreload = shellPreload;
+            currentSystemInstructions = expanded;
+            systemPrompt = expanded;
+            fitOptions.systemTokens = tokens;
+          }
+        }
+        if (requestPreload || missingDeliveries.length > 0 || runtimeInstructionUpdate) fittedRequest = fitRequest(wireMessages);
+        // Required review is not optional. The generic fitter may otherwise
+        // silently shrink or drop the entire current user request to fit rules.
+        if (!signedAnthropicPrefix && projectDocContext.text && (promptNotices.length || projectDocContext.selectedScopes.has('*'))) {
+          const userRows = wireMessages.slice(historyMessageCount).filter(m => m.role === 'user');
+          const fixedTokens = fitOptions.systemTokens + toolSchemaTokens + configuredOutputReserve;
+          if (fixedTokens + estimateHistoryMessagesTokens(userRows) > fitOptions.contextWindow) {
+            throw new ProviderContextBudgetError('required project rules and the current request cannot fit together; use a larger context window');
+          }
+        }
         // Leave headroom for the next assistant/tool batch rather than waiting
         // for an immutable signed prefix to fill the entire model window.
         const fittedInputTokens = fittedRequest.meta.estimatedInputTokens
@@ -5198,6 +5225,8 @@ export class Engine {
       // The complete exchange is already owned by the per-loop debug trace.
       // Keeping it on model history retains every previous request and makes
       // subsequent debug snapshots grow with cumulative request bodies.
+      if (requestPreload) projectDocContext = requestPreload;
+      shellPreload = null;
       const assistantMsg = { role: 'assistant',
         // An ongoing provider operation may require replay of its exact signed parts.
         content: responseText || (providerState && (toolCalls.length || stopReason === 'pause_turn') ? pendingVisibleText : ''),
