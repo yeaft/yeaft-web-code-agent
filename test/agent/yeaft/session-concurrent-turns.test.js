@@ -1119,6 +1119,38 @@ it('scopes pre-execution rejection notices even when the Server predates the err
   expect(events('vp_turn_start')).toEqual([]);
 });
 
+it('shares only the deferred inventory scan across warm history requests and reloads changed config', async () => {
+  const { sessionId } = setup({});
+  const refreshProviders = vi.fn();
+  const configPath = join(root, 'config.json');
+  const writeModel = model => writeFileSync(configPath, JSON.stringify({
+    primaryModel: `test/${model}`, providers: [{ name: 'test', models: [model] }],
+  }));
+  writeModel('first');
+  const runtime = await bridge.ensureSessionLoaded();
+  runtime.adapter.refreshProviders = refreshProviders;
+  await bridge.refreshLiveSessionConfig();
+  refreshProviders.mockClear();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const load = (tab, limit) => bridge.handleYeaftLoadHistory({ sessionId, limit, requestId: `r-${tab}`, _requestClientId: tab });
+  await Promise.all([load('a', 0), load('b', 5)]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(frames().find(f => f.type === 'yeaft_history_chunk')).toMatchObject({ requestId: 'r-b', _requestClientId: 'b' });
+  expect(events('vp_status_snapshot').map(f => [f.requestId, f._requestClientId]).sort()).toEqual([['r-a', 'a'], ['r-b', 'b']]);
+  expect(events('session_list_updated')).toHaveLength(0);
+  expect(refreshProviders).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(500);
+  expect(events('session_list_updated')).toHaveLength(1);
+  writeModel('second');
+  await load('c', 0);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(refreshProviders).toHaveBeenCalledTimes(1);
+  expect(events('session_ready').at(-1).event.model).toBe('test/second');
+  bridge.__testSetSession(null);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(events('session_list_updated')).toHaveLength(1);
+});
+
 it('scopes a warm history VP snapshot to the tab that requested it', async () => {
   const { sessionId } = setup({});
   await bridge.handleYeaftLoadHistory({ sessionId, limit: 0, requestId: 'history-tab-b', _requestClientId: 'tab-b' });
