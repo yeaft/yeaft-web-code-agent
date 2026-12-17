@@ -806,6 +806,7 @@ export default {
     const dialogState = useDialogState();
     const drawerRef = Vue.ref(null);
     const bossKeyDrawerEpoch = Vue.ref(0);
+    let sessionJumpEpoch = 0;
     const galaxyOverlayRef = Vue.ref(null);
     const webOverlayRef = Vue.ref(null);
     const signalTriggerRef = Vue.ref(null);
@@ -2015,7 +2016,7 @@ export default {
       url = null,
       summary = '',
     } = {}) {
-      const drawerEpoch = bossKeyDrawerEpoch.value;
+      const drawerEpoch = sessionJumpEpoch;
       const targetAgentId = agentId || projectedAgentList.value.find((a) => a.online)?.id;
       if (!targetAgentId) {
         showToast($t('cosmos.web.dispatch.noAgent'));
@@ -2049,7 +2050,7 @@ export default {
           text: wrappedText,
           cosmosDelivery: true,
         });
-        if (unmounted || drawerEpoch !== bossKeyDrawerEpoch.value) return;
+        if (unmounted || drawerEpoch !== sessionJumpEpoch) return;
         if (!res?.ok) {
           const errMsg = res?.code === 'session_auto_route_unsupported'
             ? $t('cosmos.quick.unsupported', { name: targetAgent?.name || targetAgentId })
@@ -2078,7 +2079,7 @@ export default {
           } : {});
         }
       } catch (err) {
-        if (!unmounted && drawerEpoch === bossKeyDrawerEpoch.value) {
+        if (!unmounted && drawerEpoch === sessionJumpEpoch) {
           showToast(err?.message || $t('cosmos.quick.routeFailed', { error: 'unknown' }));
         }
       }
@@ -2783,7 +2784,7 @@ export default {
       if (restoreFocus) focusSignalTrigger();
     }
 
-    function openSessionInDrawer(agentId, session, { keepBand = false, creationOpen = false, alreadySelected = false } = {}) {
+    function openSessionInDrawer(agentId, session, { keepBand = false, creationOpen = false, alreadySelected = false, history = false } = {}) {
       if (!creationOpen) creationsStore.cancelPendingWorkspaceOpen?.();
       hideHoverImmediate();
       signalPopoverOpen.value = false;
@@ -2801,7 +2802,7 @@ export default {
         unfocusCosmicEvent(eventSim);
         syncEventRefs();
       }
-      if (store.workbenchExpanded) collapseOpenWorkbench();
+      if (!history && store.workbenchExpanded) collapseOpenWorkbench();
       if (!keepBand) {
         drawerOpenedFromGalaxy.value = false;
         const targetPlanetId = assignments.value.agentToPlanet[agentId];
@@ -2825,10 +2826,12 @@ export default {
       return true;
     }
 
-    function openSessionJump(descriptor, { alreadySelected = false } = {}) {
+    function openSessionJump(descriptor, { alreadySelected = false, history = false } = {}) {
       const ref = descriptor.routeRef;
       if (!projectedAgentsMap.value[ref.agentId]) return false;
-      bossKeyDrawerEpoch.value++;
+      // Invalidate pending dispatches even when history retains the drawer.
+      sessionJumpEpoch++;
+      if (!history) bossKeyDrawerEpoch.value++;
       clearTimeout(waitJumpTimer);
       waitJumpTimer = null;
       clearTimeout(toastTimer);
@@ -2842,14 +2845,14 @@ export default {
       emptyPlanetMenu.value = null;
       voyageOverlayRef.value?.closeAtlas?.();
       cancelActiveDrags();
-      collapseOpenWorkbench();
+      if (!history) collapseOpenWorkbench();
       workbenchWidened.value = false;
       // Do not wait for the Galaxy/Web zoom animation to remove sensitive chrome.
       jumpToScale(13.0);
       anim.scaleLog = 13.0;
       currentBand.value = 'solar';
       cosmicWebStore.leaveWebBand?.();
-      return openSessionInDrawer(ref.agentId, { id: ref.sessionId, runtimeProvider: ref.runtimeProvider, descriptor }, { alreadySelected });
+      return openSessionInDrawer(ref.agentId, { id: ref.sessionId, runtimeProvider: ref.runtimeProvider, descriptor }, { alreadySelected, history });
     }
 
     function onToggleConstants() {

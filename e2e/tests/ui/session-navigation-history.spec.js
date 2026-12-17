@@ -13,9 +13,10 @@ const middle = native('alpha', 'middle', 'Middle Session');
 const branch = native('alpha', 'branch', 'Branch Session');
 const cli = { ...beta, title: 'CLI Session', catalogKey: 'chat:cli', runtimeProvider: 'copilot',
   routeRef: { runtimeProvider: 'copilot', agentId: 'beta', sessionId: 'cli' } };
+const capabilities = ['workbench_session_routes', 'file_editor', 'creation_workbench_files'];
 const agents = [
-  { id: 'alpha', name: 'Alpha', online: true, conversations: [] },
-  { id: 'beta', name: 'Beta', online: true, conversations: [] }, // CLI is initially catalog-only
+  { id: 'alpha', name: 'Alpha', online: true, capabilities, conversations: [] },
+  { id: 'beta', name: 'Beta', online: true, capabilities, conversations: [] }, // CLI is initially catalog-only
 ];
 
 async function open(page, url, mode) {
@@ -60,7 +61,7 @@ async function open(page, url, mode) {
       if (msg.type === 'select_agent') {
         const agent = agents.find(agent => agent.id === msg.agentId);
         if (agent) push({ type: 'agent_selected', agentId: agent.id, agentName: agent.name, requestId: msg.requestId,
-          workDir: '/fixture', conversations: agent.conversations });
+          workDir: '/fixture', capabilities, conversations: agent.conversations });
       } else upstream.send(raw);
     });
   });
@@ -194,3 +195,43 @@ test('Galaxy switches the actual planet drawer on Back and Forward after a drawe
   await active(page).toEqual(beta.routeRef);
   await expect(title).toContainText(beta.title);
 });
+
+for (const mode of ['classic', 'cosmos']) {
+  test(`${mode} history keeps independent Files and Creation workbenches`, async ({ page, serverUrl }) => {
+    await open(page, serverUrl, mode);
+    if (mode === 'classic') {
+      await select(page, alpha);
+      await select(page, beta);
+    } else {
+      await page.keyboard.press('Alt+Q');
+      await expect(page.locator('.cosmos-drawer-titles')).toContainText(alpha.title);
+      await page.keyboard.press('Control+k');
+      await page.locator('.cosmos-history-drawer').getByRole('button', { name: new RegExp(beta.title) }).click();
+    }
+    await active(page).toEqual(beta.routeRef);
+    const panel = page.locator('.workbench-panel.expanded');
+    const tab = id => panel.locator(`[data-workbench-item-id="${id}"].active`);
+    await page.evaluate(() => window.Pinia.useChatStore().openWorkbench());
+    await panel.locator('[data-workbench-capability="files"]').click();
+    await expect(tab('files')).toBeVisible();
+    await page.keyboard.press('Alt+W');
+    await active(page).toEqual(alpha.routeRef);
+    await expect(panel).toHaveCount(0);
+    await page.evaluate(() => window.Pinia.useChatStore().openWorkbench());
+    await panel.locator('[data-workbench-capability="creation"]').click();
+    await expect(tab('creation')).toBeVisible();
+    await page.keyboard.press('Alt+E');
+    await active(page).toEqual(beta.routeRef);
+    await expect(tab('files')).toBeVisible();
+    await page.keyboard.press('Alt+W');
+    await active(page).toEqual(alpha.routeRef);
+    await expect(tab('creation')).toBeVisible();
+    if (mode === 'classic') {
+      await select(page, cli);
+      await active(page).toEqual(cli.routeRef);
+      await page.keyboard.press('Alt+W');
+      await active(page).toEqual(alpha.routeRef);
+      await expect(tab('creation')).toBeVisible();
+    }
+  });
+}
