@@ -343,6 +343,10 @@ async function installLiveSessionConfig(options, loadedConfig = null) {
   if (ctx.CONFIG && typeof ctx.CONFIG === 'object') {
     ctx.CONFIG.telemetry = freshConfig.telemetry;
   }
+  // The initial install still migrates legacy overrides. Subsequent history
+  // reads need not repair every Session or reinstall unchanged providers.
+  // Settings saves always install, and VP dispatch re-reads its own override.
+  if (options.historyReplay && state?.normalized && state.fingerprint === fingerprint) return liveSession.config;
   const previousDefaultModel = options.previousDefaultModel || state?.defaultModel || null;
   // Normalize disk state even before the runtime is loaded. The config-save
   // transaction supplies the pre-write default so legacy automatic seeds can
@@ -390,6 +394,7 @@ async function installLiveSessionConfig(options, loadedConfig = null) {
     vpEngineConfigKeys.set(key, engineConfigKey(config));
   }
   state.fingerprint = fingerprint;
+  state.normalized = true;
   state.defaultModel = freshConfig.primaryModel || freshConfig.model || null;
   if (freshConfig.language) applyLiveLanguage(freshConfig.language);
   if (pluginsChanged) {
@@ -420,6 +425,19 @@ export function __testSetThreadClassifier(fn) {
   threadClassifier = typeof fn === 'function' ? fn : defaultClassifyThread;
 }
 
+// Only the unsolicited, Agent-wide inventory is shared. Keep request-scoped
+// snapshots separate. Use a fixed window (not a sliding debounce) so a burst
+// cannot starve the sidebar, and read fresh state at emission, never a cache.
+const pendingHistoryInventories = new WeakSet();
+function scheduleHistoryInventory(runtime) {
+  if (pendingHistoryInventories.has(runtime)) return;
+  pendingHistoryInventories.add(runtime);
+  setTimeout(() => {
+    pendingHistoryInventories.delete(runtime);
+    if (session === runtime) sendSessionSnapshotBroadcast();
+  }, 100).unref?.();
+}
+
 function scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestClientId }) {
   const replaySession = session;
   const replayConversationId = yeaftConversationId;
@@ -427,7 +445,7 @@ function scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestC
     try {
       if (!replaySession || session !== replaySession) return;
       try {
-        await refreshLiveSessionConfig();
+        await refreshLiveSessionConfig({ historyReplay: true });
       } catch (err) {
         console.warn('[Yeaft] load-history config refresh failed:', err?.message || err);
       }
@@ -470,7 +488,7 @@ function scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestC
         tasks: replaySession.taskManager ? replaySession.taskManager.listActiveTasks() : [],
       }, { sessionId });
       if (sessionId) { replayPendingUserPrompts(sessionId); publishSessionTurns(sessionId, { requestId, requestClientId }); }
-      sendSessionSnapshotBroadcast();
+      scheduleHistoryInventory(replaySession);
       try {
         getVpStatusBroker().broadcastSnapshot({ requestId, requestClientId });
       } catch (err) {
@@ -2461,7 +2479,13 @@ async function sendHistoryFrame(frame, errorFrame) {
     console.warn('[Yeaft] Session history request failed:', frame.error);
     return false;
   }
+  const sendStart = frame.perfTraceId ? perfNowMs() : null;
   const outcome = await sendToServer(frame);
+  if (sendStart !== null) recordAgentPerfTrace(ctx.CONFIG, {
+    traceId: frame.perfTraceId, phase: 'history.outbound_send', sessionId: frame.sessionId,
+    messageType: frame.type, durationMs: perfNowMs() - sendStart, ok: outcome === 'sent',
+    detail: { mode: frame.mode },
+  });
   if (outcome === 'dropped' && canRelayError) await sendToServer({ ...errorFrame, error: 'history_delivery_failed' });
   // Buffered frames can be evicted before reconnect; never promise success.
   return outcome === 'sent';

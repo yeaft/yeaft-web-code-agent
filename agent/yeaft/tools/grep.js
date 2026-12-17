@@ -194,6 +194,15 @@ function compareGrepRecords(left, right) {
   return left.suffix < right.suffix ? -1 : 1;
 }
 
+// Both regex dialects agree on existence for nonempty ASCII literals joined
+// by bare |. Never infer this for escapes, groups, flags or empty branches.
+function isLineLiteralSearch(pattern, options) {
+  if (!pattern || options.caseInsensitive || options.multiline || /[\r\n\u2028\u2029]/.test(pattern)) return false;
+  if (options.fixedStrings) return true;
+  return /^[\x20-\x7e]+$/.test(pattern) && !/[\\^$.*+?()[\]{}]/.test(pattern)
+    && !pattern.startsWith('|') && !pattern.endsWith('|') && !pattern.includes('||');
+}
+
 function createNodeRegexPlan(pattern, options) {
   let source = options.fixedStrings
     ? pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -215,26 +224,16 @@ function createNodeRegexPlan(pattern, options) {
   }
   const flagString = [...flags].join('');
   new RegExp(source, flagString);
-  return { source, flags: flagString };
-}
-
-function canUseRipgrep(pattern, options) {
-  const utf8RoundTrip = Buffer.from(pattern, 'utf8').toString('utf8') === pattern;
-  if (options.caseInsensitive || options.multiline || !utf8RoundTrip) return false;
-  if (/[\0\r\n\u2028\u2029]/.test(pattern)) return false;
-  if (options.fixedStrings) return true;
-
-  // JavaScript RegExp is the public contract. Rust regex only finds candidate
-  // files for plain printable ASCII text; Node.js validates every result.
-  return /^[\x20-\x7e]+$/.test(pattern)
-    && !/[\\^$.*+?()[\]{}|]/.test(pattern);
+  return { source, flags: flagString, lineLiterals: isLineLiteralSearch(pattern, options) };
 }
 
 function prepareGrepPattern(pattern, options) {
   const regexPlan = createNodeRegexPlan(pattern, options);
   return {
     ...regexPlan,
-    useRipgrep: canUseRipgrep(pattern, options),
+    // rg only finds candidates; JavaScript still validates the text and results.
+    useRipgrep: regexPlan.lineLiterals && !pattern.includes('\0')
+      && Buffer.from(pattern, 'utf8').toString('utf8') === pattern,
   };
 }
 
@@ -541,6 +540,11 @@ export async function listRipgrepCandidatePaths(
     '--null',
   ];
   if (options.fixedStrings) args.push('-F');
+  // A simple basename suffix is shared by both glob dialects. Leave complex
+  // globs and type filters to JS, and put exclusions last so they still win.
+  if (typeof options.glob === 'string' && /^\*\.[A-Za-z0-9]+$/.test(options.glob)) {
+    args.push('--glob', options.glob);
+  }
   for (const skipGlob of SEARCH_SKIP_GLOBS) args.push('--glob', skipGlob);
   args.push('--max-filesize', String(MAX_TEXT_FILE_BYTES), '--', options.pattern, target);
   const result = await processRunner(command, args, {
@@ -640,6 +644,18 @@ export async function nodeGrep(pattern, searchPath, options) {
       if (decoded == null) return [];
       const content = decoded;
       const relPath = relative(searchBase, fullPath).replace(/\\/g, '/');
+      // A nonempty literal with no line terminator cannot cross a line
+      // boundary. Existence and non-overlapping counts need no line objects.
+      if (regexPlan.lineLiterals) {
+        regex.lastIndex = 0;
+        if (!regex.test(content)) return [];
+        if (options.filesOnly) return [createGrepRecord(relPath)];
+        if (options.count) {
+          let count = 1;
+          while (regex.test(content)) count += 1;
+          return [createGrepRecord(relPath, String(count))];
+        }
+      }
       const lines = splitTextLines(content);
       const matchedLines = new Set();
       const textMatchedLines = new Set();
@@ -1023,6 +1039,7 @@ Guidelines:
       // neither PATH probing nor an isolate: no regex backtracking and bounded
       // per-line work. Keep arbitrary patterns and directory scans isolated.
       if (stat.isFile() && stat.size <= 64 * 1024 && regexPlan.useRipgrep
+          && (options.fixedStrings || !pattern.includes('|'))
           && !options.glob && !options.context && !options.before && !options.after) {
         stage = 'JavaScript match verification';
         return await waitForAbortable(renderNodeGrep(pattern, absPath, options, headLimit), signal);

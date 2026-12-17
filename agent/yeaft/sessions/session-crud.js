@@ -226,9 +226,10 @@ function ensureSessionManifestReady(yeaftDir) {
     unregisterSessionWorkDir: (sessionId) => unregisterSessionWorkDir(yeaftDir, sessionId),
   });
   for (const row of listManifestSessions(yeaftDir)) {
+    if (row.meta.workspaceKey) continue;
     const normalized = normalizeWorkDir(row.meta.workDir);
     const workspaceKey = canonicalWorkspaceKey(normalized);
-    if (row.meta.workspaceKey || !workspaceKey || workspaceKey !== normalized) continue;
+    if (!workspaceKey || workspaceKey !== normalized) continue;
     const handle = openSession(sessionsRoot(yeaftDir), row.meta.id);
     try {
       const updated = { ...row.meta, workspaceKey };
