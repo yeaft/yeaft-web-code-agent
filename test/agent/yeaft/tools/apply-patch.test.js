@@ -223,6 +223,19 @@ describe('ApplyPatch', () => {
       ]);
     });
 
+    it('checks separate context blocks in order and counts only edits, preserving line endings', async () => {
+      const file = join(cwd, 'guard.txt');
+      writeFileSync(file, 'old\r\nsection\r\ngap\nold\r\ntail');
+      const patch = ['*** Begin Patch', '*** Update File: guard.txt', '@@', ' section', '@@', '-old', '+new', '@@', ' tail', '*** End Patch'].join('\n');
+      const result = parseResult(await applyPatch.execute({ patch }, { cwd }));
+      expect(result.results).toEqual([{ file: 'guard.txt', success: true, hunks: 1 }]);
+      expect(readFileSync(file, 'utf8')).toBe('old\r\nsection\r\ngap\nnew\r\ntail');
+      writeFileSync(file, 'section\nsection\nold\ntail');
+      const ambiguous = parseResult(await applyPatch.execute({ patch }, { cwd }));
+      expect(ambiguous.error).toMatch(/Ambiguous patch hunk/);
+      expect(readFileSync(file, 'utf8')).toBe('section\nsection\nold\ntail');
+    });
+
     it('rejects ambiguous context matches without modifying the file', async () => {
       const file = join(cwd, 'dup.js');
       writeFileSync(file, 'return 1;\nfoo();\nreturn 1;\n');
@@ -245,6 +258,9 @@ describe('ApplyPatch', () => {
 
     it.each([
       ['an empty hunk', ['@@', '-two', '+TWO', '@@'], /no additions or deletions.*second\.txt.*patch line 8.*omit this hunk/],
+      ['only context', ['@@', ' two'], /no additions or deletions/],
+      ['stale context', ['@@', ' stale', '@@', '-two', '+TWO'], /context not found/],
+      ['overlapping context', ['@@', ' two', '@@', '-two', '+TWO'], /context not found/],
       ['a byte-identical replacement', ['@@', '-two', '+two'], /second\.txt.*would not change the file.*patch line 5/],
     ])('does not create an earlier file when a later block has %s', async (_, second, error) => {
       writeFileSync(join(cwd, 'second.txt'), 'two\r\n');
@@ -337,6 +353,8 @@ describe('ApplyPatch', () => {
       }, { cwd }));
       expect(escape.errorEffect).toBe('none');
       expect(escape.error).toMatch(/escapes the working directory/i);
+      expect(escape.hint).toContain(cwd);
+      expect(escape.hint).toContain('FileEdit');
 
       const truncated = parseResult(await applyPatch.execute({
         patch: '*** Begin Patch\n*** Update File: first.txt\n@@\n-one\n+ONE\n',

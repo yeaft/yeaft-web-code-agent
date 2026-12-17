@@ -54,6 +54,12 @@ const SCOPE_PATTERNS = Object.freeze({
 const CORE_SECTION_RE = /(?:overview|general|core|product model|terminolog|compatib|runtime topology|repository structure|ownership|naming|operations|security|概述|通用|核心|产品模型|术语|兼容|运行时拓扑|仓库结构|所有权|命名|运维|安全)/iu;
 const CODE_CHANGE_INTENT_RE = /(?:\b(?:add|change|edit|fix|implement|refactor|remove|write|test|build|release)\b|修改|修复|实现|重构|删除|编写|测试|构建|发布)/iu;
 
+function likelyShellWork(prompt, messages) {
+  if (CODE_CHANGE_INTENT_RE.test(prompt) || /\b(?:bash|powershell|git|npm|pnpm|worktree)\b|优化|跑一下/iu.test(prompt)) return true;
+  return Array.isArray(messages) && messages.slice(-6).some(m => m?.role === 'assistant'
+    && Array.isArray(m.toolCalls) && m.toolCalls.some(tc => tc?.name === 'Bash'));
+}
+
 function promptText(messages) {
   if (!Array.isArray(messages)) return '';
   return messages.slice(-6).map(message => {
@@ -157,6 +163,7 @@ export function selectProjectDocContext(text, {
   messages = [],
   pathHints = [],
   forcedScopes = [],
+  shellAvailable = false,
   language = 'en',
 } = {}) {
   const source = typeof text === 'string' ? text.trim() : '';
@@ -172,6 +179,11 @@ export function selectProjectDocContext(text, {
       text: source, selectedScopes, availableScopes: new Set(), scoped: false, hasUnscopedOmitted: false,
     };
   }
+
+  // An opaque shell command needs every section. For likely shell work, send
+  // the already byte-capped rules before the first batch, not after rejecting it.
+  // Only inspect the current request and structured call names, never tool prose.
+  if (shellAvailable && likelyShellWork(prompt, messages)) selectedScopes.add('*');
 
   const availableScopes = new Set();
   for (const section of parsed.sections) {

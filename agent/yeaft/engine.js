@@ -2605,15 +2605,6 @@ export class Engine {
       sessionMembers: Array.isArray(sessionMembers) ? sessionMembers : [],
     };
 
-    let projectDocSource = this.#getProjectDocBlock(workDir);
-    let projectDocLoadedPathHints = resume?.projectDocLoadedPathHints ?? [];
-    let projectDocContext = selectProjectDocContext(projectDocSource, {
-      prompt,
-      messages,
-      pathHints: projectDocLoadedPathHints,
-      forcedScopes: resume?.projectDocScopes,
-      language: this.#config.language || 'en',
-    });
     let activeTaskSnapshots = this.#taskManager
       && typeof this.#taskManager.listActiveTasks === 'function'
       ? this.#taskManager.listActiveTasks(runtimeSessionId)
@@ -2762,6 +2753,16 @@ export class Engine {
       return next;
     };
     let activeToolNames = syncTurnActiveToolNames();
+    let projectDocSource = this.#getProjectDocBlock(workDir);
+    let projectDocLoadedPathHints = resume?.projectDocLoadedPathHints ?? [];
+    let projectDocContext = selectProjectDocContext(projectDocSource, {
+      prompt,
+      messages,
+      pathHints: projectDocLoadedPathHints,
+      forcedScopes: resume?.projectDocScopes,
+      shellAvailable: activeToolNames.has('Bash'),
+      language: this.#config.language || 'en',
+    });
     let { resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
       skillManager: this.#skillManager,
       prompt,

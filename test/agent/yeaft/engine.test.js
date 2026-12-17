@@ -1,10 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { existsSync, rmSync, mkdtempSync, writeFileSync } from 'fs';
+import { existsSync, rmSync, mkdtempSync, utimesSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { createRequire } from 'node:module';
 import { SubAgentToolRegistry } from '../../../agent/yeaft/sub-agent/execution-control.js';
 import { Engine } from '../../../agent/yeaft/engine.js';
+import { selectProjectDocContext } from '../../../agent/yeaft/sessions/project-doc.js';
 import { AdapterRouter, filterEffortForModel, normalizeModelEntry } from '../../../agent/yeaft/llm/router.js';
 import { WorkCenterResourceAdapter } from '../../../agent/yeaft/work-center/resource-control.js';
 import { withUsageAccounting } from '../../../agent/yeaft/llm/usage-accounting.js';
@@ -1457,7 +1458,7 @@ WORK_CENTER_BODY
 ## Release
 RELEASE_BODY`;
 
-    async function runWithDoc(source, responses, tools, onRequest = () => {}) {
+    async function runWithDoc(source, responses, tools, onRequest = () => {}, prompt = 'inspect repository') {
       const workDir = mkdtempSync(join(tmpdir(), 'yeaft-project-doc-gate-'));
       try {
         if (source != null) writeFileSync(join(workDir, 'CLAUDE.md'), source);
@@ -1471,13 +1472,42 @@ RELEASE_BODY`;
         const engine = new Engine({ adapter, trace, toolStats, config: { model: 'test-model', maxOutputTokens: 1024 } });
         for (const tool of tools) engine.registerTool(tool);
         const events = [];
-        for await (const event of engine.query({ prompt: 'inspect repository', workDir })) events.push(event);
+        for await (const event of engine.query({ prompt, workDir })) events.push(event);
         await toolStats.flush();
         return { events, requests, stats: toolStats.snapshot() };
       } finally {
         rmSync(workDir, { recursive: true, force: true });
       }
     }
+
+    it('uses recent structured shell calls, not tool prose, and keeps non-shell requests scoped', () => {
+      const recent = [{ role: 'assistant', toolCalls: [{ name: 'Bash' }] }];
+      const select = (messages, shellAvailable = true) => selectProjectDocContext(document(), { messages, shellAvailable });
+      expect(select(recent).scoped).toBe(false);
+      expect(select(recent, false).scoped).toBe(true);
+      expect(select([{ role: 'tool', content: 'Bash npm test' }]).scoped).toBe(true);
+      expect(select([...recent, ...Array(6).fill({ role: 'user', content: 'continue' })]).scoped).toBe(true);
+    });
+
+    it('includes shell rules before a coding task issues its first batch, but fences subsequent source changes', async () => {
+      const shell = id => call(id, 'Bash', { command: 'git status; npm test' });
+      const execute = vi.fn(async () => 'ok');
+      const { requests, stats, events } = await runWithDoc(document(), [
+        [shell('first'), toolStop], [shell('changed'), toolStop], [shell('reviewed'), toolStop], done,
+      ], [{ name: 'Bash', execute }], (n, dir) => {
+        if (n === 2) {
+          const file = join(dir, 'CLAUDE.md');
+          writeFileSync(file, document() + '\nNEW_RULE');
+          utimesSync(file, 1000, 1000);
+        }
+      }, '修复 Agent 的测试');
+      expect(String(requests[0].system)).toContain('WORK_CENTER_BODY');
+      expect(String(requests[1].system)).not.toContain('NEW_RULE');
+      expect(String(requests[2].system)).toContain('NEW_RULE');
+      expect(events.filter(e => e.type === 'tool_exec').map(e => e.toolOutcome)).toEqual(['succeeded', 'skipped', 'succeeded']);
+      expect(stats.Bash).toMatchObject({ callCount: 2, skippedCount: 1, errorCount: 0 });
+      expect(execute).toHaveBeenCalledTimes(2);
+    });
 
     it('blocks real edits, deletion patches and opaque shell writes until newly loaded rules reach a fresh model request', async () => {
       for (const [name, input, body] of [
