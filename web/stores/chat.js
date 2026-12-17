@@ -934,6 +934,7 @@ export const useChatStore = defineStore('chat', {
     workbenchExpanded: false,
     workbenchMaximized: false,
     workbenchPanelStateByRoute: {},
+    workbenchCapabilitiesByContext: new Map(),
     // 桌面侧栏折叠与移动端抽屉开关由 Chat / Yeaft Session 共用。
     sidebarCollapsed: false,
     sessionSidebarOpen: false,
@@ -10311,6 +10312,7 @@ export const useChatStore = defineStore('chat', {
       this.workbenchExpanded = false;
       this.workbenchMaximized = false;
       this.workbenchPanelStateByRoute = {};
+      this.workbenchCapabilitiesByContext.clear();
       this.subagents = {};
       this.activeSubagentId = null;
       this.activeRightPanel = null;

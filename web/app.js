@@ -79,7 +79,7 @@ const App = {
       bossKeyCovered.value = bossKeyCoverStorage(owner);
     }, { immediate: true, flush: 'sync' });
 
-    function closeOldSurfaces() {
+    function closeOldSurfaces({ history = false } = {}) {
       // An explicit jump (including to the current route or to Loading)
       // supersedes any deferred create/restore/fork navigation.
       chatStore.sessionBranchNavigationGeneration++;
@@ -95,14 +95,14 @@ const App = {
       chatStore.pendingUnifiedSessionSettings = null;
       chatStore.closeBtw();
       chatStore.activeRightPanel = null;
-      if (chatStore.workbenchExpanded) chatStore.toggleWorkbench();
+      if (!history && chatStore.workbenchExpanded) chatStore.toggleWorkbench();
     }
 
     function canOpenSessionJump(row) {
       return row.routeRef.runtimeProvider === 'yeaft' || !!chatStore.resolveCatalogCliConversation(row);
     }
 
-    function openSessionJump(row, navigationFrom = chatStore.visibleSessionNavigationOrigin()) {
+    function openSessionJump(row, { history = false } = {}) {
       const { routeRef } = row;
       if (!canOpenSessionJump(row)) return false;
       // The destination must be the only visible conversation, not just one split pane.
@@ -112,16 +112,19 @@ const App = {
         chatStore.activePanelId = null;
       }
       if (chatStore.uiMode === 'cosmos' && cosmosPage.value) {
-        if (!cosmosPage.value.openSessionJump(row)) return false;
+        if (!cosmosPage.value.openSessionJump(row, { history })) return false;
       } else {
+        const navigationFrom = history ? chatStore.visibleSessionNavigationOrigin() : null;
         if (!chatStore.openCatalogSession(row, { navigationFrom })) return false;
         if (chatStore.uiMode === 'cosmos') initialCosmosSession.value = row;
-        else classicSurfaceEpoch.value++;
+        else if (!history) classicSurfaceEpoch.value++;
       }
       if (!sameSessionRoute(chatStore.activeSessionRoute, routeRef)) return false;
       if (chatStore.pendingAgentSelection && chatStore.pendingAgentSelection.agentId !== routeRef.agentId) {
         chatStore.selectAgent(routeRef.agentId);
       }
+      // History keeps the mounted Workbench and its per-workspace KeepAlive cache.
+      if (history) return true;
       // The destination Workbench restores its own layout on mount or route change.
       // Collapse it for this jump so a saved maximized editor cannot cover the target.
       const owner = bossKeyOwner.value;
@@ -141,8 +144,8 @@ const App = {
         const row = rows.find(candidate => sameSessionRoute(candidate.routeRef, route));
         if (!row || !canOpenSessionJump(row)) return false;
         initialCosmosSession.value = null;
-        closeOldSurfaces();
-        return openSessionJump(row);
+        closeOldSurfaces({ history: true });
+        return openSessionJump(row, { history: true });
       });
     }
 
@@ -151,7 +154,7 @@ const App = {
       initialCosmosSession.value = null;
       closeOldSurfaces();
       for (const row of availableBossKeySessions(targets, chatStore)) {
-        if (openSessionJump(row, null)) return;
+        if (openSessionJump(row)) return;
       }
       bossKeyCoverStorage(bossKeyOwner.value, true);
       bossKeyCovered.value = true;
@@ -161,7 +164,7 @@ const App = {
       if (!bossKeyCovered.value || !availableBossKeySessions([row?.routeRef], chatStore)
         .some(current => current.catalogKey === row.catalogKey)) return;
       closeOldSurfaces();
-      if (!openSessionJump(row, null)) return;
+      if (!openSessionJump(row)) return;
       bossKeyCoverStorage(bossKeyOwner.value, false);
       bossKeyCovered.value = false;
     }
