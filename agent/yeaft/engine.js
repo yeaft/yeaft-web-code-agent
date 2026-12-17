@@ -3777,7 +3777,27 @@ export class Engine {
               },
             };
           }
-          if (!signedAnthropicPrefix) return fitProviderRequestToContext(candidate, fitOptions);
+          if (!signedAnthropicPrefix) {
+            // A route may declare only its window. Never let the inherited
+            // output target squeeze out the current request, even without rules.
+            const userRows = candidate.slice(historyMessageCount).filter(m => m.role === 'user');
+            const space = fitOptions.contextWindow - fitOptions.systemTokens - toolSchemaTokens;
+            const available = space - estimateHistoryMessagesTokens(userRows);
+            const minimum = Math.min(configuredOutputReserve, 1024);
+            if (available < minimum) {
+              const requiredRules = projectDocContext.text && (promptNotices.length || projectDocContext.selectedScopes.has('*'));
+              throw new ProviderContextBudgetError(requiredRules
+                ? 'required project rules and the current request cannot fit together; use a larger context window'
+                : 'current request cannot fit in context window without truncating user input');
+            }
+            if (available < configuredOutputReserve) {
+              // Keep room for history and fresh tool results before fitting.
+              requestMaxOutputTokens = Math.max(minimum, space - estimateHistoryMessagesTokens(candidate));
+              contextOutputLimit = requestMaxOutputTokens;
+              fitOptions.outputReserve = requestMaxOutputTokens;
+            }
+            return fitProviderRequestToContext(candidate, fitOptions);
+          }
           // The previous request is byte-stable. Its usage (including cache)
           // replaces its estimate, not merely a lower bound that can never fall.
           // Missing/partial usage retains the calibrated floor in the snapshot.
@@ -3865,15 +3885,6 @@ export class Engine {
         }
         const fittedRequest = deliveryFit && requestProjectDoc !== shellPreload && !missingDeliveries.length && !runtimeInstructionUpdate
           ? deliveryFit : fitRequest(wireMessages);
-        // Required review is not optional. The generic fitter may otherwise
-        // silently shrink or drop the entire current user request to fit rules.
-        if (!signedAnthropicPrefix && projectDocContext.text && (promptNotices.length || projectDocContext.selectedScopes.has('*'))) {
-          const userRows = wireMessages.slice(historyMessageCount).filter(m => m.role === 'user');
-          const fixedTokens = fitOptions.systemTokens + toolSchemaTokens + configuredOutputReserve;
-          if (fixedTokens + estimateHistoryMessagesTokens(userRows) > fitOptions.contextWindow) {
-            throw new ProviderContextBudgetError('required project rules and the current request cannot fit together; use a larger context window');
-          }
-        }
         // Leave headroom for the next assistant/tool batch rather than waiting
         // for an immutable signed prefix to fill the entire model window.
         const fittedInputTokens = fittedRequest.meta.estimatedInputTokens
@@ -4505,16 +4516,16 @@ export class Engine {
         const canRecoverRequestSize = replaySafe && !prepareProviderRequest && err.workItemFailureKind == null
           && toolCalls.length === 0 && !responseText
           && !pendingServerOperation && !executionPolicy?.finalize && !progressReporting;
-        // A gateway can enforce a byte ceiling below the token window. Drop
-        // speculative sections once, before sacrificing media. No tool replay.
-        if (isBodyOverflow && canRecoverRequestSize && !streamedOutputToCaller && !signedAnthropicPrefix
+        // The scoped request may already fit. Drop speculative sections once
+        // before shrinking the window or sacrificing media. No tool replay.
+        if ((isBodyOverflow || err instanceof LLMContextError) && canRecoverRequestSize && !streamedOutputToCaller && !signedAnthropicPrefix
             && !shellPreloadRejected && requestProjectDoc !== projectDocContext) {
           shellPreloadRejected = true;
-          endAttemptTrace('request_body_retry');
+          endAttemptTrace(isBodyOverflow ? 'request_body_retry' : 'context_overflow_retry');
           yield { type: 'llm_retry', attempt: 1, maxRetries: 1, delayMs: 0,
-            reason: 'request_body_recovery', recoveryMode: 'restart',
+            reason: isBodyOverflow ? 'request_body_recovery' : 'context_overflow_recovery', recoveryMode: 'restart',
             errorName: err.name, statusCode: err.statusCode ?? null,
-            message: 'Request body is too large; retrying without optional project rules.' };
+            message: 'Request is too large; retrying without optional project rules.' };
           yield { type: 'turn_end', turnNumber, stopReason: 'llm_retry', threadId };
           continue;
         }

@@ -1515,13 +1515,13 @@ RELEASE_BODY`;
       const execute = vi.fn(async () => 'ok');
       const prompt = 'fix agent retry';
       const { requests, events } = await runWithDoc(source, [
-        [call('read', 'GitRead', { operation: 'status' }), toolStop], null,
+        [call('read', 'GitRead', { operation: 'status' }), toolStop], null, null,
         [call('write', 'Bash', { command: 'npm test' }), toolStop], done,
       ], [{ name: 'Bash', execute }, { name: 'GitRead', isReadOnly: () => true, execute: async () => 'ok' }], n => {
-        if (n === 2) throw new LLMContextError('window tightened');
+        if (n === 2 || n === 3) throw new LLMContextError('window tightened');
       }, prompt, { modelInfo: { contextWindow: 8192, maxOutput: 1024 } });
-      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, true, false]);
-      expect(requests[2].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, true, false, false]);
+      expect(requests[3].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
       expect(events.find(e => e.type === 'tool_exec' && e.callId === 'write')?.toolOutcome).toBe('skipped');
       expect(execute).not.toHaveBeenCalled();
     });
@@ -1560,12 +1560,29 @@ RELEASE_BODY`;
       expect(requests[0].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
     });
 
-    it('drops speculative rules when the provider window is smaller than advertised', async () => {
-      const { requests } = await runWithDoc(document(), [null, done], [{ name: 'Bash', execute: vi.fn() }], n => {
-        if (n === 1) throw new LLMContextError('unexpected gateway window');
-      }, 'git status', { maxContextTokens: 32768 });
+    it('reserves the current input before a global output cap on a window-only route', async () => {
+      const config = loadConfig({}, { jsonConfig: {
+        primaryModel: 'gateway/custom', maxContextTokens: 32768, maxOutputTokens: 8192,
+        providers: [{ name: 'gateway', protocol: 'openai-responses', models: [{ id: 'custom', contextWindow: 8192 }] }],
+      } });
+      const router = new AdapterRouter({ providers: config.providers });
+      const { requests } = await runWithDoc(null, [done], [], undefined, 'keep this message', config, router);
+      expect(requests[0].messages).toContainEqual(expect.objectContaining({ role: 'user', content: 'keep this message' }));
+      expect(requests[0].maxTokens).toBeGreaterThanOrEqual(1024);
+      expect(requests[0].maxTokens).toBeLessThan(8192);
+      const oversized = await runWithDoc(null, [done], [], undefined, 'x'.repeat(36000), config, router);
+      expect(oversized.requests).toHaveLength(0);
+      expect(oversized.events.some(e => e.type === 'error')).toBe(true);
+    });
+
+    it('drops speculative rules before shrinking a long request when the provider window is smaller than advertised', async () => {
+      const prompt = 'git status ' + 'x'.repeat(42000);
+      const { requests, events } = await runWithDoc(document(), [null, done], [{ name: 'Bash', execute: vi.fn() }], (_n, _dir, params) => {
+        if (String(params.system).includes('WORK_CENTER_BODY')) throw new LLMContextError('unexpected gateway window');
+      }, prompt, { maxContextTokens: 16384 });
       expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, false]);
-      expect(requests[1].messages).toEqual(requests[0].messages);
+      expect(requests.every(r => r.messages.some(m => m.role === 'user' && m.content === prompt))).toBe(true);
+      expect(events.some(e => e.type === 'error')).toBe(false);
     });
 
     it('resolves raw slash IDs with the gateway that owns the actual fallback route', async () => {
