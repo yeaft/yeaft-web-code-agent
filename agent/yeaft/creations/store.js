@@ -19,6 +19,10 @@ import { DOC_VERSIONS_SCHEMA, createDocVersionStore, migrateDocVersionsSchema } 
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS creations (id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS creation_writing (
+  creation_id TEXT NOT NULL REFERENCES creations ON DELETE CASCADE,
+  binding TEXT NOT NULL, file_path TEXT NOT NULL, revision INTEGER NOT NULL, data TEXT NOT NULL,
+  PRIMARY KEY (creation_id, binding, file_path));
 CREATE TABLE IF NOT EXISTS creation_doc_states (
   creation_id TEXT NOT NULL REFERENCES creations ON DELETE CASCADE,
   file_path TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -913,6 +917,40 @@ export class CreationStore {
       UNION SELECT file_path FROM creation_doc_reviews WHERE creation_id=?
     )`, creationId, creationId);
     if (count >= LIMITS.docStates) fail('LIMIT_EXCEEDED', 'Document workflow state limit reached');
+  }
+
+  // Empty path is reserved for project settings & references. Never fold this
+  // sidecar into a creation snapshot, an export, or the document itself.
+  writingState(creationId, { filePath, expectedBindingRevision, revision, state }, save) {
+    const path = filePath === null ? '' : normalizeDocFilePath(filePath);
+    return this.transaction(() => {
+      const binding = this.resolveWorkspaceBinding(creationId)?.bindingRevision;
+      if (!binding || binding !== expectedBindingRevision) fail('STALE', 'Creation workspace changed');
+      const key = [creationId, binding, path];
+      const row = this.one('SELECT revision,data FROM creation_writing WHERE creation_id=? AND binding=? AND file_path=?', ...key);
+      const current = row?.revision ?? 0;
+      if (!save) return { revision: current, state: row ? JSON.parse(row.data) : null };
+      if (!state || typeof state !== 'object' || Array.isArray(state) || state.schema !== 1
+        || (path ? typeof state.baseline !== 'string' || !['tasks','locks','history'].every(k => Array.isArray(state[k]))
+          : ![state.library, state.prefs].every(v => v && typeof v === 'object' && !Array.isArray(v)))) {
+        fail('INVALID_REQUEST', 'Invalid writing state');
+      }
+      const encoded = JSON.stringify(state);
+      if (revision !== current) {
+        if (revision === current - 1 && row?.data === encoded) return { revision: current };
+        fail('STALE', 'Writing state changed in another editor');
+      }
+      const bytes = Buffer.byteLength(encoded);
+      if (bytes > 3 * 1024 * 1024) fail('LIMIT_EXCEEDED', 'Writing state too large');
+      const usage = this.one('SELECT count(*) AS n, sum(length(CAST(data AS BLOB))) AS bytes FROM creation_writing WHERE creation_id=?', creationId);
+      if ((!row && usage.n >= LIMITS.docStates) || usage.bytes + bytes - Buffer.byteLength(row?.data ?? '') > 64 * 1024 * 1024) {
+        fail('LIMIT_EXCEEDED', 'Project writing state limit reached');
+      }
+      this.run(`INSERT INTO creation_writing (creation_id,binding,file_path,revision,data) VALUES (?,?,?,?,?)
+        ON CONFLICT(creation_id,binding,file_path) DO UPDATE SET revision=excluded.revision,data=excluded.data`,
+      ...key, current + 1, encoded);
+      return { revision: current + 1 };
+    });
   }
 
   setDocState(creationId, filePath, status) {

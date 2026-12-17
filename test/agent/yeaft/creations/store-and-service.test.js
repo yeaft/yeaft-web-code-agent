@@ -72,6 +72,60 @@ function runExternalWorker(code) {
 }
 
 describe('Creation folder workspaces', () => {
+  it('rechecks locks at the Agent write boundary when another tab locked the file', async () => {
+    const rootDir = join(realpathSync(dir), 'writing');
+    mkdirSync(rootDir);
+    const context = { CONFIG: { yeaftDir: dir, serverUrl: 'wss://writing.example' }, agentId: 'writer', ws: new EventEmitter() };
+    const messages = [];
+    const bridge = createCreationBridge({ context, send: msg => messages.push(msg) });
+    const request = async (op, payload) => {
+      const requestId = `req-${messages.length}`;
+      await bridge.request({ type: 'creation_request', requestId, op, payload, ownerId: 'writer', targetClientId: 'a' });
+      const reply = messages.find(message => message.requestId === requestId);
+      expect(reply.ok).toBe(true);
+      return reply.data;
+    };
+    try {
+      const { creation } = await request('create_creation', { rootDir });
+      const scope = { creationId: creation.id, expectedBindingRevision: creation.workspaceBindingRevision };
+      const save = vi.fn(async () => 'saved');
+      const write = ids => bridge.withWritingLocks({ ...scope, _requestUserId: 'writer', expectedWritingLocks: ids }, join(rootDir, 'chapter.md'), save);
+      await request('set_writing_state', { ...scope, filePath: 'chapter.md', revision: 0, state: {
+        schema: 1, baseline: 'x', tasks: [], locks: [{ id: 'keep', start: 0, end: 1, original: 'x', level: 'fixed' }], history: [],
+      } });
+      await expect(write([])).rejects.toThrow(err('WRITING_LOCK_CONFLICT'));
+      expect(save).not.toHaveBeenCalled();
+      await expect(write(['keep'])).resolves.toBe('saved');
+      // Approval happened under two locks. Unlocking before autosave can only
+      // relax the constraints; a new or replacement lock must still block it.
+      await expect(write(['other', 'keep'])).resolves.toBe('saved');
+      await expect(write(['other'])).rejects.toThrow(err('WRITING_LOCK_CONFLICT'));
+      await request('set_writing_state', { ...scope, filePath: 'chapter.md', revision: 1, state: {
+        schema: 1, baseline: 'x', tasks: [], locks: [], history: [],
+      } });
+      await expect(write(['keep'])).resolves.toBe('saved');
+    } finally { await bridge.close(); }
+  });
+
+  it('scopes writing revisions, rejects stale saves and recovers acknowledged retries without exporting the sidecar', async () => {
+    const rootDir = join(dir, 'manuscript');
+    mkdirSync(rootDir);
+    const id = 'writing-test';
+    const creation = store.createCreation({ id, rootDir });
+    const key = { creationId: id, filePath: 'notes.md', expectedBindingRevision: creation.workspaceBindingRevision };
+    const state = { schema: 1, baseline: 'body', tasks: [{ instruction: 'private-note' }], locks: [], history: [] };
+    const save = { ...key, revision: 0, state };
+    expect(req('set_writing_state', save)).toEqual({ revision: 1 });
+    expect(req('set_writing_state', save)).toEqual({ revision: 1 });
+    expect(() => req('set_writing_state', { ...save, state: { ...state, tasks: [] } })).toThrow(err('STALE'));
+    expect(req('get_writing_state', { ...key, filePath: 'other.md' }).state).toBeNull();
+    expect(req('get_writing_state', { ...key, filePath: null }).state).toBeNull();
+    expect(() => req('get_writing_state', { ...key, expectedBindingRevision: 'stale' })).toThrow(err('STALE'));
+    expect(JSON.stringify(req('get_creation', { creationId: id }))).not.toContain('private-note');
+    await service.close();
+    service = createCreationService({ yeaftDir: dir });
+    expect(req('get_writing_state', key)).toEqual({ revision: 1, state });
+  });
   it('defaults missing linkage on old records and validates, trims, and clears linkage', () => {
     const id = 'book';
     const defaults = { sessionId: null, projectId: null, rootDir: null };
@@ -3672,6 +3726,13 @@ describe('Creation document versions (store, multi-model generation, and safe ap
       expect(writes).toHaveLength(0);
 
       // Valid apply backs up both diskText and different draftContent, then replaces disk
+      const doc = { creationId: 'apply-book', expectedBindingRevision: rev, filePath: 'ch1.md' };
+      const record = { schema: 1, baseline: diskText, tasks: [], history: [], locks: [{ start: 0, end: 1, original: diskText[0], level: 'fixed' }] };
+      customService.request({ op: 'set_writing_state', payload: { ...doc, revision: 0, state: record } });
+      await expect(customService.request({ op: 'apply_doc_version', payload: { ...doc, versionId: 'cand-1',
+        expectedContentHash: createHash('sha256').update(diskText).digest('hex') } })).rejects.toThrow(err('FILE_CONFLICT'));
+      expect(writes).toHaveLength(0);
+      customService.request({ op: 'set_writing_state', payload: { ...doc, revision: 1, state: { ...record, locks: [] } } });
       const applied = await customService.request({
         op: 'apply_doc_version',
         payload: {

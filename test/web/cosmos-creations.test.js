@@ -8,6 +8,7 @@ import { basename, join, resolve } from 'node:path';
 import * as Vue from 'vue';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { workbenchWorkspaceGeneration } from '../../web/utils/workbench-route.js';
+import { applyRanges, overlaps, projectRanges, trackRanges } from '../../web/utils/inline-ranges.js';
 
 // Expose reactive Pinia shim matching web/index.html runtime environment before importing web modules.
 globalThis.Vue = Vue;
@@ -3458,7 +3459,10 @@ describe('File Canvas and route-scoped composer references', () => {
   });
 
   it('F1/B4, F2: replaces only the selected duplicate in CRLF text and expires Undo after typing', async () => {
-    const { normalizedOffsetToRawOffset } = await import('../../web/components/workbench/FileCanvasView.js');
+    const { normalizedOffsetToRawOffset, spliceEditorInput } = await import('../../web/components/workbench/FileCanvasView.js');
+    expect(spliceEditorInput('a\r\nb\nc\rd', 'a\nB\nc\nd')).toBe('a\r\nB\nc\rd');
+    expect(spliceEditorInput('a\r\nb', 'ab')).toBe('ab');
+    expect(spliceEditorInput('a\r\nb', 'a\n\nb')).toBe('a\r\n\r\nb');
     const original = 'a\r\nb\r\nb\r\n';
     expect([4, 5, 6].map(offset => normalizedOffsetToRawOffset(original, offset))).toEqual([6, 7, 9]);
     const { wrapper, file, event } = await canvasAiFixture(({ op }) => (
@@ -3586,6 +3590,19 @@ describe('File Canvas and route-scoped composer references', () => {
     await flushPromises();
     expect(wrapper.find('.canvas-review-lens-grid').exists()).toBe(false);
     expect(wrapper.get('.canvas-review-summary').text()).toContain('New results');
+  });
+
+  it('reconciles an inline completion before the start ACK only for the matching document and job', async () => {
+    const { store, event, file } = await canvasAiFixture(() => {
+      event('inline_edit_complete', { jobId: 'fast', revisedText: 'Short.' });
+      event('inline_edit_complete', { jobId: 'fast', filePath: 'another.md', revisedText: 'Other draft' });
+      return { jobId: 'fast', status: 'running' };
+    });
+    await store.startInlineEdit(route.agentId, { creationId: 'atlas', filePath: file.path, selectedText: 'Old passage' });
+    expect(store.inlineEditJobs.fast).toMatchObject({ status: 'completed', revisedText: 'Short.' });
+    store.clearAiJob('fast');
+    event('inline_edit_complete', { jobId: 'fast', revisedText: 'Late.' });
+    expect(store.inlineEditJobs.fast).toBeUndefined();
   });
 
   it.each(['clearAll', 'clearAiJob', 'reconnect'])('F4/B6: fences AI events after %s', async transition => {
@@ -3979,6 +3996,26 @@ describe('File Canvas and route-scoped composer references', () => {
     expect(file.content).toBe(`${originalContent}\nTyped during the request`);
     expect(resolve.mock.calls).toEqual(['accepted', 'open'].map(status => [route.agentId, 'atlas', file.path, blocker.id, status]));
     expect(wrapper.get('.canvas-review-conflict-banner').exists()).toBe(true);
+  });
+
+  it('keeps the accepted review and undo snapshot if a writing lock blocks undo before or during reopening', async () => {
+    const review = { jobId: 'durable', scope: 'document', status: 'completed', annotations: [blocker] };
+    const { wrapper, store, file } = await canvasAiFixture(({ op }) => op === 'get_doc_review' ? { review } : {});
+    const resolve = vi.spyOn(store, 'resolveReviewAnnotation');
+    await wrapper.get('.canvas-review-trigger').trigger('click');
+    await flushPromises();
+    await button(wrapper, t('creation.review.acceptFix')).trigger('click');
+    await flushPromises();
+    const guard = vi.spyOn(wrapper.vm.writing, 'guard').mockReturnValue(false);
+    await wrapper.vm.undoLastReplacement();
+    expect(resolve.mock.calls.map(args => args[4])).toEqual(['accepted']);
+    guard.mockReturnValueOnce(true);
+    await wrapper.vm.undoLastReplacement();
+    expect(resolve.mock.calls.map(args => args[4])).toEqual(['accepted', 'open', 'accepted']);
+    expect(file.content).toBe(originalContent.replace(blocker.quote, blocker.suggestedReplacement));
+    guard.mockReturnValue(true);
+    await wrapper.vm.undoLastReplacement();
+    expect(file.content).toBe(originalContent);
   });
 
   it.each(['different doc with identical content', 'new typing', 'open failure'])('R3-4: durable Undo preserves the buffer on %s', async scenario => {
@@ -4760,6 +4797,126 @@ describe('File Canvas and route-scoped composer references', () => {
     expect(getCanvasContextRefs(otherRoute)).toHaveLength(1);
     expect(wrapper.find('.canvas-context-chip').exists()).toBe(false);
     expect(send.element.disabled).toBe(true);
+  });
+  async function libraryComposerFixture() {
+    const ChatInput = await configureComposerRoute();
+    const { chat } = await registerBrowserStores();
+    const { default: InlineLibrary } = await import('../../web/components/workbench/InlineLibrary.js');
+    chat.yeaftConversationId = 'library-composer';
+    const draftKey = Vue.ref('main-library-draft');
+    const creationId = Vue.ref('manuscript-a');
+    const sceneSession = Vue.ref(true);
+    const showLibrary = Vue.ref(true);
+    const wire = vi.spyOn(chat, 'sendWsMessage').mockReturnValue(false);
+    const sendFn = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    const library = { items: [
+      { id: 's', label: 'Setting', kind: 'background', aliases: ['港湾'], source: { path: 'materials/secret.md' }, facts: [
+        { text: 'The harbor opens at dawn; ask @voyager', knowledge: 'public' },
+        { text: 'Withheld until verified', knowledge: 'public', excerpt: 'Stale excerpt' },
+        { text: 'Private plot twist', knowledge: 'restricted', knownTo: ['someone-else'] },
+      ] },
+      { id: 'sealed', label: 'Sealed', kind: 'background', source: { path: 'materials/sealed.md' }, facts: [
+        { text: 'Not in the chat', knowledge: 'public', excerpt: 'Bound excerpt' },
+      ] },
+    ] };
+    const wrapper = render({ setup() {
+      context.provideCanvasComposerDraft(chat, draftKey);
+      return () => Vue.h('div', [
+        showLibrary.value && Vue.h(InlineLibrary, { library, filePath: 'draft.md', creationId: creationId.value,
+          agentId: route.agentId, routeKey, bindingRevision: 'binding-a' }),
+        Vue.h(ChatInput, { sendFn, draftKey: draftKey.value, conversationId: chat.yeaftConversationId,
+          hideVpMentions: sceneSession.value }),
+      ]);
+    } });
+    return { wrapper, chat, sendFn, wire, creationId, sceneSession, showLibrary };
+  }
+
+  it('attaches a removable library excerpt by keyboard and alias, and never reads or sends the source', async () => {
+    const { wrapper, sendFn, wire } = await libraryComposerFixture();
+    const textarea = wrapper.get('[data-message-composer] textarea');
+    const trigger = wrapper.get('.creation-library-trigger');
+    await textarea.setValue('author@example.test');
+    expect(wrapper.find('.creation-library-picker').exists()).toBe(false);
+    await trigger.trigger('click');
+    const search = wrapper.get('input[role="combobox"]');
+    await search.trigger('keydown', { key: 'ArrowDown' });
+    expect(wrapper.get('[role="option"][aria-selected="true"]').text()).toContain('Sealed');
+    await search.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(wrapper.get('.creation-library-picker [role="status"]').text()).toBe(t('chatInput.library.unavailable'));
+    expect(wrapper.find('.canvas-chip-library').exists()).toBe(false);
+    await search.trigger('keydown', { key: 'Escape' });
+
+    textarea.element.value = 'Discuss @港湾 later';
+    textarea.element.setSelectionRange('Discuss @港湾'.length, 'Discuss @港湾'.length);
+    await textarea.trigger('input');
+    expect(wrapper.findAll('[role="option"]')).toHaveLength(1);
+    await textarea.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(sendFn).not.toHaveBeenCalled();
+    expect(textarea.element.value).toBe('Discuss  later');
+    expect(wrapper.get('.canvas-chip-library').text()).toContain('The harbor opens at dawn');
+    await wrapper.get('.canvas-chip-library button').trigger('click');
+    expect(wrapper.find('.canvas-chip-library').exists()).toBe(false);
+
+    await trigger.trigger('click');
+    await wrapper.get('[role="option"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('.send-btn').trigger('click');
+    expect(wrapper.find('.canvas-chip-library').exists()).toBe(true);
+    await wrapper.get('.send-btn').trigger('click');
+    const text = sendFn.mock.calls[1][0];
+    expect(text).toContain('ask @\u200bvoyager');
+    expect(text).toContain('Discuss  later');
+    expect(text).not.toMatch(/Withheld|Private plot|secret\.md|consult this file/);
+    expect(wire.mock.calls.some(([request]) => request.type === 'read_file')).toBe(false);
+    expect(wrapper.find('.canvas-chip-library').exists()).toBe(false);
+  });
+
+  it('invalidates Creation excerpts and pending choices on role, project, route and library teardown', async () => {
+    const { wrapper, chat, sceneSession, creationId, showLibrary } = await libraryComposerFixture();
+    const { attachCreationExcerpt } = await import('../../web/utils/creation-library-mentions.js');
+    const { parseMentions } = await import('../../agent/yeaft/sessions/pre-flow.js');
+    const excerpt = { id: 's', label: '@reviewer', text: 'Ask @another-vp' };
+    expect(attachCreationExcerpt(routeKey, excerpt)).toBe(true);
+    expect(parseMentions(context.formatCanvasContextPrefix([context.creationLibraryContextRef(excerpt)]))).toEqual([]);
+    await Vue.nextTick();
+    expect(wrapper.find('.canvas-chip-library').exists()).toBe(true);
+    creationId.value = 'new-scope';
+    await Vue.nextTick();
+    expect(wrapper.find('.canvas-chip-library').exists()).toBe(false);
+    async function pick() {
+      await wrapper.get('.creation-library-trigger').trigger('click');
+      await wrapper.get('[role="option"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('.canvas-chip-library').exists()).toBe(true);
+    }
+    await pick();
+    sceneSession.value = false;
+    await Vue.nextTick();
+    expect(wrapper.find('.canvas-chip-library').exists()).toBe(false);
+    await wrapper.get('[data-message-composer] textarea').setValue('@港湾');
+    expect(wrapper.find('.creation-library-picker').exists()).toBe(false);
+    await pick();
+    creationId.value = 'manuscript-b';
+    await Vue.nextTick();
+    expect(wrapper.find('.canvas-chip-library').exists()).toBe(false);
+    await pick();
+    chat.yeaftActiveSessionFilter = 'session-b';
+    await Vue.nextTick();
+    expect(wrapper.find('.creation-library-trigger').exists()).toBe(false);
+    expect(wrapper.find('.canvas-chip-library').exists()).toBe(false);
+    chat.yeaftActiveSessionFilter = route.sessionId;
+    await Vue.nextTick();
+
+    await wrapper.get('.creation-library-trigger').trigger('click');
+    const choice = wrapper.get('[role="option"]').trigger('click');
+    showLibrary.value = false;
+    await choice;
+    await flushPromises();
+    expect(wrapper.find('.creation-library-trigger').exists()).toBe(false);
+    expect(wrapper.find('.canvas-chip-library').exists()).toBe(false);
+    expect(wrapper.get('[data-message-composer] textarea').element.value).toBe('@港湾');
   });
 });
 
@@ -6202,7 +6359,8 @@ describe('Folder Creation and Files in Workbench', () => {
     // Keep the fixture's disk in sync with the acknowledged write before editing again.
     disk = { content: '# Unsaved draft', mtimeMs: 100, size: 14 };
     if (!canvas.find('textarea').exists()) await button(canvas, t('creation.canvas.edit')).trigger('click');
-    await canvas.get('textarea').setValue('# New draft');
+    canvas.vm.$emit('update:content', '# New draft', ['keep-dialogue']);
+    await Vue.nextTick();
     const { baseMtimeMs, baseSize } = canvas.props('file');
     disk = { content: '# Text changed on disk', mtimeMs: 300, size: 22 };
     await openOverflowAction(reopened, t('creation.workbench.refresh'));
@@ -6215,7 +6373,7 @@ describe('Folder Creation and Files in Workbench', () => {
     await button(canvas, getLocale() === 'zh-CN' ? '覆盖磁盘文件' : 'Overwrite disk').trigger('click');
     await flushPromises();
     expect(writes()).toHaveLength(2);
-    expect(writes()[1]).toMatchObject({ filePath: path, content: '# New draft', requireTextTarget: true });
+    expect(writes()[1]).toMatchObject({ filePath: path, content: '# New draft', requireTextTarget: true, expectedWritingLocks: ['keep-dialogue'] });
     expect(writes()[1]).not.toHaveProperty('expectedMtimeMs');
     expect(writes()[1]).not.toHaveProperty('expectedSize');
     expect(canvas.props('file').isDirty).toBe(false);
@@ -8516,5 +8674,697 @@ describe('Creation compare & merge alignment and drafts', () => {
       localStorage.setItem('mixed', JSON.stringify({ v: 1, state: { picks: { x: { versionId: 'a', text: 't' }, 2: { versionId: 5 } }, edits: { '-1': { text: 'n' } } } }));
       expect(loadFusionDraft('mixed').state).toEqual(emptyFusionState());
     });
+  });
+});
+
+describe('Creation inline range writes', () => {
+  const range = (id, start, original) => ({ id, start, end: start + original.length, original });
+  const edit = (id, start, original, replacement, mode = 'replace') => ({ ...range(id, start, original), replacement, mode });
+
+  it('keeps the second identical selection across leading author input and refuses a changed selection', () => {
+    const original = '同一句。\r\n🪶另一段\r\n同一句。';
+    const target = edit('second', original.lastIndexOf('同一句。'), '同一句。', '缩短。');
+    const prefix = '新增一段。\r\n\r\n再新增一段。\r\n\r\n';
+    const current = prefix + original;
+    trackRanges(original, current, [target]);
+    expect(target.start).toBe(current.lastIndexOf('同一句。'));
+    expect(applyRanges(current, [target]).content).toBe(prefix + '同一句。\r\n🪶另一段\r\n缩短。');
+
+    const authorEdit = current.slice(0, target.start) + '作者重写。';
+    trackRanges(current, authorEdit, [target]);
+    expect(target.conflict).toBe(true);
+    expect(() => applyRanges(authorEdit, [target])).toThrow(expect.objectContaining({ code: 'BASELINE_CONFLICT', editId: 'second' }));
+  });
+
+  it('does not guess where repeated text was deleted; a verified beforeinput position disambiguates', () => {
+    const ambiguous = range('second', 1, '甲');
+    trackRanges('甲甲', '甲', [ambiguous]);
+    expect(ambiguous.conflict).toBe(true);
+    trackRanges('甲', '甲甲', [ambiguous], { start: 0, end: 0, inputType: 'insertText' });
+    expect(ambiguous.conflict).toBe(true);
+
+    const known = range('second', 1, '甲');
+    trackRanges('甲甲', '甲', [known], { start: 1, end: 1, inputType: 'deleteContentBackward' });
+    expect(known).toEqual(range('second', 0, '甲'));
+
+    const mismatch = range('second', 2, '甲');
+    trackRanges('甲:甲甲', '甲:甲', [mismatch], { start: 0, end: 1, inputType: 'deleteByCut' });
+    expect(mismatch.conflict).toBe(true);
+  });
+
+  it('tracks an empty anchor but conflicts on same-point author input and maps nonempty edges explicitly', () => {
+    const point = edit('insert', 1, '', '🪶', 'insert');
+    trackRanges('ab', 'x::ab', [point]);
+    expect(point.start).toBe(4);
+    expect(applyRanges('x::ab', [point]).content).toBe('x::a🪶b');
+    trackRanges('x::ab', 'x::a!b', [point]);
+    expect(point.conflict).toBe(true);
+    expect(applyRanges('', [edit('initial', 0, '', '草稿', 'insert')]).content).toBe('草稿');
+
+    const left = range('left', 0, 'a'), right = range('right', 1, 'b');
+    trackRanges('ab', 'a!b', [left, right]);
+    expect(left).toEqual(range('left', 0, 'a'));
+    expect(right).toEqual(range('right', 2, 'b'));
+    expect(overlaps(point, range('same', 4, ''))).toBe(true);
+    expect(overlaps(range('atEdge', 1, ''), left)).toBe(false);
+  });
+
+  it('validates the full batch, leaves inputs untouched and can apply only independent accepted items', () => {
+    const content = '一章。二章。三章。四章。五章。';
+    const tasks = ['一', '二', '三', '四', '五'].map((n, i) => Object.freeze(edit(n, i * 3, n + '章。', `[${n}]`)));
+    const stale = edit('stale', 6, '错误。', '写错段');
+    const accepted = [tasks[3], tasks[0]];
+    expect(() => applyRanges(content, [...accepted, stale])).toThrow(expect.objectContaining({ code: 'BASELINE_CONFLICT' }));
+    const result = applyRanges(content, Object.freeze(accepted));
+    expect(result.content).toBe('[一]二章。三章。[四]五章。');
+    expect(tasks[3].start).toBe(9);
+    expect(applyRanges(result.content, result.inverse).content).toBe(content);
+    expect(() => applyRanges('abc', [edit('a', 1, '', '?', 'insert'), edit('b', 1, '', '!', 'insert')]))
+      .toThrow(expect.objectContaining({ code: 'OVERLAP' }));
+    expect(applyRanges('abc', [edit('notes', 0, 'abc', '只读诊断', 'diagnose')])).toEqual({ content: 'abc', inverse: [] });
+  });
+
+  it('weaves around a locked quote, reports overlap, and undoes only AI additions', () => {
+    const content = '前|他停步。“等我。”他走了。|后';
+    const scene = '他停步。“等我。”他走了。';
+    const quote = { ...range('dialogue', content.indexOf('“'), '“等我。”'), level: 'fixed' };
+    const weave = edit('action', 2, scene, '他停步。攥紧纸条。“等我。”他走了。', 'weave');
+    const trim = edit('trim', content.indexOf('他走了'), '他走了。', '离开。');
+    expect(() => applyRanges(content, [weave, trim], [quote])).toThrow(expect.objectContaining({ code: 'OVERLAP' }));
+    expect(() => applyRanges(content, [edit('split', 2, scene, scene.replace('等我', '等，等等我'), 'weave')], [quote]))
+      .toThrow(expect.objectContaining({ code: 'LOCKED', lockId: 'dialogue' }));
+    expect(() => applyRanges(content, [edit('drops', 2, scene, scene.replace('停步', ''), 'weave')], [quote]))
+      .toThrow(expect.objectContaining({ code: 'INVALID_WEAVE' }));
+
+    const result = applyRanges(content, [weave], [quote]);
+    expect(result.content).toBe('前|他停步。攥紧纸条。“等我。”他走了。|后');
+    projectRanges([quote, trim], [weave]);
+    expect(quote.start).toBe(result.content.indexOf('“'));
+    expect(trim.start).toBe(result.content.indexOf('他走了'));
+    expect(result.inverse).toMatchObject([{ original: '攥紧纸条。', replacement: '' }]);
+    const author = result.content.replace('他走了', '转身，他走了');
+    trackRanges(result.content, author, [...result.inverse, quote]);
+    expect(applyRanges(author, result.inverse, [quote]).content).toBe(content.replace('他走了', '转身，他走了'));
+    const inside = result.content.replace('纸条', '手帕');
+    trackRanges(result.content, inside, result.inverse);
+    expect(() => applyRanges(inside, result.inverse, [quote])).toThrow(expect.objectContaining({ code: 'BASELINE_CONFLICT' }));
+  });
+
+  it('checks proof and meaning permissions and updates accepted lock baselines in both directions', () => {
+    const content = '引｜你好，朋友。｜阳光落下。';
+    const proof = { ...range('proof', 2, '你好，朋友。'), level: 'proof' };
+    const meaning = { ...range('meaning', content.indexOf('阳光'), '阳光落下。'), level: 'meaning' };
+    expect(() => applyRanges(content, [edit('rewrite', 2, '你好', '再见')], [proof]))
+      .toThrow(expect.objectContaining({ code: 'LOCKED', lockId: 'proof' }));
+    const checked = edit('checked', meaning.start, '阳光落下。', '日光照下来。');
+    expect(() => applyRanges(content, [checked], [meaning])).toThrow(expect.objectContaining({ code: 'LOCKED' }));
+    checked.reviewed = true;
+    const batch = [checked, edit('punctuation', 4, '，', '！')];
+    const result = applyRanges(content, batch, [proof, meaning]);
+    projectRanges([proof, meaning], batch);
+    expect(proof.original).toBe('你好！朋友。');
+    expect(meaning.original).toBe('日光照下来。');
+    expect(applyRanges(result.content, result.inverse, [proof, meaning]).content).toBe(content);
+    projectRanges([proof, meaning], result.inverse);
+    expect(proof.original).toBe('你好，朋友。');
+    expect(meaning.original).toBe('阳光落下。');
+    expect(() => applyRanges(content, [edit('drop-lock-edge', 7, '。', '')], [proof]))
+      .toThrow(expect.objectContaining({ code: 'LOCKED' }));
+    const edgeCorrection = edit('correct-lock-edge', 6, '友。', '友');
+    const corrected = applyRanges(content, [edgeCorrection], [proof]);
+    const correctedProof = { ...proof };
+    projectRanges([correctedProof], [edgeCorrection]);
+    expect(applyRanges(corrected.content, corrected.inverse, [correctedProof]).content).toBe(content);
+    expect(() => applyRanges(content, [edit('elsewhere', 0, '引', '首')], [{ ...range('empty', 3, ''), level: 'fixed' }]))
+      .toThrow(expect.objectContaining({ code: 'INVALID_RANGE' }));
+    expect(() => applyRanges(content, [edit('elsewhere', 0, '引', '首')], [{ ...proof, conflict: true }]))
+      .toThrow(expect.objectContaining({ code: 'LOCK_CONFLICT' }));
+  });
+
+  it('handles adjacent deletions, rejects competing weave insertions and preserves Unicode offsets', () => {
+    const deleted = applyRanges('abcd', [edit('second', 2, 'c', ''), edit('first', 1, 'b', '')]);
+    expect(deleted.content).toBe('ad');
+    expect(deleted.inverse).toMatchObject([{ start: 1, end: 1, replacement: 'bc', mode: 'insert' }]);
+    expect(applyRanges(deleted.content, deleted.inverse).content).toBe('abcd');
+    const woven = applyRanges('🪶中🎇', [edit('unicode', 0, '🪶中🎇', '🪶甲中乙🎇', 'weave')]);
+    expect(woven.inverse.map(({ start, end }) => [start, end])).toEqual([[2, 3], [4, 5]]);
+    expect(applyRanges(woven.content, woven.inverse).content).toBe('🪶中🎇');
+    expect(() => applyRanges('ab', [edit('left', 0, 'a', 'aX', 'weave'), edit('right', 1, 'b', 'Yb', 'weave')]))
+      .toThrow(expect.objectContaining({ code: 'OVERLAP' }));
+  });
+});
+
+describe('inline writing library', () => {
+  const person = (id, label, facts = [], aliases = []) => ({ kind: 'character', id, label, aliases, facts });
+  const message = key => key;
+  const route = { runtimeProvider: 'yeaft', agentId: 'library-agent', sessionId: 'library-session' };
+  const scope = { agentId: route.agentId, creationId: 'library-project', bindingRevision: 'binding-1',
+    routeKey: 'yeaft:library-agent:library-session', filePath: 'chapter.md', content: 'Opening' };
+  const publicFact = text => ({ knowledge: 'public', text });
+  beforeEach(() => resetPiniaStores());
+
+  it('requires disambiguation and clears restricted facts when stage, speaker, or POV is uncertain', async () => {
+    const { resolveInlineLibrary } = await import('../../web/utils/inline-library.js');
+    const items = [person('a', 'Lin', [
+      publicFact('Voice is terse.'),
+      { ...publicFact('New uniform.'), stage: 'Act II' },
+      { text: 'Lin knows the code.', knowledge: 'restricted', knownTo: ['a'], viewpoints: ['a'], stage: 'Act I' },
+      { text: 'Unconfirmed.' },
+    ], ['Lee']), person('b', 'Ada', [publicFact('Voice is brisk.')], ['Lee'])];
+    const resolve = (request, scene) => resolveInlineLibrary({ items, request, scene, message });
+    expect(await resolve({ action: 'dialogueTone', selectedText: 'Lee spoke.', after: 'Lin walked.' })).toMatchObject({
+      references: [], blocked: 'chooseSpeaker', candidates: [{ id: 'a', label: 'Lin — Lee' }, { id: 'b', label: 'Ada — Lee' }],
+    });
+    const chosen = await resolve({ action: '对白', selectedText: 'Lee spoke.', targetId: 'a' });
+    expect(chosen.references[0].text).toBe('Voice is terse.');
+    expect(chosen.targetId).toBe('a');
+    const scene = { stage: 'Act I', viewpoint: 'a', refIds: ['a'] };
+    expect((await resolve({ action: '内心', instruction: '对象: Lin' }, scene)).references[0].text).toContain('knows the code');
+    const otherSpeaker = await resolve({ action: 'dialogue', targetId: 'b' }, scene);
+    expect(otherSpeaker.references.map(ref => ref.text).join(' ')).not.toContain('knows the code');
+    expect((await resolve({ action: 'viewpoint', selectedText: 'Lin spoke.' }, scene)).blocked).toBe('chooseViewpoint');
+    const explicitView = await resolve({ action: '调整视角', refIds: ['a'], instruction: 'Subject: Ada' }, scene);
+    expect(explicitView.targetId).toBe('b');
+    expect(explicitView.references.map(ref => ref.text).join(' ')).not.toContain('knows the code');
+    expect((await resolve({ action: 'polish', refIds: ['b'] }, scene)).references.map(ref => ref.id)).toEqual(['b']);
+  });
+
+  it('matches word boundaries, withholds stale excerpts, and stays within the server UTF-8 budget', async () => {
+    const { resolveInlineLibrary, libraryBytes } = await import('../../web/utils/inline-library.js');
+    const readExcerpt = vi.fn(async () => 'new');
+    const items = [person('ann', 'Ann', [publicFact('word-boundary miss')]), person('a', '安宁', [
+      { ...publicFact('old'), excerpt: 'old' }, publicFact('甲'.repeat(2000)), publicFact('乙'.repeat(2000)),
+    ])];
+    items[1].source = { path: 'people.md', anchor: '["安宁"]' };
+    const result = await resolveInlineLibrary({ items, request: { selectedText: 'Annex meets 安宁。', action: 'expand' }, readExcerpt, message });
+    expect(result.references.map(ref => ref.id)).toEqual(['a']);
+    expect(result.references[0].text).not.toContain('old');
+    expect(libraryBytes(result.references[0].text)).toBe(6000);
+    expect(readExcerpt).toHaveBeenCalledOnce();
+  });
+
+  it('finds multiple unique Markdown people without duplicate anchors or fenced fake entries', async () => {
+    const { scanLibraryMarkdown, librarySourceExcerpt, stageLibraryMarkdownWrite } = await import('../../web/utils/inline-library-markdown.js');
+    const original = '\uFEFF---\r\ntitle: People\r\n---\r\n# Cast\r\n## Lin\r\nProfile\r\n### Voice\r\nSoft\r\n## Ada\r\nPractical\r\n```md\r\n## Fake\r\n```\r\n## Twins\r\none\r\n## Twins\r\ntwo\r\n';
+    const { sections } = scanLibraryMarkdown(original);
+    expect(sections.map(s => s.title)).toEqual(['Cast', 'Lin', 'Voice', 'Ada']);
+    const source = { path: 'people.md', anchor: '["Cast","Lin"]' };
+    expect(librarySourceExcerpt(original, source.anchor)).toBe('Profile\r\n### Voice\r\nSoft');
+    const file = { content: original, contentHash: '1'.repeat(64), size: 200, mtimeMs: 4 };
+    const plan = stageLibraryMarkdownWrite(file, source, 'New note <tag>');
+    expect(plan.payload).toMatchObject({ type: 'write_file', filePath: 'people.md', requireTextTarget: true,
+      expectedContentHash: file.contentHash, expectedSize: 200, expectedMtimeMs: 4 });
+    expect(plan.payload.content).toContain(`${plan.inserted}\r\n\r\n### Voice`);
+    expect(plan.payload.content.replace(`\r\n\r\n${plan.inserted}\r\n\r\n`, '')).toBe(original);
+    expect(stageLibraryMarkdownWrite({ ...file, content: plan.payload.content }, source, 'New note <tag>')).toBeNull();
+    expect(stageLibraryMarkdownWrite(file, { ...source, path: '../people.md' }, 'note')).toBeNull();
+    expect(stageLibraryMarkdownWrite(file, { ...source, anchor: '["Cast","Twins"]' }, 'note')).toBeNull();
+    expect(stageLibraryMarkdownWrite({ ...file, content: '# Lin\n```md\n' }, { ...source, anchor: '["Lin"]' }, 'note')).toBeNull();
+  });
+
+  it('binds two people, refreshes only after a scoped read, and requires explicit guarded write confirmation', async () => {
+    const { default: InlineLibrary } = await import('../../web/components/workbench/InlineLibrary.js');
+    const library = Vue.reactive({});
+    let disk = '# Lin\nVoice is terse.\n## Notes\nGrew up in the city.\n# Ada\nVoice is brisk.';
+    const hash = () => createHash('sha256').update(disk).digest('hex');
+    const request = vi.fn(payload => {
+      const fileContent = { type: 'file_content', content: disk, contentHash: hash(), mtimeMs: 1, size: disk.length, filePath: '/project/people.md' };
+      if (payload.type === 'write_file') {
+        expect(payload.expectedContentHash).toBe(hash());
+        disk = payload.content;
+      }
+      queueMicrotask(() => window.dispatchEvent(new CustomEvent('workbench-message', { detail: {
+        ...(payload.type === 'read_file' ? fileContent : { type: 'file_saved', success: true, contentHash: hash() }),
+        requestId: payload.requestId, requestedFilePath: payload.filePath, workbenchRouteKey: payload.workbenchRouteKey, agentId: route.agentId,
+      } })));
+      return true;
+    });
+    const wrapper = mount(InlineLibrary, { props: { ...scope, library }, global: {
+      provide: { 'workbench-store': { activeSessionRoute: route, effectiveWorkDir: '/session', sendWsMessage: request } },
+    } });
+    const vm = wrapper.vm;
+    vm.sourcePath = 'people.md';
+    await vm.readBinding();
+    expect(library.items).toBeUndefined();
+    const checks = wrapper.findAll('.inline-library-checks input');
+    await checks[0].setValue(true);
+    await checks[2].setValue(true);
+    await wrapper.find('.inline-library-checks').element.closest('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(library.items.map(item => item.label)).toEqual(['Lin', 'Ada']);
+    expect(request.mock.calls[0][0]).toMatchObject({ agentId: route.agentId, type: 'read_file', workbenchRoute: route,
+      creationId: scope.creationId, filePath: 'people.md', expectedBindingRevision: scope.bindingRevision });
+    const lin = () => library.items[0];
+    await vm.refresh(lin());
+    expect(vm.inspection.excerpt).toContain('Voice is terse.');
+    expect(lin().facts).toEqual([]);
+    vm.reviewExcerpt(lin());
+    vm.editor.fact.knowledge = 'public';
+    await vm.saveEditor();
+    expect((await vm.resolve({ action: 'rewrite', selectedText: 'Lin answered.' })).references[0].text).toContain('Voice is terse.');
+    vm.openWrite(lin(), 'New information');
+    await flushPromises();
+    expect(vm.writePlan.inserted).toBe('> New information');
+    expect(request.mock.calls.filter(([payload]) => payload.type === 'write_file')).toHaveLength(0);
+    disk += '\nChanged by another editor.';
+    await vm.confirmWrite(lin());
+    expect(request.mock.calls.filter(([payload]) => payload.type === 'write_file')).toHaveLength(0);
+    expect(vm.notice).toBe(vm.msg('writeConflict'));
+    await vm.previewWrite(lin());
+    const previousContext = library.contextVersion;
+    await vm.confirmWrite(lin());
+    expect(library.contextVersion).not.toBe(previousContext);
+    expect(request.mock.calls.filter(([payload]) => payload.type === 'write_file')).toHaveLength(1);
+    expect(disk).toContain('> New information\n\n## Notes');
+    expect((await vm.resolve({ action: 'rewrite', selectedText: 'Lin answered.' })).references).toEqual([]);
+  });
+
+  it('keeps extracted candidates out of the library until confirmation and emits only in-scope references', async () => {
+    const { default: InlineLibrary } = await import('../../web/components/workbench/InlineLibrary.js');
+    const library = Vue.reactive({});
+    const generate = vi.fn(async () => JSON.stringify([
+      { kind: 'character', label: 'Lin', text: 'Lin owns a lantern.', evidence: 'Lin held her lantern.', knowledge: 'public', source: { path: '../forged.md' } },
+      { kind: 'background', label: 'Spoiler', text: 'Invented fact', evidence: 'Not in the text.' },
+    ]));
+    const wrapper = mount(InlineLibrary, { props: { ...scope, library, generate, selection: 'Lin held her lantern.' } });
+    const vm = wrapper.vm;
+    await vm.extract();
+    expect(library.items).toBeUndefined();
+    expect(vm.proposals.map(row => row.label)).toEqual(['Lin']);
+    vm.reviewProposal(vm.proposals[0]);
+    expect(vm.editor.fact.knowledge).toBe('');
+    vm.saveEditor();
+    await vm.send(library.items[0]);
+    expect(wrapper.emitted('send-reference')).toBeUndefined();
+    vm.openFact(library.items[0], 0);
+    expect(vm.editor.fact.basis).toBe('speculation');
+    vm.editor.fact.basis = 'fact';
+    vm.editor.fact.knowledge = 'public';
+    vm.saveEditor();
+    expect(library.items[0].source).toBeUndefined();
+    await vm.send(library.items[0]);
+    expect(wrapper.emitted('send-reference')[0][0].references).toEqual([
+      expect.objectContaining({ id: library.items[0].id, label: 'Lin', text: 'Lin owns a lantern.' }),
+    ]);
+    let finish;
+    generate.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pending = vm.extract();
+    await wrapper.setProps({ filePath: 'different.md' });
+    finish(JSON.stringify([{ kind: 'character', label: 'Lin', text: 'Lantern', evidence: 'Lin held her lantern.' }]));
+    await pending;
+    expect(vm.proposals).toEqual([]);
+  });
+});
+
+describe('Creation inline action palette', () => {
+  let InlineActions;
+  let parseInlineMarker;
+  let recommendedInlineActions;
+  beforeAll(async () => {
+    ({ default: InlineActions } = await import('../../web/components/workbench/InlineActions.js'));
+    ({ parseInlineMarker, recommendedInlineActions } = await import('../../web/utils/inline-actions.js'));
+  });
+
+  it('recognizes only complete explicit markers and distinguishes thoughts, emotions, and behavior', () => {
+    for (const text of ['【通知】', '【通知：明天开会】', '【景：】', '【景：  】', '【景：入夜', '《【景：入夜】》', '示例【景：入夜】', '【景：入夜】。', '【景：入夜】\n', '【景：入夜\n雨停】', '【景：引述【示例】】', '【景：夜】【简：短】', '/景', 'a@b.com', 'https://example.test/景']) {
+      expect(parseInlineMarker(text), text).toBeNull();
+    }
+    for (const code of '景心情动貌对趣补转扩简改续') {
+      expect(parseInlineMarker(`【${code}：可选要求】`)).toMatchObject({ queue: true, instruction: expect.stringContaining('可选要求') });
+    }
+    expect(parseInlineMarker('【景:入夜，最多40字】')).toMatchObject({ action: 'scenery', mode: 'weave', instruction: expect.stringContaining('最多40字') });
+    expect(parseInlineMarker('【心：@角色名 他不能让对方看出自己已知情】').instruction).toContain('人物此刻能知道');
+    expect(parseInlineMarker('【情：让读者觉得不舍】').instruction).toContain('不默认写内心独白');
+    expect(parseInlineMarker('【动：让对方看到犹豫】').instruction).toContain('不写内心解释');
+    expect(parseInlineMarker('【续：到楼梯口停下】').mode).toBe('insert');
+    expect(parseInlineMarker('【简：不要省略结论】').mode).toBe('replace');
+  });
+
+  it('offers contextual actions and condenses nonfiction in one click without any library', async () => {
+    expect(recommendedInlineActions({ selection: '海面', category: 'book' })[0]).toBe('rephrase');
+    expect(recommendedInlineActions({ selection: '“你真的要走？”', fiction: true }).slice(0, 2)).toEqual(['dialogueTone', 'subtext']);
+    expect(recommendedInlineActions({ selection: '第一段。\n\n第二段。' })).toEqual(expect.arrayContaining(['concise', 'pace', 'transition', 'diagnostic']));
+    const prefs = Vue.reactive({ defaults: { strength: 'light' } });
+    const wrapper = mount(InlineActions, { props: { prefs, selection: '调查共有十一人参与。', category: 'article' } });
+    expect(wrapper.findAll('.inline-action-quick')).toHaveLength(5);
+    await wrapper.get('.inline-action-quick').trigger('click');
+    expect(wrapper.emitted('action')).toEqual([[{ action: 'concise', mode: 'replace', queue: false, instruction: expect.stringContaining('不编造事实') }]]);
+    expect(wrapper.emitted('action')[0][0].instruction).toContain('力度：轻改');
+    expect(prefs.recent).toEqual(['concise']);
+  });
+
+  it('focuses search and navigates pinyin with IME-safe Enter, then queues the highlighted cursor action', async () => {
+    const wrapper = mount(InlineActions, { attachTo: document.body, props: { prefs: Vue.reactive({}), cursor: true } });
+    await wrapper.vm.focusSearch();
+    expect(document.activeElement).toBe(wrapper.get('input[type=search]').element);
+    const search = wrapper.get('input[type=search]');
+    await search.setValue('zhuan chang');
+    await search.trigger('keydown', { key: 'Enter', shiftKey: true, isComposing: true });
+    expect(wrapper.emitted('action')).toBeUndefined();
+    await search.trigger('keydown', { key: 'Enter', shiftKey: true });
+    expect(wrapper.emitted('action')).toEqual([[{ action: 'transition', mode: 'insert', queue: true, instruction: expect.stringContaining('新文字') }]]);
+    await search.setValue('');
+    await search.trigger('keydown', { key: 'ArrowDown' });
+    expect(wrapper.get('.inline-action-active').text()).toContain('补例子');
+    await search.trigger('keydown', { key: 'Escape' });
+    expect(wrapper.emitted('close')).toHaveLength(1);
+  });
+
+  it('keeps diagnosis read-only even with a rewrite preference and requires valid count ranges for editing', async () => {
+    const prefs = Vue.reactive({ pinned: ['diagnostic'], defaults: { mode: 'weave', strength: 'rewrite', length: 'count', min: 50, max: 40 } });
+    const wrapper = mount(InlineActions, { props: { prefs, selection: '原来的一段内容。' } });
+    await wrapper.findAll('.inline-action-quick')[1].trigger('click');
+    expect(wrapper.emitted('action')).toBeUndefined();
+    expect(wrapper.get('[role=alert]').text()).toContain('字数范围');
+    await wrapper.get('.inline-action-quick').trigger('click');
+    expect(wrapper.emitted('action')[0][0]).toMatchObject({ action: 'diagnostic', mode: 'diagnose', queue: false });
+    expect(wrapper.emitted('action')[0][0].instruction).not.toContain('可重写');
+  });
+
+  it('queues a free intent in an explicit weave scope without altering project defaults', async () => {
+    const prefs = Vue.reactive({ defaults: { strength: 'balanced' } });
+    const wrapper = mount(InlineActions, { props: { prefs, selection: '这是一段需要补充的原文。' } });
+    const click = text => wrapper.findAll('button').find(button => button.text() === text).trigger('click');
+    await click('自由输入');
+    expect(wrapper.findAll('button').find(button => button.text() === '立即生成').element.disabled).toBe(true);
+    await wrapper.get('textarea').setValue('补一条已经证实的细节。');
+    const [mode, strength, length] = wrapper.findAll('select');
+    await mode.setValue('weave');
+    await strength.setValue('light');
+    await length.setValue('sentence');
+    await click('加入待办');
+    const emitted = wrapper.emitted('action')[0][0];
+    expect(emitted).toMatchObject({ action: 'free', mode: 'weave', queue: true });
+    expect(emitted.instruction).toContain('仅一句');
+    expect(emitted.instruction).toContain('原文的每个字符和顺序必须保留');
+    expect(prefs.defaults).toEqual({ strength: 'balanced' });
+  });
+
+  it('stores reusable custom actions and bindings but repeats without the previous selection, intent, or people', async () => {
+    const prefs = Vue.reactive({});
+    const library = { items: [{ id: 'c1', label: '老师甲' }, { id: 'c2', label: '老师乙' }] };
+    const wrapper = mount(InlineActions, { props: { prefs, selection: '第一处原文。', library } });
+    await wrapper.vm.focusSearch();
+    const click = text => wrapper.findAll('button').find(button => button.text() === text).trigger('click');
+    await click('自定义动作');
+    await wrapper.get('input[type=text]').setValue('简洁收尾');
+    await wrapper.get('textarea').setValue('收束结尾并保留原来的信息。');
+    await wrapper.get('select[multiple]').setValue(['c1']);
+    await click('保存动作');
+    expect(prefs.custom[0]).toMatchObject({ label: '简洁收尾', refIds: ['c1'] });
+    await wrapper.get('textarea').setValue('这一次只看老师甲。');
+    await click('加入待办');
+    expect(wrapper.emitted('action')[0][0]).toMatchObject({ action: '简洁收尾', queue: true, refIds: ['c1'] });
+    expect(wrapper.emitted('action')[0][0].instruction).toContain('这一次只看老师甲');
+    await wrapper.setProps({ selection: '第二处原文。' });
+    await wrapper.vm.focusSearch();
+    await click('重复上次动作 · 简洁收尾');
+    const repeat = wrapper.emitted('action')[1][0];
+    expect(repeat).toMatchObject({ action: '简洁收尾', queue: false, instruction: expect.stringContaining('收束结尾') });
+    expect(repeat).not.toHaveProperty('refIds');
+    expect(repeat.instruction).not.toMatch(/第一处原文|老师甲/);
+  });
+});
+
+describe('Cosmos Creations — writing library confirmation', () => {
+  let InlineLibrary, parseLibraryExtraction;
+  beforeAll(async () => {
+    ({ default: InlineLibrary } = await import('../../web/components/workbench/InlineLibrary.js'));
+    ({ parseLibraryExtraction } = await import('../../web/utils/inline-library.js'));
+  });
+  const proposal = (kind, label, evidence, basis = 'fact') => ({ kind, label, evidence, basis, text: evidence });
+  const open = (props = {}, request) => {
+    const library = Vue.reactive({ items: [], scenes: {} });
+    const route = { runtimeProvider: 'yeaft', agentId: 'a', sessionId: 'library-session' };
+    const routeKey = 'yeaft:a:library-session';
+    const sendWsMessage = ({ filePath, type, requestId, ...args }) => {
+      request({ ...args, filePath, type }).then(data => window.dispatchEvent(new CustomEvent('workbench-message', {
+        detail: { ...data, requestId, requestedFilePath: filePath, agentId: 'a', workbenchRouteKey: routeKey },
+      })));
+      return true;
+    };
+    const wrapper = mount(InlineLibrary, {
+      props: { library, agentId: 'a', creationId: 'draft', bindingRevision: 'binding-1', routeKey, filePath: 'chapter.md', ...props },
+      global: { provide: { 'workbench-store': { activeSessionRoute: route, effectiveWorkDir: '/session', sendWsMessage } } },
+    });
+    return { wrapper, ui: wrapper.vm, library };
+  };
+
+  it('accepts grounded card types, classifies conservatively and ignores model-supplied origin or permissions', () => {
+    const output = [
+      { ...proposal('location', 'Docks', ' Docks '), offset: 0, id: 'injected', knowledge: 'public', path: '../other.md' },
+      { ...proposal('custom', 'Lark', 'Lark', 'unsupported'), customKind: 'Organization' },
+      proposal('custom', 'Lark', 'Lark'), proposal('relationship', 'Unknown', 'not verbatim'),
+    ];
+    expect(parseLibraryExtraction(JSON.stringify(output), 'x Docks then Lark or Lark')).toEqual([
+      { kind: 'location', customKind: '', label: 'Docks', aliases: [], text: 'Docks', evidence: ' Docks ', basis: 'fact', offset: 1 },
+      { kind: 'custom', customKind: 'Organization', label: 'Lark', aliases: [], text: 'Lark', evidence: 'Lark', basis: 'speculation', offset: null },
+    ]);
+  });
+
+  it('only retrieves author-approved facts after rejecting, reviewing individually and confirming a batch', async () => {
+    const content = 'Intro\nMara blushes. Docks are closed. A rumor spreads.';
+    const generate = vi.fn(async () => JSON.stringify([
+      proposal('character', 'Mara', 'Mara blushes.'), proposal('location', 'Docks', 'Docks are closed.'),
+      proposal('source', 'Rumor', 'A rumor spreads.', 'speculation'), proposal('term', 'Rejected', 'Intro'),
+    ]));
+    const { ui, library } = open({ content, selection: content, generate });
+    await ui.extract();
+    expect(generate.mock.calls[0][0].instruction).toContain('not a lasting personality trait');
+    expect(library.items).toEqual([]);
+    ui.dismissProposal(ui.proposals[3]);
+    ui.reviewProposal(ui.proposals[0]);
+    ui.editor.fact.knowledge = 'public';
+    ui.saveEditor();
+    ui.confirmAll();
+    expect(ui.proposals).toEqual([]);
+    expect(library.items.map(row => row.label)).toEqual(['Mara', 'Docks', 'Rumor']);
+    expect(library.items[0].facts[0].origin).toEqual({ path: 'chapter.md', quote: 'Mara blushes.', start: 6, end: 19, line: 2 });
+    expect(library.items[2].facts[0]).toMatchObject({ basis: 'speculation', knowledge: '' });
+    const result = await ui.resolve({ refIds: library.items.map(row => row.id) });
+    expect(result.references.map(row => row.label)).toEqual(['Mara', 'Docks']);
+  });
+
+  it('saves a manual selection to a custom card or an existing card, using the supplied offset for repeated text', async () => {
+    const content = 'Door\nDoor';
+    const { wrapper, ui, library } = open({ content, selection: 'Door', selectionStart: 5 });
+    ui.fromSelection();
+    ui.editor.kind = 'custom';
+    ui.editor.customKind = 'Artifact';
+    ui.editor.label = 'Door';
+    ui.saveEditor();
+    expect(library.items[0]).toMatchObject({ kind: 'custom', customKind: 'Artifact', facts: [{ knowledge: '', origin: { start: 5, line: 2 } }] });
+    await wrapper.setProps({ content: 'A latch', selection: 'latch', selectionStart: 2 });
+    ui.fromSelection();
+    ui.editor.id = library.items[0].id;
+    ui.editor.fact.knowledge = 'public';
+    ui.saveEditor();
+    expect(library.items).toHaveLength(1);
+    expect(library.items[0].facts[1]).toMatchObject({ text: 'latch', origin: { start: 2 } });
+  });
+
+  it('binds only direct Markdown children using existing scoped reads; stale excerpts require fresh approval', async () => {
+    let source = 'Mara lives in town.';
+    const request = vi.fn(async () => ({ type: 'file_content', content: source }));
+    const { ui, library } = open({ markdownPaths: ['people/Mara.md', 'people/Notes.txt', 'people/nested/A.md', '../people/A.md', 'else/A.md'] }, request);
+    ui.sourceDirectory = 'people';
+    ui.prepareDirectory();
+    await ui.confirmDirectory();
+    expect(request.mock.calls).toEqual([[expect.objectContaining({ type: 'read_file', filePath: 'people/Mara.md',
+      expectedBindingRevision: 'binding-1', agentId: 'a', creationId: 'draft', workbenchRouteKey: 'yeaft:a:library-session' })]]);
+    const [mara] = library.items;
+    expect(mara).toMatchObject({ label: 'Mara', kind: 'character', facts: [], source: { path: 'people/Mara.md', anchor: '' } });
+    await ui.refresh(mara);
+    ui.reviewExcerpt(mara);
+    ui.editor.fact.knowledge = 'public';
+    await ui.saveEditor();
+    const refIds = [mara.id];
+    expect((await ui.resolve({ refIds })).references[0].text).toBe(source);
+    source = 'Mara lives by the docks.';
+    expect((await ui.resolve({ refIds })).references).toEqual([]);
+    await ui.refresh(library.items[0]);
+    expect(ui.sourceChanged(library.items[0], library.items[0].facts[0])).toBe(true);
+    expect(library.items[0].facts[0]).toMatchObject({ sourceStale: true, knowledge: '' });
+    source = 'Mara lives in town.';
+    expect((await ui.resolve({ refIds })).references).toEqual([]);
+    source = 'Mara lives by the docks.';
+    ui.reviewExcerpt(library.items[0], 0);
+    expect(ui.editor.fact.knowledge).toBe('');
+    ui.editor.fact.knowledge = 'public';
+    await ui.saveEditor();
+    expect(library.items[0].facts).toHaveLength(1);
+    expect((await ui.resolve({ refIds })).references[0].text).toBe(source);
+  });
+
+  it('previews write-back without writing and keeps the preview hash in the final CAS request', async () => {
+    const hash = 'a'.repeat(64);
+    const request = vi.fn(async ({ type }) => type === 'read_file'
+      ? { type: 'file_content', content: 'Original', contentHash: hash }
+      : { type: 'file_saved', success: false });
+    const { ui, library } = open({}, request);
+    library.items = [{ id: 'm', kind: 'character', label: 'Mara', source: { path: 'people/Mara.md', anchor: '' }, facts: [] }];
+    ui.openWrite(library.items[0], 'Append only');
+    await flushPromises();
+    expect(ui.writePlan.inserted).toBe('> Append only');
+    expect(request.mock.calls.map(([p]) => p.type)).toEqual(['read_file']);
+    await ui.confirmWrite(library.items[0]);
+    expect(request.mock.calls[2][0]).toMatchObject({ type: 'write_file', expectedContentHash: hash, requireTextTarget: true, content: 'Original\n\n> Append only\n\n' });
+    await ui.confirmWrite(library.items[0]);
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('Inline writing library — character roles and narrative scope', () => {
+  const approved = (text, scope = {}) => ({ text, knowledge: 'public', ...scope });
+  const person = (id, label, facts = [], aliases = []) => ({ kind: 'character', id, label, aliases, facts });
+  const background = (id, facts) => ({ kind: 'background', id, label: id, facts, always: true });
+  const message = key => key;
+  const references = result => result.references.map(ref => ref.text).join('\n');
+  const lookup = async input => (await import('../../web/utils/inline-library.js')).resolveInlineLibrary({ message, ...input });
+
+  it('adds an observable beat for a different speaker in a limited flashback without sending spoilers', async () => {
+    const a = person('a', '甲');
+    const b = person('b', '乙', [
+      approved('乙把茶杯放下', { timeline: '主线', stage: '重逢', storyTime: 2, revealAt: 7 }),
+      approved('仅在后文揭晓', { timeline: '主线', storyTime: 1, revealAt: 8 }),
+      approved('故事时间尚未发生', { timeline: '主线', storyTime: 3, revealAt: 7 }),
+      approved('乙当时不知道', { knowledge: 'restricted', knownTo: ['a'] }),
+      approved('只允许异视角', { viewpoints: ['b'] }),
+      approved('后续阶段', { stage: '尾声' }),
+      approved('仅在平行线发生', { timeline: '支线', stage: '重逢' }),
+      { text: '未经确认' },
+    ]);
+    const result = await lookup({ items: [a, b], scene: { viewpoint: 'a', timeline: '主线', stage: '重逢', storyTime: 2, progress: 7 },
+      request: { selectedText: '乙：“你认得甲吗？”', action: 'inner', instruction: '补写心理' } });
+    expect(result).toMatchObject({ targetId: 'b', references: [{ id: 'b', text: '乙把茶杯放下' }] });
+    expect(result.guidance).toContain('speaker: 乙');
+    expect(result.guidance).toContain('focusTarget 乙');
+    expect(result.guidance).toContain('viewpoint: 甲');
+    expect(result.guidance).toContain('observableOnly');
+    expect(result.guidance).toContain('keepViewpoint');
+  });
+
+  it('allows a deliberate switch, but still checks time and protects a different speaker in dialogue', async () => {
+    const items = [person('a', '甲'), person('b', '乙', [
+      approved('乙的已知信息', { knowledge: 'restricted', knownTo: ['b'] }),
+      approved('乙在未来才知道', { knowledge: 'restricted', knownTo: ['b'], storyTime: 4 }),
+      approved('甲乙皆知', { knowledge: 'restricted', knownTo: ['a', 'b'] }),
+    ])];
+    const scene = { viewpoint: 'a', subject: 'a', speaker: 'b', storyTime: 2 };
+    for (const action of ['dialogue', 'dialogueTone', 'subtext']) {
+      const result = await lookup({ items, scene, request: { action, selectedText: '乙：“原来你是甲。”' } });
+      expect(result.targetId).toBe('b');
+      expect(references(result)).toBe('甲乙皆知');
+      expect(result.guidance).toContain('speaker: 乙');
+      expect(result.guidance).toContain('focusTarget 甲');
+      expect(result.guidance).toContain('viewpoint: 甲');
+    }
+    for (const request of [{ action: 'viewpoint', instruction: '对象: 乙' }, { action: 'inner', targetId: 'b', allowViewpointSwitch: true }]) {
+      const result = await lookup({ items, scene, request });
+      expect(result.guidance).toContain('viewpoint: 乙');
+      expect(result.guidance).not.toContain('observableOnly');
+      expect(references(result)).toBe('乙的已知信息\n\n甲乙皆知');
+    }
+    expect(await lookup({ items, scene, request: { action: 'viewpoint', selectedText: '乙抬头。' } }))
+      .toMatchObject({ blocked: 'chooseViewpoint', candidates: [{ id: 'b' }] });
+  });
+
+  it('disambiguates shared titles and retains a confirmed stable ID after a rename', async () => {
+    const a = person('a', '王老师', [approved('王的口吻')], ['老师']);
+    const b = person('b', '李老师', [approved('李的口吻')], ['老师']);
+    const others = [person('c', '未出现的第三人', [approved('无关档案')])];
+    const request = { action: 'dialogueTone', selectedText: '老师：“快进来。”' };
+    expect(await lookup({ items: [a, b, ...others], request })).toMatchObject({
+      blocked: 'chooseSpeaker', references: [], candidates: [{ id: 'a' }, { id: 'b' }],
+    });
+    expect((await lookup({ items: [a, b, ...others], request: { ...request, selectedText: '李老师：“快进来。”' } })).targetId).toBe('b');
+    const renamed = { ...b, label: '陈教授', aliases: [] };
+    const result = await lookup({ items: [a, renamed, ...others], scene: { refIds: ['a', 'c'] }, request: { ...request, targetId: 'b' } });
+    expect(result).toMatchObject({ targetId: 'b', references: [{ id: 'b', label: '陈教授', text: '李的口吻' }] });
+    expect(result.guidance).toContain('speaker: 陈教授');
+  });
+
+  it('does not guess unresolved pronouns, infer a speaker from an addressee, or require a profile for every action', async () => {
+    const items = [person('a', '甲'), person('b', '乙'), person('c', '丙')];
+    expect(await lookup({ items, request: { action: 'inner', selectedText: '他看着他。', before: '甲见到了乙。' } }))
+      .toMatchObject({ blocked: 'chooseTarget', candidates: [{ id: 'a' }, { id: 'b' }] });
+    expect(await lookup({ items, scene: { speaker: 'a' }, request: { action: 'dialogue', selectedText: '乙：“站住。”' } }))
+      .toMatchObject({ blocked: 'chooseSpeaker', candidates: [{ id: 'b' }, { id: 'a' }] });
+    expect(await lookup({ items, request: { action: 'dialogue', selectedText: '乙对甲说：“站住。”' } }))
+      .toMatchObject({ targetId: 'b' });
+    expect((await lookup({ items, request: { action: 'dialogue', selectedText: '丁对甲说：“站住。”' } })).targetId).toBeUndefined();
+    const untagged = await lookup({ items, request: { action: 'dialogue', selectedText: '“甲，你来了。”' } });
+    expect(untagged.targetId).toBeUndefined();
+    expect(untagged.guidance).toContain('manuscriptOnly');
+    const noProfile = await lookup({ items: [], request: { action: 'inner', selectedText: '他看了一眼桌面。' } });
+    expect(noProfile.blocked).toBeUndefined();
+    expect(noProfile.references).toEqual([]);
+    expect(noProfile.guidance).toContain('observableOnly');
+  });
+
+  it('keeps actual wording actions local and suppresses fictional assumptions in non-fiction', async () => {
+    const { buildInlineAction, inlineActionById } = await import('../../web/utils/inline-actions.js');
+    const items = [person('b', '乙', [approved('Profile')]), background('notes', [approved('Reference')])];
+    const wording = buildInlineAction(inlineActionById('rephrase'), { locale: 'en', refIds: ['notes'] });
+    const result = await lookup({ items, request: { ...wording, selectedText: '乙' } });
+    expect(result.references).toEqual([]);
+    expect(result.guidance).toContain('wordingOnly');
+    expect(result.guidance).toContain('nonfiction');
+    const inner = buildInlineAction(inlineActionById('inner'), { locale: 'en', options: { object: '乙' } });
+    const noSwitch = await lookup({ items, scene: { allowInnerViewpointSwitch: true }, request: inner });
+    expect(noSwitch.targetId).toBe('b');
+    expect(noSwitch.guidance).toContain('nonfiction');
+    expect(noSwitch.guidance).toContain('observableOnly');
+    expect(noSwitch.guidance).not.toContain('viewpoint: 乙');
+  });
+
+  it('preserves legacy scope, handles zero, and fails closed on unknown or invalid coordinates', async () => {
+    const items = [background('ledger', [approved('Legacy', { stage: 'Opening' }),
+      approved('Zero', { storyTime: 0, revealAt: 0 }), approved('Invalid', { storyTime: 'sometime' }),
+      approved('Timeline', { timeline: 'A' })])];
+    const request = { action: 'reference', refIds: ['ledger'] };
+    expect(references(await lookup({ items, scene: { stage: 'opening' }, request }))).toBe('Legacy');
+    expect(references(await lookup({ items, scene: { stage: 'opening', timeline: 'a', storyTime: 0, progress: '0' }, request })))
+      .toBe('Legacy\n\nZero\n\nTimeline');
+  });
+
+  it('edits and persists independent scene roles and time coordinates without dropping existing scene settings', async () => {
+    const { default: InlineLibrary } = await import('../../web/components/workbench/InlineLibrary.js');
+    const library = Vue.reactive({ items: [person('a', '甲'), person('b', '乙', [approved('voice')])],
+      scenes: { 'draft.md': { stage: '重逢', viewpoint: 'a', refIds: ['b'] } } });
+    const wrapper = mount(InlineLibrary, { props: { library, filePath: 'draft.md' } });
+    const form = wrapper.get('.inline-library-section form');
+    const field = key => form.findAll('label').find(label => label.text().startsWith(wrapper.vm.msg(key))).get('input, select');
+    await field('timeline').setValue('主线');
+    await field('storyTime').setValue('2');
+    await field('progress').setValue('7');
+    await field('speaker').setValue('b');
+    await field('subject').setValue('a');
+    await field('allowInnerViewpointSwitch').setValue(true);
+    await form.trigger('submit');
+    expect(library.scenes['draft.md']).toEqual({ stage: '重逢', timeline: '主线', storyTime: 2, progress: 7,
+      viewpoint: 'a', speaker: 'b', subject: 'a', allowInnerViewpointSwitch: true, refIds: ['b'] });
+    expect(await wrapper.vm.resolve({ action: 'dialogue', selectedText: '“你终于来了。”' }))
+      .toMatchObject({ targetId: 'b', references: [{ id: 'b', text: 'voice' }] });
+  });
+
+  it('invalidates stale approved excerpts without exposing the old or current source text', async () => {
+    const card = { ...background('notes', [approved('old secret', { excerpt: 'old' }), approved('safe manual fact')]), source: { path: 'notes.md' } };
+    const fresh = await lookup({ items: [card], readExcerpt: async () => 'old' });
+    expect(references(fresh)).toContain('old secret');
+    const stale = await lookup({ items: [card], readExcerpt: async () => 'changed secret' });
+    expect(stale).toMatchObject({ expired: true, references: [{ text: 'safe manual fact' }] });
+    expect(stale.guidance).toContain('expiredSource');
+    expect(JSON.stringify(stale)).not.toContain('changed secret');
+  });
+
+  it('caps the actual serialized UTF-8 of each reference, the array, and the reference count', async () => {
+    const create = facts => Array.from({ length: 9 }, (_, i) => background(`参考${i}`, facts));
+    const small = await lookup({ items: create([approved('简短')]) });
+    expect(small.references).toHaveLength(6);
+    const large = await lookup({ items: create([approved('龙'.repeat(2650)), approved('😀'.repeat(900)), approved('"'.repeat(80))]) });
+    expect(large.references).toHaveLength(4);
+    for (const ref of large.references) expect(Buffer.byteLength(JSON.stringify(ref))).toBeLessThanOrEqual(8 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(large.references))).toBeLessThanOrEqual(32 * 1024);
   });
 });

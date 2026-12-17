@@ -9,6 +9,7 @@ import { yeaftSessionDb } from '../db/yeaft-session-db.js';
 import { resolveAgentAccessError, sendToAgent, sendToWebClient } from '../ws-utils.js';
 
 const OPS = new Set([
+  'get_writing_state', 'set_writing_state',
   'list_creations', 'create_creation', 'get_creation', 'update_creation', 'delete_creation', 'ensure_workspace', 'find_by_folder',
   'add_sources', 'import_source_folder', 'get_source', 'delete_source', 'upsert_canon', 'get_canon', 'delete_canon',
   'create_node', 'get_node', 'update_node', 'reorder_nodes', 'delete_node', 'restore_revision',
@@ -18,6 +19,7 @@ const OPS = new Set([
   'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
 ]);
 const DOC_VERSION_OPS = new Set([
+  'get_writing_state', 'set_writing_state',
   'list_doc_versions', 'get_doc_version', 'create_doc_version', 'delete_doc_version', 'generate_doc_versions', 'continue_doc_version', 'cancel_doc_version', 'apply_doc_version',
   'list_doc_version_presets', 'save_doc_version_preset', 'delete_doc_version_preset',
 ]);
@@ -31,6 +33,8 @@ const DURABLE_DOC_VERSION_OPS = new Set(['generate_doc_versions', 'continue_doc_
 const MAX_DURABLE_GRANTS = 4096;
 const DOC_VERSION_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
+  get_writing_state: new Set(['creationId', 'expectedBindingRevision', 'filePath']),
+  set_writing_state: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'revision', 'state']),
   list_doc_versions: new Set(['creationId', 'expectedBindingRevision', 'scope', 'filePath', 'cursor', 'limit', 'checkApplyId']),
   get_doc_version: new Set(['creationId', 'expectedBindingRevision', 'bindingRevision', 'filePath', 'versionId']),
   create_doc_version: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'versionId', 'label', 'note', 'content', 'source']),
@@ -281,15 +285,22 @@ export function createCreationRelay({
         await reject('unsupported_capability', 'Agent does not support Creations');
         return true;
       }
+      const writingJob = op === 'inline_edit' && msg.payload?.writing !== undefined;
+      const needsRole = DOC_VERSION_OPS.has(op) || writingJob;
+      if ((op === 'get_writing_state' || op === 'set_writing_state' || writingJob)
+        && !agent.capabilities?.includes('creation_inline_writing')) {
+        await reject('unsupported_capability', 'Agent upgrade required for inline writing');
+        return true;
+      }
       if (op === 'import_source_folder' && !agent.capabilities?.includes('creation_import_source_folder')) {
         await reject('unsupported_capability', 'Agent does not support importing local source folders');
         return true;
       }
+      if (needsRole && !hasDocVersionRole(client)) {
+        await reject('forbidden', 'Creation workbench requires pro or admin role');
+        return true;
+      }
       if (DOC_VERSION_OPS.has(op)) {
-        if (!hasDocVersionRole(client)) {
-          await reject('forbidden', 'Document versions require pro or admin role');
-          return true;
-        }
         if (!agent.capabilities?.includes('creation_doc_versions')) {
           await reject('unsupported_capability', 'Agent does not support Creation document versions');
           return true;
@@ -387,11 +398,11 @@ export function createCreationRelay({
         }
       }, timeoutMs);
       timer.unref?.();
-      pending.set(serverRequestId, { client, agent, agentId, browserRequestId, op, timer, userKey, uploadBytes: totalInFlightRequestBytes, fileIds });
+      pending.set(serverRequestId, { client, agent, agentId, browserRequestId, op, needsRole, timer, userKey, uploadBytes: totalInFlightRequestBytes, fileIds });
       counts.set(client, (counts.get(client) || 0) + 1);
       const targetClientId = getClientRelayId(client);
       const shouldSend = () => active(client)
-        && (!DOC_VERSION_OPS.has(op) || hasDocVersionRole(client))
+        && (!needsRole || hasDocVersionRole(client))
         && !accessError(agentId, client.userId, effectiveRole(client))
         && agentMap.get(agentId) === agent;
       let sent;
@@ -413,7 +424,7 @@ export function createCreationRelay({
             agent,
             ownerId,
             targetClientId,
-            requiresWorkbenchRole: DURABLE_DOC_VERSION_OPS.has(op),
+            requiresWorkbenchRole: needsRole,
           });
         }
         sent = await forward(agent, { type: 'creation_request', requestId: serverRequestId, op, payload, ownerId, targetClientId,
@@ -435,7 +446,7 @@ export function createCreationRelay({
           if (!closedClients.has(client)) revokeClientCreationJobs(client);
         }
         else if (wasPending) {
-          if (DOC_VERSION_OPS.has(op) && !hasDocVersionRole(client)) await reject('forbidden', 'Document versions require pro or admin role');
+          if (needsRole && !hasDocVersionRole(client)) await reject('forbidden', 'Creation workbench requires pro or admin role');
           else if (accessError(agentId, client.userId, effectiveRole(client)) === 'Agent access denied') await reject('forbidden', 'Agent access denied');
           else await reject('offline', 'Agent is offline; refresh before retrying');
         }
@@ -457,8 +468,8 @@ export function createCreationRelay({
           if (!closedClients.has(targetClient)) revokeClientCreationJobs(targetClient);
           return false;
         }
-        if (DOC_VERSION_OPS.has(row.op) && !hasDocVersionRole(targetClient)) return false;
-        if (accessError(agentId, targetClient.userId, effectiveRole(targetClient, { strict: DOC_VERSION_OPS.has(row.op) }))) return false;
+        if (row.needsRole && !hasDocVersionRole(targetClient)) return false;
+        if (accessError(agentId, targetClient.userId, effectiveRole(targetClient, { strict: row.needsRole }))) return false;
         return true;
       };
       if (!canDeliver(row.client)) return true;

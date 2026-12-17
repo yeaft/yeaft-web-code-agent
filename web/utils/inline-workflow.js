@@ -1,0 +1,335 @@
+import { writingRecord } from './inline-state.js';
+import { writingGenerator } from './inline-generation.js';
+import { applyRanges, projectRanges, trackRanges, overlaps } from './inline-ranges.js';
+import { computeInlineDiff } from './creation-categories.js';
+
+const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const live = item => !['accepted', 'rejected'].includes(item.status);
+const clean = text => text.replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '');
+const count = text => Array.from(text.replace(/\s/gu, '')).length;
+export function writingDelta(item) {
+  const delta = { add: 0, del: 0 };
+  for (const part of computeInlineDiff(item.original, item.replacement)) {
+    if (part.type !== 'equal') delta[part.type] += count(part.text);
+  }
+  return delta;
+}
+
+/** One lifetime = one owner, Agent, creation binding, document and model Session.
+ * Only commit() publishes a change; generated text is never an editor v-model. */
+export function useInlineWorkflow(props, store, emit, t) {
+  const { ref, computed, watch } = Vue;
+  const ready = ref(false), open = ref(false), active = ref(''), notice = ref(''), syncError = ref('');
+  const preview = ref(''), libraryRef = ref(null), checked = ref([]), busy = ref(false), batch = ref(false);
+  const content = () => props.file.content;
+  const report = error => { syncError.value = error?.message || t('syncError'); };
+  const project = writingRecord(store, props, null, { schema: 1, prefs: {}, library: {} }, report);
+  const doc = writingRecord(store, props, props.filePath, {
+    schema: 1, baseline: content(), tasks: [], locks: [], history: [], budget: '', net: 0,
+  }, report);
+  const state = doc.state;
+  const { generate, cancel } = writingGenerator(store, props);
+  const pending = computed(() => state.tasks.filter(live));
+  const current = computed(() => state.tasks.find(item => item.id === active.value));
+  const anchors = () => [...pending.value, ...state.locks, ...state.history.flatMap(step => step.inverse)];
+  const blocked = () => !ready.value || props.disabled || props.file.loading || props.file.diskChangedOnDisk
+    || props.file.unconfirmedApply || props.file.bindingMismatch || props.file.versionApplyPaused || props.file.composingCount;
+  const selections = () => pending.value.filter(item => !checked.value.length || checked.value.includes(item.id));
+  const sceneKey = () => JSON.stringify([project.state.library.contextVersion, project.state.library.scenes?.[props.filePath] || {}]);
+  const recover = () => {
+    const data = JSON.stringify({ filePath: props.filePath, document: doc.recovery(), project: project.recovery() }, null, 2);
+    const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'writing-recovery.json';
+    try { a.click(); } finally { URL.revokeObjectURL(url); }
+  };
+  const collides = item => pending.value.some(other => other.id !== item.id && other.status !== 'paused' && !other.conflict && overlaps(item, other));
+  const locked = item => item.mode !== 'diagnose' && item.mode !== 'weave'
+    && state.locks.some(lock => lock.level === 'fixed' && overlaps(item, lock));
+  let applying = false, hint, closed = false, stopBatch = false;
+  const beforeInput = info => { hint = info; };
+  function update(text) {
+    if (applying || !ready.value || typeof text !== 'string') return;
+    if (anchors().length) {
+      trackRanges(state.baseline, text, anchors(), hint);
+      if (current.value?.conflict) preview.value = '';
+      if (state.baseline !== text) state.baseline = text;
+    }
+    hint = null;
+  }
+  watch(content, update, { flush: 'sync' });
+  async function load(discardLocal = false) {
+    try {
+      await Promise.all([project.load(discardLocal), doc.load(discardLocal)]);
+      if (closed) return;
+      for (const item of state.tasks) if (item.status === 'running') item.status = 'interrupted';
+      ready.value = true;
+      update(content());
+      syncError.value = '';
+    } catch (error) { ready.value = false; report(error); }
+  }
+  void load();
+  async function reload() {
+    if (busy.value || !window.confirm(t('confirmReload'))) return;
+    stopAll();
+    ready.value = false;
+    active.value = preview.value = '';
+    checked.value = [];
+    await load(true);
+  }
+  async function sync() {
+    if (!ready.value) return load();
+    try { await Promise.all([doc.verify(), project.verify()]); syncError.value = ''; } catch (error) { report(error); }
+  }
+  const online = () => { if (syncError.value) void sync(); };
+  window.addEventListener('online', online);
+  Vue.onBeforeUnmount(() => { closed = stopBatch = true; window.removeEventListener('online', online); });
+  function show(item, view = '') {
+    active.value = item?.id || '';
+    open.value = true;
+    preview.value = item?.conflict ? '' : view;
+    notice.value = '';
+    emit('dismiss');
+  }
+  function close() { open.value = false; preview.value = ''; }
+  function locate(item) { show(item); emit('locate', item); }
+  function range(start, end) {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || end > content().length) return null;
+    return { start, end, original: content().slice(start, end) };
+  }
+  async function convertMarker(spec, start, end, marker) {
+    if (busy.value || blocked() || state.locks.length) return;
+    const original = content();
+    const span = range(start, end);
+    if (span?.original !== marker) return;
+    busy.value = true;
+    state.baseline = original;
+    // The durable first phase is deliberately non-runnable. Even a reload
+    // between removal and the second ACK leaves the literal recoverable.
+    state.tasks.push({ ...spec, ...span, marker, id: uid(), status: 'pending', conflict: true,
+      replacement: '', versions: [], feedback: '' });
+    const item = state.tasks.at(-1);
+    try {
+      // Checkpoint locally before removing the literal. On a normal browser
+      // this is synchronous: text typed immediately after Ctrl+Enter belongs
+      // after the annotation, not inside a network round trip.
+      if (!doc.checkpoint()) await doc.verify();
+      if (closed || blocked() || original !== content() || state.locks.length || !state.tasks.includes(item)) return;
+      const next = original.slice(0, start) + original.slice(end);
+      emit('change', { file: props.file, original, content: next });
+      if (content() !== next) return;
+      Object.assign(item, { start, end: start, original: '', conflict: spec.mode !== 'insert' });
+      state.baseline = next;
+      doc.checkpoint();
+      await Vue.nextTick();
+      if (!closed && content() === next) emit('resume', start);
+    } catch (error) {
+      if (!closed) { report(error); show(item); }
+    } finally { busy.value = false; }
+  }
+  function annotate(spec, start, end) {
+    if (blocked() || busy.value) return;
+    const span = range(start, end);
+    if (!span || ((spec.mode === 'insert') !== (start === end) && !spec.level && !spec.marker)) return;
+    state.baseline = content();
+    if (spec.level) {
+      if (end > start) state.locks.push({ ...span, id: uid(), level: spec.level });
+      show();
+      return;
+    }
+    state.tasks.push({ ...spec, ...span, id: uid(), status: 'pending', replacement: '', versions: [], feedback: '' });
+    const item = state.tasks.at(-1);
+    emit('dismiss');
+    if (spec.queue) { emit('resume', end); return; }
+    show(item);
+    void run(item, true);
+  }
+  function reanchor(item) {
+    const span = props.selection;
+    const fresh = span && range(span.start, span.end);
+    if (!fresh || fresh.original !== span.original || (span.start === span.end) !== (item.mode === 'insert')) { notice.value = t('reselect'); return; }
+    stop(item);
+    state.baseline = content();
+    Object.assign(item, fresh, { conflict: false, status: 'pending', reviewed: false, replacement: '', diagnosis: '', feedback: '' });
+    item.anchorVersion = (item.anchorVersion || 0) + 1;
+    show(item);
+  }
+  // Share the chapter structure and placement of nearby work, not the other
+  // tasks' private instructions, future source material, or model responses.
+  function related(item) {
+    const positions = pending.value.filter(x => !x.conflict).sort((a,b) => a.start - b.start);
+    const index = positions.indexOf(item);
+    const nearby = positions.slice(Math.max(0, index - 8), index + 9).map(x => ({
+      offset: x.start, action: /^[a-zA-Z]{1,24}$/.test(x.action) ? x.action : 'custom', scope: x.mode, drafted: x.status === 'ready',
+    }));
+    const headings = [...content().slice(0, item.start).matchAll(/^#{1,6}\s+(.+)$/gm)].slice(-3).map(m => m[1].slice(0, 100));
+    return JSON.stringify({ headings, offset: item.start, count: positions.length, nearby }).toWellFormed();
+  }
+  async function run(item, immediate = false) {
+    if (blocked() || busy.value || item.conflict || item.status === 'running') return;
+    if (collides(item) || locked(item)) { item.status = 'overlap'; return; }
+    const token = uid();
+    const launchText = content(), launchCaret = props.editor?.selectionEnd;
+    Object.assign(item, { status: 'running', error: '', candidates: [], token });
+    const valid = () => !closed && item.token === token && item.status === 'running';
+    try {
+      const scope = sceneKey();
+      await project.verify();
+      if (!valid()) return;
+      if (scope !== sceneKey() || item.conflict) throw new Error(t('scopeChanged'));
+      const small = /rephrase|word|synonym|换词/i.test(item.action);
+      const radius = small ? 140 : 1200;
+      const before = clean(content().slice(Math.max(0, item.start - radius), item.start));
+      // Don't take the next paragraph as a fact about a limited scene.
+      const suffix = content().slice(item.end, item.end + radius);
+      const after = clean(project.state.library.scenes?.[props.filePath] ? suffix.split(/[\r\n]/, 1)[0] : suffix);
+      const instruction = item.instruction;
+      const args = { selectedText: item.original, instruction, before, after, action: item.action, refIds: item.refIds, targetId: item.targetId };
+      const ctx = await libraryRef.value.resolve(item.textOnly ? { ...args, textOnly: true, refIds: [] } : args);
+      if (!valid()) return;
+      if (item.conflict) { item.status = 'interrupted'; return; }
+      if (ctx.blocked) {
+        Object.assign(item, { status: 'choose', candidates: ctx.candidates || [], error: ctx.blocked });
+        return;
+      }
+      const sameContext = item.scope === scope && item.resolvedTargetId === (ctx.targetId || '')
+        && item.guidance === ctx.guidance && JSON.stringify(item.references) === JSON.stringify(ctx.references);
+      // Inferred people must be re-resolved when the author changes scene roles.
+      item.resolvedTargetId = ctx.targetId || '';
+      item.references = ctx.references;
+      item.guidance = ctx.guidance;
+      const feedback = item.feedback;
+      const previous = sameContext ? item.replacement || item.diagnosis || '' : '';
+      const result = await generate({ id: item.id, mode: item.mode, selectedText: item.original, instruction,
+        before, after, references: item.references, guidance: item.guidance, related: batch.value && !small ? related(item) : '', previous, feedback });
+      if (!valid()) return;
+      if (scope !== sceneKey()) throw new Error(t('scopeChanged'));
+      item.scope = scope;
+      if (!result.trim() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(result)) throw new Error(t('invalid'));
+      item.versions.push({ text: result, feedback, instruction, mode: item.mode, scope, anchorVersion: item.anchorVersion || 0 });
+      item.feedback = '';
+      item.reviewed = false;
+      if (item.mode === 'diagnose') { item.diagnosis = result; item.status = 'diagnosed'; }
+      else {
+        item.replacement = result;
+        item.status = 'ready';
+        if (immediate && active.value === item.id && open.value && !item.conflict && launchText === content()
+          && launchCaret === props.editor?.selectionEnd && !props.file.composingCount) {
+          preview.value = 'read';
+        }
+      }
+    } catch (error) {
+      if (valid()) { item.status = 'failed'; item.error = error.message; }
+    }
+  }
+  function stop(item) {
+    if (item.status === 'running') { item.status = 'interrupted'; cancel(item.id); }
+  }
+  function reject(item) {
+    stop(item);
+    item.status = 'rejected';
+    if (active.value === item.id) show();
+  }
+  function remove(item) {
+    stop(item);
+    state.tasks.splice(state.tasks.indexOf(item), 1);
+    checked.value = checked.value.filter(id => id !== item.id);
+    show();
+  }
+  function combine(item) {
+    const group = pending.value.filter(x => overlaps(x, item) && !x.conflict && x.status !== 'paused');
+    if (group.length < 2) return;
+    if (group.some(x => x.status === 'running' || x.mode !== item.mode)) { notice.value = t('different'); return; }
+    const start = Math.min(...group.map(x => x.start)), end = Math.max(...group.map(x => x.end));
+    const instruction = group.map(x => x.instruction).join('\n');
+    for (const other of group) if (other !== item) reject(other);
+    Object.assign(item, range(start, end), { instruction, status: 'pending', scope: null, targetId: '', anchorVersion: (item.anchorVersion || 0) + 1 });
+    show(item);
+  }
+  function stopAll() { stopBatch = true; pending.value.forEach(stop); }
+  async function processBatch(inSelection = false) {
+    if (batch.value) return;
+    const span = props.selection;
+    const list = selections().filter(x => !inSelection || (span && x.start >= span.start && x.end <= span.end));
+    batch.value = true;
+    stopBatch = false;
+    try {
+      for (const item of list.sort((a, b) => a.start - b.start)) {
+        if (stopBatch) break;
+        if (state.tasks.includes(item) && ['pending','failed','interrupted','overlap'].includes(item.status)) await run(item);
+      }
+    } finally { batch.value = false; }
+  }
+  function diagnoseEdit(item) {
+    if (item.status !== 'diagnosed' || item.conflict || busy.value) return;
+    item.mode = 'replace';
+    item.instruction = `${t('followDiagnosis')}\n${item.instruction}`;
+    item.feedback = t('followDiagnosis');
+    void run(item, true);
+  }
+  function restore(item, version) {
+    if (version.scope !== sceneKey()) { notice.value = t('scopeChanged'); return; }
+    if ((version.anchorVersion || 0) !== (item.anchorVersion || 0)) { notice.value = t('BASELINE_CONFLICT'); return; }
+    if (version.mode === 'diagnose') { item.diagnosis = version.text; item.status = 'diagnosed'; }
+    else { item.replacement = version.text; item.status = 'ready'; }
+    item.mode = version.mode;
+    item.reviewed = false;
+  }
+  function check(item) {
+    if (item.scope !== sceneKey()) return 'scopeChanged';
+    try { applyRanges(content(), [item], state.locks); return ''; }
+    catch (error) { return error.code || 'INVALID_RANGE'; }
+  }
+  async function commit(items, undoStep, markerTask) {
+    if (blocked() || busy.value || !items.length) return;
+    busy.value = true;
+    const original = content();
+    const snapshot = JSON.stringify(items);
+    try {
+      // A stale tab must not be able to ignore a newly added lock.
+      await Promise.all([doc.verify(), project.verify()]);
+      if (!undoStep && !markerTask && items.some(item => item.scope !== sceneKey() || !state.tasks.includes(item)
+        || item.status !== 'ready' || collides(item))) throw Object.assign(new Error(), { code: 'scopeChanged' });
+      if (closed || blocked() || original !== content() || snapshot !== JSON.stringify(items)
+        || (!undoStep && items.some(item => !state.tasks.some(x => x.id === item.id)))) throw new Error('STALE');
+      const result = applyRanges(original, items, state.locks);
+      if (result.content === original) { notice.value = t('unchanged'); return; }
+      applying = true;
+      emit('change', { original, content: result.content, file: props.file });
+      if (content() !== result.content) throw new Error('STALE');
+      if (undoStep) state.history.splice(state.history.indexOf(undoStep), 1);
+      else if (markerTask) state.tasks.splice(state.tasks.indexOf(markerTask), 1);
+      else for (const item of items) item.status = 'accepted';
+      projectRanges(anchors(), items);
+      state.baseline = result.content;
+      const delta = count(result.content) - count(original);
+      state.net += delta;
+      if (!undoStep) state.history.push({ id: uid(), inverse: result.inverse, label: items.map(x => x.action).join(' · '), markerTask });
+      else if (undoStep.markerTask) {
+        const start = undoStep.inverse[0].start;
+        state.tasks.push({ ...undoStep.markerTask, start, end: start, status: 'pending' });
+      }
+      checked.value = [];
+      show();
+      notice.value = t(undoStep ? 'undone' : 'applied');
+      void sync();
+    } catch (error) { notice.value = error.code ? t(error.code) : t('syncError'); }
+    finally { applying = busy.value = false; }
+  }
+  const acceptAll = () => {
+    const items = selections().filter(x => x.status === 'ready' && !collides(x) && !check(x));
+    if (!items.length) { notice.value = t('noSafe'); return; }
+    return commit(items);
+  };
+  const undo = step => commit(step.inverse, step);
+  async function restoreMarker(item) {
+    if (!item.marker || item.status === 'running' || item.conflict || item.start !== item.end) return;
+    const edit = { ...item, mode: 'insert', replacement: item.marker };
+    await commit([edit], null, item);
+  }
+  return { state, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
+    syncError, notice, sync, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
+    libraryRef, generate, collides, locked, run, stop, reject, remove, combine, stopAll, processBatch, diagnoseEdit,
+    restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };
+}

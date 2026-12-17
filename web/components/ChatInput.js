@@ -11,12 +11,14 @@ import MessageComposer from './MessageComposer.js';
 import { useComposerAttachments, sessionUploadBatches, uploadSessionAttachments, hasAttachmentFileId, SESSION_FILE_ACCEPT } from '../utils/composer-attachments.js';
 import { useUserShortcuts, matchShortcut } from '../utils/user-shortcuts.js';
 import {
+  CANVAS_COMPOSER_DRAFT,
   getCanvasContextRefs,
   isCanvasSelectionRef,
   removeCanvasContextRef,
   removeCanvasContextRefsByIds,
   formatCanvasContextPrefix,
 } from '../utils/canvas-context.js';
+import { getCreationLibrary, useCreationLibraryPicker } from '../utils/creation-library-mentions.js';
 import { workbenchRouteKey } from '../utils/workbench-route.js';
 
 export default {
@@ -159,8 +161,8 @@ export default {
         :stop-label="$t('chatInput.stop')"
         aria-autocomplete="list"
         aria-haspopup="listbox"
-        :aria-controls="vpMentionPopupOpen ? vpMentionPopupId : null"
-        :aria-activedescendant="vpMentionActiveOptionId"
+        :aria-controls="libraryPopup?.mode === 'mention' ? libraryListId : (vpMentionPopupOpen ? vpMentionPopupId : null)"
+        :aria-activedescendant="libraryPopup?.mode === 'mention' ? libraryActiveId : vpMentionActiveOptionId"
         @input="handleInput"
         @keydown="handleKeydown"
         @focus="inputFocused = true"
@@ -169,6 +171,25 @@ export default {
         @stop="cancelExecution"
       >
         <template #overlays>
+          <div v-if="libraryPopup" class="slash-autocomplete creation-library-picker" @focusout="onLibraryFocusout">
+            <div class="slash-group-label">{{ $t('chatInput.library.title') }}</div>
+            <input v-if="libraryPopup.mode === 'search'" ref="librarySearchRef" type="search"
+              role="combobox" aria-autocomplete="list" aria-expanded="true" :aria-controls="libraryListId"
+              :aria-activedescendant="libraryActiveId" :aria-label="$t('chatInput.library.search')"
+              :placeholder="$t('chatInput.library.search')" :value="libraryPopup.query"
+              @input="updateLibrarySearch($event.target.value)" @keydown="handleLibraryKeydown" />
+            <div :id="libraryListId" role="listbox" :aria-label="$t('chatInput.library.title')">
+              <div v-for="(item, index) in libraryItems" :key="item.id" :id="libraryListId + '-' + index"
+                role="option" :aria-selected="index === libraryIndex" class="slash-autocomplete-item"
+                :class="{ active: index === libraryIndex }" @pointerdown.prevent
+                @mouseenter="libraryIndex = index" @click="selectLibraryItem(item)">
+                <span>{{ item.label }}</span><span v-if="item.path" class="slash-cmd-desc">{{ item.path }}</span>
+              </div>
+            </div>
+            <div v-if="libraryStatus || !libraryItems.length" class="slash-group-label" role="status">
+              {{ $t(libraryStatus || 'chatInput.library.empty') }}
+            </div>
+          </div>
           <!-- Slash command autocomplete -->
           <div class="slash-autocomplete" v-if="!store.btwMode && showAutocomplete && flatItems.length > 0" ref="autocompleteRef">
             <template v-for="group in groupedCommands" :key="group.label">
@@ -218,6 +239,9 @@ export default {
           <slot name="actions-start" :in-action-menu="inActionMenu"></slot>
         </template>
         <template #end-actions-before>
+          <button v-if="librarySource" type="button" class="btn-ghost creation-library-trigger"
+            :disabled="disabled || isCompacting" :aria-expanded="libraryPopup?.mode === 'search'"
+            @click="openLibrarySearch">{{ $t('chatInput.library.button') }}</button>
           <slot name="actions-end-before"></slot>
         </template>
       </MessageComposer>
@@ -229,6 +253,7 @@ export default {
     const vpStore = Pinia.useVpStore();
     // Session roster provides the candidates for @mentions.
     const sessionsStore = (Pinia.useSessionsStore ? Pinia.useSessionsStore() : null);
+    const ownsCanvasComposer = Vue.inject(CANVAS_COMPOSER_DRAFT, null);
     const inputText = Vue.ref('');
     const inputFocused = Vue.ref(false);
     const messageComposerRef = Vue.ref(null);
@@ -501,13 +526,36 @@ export default {
       if (props.canvasRouteKey !== undefined) return props.canvasRouteKey || '';
       return workbenchRouteKey(store.activeSessionRoute) || '';
     });
+    // Only the native main composer shares the mounted Creation's catalogue.
+    const librarySource = Vue.computed(() => {
+      const route = store.activeSessionRoute;
+      if (!ownsCanvasComposer || !props.sendFn || !props.conversationId
+        || props.conversationId !== store.yeaftConversationId || route?.runtimeProvider !== 'yeaft'
+        || store.btwMode || store.digitalPersonOpen || store.workCenterOpen || store.pluginCenterOpen
+        || activeRouteKey.value !== workbenchRouteKey(route)) return null;
+      return getCreationLibrary(activeRouteKey.value);
+    });
+    const librarySession = () => {
+      const { sessionId, agentId } = store.activeSessionRoute || {};
+      return sessionId && sessionsStore?.sessionById?.(sessionId, agentId);
+    };
+    const library = useCreationLibraryPicker({ source: librarySource, inputRef, inputText, inputElementId,
+      disabled: () => props.disabled || isCompacting.value,
+      scope: [attachmentScope, effectiveConversationId, () => props.hideVpMentions,
+        () => librarySession()?.sceneId, () => librarySession()?.defaultVpId, () => librarySession()?.projectId],
+    });
+    const openLibrarySearch = () => {
+      showAutocomplete.value = showExpertAutocomplete.value = showVpAutocomplete.value = false;
+      library.openSearch();
+    };
     const canvasRefs = Vue.computed(() => {
       const key = activeRouteKey.value;
       if (!key) return [];
       const refs = getCanvasContextRefs(key);
       // Editor excerpts do not become arguments to slash commands. Leave the
       // excerpts in the draft for the next message.
-      return inputText.value.trimStart().startsWith('/') ? refs.filter(ref => !isCanvasSelectionRef(ref)) : refs;
+      return inputText.value.trimStart().startsWith('/') ? refs.filter(ref => !isCanvasSelectionRef(ref))
+        : [...refs, ...library.refs.value];
     });
     const canvasSelectionNumbers = Vue.computed(() => new Map(
       canvasRefs.value.filter(isCanvasSelectionRef).map((ref, index) => [ref.id, index + 1]),
@@ -517,6 +565,7 @@ export default {
       if (kind === 'image') return '🖼';
       if (kind === 'video') return '🎬';
       if (kind === 'version') return '⧉';
+      if (kind === 'library') return '@';
       return '📄';
     };
     const canvasRefLocation = (ref) => {
@@ -529,6 +578,7 @@ export default {
       return '';
     };
     const removeCanvasRef = (id) => {
+      if (library.removeRefs([id])) return;
       const key = activeRouteKey.value;
       if (!key) return;
       removeCanvasContextRef(key, id);
@@ -652,6 +702,12 @@ export default {
     const handleInput = () => {
       autoResize();
       const text = inputText.value.trim();
+      // Scene Sessions have no VP @ routing. Legacy Sessions keep bare @ for VPs;
+      // their library remains available through the explicit, independent picker.
+      if (library.updateMention(props.hideVpMentions && !text.startsWith('/'))) {
+        showAutocomplete.value = showExpertAutocomplete.value = showVpAutocomplete.value = false;
+        return;
+      }
       // Slash command autocomplete
       if (text.startsWith('/') && !text.includes(' ')) {
         showAutocomplete.value = true;
@@ -695,6 +751,7 @@ export default {
 
     const onBlur = () => {
       inputFocused.value = false;
+      if (library.view.libraryPopup.value?.mode === 'mention') library.close();
       // 延迟关闭以允许 mousedown 事件触发
       setTimeout(() => {
         showAutocomplete.value = false;
@@ -717,6 +774,7 @@ export default {
       showVpAutocomplete.value = false;
 
       const trimmed = inputText.value.trim();
+      library.close();
       const snapshotRouteKey = activeRouteKey.value;
       const sentCanvasRefs = canvasRefs.value.slice();
       const snapshotRefIds = sentCanvasRefs.map(r => r.id);
@@ -745,6 +803,7 @@ export default {
         const g = ++sendGeneration;
         const accept = accepted => {
           if (accepted === false) return;
+          library.removeRefs(snapshotRefIds);
           if (snapshotRouteKey && snapshotRefIds.length > 0) {
             removeCanvasContextRefsByIds(snapshotRouteKey, snapshotRefIds);
           }
@@ -836,6 +895,7 @@ export default {
       // IME owns every key while composing. Safari can report isComposing=false
       // for the confirmation keydown but keeps the standard process keyCode.
       if (e.isComposing || e.keyCode === 229) return;
+      if (library.view.handleLibraryKeydown(e)) return;
       if (!e.defaultPrevented && props.quickSendEnabled) {
         const slot = [1, 2, 3, 4, 5].find(number => matchShortcut(e, shortcutPreferences.value.bindings[`quickSend${number}`]));
         const preset = slot ? quickSends.value[slot - 1] : null;
@@ -1025,6 +1085,9 @@ export default {
       canvasKindBadge,
       canvasRefLocation,
       removeCanvasRef,
+      librarySource,
+      openLibrarySearch,
+      ...library.view,
     };
   }
 };

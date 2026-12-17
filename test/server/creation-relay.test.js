@@ -1,5 +1,5 @@
-import { EventEmitter } from 'node:events';
-import { request as httpRequest } from 'node:http';
+import { EventEmitter, once } from 'node:events';
+import { createServer, request as httpRequest } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,6 +43,7 @@ import { issueSessionToken, logout, maybeRenewToken, verifyToken } from '../../s
 import { handleWebConnection } from '../../server/ws-client.js';
 import { createCreationRelay, getClientRelayId } from '../../server/handlers/client-creation.js';
 import { createCreationBridge, createCreationService } from '../../agent/yeaft/creations/index.js';
+import { OpenAIChatCompletionsAdapter } from '../../agent/yeaft/llm/openai-chat-completions.js';
 import { createWorkbenchPreview, openWorkbenchVideo, readWorkbenchPreview } from '../../server/workbench-preview.js';
 import { handleClientWorkbench } from '../../server/handlers/client-workbench.js';
 import { __testResetWorkbenchCorrelations, peekWorkbenchRequest } from '../../server/workbench-correlation.js';
@@ -429,6 +430,88 @@ describe('Creation WebSocket relay', () => {
       expect(call).toHaveBeenCalledWith(expect.objectContaining({ model: 'writer-model', effort: 'xhigh' }));
     } finally {
       await bridge.close();
+      rmSync(yeaftDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps writing tasks and generation scoped to upgraded Agents and workbench users', async () => {
+    agent.capabilities.push('creation_doc_versions');
+    const payload = { creationId: 'book', filePath: 'chapter.md', expectedBindingRevision: 'current' };
+    await relay.request(client, msg({ op: 'get_writing_state', payload }));
+    expect(frame(client)).toMatchObject({ errorCode: 'unsupported_capability' });
+    agent.capabilities.push('creation_inline_writing');
+    const basic = { ...browser('user-a'), role: 'free' };
+    for (const op of ['get_writing_state', 'set_writing_state', 'inline_edit']) {
+      await relay.request(basic, msg({ op, payload: op === 'inline_edit' ? { writing: { mode: 'insert' } } : payload }));
+      expect(frame(basic)).toMatchObject({ errorCode: 'forbidden' });
+    }
+    await relay.request(client, msg({ op: 'set_writing_state', payload: { ...payload, rootDir: '/other' } }));
+    expect(frame(client)).toMatchObject({ errorCode: 'invalid_request' });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    await relay.request(client, msg({ op: 'get_writing_state', payload }));
+    expect(frame(agent)).toMatchObject({ op: 'get_writing_state', ownerId: 'user-a', payload });
+  });
+
+  it('relays Writing through the authorized Agent and a loopback streaming provider', async () => {
+    agent.capabilities.push('creation_inline_writing');
+    const modelSessionId = 'session_writer';
+    const writing = { mode: 'extract', before: 'Nearby context.', references: [{ id: 'r-1', label: 'Fixture', text: 'A datum.', source: '' }] };
+    const payload = { modelSessionId, selectedText: 'Original.', instruction: 'List the datum.', writing, fullContent: 'Private fixture.' };
+    await relay.request(other, msg({ op: 'inline_edit', payload }));
+    expect(frame(other)).toMatchObject({ errorCode: 'forbidden' });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    state.workbenchSessions.set(JSON.stringify(['user-a', agentId, modelSessionId]), { id: modelSessionId });
+    await relay.request(client, msg({ op: 'inline_edit', payload }));
+    const outbound = frame(agent);
+    expect(outbound).toMatchObject({ ownerId: 'user-a', modelSessionId, payload: { writing } });
+    expect(outbound.payload).not.toHaveProperty('modelSessionId');
+
+    const wire = [];
+    const provider = createServer((req, res) => {
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        wire.push({ method: req.method, url: req.url, authorization: req.headers.authorization, raw });
+        const chunk = (delta, finish_reason = null) => JSON.stringify({ id: 'fixture', choices: [{ index: 0, delta, finish_reason }] });
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(`data: ${chunk({ content: 'A datum.' })}\n\ndata: ${chunk({}, 'stop')}\n\ndata: [DONE]\n\n`);
+      });
+    });
+    const listening = once(provider, 'listening');
+    provider.listen(0, '127.0.0.1');
+    await listening;
+    const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-writing-relay-'));
+    const adapter = new OpenAIChatCompletionsAdapter({ apiKey: 'loopback-fixture', baseUrl: `http://127.0.0.1:${provider.address().port}/v1` });
+    const adapterFactory = vi.fn(async () => ({ model: 'fixture-writer', adapter }));
+    let runtime;
+    const bridge = createCreationBridge({
+      context: { CONFIG: { yeaftDir, serverUrl: 'wss://relay.example' }, agentId, ws: agent.ws },
+      createService: options => (runtime = createCreationService({ ...options, adapterFactory })),
+      send: message => message.type === 'creation_response' ? relay.response(agentId, agent, message) : handleAgentCreation(agentId, agent, message),
+    });
+    try {
+      await bridge.request(outbound);
+      const ack = frame(client);
+      expect(ack).toMatchObject({ ok: true, data: { jobId: expect.any(String) } });
+      expect(await runtime.aiAssistant.waitForJob(ack.data.jobId)).toMatchObject({ status: 'completed', revisedText: 'A datum.' });
+      await vi.waitFor(() => expect(frame(client)).toMatchObject({ event: { type: 'inline_edit_complete', jobId: ack.data.jobId,
+        mode: 'extract', canApply: false, revisedText: 'A datum.', diffHunks: [] } }));
+      expect(peer.ws.send).not.toHaveBeenCalled();
+      expect(adapterFactory).toHaveBeenCalledWith({ yeaftDir, modelSessionId });
+      expect(wire).toHaveLength(1);
+      expect(wire[0]).toMatchObject({ method: 'POST', url: '/v1/chat/completions', authorization: 'Bearer loopback-fixture' });
+      const requestBody = JSON.parse(wire[0].raw);
+      expect(requestBody).toMatchObject({ model: 'fixture-writer', stream: true, messages: [
+        { role: 'system', content: expect.stringContaining('read-only extraction') },
+        { role: 'user', content: expect.any(String) },
+      ] });
+      expect(requestBody).not.toHaveProperty('tools');
+      expect(JSON.parse(requestBody.messages[1].content)).toMatchObject({ selectedText: payload.selectedText, instruction: payload.instruction, ...writing });
+      expect(wire[0].raw).not.toContain(payload.fullContent);
+    } finally {
+      provider.closeAllConnections();
+      await Promise.all([bridge.close(), new Promise((resolve, reject) => provider.close(error => error ? reject(error) : resolve()))]);
       rmSync(yeaftDir, { recursive: true, force: true });
     }
   });

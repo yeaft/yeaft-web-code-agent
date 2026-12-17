@@ -2,13 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
 import { boundedText, fail, safeId } from './constants.js';
 import { bindingRevOf, normalizeDocFilePath } from './store.js';
+import { validateBindingRevision } from './doc-version-store.js';
 import { applyAnthropicThinking } from '../llm/anthropic.js';
 import { loadSessionConfig, resolveSessionConfig } from '../sessions/session-config.js';
 import { resolveMaxOutputTokens } from '../models.js';
 import {
-  buildInlineEditPrompts, buildReadingQaPrompts, buildReviewPrompts,
+  buildInlineEditPrompts, buildReadingQaPrompts, buildReviewPrompts, buildWritingPrompts,
   inferCategoryFromKind, normalizeCategory, QUICK_EDIT_PRESETS,
-  READING_QA_PRESETS, resolveReviewLenses,
+  READING_QA_PRESETS, resolveReviewLenses, WRITING_MODES,
 } from './categories.js';
 import {
   buildDefaultReadingQaTools, capturePinnedWorkspaceBinding,
@@ -30,6 +31,9 @@ const READING_QA_MAX_HISTORY_ITEM_BYTES = 8 * 1024;
 const REVIEW_TIMEOUT_MS = 90_000;
 const MAX_DOCUMENT_CHARS = 48_000;
 const MAX_SELECTION_BYTES = 32 * 1024;
+const MAX_WRITING_REFERENCES = 8;
+const MAX_WRITING_REFERENCE_TEXT_BYTES = 32 * 1024;
+const WRITING_BINDING_CONFLICT = 'Creation workspace binding changed; refresh before retrying';
 const MAX_DOCUMENT_BYTES = 256 * 1024;
 const MAX_OUTPUT_TOKENS = 8192;
 const CANCELLED_CLIENT_TTL_MS = 5 * 60_000;
@@ -63,6 +67,45 @@ export async function defaultAdapterFactory({ yeaftDir, modelSessionId }) {
     config,
     maxOutputFor,
   };
+}
+
+function writingText(value, limit, name, options) {
+  const text = boundedText(value, limit, name, options);
+  if (!text.isWellFormed()) fail('INVALID_REQUEST', `Invalid ${name}`);
+  return text;
+}
+
+function writingOptions(input, { creationId, expectedWorkspaceBindingRevision }) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.mode !== 'string'
+    || !Object.hasOwn(WRITING_MODES, input.mode)) fail('INVALID_REQUEST', 'Invalid writing mode');
+
+  const revision = input.expectedBindingRevision;
+  if (creationId) {
+    validateBindingRevision(revision, 'writing.expectedBindingRevision');
+    if (revision !== expectedWorkspaceBindingRevision) {
+      fail('CONFLICT', WRITING_BINDING_CONFLICT);
+    }
+  } else if (revision !== undefined && revision !== '') {
+    fail('INVALID_REQUEST', 'Writing binding revision requires a Creation');
+  }
+
+  const items = input.references === undefined ? [] : input.references;
+  if (!Array.isArray(items) || items.length > MAX_WRITING_REFERENCES) fail('INVALID_REQUEST', 'Invalid writing references');
+  let referenceTextBytes = 0;
+  const references = [...items].map(ref => {
+    if (!ref || typeof ref !== 'object' || Array.isArray(ref)) fail('INVALID_REQUEST', 'Invalid writing reference');
+    const id = writingText(ref.id, 256, 'writing reference id', { required: true });
+    const label = writingText(ref.label, 512, 'writing reference label');
+    const text = writingText(ref.text, 8 * 1024, 'writing reference text', { required: true });
+    const source = writingText(ref.source, 1024, 'writing reference source');
+    referenceTextBytes += Buffer.byteLength(text);
+    if (referenceTextBytes > MAX_WRITING_REFERENCE_TEXT_BYTES) fail('INVALID_REQUEST', 'Writing reference text exceeds its combined size limit');
+    return { id, label, text, source };
+  });
+  const field = (key, limit) => writingText(input[key] === undefined ? '' : input[key], limit, `writing.${key}`);
+  return { mode: input.mode, before: field('before', 8 * 1024), after: field('after', 8 * 1024), references,
+    guidance: field('guidance', 4 * 1024), related: field('related', 8 * 1024),
+    previous: field('previous', 32 * 1024), feedback: field('feedback', 4 * 1024) };
 }
 
 const optionalText = (value, limit, name, options) => value == null ? undefined : boundedText(value, limit, name, options);
@@ -635,34 +678,63 @@ export function createCreationAiAssistant({
         || !/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(modelSessionId))) {
         fail('INVALID_REQUEST', 'Invalid model Session');
       }
-      const selectedText = boundedText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text', { required: true });
-      const fullContent = optionalText(payload.fullContent, MAX_DOCUMENT_BYTES, 'full content');
+      const writing = payload.writing === undefined ? undefined : writingOptions(payload.writing, options);
+      const selectionOptions = { required: writing?.mode !== 'insert' };
+      const selectedText = writing
+        ? writingText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text', selectionOptions)
+        : boundedText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text', selectionOptions);
+      if (writing?.mode === 'insert' && selectedText !== '') fail('INVALID_REQUEST', 'Insert requires an empty selection');
+      // Writing uses only client-curated context. Do not consult fullContent, files or saved references.
+      const fullContent = writing ? undefined : optionalText(payload.fullContent, MAX_DOCUMENT_BYTES, 'full content');
       const instruction = optionalText(payload.instruction, 4 * 1024, 'editing instruction');
+      if (writing && instruction !== undefined && !instruction.isWellFormed()) fail('INVALID_REQUEST', 'Invalid editing instruction');
       const preset = payload.preset;
       if (preset != null && (typeof preset !== 'string' || !Object.hasOwn(QUICK_EDIT_PRESETS, preset))) {
         fail('INVALID_REQUEST', 'Invalid quick edit preset');
       }
-      if (preset == null && !instruction?.trim()) fail('INVALID_REQUEST', 'An edit preset or instruction is required');
-      const prompts = buildInlineEditPrompts({ ...options, preset, instruction, selectedText,
-        ...inlineContext(fullContent, selectedText, options.lineStart ?? 1) });
+      if (!writing && preset == null && !instruction?.trim()) fail('INVALID_REQUEST', 'An edit preset or instruction is required');
+      const prompts = writing ? buildWritingPrompts({ ...options, preset, instruction, selectedText, writing })
+        : buildInlineEditPrompts({ ...options, preset, instruction, selectedText,
+          ...inlineContext(fullContent, selectedText, options.lineStart ?? 1) });
+      const canApply = !writing || WRITING_MODES[writing.mode].canApply;
+      const assertWritingBinding = () => {
+        if (!writing || !options.creationId) return;
+        let current;
+        try { current = store.getCreation(options.creationId); }
+        catch (error) { if (error?.code !== 'NOT_FOUND') throw error; }
+        if (!current || bindingRevOf(current) !== options.expectedWorkspaceBindingRevision
+          || (current.incarnation ?? current.createdAt) !== options.expectedIncarnation) {
+          fail('CONFLICT', WRITING_BINDING_CONFLICT);
+        }
+      };
       const jobId = launch(options, meta, async ({ signal, emit }) => {
         const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(MODEL_TIMEOUT_MS)]);
         let result;
         try {
+          requestSignal.throwIfAborted();
+          assertWritingBinding();
           const adapter = await abortable(requestSignal, () => adapterFactory({ yeaftDir, ...(modelSessionId ? { modelSessionId } : {}) }));
           const modelOptions = modelSessionId
             ? { model: adapter.model, effort: adapter.sessionEffort, inheritSessionEffort: true }
             : options;
-          const text = await modelText(adapter, modelOptions, prompts, requestSignal, delta => emit('inline_edit_delta', { delta }));
+          assertWritingBinding();
+          const text = await modelText(adapter, modelOptions, prompts, requestSignal, delta => {
+            assertWritingBinding();
+            emit('inline_edit_delta', { delta, ...(writing ? { mode: writing.mode } : {}) });
+          });
           requestSignal.throwIfAborted();
-          const revisedText = unwrapEdit(text, selectedText);
-          result = { status: 'completed', originalText: selectedText, revisedText, diffHunks: diffText(selectedText, revisedText) };
+          assertWritingBinding();
+          const revisedText = canApply ? unwrapEdit(text, selectedText) : text;
+          result = { status: 'completed', originalText: selectedText, revisedText,
+            diffHunks: canApply ? diffText(selectedText, revisedText) : [] };
         } catch (error) {
+          const bindingConflict = writing && error?.code === 'CONFLICT' && error.message === WRITING_BINDING_CONFLICT;
           result = { status: signal.aborted ? 'cancelled' : 'failed', originalText: selectedText,
-            revisedText: '', diffHunks: [], ...(error?.code === 'session_effort_budget'
-              ? { errorCode: error.code, error: error.message }
-              : { error: modelError(error, requestSignal) }) };
+            revisedText: '', diffHunks: [], ...(error?.code === 'session_effort_budget' ? { errorCode: error.code, error: error.message }
+              : bindingConflict && !requestSignal.aborted ? { errorCode: 'conflict', error: WRITING_BINDING_CONFLICT }
+                : { error: modelError(error, requestSignal) }) };
         }
+        if (writing) Object.assign(result, { mode: writing.mode, canApply: canApply && result.status === 'completed' });
         emit('inline_edit_complete', result);
         return result;
       });

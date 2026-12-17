@@ -3,116 +3,160 @@ import { test, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 
 // Real browser and production Vue components; stub the Session and Agent transport.
-const workDir = '/workspace/story';
+import { harness, workDir } from './creation-harness.js';
 const contentHash = text => createHash('sha256').update(text).digest('hex');
 const docPath = `${workDir}/README.md`;
 const initial = '# The story\n\nFIRST BEFORE: This paragraph **needs** some work. :FIRST AFTER\n\nSECOND BEFORE: This paragraph needs some work. :SECOND AFTER';
-const harness = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="stylesheet" href="/styles/variables.css"><link rel="stylesheet" href="/styles/canvas.css"><link rel="stylesheet" href="/styles/creation-workbench.css">
-<style>html,body,#app {height:100%;margin:0} #app {display:flex;flex-direction:column} #app > .workbench-capability-host {min-height:0;flex:1;display:flex} .creation-wb {min-width:0;min-height:0;flex:1}</style>
-<script src="/vendor/marked.min.js"></script><script src="/vendor/vue.global.prod.js"></script><script src="/vendor/vue-demi.iife.js"></script><script src="/vendor/pinia.iife.prod.js"></script>
-</head><body><div id="app"></div><script type="module">
-import WorkbenchCapabilityHost from '/components/WorkbenchCapabilityHost.js';
-import ChatInput from '/components/ChatInput.js';
-import { addCanvasContextRef, provideCanvasComposerDraft } from '/utils/canvas-context.js';
-import { yeaftSessionIdentityKey } from '/stores/helpers/yeaft-session-identity.js';
-import { useChatStore } from '/stores/chat.js';
-import { useAuthStore } from '/stores/auth.js';
-import { useVpStore } from '/stores/vp.js';
-import { useSessionsStore } from '/stores/sessions.js';
-import { useCreationsStore } from '/stores/creations.js';
-import { useCreationDocVersionsStore } from '/stores/creation-doc-versions.js';
-import { workbenchRouteKey, workbenchWorkspaceGeneration } from '/utils/workbench-route.js';
-import translations from '/i18n/en.js';
-const pinia = Pinia.createPinia();
-Pinia.setActivePinia(pinia);
-Pinia.useChatStore = useChatStore;
-Pinia.useAuthStore = useAuthStore;
-Pinia.useVpStore = useVpStore;
-Pinia.useSessionsStore = useSessionsStore;
-const chat = useChatStore(pinia);
-const creations = useCreationsStore(pinia);
-const query = new URLSearchParams(location.search);
-Object.assign(useAuthStore(pinia), { isAuthenticated: true, userId: query.get('account') || 'writer-user' });
-const route = { runtimeProvider: 'yeaft', agentId: 'writer', sessionId: 'drafting' };
-const routeKey = workbenchRouteKey(route);
-const workDir = ${JSON.stringify(workDir)};
-creations.byAgent.writer = { loaded: true, list: [
-  { id: 'story', title: 'Story', category: 'book', rootDir: workDir, sessionId: 'drafting', workspaceBindingRevision: query.get('binding') || 'rev-story-1' },
-  { id: 'other', title: 'Other Story', category: 'book', rootDir: '/workspace/other', workspaceBindingRevision: 'rev-other-1' },
-] };
-window.openCreationTarget = creationId => window.dispatchEvent(new CustomEvent('workbench-creation-target', {
-  detail: { agentId: route.agentId, routeKey, creationId },
-}));
-Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveSessionFilter: 'drafting',
-  connectionState: 'connected', authenticated: true, workbenchRouteProtocolSupported: true, creationDocVersionsSupported: true,
-  yeaftStatusByAgent: { writer: { availableModels: [
-    { id: 'model-a', ref: 'provider/model-a', provider: 'provider', label: 'Model A', effortOptions: ['medium', 'xhigh'] },
-    { id: 'model-b', ref: 'provider/model-b', provider: 'provider', label: 'Model B', effortOptions: ['medium'] },
-    { id: 'model-c', ref: 'provider/model-c', provider: 'provider', label: 'Model C', effortOptions: ['high', 'max'] },
-  ] } },
-  agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced'] }] });
-window.sessionSends = [];
-window.editRequests = [];
-window.focusSessionBatch = (batchId, versionCount, filePath = 'README.md') => useCreationDocVersionsStore(pinia).requestFocusBatch({
-  agentId: route.agentId, creationId: 'story', bindingRevision: 'rev-story-1', filePath, batchId, versionCount,
-});
-window.referenceNotes = () => addCanvasContextRef(routeKey, { kind: 'source', fileName: 'notes.md', filePath: workDir + '/sources/notes.md' });
-window.setSessionProcessing = async value => {
-  chat.yeaftProcessingSessions[yeaftSessionIdentityKey(route.agentId, route.sessionId)] = value;
-  await Vue.nextTick();
-};
-window.emitEdit = (type, fields) => creations.handleCreationEvent({ agentId: route.agentId,
-  event: { type, jobId: 'edit-1', creationId: 'story', ...fields },
-});
-chat.sendWsMessage = msg => {
-  if (msg.type === 'creation_request') {
-    if (['inline_edit', 'cancel_ai_job'].includes(msg.op)) window.editRequests.push(msg);
-    if (msg.op.includes('doc_version')) {
-      fetch('/creation-rpc', { method: 'POST', body: JSON.stringify(msg) }).then(res => res.json()).then(reply => {
-        creations.handleCreationResponse({ ...msg, type: 'creation_response', ...reply });
-      });
-      return true;
+async function writingFixture(page, text, width = 1150) {
+  const origin = 'https://creation-writing.test';
+  const records = new Map(), writes = [], errors = [];
+  page.on('console', msg => { if (msg.type() === 'error') console.error(msg.text().slice(0, 480)); });
+  let disk = text;
+  page.on('pageerror', e => { errors.push(String(e)); console.error(e.message); });
+  await page.setViewportSize({ width, height: 840 });
+  await page.route(`${origin}/**`, async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/') return route.fulfill({ body: harness, contentType: 'text/html' });
+    if (path === '/creation-rpc') {
+      const { op, payload } = route.request().postDataJSON();
+      const key = JSON.stringify([payload.creationId, payload.expectedBindingRevision, payload.filePath]);
+      let data = records.get(key) || { revision: 0, state: null };
+      if (op === 'set_writing_state') {
+        if (payload.revision !== data.revision) return route.fulfill({ json: { ok: false, error: 'STALE' } });
+        data = { revision: data.revision + 1, state: payload.state };
+        records.set(key, data);
+      }
+      return route.fulfill({ json: { ok: true, data } });
     }
-    const data = msg.op === 'inline_edit' ? { jobId: 'edit-1', status: 'running' } : {};
-    queueMicrotask(() => creations.handleCreationResponse({ ...msg, type: 'creation_response', ok: true, data }));
-    return true;
+    if (path === '/workbench') {
+      const msg = route.request().postDataJSON();
+      if (msg.type === 'list_directory') return route.fulfill({ json: { type: 'directory_listing', entries: [{ name: 'README.md', type: 'file' }] } });
+      if (msg.type === 'write_file') { disk = msg.content; writes.push(disk); }
+      return route.fulfill({ json: { type: msg.type === 'read_file' ? 'file_content' : 'file_saved', success: true,
+        content: disk, mtimeMs: 100 + writes.length, size: Buffer.byteLength(disk), contentHash: contentHash(disk) } });
+    }
+    try { await route.fulfill({ body: await readFile(new URL(`../../../web${path}`, import.meta.url)), contentType: path.endsWith('.css') ? 'text/css' : 'text/javascript' }); }
+    catch { await route.fulfill({ status: 404, body: '' }); }
+  });
+  await page.goto(`${origin}/?writing=1&theme=${width < 400 ? 'dark' : 'light'}`);
+  const editor = page.locator('.canvas-doc-editor');
+  await expect(editor).toHaveValue(text);
+  await expect(page.getByRole('button', { name: /Insert or edit/ })).toBeEnabled();
+  const select = snippet => editor.evaluate((el, str) => {
+    el.focus(); const start = el.value.lastIndexOf(str); el.setSelectionRange(start, start + str.length);
+    el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+  }, snippet);
+  const complete = async (revisedText, mode = 'replace') => page.evaluate(({ revisedText, mode }) => window.emitEdit('inline_edit_complete',
+    { status: 'completed', mode, canApply: mode !== 'diagnose', revisedText }), { revisedText, mode });
+  return { editor, select, complete, errors, writes, records, desk: page.locator('.writing-desk'), popup: page.locator('.writing-popover') };
+}
+
+for (const width of [1150, 320]) test(`Inline writing: preview and accept only the second occurrence, undo after typing (${width})`, async ({ page }) => {
+  const sentence = 'The meeting took place at noon.';
+  const text = `${sentence}\n\n${sentence}`;
+  const { editor, select, complete, desk, popup, writes, errors } = await writingFixture(page, text, width);
+  await select(sentence);
+  await popup.getByRole('button', { name: /Condense/ }).click();
+  await expect(desk).toContainText('Generating');
+  await expect.poll(() => page.evaluate(() => window.editRequests[0]?.payload)).toMatchObject({ selectedText: sentence,
+    modelSessionId: 'drafting', writing: { mode: 'replace', before: sentence + '\n\n', after: '', references: [] } });
+  await complete('We met at noon.');
+  await expect(desk.locator('.writing-accept')).toBeEnabled();
+  await expect(page.locator('.writing-preview')).toContainText('We met at noon.');
+  expect(writes).toEqual([]);
+  await expect(editor).toHaveValue(text);
+  await desk.locator('.writing-accept').click();
+  await expect(editor).toHaveValue(`${sentence}\n\nWe met at noon.`);
+  await editor.press('Control+End');
+  await page.keyboard.insertText(' More.');
+  await desk.getByRole('button', { name: 'Undo acceptance' }).click();
+  await expect(editor).toHaveValue(text + ' More.');
+  expect(errors).toEqual([]);
+});
+
+test('Inline writing: marker confirmation, continued typing, refresh and isolated batch retry', async ({ page }) => {
+  const text = '【通知】 a@b.test https://example.test/ 【景：quoted example】\n' + '第一句。'.repeat(490);
+  const { editor, desk, popup, writes, records, select, complete, errors } = await writingFixture(page, text);
+  await editor.press('Control+End');
+  await page.keyboard.insertText('【景：入夜，最多40字】');
+  await editor.press('Control+Enter');
+  await expect(editor).toHaveValue(text);
+  await page.keyboard.insertText('夜色初临。');
+  await editor.press('Control+/');
+  const search = popup.getByRole('searchbox');
+  await search.fill('zhuanchang');
+  await search.press('Shift+Enter');
+  await expect(editor).toBeFocused();
+  await page.keyboard.insertText('下一幕。');
+  await page.keyboard.insertText('【补：衔接】');
+  await editor.press('Control+Enter');
+  await page.keyboard.insertText('结尾。');
+  for (const [snippet, intent] of [['【通知】', 'Shorten the notice'], ['下一幕。', 'Clarify the transition']]) {
+    await select(snippet);
+    await popup.getByRole('button', { name: 'Custom instruction' }).click();
+    await popup.locator('textarea').fill(intent);
+    await popup.getByRole('button', { name: 'Add to queue' }).click();
   }
-  fetch('/workbench', { method: 'POST', body: JSON.stringify(msg) }).then(res => res.json()).then(result => {
-    window.dispatchEvent(new CustomEvent('workbench-message', { detail: { ...msg, ...result } }));
-  });
-  return true;
-};
-const t = (key, values = {}) => (translations[key] || key).replace(/\\{(\\w+)\\}/g, (_, name) => values[name] ?? name);
-const CapabilityHost = { ...WorkbenchCapabilityHost, components: { ...WorkbenchCapabilityHost.components,
-  TerminalTab: { template: '<div>Test terminal</div>' } } };
-const app = Vue.createApp({ setup() {
-  const draftKey = Vue.ref('story-chat');
-  const creationRouteVisible = Vue.ref(true);
-  const activeCapability = Vue.ref('creation');
-  const panelVisible = Vue.ref(true);
-  window.showCreationRoute = visible => { creationRouteVisible.value = visible; };
-  window.setActiveCapability = value => { activeCapability.value = value; };
-  window.setPanelVisible = visible => { panelVisible.value = visible; };
-  const routeProps = { ...route, routeKey, workDir, conversationId: '_workbench:' + routeKey,
-    workspaceGeneration: workbenchWorkspaceGeneration(routeKey, workDir) };
-  if (query.has('open')) Vue.provide('workbench-creation-target', {
-    ...routeProps, seq: 1, creationId: query.get('open'),
-  });
-  provideCanvasComposerDraft(chat, draftKey);
-  return () => [Vue.h(Vue.KeepAlive, null, { default: () => creationRouteVisible.value
-    ? Vue.withDirectives(Vue.h(CapabilityHost, { key: routeKey, routeProps, activeCapability: activeCapability.value,
-      panelVisible: panelVisible.value, retainedCapabilities: ['creation', 'terminal'] }), [[Vue.vShow, panelVisible.value]])
-    : Vue.h('div', { key: 'other-route' }, 'Other route') }),
-    Vue.h(ChatInput, { class: 'test-composer', draftKey: draftKey.value, canvasRouteKey: routeKey,
-      sendFn: text => { window.sessionSends.push(text); return true; } })];
-} });
-app.use(pinia);
-app.provide('t', t);
-app.config.globalProperties.$t = t;
-document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme');
-app.mount('#app');
-</script></body></html>`;
+  await editor.press('Control+End');
+  await page.keyboard.insertText('尾声。');
+  await expect.poll(() => [...records.values()].find(x => x.state.tasks)?.state.tasks.length).toBe(5);
+  await expect.poll(() => writes.at(-1)).toBe(text + '夜色初临。下一幕。结尾。尾声。');
+  expect(await page.evaluate(() => window.editRequests)).toEqual([]);
+  await page.reload();
+  await page.getByRole('button', { name: 'Writing queue 5' }).click();
+  await expect(desk.locator('.writing-list')).toHaveCount(5);
+  await desk.getByRole('button', { name: 'Run chapter' }).click();
+  const requests = () => page.evaluate(() => window.editRequests.map(x => x.payload.writing?.mode));
+  await expect.poll(requests).toEqual(['replace']);
+  await complete('通知');
+  await expect.poll(requests).toEqual(['replace', 'insert']);
+  await page.evaluate(() => window.emitEdit('inline_edit_complete', { status: 'failed', error: 'test interruption' }));
+  await expect.poll(requests).toEqual(['replace', 'insert', 'insert']);
+  await complete('新的一天。', 'insert');
+  await expect.poll(requests).toEqual(['replace', 'insert', 'insert', 'replace']);
+  await complete('下一场。');
+  await expect.poll(requests).toHaveLength(5);
+  await complete('入夜。', 'insert');
+  await expect(desk).toContainText('Failed');
+  await desk.getByRole('button', { name: 'Run chapter' }).click();
+  await expect.poll(requests).toHaveLength(6);
+  await complete('太阳落下了。', 'insert');
+  await expect(desk.locator('.writing-list').filter({ hasText: 'For review' })).toHaveCount(5);
+  const rows = desk.locator('.writing-list');
+  await rows.nth(0).locator('input').check();
+  await rows.nth(3).locator('input').check();
+  await desk.getByRole('button', { name: 'Accept safe edits' }).click();
+  await expect(rows).toHaveCount(3);
+  for (let i = 0; i < 3; i++) {
+    await rows.first().locator('button').click();
+    await desk.getByRole('button', { name: 'Reject' }).click();
+  }
+  await expect(rows).toHaveCount(0);
+  await expect(editor).toHaveValue(text.replace('【通知】', '通知') + '太阳落下了。夜色初临。下一幕。结尾。尾声。');
+  expect(errors).toEqual([]);
+});
+
+test('Inline writing: diagnosis is read-only and refinement stays on the moved range', async ({ page }) => {
+  const text = 'The meeting took place at noon.';
+  const { editor, desk, popup, select, complete, writes } = await writingFixture(page, text);
+  await select(text);
+  await popup.getByRole('button', { name: /Diagnose/ }).click();
+  await expect.poll(() => page.evaluate(() => window.editRequests.length)).toBe(1);
+  await complete('The opening can be shorter.', 'diagnose');
+  await expect(desk.locator('.writing-accept')).toHaveCount(0);
+  await desk.getByRole('button', { name: 'Draft the change' }).click();
+  await expect.poll(() => page.evaluate(() => window.editRequests[1]?.payload.writing.previous)).toContain('opening');
+  await complete('The meeting was at noon.');
+  await desk.getByPlaceholder(/Shorter/).fill('再短些');
+  await desk.getByRole('button', { name: 'Rewrite / refine' }).click();
+  await expect.poll(() => page.evaluate(() => window.editRequests[2]?.payload.writing)).toMatchObject({ feedback: '再短些', previous: 'The meeting was at noon.' });
+  expect(writes).toEqual([]);
+  await editor.press('Control+Home');
+  await page.keyboard.insertText('Intro.\n\nAnother paragraph.\n\n');
+  await complete('Noon.');
+  await desk.locator('.writing-accept').click();
+  await expect(editor).toHaveValue('Intro.\n\nAnother paragraph.\n\nNoon.');
+});
 
 test('Creation opens in Edit and resumes the last workspace, document and mode without overriding explicit opens', async ({ page }) => {
   const origin = 'https://creation-resume.test';

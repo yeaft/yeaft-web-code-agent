@@ -784,6 +784,7 @@ export default {
             <FileCanvasView
               v-if="activeDocFile"
               :file="activeDocFile"
+              :markdown-paths="libraryMarkdownPaths"
               :selection-scope="activeModality === 'docs' ? workspaceGeneration : ''"
               :selection-copy-enabled="selectionCopyEnabled"
               :model-session-id="runtimeProvider === 'yeaft' ? sessionId : ''"
@@ -1728,6 +1729,8 @@ export default {
     };
 
     const docTree = Vue.computed(() => buildDocTree(docFiles.value, activeRootDir.value));
+    const libraryMarkdownPaths = Vue.computed(() => [...docFiles.value, ...sourceFiles.value]
+      .map(file => file.relPath).filter(path => /\.(md|markdown|mdx)$/i.test(path)));
     const flattenedDocTree = Vue.computed(() => flattenDocTree(docTree.value, expandedDocFolders));
     const sourceTree = Vue.computed(() => buildSourceTree(sourceFiles.value, sourceDirs.value, activeRootDir.value));
     const flattenedSourceTree = Vue.computed(() => flattenDocTree(sourceTree.value, expandedSourceFolders));
@@ -2662,12 +2665,13 @@ export default {
       draft.composingCount = Math.max(0, (draft.composingCount || 0) + (composing ? 1 : -1));
     };
 
-    const onDocContentUpdate = (newContent) => {
+    const onDocContentUpdate = (newContent, writingLocks) => {
       const opCtx = captureOp();
       if (!isOpCurrent(opCtx)) return;
       const draft = activeDocDraft.value;
       if (typeof newContent !== 'string' || !draft || draft.loading || draft.isBinary || draft.versionApplyPaused || typeof draft.content !== 'string') return;
       if (newContent === draft.content) return;
+      if (Array.isArray(writingLocks)) draft.expectedWritingLocks = writingLocks;
       draft.content = newContent;
       draft.bufferVersion = (draft.bufferVersion || 0) + 1;
       // The old base is not authoritative until a lost write ACK is reconciled.
@@ -2728,6 +2732,8 @@ export default {
           filePath: draft.path,
           content: submittedContent,
           requireTextTarget: true,
+          // Overwrite waives the disk hash comparison, never the writing locks.
+          ...(draft.expectedWritingLocks ? { expectedWritingLocks: draft.expectedWritingLocks } : {}),
           ...(expectedBindingRevision ? { expectedBindingRevision } : {}),
           ...(!forceOverwrite && draft.baseMtimeMs != null ? { expectedMtimeMs: draft.baseMtimeMs } : {}),
           ...(!forceOverwrite && draft.baseSize != null ? { expectedSize: draft.baseSize } : {}),
@@ -2737,7 +2743,11 @@ export default {
         if (getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return;
         const report = (ok, message) => { if (isOpCurrent(opCtx)) showFeedback(ok, message); };
         draft.unconfirmedSave = null;
-        if (msg?.errorCode === 'FILE_IS_BINARY') {
+        if (msg?.errorCode === 'WRITING_LOCK_CONFLICT') {
+          draft.isDirty = true;
+          draft.saveError = tr('creation.writing.lockChanged', 'Writing locks changed. Draft kept. Check the writing queue.');
+          report(false, draft.saveError);
+        } else if (msg?.errorCode === 'FILE_IS_BINARY') {
           draft.diskChangedToBinary = true;
           draft.isDirty = true;
           report(false, binaryDraftWarning());
@@ -2756,6 +2766,7 @@ export default {
             draft.creationId = opCtx.creationId || draft.creationId || '';
           }
           acceptSavedDocumentVersion(draft, submittedContent, msg);
+          if (!draft.isDirty) delete draft.expectedWritingLocks;
           if (draft.isDirty && forceOverwrite && isOpCurrent(opCtx)) {
             // Edits made during a conflict resolution could not queue until its ACK.
             queueAutoSave(draft, opCtx);
@@ -4252,7 +4263,7 @@ export default {
       docFiles,
       imageFiles,
       videoFiles,
-      sourceFiles,
+      sourceFiles, libraryMarkdownPaths,
       sourceDirs,
       expandedDocFolders,
       expandedSourceFolders,

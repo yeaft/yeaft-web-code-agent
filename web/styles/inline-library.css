@@ -1,0 +1,104 @@
+.inline-library {
+  min-width: 0;
+  border-top: 1px solid var(--border-light);
+  color: var(--text-primary);
+}
+
+.inline-library summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  padding-block: 6px;
+  font-weight: 600;
+}
+
+.inline-library summary:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+.inline-library-body,
+.inline-library-card-body,
+.inline-library-editor {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.inline-library-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.inline-library-actions > button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.inline-library-section,
+.inline-library-card,
+.inline-library-entry {
+  min-width: 0;
+  padding-block: 4px;
+  border-top: 1px solid var(--border-light);
+}
+
+.inline-library-card-body { padding-bottom: 6px; }
+
+.inline-library-editor {
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+
+.inline-library-editor > label:not(.inline-library-check) {
+  display: grid;
+  gap: 4px;
+}
+
+.inline-library-editor :is(input:not([type="checkbox"]), textarea, select) {
+  min-width: 0;
+  width: 100%;
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.inline-library-editor textarea { resize: vertical; }
+
+.inline-library-checks {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  max-height: 12rem;
+  overflow: auto;
+  padding: 4px;
+  border: none;
+}
+
+.inline-library-checks label,
+.inline-library-check {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.inline-library-checks input,
+.inline-library-check input { flex: none; }
+
+.inline-library :is(p, pre, .inline-library-path) {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.inline-library pre {
+  max-height: 12rem;
+  overflow: auto;
+  margin: 0;
+}
+
+.inline-library :is(small, .inline-library-path) { color: var(--text-muted); }
+.inline-library-notice { color: var(--text-secondary); }

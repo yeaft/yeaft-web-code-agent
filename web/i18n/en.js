@@ -1183,6 +1183,13 @@ export default {
   'chatInput.placeholder': 'Type a message...',
   'chatInput.send': 'Send',
   'chatInput.stop': 'Stop execution',
+  'chatInput.library.button': '@ Library',
+  'chatInput.library.title': 'Creation library',
+  'chatInput.library.search': 'Search names and aliases',
+  'chatInput.library.loading': 'Checking approved excerpts…',
+  'chatInput.library.empty': 'No matching library entries',
+  'chatInput.library.unavailable': 'No approved excerpt is available here without reading a source file.',
+  'chatInput.library.limit': 'Remove a library reference before adding another.',
 
   // ============ Tool Status ============
   'tools.thinking': 'Thinking...',

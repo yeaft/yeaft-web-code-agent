@@ -1,0 +1,100 @@
+.inline-actions {
+  min-width: 0;
+  font-size: var(--font-size-xs);
+}
+
+.inline-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.inline-actions .btn-ghost {
+  min-width: 0;
+  min-height: 26px;
+  font-size: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding: var(--space-0-5) var(--space-2);
+}
+
+.inline-actions button:focus-visible,
+.inline-actions summary:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+
+.inline-action-badge,
+.inline-action-label {
+  color: var(--text-secondary);
+  font-size: var(--font-size-2xs);
+}
+
+.inline-action-badge { margin-inline-start: var(--space-1); }
+
+.inline-actions-panel {
+  display: grid;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  max-height: min(336px, 52vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.inline-actions-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.inline-action-field,
+.inline-action-details[open] {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-1);
+}
+
+.inline-actions-panel :is(input:not([type="checkbox"]), textarea, select) {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  padding: var(--space-1) var(--space-2);
+  font: inherit;
+}
+
+.inline-actions-panel textarea { resize: vertical; }
+.inline-action-check { display: flex; align-items: center; gap: var(--space-1); }
+.inline-action-details summary { cursor: pointer; }
+.inline-action-dismiss { justify-self: start; }
+
+.inline-action-results {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  max-height: min(180px, 32vh);
+  overflow: auto;
+}
+
+.inline-action-results li {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+}
+
+.inline-action-results .inline-action-result { flex: 1; text-align: start; }
+.inline-action-active { background: var(--accent-soft); }
+.inline-actions .inline-action-danger { color: var(--error); }
+.inline-actions p { margin: 0; }
+
+.inline-action-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}

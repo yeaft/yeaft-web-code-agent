@@ -1624,6 +1624,10 @@ export function createDocVersionService({
         expectedContentHash,
         maxDiskBytes: LIMITS.docVersionBytes,
         beforePublish: async ({ disk }) => {
+          // A whole-document candidate has no verified range mapping. An older
+          // client (or a second tab) must not bypass a newly persisted lock.
+          const writing = store.writingState(id, { filePath, expectedBindingRevision }, false);
+          if (writing.state?.locks?.length) fail('FILE_CONFLICT', 'Resolve writing locks before applying a whole version');
           const backups = [];
           const diskLabel = payload.diskBackupLabel || 'Before apply (disk)';
           const draftLabel = payload.draftBackupLabel || 'Before apply (unsaved draft)';

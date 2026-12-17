@@ -24,6 +24,9 @@ const inFlightResolveSession = new Map();
 const inFlightWorkspaceCreates = new Map();
 const pendingOpenActivations = new Map();
 const aiJobTimers = new Map();
+// The relay may deliver the complete response before the start ACK. Keep
+// terminal snapshots only for the lifetime of matching start requests.
+const pendingInlineStarts = new Set();
 const earlyReadingQaEvents = new Map();
 const MAX_EARLY_QA_JOBS = 32;
 const MAX_EARLY_QA_EVENTS_PER_JOB = 128;
@@ -97,6 +100,7 @@ function clearAllAiJobTimers() {
   }
   aiJobTimers.clear();
   earlyReadingQaEvents.clear();
+  pendingInlineStarts.clear();
 }
 
 function ackErrorMessage(res, fallback) {
@@ -2678,7 +2682,14 @@ export const useCreationsStore = defineStore('creations', {
     async startInlineEdit(agentId, payload = {}) {
       const targetId = String(agentId || this.selectedAgentId || '').trim();
       const startGen = storeGeneration;
-      const data = await this.request(targetId, 'inline_edit', payload);
+      const start = { agentId: targetId, creationId: payload.creationId, filePath: payload.filePath, results: new Map() };
+      pendingInlineStarts.add(start);
+      let data;
+      try {
+        data = await this.request(targetId, 'inline_edit', payload);
+      } finally {
+        pendingInlineStarts.delete(start);
+      }
       const jobId = data?.jobId;
       if (storeGeneration !== startGen) {
         if (jobId && targetId) {
@@ -2701,11 +2712,15 @@ export const useCreationsStore = defineStore('creations', {
           status,
           originalText: sameGenExisting?.originalText || payload?.selectedText || '',
           revisedText: sameGenExisting?.revisedText || '',
+          mode: sameGenExisting?.mode,
+          canApply: sameGenExisting?.canApply,
           diffHunks: Array.isArray(sameGenExisting?.diffHunks) ? sameGenExisting.diffHunks : [],
           error: sameGenExisting?.error ?? null,
         };
         if (status === 'running') {
           this._scheduleAiJobTimer('inline_edit', jobId, startGen, INLINE_EDIT_CLIENT_TIMEOUT_MS);
+          const early = start.results.get(jobId);
+          if (early) this.handleCreationEvent({ agentId: targetId, event: early });
         } else {
           clearAiJobTimer(jobId);
         }
@@ -3445,7 +3460,19 @@ export const useCreationsStore = defineStore('creations', {
           const jobId = payload.jobId || msg.jobId;
           if (!jobId) return;
           const prev = this.inlineEditJobs[jobId];
-          if (!prev || prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running') {
+          if (!prev) {
+            for (const start of pendingInlineStarts) {
+              if (agentId === start.agentId && (!creationId || start.creationId === creationId)
+                && (!payload.filePath || start.filePath === payload.filePath)
+                && start.results.size < 32 && !start.results.has(jobId)) {
+                start.results.set(jobId, { ...payload, type: event, jobId });
+              }
+            }
+            return;
+          }
+          if (prev.agentId !== agentId || prev.generation !== storeGeneration || prev.status !== 'running'
+            || (creationId && prev.creationId && prev.creationId !== creationId)
+            || (payload.filePath && prev.filePath && prev.filePath !== payload.filePath)) {
             return;
           }
           clearAiJobTimer(jobId);
@@ -3454,6 +3481,8 @@ export const useCreationsStore = defineStore('creations', {
             status: payload.status || (payload.error ? 'failed' : 'completed'),
             originalText: payload.originalText !== undefined ? payload.originalText : prev.originalText,
             revisedText: payload.revisedText !== undefined ? payload.revisedText : prev.revisedText,
+            mode: payload.mode,
+            canApply: payload.canApply === true,
             diffHunks: Array.isArray(payload.diffHunks) ? payload.diffHunks : prev.diffHunks,
             error: payload.error ?? null,
             errorCode: payload.errorCode ?? null,

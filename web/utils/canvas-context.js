@@ -296,6 +296,22 @@ function sanitizeHeaderField(text) {
   return String(text ?? '').replace(/[\r\n]+/g, ' ').trim();
 }
 
+/** A text-only snapshot for one composer; never store or serialize a source path. */
+export function creationLibraryContextRef(item) {
+  if (!item?.id || typeof item.text !== 'string') return null;
+  const text = item.text.replace(/\0/g, '').trim();
+  if (!text) return null;
+  const snippet = text.slice(0, MAX_SNIPPET_LENGTH).replace(/[\uD800-\uDBFF]$/, '');
+  return {
+    id: `canvas-library-${++refSequence}`,
+    libraryId: item.id,
+    kind: 'library',
+    fileName: sanitizeHeaderField(item.label).slice(0, 160) || 'Library',
+    snippet,
+    snippetTruncated: snippet.length < text.length,
+  };
+}
+
 /**
  * Format Canvas Context References into a clean Markdown quote block prefix
  * prepended to outgoing chat messages.
@@ -311,6 +327,15 @@ export function formatCanvasContextPrefix(refs) {
   let selectionIndex = 0;
   for (const ref of refs) {
     if (!ref) continue;
+    if (ref.kind === 'library') {
+      if (!ref.snippet) continue;
+      blocks.push([
+        `> [Creation Library — approved excerpt, text only] ${sanitizeHeaderField(ref.fileName)}`,
+        ...ref.snippet.split(/\r\n|\r|\n/).map(line => `> ${line}`),
+        ...(ref.snippetTruncated ? ['> [Excerpt truncated]'] : []),
+      ].join('\n'));
+      continue;
+    }
     const labelPath = sanitizeHeaderField(ref.filePath || ref.fileName || 'file') || 'file';
     if (ref.kind === 'source') {
       // Keep the actual path recoverable without creating Session @mentions.
