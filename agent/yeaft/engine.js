@@ -2763,10 +2763,6 @@ export class Engine {
       forcedScopes: resume?.projectDocScopes,
       language: this.#config.language || 'en',
     });
-    // Keep speculative rules out of the write gate until the request actually
-    // carrying them succeeds. A retry may use a smaller route or tighter budget.
-    let shellPreload = activeToolNames.has('Bash')
-      ? shellProjectDocPreload(projectDocSource, projectDocContext, prompt, messages) : null;
     let { resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
       skillManager: this.#skillManager,
       prompt,
@@ -3145,6 +3141,12 @@ export class Engine {
           : this.#adapter;
         routedProvider = this.#adapter.getProviderForModel?.(currentModel);
         effortModel = findEffortModelEntry(requestConfig, currentModel, routedProvider?.name);
+        // A fallback without a turn override still needs its own model limits.
+        // Keep the runtime output ceiling; the request clamps it to this route.
+        if (!turnConfig && currentModel !== requestConfig.model) {
+          requestConfig.model = currentModel;
+          requestConfig.modelInfo = getModelInfo(parseModelRef(currentModel).modelId, effortModel) || null;
+        }
         routedProtocol = this.#adapter.getProtocolForModel?.(currentModel);
         effortProtocol = effortModel?.protocol || routedProtocol || routedProvider?.protocol || requestConfig.adapter;
       }
@@ -3380,6 +3382,12 @@ export class Engine {
       const progressReporting = pendingServerOperation && pendingServerOperationRoute
         ? pendingServerOperationRoute.progressReporting
         : progressReportPending;
+      // Only a paused operation or an immutable signed prefix carries its
+      // snapshot forward. Ordinary retries can drop speculative sections.
+      let requestProjectDoc = pendingServerOperationRoute?.projectDoc ?? projectDocContext;
+      if (!pendingServerOperation && signedAnthropicPrefix?.fullProjectDoc && projectDocContext.scoped) {
+        requestProjectDoc = selectProjectDocContext(projectDocSource, { forcedScopes: ['*'] });
+      }
       if (pendingServerOperation && pendingServerOperationRoute) {
         toolDefs = structuredClone(pendingServerOperationRoute.toolDefs);
         systemPrompt = pendingServerOperationRoute.systemPrompt;
@@ -3425,14 +3433,13 @@ export class Engine {
         }
         reportedSkillNames = currentSkillNames;
         reportedSkillError = skillResolutionError;
-        systemPrompt = buildCurrentSystemPrompt();
+        systemPrompt = buildCurrentSystemPrompt(requestProjectDoc);
         if (executionPolicy?.prompt) systemPrompt += `\n\n${executionPolicy.prompt}`;
         if (progressReporting) systemPrompt += `\n\n${progressReminder('report', queryProgress.snapshot().reason)}`;
       }
       let requestDebugMessages = [];
       let requestInputBreakdown = null;
       let requestPrefixSnapshot = null;
-      let requestPreload = null;
       let providerRequestPolicy = null;
       let lastSentWireMessages = null;
       let lastSentHistoryMessageCount = 0;
@@ -3804,7 +3811,6 @@ export class Engine {
             compactedToolResultTokensSaved: compact.compactedToolResultTokensSaved, deduplicatedToolResults: 0,
           } };
         };
-        let fittedRequest = fitRequest(wireMessages);
         // A task can complete on an old tool row. Sampling or evicting that row
         // must not acknowledge unseen evidence. Re-inject only missing pending
         // deliveries as fresh provider-only notes, then check the final copy.
@@ -3821,7 +3827,8 @@ export class Engine {
         const includesDelivery = (messages, text) => messages.some(message => (
           this.#formatTaskResultUpdateContent(message.content).includes(text)
         ));
-        const missingDeliveries = taskDeliveries.filter(({ text }) => !includesDelivery(fittedRequest.messages, text));
+        const deliveryFit = taskDeliveries.length ? fitRequest(wireMessages) : null;
+        const missingDeliveries = taskDeliveries.filter(({ text }) => !includesDelivery(deliveryFit.messages, text));
         if (missingDeliveries.length > 0) {
           wireMessages = [...wireMessages, ...missingDeliveries.map(({ text }) => ({
             role: 'user', content: `[system note] Async task completion:\n${text}`,
@@ -3839,18 +3846,21 @@ export class Engine {
         }
         // Optional preloading must not displace messages, tool schemas, delivery
         // notes or the output reserve. Never edit frozen provider instructions.
-        if (shellPreload && !signedAnthropicPrefix && !pendingServerOperation && !progressReporting
-            && requestToolDefs.some(tool => tool.name === 'Bash')) {
+        const shellPreload = !signedAnthropicPrefix && !pendingServerOperation && !progressReporting
+          && requestToolDefs.some(tool => tool.name === 'Bash')
+          ? shellProjectDocPreload(projectDocSource, projectDocContext, prompt, messages) : null;
+        if (shellPreload) {
           const expanded = buildCurrentSystemPrompt(shellPreload) + (executionPolicy?.prompt ? `\n\n${executionPolicy.prompt}` : '');
           const tokens = estimateMessagesTokens(expanded, []);
           if (tokens + toolSchemaTokens + configuredOutputReserve + estimateHistoryMessagesTokens(wireMessages) <= fitOptions.contextWindow) {
-            requestPreload = shellPreload;
+            requestProjectDoc = shellPreload;
             currentSystemInstructions = expanded;
             systemPrompt = expanded;
             fitOptions.systemTokens = tokens;
           }
         }
-        if (requestPreload || missingDeliveries.length > 0 || runtimeInstructionUpdate) fittedRequest = fitRequest(wireMessages);
+        const fittedRequest = deliveryFit && requestProjectDoc !== shellPreload && !missingDeliveries.length && !runtimeInstructionUpdate
+          ? deliveryFit : fitRequest(wireMessages);
         // Required review is not optional. The generic fitter may otherwise
         // silently shrink or drop the entire current user request to fit rules.
         if (!signedAnthropicPrefix && projectDocContext.text && (promptNotices.length || projectDocContext.selectedScopes.has('*'))) {
@@ -3929,6 +3939,7 @@ export class Engine {
         requestPrefixSnapshot = {
           system: systemPrompt, tools: structuredClone(requestToolDefs),
           currentSystem: currentSystemInstructions, currentTools: structuredClone(toolDefs),
+          fullProjectDoc: requestProjectDoc.selectedScopes.has('*'),
           messages: projectToolImages.copySnapshot(wireMessages), historyMessageCount,
           conversationCursor: conversationMessages.length + (pendingContinuationForRequest ? 1 : 0),
           inputEstimate: requestInputBreakdown.totalEstimatedTokens,
@@ -4353,6 +4364,7 @@ export class Engine {
               resolvedEffort: attemptedResolvedEffort,
               effortSource: attemptedEffortSource,
               systemPrompt: currentSystemInstructions,
+              projectDoc: requestProjectDoc,
               toolDefs: structuredClone(toolDefs),
               executionPolicy,
               progressReporting,
@@ -5225,8 +5237,6 @@ export class Engine {
       // The complete exchange is already owned by the per-loop debug trace.
       // Keeping it on model history retains every previous request and makes
       // subsequent debug snapshots grow with cumulative request bodies.
-      if (requestPreload) projectDocContext = requestPreload;
-      shellPreload = null;
       const assistantMsg = { role: 'assistant',
         // An ongoing provider operation may require replay of its exact signed parts.
         content: responseText || (providerState && (toolCalls.length || stopReason === 'pause_turn') ? pendingVisibleText : ''),
@@ -6057,7 +6067,7 @@ export class Engine {
         const missingProjectDocScopes = projectDocWrite
           // Shell code is opaque: cwd alone cannot identify its write targets.
           // Load all omitted rules rather than interpreting command words as paths.
-          ? projectDocWriteScopesNeedingReload(projectDocContext, tc.name === 'Bash' ? [] : toolProjectDocPathHints)
+          ? projectDocWriteScopesNeedingReload(requestProjectDoc, tc.name === 'Bash' ? [] : toolProjectDocPathHints)
           : new Set();
         // A changed rule source was not present in the request that generated
         // this write, even when its scope label is unchanged. Never replay it.
@@ -6071,12 +6081,12 @@ export class Engine {
           ? selectProjectDocContext(freshProjectDocSource, {
               prompt, messages, pathHints: nextProjectDocPathHints,
               language: this.#config.language || 'en',
-              forcedScopes: [...projectDocContext.selectedScopes, ...missingProjectDocScopes],
+              forcedScopes: [...requestProjectDoc.selectedScopes, ...missingProjectDocScopes],
             })
-          : projectDocContext;
+          : requestProjectDoc;
         // Scope bookkeeping (including core sections already shown) is not a
         // new instruction. Only stop a write when its model-visible rules change.
-        const needsProjectDocReload = reloadedProjectDocContext.text !== projectDocContext.text;
+        const needsProjectDocReload = reloadedProjectDocContext.text !== requestProjectDoc.text;
 
         if (abortSkipped) {
           skippedDispatch = true;

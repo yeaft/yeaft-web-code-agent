@@ -22,6 +22,7 @@ import { providerProjectionDigest } from '../../../agent/yeaft/llm/provider-stat
 import { defineTool } from '../../../agent/yeaft/tools/types.js';
 import { buildMcpFlattenedTools } from '../../../agent/yeaft/tools/mcp-tools.js';
 import { ToolUsageStats } from '../../../agent/yeaft/stats/tool-usage.js';
+import { LLMContextError, LLMInvalidRequestError } from '../../../agent/yeaft/llm/adapter.js';
 import { COLLAB_TOOL_POLICY, ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import viewImage from '../../../agent/yeaft/tools/view-image.js';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
@@ -1458,18 +1459,18 @@ WORK_CENTER_BODY
 ## Release
 RELEASE_BODY`;
 
-    async function runWithDoc(source, responses, tools, onRequest = () => {}, prompt = 'inspect repository', modelInfo) {
+    async function runWithDoc(source, responses, tools, onRequest = () => {}, prompt = 'inspect repository', config = {}) {
       const workDir = mkdtempSync(join(tmpdir(), 'yeaft-project-doc-gate-'));
       try {
         if (source != null) writeFileSync(join(workDir, 'CLAUDE.md'), source);
         const requests = [];
         const adapter = { async *stream(params) {
-          requests.push(structuredClone({ system: params.system, messages: params.messages }));
+          requests.push(structuredClone({ system: params.system, messages: params.messages, model: params.model, maxTokens: params.maxTokens }));
           onRequest(requests.length, workDir);
           yield* responses[requests.length - 1];
         } };
         const toolStats = new ToolUsageStats({ path: join(workDir, 'stats.json') });
-        const engine = new Engine({ adapter, trace, toolStats, config: { model: 'test-model', maxOutputTokens: 1024, modelInfo } });
+        const engine = new Engine({ adapter, trace, toolStats, config: { model: 'test-model', maxOutputTokens: 1024, ...config } });
         for (const tool of tools) engine.registerTool(tool);
         const events = [];
         for await (const event of engine.query({ prompt, workDir })) events.push(event);
@@ -1498,12 +1499,42 @@ RELEASE_BODY`;
       const prompt = 'fix agent regression KEEP_THIS_REQUEST';
       const { requests, events } = await runWithDoc(source, [
         [shell('first'), toolStop], [shell('retry'), toolStop], done,
-      ], [{ name: 'Bash', execute }], undefined, prompt, { contextWindow: 8192, maxOutput: 1024 });
+      ], [{ name: 'Bash', execute }], undefined, prompt, { modelInfo: { contextWindow: 8192, maxOutput: 1024 } });
       expect(requests[0].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
       expect(String(requests[0].system).includes('WORK_CENTER_BODY')).toBe(false);
       expect(requests).toHaveLength(1);
       expect(events.find(e => e.type === 'error')?.error?.message).toMatch(/project rules/i);
       expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('withdraws optional rules on a tightened retry and checks the write against that request only', async () => {
+      const source = document().replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(9100));
+      const execute = vi.fn(async () => 'ok');
+      const prompt = 'fix agent retry';
+      const { requests, events } = await runWithDoc(source, [
+        [call('read', 'GitRead', { operation: 'status' }), toolStop], null,
+        [call('write', 'Bash', { command: 'npm test' }), toolStop], done,
+      ], [{ name: 'Bash', execute }, { name: 'GitRead', isReadOnly: () => true, execute: async () => 'ok' }], n => {
+        if (n === 2) throw new LLMContextError('window tightened');
+      }, prompt, { modelInfo: { contextWindow: 8192, maxOutput: 1024 } });
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, true, false]);
+      expect(requests[2].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
+      expect(events.find(e => e.type === 'tool_exec' && e.callId === 'write')?.toolOutcome).toBe('skipped');
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('uses the fallback route window and output ceiling without a turn override', async () => {
+      const source = document().replace(/(Stable instruction\.\n)+/, 'Core instruction.\n')
+        .replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(30000));
+      const prompt = 'fix agent fallback';
+      const { requests } = await runWithDoc(source, [null, done], [{ name: 'Bash', execute: vi.fn() }], n => {
+        if (n === 1) throw new LLMInvalidRequestError('switch route');
+      }, prompt, { modelInfo: { contextWindow: 32768, maxOutput: 1024 }, fallbackModel: 'alternate/small',
+        availableModels: [{ ref: 'alternate/small', id: 'small', provider: 'alternate', contextWindow: 8192, maxOutput: 512 }] });
+      expect(requests.map(r => r.model)).toEqual(['test-model', 'alternate/small']);
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, false]);
+      expect(requests[1].maxTokens).toBe(512);
+      expect(requests[1].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
     });
 
     it('includes shell rules before a coding task issues its first batch, but fences subsequent source changes', async () => {
