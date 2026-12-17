@@ -19,17 +19,17 @@ const agents = [
   { id: 'beta', name: 'Beta', online: true, capabilities, conversations: [] }, // CLI is initially catalog-only
 ];
 
-async function open(page, url, mode) {
+async function open(page, url, mode, bossTarget = mode === 'cosmos') {
   await page.setViewportSize({ width: 1280, height: 800 });
   const { origin, host } = new URL(url);
   await page.route(/.*/, route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-  await page.addInitScript(mode => {
+  await page.addInitScript(({ mode, bossTarget }) => {
     localStorage.setItem('locale', 'en');
     localStorage.setItem('yeaft-ui-mode', mode);
     localStorage.setItem('yeaft:user-shortcuts:v2:skip-auth', JSON.stringify({
-      bindings: { closeWorkbench: 'Alt+W' }, bossKeyTargets: mode === 'cosmos' ? [{ runtimeProvider: 'yeaft', agentId: 'alpha', sessionId: 'same' }] : [],
+      bindings: { closeWorkbench: 'Alt+W' }, bossKeyTargets: bossTarget ? [{ runtimeProvider: 'yeaft', agentId: 'alpha', sessionId: 'same' }] : [],
     }));
-  }, mode);
+  }, { mode, bossTarget });
   let catalog = [alpha, beta, middle, branch, cli];
   let snapshot;
   let wire;
@@ -197,6 +197,34 @@ test('Galaxy switches the actual planet drawer on Back and Forward after a drawe
 });
 
 for (const mode of ['classic', 'cosmos']) {
+  test(`${mode} Alt+Q then Alt+W restores the source workbench`, async ({ page, serverUrl }) => {
+    await open(page, serverUrl, mode, true);
+    await page.keyboard.press('Alt+Q');
+    await active(page).toEqual(alpha.routeRef);
+    if (mode === 'classic') await select(page, beta);
+    else {
+      await page.keyboard.press('Control+k');
+      await page.locator('.cosmos-history-drawer').getByRole('button', { name: new RegExp(beta.title) }).click();
+    }
+    await active(page).toEqual(beta.routeRef);
+    const panel = page.locator('.workbench-panel.expanded');
+    await page.evaluate(() => window.Pinia.useChatStore().openWorkbench());
+    for (const id of ['files', 'creation']) {
+      if (id === 'creation') await panel.locator('.workbench-add-wrap > button').click();
+      await panel.locator(`[data-workbench-capability="${id}"]`).click();
+      const tab = panel.locator(`[data-workbench-item-id="${id}"].active`);
+      await expect(tab).toBeVisible();
+      if (id === 'creation') await page.evaluate(() => window.Pinia.useChatStore().toggleWorkbenchMaximized());
+      await page.keyboard.press('Alt+Q');
+      await active(page).toEqual(alpha.routeRef);
+      await expect(panel).toHaveCount(0);
+      await page.keyboard.press('Alt+W');
+      await active(page).toEqual(beta.routeRef);
+      await expect(tab).toBeVisible();
+      if (id === 'creation') await expect(panel).toHaveClass(/maximized/);
+    }
+  });
+
   test(`${mode} history keeps independent Files and Creation workbenches`, async ({ page, serverUrl }) => {
     await open(page, serverUrl, mode);
     if (mode === 'classic') {
