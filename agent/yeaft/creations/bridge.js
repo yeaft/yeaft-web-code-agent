@@ -221,7 +221,7 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
         const { state } = scope.runtime.store.writingState(creationId, { filePath, expectedBindingRevision }, false);
         const locks = state?.locks || [];
         if (locks.length !== expectedWritingLocks.length || locks.some((lock, i) => lock.conflict || lock.id !== expectedWritingLocks[i])) {
-          fail('FILE_CONFLICT', 'Writing locks have changed; the draft has not been saved');
+          fail('WRITING_LOCK_CONFLICT', 'Writing locks have changed; the draft has not been saved');
         }
         return save();
       });

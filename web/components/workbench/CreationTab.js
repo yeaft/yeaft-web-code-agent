@@ -2732,7 +2732,8 @@ export default {
           filePath: draft.path,
           content: submittedContent,
           requireTextTarget: true,
-          ...(!forceOverwrite && draft.expectedWritingLocks ? { expectedWritingLocks: draft.expectedWritingLocks } : {}),
+          // Overwrite waives the disk hash comparison, never the writing locks.
+          ...(draft.expectedWritingLocks ? { expectedWritingLocks: draft.expectedWritingLocks } : {}),
           ...(expectedBindingRevision ? { expectedBindingRevision } : {}),
           ...(!forceOverwrite && draft.baseMtimeMs != null ? { expectedMtimeMs: draft.baseMtimeMs } : {}),
           ...(!forceOverwrite && draft.baseSize != null ? { expectedSize: draft.baseSize } : {}),
@@ -2742,7 +2743,11 @@ export default {
         if (getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return;
         const report = (ok, message) => { if (isOpCurrent(opCtx)) showFeedback(ok, message); };
         draft.unconfirmedSave = null;
-        if (msg?.errorCode === 'FILE_IS_BINARY') {
+        if (msg?.errorCode === 'WRITING_LOCK_CONFLICT') {
+          draft.isDirty = true;
+          draft.saveError = tr('creation.writing.lockChanged', 'Writing locks changed. Draft kept. Check the writing queue.');
+          report(false, draft.saveError);
+        } else if (msg?.errorCode === 'FILE_IS_BINARY') {
           draft.diskChangedToBinary = true;
           draft.isDirty = true;
           report(false, binaryDraftWarning());

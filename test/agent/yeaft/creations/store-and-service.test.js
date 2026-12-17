@@ -93,7 +93,7 @@ describe('Creation folder workspaces', () => {
       await request('set_writing_state', { ...scope, filePath: 'chapter.md', revision: 0, state: {
         schema: 1, baseline: 'x', tasks: [], locks: [{ id: 'keep', start: 0, end: 1, original: 'x', level: 'fixed' }], history: [],
       } });
-      await expect(write([])).rejects.toThrow(err('FILE_CONFLICT'));
+      await expect(write([])).rejects.toThrow(err('WRITING_LOCK_CONFLICT'));
       expect(save).not.toHaveBeenCalled();
       await expect(write(['keep'])).resolves.toBe('saved');
     } finally { await bridge.close(); }

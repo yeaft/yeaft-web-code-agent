@@ -1,4 +1,5 @@
 const labels = {
+  lockChanged: ['写作锁已变化，未覆盖文件。草稿已保留，请核对写作待办。', 'Writing locks changed. File not overwritten. Draft kept; check the writing queue.'],
   skip: ['暂时跳过', 'Skip for now'], paused: ['已跳过', 'Skipped'], resume: ['恢复待办', 'Resume task'],
   noComposer: ['未添加引用。请打开本会话输入框并检查引用数量。', 'Not attached. Check the active composer and reference limit.'],
   scopeChanged: ['场景或资料已变化，请重新生成。', 'The scene or references changed. Generate again.'],

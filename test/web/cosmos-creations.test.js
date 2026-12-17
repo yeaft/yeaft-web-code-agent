@@ -3995,6 +3995,26 @@ describe('File Canvas and route-scoped composer references', () => {
     expect(wrapper.get('.canvas-review-conflict-banner').exists()).toBe(true);
   });
 
+  it('keeps the accepted review and undo snapshot if a writing lock blocks undo before or during reopening', async () => {
+    const review = { jobId: 'durable', scope: 'document', status: 'completed', annotations: [blocker] };
+    const { wrapper, store, file } = await canvasAiFixture(({ op }) => op === 'get_doc_review' ? { review } : {});
+    const resolve = vi.spyOn(store, 'resolveReviewAnnotation');
+    await wrapper.get('.canvas-review-trigger').trigger('click');
+    await flushPromises();
+    await button(wrapper, t('creation.review.acceptFix')).trigger('click');
+    await flushPromises();
+    const guard = vi.spyOn(wrapper.vm.writing, 'guard').mockReturnValue(false);
+    await wrapper.vm.undoLastReplacement();
+    expect(resolve.mock.calls.map(args => args[4])).toEqual(['accepted']);
+    guard.mockReturnValueOnce(true);
+    await wrapper.vm.undoLastReplacement();
+    expect(resolve.mock.calls.map(args => args[4])).toEqual(['accepted', 'open', 'accepted']);
+    expect(file.content).toBe(originalContent.replace(blocker.quote, blocker.suggestedReplacement));
+    guard.mockReturnValue(true);
+    await wrapper.vm.undoLastReplacement();
+    expect(file.content).toBe(originalContent);
+  });
+
   it.each(['different doc with identical content', 'new typing', 'open failure'])('R3-4: durable Undo preserves the buffer on %s', async scenario => {
     const review = { jobId: 'durable', scope: 'document', status: 'completed', annotations: [blocker] };
     const { wrapper, store, file } = await canvasAiFixture(({ op }) => op === 'get_doc_review' ? { review } : {});
@@ -6336,7 +6356,8 @@ describe('Folder Creation and Files in Workbench', () => {
     // Keep the fixture's disk in sync with the acknowledged write before editing again.
     disk = { content: '# Unsaved draft', mtimeMs: 100, size: 14 };
     if (!canvas.find('textarea').exists()) await button(canvas, t('creation.canvas.edit')).trigger('click');
-    await canvas.get('textarea').setValue('# New draft');
+    canvas.vm.$emit('update:content', '# New draft', ['keep-dialogue']);
+    await Vue.nextTick();
     const { baseMtimeMs, baseSize } = canvas.props('file');
     disk = { content: '# Text changed on disk', mtimeMs: 300, size: 22 };
     await openOverflowAction(reopened, t('creation.workbench.refresh'));
@@ -6349,7 +6370,7 @@ describe('Folder Creation and Files in Workbench', () => {
     await button(canvas, getLocale() === 'zh-CN' ? '覆盖磁盘文件' : 'Overwrite disk').trigger('click');
     await flushPromises();
     expect(writes()).toHaveLength(2);
-    expect(writes()[1]).toMatchObject({ filePath: path, content: '# New draft', requireTextTarget: true });
+    expect(writes()[1]).toMatchObject({ filePath: path, content: '# New draft', requireTextTarget: true, expectedWritingLocks: ['keep-dialogue'] });
     expect(writes()[1]).not.toHaveProperty('expectedMtimeMs');
     expect(writes()[1]).not.toHaveProperty('expectedSize');
     expect(canvas.props('file').isDirty).toBe(false);

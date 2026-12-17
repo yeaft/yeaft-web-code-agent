@@ -2583,7 +2583,7 @@ export default {
 
     const undoLastReplacement = async () => {
       const snap = undoSnapshot.value;
-      if (!snap || undoInFlight.value) return;
+      if (!snap || undoInFlight.value || !writing.guard()) return;
       const sameDocument = () => mounted && reviewFilePath.value === snap.docPath
         && persistedDocKey.value === snap.persistedDocPath
         && props.agentId === snap.agentId && props.creationId === snap.creationId;
@@ -2594,10 +2594,11 @@ export default {
         return;
       }
       const restore = () => {
-        undoSnapshot.value = null;
-        if (!writing.guard()) return;
+        if (!canRestore() || !writing.guard()) return false;
         if (writing.supported) emit('update:content', snap.prevContent, []);
         else emit('update:content', snap.prevContent);
+        undoSnapshot.value = null;
+        return true;
       };
 
       if (snap.isDurable && snap.annotationId) {
@@ -2612,8 +2613,7 @@ export default {
         undoInFlight.value = true;
         try {
           await resolve('open');
-          if (canRestore()) restore();
-          else await resolve('accepted').catch(() => {});
+          if (!restore()) await resolve('accepted').catch(() => {});
         } catch {
           if (sameDocument()) {
             applyConflictNotice.value = tr('creation.review.reopenFailed', 'Could not reopen the review item. Undo was cancelled; the text is unchanged.');
@@ -2624,8 +2624,7 @@ export default {
         return;
       }
 
-      restore();
-      if (snap.annotationId) {
+      if (restore() && snap.annotationId) {
         reopenedAnnotation.value = {
           id: snap.annotationId,
           annotationId: snap.annotationId,
