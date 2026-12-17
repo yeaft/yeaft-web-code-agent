@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { existsSync, rmSync, mkdtempSync, writeFileSync } from 'fs';
+import { existsSync, rmSync, mkdtempSync, utimesSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { createRequire } from 'node:module';
 import { SubAgentToolRegistry } from '../../../agent/yeaft/sub-agent/execution-control.js';
 import { Engine } from '../../../agent/yeaft/engine.js';
+import { loadConfig } from '../../../agent/yeaft/config.js';
+import { resolveSessionConfig } from '../../../agent/yeaft/sessions/session-config.js';
+import { selectProjectDocContext, shellProjectDocPreload } from '../../../agent/yeaft/sessions/project-doc.js';
 import { AdapterRouter, filterEffortForModel, normalizeModelEntry } from '../../../agent/yeaft/llm/router.js';
 import { WorkCenterResourceAdapter } from '../../../agent/yeaft/work-center/resource-control.js';
 import { withUsageAccounting } from '../../../agent/yeaft/llm/usage-accounting.js';
@@ -21,6 +24,7 @@ import { providerProjectionDigest } from '../../../agent/yeaft/llm/provider-stat
 import { defineTool } from '../../../agent/yeaft/tools/types.js';
 import { buildMcpFlattenedTools } from '../../../agent/yeaft/tools/mcp-tools.js';
 import { ToolUsageStats } from '../../../agent/yeaft/stats/tool-usage.js';
+import { LLMContextError, LLMInvalidRequestError, LLMRequestTooLargeError, serializeModelRequestBody } from '../../../agent/yeaft/llm/adapter.js';
 import { COLLAB_TOOL_POLICY, ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import viewImage from '../../../agent/yeaft/tools/view-image.js';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
@@ -1457,27 +1461,184 @@ WORK_CENTER_BODY
 ## Release
 RELEASE_BODY`;
 
-    async function runWithDoc(source, responses, tools, onRequest = () => {}) {
+    async function runWithDoc(source, responses, tools, onRequest = () => {}, prompt = 'inspect repository', config = {}, router) {
       const workDir = mkdtempSync(join(tmpdir(), 'yeaft-project-doc-gate-'));
       try {
         if (source != null) writeFileSync(join(workDir, 'CLAUDE.md'), source);
         const requests = [];
         const adapter = { async *stream(params) {
-          requests.push(structuredClone({ system: params.system, messages: params.messages }));
-          onRequest(requests.length, workDir);
+          requests.push(structuredClone({ system: params.system, messages: params.messages, model: params.model, maxTokens: params.maxTokens }));
+          onRequest(requests.length, workDir, params);
           yield* responses[requests.length - 1];
         } };
+        if (router) adapter.getProviderForModel = model => router.getProviderForModel(model);
         const toolStats = new ToolUsageStats({ path: join(workDir, 'stats.json') });
-        const engine = new Engine({ adapter, trace, toolStats, config: { model: 'test-model', maxOutputTokens: 1024 } });
+        const engine = new Engine({ adapter, trace, toolStats, config: { model: 'test-model', maxOutputTokens: 1024, ...config } });
         for (const tool of tools) engine.registerTool(tool);
         const events = [];
-        for await (const event of engine.query({ prompt: 'inspect repository', workDir })) events.push(event);
+        for await (const event of engine.query({ prompt, workDir })) events.push(event);
         await toolStats.flush();
         return { events, requests, stats: toolStats.snapshot() };
       } finally {
         rmSync(workDir, { recursive: true, force: true });
       }
     }
+
+    it('uses recent structured shell calls, not tool prose, and keeps non-shell requests scoped', () => {
+      const recent = [{ role: 'assistant', toolCalls: [{ name: 'Bash' }] }];
+      const context = selectProjectDocContext(document());
+      const select = messages => shellProjectDocPreload(document(), context, 'continue', messages);
+      expect(select(recent).scoped).toBe(false);
+      expect(context.scoped).toBe(true);
+      expect(select([{ role: 'tool', content: 'Bash npm test' }])).toBeNull();
+      expect(select([...recent, ...Array(6).fill({ role: 'user', content: 'continue' })])).toBeNull();
+    });
+
+    it('keeps the user request instead of speculative rules and stops if required rules cannot fit', async () => {
+      const source = document().replace(/(Stable instruction\.\n)+/, 'Core instruction.\n')
+        .replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(30000));
+      const shell = id => call(id, 'Bash', { command: 'npm test' });
+      const execute = vi.fn(async () => 'ok');
+      const prompt = 'fix agent regression KEEP_THIS_REQUEST';
+      const { requests, events } = await runWithDoc(source, [
+        [shell('first'), toolStop], [shell('retry'), toolStop], done,
+      ], [{ name: 'Bash', execute }], undefined, prompt, { modelInfo: { contextWindow: 8192, maxOutput: 1024 } });
+      expect(requests[0].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
+      expect(String(requests[0].system).includes('WORK_CENTER_BODY')).toBe(false);
+      expect(requests).toHaveLength(1);
+      expect(events.find(e => e.type === 'error')?.error?.message).toMatch(/project rules/i);
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('withdraws optional rules on a tightened retry and checks the write against that request only', async () => {
+      const source = document().replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(9100));
+      const execute = vi.fn(async () => 'ok');
+      const prompt = 'fix agent retry';
+      const { requests, events } = await runWithDoc(source, [
+        [call('read', 'GitRead', { operation: 'status' }), toolStop], null, null,
+        [call('write', 'Bash', { command: 'npm test' }), toolStop], done,
+      ], [{ name: 'Bash', execute }, { name: 'GitRead', isReadOnly: () => true, execute: async () => 'ok' }], n => {
+        if (n === 2 || n === 3) throw new LLMContextError('window tightened');
+      }, prompt, { modelInfo: { contextWindow: 8192, maxOutput: 1024 } });
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, true, false, false]);
+      expect(requests[3].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
+      expect(events.find(e => e.type === 'tool_exec' && e.callId === 'write')?.toolOutcome).toBe('skipped');
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('uses the fallback route window and output ceiling without a turn override', async () => {
+      const source = document().replace(/(Stable instruction\.\n)+/, 'Core instruction.\n')
+        .replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(30000));
+      const prompt = 'fix agent fallback';
+      const { requests } = await runWithDoc(source, [null, done], [{ name: 'Bash', execute: vi.fn() }], n => {
+        if (n === 1) throw new LLMInvalidRequestError('switch route');
+      }, prompt, { modelInfo: { contextWindow: 32768, maxOutput: 1024 }, fallbackModel: 'alternate/small',
+        availableModels: [{ ref: 'alternate/small', id: 'small', provider: 'alternate', contextWindow: 8192, maxOutput: 512 }] });
+      expect(requests.map(r => r.model)).toEqual(['test-model', 'alternate/small']);
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, false]);
+      expect(requests[1].maxTokens).toBe(512);
+      expect(requests[1].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
+    });
+
+    it.each(['primary', 'session'])('uses routed limits without a turn override: %s', async mode => {
+      const source = document().replace(/(Stable instruction\.\n)+/, 'Core instruction.\n')
+        .replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(30000));
+      const small = { id: 'vendor/custom-small', contextWindow: 8192, maxOutput: 512 };
+      const target = `gateway/${small.id}`;
+      const base = loadConfig({}, { jsonConfig: {
+        primaryModel: mode === 'primary' ? target : 'gateway/large', maxContextTokens: 32768, maxOutputTokens: 1024,
+        providers: [{ name: 'gateway', protocol: 'openai-responses', models: ['large', small] }],
+      } });
+      const config = resolveSessionConfig(base, mode === 'session' ? { model: target } : {});
+      expect(config.model).toBe(target);
+      const prompt = 'git status';
+      const { requests } = await runWithDoc(source, [done], [{ name: 'Bash', execute: vi.fn() }], (_n, _dir, params) => {
+        if (String(params.system).includes('WORK_CENTER_BODY')) throw new LLMContextError('gateway window exceeded');
+      }, prompt, config, new AdapterRouter({ providers: config.providers }));
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([false]);
+      expect(requests[0].maxTokens).toBe(512);
+      expect(requests[0].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
+    });
+
+    it('reserves the current input before a global output cap on a window-only route', async () => {
+      const config = loadConfig({}, { jsonConfig: {
+        primaryModel: 'gateway/custom', maxContextTokens: 32768, maxOutputTokens: 8192,
+        providers: [{ name: 'gateway', protocol: 'openai-responses', models: [{ id: 'custom', contextWindow: 8192 }] }],
+      } });
+      const router = new AdapterRouter({ providers: config.providers });
+      const { requests } = await runWithDoc(null, [done], [], undefined, 'keep this message', config, router);
+      expect(requests[0].messages).toContainEqual(expect.objectContaining({ role: 'user', content: 'keep this message' }));
+      expect(requests[0].maxTokens).toBeGreaterThanOrEqual(1024);
+      expect(requests[0].maxTokens).toBeLessThan(8192);
+      const oversized = await runWithDoc(null, [done], [], undefined, 'x'.repeat(36000), config, router);
+      expect(oversized.requests).toHaveLength(0);
+      expect(oversized.events.some(e => e.type === 'error')).toBe(true);
+    });
+
+    it('drops speculative rules before shrinking a long request when the provider window is smaller than advertised', async () => {
+      const prompt = 'git status ' + 'x'.repeat(42000);
+      const { requests, events } = await runWithDoc(document(), [null, done], [{ name: 'Bash', execute: vi.fn() }], (_n, _dir, params) => {
+        if (String(params.system).includes('WORK_CENTER_BODY')) throw new LLMContextError('unexpected gateway window');
+      }, prompt, { maxContextTokens: 16384 });
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, false]);
+      expect(requests.every(r => r.messages.some(m => m.role === 'user' && m.content === prompt))).toBe(true);
+      expect(events.some(e => e.type === 'error')).toBe(false);
+    });
+
+    it('resolves raw slash IDs with the gateway that owns the actual fallback route', async () => {
+      const source = document().replace(/(Stable instruction\.\n)+/, 'Core instruction.\n')
+        .replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(30000));
+      const entry = { id: 'vendor/custom-small', contextWindow: 8192, maxOutput: 512 };
+      const router = new AdapterRouter({ providers: [{ name: 'gateway', models: [entry], protocol: 'openai-responses' }] });
+      expect(router.getProviderForModel(entry.id)?.name).toBe('gateway');
+      const { requests } = await runWithDoc(source, [null, done], [{ name: 'Bash', execute: vi.fn() }], n => {
+        if (n === 1) throw new LLMInvalidRequestError('switch route');
+      }, 'fix agent fallback', { modelInfo: { contextWindow: 32768, maxOutput: 1024 }, maxContextTokens: 32768,
+        fallbackModel: entry.id, availableModels: [{ ...entry, ref: `gateway/${entry.id}`, provider: 'gateway' }] }, router);
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, false]);
+      expect(requests[1].maxTokens).toBe(512);
+    });
+
+    it.each(['fits', 'still too large', 'unsafe'])('removes optional rules once on a safe text-only 413: %s', async mode => {
+      const source = document().replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(18000));
+      const sizes = [];
+      const { requests, events } = await runWithDoc(source, [null, done], [{ name: 'Bash', execute: vi.fn() }], (_n, _dir, params) => {
+        const { requestBytes } = serializeModelRequestBody({ system: params.system, messages: params.messages, tools: params.tools });
+        sizes.push(requestBytes);
+        if (requestBytes > (mode === 'fits' ? 24000 : 1)) {
+          const error = new LLMRequestTooLargeError(requestBytes, { received413: true });
+          if (mode === 'unsafe') error.replayUnsafe = true;
+          throw error;
+        }
+      }, 'git status');
+      expect(requests).toHaveLength(mode === 'unsafe' ? 1 : 2);
+      if (mode !== 'unsafe') {
+        expect(sizes[1]).toBeLessThan(sizes[0]);
+        expect(requests[1].messages).toEqual(requests[0].messages);
+        expect(String(requests[1].system).includes('WORK_CENTER_BODY')).toBe(false);
+      }
+      expect(events.some(e => e.type === 'error')).toBe(mode !== 'fits');
+    });
+
+    it('includes shell rules before a coding task issues its first batch, but fences subsequent source changes', async () => {
+      const shell = id => call(id, 'Bash', { command: 'git status; npm test' });
+      const execute = vi.fn(async () => 'ok');
+      const { requests, stats, events } = await runWithDoc(document(), [
+        [shell('first'), toolStop], [shell('changed'), toolStop], [shell('reviewed'), toolStop], done,
+      ], [{ name: 'Bash', execute }], (n, dir) => {
+        if (n === 2) {
+          const file = join(dir, 'CLAUDE.md');
+          writeFileSync(file, document() + '\nNEW_RULE');
+          utimesSync(file, 1000, 1000);
+        }
+      }, '修复 Agent 的测试');
+      expect(String(requests[0].system)).toContain('WORK_CENTER_BODY');
+      expect(String(requests[1].system)).not.toContain('NEW_RULE');
+      expect(String(requests[2].system)).toContain('NEW_RULE');
+      expect(events.filter(e => e.type === 'tool_exec').map(e => e.toolOutcome)).toEqual(['succeeded', 'skipped', 'succeeded']);
+      expect(stats.Bash).toMatchObject({ callCount: 2, skippedCount: 1, errorCount: 0 });
+      expect(execute).toHaveBeenCalledTimes(2);
+    });
 
     it('blocks real edits, deletion patches and opaque shell writes until newly loaded rules reach a fresh model request', async () => {
       for (const [name, input, body] of [

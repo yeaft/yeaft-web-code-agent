@@ -52,14 +52,14 @@ function normalizeRelativePatchPath(rawPath, prefix, lineNumber, { allowDevNull 
   if (prefix && filePath.startsWith(`${prefix}/`)) filePath = filePath.slice(prefix.length + 1);
   if (!filePath || filePath === '.' || filePath.includes('\\')
     || posix.isAbsolute(filePath) || win32.isAbsolute(filePath)) {
-    throw patchError(`Patch target must be a relative path: ${filePath}`, lineNumber);
+    throw patchPathError(`Patch target must be a relative path: ${filePath}`, lineNumber);
   }
 
   const parts = filePath.split('/');
   const normalized = posix.normalize(filePath);
   if (normalized === '..' || normalized.startsWith('../')
     || parts.includes('..')) {
-    throw patchError(`Patch target escapes the working directory: ${filePath}`, lineNumber);
+    throw patchPathError(`Patch target escapes the working directory: ${filePath}`, lineNumber);
   }
   // Win32 resolves drive/stream syntax and trims some path segments. Reject
   // those spellings instead of writing to a different file than the header.
@@ -67,6 +67,10 @@ function normalizeRelativePatchPath(rawPath, prefix, lineNumber, { allowDevNull 
     throw patchError(`Unsupported Windows patch path: ${filePath}`, lineNumber);
   }
   return normalized;
+}
+
+function patchPathError(message, lineNumber) {
+  return Object.assign(patchError(message, lineNumber), { code: 'PATCH_RELATIVE_PATH' });
 }
 
 function parsePatchTarget(line, prefix, lineNumber) {
@@ -194,17 +198,23 @@ function parseContextPatch(lines) {
         }
         i++;
       }
-      if (!entries.some(entry => entry.type !== ' ')) {
+      // A standalone context block is an assertion, not a change. Keep it in
+      // source order so applyContextHunks enforces exact, unique matching too.
+      const contextOnly = !entries.some(entry => entry.type !== ' ');
+      if (contextOnly && (add || !entries.some(entry => entry.text.trim()))) {
         throw hunkError('Hunk contains no additions or deletions', file, headerIndex + 1,
           add ? 'Include at least one + content line, or omit this file.' : ADD_OR_REMOVE_HUNK);
       }
       const eof = !add && lines[i] === END_OF_FILE;
       if (eof) i++;
-      fileDiff.hunks.push({ anchor, eof, lineNumber: headerIndex + 1, lines: entries });
+      fileDiff.hunks.push({ anchor, eof, lineNumber: headerIndex + 1, lines: entries, contextOnly });
       if (eof || add) break;
     }
     if (!fileDiff.hunks.length) {
       throw patchError(`Patch for ${displayPath(file)} has no hunks; ${add ? 'include + content' : 'include an @@ hunk with a change'} or omit this file`, fileLine);
+    }
+    if (fileDiff.hunks.every(hunk => hunk.contextOnly)) {
+      throw hunkError('Hunk contains no additions or deletions', file, fileDiff.hunks[0].lineNumber, ADD_OR_REMOVE_HUNK);
     }
     files.push(fileDiff);
   }
@@ -633,7 +643,7 @@ export default defineTool({
   description: {
     en: `Apply several related edits in one or more files. For a single focused edit, prefer FileEdit using one recent FileRead of the relevant lines.
 
-Write a context-anchored patch with bare @@ (no line numbers or counts). Copy exact current text and indentation from a recent FileRead, without its line numbers or prefixes. Prefix each unchanged context line with one space, each deletion with -, and each addition with +. Include a change in every hunk and enough exact context for a unique match.
+Write a context-anchored patch with bare @@ (no line numbers or counts). Copy exact current text and indentation from a recent FileRead, without its line numbers or prefixes. Prefix each unchanged context line with one space, each deletion with -, and each addition with +. Each file must change. Separate context blocks are checked in order; each must match uniquely.
 
 *** Begin Patch
 *** Update File: src/settings.js
@@ -651,7 +661,7 @@ Use one header per file, with hunks in source order. If needed, put a unique exa
 Validation finishes before any write. Runtime I/O failures can still leave partial changes.`,
     zh: `在一个或多个文件中应用多处关联修改。单处修改优先使用 FileEdit，先用一次近期的 FileRead 读取相关行。
 
-编写上下文锚点补丁时使用不带行号或行数的裸 @@。从近期的 FileRead 原样复制当前文本和缩进，不要带行号或显示前缀。未修改的上下文行以一个空格开头，删除行以 - 开头，新增行以 + 开头。每块都必须有改动，并带上足够的精确上下文使匹配唯一。
+编写上下文锚点补丁时使用不带行号或行数的裸 @@。从近期的 FileRead 原样复制当前文本和缩进，不要带行号或显示前缀。未修改的上下文行以一个空格开头，删除行以 - 开头，新增行以 + 开头。每个文件必须有实际改动。独立上下文块按原文顺序校验，每块必须唯一匹配。
 
 *** Begin Patch
 *** Update File: src/settings.js
@@ -674,8 +684,8 @@ Validation finishes before any write. Runtime I/O failures can still leave parti
       patch: {
         type: 'string',
         description: {
-          en: 'Complete context-anchored patch from *** Begin Patch to *** End Patch; use bare @@ for update hunks',
-          zh: '从 *** Begin Patch 到 *** End Patch 的完整上下文锚点补丁；更新块使用裸 @@',
+          en: '*** Begin Patch through *** End Patch; use bare @@. Paths relative to Agent cwd with /, never absolute or ../. Bash cwd does not change this root. For an outside worktree use FileEdit.',
+          zh: '从 *** Begin Patch 到 *** End Patch，更新块用裸 @@。路径相对 Agent 工作目录，用 /，不能用绝对路径或 ../。Bash 的 cwd 不会切换此根目录；外部 worktree 用 FileEdit。',
         },
       },
     },
@@ -698,6 +708,9 @@ Validation finishes before any write. Runtime I/O failures can still leave parti
       return JSON.stringify({
         errorEffect: 'none',
         error: `Patch validation failed: ${err.message}`,
+        ...(err.code === 'PATCH_RELATIVE_PATH' ? {
+          hint: `Use / paths relative to ${resolve(ctx?.cwd || process.cwd())}. Bash cwd does not change this root. For an outside worktree use FileRead and FileEdit; do not strip the prefix and edit a different checkout.`,
+        } : {}),
       });
     }
 
@@ -706,7 +719,7 @@ Validation finishes before any write. Runtime I/O failures can still leave parti
       const plan = plans[index];
       try {
         await writePlan(cwd, plan, ctx?.signal);
-        results.push({ file: plan.file, success: true, hunks: plan.hunks.length });
+        results.push({ file: plan.file, success: true, hunks: plan.hunks.filter(h => !h.contextOnly).length });
       } catch (err) {
         return JSON.stringify({
           errorEffect: 'unknown',

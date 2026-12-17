@@ -207,9 +207,17 @@ async function runCommand(command, { cwd, timeout, signal, runtimePlatform, runP
 
 // Advisory only: command text is not a complete PowerShell AST, and a real
 // command failure can have the same exit code. Never rewrite or replay it.
-function shortPowerShellPipelineHint(command, platform, result) {
-  if (platform.shellFamily !== 'powershell' || result.exitCode !== 1 || result.timedOut
-      || result.terminationError || !result.stdout?.trim() || result.stderr?.trim()) return undefined;
+function shellFailureHint(command, platform, result) {
+  if (result.exitCode !== 1 || result.timedOut || result.terminationError) return undefined;
+  if (!result.stdout?.trim() && !result.stderr?.trim()
+      && /^(?:rg|git[ \t]+grep)[ \t]+[\w./:@= \t-]+$/.test(command.trim())) {
+    return 'Exit 1 can mean no matches, not proof of a successful search. Prefer Grep for workspace searches; check the pattern and path before retrying.';
+  }
+  if (platform.shellFamily !== 'powershell') return undefined;
+  if (/CategoryInfo\s*:\s*ParserError\b/i.test(result.stderr)) {
+    return 'Check PowerShell syntax: avoid Bash brace expansion, heredocs and && in Windows PowerShell. Use separate arguments and explicit exit checks; inspect side effects before retrying.';
+  }
+  if (!result.stdout?.trim() || result.stderr?.trim()) return undefined;
   const stages = command.matchAll(/\|[^\S\r\n]*(?:Select-Object|select)\b([^|;'"`\r\n]*)(?=[|;\r\n]|$)/gi);
   for (const [, args] of stages) {
     if (/(?:^|\s)-First(?=\s|:|$)/i.test(args) && !/(?:^|\s)-Wait(?=\s|:|$)/i.test(args)) {
@@ -276,8 +284,8 @@ PowerShell 优先使用命令自带的输出限制（例如 git log -1）；对�
       command: {
         type: 'string',
         description: {
-          en: 'The shell command to execute using the Agent OS default shell',
-          zh: '要使用 Agent 操作系统默认 shell 执行的命令',
+          en: 'Use the Agent OS shell. Prefer Grep for workspace searches (rg exits 1 on no matches). In PowerShell use native limits or Select-Object -First N -Wait on finite queries.',
+          zh: '使用 Agent 系统 Shell。搜代码优先 Grep（rg 无匹配会退出 1）。PowerShell 有限查询优先用命令自身的输出限制或 Select-Object -First N -Wait。',
         },
       },
       cwd: {
@@ -455,7 +463,7 @@ PowerShell 优先使用命令自带的输出限制（例如 git log -1）；对�
           terminationError: result.terminationError || null,
           cwd,
           output: output || '(no output)',
-          hint: shortPowerShellPipelineHint(command, runtimePlatform, result),
+          hint: shellFailureHint(command, runtimePlatform, result),
           replaySafe: false,
         });
       }

@@ -31,6 +31,7 @@ import {
   readProjectDoc,
   pickProjectDocFile,
   selectProjectDocContext,
+  shellProjectDocPreload,
   projectDocPathHintsFromToolCall,
   projectDocToolCallNeedsWriteReview,
   projectDocWriteScopesNeedingReload,
@@ -2775,7 +2776,7 @@ export class Engine {
     const includeSubAgentCatalogNotice = !isSubAgent && !vpPersona?.subAgent
       && activeToolNames?.has('SpawnAgent');
     let promptNotices = [];
-    const buildCurrentSystemPrompt = () => {
+    const buildCurrentSystemPrompt = (doc = projectDocContext) => {
       const effectivePromptNotices = [...promptNotices];
       if (explicitLegacyCollaboration) {
         const target = JSON.stringify(inboundEnvelope._sessionCollaborationTarget);
@@ -2802,7 +2803,7 @@ export class Engine {
         projectInstruction,
         projectLabel,
         workCenterInstructions,
-        projectDoc: projectDocContext.text,
+        projectDoc: doc.text,
         promptNotices: effectivePromptNotices,
         explicitSkillName,
         resolvedSkillContent,
@@ -2952,6 +2953,7 @@ export class Engine {
     let rolloverCount = resume?.rolloverCount ?? 0;
     let successfulRequestsSinceRollover = resume?.successfulRequestsSinceRollover ?? 0;
     let bodyRecoveryAttempts = 0;
+    let shellPreloadRejected = false;
     let learnedRequestBodyCap = resume?.learnedRequestBodyCap;
     let mediaByteBudget = resume?.mediaByteBudget ?? Infinity;
     const viewImageToolPaths = resume?.viewImageToolPaths ?? new WeakMap();
@@ -3117,21 +3119,6 @@ export class Engine {
         effortProtocol = pendingServerOperationRoute.effortProtocol;
       } else {
         requestConfig = { ...this.#config };
-        // Overlay only the request snapshot. Never publish temporary settings via
-        // refreshConfig or mutate the shared config / AdapterRouter catalog.
-        if (turnConfig) {
-          requestConfig.model = currentModel;
-          const entry = requestConfig.availableModels?.find(model => model.ref === currentModel);
-          requestConfig.modelInfo = getModelInfo(parseModelRef(currentModel).modelId, entry) || null;
-          if (turnConfig.effort != null) requestConfig.modelEffort = turnConfig.effort;
-          // Blank means the selected model's default cap, not the Session's
-          // previous model budget. Re-resolve at every boundary (including fallback
-          // retries / catalog refresh), without leaking the old global ceiling.
-          const outputLimit = resolveMaxOutputTokens(parseModelRef(currentModel).modelId, {
-            modelInfo: requestConfig.modelInfo,
-          });
-          requestConfig.maxOutputTokens = Math.min(turnConfig.maxOutputTokens ?? outputLimit, outputLimit);
-        }
         // Capture the matching provider catalog in the same synchronous boundary
         // as config/model. Preflight may yield user/task events before the stream
         // is built, but one request must never mix two refresh revisions.
@@ -3140,6 +3127,29 @@ export class Engine {
           : this.#adapter;
         routedProvider = this.#adapter.getProviderForModel?.(currentModel);
         effortModel = findEffortModelEntry(requestConfig, currentModel, routedProvider?.name);
+        // Match Router precedence: a provider-qualified ref wins, then a raw
+        // ID (which itself may contain '/'). Session selection can change the
+        // ref without refreshing modelInfo, so check the route on every request.
+        const models = Array.isArray(routedProvider?.models) ? routedProvider.models : [];
+        const idOf = row => typeof row === 'string' ? row : row?.id;
+        const row = models.find(m => `${routedProvider.name}/${idOf(m)}` === currentModel)
+          ?? models.find(m => idOf(m) === currentModel);
+        const id = idOf(row) || effortModel?.id || parseModelRef(currentModel).modelId;
+        if (row) effortModel = findEffortModelEntry(requestConfig, `${routedProvider.name}/${id}`);
+        const route = { ...effortModel, ...(typeof row === 'object' ? row : {}) };
+        if (turnConfig || currentModel !== requestConfig.model) {
+          // A fallback or turn override must not inherit the primary limits.
+          requestConfig.modelInfo = getModelInfo(id, route) || null;
+        } else if (route.contextWindow != null || route.maxOutput != null) {
+          requestConfig.modelInfo = { ...requestConfig.modelInfo, ...getModelInfo(id, { ...requestConfig.modelInfo, ...route }) };
+        }
+        requestConfig.model = currentModel;
+        if (turnConfig) {
+          if (turnConfig.effort != null) requestConfig.modelEffort = turnConfig.effort;
+          // An empty override selects the route default, not the previous cap.
+          const outputLimit = resolveMaxOutputTokens(id, { modelInfo: requestConfig.modelInfo });
+          requestConfig.maxOutputTokens = Math.min(turnConfig.maxOutputTokens ?? outputLimit, outputLimit);
+        }
         routedProtocol = this.#adapter.getProtocolForModel?.(currentModel);
         effortProtocol = effortModel?.protocol || routedProtocol || routedProvider?.protocol || requestConfig.adapter;
       }
@@ -3375,6 +3385,12 @@ export class Engine {
       const progressReporting = pendingServerOperation && pendingServerOperationRoute
         ? pendingServerOperationRoute.progressReporting
         : progressReportPending;
+      // Only a paused operation or an immutable signed prefix carries its
+      // snapshot forward. Ordinary retries can drop speculative sections.
+      let requestProjectDoc = pendingServerOperationRoute?.projectDoc ?? projectDocContext;
+      if (!pendingServerOperation && signedAnthropicPrefix?.fullProjectDoc && projectDocContext.scoped) {
+        requestProjectDoc = selectProjectDocContext(projectDocSource, { forcedScopes: ['*'] });
+      }
       if (pendingServerOperation && pendingServerOperationRoute) {
         toolDefs = structuredClone(pendingServerOperationRoute.toolDefs);
         systemPrompt = pendingServerOperationRoute.systemPrompt;
@@ -3420,7 +3436,7 @@ export class Engine {
         }
         reportedSkillNames = currentSkillNames;
         reportedSkillError = skillResolutionError;
-        systemPrompt = buildCurrentSystemPrompt();
+        systemPrompt = buildCurrentSystemPrompt(requestProjectDoc);
         if (executionPolicy?.prompt) systemPrompt += `\n\n${executionPolicy.prompt}`;
         if (progressReporting) systemPrompt += `\n\n${progressReminder('report', queryProgress.snapshot().reason)}`;
       }
@@ -3618,7 +3634,7 @@ export class Engine {
           wireMessages = [...prefix, ...trimWireMedia(wireMessages.slice(frozenLength), tailBudget)];
         }
 
-        const currentSystemInstructions = systemPrompt;
+        let currentSystemInstructions = systemPrompt;
         let requestToolDefs = toolDefs;
         let runtimeInstructionUpdate = null;
         if (signedAnthropicPrefix) {
@@ -3761,7 +3777,27 @@ export class Engine {
               },
             };
           }
-          if (!signedAnthropicPrefix) return fitProviderRequestToContext(candidate, fitOptions);
+          if (!signedAnthropicPrefix) {
+            // A route may declare only its window. Never let the inherited
+            // output target squeeze out the current request, even without rules.
+            const userRows = candidate.slice(historyMessageCount).filter(m => m.role === 'user');
+            const space = fitOptions.contextWindow - fitOptions.systemTokens - toolSchemaTokens;
+            const available = space - estimateHistoryMessagesTokens(userRows);
+            const minimum = Math.min(configuredOutputReserve, 1024);
+            if (available < minimum) {
+              const requiredRules = projectDocContext.text && (promptNotices.length || projectDocContext.selectedScopes.has('*'));
+              throw new ProviderContextBudgetError(requiredRules
+                ? 'required project rules and the current request cannot fit together; use a larger context window'
+                : 'current request cannot fit in context window without truncating user input');
+            }
+            if (available < configuredOutputReserve) {
+              // Keep room for history and fresh tool results before fitting.
+              requestMaxOutputTokens = Math.max(minimum, space - estimateHistoryMessagesTokens(candidate));
+              contextOutputLimit = requestMaxOutputTokens;
+              fitOptions.outputReserve = requestMaxOutputTokens;
+            }
+            return fitProviderRequestToContext(candidate, fitOptions);
+          }
           // The previous request is byte-stable. Its usage (including cache)
           // replaces its estimate, not merely a lower bound that can never fall.
           // Missing/partial usage retains the calibrated floor in the snapshot.
@@ -3798,7 +3834,6 @@ export class Engine {
             compactedToolResultTokensSaved: compact.compactedToolResultTokensSaved, deduplicatedToolResults: 0,
           } };
         };
-        let fittedRequest = fitRequest(wireMessages);
         // A task can complete on an old tool row. Sampling or evicting that row
         // must not acknowledge unseen evidence. Re-inject only missing pending
         // deliveries as fresh provider-only notes, then check the final copy.
@@ -3815,7 +3850,8 @@ export class Engine {
         const includesDelivery = (messages, text) => messages.some(message => (
           this.#formatTaskResultUpdateContent(message.content).includes(text)
         ));
-        const missingDeliveries = taskDeliveries.filter(({ text }) => !includesDelivery(fittedRequest.messages, text));
+        const deliveryFit = taskDeliveries.length ? fitRequest(wireMessages) : null;
+        const missingDeliveries = taskDeliveries.filter(({ text }) => !includesDelivery(deliveryFit.messages, text));
         if (missingDeliveries.length > 0) {
           wireMessages = [...wireMessages, ...missingDeliveries.map(({ text }) => ({
             role: 'user', content: `[system note] Async task completion:\n${text}`,
@@ -3831,7 +3867,24 @@ export class Engine {
           }
           wireMessages.push(runtimeInstructionUpdate);
         }
-        if (missingDeliveries.length > 0 || runtimeInstructionUpdate) fittedRequest = fitRequest(wireMessages);
+        // Optional preloading must not displace messages, tool schemas, delivery
+        // notes or the output reserve. Never edit frozen provider instructions.
+        const shellPreload = !shellPreloadRejected && !prepareProviderRequest && !signedAnthropicPrefix
+          && !pendingServerOperation && !progressReporting && !executionPolicy?.finalize
+          && requestToolDefs.some(tool => tool.name === 'Bash')
+          ? shellProjectDocPreload(projectDocSource, projectDocContext, prompt, messages) : null;
+        if (shellPreload) {
+          const expanded = buildCurrentSystemPrompt(shellPreload) + (executionPolicy?.prompt ? `\n\n${executionPolicy.prompt}` : '');
+          const tokens = estimateMessagesTokens(expanded, []);
+          if (tokens + toolSchemaTokens + configuredOutputReserve + estimateHistoryMessagesTokens(wireMessages) <= fitOptions.contextWindow) {
+            requestProjectDoc = shellPreload;
+            currentSystemInstructions = expanded;
+            systemPrompt = expanded;
+            fitOptions.systemTokens = tokens;
+          }
+        }
+        const fittedRequest = deliveryFit && requestProjectDoc !== shellPreload && !missingDeliveries.length && !runtimeInstructionUpdate
+          ? deliveryFit : fitRequest(wireMessages);
         // Leave headroom for the next assistant/tool batch rather than waiting
         // for an immutable signed prefix to fill the entire model window.
         const fittedInputTokens = fittedRequest.meta.estimatedInputTokens
@@ -3901,6 +3954,7 @@ export class Engine {
         requestPrefixSnapshot = {
           system: systemPrompt, tools: structuredClone(requestToolDefs),
           currentSystem: currentSystemInstructions, currentTools: structuredClone(toolDefs),
+          fullProjectDoc: requestProjectDoc.selectedScopes.has('*'),
           messages: projectToolImages.copySnapshot(wireMessages), historyMessageCount,
           conversationCursor: conversationMessages.length + (pendingContinuationForRequest ? 1 : 0),
           inputEstimate: requestInputBreakdown.totalEstimatedTokens,
@@ -4325,6 +4379,7 @@ export class Engine {
               resolvedEffort: attemptedResolvedEffort,
               effortSource: attemptedEffortSource,
               systemPrompt: currentSystemInstructions,
+              projectDoc: requestProjectDoc,
               toolDefs: structuredClone(toolDefs),
               executionPolicy,
               progressReporting,
@@ -4461,6 +4516,19 @@ export class Engine {
         const canRecoverRequestSize = replaySafe && !prepareProviderRequest && err.workItemFailureKind == null
           && toolCalls.length === 0 && !responseText
           && !pendingServerOperation && !executionPolicy?.finalize && !progressReporting;
+        // The scoped request may already fit. Drop speculative sections once
+        // before shrinking the window or sacrificing media. No tool replay.
+        if ((isBodyOverflow || err instanceof LLMContextError) && canRecoverRequestSize && !streamedOutputToCaller && !signedAnthropicPrefix
+            && !shellPreloadRejected && requestProjectDoc !== projectDocContext) {
+          shellPreloadRejected = true;
+          endAttemptTrace(isBodyOverflow ? 'request_body_retry' : 'context_overflow_retry');
+          yield { type: 'llm_retry', attempt: 1, maxRetries: 1, delayMs: 0,
+            reason: isBodyOverflow ? 'request_body_recovery' : 'context_overflow_recovery', recoveryMode: 'restart',
+            errorName: err.name, statusCode: err.statusCode ?? null,
+            message: 'Request is too large; retrying without optional project rules.' };
+          yield { type: 'turn_end', turnNumber, stopReason: 'llm_retry', threadId };
+          continue;
+        }
         const canRecoverImage = err instanceof LLMImageLimitError && requestImageLimits && canRecoverRequestSize;
         const rollSignedImage = canRecoverImage && signedAnthropicPrefix && successfulRequestsSinceRollover > 0
           && err.blockedByPrefix;
@@ -4781,6 +4849,8 @@ export class Engine {
         if (earlyIsContextOverflow && canReplayProviderRequest && !signedAnthropicPrefix && !pendingServerOperation
           && contextOverflowRecoveryAttempts < 3) {
           contextOverflowRecoveryAttempts += 1;
+          // The advertised window may be too generous even after scaling.
+          if (requestProjectDoc !== projectDocContext) shellPreloadRejected = true;
           providerContextScale *= 0.75;
           endAttemptTrace('context_overflow_retry');
           if (responseText) prepareRetryContinuation();
@@ -6027,7 +6097,7 @@ export class Engine {
         const missingProjectDocScopes = projectDocWrite
           // Shell code is opaque: cwd alone cannot identify its write targets.
           // Load all omitted rules rather than interpreting command words as paths.
-          ? projectDocWriteScopesNeedingReload(projectDocContext, tc.name === 'Bash' ? [] : toolProjectDocPathHints)
+          ? projectDocWriteScopesNeedingReload(requestProjectDoc, tc.name === 'Bash' ? [] : toolProjectDocPathHints)
           : new Set();
         // A changed rule source was not present in the request that generated
         // this write, even when its scope label is unchanged. Never replay it.
@@ -6041,12 +6111,12 @@ export class Engine {
           ? selectProjectDocContext(freshProjectDocSource, {
               prompt, messages, pathHints: nextProjectDocPathHints,
               language: this.#config.language || 'en',
-              forcedScopes: [...projectDocContext.selectedScopes, ...missingProjectDocScopes],
+              forcedScopes: [...requestProjectDoc.selectedScopes, ...missingProjectDocScopes],
             })
-          : projectDocContext;
+          : requestProjectDoc;
         // Scope bookkeeping (including core sections already shown) is not a
         // new instruction. Only stop a write when its model-visible rules change.
-        const needsProjectDocReload = reloadedProjectDocContext.text !== projectDocContext.text;
+        const needsProjectDocReload = reloadedProjectDocContext.text !== requestProjectDoc.text;
 
         if (abortSkipped) {
           skippedDispatch = true;

@@ -202,6 +202,17 @@ export function selectProjectDocContext(text, {
   };
 }
 
+/** Optional candidate only: the provider boundary decides if it fits. */
+export function shellProjectDocPreload(source, context, prompt, messages) {
+  if (!context.scoped) return null;
+  // Only inspect the current request and structured call names, never tool prose.
+  const recentShell = Array.isArray(messages) && messages.slice(-6).some(m => m?.role === 'assistant'
+    && Array.isArray(m.toolCalls) && m.toolCalls.some(tc => tc?.name === 'Bash'));
+  if (!recentShell && !CODE_CHANGE_INTENT_RE.test(prompt)
+      && !/\b(?:bash|powershell|git|npm|pnpm|worktree)\b|优化|跑一下/iu.test(prompt)) return null;
+  return selectProjectDocContext(source, { forcedScopes: [...context.selectedScopes, '*'] });
+}
+
 // These tools manage runtime state, not project files. Do not confuse their
 // side effects (or an Agent's target cwd) with a write in this workspace.
 const PROJECT_DOC_LIFECYCLE_TOOLS = new Set([
