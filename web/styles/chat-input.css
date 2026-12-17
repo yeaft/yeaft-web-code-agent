@@ -470,6 +470,22 @@
   width: 100%;
 }
 
+.creation-library-picker input {
+  display: block;
+  width: calc(100% - 8px);
+  margin: 4px;
+}
+
+.creation-library-picker [role="option"] {
+  overflow-wrap: anywhere;
+}
+
+.creation-library-trigger {
+  padding-inline: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 /* Slash command autocomplete dropdown */
 .slash-autocomplete {
   position: absolute;

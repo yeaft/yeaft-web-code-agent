@@ -1,3 +1,7 @@
+@import './inline-writing.css';
+@import './inline-actions.css';
+@import './inline-library.css';
+
 /* ==========================================================================
    File-Level Canvas (FileCanvasView), FilesTab Canvas Toggle &
    Composer Canvas Context Reference Chips.

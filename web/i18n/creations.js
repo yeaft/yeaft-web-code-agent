@@ -1,7 +1,12 @@
 /**
  * Yeaft Cosmos Creations UI translations (zh-CN & en).
  */
+import { zh as actionsZh, en as actionsEn } from './inline-actions.js';
+import { zh as libraryZh, en as libraryEn } from './inline-library.js';
+import { zh as writingZh, en as writingEn } from './inline-writing.js';
+
 export const zhCN = {
+  ...actionsZh, ...libraryZh, ...writingZh,
   // Kinds & Celestial prototypes
   'creation.kind.all': '全部',
   'creation.kind.book': '书籍',
@@ -813,6 +818,7 @@ export const zhCN = {
 };
 
 export const en = {
+  ...actionsEn, ...libraryEn, ...writingEn,
   // Kinds & Celestial prototypes
   'creation.kind.all': 'All',
   'creation.kind.book': 'Book',

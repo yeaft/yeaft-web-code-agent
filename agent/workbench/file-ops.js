@@ -538,7 +538,7 @@ export async function handleWriteFile(msg) {
       const { expectedContentHash } = msg;
       [resolved, postStat] = await withCreationFiles(msg, async files => {
         const path = files.target(filePath, { strictDescendant: true });
-        const result = await serializeCreationFileAccess(path, () => files.save(path, encoded, async (handle, preStat) => {
+        const save = () => serializeCreationFileAccess(path, () => files.save(path, encoded, async (handle, preStat) => {
           if ((msg.expectedSize != null && Number.isFinite(Number(msg.expectedSize)) && Number(preStat.size) !== Number(msg.expectedSize))
             || (msg.expectedMtimeMs != null && Number.isFinite(Number(msg.expectedMtimeMs)) && Math.abs(Number(preStat.mtimeNs) / 1e6 - Number(msg.expectedMtimeMs)) > 2)) {
             throw staleFile();
@@ -550,6 +550,8 @@ export async function handleWriteFile(msg) {
             await validateCreationFileContents(handle, msg.requireTextTarget === true, expectedContentHash);
           }
         }, { allowCreate: msg.expectedMtimeMs == null && msg.expectedSize == null && expectedContentHash == null }));
+        const result = msg.expectedWritingLocks === undefined ? await save()
+          : await ctx.creationBridge.withWritingLocks(msg, path, save);
         return [path, result];
       });
     } else {

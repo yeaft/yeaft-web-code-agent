@@ -1,0 +1,64 @@
+.canvas-inline-popover.writing-popover {
+  box-sizing: border-box;
+  max-height: min(60vh, 470px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.writing-desk {
+  box-sizing: border-box;
+  flex: 0 0 min(38%, 340px);
+  min-width: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 0 var(--space-3) var(--space-4);
+  border-inline-start: 1px solid var(--border-color);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.55;
+  overscroll-behavior: contain;
+}
+.writing-desk :is(button, input, select, textarea) {
+  font: inherit;
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  box-sizing: border-box;
+}
+.writing-desk :is(textarea, input:not([type=checkbox])) {
+  width: 100%;
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  background: var(--bg-main);
+  padding: var(--space-2);
+  border: 1px solid var(--border-color);
+}
+.writing-desk textarea { resize: vertical; white-space: pre-wrap; }
+.writing-desk :focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 1px; }
+.writing-bar, .writing-row, .writing-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  margin-block: var(--space-2);
+}
+.writing-bar { justify-content: space-between; position: sticky; inset-block-start: 0; z-index: 1; background: var(--bg-elevated); }
+.writing-list { flex-wrap: nowrap; }
+.writing-desk .writing-accept { padding: var(--space-1) var(--space-3); min-height: 32px; }
+.writing-list button { flex: 1; display: block; text-align: start; }
+.writing-list span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.writing-list small { margin-inline-start: var(--space-2); }
+.writing-desk small, .writing-desk summary { color: var(--text-secondary); }
+.writing-desk summary { cursor: pointer; padding-block: var(--space-2); }
+.writing-desk blockquote { margin: var(--space-2) 0; white-space: pre-wrap; }
+.writing-desk [aria-pressed=true] { color: var(--accent-blue); background: color-mix(in srgb, var(--accent-blue) 10%, transparent); }
+.writing-desk [role=alert] { color: var(--text-primary); border-inline-start: 3px solid var(--accent-orange, var(--accent-blue)); padding-inline-start: var(--space-2); }
+.writing-check { display: block; }
+.writing-preview { white-space: pre-wrap; line-height: 1.75; overflow-wrap: anywhere; }
+.writing-preview mark { color: inherit; background: color-mix(in srgb, var(--accent-blue) 12%, transparent); }
+.writing-del { text-decoration: line-through; opacity: .8; }
+.writing-add { text-decoration: underline; color: var(--accent-blue); }
+@container (max-width: 700px) {
+  .canvas-doc-layout:has(> .writing-desk:not([style*="display: none"])) { flex-direction: column; }
+  .writing-desk { flex-basis: 48%; min-height: 0; border-inline-start: 0; border-block-start: 1px solid var(--border-color); }
+}

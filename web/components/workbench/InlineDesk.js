@@ -1,0 +1,177 @@
+import { useCreationsStore } from '../../stores/creations.js';
+import { t } from '../../utils/i18n.js';
+import { attachCreationExcerpt } from '../../utils/creation-library-mentions.js';
+import { useInlineWorkflow, writingDelta } from '../../utils/inline-workflow.js';
+import { inlineActionById } from '../../utils/inline-actions.js';
+import InlineLibrary from './InlineLibrary.js';
+
+export default {
+  name: 'InlineDesk', components: { InlineLibrary },
+  props: {
+    agentId: String, creationId: String, bindingRevision: String, filePath: String, modelSessionId: String,
+    category: String, routeKey: String, resumeViewKey: String, file: Object, disabled: Boolean,
+    editor: Object, selection: Object, markdownPaths: Array,
+  },
+  emits: ['change', 'resume', 'locate', 'dismiss'],
+  setup(props, { emit }) {
+    const tr = key => t(`creation.writing.${key}`);
+    const flow = useInlineWorkflow(props, useCreationsStore(), emit, tr);
+    const { state, prefs, current, notice } = flow;
+    const label = item => inlineActionById(item.action) ? t(`creation.actions.${item.action}`) : item.action;
+    const delta = Vue.computed(() => current.value?.status === 'ready' ? writingDelta(current.value) : { add: 0, del: 0 });
+    const exceeds = Vue.computed(() => prefs.value.chapterBudget != null && state.net + delta.value.add - delta.value.del > prefs.value.chapterBudget);
+    const send = ({ references }) => {
+      const ok = references.every(ref => attachCreationExcerpt(props.routeKey, ref));
+      notice.value = tr(ok ? 'sent' : 'noComposer');
+    };
+    const line = item => props.file.content.slice(0, item.start).split(/\r\n|\r|\n/).length;
+    // Export only the live editor value, never the temporary preview DOM or sidecar.
+    const exportDraft = () => {
+      const url = URL.createObjectURL(new Blob([props.file.content], { type: 'text/plain;charset=utf-8' }));
+      try {
+        const link = document.createElement('a');
+        link.download = props.filePath.split(/[\\/]/).at(-1);
+        link.href = url;
+        link.click();
+      } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+    };
+    async function copyDraft() {
+      try { await navigator.clipboard.writeText(props.file.content); notice.value = t('common.copied'); }
+      catch { notice.value = t('creation.canvas.selectionCopyFailed'); }
+    }
+    return { ...flow, tr, label, delta, exceeds, send, line, exportDraft, copyDraft };
+  },
+  template: `
+    <aside v-show="open" class="writing-desk" :aria-label="tr('title')" @keydown.esc.stop="close">
+      <header class="writing-bar">
+        <button type="button" class="btn-ghost" @click="show()">{{ tr('title') }} · {{ pending.length }}</button>
+        <button v-if="current?.status === 'ready'" type="button" class="btn-primary writing-accept"
+          :disabled="busy || blocked() || !!check(current) || collides(current)" @click="commit([current])">{{ tr('accept') }}</button>
+        <small v-else>{{ tr('net') }} {{ state.net }}<span v-if="prefs.chapterBudget != null"> / {{ prefs.chapterBudget }}</span></small>
+        <button type="button" class="btn-ghost" :aria-label="tr('close')" @click="close">×</button>
+      </header>
+      <div v-if="syncError" role="alert">{{ tr('syncError') }} {{ syncError }}
+        <button class="btn-secondary" @click="sync">{{ tr('retry') }}</button>
+        <button class="btn-ghost" @click="recover">{{ tr('recover') }}</button>
+        <button class="btn-ghost" @click="reload">{{ tr('reload') }}</button>
+      </div>
+      <p v-else-if="!ready" role="status">{{ tr('loading') }}</p>
+      <p v-if="notice" role="status">{{ notice }}</p>
+      <template v-if="ready">
+        <div v-if="current" :key="current.id" class="writing-task">
+          <div class="writing-row">
+            <button type="button" class="btn-ghost" @click="locate(current)">L{{ line(current) }} · {{ label(current) }}</button>
+            <small>{{ tr(current.mode) }} · {{ tr(current.status) }}</small>
+          </div>
+          <div v-if="current.conflict" role="alert">
+            {{ tr('BASELINE_CONFLICT') }}
+            <button class="btn-secondary" @click="reanchor(current)">{{ tr('reselect') }}</button>
+          </div>
+          <div v-if="collides(current) && current.status !== 'paused'" role="alert">
+            {{ tr('OVERLAP') }} <button class="btn-secondary" @click="combine(current)">{{ tr('merge') }}</button>
+            <button v-if="current.status !== 'running'" class="btn-secondary" @click="current.status = 'paused'; show()">{{ tr('skip') }}</button>
+          </div>
+          <button v-if="current.status === 'paused'" class="btn-secondary" @click="current.status = 'pending'">{{ tr('resume') }}</button>
+          <p v-if="locked(current)" role="alert">{{ tr('LOCKED') }}</p>
+          <p v-if="current.error" role="alert">{{ current.error }}</p>
+          <div v-if="current.status === 'choose'" class="writing-row">
+            <button v-for="person of current.candidates" :key="person.id" class="btn-secondary" @click="current.targetId = person.id; run(current, true)">{{ person.label }}</button>
+            <button class="btn-secondary" @click="current.textOnly = true; run(current, true)">{{ tr('bodyOnly') }}</button>
+          </div>
+          <details :open="current.status === 'pending'">
+            <summary>{{ tr('intent') }}</summary>
+            <blockquote>{{ current.original }}</blockquote>
+            <textarea v-model="current.instruction" :aria-label="tr('intent')" rows="4" :disabled="current.status === 'running'"></textarea>
+          </details>
+          <details>
+            <summary>{{ tr('refs') }} {{ current.references?.length || 0 }}</summary>
+            <p>{{ current.guidance }}</p>
+            <div v-for="r in current.references" :key="r.id"><strong>{{ r.label }} · {{ r.source }}</strong><blockquote>{{ r.text }}</blockquote></div>
+            <label><input type="checkbox" v-model="current.textOnly" />{{ tr('bodyOnly') }}</label>
+            <label v-if="library.items?.length">{{ tr('target') }}
+              <select v-model="current.targetId"><option value="">{{ tr('auto') }}</option><option v-for="c of library.items.filter(x => x.kind === 'character')" :value="c.id" :key="c.id">{{ c.label }}</option></select>
+            </label>
+            <button class="btn-ghost" @click="current.refIds = undefined">{{ tr('auto') }}</button>
+            <label v-for="r in library.items" :key="r.id" class="writing-check">
+              <input type="checkbox" :checked="(current.refIds || current.references?.map(x => x.id) || []).includes(r.id)"
+                @change="current.refIds = [...new Set([...(current.refIds || current.references?.map(x => x.id) || []).filter(id => id !== r.id), ...($event.target.checked ? [r.id] : [])])]" />{{ r.label }}
+            </label>
+          </details>
+          <template v-if="current.status === 'diagnosed'">
+            <blockquote>{{ current.diagnosis }}</blockquote>
+            <button class="btn-primary" @click="diagnoseEdit(current)">{{ tr('follow') }}</button>
+            <button class="btn-ghost" @click="send({references:[{id: current.id, label: tr('diagnose'), text: current.diagnosis}]})">{{ tr('discuss') }}</button>
+          </template>
+          <template v-if="current.status === 'ready'">
+            <div class="writing-row">
+              <button v-for="mode in ['read','diff','original']" class="btn-ghost" :key="mode" :aria-pressed="preview === mode" :disabled="current.conflict" @click="preview = mode">{{ tr(mode) }}</button>
+              <small>+{{ delta.add }} −{{ delta.del }}</small>
+            </div>
+            <details @toggle="$event.target.open && (preview = '')"><summary>{{ tr('manual') }}</summary>
+              <textarea rows="5" v-model="current.replacement" @input="current.reviewed = false" :aria-label="tr('manual')"></textarea>
+            </details>
+            <label v-if="state.locks.some(x => x.level === 'meaning')"><input type="checkbox" v-model="current.reviewed" />{{ tr('reviewed') }}</label>
+            <p v-if="check(current)" role="alert">{{ tr(check(current)) }}</p>
+            <div v-if="exceeds" role="alert">{{ tr('exceeds') }} <button class="btn-ghost" @click="current.feedback = tr('compress'); run(current, true)">{{ tr('compress') }}</button></div>
+          </template>
+          <div v-if="current.status === 'running'" class="writing-row" role="status">
+            {{ tr('running') }} <button class="btn-secondary" @click="stop(current)">{{ tr('cancel') }}</button>
+          </div>
+          <template v-else>
+            <input v-if="current.versions.length" v-model="current.feedback" :placeholder="tr('feedback')" :aria-label="tr('feedback')" @keydown.enter.exact="!$event.isComposing && run(current, true)" />
+            <div class="writing-row">
+              <button class="btn-secondary" :disabled="current.conflict || busy || collides(current) || locked(current)" @click="run(current, true)">{{ tr(current.versions.length ? 'refine' : 'run') }}</button>
+              <button class="btn-ghost" @click="reject(current)">{{ tr('reject') }}</button>
+              <button v-if="current.marker && current.start === current.end && !current.conflict" class="btn-ghost" @click="restoreMarker(current)">{{ tr('literal') }}</button>
+              <button class="btn-ghost" @click="remove(current)">{{ tr('delete') }}</button>
+            </div>
+          </template>
+          <details v-if="current.versions.length"><summary>{{ tr('versions') }} · {{ current.versions.length }}</summary>
+            <article v-for="(v,i) in current.versions" :key="i"><small>{{ v.instruction }} {{ v.feedback }}</small><blockquote>{{ v.text }}</blockquote>
+              <button class="btn-secondary" :disabled="current.status === 'running'" @click="restore(current,v)">{{ tr('restore') }}</button>
+            </article>
+          </details>
+        </div>
+        <template v-else>
+          <div v-if="pending.length" class="writing-row">
+            <button v-if="batch" class="btn-secondary" @click="stopAll">{{ tr('cancel') }}</button>
+            <template v-else>
+              <button class="btn-primary" @click="processBatch()">{{ tr(checked.length ? 'selected' : 'all') }}</button>
+              <button class="btn-ghost" :disabled="!selection || selection.start === selection.end" @click="processBatch(true)">{{ tr('selection') }}</button>
+              <button class="btn-secondary" :disabled="busy || blocked()" @click="acceptAll">{{ tr('acceptAll') }}</button>
+            </template>
+          </div>
+          <p v-else>{{ tr('empty') }}</p>
+          <div class="writing-list" v-for="item of pending" :key="item.id">
+            <input type="checkbox" v-model="checked" :value="item.id" :aria-label="label(item)" />
+            <button class="btn-ghost" @click="locate(item)">
+              <strong>L{{ line(item) }} · {{ label(item) }}</strong>
+              <small>{{ tr(item.conflict ? 'conflict' : item.status !== 'paused' && collides(item) ? 'overlap' : item.status) }}</small>
+              <span>{{ item.original || item.instruction }}</span>
+            </button>
+          </div>
+          <div v-for="(lock,i) in state.locks" :key="lock.id" class="writing-row">
+            <span>{{ tr(lock.level) }} · {{ lock.original.slice(0,24) }}</span>
+            <button class="btn-ghost" @click="state.locks.splice(i,1)">{{ tr('unlock') }}</button>
+          </div>
+          <button v-if="state.history.length" class="btn-secondary" :disabled="busy" @click="undo(state.history.at(-1))">{{ tr('undo') }}</button>
+          <details v-if="state.tasks.length"><summary>{{ tr('history') }}</summary>
+            <div v-for="item in state.tasks.filter(x => ['rejected','accepted'].includes(x.status))" :key="item.id">
+              <strong>{{ tr(item.status) }} · {{ label(item) }}</strong><p>{{ item.instruction }}</p><blockquote>{{ item.replacement || item.diagnosis }}</blockquote>
+              <button v-if="item.status === 'rejected'" class="btn-ghost" @click="reanchor(item)">{{ tr('reselect') }}</button>
+              <button class="btn-ghost" @click="remove(item)">{{ tr('delete') }}</button>
+            </div>
+          </details>
+          <label><input type="checkbox" :checked="prefs.autoShow !== false" @change="prefs.autoShow = $event.target.checked" />{{ tr('autoShow') }}</label>
+          <div class="writing-row">
+            <button class="btn-ghost" @click="copyDraft">{{ tr('copyDraft') }}</button>
+            <button class="btn-ghost" @click="exportDraft">{{ tr('exportDraft') }}</button>
+          </div>
+        </template>
+        <InlineLibrary ref="libraryRef" :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :file-path="filePath"
+          :category="category" :fiction="prefs.fiction === true" :selection="selection?.original || ''" :selection-start="selection?.start" :markdown-paths="markdownPaths"
+          :content="file.content" :route-key="routeKey" :library="library" :generate="generate" @send-reference="send" />
+      </template>
+    </aside>
+  `,
+};

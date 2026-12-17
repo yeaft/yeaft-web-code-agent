@@ -1149,6 +1149,13 @@ export default {
   'chatInput.placeholder': '输入消息...',
   'chatInput.send': '发送',
   'chatInput.stop': '停止执行',
+  'chatInput.library.button': '@ 资料',
+  'chatInput.library.title': '创作资料库',
+  'chatInput.library.search': '搜索名称和别名',
+  'chatInput.library.loading': '正在检查已审核片段…',
+  'chatInput.library.empty': '没有匹配的资料',
+  'chatInput.library.unavailable': '在不读取源文件的情况下，当前没有可用的已审核片段。',
+  'chatInput.library.limit': '请先移除一条资料引用，再添加新的引用。',
 
   // ============ Tool Status ============
   'tools.thinking': '思考中...',

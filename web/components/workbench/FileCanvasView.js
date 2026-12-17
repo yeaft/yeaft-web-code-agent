@@ -1,6 +1,9 @@
 import { canonicalizeCreationUrl, isSafeCreationUrl, isSafeSameOriginPreviewUrl, sanitizeCreationHtml } from '../cosmos/creations/sanitize.js';
 import { openImagePreview } from '../../utils/imagePreview.js';
 import { getLocale } from '../../utils/i18n.js';
+import InlineActions from './InlineActions.js';
+import InlineDesk from './InlineDesk.js';
+import { useInlineCanvas } from './inline-canvas.js';
 import { readCreationResume, writeCreationResume } from '../../utils/creation-resume.js';
 import {
   addCanvasContextRef, addVersionExcerptRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection,
@@ -550,7 +553,7 @@ export function applyTextReplacement(content, anchor) {
 
 export default {
   name: 'FileCanvasView',
-  components: { SvgPreview, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel, CanvasVersionsPanel, CanvasVersionCompareStage },
+  components: { SvgPreview, InlineActions, InlineDesk, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel, CanvasVersionsPanel, CanvasVersionCompareStage },
   props: {
     file: { type: Object, required: true },
     routeKey: { type: String, default: '' },
@@ -568,6 +571,7 @@ export default {
     selectionCopyEnabled: { type: Boolean, default: true },
     modelSessionId: { type: String, default: '' },
     persistedDocPath: { type: String, default: undefined },
+    markdownPaths: { type: Array, default: () => [] },
     category: { type: String, default: 'book' },
     docStatus: { type: String, default: 'draft' },
     autoSaveState: { type: String, default: '' },
@@ -693,6 +697,12 @@ export default {
               >{{ $t('creation.canvas.edit') }}</button>
             </div>
 
+            <template v-if="writing.supported && docMode === 'edit' && !compareStageVisible">
+              <button class="canvas-tool-btn" type="button" @mousedown.prevent @click="writing.invoke()" :disabled="!desk?.ready"
+                :aria-label="$t('creation.writing.insertHint')" :title="$t('creation.writing.insertHint')">＋</button>
+              <button class="canvas-tool-btn" type="button" @mousedown.prevent @click="desk.open ? desk.close() : desk.show()"
+                :aria-expanded="desk?.open">{{ $t('creation.writing.title') }} {{ desk?.pending.length || 0 }}{{ desk?.syncError ? ' !' : '' }}</button>
+            </template>
             <button
               v-if="isMarkdown && headings.length > 1 && !compareStageVisible"
               type="button"
@@ -1030,7 +1040,21 @@ export default {
               @multi-model-rewrite="onReadingMultiModelRewrite"
             />
 
-            <!-- Edit Mode Inline Quick Edit & Diff Replacement Popover -->
+            <template v-else-if="writing.supported">
+              <div v-if="desk?.ready && (activePopoverVisible || writing.cursor) && !writing.previewTask" class="canvas-inline-popover writing-popover"
+                role="dialog" :aria-label="$t('creation.writing.title')" @keydown.esc.stop="writing.resume()" @mousedown.stop
+                :style="{top: activePopoverTop + 'px', left: activePopoverLeft + 'px'}">
+                <InlineActions ref="actions" :key="JSON.stringify([writing.target?.start,writing.target?.end])" :prefs="desk.prefs" :library="desk.library"
+                  :selection="writing.target?.original || ''" :category="category" :cursor="writing.cursor"
+                  @action="writing.action" @lock="writing.action({level: $event})" @close="writing.resume()" />
+                <div class="writing-row">
+                  <button v-if="copyableSelection" type="button" class="btn-ghost" @mousedown.prevent @click="copyActiveSelection">{{ $t('common.copy') }}</button>
+                  <button v-if="canKeepEditorSelection" type="button" class="btn-ghost" @mousedown.prevent @click="quoteActiveSelection">{{ $t('creation.canvas.keepSelection') }}</button>
+                  <button class="btn-ghost" @mousedown.prevent @click="writing.resume()">{{ $t('creation.writing.close') }}</button>
+                </div>
+              </div>
+            </template>
+            <!-- Older Agents keep their selection workflow. -->
             <CanvasInlineEditPopover
               v-else
               :visible="activePopoverVisible"
@@ -1081,7 +1105,8 @@ export default {
 
             <!-- Edit mode -->
             <div v-else class="canvas-doc-editor-wrap" @focusout="rememberDocPosition" @keyup="rememberDocPosition">
-              <textarea
+              <article v-if="writing.previewTask" class="writing-preview" :style="{fontSize: docFontSize + 'px'}"><span>{{ file.content.slice(0, writing.previewTask.start) }}</span><mark ref="previewMark"><template v-if="desk.preview === 'diff'"><span v-for="(part,i) in writing.changes" :key="i" :class="'writing-' + part.type">{{ part.text }}</span></template><template v-else>{{ desk.preview === 'original' ? writing.previewTask.original : writing.previewTask.replacement }}</template></mark><span>{{ file.content.slice(writing.previewTask.end) }}</span></article>
+              <textarea v-show="!writing.previewTask"
                 ref="editorRef"
                 class="canvas-doc-editor"
                 :style="{ fontSize: docFontSize + 'px' }"
@@ -1093,6 +1118,8 @@ export default {
                 @compositionend="setEditorComposing(false)"
                 @change="setEditorComposing(false)"
                 @keydown="onEditorKeydown"
+                @beforeinput="writing.beforeInput"
+                @contextmenu="writing.contextMenu"
                 @select="onEditorSelectionChange"
                 @mouseup="onEditorSelectionChange"
                 @keyup="onEditorSelectionChange"
@@ -1102,6 +1129,12 @@ export default {
               ></textarea>
             </div>
           </div>
+
+          <InlineDesk v-if="writing.supported" :key="writing.key" ref="desk" v-show="docMode === 'edit' && !compareStageVisible && desk?.open"
+            :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :resume-view-key="resumeViewKey"
+            :file="file" :file-path="persistedDocKey" :model-session-id="modelSessionId" :route-key="routeKey" :category="category"
+            :editor="editorRef" :selection="writing.target" :markdown-paths="markdownPaths" :disabled="versionApplyInFlight || binaryDocument"
+            @change="writing.publish" @dismiss="writing.dismiss" @resume="writing.resume" @locate="writing.locate" />
 
           <!-- Document Versions & Compare Panel (mutually exclusive with Review) -->
           <CanvasVersionsPanel
@@ -2352,19 +2385,22 @@ export default {
 
     const onEditorKeydown = (event) => {
       if (binaryDocument.value || event.isComposing) return;
+      writing.keydown(event);
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault();
         if (!saveBlocked.value) emit('save');
       }
     };
 
-    const onEditorSelectionChange = () => {
+    const onEditorSelectionChange = (event) => {
+      if (composingFile || event?.isComposing) return;
       captureEditorCaret();
       const textarea = editorRef.value;
       if (!textarea) return;
       const startNorm = textarea.selectionStart ?? 0;
       const endNorm = textarea.selectionEnd ?? 0;
       if (endNorm <= startNorm) {
+        writing.selected(event);
         clearStagedSelection();
         hideEditorSelection();
         return;
@@ -2408,7 +2444,12 @@ export default {
         };
       }
       stageSelection(editorSelection);
+      writing.selected(event);
     };
+
+    const inline = useInlineCanvas({ props, emit, chatStore, docMode, persistedDocKey, editorRef, editorSelection,
+      docScrollRef, closeSelectionPopover, onEditorSelectionChange, normalizedOffsetToRawOffset, showCanvasNotice });
+    const writing = Vue.reactive(inline);
 
     const activePopoverVisible = Vue.computed(() => (
       (docMode.value === 'read' && selectionBar.visible && !!selectionBar.text)
@@ -2476,6 +2517,7 @@ export default {
 
     const publishContentMutation = (preview, meta = {}) => {
       if (!preview.applied) return preview;
+      if (!writing.guard()) return { applied: false, reason: 'stale' };
       const { prevContent, nextContent, docPath } = preview;
       if (!mounted || binaryDocument.value || docPath !== reviewFilePath.value || prevContent !== (props.file?.content || '')) {
         return { applied: false, reason: 'stale' };
@@ -2494,7 +2536,8 @@ export default {
           reviewJobId: meta.reviewJobId || '',
           label: tr('creation.canvas.replacedNotice', 'Passage replaced'),
         };
-        emit('update:content', nextContent);
+        if (writing.supported) emit('update:content', nextContent, []);
+        else emit('update:content', nextContent);
       }
       return preview;
     };
@@ -2552,7 +2595,9 @@ export default {
       }
       const restore = () => {
         undoSnapshot.value = null;
-        emit('update:content', snap.prevContent);
+        if (!writing.guard()) return;
+        if (writing.supported) emit('update:content', snap.prevContent, []);
+        else emit('update:content', snap.prevContent);
       };
 
       if (snap.isDurable && snap.annotationId) {
@@ -2833,10 +2878,12 @@ export default {
     });
 
     const onApplyReviewedVersion = (detail) => {
+      if (!writing.guard()) { detail.onDone?.(false, tr('creation.writing.guard')); return; }
       emit('apply-doc-version', { ...detail, reviewedView: captureApplyView() });
     };
 
     const onApplyFusedDraft = async ({ label, content: fusedContent, onApplied } = {}) => {
+      if (!writing.guard()) return;
       if (!versionsStore || typeof fusedContent !== 'string') return;
       const reviewedView = captureApplyView();
       try {
@@ -2845,6 +2892,7 @@ export default {
           { label: label || tr('creation.versions.fusedLabelPrefix', 'Merged'), content: fusedContent },
         );
         if (!created?.version?.id) throw new Error('Failed to stage merged version');
+        if (!writing.guard()) return;
         emit('apply-doc-version', {
           version: created.version,
           reviewedView,
@@ -3023,6 +3071,7 @@ export default {
         cursorEnd: caret?.rawEnd ?? prevContent.length,
       });
       if (spliced.content === prevContent) return;
+      if (!writing.guard()) return;
       undoSnapshot.value = {
         docPath: reviewFilePath.value,
         persistedDocPath: persistedDocKey.value,
@@ -3035,7 +3084,8 @@ export default {
         reviewJobId: '',
         label: tr('creation.versions.excerptAppliedNotice', 'Excerpt added to draft'),
       };
-      emit('update:content', spliced.content);
+      if (writing.supported) emit('update:content', spliced.content, []);
+      else emit('update:content', spliced.content);
       if (docMode.value !== 'edit') docMode.value = 'edit';
       savedCaret.value = {
         routeKey: props.routeKey,
@@ -3563,6 +3613,7 @@ export default {
       docScrollRef,
       readerContentRef,
       editorRef,
+      writing, desk: inline.desk, actions: inline.actions, previewMark: inline.previewMark,
       selectionBar,
       activePopoverVisible,
       activePopoverTop,

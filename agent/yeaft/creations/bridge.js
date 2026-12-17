@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { relative, sep } from 'node:path';
 import ctx from '../../context.js';
 import { sendToServer } from '../../connection/buffer.js';
 import { dispatchUpgradeGuardedWork, UPGRADE_ADMISSION_ERROR } from '../../connection/upgrade-admission.js';
@@ -203,6 +204,27 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
     hasActiveWork: () => [...scopes.values()].some(scope => scope.runtime.hasActiveWork()),
     cancelSocketJobs(socket) {
       for (const { runtime } of scopes.values()) runtime.aiAssistant?.cancelSocketJobs?.(socket, { includeDurable: true });
+    },
+    // Keep approval writes and lock changes in the very same owner queue.
+    // Called after path resolution, before entering the per-file save lock.
+    async withWritingLocks(msg, absolutePath, save) {
+      const { _requestUserId: ownerId, creationId, expectedBindingRevision, expectedWritingLocks } = msg;
+      if (!validOwner(ownerId) || !Array.isArray(expectedWritingLocks) || !expectedWritingLocks.every(id => typeof id === 'string')) {
+        fail('INVALID_REQUEST', 'Invalid writing lock guard');
+      }
+      const current = readIdentity(ownerId), socket = context.ws;
+      return serialize(async () => {
+        const scope = await serviceForOwner(current, socket);
+        const binding = scope.runtime.store.resolveWorkspaceBinding(creationId);
+        if (!binding || binding.bindingRevision !== expectedBindingRevision) fail('FILE_CONFLICT', 'Writing workspace changed');
+        const filePath = relative(binding.rootDir, absolutePath).split(sep).join('/');
+        const { state } = scope.runtime.store.writingState(creationId, { filePath, expectedBindingRevision }, false);
+        const locks = state?.locks || [];
+        if (locks.length !== expectedWritingLocks.length || locks.some((lock, i) => lock.conflict || lock.id !== expectedWritingLocks[i])) {
+          fail('FILE_CONFLICT', 'Writing locks have changed; the draft has not been saved');
+        }
+        return save();
+      });
     },
     async resolveWorkspaceBinding(ownerId, creationId) {
       if (!validOwner(ownerId)) return null;
