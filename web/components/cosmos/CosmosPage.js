@@ -2784,13 +2784,14 @@ export default {
       if (restoreFocus) focusSignalTrigger();
     }
 
-    function openSessionInDrawer(agentId, session, { keepBand = false, creationOpen = false, alreadySelected = false, history = false } = {}) {
+    function openSessionInDrawer(agentId, session, { keepBand = false, creationOpen = false, alreadySelected = false, sessionJump = false } = {}) {
       if (!creationOpen) creationsStore.cancelPendingWorkspaceOpen?.();
       hideHoverImmediate();
       signalPopoverOpen.value = false;
       if (!agentId || !projectedAgentsMap.value[agentId]) return false;
       const active = store.activeSessionRoute;
-      const navigationFrom = !isDrawerConversationCovered.value && active?.agentId === drawerAgentId.value ? active : null;
+      const fromDrawer = sessionJump ? drawerOpen.value : !isDrawerConversationCovered.value;
+      const navigationFrom = fromDrawer && active?.agentId === drawerAgentId.value ? active : null;
       if (!keepBand && (voyage.soaring || voyage.systemId !== 'sol' || voyage.warp)) {
         voyage.soaring = false;
         voyage.warp = null;
@@ -2802,7 +2803,7 @@ export default {
         unfocusCosmicEvent(eventSim);
         syncEventRefs();
       }
-      if (!history && store.workbenchExpanded) collapseOpenWorkbench();
+      if (!sessionJump && store.workbenchExpanded) collapseOpenWorkbench();
       if (!keepBand) {
         drawerOpenedFromGalaxy.value = false;
         const targetPlanetId = assignments.value.agentToPlanet[agentId];
@@ -2845,14 +2846,13 @@ export default {
       emptyPlanetMenu.value = null;
       voyageOverlayRef.value?.closeAtlas?.();
       cancelActiveDrags();
-      if (!history) collapseOpenWorkbench();
       workbenchWidened.value = false;
       // Do not wait for the Galaxy/Web zoom animation to remove sensitive chrome.
       jumpToScale(13.0);
       anim.scaleLog = 13.0;
       currentBand.value = 'solar';
       cosmicWebStore.leaveWebBand?.();
-      return openSessionInDrawer(ref.agentId, { id: ref.sessionId, runtimeProvider: ref.runtimeProvider, descriptor }, { alreadySelected, history });
+      return openSessionInDrawer(ref.agentId, { id: ref.sessionId, runtimeProvider: ref.runtimeProvider, descriptor }, { alreadySelected, sessionJump: true });
     }
 
     function onToggleConstants() {
