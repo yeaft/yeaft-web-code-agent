@@ -96,6 +96,14 @@ describe('Creation folder workspaces', () => {
       await expect(write([])).rejects.toThrow(err('WRITING_LOCK_CONFLICT'));
       expect(save).not.toHaveBeenCalled();
       await expect(write(['keep'])).resolves.toBe('saved');
+      // Approval happened under two locks. Unlocking before autosave can only
+      // relax the constraints; a new or replacement lock must still block it.
+      await expect(write(['other', 'keep'])).resolves.toBe('saved');
+      await expect(write(['other'])).rejects.toThrow(err('WRITING_LOCK_CONFLICT'));
+      await request('set_writing_state', { ...scope, filePath: 'chapter.md', revision: 1, state: {
+        schema: 1, baseline: 'x', tasks: [], locks: [], history: [],
+      } });
+      await expect(write(['keep'])).resolves.toBe('saved');
     } finally { await bridge.close(); }
   });
 

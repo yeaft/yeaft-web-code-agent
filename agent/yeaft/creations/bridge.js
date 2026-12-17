@@ -220,7 +220,10 @@ export function createCreationBridge({ context = ctx, send = sendToServer,
         const filePath = relative(binding.rootDir, absolutePath).split(sep).join('/');
         const { state } = scope.runtime.store.writingState(creationId, { filePath, expectedBindingRevision }, false);
         const locks = state?.locks || [];
-        if (locks.length !== expectedWritingLocks.length || locks.some((lock, i) => lock.conflict || lock.id !== expectedWritingLocks[i])) {
+        // Unlocking after approval only relaxes the constraints. New locks
+        // always get fresh IDs, so additions/replacements still stop the save.
+        const approved = new Set(expectedWritingLocks);
+        if (locks.some(lock => lock.conflict || !approved.has(lock.id))) {
           fail('WRITING_LOCK_CONFLICT', 'Writing locks have changed; the draft has not been saved');
         }
         return save();

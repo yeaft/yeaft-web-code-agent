@@ -3459,7 +3459,10 @@ describe('File Canvas and route-scoped composer references', () => {
   });
 
   it('F1/B4, F2: replaces only the selected duplicate in CRLF text and expires Undo after typing', async () => {
-    const { normalizedOffsetToRawOffset } = await import('../../web/components/workbench/FileCanvasView.js');
+    const { normalizedOffsetToRawOffset, spliceEditorInput } = await import('../../web/components/workbench/FileCanvasView.js');
+    expect(spliceEditorInput('a\r\nb\nc\rd', 'a\nB\nc\nd')).toBe('a\r\nB\nc\rd');
+    expect(spliceEditorInput('a\r\nb', 'ab')).toBe('ab');
+    expect(spliceEditorInput('a\r\nb', 'a\n\nb')).toBe('a\r\n\r\nb');
     const original = 'a\r\nb\r\nb\r\n';
     expect([4, 5, 6].map(offset => normalizedOffsetToRawOffset(original, offset))).toEqual([6, 7, 9]);
     const { wrapper, file, event } = await canvasAiFixture(({ op }) => (
@@ -8928,7 +8931,9 @@ describe('inline writing library', () => {
     expect(request.mock.calls.filter(([payload]) => payload.type === 'write_file')).toHaveLength(0);
     expect(vm.notice).toBe(vm.msg('writeConflict'));
     await vm.previewWrite(lin());
+    const previousContext = library.contextVersion;
     await vm.confirmWrite(lin());
+    expect(library.contextVersion).not.toBe(previousContext);
     expect(request.mock.calls.filter(([payload]) => payload.type === 'write_file')).toHaveLength(1);
     expect(disk).toContain('> New information\n\n## Notes');
     expect((await vm.resolve({ action: 'rewrite', selectedText: 'Lin answered.' })).references).toEqual([]);

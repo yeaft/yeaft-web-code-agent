@@ -292,6 +292,24 @@ export function normalizedOffsetToRawOffset(rawContent, normOffset) {
   return rawIdx;
 }
 
+// Textareas expose LF offsets. Splice only the changed span back into the raw
+// document so typing elsewhere cannot rewrite existing CRLF or mixed endings.
+export function spliceEditorInput(raw, value) {
+  if (!raw.includes('\r')) return value;
+  const previous = raw.replace(/\r\n?/g, '\n');
+  if (previous === value) return raw;
+  let start = 0, end = previous.length, nextEnd = value.length;
+  while (start < end && start < nextEnd && previous[start] === value[start]) start++;
+  while (end > start && nextEnd > start && previous[end - 1] === value[nextEnd - 1]) {
+    end--;
+    nextEnd--;
+  }
+  const newline = raw.match(/\r\n|[\r\n]/)[0];
+  return raw.slice(0, normalizedOffsetToRawOffset(raw, start))
+    + value.slice(start, nextEnd).replace(/\n/g, newline)
+    + raw.slice(normalizedOffsetToRawOffset(raw, end));
+}
+
 function buildLineOffsets(src) {
   const starts = [0];
   for (let i = 0; i < src.length; i += 1) {
@@ -2368,8 +2386,14 @@ export default {
 
     // Vue's text v-model leaves the textarea value alone during an IME composition.
     const editableContent = Vue.computed({
-      get: () => props.file?.content || '',
-      set: value => { if (!binaryDocument.value) emit('update:content', value); },
+      get: () => {
+        const raw = props.file?.content || '';
+        return writing.supported ? raw.replace(/\r\n?/g, '\n') : raw;
+      },
+      set: value => {
+        if (!binaryDocument.value) emit('update:content', writing.supported
+          ? spliceEditorInput(props.file.content || '', value) : value);
+      },
     });
     let composingFile = null;
     const setEditorComposing = (composing) => {

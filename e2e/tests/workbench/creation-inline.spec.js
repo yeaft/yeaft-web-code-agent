@@ -92,7 +92,7 @@ async function writingFixture(page, body, run, { project, answer = shorter } = {
       el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
     }, target);
     const snapshot = () => service.request({ op: 'get_writing_state', payload: { creationId: 'story', expectedBindingRevision: binding, filePath: 'README.md' } }).state;
-    await expect(editor).toHaveValue(body);
+    await expect(editor).toHaveValue(body.replace(/\r\n?/g, '\n'));
     await expect(page.locator('.inline-library')).toBeAttached();
     const changeOtherTab = state => service.request({ op: 'set_writing_state', payload: { creationId: 'story',
       expectedBindingRevision: binding, filePath: 'README.md', revision: 0, state } });
@@ -110,8 +110,18 @@ async function writingFixture(page, body, run, { project, answer = shorter } = {
 }
 
 test('inline: real Responses wire, duplicate range rebases, accepts and undoes only AI text', async ({ page }) => {
-  const body = `${sentence}\n\n${sentence}\nTail.`;
-  await writingFixture(page, body, async ({ calls, release, editor, selectLast, snapshot }) => {
+  const body = `${sentence}\nKeep me\n${sentence}\nTail.`;
+  const raw = body.replaceAll('\n', '\r\n');
+  await writingFixture(page, raw, async ({ calls, release, editor, selectLast, snapshot }) => {
+    await selectLast('Keep me');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Run options' }).click();
+    await popup.getByRole('button', { name: 'Keep exact text' }).click();
+    await expect.poll(() => snapshot()?.locks.length).toBe(1);
+    await editor.press('Control+End');
+    await page.keyboard.insertText('!');
+    await expect.poll(() => snapshot()?.baseline).toBe(raw + '!');
+    expect(snapshot().locks[0].conflict).not.toBe(true);
     await selectLast();
     await page.locator('.inline-action-quick').filter({ hasText: 'Condense' }).click();
     await expect.poll(() => calls.length).toBe(1);
@@ -124,14 +134,15 @@ test('inline: real Responses wire, duplicate range rebases, accepts and undoes o
     const accept = page.locator('.writing-accept');
     await expect(accept).toBeEnabled();
     await expect(editor).toBeFocused();
-    await expect(editor).toHaveValue(`New.\nMore.\n${body}`);
+    await expect(editor).toHaveValue(`New.\nMore.\n${body}!`);
     await accept.click();
-    await expect(editor).toHaveValue(`New.\nMore.\n${sentence}\n\n${shorter}\nTail.`);
+    await expect(editor).toHaveValue(`New.\nMore.\n${sentence}\nKeep me\n${shorter}\nTail.!`);
     await editor.press('Control+End');
     await page.keyboard.insertText(' Added later.');
     await page.locator('.writing-desk').getByRole('button', { name: /Undo/i }).click();
-    await expect(editor).toHaveValue(`New.\nMore.\n${body} Added later.`);
+    await expect(editor).toHaveValue(`New.\nMore.\n${body}! Added later.`);
     await expect.poll(() => snapshot()?.history.length).toBe(0);
+    expect(snapshot().baseline).toBe(`New.\r\nMore.\r\n${raw}! Added later.`);
   });
 });
 

@@ -484,7 +484,10 @@ export default {
         affected = true;
         return { ...row, facts };
       });
-      if (affected) props.library.items = rows;
+      if (affected) {
+        props.library.items = rows;
+        props.library.contextVersion = uuid();
+      }
       return affected;
     };
     const refresh = item => run(async current => {
