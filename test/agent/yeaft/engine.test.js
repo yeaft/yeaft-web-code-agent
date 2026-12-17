@@ -5,6 +5,8 @@ import { tmpdir } from 'os';
 import { createRequire } from 'node:module';
 import { SubAgentToolRegistry } from '../../../agent/yeaft/sub-agent/execution-control.js';
 import { Engine } from '../../../agent/yeaft/engine.js';
+import { loadConfig } from '../../../agent/yeaft/config.js';
+import { resolveSessionConfig } from '../../../agent/yeaft/sessions/session-config.js';
 import { selectProjectDocContext, shellProjectDocPreload } from '../../../agent/yeaft/sessions/project-doc.js';
 import { AdapterRouter, filterEffortForModel, normalizeModelEntry } from '../../../agent/yeaft/llm/router.js';
 import { WorkCenterResourceAdapter } from '../../../agent/yeaft/work-center/resource-control.js';
@@ -1536,6 +1538,34 @@ RELEASE_BODY`;
       expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, false]);
       expect(requests[1].maxTokens).toBe(512);
       expect(requests[1].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
+    });
+
+    it.each(['primary', 'session'])('uses routed limits without a turn override: %s', async mode => {
+      const source = document().replace(/(Stable instruction\.\n)+/, 'Core instruction.\n')
+        .replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(30000));
+      const small = { id: 'vendor/custom-small', contextWindow: 8192, maxOutput: 512 };
+      const target = `gateway/${small.id}`;
+      const base = loadConfig({}, { jsonConfig: {
+        primaryModel: mode === 'primary' ? target : 'gateway/large', maxContextTokens: 32768, maxOutputTokens: 1024,
+        providers: [{ name: 'gateway', protocol: 'openai-responses', models: ['large', small] }],
+      } });
+      const config = resolveSessionConfig(base, mode === 'session' ? { model: target } : {});
+      expect(config.model).toBe(target);
+      const prompt = 'git status';
+      const { requests } = await runWithDoc(source, [done], [{ name: 'Bash', execute: vi.fn() }], (_n, _dir, params) => {
+        if (String(params.system).includes('WORK_CENTER_BODY')) throw new LLMContextError('gateway window exceeded');
+      }, prompt, config, new AdapterRouter({ providers: config.providers }));
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([false]);
+      expect(requests[0].maxTokens).toBe(512);
+      expect(requests[0].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
+    });
+
+    it('drops speculative rules when the provider window is smaller than advertised', async () => {
+      const { requests } = await runWithDoc(document(), [null, done], [{ name: 'Bash', execute: vi.fn() }], n => {
+        if (n === 1) throw new LLMContextError('unexpected gateway window');
+      }, 'git status', { maxContextTokens: 32768 });
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, false]);
+      expect(requests[1].messages).toEqual(requests[0].messages);
     });
 
     it('resolves raw slash IDs with the gateway that owns the actual fallback route', async () => {

@@ -3128,22 +3128,27 @@ export class Engine {
         routedProvider = this.#adapter.getProviderForModel?.(currentModel);
         effortModel = findEffortModelEntry(requestConfig, currentModel, routedProvider?.name);
         // Match Router precedence: a provider-qualified ref wins, then a raw
-        // ID (which itself may contain '/'). Never inherit the primary limits.
+        // ID (which itself may contain '/'). Session selection can change the
+        // ref without refreshing modelInfo, so check the route on every request.
+        const models = Array.isArray(routedProvider?.models) ? routedProvider.models : [];
+        const idOf = row => typeof row === 'string' ? row : row?.id;
+        const row = models.find(m => `${routedProvider.name}/${idOf(m)}` === currentModel)
+          ?? models.find(m => idOf(m) === currentModel);
+        const id = idOf(row) || effortModel?.id || parseModelRef(currentModel).modelId;
+        if (row) effortModel = findEffortModelEntry(requestConfig, `${routedProvider.name}/${id}`);
+        const route = { ...effortModel, ...(typeof row === 'object' ? row : {}) };
         if (turnConfig || currentModel !== requestConfig.model) {
-          const models = Array.isArray(routedProvider?.models) ? routedProvider.models : [];
-          const idOf = row => typeof row === 'string' ? row : row?.id;
-          const row = models.find(m => `${routedProvider.name}/${idOf(m)}` === currentModel)
-            ?? models.find(m => idOf(m) === currentModel);
-          const id = idOf(row) || effortModel?.id || parseModelRef(currentModel).modelId;
-          if (row) effortModel = findEffortModelEntry(requestConfig, `${routedProvider.name}/${id}`);
-          requestConfig.model = currentModel;
-          requestConfig.modelInfo = getModelInfo(id, { ...effortModel, ...(typeof row === 'object' ? row : {}) }) || null;
-          if (turnConfig) {
-            if (turnConfig.effort != null) requestConfig.modelEffort = turnConfig.effort;
-            // An empty override selects the route default, not the previous cap.
-            const outputLimit = resolveMaxOutputTokens(id, { modelInfo: requestConfig.modelInfo });
-            requestConfig.maxOutputTokens = Math.min(turnConfig.maxOutputTokens ?? outputLimit, outputLimit);
-          }
+          // A fallback or turn override must not inherit the primary limits.
+          requestConfig.modelInfo = getModelInfo(id, route) || null;
+        } else if (route.contextWindow != null || route.maxOutput != null) {
+          requestConfig.modelInfo = { ...requestConfig.modelInfo, ...getModelInfo(id, { ...requestConfig.modelInfo, ...route }) };
+        }
+        requestConfig.model = currentModel;
+        if (turnConfig) {
+          if (turnConfig.effort != null) requestConfig.modelEffort = turnConfig.effort;
+          // An empty override selects the route default, not the previous cap.
+          const outputLimit = resolveMaxOutputTokens(id, { modelInfo: requestConfig.modelInfo });
+          requestConfig.maxOutputTokens = Math.min(turnConfig.maxOutputTokens ?? outputLimit, outputLimit);
         }
         routedProtocol = this.#adapter.getProtocolForModel?.(currentModel);
         effortProtocol = effortModel?.protocol || routedProtocol || routedProvider?.protocol || requestConfig.adapter;
@@ -4833,6 +4838,8 @@ export class Engine {
         if (earlyIsContextOverflow && canReplayProviderRequest && !signedAnthropicPrefix && !pendingServerOperation
           && contextOverflowRecoveryAttempts < 3) {
           contextOverflowRecoveryAttempts += 1;
+          // The advertised window may be too generous even after scaling.
+          if (requestProjectDoc !== projectDocContext) shellPreloadRejected = true;
           providerContextScale *= 0.75;
           endAttemptTrace('context_overflow_retry');
           if (responseText) prepareRetryContinuation();
