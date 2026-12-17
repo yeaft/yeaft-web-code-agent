@@ -402,7 +402,7 @@ export default {
     const openFileItems = Vue.ref([]);
     const activeFilePath = Vue.ref('');
     // Classic swaps pages across providers. Retain tab IDs, never editor contents.
-    const capabilityState = props.ownerRoute ? new Map() : chatStore.workbenchCapabilitiesByContext;
+    const capabilityState = props.ownerRoute ? new Map() : chatStore.workbenchCapabilitiesByContext ?? new Map();
     const activeCapabilityDefinition = Vue.computed(() => (
       capabilityCards.value.find(capability => capability.id === activeCapability.value) || null
     ));

@@ -2784,7 +2784,7 @@ export default {
       if (restoreFocus) focusSignalTrigger();
     }
 
-    function openSessionInDrawer(agentId, session, { keepBand = false, creationOpen = false, alreadySelected = false } = {}) {
+    function openSessionInDrawer(agentId, session, { keepBand = false, creationOpen = false, alreadySelected = false, history = false } = {}) {
       if (!creationOpen) creationsStore.cancelPendingWorkspaceOpen?.();
       hideHoverImmediate();
       signalPopoverOpen.value = false;
@@ -2802,7 +2802,7 @@ export default {
         unfocusCosmicEvent(eventSim);
         syncEventRefs();
       }
-      if (!session?.descriptor && !session?.id && store.workbenchExpanded) collapseOpenWorkbench();
+      if (!history && store.workbenchExpanded) collapseOpenWorkbench();
       if (!keepBand) {
         drawerOpenedFromGalaxy.value = false;
         const targetPlanetId = assignments.value.agentToPlanet[agentId];
@@ -2852,7 +2852,7 @@ export default {
       anim.scaleLog = 13.0;
       currentBand.value = 'solar';
       cosmicWebStore.leaveWebBand?.();
-      return openSessionInDrawer(ref.agentId, { id: ref.sessionId, runtimeProvider: ref.runtimeProvider, descriptor }, { alreadySelected });
+      return openSessionInDrawer(ref.agentId, { id: ref.sessionId, runtimeProvider: ref.runtimeProvider, descriptor }, { alreadySelected, history });
     }
 
     function onToggleConstants() {
