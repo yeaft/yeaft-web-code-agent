@@ -2606,6 +2606,15 @@ export class Engine {
       sessionMembers: Array.isArray(sessionMembers) ? sessionMembers : [],
     };
 
+    let projectDocSource = this.#getProjectDocBlock(workDir);
+    let projectDocLoadedPathHints = resume?.projectDocLoadedPathHints ?? [];
+    let projectDocContext = selectProjectDocContext(projectDocSource, {
+      prompt,
+      messages,
+      pathHints: projectDocLoadedPathHints,
+      forcedScopes: resume?.projectDocScopes,
+      language: this.#config.language || 'en',
+    });
     let activeTaskSnapshots = this.#taskManager
       && typeof this.#taskManager.listActiveTasks === 'function'
       ? this.#taskManager.listActiveTasks(runtimeSessionId)
@@ -2754,15 +2763,6 @@ export class Engine {
       return next;
     };
     let activeToolNames = syncTurnActiveToolNames();
-    let projectDocSource = this.#getProjectDocBlock(workDir);
-    let projectDocLoadedPathHints = resume?.projectDocLoadedPathHints ?? [];
-    let projectDocContext = selectProjectDocContext(projectDocSource, {
-      prompt,
-      messages,
-      pathHints: projectDocLoadedPathHints,
-      forcedScopes: resume?.projectDocScopes,
-      language: this.#config.language || 'en',
-    });
     let { resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
       skillManager: this.#skillManager,
       prompt,
@@ -2953,6 +2953,7 @@ export class Engine {
     let rolloverCount = resume?.rolloverCount ?? 0;
     let successfulRequestsSinceRollover = resume?.successfulRequestsSinceRollover ?? 0;
     let bodyRecoveryAttempts = 0;
+    let shellPreloadRejected = false;
     let learnedRequestBodyCap = resume?.learnedRequestBodyCap;
     let mediaByteBudget = resume?.mediaByteBudget ?? Infinity;
     const viewImageToolPaths = resume?.viewImageToolPaths ?? new WeakMap();
@@ -3118,21 +3119,6 @@ export class Engine {
         effortProtocol = pendingServerOperationRoute.effortProtocol;
       } else {
         requestConfig = { ...this.#config };
-        // Overlay only the request snapshot. Never publish temporary settings via
-        // refreshConfig or mutate the shared config / AdapterRouter catalog.
-        if (turnConfig) {
-          requestConfig.model = currentModel;
-          const entry = requestConfig.availableModels?.find(model => model.ref === currentModel);
-          requestConfig.modelInfo = getModelInfo(parseModelRef(currentModel).modelId, entry) || null;
-          if (turnConfig.effort != null) requestConfig.modelEffort = turnConfig.effort;
-          // Blank means the selected model's default cap, not the Session's
-          // previous model budget. Re-resolve at every boundary (including fallback
-          // retries / catalog refresh), without leaking the old global ceiling.
-          const outputLimit = resolveMaxOutputTokens(parseModelRef(currentModel).modelId, {
-            modelInfo: requestConfig.modelInfo,
-          });
-          requestConfig.maxOutputTokens = Math.min(turnConfig.maxOutputTokens ?? outputLimit, outputLimit);
-        }
         // Capture the matching provider catalog in the same synchronous boundary
         // as config/model. Preflight may yield user/task events before the stream
         // is built, but one request must never mix two refresh revisions.
@@ -3141,11 +3127,23 @@ export class Engine {
           : this.#adapter;
         routedProvider = this.#adapter.getProviderForModel?.(currentModel);
         effortModel = findEffortModelEntry(requestConfig, currentModel, routedProvider?.name);
-        // A fallback without a turn override still needs its own model limits.
-        // Keep the runtime output ceiling; the request clamps it to this route.
-        if (!turnConfig && currentModel !== requestConfig.model) {
+        // Match Router precedence: a provider-qualified ref wins, then a raw
+        // ID (which itself may contain '/'). Never inherit the primary limits.
+        if (turnConfig || currentModel !== requestConfig.model) {
+          const models = Array.isArray(routedProvider?.models) ? routedProvider.models : [];
+          const idOf = row => typeof row === 'string' ? row : row?.id;
+          const row = models.find(m => `${routedProvider.name}/${idOf(m)}` === currentModel)
+            ?? models.find(m => idOf(m) === currentModel);
+          const id = idOf(row) || effortModel?.id || parseModelRef(currentModel).modelId;
+          if (row) effortModel = findEffortModelEntry(requestConfig, `${routedProvider.name}/${id}`);
           requestConfig.model = currentModel;
-          requestConfig.modelInfo = getModelInfo(parseModelRef(currentModel).modelId, effortModel) || null;
+          requestConfig.modelInfo = getModelInfo(id, { ...effortModel, ...(typeof row === 'object' ? row : {}) }) || null;
+          if (turnConfig) {
+            if (turnConfig.effort != null) requestConfig.modelEffort = turnConfig.effort;
+            // An empty override selects the route default, not the previous cap.
+            const outputLimit = resolveMaxOutputTokens(id, { modelInfo: requestConfig.modelInfo });
+            requestConfig.maxOutputTokens = Math.min(turnConfig.maxOutputTokens ?? outputLimit, outputLimit);
+          }
         }
         routedProtocol = this.#adapter.getProtocolForModel?.(currentModel);
         effortProtocol = effortModel?.protocol || routedProtocol || routedProvider?.protocol || requestConfig.adapter;
@@ -3846,7 +3844,8 @@ export class Engine {
         }
         // Optional preloading must not displace messages, tool schemas, delivery
         // notes or the output reserve. Never edit frozen provider instructions.
-        const shellPreload = !signedAnthropicPrefix && !pendingServerOperation && !progressReporting
+        const shellPreload = !shellPreloadRejected && !prepareProviderRequest && !signedAnthropicPrefix
+          && !pendingServerOperation && !progressReporting && !executionPolicy?.finalize
           && requestToolDefs.some(tool => tool.name === 'Bash')
           ? shellProjectDocPreload(projectDocSource, projectDocContext, prompt, messages) : null;
         if (shellPreload) {
@@ -4501,6 +4500,19 @@ export class Engine {
         const canRecoverRequestSize = replaySafe && !prepareProviderRequest && err.workItemFailureKind == null
           && toolCalls.length === 0 && !responseText
           && !pendingServerOperation && !executionPolicy?.finalize && !progressReporting;
+        // A gateway can enforce a byte ceiling below the token window. Drop
+        // speculative sections once, before sacrificing media. No tool replay.
+        if (isBodyOverflow && canRecoverRequestSize && !streamedOutputToCaller && !signedAnthropicPrefix
+            && !shellPreloadRejected && requestProjectDoc !== projectDocContext) {
+          shellPreloadRejected = true;
+          endAttemptTrace('request_body_retry');
+          yield { type: 'llm_retry', attempt: 1, maxRetries: 1, delayMs: 0,
+            reason: 'request_body_recovery', recoveryMode: 'restart',
+            errorName: err.name, statusCode: err.statusCode ?? null,
+            message: 'Request body is too large; retrying without optional project rules.' };
+          yield { type: 'turn_end', turnNumber, stopReason: 'llm_retry', threadId };
+          continue;
+        }
         const canRecoverImage = err instanceof LLMImageLimitError && requestImageLimits && canRecoverRequestSize;
         const rollSignedImage = canRecoverImage && signedAnthropicPrefix && successfulRequestsSinceRollover > 0
           && err.blockedByPrefix;

@@ -22,7 +22,7 @@ import { providerProjectionDigest } from '../../../agent/yeaft/llm/provider-stat
 import { defineTool } from '../../../agent/yeaft/tools/types.js';
 import { buildMcpFlattenedTools } from '../../../agent/yeaft/tools/mcp-tools.js';
 import { ToolUsageStats } from '../../../agent/yeaft/stats/tool-usage.js';
-import { LLMContextError, LLMInvalidRequestError } from '../../../agent/yeaft/llm/adapter.js';
+import { LLMContextError, LLMInvalidRequestError, LLMRequestTooLargeError, serializeModelRequestBody } from '../../../agent/yeaft/llm/adapter.js';
 import { COLLAB_TOOL_POLICY, ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
 import viewImage from '../../../agent/yeaft/tools/view-image.js';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
@@ -1459,16 +1459,17 @@ WORK_CENTER_BODY
 ## Release
 RELEASE_BODY`;
 
-    async function runWithDoc(source, responses, tools, onRequest = () => {}, prompt = 'inspect repository', config = {}) {
+    async function runWithDoc(source, responses, tools, onRequest = () => {}, prompt = 'inspect repository', config = {}, router) {
       const workDir = mkdtempSync(join(tmpdir(), 'yeaft-project-doc-gate-'));
       try {
         if (source != null) writeFileSync(join(workDir, 'CLAUDE.md'), source);
         const requests = [];
         const adapter = { async *stream(params) {
           requests.push(structuredClone({ system: params.system, messages: params.messages, model: params.model, maxTokens: params.maxTokens }));
-          onRequest(requests.length, workDir);
+          onRequest(requests.length, workDir, params);
           yield* responses[requests.length - 1];
         } };
+        if (router) adapter.getProviderForModel = model => router.getProviderForModel(model);
         const toolStats = new ToolUsageStats({ path: join(workDir, 'stats.json') });
         const engine = new Engine({ adapter, trace, toolStats, config: { model: 'test-model', maxOutputTokens: 1024, ...config } });
         for (const tool of tools) engine.registerTool(tool);
@@ -1535,6 +1536,41 @@ RELEASE_BODY`;
       expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, false]);
       expect(requests[1].maxTokens).toBe(512);
       expect(requests[1].messages.some(m => m.role === 'user' && m.content === prompt)).toBe(true);
+    });
+
+    it('resolves raw slash IDs with the gateway that owns the actual fallback route', async () => {
+      const source = document().replace(/(Stable instruction\.\n)+/, 'Core instruction.\n')
+        .replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(30000));
+      const entry = { id: 'vendor/custom-small', contextWindow: 8192, maxOutput: 512 };
+      const router = new AdapterRouter({ providers: [{ name: 'gateway', models: [entry], protocol: 'openai-responses' }] });
+      expect(router.getProviderForModel(entry.id)?.name).toBe('gateway');
+      const { requests } = await runWithDoc(source, [null, done], [{ name: 'Bash', execute: vi.fn() }], n => {
+        if (n === 1) throw new LLMInvalidRequestError('switch route');
+      }, 'fix agent fallback', { modelInfo: { contextWindow: 32768, maxOutput: 1024 }, maxContextTokens: 32768,
+        fallbackModel: entry.id, availableModels: [{ ...entry, ref: `gateway/${entry.id}`, provider: 'gateway' }] }, router);
+      expect(requests.map(r => String(r.system).includes('WORK_CENTER_BODY'))).toEqual([true, false]);
+      expect(requests[1].maxTokens).toBe(512);
+    });
+
+    it.each(['fits', 'still too large', 'unsafe'])('removes optional rules once on a safe text-only 413: %s', async mode => {
+      const source = document().replace('WORK_CENTER_BODY', 'WORK_CENTER_BODY' + 'x'.repeat(18000));
+      const sizes = [];
+      const { requests, events } = await runWithDoc(source, [null, done], [{ name: 'Bash', execute: vi.fn() }], (_n, _dir, params) => {
+        const { requestBytes } = serializeModelRequestBody({ system: params.system, messages: params.messages, tools: params.tools });
+        sizes.push(requestBytes);
+        if (requestBytes > (mode === 'fits' ? 24000 : 1)) {
+          const error = new LLMRequestTooLargeError(requestBytes, { received413: true });
+          if (mode === 'unsafe') error.replayUnsafe = true;
+          throw error;
+        }
+      }, 'git status');
+      expect(requests).toHaveLength(mode === 'unsafe' ? 1 : 2);
+      if (mode !== 'unsafe') {
+        expect(sizes[1]).toBeLessThan(sizes[0]);
+        expect(requests[1].messages).toEqual(requests[0].messages);
+        expect(String(requests[1].system).includes('WORK_CENTER_BODY')).toBe(false);
+      }
+      expect(events.some(e => e.type === 'error')).toBe(mode !== 'fits');
     });
 
     it('includes shell rules before a coding task issues its first batch, but fences subsequent source changes', async () => {
