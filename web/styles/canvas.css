@@ -2973,7 +2973,32 @@
 }
 
 .canvas-fuse-grid {
-  --fuse-template: 36px repeat(var(--fuse-cols, 3), minmax(0, 1fr)) minmax(0, 1.2fr);
+  --fuse-template: var(--fuse-gutter) var(--fuse-widths);
+}
+
+.canvas-fuse-head > .pane-resize-handle {
+  position: absolute;
+  grid-row: 1;
+  inset: 0 -6px 0 auto;
+  width: 12px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.canvas-fuse-head > .pane-resize-handle::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 3px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background: var(--text-muted);
+}
+
+.canvas-fuse-head > .pane-resize-handle:is(:hover, :focus-visible, .is-dragging)::after {
+  height: 100%;
+  background: var(--text-secondary);
 }
 
 .canvas-fuse-head,
@@ -3375,6 +3400,7 @@
   .canvas-fuse-grid {
     --fuse-template: minmax(0, 1fr);
   }
+  .canvas-fuse-head > .pane-resize-handle,
   .canvas-fuse-head > .canvas-fuse-gutter,
   .canvas-fuse-result-head,
   .canvas-fuse-col-head:not(.is-focused),
@@ -3416,6 +3442,7 @@
   .canvas-fuse-grid {
     --fuse-template: minmax(0, 1fr);
   }
+  .canvas-fuse-head > .pane-resize-handle,
   .canvas-fuse-head > .canvas-fuse-gutter,
   .canvas-fuse-result-head,
   .canvas-fuse-col-head:not(.is-focused),

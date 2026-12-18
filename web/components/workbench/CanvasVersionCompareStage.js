@@ -1,3 +1,4 @@
+import PaneResizeHandle from '../PaneResizeHandle.js';
 import { useCreationDocVersionsStore, isRetryableDocVersion } from '../../stores/creation-doc-versions.js';
 import { computeInlineDiff } from '../../utils/creation-categories.js';
 import {
@@ -39,6 +40,45 @@ function countWordsSimple(text) {
 
 const cloneState = state => normalizeFusionState(JSON.parse(JSON.stringify(state || emptyFusionState())));
 
+// Only the sticky header owns handles. Each one transfers space between
+// neighbors; the shared grid template keeps all story beats aligned.
+function useFusionColumns(candidates) {
+  const gridRef = Vue.ref(null);
+  const gridWidth = Vue.ref(0);
+  const columnId = `fusion-${Vue.useId()}`;
+  const gutter = 36;
+  const minimum = 152;
+  const shares = Vue.ref(null);
+  const resetColumns = () => { shares.value = null; };
+  Vue.watch(() => candidates.value.map(item => item.version.id).join(','), resetColumns);
+  Vue.watch(gridRef, (grid, _, cleanup) => {
+    if (!grid || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => { gridWidth.value = grid.clientWidth; });
+    observer.observe(grid);
+    cleanup(() => observer.disconnect());
+  });
+  const spare = Vue.computed(() => gridWidth.value - gutter - minimum * (candidates.value.length + 1));
+  const sizes = Vue.computed(() => {
+    const unit = (gridWidth.value - gutter) / (candidates.value.length + 1.2);
+    if (unit < minimum) return [];
+    if (shares.value) return shares.value.map(share => minimum + share * spare.value);
+    return [...candidates.value.map(() => unit), unit * 1.2];
+  });
+  const columnStyle = Vue.computed(() => ({
+    '--fuse-gutter': `${gutter}px`,
+    '--fuse-widths': sizes.value.length ? sizes.value.map(size => `${size}px`).join(' ')
+      : [...candidates.value.map(() => 'minmax(0, 1fr)'), 'minmax(0, 1.2fr)'].join(' '),
+  }));
+  function resizeColumn(index, size) {
+    const widths = sizes.value.slice();
+    widths[index + 1] += widths[index] - size;
+    widths[index] = size;
+    // Keep proportions of free space as the surrounding canvas resizes.
+    shares.value = widths.map(width => (width - minimum) / spare.value);
+  }
+  return { gridRef, columnId, columnStyle, sizes, minimum, resizeColumn, resetColumns };
+}
+
 /**
  * Full-width review of one multi-model batch.
  *
@@ -50,6 +90,7 @@ const cloneState = state => normalizeFusionState(JSON.parse(JSON.stringify(state
  */
 export default {
   name: 'CanvasVersionCompareStage',
+  components: { PaneResizeHandle },
   props: {
     visible: { type: Boolean, default: false },
     agentId: { type: String, default: '' },
@@ -201,15 +242,16 @@ export default {
         <div v-if="stageMode === 'fuse'" ref="scrollRef" class="canvas-fuse-scroll">
           <div
             class="canvas-fuse-grid"
-            :style="{ '--fuse-cols': columnCandidates.length }"
+            ref="gridRef"
+            :style="columnStyle"
             role="group"
             :aria-label="tr('creation.versions.stageFuse', 'Compare & merge')"
           >
             <div class="canvas-fuse-head">
               <div class="canvas-fuse-gutter" aria-hidden="true">¶</div>
+              <template v-for="(item, index) in columnCandidates" :key="item.version.id">
               <div
-                v-for="item in columnCandidates"
-                :key="item.version.id"
+                :id="columnId + '-' + index"
                 class="canvas-fuse-col-head"
                 :class="{ 'is-focused': focusedId === item.version.id, 'is-base': fusion.base === item.version.id }"
               >
@@ -260,6 +302,21 @@ export default {
                   </template>
                 </div>
               </div>
+              <PaneResizeHandle
+                v-if="sizes.length"
+                pane="previous"
+                :style="{ gridColumnEnd: index + 3 }"
+                :label="item.letter + ' · ' + item.version.label + ' — ' + tr('yeaft.vpTimeline.resizeTitle', 'Drag to resize')"
+                :controls="columnId + '-' + index"
+                :model-value="sizes[index]"
+                :min-size="minimum"
+                :max-limit="Math.floor(sizes[index] + sizes[index + 1] - minimum)"
+                :min-remaining="minimum"
+                @update:model-value="resizeColumn(index, $event)"
+                @dblclick="resetColumns"
+                @keydown.home="resetColumns"
+              />
+              </template>
               <div class="canvas-fuse-result-head">
                 <strong>{{ tr('creation.versions.fuseResultHead', 'Merged draft') }}</strong>
                 <span class="canvas-fuse-count">{{ progress.done }}/{{ progress.total }}</span>
@@ -1160,6 +1217,7 @@ export default {
       isStaleBase,
       enrichedCandidates,
       columnCandidates,
+      ...useFusionColumns(columnCandidates),
       problemCandidates,
       usableCount,
       pickReady,

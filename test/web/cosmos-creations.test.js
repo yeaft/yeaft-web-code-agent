@@ -8301,6 +8301,40 @@ describe('Creation document versions helpers & store', () => {
     }
   });
 
+  it('resizes adjacent fusion columns including the merged draft, skipping unavailable versions', async () => {
+    const Stage = (await import('../../web/components/workbench/CanvasVersionCompareStage.js')).default;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback) { this.callback = callback; }
+      observe(element) {
+        Object.defineProperty(element, 'clientWidth', { configurable: true, value: 996 });
+        this.callback();
+      }
+      disconnect() {}
+    });
+    const versions = ['running', 'failed', 'running'].map((status, i) => ({ id: `m${i}`, status, label: `Model ${i}` }));
+    const stage = render(Stage, { props: { visible: true, batch: { key: 'batch:resize', versions } } });
+    try {
+      await flushPromises();
+      const handles = stage.findAll('[role="separator"]');
+      expect(handles).toHaveLength(2);
+      expect(handles[1].attributes('aria-label')).toContain('Model 2');
+      const widths = () => stage.get('.canvas-fuse-grid').element.style.getPropertyValue('--fuse-widths').split(' ').map(parseFloat);
+      expect(widths()).toEqual([300, 300, 360]);
+      await handles[0].trigger('keydown', { key: 'ArrowRight' });
+      expect(widths()).toEqual([316, 284, 360]);
+      await handles[1].trigger('keydown', { key: 'End' });
+      expect(widths()).toEqual([316, 492, 152]);
+      await handles[1].trigger('dblclick');
+      expect(widths()).toEqual([300, 300, 360]);
+      await stage.setProps({ batch: { key: 'batch:resize', versions: versions.slice(0, 2) } });
+      expect(stage.findAll('[role="separator"]')).toHaveLength(1);
+      expect(widths()).toHaveLength(2);
+    } finally {
+      stage.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps selection fusion limited to the captured passage and never saves a fragment as a whole chapter', async () => {
     const { useCreationDocVersionsStore, docVersionContentKey } = await import('../../web/stores/creation-doc-versions.js');
     const CanvasVersionCompareStage = (await import('../../web/components/workbench/CanvasVersionCompareStage.js')).default;
