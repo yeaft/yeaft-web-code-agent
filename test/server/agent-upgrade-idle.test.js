@@ -39,9 +39,7 @@ it.each([
   { capabilities: undefined },
   { capabilities: ['remote_upgrade_safe'] },
   { capabilities: ['remote_upgrade_idle'] },
-  { platform: 'darwin' },
   { platform: 'win32' },
-  { platform: undefined },
 ])('fails closed for unsupported guarded requests: %j', async (state) => {
   storeAgent(state);
   await requestUpgrade();

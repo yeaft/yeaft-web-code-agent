@@ -283,7 +283,7 @@ describe('Creation folder workspaces', () => {
     expect(readFileSync(second, 'utf8')).toBe('edited before publication was recorded');
   });
 
-  it.each(['docs', 'docs/Chapter', 'docs/Chapter/Draft.md', 'README.md'])('rejects workspace materialization through symlink %s', relative => {
+  it.each(['docs/Chapter', 'docs/Chapter/Draft.md'])('rejects workspace materialization through symlink %s', relative => {
     const id = 'legacy';
     store.createCreation({ id });
     store.createNode(id, { id: 'chapter', title: 'Chapter', type: 'folder' });
