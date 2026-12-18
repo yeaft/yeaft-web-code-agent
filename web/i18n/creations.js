@@ -283,6 +283,7 @@ export const zhCN = {
   // Creation Workbench Panel
   'creation.workbench.title': '创作画布',
   'creation.workbench.docs': '文档',
+  'creation.workbench.resizeTree': '调整文档树宽度',
   'creation.workbench.images': '图片',
   'creation.workbench.videos': '视频',
   'creation.workbench.sources': '资料',
@@ -1095,6 +1096,7 @@ export const en = {
   // Creation Workbench Panel
   'creation.workbench.title': 'Creation',
   'creation.workbench.docs': 'Docs',
+  'creation.workbench.resizeTree': 'Resize document tree',
   'creation.workbench.images': 'Images',
   'creation.workbench.videos': 'Videos',
   'creation.workbench.sources': 'Sources',

@@ -25,6 +25,7 @@ import { addCanvasContextRef } from '../../utils/canvas-context.js';
 import CreationCreateModal from './CreationCreateModal.js';
 import FolderPickerDialog from '../FolderPickerDialog.js';
 import NavigationIcon from '../NavigationIcon.js';
+import PaneResizeHandle from '../PaneResizeHandle.js';
 import SvgPreview from '../files/SvgPreview.js';
 
 const IGNORED_DIRS = new Set([
@@ -349,7 +350,7 @@ function formatSize(bytes) {
 
 export default {
   name: 'CreationTab',
-  components: { FileCanvasView, CreationCreateModal, FolderPickerDialog, NavigationIcon, SvgPreview },
+  components: { FileCanvasView, CreationCreateModal, FolderPickerDialog, NavigationIcon, PaneResizeHandle, SvgPreview },
   props: {
     routeKey: { type: String, required: true },
     runtimeProvider: { type: String, required: true },
@@ -708,7 +709,8 @@ export default {
           ></div>
 
           <!-- Collapsible Documents Directory Tree -->
-          <aside v-if="docTreeOpen" class="creation-wb-doc-tree" @click.stop>
+          <aside v-if="docTreeOpen" :id="docTreeId" class="creation-wb-doc-tree"
+                 :style="{ '--doc-tree-width': docTreeWidth + 'px' }" @click.stop>
             <div class="creation-wb-doc-tree-head">
               <span class="creation-wb-doc-tree-label">{{ tr('creation.workbench.docs', 'Documents') }}</span>
               <div class="creation-wb-doc-tree-actions">
@@ -779,6 +781,10 @@ export default {
               </button>
             </div>
           </aside>
+          <PaneResizeHandle v-if="docTreeOpen && !isNarrowContainer" pane="previous"
+            :controls="docTreeId" :label="tr('creation.workbench.resizeTree', 'Resize document tree')"
+            :min-size="170" :max-limit="460" :min-remaining="560" :default-size="220"
+            :model-value="docTreeWidth" @update:model-value="resizeDocTree" />
 
           <!-- Document Canvas -->
           <div class="creation-wb-doc-canvas" @dragover="dragOverReference" @drop="dropReference">
@@ -1218,6 +1224,17 @@ export default {
 
     const activeModality = Vue.ref('docs');
     const docTreeOpen = Vue.ref(true);
+    const docTreeId = `creation-doc-tree-${instance?.uid}`;
+    const docTreeKey = Vue.computed(() => creationResumeKey(browserOwnerId.value, 'doc-tree'));
+    const docTreeWidth = Vue.ref(220);
+    Vue.watch(docTreeKey, key => {
+      const width = readCreationResume(key)?.width;
+      docTreeWidth.value = Number.isInteger(width) && width >= 170 && width <= 460 ? width : 220;
+    }, { immediate: true });
+    function resizeDocTree(width) {
+      docTreeWidth.value = width;
+      writeCreationResume(docTreeKey.value, { width });
+    }
     const isNarrowContainer = Vue.ref(false);
     const addMenuOpen = Vue.ref(false);
     const moreMenuOpen = Vue.ref(false);
@@ -4270,7 +4287,7 @@ export default {
       activeDocStatus,
       activeModality,
       docTreeOpen, writingCanvas, sourceBusy, dragReference, dragOverReference, dropReference,
-      isNarrowContainer,
+      isNarrowContainer, docTreeId, docTreeWidth, resizeDocTree,
       addMenuOpen,
       moreMenuOpen,
       scanning,

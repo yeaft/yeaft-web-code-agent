@@ -622,9 +622,11 @@
 }
 
 .creation-wb-doc-tree {
-  width: 220px;
+  box-sizing: border-box;
+  width: var(--doc-tree-width, 220px);
   min-width: 170px;
-  max-width: 34%;
+  /* Match the separator's minRemaining without changing the saved preference. */
+  max-width: calc(100% - 560px);
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -632,6 +634,26 @@
   background: var(--bg-sidebar);
   min-height: 0;
   overflow: hidden;
+}
+
+.creation-wb-docs-pane > .pane-resize-handle {
+  position: relative;
+  z-index: 1;
+  flex: 0 0 8px;
+  margin: 0 -4px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.creation-wb-docs-pane > .pane-resize-handle:is(:hover, :focus-visible, .is-dragging)::after {
+  content: '';
+  position: absolute;
+  inset: 0 3px;
+  background: var(--accent-blue);
+}
+
+.creation-wb-docs-pane:has(.focus-writing-mode) > .pane-resize-handle {
+  display: none;
 }
 
 .creation-wb-docs-pane.is-narrow .creation-wb-doc-tree {

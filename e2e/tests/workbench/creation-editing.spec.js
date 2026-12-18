@@ -51,6 +51,50 @@ async function writingFixture(page, text, width = 1150) {
   return { editor, select, complete, errors, writes, records, desk: page.locator('.writing-desk'), popup: page.locator('.writing-popover') };
 }
 
+test('Creation document tree resizes, remembers its width and yields to focus and drawer layouts', async ({ page }) => {
+  const { errors } = await writingFixture(page, initial);
+  const handle = page.getByRole('separator', { name: 'Resize document tree' });
+  const tree = page.locator('.creation-wb-doc-tree');
+  const checkWidth = async width => {
+    await expect(handle).toHaveAttribute('aria-valuenow', String(width));
+    await expect(tree).toHaveCSS('width', `${width}px`);
+  };
+  await checkWidth(220);
+  await expect(tree).toHaveId(await handle.getAttribute('aria-controls'));
+  const { x, y, width, height } = await handle.boundingBox();
+  await page.mouse.move(x + width / 2, y + height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x + width / 2 + 80, y + height / 2);
+  await page.mouse.up();
+  await checkWidth(300);
+  await handle.press('ArrowRight');
+  await checkWidth(316);
+  await page.reload();
+  await checkWidth(316);
+  await page.locator('.focus-writing').click();
+  await expect(handle).toBeHidden();
+  await expect(tree).toBeHidden();
+  await page.locator('.focus-writing').click();
+  await handle.press('End');
+  await checkWidth(460);
+  await page.setViewportSize({ width: 920, height: 840 });
+  await checkWidth(360);
+  await page.setViewportSize({ width: 320, height: 840 });
+  await expect(tree).toBeHidden();
+  await page.locator('.canvas-doc-tree-toggle').click();
+  await expect(tree).toBeVisible();
+  await expect(handle).toBeHidden();
+  await page.setViewportSize({ width: 1150, height: 840 });
+  await checkWidth(460);
+  await handle.dblclick();
+  await checkWidth(220);
+  await handle.press('ArrowLeft');
+  await checkWidth(204);
+  await handle.press('Home');
+  await checkWidth(220);
+  expect(errors).toEqual([]);
+});
+
 for (const width of [1150, 320]) test(`Inline writing: preview and accept only the second occurrence, undo after typing (${width})`, async ({ page }) => {
   const sentence = 'The meeting took place at noon.';
   const text = `${sentence}\n\n${sentence}`;
