@@ -628,3 +628,36 @@ test('reference quota: discard after a definitive storage refusal can save later
     expect(sources['z.txt']).toBe('original');
   }, {sources});
 });
+
+
+test('reference grants: changing @ while a source read is pending cancels instead of expanding consent', async ({page}) => {
+  const sources = { 'z.txt':'Interview question' };
+  const project = { schema: 1, prefs: {}, library: { items: [{ id:'private', label:'Research', kind:'rule', facts:[{ text:'LATE_OPT_IN', knowledge:'public' }] }] } };
+  await writingFixture(page, sentence, async ({ calls, release }) => {
+    await openRefs(page);
+    await pin(page,'z.txt');
+    const card = page.locator('.ref-card');
+    await expect(card.locator('.ref-text')).toHaveValue(sources['z.txt']);
+    await mark(card.locator('.ref-text'),'Interview');
+    await card.locator('.ref-policy summary').click();
+    await page.evaluate(() => {
+      const forward = window.fetch;
+      window.fetch = async (...args) => {
+        if (String(args[0]).endsWith('/workbench') && JSON.parse(args[1].body).filePath === 'z.txt' && !window.resumeRead) {
+          await new Promise(resolve => { window.resumeRead = resolve; });
+        }
+        return forward(...args);
+      };
+    });
+    release();
+    await card.locator('.ref-explore').click();
+    await page.waitForFunction(() => !!window.resumeRead);
+    await card.locator('.ref-policy select').last().selectOption('private');
+    await page.evaluate(() => window.resumeRead());
+    await expect(card.locator('.ref-explore')).toBeEnabled();
+    expect(calls).toHaveLength(0);
+    await card.locator('.ref-explore').click();
+    await expect(card.locator('.ref-result')).toBeVisible();
+    expect(JSON.stringify(calls[0])).toContain('LATE_OPT_IN');
+  }, {sources, project});
+});

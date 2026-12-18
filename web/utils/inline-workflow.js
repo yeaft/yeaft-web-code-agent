@@ -200,7 +200,10 @@ export function useInlineWorkflow(props, store, emit, t) {
     if (blocked() || busy.value || item.conflict || item.status === 'running') return;
     if (collides(item) || locked(item)) { item.status = 'overlap'; return; }
     // Claim a one-shot only at launch, before project verification can yield.
-    const grants = item.textOnly ? null : referenceResolver.value?.take();
+    const resolver = referenceResolver.value;
+    const grants = item.textOnly ? null : resolver?.take();
+    const consent = () => JSON.stringify([item.refIds, item.targetId, item.textOnly, item.instruction, resolver?.grants()]);
+    const launchedWith = consent();
     const token = uid();
     const launchText = content(), launchCaret = props.editor?.selectionEnd;
     Object.assign(item, { status: 'running', error: '', candidates: [], token });
@@ -209,7 +212,7 @@ export function useInlineWorkflow(props, store, emit, t) {
       const scope = sceneKey();
       await project.verify();
       if (!valid()) return;
-      if (scope !== sceneKey() || item.conflict) throw new Error(t('scopeChanged'));
+      if (scope !== sceneKey() || item.conflict || launchedWith !== consent()) throw new Error(t('scopeChanged'));
       const small = /rephrase|word|synonym|换词/i.test(item.action);
       const radius = small ? 140 : 1200;
       const before = clean(content().slice(Math.max(0, item.start - radius), item.start));
@@ -220,6 +223,7 @@ export function useInlineWorkflow(props, store, emit, t) {
       const args = { selectedText: item.original, instruction, before, after, action: item.action, refIds: item.refIds, targetId: item.targetId };
       const ctx = await resolveContext(item.textOnly ? { ...args, textOnly: true, refIds: [] } : args, valid, grants);
       if (!valid()) return;
+      if (launchedWith !== consent()) throw new Error(t('scopeChanged'));
       if (item.conflict) { item.status = 'interrupted'; return; }
       if (ctx.blocked) {
         Object.assign(item, { status: 'choose', candidates: ctx.candidates || [], error: ctx.blocked });

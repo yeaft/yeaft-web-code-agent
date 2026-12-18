@@ -273,16 +273,20 @@ export function useReferenceWorkspace(props, flow, emit) {
     const span = selection(card);
     if (!span) return;
     const epoch = ++generation;
+    // Snapshot consent at click time. A later @ belongs to a different request,
+    // even if the previous source read has not reached the provider yet.
     const signature = grants(), prompt = card.prompt || tr('ideas'), path = card.path;
+    const refIds = [...(card.mentions || [])];
+    const matches = () => JSON.stringify(refIds) === JSON.stringify(card.mentions || [])
+      && (card.prompt || tr('ideas')) === prompt;
     working.value = card.id;
-    const valid = () => epoch === generation && has(card) && working.value === card.id && signature === grants() && path === card.path;
+    const valid = () => epoch === generation && matches() && has(card) && working.value === card.id && signature === grants() && path === card.path;
     try {
       await flow.verify();
       const file = await read(path);
       if (!valid() || file?.contentHash !== span.hash || busy(path)) throw new Error();
       const selectedText = file.content.slice(span.start, span.end);
-      const refIds = card.mentions?.length ? card.mentions : undefined;
-      const context = refIds
+      const context = refIds.length
         ? await flow.resolveContext({ action: 'reference', selectedText, instruction: prompt, refIds }, valid)
         : { references: [], guidance: '' };
       if (!valid() || context.blocked) throw new Error();
