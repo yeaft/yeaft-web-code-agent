@@ -6,14 +6,14 @@ import * as db from '../db/cosmic-web-db.js';
 import { webClients } from '../context.js';
 import { sendToWebClient } from '../ws-utils.js';
 import { BUILTIN_DOMAINS, BUILTIN_SOURCES } from './catalog.js';
-import { fetchSource } from './sources.js';
+import { fetchSource, SOURCE_EXCERPT_LIMIT } from './sources.js';
 import { safeFetch, validateExternalUrl } from './safe-fetch.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { cleanText, normalizeMedia, parseAttributesLinear, parseTimestamp, scanMarkup } from './rss-parser.js';
 import { stripPrivateUrls } from './private-redactor.js';
 import { extractCommunityEnrichment, verifyStoredCommunityMedia } from './community-extractor.js';
 import { canonicalMediaUrl, toProxyMediaUrl } from './media-proxy.js';
-import { ARTICLE_EXTRACTOR_VERSION, extractCleanArticle } from './article-extractor.js';
+import { ARTICLE_EXTRACTOR_VERSION, extractCleanArticle, flashArticle, isSecurityInterstitial } from './article-extractor.js';
 import { buildGraphProjection, canonicalizeUrl, CLUSTER_THRESHOLD, CLUSTER_WINDOW_MS, clusterSimilarity, computeHeatScore, extractTokens } from './clusterer.js';
 import { clearAllCosmicWebAiRequests, listCapableAgentsForUser, requestCosmicWebAi, validateCosmicWebAiResult } from './ai-bridge.js';
 
@@ -239,6 +239,9 @@ export function ingestCosmicWebItems(source, items, now = Date.now()) {
       const excerptVersion = Number.isInteger(i.excerptVersion) ? i.excerptVersion : 0;
       const existing = db.findItemBySourceUrl(source.id, ownerUserId, i.url);
       if (existing) {
+        if (ownerUserId === null && !existing.summary_excerpt && i.summaryExcerpt) {
+          db.backfillPublicExcerpt(existing.id, i.summaryExcerpt);
+        }
         if (Array.isArray(i.media) && i.media.length) {
           db.backfillItemMedia(source.id, ownerUserId, i.url, i.media);
         }
@@ -930,6 +933,12 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     return task;
   }
 
+  // Do not serve old false positives during stale-while-revalidate or send them to AI.
+  function cachedArticleFor(userId, itemId) {
+    const cached = db.getArticleCache(userId, itemId, now());
+    return isSecurityInterstitial(cached?.markdown) ? null : cached;
+  }
+
   async function articleRecord(userId, id, options = {}) {
     const { signal } = controller;
     ensureRunning(signal);
@@ -939,7 +948,17 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     const item = selectItem(c, selection);
     const { force, preserveCacheOnBlocked } = selection;
     const isForced = force === true || force === '1';
-    const cached = db.getArticleCache(userId, item.id, now());
+    const cached = cachedArticleFor(userId, item.id);
+    // At the clipping boundary the reader already shows the excerpt while we fetch the rest.
+    // Never put a potentially clipped listing in the detail cache.
+    if (!isForced && !c.isPrivateSource && item.sourceId === '36kr-quick' && item.summaryExcerpt
+        && item.summaryExcerpt.length < SOURCE_EXCERPT_LIMIT
+        && !isSecurityInterstitial(item.summaryExcerpt) && cached?.quality !== 'full'
+        && !(cached?.quality === 'partial' && cached.markdown?.length >= item.summaryExcerpt.length)) {
+      const result = flashArticle(item, id);
+      db.setArticleCache(userId, item.id, result, now() + 24 * 60 * minute);
+      return { cluster: c, item, result };
+    }
     const hasUsableCached = Boolean(cached && cached.quality !== 'blocked');
     const needsPublicBlocksUpgrade = Boolean(
       cached
@@ -1391,7 +1410,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       const options = briefingOptions(userId, userRole, body, preferred(userId), mode);
       const c = visibleCluster(userId, id);
       const item = selectItem(c, body);
-      const cached = db.getArticleCache(userId, item.id, now());
+      const cached = cachedArticleFor(userId, item.id);
       const hasTrustedCached = Boolean(cached && (!c.isPrivateSource || hasTrustedPrivateArticle(cached)));
       const articleTask = hasTrustedCached
         ? Promise.resolve(cached)
@@ -1463,19 +1482,19 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
       const c = visibleCluster(userId, id);
       const item = selectItem(c, body);
       const cachedContext = c.isPrivateSource ? noEnrichment() : (cachedEnrichment(c) ?? noEnrichment());
-      const cachedArticle = db.getArticleCache(userId, item.id, now());
+      const cachedArticle = cachedArticleFor(userId, item.id);
       const resolveExcludeMediaUrls = () => {
         if (c.isPrivateSource) return new Set();
         let currentCluster = c;
         try { currentCluster = visibleCluster(userId, id); } catch { /* fall back to captured cluster */ }
         const latestEnrichment = cachedEnrichment(currentCluster);
         const briefMedia = db.getAiCache(userId, briefMediaKey(id, item.id), now());
-        const latestArticle = db.getArticleCache(userId, item.id, now());
+        const latestArticle = cachedArticleFor(userId, item.id);
         // Only exclude media that was actually presented on the article surface:
         // when inline article images exist, OG/Twitter leadMedia was NOT displayed by default.
         const displayedArticleMedia = Array.isArray(latestArticle?.media) && latestArticle.media.length
           ? latestArticle.media
-          : (latestArticle?.quality !== 'blocked' && Array.isArray(latestArticle?.leadMedia) ? latestArticle.leadMedia : []);
+          : (latestArticle?.quality !== 'blocked' && Array.isArray(latestArticle?.leadMedia) ? latestArticle.leadMedia.slice(0, 1) : []);
         const extraMedia = [
           ...(Array.isArray(briefMedia) ? briefMedia : []),
           ...displayedArticleMedia,

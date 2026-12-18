@@ -1010,6 +1010,23 @@ function plainVisible(node) {
   return node.children.map(plainVisible).join('') + (blocks.has(node.tag) ? '\n' : '');
 }
 
+/** Also applied to pre-fix cached Markdown. Don't mistake articles about security for interstitials. */
+export function isSecurityInterstitial(text) {
+  if (typeof text !== 'string' || !text || text.length > 1500) return false;
+  const compact = text.replace(/\s+/gu, '');
+  return (/正在进行安全检测|正在进行安全验证/.test(compact) && /系统正在检测当前网络环境|为保障您的访问安全/.test(compact))
+    || (/checking your browser before accessing|performing security verification|verifying you are human/i.test(text)
+      && /please wait|this may take (?:a few|several) seconds|needs to review the security of your connection/i.test(text));
+}
+
+/** Complete flash from the listing, not HTML or authored Markdown. */
+export function flashArticle(item, clusterId) {
+  const markdown = escapeMd(item.summaryExcerpt);
+  return { ...extractCleanArticle(null, item.url, item.title), clusterId, itemId: item.id,
+    summaryExcerpt: item.summaryExcerpt, markdown, blocks: [{ type: 'markdown', markdown }],
+    quality: 'full' };
+}
+
 export function extractCleanArticle(html, sourceUrl, fallbackTitle = '', { isPrivateSource = false } = {}) {
   const url = resolveHttpUrl(sourceUrl);
   const base = {
@@ -1050,7 +1067,7 @@ export function extractCleanArticle(html, sourceUrl, fallbackTitle = '', { isPri
   measure(root);
   const text = normalize(plain(best));
   const wall = /(?:sign in|log in|subscribe) to (?:read|continue|view)|登录后(?:查看|阅读|继续)|请先登录|verify you are human|access denied|captcha/i;
-  const blockedTitle = wall.test(title) || (wall.test(text) && text.length < 500);
+  const blockedTitle = wall.test(title) || (wall.test(text) && text.length < 500) || isSecurityInterstitial(text);
   const displayPieces = blockedTitle
     ? []
     : renderPieces(best, { url, preserveLinks: true, includeImages: !isPrivateSource, isPrivateSource });

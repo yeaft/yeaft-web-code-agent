@@ -1936,6 +1936,17 @@
   object-fit: cover;
   display: block;
 }
+.cw-article-flow .cw-media-tile {
+  align-items: center;
+  max-width: 100%;
+}
+.cw-article-flow .cw-media-tile .cw-media-img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+}
 .cw-media-strip-wide .cw-media-img {
   height: 196px;
 }

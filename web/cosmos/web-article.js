@@ -112,16 +112,29 @@ export function buildArticleRenderBlocks(articleData, { headline = '', failedMed
   };
 }
 
-/**
- * Fallback media gallery shown at the top of the article reader ONLY when the extracted
- * article body itself did not render any inline images (including when all inline images
- * fail to load in the browser — falling back seamlessly to signed `fallbackMedia` / OG / feed cover).
- */
-export function buildArticleFallbackMedia(articleData, clusterMedia, inlineMedia, failedMediaUrls) {
+/** A cover may have an opaque CDN filename and no size metadata until the browser decodes it. */
+export function isDecorativeCover(image) {
+  return image.naturalWidth < 200 || image.naturalHeight < 110 || image.naturalWidth > 4 * image.naturalHeight;
+}
+
+/** Use one selected-source cover after the text. Community media belongs to the whole cluster. */
+export function buildArticleFallbackMedia(articleData, inlineMedia, failedMediaUrls) {
   if (Array.isArray(inlineMedia) && inlineMedia.length > 0) return [];
   const articleCandidates = [
     ...(Array.isArray(articleData?.fallbackMedia) ? articleData.fallbackMedia : []),
     ...(Array.isArray(articleData?.media) ? articleData.media : []),
   ];
-  return mergeVerifiedMedia(articleCandidates, clusterMedia, failedMediaUrls);
+  return mergeVerifiedMedia(articleCandidates, [], failedMediaUrls).slice(0, 1);
+}
+
+/** Keep attribution when the selected source is title-only and another visible report supplies text. */
+export function articleExcerpt(cluster, selected, article) {
+  const items = Array.isArray(cluster?.items) ? cluster.items : [];
+  const candidates = [selected, article, ...items, cluster];
+  for (const candidate of candidates) {
+    const text = String(candidate?.summaryExcerpt || candidate?.summary || candidate?.excerpt || '').trim();
+    if (!text || text === candidate.title || text === cluster?.headline) continue;
+    return { text, source: candidate.sourceName || (candidate === article && selected?.sourceName) || '' };
+  }
+  return { text: '', source: '' };
 }

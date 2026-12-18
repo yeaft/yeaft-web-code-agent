@@ -18,6 +18,8 @@ import {
   mergeVerifiedMedia,
 } from '../../../cosmos/web-media.js';
 import {
+  articleExcerpt,
+  isDecorativeCover,
   buildArticleFallbackMedia,
   buildArticleRenderBlocks,
 } from '../../../cosmos/web-article.js';
@@ -185,6 +187,7 @@ export default {
 
       // Failed media URLs (graceful hide on upstream error)
       failedMediaUrls: {},
+      decorativeCovers: {},
 
       // Keyboard navigation cursor index
       focusedFeedIdx: -1,
@@ -384,11 +387,11 @@ export default {
       return this.articleRenderResult.blocks;
     },
     articleFallbackMedia() {
+      if (this.webStore.articleLoading || this.articleUnavailable) return [];
       return buildArticleFallbackMedia(
         this.webStore.articleData,
-        this.activeCluster?.media,
         this.articleRenderResult.inlineMedia,
-        this.failedMediaUrls,
+        { ...this.failedMediaUrls, ...this.decorativeCovers },
       );
     },
     articleQuality() {
@@ -421,14 +424,11 @@ export default {
       }
       return items[0];
     },
+    storedExcerpt() {
+      return articleExcerpt(this.activeCluster, this.activeSelectedItem, this.webStore.articleData);
+    },
     fallbackExcerpt() {
-      return String(
-        this.activeSelectedItem?.summaryExcerpt
-        || this.activeSelectedItem?.summary
-        || this.activeCluster?.summaryExcerpt
-        || this.activeCluster?.excerpt
-        || '',
-      ).trim();
+      return this.storedExcerpt.text;
     },
     safeReportCitations() {
       const list = this.activeAiBrief?.citations;
@@ -693,6 +693,7 @@ export default {
       this.composerInput = '';
       this.agentPickerOpen = false;
       this.failedMediaUrls = {};
+      this.decorativeCovers = {};
       this.activePerspective = this.webStore?.prefs?.defaultPerspective || 'balanced';
       this.$nextTick(() => this.resetComposerHeight());
       if (id) {
@@ -702,6 +703,7 @@ export default {
     },
     'webStore.sourceSelectionRev'() {
       this.failedMediaUrls = {};
+      this.decorativeCovers = {};
     },
     'webStore.explicitSourceSwitchRev'() {
       this.composerInput = '';
@@ -762,6 +764,7 @@ export default {
     this.clearSearchDebounce();
   },
   methods: {
+    isDecorativeCover,
     clearSearchDebounce() {
       if (this.searchTimer) {
         clearTimeout(this.searchTimer);
@@ -2241,29 +2244,10 @@ export default {
               class="cw-reader-tabpanel"
             >
               <template v-if="webStore.articleLoading">
-                <blockquote v-if="fallbackExcerpt" class="cw-pull-quote cw-immediate-excerpt">
-                  <p>{{ fallbackExcerpt }}</p>
-                </blockquote>
-                <section v-if="articleFallbackMedia.length" class="cw-media-section">
-                  <div class="cw-media-strip">
-                    <button
-                      v-for="(m, idx) in articleFallbackMedia"
-                      :key="m.proxyUrl + idx"
-                      type="button"
-                      class="cw-media-tile"
-                      @click="webStore.openLightbox(m)"
-                    >
-                      <img
-                        :src="m.proxyUrl"
-                        :alt="m.caption || activeCluster?.headline || ''"
-                        loading="lazy"
-                        class="cw-media-img"
-                        @error="onMediaError(m)"
-                      />
-                      <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
-                    </button>
-                  </div>
-                </section>
+                <div v-if="fallbackExcerpt" class="cw-immediate-excerpt">
+                  <div class="cw-article-figcaption">{{ $t('cosmos.web.reader.excerpt') }}<span v-if="storedExcerpt.source"> · {{ storedExcerpt.source }}</span></div>
+                  <div class="cw-markdown-prose cw-article-prose"><p>{{ fallbackExcerpt }}</p></div>
+                </div>
                 <div class="cw-shimmer-block" role="status" aria-live="polite">
                   <p class="cw-shimmer-label">
                     <span class="cw-spinner cw-spinner-sm" aria-hidden="true"></span>
@@ -2276,29 +2260,6 @@ export default {
               </template>
 
               <div v-else-if="!articleUnavailable" class="cw-article-flow">
-                <!-- Fallback Cover / Feed Gallery ONLY when article body itself has no inline images -->
-                <section v-if="articleFallbackMedia.length" class="cw-media-section">
-                  <div class="cw-media-strip">
-                    <button
-                      v-for="(m, idx) in articleFallbackMedia"
-                      :key="m.proxyUrl + idx"
-                      type="button"
-                      class="cw-media-tile"
-                      @click="webStore.openLightbox(m)"
-                    >
-                      <img
-                        :src="m.proxyUrl"
-                        :alt="m.caption || activeCluster?.headline || ''"
-                        loading="lazy"
-                        class="cw-media-img"
-                        @error="onMediaError(m)"
-                      />
-                      <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
-                      <span v-if="m.caption" class="cw-media-caption">{{ m.caption }}</span>
-                    </button>
-                  </div>
-                </section>
-
                 <!-- Interleaved Original Prose & Inline Proxied Images -->
                 <template v-for="block in articleBlocks" :key="block.key">
                   <div
@@ -2326,6 +2287,24 @@ export default {
                   </figure>
                 </template>
 
+                <button
+                  v-for="m in articleFallbackMedia"
+                  :key="m.proxyUrl"
+                  type="button"
+                  class="cw-media-tile"
+                  @click="webStore.openLightbox(m)"
+                >
+                  <img
+                    :src="m.proxyUrl"
+                    :alt="m.caption || activeCluster?.headline || ''"
+                    loading="lazy"
+                    class="cw-media-img"
+                    @load="isDecorativeCover($event.target) && (decorativeCovers[m.proxyUrl] = true)"
+                    @error="onMediaError(m)"
+                  />
+                  <span v-if="m.caption" class="cw-media-caption">{{ m.caption }}</span>
+                </button>
+
                 <!-- Subtle Notice when Original Text is Partial or Truncated -->
                 <div v-if="articleQuality === 'partial' || webStore.articleData?.truncated" class="cw-article-notice">
                   <p class="cw-article-notice-text">
@@ -2348,30 +2327,10 @@ export default {
 
               <!-- Graceful Fallback when Original Site Blocks Extraction or Entry is Search-Only -->
               <div v-else class="cw-article-flow">
-                <blockquote v-if="fallbackExcerpt" class="cw-pull-quote cw-immediate-excerpt">
-                  <p>{{ fallbackExcerpt }}</p>
-                </blockquote>
-                <section v-if="articleFallbackMedia.length" class="cw-media-section">
-                  <div class="cw-media-strip">
-                    <button
-                      v-for="(m, idx) in articleFallbackMedia"
-                      :key="m.proxyUrl + idx"
-                      type="button"
-                      class="cw-media-tile"
-                      @click="webStore.openLightbox(m)"
-                    >
-                      <img
-                        :src="m.proxyUrl"
-                        :alt="m.caption || activeCluster?.headline || ''"
-                        loading="lazy"
-                        class="cw-media-img"
-                        @error="onMediaError(m)"
-                      />
-                      <span v-if="m.kind === 'gif'" class="cw-gif-badge">{{ $t('cosmos.web.report.gifBadge') }}</span>
-                      <span v-if="m.caption" class="cw-media-caption">{{ m.caption }}</span>
-                    </button>
-                  </div>
-                </section>
+                <div v-if="fallbackExcerpt" class="cw-immediate-excerpt">
+                  <div class="cw-article-figcaption">{{ $t('cosmos.web.reader.excerpt') }}<span v-if="storedExcerpt.source"> · {{ storedExcerpt.source }}</span></div>
+                  <div class="cw-markdown-prose cw-article-prose"><p>{{ fallbackExcerpt }}</p></div>
+                </div>
                 <div class="cw-state-box cw-article-fallback">
                   <p class="cw-fallback-title">
                     {{ articleQuality === 'search_only' ? $t('cosmos.web.reader.searchOnlyTitle') : $t('cosmos.web.reader.blockedTitle') }}
