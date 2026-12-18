@@ -71,6 +71,8 @@ Markdown 消息通过本地 KaTeX 渲染 LaTeX 公式：行内使用 `$E=mc^2$` 
 - 当前原生 registry 提供 **内置工具**，覆盖文件/patch、shell 与后台任务、Git worktree、搜索、Web、图片、notebook、计划，以及 sub-agent/VP 编排；Skills 和 MCP 可以继续扩展工具表。
 - Provider context 使用当前 Session 持久 turn 的有界临时窗口。Turn 后 compact 是独立的 history-window 优化，不会重新启用 Dream 或 H2-AMS memory。
 
+**宇宙网 → 每日星报**：阅读附有依据的要闻、跨事件分析和不同解释，持续追踪前瞻。自动生成和项目关联默认关闭。[订阅、模型用量和隐私](docs/zh-CN/guide/user/settings.md#每日星报)。
+
 ## 快速开始
 
 ### 本机单机体验

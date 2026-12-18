@@ -5,7 +5,9 @@ import { useSessionsStore } from './stores/sessions.js';
 import { useBrowserStore } from './stores/browser.js';
 import { useCreationsStore } from './stores/creations.js';
 import { useCreationDocVersionsStore } from './stores/creation-doc-versions.js';
-import { createI18n } from './utils/i18n.js';
+import { useCosmicWebStore } from './stores/cosmicWeb.js';
+import { createIntelligenceSignals } from './cosmos/intelligence-signals.js';
+import { createI18n, t } from './utils/i18n.js';
 import { installAuthFetch } from './utils/auth-fetch.js';
 import { availableBossKeySessions, bossKeyCoverStorage } from './utils/boss-key.js';
 import { availableSessionHistoryRows, sameSessionRoute, sessionNavigationHistory } from './utils/session-navigation-history.js';
@@ -54,8 +56,15 @@ const App = {
       <BossKeyCover v-if="bossKeyCovered" :store="chatStore" @select="leaveBossKeyCover" />
       <template v-else>
         <PluginSaveNotices />
+        <aside v-if="intelligenceAlert" class="cosmos-intelligence-alert" :aria-label="$t('cosmos.signals.intelligenceTitle')">
+          <span role="status">{{ $t('cosmos.signals.intelligenceAlert') }}</span>
+          <button type="button" class="btn-secondary" @click="openIntelligenceIssue(intelligenceAlert.id)">{{ $t('cosmos.signals.intelligenceOpen') }}</button>
+          <button type="button" class="btn-ghost" :aria-label="$t('cosmos.signals.dismissBanner')" @click="intelligenceAlert = null">×</button>
+        </aside>
         <SessionMergeModal v-if="chatStore.sessionMergeSource" :source="chatStore.sessionMergeSource" @close="chatStore.sessionMergeSource = null" />
-        <CosmosPage v-if="chatStore.uiMode === 'cosmos'" ref="cosmosPage" :initial-session="initialCosmosSession" @initial-session-opened="initialCosmosSession = null" />
+        <CosmosPage v-if="chatStore.uiMode === 'cosmos'" ref="cosmosPage" :initial-session="initialCosmosSession"
+          :mark-intelligence-read="intelligenceSignals.markRead" :offer-intelligence-desktop="offerIntelligenceDesktop"
+          @enable-intelligence-desktop="enableIntelligenceDesktop" @initial-session-opened="initialCosmosSession = null" />
         <YeaftPage v-else-if="chatStore.currentView === 'yeaft'" :key="'yeaft:' + classicSurfaceEpoch" />
         <ChatPage v-else :key="'chat:' + classicSurfaceEpoch" />
       </template>
@@ -67,6 +76,7 @@ const App = {
     const authStore = useAuthStore();
     const userPreferences = useUserPreferences();
     const creationsStore = useCreationsStore();
+    const cosmicWebStore = useCosmicWebStore();
     const cosmosPage = Vue.ref(null);
     const initialCosmosSession = Vue.shallowRef(null);
     const classicSurfaceEpoch = Vue.ref(0);
@@ -78,6 +88,47 @@ const App = {
       initialCosmosSession.value = null;
       bossKeyCovered.value = bossKeyCoverStorage(owner);
     }, { immediate: true, flush: 'sync' });
+
+    const intelligenceAlert = Vue.shallowRef(null);
+    const notificationPermission = Vue.ref(window.Notification?.permission);
+    const intelligenceIdentity = Vue.computed(() => {
+      const owner = authStore.initialized && authStore.isAuthenticated && authStore.userId;
+      return owner ? { owner, key: JSON.stringify([owner, authStore.authGeneration]) } : null;
+    });
+    async function openIntelligenceIssue(id) {
+      const key = intelligenceIdentity.value?.key;
+      if (!key || bossKeyCovered.value) return;
+      intelligenceAlert.value = null;
+      if (chatStore.uiMode !== 'cosmos') {
+        chatStore.setUiMode('cosmos');
+        await Vue.nextTick();
+      }
+      if (key === intelligenceIdentity.value?.key && !bossKeyCovered.value) cosmosPage.value?.openIntelligenceIssue(id);
+    }
+    const intelligenceSignals = createIntelligenceSignals({
+      identity: () => intelligenceIdentity.value,
+      publish: items => {
+        cosmicWebStore.intelligenceSignals = items;
+        notificationPermission.value = window.Notification?.permission;
+        if (!items.some(item => item.id === intelligenceAlert.value?.id && item.alert)) intelligenceAlert.value = null;
+      },
+      announce: item => { intelligenceAlert.value = item; },
+      canAnnounce: () => !bossKeyCovered.value,
+      openIssue: openIntelligenceIssue,
+      t,
+    });
+    const offerIntelligenceDesktop = Vue.computed(() => notificationPermission.value === 'default'
+      && cosmicWebStore.intelligenceSignals?.some(item => item.desktop));
+    async function enableIntelligenceDesktop() {
+      await intelligenceSignals.requestPermission();
+      notificationPermission.value = window.Notification?.permission;
+    }
+    Vue.watch(intelligenceIdentity, intelligenceSignals.bindIdentity, { immediate: true, flush: 'sync' });
+    Vue.watch(bossKeyCovered, covered => {
+      if (covered) intelligenceAlert.value = null;
+      else void intelligenceSignals.refresh();
+    });
+    Vue.onBeforeUnmount(intelligenceSignals.dispose);
 
     function closeOldSurfaces() {
       // An explicit jump (including to the current route or to Loading)
@@ -227,6 +278,7 @@ const App = {
     return {
       authStore,
       chatStore, cosmosPage, initialCosmosSession, classicSurfaceEpoch, bossKeyCovered, onBossKey, leaveBossKeyCover, moveSessionHistory,
+      intelligenceAlert, intelligenceSignals, offerIntelligenceDesktop, enableIntelligenceDesktop, openIntelligenceIssue,
     };
   }
 };

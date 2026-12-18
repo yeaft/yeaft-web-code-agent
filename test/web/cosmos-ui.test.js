@@ -3282,10 +3282,13 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
   let wrapper = null;
   let savedGlobalPinia;
   let savedWindowPinia;
+  let savedVue;
 
   beforeEach(() => {
     savedGlobalPinia = globalThis.Pinia;
     savedWindowPinia = window.Pinia;
+    savedVue = globalThis.Vue;
+    globalThis.Vue = Vue;
   });
 
   afterEach(() => {
@@ -3295,6 +3298,7 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     }
     globalThis.Pinia = savedGlobalPinia;
     window.Pinia = savedWindowPinia;
+    globalThis.Vue = savedVue;
   });
 
   it('tracks reply previews across pruning, marks unread accurately when Cosmos drawer is closed, acknowledges signals atomically, and orders waiting > unread > running', async () => {
@@ -3716,6 +3720,7 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
           SettingsPanel: true,
           AgentSettingsPanel: true,
           SessionSettingsModal: true,
+          CosmosWebOverlay: true,
         },
       },
     });
@@ -3780,6 +3785,30 @@ describe('Cosmos Interstellar Signal Stream (Unified Top-Right Replies, Schedule
     await flushPromises();
     expect(wrapper.vm.signalPopoverOpen).toBe(false);
     expect(wrapper.vm.drawerOpen).toBe(true);
+
+    // An issue is not a Session: use its read handler, and navigate before opening the issue reader.
+    const markIntelligenceRead = vi.fn().mockResolvedValue(true);
+    await wrapper.setProps({ markIntelligenceRead });
+    const issueReader = vi.fn(() => expect(wrapper.vm.currentBand).toBe('web'));
+    const webStore = wrapper.vm.cosmicWebStore;
+    const originalReader = webStore.openDailyBriefing;
+    const originalEnter = webStore.enterWebBand;
+    webStore.openDailyBriefing = issueReader;
+    webStore.enterWebBand = vi.fn();
+    const intelligenceSignal = { kind: 'unread', intelligenceId: 'weekly-issue' };
+    ackSpy.mockClear();
+    await wrapper.vm.onDismissSignal(intelligenceSignal);
+    expect(markIntelligenceRead).toHaveBeenCalledExactlyOnceWith('weekly-issue');
+    expect(ackSpy).not.toHaveBeenCalled();
+    try {
+      await wrapper.vm.onOpenSignal(intelligenceSignal);
+      await Vue.nextTick();
+    } finally {
+      webStore.openDailyBriefing = originalReader;
+      webStore.enterWebBand = originalEnter;
+    }
+    expect(issueReader).toHaveBeenCalledExactlyOnceWith({ issueId: 'weekly-issue' });
+    expect(wrapper.vm.drawerOpen).toBe(false);
 
     // Unmounting CosmosPage resets yeaftConversationCovered to false for Classic mode
     wrapper.unmount();

@@ -8,6 +8,16 @@ Hover over a planet and choose **Upgrade Agent** in its preview header to update
 
 Agent and Session settings use the target planet’s palette, including menus and file pickers. Changing the selected Agent in LLM settings changes both the palette and the configuration you are editing.
 
+## Daily Intelligence
+
+In **Cosmic Web → Daily Intelligence → Settings**, choose an online Agent with intelligence support, a language, a time zone and what you want to follow. Generate an edition manually, or opt into daily generation (08:00 by default). Optionally add weekly (Monday) and monthly (first day) editions. Each edition uses your Agent's model quota for a draft and a separate review. Opening an archive or a notification does not generate an edition.
+
+- The server starts generation at the selected local time, even with no browser open. If the Agent is offline it waits for that Agent on the same local day. Empty periods are skipped. A failed or interrupted attempt is not automatically repeated; retrying may incur a charge. An unreviewed digest contains only feed excerpts, not forecasts.
+- Daily, weekly and monthly editions cover the last 24 hours, 7 and 30 days. They sample subscribed public events, not private RSS. The raw feed normally lasts 14 days; monthly coverage also uses previous daily snapshots, so it can be partial. Expand citations for the saved evidence. Dashed links on the star map indicate hypotheses, not causation.
+- Follow up to 12 outlooks. Later daily editions can record supporting or contrary evidence and signal a change. The original prediction stays intact. Archives last 30, 60 or 90 days; followed judgments and updates remain until removed. Changing Agent, project, summary or focus starts a new analysis context. Older issues stay readable but their judgments are no longer sent for review.
+- Only the selected project name and the summary you provide are shared as project context. No project instructions, files or session history are read for analysis. Unlink it in settings to stop future sharing. Do not enter secrets.
+- Unread issues appear in Cosmos signals. Desktop notifications require notification settings, browser permission and an open app. They omit headlines. The first open client to claim an issue can notify; opening the issue syncs its read status.
+
 ## General
 
 - **Theme** — Light / Dark

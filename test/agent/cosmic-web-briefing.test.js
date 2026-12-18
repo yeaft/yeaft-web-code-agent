@@ -92,7 +92,7 @@ describe('Cosmic Web skill', () => {
 
   it('loads bundled guidance by default and caps a higher-priority user override without frontmatter', () => {
     expect(loadCosmicWebSkillGuidance({ yeaftDir })).toEqual({
-      text: parseSkill(readFileSync(join(bundled, skillPath), 'utf8')).content, source: 'bundled',
+      text: parseSkill(readFileSync(join(bundled, skillPath), 'utf8')).content.replace(/\r\n/g, '\n'), source: 'bundled',
     });
     const guidance = 'Lead with reliability. '.repeat(450);
     writeOverride(`\uFEFF<!-- local preference -->\r\n---\r\nname: cosmic-web\r\n---\r\n${guidance}`);

@@ -1,7 +1,7 @@
 /**
  * CosmosWebReaderModal — Full-screen centered Cosmic Glass Magazine Dialog for:
  *  Mode A: Expanded AI Web-Researched Deep Intelligence Report (68ch comfortable typography)
- *  Mode B: Daily AI Star Briefing (multi-domain synthesis + signals + whispering prompts)
+ *  Mode B: Daily Intelligence archive and explicit legacy AI briefing
  *
  * Uses Pinia `useCosmicWebStore`, `renderSafeMessageMarkdown`, and `$t('cosmos.web.*')`.
  */
@@ -21,6 +21,7 @@ import {
   computeAgentPopoverStyle,
 } from '../../../cosmos/web-composer.js';
 import { getLocale, t } from '../../../utils/i18n.js';
+import CosmosWebIntelligenceArchive from './CosmosWebIntelligenceArchive.js';
 
 const PERSPECTIVE_OPTIONS = [
   { id: 'balanced', labelKey: 'cosmos.web.prefs.perspectiveBalanced', shortKey: 'cosmos.web.report.perspectiveBalancedShort' },
@@ -65,6 +66,7 @@ function mergeCommunityComments(aiComments, clusterComments) {
 
 export default {
   name: 'CosmosWebReaderModal',
+  components: { CosmosWebIntelligenceArchive },
   props: {
     agents: {
       type: Array,
@@ -100,6 +102,9 @@ export default {
   computed: {
     isDailyMode() {
       return Boolean(this.webStore.dailyBriefingOpen);
+    },
+    isArchiveMode() {
+      return this.isDailyMode && !this.webStore.dailyBriefingLegacy;
     },
     isExpandedReportMode() {
       return Boolean(this.webStore.readerOpen && this.webStore.readerExpanded && !this.webStore.dailyBriefingOpen);
@@ -329,6 +334,16 @@ export default {
     },
   },
   watch: {
+    isArchiveMode(open, wasOpen) {
+      if (!this.isOpen || open === wasOpen) return;
+      this.agentPickerOpen = false;
+      this.$nextTick(() => {
+        this.$refs.modalShell?.focus();
+        if (this.$refs.modalBodyRef) this.$refs.modalBodyRef.scrollTop = 0;
+        this.attachComposerResizeObserver();
+        this.syncComposerHeight();
+      });
+    },
     briefingCapableAgents(list) {
       if (this.briefAgentId && !list.some((a) => a.id === this.briefAgentId)) {
         this.briefAgentId = '';
@@ -363,6 +378,7 @@ export default {
             this._previousActiveElement = null;
             this._dockRequested = false;
             this.$nextTick(() => {
+              if (closedMode === 'daily' && this.webStore.intelligenceLink) return;
               if (dockRequested) {
                 this.$emit('restore-focus', { mode: closedMode, reason: 'dock' });
                 return;
@@ -551,8 +567,13 @@ export default {
     getFocusableElements(root) {
       if (!root) return [];
       return Array.from(
-        root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'),
-      ).filter((el) => !el.disabled && el.getAttribute('aria-hidden') !== 'true');
+        root.querySelectorAll('button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])'),
+      ).filter((el) => {
+        const closedDetails = el.closest('details:not([open])');
+        return !(el.hasAttribute('tabindex') && el.tabIndex < 0) && !el.disabled && getComputedStyle(el).display !== 'none'
+          && !el.closest('[hidden], [inert], [aria-hidden="true"]')
+          && (!closedDetails || (el.tagName === 'SUMMARY' && el.parentElement === closedDetails));
+      });
     },
     handleModalKeydown(e) {
       if (!this.isOpen || this.webStore.lightboxMedia) return;
@@ -683,7 +704,7 @@ export default {
       });
     },
     regenerateDaily() {
-      this.webStore.openDailyBriefing({
+      this.webStore.openLegacyDailyBriefing({
         agentId: this.briefAgentId || undefined,
         perspective: this.briefPerspective,
         force: true,
@@ -869,17 +890,21 @@ export default {
       :inert="Boolean(webStore.lightboxMedia)"
       role="dialog"
       aria-modal="true"
-      :aria-label="isDailyMode ? (daily?.headline || $t('cosmos.web.daily.title')) : (cluster?.headline || $t('cosmos.web.report.badge'))"
+      :aria-label="isArchiveMode ? $t('cosmos.web.intelligence.title') : isDailyMode ? (daily?.headline || $t('cosmos.web.daily.title')) : (cluster?.headline || $t('cosmos.web.report.badge'))"
       @pointerdown.stop
       @wheel.stop
       @click.self="closeModal"
       @keydown.esc.stop.prevent="onBackdropEsc"
     >
-      <div ref="modalShell" class="cw-modal-shell cw-reader-modal" tabindex="-1">
+      <div ref="modalShell" class="cw-modal-shell cw-reader-modal" :class="{ 'cw-intel-modal': isArchiveMode }" tabindex="-1">
         <!-- Fixed Weightless Header -->
         <header class="cw-modal-header">
           <div class="cw-modal-header-left">
-            <template v-if="isDailyMode">
+            <template v-if="isArchiveMode">
+              <span class="cw-badge cw-badge-accent" aria-hidden="true">✦</span>
+              <h2 class="cw-modal-title">{{ $t('cosmos.web.intelligence.title') }}</h2>
+            </template>
+            <template v-else-if="isDailyMode">
               <span class="cw-badge cw-badge-accent">{{ $t('cosmos.web.daily.badge') }}</span>
               <h2 class="cw-modal-title">{{ daily?.headline || $t('cosmos.web.daily.title') }}</h2>
             </template>
@@ -893,6 +918,9 @@ export default {
           </div>
 
           <div class="cw-modal-header-actions">
+            <button v-if="isDailyMode && !isArchiveMode" type="button" class="cw-text-btn" @click="webStore.openDailyBriefing()">
+              {{ $t('cosmos.web.intelligence.backToArchive') }}
+            </button>
             <template v-if="!isDailyMode && cluster">
               <button
                 type="button"
@@ -924,9 +952,11 @@ export default {
         </header>
 
         <!-- Scrollable Magazine Body -->
-        <div ref="modalBodyRef" class="cw-modal-body cw-reader-body">
+        <div ref="modalBodyRef" class="cw-modal-body cw-reader-body" :class="{ 'cw-intel-body': isArchiveMode }">
+          <CosmosWebIntelligenceArchive v-if="isArchiveMode" :key="webStore.intelligenceOpenRevision" :store="webStore"
+            @legacy="webStore.openLegacyDailyBriefing()" />
           <!-- MODE B: Daily AI Star Briefing -->
-          <div v-if="isDailyMode" class="cw-reading-column">
+          <div v-else-if="isDailyMode" class="cw-reading-column">
             <div class="cw-daily-controls">
               <label class="cw-inline-field">
                 <span>{{ $t('cosmos.web.prefs.perspectiveLabel') }}</span>
@@ -1555,7 +1585,7 @@ export default {
         </div>
 
         <!-- Fixed Two-Row Atmospheric Bottom Composer -->
-        <footer class="cw-modal-footer">
+        <footer v-if="!isArchiveMode" class="cw-modal-footer">
           <div ref="modalComposerBar" class="cw-composer-bar">
             <textarea
               ref="dispatchInput"

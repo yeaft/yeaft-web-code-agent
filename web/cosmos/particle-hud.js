@@ -862,9 +862,11 @@ export function drawCosmosHud(ctx, w, h, st = {}, webGraph, galaxyBooks = [], ag
     ctx.save();
     ctx.globalAlpha = webAlpha;
     const webCenterShiftX = Number(layout?.webCenterShiftX || 0);
-    const hoveredClusterId = layout?.webHoveredClusterId || null;
-    const selectedClusterId = layout?.webSelectedClusterId || null;
-    const focusedDomainId = layout?.webFocusedDomainId || null;
+    const evidence = layout.webEvidence?.nodeIds.size ? layout.webEvidence : null;
+    const focusStrength = evidence ? (layout.webEvidenceStrength ?? 1) : 0;
+    const hoveredClusterId = evidence ? null : layout.webHoveredClusterId;
+    const selectedClusterId = evidence ? layout.webSelectedEvidenceId : layout.webSelectedClusterId;
+    const focusedDomainId = evidence ? null : layout.webFocusedDomainId;
     const webZoom = Number.isFinite(layout.webZoom) ? layout.webZoom : 1;
     const lodTier = layout.webLodTier ?? getWebLodTier(webZoom);
     const proj = layout.webProjected ?? projectCosmicWeb(webGraph, w, h, st, {
@@ -900,7 +902,7 @@ export function drawCosmosHud(ctx, w, h, st = {}, webGraph, galaxyBooks = [], ag
       if (!pa || !pb) continue;
       const na = webGraph.nodes[e.a], nb = webGraph.nodes[e.b];
       const domainMatch = !focusedDomainId || na.domainId === focusedDomainId || nb.domainId === focusedDomainId;
-      const dim = domainMatch ? 1.0 : 0.28;
+      const dim = evidence ? 1 - focusStrength * 0.85 : domainMatch ? 1.0 : 0.28;
       const mx = (pa.x + pb.x) * 0.5 - (pb.y - pa.y) * e.curve;
       const my = (pa.y + pb.y) * 0.5 + (pb.x - pa.x) * e.curve;
       if (!onScreen(pa, pb, mx, my)) continue;
@@ -946,7 +948,8 @@ export function drawCosmosHud(ctx, w, h, st = {}, webGraph, galaxyBooks = [], ag
       if (!pa || !pb) continue;
       const mx = (pa.x + pb.x) * 0.5 - (pb.y - pa.y) * ce.curve, my = (pa.y + pb.y) * 0.5 + (pb.x - pa.x) * ce.curve;
       if (!onScreen(pa, pb, mx, my)) continue;
-      const pulseVisibility = reveal(Math.max(pa.node.lodTier || 1, pb.node.lodTier || 1)) * (ce.kind === 'story' ? 0.5 : 1);
+      const pulseVisibility = reveal(Math.max(pa.node.lodTier || 1, pb.node.lodTier || 1))
+        * (ce.kind === 'story' ? 0.5 : 1) * (1 - focusStrength * 0.88);
       const evalQ = (tVal) => { const mt = 1 - tVal; return [mt * mt * pa.x + 2 * mt * tVal * mx + tVal * tVal * pb.x, mt * mt * pa.y + 2 * mt * tVal * my + tVal * tVal * pb.y]; };
       const [hx, hy] = evalQ(pl.t), [tx, ty] = evalQ(Math.max(0, Math.min(1, pl.t - pl.dir * (pl.burst ? 0.24 : 0.16))));
       const [r, g, b] = pl.col || [138, 212, 255];
@@ -959,6 +962,21 @@ export function drawCosmosHud(ctx, w, h, st = {}, webGraph, galaxyBooks = [], ag
       dotG.addColorStop(0, `rgba(255, 255, 255, ${Math.min(1, 0.95 * pl.life * pulseVisibility)})`);
       dotG.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
       ctx.fillStyle = dotG; ctx.beginPath(); ctx.arc(hx, hy, headR, 0, Math.PI * 2); ctx.fill();
+    }
+
+    if (evidence?.links.length) {
+      ctx.save();
+      ctx.globalAlpha = webAlpha * focusStrength;
+      ctx.setLineDash?.([5, 5]);
+      for (const [a, b] of evidence.links) {
+        const pa = proj[a], pb = proj[b];
+        if (!pa || !pb || (!pa.visible && !pb.visible)) continue;
+        const active = Boolean(selectedClusterId && (pa.node.clusterId === selectedClusterId || pb.node.clusterId === selectedClusterId));
+        ctx.strokeStyle = `rgba(244, 194, 122, ${active ? 0.95 : 0.62})`;
+        ctx.lineWidth = active ? 1.8 : 1.2;
+        ctx.beginPath(); ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y); ctx.stroke();
+      }
+      ctx.restore();
     }
 
     const satellites = layout.webSatellites;
@@ -987,8 +1005,9 @@ export function drawCosmosHud(ctx, w, h, st = {}, webGraph, galaxyBooks = [], ag
       const isSelected = Boolean(selectedClusterId && n.clusterId === selectedClusterId);
       const isFocusedHub = Boolean(focusedDomainId && n.isHub && n.domainId === focusedDomainId);
       const domainMatch = !focusedDomainId || n.domainId === focusedDomainId;
-      const dim = (domainMatch || isHovered || isSelected) ? 1.0 : 0.34;
-      const visibility = isHovered || isSelected || n.watchHit ? 1 : reveal(n.lodTier || 1);
+      const isEvidenceStar = evidence?.nodeIds.has(n.id);
+      const dim = evidence ? (isEvidenceStar ? 1 : 1 - focusStrength * 0.78) : (domainMatch || isHovered || isSelected) ? 1.0 : 0.34;
+      const visibility = isHovered || isSelected || isEvidenceStar || n.watchHit ? 1 : reveal(n.lodTier || 1);
       const pulse = (0.78 + 0.22 * Math.sin(time * 1.4 + (n.phase || 0)) + n.excite * 0.78) * dim * visibility;
       const rad = (n.isHub ? 6.4 : 2.5) * (n.baseR || 1) * p.persp * (1 + n.excite * 0.45)
         * (0.78 + visibility * 0.22) * (1 + Math.min(4, Math.max(0, webZoom - 1)) * 0.08);
@@ -1005,9 +1024,10 @@ export function drawCosmosHud(ctx, w, h, st = {}, webGraph, galaxyBooks = [], ag
         ctx.lineWidth = 1.25;
         ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(0.1, wr), 0, Math.PI * 2); ctx.stroke();
       }
-      if (isHovered || isSelected || isFocusedHub) {
+      if (isEvidenceStar || isHovered || isSelected || isFocusedHub) {
         const hr = rad * (n.isHub ? 2.1 : 2.8) + Math.sin(time * 3.2) * 1.4;
-        ctx.strokeStyle = isSelected || isFocusedHub ? 'rgba(124, 196, 255, 0.86)' : 'rgba(242, 247, 255, 0.78)';
+        ctx.strokeStyle = isEvidenceStar ? `rgba(244, 194, 122, ${(isSelected ? 1 : 0.72) * focusStrength})`
+          : isSelected || isFocusedHub ? 'rgba(124, 196, 255, 0.86)' : 'rgba(242, 247, 255, 0.78)';
         ctx.lineWidth = isSelected || isFocusedHub ? 1.6 : 1.2;
         ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(0.1, hr), 0, Math.PI * 2); ctx.stroke();
       } else if (n.unread && !n.isHub && !webGraph.isAmbient) {

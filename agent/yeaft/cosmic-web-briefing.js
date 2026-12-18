@@ -14,6 +14,7 @@ import { resolveDecisionModel } from './decision/runner.js';
 import { boundedText, composeDecisionSystemPrompt, parseDecisionJsonObject } from './decision/prompts/shared.js';
 import webSearch from './tools/web-search.js';
 import { createWebResearchState, withWebDeadline } from './web-research.js';
+import { INTELLIGENCE_TIMEOUT_MS, runCosmicWebIntelligence } from './cosmic-web-intelligence.js';
 
 export const COSMIC_WEB_BRIEFING_CAPABILITY = 'cosmic_web_briefing';
 export const COSMIC_WEB_RESEARCH_CAPABILITY = 'cosmic_web_research';
@@ -36,7 +37,7 @@ const MAX_PAGE_BYTES = 512 * 1024;
 const MAX_HTML_SCAN_CHARS = 150_000;
 const MAX_TOTAL_EVIDENCE_CHARS = 24_000;
 const MAX_RESPONSE_CHARS = 64_000;
-const MODES = new Set(['brief', 'synthesize', 'daily_briefing', 'follow_up', 'topic_radar']);
+const MODES = new Set(['brief', 'synthesize', 'daily_briefing', 'follow_up', 'topic_radar', 'intelligence']);
 const LENSES = Object.freeze({
   balanced: 'Balance context, key facts, direct effects, and uncertainties.',
   engineering: 'Focus on implementation, constraints, benchmark conditions, security, and operational impact.',
@@ -1746,8 +1747,9 @@ async function researchBriefing({ mode, stream, finalCall, params, news, evidenc
   return finalCall({ ...params, messages: finalMessages, tools: [] });
 }
 
-async function callWithDeadline(work, signal) {
+async function callWithDeadline(work, signal, timeoutMs = TIMEOUT_MS) {
   if (signal?.aborted) throw new BriefingError('Cosmic Web briefing cancelled');
+  if (timeoutMs <= 0) throw new BriefingError('Cosmic Web briefing timed out');
   const controller = new AbortController();
   let timer;
   let onAbort;
@@ -1759,7 +1761,7 @@ async function callWithDeadline(work, signal) {
     };
     onAbort = () => stop('Cosmic Web briefing cancelled');
     signal?.addEventListener('abort', onAbort, { once: true });
-    timer = setTimeout(() => stop('Cosmic Web briefing timed out'), TIMEOUT_MS);
+    timer = setTimeout(() => stop('Cosmic Web briefing timed out'), timeoutMs);
     timer.unref?.();
   });
   try {
@@ -1774,7 +1776,7 @@ async function callWithDeadline(work, signal) {
 }
 
 /** Run an isolated editorial query, without a Session or the general tool registry. */
-export async function runCosmicWebBriefing({ mode, perspective = 'balanced', language, payload, config, adapter, yeaftDir, bundledSkillsDir, signal, toolExecutors, schemaVersion = 2 } = {}) {
+export async function runCosmicWebBriefing({ mode, perspective = 'balanced', language, payload, config, adapter, yeaftDir, bundledSkillsDir, signal, toolExecutors, schemaVersion = 2, deadline } = {}) {
   const started = performance.now();
   validateOptions(mode, perspective);
   const model = resolveDecisionModel(config);
@@ -1784,6 +1786,16 @@ export async function runCosmicWebBriefing({ mode, perspective = 'balanced', lan
   const stream = typeof streamMethod === 'function' ? streamMethod.bind(requestAdapter) : undefined;
   const call = typeof requestAdapter?.call === 'function' ? requestAdapter.call.bind(requestAdapter) : undefined;
   if (!stream && !call) throw new BriefingError('Cosmic Web briefing provider unavailable');
+  const finalCall = call || (params => collectStream(stream, params));
+  const skill = loadCosmicWebSkillGuidance({ yeaftDir: yeaftDir || config?.dir, bundledSkillsDir });
+  const outputLanguage = languageFor(language || config?.language);
+  if (mode === 'intelligence') {
+    const result = await runCosmicWebIntelligence({ payload, perspective, lens: LENSES[perspective], language: outputLanguage,
+      guidance: skill.text, model, call: finalCall, signal, deadline: deadline ?? started + INTELLIGENCE_TIMEOUT_MS,
+      withDeadline: callWithDeadline });
+    if (!result) throw new BriefingError('Invalid Cosmic Web intelligence input: expected a dated period with public events');
+    return { result, meta: { model, skillSource: skill.source, durationMs: Math.round(performance.now() - started) } };
+  }
   const effectiveSchema = schemaVersion === 1 && (mode === 'brief' || mode === 'synthesize') ? 1 : 2;
   // Research is opt-in (payload.research === true) and strictly blocked for owner-private feeds/stories and v1 servers.
   const hasPrivateDomainStory = Array.isArray(payload?.domains)
@@ -1793,8 +1805,6 @@ export async function runCosmicWebBriefing({ mode, perspective = 'balanced', lan
     && payload?.isPrivateSource !== true
     && !hasPrivateDomainStory
     && (mode === 'topic_radar' || payload?.research === true);
-  const skill = loadCosmicWebSkillGuidance({ yeaftDir: yeaftDir || config?.dir, bundledSkillsDir });
-  const outputLanguage = languageFor(language || config?.language);
   const system = buildSystemPrompt({ mode, perspective, language: outputLanguage, guidance: skill.text, research, schemaVersion: effectiveSchema });
   const followUpMode = mode === 'follow_up';
   const priorMediaUrls = followUpMode ? collectPriorMediaUrls(payload) : new Set();
@@ -1803,7 +1813,6 @@ export async function runCosmicWebBriefing({ mode, perspective = 'balanced', lan
   const messages = [{ role: 'user', content: frame('untrusted_news_data', news) }];
   const scope = `cosmic-web:${randomUUID()}`;
   const requestIdentity = { instanceScope: scope, ownerScope: scope, sessionId: scope, vpId: scope, threadId: scope };
-  const finalCall = call || (params => collectStream(stream, params));
   let response;
   try {
     response = await callWithDeadline(bounded => {
@@ -1860,12 +1869,17 @@ export async function handleCosmicWebAiRequest(msg, { yeaftDir, sendToServer, lo
     try {
       const { mode, perspective = 'balanced', language, payload, schemaVersion } = msg ?? {};
       validateOptions(mode, perspective);
-      const config = await loadConfigFn({ dir: yeaftDir });
-      if (signal.aborted) return;
-      const adapter = await createAdapterFn(config);
+      const deadline = mode === 'intelligence' ? performance.now() + INTELLIGENCE_TIMEOUT_MS : undefined;
+      const setup = async bounded => {
+        const config = await loadConfigFn({ dir: yeaftDir });
+        bounded.throwIfAborted();
+        const adapter = await createAdapterFn(config);
+        return { config, adapter };
+      };
+      const { config, adapter } = deadline === undefined ? await setup(signal) : await callWithDeadline(setup, signal, deadline - performance.now());
       if (signal.aborted) return;
       const negotiatedSchema = schemaVersion === 2 ? 2 : 1;
-      const { result, meta } = await runCosmicWebBriefing({ mode, perspective, language, payload, config, adapter, yeaftDir, signal, schemaVersion: negotiatedSchema });
+      const { result, meta } = await runCosmicWebBriefing({ mode, perspective, language, payload, config, adapter, yeaftDir, signal, schemaVersion: negotiatedSchema, deadline });
       Object.assign(reply, { ok: true, result, meta });
     } catch (error) {
       reply.error = error instanceof BriefingError ? error.message : 'Cosmic Web briefing unavailable';

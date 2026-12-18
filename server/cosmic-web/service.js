@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createIntelligence } from './intelligence.js';
 import { CONFIG } from '../config.js';
 import { userDb } from '../db/user-db.js';
 import * as db from '../db/cosmic-web-db.js';
@@ -1261,6 +1262,8 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     return { added: results.reduce((sum, r) => sum + (r.added ?? 0), 0), failed: results.filter(r => r.failed).length,
       updatedAt: now(), ...metadata(userId, preferred(userId)) };
   }
+  const intelligence = createIntelligence({ now, active: isUserActive, preferences: preferred, requestAi,
+    clusters: user => filtered(user, {}, false), signal: () => controller.signal });
   function startScheduler() {
     if (timer || !autoRefresh()) return false;
     if (stopping) {
@@ -1284,6 +1287,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
           .finally(() => { if (schedulerRun === run) schedulerRun = undefined; });
       } catch (err) { console.error('[CosmicWeb] Scheduler failed:', err.message); }
     };
+    intelligence.start();
     initialTimer = setTimeout(tick, 0);
     initialTimer.unref();
     timer = setInterval(tick, refreshTtl + Math.floor(Math.random() * 25_000));
@@ -1292,6 +1296,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
   }
   function stopScheduler() {
     stopping = true;
+    intelligence.stop();
     clearTimeout(initialTimer); clearInterval(timer);
     initialTimer = timer = schedulerRun = undefined;
     controller.abort();
@@ -1347,6 +1352,7 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
   }
 
   return {
+    intelligence,
     bootstrap(userId, userRole) {
       const preferences = preferred(userId);
       swr(userId, preferences);

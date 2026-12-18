@@ -15,6 +15,7 @@ import {
 } from './star-systems.js';
 import { fillGpuParticles, drawCosmosHud } from './particle-hud.js';
 import { computeWebLodLayout, projectCosmicWeb, WEB_ZOOM_LIMITS } from './web-graph.js';
+import { fitWebEvidenceFrame } from './web-evidence.js';
 import {
   tickCosmicEvents,
   computeEventFrames,
@@ -694,15 +695,28 @@ export function stepCosmosFrame(now, ctx) {
   const drawerRightEdge = webDrawerDocked
     ? (Number.isFinite(ui.webDrawerRightEdge) ? ui.webDrawerRightEdge : w - webDrawerWidth - 16)
     : w;
-  const webProjectionOpts = { centerShiftX: webCenterShiftX,
+  const evidence = activeWebGraph && ui.webEvidence;
+  const frame = evidence && fitWebEvidenceFrame(activeWebGraph, evidence.indices, w, h, ui.isCompact);
+  const normalView = { centerShiftX: webCenterShiftX, centerShiftY: 0, scale: 1, rotationMix: 0,
     webZoom: webCamera.zoom, webPanX: webCamera.panX, webPanY: webCamera.panY };
+  let webProjectionOpts = normalView;
+  if (frame || anim.webEvidenceView) {
+    const target = frame ? { ...frame, rotationMix: 1, webZoom: 1, webPanX: 0, webPanY: 0 } : normalView;
+    const view = anim.webEvidenceView ||= { ...normalView };
+    for (const key of Object.keys(normalView)) view[key] = approachWebTarget(view[key], target[key], normalView[key]);
+    webProjectionOpts = view;
+    if (!frame && view.rotationMix === 0) anim.webEvidenceView = null;
+  }
   const webProjected = activeWebGraph ? projectCosmicWeb(activeWebGraph, w, h, anim, webProjectionOpts) : [];
   const hideWebNodes = band !== 'web' || webFullAlpha < 0.18 || ui.webModalOpen || !activeWebGraph || activeWebGraph.isAmbient;
   const webLod = computeWebLodLayout(hideWebNodes ? [] : webProjected, {
-    w, h, webZoom: webCamera.zoom, drawerRightEdge,
+    w, h, webZoom: webProjectionOpts.webZoom,
+    drawerRightEdge: frame?.rightEdge ?? drawerRightEdge,
+    bottomEdge: frame?.bottomEdge,
+    evidenceNodeIds: evidence?.nodeIds,
     focusedDomainId: ui.webFocusedDomainId,
-    selectedClusterId: ui.webSelectedClusterId,
-    hoveredClusterId: ui.webHoveredClusterId,
+    selectedClusterId: evidence ? ui.webSelectedEvidenceId : ui.webSelectedClusterId,
+    hoveredClusterId: evidence ? null : ui.webHoveredClusterId,
     activeClusterDetail: ui.webActiveClusterDetail ?? ui.activeClusterDetail,
   });
 
@@ -716,9 +730,10 @@ export function stepCosmosFrame(now, ctx) {
         continue;
       }
       const { node, labelX, labelY, labelMaxWidth } = webLod.projectedById.get(key);
-      const active = node.clusterId != null
-        && (node.clusterId === ui.webSelectedClusterId || node.clusterId === ui.webHoveredClusterId);
-      const domainMatch = active || !ui.webFocusedDomainId || node.domainId === ui.webFocusedDomainId;
+      const active = node.clusterId != null && (evidence
+        ? node.clusterId === ui.webSelectedEvidenceId
+        : node.clusterId === ui.webSelectedClusterId || node.clusterId === ui.webHoveredClusterId);
+      const domainMatch = evidence || active || !ui.webFocusedDomainId || node.domainId === ui.webFocusedDomainId;
       const opacity = webFullAlpha * (node.isHub ? 0.96 : 0.9) * (domainMatch ? 1 : 0.42);
       el.style.display = 'inline-flex';
       el.style.opacity = String(opacity.toFixed(3));
@@ -786,7 +801,9 @@ export function stepCosmosFrame(now, ctx) {
     starDensity: constants.starDensity,
     bhParams,
     galParams,
-    webParams,
+    webParams: webProjectionOpts.rotationMix > 0 && webFullAlpha > 0.01
+      ? { ...webParams, alpha: webParams.alpha * (1 - webProjectionOpts.rotationMix * 0.65) }
+      : webParams,
     particleData: gpuParticles,
     particleCount,
     eventDraw: primaryEventDraw,
@@ -815,7 +832,7 @@ export function stepCosmosFrame(now, ctx) {
         soarPhase: voyage?.flightPhase || 0,
         voyageWarp,
         webCenterShiftX,
-        webZoom: webCamera.zoom,
+        webZoom: webProjectionOpts.webZoom,
         webPanX: webCamera.panX,
         webPanY: webCamera.panY,
         webProjected,
@@ -824,6 +841,9 @@ export function stepCosmosFrame(now, ctx) {
         webHoveredClusterId: ui.webHoveredClusterId || null,
         webSelectedClusterId: ui.webSelectedClusterId || null,
         webFocusedDomainId: ui.webFocusedDomainId || null,
+        webEvidence: evidence,
+        webEvidenceStrength: webProjectionOpts.rotationMix,
+        webSelectedEvidenceId: ui.webSelectedEvidenceId,
       }, (ec, ew, eh) => {
         if (eventDraws.length === 0) return;
         const renderedSet = renderInfo.renderedEventUids;

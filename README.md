@@ -71,6 +71,8 @@ Markdown messages render LaTeX formulas locally with KaTeX: use `$E=mc^2$` or `\
 - The current native registry exposes **built-in tools** for files/patches, shell and background jobs, Git worktrees, search, Web access, images, notebooks, planning, and sub-agent/VP orchestration. Skills and MCP can extend that registry.
 - Provider context uses a bounded, disposable window of the current Session’s persisted turns. Post-turn compact remains a separate history-window optimization; it does not reactivate Dream or H2-AMS memory.
 
+**Cosmic Web → Daily Intelligence** turns public news into cited reports, alternative explanations and trackable outlooks. [Scheduling, model usage and privacy](docs/guide/user/settings.md#daily-intelligence) are opt-in.
+
 ## Quick start
 
 ### Local, single-machine evaluation

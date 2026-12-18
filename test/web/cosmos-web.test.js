@@ -43,7 +43,8 @@ globalThis.Pinia = {
   },
 };
 
-import { zhCN as cosmosZh, en as cosmosEn } from '../../web/i18n/cosmos.js';
+import cosmosZh from '../../web/i18n/zh-CN.js';
+import cosmosEn from '../../web/i18n/en.js';
 import {
   COSMIC_WEB_COLOR_MAP,
   WEB_ZOOM_LIMITS,
@@ -125,7 +126,9 @@ describe('Cosmic Web — i18n, CSS token discipline & 3D semantic graph', () => 
       if (!file.endsWith('.js')) continue;
       const src = readFileSync(resolve(compDir, file), 'utf8');
       for (const match of src.matchAll(/['"](cosmos\.web\.[a-zA-Z0-9_.]+)['"]/g)) {
-        referenced.add(match[1]);
+        if (match[1].endsWith('.')) {
+          expect(enWebKeys.some((key) => key.startsWith(match[1])), `Missing key family: ${match[1]}`).toBe(true);
+        } else referenced.add(match[1]);
       }
     }
     expect(referenced.size).toBeGreaterThan(80);
@@ -705,7 +708,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect('agentId' in capturedBodies.aiBrief).toBe(false);
 
     // Blocker #8: Daily Briefing plain-text overview & canonical headline
-    await webStore.openDailyBriefing();
+    await webStore.openDailyBriefing({ legacy: true });
     expect(capturedBodies.daily.language).toBe('en');
     expect('agentId' in capturedBodies.daily).toBe(false);
 
@@ -855,6 +858,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     webStore.bootstrapped = true;
     webStore.feedLoaded = true;
     webStore.dailyBriefingOpen = true;
+    webStore.dailyBriefingLegacy = true;
     webStore.dailyBriefingData = { headline: 'Brief', overview: 'Ok' };
     // Stale bootstrap snapshot claims ghost-agent is capable & online
     webStore.capableAgents = [{ id: 'ghost-agent', name: 'Ghost Snapshot', online: true }];
@@ -3779,8 +3783,8 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(wrapper.find('.cw-reader-modal .cw-composer-fly-btn').classes()).toContain('cw-composer-icon-btn');
 
     webStore.readerExpanded = false;
-    webStore.dailyBriefingOpen = true;
     webStore.dailyBriefingData = { headline: 'Daily', overview: 'Today', sections: [], signalsToWatch: [], followUps: ['Daily suggestion?'] };
+    await webStore.openLegacyDailyBriefing();
     await flushPromises();
     expect(wrapper.find('.cw-reader-modal .cw-composer-ask-btn').exists()).toBe(false);
     expect(wrapper.find('.cw-reader-modal .cw-composer-fly-btn').classes()).toContain('cw-send-orb');
@@ -3794,7 +3798,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     const enterPayload = wrapper.emitted('dispatch-to-planet').at(-1)[0];
     expect(enterPayload).toMatchObject({ mode: 'fly', userNote: 'Focus on semiconductor capex', aiFollowUp: null });
 
-    webStore.dailyBriefingOpen = true;
+    await webStore.openLegacyDailyBriefing();
     await flushPromises();
     await wrapper.find('.cw-reader-modal textarea.cw-composer-input').setValue('Focus on semiconductor capex');
     await wrapper.find('.cw-reader-modal .cw-composer-fly-btn').trigger('click');
@@ -3803,7 +3807,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(clickPayload).toEqual(enterPayload);
 
     // Clicking a generated daily suggestion still emits aiFollowUp (not userNote)
-    webStore.dailyBriefingOpen = true;
+    await webStore.openLegacyDailyBriefing();
     await flushPromises();
     await wrapper.find('.cw-reader-modal .cw-whisper-btn').trigger('click');
     await flushPromises();
@@ -4548,5 +4552,313 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
 
     wrapper.unmount();
     mountHost.remove();
+  });
+});
+
+describe('Daily Intelligence reader (local API fixtures)', () => {
+  const api = '/api/cosmic-web/intelligence';
+  const today = '2026-12-18';
+  const settings = {
+    enabled: false, agentId: 'agent-a', focus: '', projectId: '', language: 'en', time: '08:00', timeZone: '',
+    weekly: false, monthly: false, notify: true, desktop: false, alerts: true, retentionDays: 90,
+  };
+  const event = (id) => ({ id, title: `Event ${id}`, summary: `Evidence ${id}`, source: 'Wire', domain: 'tech', publishedAt: Date.parse(today), sourceCount: 2 });
+  const issue = (id, period = 'day', extra = {}) => ({
+    id, date: today, period, headline: `Edition ${id}`, read: true, alert: false, createdAt: Date.parse(today),
+    reviewed: true, overview: '<img src=x onerror=alert(1)> Plain-text overview',
+    highlights: [{ text: 'Something changed', eventIds: ['event-a'] }],
+    insights: [{ title: 'What changed', analysis: 'Analysis', alternative: 'Another cause', impact: 'Why care', eventIds: ['event-a', 'event-b'] }],
+    outlooks: [{ claim: 'A testable claim', horizonDays: 35, reason: 'Why track it', support: 'Support', counter: 'Counter', eventIds: ['event-b'] }],
+    updates: [], events: ['event-a', 'event-b', 'uncited'].map(event), ...extra,
+  });
+  const list = ({ id, date, period, headline, read, alert, createdAt }) => ({ id, date, period, headline, read, alert, createdAt });
+  const respond = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+  const wait = () => {
+    let resolve;
+    const promise = new Promise((done) => { resolve = done; });
+    return { resolve, promise };
+  };
+  let store, requests, issues, archive, wrapper;
+  function mountReader() {
+    wrapper = mount(CosmosWebReaderModal, {
+      attachTo: document.body,
+      global: { mocks: { $t: (key, params = {}) => (cosmosEn[key] || key).replace(/\{(\w+)\}/g, (_, name) => params[name]) } },
+    });
+    return wrapper;
+  }
+  const button = (text) => wrapper.findAll('button').find((btn) => btn.text() === text);
+  function installApi(handler = () => {}) {
+    globalThis.fetch = vi.fn(async (url, opts = {}) => {
+      const path = url.replace(api, '');
+      const body = opts.body && JSON.parse(opts.body);
+      requests.push({ path, body, method: opts.method, signal: opts.signal });
+      const result = handler(path, body, opts);
+      if (result) return result;
+      if (path === '') return respond({ ...archive, issues: issues.map(list) });
+      if (path.startsWith('/issues/')) {
+        const entry = issues.find((item) => item.id === decodeURIComponent(path.slice('/issues/'.length)));
+        return entry ? respond(entry) : respond({ error: 'Not found' }, 404);
+      }
+      if (path === '/read') {
+        issues.find((item) => item.id === body.id).read = true;
+        return respond({ ok: true });
+      }
+      throw Error(`Unexpected request ${url}`);
+    });
+  }
+  beforeEach(() => {
+    resetPiniaStores();
+    store = useCosmicWebStore();
+    requests = [];
+    issues = [];
+    archive = {
+      settings: { ...settings }, agents: [{ id: 'agent-a', name: 'Reader Agent' }], projects: [], watches: [], today,
+      state: 'idle', states: { day: 'idle', week: 'idle', month: 'idle' },
+    };
+  });
+  afterEach(() => {
+    wrapper?.unmount();
+    wrapper = null;
+    store.reset();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('deep-links without waiting for the index; marks read, keeps references local, and hands off exact cited events', async () => {
+    issues = [issue('alert/weekly', 'week', { read: false, alert: true }), issue('daily')];
+    const index = wait();
+    installApi((path) => path === '' ? index.promise : null);
+    const staleIndex = { ...archive, issues: issues.map(list) };
+    mountReader();
+    store.intelligenceSignals = [{ id: 'alert/weekly' }, { id: 'daily' }];
+    const readEvents = [];
+    window.addEventListener('cosmic-intelligence-read', (event) => readEvents.push(event.detail), { once: true });
+    const opening = store.openDailyBriefing({ issueId: 'alert/weekly' });
+    await flushPromises();
+    expect(wrapper.get('.cw-intel-masthead h3').text()).toBe('Edition alert/weekly');
+    expect(wrapper.get('.cw-intel-deck').text()).toContain('<img');
+    expect(wrapper.find('.cw-intel-deck img').exists()).toBe(false);
+    expect(wrapper.get('.cw-intel-alert').text()).toBe('Alert');
+    expect(store.intelligenceIssue.read).toBe(true);
+    expect(readEvents).toEqual([{ id: 'alert/weekly' }]);
+    expect(store.intelligenceSignals).toEqual([{ id: 'daily' }]);
+    index.resolve(respond(staleIndex));
+    await opening;
+    await flushPromises();
+    expect(wrapper.get('.cw-intel-history').text()).not.toContain('Unread');
+    expect(requests.map((req) => req.path)).toEqual(['', '/issues/alert%2Fweekly', '/read']);
+
+    const reference = wrapper.get('.cw-intel-ref');
+    expect(reference.attributes('aria-label')).toBe('Reference 1: Event event-a');
+    await reference.trigger('click');
+    expect(wrapper.get('details.cw-intel-sources').element.open).toBe(true);
+    expect(document.activeElement.dataset.reference).toBe('1');
+    expect(wrapper.get('.cw-intel-sources').text()).not.toContain('uncited');
+    await wrapper.get('.cw-intel-evidence .cw-text-btn').trigger('click');
+    expect(store.dailyBriefingOpen).toBe(false);
+    expect(store.intelligenceLink).toEqual({ issueId: 'alert/weekly', title: 'Edition alert/weekly', analysis: 'Something changed', events: [event('event-a')] });
+  });
+
+  it('isolates period phases, filters alert history, and only retries the selected failed edition', async () => {
+    issues = [issue('regular', 'day'), issue('alert', 'day', { date: '2026-12-17', alert: true })];
+    archive.states = { day: 'ready', week: 'failed', month: 'offline' };
+    const generated = wait();
+    installApi((path) => path === '/generate' ? generated.promise : null);
+    mountReader();
+    await store.openDailyBriefing();
+    await wrapper.get('.cw-intel-history input').setValue(true);
+    expect(wrapper.get('.cw-intel-history').text()).not.toContain('Edition regular');
+    expect(wrapper.get('.cw-intel-history').text()).toContain('Edition alert');
+    await button('Monthly').trigger('click');
+    expect(wrapper.text()).toContain('The selected agent is offline.');
+    expect(button('Generate issue')).toBeUndefined();
+    await button('Weekly').trigger('click');
+    expect(wrapper.text()).toContain('The previous generation failed.');
+    await button('Retry generation').trigger('click');
+    expect(wrapper.text()).toContain('Preparing the issue');
+    expect(requests.find((req) => req.path === '/generate').body).toEqual({ period: 'week', retry: true });
+    const edition = issue('new', 'week', { reviewed: false, insights: [], outlooks: [], events: [event('event-a')] });
+    issues.push(edition);
+    archive.states.week = 'ready';
+    generated.resolve(respond(edition));
+    await flushPromises();
+    expect(wrapper.text()).toContain('Fact-only edition');
+    expect(wrapper.get('.cw-intel-masthead h3').text()).toBe('Edition new');
+    expect(button('Generate issue')).toBeUndefined();
+    expect(requests.some((req) => req.path === '/issues/new')).toBe(false);
+  });
+
+  it('reloads a revoked subscription after a conflict without replaying the old consent', async () => {
+    archive.settings = { ...settings, revision: 1, enabled: true, timeZone: 'UTC', projectId: 'private', projectSummary: 'Scope' };
+    archive.projects = [{ id: 'private', name: 'Project', summary: '' }];
+    installApi((path) => {
+      if (path !== '/settings') return null;
+      archive.settings = { ...settings, revision: 2, projectSummary: '' };
+      return respond({ error: 'Conflict' }, 409);
+    });
+    mountReader();
+    await store.openDailyBriefing();
+    await button('Settings').trigger('click');
+    const form = wrapper.get('form');
+    await form.trigger('submit');
+    await flushPromises();
+    expect(store.intelligenceArchive.settings.revision).toBe(2);
+    expect(form.get('input[type="checkbox"]').element.checked).toBe(false);
+    expect(form.find('.cw-intel-project').exists()).toBe(false);
+    expect(requests.filter(req => req.path === '/settings')).toHaveLength(1);
+    await form.get('select:has(option[value="private"])').setValue('private');
+    expect(form.get('.cw-intel-project input').element.checked).toBe(false);
+  });
+
+  it('requires explicit project consent, validates time zones and saves complete settings verbatim over the contract', async () => {
+    archive.projects = [{ id: 'project-a', name: 'Shared project name', summary: 'Only this description is disclosed.' }];
+    installApi((path, body) => {
+      if (path !== '/settings') return null;
+      archive.settings = body;
+      return respond({ ...archive, issues: [] });
+    });
+    mountReader();
+    await store.openDailyBriefing();
+    await button('Settings').trigger('click');
+    const form = wrapper.get('form');
+    await form.get('select:has(option[value="project-a"])').setValue('project-a');
+    expect(form.get('.cw-intel-project').text()).toContain('Only this description is disclosed.');
+    await form.trigger('submit');
+    expect(requests.some((req) => req.path === '/settings')).toBe(false);
+    await form.get('.cw-intel-project input').setValue(true);
+    const timeZone = form.get('input[list]');
+    await timeZone.setValue('Mars/Olympus');
+    await form.trigger('submit');
+    expect(timeZone.attributes('aria-invalid')).toBe('true');
+    expect(requests.some((req) => req.path === '/settings')).toBe(false);
+    await timeZone.setValue('UTC');
+    await form.get('textarea').setValue('  Follow technology  ');
+    await form.trigger('submit');
+    await flushPromises();
+    expect(requests.find((req) => req.path === '/settings')).toMatchObject({ method: 'PUT', body: { ...settings, projectId: 'project-a', timeZone: 'UTC', focus: 'Follow technology' } });
+    expect(wrapper.text()).toContain('Settings saved.');
+  });
+
+  it('supports an owner-written description and only prompts for desktop permission on a deliberate click', async () => {
+    archive.settings.projectSummary = '';
+    archive.projects = [{ id: 'project-a', name: 'Shared project name', summary: '' }];
+    const requestPermission = vi.fn(async () => 'granted');
+    vi.stubGlobal('Notification', { permission: 'default', requestPermission });
+    installApi((path, body) => {
+      if (path !== '/settings') return null;
+      archive.settings = body;
+      return respond({ ...archive, issues: [] });
+    });
+    mountReader();
+    await store.openDailyBriefing();
+    await button('Settings').trigger('click');
+    const form = wrapper.get('form');
+    await form.get('select:has(option[value="project-a"])').setValue('project-a');
+    await form.get('.cw-intel-project textarea').setValue('Approved description');
+    await form.get('.cw-intel-project input').setValue(true);
+    await form.get('.cw-intel-project textarea').setValue('Changed description');
+    await form.trigger('submit');
+    expect(requests.some((req) => req.path === '/settings')).toBe(false);
+    await form.get('.cw-intel-project input').setValue(true);
+    const desktop = form.findAll('label').find((label) => label.text().startsWith('Show desktop notifications'));
+    await desktop.get('input').setValue(true);
+    expect(requestPermission).not.toHaveBeenCalled();
+    await button('Allow desktop notifications').trigger('click');
+    await flushPromises();
+    expect(requestPermission).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain('Desktop notifications are allowed');
+    await form.trigger('submit');
+    await flushPromises();
+    expect(requests.find((req) => req.path === '/settings').body).toMatchObject({ projectSummary: 'Changed description', desktop: true });
+  });
+
+  it('adds an outlook, publishes watch updates with issue links and removes the watch', async () => {
+    const current = issue('current');
+    const update = { watchId: 'watch-1', status: 'stronger', reason: 'First result', eventIds: ['event-a'] };
+    issues = [current, issue('prior', 'day', { date: '2026-12-17', updates: [update] })];
+    installApi((path, body) => {
+      if (path === '/watch') {
+        archive.watches = [{ id: 'watch-1', date: current.date, issueId: body.issueId, index: body.index,
+          ...current.outlooks[0], status: 'stronger', updates: [{ ...update, date: '2026-12-17', issueId: 'prior' }] }];
+      } else if (path === '/watch/watch-1') archive.watches = [];
+      else return null;
+      return respond({ ...archive, issues: issues.map(list) });
+    });
+    mountReader();
+    await store.openDailyBriefing();
+    await button('Add to watchlist').trigger('click');
+    await flushPromises();
+    expect(requests.find((req) => req.path === '/watch').body).toEqual({ issueId: 'current', index: 0 });
+    expect(wrapper.text()).toContain('On your watchlist');
+    await button('Watchlist').trigger('click');
+    expect(wrapper.text()).toContain('Stronger');
+    wrapper.get('details').element.open = true;
+    await button('Read update in issue').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('.cw-intel-masthead h3').text()).toBe('Edition prior');
+    expect(wrapper.text()).toContain('First result');
+    await button('Watchlist').trigger('click');
+    await button('Remove watch').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('No outlooks watched yet');
+    expect(requests.find((req) => req.path === '/watch/watch-1').method).toBe('DELETE');
+  });
+
+  it('fences stale selection and identity results, even if the fake transport ignores cancellation', async () => {
+    const pendingA = wait();
+    const pendingB = wait();
+    installApi((path) => path === '/issues/first' ? pendingA.promise : path === '/issues/old-account' ? pendingB.promise : null);
+    issues = [issue('second', 'month')];
+    const first = store.openDailyBriefing({ issueId: 'first' });
+    await store.openDailyBriefing({ issueId: 'second' });
+    expect(requests.find((req) => req.path === '/issues/first').signal.aborted).toBe(true);
+    pendingA.resolve(respond(issue('first', 'week', { read: false })));
+    await first;
+    expect(store.intelligenceIssue.id).toBe('second');
+    const previousIdentity = store.openDailyBriefing({ issueId: 'old-account' });
+    store.intelligenceSignals = [{ id: 'old-account' }];
+    store.intelligenceLink = { issueId: 'old-account' };
+    store.reset();
+    pendingB.resolve(respond(issue('old-account', 'day', { read: false })));
+    await previousIdentity;
+    expect(store.intelligenceArchive).toBeNull();
+    expect(store.intelligenceIssue).toBeNull();
+    expect(store.intelligenceSignals).toEqual([]);
+    expect(store.intelligenceLink).toBeNull();
+    expect(requests.some((req) => req.path === '/read')).toBe(false);
+  });
+
+  it('keeps the notification if marking read fails and clears it after successful retry', async () => {
+    issues = [issue('unread', 'day', { read: false })];
+    const readFailure = respond({ error: 'Temporary error' }, 503);
+    let first = true;
+    installApi((path) => path === '/read' && first ? (first = false, readFailure) : null);
+    mountReader();
+    store.intelligenceSignals = [{ id: 'unread' }];
+    await store.openDailyBriefing({ issueId: 'unread' });
+    await flushPromises();
+    expect(wrapper.get('.cw-intel-reading [role="alert"]').text()).toContain('Could not mark this issue as read.');
+    expect(store.intelligenceSignals).toEqual([{ id: 'unread' }]);
+    await wrapper.get('.cw-intel-reading [role="alert"] button').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.cw-intel-reading [role="alert"]').exists()).toBe(false);
+    expect(store.intelligenceSignals).toEqual([]);
+    expect(requests.filter((req) => req.path === '/read')).toHaveLength(2);
+  });
+
+  it('lets older servers use the classic briefing without ever automatically posting legacy generation', async () => {
+    installApi((path) => path === '' ? respond({ error: 'Not found' }, 404)
+      : respond({ briefing: { headline: 'Classic issue', overview: 'The old path remains available' } }));
+    mountReader();
+    await store.openDailyBriefing();
+    expect(wrapper.text()).toContain('The archive could not be loaded.');
+    expect(requests.map((req) => req.path)).toEqual(['']);
+    await button('Run a classic AI briefing').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Classic issue');
+    expect(requests[1].path).toBe('/api/cosmic-web/daily-briefing');
+    await button('Back to archive').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('The archive could not be loaded.');
   });
 });

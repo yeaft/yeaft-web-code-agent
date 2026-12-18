@@ -1845,11 +1845,13 @@ export default {
               ref="dailyBriefingBtn"
               type="button"
               class="cw-hud-btn cw-hud-btn-accent"
-              :title="$t('cosmos.web.hud.dailyBriefing')"
+              :title="$t('cosmos.web.intelligence.title')"
+              :aria-label="webStore.intelligenceSignals?.length ? $t('cosmos.web.intelligence.title') + ' · ' + $t('cosmos.web.intelligence.unread') : $t('cosmos.web.intelligence.title')"
               @click="openDailyBriefing"
             >
               <span class="cw-hud-btn-glyph" aria-hidden="true">✦</span>
-              <span class="cw-hud-btn-text">{{ $t('cosmos.web.hud.dailyBriefing') }}</span>
+              <span class="cw-hud-btn-text">{{ $t('cosmos.web.intelligence.title') }}</span>
+              <span v-if="webStore.intelligenceSignals?.length" class="cw-dot cw-dot-cyan" aria-hidden="true"></span>
             </button>
 
             <button

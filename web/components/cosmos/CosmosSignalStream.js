@@ -34,8 +34,9 @@ export default {
     suppressed: { type: Boolean, default: false },
     /** Suppress floating cards & mobile banner (e.g. in Galaxy band or Creation interior) while keeping popover accessible. */
     suppressFloating: { type: Boolean, default: false },
+    offerIntelligenceDesktop: { type: Boolean, default: false },
   },
-  emits: ['open-signal', 'dismiss-signal', 'mark-all-read', 'close-popover', 'restore-trigger-focus'],
+  emits: ['open-signal', 'dismiss-signal', 'mark-all-read', 'close-popover', 'restore-trigger-focus', 'enable-intelligence-desktop'],
   template: `
     <!-- Quiet screen-reader announcement strictly on newly arrived waiting/unread signals -->
     <div class="cosmos-sr-only" role="status" aria-live="polite" aria-atomic="true">{{ srAnnouncement }}</div>
@@ -49,6 +50,9 @@ export default {
       @pointerdown.stop
       @wheel.stop
     >
+      <div v-if="offerIntelligenceDesktop" class="cosmos-signal-quiet-row">
+        <button type="button" class="cosmos-signal-foot-btn" @click="$emit('enable-intelligence-desktop')">{{ $t('cosmos.signals.intelligenceEnableDesktop') }}</button>
+      </div>
       <!-- Pinned Top Deck Bar when Expanded (keeps Collapse & Mark-All-Read anchored right under the trigger) -->
       <div v-if="expanded" class="cosmos-signal-deck-head">
         <span class="cosmos-signal-deck-label">
@@ -241,6 +245,10 @@ export default {
         </div>
       </div>
 
+      <div v-if="offerIntelligenceDesktop" class="cosmos-signal-quiet-row">
+        <button type="button" class="cosmos-signal-foot-btn" @click="$emit('enable-intelligence-desktop')">{{ $t('cosmos.signals.intelligenceEnableDesktop') }}</button>
+      </div>
+
       <div v-if="items.length === 0" class="cosmos-signal-empty">
         <span class="cosmos-signal-empty-star" aria-hidden="true">✦</span>
         <span>{{ $t('cosmos.signals.empty') }}</span>
@@ -341,9 +349,9 @@ export default {
 
     const hiddenCount = Vue.computed(() => Math.max(0, props.items.length - MAX_FLOATING_CARDS));
 
-    const mobileBannerItem = Vue.computed(() => (
-      props.items.find((item) => item.kind === 'waiting' || item.kind === 'unread') || null
-    ));
+    // Major intelligence alerts already announce through the root notice, not twice here.
+    const isAttentionItem = item => !item.intelligenceAlert && (item.kind === 'waiting' || item.kind === 'unread');
+    const mobileBannerItem = Vue.computed(() => props.items.find(isAttentionItem) || null);
 
     const mobileBannerSignature = Vue.computed(() => {
       const item = mobileBannerItem.value;
@@ -362,11 +370,11 @@ export default {
     ));
 
     Vue.watch(
-      () => props.items.filter((i) => i.kind === 'waiting' || i.kind === 'unread').map((i) => `${i.signalKey}:${i.kind}`),
+      () => props.items.filter(isAttentionItem).map((i) => `${i.signalKey}:${i.kind}`),
       (nextKeys, prevKeys) => {
         const currentSet = new Set(nextKeys);
         if (Array.isArray(prevKeys)) {
-          const fresh = props.items.find((i) => (i.kind === 'waiting' || i.kind === 'unread')
+          const fresh = props.items.find((i) => isAttentionItem(i)
             && !seenAttentionKeys.has(`${i.signalKey}:${i.kind}`));
           if (fresh) {
             srAnnouncement.value = `${fresh.agentName} · ${fresh.sessionTitle}: ${fresh.preview}`;
