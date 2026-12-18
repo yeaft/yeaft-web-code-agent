@@ -1,9 +1,10 @@
+import { cosmicWebTransaction } from '../db/cosmic-web-db.js';
 import * as db from '../db/cosmic-intelligence-db.js';
 import { yeaftProjectDb } from '../db/yeaft-project-db.js';
 import { listCapableAgentsForUser } from './ai-bridge.js';
 import { DAY, WINDOWS, selectEvents, validIntelligence } from './intelligence-evidence.js';
 
-const defaults = Object.freeze({ enabled: false, time: '08:00', timeZone: '', agentId: '', focus: '',
+const defaults = Object.freeze({ revision: 0, enabled: false, time: '08:00', timeZone: '', agentId: '', focus: '',
   projectId: '', projectSummary: '', language: 'zh-CN', weekly: false, monthly: false,
   notify: true, desktop: false, alerts: true, retentionDays: 90 });
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
@@ -32,9 +33,15 @@ export function localClock(now, timeZone) {
   return { date: `${year}-${month}-${day}`, time: `${hour}:${minute}` };
 }
 
+function checkLease(body) {
+  if (typeof body?.id !== 'string' || typeof body.token !== 'string' || !/^[a-f0-9-]{32,36}$/i.test(body.token)) bad();
+}
+
 function normalize(user, raw, current) {
   if (!object(raw) || Object.keys(raw).some(k => !Object.hasOwn(defaults, k))) bad();
   const s = { ...defaults, ...raw };
+  if (s.revision !== current.revision) fail(409, 'Intelligence settings changed; reload before saving');
+  s.revision++;
   for (const [k, def] of Object.entries(defaults)) if (typeof s[k] !== typeof def) bad();
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time) || s.timeZone.length > 100 || (s.enabled && (!s.timeZone || !s.agentId))
     || s.agentId.length > 128 || s.projectId.length > 128 || s.focus.length > 600 || s.projectSummary.length > 800
@@ -94,11 +101,14 @@ export function createIntelligence({ now, active, preferences, clusters, request
   }
   function save(user, raw) {
     check(user);
-    const { settings: current, contextSince } = settingsFor(user);
-    const settings = normalize(user, raw, current);
-    if (!settings.notify) settings.desktop = false;
-    const changed = ['agentId', 'projectId', 'projectSummary', 'focus'].some(k => settings[k] !== current[k]);
-    db.saveSettings(user, { ...settings, contextSince: changed ? now() : contextSince });
+    cosmicWebTransaction(() => {
+      const { settings: current, contextSince } = settingsFor(user);
+      const settings = normalize(user, raw, current);
+      if (!settings.notify) settings.desktop = false;
+      const changed = ['agentId', 'projectId', 'projectSummary', 'focus'].some(k => settings[k] !== current[k]);
+      const boundary = changed ? Math.max(now(), contextSince + 1, (db.issues(user)[0]?.createdAt ?? 0) + 1) : contextSince;
+      db.saveSettings(user, { ...settings, contextSince: boundary });
+    });
     for (const period of Object.keys(WINDOWS)) emptyUntil.delete(emptyKey(user, period));
     return overview(user);
   }
@@ -194,9 +204,15 @@ export function createIntelligence({ now, active, preferences, clusters, request
       return { items: settings.notify ? db.signals(user).map(i => ({ ...i,
         alert: i.alert && settings.alerts, desktop: i.desktop && settings.desktop && now() - i.createdAt < DAY })) : [] };
     },
-    claim(user, id) {
+    claim(user, body) {
       check(user);
-      return { claimed: typeof id === 'string' && settingsFor(user).settings.desktop && db.claim(user, id) };
+      checkLease(body);
+      return { claimed: settingsFor(user).settings.desktop && db.claim(user, body.id, body.token, now()) };
+    },
+    delivered(user, body) {
+      check(user);
+      checkLease(body);
+      return { delivered: db.delivered(user, body.id, body.token) };
     },
   };
 }

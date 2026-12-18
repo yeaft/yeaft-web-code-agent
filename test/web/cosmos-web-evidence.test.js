@@ -8,6 +8,14 @@ import { buildSemanticCosmicWebGraph, computeWebLodLayout, projectCosmicWeb } fr
 import { fitWebEvidenceFrame, resolveWebEvidence } from '../../web/cosmos/web-evidence.js';
 import { drawCosmosHud } from '../../web/cosmos/particle-hud.js';
 
+// shallowMount stubs these surfaces at render time. Skip transforming their
+// unrelated dependency trees as well, especially on cold Windows workers.
+vi.mock('../../web/components/SettingsPanel.js', () => ({ default: {} }));
+vi.mock('../../web/components/AgentSettingsPanel.js', () => ({ default: {} }));
+vi.mock('../../web/components/SessionSettingsModal.js', () => ({ default: {} }));
+vi.mock('../../web/components/cosmos/CosmosConversationDrawer.js', () => ({ default: {} }));
+vi.mock('../../web/components/cosmos/creations/CosmosGalaxyOverlay.js', () => ({ default: {} }));
+
 const rawGraph = {
   hubs: [{ domainId: 'tech' }, { domainId: 'policy' }],
   nodes: [

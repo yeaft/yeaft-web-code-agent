@@ -529,6 +529,7 @@ export default {
   'cosmos.web.intelligence.originIssue': 'Read original outlook',
   'cosmos.web.intelligence.removeWatch': 'Remove watch',
   'cosmos.web.intelligence.schedule': 'Schedule & retention',
+  'cosmos.web.intelligence.settingsConflict': 'Settings changed on another device. Check the latest settings before saving again.',
   'cosmos.web.intelligence.usage': 'Each draft and independent review uses the selected Agent’s model quota. Weekly and monthly issues are additional. Only public subscriptions are analyzed. Reading the archive uses no quota.',
   'cosmos.web.intelligence.openNews': 'Open in news reader',
   'cosmos.web.intelligence.enabled': 'Generate issues automatically',

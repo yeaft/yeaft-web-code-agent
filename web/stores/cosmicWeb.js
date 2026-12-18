@@ -1961,6 +1961,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.intelligenceAction = action;
       this.intelligenceActionError = null;
       const selection = channelSeq.get('intelligenceIssue');
+      let conflict = false;
       let generated = null;
       let succeeded = false;
       try {
@@ -1974,11 +1975,15 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         else this._commitIntelligenceArchive(data);
         succeeded = true;
       } catch (err) {
-        if (!isStaleRequest(channel, seq, gen) && !isAbortError(err)) this.intelligenceActionError = err.message;
+        if (!isStaleRequest(channel, seq, gen) && !isAbortError(err)) {
+          conflict = action === 'settings' && err.status === 409;
+          this.intelligenceActionError = conflict ? 'settingsConflict' : err.message;
+        }
       } finally {
         release();
         if (!isStaleRequest(channel, seq, gen)) this.intelligenceAction = null;
       }
+      if (conflict) await this.fetchIntelligenceArchive();
       if (action === 'generate' && !isStaleRequest(channel, seq, gen)) {
         // Reconcile the server's state even for failures (e.g. another client is generating).
         const requests = [this.fetchIntelligenceArchive()];

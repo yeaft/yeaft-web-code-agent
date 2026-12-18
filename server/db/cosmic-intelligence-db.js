@@ -161,9 +161,18 @@ export function signals(userId) {
     .map(row => ({ ...row, alert: !!row.alert, desktop: !!row.desktop }));
 }
 
-export function claim(userId, id) {
+// A lost response must not consume delivery. The same client can resume its
+// short lease; a different client can take over only once it expires.
+export function claim(userId, id, token, now) {
+  return !!sql(`UPDATE cw_intelligence_issues SET lease_token=?, lease_until=?
+    WHERE user_id=? AND id=? AND state='ready' AND read=0 AND notify=1 AND desktop=1 AND claimed=0
+    AND created_at>? AND (lease_until<=? OR lease_token=?)`)
+    .run(token, now + 120_000, userId, id, now - DAY_MS, now, token).changes;
+}
+
+export function delivered(userId, id, token) {
   return !!sql(`UPDATE cw_intelligence_issues SET claimed=1
-    WHERE user_id=? AND id=? AND state='ready' AND read=0 AND notify=1 AND desktop=1 AND claimed=0`).run(userId, id).changes;
+    WHERE user_id=? AND id=? AND state='ready' AND lease_token=?`).run(userId, id, token).changes;
 }
 
 export function prune(now) {

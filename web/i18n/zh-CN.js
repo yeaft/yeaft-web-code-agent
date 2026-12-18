@@ -529,6 +529,7 @@ export default {
   'cosmos.web.intelligence.originIssue': '阅读原始展望',
   'cosmos.web.intelligence.removeWatch': '移除观察',
   'cosmos.web.intelligence.schedule': '刊发时间与保留期限',
+  'cosmos.web.intelligence.settingsConflict': '其他设备更新了设置，请核对最新设置后重新保存。',
   'cosmos.web.intelligence.usage': '每份星报的起草和独立复核会消耗所选 Agent 的模型额度。周报和月报分别额外生成。仅分析公开订阅，打开归档不消耗额度。',
   'cosmos.web.intelligence.openNews': '在新闻阅读器打开',
   'cosmos.web.intelligence.enabled': '自动生成星报',

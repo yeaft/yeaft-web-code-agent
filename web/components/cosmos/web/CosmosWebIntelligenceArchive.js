@@ -79,7 +79,7 @@ export default {
       </nav>
 
       <div v-if="store.intelligenceActionError" class="cw-intel-message cw-intel-error" role="alert">
-        <strong>{{ $t('cosmos.web.intelligence.actionError') }}</strong> {{ store.intelligenceActionError }}
+        <strong>{{ $t('cosmos.web.intelligence.actionError') }}</strong> {{ store.intelligenceActionError === 'settingsConflict' ? $t('cosmos.web.intelligence.settingsConflict') : store.intelligenceActionError }}
       </div>
       <div v-if="store.intelligenceArchiveError" class="cw-intel-message cw-intel-error" role="alert">
         <p>{{ $t('cosmos.web.intelligence.archiveError') }}</p>

@@ -4688,6 +4688,28 @@ describe('Daily Intelligence reader (local API fixtures)', () => {
     expect(requests.some((req) => req.path === '/issues/new')).toBe(false);
   });
 
+  it('reloads a revoked subscription after a conflict without replaying the old consent', async () => {
+    archive.settings = { ...settings, revision: 1, enabled: true, timeZone: 'UTC', projectId: 'private', projectSummary: 'Scope' };
+    archive.projects = [{ id: 'private', name: 'Project', summary: '' }];
+    installApi((path) => {
+      if (path !== '/settings') return null;
+      archive.settings = { ...settings, revision: 2, projectSummary: '' };
+      return respond({ error: 'Conflict' }, 409);
+    });
+    mountReader();
+    await store.openDailyBriefing();
+    await button('Settings').trigger('click');
+    const form = wrapper.get('form');
+    await form.trigger('submit');
+    await flushPromises();
+    expect(store.intelligenceArchive.settings.revision).toBe(2);
+    expect(form.get('input[type="checkbox"]').element.checked).toBe(false);
+    expect(form.find('.cw-intel-project').exists()).toBe(false);
+    expect(requests.filter(req => req.path === '/settings')).toHaveLength(1);
+    await form.get('select:has(option[value="private"])').setValue('private');
+    expect(form.get('.cw-intel-project input').element.checked).toBe(false);
+  });
+
   it('requires explicit project consent, validates time zones and saves complete settings verbatim over the contract', async () => {
     archive.projects = [{ id: 'project-a', name: 'Shared project name', summary: 'Only this description is disclosed.' }];
     installApi((path, body) => {

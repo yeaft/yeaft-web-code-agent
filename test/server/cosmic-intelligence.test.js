@@ -54,6 +54,33 @@ beforeEach(() => {
 afterEach(() => { service.stopScheduler(); agents.clear(); db.closeCosmicWebDb(); });
 
 describe('Personal intelligence', () => {
+  it('rejects stale drafts after another device revokes scheduling and Project consent', async () => {
+    ingest(time);
+    const project = yeaftProjectDb.create(user.id, 'Studio');
+    const stale = intel.save(user.id, { ...settings, projectId: project.id, projectSummary: 'Private scope' }).settings;
+    intel.save(user.id, { ...stale, enabled: false, projectId: '' });
+    await supertest(app).put(`${base}/settings`).send({ ...stale, desktop: false }).expect(409);
+    intel.tick(); await settle();
+    expect(requestAi).not.toHaveBeenCalled();
+    expect(intel.overview(user.id).settings).toMatchObject({ enabled: false, projectId: '', projectSummary: '' });
+  });
+  it('recovers a lost lease response, fences expired clients and stops after display acknowledgement', async () => {
+    ingest(time); intel.save(user.id, settings);
+    const { id } = await intel.generate(user.id, { period: 'day' });
+    const http = supertest(app), first = { id, token: crypto.randomUUID() }, second = { id, token: crypto.randomUUID() };
+    const claim = body => http.post(base + '/claim').send(body);
+    const ack = body => http.post(base + '/delivered').send(body);
+    expect((await claim(first)).body.claimed).toBe(true);
+    expect((await claim(first)).body.claimed).toBe(true);
+    expect((await claim(second)).body.claimed).toBe(false);
+    expect(intel.signals(user.id).items[0].desktop).toBe(true);
+    time += 121000;
+    expect((await claim(second)).body.claimed).toBe(true);
+    expect((await ack(first)).body.delivered).toBe(false);
+    expect((await ack(second)).body.delivered).toBe(true);
+    expect(intel.signals(user.id).items[0].desktop).toBe(false);
+    expect((await claim(first)).body.claimed).toBe(false);
+  });
   it('only dispatches after opt-in and wall time, waits for the selected Agent and serializes coincident editions', async () => {
     ingest(time); intel.tick();
     time--;
@@ -86,7 +113,7 @@ describe('Personal intelligence', () => {
     await http.get(`${base}/issues/${issue.id}`).set('who', other.username).expect(404);
     await http.post(`${base}/read`).set('who', other.username).send({ id: issue.id }).expect(404);
     await http.post(`${base}/claim`).set('Sec-Fetch-Site', 'cross-site').send({ id: issue.id }).expect(403);
-    const claims = await Promise.all([1, 2].map(() => http.post(`${base}/claim`).send({ id: issue.id })));
+    const claims = await Promise.all([1, 2].map(() => http.post(`${base}/claim`).send({ id: issue.id, token: crypto.randomUUID() })));
     expect(claims.filter(r => r.body.claimed)).toHaveLength(1);
     await http.post(`${base}/read`).send({ id: issue.id }).expect(200);
     expect((await http.get(`${base}/signals`)).body.items).toEqual([]);
@@ -100,7 +127,7 @@ describe('Personal intelligence', () => {
     intel.tick(); await settle(); expect(requestAi).toHaveBeenCalledTimes(1);
     expect(intel.signals(user.id).items).toHaveLength(0);
     const retry = intel.generate(user.id, { period: 'day', retry: true });
-    intel.save(user.id, { ...settings, agentId: '', enabled: false });
+    intel.save(user.id, { ...settings, revision: 1, agentId: '', enabled: false });
     await expect(retry).rejects.toMatchObject({ status: 409 });
     expect(archive.issues(user.id)).toEqual([]);
   });
@@ -130,7 +157,7 @@ describe('Personal intelligence', () => {
     await intel.generate(user.id, { period: 'month' });
     expect(requestAi.mock.calls[2][0].payload.events).toHaveLength(4);
     expect(requestAi.mock.calls[2][0].payload.history[0].headline).toBe(day.headline);
-    time++; intel.save(user.id, { ...settings, focus: 'New scope' });
+    time++; intel.save(user.id, { ...settings, revision: 1, focus: 'New scope' });
     time += DAY; ingest(time, 'Future '); await intel.generate(user.id, { period: 'day' });
     expect(requestAi.mock.calls[3][0].payload).toMatchObject({ history: [], watches: [] });
   });

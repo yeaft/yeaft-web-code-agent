@@ -80,6 +80,7 @@ describe('root-owned intelligence signal polling', () => {
     const claimed = new Set();
     const fetcher = vi.fn(async (url, req) => {
       if (url === `${api}/signals`) return ok({ items: [{ ...issue, headline: 'Private title' }, issue, unrequested] });
+      if (url.endsWith('/delivered')) return ok({ delivered: true });
       expect(url).toBe(`${api}/claim`);
       expect(req.method).toBe('POST');
       const { id } = JSON.parse(req.body);
@@ -93,7 +94,7 @@ describe('root-owned intelligence signal polling', () => {
     a.bind();
     b.bind();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/claim'))).toHaveLength(2);
+    expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/claim')).length).toBeGreaterThanOrEqual(2);
     expect(a.publish).toHaveBeenLastCalledWith([issue, unrequested]);
     expect(a.notices).toHaveLength(1);
     expect(b.notices).toHaveLength(0);
@@ -101,6 +102,37 @@ describe('root-owned intelligence signal polling', () => {
     a.notices[0].onclick();
     expect(a.openIssue).toHaveBeenCalledExactlyOnceWith(issue.id);
     expect(a.notices[0].close).toHaveBeenCalledTimes(1);
+  });
+
+  it('resumes a dropped claim with the same token, acknowledges only show and retries a lost acknowledgement', async () => {
+    const issue = item('daily', { desktop: true });
+    const claims = [], acks = [];
+    const fetcher = vi.fn(async (url, opts) => {
+      if (url.endsWith('/signals')) return ok({ items: [issue] });
+      const { token } = JSON.parse(opts.body);
+      if (url.endsWith('/claim')) {
+        claims.push(token);
+        if (claims.length === 1) throw Error('lost response');
+        return ok({ claimed: true });
+      }
+      if (url.endsWith('/delivered')) {
+        acks.push(token);
+        if (acks.length === 1) throw Error('lost ack');
+        return ok({ delivered: true });
+      }
+    });
+    const a = makeClient({ fetcher });
+    a.bind(); await idle();
+    expect(a.notices).toHaveLength(0);
+    await a.client.refresh();
+    expect(claims[0]).toMatch(/^[a-f0-9]{32}$/);
+    expect(claims[1]).toBe(claims[0]);
+    expect(a.notices[0].options.tag).toBe('yeaft-issue-daily');
+    expect(acks).toEqual([]);
+    a.notices[0].onshow(); await idle();
+    await a.client.refresh(); await a.client.refresh();
+    expect(acks).toEqual([claims[0], claims[0]]);
+    expect(a.notices).toHaveLength(1);
   });
 
   it('does not consume a desktop claim without permission, and refreshes after a user grant', async () => {

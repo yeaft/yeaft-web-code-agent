@@ -35,6 +35,7 @@ export function createIntelligenceSignals({
     const notice = session.desktop.get(id);
     if (!notice) return;
     session.desktop.delete(id);
+    notice.onshow = notice.onerror = null;
     notice.onclick = null;
     notice.onclose = null;
     notice.close();
@@ -48,7 +49,7 @@ export function createIntelligenceSignals({
     publish(items);
   }
 
-  async function request(session, path, id) {
+  async function request(session, path, id, token) {
     const controller = new AbortController();
     const abort = () => controller.abort();
     const lifecycle = session.controller.signal;
@@ -58,7 +59,7 @@ export function createIntelligenceSignals({
     try {
       const init = { signal: controller.signal, cache: 'no-store' };
       if (id !== undefined) Object.assign(init, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, token }),
       });
       const response = await fetcher(`${API}${path}`, init);
       return response.ok ? await response.json() : null;
@@ -82,7 +83,7 @@ export function createIntelligenceSignals({
       } catch { /* In-memory dedup still works if storage is unavailable. */ }
       const unseen = session.items.filter(item => item.alert && !session.alerted.has(item.id));
       if (!unseen.length) return;
-      for (const item of unseen) session.alerted.add(item.id);
+      session.alerted.add(unseen[0].id);
       try {
         browser.localStorage.setItem(key, JSON.stringify([...session.alerted].slice(-128)));
       } catch { /* The in-app alert does not depend on persistent storage. */ }
@@ -94,20 +95,42 @@ export function createIntelligenceSignals({
     } else announceUnseen();
   }
 
+  async function acknowledge(session, id) {
+    if (session.delivered.has(id) || !isCurrent(session)) return;
+    const result = await request(session, '/delivered', id, session.token);
+    if (result?.delivered && isCurrent(session)) session.delivered.add(id);
+  }
+
   async function claimDesktop(session, item) {
-    if (session.claimed.has(item.id) || !isCurrent(session) || !canNotify()) return;
-    const result = await request(session, '/claim', item.id);
-    if (!isCurrent(session) || typeof result?.claimed !== 'boolean') return;
-    session.claimed.add(item.id);
-    if (!result.claimed || !isUnread(session, item.id) || !canNotify()) return;
+    if (!isCurrent(session)) return;
+    // Retry a lost acknowledgement, never create a second notice for a shown issue.
+    if (session.shown.has(item.id)) return acknowledge(session, item.id);
+    if (!canNotify() || session.backoff.get(item.id) > Date.now()) return;
+    const started = Date.now();
+    const result = await request(session, '/claim', item.id, session.token);
+    if (!isCurrent(session) || !result?.claimed || !isUnread(session, item.id) || !canNotify()
+      || Date.now() - started > REQUEST_MS) return;
+    // If show never fires or this platform rejects window notifications, give
+    // another device a chance after lease expiry instead of continually renewing.
+    session.backoff.set(item.id, started + 240_000);
+    closeDesktop(session, item.id);
     try {
       const notice = new browser.Notification(t('cosmos.signals.intelligenceTitle'), {
+        tag: 'yeaft-issue-' + item.id,
         body: t(item.alert ? 'cosmos.signals.intelligenceAlert' : 'cosmos.signals.intelligenceReady'),
       });
       session.desktop.set(item.id, notice);
+      notice.onshow = () => {
+        if (!isCurrent(session) || session.desktop.get(item.id) !== notice) return;
+        if (Date.now() - started >= 120_000) return closeDesktop(session, item.id);
+        session.shown.add(item.id);
+        void acknowledge(session, item.id);
+      };
+      notice.onerror = () => closeDesktop(session, item.id);
       notice.onclose = () => session.desktop.delete(item.id);
       notice.onclick = () => {
         if (!isCurrent(session) || !canAnnounce() || session.desktop.get(item.id) !== notice) return;
+        if (!session.shown.has(item.id)) notice.onshow?.();
         browser.focus();
         closeDesktop(session, item.id);
         openIssue(item.id);
@@ -188,7 +211,8 @@ export function createIntelligenceSignals({
     }
     active = next ? {
       ...next, controller: new AbortController(), items: [], reads: new Map(),
-      desktop: new Map(), claimed: new Set(), alerted: new Set(), poll: null,
+      token: Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join(''),
+      desktop: new Map(), shown: new Set(), delivered: new Set(), backoff: new Map(), alerted: new Set(), poll: null,
     } : null;
     publish([]);
     // Auth may update owner, generation and authenticated state in one synchronous action.

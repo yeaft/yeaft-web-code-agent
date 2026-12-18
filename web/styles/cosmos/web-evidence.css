@@ -43,7 +43,11 @@
 .cosmos-web-evidence p { margin: 0 0 8px; }
 .cosmos-web-evidence-status { color: var(--c-gold); font-weight: 600; }
 .cosmos-web-evidence-note { color: var(--c-muted); }
-.cosmos-web-evidence .btn-ghost { color: var(--c-ink); }
+.cosmos-web-evidence .btn-ghost { color: var(--c-ink); padding: 6px 10px; }
+.cosmos-web-evidence .btn-ghost:hover:not(:disabled) {
+  color: var(--c-ink);
+  background: var(--c-line);
+}
 .cosmos-web-evidence-list { list-style: none; margin: 0; padding: 0; }
 .cosmos-web-evidence-entry.btn-ghost {
   display: flex;

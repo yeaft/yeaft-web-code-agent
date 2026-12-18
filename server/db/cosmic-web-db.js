@@ -83,6 +83,7 @@ export function openCosmicWebDb(customPath = resolveCosmicWebDbPath()) {
         created_at INTEGER, headline TEXT, overview TEXT, result_json TEXT, events_json TEXT,
         read INTEGER NOT NULL DEFAULT 0, alert INTEGER NOT NULL DEFAULT 0,
         notify INTEGER NOT NULL DEFAULT 0, desktop INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,
+        lease_token TEXT, lease_until INTEGER NOT NULL DEFAULT 0,
         UNIQUE(user_id, date, period)
       );
       CREATE INDEX IF NOT EXISTS cw_intelligence_issues_recent
