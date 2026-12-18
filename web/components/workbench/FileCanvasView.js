@@ -27,7 +27,8 @@ import SvgPreview from '../files/SvgPreview.js';
 import CanvasInlineEditPopover from './CanvasInlineEditPopover.js';
 import CanvasReadingQaPopover, { isAgentAiCapable } from './CanvasReadingQaPopover.js';
 import CanvasReviewPanel from './CanvasReviewPanel.js';
-import PaneResizeHandle from '../PaneResizeHandle.js';
+import PaneResizeHandle, { paneSplitStyle } from '../PaneResizeHandle.js';
+import NavigationIcon from '../NavigationIcon.js';
 import CanvasVersionsPanel from './CanvasVersionsPanel.js';
 import CanvasVersionCompareStage from './CanvasVersionCompareStage.js';
 
@@ -36,6 +37,7 @@ const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogg', '.ogv']);
 const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.mdx']);
 const FALLBACK_DOC_STATUSES = ['draft', 'review', 'final'];
+const stackSplit = { minSize: 144, minRemaining: 184, defaultSize: 260 };
 
 function getExtension(fileOrName) {
   const raw = typeof fileOrName === 'string'
@@ -572,7 +574,7 @@ export function applyTextReplacement(content, anchor) {
 
 export default {
   name: 'FileCanvasView',
-  components: { SvgPreview, InlineActions, InlineDesk, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel, CanvasVersionsPanel, CanvasVersionCompareStage, PaneResizeHandle },
+  components: { SvgPreview, InlineActions, InlineDesk, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel, CanvasVersionsPanel, CanvasVersionCompareStage, PaneResizeHandle, NavigationIcon },
   props: {
     file: { type: Object, required: true },
     routeKey: { type: String, default: '' },
@@ -732,7 +734,7 @@ export default {
                 </svg><span>{{ $t('creation.ref.focus') }}</span>
               </button>
               <button class="canvas-tool-btn" type="button" @mousedown.prevent @click="writing.invoke()" :disabled="!desk?.ready"
-                :aria-label="$t('creation.writing.insertHint')" :title="$t('creation.writing.insertHint')">＋</button>
+                :aria-label="$t('creation.writing.insertHint')" :title="$t('creation.writing.insertHint')"><NavigationIcon name="add" /></button>
               <button class="canvas-tool-btn" :class="{ active: desk?.open && !focusWriting }" type="button" @mousedown.prevent
                 @click="focusWriting && desk.open ? focusWriting = false : desk.open ? desk.close() : desk.show()"
                 :aria-expanded="desk?.open && !focusWriting">{{ $t('creation.writing.title') }} {{ desk?.pending.length || 0 }}{{ desk?.syncError ? ' !' : '' }}</button>
@@ -823,7 +825,7 @@ export default {
               :aria-pressed="versionsOpen"
               @click="toggleVersions"
             >
-              <span aria-hidden="true">⧉</span>
+              <NavigationIcon name="layers" />
               <span>{{ tr('creation.versions.trigger', 'Versions') }}</span>
               <span v-if="docVersionCount > 0" class="canvas-badge">{{ docVersionCount }}</span>
             </button>
@@ -852,7 +854,7 @@ export default {
               :aria-pressed="reviewOpen"
               @click="toggleReview"
             >
-              <span aria-hidden="true">✦</span>
+              <NavigationIcon name="review" />
               <span>{{ tr('creation.canvas.review', 'Review') }}</span>
               <span v-if="openAnnotationCount > 0" class="canvas-badge">{{ openAnnotationCount }}</span>
             </button>
@@ -999,7 +1001,7 @@ export default {
           >{{ tr('creation.versions.tabReference', 'Reference') }}</button>
         </div>
 
-        <div class="canvas-doc-layout" :class="{ 'focus-writing-mode': focusWriting, 'has-versions-open': showVersionsButton && versionsOpen, 'is-narrow-ref': showVersionsButton && versionsOpen && versionsNarrowTab === 'reference', 'stack-writing-tools': panes.stack }">
+        <div class="canvas-doc-layout" :class="{ 'focus-writing-mode': focusWriting, 'has-versions-open': showVersionsButton && versionsOpen, 'is-narrow-ref': showVersionsButton && versionsOpen && versionsNarrowTab === 'reference', 'stack-writing-tools pane-split': panes.stack }" :style="panes.stackStyle">
           <CanvasReadingQaPopover
             :visible="studyQaPanel.visible"
             scope="document"
@@ -1181,6 +1183,10 @@ export default {
             :controls="paneId + '-' + panes.side" :label="reviewOpen ? tr('creation.review.panelTitle', 'Review Team') : tr('creation.versions.panelTitle', 'Versions')"
             :min-size="300" :max-limit="panes.sideMax" :min-remaining="340" :default-size="reviewOpen ? 340 : 440"
             :model-value="panes.sideWidth" @update:model-value="resizeSide" />
+          <PaneResizeHandle v-if="panes.stack" :key="panes.side" class="canvas-stack-resize" horizontal pane="next"
+            v-bind="stackSplit" :controls="paneId + '-' + panes.side"
+            :label="reviewOpen ? tr('creation.review.panelTitle', 'Review Team') : tr('creation.versions.panelTitle', 'Versions')"
+            :model-value="panes.stackSize" @update:model-value="resizeStack" />
           <CanvasVersionsPanel
             :id="paneId + '-versions'" :style="panes.style"
             :visible="showVersionsButton && versionsOpen"
@@ -2462,6 +2468,9 @@ export default {
       const rawEnd0 = normalizedOffsetToRawOffset(rawContent, endNorm);
       const rawSlice = rawContent.slice(rawStart0, rawEnd0);
       if (!rawSlice.trim()) {
+        // A whitespace selection is neither the last passage nor an insertion caret.
+        writing.target = null;
+        writing.cursor = false;
         clearStagedSelection();
         hideEditorSelection();
         return;
@@ -2769,6 +2778,9 @@ export default {
     const sideKey = Vue.computed(() => props.resumeViewKey && `${props.resumeViewKey}:canvas-widths`);
     const sideSizes = Vue.ref({});
     Vue.watch(sideKey, key => { sideSizes.value = readCreationResume(key) || {}; }, { immediate: true });
+    const stackKey = Vue.computed(() => props.resumeViewKey && `${props.resumeViewKey}:canvas-stack-heights`);
+    const stackSizes = Vue.ref({});
+    Vue.watch(stackKey, key => { stackSizes.value = readCreationResume(key) || {}; }, { immediate: true });
     const panes = Vue.computed(() => {
       const desk = inline.desk.value;
       const rail = writing.supported && docMode.value === 'edit' && !compareStageVisible.value
@@ -2785,11 +2797,20 @@ export default {
       const width = Math.max(248, Math.min(railMax, Number(desk?.state.board.width) || 340));
       const sideMax = Math.min(720, available - (both ? width : 0));
       const style = wide ? { width: `${stack ? width : sideWidth}px`, minWidth: '0', maxWidth: 'none', boxSizing: 'border-box' } : null;
-      return { wide, rail, side, stack, width, railMax, sideWidth, sideMax, style };
+      const savedHeight = stackSizes.value[side];
+      const stackSize = Number.isInteger(savedHeight) ? savedHeight : stackSplit.defaultSize;
+      const stackStyle = stack ? paneSplitStyle(stackSize, stackSplit) : null;
+      return { wide, rail, side, stack, width, railMax, sideWidth, sideMax, style, stackSize, stackStyle };
     });
     function resizeSide(width) {
       sideSizes.value[panes.value.side] = width;
       writeCreationResume(sideKey.value, sideSizes.value);
+    }
+    function resizeStack(height) {
+      const { stack, side } = panes.value;
+      if (!stack) return;
+      stackSizes.value[side] = height;
+      writeCreationResume(stackKey.value, stackSizes.value);
     }
 
     const toggleVersions = () => {
@@ -3708,7 +3729,7 @@ export default {
       docScrollRef,
       readerContentRef,
       editorRef,
-      focusWriting, panes, paneId, resizeSide, writing, desk: inline.desk, actions: inline.actions, previewMark: inline.previewMark,
+      focusWriting, panes, paneId, resizeSide, resizeStack, stackSplit, writing, desk: inline.desk, actions: inline.actions, previewMark: inline.previewMark,
       selectionBar,
       activePopoverVisible,
       activePopoverTop,

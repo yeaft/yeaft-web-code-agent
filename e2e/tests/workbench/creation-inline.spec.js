@@ -54,7 +54,12 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
     });
     await page.route(`${origin}/**`, async route => {
       const path = new URL(route.request().url()).pathname;
-      if (path === '/') return route.fulfill({ contentType: 'text/html', body: harness.replace('</head>', '<link rel="stylesheet" href="/styles/controls.css"></head>') });
+      if (path === '/') {
+        const body = process.env.CREATION_DIST_CSS === '1'
+          ? harness.replace(/<link rel="stylesheet"[^>]+>/g, '').replace('</head>', '<link rel="stylesheet" href="/dist/style.bundle.css"></head>')
+          : harness.replace('</head>', '<link rel="stylesheet" href="/styles/controls.css"></head>');
+        return route.fulfill({ contentType: 'text/html', body });
+      }
       if (path === '/creation-rpc') return route.fulfill({ json: { ok: true, data: { versions: [], batches: [] } } });
       if (path === '/workbench') {
         const msg = route.request().postDataJSON();
@@ -264,6 +269,97 @@ test('inline: approve a grounded change and preview before updating one Markdown
 
 const openRefs = page => page.locator('.reference-toggle').click();
 const pin = (page, path) => page.locator('.ref-add > select').selectOption(path);
+test('reference notes: document persistence, template reuse, queue and explicit preview without sending', async ({page}) => {
+  const idea = 'Ask why the date changed.';
+  await writingFixture(page, sentence, async ({ editor, calls, writes, snapshot, selectLast }) => {
+    await openRefs(page);
+    const notes = page.locator('.ref-notes'), input = notes.locator('.ref-notes-body > textarea');
+    await expect(input).not.toBeVisible();
+    await notes.locator('.ref-notes-toggle').click();
+    await input.fill(idea);
+    const picker = notes.locator('.ref-note-actions select');
+    await picker.selectOption('manage');
+    await notes.locator('input').fill('Date check');
+    await notes.locator('.ref-template-tools .btn-secondary').click();
+    await input.press('Control+Enter');
+    await expect.poll(() => snapshot()?.board.notes[0]?.text).toBe(idea);
+    await page.reload();
+    await expect(notes.locator('.ref-note p')).toHaveText(idea);
+    await expect(input).not.toBeVisible();
+    await notes.locator('.ref-new').click();
+    await picker.selectOption({ label: 'Date check' });
+    await expect(input).toHaveValue(idea);
+    await picker.selectOption('interview');
+    await expect(input).toHaveValue(/date changed\.\nSource:/);
+    await expect(notes.locator('.ref-note-preview')).not.toBeVisible();
+    await selectLast('grant');
+    await expect(notes.locator('.ref-note-queue')).toBeVisible();
+    await selectLast(' ');
+    await expect(notes.locator('.ref-note-queue')).not.toBeVisible();
+    await expect(notes.locator('.ref-note-preview')).not.toBeVisible();
+    expect(snapshot().tasks).toEqual([]);
+    await selectLast();
+    await notes.locator('.ref-note-preview').click();
+    await expect(page.locator('.writing-preview mark')).toHaveText(idea);
+    await expect(editor).toHaveValue(sentence);
+    await page.locator('.writing-bar button').last().click();
+    await editor.click();
+    await notes.locator('.ref-note-queue').click();
+    await expect.poll(() => snapshot()?.tasks.at(-1)?.status).toBe('pending');
+    expect(snapshot().tasks.at(-1).instruction).toContain(idea);
+    expect(snapshot().tasks.at(-1).mode).toBe('insert');
+    expect(calls).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+});
+
+test('reference heights: drag, keyboard, reset, reload, stacked panels and short screens', async ({page}) => {
+  await page.setViewportSize({ width: 1250, height: 900 });
+  await writingFixture(page, sentence, async ({snapshot}) => {
+    await openRefs(page);
+    await page.locator('.ref-notes-toggle').click();
+    async function drag(selector) {
+      const handle = page.locator(selector);
+      await expect(handle).toHaveAttribute('aria-orientation','horizontal');
+      const height = () => handle.evaluate(el => document.getElementById(el.getAttribute('aria-controls')).offsetHeight);
+      const {x,y,width,height:h} = await handle.boundingBox();
+      const initial = await height();
+      await page.mouse.move(x+width/2,y+h/2);
+      await page.mouse.down();
+      await page.mouse.move(x+width/2,y+h/2-36,{steps:5});
+      await page.mouse.up();
+      await expect.poll(height).toBe(initial+36);
+      await handle.press('ArrowDown');
+      await expect.poll(height).toBe(initial+20);
+      await handle.dblclick();
+      await expect.poll(height).toBe(initial);
+      await handle.press('ArrowUp');
+      await expect.poll(height).toBe(initial+16);
+      return initial+16;
+    }
+    const height = await drag('.ref-notes-resize');
+    await expect.poll(() => snapshot()?.board.notesHeight).toBe(height);
+    await page.reload();
+    await expect(page.locator('.ref-notes-resize')).toHaveAttribute('aria-valuenow',String(height));
+    await page.getByRole('button',{name:/Writing queue 0/}).click();
+    const queueHeight = await drag('.writing-queue-resize');
+    await expect.poll(() => snapshot()?.board.queueHeight).toBe(queueHeight);
+    const canvas = page.locator('.canvas-doc-layout');
+    const {width} = await canvas.boundingBox();
+    await page.setViewportSize({width: Math.round(1250-width+850), height:900});
+    await page.locator('.canvas-versions-trigger').click();
+    await drag('.canvas-stack-resize');
+    await page.locator('.canvas-versions-trigger').click();
+    await page.setViewportSize({width:320,height:560});
+    for (const selector of ['.ref-library','.ref-notes','.writing-desk']) {
+      await expect(page.locator(selector)).toBeVisible();
+      expect(await page.locator(selector).evaluate(el => el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+    }
+    await page.setViewportSize({width:1250,height:900});
+    await expect(page.locator('.ref-notes-resize')).toHaveAttribute('aria-valuenow',String(height));
+  });
+});
+
 test('reference M: wire omits read-only, excluded knowledge and style prose; one-shot is consumed', async ({ page }) => {
   const sources = { 'unused.md': 'OLD_DO_NOT_SEND', 'restricted.md': 'FUTURE_123', 'voice.txt': 'NO_STYLE_QUOTE!', 'today.md': 'VISIBLE_ONCE' };
   const project = { schema: 1, prefs: {}, library: { items: [{ id: 'excluded', label: 'Restricted', kind: 'rule', always: true,
