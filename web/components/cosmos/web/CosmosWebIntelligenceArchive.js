@@ -14,6 +14,7 @@ export default {
     issue() { return this.store.intelligenceIssue; },
     period() { return this.store.intelligencePeriod; },
     busy() { return Boolean(this.store.intelligenceAction); },
+    liveIds() { return new Set([...(this.store.graph?.nodes || []).map(n => n.clusterId), ...(this.store.feedItems || []).map(i => i.id)]); },
     history() {
       return (this.archive?.issues || []).filter((entry) => entry.period === this.period && (!this.alertsOnly || entry.alert));
     },
@@ -38,6 +39,10 @@ export default {
   },
   beforeUnmount() { clearInterval(this.refreshTimer); },
   methods: {
+    openNews(id) {
+      this.store.closeDailyBriefing();
+      this.store.openClusterReader(id, { tab: 'article', expanded: true });
+    },
     show(panel) {
       this.panel = panel;
       this.saved = false;
@@ -117,7 +122,7 @@ export default {
                 <button type="button" class="cw-btn cw-btn-subtle" @click="store.markIntelligenceRead(issue.id)">{{ $t('cosmos.web.action.retry') }}</button>
               </div>
               <CosmosWebIntelligenceIssue :key="issue.id" ref="article" :issue="issue" :watches="archive?.watches" :busy="busy || !archive"
-                @watch="store.addIntelligenceWatch" @stars="store.viewIntelligenceInStars" />
+                :live-ids="liveIds" @open="openNews" @watch="store.addIntelligenceWatch" @stars="store.viewIntelligenceInStars" />
             </template>
             <p v-else-if="archive && !store.intelligenceLoading" class="cw-intel-message">{{ $t('cosmos.web.intelligence.noEditions') }}</p>
           </div>

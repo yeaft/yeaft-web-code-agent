@@ -23,8 +23,8 @@ const Evidence = {
 export default {
   name: 'CosmosWebIntelligenceIssue',
   components: { Evidence },
-  props: { issue: { type: Object, required: true }, watches: Array, busy: Boolean },
-  emits: ['watch', 'stars'],
+  props: { issue: { type: Object, required: true }, watches: Array, liveIds: Set, busy: Boolean },
+  emits: ['watch', 'stars', 'open'],
   computed: {
     references() {
       const ids = new Set(['highlights', 'insights', 'outlooks', 'updates']
@@ -127,6 +127,9 @@ export default {
               <span v-if="event.sourceCount > 1">{{ $t('cosmos.web.intelligence.sourceCount', { count: event.sourceCount }) }}</span>
             </div>
             <p v-if="event.summary">{{ event.summary }}</p>
+            <button type="button" class="cw-text-btn" v-if="liveIds?.has(event.id)" @click="$emit('open', event.id)">
+              {{ $t('cosmos.web.intelligence.openNews') }}
+            </button>
           </li>
         </ol>
       </details>

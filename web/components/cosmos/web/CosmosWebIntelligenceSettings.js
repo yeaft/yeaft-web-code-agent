@@ -26,7 +26,7 @@ export default {
     editableDescription() { return typeof this.draft.projectSummary === 'string'; },
     needsConsent() {
       return Boolean(this.draft.projectId && (this.draft.projectId !== this.settings.projectId
-        || this.draft.projectSummary !== this.settings.projectSummary));
+        || this.draft.agentId !== this.settings.agentId || this.draft.projectSummary !== this.settings.projectSummary));
     },
     agentMissing() { return this.draft.agentId && !this.agents.some((agent) => agent.id === this.draft.agentId); },
   },
@@ -69,6 +69,7 @@ export default {
     <form class="cw-intel-settings" @submit.prevent="submit">
       <fieldset>
         <legend>{{ $t('cosmos.web.intelligence.schedule') }}</legend>
+        <p class="cw-intel-note">{{ $t('cosmos.web.intelligence.usage') }}</p>
         <label class="cw-intel-check"><input type="checkbox" v-model="draft.enabled"
           @change="draft.enabled && !draft.timeZone && (draft.timeZone = localZone || 'UTC')"> {{ $t('cosmos.web.intelligence.enabled') }}</label>
         <div class="cw-intel-fields">
@@ -101,7 +102,7 @@ export default {
         <div class="cw-intel-fields">
           <label class="cw-intel-field">
             <span>{{ $t('cosmos.web.intelligence.agent') }}</span>
-            <select v-model="draft.agentId" class="cw-select" :required="draft.enabled">
+            <select v-model="draft.agentId" @change="projectConsent = false" class="cw-select" :required="draft.enabled">
               <option value="">{{ $t('cosmos.web.intelligence.noAgent') }}</option>
               <option v-if="agentMissing" :value="draft.agentId" disabled>{{ $t('cosmos.web.intelligence.unavailableAgent') }}</option>
               <option v-for="agent in agents" :key="agent.id" :value="agent.id">{{ agent.name }}</option>
@@ -139,8 +140,8 @@ export default {
       </fieldset>
       <fieldset>
         <legend>{{ $t('cosmos.web.intelligence.notifications') }}</legend>
-        <label class="cw-intel-check"><input type="checkbox" v-model="draft.notify"> {{ $t('cosmos.web.intelligence.notify') }}</label>
-        <label class="cw-intel-check"><input type="checkbox" v-model="draft.desktop"> {{ $t('cosmos.web.intelligence.desktop') }}</label>
+        <label class="cw-intel-check"><input type="checkbox" v-model="draft.notify" @change="!draft.notify && (draft.desktop = false)"> {{ $t('cosmos.web.intelligence.notify') }}</label>
+        <label class="cw-intel-check"><input type="checkbox" v-model="draft.desktop" :disabled="!draft.notify"> {{ $t('cosmos.web.intelligence.desktop') }}</label>
         <p v-if="draft.desktop" class="cw-intel-note" role="status">{{ $t('cosmos.web.intelligence.permission.' + permission) }}</p>
         <button v-if="draft.desktop && permission === 'default'" type="button" class="cw-btn cw-btn-subtle"
           :disabled="permissionPending" @click="requestPermission">{{ $t('cosmos.web.intelligence.allowDesktop') }}</button>
