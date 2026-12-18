@@ -1,9 +1,11 @@
+import { newBoard } from './creation-references.js';
 import { writingRecord } from './inline-state.js';
 import { writingGenerator } from './inline-generation.js';
 import { applyRanges, projectRanges, trackRanges, overlaps } from './inline-ranges.js';
 import { computeInlineDiff } from './creation-categories.js';
 
 const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const safeText = text => typeof text === 'string' && text.trim() && text.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(text);
 const live = item => !['accepted', 'rejected'].includes(item.status);
 const clean = text => text.replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '');
 const count = text => Array.from(text.replace(/\s/gu, '')).length;
@@ -25,13 +27,30 @@ export function useInlineWorkflow(props, store, emit, t) {
   const report = error => { syncError.value = error?.message || t('syncError'); };
   const project = writingRecord(store, props, null, { schema: 1, prefs: {}, library: {} }, report);
   const doc = writingRecord(store, props, props.filePath, {
-    schema: 1, baseline: content(), tasks: [], locks: [], history: [], budget: '', net: 0,
+    schema: 1, board: newBoard(), baseline: content(), tasks: [], locks: [], history: [], budget: '', net: 0,
   }, report);
   const state = doc.state;
+  const referenceResolver = Vue.shallowRef(null);
+  async function resolveContext(args, valid, grants) {
+    const scope = sceneKey();
+    const resolver = referenceResolver.value;
+    const permission = resolver?.grants();
+    const ctx = await libraryRef.value.resolve(args);
+    if (!ctx.blocked && valid() && grants) {
+      const additional = await resolver.collect(args, grants, ctx.references);
+      ctx.references.push(...additional);
+    }
+    if (state.board.cards.length || state.board.excluded.length || ctx.references.length || (project.state.library.items || []).length) {
+      await Promise.all([doc.verify(), project.verify()]);
+    }
+    if (!valid() || scope !== sceneKey() || resolver?.grants() !== permission) throw new Error(t('scopeChanged'));
+    return ctx;
+  }
   const { generate, cancel } = writingGenerator(store, props);
   const pending = computed(() => state.tasks.filter(live));
   const current = computed(() => state.tasks.find(item => item.id === active.value));
-  const anchors = () => [...pending.value, ...state.locks, ...state.history.flatMap(step => step.inverse)];
+  const anchors = () => [...pending.value, ...state.locks, ...state.history.flatMap(step => step.inverse),
+    ...state.board.cards.map(card => card.link).filter(Boolean)];
   const blocked = () => !ready.value || props.disabled || props.file.loading || props.file.diskChangedOnDisk
     || props.file.unconfirmedApply || props.file.bindingMismatch || props.file.versionApplyPaused || props.file.composingCount;
   const selections = () => pending.value.filter(item => !checked.value.length || checked.value.includes(item.id));
@@ -145,6 +164,17 @@ export function useInlineWorkflow(props, store, emit, t) {
     show(item);
     void run(item, true);
   }
+  // Accepting an idea follows the same conflict, undo and lock path as an inline suggestion.
+  function propose(idea, start, end, queue) {
+    if (blocked() || busy.value || !safeText(idea) || !range(start, end)) return;
+    annotate({ action: 'custom', mode: start === end ? 'insert' : 'replace', queue: true,
+      instruction: t('followDiagnosis') + '\n' + idea }, start, end);
+    if (queue) return true;
+    const item = state.tasks.at(-1);
+    Object.assign(item, { status: 'ready', scope: sceneKey(), replacement: idea });
+    show(item, 'read');
+    return true;
+  }
   function reanchor(item) {
     const span = props.selection;
     const fresh = span && range(span.start, span.end);
@@ -169,6 +199,8 @@ export function useInlineWorkflow(props, store, emit, t) {
   async function run(item, immediate = false) {
     if (blocked() || busy.value || item.conflict || item.status === 'running') return;
     if (collides(item) || locked(item)) { item.status = 'overlap'; return; }
+    // Claim a one-shot only at launch, before project verification can yield.
+    const grants = item.textOnly ? null : referenceResolver.value?.take();
     const token = uid();
     const launchText = content(), launchCaret = props.editor?.selectionEnd;
     Object.assign(item, { status: 'running', error: '', candidates: [], token });
@@ -186,7 +218,7 @@ export function useInlineWorkflow(props, store, emit, t) {
       const after = clean(project.state.library.scenes?.[props.filePath] ? suffix.split(/[\r\n]/, 1)[0] : suffix);
       const instruction = item.instruction;
       const args = { selectedText: item.original, instruction, before, after, action: item.action, refIds: item.refIds, targetId: item.targetId };
-      const ctx = await libraryRef.value.resolve(item.textOnly ? { ...args, textOnly: true, refIds: [] } : args);
+      const ctx = await resolveContext(item.textOnly ? { ...args, textOnly: true, refIds: [] } : args, valid, grants);
       if (!valid()) return;
       if (item.conflict) { item.status = 'interrupted'; return; }
       if (ctx.blocked) {
@@ -206,7 +238,7 @@ export function useInlineWorkflow(props, store, emit, t) {
       if (!valid()) return;
       if (scope !== sceneKey()) throw new Error(t('scopeChanged'));
       item.scope = scope;
-      if (!result.trim() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(result)) throw new Error(t('invalid'));
+      if (!safeText(result)) throw new Error(t('invalid'));
       item.versions.push({ text: result, feedback, instruction, mode: item.mode, scope, anchorVersion: item.anchorVersion || 0 });
       item.feedback = '';
       item.reviewed = false;
@@ -328,8 +360,11 @@ export function useInlineWorkflow(props, store, emit, t) {
     const edit = { ...item, mode: 'insert', replacement: item.marker };
     await commit([edit], null, item);
   }
-  return { state, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
+  return { state, safeText, referenceResolver, resolveContext, propose, verify: async () => {
+    await Promise.all([doc.verify(), project.verify()]);
+    if (closed || blocked()) throw new Error('STALE');
+  }, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
     syncError, notice, sync, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
-    libraryRef, generate, collides, locked, run, stop, reject, remove, combine, stopAll, processBatch, diagnoseEdit,
+    libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, stopAll, processBatch, diagnoseEdit,
     restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };
 }

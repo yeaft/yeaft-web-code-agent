@@ -3,10 +3,11 @@
  */
 import { zh as actionsZh, en as actionsEn } from './inline-actions.js';
 import { zh as libraryZh, en as libraryEn } from './inline-library.js';
+import { zh as refsZh, en as refsEn } from './reference-workspace.js';
 import { zh as writingZh, en as writingEn } from './inline-writing.js';
 
 export const zhCN = {
-  ...actionsZh, ...libraryZh, ...writingZh,
+  ...actionsZh, ...libraryZh, ...writingZh, ...refsZh,
   // Kinds & Celestial prototypes
   'creation.kind.all': '全部',
   'creation.kind.book': '书籍',
@@ -818,7 +819,7 @@ export const zhCN = {
 };
 
 export const en = {
-  ...actionsEn, ...libraryEn, ...writingEn,
+  ...actionsEn, ...libraryEn, ...writingEn, ...refsEn,
   // Kinds & Celestial prototypes
   'creation.kind.all': 'All',
   'creation.kind.book': 'Book',

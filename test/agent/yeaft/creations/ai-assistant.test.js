@@ -154,6 +154,7 @@ describe('Creation AI assistant', () => {
     ['weave', 'Preserve every original character in order', true],
     ['diagnose', 'read-only diagnosis', false],
     ['extract', 'read-only extraction', false],
+    ['explore', 'selected reference excerpt', false],
   ])('runs %s with only curated, untrusted data and an explicit apply contract', async (mode, task, canApply) => {
     const text = '```md\nSuggested text.\n```';
     const call = vi.fn(async () => ({ text }));
@@ -185,6 +186,14 @@ describe('Creation AI assistant', () => {
     if (!canApply) expect(result.diffHunks).toEqual([]);
     else expect(result.diffHunks.filter(hunk => hunk.type !== 'del').map(hunk => hunk.text).join('')).toBe(result.revisedText);
     expect(events.at(-1)).toMatchObject({ type: 'inline_edit_complete', jobId, ...result });
+  });
+
+  it('rejects unsafe reference exploration text before it becomes an applicable draft', async () => {
+    const { store, creationId } = createServiceWithProvider(async () => ({ text: 'idea\u0000end' }));
+    const expectedBindingRevision = store.getCreation(creationId).workspaceBindingRevision;
+    const { jobId } = await service.request({ op: 'inline_edit', payload: { creationId, filePath: 'notes.md',
+      selectedText: 'Text', instruction: 'Explore', writing: { mode: 'explore', expectedBindingRevision } } });
+    expect(await assistant.waitForJob(jobId)).toMatchObject({ status: 'failed', revisedText: '', canApply: false });
   });
 
   it('validates Writing shape and UTF-8 byte budgets before starting provider work', async () => {

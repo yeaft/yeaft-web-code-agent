@@ -1,3 +1,4 @@
+import { permittedItems } from '../../utils/creation-references.js';
 import { useChatStore } from '../../stores/chat.js';
 import { useAuthStore } from '../../stores/auth.js';
 import { useCreationsStore } from '../../stores/creations.js';
@@ -29,6 +30,8 @@ export default {
     selectionStart: { type: Number, default: null },
     markdownPaths: { type: Array, default: () => [] },
     library: { type: Object, required: true },
+    pins: { type: Array, default: () => [] }, resolvePin: Function,
+    denied: { type: Set, default: () => new Set() },
     generate: { type: Function, default: null },
   },
   // Only the owner decides where/how a reference should enter the conversation.
@@ -285,7 +288,7 @@ export default {
     };
     Vue.watch(() => [props.library, props.agentId, props.creationId, props.bindingRevision, props.filePath, props.routeKey, auth?.userId], invalidate,
       { immediate: true, flush: 'sync' });
-    Vue.watch(() => [props.library?.items, props.library?.scenes], () => { libraryRevision += 1; }, { flush: 'sync', deep: true });
+    Vue.watch(() => [props.library?.items, props.library?.scenes, props.denied], () => { libraryRevision += 1; }, { flush: 'sync', deep: true });
     Vue.watch(() => Object.values(readSceneDraft()), (values, previous) => {
       if (values.some((value, index) => value !== previous[index])) sceneDraft.value = readSceneDraft();
     });
@@ -630,7 +633,7 @@ export default {
       const revision = libraryRevision;
       const requestScope = scope();
       const reads = new Map();
-      const resolved = await resolveInlineLibrary({ items: items.value, scene: scene.value, request: input, message: msg,
+      const resolved = await resolveInlineLibrary({ items: permittedItems(items.value, props.denied), scene: scene.value, request: input, message: msg,
         readExcerpt: async source => {
           if (!allowSourceRead || !source?.path || epoch !== token || revision !== libraryRevision) return null;
           if (!reads.has(source.path)) reads.set(source.path, readFile(source.path, requestScope));
@@ -642,7 +645,7 @@ export default {
       return resolved;
     };
     // Sharing never fetches the source. Facts requiring revalidation are withheld.
-    const resolveReference = id => resolve({ action: 'reference', refIds: [id] }, { allowSourceRead: false });
+    const resolveReference = id => props.pins.some(c => c.id === id) ? props.resolvePin(id) : resolve({ action: 'reference', refIds: [id] }, { allowSourceRead: false });
     const send = item => run(async current => {
       const result = await resolveReference(item.id);
       if (!current()) return;
@@ -659,11 +662,11 @@ export default {
     Vue.onDeactivated(() => { catalogueActive.value = false; });
     Vue.onBeforeUnmount(() => { catalogueActive.value = false; });
     Vue.watch(() => [catalogueActive.value, props.routeKey, props.agentId, props.creationId,
-      props.bindingRevision, props.filePath, props.library, auth?.userId],
+      props.bindingRevision, props.filePath, props.library, props.denied, props.pins, auth?.userId],
     ([active, routeKey, agentId, creationId], _, onCleanup) => {
       if (!active || !routeKey || !agentId || !creationId) return;
-      const candidates = items.value.map(({ id, label, aliases, source }) => ({ id, label, aliases, path: source?.path }));
-      onCleanup(registerCreationLibrary(routeKey, { candidates, resolve: resolveReference }));
+      const candidates = permittedItems(items.value, props.denied).map(({ id, label, aliases, source }) => ({ id, label, aliases, path: source?.path }));
+      onCleanup(registerCreationLibrary(routeKey, { candidates: [...candidates, ...props.pins], resolve: resolveReference }));
     }, { flush: 'sync', deep: true });
     return { msg, items, query, matches, characters, display, currentPath, currentMarkdown, scene, sceneDraft, saveScene, pin,
       cardKinds: CARD_KINDS, kindName, locationName, editor, openCard, openFact, saveEditor, removeFact, fromSelection,

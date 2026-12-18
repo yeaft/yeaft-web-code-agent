@@ -75,6 +75,12 @@ export function writingRecord(store, scope, path, initial, report) {
           cache(null);
         } catch (e) {
           error = e;
+          // A definitive rejection can't have advanced this revision. An ambiguous
+          // timeout/disconnect still needs the exact original bytes for replay.
+          if (['LIMIT_EXCEEDED', 'INVALID_REQUEST'].includes(e?.errorCode)) {
+            flight = null;
+            pending = true;
+          }
           cache(state);
           throw e;
         }

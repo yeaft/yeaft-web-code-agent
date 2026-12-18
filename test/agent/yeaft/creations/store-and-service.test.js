@@ -125,6 +125,13 @@ describe('Creation folder workspaces', () => {
     await service.close();
     service = createCreationService({ yeaftDir: dir });
     expect(req('get_writing_state', key)).toEqual({ revision: 1, state });
+    const board = { cards: [{ id: 'plan', path: 'interview.txt', policy: 'read' }], notes: [], excluded: ['future.md'] };
+    expect(req('set_writing_state', { ...key, revision: 1, state: { ...state, board } })).toEqual({ revision: 2 });
+    const legacy = { ...key, revision: 2, state: { ...state, tasks: [] } };
+    expect(req('set_writing_state', legacy)).toEqual({ revision: 3 });
+    expect(req('set_writing_state', legacy)).toEqual({ revision: 3 });
+    expect(req('get_writing_state', key).state.board).toEqual(board);
+    expect(() => req('set_writing_state', { ...key, revision: 3, state: { ...state, board: { ...board, cards: [null] } } })).toThrow(err('INVALID_REQUEST'));
   });
   it('defaults missing linkage on old records and validates, trims, and clears linkage', () => {
     const id = 'book';
@@ -2497,6 +2504,15 @@ print(json.dumps({name: os.getxattr(path, name).hex() for name in os.listxattr(p
     expect(await invoke(handleWriteFile, { filePath, content: 'replacement', requireTextTarget: true }))
       .toMatchObject({ success: false, errorCode: 'FILE_IS_BINARY', error: 'Cannot overwrite a binary file from text Canvas.' });
     expect(readFileSync(target)).toEqual(bytes);
+  });
+
+  it('refuses binary control characters in submitted text before replacing a healthy source', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    writeFileSync(target, 'safe');
+    expect(await invoke(handleWriteFile, { filePath, content: 'idea\0end', requireTextTarget: true }))
+      .toMatchObject({ success: false, errorCode: 'FILE_IS_BINARY' });
+    expect(readFileSync(target, 'utf8')).toBe('safe');
   });
 
   it.each(['edited in place', 'replaced'])('rejects a text save when a multi-chunk file is %s mid-scan', async change => {

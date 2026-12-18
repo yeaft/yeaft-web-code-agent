@@ -597,6 +597,7 @@ export default {
     mediaNav: { type: Object, default: null },
     showDocTreeToggle: { type: Boolean, default: false },
     docTreeOpen: { type: Boolean, default: false },
+    sourceBusy: Function,
     workspaceFiles: { type: Array, default: () => [] },
     readWorkspaceFile: { type: Function, default: null },
     currentContentHash: { type: String, default: '' },
@@ -716,6 +717,9 @@ export default {
             </div>
 
             <template v-if="writing.supported && docMode === 'edit' && !compareStageVisible">
+              <button type="button" class="canvas-tool-btn reference-toggle" @mousedown.prevent :disabled="!desk?.ready"
+                :aria-expanded="desk?.state.board.open" @click="desk.refs.toggle()">{{ $t('creation.ref.title') }}</button>
+              <button type="button" class="canvas-tool-btn focus-writing" :aria-pressed="focusWriting" @click="focusWriting = !focusWriting">{{ $t('creation.ref.focus') }}</button>
               <button class="canvas-tool-btn" type="button" @mousedown.prevent @click="writing.invoke()" :disabled="!desk?.ready"
                 :aria-label="$t('creation.writing.insertHint')" :title="$t('creation.writing.insertHint')">＋</button>
               <button class="canvas-tool-btn" type="button" @mousedown.prevent @click="desk.open ? desk.close() : desk.show()"
@@ -983,7 +987,7 @@ export default {
           >{{ tr('creation.versions.tabReference', 'Reference') }}</button>
         </div>
 
-        <div class="canvas-doc-layout" :class="{ 'has-versions-open': showVersionsButton && versionsOpen, 'is-narrow-ref': showVersionsButton && versionsOpen && versionsNarrowTab === 'reference' }">
+        <div class="canvas-doc-layout" :class="{ 'focus-writing-mode': focusWriting, 'has-versions-open': showVersionsButton && versionsOpen, 'is-narrow-ref': showVersionsButton && versionsOpen && versionsNarrowTab === 'reference' }">
           <CanvasReadingQaPopover
             :visible="studyQaPanel.visible"
             scope="document"
@@ -1062,7 +1066,7 @@ export default {
               <div v-if="desk?.ready && (activePopoverVisible || writing.cursor) && !writing.previewTask" class="canvas-inline-popover writing-popover"
                 role="dialog" :aria-label="$t('creation.writing.title')" @keydown.esc.stop="writing.resume()" @mousedown.stop
                 :style="{top: activePopoverTop + 'px', left: activePopoverLeft + 'px'}">
-                <InlineActions ref="actions" :key="JSON.stringify([writing.target?.start,writing.target?.end])" :prefs="desk.prefs" :library="desk.library"
+                <InlineActions ref="actions" :key="JSON.stringify([writing.target?.start,writing.target?.end])" :prefs="desk.prefs" :library="desk.refs.mentions"
                   :selection="writing.target?.original || ''" :category="category" :cursor="writing.cursor"
                   @action="writing.action" @lock="writing.action({level: $event})" @close="writing.resume()" />
                 <div class="writing-row">
@@ -1148,7 +1152,8 @@ export default {
             </div>
           </div>
 
-          <InlineDesk v-if="writing.supported" :key="writing.key" ref="desk" v-show="docMode === 'edit' && !compareStageVisible && desk?.open"
+          <InlineDesk v-if="writing.supported" :key="writing.key" ref="desk" v-show="docMode === 'edit' && !compareStageVisible && (desk?.open || (desk?.ready && desk?.state.board.open))"
+            :workspace-files="workspaceFiles" :source-busy="sourceBusy"
             :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :resume-view-key="resumeViewKey"
             :file="file" :file-path="persistedDocKey" :model-session-id="modelSessionId" :route-key="routeKey" :category="category"
             :editor="editorRef" :selection="writing.target" :markdown-paths="markdownPaths" :disabled="versionApplyInFlight || binaryDocument"
@@ -2474,6 +2479,11 @@ export default {
     const inline = useInlineCanvas({ props, emit, chatStore, docMode, persistedDocKey, editorRef, editorSelection,
       docScrollRef, closeSelectionPopover, onEditorSelectionChange, normalizedOffsetToRawOffset, showCanvasNotice });
     const writing = Vue.reactive(inline);
+    const focusWriting = Vue.ref(false);
+    Vue.watch([() => writing.key, docMode], () => { focusWriting.value = false; });
+    Vue.watch(() => [inline.desk.value?.open, inline.desk.value?.state?.board?.open], ([queue, board], old) => {
+      if ((queue && !old[0]) || (board && !old[1])) focusWriting.value = false;
+    });
 
     const activePopoverVisible = Vue.computed(() => (
       (docMode.value === 'read' && selectionBar.visible && !!selectionBar.text)
@@ -3636,7 +3646,7 @@ export default {
       docScrollRef,
       readerContentRef,
       editorRef,
-      writing, desk: inline.desk, actions: inline.actions, previewMark: inline.previewMark,
+      focusWriting, writing, desk: inline.desk, actions: inline.actions, previewMark: inline.previewMark,
       selectionBar,
       activePopoverVisible,
       activePopoverTop,

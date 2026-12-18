@@ -531,6 +531,9 @@ export async function handleWriteFile(msg) {
 
   try {
     const encoded = Buffer.from(content, 'utf-8');
+    if (hasCreationScope(msg) && msg.requireTextTarget === true && (!content.isWellFormed() || hasBinaryControlBytes(encoded))) {
+      throw Object.assign(new Error('Cannot write binary control bytes to a text Canvas document.'), { code: 'FILE_IS_BINARY' });
+    }
     const conv = ctx.conversations.get(conversationId);
     const workDir = msg.workDir || conv?.workDir || ctx.CONFIG.workDir;
     let resolved, postStat;

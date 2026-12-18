@@ -724,6 +724,9 @@ export function createCreationAiAssistant({
           });
           requestSignal.throwIfAborted();
           assertWritingBinding();
+          if (writing && (!text.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(text))) {
+            fail('INVALID_RESPONSE', 'Invalid text in writing response');
+          }
           const revisedText = canApply ? unwrapEdit(text, selectedText) : text;
           result = { status: 'completed', originalText: selectedText, revisedText,
             diffHunks: canApply ? diffText(selectedText, revisedText) : [] };
