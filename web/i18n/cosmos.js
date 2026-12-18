@@ -2,6 +2,19 @@
  * Yeaft Cosmos UI translations (zh-CN & en).
  */
 export const zhCN = {
+  'cosmos.evidence.title': '星报证据',
+  'cosmos.evidence.hypothesis': 'AI 假设 · 未证实',
+  'cosmos.evidence.legend': '虚线连接本条假设引用的新闻，不代表已经证实的关联或因果关系。',
+  'cosmos.evidence.citations': '引用的新闻',
+  'cosmos.evidence.empty': '本期星报没有保存可在此显示的证据。',
+  'cosmos.evidence.untitled': '无标题新闻',
+  'cosmos.evidence.onMap': '在当前星图上',
+  'cosmos.evidence.loadingMap': '正在加载星图 · 星报存档快照',
+  'cosmos.evidence.offMap': '不在当前星图上 · 星报存档快照',
+  'cosmos.evidence.noSummary': '本期星报没有保存这条新闻的摘要。',
+  'cosmos.evidence.returnToIssue': '返回本期星报',
+  'cosmos.evidence.reset': '重置星图',
+  'cosmos.evidence.leave': '退出聚焦',
   'cosmos.upgrade.single': '升级 Agent',
   'cosmos.upgrade.bulk': '批量升级 Agent',
   'cosmos.upgrade.bulkShort': '升级',
@@ -594,6 +607,19 @@ export const zhCN = {
 };
 
 export const en = {
+  'cosmos.evidence.title': 'Issue evidence',
+  'cosmos.evidence.hypothesis': 'AI hypothesis · Unverified',
+  'cosmos.evidence.legend': 'Dashed lines connect stories cited in this hypothesis. They do not establish a relationship or causation.',
+  'cosmos.evidence.citations': 'Cited stories',
+  'cosmos.evidence.empty': 'This issue has no saved evidence to display here.',
+  'cosmos.evidence.untitled': 'Untitled story',
+  'cosmos.evidence.onMap': 'On the current map',
+  'cosmos.evidence.loadingMap': 'Map loading · Saved issue snapshot',
+  'cosmos.evidence.offMap': 'Not on the current map · Saved issue snapshot',
+  'cosmos.evidence.noSummary': 'This issue did not save a summary for this story.',
+  'cosmos.evidence.returnToIssue': 'Back to issue',
+  'cosmos.evidence.reset': 'Reset map',
+  'cosmos.evidence.leave': 'Exit focus',
   'cosmos.upgrade.single': 'Upgrade Agent',
   'cosmos.upgrade.bulk': 'Upgrade Agents',
   'cosmos.upgrade.bulkShort': 'Upgrade',

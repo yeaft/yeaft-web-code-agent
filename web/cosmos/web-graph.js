@@ -604,6 +604,7 @@ export function buildSemanticCosmicWebGraph(graphData, prevGraph = null) {
  * @param {number} [opts.webZoom=1] - zoom about the shifted viewport center
  * @param {number} [opts.webPanX=0] - translation in normalized zoomed spread units (positive moves stars right)
  * @param {number} [opts.webPanY=0] - translation in normalized zoomed spread units (positive moves stars down)
+ * @param {number} [opts.rotationMix=0] - mix toward the fixed reference pose for evidence framing
  * @returns {Array<{ x: number, y: number, z: number, persp: number, visible: boolean, node: Object }>}
  */
 export function projectCosmicWeb(webGraph, w, h, anim, opts = {}) {
@@ -625,7 +626,8 @@ export function projectCosmicWeb(webGraph, w, h, anim, opts = {}) {
   const panY = Number.isFinite(opts.webPanY) ? opts.webPanY : 0;
   // Fade pointer/ambient rotation to the reference pose at close range so focus targets stay locked.
   const restTilt = WEB_REST_TILT;
-  const drift = webZoom <= 1 ? 1 : clamp((2.15 - webZoom) / 1.15, 0, 1);
+  const drift = (webZoom <= 1 ? 1 : clamp((2.15 - webZoom) / 1.15, 0, 1))
+    * (1 - (opts.rotationMix ?? 0));
   const rotY = (Math.sin(realTime * 0.07) * 0.14 + camX * 0.35 + parX * 0.08) * drift;
   const animatedTilt = Math.cos(realTime * 0.055) * restTilt + camY * 0.28 + parY * 0.06;
   const rotX = drift === 1 ? animatedTilt : restTilt + (animatedTilt - restTilt) * drift;
@@ -691,6 +693,7 @@ function oneLine(text, limit) {
 export function computeWebLodLayout(projected, {
   w = 0, h = 0, webZoom = 1, drawerRightEdge = w, focusedDomainId = null,
   selectedClusterId = null, hoveredClusterId = null, activeClusterDetail = null,
+  evidenceNodeIds = null, bottomEdge = h,
 } = {}) {
   const lodTier = getWebLodTier(webZoom);
   const visibleNodeIds = new Set();
@@ -698,7 +701,7 @@ export function computeWebLodLayout(projected, {
   const satellites = [];
   const result = { lodTier, visibleNodeIds, projectedById, focusNode: null, satellites };
   const left = 56, right = Math.min(w, drawerRightEdge) - 24;
-  const top = 68, bottom = h - 72;
+  const top = 68, bottom = Math.min(h, bottomEdge) - (evidenceNodeIds ? 12 : 72);
   const centerX = (left + right) / 2, centerY = (top + bottom) / 2;
   const distance = (p) => (p.x - centerX) ** 2 + (p.y - centerY) ** 2;
   const candidates = [];
@@ -709,14 +712,15 @@ export function computeWebLodLayout(projected, {
     projectedById.set(p.node.id, p);
     if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
     const n = p.node;
+    if (evidenceNodeIds && !evidenceNodeIds.has(n.id)) continue;
     const isSelected = selectedClusterId != null && n.clusterId === String(selectedClusterId);
     const isHovered = hoveredClusterId != null && n.clusterId === String(hoveredClusterId);
     if (isSelected) selected = p;
     if (isHovered) hovered = p;
     if (!isSelected && !isHovered && !p.visible) continue;
     const tier = n.lodTier || 1;
-    if (!isSelected && !isHovered && !n.isHub && !n.watchHit && tier > 1 && lodTier < 2) continue;
-    const priority = isSelected ? 0 : isHovered ? 1 : n.isHub ? 2 : n.watchHit ? 3 : 3 + tier;
+    if (!evidenceNodeIds && !isSelected && !isHovered && !n.isHub && !n.watchHit && tier > 1 && lodTier < 2) continue;
+    const priority = isSelected ? 0 : (isHovered || evidenceNodeIds) ? 1 : n.isHub ? 2 : n.watchHit ? 3 : 3 + tier;
     candidates.push({ p, priority, focused: n.domainId === focusedDomainId && focusedDomainId != null, d2: distance(p) });
   }
   if (right - left <= LAYOUT_PADDING * 2 || bottom <= top) return result;
@@ -772,7 +776,7 @@ export function computeWebLodLayout(projected, {
 
   const focus = selected || hovered || closest;
   result.focusNode = focus || null;
-  if (!focus || (lodTier < 3 && !(selected && webZoom >= 2.35))) return result;
+  if (evidenceNodeIds || !focus || (lodTier < 3 && !(selected && webZoom >= 2.35))) return result;
   const { x: parentX, y: parentY, node } = focus;
   if (parentX < left || parentX > right || parentY < top || parentY > bottom) return result;
   const rawDetailId = activeClusterDetail?.clusterId ?? activeClusterDetail?.id;
