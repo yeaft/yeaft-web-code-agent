@@ -2441,6 +2441,28 @@ print(json.dumps({name: os.getxattr(path, name).hex() for name in os.listxattr(p
     } finally { once.mockRestore(); }
   });
 
+  it.runIf(process.platform === 'linux')('reference saves keep concurrent writes through an already open descriptor recoverable', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const { bindingRevision } = await bridge.resolveWorkspaceBinding(owner, creationId);
+    const save = (before, content) => invoke(handleWriteFile, { filePath, content, referenceWrite: true,
+      requireTextTarget: true, expectedWritingLocks: [], expectedBindingRevision: bindingRevision,
+      expectedContentHash: createHash('sha256').update(before).digest('hex') });
+    expect(await save('inside', 'normal')).toMatchObject({ success: true });
+    expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+    const writer = await open(target, 'r+');
+    let response;
+    try {
+      response = await save('normal', 'from reference');
+      await writer.write('from another editor', 0);
+      await writer.sync();
+    } finally { await writer.close(); }
+    expect(response).toMatchObject({ success: false, errorCode: 'FILE_CONFLICT' });
+    expect(response.recoveryFile).toMatch(/^note\.txt\.concurrent-backup-/);
+    expect(readFileSync(join(dirname(target), response.recoveryFile), 'utf8')).toBe('from another editor');
+    expect(readFileSync(target, 'utf8')).toBe('from reference');
+  });
+
   it('serializes canonical-path saves and rejects the stale hash even with identical metadata', async () => {
     const filePath = 'docs/note.txt';
     const target = join(root, filePath);

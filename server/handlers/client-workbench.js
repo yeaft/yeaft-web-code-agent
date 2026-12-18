@@ -279,7 +279,8 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
 async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical }) {
   const creationScoped = msg.creationId != null && msg.creationId !== '';
   const agent = agents.get(agentId);
-  if (!canonical || (creationScoped && (resolved.legacy || !agentSupportsCreationWorkbenchFiles(agent)))) {
+  if (!canonical || (creationScoped && (resolved.legacy || !agentSupportsCreationWorkbenchFiles(agent)))
+    || (msg.type === 'write_file' && msg.referenceWrite === true && (!creationScoped || !agent?.capabilities?.includes('creation_reference_chunks')))) {
     await denyWorkbenchRoute(client, msg);
     return true;
   }

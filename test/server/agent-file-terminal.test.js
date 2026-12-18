@@ -244,6 +244,17 @@ describe('Agent file terminal forwarding', () => {
     expect(outbound).not.toHaveProperty('_creationReferenceProtocol');
   });
 
+  it('does not downgrade a protected reference save to an ordinary write on a legacy Agent', async () => {
+    const request = { ...referenceRequest, type: 'write_file', extra: {
+      creationId: 'creation-1', filePath: 'reference.md', referenceWrite: true, content: 'new text',
+    } };
+    const legacy = await registerRouteRequest({ ...request,
+      agentCapabilities: referenceAgentCapabilities.filter(cap => cap !== 'creation_reference_chunks') });
+    expect(legacy.outbound).toBeNull();
+    const current = await registerRouteRequest(request);
+    expect(current.outbound).toMatchObject({ referenceWrite: true, _requestUserId: 'user-1' });
+  });
+
   it('accepts text chunks only for the matching reference, workspace and owner, without downgrading to legacy', async () => {
     const { outbound, client } = await registerRouteRequest(referenceRequest);
     const { outbound: ordinary } = await registerRouteRequest({

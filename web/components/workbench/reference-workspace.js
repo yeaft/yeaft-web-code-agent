@@ -78,7 +78,8 @@ export function useReferenceWorkspace(props, flow, emit) {
     try {
       const file = await read(path);
       if (closed || saving.value === path || !cards.value.some(c => c.path === path)) return;
-      if (files.get(path)?.contentHash !== file?.contentHash) files.set(path, file);
+      const previous = files.get(path);
+      if (previous?.contentHash !== file?.contentHash || previous?.mtimeMs !== file?.mtimeMs) files.set(path, file);
     } finally { loading.delete(path); }
   }
   async function refreshAll() {
@@ -247,10 +248,11 @@ export function useReferenceWorkspace(props, flow, emit) {
     try {
       await flow.verify();
       if (!has(card) || busy(path) || card.path !== path || card.edit?.draft !== draft || file !== files.get(path)) throw new Error();
-      const result = await transport.request(props, { type: 'write_file', filePath: path, content: patch.content,
+      const result = await transport.request(props, { type: 'write_file', filePath: path, content: patch.content, referenceWrite: true,
         requireTextTarget: true, expectedWritingLocks: [], expectedContentHash: file.contentHash,
         ...(Number.isFinite(file.mtimeMs) ? { expectedMtimeMs: file.mtimeMs } : {}),
         ...(Number.isFinite(file.size) ? { expectedSize: file.size } : {}) });
+      if (result.recoveryFile) { problem.value = `${tr('recovered')} ${result.recoveryFile}`; return; }
       if (result.error || result.success === false || !sha(result.contentHash)) throw new Error();
       versions.handleDocVersionEvent(props.agentId, 'doc_versions_changed', { action: 'reference_write', creationId: props.creationId,
         bindingRevision: props.bindingRevision, filePath: path, headChanged: true, contentHash: result.contentHash,

@@ -65,10 +65,12 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
             expect(msg.creationId).toBe('story');
             expect(msg.expectedBindingRevision).toBe(binding);
             expect(msg.expectedWritingLocks).toEqual([]);
+            expect(msg.referenceWrite).toBe(true);
             if (msg.expectedContentHash !== hash(sources[source])) return route.fulfill({ json: { type: 'file_saved', error: 'STALE' } });
             sources[source] = msg.content;
             return route.fulfill({ json: { type: 'file_saved', success: true, ...info() } });
           }
+          if (info().size >= 10 * 1024 * 1024) expect(msg.creationReference).toBe(true);
           return route.fulfill({ json: { type: 'file_content', content: sources[source], ...info() } });
         }
         if (msg.filePath === 'people.md') {

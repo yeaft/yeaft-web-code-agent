@@ -384,7 +384,7 @@ export async function handleReadFile(msg) {
 
 const staleFile = () => Object.assign(new Error('File changed on disk since it was loaded.'), { code: 'FILE_CONFLICT' });
 
-async function validateCreationFileContents(handle, requireTextTarget, expectedContentHash) {
+async function validateCreationFileContents(handle, requireTextTarget, expectedContentHash, maxBytes = Infinity) {
   const hash = expectedContentHash != null ? createHash('sha256') : null;
   let decoder = requireTextTarget ? new TextDecoder('utf-8', { fatal: true }) : null;
   let binary = false;
@@ -392,6 +392,7 @@ async function validateCreationFileContents(handle, requireTextTarget, expectedC
   for (let offset = 0; ;) {
     const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
     if (!bytesRead) break;
+    if (offset + bytesRead > maxBytes) throw staleFile();
     const slice = chunk.subarray(0, bytesRead);
     hash?.update(slice);
     if (decoder) {
@@ -557,9 +558,28 @@ export async function writePinnedCreationTextFile({
   });
 }
 
+// Linux exchange may update ctime even when bytes did not change. Only
+// dispose of the displaced inode under an intact read lease and after
+// verifying the same source; otherwise preserve the inode, not a snapshot.
+function guardReferenceExchange(expectedHash) {
+  return async ({ displacedHandle, displacedLease, displacedStat, originalAfter, promoteToRecovery }) => {
+    if (displacedLease?.status === 'acquired' && displacedStat && originalAfter
+      && displacedStat.dev === originalAfter.dev && displacedStat.ino === originalAfter.ino
+      && displacedStat.size <= BigInt(MAX_CREATION_REFERENCE_BYTES)) {
+      try {
+        await validateCreationFileContents(displacedHandle, false, expectedHash, MAX_CREATION_REFERENCE_BYTES);
+        if (await displacedLease.checkIntact()) return;
+      } catch { /* the original is still recoverable by name */ }
+    }
+    const recoveryPath = await promoteToRecovery();
+    throw Object.assign(staleFile(), { recoveryPath });
+  };
+}
+
 export async function handleWriteFile(msg) {
   const { conversationId, filePath, content, requestId, _requestUserId, _requestClientId } = msg;
   const reply = { type: 'file_saved', conversationId, requestId, _requestUserId, _requestClientId, requestedFilePath: filePath };
+  let referenceDir;
   if (typeof content !== 'string') {
     return sendWorkbenchResult(ctx, msg, {
       ...reply, filePath, success: false, error: 'File content must be a string.', errorCode: 'INVALID_CONTENT',
@@ -576,8 +596,14 @@ export async function handleWriteFile(msg) {
     let resolved, postStat;
     if (hasCreationScope(msg)) {
       const { expectedContentHash } = msg;
+      if (msg.referenceWrite === true) {
+        assertCreationReferenceSize(encoded.length);
+        if (!expectedContentHash || msg.requireTextTarget !== true || !Array.isArray(msg.expectedWritingLocks)
+          || msg.expectedWritingLocks.length) throw staleFile();
+      }
       [resolved, postStat] = await withCreationFiles(msg, async files => {
         const path = files.target(filePath, { strictDescendant: true });
+        if (msg.referenceWrite === true) referenceDir = dirname(path);
         const save = () => serializeCreationFileAccess(path, () => files.save(path, encoded, async (handle, preStat) => {
           if ((msg.expectedSize != null && Number.isFinite(Number(msg.expectedSize)) && Number(preStat.size) !== Number(msg.expectedSize))
             || (msg.expectedMtimeMs != null && Number.isFinite(Number(msg.expectedMtimeMs)) && Math.abs(Number(preStat.mtimeNs) / 1e6 - Number(msg.expectedMtimeMs)) > 2)) {
@@ -587,9 +613,13 @@ export async function handleWriteFile(msg) {
             if (expectedContentHash != null && (typeof expectedContentHash !== 'string' || !/^[0-9a-f]{64}$/.test(expectedContentHash))) {
               throw staleFile();
             }
-            await validateCreationFileContents(handle, msg.requireTextTarget === true, expectedContentHash);
+            await validateCreationFileContents(handle, msg.requireTextTarget === true, expectedContentHash,
+              referenceDir ? MAX_CREATION_REFERENCE_BYTES : Infinity);
           }
-        }, { allowCreate: msg.expectedMtimeMs == null && msg.expectedSize == null && expectedContentHash == null }));
+        }, {
+          allowCreate: msg.expectedMtimeMs == null && msg.expectedSize == null && expectedContentHash == null,
+          onAfterPublish: msg.referenceWrite === true ? guardReferenceExchange(expectedContentHash) : undefined,
+        }));
         const result = msg.expectedWritingLocks === undefined ? await save()
           : await ctx.creationBridge.withWritingLocks(msg, path, save);
         return [path, result];
@@ -606,6 +636,7 @@ export async function handleWriteFile(msg) {
   } catch (e) {
     return sendWorkbenchResult(ctx, msg, {
       ...reply, filePath, success: false, error: e.message, errorCode: e.code || null,
+      ...(referenceDir && e.recoveryPath && { recoveryFile: relative(referenceDir, e.recoveryPath) }),
     });
   }
 }
