@@ -1845,11 +1845,11 @@ export default {
               ref="dailyBriefingBtn"
               type="button"
               class="cw-hud-btn cw-hud-btn-accent"
-              :title="$t('cosmos.web.hud.dailyBriefing')"
+              :title="$t('cosmos.web.intelligence.title')"
               @click="openDailyBriefing"
             >
               <span class="cw-hud-btn-glyph" aria-hidden="true">✦</span>
-              <span class="cw-hud-btn-text">{{ $t('cosmos.web.hud.dailyBriefing') }}</span>
+              <span class="cw-hud-btn-text">{{ $t('cosmos.web.intelligence.title') }}</span>
             </button>
 
             <button

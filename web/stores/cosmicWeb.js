@@ -14,6 +14,8 @@ import { getLocale } from '../utils/i18n.js';
 const { defineStore } = Pinia;
 
 const FEED_PAGE_SIZE = 30;
+const INTELLIGENCE_API = '/api/cosmic-web/intelligence';
+const INTELLIGENCE_PERIODS = ['day', 'week', 'month'];
 const DRAWER_WIDTH_STORAGE_KEY = 'yeaft-cosmos-web-drawer-width-v1';
 const DRAWER_WIDTH_DEFAULT = 480;
 const DRAWER_WIDTH_MIN = 360;
@@ -64,6 +66,7 @@ let autoBriefTimer = null;
 const channelControllers = new Map();
 const channelSeq = new Map();
 const mutationControllers = new Set();
+const intelligenceReadRequests = new Map();
 // Per-(clusterId, field) state machine: tracks confirmed baseline, latest desired intent,
 // in-flight burst count, and highest-seq acknowledgment so reverse-order acks, double rejections,
 // and mid-burst GET refreshes always reflect the effective intent without resurrecting stale writes.
@@ -467,6 +470,22 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
     dailyBriefingLoading: false,
     dailyBriefingData: null,
     dailyBriefingError: null,
+    dailyBriefingLegacy: false,
+
+    intelligenceArchive: null,
+    intelligenceOpenRevision: 0,
+    intelligenceLoading: false,
+    intelligenceArchiveError: null,
+    intelligencePeriod: 'day',
+    intelligenceIssueId: null,
+    intelligenceIssue: null,
+    intelligenceIssueLoading: false,
+    intelligenceIssueError: null,
+    intelligenceAction: null,
+    intelligenceActionError: null,
+    intelligenceReadError: null,
+    intelligenceSignals: [],
+    intelligenceLink: null,
 
     prefsModalOpen: false,
     drawerCollapsed: false,
@@ -1760,10 +1779,35 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       }
     },
 
-    async openDailyBriefing({ agentId = null, perspective = null, force = false } = {}) {
+    async openDailyBriefing({ issueId = null, legacy = false, agentId = null, perspective = null, force = false } = {}) {
+      if (!issueId && (legacy || agentId || perspective || force)) {
+        return this.openLegacyDailyBriefing({ agentId, perspective, force });
+      }
+      invalidateChannel('dailyBriefing');
+      this.dailyBriefingLoading = false;
+      this.dailyBriefingLegacy = false;
+      this.lightboxMedia = null;
+      this.prefsModalOpen = false;
+      this.readerExpanded = false;
       this.dailyBriefingOpen = true;
+      this.intelligenceOpenRevision += 1;
+      this.clearIntelligenceSelection();
+      this.intelligenceActionError = null;
+      // A direct notification link must not depend on the index being available.
+      if (issueId) {
+        return Promise.all([this.fetchIntelligenceArchive(), this.selectIntelligenceIssue(issueId)]);
+      }
+      this.intelligencePeriod = 'day';
+      if (this.intelligenceAction) return this.selectIntelligencePeriod('day');
+      return this.fetchIntelligenceArchive({ selectLatest: true });
+    },
+
+    async openLegacyDailyBriefing({ agentId = null, perspective = null, force = false } = {}) {
+      this.clearIntelligenceSelection();
+      this.dailyBriefingOpen = true;
+      this.dailyBriefingLegacy = true;
       if (this.dailyBriefingData && !force) return;
-      const { controller, seq, gen } = nextChannelRequest('dailyBriefing');
+      const { controller, seq, gen, release } = nextChannelRequest('dailyBriefing');
       this.dailyBriefingLoading = true;
       this.dailyBriefingError = null;
       try {
@@ -1786,6 +1830,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
         if (isAbortError(err) || isStaleRequest('dailyBriefing', seq, gen) || !this.dailyBriefingOpen) return;
         this.dailyBriefingError = err.message || 'Failed to generate daily briefing';
       } finally {
+        release();
         if (!isStaleRequest('dailyBriefing', seq, gen)) {
           this.dailyBriefingLoading = false;
         }
@@ -1796,6 +1841,179 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       invalidateChannel('dailyBriefing');
       this.dailyBriefingLoading = false;
       this.dailyBriefingOpen = false;
+      this.dailyBriefingLegacy = false;
+      this.clearIntelligenceSelection();
+    },
+
+    clearIntelligenceSelection() {
+      invalidateChannel('intelligenceIssue');
+      this.intelligenceIssueId = null;
+      this.intelligenceIssue = null;
+      this.intelligenceIssueLoading = false;
+      this.intelligenceIssueError = null;
+      this.intelligenceReadError = null;
+    },
+
+    _commitIntelligenceArchive(archive) {
+      if (!archive.settings || !Array.isArray(archive.issues)) throw new Error('Invalid intelligence archive');
+      // An index started before /read may arrive after it; read is irreversible.
+      const readIds = new Set(this.intelligenceArchive?.issues.filter((issue) => issue.read).map((issue) => issue.id));
+      if (this.intelligenceIssue?.read) readIds.add(this.intelligenceIssue.id);
+      this.intelligenceArchive = {
+        ...archive,
+        issues: archive.issues.map((issue) => readIds.has(issue.id) ? { ...issue, read: true } : issue),
+      };
+      this.intelligenceArchiveError = null;
+    },
+
+    async fetchIntelligenceArchive({ selectLatest = false } = {}) {
+      if (this.intelligenceAction) return;
+      const channel = 'intelligenceArchive';
+      const { controller, seq, gen, release } = nextChannelRequest(channel);
+      this.intelligenceLoading = true;
+      this.intelligenceArchiveError = null;
+      try {
+        const archive = await apiJson(INTELLIGENCE_API, {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
+        });
+        if (isStaleRequest(channel, seq, gen)) return;
+        this._commitIntelligenceArchive(archive);
+        if (selectLatest && this.dailyBriefingOpen && !this.dailyBriefingLegacy && !this.intelligenceIssueId) {
+          await this.selectIntelligencePeriod(this.intelligencePeriod);
+        }
+      } catch (err) {
+        if (!isStaleRequest(channel, seq, gen) && !isAbortError(err)) this.intelligenceArchiveError = err.message;
+      } finally {
+        release();
+        if (!isStaleRequest(channel, seq, gen)) this.intelligenceLoading = false;
+      }
+    },
+
+    async selectIntelligencePeriod(period) {
+      if (!INTELLIGENCE_PERIODS.includes(period)) return;
+      this.intelligencePeriod = period;
+      const issue = this.intelligenceArchive?.issues.find((item) => item.period === period);
+      if (issue) return this.selectIntelligenceIssue(issue.id);
+      this.clearIntelligenceSelection();
+    },
+
+    async selectIntelligenceIssue(id, { issue: generated = null } = {}) {
+      if (!id || !this.dailyBriefingOpen || this.dailyBriefingLegacy) return;
+      if (this.intelligenceIssue?.id === id) {
+        if (!this.intelligenceIssue.read) return this.markIntelligenceRead(id);
+        return;
+      }
+      this.clearIntelligenceSelection();
+      const listed = this.intelligenceArchive?.issues.find((issue) => issue.id === id);
+      if (listed) this.intelligencePeriod = listed.period;
+      const channel = 'intelligenceIssue';
+      const { controller, seq, gen, release } = nextChannelRequest(channel);
+      this.intelligenceIssueId = id;
+      this.intelligenceIssueLoading = true;
+      try {
+        const issue = generated || await apiJson(`${INTELLIGENCE_API}/issues/${encodeURIComponent(id)}`, {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
+        });
+        if (isStaleRequest(channel, seq, gen)) return;
+        if (issue.id !== id || !INTELLIGENCE_PERIODS.includes(issue.period)) throw new Error('Invalid intelligence issue');
+        this.intelligenceIssue = issue;
+        this.intelligencePeriod = issue.period;
+        if (!issue.read || this.intelligenceSignals.some((signal) => signal.id === id)) void this.markIntelligenceRead(id);
+      } catch (err) {
+        if (!isStaleRequest(channel, seq, gen) && !isAbortError(err)) this.intelligenceIssueError = err.message;
+      } finally {
+        release();
+        if (!isStaleRequest(channel, seq, gen)) this.intelligenceIssueLoading = false;
+      }
+    },
+
+    async markIntelligenceRead(id) {
+      if (!id || intelligenceReadRequests.has(id)) return;
+      const request = createMutationRequest();
+      intelligenceReadRequests.set(id, request);
+      const current = () => request.gen === storeGeneration && intelligenceReadRequests.get(id) === request;
+      if (this.intelligenceIssueId === id) this.intelligenceReadError = null;
+      try {
+        await apiJson(`${INTELLIGENCE_API}/read`, {
+          method: 'POST', body: JSON.stringify({ id }),
+          signal: AbortSignal.any([request.controller.signal, AbortSignal.timeout(20_000)]),
+        });
+        if (!current()) return;
+        if (this.intelligenceIssue?.id === id) this.intelligenceIssue.read = true;
+        const item = this.intelligenceArchive?.issues.find((issue) => issue.id === id);
+        if (item) item.read = true;
+        this.intelligenceSignals = this.intelligenceSignals.filter((signal) => signal.id !== id);
+        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('cosmic-intelligence-read', { detail: { id } }));
+      } catch (err) {
+        if (current() && !isAbortError(err) && this.intelligenceIssueId === id) this.intelligenceReadError = err.message;
+      } finally {
+        request.release();
+        if (current()) intelligenceReadRequests.delete(id);
+      }
+    },
+
+    async _mutateIntelligence(action, path, method, body) {
+      if (this.intelligenceAction) return false;
+      const channel = 'intelligenceAction';
+      const { controller, seq, gen, release } = nextChannelRequest(channel);
+      invalidateChannel('intelligenceArchive');
+      this.intelligenceLoading = false;
+      this.intelligenceAction = action;
+      this.intelligenceActionError = null;
+      const selection = channelSeq.get('intelligenceIssue');
+      let generated = null;
+      let succeeded = false;
+      try {
+        const data = await apiJson(INTELLIGENCE_API + path, {
+          method,
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(action === 'generate' ? 195_000 : 20_000)]),
+        });
+        if (isStaleRequest(channel, seq, gen)) return false;
+        if (action === 'generate') generated = data;
+        else this._commitIntelligenceArchive(data);
+        succeeded = true;
+      } catch (err) {
+        if (!isStaleRequest(channel, seq, gen) && !isAbortError(err)) this.intelligenceActionError = err.message;
+      } finally {
+        release();
+        if (!isStaleRequest(channel, seq, gen)) this.intelligenceAction = null;
+      }
+      if (action === 'generate' && !isStaleRequest(channel, seq, gen)) {
+        // Reconcile the server's state even for failures (e.g. another client is generating).
+        const requests = [this.fetchIntelligenceArchive()];
+        if (generated?.id && selection === channelSeq.get('intelligenceIssue')) {
+          requests.push(this.selectIntelligenceIssue(generated.id, { issue: generated }));
+        }
+        await Promise.all(requests);
+      }
+      return succeeded;
+    },
+
+    saveIntelligenceSettings(settings) {
+      return this._mutateIntelligence('settings', '/settings', 'PUT', settings);
+    },
+
+    generateIntelligence(period, { retry = false } = {}) {
+      if (!INTELLIGENCE_PERIODS.includes(period) || !this.intelligenceArchive?.settings.agentId) return false;
+      return this._mutateIntelligence('generate', '/generate', 'POST', { period, ...(retry ? { retry: true } : {}) });
+    },
+
+    addIntelligenceWatch(issueId, index) {
+      return this._mutateIntelligence('watch', '/watch', 'POST', { issueId, index });
+    },
+
+    removeIntelligenceWatch(id) {
+      return this._mutateIntelligence('watch', `/watch/${encodeURIComponent(id)}`, 'DELETE');
+    },
+
+    viewIntelligenceInStars(title, analysis, eventIds) {
+      const issue = this.intelligenceIssue;
+      const cited = new Set(eventIds);
+      const events = issue?.events?.filter((event) => cited.has(event.id)) || [];
+      if (!events.length) return;
+      this.closeDailyBriefing();
+      this.intelligenceLink = { issueId: issue.id, title, analysis, events };
     },
 
     _patchClusterLocal(clusterId, patch) {
@@ -2377,7 +2595,11 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.lastFailedFollowUp = null;
       this.lightboxMedia = null;
       this.radarScanningDomainId = null;
-      this.dailyBriefingLoading = false;
+      this.closeDailyBriefing();
+      intelligenceReadRequests.clear();
+      this.intelligenceAction = null;
+      this.intelligenceLoading = false;
+      this.intelligenceLink = null;
       this.hoveredClusterId = null;
       this.readerOpen = false;
       this.readerExpanded = false;
@@ -2385,7 +2607,6 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       this.readerClusterId = null;
       this.readerItemId = null;
       this.activeArticleItemId = null;
-      this.dailyBriefingOpen = false;
       this.prefsModalOpen = false;
     },
 
@@ -2405,6 +2626,7 @@ export const useCosmicWebStore = defineStore('cosmicWeb', {
       feedRetryInflight = null;
       activeReaderReconcile = null;
       abortAllChannels();
+      intelligenceReadRequests.clear();
       channelSeq.clear();
       clusterFieldStates.clear();
       settledFieldEpochs.clear();
