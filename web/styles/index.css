@@ -1,4 +1,10 @@
 /* CSS Entry Point - imports all style modules */
+/* Vendor defaults first, then Yeaft overrides (same cascade in dev and dist). */
+@import '../vendor/highlight.min.css';
+@import '../vendor/xterm.min.css';
+@import '../vendor/codemirror.min.css';
+@import '../vendor/codemirror-material-darker.css';
+
 @import './variables.css';
 @import './controls.css';
 @import './response-presentation.css';
