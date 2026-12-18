@@ -323,6 +323,30 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
   }, 12_000);
 
   describe('simple query (no tools)', () => {
+    it('guides Astra High chat without capping deliverables or changing other requests', async () => {
+      const model = 'copilot/gpt-6.3-astra';
+      const engine = new Engine({ adapter: mockAdapter, trace, config: {
+        model, language: 'zh-CN', modelEffort: 'high', projectDocMaxBytes: 0, maxOutputTokens: 8192,
+        availableModels: [{ ref: model, id: 'gpt-6.3-astra', protocol: 'openai-responses' }],
+      } });
+      const ask = async options => {
+        mockAdapter.pushResponse([{ type: 'text_delta', text: 'ok' }, { type: 'stop', stopReason: 'end_turn' }]);
+        for await (const event of engine.query({ prompt: '再加一个快捷菜单', ...options })) expect(event.type).not.toBe('error');
+        return mockAdapter.callLog.at(-1);
+      };
+      const high = await ask({});
+      expect(high).toMatchObject({ model, effort: 'high', maxTokens: 8192 });
+      expect(high.system).toContain('追问只答新增的点');
+      expect(high.system).toContain('完整交付');
+      for (const options of [{ userEffort: 'xhigh' }, { turnConfig: { model: 'copilot/gpt-6.3' } },
+        { isSubAgent: true }, { scenario: 'work-item' }]) {
+        expect((await ask(options)).system).not.toContain('追问只答新增的点');
+      }
+      engine.refreshConfig({ model: 'gpt-6.3-astra', adapter: 'openai-responses', language: 'en', modelEffort: 'xhigh', projectDocMaxBytes: 0 });
+      const override = await ask({ prompt: '/high Write the complete draft' });
+      expect(override.system).toContain('Deliver requested drafts, code and plans in full');
+    });
+
     it('resolves caller and prefix intent at the request boundary, not by model family', async () => {
       const model = 'proxy/gemini-4-carbon';
       for (const [protocol, query, expected] of [

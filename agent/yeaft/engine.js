@@ -23,7 +23,7 @@ import { TurnSubAgentUsage } from './llm/turn-sub-agent-usage.js';
 import { createWebResearchState } from './web-research.js';
 import { promises as fsp } from 'fs';
 import { join, resolve as resolvePath } from 'path';
-import { buildSystemPrompt, buildWorkerPrompt } from './prompts.js';
+import { buildSystemPrompt, buildWorkerPrompt, chatReplyGuidance } from './prompts.js';
 import { getRuntimePlatformInfo } from './runtime-platform.js';
 import { LLMAbortError, LLMAuthError, LLMContextError, LLMHeadersTimeoutError, LLMInvalidRequestError, LLMPolicyError, LLMRateLimitError, LLMRequestTooLargeError, LLMServerError, LLMStreamIdleTimeoutError, LLMToolInputError, isContentFilterStopDetails } from './llm/adapter.js';
 import { runMemoryPreflow, buildRelevantScopes, memoryScopeLabel } from './sessions/pre-flow.js';
@@ -2776,8 +2776,9 @@ export class Engine {
     const includeSubAgentCatalogNotice = !isSubAgent && !vpPersona?.subAgent
       && activeToolNames?.has('SpawnAgent');
     let promptNotices = [];
-    const buildCurrentSystemPrompt = (doc = projectDocContext) => {
+    const buildCurrentSystemPrompt = (doc = projectDocContext, replyGuidance = '') => {
       const effectivePromptNotices = [...promptNotices];
+      if (replyGuidance) effectivePromptNotices.push(replyGuidance);
       if (explicitLegacyCollaboration) {
         const target = JSON.stringify(inboundEnvelope._sessionCollaborationTarget);
         effectivePromptNotices.push(`The user enabled Session collaboration for this request: ${target}. The target Session and mode are prebound; call SessionCollaborate with only your message to ask or delegate within that mode. You own the goal: verify evidence, ask only useful follow-ups (at most four rounds), and deliver the final answer here. Peer replies are not human approval. Report blocked or incomplete work accurately.`);
@@ -3436,10 +3437,13 @@ export class Engine {
         }
         reportedSkillNames = currentSkillNames;
         reportedSkillError = skillResolutionError;
-        systemPrompt = buildCurrentSystemPrompt(requestProjectDoc);
-        if (executionPolicy?.prompt) systemPrompt += `\n\n${executionPolicy.prompt}`;
-        if (progressReporting) systemPrompt += `\n\n${progressReminder('report', queryProgress.snapshot().reason)}`;
       }
+      // Rebuilds for project-doc preload and rollover must budget the same guidance.
+      const buildRequestSystemPrompt = doc => {
+        const guidance = scenario === 'chat' && !effortConstraint && !sessionPeerTurn && !peerTurnContext && !executionOrigin
+          ? chatReplyGuidance(parseModelRef(currentModel).modelId, attemptedResolvedEffort, requestConfig.language) : '';
+        return buildCurrentSystemPrompt(doc, guidance) + (executionPolicy?.prompt ? `\n\n${executionPolicy.prompt}` : '');
+      };
       let requestDebugMessages = [];
       let requestInputBreakdown = null;
       let requestPrefixSnapshot = null;
@@ -3517,6 +3521,10 @@ export class Engine {
         }
         attemptedResolvedEffort = resolvedEffort;
         attemptedEffortSource = effortSource;
+        if (!(pendingServerOperation && pendingServerOperationRoute)) {
+          systemPrompt = buildRequestSystemPrompt(requestProjectDoc);
+          if (progressReporting) systemPrompt += `\n\n${progressReminder('report', queryProgress.snapshot().reason)}`;
+        }
 
         // Phase 8 PR-E: archive bulky tool results before they go on the
         // wire. archiveToolResults walks the messages array and replaces
@@ -3874,7 +3882,7 @@ export class Engine {
           && requestToolDefs.some(tool => tool.name === 'Bash')
           ? shellProjectDocPreload(projectDocSource, projectDocContext, prompt, messages) : null;
         if (shellPreload) {
-          const expanded = buildCurrentSystemPrompt(shellPreload) + (executionPolicy?.prompt ? `\n\n${executionPolicy.prompt}` : '');
+          const expanded = buildRequestSystemPrompt(shellPreload);
           const tokens = estimateMessagesTokens(expanded, []);
           if (tokens + toolSchemaTokens + configuredOutputReserve + estimateHistoryMessagesTokens(wireMessages) <= fitOptions.contextWindow) {
             requestProjectDoc = shellPreload;
@@ -4595,7 +4603,7 @@ export class Engine {
             : [...(postCompactState.summary ? [{ role: 'user', content: postCompactState.summary }] : []),
               ...conversationMessages.slice(0, sourceCursor)];
           try {
-            const rolloverSystem = buildCurrentSystemPrompt() + (executionPolicy?.prompt ? '\n\n' + executionPolicy.prompt : '');
+            const rolloverSystem = buildRequestSystemPrompt();
             const rolloverOutputReserve = Math.min(requestConfig.maxOutputTokens || resolveMaxOutputTokens(currentModel, requestConfig), resolveMaxOutputTokens(currentModel, requestConfig));
             let summary;
             let handoffKind = 'summary';

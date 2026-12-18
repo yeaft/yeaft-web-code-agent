@@ -230,6 +230,14 @@ export function normalizePromptLanguage(language) {
   return isZhLanguage(language) ? 'zh' : 'en';
 }
 
+/** Chat prose only: reasoning depth and the size of the deliverable are independent. */
+export function chatReplyGuidance(modelId, effort, language) {
+  if (effort !== 'high' || !/^gpt-\d+(?:\.\d+)?-astra$/i.test(modelId)) return '';
+  return isZhLanguage(language)
+    ? '充分思考，按这次提问需要的篇幅回答，不沿用历史长回复的长度。日常讨论先说判断和关键理由，通常一到三小段就够。追问只答新增的点，不把一个建议扩成整套方案，不用多级标题或结尾总结重复答案。用户要求详解、或省略细节会影响理解和行动时再展开。用户要的正文、代码、方案等须按要求完整交付；若已写入文件，除非要求贴出，简述结果和位置即可。'
+    : 'Think thoroughly. Size the reply to this question, not to long replies in the history. In discussion, lead with the answer and decisive reason, usually in one to three short paragraphs. On follow-ups address only what changed. Do not turn a suggestion into a full proposal or repeat the answer under headings or in a recap. Expand when asked or when details matter for understanding or action. Deliver requested drafts, code and plans in full. If already saved to a file, give the result and location without duplicating it unless asked.';
+}
+
 /**
  * Build the system prompt for a given language.
  *
