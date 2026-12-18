@@ -200,6 +200,8 @@ function canonicalWorkbenchMessage(msg, resolved, { canonicalWorkDir = false } =
     _requestUserId: _ignoredUserId,
     _requestClientId: _ignoredClientId,
     _workbenchRequestId: _ignoredRequestId,
+    creationReference: _ignoredReference,
+    _creationReferenceProtocol: _ignoredReferenceProtocol,
     creationId,
     ...clientFields
   } = msg || {};
@@ -243,6 +245,7 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
     requestType: msg.type,
     responseImagePreview: msg.type === 'read_file' && msg.responseImagePreview === true,
     creationId: canonical.creationId ?? null,
+    creationReferencePath: canonical.creationReference === true ? canonical.filePath : null,
     expectedResponseTypes,
     publicRequestId: typeof msg.requestId === 'string' ? msg.requestId : null,
     terminalId: msg.terminalId || null,
@@ -279,6 +282,12 @@ async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, ms
   if (!canonical || (creationScoped && (resolved.legacy || !agentSupportsCreationWorkbenchFiles(agent)))) {
     await denyWorkbenchRoute(client, msg);
     return true;
+  }
+  if (creationScoped && msg.type === 'read_file' && msg.creationReference === true
+      && typeof canonical.filePath === 'string' && canonical.filePath.length > 0
+      && agentSupportsWorkbenchRequestCorrelation(agent)
+      && agent.capabilities.includes('creation_reference_chunks')) {
+    canonical = { ...canonical, creationReference: true, _creationReferenceProtocol: 1 };
   }
   const outbound = correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical });
   if (!outbound) return false;

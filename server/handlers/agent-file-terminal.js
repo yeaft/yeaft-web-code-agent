@@ -1,4 +1,4 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { CONFIG } from '../config.js';
 import { agents, webClients } from '../context.js';
 import {
@@ -24,7 +24,7 @@ import {
   registerWorkbenchTerminalOwner,
   workbenchTerminalCleanupMessage,
 } from '../workbench-correlation.js';
-import { appendFileContentChunk, discardFileContentAssembly } from '../file-content-assembly.js';
+import { appendFileContentChunk, discardFileContentAssembly, MAX_CREATION_REFERENCE_BYTES } from '../file-content-assembly.js';
 import { cachePreviewFile, MAX_PREVIEW_FILE_BYTES } from '../preview-files.js';
 import { createWorkbenchPreview, createWorkbenchVideo } from '../workbench-preview.js';
 
@@ -212,7 +212,20 @@ function hasCurrentWorkspaceGeneration(pending) {
     && (!currentGeneration || currentGeneration === pending.workspaceGeneration);
 }
 
-async function handleFileContentChunk(agentId, agent, msg, routeKey) {
+function matchesCreationReference(msg, pending) {
+  return msg.requestedFilePath === pending.creationReferencePath
+    && msg._requestUserId === pending.userId
+    && msg.workbenchRouteKey === pending.routeKey
+    && msg.workbenchWorkspaceGeneration === pending.workspaceGeneration;
+}
+
+function decodeCreationReferenceText(buffer, contentHash) {
+  if (createHash('sha256').update(buffer).digest('hex') !== contentHash) return null;
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer); }
+  catch { return null; }
+}
+
+async function handleFileContentChunk(agentId, msg, routeKey) {
   if (!msg._workbenchRequestId) return;
   const pending = peekWorkbenchRequest({
     agentId,
@@ -221,6 +234,10 @@ async function handleFileContentChunk(agentId, agent, msg, routeKey) {
     routeKey,
   });
   if (!pending || pending.requestType !== 'read_file') return;
+  const creationReference = Boolean(pending.creationId && pending.creationReferencePath);
+  const text = msg.binary === false;
+  if (text && !creationReference) return;
+  if (creationReference && !matchesCreationReference(msg, pending)) return;
   if (!hasCurrentWorkspaceGeneration(pending)) {
     await pending.onResponse?.({ error: 'Preview workspace is no longer available' });
     discardFileContentAssembly(agentId, msg._workbenchRequestId);
@@ -232,7 +249,13 @@ async function handleFileContentChunk(agentId, agent, msg, routeKey) {
     });
     return;
   }
-  const result = appendFileContentChunk(agentId, msg);
+  const invalidTextMetadata = text && (msg.size !== msg.totalBytes || !Number.isSafeInteger(msg.size)
+    || typeof msg.contentHash !== 'string' || !/^[0-9a-f]{64}$/.test(msg.contentHash)
+    || typeof msg.filePath !== 'string' || !msg.filePath || !Number.isFinite(msg.mtimeMs)
+    || (msg.language !== null && typeof msg.language !== 'string'));
+  const result = invalidTextMetadata
+    ? { status: 'invalid' }
+    : appendFileContentChunk(agentId, msg, creationReference ? { maxBytes: MAX_CREATION_REFERENCE_BYTES } : undefined);
   if (result.status === 'pending') return;
   const consumed = consumeWorkbenchRequest({
     agentId,
@@ -241,16 +264,17 @@ async function handleFileContentChunk(agentId, agent, msg, routeKey) {
     routeKey,
   });
   if (!consumed) return;
-  if (result.status !== 'complete') {
+  const { chunkIndex: _index, chunkCount: _count, totalBytes: _total, content: _base64, ...metadata } = msg;
+  const completed = { ...metadata, type: 'file_content', content: '' };
+  const content = text && result.status === 'complete' ? decodeCreationReferenceText(result.buffer, msg.contentHash) : null;
+  if (result.status !== 'complete' || (text && content === null)) {
     discardFileContentAssembly(agentId, msg._workbenchRequestId);
     const errorCode = result.status === 'capacity'
       ? 'FILE_PREVIEW_CACHE_FULL'
       : 'FILE_TRANSFER_INVALID';
     await sendToPendingClient(agentId, {
-      ...msg,
-      type: 'file_content',
+      ...completed,
       binary: false,
-      content: '',
       error: result.status === 'capacity'
         ? 'Preview transfer capacity was exceeded.'
         : 'Preview transfer was incomplete or invalid.',
@@ -258,21 +282,19 @@ async function handleFileContentChunk(agentId, agent, msg, routeKey) {
     }, consumed);
     return;
   }
-  const completed = {
-    ...msg,
-    type: 'file_content',
-    content: '',
-  };
-  delete completed.chunkIndex;
-  delete completed.chunkCount;
-  delete completed.totalBytes;
-  await sendToPendingClient(agentId, consumed.onResponse
-    ? { ...completed, buffer: result.buffer }
-    : cacheBinaryPreview(completed, result.buffer, consumed), consumed);
+  if (text) {
+    await sendToPendingClient(agentId, { ...completed, content }, consumed);
+  } else {
+    await sendToPendingClient(agentId, consumed.onResponse
+      ? { ...completed, buffer: result.buffer }
+      : cacheBinaryPreview(completed, result.buffer, consumed), consumed);
+  }
 }
 
 async function handleOneShotResponse(agentId, agent, msg, routeKey) {
   if (msg.type === 'file_content' && msg._workbenchRequestId) {
+    const pending = peekWorkbenchRequest({ agentId, requestId: msg._workbenchRequestId, responseType: msg.type, routeKey });
+    if (!pending || (pending.creationReferencePath && !matchesCreationReference(msg, pending))) return;
     discardFileContentAssembly(agentId, msg._workbenchRequestId);
   }
   const pending = consumeRouteResponse(agentId, agent, msg, routeKey);
@@ -335,7 +357,7 @@ export async function handleAgentFileTerminal(agentId, agent, rawMsg) {
 
   if (routeKey) {
     if (terminalTypes.has(msg.type)) await handleTerminalResponse(agentId, agent, msg, routeKey);
-    else if (msg.type === 'file_content_chunk') await handleFileContentChunk(agentId, agent, msg, routeKey);
+    else if (msg.type === 'file_content_chunk') await handleFileContentChunk(agentId, msg, routeKey);
     else await handleOneShotResponse(agentId, agent, msg, routeKey);
     return true;
   }
@@ -349,7 +371,7 @@ export async function handleAgentFileTerminal(agentId, agent, rawMsg) {
 
   // Opaque correlation ids are Server-owned. A response carrying one cannot
   // downgrade to legacy routing when its conversation is invalid or stale.
-  if (msg._workbenchRequestId) return true;
+  if (msg._workbenchRequestId || msg.type === 'file_content_chunk') return true;
 
   // `_workbench:` is reserved for Server-authored route conversations. An
   // invalid or cross-Agent value is not a legacy conversation.
