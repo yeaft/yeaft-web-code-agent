@@ -914,12 +914,18 @@ describe('Creation folder workspaces', () => {
     if (type === 'file symlink') symlinkSync(target, blocked, 'file');
     if (type === 'file') writeFileSync(blocked, 'not a directory');
     if (type === 'directory') mkdirSync(blocked);
-    const before = readdirSync(rootDir, { recursive: true }).sort();
+    // A blocked directory may link back to this fixture's parent. Snapshot
+    // entries, not link targets: recursive readdir can follow the cycle.
+    const inventory = folder => readdirSync(folder, { withFileTypes: true }).flatMap(entry => {
+      const path = join(folder, entry.name);
+      return entry.isDirectory() ? [path, ...inventory(path)] : [path];
+    }).sort();
+    const before = inventory(rootDir);
     const payload = { importKey: 'bind-folder:preflight', initializeFolder: true, rootDir, textSources: ['Upload'],
       starterNode: relative === 'docs/Chapter' ? { type: 'folder', title: 'Chapter' } : { title: 'Draft', content: 'Draft' } };
     expect(() => req('create_creation', payload)).toThrow(err('INVALID_PATH'));
     expect(readFileSync(target, 'utf8')).toBe('unchanged');
-    expect(readdirSync(rootDir, { recursive: true }).sort()).toEqual(before);
+    expect(inventory(rootDir)).toEqual(before);
     expect(store.listCreations()).toEqual([]);
     expect(store.all('SELECT * FROM creation_import_keys')).toEqual([]);
     expect(store.all('SELECT * FROM creation_materialization_journal')).toEqual([]);
