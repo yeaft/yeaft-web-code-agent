@@ -718,6 +718,13 @@ export function handleMessage(store, msg) {
     case 'yeaft_history_window': {
       const pendingWindow = store.pendingYeaftHistoryWindow?.(msg);
       if (!pendingWindow) break;
+      // A late click response replaces the detached window during merge. Reject it
+      // BEFORE merging, not just when deciding whether to scroll afterwards.
+      const lease = pendingWindow.pending.lease;
+      if (lease && store._yeaftHistoryRevealLeases?.[lease.key]?.token !== lease.token) {
+        store.handleYeaftHistoryWindow({ ...msg, error: 'superseded' }, null);
+        break;
+      }
       if (pendingWindow.pending?.prefetch === true) msg.prefetch = true;
       // Re-check the exact pending object immediately before merging. Owner and
       // Session cleanup replaces the pending map, so a response captured before

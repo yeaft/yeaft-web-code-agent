@@ -1,0 +1,218 @@
+import { buildTurnRail, railWindow, turnViewport } from '../utils/turn-rail.js';
+
+export default {
+  name: 'TurnRail',
+  props: { blocks: Array, jump: Function, loadMore: Function },
+  template: `
+    <div ref="host" class="turn-rail-host" :class="{ 'has-rail': shown }">
+      <nav v-if="shown" class="turn-rail" :aria-label="$t('message.turnRail')"
+        :style="{ height: height + 'px', top: shift + 'px', '--tick-size': pitch + 'px' }"
+        @pointerenter="prime" @wheel.stop @touchstart.stop @touchmove.stop @pointerdown.stop @pointerleave="leave">
+        <button v-if="more || loading" class="turn-rail-more" type="button" @click="older"
+          :disabled="loading" :aria-label="$t(moreLabel)" :title="$t(moreLabel)">{{ loading ? '…' : failed ? '↻' : '⌃' }}</button>
+        <div ref="list" class="turn-rail-list" tabindex="0" role="listbox" :aria-label="$t('message.turnRail')"
+          :aria-activedescendant="selected >= range.start && selected < range.end ? uid + selected : undefined"
+          @scroll="scrolled" @wheel="wheel" @keydown="keyDown" @focus="focus" @blur="blur" @pointerleave="leave">
+          <div :style="{ height: range.length + 'px' }">
+            <div v-for="{ entry, index } in ticks" :key="entry.key" :id="uid + index" role="option"
+              :aria-selected="selected === index" :aria-current="index === activeIndex ? 'step' : undefined"
+              :aria-label="entry.snippet || $t('yeaft.outline.nonText')"
+              class="turn-rail-tick" :class="{ 'is-mounted': mounted.has(entry.rowId), 'is-current': index === activeIndex, 'is-preview': selected === index && !!preview }"
+              :style="{ top: index * pitch + 'px' }" @pointermove="point($event, index)" @click="choose(entry)"></div>
+          </div>
+        </div>
+        <div v-if="range.max" class="turn-rail-track" aria-hidden="true" @pointerdown="startDrag" @pointermove="drag"
+          @pointerup="stopDrag" @pointercancel="stopDrag" @lostpointercapture="stopDrag">
+          <i :style="{ height: range.thumb + 'px', top: range.thumbTop + 'px' }"></i>
+        </div>
+        <div v-if="notice || preview" class="turn-rail-preview" :style="{ top: previewTop + 'px' }">
+          <span v-if="notice" role="status">{{ $t(notice) }}</span>
+          <template v-else>
+            <small v-if="!more && !loading">{{ selected + 1 }} / {{ entries.length }}</small>
+            <span dir="auto">{{ preview.snippet || $t('yeaft.outline.nonText') }}</span>
+          </template>
+        </div>
+      </nav>
+    </div>
+  `,
+  setup(props, { expose }) {
+    const store = Pinia.useChatStore();
+    const uid = `rail-${Vue.getCurrentInstance().uid}-`;
+    const host = Vue.ref(null);
+    const list = Vue.ref(null);
+    const available = Vue.ref(0);
+    const pitch = Vue.ref(18);
+    const offset = Vue.ref(0);
+    const mounted = Vue.shallowRef(new Set());
+    const active = Vue.ref('');
+    const cursor = Vue.ref('');
+    const notice = Vue.ref('');
+    const native = Vue.computed(() => store.currentView === 'yeaft' && !!store.yeaftActiveSessionFilter);
+    const indexed = Vue.computed(() => native.value && store.hasAgentCapability?.(store.currentAgent, 'session_history_outline'));
+    // Use the cached pages, not the live outline getter: assistant deltas do not belong on the rail.
+    const outline = Vue.computed(() => indexed.value && store.yeaftHistoryOutlineBySession[store.getYeaftMessageWindowKey()]);
+    const entries = Vue.computed(() => buildTurnRail(props.blocks, outline.value?.results));
+    const loading = Vue.computed(() => indexed.value ? outline.value?.loading : native.value ? store.yeaftLoadingMoreHistory : store.loadingMoreMessages);
+    const failed = Vue.computed(() => !!outline.value?.error);
+    const more = Vue.computed(() => {
+      if (!native.value) return store.hasMoreMessages;
+      if (indexed.value && outline.value?.loaded) return outline.value.hasMore;
+      return store.yeaftHasMoreHistory || store.hasHiddenYeaftMessages || failed.value;
+    });
+    const moreLabel = Vue.computed(() => loading.value ? 'yeaft.outline.loading' : failed.value ? 'message.railRetry' : 'message.loadMore');
+    const capacity = Vue.computed(() => Math.min(28, Math.floor(available.value * 0.66 / pitch.value)) * pitch.value);
+    const height = Vue.computed(() => Math.min(entries.value.length * pitch.value, capacity.value));
+    // Let the first pages grow upwards, without moving the latest ticks away from the mouse.
+    const shift = Vue.computed(() => more.value || loading.value ? (capacity.value - height.value) / 2 : 0);
+    const shown = Vue.computed(() => height.value > 0 && (entries.value.length > 1 || more.value || loading.value));
+    const range = Vue.computed(() => railWindow(entries.value.length, pitch.value, height.value, offset.value));
+    const ticks = Vue.computed(() => entries.value.slice(range.value.start, range.value.end)
+      .map((entry, i) => ({ entry, index: range.value.start + i })));
+    const activeIndex = Vue.computed(() => active.value ? entries.value.findIndex(entry => entry.rowId === active.value) : -1);
+    const preview = Vue.computed(() => cursor.value && entries.value.find(entry => entry.key === cursor.value));
+    const selected = Vue.computed(() => preview.value ? entries.value.indexOf(preview.value) : activeIndex.value);
+    const previewTop = Vue.computed(() => Math.max(0, Math.min(height.value, (selected.value + 0.5) * pitch.value - range.value.offset)));
+    let observer, dragging, timer, keyboard = false, generation = 0;
+    function measure(pinned, following = false) {
+      const container = host.value?.parentElement;
+      if (!container) return;
+      const rows = [...container.querySelectorAll('.virtual-transcript-item [data-rail-prompt]')];
+      const view = turnViewport(rows, container.getBoundingClientRect().top, container.clientHeight,
+        container.scrollHeight - container.scrollTop - container.clientHeight <= 2, pinned);
+      if (view.mounted.length !== mounted.value.size || view.mounted.some(id => !mounted.value.has(id))) mounted.value = new Set(view.mounted);
+      // During resize and streaming a following transcript can briefly report
+      // the previous turn's geometry while VirtualTranscript remeasures the tail.
+      active.value = following ? entries.value.at(-1)?.rowId || view.active || '' : view.active || '';
+    }
+    expose({ measure });
+    Vue.onMounted(() => {
+      const container = host.value.parentElement;
+      const resize = () => {
+        available.value = container.clientHeight;
+        host.value.style.setProperty('--rail-preview-width', `${Math.max(1, container.clientWidth - 60)}px`);
+        pitch.value = container.clientWidth < 480 || window.matchMedia('(pointer: coarse)').matches ? 26 : 18;
+      };
+      resize();
+      if (typeof ResizeObserver !== 'undefined') {
+        observer = new ResizeObserver(resize);
+        observer.observe(container);
+      }
+      measure();
+    });
+    Vue.onBeforeUnmount(() => { observer?.disconnect(); clearTimeout(timer); generation++; });
+    function scroll(top) {
+      if (!list.value) return;
+      list.value.scrollTop = Math.max(0, Math.min(range.value.max, top));
+      offset.value = list.value.scrollTop;
+    }
+    function reveal(index) {
+      if (index < 0 || !list.value) return;
+      const y = index * pitch.value;
+      if (y < offset.value || y + pitch.value > offset.value + height.value) scroll(y - (height.value - pitch.value) / 2);
+    }
+    // Prepending an outline page must keep the same tick under the pointer.
+    Vue.watch(entries, (next, previous) => {
+      if (!previous.length) return;
+      const first = Math.floor(offset.value / pitch.value);
+      const anchor = previous[first]?.key;
+      const index = next.findIndex(entry => entry.key === anchor);
+      if (index >= 0 && index !== first) scroll(offset.value + (index - first) * pitch.value);
+    }, { flush: 'post' });
+    Vue.watch([active, height, list], () => { if (!dragging && !cursor.value) reveal(activeIndex.value); }, { flush: 'post' });
+    // A deliberate visit can fill up to six 50-entry outline pages (~150 questions).
+    // No transcript loads on hover, no background scan on every Session switch.
+    let remaining = 0;
+    function prime() {
+      if (indexed.value && !outline.value?.loaded && !failed.value && more.value) older();
+    }
+    function older() {
+      if (loading.value || !more.value) return;
+      if (!indexed.value) return props.loadMore();
+      remaining = 5;
+      loadPage();
+    }
+    function loadPage() {
+      if (!store.loadYeaftHistoryOutline({ append: !!outline.value?.loaded && !failed.value, force: failed.value })) remaining = 0;
+    }
+    Vue.watch(loading, (busy, wasBusy) => {
+      if (!wasBusy || busy) return;
+      if (!remaining || !indexed.value || !outline.value?.loaded || failed.value || !more.value) { remaining = 0; return; }
+      remaining--;
+      loadPage();
+    });
+    function scrolled(event) {
+      const previous = offset.value;
+      offset.value = event.target.scrollTop;
+      // Programmatic prepend compensation already wrote offset; it must not
+      // dismiss the preview while the pointer is stationary over the same tick.
+      if (!keyboard && previous !== offset.value) cursor.value = '';
+      if (offset.value < previous && offset.value <= pitch.value * 2 && !failed.value) older();
+    }
+    function wheel(event) {
+      if (event.ctrlKey) return;
+      keyboard = false;
+      if (event.deltaY < 0 && offset.value <= 1 && !failed.value && indexed.value) older();
+    }
+    function point(event, index) {
+      if (event.pointerType === 'touch') return;
+      keyboard = false;
+      cursor.value = entries.value[index]?.key;
+    }
+    function leave() { if (!keyboard) cursor.value = ''; }
+    function focus() {
+      if (!list.value?.matches(':focus-visible')) return;
+      prime();
+      keyboard = true;
+      cursor.value = entries.value[activeIndex.value]?.key || entries.value[0]?.key;
+      reveal(selected.value);
+    }
+    function blur() { keyboard = false; leave(); }
+    function keyDown(event) {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const page = Math.max(1, Math.floor(height.value / pitch.value) - 1);
+      const index = Math.max(0, selected.value);
+      const target = { ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: entries.value.length - 1,
+        PageUp: index - page, PageDown: index + page }[event.key];
+      if (event.key === 'Escape') { blur(); return; }
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(entries.value[index]); return; }
+      if (!Number.isFinite(target)) return;
+      event.preventDefault();
+      keyboard = true;
+      cursor.value = entries.value[Math.max(0, Math.min(entries.value.length - 1, target))]?.key;
+      reveal(selected.value);
+      if (target <= 0 && indexed.value) older();
+    }
+    async function choose(entry) {
+      if (!entry) return;
+      const current = ++generation;
+      clearTimeout(timer);
+      cursor.value = '';
+      notice.value = entry.result ? 'yeaft.outline.loading' : '';
+      const ok = await props.jump(entry);
+      if (generation !== current) return;
+      notice.value = ok === false ? 'message.railError' : '';
+      if (notice.value) timer = setTimeout(() => { notice.value = ''; }, 3000);
+    }
+    function startDrag(event) {
+      if (event.button !== 0) return;
+      blur();
+      const y = event.clientY - event.currentTarget.getBoundingClientRect().top;
+      const { thumb, thumbTop } = range.value;
+      dragging = { id: event.pointerId, grab: y >= thumbTop && y <= thumbTop + thumb ? y - thumbTop : thumb / 2 };
+      event.currentTarget.setPointerCapture(event.pointerId);
+      drag(event);
+    }
+    function drag(event) {
+      if (dragging?.id !== event.pointerId || !range.value.travel) return;
+      const y = event.clientY - event.currentTarget.getBoundingClientRect().top - dragging.grab;
+      scroll(y / range.value.travel * range.value.max);
+    }
+    function stopDrag(event) {
+      if (dragging?.id !== event.pointerId) return;
+      dragging = null;
+      if (offset.value <= 1 && indexed.value) older();
+    }
+    return { uid, host, list, shown, range, ticks, entries, activeIndex, selected, mounted, pitch, height, shift, notice, preview, previewTop,
+      more, failed, loading, moreLabel, prime, older, scrolled, wheel, keyDown, point, leave, focus, blur, choose, startDrag, drag, stopDrag };
+  },
+};

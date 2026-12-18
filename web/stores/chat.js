@@ -4708,7 +4708,8 @@ export const useChatStore = defineStore('chat', {
         timestamp: row.timestamp || row.ts || existing?.timestamp || null,
         snippet: text.length > 180 ? `${text.slice(0, 180).trimEnd()}…` : (text || existing?.snippet || ''),
       });
-      const limit = 50;
+      // Do not discard older pages the reader has opened when a live turn lands.
+      const limit = Math.max(50, state.results?.length || 0);
       const ordered = Array.from(byId.values()).sort((a, b) => (a.seq || 0) - (b.seq || 0));
       const overflowed = ordered.length > limit;
       const results = ordered.slice(-limit);
@@ -4718,6 +4719,7 @@ export const useChatStore = defineStore('chat', {
           ...state,
           results,
           hasMore: state.hasMore || overflowed,
+          nextCursor: overflowed ? null : state.nextCursor,
           nextBeforeSeq: overflowed && Number.isFinite(results[0]?.seq)
             ? results[0].seq
             : state.nextBeforeSeq,
@@ -5213,37 +5215,46 @@ export const useChatStore = defineStore('chat', {
       });
     },
 
-    loadYeaftHistoryWindow(result, { validateCached = false } = {}) {
+    async loadYeaftHistoryWindow(result, options) {
+      const response = await this.requestYeaftHistoryWindow(result, options);
+      return response.loaded;
+    },
+
+    // Pinia wraps action promises. Carry the error in the resolved value, not
+    // on the Promise object, while keeping the public prefetch API boolean.
+    async requestYeaftHistoryWindow(result, { validateCached = false, lease = null } = {}) {
       const sessionId = result?.sessionId || this.yeaftActiveSessionFilter || null;
       const agentId = result?.agentId || resolveAgentIdForSession(this, sessionId);
       const resultId = yeaftHistoryResultIdentity(result);
-      if (this.yeaftTurnDeleteHistoryBySession?.[yeaftHistoryIdentityKey(agentId, sessionId)]?.needsReplay) return Promise.resolve(false);
+      if (this.yeaftTurnDeleteHistoryBySession?.[yeaftHistoryIdentityKey(agentId, sessionId)]?.needsReplay) return { loaded: false };
       if (!sessionId || !agentId || !result?.entryId
         || !Number.isFinite(result.indexGeneration)
         || !Number.isFinite(result.entryStartSeq)
         || !result?.messageId
-        || !Number.isFinite(result.seq)) return Promise.resolve(false);
+        || !Number.isFinite(result.seq)) return { loaded: false };
       const conversationId = resolveYeaftConversationIdForSession(this, sessionId, agentId);
       const validatedCacheHit = (this.messagesMap[conversationId] || []).some(row => (
         (row?.sessionId ?? row?.groupId ?? null) === sessionId
         && row?.historyEntryId === result.entryId
         && row?.historyIndexGeneration === result.indexGeneration
       ));
-      if (validatedCacheHit && !validateCached) return Promise.resolve(true);
+      if (validatedCacheHit && !validateCached) return { loaded: true };
 
       const pendingKey = yeaftHistoryIdentityKey(
         agentId,
-        `${sessionId}:${resultId}:generation:${result.indexGeneration}`,
+        `${sessionId}:${resultId}:generation:${result.indexGeneration}${validateCached ? ':reveal' : ''}`,
       );
       const pendingByKey = this._yeaftHistoryWindowPendingByKey || {};
-      if (pendingByKey[pendingKey]?.promise) return pendingByKey[pendingKey].promise;
+      if (pendingByKey[pendingKey]?.promise) {
+        if (lease) pendingByKey[pendingKey].lease = lease;
+        return pendingByKey[pendingKey].promise;
+      }
 
       const requestId = `history_window_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       let resolvePending = null;
-      let pendingError = null;
-      const promise = new Promise((resolve) => { resolvePending = resolve; });
-      Object.defineProperty(promise, 'error', { get: () => pendingError });
-      const setPendingError = error => { pendingError = error || null; };
+      const promise = new Promise(resolve => {
+        resolvePending = (loaded, error = null) => resolve({ loaded, error });
+      });
       const timeout = setTimeout(() => {
         const current = this._yeaftHistoryWindowPendingByKey?.[pendingKey];
         if (current?.requestId !== requestId) return;
@@ -5264,7 +5275,7 @@ export const useChatStore = defineStore('chat', {
           messageId: result.messageId,
           prefetch: !validateCached,
           validateCached: !!validateCached,
-          setError: setPendingError,
+          lease,
           resolve: resolvePending,
           timeout,
           promise,
@@ -5326,18 +5337,18 @@ export const useChatStore = defineStore('chat', {
       }
 
       let revealResult = result;
-      let windowLoad = this.loadYeaftHistoryWindow(revealResult, { validateCached: true });
-      let loaded = await windowLoad;
-      if (!loaded && windowLoad.error === 'stale_result') {
-        const refreshed = await this.reloadYeaftHistoryResult(revealResult);
+      let windowLoad = await this.requestYeaftHistoryWindow(revealResult, { validateCached: true, lease });
+      if (!windowLoad.loaded && windowLoad.error === 'stale_result') {
+        const refreshed = revealResult.role === 'user'
+          ? await this.locateYeaftHistoryAnchor(revealResult) : await this.reloadYeaftHistoryResult(revealResult);
+        if (this._yeaftHistoryRevealLeases?.[lease.key]?.token !== lease.token) return false;
         if (refreshed) {
           revealResult = refreshed;
-          windowLoad = this.loadYeaftHistoryWindow(revealResult, { validateCached: true });
-          loaded = await windowLoad;
+          windowLoad = await this.requestYeaftHistoryWindow(revealResult, { validateCached: true, lease });
         }
       }
       if (this._yeaftHistoryRevealLeases?.[lease.key]?.token !== lease.token) return false;
-      if (!loaded) {
+      if (!windowLoad.loaded) {
         const error = windowLoad.error;
         if (error === 'history_payload_too_large' || error === 'history_delivery_failed') {
           const search = this.yeaftHistorySearchState;
@@ -5399,8 +5410,7 @@ export const useChatStore = defineStore('chat', {
       const loaded = !msg.error
         && !!conversationId
         && this.isYeaftMessageCached(pending.sessionId, pending.messageId, conversationId, pending.agentId);
-      pending.setError?.(msg.error || null);
-      pending.resolve(!!loaded);
+      pending.resolve(!!loaded, msg.error || null);
       return !!loaded;
     },
 

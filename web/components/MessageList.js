@@ -8,6 +8,7 @@ import ReflectionCard from './ReflectionCard.js';
 import SubAgentCard from './SubAgentCard.js';
 import UserTurnBlock from './UserTurnBlock.js';
 import VirtualTranscript from './VirtualTranscript.js';
+import TurnRail from './TurnRail.js';
 import MessageBlock from './MessageBlock.js';
 import ConcurrentUserTurns from './ConcurrentUserTurns.js';
 import SessionLaneWait from './SessionLaneWait.js';
@@ -38,7 +39,7 @@ import {
   isResponseItem,
   visibleItemsForMessageBlock,
 } from '../utils/message-turn-collapse.js';
-import { navigateToPersistedMessage } from '../utils/message-search-navigation.js';
+import { navigateToPersistedMessage, resolvePersistedMessageTarget } from '../utils/message-search-navigation.js';
 import { createHistoryPageBudget, isHistoryScrollInput } from '../utils/history-pagination.js';
 import { formatSessionMessageDateTime } from '../utils/session-message-quote.js';
 import { appendTurnResponseSegment, finalizeTurnResponseSegments, orderResponseImageMessages } from '../utils/turn-response.js';
@@ -62,9 +63,11 @@ const WELCOME_LOGO_URL = typeof BRAND_ICON_URL === 'undefined' ? 'assets/brand/i
 
 export default {
   name: 'MessageList',
-  components: { AgentInstaller, MessageItem, AssistantTurn, VpTurnBlock, VpSpeakerHeader, ReflectionCard, SubAgentCard, UserTurnBlock, VirtualTranscript, MessageBlock, ConcurrentUserTurns, SessionLaneWait, SessionResponseStatus },
+  components: { AgentInstaller, MessageItem, AssistantTurn, VpTurnBlock, VpSpeakerHeader, ReflectionCard, SubAgentCard, UserTurnBlock, VirtualTranscript, TurnRail, MessageBlock, ConcurrentUserTurns, SessionLaneWait, SessionResponseStatus },
   template: `
     <main class="chat-container virtual-transcript-scroller" ref="containerRef" tabindex="-1">
+      <TurnRail v-if="store.activeConversationId" :key="virtualTranscriptIdentity" ref="railRef"
+        :blocks="messageBlocks" :jump="jumpFromRail" :load-more="onClickLoadMore" />
       <!-- Session Loading Overlay - only covers message area -->
       <div class="session-loading-overlay" v-if="showSessionLoadingOverlay">
         <div class="session-loading-content">
@@ -270,6 +273,17 @@ export default {
     const t = Vue.inject('t', null);
     const containerRef = Vue.ref(null);
     const virtualTranscriptRef = Vue.ref(null);
+    const railRef = Vue.ref(null);
+    let railLease = null;
+    let railGeneration = 0;
+    let pinnedPrompt = null;
+    function cancelRailJump() {
+      railGeneration++;
+      pinnedPrompt = null;
+      if (railLease) store.finishYeaftHistoryReveal(railLease);
+      railLease = null;
+    }
+    Vue.onBeforeUnmount(cancelRailJump);
     const transcriptStatusRef = Vue.ref(null);
     const assistantTurnActionStates = Vue.reactive({});
     const toolExpandStates = Vue.reactive({});
@@ -1413,6 +1427,7 @@ export default {
         return;
       }
       const viewport = container.getBoundingClientRect?.();
+      railRef.value?.measure(pinnedPrompt, !autoFollowPaused.value);
       const responseEls = Array.from(container.querySelectorAll?.('[data-response-origin-id]') || []);
       syncResponseNavigationObservers(responseEls);
       activeLongResponseOriginId.value = resolveLongResponseOrigin({
@@ -1619,6 +1634,7 @@ export default {
     };
 
     const markUserScrollIntent = () => {
+      cancelRailJump();
       pauseAutoFollow();
       userScrollInteractionActive = true;
       virtualTranscriptRef.value?.clearTargetAnchor?.();
@@ -1656,6 +1672,7 @@ export default {
 
     const onPointerScrollStart = (event) => {
       if (!isTranscriptScrollbarPointer(event, containerRef.value)) return;
+      cancelRailJump();
       pauseAutoFollow();
       pointerScrollActive = true;
       historyPageBudget.reset();
@@ -1679,6 +1696,7 @@ export default {
       const upward = ['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey);
       const target = containerRef.value.contains(event.target) ? event.target : containerRef.value;
       if (!isHistoryScrollInput(target, containerRef.value, upward ? -1 : 1)) return;
+      cancelRailJump();
       pauseAutoFollow();
       userScrollInteractionActive = true;
       virtualTranscriptRef.value?.clearTargetAnchor?.();
@@ -1721,6 +1739,7 @@ export default {
     };
 
     const scrollToLatest = () => {
+      cancelRailJump();
       // A search/outline jump owns a detached contiguous window. Returning to
       // latest must first restore the recent tail projection; scrolling the
       // detached window itself to its bottom would still leave newer turns absent.
@@ -1884,6 +1903,7 @@ export default {
     // that transient id here would discard a user's paused-follow intent and
     // jump them back to the latest message when loading completes.
     Vue.watch(virtualTranscriptIdentity, () => {
+      cancelRailJump();
       resetHistoryPagination();
       clearUserScrollInteraction();
       pointerScrollActive = false;
@@ -1906,9 +1926,11 @@ export default {
       }, 1800);
     };
 
-    const jumpToOrigin = async (originMessageId) => {
+    const jumpToOrigin = async (originMessageId, generation = null) => {
+      if (generation === null) cancelRailJump();
       if (!originMessageId) return false;
-      const block = messageBlocks.value.find(item => item?.originMessageId === originMessageId);
+      const block = messageBlocks.value.find(item => item?.originMessageId === originMessageId
+        || item?.items?.some(row => row.type === 'user' && row.id === originMessageId));
       if (!block?.id) return false;
       activeLongResponseOriginId.value = '';
       pauseAutoFollow();
@@ -1918,16 +1940,59 @@ export default {
         : await virtualTranscriptRef.value?.scrollToKey?.(block.id, { align: 'start' });
       if (!moved) return false;
       await Vue.nextTick();
-      const rows = containerRef.value?.querySelectorAll?.('[data-msg-id]') || [];
-      const row = Array.from(rows).find(el => el?.dataset?.msgId === originMessageId) || null;
+      if (generation !== null && generation !== railGeneration) return false;
+      // Resolve again after virtual remounts. The function anchor also makes
+      // predecessor remeasurements re-align this row instead of adding deltas.
+      const findPrompt = () => Array.from(containerRef.value?.querySelectorAll?.('[data-rail-prompt]') || [])
+        .find(el => el.dataset.msgId === String(originMessageId)) || null;
+      const row = findPrompt();
       if (!row) return false;
       if (turn) concurrentTurnsRef.value?.anchorRow?.(turn.userTurnId, block.id, row, { align: 'start' });
-      else virtualTranscriptRef.value?.anchorTarget?.(block.id, row, { align: 'start' });
+      else virtualTranscriptRef.value?.anchorTarget?.(block.id, findPrompt, { align: 'start' });
       flashMessageRow(originMessageId);
       return true;
     };
 
+    async function jumpFromRail(entry) {
+      cancelRailJump();
+      clearUserScrollInteraction();
+      resetHistoryPagination();
+      const generation = railGeneration;
+      const target = entry.result;
+      let rowId = entry.rowId;
+      if (!target && store.currentView === 'yeaft') {
+        // A local jump supersedes a pending search selection in this Session too.
+        const local = store.beginYeaftHistoryReveal?.({ agentId: store.currentAgent, sessionId: store.yeaftActiveSessionFilter });
+        if (local) store.finishYeaftHistoryReveal(local);
+      }
+      if (target) {
+        const lease = store.beginYeaftHistoryReveal(target);
+        if (!lease) return false;
+        railLease = lease;
+        try {
+          const loaded = await store.revealYeaftHistoryResult(target, lease);
+          if (generation !== railGeneration) return;
+          if (!loaded) return false;
+          pauseAutoFollow();
+          await Vue.nextTick();
+          if (generation !== railGeneration) return;
+          rowId = resolvePersistedMessageTarget(messageBlocks.value, target)?.rowId;
+        } finally {
+          store.finishYeaftHistoryReveal(lease);
+          if (railLease === lease) railLease = null;
+        }
+      }
+      const moved = await jumpToOrigin(rowId, generation);
+      if (generation !== railGeneration) return;
+      if (moved) {
+        pinnedPrompt = String(rowId);
+        scheduleResponseNavigationUpdate();
+      }
+      return moved;
+    }
+
     const revealMessage = async (target) => {
+      cancelRailJump();
       if (!target) return false;
       pauseAutoFollow();
       const revealed = await navigateToPersistedMessage({
@@ -2032,6 +2097,7 @@ export default {
 
     return {
       store,
+      railRef, jumpFromRail,
       containerRef,
       welcomeLogoUrl: WELCOME_LOGO_URL,
       virtualTranscriptRef,

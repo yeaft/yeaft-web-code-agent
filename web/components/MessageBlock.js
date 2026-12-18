@@ -21,7 +21,7 @@ export default {
               <!-- The rendered row id is stable even when one assistant row
                    aggregates several persisted messages. Search navigation maps
                    persisted ids to this row before scrolling or flashing. -->
-              <div class="msg-row" :data-msg-id="item.id" :class="{ 'msg-flash': item.id === context.flashMsgId }">
+              <div class="msg-row" :data-msg-id="item.id" :data-rail-prompt="item.type === 'user' ? '' : null" :class="{ 'msg-flash': item.id === context.flashMsgId }">
                 <!-- User message in Yeaft group view: render IM-style on the
                      right side via UserTurnBlock (mirror of VpTurnBlock).
                      Outside of group view (legacy 1:1 chat) keep the original
