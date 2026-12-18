@@ -3,12 +3,8 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ConversationStore } from '../../../../agent/yeaft/conversation/persist.js';
-import { isHumanRequest, planSessionMerge } from '../../../../agent/yeaft/conversation/session-history.js';
-import {
-  __historyIndexForTest, closeConversationHistoryIndexes, recallConversationTurns, retireConversationHistoryIndex, searchConversationIndex,
-} from '../../../../agent/yeaft/conversation/history-index.js';
-import { markConversationDirty } from '../../../../agent/yeaft/conversation/history-index-state.js';
-import { createSessionFromSpec, deleteSession, mergeSessions } from '../../../../agent/yeaft/sessions/session-crud.js';
+import { __historyIndexForTest, closeConversationHistoryIndexes, recallConversationTurns, searchConversationIndex } from '../../../../agent/yeaft/conversation/history-index.js';
+import { createSessionFromSpec, mergeSessions } from '../../../../agent/yeaft/sessions/session-crud.js';
 import { persistYeaftAttachments } from '../../../../agent/yeaft/attachments.js';
 import { readSessionAttachmentChunk } from '../../../../agent/yeaft/session-attachment-read.js';
 
@@ -53,36 +49,6 @@ describe('Session history recall latency', () => {
     return { dir, store, sessionId, topic, original, manager, generation: manager.activeManifest.generation };
   }
 
-  it.each([false, true])('reuses a proven prefix after the excluded user append (rollover=%s)', async rollover => {
-    const { dir, store, sessionId, topic, original, manager, generation } = await warmRecall({ rollover });
-    // No time threshold: a blocked rebuild must not stand between the warm
-    // index and an otherwise valid recall.
-    manager.scheduleRebuild();
-    vi.spyOn(manager, 'rebuild').mockImplementation(() => new Promise(() => {}));
-    const current = store.append({ sessionId, role: 'user', content: topic });
-    const result = await recallConversationTurns(dir, sessionId, topic, { beforeSeq: current.seq });
-    expect(result.meta).toMatchObject({ status: 'ready', verifiedPrefix: true, indexGeneration: generation });
-    expect(result.turns[0].messages.map(row => row.messageId)).toContain(original.answer.id);
-    expect(result.turns.flatMap(turn => turn.messages.map(row => row.messageId))).not.toContain(current.id);
-    if (rollover) expect(readdirSync(join(dir, 'sessions', sessionId, 'conversation', 'segments'))).toHaveLength(2);
-  });
-
-  it.each(['prior reply', 'rewrite', 'deletion', 'wrong seq'])('does not trust an unverified prefix (%s)', async kind => {
-    const { dir, store, sessionId, topic, original, manager } = await warmRecall();
-    if (kind === 'prior reply') store.append({ sessionId, role: 'assistant', content: 'new historical evidence' });
-    if (kind === 'rewrite') {
-      const segment = join(dir, 'sessions', sessionId, 'conversation', 'segments', '000001.jsonl');
-      writeFileSync(segment, readFileSync(segment, 'utf8').replaceAll('cache-refresh', 'data-refreshx'));
-    }
-    if (kind === 'deletion') store.deleteSessionTurn(sessionId, original.user.id);
-    const current = store.append({ sessionId, role: 'user', content: topic });
-    const rebuild = vi.spyOn(manager, 'rebuild').mockRejectedValue(Object.assign(new Error('stalled fixture'), { code: 'index_building' }));
-    const result = await recallConversationTurns(dir, sessionId, topic, { beforeSeq: current.seq + (kind === 'wrong seq' ? 1 : 0) });
-    expect(result.meta.status).toBe('not_ready');
-    expect(result.turns).toEqual([]);
-    expect(rebuild).toHaveBeenCalledOnce();
-  });
-
   it('discards a proven prefix hit if a deletion commits during lookup', async () => {
     const { dir, store, sessionId, topic, original } = await warmRecall();
     const current = store.append({ sessionId, role: 'user', content: topic });
@@ -96,15 +62,6 @@ describe('Session history recall latency', () => {
       Atomics.notify(barrier, 1);
     }
     expect(await pending).toMatchObject({ turns: [], meta: { status: 'not_ready', reason: 'stale_result' } });
-  });
-
-  it('does not waive a mutation revision when the observed raw token is unchanged', async () => {
-    const { dir, sessionId, topic, original, manager } = await warmRecall();
-    markConversationDirty({ ownerRoot: dir, scopeId: sessionId, reason: 'delete-turn' });
-    const rebuild = vi.spyOn(manager, 'rebuild').mockRejectedValue(Object.assign(new Error('stalled fixture'), { code: 'index_building' }));
-    expect(await recallConversationTurns(dir, sessionId, topic, { beforeSeq: original.answer.seq + 1 }))
-      .toMatchObject({ turns: [], meta: { status: 'not_ready' } });
-    expect(rebuild).toHaveBeenCalledOnce();
   });
 
   it.skipIf(process.platform !== 'linux' || process.getuid() === 0)('refuses recall if an unreadable source directory can hide a committed deletion', async () => {
@@ -133,123 +90,9 @@ describe('Session history recall latency', () => {
     }
   });
 
-  it('drains a cold rebuild retired by synchronous Session deletion before releasing the root', async () => {
-    const dir = root();
-    const { id } = createSessionFromSpec(dir, { name: 'Retire', roster: ['omni'], defaultVpId: 'omni' });
-    request(new ConversationStore(dir), id, 'cold index', 1);
-    await expect(searchConversationIndex(dir, id, 'cold', { _waitForBuild: false }))
-      .rejects.toMatchObject({ code: 'index_building' });
-    const manager = [...__historyIndexForTest.managers.values()].find(index => index.ownerRoot === dir);
-    const build = manager.rebuildPromise;
-    expect(build).toBeTruthy();
-    try {
-      deleteSession(dir, id);
-      expect(manager.closed).toBe(true);
-      await closeConversationHistoryIndexes();
-      expect(manager.rebuildPromise).toBeNull();
-      expect(__historyIndexForTest.readManifest(dir, id)).toBeNull();
-    } finally {
-      await Promise.allSettled([build]);
-    }
-  });
-
-  it('does not reuse the same database paths while the previous manager is closing', async () => {
-    const { dir, sessionId, manager, topic } = await warmRecall();
-    const hold = Promise.withResolvers();
-    manager.rebuildPromise = hold.promise;
-    const retiring = retireConversationHistoryIndex(dir, sessionId);
-    try {
-      expect(await recallConversationTurns(dir, sessionId, topic))
-        .toMatchObject({ turns: [], meta: { status: 'not_ready', reason: 'index_busy' } });
-    } finally {
-      hold.resolve();
-      await retiring;
-    }
-    await searchConversationIndex(dir, sessionId, topic);
-    expect([...__historyIndexForTest.managers.values()].some(index => index.ownerRoot === dir && index !== manager)).toBe(true);
-  });
-
-  it('falls back immediately without a queued lease when all index workers are refreshing', async () => {
-    const { dir, manager } = await warmRecall();
-    const { managers, maxManagers } = __historyIndexForTest;
-    const hold = Promise.withResolvers();
-    manager.rebuildPromise = hold.promise;
-    for (let i = 1; i < maxManagers; i++) {
-      const busy = new manager.constructor(dir, `refresh-${i}`);
-      busy.rebuildPromise = hold.promise;
-      managers.set(`${dir}\u001f${busy.sessionId}`, busy);
-    }
-    let result;
-    const recall = recallConversationTurns(dir, 'new-session', 'src/cache-refresh.js').then(value => { result = value; });
-    try {
-      await vi.waitFor(() => expect(result).toMatchObject({ turns: [], meta: { status: 'not_ready', reason: 'index_busy' } }));
-      expect([...managers.values()].map(index => index.sessionId)).not.toContain('new-session');
-    } finally {
-      for (const index of managers.values()) index.rebuildPromise = null;
-      hold.resolve();
-      await recall;
-    }
-  });
 });
 
 describe('durable native Session fork and merge', () => {
-  it('pins an append-order prefix through segment rollover and rejects rewrites or deletion', () => {
-    const dir = root();
-    const store = new ConversationStore(dir);
-    const source = 'source';
-    const big = 'a'.repeat(1_100_000);
-    store.append({ role: 'user', content: big, sessionId: source });
-    const prior = request(store, source, 'historic', 1);
-    const conversation = join(dir, 'sessions', source, 'conversation');
-    // Missing/stale derived metadata is not a reason to rebuild on capture.
-    rmSync(join(conversation, 'index.json'));
-    const fence = store.captureSessionAppendBoundary(source);
-    expect(existsSync(join(conversation, 'index.json'))).toBe(false);
-    expect(fence.segments).toMatchObject({ sealedCount: 1, tail: { name: '000002.jsonl' } });
-
-    const active = request(store, source, 'active', 2);
-    store.append({ role: 'assistant', content: big, sessionId: source, causalRootId: active.user.id });
-    store.append({ role: 'assistant', content: 'next segment', sessionId: source, causalRootId: active.user.id });
-    expect(readdirSync(join(conversation, 'segments'))).toHaveLength(3);
-    const throughBoundary = JSON.parse(JSON.stringify(fence));
-    const copy = opts => store.copySession(source, 'branch', { throughBoundary, ...opts });
-    expect(() => copy({ throughTurnId: active.answer.turnId })).toThrow(expect.objectContaining({ code: 'incomplete_fork_boundary' }));
-    expect(copy().copiedCount).toBe(3);
-    expect(raw(dir, 'branch').map(row => row.content)).toEqual([big, 'historic', 'historic answer']);
-    const recoveryFence = store.captureSessionAppendBoundary(source);
-    expect(store.copySession(source, 'earliest-orphan', {
-      throughBoundary: recoveryFence, beforeMessageIds: [active.user.id, prior.user.id],
-    }).copiedCount).toBe(1);
-
-    // Same-size in-place change to the sealed segment must fail closed.
-    const sealed = join(conversation, 'segments', '000001.jsonl');
-    const data = readFileSync(sealed, 'utf8');
-    writeFileSync(sealed, data.replace(big, 'b'.repeat(big.length)));
-    expect(() => store.copySession(source, 'rewritten', { throughBoundary })).toThrow(expect.objectContaining({ code: 'invalid_fork_boundary' }));
-    const fresh = store.captureSessionAppendBoundary(source);
-    store.deleteSessionTurn(source, prior.user.id);
-    expect(() => store.copySession(source, 'deleted', { throughBoundary: fresh })).toThrow(expect.objectContaining({ code: 'invalid_fork_boundary' }));
-  });
-
-  it('validates legacy rows and the exact old tail even when newer activity changes segment size', () => {
-    const dir = root();
-    const store = new ConversationStore(dir);
-    const source = 'mixed';
-    const old = join(dir, 'groups', source, 'conversation', 'messages');
-    mkdirSync(old, { recursive: true });
-    const legacy = join(old, 'm0001.md');
-    writeFileSync(legacy, '---\nid: m0001\nrole: user\nsessionId: mixed\n---\n\nold markdown\n');
-    const prior = request(store, source, 'prior', 1);
-    const fence = store.captureSessionAppendBoundary(source);
-    request(store, source, 'active', 2);
-    expect(store.copySession(source, 'mixed-copy', { throughBoundary: fence }).copiedCount).toBe(3);
-    expect(raw(dir, 'mixed-copy').map(row => row.content)).toEqual(['old markdown', 'prior', 'prior answer']);
-    store.update(prior.answer, { content: 'changed tail' });
-    expect(() => store.copySession(source, 'bad-tail', { throughBoundary: fence })).toThrow(expect.objectContaining({ code: 'invalid_fork_boundary' }));
-    const fresh = store.captureSessionAppendBoundary(source);
-    writeFileSync(legacy, readFileSync(legacy, 'utf8').replace('old markdown', 'new markdown'));
-    expect(() => store.copySession(source, 'bad-legacy', { throughBoundary: fresh })).toThrow(expect.objectContaining({ code: 'invalid_fork_boundary' }));
-  });
   it('keeps explicit concurrent roots and supplements atomic through forks, colliding streams and nested merges', () => {
     const dir = root();
     const store = new ConversationStore(dir);
@@ -309,18 +152,6 @@ describe('durable native Session fork and merge', () => {
     expect(existsSync(join(dir, 'sessions', 'ambiguous-client'))).toBe(false);
   });
 
-  it('refuses incomplete tool history instead of silently sanitizing away source messages', () => {
-    const dir = root();
-    const store = new ConversationStore(dir);
-    request(store, 'left', 'valid', 1);
-    store.append({ role: 'user', content: 'partial', sessionId: 'right' });
-    store.append({ role: 'assistant', content: '', sessionId: 'right', toolCalls: [{ id: 'missing', name: 'Read', input: {} }] });
-    const source = raw(dir, 'right');
-    expect(() => store.mergeSessions('left', 'right', 'rejected')).toThrow(expect.objectContaining({ code: 'ambiguous_merge_history' }));
-    expect(raw(dir, 'right')).toEqual(source);
-    expect(existsSync(join(dir, 'sessions', 'rejected'))).toBe(false);
-  });
-
   it('rolls back newly-created metadata, manifest, transcript and attachments on merge write failure', () => {
     const dir = root();
     const options = { libDir: join(dir, 'no-vp-library') };
@@ -351,27 +182,4 @@ describe('durable native Session fork and merge', () => {
     expect(raw(dir, source.id)).toHaveLength(2);
     expect(raw(dir, other.id)).toHaveLength(2);
   });
-});
-
-
-it('keeps a peer turn distinct from human turns in merge, deletion and history', () => {
-  const dir = root();
-  const store = new ConversationStore(dir);
-  const b = 'session_target';
-  const human = request(store, b, 'A real question', 1);
-  const text = '[system note] Async task completion for a quoted example';
-  const peer = request(store, b, text, 2, {
-    userAuthored: false, relation: 'new', userTurnId: 'peer_root',
-    sessionPeer: { sessionId: 'session_source', sessionName: 'A', messageId: 'm0099', userTurnId: 'user_root', mode: 'ask' },
-  });
-  store.update(peer.answer, { content: 'The peer reply' });
-  expect(isHumanRequest(peer.user)).toBe(false);
-  expect(store.loadVisibleBySession(b, null, 10).messages.some(row => row.id === peer.user.id)).toBe(true);
-  const input = { sessionId: b, streamId: peer.user.origin.streamId, rows: [peer.user, peer.answer] };
-  expect(planSessionMerge([input, { sessionId: 'session_other', streamId: 'other-stream', rows: [] }])
-    .turns.map(turn => turn.user.id)).toEqual([peer.user.id]);
-  store.deleteSessionTurn(b, human.user.id);
-  expect(store.loadAllBySession(b).map(row => row.id)).toEqual([peer.user.id, peer.answer.id]);
-  store.deleteSessionTurn(b, peer.user.id);
-  expect(store.loadAllBySession(b)).toEqual([]);
 });

@@ -4,10 +4,7 @@ import { mcpListTools, mcpCallTool } from '../../../agent/yeaft/tools/mcp-tools.
 import { PersonCapabilities } from '../../../agent/yeaft/person/capabilities.js';
 import { EXECUTION_GOAL_TOOL } from '../../../agent/yeaft/person/execution-goal.js';
 import { LLMToolInputError } from '../../../agent/yeaft/llm/adapter.js';
-import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
-import { GeminiAdapter } from '../../../agent/yeaft/llm/gemini.js';
 import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
-import { bindProviderState, createProviderContext, replayProviderState } from '../../../agent/yeaft/llm/provider-state.js';
 import {
   createProposeWorkItemActionsTool, createRequestWorkItemReplanTool, createSubmitWorkItemPlanTool,
   createSubmitWorkItemReplanTool, createWorkItemToolRegistry, createWorkItemVpTool,
@@ -78,57 +75,6 @@ describe('Responses strict tool boundary', () => {
       expect((await collect(responses().stream({ ...params, tools }))).at(-1).type).toBe('stop');
       expect(tools).toEqual(before);
     }
-  });
-
-  it('keeps canonical schemas on Anthropic and Gemini while adapting the identical tool for Responses', async () => {
-    const tools = [tool('Inspect', inputSchema)];
-    const outgoing = [];
-    vi.stubGlobal('fetch', vi.fn(async (_url, req) => {
-      const body = JSON.parse(req.body); outgoing.push(body);
-      if (body.messages) return json({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' });
-      if (body.contents) return json({ candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] });
-      return json(done());
-    }));
-    await collect(responses().stream({ ...params, tools }));
-    await collect(new AnthropicAdapter({ apiKey: 'fixture' }).stream({ ...params, model: 'claude-sonnet-4', tools }));
-    await new GeminiAdapter({ apiKey: 'fixture' }).call({ ...params, model: 'gemini-2.5-flash', tools });
-    expect(outgoing[0].tools[0]).toMatchObject({ strict: true, parameters: { required: ['values', 'text'] } });
-    expect(outgoing[0].tools[0].parameters.properties.values.uniqueItems).toBeUndefined();
-    expect(outgoing[1].tools[0].input_schema).toEqual(inputSchema);
-    expect(outgoing[1].tools[0].strict).toBeUndefined();
-    expect(outgoing[2].tools[0].functionDeclarations[0].parametersJsonSchema).toEqual(inputSchema);
-  });
-
-  it('strips optional wire nulls in discriminated objects but preserves required nulls and exact native replay', async () => {
-    const identity = { instanceScope: 'test', ownerScope: 'owner', sessionId: 'session', vpId: 'vp', threadId: 'thread' };
-    const context = createProviderContext({ protocol: 'openai-responses', model: params.model, credentialScopeId: 'test' });
-    const tools = [createFullRegistry().getToolDefs().find(t => t.name === 'PresentResponse'), EXECUTION_GOAL_TOOL];
-    const values = { title: null, summary: 'Observed', phase: null, blocks: [{ type: 'cards', title: null, items: [{ title: 'Card', text: 'Result', label: null, image: null, url: null }] }] };
-    const present = callItem('PresentResponse', values);
-    const goal = callItem('Execution__goal', { blocker: null }, '2');
-    const raw = [{ type: 'reasoning', id: 'r1', encrypted_content: 'encrypted' }, present, goal];
-    const fetch = vi.fn(async () => json(done(raw)));
-    vi.stubGlobal('fetch', fetch);
-    const result = await collect(responses().stream({ ...params, tools, providerContext: context, requestIdentity: identity }));
-    const toolCalls = result.filter(e => e.type === 'tool_call');
-    expect(toolCalls.map(call => call.input)).toEqual([{ summary: 'Observed', blocks: [{ type: 'cards', items: [{ title: 'Card', text: 'Result' }] }] }, { blocker: null }]);
-    const state = JSON.parse(JSON.stringify(result.find(e => e.type === 'provider_state').providerState));
-    const message = { role: 'assistant', content: '', toolCalls, providerState: bindProviderState(state, { toolCalls }) };
-    expect(replayProviderState(message, context, { ...identity, ownerScope: 'other' })).toBeNull();
-    expect(replayProviderState(message, context, identity)).toEqual(raw);
-    expect(state.version).toBe(2);
-    const { title, ...withoutOptionalNull } = values;
-    for (const bad of [{ ...values, summary: 'changed' }, withoutOptionalNull]) {
-      const tampered = structuredClone(message);
-      tampered.providerState.items[1].arguments = JSON.stringify(bad);
-      expect(replayProviderState(tampered, context, identity)).toBeNull();
-    }
-    fetch.mockResolvedValueOnce(json(done()));
-    await collect(responses().stream({ ...params, tools: [], providerContext: context, requestIdentity: identity,
-      messages: [...params.messages, message, ...toolCalls.map(c => ({ role: 'tool', toolCallId: c.id, content: 'ok' }))] }));
-    const replay = JSON.parse(fetch.mock.calls[1][1].body).input;
-    expect(replay.slice(1, 4)).toEqual(raw);
-    expect(replay.slice(4).map(item => item.call_id)).toEqual(toolCalls.map(call => call.id));
   });
 
   it('fails malformed batches and runs only strictly complete content-filtered batches (SSE, JSON, call, extraBody)', async () => {

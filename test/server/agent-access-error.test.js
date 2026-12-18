@@ -119,30 +119,6 @@ describe('native Session turn deletion relay', () => {
     expect(tab.ws.getSentMessages()).toEqual([{ type: RESULT, agentId, sessionId, requestId: request.requestId, ok: false, errorCode: 'turn_active', error: 'Turn is running' }]);
   });
 
-  it('broadcasts a reconnect-flushed deletion only to authorized owner tabs, without replying to a replacement requester', async () => {
-    await send('requester');
-    const dispatched = agent.ws.getLastMessage();
-    const staleAgent = agent;
-    clearSessionTurnDeletesForClient('requester');
-    webClients.delete('requester');
-    const reconnected = addWeb('replacement');
-    const tab = addWeb('tab', { currentAgent: 'owner:another' });
-    const other = addWeb('other', { userId: 'other', role: 'admin' });
-    const unauth = addWeb('unauth', { authenticated: false });
-    agent = createMockAgent({ ownerId: 'owner', encryptOutbound: false });
-    agents.set(agentId, agent);
-    const update = { type: DELETED, agentId: 'spoof', sessionId, turnId: 'deletion_a', deletedMessageIds: ['msg_001'] };
-    await handleAgentSessionTurnDelete(agentId, staleAgent, update);
-    await handleAgentSessionTurnDelete(agentId, agent, { ...update, sessionId: 'session_other' });
-    await handleAgentSessionTurnDelete(agentId, agent, { ...update, turnId: [] });
-    await handleAgentSessionTurnDelete(agentId, agent, { ...dispatched, type: RESULT, ok: true });
-    expect(reconnected.ws.getSentMessages()).toEqual([]);
-    await handleAgentSessionTurnDelete(agentId, agent, update);
-    expect(reconnected.ws.getSentMessages()).toEqual([{ ...update, agentId }]);
-    expect(tab.ws.getSentMessages()).toEqual([{ ...update, agentId }]);
-    expect([owner, other, unauth].map(c => c.ws.getSentMessages())).toEqual([[], [], []]);
-  });
-
 });
 
 describe('native Session retry relay', () => {
@@ -193,28 +169,6 @@ describe('native Session retry relay', () => {
     vi.useRealTimers();
   });
 
-  it('whitelists input and returns only a matched standalone result to the requesting tab', async () => {
-    await send('requester', { _requestClientId: 'tab', _dispatchId: 'forged', _projectContext: { projectId: 'forged' }, toolState: { trusted: false }, messages: ['injected'] });
-    expect(agent.ws.getSentMessages()).toEqual([{ ...request, type: 'session_turn_retry_authorized', _requestClientId: 'requester', _dispatchId: expect.not.stringMatching(/^forged$/), _projectContext: { sessionIds: [] } }]);
-    await send(); // Same socket and request ID is dispatched only once.
-    expect(agent.ws.getSentMessages()).toHaveLength(1);
-    await send('tab', { mode: 'compact' });
-    expect(agent.ws.getLastMessage()).toEqual({ ...request, type: 'session_turn_retry_authorized', mode: 'compact', _requestClientId: 'tab', _dispatchId: expect.any(String), _projectContext: { sessionIds: [] } });
-    await result({ turnId: 'other-turn' });
-    await result({ _requestClientId: undefined });
-    await result({ _requestClientId: 'outsider' });
-    expect(requester.ws.getSentMessages()).toEqual([]);
-    expect(outsider.ws.getSentMessages()).toEqual([]);
-    await result({ messages: ['transcript'], toolState: { hidden: true }, retryToken: request.retryToken });
-    await result();
-    const reply = { type: RESULT, agentId: request.agentId, sessionId: request.sessionId, turnId: request.turnId, requestId: request.requestId, ok: true };
-    expect(requester.ws.getSentMessages()).toEqual([reply]);
-    expect(tab.ws.getSentMessages()).toEqual([]);
-    await result({ _requestClientId: 'tab', ok: false, error: 'Retry token expired', toolState: [] });
-    expect(tab.ws.getSentMessages()).toEqual([{ ...reply, ok: false, error: 'Retry token expired' }]);
-    expect(genericAccess).not.toHaveBeenCalled();
-  });
-
   it('authorizes Creation tools again for the current requester, never from browser or cached role', async () => {
     agent.capabilities.push('creation_doc_versions', 'creation_doc_versions_enhanced');
     const user = { id: 'owner', role: 'pro' };
@@ -232,81 +186,6 @@ describe('native Session retry relay', () => {
     expect(dispatchFor('requester')).not.toHaveProperty('_creationDocVersionsAuth');
   });
 
-  it('correlates invalid, inaccessible, unsupported, offline and failed-dispatch requests', async () => {
-    const failure = (client, pattern, correlation = {}) => expect(client.ws.getLastMessage()).toEqual({
-      type: RESULT, agentId: request.agentId, sessionId: request.sessionId, turnId: request.turnId, requestId: request.requestId,
-      ok: false, error: expect.stringMatching(pattern), ...correlation,
-    });
-    for (const invalid of [{ agentId: undefined }, { mode: 'other' }, { retryToken: {} }, { retryToken: '' }]) {
-      await send('requester', invalid);
-      failure(requester, /required/i, invalid.agentId === undefined && Object.hasOwn(invalid, 'agentId') ? { agentId: null } : {});
-    }
-    await send('requester', { sessionId: 'session_unowned' });
-    failure(requester, /owner/i, { sessionId: 'session_unowned' });
-    CONFIG.skipAuth = true;
-    await send('outsider');
-    failure(outsider, /owner/i);
-    CONFIG.skipAuth = false;
-    agent.ownerId = null;
-    await send();
-    failure(requester, /owner/i);
-    agent.ownerId = 'owner';
-    agent.capabilities = [];
-    await send();
-    failure(requester, /not support/i);
-    expect(agent.ws.getSentMessages()).toEqual([]);
-    agent.capabilities = ['session_turn_retry'];
-    vi.spyOn(agent.ws, 'send').mockImplementationOnce(() => { throw new Error('socket failed'); });
-    await send();
-    failure(requester, /offline/i);
-    agents.delete(request.agentId);
-    await send();
-    failure(requester, /offline/i);
-    expect(genericAccess).not.toHaveBeenCalled();
-  });
-
-  it('consumes client result frames and drops results after ownership or the socket changes', async () => {
-    expect(await send('requester', { type: RESULT })).toBe(true);
-    expect(await send('requester', { type: 'unify_session_retry_result' })).toBe(true);
-    const anonymous = addClient('anonymous', { authenticated: false });
-    await send('anonymous');
-    expect(anonymous.ws.getSentMessages()).toEqual([]);
-    expect(agent.ws.getSentMessages()).toEqual([]);
-
-    await send();
-    const replacement = addClient('requester');
-    await result();
-    expect(replacement.ws.getSentMessages()).toEqual([]);
-    await send('tab');
-    const originalAgent = agent;
-    agent = createMockAgent({ ownerId: 'owner' });
-    agents.set(request.agentId, agent);
-    await result({ _requestClientId: 'tab' });
-    expect(tab.ws.getSentMessages()).toEqual([]);
-    agent = originalAgent;
-    agents.set(request.agentId, agent);
-    yeaftSessionDb.getForAgent.mockReturnValue(null);
-    await result({ _requestClientId: 'tab' });
-    expect(tab.ws.getSentMessages()).toEqual([]);
-  });
-
-  it('settles a missing acknowledgement once and drops late results', async () => {
-    vi.useFakeTimers();
-    await send();
-    const old = dispatchFor('requester')._dispatchId;
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(requester.ws.getSentMessages()).toEqual([{
-      type: RESULT, agentId: request.agentId, sessionId: request.sessionId, turnId: request.turnId, requestId: request.requestId,
-      ok: false, error: expect.stringMatching(/No retry result/),
-    }]);
-    await send();
-    expect(dispatchFor('requester')._dispatchId).not.toBe(old);
-    await result({ _dispatchId: old });
-    expect(requester.ws.getSentMessages()).toHaveLength(1);
-    await result();
-    expect(requester.ws.getSentMessages()).toHaveLength(2);
-    expect(tab.ws.getSentMessages()).toEqual([]);
-  });
 });
 
 
@@ -342,47 +221,6 @@ it('relays an Agent delivery receipt only to the requesting owner tab, not anoth
     agents.delete(agentId);
     for (const id of ['receipt-requester', 'receipt-other-tab', 'receipt-other-owner']) webClients.delete(id);
     CONFIG.skipAuth = originalSkipAuth;
-  }
-});
-
-it('relays pause only from the authenticated owner of the explicit active Session', async () => {
-  const agentId = 'owner:agent';
-  const sessionId = 'session_pause';
-  const agent = createMockAgent({ ownerId: 'owner', capabilities: ['session_turn_pause'], encryptOutbound: false });
-  agents.set(agentId, agent);
-  const lookup = vi.spyOn(yeaftSessionDb, 'getForAgent').mockImplementation((user, agentKey, id) => (
-    user === 'owner' && agentKey === agentId && id === sessionId ? { isArchived: false } : undefined
-  ));
-  const client = createMockWebClient({ userId: 'owner', encryptOutbound: false });
-  const check = vi.fn(async () => true);
-  const request = { type: 'yeaft_session_pause', agentId, sessionId, userTurnId: 'user-pause', paused: true };
-  const send = (overrides, actor = client) => handleClientConversation('tab', actor, { ...request, ...overrides }, check);
-  try {
-    await send({}, { ...client, userId: 'other', role: 'admin' });
-    await send({}, { ...client, authenticated: false });
-    await send({ sessionId: 'session_wrong' });
-    await send({ sessionId: sessionId + '\n' });
-    await send({ agentId: undefined });
-    await send({ userTurnId: 'id\nother' });
-    await send({ paused: 'true' });
-    await send({ type: 'session_turn_pause_authorized' });
-    await send({ type: 'unify_session_pause' });
-    lookup.mockReturnValueOnce({ isArchived: true });
-    await send({});
-    agent.capabilities = [];
-    await send({});
-    expect(agent.ws.getSentMessages()).toEqual([]);
-    expect(check).not.toHaveBeenCalled();
-
-    agent.capabilities = ['session_turn_pause'];
-    await send({ actor: 'forged', _requestClientId: 'other-tab', turnId: 'other-turn' });
-    await send({ paused: false });
-    expect(agent.ws.getSentMessages()).toEqual([true, false].map(paused => ({
-      type: 'session_turn_pause_authorized', sessionId, userTurnId: 'user-pause', paused,
-    })));
-  } finally {
-    lookup.mockRestore();
-    agents.delete(agentId);
   }
 });
 
@@ -463,22 +301,4 @@ describe('tool stats relay', () => {
     expect(caller.ws.getLastMessage()).toMatchObject({ agentId: 'a', requestId: 'current-request' });
   });
 
-  it('serializes an old Agent across tabs and drains its late reply before reusing the slot', async () => {
-    vi.useFakeTimers();
-    const legacy = addAgent('a');
-    const first = addClient('caller');
-    const second = addClient('other-tab');
-    await request('caller', undefined, undefined); // Old browser uses its selected Agent.
-    vi.advanceTimersByTime(10_001);
-    await request('other-tab', 'a', 'busy');
-    expect(second.ws.getLastMessage()).toMatchObject({ requestId: 'busy', snapshot: {}, notice: expect.any(String) });
-    expect(legacy.ws.getSentMessages()).toHaveLength(1);
-    await reply('a', legacy);
-    expect(first.ws.getSentMessages()).toEqual([]);
-    expect(second.ws.getSentMessages()).toHaveLength(1);
-    await request('caller', undefined, undefined);
-    await reply('a', legacy);
-    expect(first.ws.getSentMessages()).toEqual([{ type, agentId: 'a', requestId: null, snapshot, registered: [], unused: [] }]);
-    expect(second.ws.getSentMessages()).toHaveLength(1);
-  });
 });

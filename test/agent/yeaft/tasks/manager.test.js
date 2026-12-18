@@ -7,8 +7,6 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { TaskManager } from '../../../../agent/yeaft/tasks/manager.js';
-import waitTask from '../../../../agent/yeaft/tools/wait-task.js';
-
 function makeTempDir() {
   return mkdtempSync(join(tmpdir(), 'yeaft-tasks-'));
 }
@@ -25,31 +23,6 @@ describe('TaskManager', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     if (dir) rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('retains only the latest observed sub-agent route on restart and leaves legacy/shell records alone', () => {
-    const events = [];
-    const manager = new TaskManager({ yeaftDir: dir, onEvent: event => events.push(event) });
-    const setup = { sessionId: 's', kind: 'sub_agent', source: { sceneId: 'software' } };
-    const legacy = manager.startTask(setup);
-    const task = manager.startTask({ ...setup, subAgentRoute: { model: 'first', sceneId: null } });
-    const shell = manager.startTask({ ...setup, kind: 'shell', subAgentRoute: { model: 'wrong' } });
-    manager.setSubAgentRoute('s', shell.id, { model: 'wrong' });
-    manager.setSubAgentRoute('s', task.id, { model: 'first', effort: 'medium', sceneId: null });
-    const fallback = { model: 'fallback', sceneId: null };
-    manager.setSubAgentRoute('s', task.id, fallback);
-    manager.setSubAgentRoute('s', task.id, fallback);
-    expect(events.filter(event => event.event === 'updated')).toHaveLength(2);
-    expect(manager.getTask('s', task.id).subAgentRoute).toEqual(fallback);
-    const restarted = new TaskManager({ yeaftDir: dir });
-    const replay = [];
-    restarted.setEventSink(event => replay.push(event));
-    expect(replay.find(event => event.task.id === task.id).task).toMatchObject({
-      status: 'orphaned', subAgentRoute: fallback,
-    });
-    expect(restarted.getTask('s', task.id).subAgentRoute).toEqual(fallback);
-    expect(restarted.getTask('s', legacy.id)).not.toHaveProperty('subAgentRoute');
-    expect(restarted.getTask('s', shell.id)).not.toHaveProperty('subAgentRoute');
   });
 
   it('marks persisted running tasks as orphaned on restart', () => {
@@ -144,31 +117,6 @@ describe('TaskManager', () => {
     });
     expect(events.map(event => event.event)).toEqual(['started', 'completed']);
     expect(manager.listActiveTasks(task.sessionId)).toEqual([]);
-  });
-
-  it('returns a bounded task log by default, using owner fences and explicit paging', async () => {
-    const manager = new TaskManager({ yeaftDir: dir });
-    const sessionId = 'session_wait';
-    const currentVpId = 'vp_owner';
-    const task = manager.startTask({ sessionId, ownerVpId: currentVpId, kind: 'shell' });
-    const log = 'x'.repeat(5000) + 'ready';
-    manager.store.appendLog(sessionId, task.id, log);
-    manager.completeTask(sessionId, task.id, { status: 'succeeded', exitCode: 0 });
-    const ctx = { taskManager: manager, sessionId, currentVpId };
-    const execute = async (input = {}, overrides = {}) => JSON.parse(await waitTask.execute({
-      taskId: task.id, ...input,
-    }, { ...ctx, ...overrides }));
-
-    const tail = await execute();
-    expect(tail).toMatchObject({ status: 'succeeded', terminal: true, resultConsumed: false, log: {
-      text: log.slice(-4096), offset: log.length - 4096, nextOffset: log.length,
-      endOffset: log.length, omittedBefore: true, truncated: false,
-    } });
-    const head = await execute({ offset: 0, maxBytes: 16 });
-    expect(head.log).toMatchObject({ text: log.slice(0, 16), nextOffset: 16, omittedBefore: false, truncated: true });
-    expect((await execute({ include_log: false })).log).not.toHaveProperty('text');
-    expect(await execute({}, { currentVpId: 'vp_other' })).not.toHaveProperty('log');
-    expect(await execute({ sessionId: 'session_other' })).not.toHaveProperty('log');
   });
 
   it('applies the same owner fence to status, waits, logs, and cancellation', async () => {

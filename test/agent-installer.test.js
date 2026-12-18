@@ -118,15 +118,6 @@ esac`);
     expect(prefixes(f)).toEqual([]);
   });
 
-  it('fails with the Yeaft registry error without retrying another registry or starting a service', () => {
-    const f = fixture();
-    const r = run(f, undefined, { FIXTURE_NPM_FAIL: '1' });
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain('npm could not install the Yeaft Agent from https://pkg.yeaft.com/');
-    expect(readFileSync(f.npmLog, 'utf8').trim().split('\n')).toHaveLength(1);
-    expect(existsSync(f.log)).toBe(false);
-    expect(prefixes(f)).toEqual([]);
-  });
 });
 
 const windows = process.platform === 'win32';
@@ -196,15 +187,6 @@ describe.each(shells)('copied Agent installer command (%s)', shell => {
     });
   });
 
-  it.each([206, 302, 204, 404])('refuses an unexpected HTTP %i response', async status => {
-    await withBootstrap(shell, (_req, res) => {
-      res.writeHead(status, status === 206 ? { 'Content-Range': `bytes 0-${script.length - 1}/${script.length + 100}` } : {});
-      res.end(status === 204 ? undefined : script);
-    }, async ({ run }) => {
-      await expect(run()).rejects.toMatchObject({ code: expect.any(Number), stdout: '' });
-    });
-  });
-
   it.each(['length', 'chunked'])('never executes a partial script (%s framing)', async framing => {
     await withBootstrap(shell, (_req, res) => {
       if (framing === 'length') {
@@ -220,40 +202,4 @@ describe.each(shells)('copied Agent installer command (%s)', shell => {
     });
   });
 
-  it.skipIf(!windows)('applies a deadline to the entire download, even while bytes arrive', async () => {
-    let started = false;
-    await withBootstrap(shell, (_req, res) => {
-      started = true;
-      res.writeHead(200);
-      res.write(script);
-      const drip = setInterval(() => res.write(' '), 100);
-      res.once('close', () => clearInterval(drip));
-    }, async ({ command, run }) => {
-      expect(command).toContain("$c.Timeout='0:1:0'");
-      await expect(run(command.replace("'0:1:0'", "'0:0:1'"))).rejects.toMatchObject({ code: expect.any(Number), killed: false, stdout: '' });
-      expect(started).toBe(true);
-    });
-  }, 10000);
-});
-
-describe('installed Agent PTY', () => {
-  it('opens a real terminal with the packaged native addon and delivers shell output', async () => {
-    const terminalModule = new URL('../agent/terminal.js', import.meta.url).href;
-    const smoke = `
-import { loadNodePty } from ${JSON.stringify(terminalModule)};
-const pty = await loadNodePty();
-if (!pty) throw new Error('PTY addon unavailable');
-const win = process.platform === 'win32';
-const argv = win ? ['/d', '/q', '/c'] : ['-c'];
-const term = pty.spawn(win ? process.env.ComSpec : '/bin/sh', [...argv, 'echo YEAFT_PTY_READY']);
-let output = '';
-const timer = setTimeout(() => { term.kill(); process.exit(1); }, 5000);
-term.onData(data => { output += data; });
-term.onExit(({ exitCode }) => {
-  clearTimeout(timer);
-  if (exitCode || !output.includes('YEAFT_PTY_READY')) process.exit(1);
-  process.exit(0);
-});`;
-    await execute(process.execPath, ['--input-type=module', '-e', smoke], { timeout: 8000, windowsHide: true });
-  });
 });

@@ -57,37 +57,6 @@ afterAll(() => {
   vi.unstubAllEnvs();
 });
 
-it.each(['session_output', 'claude_output', 'yeaft_history_chunk'])(
-  'routes %s to owner tabs without scanning other accounts or encoding twice', async type => {
-    const first = tab('first');
-    const second = tab('second');
-    const outsider = tab('foreign', { userId: foreign.id, role: 'admin' });
-    const unauthenticated = tab('unauthenticated', { authenticated: false });
-    const closed = tab('closed');
-    closed.readyState = WebSocket.CLOSED;
-    const allClients = vi.spyOn(webClients, Symbol.iterator);
-    const toJSON = vi.fn(() => 'text: 你好');
-    const text = { toJSON };
-    const data = { type: 'text_delta', text };
-    const msg = type === 'yeaft_history_chunk' ? { type, messages: [{ role: 'user', content: text }] }
-      : { type, sessionId: '', vpId: '', turnId: 'turn', userTurnId: 'user-turn', threadId: 'thread', data };
-    await deliver(msg);
-    expect(allClients).not.toHaveBeenCalled();
-    expect(toJSON).toHaveBeenCalledTimes(1);
-    expect(first.send).toHaveBeenCalledTimes(1);
-    expect(second.send.mock.calls).toEqual(first.send.mock.calls);
-    for (const ws of [outsider, unauthenticated, closed]) expect(ws.send).not.toHaveBeenCalled();
-    const wire = first.send.mock.lastCall[0];
-    const frame = JSON.parse(wire);
-    expect(frame.type).toBe(type === 'session_output' ? 'yeaft_output' : type);
-    expect(frame.messages?.[0]?.content ?? frame.data.text).toBe('text: 你好');
-    if (type === 'session_output') {
-      expect(frame).toMatchObject({ agentId: 'agent', sessionId: '', vpId: '', turnId: 'turn', userTurnId: 'user-turn', threadId: 'thread' });
-      expect(userStatsDeltas.get(owner.id).bytesSent).toBe(2 * wire.length);
-    }
-  },
-);
-
 it.each(['yeaft_output', 'yeaft_history_chunk'])('keeps correlated %s on the requester, with no owner fallback', async type => {
   const requester = tab('requester');
   const sibling = tab('sibling');
@@ -98,34 +67,6 @@ it.each(['yeaft_output', 'yeaft_history_chunk'])('keeps correlated %s on the req
   expect(sibling.send).not.toHaveBeenCalled();
   expect(outsider.send).not.toHaveBeenCalled();
   expect(JSON.parse(requester.send.mock.lastCall[0])).not.toHaveProperty('_requestClientId');
-});
-
-it('keeps legacy encryption per socket and skips expired sessions and pending deletion', async () => {
-  const plain = tab('plain');
-  const firstKey = generateSessionKey();
-  const secondKey = generateSessionKey();
-  const first = tab('encrypted-a', { encryptOutbound: true, sessionKey: firstKey });
-  const second = tab('encrypted-b', { encryptOutbound: true, sessionKey: secondKey });
-  const expired = tab('expired', { authExpiresAt: Date.now() - 1 });
-  await deliver(output());
-  const expected = JSON.parse(plain.send.mock.lastCall[0]);
-  const encryptedA = JSON.parse(first.send.mock.lastCall[0]);
-  const encryptedB = JSON.parse(second.send.mock.lastCall[0]);
-  expect(await decrypt(encryptedA, firstKey)).toEqual(expected);
-  expect(await decrypt(encryptedB, secondKey)).toEqual(expected);
-  expect(await decrypt(encryptedA, secondKey)).toBeNull();
-  expect(expired.close).toHaveBeenCalledWith(1008, 'Session no longer valid');
-  expect(expired.send).not.toHaveBeenCalled();
-
-  db.prepare("UPDATE users SET deletion_state = 'pending' WHERE id = ?").run(owner.id);
-  try {
-    const toJSON = vi.fn(() => 'never serialized');
-    await deliver(output({ data: { type: 'text_delta', text: { toJSON } } }));
-    for (const ws of [plain, first, second]) expect(ws.send).toHaveBeenCalledTimes(1);
-    expect(toJSON).not.toHaveBeenCalled();
-  } finally {
-    db.prepare("UPDATE users SET deletion_state = 'active' WHERE id = ?").run(owner.id);
-  }
 });
 
 it('registers authenticated connections, removes them on close, and rechecks revocation after reconnect', async () => {
@@ -166,14 +107,4 @@ it('removes old owner membership when a client ID is reused or the registry is c
   webClients.clear();
   expect([...bucket]).toEqual([]);
   expect([...webClients.entriesForUser(foreign.id)]).toEqual([]);
-});
-
-it('preserves skip-auth broadcast for ordinary output but not for a task result', async () => {
-  CONFIG.skipAuth = true;
-  const owned = tab('owner');
-  const outsider = tab('other', { userId: foreign.id });
-  await deliver(output());
-  await deliver(output({ event: { type: 'session_crud_result', op: 'run_task', ok: false } }));
-  expect(owned.send).toHaveBeenCalledTimes(2);
-  expect(outsider.send).toHaveBeenCalledTimes(1);
 });

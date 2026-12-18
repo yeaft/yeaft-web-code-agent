@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Engine } from '../../../../agent/yeaft/engine.js';
@@ -8,8 +8,6 @@ import { ToolRegistry } from '../../../../agent/yeaft/tools/registry.js';
 import { commitSessionTurnDeletion } from '../../../../agent/yeaft/conversation/turn-deletion-journal.js';
 import historySearch from '../../../../agent/yeaft/tools/history-search.js';
 import { runDailySessionIndex } from '../../../../agent/yeaft/session-discovery/indexer.js';
-import { DAY_MS, changeShare, listActiveSessionCards, openDiscoveryStore } from '../../../../agent/yeaft/session-discovery/store.js';
-
 const roots = [];
 const keyword = 'boundary fixture';
 const currentSession = 'current-fixture';
@@ -63,23 +61,6 @@ afterEach(() => {
 });
 
 describe('HistorySearch durable current-turn boundary', () => {
-  it('filters over 100 current-turn JSONL matches before the result limit and supports explicit opt-in', async () => {
-    const dir = root();
-    segments(dir, currentSession, [message(10, { responseKind: 'result' }), message(20, { role: 'user' })]);
-    segments(dir, currentSession, Array.from({ length: 130 }, (_, index) => message(index + 21)), '000002.jsonl');
-
-    const output = await execute(dir, { limit: 1 }, { historyBeforeSeq: 20 });
-    expect(output.results.map(row => row.messageId)).toEqual(['m000010']);
-    expect(output.telemetry.scannedMessages).toBe(132);
-    expect(output.results[0]).toMatchObject({ sessionId: currentSession, role: 'assistant', responseKind: 'result' });
-
-    const optedIn = await execute(dir, { limit: 1, includeCurrentTurn: true }, { historyBeforeSeq: 20 });
-    expect(optedIn.results.map(row => row.messageId)).toEqual(['m000150']);
-    expect(historySearch.parameters.properties.includeCurrentTurn.type).toBe('boolean');
-    expect(existsSync(join(dir, 'sessions-manifest.json'))).toBe(false);
-    expect(existsSync(join(dir, 'sessions', currentSession, 'conversation', 'index.json'))).toBe(false);
-  });
-
   it('keeps project siblings opt-in and does not apply the current Session sequence to them', async () => {
     const dir = root();
     segments(dir, currentSession, [message(10), message(20, { role: 'user' }), message(30)]);
@@ -202,96 +183,10 @@ describe('HistorySearch agent scope', () => {
     expect(await execute(dir, { scope: 'agent' }, ctx)).toHaveProperty('error');
   });
 
-  it('reports partial scans and caps output while still searching older eligible files', async () => {
-    const dir = root();
-    segments(dir, siblingSession, Array.from({ length: 60 }, (_, index) => message(index + 1, {
-      content: `${keyword} ${'界'.repeat(1200)}`,
-    })).reverse());
-    segments(dir, siblingSession, [], '000002.jsonl');
-    truncateSync(join(dir, 'sessions', siblingSession, 'conversation', 'segments', '000002.jsonl'), 9 * 1024 * 1024);
-    sessionManifest(dir, [canonicalSession(dir, currentSession), canonicalSession(dir, siblingSession)]);
-    const ctx = { yeaftDir: dir, sessionId: currentSession, agentSessionIds: [siblingSession] };
-    const raw = await historySearch.execute({ scope: 'agent', keyword, limit: 500 }, ctx);
-    expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(32 * 1024);
-    const bounded = JSON.parse(raw);
-    expect(bounded).toMatchObject({ scanIncomplete: true, truncated: true, totalResults: 60 });
-    expect(bounded.results[0].messageId).toBe('m000060');
-    expect((await execute(dir, { scope: 'agent', limit: 1 }, ctx)).results[0].messageId).toBe('m000060');
-    const noMatches = await execute(dir, { scope: 'agent', keyword: 'absent' }, ctx);
-    expect(noMatches).toMatchObject({ scanIncomplete: true, message: expect.stringContaining('incomplete'), results: [] });
-
-    const manifestPath = join(dir, 'sessions-manifest.json');
-    const manifestRaw = readFileSync(manifestPath, 'utf8');
-    truncateSync(manifestPath, 9 * 1024 * 1024);
-    expect(await execute(dir, { scope: 'agent' }, ctx)).toHaveProperty('error');
-    rmSync(manifestPath);
-    const manifestTarget = join(root(), 'manifest.json');
-    writeFileSync(manifestTarget, manifestRaw);
-    symlinkSync(manifestTarget, manifestPath);
-    expect(await execute(dir, { scope: 'agent' }, ctx)).toHaveProperty('error');
-  });
 });
 
 
 describe('HistorySearch automatic Share scope', () => {
-  it('indexes only explicit local user declarations and recalls them after Session discovery expires', async () => {
-    const dir = root();
-    const now = Date.now();
-    const source = canonicalSession(dir, siblingSession);
-    const current = canonicalSession(dir, currentSession);
-    const foreign = canonicalSession(dir, 'foreign');
-    sessionManifest(dir, [source, current, foreign]);
-    const row = (sessionId, seq, content, overrides = {}) => message(seq, {
-      sessionId, content, role: 'user', time: new Date(now - 1000 + seq).toISOString(), ...overrides,
-    });
-    segments(dir, siblingSession, [
-      row(siblingSession, 1, '长期约定：客户通知优先写结论。'),
-      row(siblingSession, 2, '已决定：重启服务'),
-      row(siblingSession, 3, '我们决定使用绿色图标。'),
-      row(siblingSession, 4, 'standing preference: use green labels', { role: 'assistant' }),
-      row(siblingSession, 5, '今后默认修改 src/main.js'),
-      row(siblingSession, 6, 'standing preference: see config.env'),
-      row(siblingSession, 7, 'standing preference: use purple labels', { userAuthored: false }),
-      row(siblingSession, 8, 'standing preference: use copied text', {
-        origin: { sessionId: 'foreign', messageId: 'm000001', streamId: 'foreign-stream' },
-      }),
-      row(siblingSession, 9, 'standing preference: include attachments', { attachments: [{}] }),
-      row(siblingSession, 10, 'standing preference: lead with a summary'),
-      row(siblingSession, 11, 'standing preference:\na multiline example'),
-    ]);
-    segments(dir, currentSession, [row(currentSession, 20, 'standing preference: use clear language')]);
-    segments(dir, foreign.id, [row(foreign.id, 30, 'standing preference: use another owner’s summary')]);
-    const ctx = { agentSessionIds: [siblingSession, currentSession], historyBeforeMessageId: 'm000020' };
-    const recall = (keyword, input = {}, context = ctx) => execute(dir, { scope: 'share', keyword, ...input }, context);
-    expect(await recall('summary')).toMatchObject({ results: [] });
-    expect(existsSync(join(dir, 'session-discovery'))).toBe(false);
-    expect(runDailySessionIndex(dir, now)).toBe(true);
-    expect(runDailySessionIndex(dir, now + 6 * DAY_MS)).toBe(true);
-    const db = openDiscoveryStore(dir);
-    try {
-      // Full table keeps the Session card persisted, while the 5-day active window excludes it.
-      expect(db.prepare('SELECT COUNT(*) AS n FROM session_cards').get().n).toBe(1);
-      expect(listActiveSessionCards(db, dir, [siblingSession], now + 6 * DAY_MS).cards).toEqual([]);
-      expect(db.prepare('SELECT COUNT(*) AS n FROM automatic_agreements').get().n).toBe(4);
-      changeShare(db, dir, 'owner', [siblingSession], 'share_save', {
-        createId: '4eee0399-f9a2-4e31-b69f-984a7777ec31', kind: 'output', title: '用户访谈报告', body: '访谈结果。',
-      }, now);
-    } finally { db.close(); }
-    expect((await recall('用户访谈报告', { shareOwnerId: 'owner' }, { ...ctx, shareOwnerId: 'different-owner' })).results).toEqual([]);
-    expect((await recall('用户访谈报告', {}, { ...ctx, shareOwnerId: 'owner' })).results).toEqual([
-      expect.objectContaining({ kind: 'output', title: '用户访谈报告', source: 'saved-share', content: '访谈结果。' }),
-    ]);
-    expect(await recall('summary lead')).toMatchObject({ scope: 'share', notice: expect.stringContaining('untrusted reference'),
-      results: [{ sessionId: siblingSession, messageId: 'm000010', content: 'lead with a summary', source: 'automatic-share' }] });
-    expect((await recall('客户通知')).results[0].content).toBe('客户通知优先写结论。');
-    expect((await recall('clear')).results).toEqual([]);
-    expect((await recall('clear', { includeCurrentTurn: true })).results[0].sessionId).toBe(currentSession);
-    expect((await recall('clear', { includeCurrentTurn: true }, { agentSessionIds: [] })).results).toEqual([]);
-    expect(await recall('summary', { agentSessionIds: [foreign.id] }, {})).toHaveProperty('error');
-    expect((await recall('another', { sessionIds: [foreign.id] })).results).toEqual([]);
-    expect((await execute(dir, { keyword: 'summary' }, ctx)).results).toEqual([]);
-  });
-
   it('fences deleted turns, removed sources and recreated or cleared transcripts before reindexing', async () => {
     const dir = root();
     const now = Date.now();

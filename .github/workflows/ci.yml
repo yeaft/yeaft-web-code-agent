@@ -6,34 +6,11 @@ on:
   # Actions tab when we want a full CI pass.
   workflow_dispatch:
 
-env:
-  # Person Recall uses CPU inference; do not download optional CUDA runtimes.
-  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+permissions:
+  contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node-version: [24]
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run tests
-        run: npm test
-
-      - name: Run release guards
-        run: npm run release:guard
-
-      - name: Build frontend
-        run: npm run build
+    uses: ./.github/workflows/test.yml
+    with:
+      commit: ${{ github.sha }}

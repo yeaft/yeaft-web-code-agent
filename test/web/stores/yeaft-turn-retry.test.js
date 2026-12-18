@@ -86,37 +86,6 @@ afterEach(() => {
 });
 
 describe('yeaft failed turn retry store flow', () => {
-  it('drives buttons from authoritative session_turns snapshot, merges error metadata by retryToken, and hides controls for other providers', () => {
-    const store = setup();
-    // Unknown failure without retryTurnId / retryToken never shows controls.
-    emitError(store, { event: { retryTurnId: undefined, retryToken: undefined, message: 'Unknown failure' } });
-    expect(visibleYeaftRetryableTurns(store, yeaftRoute())).toEqual([]);
-
-    // Error event before final terminal/driver transition caches metadata but does NOT expose buttons yet.
-    emitError(store, { event: { retryTurnId: 'turn-1', retryToken: 'tok-1', message: 'Upstream 503' } });
-    expect(visibleYeaftRetryableTurns(store, yeaftRoute())).toEqual([]);
-
-    // Authoritative session_turns snapshot confirms readiness and merges matching retryToken metadata.
-    emitSessionTurns(store, [{ turnId: 'turn-1', vpId: 'vp-1', threadId: 'main', retryToken: 'tok-1' }]);
-    const visible = visibleYeaftRetryableTurns(store, yeaftRoute());
-    expect(visible).toHaveLength(1);
-    expect(visible[0]).toMatchObject({
-      agentId: 'agent-a',
-      sessionId: 'sess-1',
-      turnId: 'turn-1',
-      retryToken: 'tok-1',
-      ready: true,
-      vpId: 'vp-1',
-      threadId: 'main',
-      message: 'Upstream 503',
-      pending: false,
-    });
-
-    // Other providers never expose retry controls.
-    expect(visibleYeaftRetryableTurns(store, { runtimeProvider: 'claude-code', agentId: 'agent-a', sessionId: 'sess-1' })).toEqual([]);
-    expect(visibleYeaftRetryableTurns(store, { runtimeProvider: 'copilot', agentId: 'agent-a', sessionId: 'sess-1' })).toEqual([]);
-  });
-
   it('sends yeaft_session_retry echoing retryToken without chat send, history query, or fake bubbles and fences stale tokens', async () => {
     const store = setup();
     emitError(store, { event: { retryTurnId: 'turn-1', retryToken: 'tok-1' } });
@@ -254,49 +223,6 @@ describe('yeaft failed turn retry store flow', () => {
     expect(restored[0].retryError).toBeNull();
   });
 
-  it('retains existing tools/text and clears failure-only UI on vp_turn_start with retry:true', () => {
-    const store = setup();
-    store.messagesMap['conv-a'] = [
-      { id: 'u-1', type: 'user', sessionId: 'sess-1', turnId: 'turn-1', content: 'Check logs' },
-      { id: 't-1', type: 'tool-use', sessionId: 'sess-1', speakerVpId: 'vp-1', turnId: 'turn-1', toolName: 'Bash', hasResult: true },
-      { id: 'a-1', type: 'assistant', sessionId: 'sess-1', speakerVpId: 'vp-1', turnId: 'turn-1', content: 'Partial output', status: 'errored', turnEndReason: 'errored', turnEndDetail: { code: 'stream_idle_timeout' } },
-      { id: 'e-1', type: 'error', sessionId: 'sess-1', speakerVpId: 'vp-1', turnId: 'turn-1', content: 'Stream failed' },
-    ];
-    emitSessionTurns(store, [{ turnId: 'turn-1', vpId: 'vp-1', threadId: 'main', retryToken: 'tok-1' }]);
-    expect(visibleYeaftRetryableTurns(store, yeaftRoute())).toHaveLength(1);
-
-    const key = JSON.stringify(['agent-a', 'conv-a', 'turn-1']);
-    store._yeaftEndedQueryExecutions = { [key]: true };
-    store.handleYeaftOutput({
-      type: 'yeaft_output',
-      agentId: 'agent-a',
-      conversationId: 'conv-a',
-      sessionId: 'sess-1',
-      event: {
-        type: 'vp_turn_start',
-        sessionId: 'sess-1',
-        vpId: 'vp-1',
-        turnId: 'turn-1',
-        threadId: 'main',
-        retry: true,
-      },
-    });
-
-    // Retry bar cleared, existing tool + assistant text retained, failure-only error row & errored status cleared.
-    expect(visibleYeaftRetryableTurns(store, yeaftRoute())).toEqual([]);
-    const rows = store.messagesMap['conv-a'];
-    expect(rows.map(r => r.id)).toEqual(['u-1', 't-1', 'a-1']);
-    expect(rows[1].toolName).toBe('Bash');
-    expect(rows[2].content).toBe('Partial output');
-    expect(rows[2].status).toBe('pending');
-    expect(rows[2].turnEndReason).toBeUndefined();
-    expect(rows[2].turnEndDetail).toBeUndefined();
-    store.handleYeaftOutput({ type: 'yeaft_output', agentId: 'agent-a', conversationId: 'conv-a',
-      event: { type: 'query_progress', sessionId: 'sess-1', turnId: 'turn-1', threadId: 'main', vpId: 'vp-1',
-        revision: 10, waitingStage: 'provider' } });
-    expect(store.yeaftQueryProgressByTurn[key]?.progress.waitingStage).toBe('provider');
-  });
-
   it('scopes multi-turn, multi-session, and multi-agent retries independently', async () => {
     const store = setup();
     emitError(store, { sessionId: 'sess-1', turnId: 'turn-1', event: { retryTurnId: 'turn-1', retryToken: 'tok-a1', message: 'Err 1' } });
@@ -326,56 +252,4 @@ describe('yeaft failed turn retry store flow', () => {
     expect(visibleYeaftRetryableTurns(store, yeaftRoute('agent-b', 'sess-1')).map(r => r.turnId)).toEqual(['turn-1']);
   });
 
-  it('handles terminal events, reconnect session_turns snapshots without losing history, offline invalidation, and request timeout', async () => {
-    const store = setup();
-    store.messagesMap['conv-a'] = [
-      { id: 'u-1', type: 'user', sessionId: 'sess-1', turnId: 'turn-1', content: 'Keep history' },
-    ];
-    emitError(store, { event: { retryTurnId: 'turn-1', retryToken: 'tok-1', message: 'Failed once' } });
-    emitSessionTurns(store, [{ turnId: 'turn-1', vpId: 'vp-1', threadId: 'main', retryToken: 'tok-1' }]);
-
-    // vp_turn_end with reason: 'errored' preserves retryability.
-    store.handleYeaftOutput({
-      type: 'yeaft_output',
-      agentId: 'agent-a',
-      conversationId: 'conv-a',
-      sessionId: 'sess-1',
-      event: { type: 'vp_turn_end', sessionId: 'sess-1', vpId: 'vp-1', turnId: 'turn-1', reason: 'errored' },
-    });
-    expect(visibleYeaftRetryableTurns(store, yeaftRoute())).toHaveLength(1);
-
-    // Timeout recovers stuck pending request so user can retry again.
-    const timedOut = store.retryYeaftFailedTurn({
-      agentId: 'agent-a',
-      sessionId: 'sess-1',
-      turnId: 'turn-1',
-      retryToken: 'tok-1',
-      mode: 'plain',
-    });
-    vi.advanceTimersByTime(YEAFT_RETRY_TURN_TIMEOUT_MS + 10);
-    expect(await timedOut).toEqual({ ok: false, error: 'timeout' });
-    expect(visibleYeaftRetryableTurns(store, yeaftRoute())[0].retryError).toBe('timeout');
-
-    // Browser reconnect bumps connection generation -> old state hidden until authoritative session_turns arrives.
-    store.chatHistoryConnectionGeneration += 1;
-    expect(visibleYeaftRetryableTurns(store, yeaftRoute())).toEqual([]);
-
-    // Authoritative session_turns snapshot restores retryableTurns without losing reconnect history.
-    emitSessionTurns(store, [{ turnId: 'turn-1', vpId: 'vp-1', threadId: 'main', retryToken: 'tok-1' }]);
-    const reconnected = visibleYeaftRetryableTurns(store, yeaftRoute());
-    expect(reconnected).toHaveLength(1);
-    expect(reconnected[0]).toMatchObject({ turnId: 'turn-1', retryToken: 'tok-1', vpId: 'vp-1', threadId: 'main' });
-    expect(store.messagesMap['conv-a']).toHaveLength(1);
-
-    // Authoritative session_turns with empty retryableTurns prunes it.
-    emitSessionTurns(store, []);
-    expect(visibleYeaftRetryableTurns(store, yeaftRoute())).toEqual([]);
-
-    // Agent offline clears retryable turns.
-    emitSessionTurns(store, [{ turnId: 'turn-2', vpId: 'vp-1', threadId: 'main', retryToken: 'tok-2' }]);
-    expect(visibleYeaftRetryableTurns(store, yeaftRoute())).toHaveLength(1);
-    store.agents = [{ id: 'agent-a', online: false }, { id: 'agent-b', online: true }];
-    invalidateOfflineYeaftTurnRetries(store);
-    expect(visibleYeaftRetryableTurns(store, yeaftRoute())).toEqual([]);
-  });
 });

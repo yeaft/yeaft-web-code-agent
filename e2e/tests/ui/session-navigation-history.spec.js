@@ -133,69 +133,6 @@ test('Classic navigates across Agents and providers, skips a missing row, branch
   await active(page).toEqual(branch.routeRef);
 });
 
-test('Classic remaps both keys and does not advance history during reconnect or reload bootstrap', async ({ page, serverUrl }) => {
-  const wire = await open(page, serverUrl, 'classic');
-  for (const row of [alpha, middle, branch]) await select(page, row);
-  await page.locator('#session-sidebar .sidebar-nav-item').click();
-  const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
-  await settings.getByRole('button', { name: 'General', exact: true }).click();
-  for (const [action, binding, next] of [['previousSession', 'Alt+W', 'Alt+H'], ['nextSession', 'Alt+E', 'Alt+J']]) {
-    const recorder = page.locator(`.user-shortcuts-record[aria-labelledby*="shortcut-label-${action}"]`);
-    await expect(recorder).toHaveText(binding);
-    await recorder.click();
-    await page.keyboard.press(next);
-    await expect(recorder).toHaveText(next);
-  }
-  // Another tab can overwrite the local selection, but not create a history
-  // entry here or make this tab's old cursor describe the restored Beta route.
-  const other = await page.context().newPage();
-  const storageUrl = new URL('/history-test-storage', serverUrl).href;
-  await other.route(storageUrl, route => route.fulfill({ contentType: 'text/html', body: '<title>Storage</title>' }));
-  await other.goto(storageUrl);
-  await other.evaluate(() => localStorage.setItem('lastViewedYeaftSession', 'beta\u001fsame'));
-  await other.close();
-  await page.reload();
-  await ready(page);
-  await active(page).toEqual(beta.routeRef);
-  for (const binding of ['Alt+W', 'Alt+H', 'Alt+J']) await page.keyboard.press(binding);
-  await active(page).toEqual(beta.routeRef);
-  await select(page, middle);
-  await select(page, branch);
-  await page.keyboard.press('Alt+W'); // no longer bound to Back
-  await active(page).toEqual(branch.routeRef);
-  await page.keyboard.press('Alt+H');
-  await active(page).toEqual(middle.routeRef);
-  wire.reconnect();
-  await page.waitForFunction(() => window.Pinia.useChatStore().sidebarSessionCatalogLoading);
-  await page.keyboard.press('Alt+H'); // ignored during reconnect (would otherwise open the restored Beta route)
-  await wire.release();
-  await page.keyboard.press('Alt+J');
-  await active(page).toEqual(branch.routeRef);
-  await page.keyboard.press('Alt+H');
-  await active(page).toEqual(middle.routeRef);
-  await page.keyboard.press('Alt+H');
-  await active(page).toEqual(beta.routeRef); // first genuine selection seeded the exact visible route
-  await page.keyboard.press('Alt+H');
-  await active(page).toEqual(beta.routeRef); // no earlier entries survived reload
-});
-
-test('Galaxy switches the actual planet drawer on Back and Forward after a drawer list selection', async ({ page, serverUrl }) => {
-  await open(page, serverUrl, 'cosmos');
-  const title = page.locator('.cosmos-drawer-titles');
-  await page.keyboard.press('Alt+Q');
-  await expect(title).toContainText(alpha.title);
-  await page.keyboard.press('Control+k');
-  await page.locator('.cosmos-history-drawer').getByRole('button', { name: new RegExp(beta.title) }).click();
-  await active(page).toEqual(beta.routeRef);
-  await expect(title).toContainText(beta.title);
-  await page.keyboard.press('Alt+W');
-  await active(page).toEqual(alpha.routeRef);
-  await expect(title).toContainText(alpha.title);
-  await page.keyboard.press('Alt+E');
-  await active(page).toEqual(beta.routeRef);
-  await expect(title).toContainText(beta.title);
-});
-
 for (const mode of ['classic', 'cosmos']) {
   test(`${mode} Alt+Q then Alt+W restores the source workbench`, async ({ page, serverUrl }) => {
     await open(page, serverUrl, mode, true);

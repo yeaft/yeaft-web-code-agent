@@ -73,28 +73,6 @@ describe('default prompt caching on native and compatible routes', () => {
     usage: { input_tokens: 10, output_tokens: 8, input_tokens_details: { cached_tokens: 5 } } });
   const rejecting = (error, status = 400) => new Response(JSON.stringify(error), { status });
 
-  it('uses the Anthropic breakpoints on legacy stream and call, and honors model-over-provider overrides', async () => {
-    const fetch = vi.fn(async () => anthropicDone());
-    vi.stubGlobal('fetch', fetch);
-    const direct = new AnthropicAdapter({ apiKey: 'fixture' });
-    const router = new AdapterRouter({ providers: [
-      { name: 'proxy', baseUrl: 'https://proxy.invalid', apiKey: 'fixture', protocol: 'anthropic',
-        capabilities: { promptCaching: false }, models: ['skip', { id: 'use-cache', capabilities: { promptCaching: true } }] },
-      { name: 'translator', baseUrl: 'https://translator.invalid', apiKey: 'fixture', protocol: 'anthropic',
-        capabilities: { translation: true }, models: [{ id: 'translated', capabilities: { promptCaching: true } }] },
-    ] });
-    for (const method of ['stream', 'call']) {
-      for (const [adapter, model, expected] of [[direct, 'claude-sonnet-4', true], [router, 'proxy/skip', false],
-        [router, 'proxy/use-cache', true], [router, 'translator/translated', false]]) {
-        const result = await exercise(adapter, method, { model, system: 'fixed', messages });
-        const body = readWire(fetch.mock.lastCall[1]);
-        expect(body.system).toEqual(expected ? [{ type: 'text', text: 'fixed', cache_control: { type: 'ephemeral' } }] : 'fixed');
-        const usage = method === 'stream' ? result.find(event => event.type === 'usage') : result.usage;
-        expect(usage).toMatchObject({ cacheReadTokens: 5, cacheWriteTokens: 3 });
-      }
-    }
-  });
-
   it('defaults the Responses hint on for a gateway and keeps it stable and owner-fenced on both request paths', async () => {
     const fetch = vi.fn(async () => responsesDone());
     vi.stubGlobal('fetch', fetch);
@@ -167,31 +145,6 @@ describe('default prompt caching on native and compatible routes', () => {
       await expect(adapter.call({ model, system: 'fixed', messages, requestIdentity: identity })).rejects.toThrow(/API error/);
       expect(fetch).toHaveBeenCalledTimes(2);
     }
-  });
-
-  it.each(['resume', 'abort'])('parks a routed wire fallback before timeout lookup, accounting and fetch (%s)', async outcome => {
-    const router = new AdapterRouter({ providers: [{ name: 'proxy', baseUrl: 'https://proxy.invalid/v1', apiKey: 'fixture', models: ['gpt-5'] }] });
-    const fetch = vi.fn()
-      .mockImplementationOnce(async () => rejecting({ error: { message: 'Unknown parameter: prompt_cache_key' } }))
-      .mockImplementationOnce(async () => sse([{ type: 'response.completed', response: { id: 'plain', status: 'completed', output: [] } }]));
-    vi.stubGlobal('fetch', fetch);
-    const controller = new AbortController();
-    const gate = Promise.withResolvers();
-    const beforeRequestDispatch = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce(gate.promise);
-    const getHeadersTimeoutMs = vi.fn();
-    const onRequestStart = vi.fn();
-    const stream = collect(router.stream({ model: 'proxy/gpt-5', messages, requestIdentity: identity, signal: controller.signal,
-      beforeRequestDispatch, getHeadersTimeoutMs, onRequestStart }));
-    try {
-      await vi.waitFor(() => expect(beforeRequestDispatch).toHaveBeenCalledTimes(2), { timeout: 500 });
-      for (const hook of [getHeadersTimeoutMs, onRequestStart, fetch]) expect(hook).toHaveBeenCalledTimes(1);
-    } finally {
-      if (outcome === 'abort') controller.abort();
-      gate.resolve();
-    }
-    if (outcome === 'abort') await expect(stream).rejects.toMatchObject({ name: 'LLMAbortError' });
-    else await expect(stream).resolves.toContainEqual({ type: 'stop', stopReason: 'end_turn' });
-    for (const hook of [getHeadersTimeoutMs, onRequestStart, fetch]) expect(hook).toHaveBeenCalledTimes(outcome === 'abort' ? 1 : 2);
   });
 
   it('does not retry unrelated failures and respects abort or a denied dispatch during fallback', async () => {

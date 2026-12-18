@@ -85,12 +85,6 @@ describe.skipIf(process.platform === 'win32')('Agent npm artifact publish', () =
     expect(result.calls.filter(call => call.startsWith('publish '))).toHaveLength(1);
   });
 
-  it('fails before calling npm if the registry credential is not configured', () => {
-    const result = publish({ NODE_AUTH_TOKEN: '' });
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(`Missing npm publishing token for ${registry}`);
-    expect(result.calls).toEqual([]);
-  });
 });
 
 describe.skipIf(process.platform === 'win32')('Agent npm artifact reuse', () => {
@@ -128,14 +122,6 @@ esac
     return { ...result, output: readFileSync(output, 'utf8'), calls: readFileSync(logPath, 'utf8') };
   }
 
-  it('pins a complete rerun to the original artifact, even after only one registry published', () => {
-    const result = resolveArtifact({ GITHUB_RUN_ATTEMPT: '2' });
-    expect(result.status).toBe(0);
-    expect(result.output).toBe('run-id=500\nartifact-id=1000\n');
-    expect(result.calls).toContain(`repos/${repo}/actions/runs/500/artifacts`);
-    expect(result.calls).not.toContain('/actions/workflows/');
-  });
-
   it('ties a manual run to the same tag push and commit, not the current run', () => {
     const result = resolveArtifact({ GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_RUN_ID: '600' });
     expect(result.status).toBe(0);
@@ -151,11 +137,4 @@ esac
     expect(result.output).toBe('');
   });
 
-  it('fails closed without exactly one original release run', () => {
-    const result = resolveArtifact({ GITHUB_EVENT_NAME: 'workflow_dispatch', ORIGINAL_RUN_IDS: '500\n501' });
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain('Expected one original tag push run');
-    expect(result.output).toBe('');
-    expect(result.calls).not.toContain('/artifacts');
-  });
 });

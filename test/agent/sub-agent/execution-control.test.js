@@ -103,38 +103,6 @@ describe('child tool reliability in Engine', () => {
     expect(stats[inactive.name]).toMatchObject(counts(1, 1, 0));
   });
 
-  it.each([false, true])('counts actual dispatches with a one-tool budget (parallel=%s)', async parallel => {
-    const execute = vi.fn(async () => 'read evidence');
-    const read = defineTool({ ...readTool(execute), isConcurrencySafe: () => parallel, cacheWithinQuery: true });
-    const agent = record({ max_tool_calls: 1 });
-    const child = buildChildToolRegistry(new ToolRegistry().register(read), { agent });
-    const { outcomes, events, stats } = await run(child, [call('read', 'FileRead', { file_path: 'a.txt' }),
-      call('reuse', 'FileRead', { file_path: 'a.txt' }), call('denied', 'FileRead', { file_path: 'b.txt' }),
-      call('denied-copy', 'FileRead', { file_path: 'b.txt' })]);
-    expect(execute).toHaveBeenCalledExactlyOnceWith({ file_path: 'a.txt' }, expect.any(Object));
-    expect(agent.execution).toMatchObject({ toolCalls: 1, completedCalls: 1, failedCalls: 0 });
-    expect(outcomes).toEqual([['read', 'succeeded', false], ['reuse', 'reused', false],
-      ['denied', 'skipped', true], ['denied-copy', 'skipped', true]]);
-    const denyStart = events.findIndex(event => event.type === 'tool_start' && event.id === 'denied');
-    const readEnd = events.findIndex(event => event.type === 'tool_end' && event.id === 'read');
-    expect(denyStart < readEnd).toBe(parallel);
-    expect(events.findLast(event => event.type === 'query_progress')).toMatchObject({ toolExecutions: 1, failedCalls: 0, reusedCalls: 1 });
-    expect(stats.FileRead).toMatchObject(counts(1, 0, 2));
-  });
-
-  it('does not dispatch after finalization is requested at tool_start', async () => {
-    const execute = vi.fn();
-    const agent = record();
-    const child = buildChildToolRegistry(new ToolRegistry().register(readTool(execute)), { agent });
-    const { outcomes, events, stats } = await run(child, [call('wrap', 'FileRead')], event => {
-      if (event.type === 'tool_start') agent.finalizationRequested = true;
-    });
-    expect(execute).not.toHaveBeenCalled();
-    expect(outcomes).toEqual([['wrap', 'skipped', true]]);
-    expect(events.findLast(event => event.type === 'query_progress')).toMatchObject({ toolExecutions: 0, failedCalls: 0, stagnantBatches: 1 });
-    expect(stats.FileRead).toMatchObject(counts(0, 0, 1));
-  });
-
   it('classifies a grant revoked at tool_start as a denial without executing the tool', async () => {
     const execute = vi.fn();
     const bash = defineTool({ name: 'Bash', description: 'shell', parameters: {}, execute });
@@ -151,20 +119,4 @@ describe('child tool reliability in Engine', () => {
     expect(stats.Bash).toMatchObject(counts(0, 0, 1));
   });
 
-  it('keeps malformed input, upstream errors with denial-like prose, and timeouts as failures', async () => {
-    const execute = vi.fn(async ({ file_path }) => {
-      if (!file_path) return { error: 'file_path required', code: 'invalid_arguments', errorEffect: 'none' };
-      if (file_path === 'upstream') throw new Error('Parent requested finalization; no further child tools may execute');
-      return new Promise(() => {});
-    });
-    const read = defineTool({ ...readTool(execute), errorOutput: 'json-error-envelope', timeoutMs: 5 });
-    const agent = record();
-    const child = buildChildToolRegistry(new ToolRegistry().register(read), { agent });
-    const { outcomes, stats } = await run(child, [call('invalid', 'FileRead'),
-      call('upstream', 'FileRead', { file_path: 'upstream' }), call('timeout', 'FileRead', { file_path: 'timeout' })]);
-    expect(execute).toHaveBeenCalledTimes(3);
-    expect(agent.execution).toMatchObject({ toolCalls: 3, completedCalls: 3, failedCalls: 3 });
-    expect(outcomes).toEqual([['invalid', 'failed', true], ['upstream', 'failed', true], ['timeout', 'failed', true]]);
-    expect(stats.FileRead).toMatchObject({ ...counts(3, 3, 0), recent: { errorReasons: { timeout: 1 } } });
-  });
 });

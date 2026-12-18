@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
 import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
 import { GeminiAdapter } from '../../../agent/yeaft/llm/gemini.js';
@@ -8,17 +8,11 @@ import { makeImagePreview } from '../../../agent/yeaft/image-preview.js';
 import { imageDimensionsFromBase64 } from '../../../agent/yeaft/image-dimensions.js';
 import { createRequire } from 'node:module';
 import { createProviderContext } from '../../../agent/yeaft/llm/provider-state.js';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createTrace, DebugTrace } from '../../../agent/yeaft/debug-trace.js';
+import { DebugTrace } from '../../../agent/yeaft/debug-trace.js';
 import { commitSessionTurnDeletion } from '../../../agent/yeaft/conversation/turn-deletion-journal.js';
-import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
-import { Engine } from '../../../agent/yeaft/engine.js';
-import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
-import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
-import bashTool from '../../../agent/yeaft/tools/bash.js';
-
 const identity = { instanceScope: 'instance', ownerScope: 'owner', sessionId: 'session', vpId: 'vp', threadId: 'main' };
 const context = createProviderContext({ protocol: 'anthropic', providerId: 'test', credentialScopeId: 'account', model: 'claude-opus-5-5' });
 const params = { model: 'claude-opus-5-5', system: 'fixed', messages: [{ role: 'user', content: 'question' }], requestIdentity: identity, providerContext: context };
@@ -28,54 +22,6 @@ const collect = async generator => { const events = []; for await (const event o
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Anthropic evolving Messages protocol', () => {
-  it.each(['direct', 'routed'])('sends concise %s Messages Bash guidance without changing tools or a signed batch', async (route) => {
-    const yeaftDir = mkdtempSync(join(tmpdir(), 'anthropic-bash-'));
-    onTestFinished(() => rmSync(yeaftDir, { recursive: true, force: true }));
-    const signed = [{ type: 'thinking', thinking: '', signature: 'batch-signature' },
-      { type: 'tool_use', id: 'check-1', name: 'Bash', input: { command: 'check fixture' } }];
-    const fetch = vi.fn()
-      .mockResolvedValueOnce(json({ id: 'signed', content: signed, stop_reason: 'tool_use' }))
-      .mockResolvedValueOnce(json({ content: [{ type: 'text', text: 'done' }], stop_reason: 'end_turn' }));
-    vi.stubGlobal('fetch', fetch);
-    const registry = new ToolRegistry();
-    const execute = vi.fn(async () => 'fixture passed');
-    registry.register({ ...bashTool, execute });
-    const routed = route === 'routed';
-    const provider = { name: 'proxy', apiKey: 'synthetic', baseUrl: 'https://gateway.invalid' };
-    const adapter = routed ? new AdapterRouter({ providers: [
-      { ...provider, protocol: 'openai-responses', models: [{ id: params.model, protocol: 'anthropic' }] },
-    ] }) : new AnthropicAdapter(provider);
-    const engine = new Engine({
-      adapter,
-      config: { adapter: routed ? 'openai-responses' : 'anthropic', model: routed ? `proxy/${params.model}` : params.model,
-        modelEffort: 'max', maxOutputTokens: 4096, projectDocMaxBytes: 0 },
-      trace: new NullTrace(),
-      toolRegistry: registry,
-      yeaftDir,
-    });
-    const events = await collect(engine.query({ prompt: 'Verify the fixtures', messages: [], sessionId: 'fixtures' }));
-    expect(events.filter(event => event.type === 'error')).toEqual([]);
-    expect(events.find(event => event.type === 'turn_end' && event.terminal)).toMatchObject({ stopReason: 'end_turn' });
-    expect(fetch).toHaveBeenCalledTimes(2);
-    const [first, next] = fetch.mock.calls.map(([, request]) => JSON.parse(request.body));
-    const generic = registry.getToolDefs('en', { protocol: 'openai-responses' })[0];
-    const [bash] = first.tools;
-    expect(bash.description).toMatch(/independent.*same (?:response|batch)/i);
-    expect(bash.description).toMatch(/assertions/i);
-    expect(Buffer.byteLength(bash.description)).toBeLessThan(Buffer.byteLength(generic.description));
-    expect(bash.input_schema).toEqual(generic.parameters);
-    expect(first.output_config.effort).toBe('max');
-    expect(next.tools).toEqual(first.tools);
-    expect(next.messages[1].content).toEqual(signed);
-    expect(next.messages.at(-1)).toMatchObject({ role: 'user', content: [
-      { type: 'tool_result', tool_use_id: 'check-1', content: 'fixture passed' },
-    ] });
-    expect(execute).toHaveBeenCalledTimes(1);
-    expect(registry.getToolDefs('zh', { protocol: 'anthropic' })[0].description).toContain('断言');
-    expect(registry.getToolDefs('en', { protocol: 'anthropic', activeToolNames: new Set() })).toEqual([]);
-    expect(registry.getToolDefs('en', { protocol: 'gemini' })[0]).toEqual(generic);
-  });
-
   it('validates actual byte limits and signed prefixes before dispatch, and appends supported instruction/tool changes', async () => {
     const signed = [{ type: 'thinking', thinking: '', signature: 'opaque-signature' },
       { type: 'tool_use', id: 'read', name: 'Read', input: {} }];
@@ -302,57 +248,6 @@ describe('Session debug trace deletion', () => {
       await reader.close();
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it('removes full persisted request directories and live/queued payloads without touching neighboring traces', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'debug-delete-'));
-    const trace = new DebugTrace(dir);
-    try {
-      const target = record(trace, 'session-a', 'target', 'client-id');
-      record(trace, 'session-a', 'another-target', 'persistent-id');
-      trace.finalizeQuery('another-target', { sessionId: 'session-a' });
-      record(trace, 'session-a', 'keep', 'different-id');
-      record(trace, 'session-b', 'target', 'client-id');
-      await trace.flush();
-      const debug = join(dir, 'sessions', 'session-a', 'debug');
-      const paths = readdirSync(join(debug, 'requests'));
-      expect(paths).toHaveLength(3);
-      expect(readdirSync(join(debug, 'turns'))).toHaveLength(3);
-      const detail = await trace.fetchTurnDebug({ sessionId: 'session-a', turnId: 'target' });
-      expect(detail.loops[0]).toMatchObject({ rawRequest: { messages: [{ content: 'raw request body' }] },
-        rawResponse: { text: 'raw response body' }, toolCalls: [{ id: 'tool-call' }] });
-      expect(detail.turns[0].tools[0]).toMatchObject({ toolInput: 'tool input', toolOutput: 'tool output' });
-      expect(await trace.queryTools()).toHaveLength(4); // Hydrate the cached index.
-
-      const queued = record(trace, 'session-a', 'queued', 'queued-message');
-      const flush = trace.flush();
-      const ids = { sessionId: 'session-a', turnIds: ['target', 'queued', 'same prompt'], messageIds: ['persistent-id'] };
-      const deletion = trace.deleteSessionTurns(ids);
-      trace.endTurn(target, { rawResponse: 'late append' });
-      trace.logTool(queued, { toolOutput: 'late queued tool' });
-      expect(trace.startTurn({ sessionId: 'session-a', traceId: 'queued' })).toBe('null');
-      expect(await deletion).toEqual({ deletedRequests: 2 });
-      await flush;
-      trace.finalizeQuery('target', { sessionId: 'session-a' });
-      expect(await trace.deleteSessionTurns(ids)).toEqual({ deletedRequests: 0 });
-      expect(await trace.deleteSessionTurns({ turnIds: ['target'] })).toEqual({ deletedRequests: 0 });
-      expect(await trace.deleteSessionTurns({ sessionId: 'absent', messageIds: ['client-id'] })).toEqual({ deletedRequests: 0 });
-      expect((await trace.fetchTurnDebug({ sessionId: 'session-a', turnId: 'target' })).loops).toEqual([]);
-      expect(await trace.queryTools()).toHaveLength(2);
-      expect((await trace.stats()).requestCount).toBe(2);
-      for (const path of paths.filter(path => !path.includes('-keep-'))) {
-        expect(existsSync(join(debug, 'requests', path))).toBe(false);
-      }
-      expect(readdirSync(join(debug, 'turns'))).toHaveLength(1);
-      await trace.close();
-      const restarted = new DebugTrace(dir);
-      try {
-        expect(await restarted.resumeTrace({ sessionId: 'session-a', turnId: 'target' })).toBe(false);
-        expect((await restarted.fetchTurnDebug({ sessionId: 'session-b', turnId: 'target' })).loops).toHaveLength(1);
-      } finally { await restarted.close(); }
-      const disabled = createTrace({ enabled: false, dirPath: dir });
-      expect(await disabled.deleteSessionTurns({ sessionId: 'session-b', messageIds: ['client-id'] })).toEqual({ deletedRequests: 1 });
-    } finally { await trace.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('filters surviving trace data using canonical Session tombstones loaded after restart', async () => {

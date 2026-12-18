@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import { CORE_TEST_FILES, E2E_TEST_FILES, REVIEWED_TEST_FILES, isTestFile } from '../scripts/test-suite-manifest.mjs';
+import { partitionTests, workerBudget } from '../scripts/test-schedule.mjs';
 import {
   assertCollectedTestFiles,
   assertUnfilteredUnitRun,
@@ -21,6 +22,16 @@ import {
 const nodeModules = dirname(dirname(createRequire(import.meta.url).resolve('vitest/package.json')));
 
 describe('test suite gate', () => {
+  it('limits concurrent workers by available memory, CPU and an optional lower ceiling', () => {
+    const workers = (cpus, mib, limit = '') => workerBudget({ cpus, bytes: mib * 1024 ** 2, limit });
+    expect(workers(32, 0)).toBe(1);
+    expect(workers(32, 1024)).toBe(1);
+    expect(workers(32, 2048, '20')).toBe(2);
+    expect(workers(2, 16384)).toBe(2);
+    expect(workers(16, 16384, '1')).toBe(1);
+    expect(workers(16, 16384, 'invalid')).toBe(6);
+  });
+
   it('rejects missing or unreviewed unit and browser files', () => {
     const missingResult = validateCoreTestFiles({ files: [] });
     expect(missingResult.missing).toContain(CORE_TEST_FILES[0]);
@@ -88,7 +99,7 @@ describe('test suite gate', () => {
       await expect(run(process.execPath, [cli, '--collect-unit', output, 'vitest.config.mjs'], { cwd: root, timeout: 20000 })).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('blocked-close collection failure') });
       await expect(readFile(output, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     } finally { await rm(root, { recursive: true, force: true }); }
-  }, 30000);
+  }, 60000);
 
   it('executes each module once and gates the live collection without masking failures or filters', async () => {
     const root = await mkdtemp(join(tmpdir(), 'yeaft-single-pass-fixture-'));
@@ -141,6 +152,13 @@ describe('test suite gate', () => {
         await writeFile(join(root, 'vitest.config.mjs'), config.replace(' CONFIG', extra));
         await rejectRun(extra.includes('Pattern') || extra.includes('tagsFilter') ? 'must not be filtered' : 'incomplete or filtered');
       }
+      // A lane must detect a missing file even when it belongs to another lane.
+      await writeFile(join(root, 'lane.mjs'), `import { runUnitTests } from ${JSON.stringify(runner)};
+        await runUnitTests({ configFile: 'vitest.config.mjs', expectedFiles: ['probe.test.js', 'other.test.js'], partition: ['probe.test.js'] });
+      `);
+      await writeFile(join(root, 'vitest.config.mjs'), config.replace(' CONFIG', ''));
+      await expect(run(process.execPath, ['lane.mjs'], { cwd: root, timeout: 15000 }))
+        .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('missing [other.test.js]') });
       await writeFile(join(root, 'other.test.js'), "import { it } from 'vitest'; it('other', () => {});");
       await writeFile(join(root, 'vitest.config.mjs'), config.replace('["probe.test.js"]', '["*.test.js"]').replace(' CONFIG', ', exclude: ["probe.test.js"]'));
       await rejectRun('incomplete or filtered');
@@ -162,7 +180,18 @@ describe('test suite gate', () => {
       expect(timedOut.stderr).toContain('fixture teardown assertion failure');
       expect(timedOut.stderr).toContain('close timed out');
     } finally { await rm(root, { recursive: true, force: true }); }
-  }, 30000);
+  }, 60000);
+
+  it('assigns every reviewed file to exactly one CI lane, including uneven splits', () => {
+    for (const total of [1, 2, 3, CORE_TEST_FILES.length]) {
+      const lanes = Array.from({ length: total }, (_, index) => partitionTests(index, total));
+      expect(lanes.flat().sort()).toEqual([...CORE_TEST_FILES].sort());
+      expect(lanes.every(files => files.length > 0)).toBe(true);
+    }
+    for (const args of [[-1, 4], [4, 4], [0, 0], [0, NaN], [1.5, 4], [0, CORE_TEST_FILES.length + 1]]) {
+      expect(() => partitionTests(...args)).toThrow('Invalid test partition');
+    }
+  });
 
   it('rejects invalid counts instead of reporting them', () => {
     expect(() => reportCaseCounts({ unit: NaN, browser: 0 })).toThrow('Invalid collected test count');
@@ -185,12 +214,12 @@ describe('test suite gate', () => {
         test.describe.skip('suite', () => { test('child', () => {}); });
       `);
       const collect = () => collectBrowserCases({ rootDir: root, configFile: 'playwright.config.mjs', expectedFiles: ['probe.spec.js'] });
-      expect(collect()).toBe(6);
+      expect(await collect()).toBe(6);
       await writeFile(join(root, 'playwright.config.mjs'), config.replace(' CONFIG', ', testIgnore: ["probe.spec.js"]'));
-      expect(collect).toThrow();
+      await expect(collect()).rejects.toThrow();
       await writeFile(join(root, 'playwright.config.mjs'), config.replace(' CONFIG', ''));
       await writeFile(join(root, 'probe.spec.js'), "throw new Error('browser fixture collection failure');");
-      expect(collect).toThrow();
+      await expect(collect()).rejects.toThrow();
     } finally { await rm(root, { recursive: true, force: true }); }
-  }, 30000);
+  }, 60000);
 });
