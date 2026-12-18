@@ -148,25 +148,24 @@ console.log(`   App bundle: ${(appBundleSize / 1024).toFixed(1)} KB`);
 console.log('3. Bundling CSS...');
 // Let the CSS parser resolve @imports in cascade order. Importers such as
 // canvas.css also define their own rules and must not be treated as manifests.
-const cssEntry = [
-  './vendor/highlight.min.css',
-  './vendor/xterm.min.css',
-  './vendor/codemirror.min.css',
-  './vendor/codemirror-material-darker.css',
-  './styles/index.css',
-].map(path => `@import "${path}";`).join('\n');
 const cssResult = esbuild.buildSync({
-  stdin: { contents: cssEntry, resolveDir: __dirname, loader: 'css' },
+  absWorkingDir: __dirname,
+  entryPoints: ['styles/index.css'],
   bundle: true,
   write: false,
   metafile: true,
   minify: true,
 });
 const cssBundle = cssResult.outputFiles[0].text;
-// Release CI builds dist without Playwright. Check both the imported writing
-// tools and the reader/editor rules in the actual artifact before publishing.
-for (const selector of ['.writing-desk', '.canvas-seg-btn', '.canvas-doc-editor']) {
-  if (!cssBundle.includes(`${selector}{`)) throw new Error(`Missing production CSS rule: ${selector}`);
+// Release CI builds dist without Playwright. Reject orphaned styles anywhere
+// in the app, and verify that Canvas itself (not just its imports) emitted CSS.
+const cssInputs = Object.values(cssResult.metafile.outputs)[0].inputs;
+for (const file of readdirSync(join(__dirname, 'styles'), { recursive: true })) {
+  const path = `styles/${file.replaceAll('\\', '/')}`;
+  if (path.endsWith('.css') && !cssInputs[path]) throw new Error(`Unbundled stylesheet: ${path}`);
+}
+if (!cssInputs['styles/canvas.css']?.bytesInOutput) {
+  throw new Error('Canvas reader and editor styles missing from production CSS');
 }
 writeFileSync(join(distDir, 'style.bundle.css'), cssBundle);
 console.log(`   CSS bundle: ${(Buffer.byteLength(cssBundle) / 1024).toFixed(1)} KB`);
