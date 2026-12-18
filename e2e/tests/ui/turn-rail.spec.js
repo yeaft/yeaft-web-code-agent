@@ -47,11 +47,20 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   const preview = page.locator('.turn-rail-preview');
   await expect(active).toHaveAttribute('aria-label', /^Question 120:/);
   await expect(list.locator('.is-mounted')).not.toHaveCount(0);
+  // The marks differ in contrast, never in size. The full row remains clickable.
+  const mark = option => option.evaluate(el => {
+    const style = getComputedStyle(el, '::before');
+    return [style.width, style.height, el.clientHeight];
+  });
+  expect(await mark(active)).toEqual(['9px', '3px', 15]);
+  expect(await mark(tick(115))).toEqual(await mark(active));
   await tick(115).hover();
   await expect(page.locator('.turn-rail-track')).toBeVisible();
   await expect(page.locator('.turn-rail-more')).toHaveCount(0);
   await expect(preview).toContainText('115 / 120');
   await expect(preview).toContainText('Question 115:');
+  expect(await mark(tick(115))).toEqual(await mark(active));
+  await expect(page.locator('.turn-rail-track i')).not.toHaveCSS('opacity', '0');
   expect(await preview.locator('span').evaluate(el => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight))).toBeLessThanOrEqual(2.1);
   expect(await list.getByRole('option').count()).toBeLessThanOrEqual(30);
   expect(windows).toHaveLength(0);
@@ -92,8 +101,12 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   await expect(row).toBeInViewport();
   await expect(active).toHaveAttribute('aria-label', /^Question 11:/);
   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+  await page.mouse.move(0, 0);
+  await expect(page.locator('.turn-rail-track i')).toHaveCSS('opacity', '0');
+  await expect.poll(() => active.evaluate(el => getComputedStyle(el, '::after').opacity)).toBe('0');
+  await page.screenshot({ path: info.outputPath('rest.png'), animations: 'disabled' });
   await tick(12).hover();
-  await page.screenshot({ path: info.outputPath('desktop.png') });
+  await page.screenshot({ path: info.outputPath('desktop.png'), animations: 'disabled' });
   // A local click supersedes even a stale locator lookup in progress.
   await tick(3).click();
   await expect.poll(() => windows.length).toBe(4);
@@ -111,10 +124,11 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   await list.focus();
   await list.press('ArrowUp');
   await expect(preview).toContainText('Question 119:');
+  expect((await mark(tick(119)))[2]).toBeGreaterThanOrEqual(24);
   const box = await preview.boundingBox();
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(320);
-  await page.screenshot({ path: info.outputPath('mobile.png') });
+  await page.screenshot({ path: info.outputPath('mobile.png'), animations: 'disabled' });
   await list.press('Enter');
   await expect(active).toHaveAttribute('aria-label', /^Question 119:/);
   await expect(page.locator('[data-rail-prompt]').filter({ hasText: 'Question 119:' })).toBeInViewport();
