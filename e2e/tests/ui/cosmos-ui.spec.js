@@ -1575,6 +1575,13 @@ test.describe('Yeaft Cosmos UI', () => {
     const recordedGraphUrls = [];
     let aiBriefRequestCount = 0;
     let articleRequestCount = 0;
+    let restrictedSource = false;
+    const coverPng = Buffer.from(await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 480;
+      canvas.height = 320;
+      return canvas.toDataURL().split(',')[1];
+    }), 'base64');
     // Stub Cosmic Web endpoints deterministically with real domain + multi-term search filtering
     await page.route('**/api/cosmic-web/**', async (route) => {
       const url = route.request().url();
@@ -1634,7 +1641,7 @@ test.describe('Yeaft Cosmos UI', () => {
         }
         // 1x1 transparent PNG so valid <img> loads cleanly with zero network errors
         const png1x1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
-        await route.fulfill({ status: 200, contentType: 'image/png', body: png1x1 });
+        await route.fulfill({ status: 200, contentType: 'image/png', body: url.includes('og-backup') ? coverPng : png1x1 });
         return;
       }
       if (url.includes('/clusters/cw-1/follow-up')) {
@@ -1684,6 +1691,10 @@ test.describe('Yeaft Cosmos UI', () => {
         return;
       }
       if (url.includes('/clusters/cw-2/article')) {
+        if (restrictedSource) {
+          await route.fulfill({ json: { itemId: 'it-2', quality: 'blocked', blocks: [], markdown: '' } });
+          return;
+        }
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -1698,7 +1709,10 @@ test.describe('Yeaft Cosmos UI', () => {
               { type: 'image', url: 'https://cdn.example/broken-inline.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fbroken-inline.png&exp=1111&sig=brk1', kind: 'image', caption: 'Broken inline photo' },
             ],
             media: [{ url: 'https://cdn.example/broken-inline.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fbroken-inline.png&exp=1111&sig=brk1', kind: 'image' }],
-            fallbackMedia: [{ url: 'https://cdn.example/og-backup.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fog-backup.png&exp=1111&sig=og2', kind: 'image', caption: 'Fallback OG Banner' }],
+            fallbackMedia: [
+              { proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Ftiny.png&sig=tiny', caption: 'Tiny icon' },
+              { url: 'https://cdn.example/og-backup.png', proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fcdn.example%2Fog-backup.png&exp=1111&sig=og2', kind: 'image', caption: 'Fallback OG Banner' },
+            ],
             quality: 'full',
             truncated: false,
           }),
@@ -1718,7 +1732,7 @@ test.describe('Yeaft Cosmos UI', () => {
               id: 'cw-2', domainId: 'finance', domainIds: ['finance'], headline: 'Semiconductor capex outlook',
               summaryExcerpt: 'Foundries raise Q4 guidance.', sourceNames: ['Reuters'], sourceCount: 1,
               publishedAt: now - 3600_000, unread: true, bookmarked: false, muted: false, heatScore: 84,
-              primaryUrl: 'https://fin.example/cw-2', media: [],
+              primaryUrl: 'https://fin.example/cw-2', media: [{ proxyUrl: '/api/cosmic-web/media-proxy?url=https%3A%2F%2Fother.example%2Funrelated.png&sig=other' }],
               items: [{ id: 'it-2', title: 'Semiconductor capex outlook', sourceName: 'Reuters', url: 'https://fin.example/cw-2', publishedAt: now - 3600_000 }],
             },
           }),
@@ -2130,6 +2144,13 @@ test.describe('Yeaft Cosmos UI', () => {
     await expect(page.locator('.cw-drawer .cw-article-figure')).toHaveCount(0, { timeout: 5000 });
     await expect(page.locator('.cw-drawer .cw-article-flow .cw-media-tile')).toHaveCount(1, { timeout: 5000 });
     await expect(page.locator('.cw-drawer .cw-article-flow .cw-media-img')).toHaveAttribute('src', /og-backup\.png/);
+    await expect(page.locator('.cw-drawer .cw-article-flow > :first-child')).toContainText('Foundries expanded');
+    await page.locator('.cw-drawer-head > .cw-text-btn').first().click();
+    restrictedSource = true;
+    await page.locator('.cw-feed-card').nth(1).click();
+    await expect(page.locator('.cw-drawer .cw-article-fallback')).toBeVisible();
+    await expect(page.locator('.cw-drawer .cw-article-prose')).toContainText('Foundries raise Q4 guidance.');
+    await expect(page.locator('.cw-drawer .cw-article-flow img')).toHaveCount(0);
     await page.locator('.cw-drawer-head > .cw-text-btn').first().click();
     await expect(page.locator('.cw-feed-card')).toHaveCount(2);
 

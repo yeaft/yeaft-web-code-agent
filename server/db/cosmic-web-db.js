@@ -221,6 +221,12 @@ export function upgradePrivateExcerpt(itemId, clusterId, ownerUserId, summaryExc
     .run(summaryExcerpt, excerptVersion, clusterId, ownerUserId, excerptVersion);
   return changes;
 }
+export function backfillPublicExcerpt(itemId, summaryExcerpt) {
+  const updated = sql(`UPDATE cw_items SET summary_excerpt=? WHERE id=? AND owner_user_id IS NULL
+    AND summary_excerpt='' RETURNING cluster_id`).get(summaryExcerpt, itemId);
+  if (updated) sql(`UPDATE cw_clusters SET summary_excerpt=? WHERE id=? AND owner_user_id IS NULL
+    AND summary_excerpt=''`).run(summaryExcerpt, updated.cluster_id);
+}
 export function backfillItemMedia(sourceId, ownerUserId, url, media) {
   if (!Array.isArray(media) || !media.length) return 0;
   return sql("UPDATE cw_items SET media_json=? WHERE source_id=? AND owner_user_id IS ? AND url=? AND media_json='[]'")

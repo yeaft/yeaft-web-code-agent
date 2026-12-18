@@ -400,6 +400,36 @@ describe('feed parsing and source adapters', () => {
 });
 
 describe('clean article', () => {
+  const challenge = `<title>安全检测</title><meta property="og:image" content="/headset.png">
+    <div>火山引擎</div><p>正在进行安全检测...</p><p>为保障您的访问安全，系统正在检测当前网络环境，该过程通常需要几秒钟，请耐心等待</p>`;
+  it('discards HTTP 200 security interstitials, including cached false positives, without blocking news about security', async () => {
+    const url = 'https://example.com/security';
+    expect(extractCleanArticle(challenge, url)).toMatchObject({ quality: 'blocked', markdown: '', aiMarkdown: '', blocks: [], leadMedia: [] });
+    expect(extractCleanArticle('<title>火山引擎发布安全检测报告</title><article>工程师正在进行安全检测，预计周一发布结果。</article>', url).markdown).toContain('工程师');
+    ingestCosmicWebItems(source(), [item('Security news', url)], NOW);
+    const row = db.findItemBySourceUrl('fixture', null, url);
+    db.setArticleCache('alice', row.id, { quality: 'partial', markdown: '火山引擎\n\n正在进行安全检测...\n\n系统正在检测当前网络环境', blocks: [] }, NOW + HOUR);
+    const svc = makeService({ fetcher: async u => response(challenge, u) });
+    expect(await svc.article('alice', row.cluster_id)).toMatchObject({ quality: 'blocked', markdown: '', summaryExcerpt: 'Localized 中文摘要' });
+  });
+
+  it('backfills 36kr flash text from the listing and reads it without fetching the detail wall', async () => {
+    const feed = BUILTIN_SOURCES.find(s => s.id === '36kr-quick');
+    const html = `<div class="newsflash-item"><a class="item-title" href="/newsflashes/1">Flash</a>
+      <div class="item-share">分享至微信</div><div class="item-desc"><span>36氪获悉，A &amp; B 更新了产品。</span><a class="link">原文链接</a></div></div>
+      <div class="newsflash-item"><a class="item-title" href="/newsflashes/2">Other</a></div>`;
+    const rows = await fetchSource(feed, { now: NOW, fetcher: async u => response(html, u) });
+    expect(rows.map(r => r.summaryExcerpt)).toEqual(['36氪获悉，A & B 更新了产品。', '']);
+    ingestCosmicWebItems(feed, [{ ...rows[0], summaryExcerpt: '' }], NOW);
+    ingestCosmicWebItems(feed, rows, NOW);
+    const row = db.findItemBySourceUrl(feed.id, null, rows[0].url);
+    const fetcher = vi.fn(async u => response(challenge, u));
+    const svc = makeService({ fetcher });
+    db.setArticleCache('alice', row.id, { quality: 'blocked', markdown: '' }, NOW + HOUR);
+    expect(await svc.article('alice', row.cluster_id)).toMatchObject({ quality: 'full', markdown: rows[0].summaryExcerpt, blocks: [{ type: 'markdown', markdown: rows[0].summaryExcerpt }] });
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(svc.feed('alice').clusters.find(c => c.id === row.cluster_id).summaryExcerpt).toBe(rows[0].summaryExcerpt);
+  });
   it('selects article content, removes noisy tags and generates Markdown', () => {
     const result = extractCleanArticle(story, 'https://example.com/post');
     expect(result).toMatchObject({ quality: 'full', title: 'Model release' });

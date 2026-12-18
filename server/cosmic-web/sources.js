@@ -128,7 +128,9 @@ const adapters = {
     return html.split(/<(?:div|li)\b[^>]*class=["'][^"']*\bnewsflash-item\b[^"']*["'][^>]*>/gi).slice(1).map(part => {
       const a = anchors(part).find(k => k.class?.split(/\s+/).includes('item-title'));
       const time = part.match(/class=["'][^"']*\btime\b[^"']*["'][^>]*>([^<]*)/i)?.[1];
-      return a && record(a.title, a.href, relativeTime(time, now));
+      // The listing contains the flash itself. Exclude the share controls and the trailing 原文链接.
+      const body = part.match(/<div\b[^>]*class=["'][^"']*\bitem-desc\b[^"']*["'][^>]*>\s*<span\b[^>]*>([\s\S]*?)<\/span\s*>/i)?.[1];
+      return a && record(a.title, a.href, relativeTime(time, now), body);
     });
   },
   github: async ({ url, text }) => tagged(await text(url), 'article').map(part => {

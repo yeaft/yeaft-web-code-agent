@@ -3709,6 +3709,8 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     webStore.prefs = { ...webStore.prefs, onboarded: true };
     webStore.readerOpen = true;
     webStore.readerClusterId = 'c-ev';
+    // The hero belongs to the AI brief. Original no longer renders the cluster gallery.
+    webStore.readerTab = 'ai';
     webStore.activeClusterDetail = {
       id: 'c-ev',
       domainId: 'tech',
@@ -3742,6 +3744,7 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     await flushPromises();
 
     // Only follow-up #1 renders the genuinely new chart; follow-up #2 renders NO empty media strip at all
+    expect(wrapper.find('.cw-reader-tabpanel .cw-media-img').attributes('src')).toBe(heroSigA);
     const followUpEntries = wrapper.findAll('.cw-followups-thread .cw-followup-entry');
     expect(followUpEntries).toHaveLength(2);
     expect(followUpEntries[0].findAll('.cw-media-tile')).toHaveLength(1);
@@ -4081,8 +4084,8 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(parsed.blocks[0].html).toBe('<p>First paragraph of the original report.</p>');
     expect(parsed.blocks[1].proxyUrl).toBe(img1Proxy);
     expect(parsed.inlineMedia).toHaveLength(1);
-    expect(buildArticleFallbackMedia({ media: [{ proxyUrl: img2Proxy }] }, [{ proxyUrl: img2Proxy }], parsed.inlineMedia, {})).toEqual([]);
-    expect(buildArticleFallbackMedia({ media: [{ proxyUrl: img2Proxy }] }, [], [], {})).toHaveLength(1);
+    expect(buildArticleFallbackMedia({ media: [{ proxyUrl: img2Proxy }] }, parsed.inlineMedia, {})).toEqual([]);
+    expect(buildArticleFallbackMedia({ media: [{ proxyUrl: img2Proxy }] }, [], {})).toHaveLength(1);
 
     // 2. End-to-end store + Overlay + ReaderModal behavior
     let aiBriefCalls = 0;
@@ -4220,6 +4223,8 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(articleCalls[1]).toContain('itemId=it-b');
     expect(aiBriefCalls).toBe(0);
     // Source B has no inline images -> fallback lead media displays + partial notice appears
+    expect(wrapper.findAll('.cw-article-flow .cw-media-tile')).toHaveLength(1);
+    expect(wrapper.find('.cw-article-flow').element.firstElementChild.classList.contains('cw-article-prose')).toBe(true);
     expect(wrapper.find('.cw-article-flow .cw-media-img').attributes('src')).toBe(img2Proxy);
     expect(wrapper.find('.cw-article-notice').exists()).toBe(true);
 
@@ -4232,6 +4237,12 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     webStore.articleData = { itemId: 'it-b', title: 'Paywalled', markdown: '', blocks: [], media: [], quality: 'blocked' };
     await flushPromises();
     expect(wrapper.find('.cw-article-fallback').text()).toContain(cosmosZh['cosmos.web.reader.blockedTitle']);
+    expect(wrapper.find('.cw-article-flow .cw-article-prose').text()).toContain('Excerpt B');
+    expect(wrapper.find('.cw-article-flow img').exists()).toBe(false);
+    webStore.activeClusterDetail.items[1].summaryExcerpt = '';
+    await flushPromises();
+    expect(wrapper.find('.cw-article-flow .cw-article-prose').text()).toContain('Excerpt A');
+    expect(wrapper.find('.cw-article-flow').text()).toContain('TechWire');
     expect(aiBriefCalls).toBe(0);
 
     webStore.articleData = null;
