@@ -293,10 +293,11 @@ export function useReferenceWorkspace(props, flow, emit) {
     const match = cards.value.find(c => c.link && !c.link.conflict && c.link.start <= pos.start && pos.end <= c.link.end);
     if (match) { board.value.active = match.id; match.folded = false; }
   });
-  function remember(text) {
+  function remember(text, fromComposer = false) {
     if (!text?.trim()) return;
     board.value.notes.unshift({ id: uid(), text });
-    note.value = '';
+    board.value.notesOpen = true;
+    if (fromComposer) note.value = '';
   }
   async function explore(card) {
     if (working.value || excluded(card.path) || denied.value.has(identity(card.path)) || same(card.path)) return;
@@ -328,15 +329,29 @@ export function useReferenceWorkspace(props, flow, emit) {
     finally { if (epoch === generation) working.value = ''; }
   }
   function use(card, queue) {
-    const pos = props.selection;
-    if (!pos || props.file.content.slice(pos.start, pos.end) !== pos.original || card.result?.hash !== view(card)?.hash) {
-      problem.value = tr('target'); return;
-    }
-    if (flow.propose(card.result.text, pos.start, pos.end, queue)) problem.value = queue ? tr('queued') : '';
+    if (!card.result || card.result.hash !== view(card)?.hash) { problem.value = tr('failed'); return; }
+    problem.value = propose(card.result.text, queue);
   }
-  return reactive({ board, available, mentions, resolvePin, visible, paths, files, oversized, revisions, saving, once, problem, working, idea, note, library, denied,
+  function propose(text, queue) {
+    const pos = props.selection;
+    if (!pos || props.file.content.slice(pos.start, pos.end) !== pos.original) return tr('target');
+    const instruction = tr('reuse') + '\n' + text;
+    if (queue && new TextEncoder().encode(instruction).length > 4096) return tr('shorten');
+    if (!flow.propose(text, pos.start, pos.end, queue, instruction)) return tr('unavailable');
+    return queue ? tr('queued') : '';
+  }
+  const targetExcerpt = computed(() => {
+    const pos = props.selection;
+    if (!pos) return '';
+    if (pos.original) return Array.from(pos.original.slice(0, 40)).slice(0, 18).join('');
+    const text = props.file.content;
+    const before = Array.from(text.slice(Math.max(0, pos.start - 20), pos.start)).slice(-9).join('');
+    const after = Array.from(text.slice(pos.start, pos.start + 20)).slice(0, 9).join('');
+    return before + '│' + after;
+  });
+  return reactive({ board, available, mentions, resolvePin, visible, paths, files, oversized, revisions, saving, once, problem, working, idea, note, library, denied, targetExcerpt,
     syncError: flow.syncError, prefs: flow.prefs, target: computed(() => props.selection), tr, same, busy, view, reader, toggle,
     pin, unpin, move, select, hasSelection: c => { const s = selections.get(c.id); return s && s.start !== s.end && s.hash === view(c)?.hash; }, clip, rebind, locate, mount, changePolicy, excluded, bound, refreshAll, refresh,
-    edit, save, link, jump: card => emit('locate', card.link), remember, explore, use,
+    edit, save, link, jump: card => emit('locate', card.link), remember, explore, use, propose,
     cancel: id => { if (working.value === id) { generation++; working.value = ''; flow.stopJob(id); } }, headings });
 }

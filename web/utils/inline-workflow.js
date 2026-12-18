@@ -165,10 +165,9 @@ export function useInlineWorkflow(props, store, emit, t) {
     void run(item, true);
   }
   // Accepting an idea follows the same conflict, undo and lock path as an inline suggestion.
-  function propose(idea, start, end, queue) {
+  function propose(idea, start, end, queue, instruction) {
     if (blocked() || busy.value || !safeText(idea) || !range(start, end)) return;
-    annotate({ action: 'custom', mode: start === end ? 'insert' : 'replace', queue: true,
-      instruction: t('followDiagnosis') + '\n' + idea }, start, end);
+    annotate({ action: 'custom', mode: start === end ? 'insert' : 'replace', queue: true, instruction }, start, end);
     if (queue) return true;
     const item = state.tasks.at(-1);
     Object.assign(item, { status: 'ready', scope: sceneKey(), replacement: idea });

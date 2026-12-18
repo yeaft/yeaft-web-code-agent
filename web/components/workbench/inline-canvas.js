@@ -32,6 +32,9 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
     ? computeInlineDiff(previewTask.value.original, previewTask.value.replacement) : []);
   Vue.watch([previewTask, () => desk.value?.preview], () => nextTick(() => previewMark.value?.scrollIntoView?.({ block: 'center' })));
   Vue.watch([key, docMode], () => { target.value = null; cursor.value = false; desk.value?.close(); });
+  // An external reload or an accepted edit can move a caret without beforeinput.
+  // Do not reuse the previous offset for a new note, even if its quote repeats.
+  Vue.watch(() => props.file.content, () => { target.value = null; }, { flush: 'sync' });
   function capture() {
     const editor = editorRef.value, text = props.file.content;
     if (!editor || editor.value !== normalized(text)) return null;

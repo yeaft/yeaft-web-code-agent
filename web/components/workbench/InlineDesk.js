@@ -3,12 +3,16 @@ import { t } from '../../utils/i18n.js';
 import { attachCreationExcerpt } from '../../utils/creation-library-mentions.js';
 import { useInlineWorkflow, writingDelta } from '../../utils/inline-workflow.js';
 import { inlineActionById } from '../../utils/inline-actions.js';
+import PaneResizeHandle, { paneSplitStyle } from '../PaneResizeHandle.js';
+import NavigationIcon from '../NavigationIcon.js';
 import ReferencePanel from './ReferencePanel.js';
 import { useReferenceWorkspace } from './reference-workspace.js';
 import InlineLibrary from './InlineLibrary.js';
 
+const queueSplit = { minSize: 96, minRemaining: 96, defaultSize: 200 };
+
 export default {
-  name: 'InlineDesk', components: { InlineLibrary, ReferencePanel },
+  name: 'InlineDesk', components: { InlineLibrary, PaneResizeHandle, NavigationIcon, ReferencePanel },
   props: {
     agentId: String, creationId: String, bindingRevision: String, filePath: String, modelSessionId: String,
     category: String, routeKey: String, resumeViewKey: String, file: Object, disabled: Boolean,
@@ -20,6 +24,9 @@ export default {
     const flow = useInlineWorkflow(props, useCreationsStore(), emit, tr);
     const { state, prefs, current, notice } = flow;
     const refs = useReferenceWorkspace(props, flow, emit);
+    const queuePaneId = `writing-queue-${Vue.useId()}`;
+    const queueSize = Vue.computed(() => Number.isInteger(state.board.queueHeight) ? state.board.queueHeight : queueSplit.defaultSize);
+    const queueStyle = Vue.computed(() => paneSplitStyle(queueSize.value, queueSplit));
     const label = item => inlineActionById(item.action) ? t(`creation.actions.${item.action}`) : item.action;
     const delta = Vue.computed(() => current.value?.status === 'ready' ? writingDelta(current.value) : { add: 0, del: 0 });
     const exceeds = Vue.computed(() => prefs.value.chapterBudget != null && state.net + delta.value.add - delta.value.del > prefs.value.chapterBudget);
@@ -42,18 +49,21 @@ export default {
       try { await navigator.clipboard.writeText(props.file.content); notice.value = t('common.copied'); }
       catch { notice.value = t('creation.canvas.selectionCopyFailed'); }
     }
-    return { ...flow, refs, tr, label, delta, exceeds, send, line, exportDraft, copyDraft };
+    return { ...flow, refs, tr, label, delta, exceeds, send, line, exportDraft, copyDraft, queuePaneId, queueSize, queueSplit, queueStyle };
   },
   template: `
-    <div class="writing-rail" :class="{ 'has-board': ready && state.board.open, 'has-queue': open }">
+    <div class="writing-rail" :class="{ 'has-board': ready && state.board.open, 'has-queue': open, 'pane-split': ready && state.board.open && open }" :style="queueStyle">
     <ReferencePanel v-if="ready && state.board.open" :desk="refs" />
-    <aside v-show="open" class="writing-desk" :aria-label="tr('title')" @keydown.esc.stop="close">
+    <PaneResizeHandle v-if="ready && state.board.open && open" class="writing-queue-resize" horizontal pane="next"
+      v-bind="queueSplit" :controls="queuePaneId" :label="tr('title')"
+      :model-value="queueSize" @update:model-value="state.board.queueHeight = $event" />
+    <aside v-show="open" :id="queuePaneId" class="writing-desk" :aria-label="tr('title')" @keydown.esc.stop="close">
       <header class="writing-bar">
         <button type="button" class="btn-ghost" @click="show()">{{ tr('title') }} · {{ pending.length }}</button>
         <button v-if="current?.status === 'ready'" type="button" class="btn-primary writing-accept"
           :disabled="busy || blocked() || !!check(current) || collides(current)" @click="commit([current])">{{ tr('accept') }}</button>
         <small v-else>{{ tr('net') }} {{ state.net }}<span v-if="prefs.chapterBudget != null"> / {{ prefs.chapterBudget }}</span></small>
-        <button type="button" class="btn-ghost" :aria-label="tr('close')" @click="close">×</button>
+        <button type="button" class="btn-ghost" :aria-label="tr('close')" :title="tr('close')" @click="close"><NavigationIcon name="close" /></button>
       </header>
       <div v-if="syncError" role="alert">{{ tr('syncError') }} {{ syncError }}
         <button class="btn-secondary" @click="sync">{{ tr('retry') }}</button>

@@ -31,6 +31,10 @@ export default {
         <path v-else-if="name === 'add'" d="M12 5v14M5 12h14"/>
         <path v-else-if="name === 'close'" d="m6 6 12 12M18 6 6 18"/>
         <path v-else-if="name === 'chevron'" d="m9 5 7 7-7 7"/>
+        <path v-else-if="name === 'down'" d="m5 9 7 7 7-7"/>
+        <path v-else-if="name === 'idea'" d="M9 17c0-3-4-4-4-9a7 7 0 0 1 14 0c0 5-4 6-4 9H9Zm1 4h4"/>
+        <template v-else-if="name === 'layers'"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2"/></template>
+        <path v-else-if="name === 'review'" d="m4 8 2 2 4-5m3 3h7M4 17l2 2 4-5m3 3h7"/>
       </g>
     </svg>
   `,

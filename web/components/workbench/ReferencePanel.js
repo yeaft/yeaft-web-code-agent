@@ -1,48 +1,47 @@
+import NavigationIcon from '../NavigationIcon.js';
+import PaneResizeHandle, { paneSplitStyle } from '../PaneResizeHandle.js';
+import ReferenceNotes from './ReferenceNotes.js';
+
 export default {
   name: 'ReferencePanel',
+  components: { NavigationIcon, PaneResizeHandle, ReferenceNotes },
   props: { desk: { type: Object, required: true } },
   setup(props) {
-    const { tr, board, prefs } = props.desk;
-    const pick = Vue.ref(''), template = Vue.ref(''), title = Vue.ref('');
+    const { tr } = props.desk;
+    const pick = Vue.ref(''), settings = Vue.ref(false);
+    const notesId = 'creation-notes-' + Vue.useId();
     const actions = ['ideas','alternatives','outcome','logic','missing','motive','outline','summary','conflicts'];
-    const presets = ['plan','interview','research','profile','article','scene'];
     const label = card => card.title || props.desk.reader(card)?.title || card.anchor?.title || card.path.split('/').at(-1);
     function reorder(e, index) {
       if (!e.dataTransfer.types.includes('application/x-creation-pin')) return;
       e.stopPropagation();
       props.desk.move(e.dataTransfer.getData('application/x-creation-pin'), index);
     }
-    function addTemplate() {
-      if (!title.value.trim() || !props.desk.note.trim()) return;
-      (prefs.referenceTemplates ||= []).push({ title: title.value, text: props.desk.note });
-      title.value = '';
-    }
-    function useTemplate() {
-      if (!template.value) return;
-      const text = presets.includes(template.value) ? tr(template.value + 'Text') : prefs.referenceTemplates[Number(template.value)].text;
-      props.desk.note += (props.desk.note ? '\n' : '') + text;
-      template.value = '';
-    }
-    return { tr, board, prefs, pick, actions, presets, template, title, label, reorder, useTemplate, addTemplate };
+    const split = { minSize: 64, minRemaining: 64, defaultSize: 232 };
+    const board = Vue.toRef(props.desk, 'board');
+    const height = Vue.computed(() => Number.isInteger(board.value.notesHeight) ? board.value.notesHeight : split.defaultSize);
+    const style = Vue.computed(() => paneSplitStyle(height.value, split));
+    return { tr, board, pick, actions, settings, notesId, label, reorder, split, height, style };
   },
   template: `
-    <aside class="reference-panel" :aria-label="tr('title')" @keydown.esc.stop="desk.toggle()">
+    <aside class="reference-panel pane-split" :style="style" :aria-label="tr('title')" @keydown.esc.stop="settings ? settings = false : desk.toggle()">
+      <div class="ref-library">
       <header class="ref-bar">
         <strong>{{ tr('title') }} <small v-if="board.cards.length">{{ board.cards.length }}</small></strong>
         <button type="button" class="btn-ghost ref-layout" @click="board.tabs = !board.tabs">{{ tr(board.tabs ? 'cards' : 'tabs') }}</button>
-        <button type="button" class="btn-ghost ref-refresh" @click="desk.refreshAll()">{{ tr('refresh') }}</button>
-        <button type="button" class="btn-ghost" :aria-label="tr('close')" @click="desk.toggle()">×</button>
+        <button type="button" class="btn-ghost ref-refresh" :aria-label="tr('refresh')" :title="tr('refresh')" @click="desk.refreshAll()"><NavigationIcon name="refresh" /></button>
+        <button type="button" class="btn-ghost ref-config" :aria-expanded="settings" :aria-label="tr('settings')" :title="tr('settings')" @click="settings = !settings"><NavigationIcon name="settings" /></button>
+        <button type="button" class="btn-ghost" :aria-label="tr('close')" :title="tr('close')" @click="desk.toggle()"><NavigationIcon name="close" /></button>
       </header>
+      <div v-if="settings" class="ref-settings">
+        <label><input type="checkbox" v-model="board.follow" />{{ tr('follow') }}</label>
+        <button v-for="(path,i) of board.excluded" :key="path" class="btn-secondary" @click="board.excluded.splice(i,1)">{{ tr('allow') }} · {{ path }}</button>
+      </div>
       <div class="ref-add">
         <select v-model="pick" :aria-label="tr('open')" @change="desk.pin(pick); pick = ''">
           <option value="" disabled>＋ {{ tr('open') }}</option>
           <option v-for="path of desk.paths" :key="path" :value="path">{{ path }}</option>
         </select>
-        <details class="ref-settings">
-          <summary>{{ tr('settings') }}</summary>
-          <label><input type="checkbox" v-model="board.follow" />{{ tr('follow') }}</label>
-          <button v-for="(path,i) of board.excluded" :key="path" class="btn-secondary" @click="board.excluded.splice(i,1)">{{ tr('allow') }} · {{ path }}</button>
-        </details>
       </div>
       <p v-if="desk.syncError" role="alert">{{ desk.syncError }}</p>
       <div v-if="desk.problem" class="ref-notice" role="status">{{ desk.problem }} <button class="btn-ghost" :aria-label="tr('close')" @click="desk.problem = ''">×</button></div>
@@ -54,7 +53,7 @@ export default {
         @dragover.prevent @drop.prevent="reorder($event, board.cards.indexOf(c))">
         <div class="ref-row ref-card-heading">
           <button type="button" class="btn-ghost ref-fold" :aria-expanded="!c.folded" :title="c.path" draggable="true"
-            @dragstart="$event.dataTransfer.setData('application/x-creation-pin', c.id)" @click="c.folded = !c.folded">{{ c.folded ? '▸' : '▾' }} {{ label(c) }}</button>
+            @dragstart="$event.dataTransfer.setData('application/x-creation-pin', c.id)" @click="c.folded = !c.folded"><NavigationIcon :name="c.folded ? 'chevron' : 'down'" :size="14" /><span>{{ label(c) }}</span></button>
           <select class="ref-progress" v-model="c.progress" :aria-label="tr('progress')">
             <option value="">{{ tr('progress') }}</option><option v-for="k of ['next','now','done']" :key="k" :value="k">{{ tr(k) }}</option>
           </select>
@@ -130,23 +129,10 @@ export default {
           </details>
         </template>
       </article>
-      <details class="ref-notes">
-        <summary>{{ tr('notes') }} · {{ board.notes.length }}</summary>
-        <textarea v-model="desk.note" rows="4" maxlength="16000" :aria-label="tr('notes')" @keydown.ctrl.enter.prevent.stop="desk.remember(desk.note)"></textarea>
-        <button class="btn-secondary ref-remember" @click="desk.remember(desk.note)">{{ tr('keep') }}</button>
-        <details><summary>{{ tr('templates') }}</summary>
-          <select v-model="template" :aria-label="tr('templates')" @change="useTemplate"><option value="" disabled>{{ tr('templates') }}</option>
-            <option v-for="k of presets" :key="k" :value="k">{{ tr(k) }}</option>
-            <option v-for="(item,i) of prefs.referenceTemplates" :key="i" :value="String(i)">{{ item.title }}</option>
-          </select>
-          <input v-model="title" maxlength="100" :placeholder="tr('rename')" :aria-label="tr('rename')" />
-          <button class="btn-ghost" @click="addTemplate">{{ tr('make') }}</button>
-          <button class="btn-ghost" v-for="(item,i) of prefs.referenceTemplates" :key="i" @click="prefs.referenceTemplates.splice(i,1)">{{ item.title }} ×</button>
-        </details>
-        <div v-for="(item,i) of board.notes" :key="item.id">
-          <textarea v-model="item.text" :aria-label="tr('notes')" rows="4"></textarea>
-          <button class="btn-ghost" @click="board.notes.splice(i,1)">{{ tr('ignore') }}</button>
-        </div>
-      </details>
+      </div>
+      <PaneResizeHandle v-if="board.notesOpen" horizontal class="ref-notes-resize"
+        :label="tr('noteSize')" :controls="notesId" v-bind="split"
+        :model-value="height" @update:model-value="board.notesHeight = $event" />
+      <ReferenceNotes :id="notesId" :desk="desk" />
     </aside>`,
 };
