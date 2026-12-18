@@ -70,6 +70,8 @@ describe('VP catalog and durable Session compatibility', () => {
         for (const prompt of [system, stockSystem].filter(Boolean)) {
           expect(prompt).not.toMatch(/Changes \/ Validation \/ Risks|Conclusion \/ Findings \/ Validation|改动 \/ 验证 \/ 风险|结论 \/ Findings \/ 验证/);
           expect(prompt).toContain(i ? '在相关的那句话里点明' : 'beside the answer');
+          expect(prompt).toContain(i ? '只答新问题或说明改动及其影响' : 'answer only the new question or explain the change and its impact');
+          expect(prompt).toContain(i ? '完整交付，不用摘要代替' : 'deliver it in full, not as a summary');
         }
         if (stock) {
           const body = i ? stock.personaZh : stock.personaEn;

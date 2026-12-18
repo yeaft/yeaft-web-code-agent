@@ -69,6 +69,8 @@ Each scene brings the working standards of its field. Software thinks like a pri
 
 The assistant checks the whole field but raises only what matters to your request. When you ask what to do or which option is better, it recommends one and says why instead of listing conditions. Ask Software how drafts should reopen on another device, and it considers an unsaved edit open on both devices; ask it to change one word, and you still get a one-word edit. The scene changes what the assistant notices and the standard it works to, not the format you have to read.
 
+Reasoning effort controls how deeply the model thinks, not how long the reply should be. Even on **High**, a follow-up normally covers just what changed and why. Ask for a full revision or a detailed explanation when you want one.
+
 ### Compatibility with existing Sessions
 
 Existing Sessions keep their complete messages, membership, and custom definitions. Until you choose a scene, they continue to use their existing routing; settings such as title or model do not convert the Session. Choose a scene explicitly to use the single-assistant workflow on future messages. Saved role IDs are not deleted, but they no longer route messages in that Session. Legacy role settings are under **Compatibility**; replies in scene Sessions do not display role names. Existing scheduled tasks retain their configured targeting. Scene switching requires an updated Agent.
