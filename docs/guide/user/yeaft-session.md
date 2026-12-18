@@ -167,6 +167,8 @@ A text `@mention` written by a VP is not a runtime handoff. VP-to-VP transfer mu
 
 ## Session history and status
 
+Each mark on the right of the transcript represents a question. The longer, brighter mark is the current question; the faint line alongside marks the rows currently rendered. Hover for a two-line preview, click to jump, or focus the rail and use the arrow keys and Enter. Scroll the rail or drag its thumb independently of the conversation. The upper arrow loads older entries. On Agents with history indexing, browsing loads only outline pages; selecting a distant question requests a bounded history window. **Latest** resumes following new replies.
+
 The Yeaft page provides:
 
 - a paged, virtualized conversation timeline;

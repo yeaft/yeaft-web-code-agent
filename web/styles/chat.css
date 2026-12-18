@@ -1,5 +1,6 @@
 /* Chat styles — split into modules for maintainability */
 @import url('./chat-messages.css');
+@import url('./turn-rail.css');
 @import url('./chat-input.css');
 @import url('./chat-modals.css');
 @import url('./scheduled-tasks.css');

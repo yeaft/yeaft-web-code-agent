@@ -1,0 +1,100 @@
+import { expect } from '@playwright/test';
+import { test } from '../../fixtures/test-server.js';
+
+test.use({ serverEnv: { YEAFT_LOCAL_RUN: 'true', SERVE_DIST: process.env.SERVE_DIST || 'false' } });
+
+test('120 questions: browse lightweight pages, jump across gaps, ignore late windows and return to latest', async ({ chatPage: page, mockAgent }, info) => {
+  const sessionId = 'rail-history';
+  const conversationId = 'yeaft-rail';
+  const rows = Array.from({ length: 240 }, (_, i) => ({
+    id: `m${i + 1}`, seq: i + 1, sessionId, ts: Date.now() - 240000 + i * 1000,
+    userTurnId: `turn-${i >> 1}`, role: i % 2 ? 'assistant' : 'user',
+    content: i % 2 ? `Response ${i >> 1} ${'Long response. '.repeat(64)}` : `Question ${1 + (i >> 1)}: ${'Look at this context. '.repeat(7)}`,
+  }));
+  const outline = rows.map(row => ({ role: row.role, messageId: row.id, entryId: `entry-${row.id}`, indexGeneration: 1,
+    entryStartSeq: row.seq, entryEndSeq: row.seq, seq: row.seq, snippet: row.content.slice(0, 180) }));
+  const windows = [];
+  mockAgent._messageHandlers.push(request => {
+    if (request.sessionId !== sessionId) return;
+    const base = { requestId: request.requestId, _requestClientId: request._requestClientId, sessionId, conversationId };
+    if (request.type === 'yeaft_load_history' && request.limit !== 0) {
+      mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode: 'recent', messages: rows.slice(-24), oldestSeq: 217, latestSeq: 240, hasMore: true });
+    } else if (request.type === 'yeaft_load_history_outline') {
+      const end = (request.beforeSeq || 241) - 1;
+      const start = Math.max(0, end - request.limit);
+      mockAgent.send({ type: 'yeaft_history_outline', ...base, results: outline.slice(start, end), hasMore: start > 0, nextBeforeSeq: start + 1 });
+    } else if (request.type === 'yeaft_load_history_window') {
+      const start = request.anchorSeq - 1;
+      windows.push(() => mockAgent.send({ type: 'yeaft_history_window', ...base, entryId: request.entryId,
+        indexGeneration: 1, sourceMessageIds: [request.anchorMessageId], messages: rows.slice(start, start + 10) }));
+    }
+  });
+  mockAgent.send({ type: 'agent_capabilities_updated', capabilities: ['session_history_outline', 'workbench_session_routes', 'plaintext-ok'] });
+  await page.waitForFunction(id => window.Pinia.useChatStore().hasAgentCapability(id, 'session_history_outline'), mockAgent.agentId);
+  mockAgent.send({ type: 'yeaft_output', event: { type: 'session_list_updated', sessions: [
+    { id: sessionId, name: sessionId, roster: ['omni'], defaultVpId: 'omni', workDir: '/tmp/test' },
+  ] } });
+  await page.locator('.sidebar-session-row').filter({ hasText: sessionId }).click();
+  const list = page.locator('.turn-rail-list');
+  const active = list.locator('.is-current');
+  const tick = n => list.getByRole('option', { name: `Question ${n}:` });
+  const preview = page.locator('.turn-rail-preview');
+  await expect(active).toHaveAttribute('aria-label', /^Question 120:/);
+  await expect(list.locator('.is-mounted')).not.toHaveCount(0);
+  await tick(115).hover();
+  await expect(page.locator('.turn-rail-track')).toBeVisible();
+  await expect(page.locator('.turn-rail-more')).toHaveCount(0);
+  await expect(preview).toContainText('115 / 120');
+  await expect(preview).toContainText('Question 115:');
+  expect(await preview.locator('span').evaluate(el => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight))).toBeLessThanOrEqual(2.1);
+  expect(await list.getByRole('option').count()).toBeLessThanOrEqual(30);
+  expect(windows).toHaveLength(0);
+  await tick(115).click();
+  await expect(active).toHaveAttribute('aria-label', /^Question 115:/);
+  await expect(page.locator('[data-rail-prompt]').filter({ hasText: 'Question 115:' })).toBeInViewport();
+  expect(windows).toHaveLength(0);
+  await page.locator('.chat-container').hover();
+  await page.mouse.wheel(0, 620);
+  await expect(active).not.toHaveAttribute('aria-label', /^Question 115:/);
+  await expect(active).toHaveCount(1);
+  const top = await page.locator('.chat-container').evaluate(el => el.scrollTop);
+  await list.hover();
+  await page.mouse.wheel(0, -180);
+  await expect(tick(100)).toBeInViewport();
+  expect(await page.locator('.chat-container').evaluate(el => el.scrollTop)).toBe(top);
+  const track = await page.locator('.turn-rail-track').boundingBox();
+  const thumb = await page.locator('.turn-rail-track i').boundingBox();
+  await page.mouse.move(track.x + 5, thumb.y + thumb.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(track.x + 5, track.y, { steps: 8 });
+  await page.mouse.up();
+  await tick(1).click();
+  await expect.poll(() => windows.length).toBe(1);
+  await tick(11).click();
+  await expect.poll(() => windows.length).toBe(2);
+  windows[1]();
+  await expect(active).toHaveAttribute('aria-label', /^Question 11:/);
+  const row = page.locator('[data-rail-prompt]').filter({ hasText: 'Question 11:' });
+  await expect(row).toBeInViewport();
+  windows[0]();
+  await page.waitForFunction(() => !Object.keys(window.Pinia.useChatStore()._yeaftHistoryWindowPendingByKey).length);
+  await expect(row).toBeInViewport();
+  await expect(active).toHaveAttribute('aria-label', /^Question 11:/);
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+  await tick(12).hover();
+  await page.screenshot({ path: info.outputPath('desktop.png') });
+  await page.locator('.scroll-to-latest').click();
+  await expect(active).toHaveAttribute('aria-label', /^Question 120:/);
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+  await list.focus();
+  await list.press('ArrowUp');
+  await expect(preview).toContainText('Question 119:');
+  const box = await preview.boundingBox();
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(320);
+  await page.screenshot({ path: info.outputPath('mobile.png') });
+  await list.press('Enter');
+  await expect(active).toHaveAttribute('aria-label', /^Question 119:/);
+  await expect(page.locator('[data-rail-prompt]').filter({ hasText: 'Question 119:' })).toBeInViewport();
+});
