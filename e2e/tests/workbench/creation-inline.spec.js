@@ -292,6 +292,12 @@ test('reference notes: document persistence, template reuse, queue and explicit 
     await picker.selectOption('interview');
     await expect(input).toHaveValue(/date changed\.\nSource:/);
     await expect(notes.locator('.ref-note-preview')).not.toBeVisible();
+    await selectLast('grant');
+    await expect(notes.locator('.ref-note-queue')).toBeVisible();
+    await selectLast(' ');
+    await expect(notes.locator('.ref-note-queue')).not.toBeVisible();
+    await expect(notes.locator('.ref-note-preview')).not.toBeVisible();
+    expect(snapshot().tasks).toEqual([]);
     await selectLast();
     await notes.locator('.ref-note-preview').click();
     await expect(page.locator('.writing-preview mark')).toHaveText(idea);

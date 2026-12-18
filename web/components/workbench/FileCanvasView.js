@@ -2468,6 +2468,9 @@ export default {
       const rawEnd0 = normalizedOffsetToRawOffset(rawContent, endNorm);
       const rawSlice = rawContent.slice(rawStart0, rawEnd0);
       if (!rawSlice.trim()) {
+        // A whitespace selection is neither the last passage nor an insertion caret.
+        writing.target = null;
+        writing.cursor = false;
         clearStagedSelection();
         hideEditorSelection();
         return;
