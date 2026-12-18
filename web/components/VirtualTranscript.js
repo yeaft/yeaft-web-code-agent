@@ -336,6 +336,13 @@ export default {
       // applying anchorDelta as well would count predecessor growth twice.
       if (shouldRealignTarget) {
         cancelPendingBottomFollow({ preserveTarget: true });
+        // The measured overscan row before a distant jump can grow by many
+        // screens. Keep the requested block mounted through this render; the
+        // next tick measures its exact child and restores the actual scrollTop.
+        const targetIndex = itemIndexByKey.get(activeTargetKey);
+        if (typeof activeTargetElement === 'function' && Number.isFinite(targetIndex)) {
+          scrollTop.value = virtualLayout.value.offsets[targetIndex];
+        }
         scheduleTargetAlignment(activeTargetKey, activeTargetAlign);
         return;
       }
@@ -461,7 +468,16 @@ export default {
       readScrollState();
       await Vue.nextTick();
       const target = itemEls.get(key);
-      if (!target) return false;
+      if (!target || activeTargetKey !== key) return false;
+      // On a random jump, the overscan predecessor is often unmeasured. Its
+      // real height may be many viewports above the estimate on a phone.
+      // Seed the mounted slice before projecting the corrected DOM scrollTop,
+      // otherwise that scrollTop can evict the target before the first RAF.
+      for (const [mountedKey, element] of itemEls) {
+        const height = Math.ceil(element.getBoundingClientRect().height);
+        if (height > 0) heightCache[mountedKey] = height;
+      }
+      scrollTop.value = virtualLayout.value.offsets[safeIndex];
       scheduleTargetAlignment(key, align);
       return true;
     }

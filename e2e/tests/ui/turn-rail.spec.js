@@ -14,19 +14,25 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   const outline = rows.map(row => ({ role: row.role, messageId: row.id, entryId: `entry-${row.id}`, indexGeneration: 1,
     entryStartSeq: row.seq, entryEndSeq: row.seq, seq: row.seq, snippet: row.content.slice(0, 180) }));
   const windows = [];
+  const relocations = [];
   mockAgent._messageHandlers.push(request => {
     if (request.sessionId !== sessionId) return;
     const base = { requestId: request.requestId, _requestClientId: request._requestClientId, sessionId, conversationId };
     if (request.type === 'yeaft_load_history' && request.limit !== 0) {
       mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode: 'recent', messages: rows.slice(-24), oldestSeq: 217, latestSeq: 240, hasMore: true });
     } else if (request.type === 'yeaft_load_history_outline') {
+      if (request.requestId.startsWith('history_anchor_')) {
+        relocations.push(() => mockAgent.send({ type: 'yeaft_history_outline', ...base,
+          results: [{ ...outline[request.beforeSeq - 2], indexGeneration: 2 }] }));
+        return;
+      }
       const end = (request.beforeSeq || 241) - 1;
       const start = Math.max(0, end - request.limit);
       mockAgent.send({ type: 'yeaft_history_outline', ...base, results: outline.slice(start, end), hasMore: start > 0, nextBeforeSeq: start + 1 });
     } else if (request.type === 'yeaft_load_history_window') {
       const start = request.anchorSeq - 1;
-      windows.push(() => mockAgent.send({ type: 'yeaft_history_window', ...base, entryId: request.entryId,
-        indexGeneration: 1, sourceMessageIds: [request.anchorMessageId], messages: rows.slice(start, start + 10) }));
+      windows.push(error => mockAgent.send({ type: 'yeaft_history_window', ...base, entryId: request.entryId, error,
+        indexGeneration: request.indexGeneration, sourceMessageIds: [request.anchorMessageId], messages: rows.slice(start, start + 10) }));
     }
   });
   mockAgent.send({ type: 'agent_capabilities_updated', capabilities: ['session_history_outline', 'workbench_session_routes', 'plaintext-ok'] });
@@ -72,7 +78,12 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   await expect.poll(() => windows.length).toBe(1);
   await tick(11).click();
   await expect.poll(() => windows.length).toBe(2);
-  windows[1]();
+  windows[1]('stale_result');
+  await expect.poll(() => relocations.length).toBe(1);
+  relocations[0]();
+  await expect.poll(() => windows.length).toBe(3);
+  expect(mockAgent.messages('yeaft_load_history_window').at(-1)).toMatchObject({ anchorMessageId: 'm21', indexGeneration: 2 });
+  windows[2]();
   await expect(active).toHaveAttribute('aria-label', /^Question 11:/);
   const row = page.locator('[data-rail-prompt]').filter({ hasText: 'Question 11:' });
   await expect(row).toBeInViewport();
@@ -83,6 +94,16 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   await tick(12).hover();
   await page.screenshot({ path: info.outputPath('desktop.png') });
+  // A local click supersedes even a stale locator lookup in progress.
+  await tick(3).click();
+  await expect.poll(() => windows.length).toBe(4);
+  windows[3]('stale_result');
+  await expect.poll(() => relocations.length).toBe(2);
+  await tick(12).click();
+  await expect(active).toHaveAttribute('aria-label', /^Question 12:/);
+  relocations[1]();
+  await page.waitForFunction(() => !Object.keys(window.Pinia.useChatStore()._yeaftHistoryResultRefreshByRequestId).length);
+  expect(mockAgent.messages('yeaft_load_history_window')).toHaveLength(4);
   await page.locator('.scroll-to-latest').click();
   await expect(active).toHaveAttribute('aria-label', /^Question 120:/);
   await page.setViewportSize({ width: 320, height: 720 });
@@ -97,4 +118,36 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   await list.press('Enter');
   await expect(active).toHaveAttribute('aria-label', /^Question 119:/);
   await expect(page.locator('[data-rail-prompt]').filter({ hasText: 'Question 119:' })).toBeInViewport();
+});
+
+test('150 resident turns: a tall unmeasured predecessor cannot evict the jump target on a narrow screen', async ({ chatPage: page, mockAgent }) => {
+  const sessionId = 'resident';
+  const rows = Array.from({ length: 300 }, (_, i) => ({
+    id: `m${i + 1}`, seq: i + 1, sessionId, ts: 1700000000000 + i * 1000,
+    userTurnId: `turn-${i >> 1}`, role: i % 2 ? 'assistant' : 'user',
+    content: i % 2 ? `Response ${i >> 1} ${'Long response. '.repeat(20 + (i % 7) * 86)}` : `Jump ${1 + (i >> 1)}:`,
+  }));
+  mockAgent._messageHandlers.push(request => {
+    if (request.type !== 'yeaft_load_history' || request.sessionId !== sessionId || request.limit === 0) return;
+    mockAgent.send({ type: 'yeaft_history_chunk', requestId: request.requestId, _requestClientId: request._requestClientId,
+      sessionId, conversationId: 'yeaft-resident', mode: 'recent', messages: rows, oldestSeq: 1, latestSeq: 300, hasMore: false });
+  });
+  mockAgent.send({ type: 'yeaft_output', event: { type: 'session_list_updated', sessions: [
+    { id: sessionId, name: sessionId, roster: ['omni'], defaultVpId: 'omni', workDir: '/tmp/test' },
+  ] } });
+  await page.locator('.sidebar-session-row').filter({ hasText: sessionId }).click();
+  const list = page.locator('.turn-rail-list');
+  await expect(list.locator('.is-current')).toHaveAttribute('aria-label', 'Jump 150:');
+  for (const n of [1, 28, 149, 10, 75, 31]) {
+    if (n === 10) await page.setViewportSize({ width: 320, height: 760 });
+    await list.evaluate((el, n) => {
+      el.scrollTop = (n - 1) * parseInt(getComputedStyle(el).getPropertyValue('--tick-size')) - el.clientHeight / 2;
+    }, n);
+    await list.getByRole('option', { name: `Jump ${n}:`, exact: true }).click();
+    await expect(list.locator('.is-current')).toHaveAttribute('aria-label', `Jump ${n}:`);
+    // Let the virtual transcript commit measured heights, not just its estimates.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+    await expect(page.locator('[data-rail-prompt]').filter({ hasText: `Jump ${n}:` })).toBeInViewport();
+  }
+  expect(mockAgent.messages('yeaft_load_history_window')).toHaveLength(0);
 });

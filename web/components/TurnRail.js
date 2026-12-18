@@ -7,7 +7,7 @@ export default {
     <div ref="host" class="turn-rail-host" :class="{ 'has-rail': shown }">
       <nav v-if="shown" class="turn-rail" :aria-label="$t('message.turnRail')"
         :style="{ height: height + 'px', top: shift + 'px', '--tick-size': pitch + 'px' }"
-        @pointerenter="prime" @wheel.stop @touchstart.stop @touchmove.stop @pointerdown.stop @pointerleave="leave" @keydown.stop>
+        @pointerenter="prime" @wheel.stop @touchstart.stop @touchmove.stop @pointerdown.stop @pointerleave="leave">
         <button v-if="more || loading" class="turn-rail-more" type="button" @click="older"
           :disabled="loading" :aria-label="$t(moreLabel)" :title="$t(moreLabel)">{{ loading ? '…' : failed ? '↻' : '⌃' }}</button>
         <div ref="list" class="turn-rail-list" tabindex="0" role="listbox" :aria-label="$t('message.turnRail')"
@@ -168,6 +168,7 @@ export default {
     }
     function blur() { keyboard = false; leave(); }
     function keyDown(event) {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
       const page = Math.max(1, Math.floor(height.value / pitch.value) - 1);
       const index = Math.max(0, selected.value);
       const target = { ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: entries.value.length - 1,

@@ -1960,6 +1960,11 @@ export default {
       const generation = railGeneration;
       const target = entry.result;
       let rowId = entry.rowId;
+      if (!target && store.currentView === 'yeaft') {
+        // A local jump supersedes a pending search selection in this Session too.
+        const local = store.beginYeaftHistoryReveal?.({ agentId: store.currentAgent, sessionId: store.yeaftActiveSessionFilter });
+        if (local) store.finishYeaftHistoryReveal(local);
+      }
       if (target) {
         const lease = store.beginYeaftHistoryReveal(target);
         if (!lease) return false;
