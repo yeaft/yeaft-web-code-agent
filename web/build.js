@@ -146,35 +146,30 @@ console.log(`   App bundle: ${(appBundleSize / 1024).toFixed(1)} KB`);
 
 // Step 3: Bundle CSS
 console.log('3. Bundling CSS...');
-const highlightCss = readFileSync(join(vendorDir, 'highlight.min.css'), 'utf-8');
-const xtermCss = readFileSync(join(vendorDir, 'xterm.min.css'), 'utf-8');
-const codemirrorCss = readFileSync(join(vendorDir, 'codemirror.min.css'), 'utf-8');
-const codemirrorThemeCss = readFileSync(join(vendorDir, 'codemirror-material-darker.css'), 'utf-8');
-// Parse CSS file list from index.css @import directives (single source of truth)
-const appCssCollected = [];
-function readCssRecursive(filePath) {
-  const content = readFileSync(filePath, 'utf-8');
-  const importRegex = /@import\s+(?:url\()?['"]\.\/(.+?)['"]\)?;/g;
-  let match;
-  let hasImports = false;
-  while ((match = importRegex.exec(content)) !== null) {
-    hasImports = true;
-    readCssRecursive(join(filePath, '..', match[1]));
-  }
-  if (!hasImports) {
-    appCssCollected.push(filePath);
-  }
-}
-readCssRecursive(join(__dirname, 'styles', 'index.css'));
-const appCss = appCssCollected.map(f => readFileSync(f, 'utf-8')).join('\n');
-
-// Minify combined CSS with esbuild
-const cssResult = esbuild.transformSync(highlightCss + '\n' + xtermCss + '\n' + codemirrorCss + '\n' + codemirrorThemeCss + '\n' + appCss, {
-  loader: 'css',
+// Let the CSS parser resolve @imports in cascade order. Importers such as
+// canvas.css also define their own rules and must not be treated as manifests.
+const cssEntry = [
+  './vendor/highlight.min.css',
+  './vendor/xterm.min.css',
+  './vendor/codemirror.min.css',
+  './vendor/codemirror-material-darker.css',
+  './styles/index.css',
+].map(path => `@import "${path}";`).join('\n');
+const cssResult = esbuild.buildSync({
+  stdin: { contents: cssEntry, resolveDir: __dirname, loader: 'css' },
+  bundle: true,
+  write: false,
+  metafile: true,
   minify: true,
 });
-writeFileSync(join(distDir, 'style.bundle.css'), cssResult.code);
-console.log(`   CSS bundle: ${(cssResult.code.length / 1024).toFixed(1)} KB`);
+const cssBundle = cssResult.outputFiles[0].text;
+// Release CI builds dist without Playwright. Check both the imported writing
+// tools and the reader/editor rules in the actual artifact before publishing.
+for (const selector of ['.writing-desk', '.canvas-seg-btn', '.canvas-doc-editor']) {
+  if (!cssBundle.includes(`${selector}{`)) throw new Error(`Missing production CSS rule: ${selector}`);
+}
+writeFileSync(join(distDir, 'style.bundle.css'), cssBundle);
+console.log(`   CSS bundle: ${(Buffer.byteLength(cssBundle) / 1024).toFixed(1)} KB`);
 
 // Step 4: Generate optimized index.html
 console.log('4. Generating index.html...');
@@ -274,7 +269,7 @@ const originalFiles = [
 ];
 const originalCodeSize = originalFiles.reduce((sum, f) => sum + statSync(join(__dirname, f)).size, 0);
 const originalVendorSize = vendorJs.reduce((sum, f) => sum + statSync(join(vendorDir, f)).size, 0);
-const originalCssSize = appCssCollected.reduce((sum, f) => sum + statSync(f).size, 0) + statSync(join(vendorDir, 'highlight.min.css')).size + statSync(join(vendorDir, 'xterm.min.css')).size + statSync(join(vendorDir, 'codemirror.min.css')).size + statSync(join(vendorDir, 'codemirror-material-darker.css')).size;
+const originalCssSize = Object.values(cssResult.metafile.inputs).reduce((sum, input) => sum + input.bytes, 0);
 
 console.log('\n========================================');
 console.log('Build complete!');

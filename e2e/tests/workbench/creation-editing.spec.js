@@ -4,10 +4,15 @@ import { readFile } from 'node:fs/promises';
 
 // Real browser and production Vue components; stub the Session and Agent transport.
 import { harness, workDir } from './creation-harness.js';
+const isolatedStyles = '<link rel="stylesheet" href="/styles/variables.css"><link rel="stylesheet" href="/styles/canvas.css"><link rel="stylesheet" href="/styles/creation-workbench.css">';
+const siteStyles = process.env.SERVE_DIST === 'true'
+  ? '<link rel="stylesheet" href="/dist/style.bundle.css">'
+  : '<link rel="stylesheet" href="/styles/index.css">';
+const siteHarness = harness.replace(isolatedStyles, siteStyles);
 const contentHash = text => createHash('sha256').update(text).digest('hex');
 const docPath = `${workDir}/README.md`;
 const initial = '# The story\n\nFIRST BEFORE: This paragraph **needs** some work. :FIRST AFTER\n\nSECOND BEFORE: This paragraph needs some work. :SECOND AFTER';
-async function writingFixture(page, text, width = 1150) {
+async function writingFixture(page, text, width = 1150, html = harness) {
   const origin = 'https://creation-writing.test';
   const records = new Map(), writes = [], errors = [];
   page.on('console', msg => { if (msg.type() === 'error') console.error(msg.text().slice(0, 480)); });
@@ -16,7 +21,7 @@ async function writingFixture(page, text, width = 1150) {
   await page.setViewportSize({ width, height: 840 });
   await page.route(`${origin}/**`, async route => {
     const path = new URL(route.request().url()).pathname;
-    if (path === '/') return route.fulfill({ body: harness, contentType: 'text/html' });
+    if (path === '/') return route.fulfill({ body: html, contentType: 'text/html' });
     if (path === '/creation-rpc') {
       const { op, payload } = route.request().postDataJSON();
       const key = JSON.stringify([payload.creationId, payload.expectedBindingRevision, payload.filePath]);
@@ -50,6 +55,30 @@ async function writingFixture(page, text, width = 1150) {
     { status: 'completed', mode, canApply: mode !== 'diagnose', revisedText }), { revisedText, mode });
   return { editor, select, complete, errors, writes, records, desk: page.locator('.writing-desk'), popup: page.locator('.writing-popover') };
 }
+
+test('Creation reader and editor keep their layout with the full site stylesheet', async ({ page }, testInfo) => {
+  expect(siteHarness).toContain(siteStyles);
+  const html = siteHarness.replace('</head>', '<style>.test-composer{display:none}</style></head>');
+  const { editor } = await writingFixture(page, '# 河岸\n\n渡船靠岸时，天刚亮。\n\n她收好船票，沿着石阶走上码头。', 1064, html);
+  await page.evaluate(async () => (await import('/utils/i18n.js')).setLocale('zh-CN'));
+  const toolbar = page.locator('.canvas-toolbar');
+  await toolbar.locator('.canvas-doc-tree-toggle[aria-pressed="true"]').click();
+  await toolbar.getByRole('button', { name: '阅读', exact: true }).click();
+  for (const [theme, width] of [['dark', 1064], ['light', 1064], ['dark', 320]]) {
+    await page.setViewportSize({ width, height: 630 });
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await expect(page.locator('.canvas-doc-content')).toContainText('渡船靠岸');
+    await page.screenshot({ path: testInfo.outputPath(`reader-${theme}-${width}.png`), animations: 'disabled' });
+    await expect(toolbar).toHaveCSS('display', 'flex');
+    await expect(toolbar.locator('.canvas-seg-btn.active')).toHaveCSS('appearance', 'none');
+    expect(await page.locator('.canvas-doc-scroll').evaluate(el => parseFloat(getComputedStyle(el).paddingLeft))).toBeGreaterThan(0);
+    expect(await toolbar.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  await toolbar.getByRole('button', { name: '编辑', exact: true }).click();
+  await expect(editor).toHaveCSS('resize', 'none');
+  await toolbar.locator('.reference-toggle').click();
+  await expect(page.locator('.writing-rail')).toHaveCSS('display', 'flex');
+});
 
 test('Creation document tree resizes, remembers its width and yields to focus and drawer layouts', async ({ page }) => {
   const { errors } = await writingFixture(page, initial);
@@ -1004,9 +1033,8 @@ for (const [theme, width] of [['light', 1440], ['dark', 1440], ['dark', 320]]) {
 }
 
 // Cosmos maps workbench surfaces to sheer glass tokens; full-pane overlays must still hide what is underneath.
-const cosmosStyles = '<link rel="stylesheet" href="/styles/variables.css"><link rel="stylesheet" href="/styles/canvas.css"><link rel="stylesheet" href="/styles/creation-workbench.css">';
-const cosmosHarness = harness
-  .replace(cosmosStyles, '<link rel="stylesheet" href="/styles/index.css"><style>.cosmos-workbench-host > #app {flex:1;min-height:0}</style>')
+const cosmosHarness = siteHarness
+  .replace('</head>', '<style>.cosmos-workbench-host > #app {flex:1;min-height:0}</style></head>')
   .replace('<body><div id="app"></div>', '<body><aside class="cosmos-drawer is-workbench-split" data-planet-theme="earth" style="--c-panel-w:100vw;animation:none"><div class="cosmos-drawer-body is-workbench-split"><div class="cosmos-drawer-chat">Planet chat</div><div class="cosmos-workbench-host"><div id="app"></div></div></div></aside>');
 
 // Toolbar menus drop down over the document area, which the open compare stage covers; they must
@@ -1040,7 +1068,7 @@ async function expectToolbarMenusAboveStage(page, shot = async () => {}) {
 
 for (const width of [1440, 1920]) {
   test(`Creation compare stage covers the editor and Versions panel inside the Cosmos drawer at ${width}px`, async ({ page }) => {
-    expect(cosmosHarness).toContain('href="/styles/index.css"');
+    expect(cosmosHarness).toContain(siteStyles);
     expect(cosmosHarness).toContain('<div class="cosmos-workbench-host"><div id="app"></div>');
     const disk = '# Chapter 1\n\nUNDERLYING EDITOR TEXT that must stay hidden behind the compare stage.\n\n## Scene 2\n\nMore covered text.';
     const versions = ['Carbon High', 'DeepSeek Flash Max', 'Neon XHigh'].map((label, ordinal) => {
@@ -1136,14 +1164,14 @@ for (const width of [1440, 1920]) {
 }
 
 // Classic split: the Creation sits in the real workbench panel shell, whose left edge resizes the panel.
-const panelHarness = harness
-  .replace(cosmosStyles, '<link rel="stylesheet" href="/styles/index.css"><style>.workbench-panel .test-composer{display:none}</style>')
+const panelHarness = siteHarness
+  .replace('</head>', '<style>.workbench-panel .test-composer{display:none}</style></head>')
   .replace('<body><div id="app"></div>', '<body style="display:flex"><main style="flex:1;min-width:0">Session chat</main><div class="workbench-panel expanded" style="width:720px;flex-shrink:0"><div class="workbench-content"><div id="app"></div></div><div class="resize-handle"></div></div>');
 
 for (const theme of ['light', 'dark']) {
   test(`Creation keeps the panel edge draggable and its chrome compact during compare & merge in ${theme}`, async ({ page }) => {
     expect(panelHarness).toContain('<div class="resize-handle"></div>');
-    expect(panelHarness).toContain('href="/styles/index.css"');
+    expect(panelHarness).toContain(siteStyles);
     const disk = mergeChapter.original;
     const versions = [['cand-a', 'Carbon High', mergeChapter.a], ['cand-b', 'DeepSeek Flash Max', mergeChapter.b],
       ['cand-c', 'GPT-6.2 Astra Max', ''], ['cand-d', 'Neon XHigh', mergeChapter.d]].map(([id, label, content], ordinal) => ({
