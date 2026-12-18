@@ -67,7 +67,12 @@ function requestOnce(target, { signal, headers, method, body, requestImpl }) {
     const req = request(url, {
       signal, method, headers, agent: false, autoSelectFamily: false,
       ...(url.protocol === 'https:' && !isIP(hostname) ? { servername: hostname } : {}),
-      lookup: (_name, opts, cb) => opts.all ? cb(null, [{ address, family }]) : cb(null, address, family),
+      // Match dns.lookup's async contract: an immediate connect failure must not
+      // destroy the TLS socket before Node finishes setting up the request.
+      lookup: (_name, opts, cb) => queueMicrotask(() => {
+        if (opts.all) cb(null, [{ address, family }]);
+        else cb(null, address, family);
+      }),
     }, response => {
       if (signal.aborted) { response.destroy(); reject(signal.reason); } else resolve(response);
     });
