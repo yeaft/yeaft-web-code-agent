@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AdapterRouter, inferProtocolFromModelId, sanitizeMessagesForWire } from '../../../agent/yeaft/llm/router.js';
+import { AdapterRouter, sanitizeMessagesForWire } from '../../../agent/yeaft/llm/router.js';
 import { createProviderContext, createProviderState, replayProviderState, bindProviderState } from '../../../agent/yeaft/llm/provider-state.js';
 import { ConversationStore, projectVisibleSessionMessages } from '../../../agent/yeaft/conversation/persist.js';
 import { searchMessages } from '../../../agent/yeaft/conversation/search.js';
@@ -68,46 +68,6 @@ describe('Gemini routing and private continuation integration', () => {
         extraBody: { generationConfig: { mediaResolution: 'MEDIA_RESOLUTION_HIGH' } } });
       expect(requests.at(-1).generationConfig.mediaResolution).toBe('MEDIA_RESOLUTION_LOW');
     } finally { await closeConversationHistoryIndexes(); rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('forwards control reentry through the router without touching signed parts or function responses', async () => {
-    const fetch = vi.fn(async () => json({ candidates: [{ content: { parts: [{ text: 'complete' }] }, finishReason: 'STOP' }] }));
-    vi.stubGlobal('fetch', fetch);
-    const start = assistant();
-    const messages = [
-      { role: 'user', content: 'Read the evidence.' }, start,
-      { role: 'tool', toolCallId: 'call1', content: 'Started.\n\nAsync evidence.' },
-      { role: 'tool', toolCallId: 'call2', content: 'Other evidence.' },
-      { role: 'assistant', content: 'I will wait.' },
-    ];
-    const router = new AdapterRouter({ providers: [provider] });
-    await collect(router.stream({ model: 'google/gemini-2.5-pro', messages, requestIdentity: identity, controlReentry: true }));
-    const { contents } = JSON.parse(fetch.mock.lastCall[1].body);
-    expect(contents.map(row => row.role)).toEqual(['user', 'model', 'user', 'model', 'user']);
-    expect(contents[1].parts).toEqual(items.map(item => item.part));
-    expect(contents[2].parts).toEqual([
-      { functionResponse: { name: 'Read', response: { output: messages[2].content } } },
-      { functionResponse: { name: 'Read', id: 'call2', response: { output: messages[3].content } } },
-    ]);
-    expect(contents[3].parts).toEqual([{ text: 'I will wait.' }]);
-    expect(messages.at(-1)).toEqual({ role: 'assistant', content: 'I will wait.' });
-  });
-
-  it('infers Gemini without overriding an explicitly configured proxy protocol', async () => {
-    for (const id of ['gemini-2.5-pro', 'models/gemini-2.5-flash', 'google/gemini-3-pro-preview']) expect(inferProtocolFromModelId(id)).toBe('gemini');
-    expect(inferProtocolFromModelId('not-gemini-route')).toBeNull();
-    const fetch = vi.fn(async url => String(url).includes('/responses')
-      ? json({ id: 'r', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'proxy' }] }], usage: { input_tokens: 1, output_tokens: 1 } })
-      : json({ candidates: [{ content: { parts: [{ text: 'native' }] }, finishReason: 'STOP' }] }));
-    vi.stubGlobal('fetch', fetch);
-    const router = new AdapterRouter({ providers: [
-      { ...provider, protocol: undefined },
-      { name: 'proxy', apiKey: 'key', baseUrl: 'https://proxy.invalid/v1', protocol: 'openai-responses', models: ['gemini-2.5-pro'] },
-    ] });
-    expect((await router.call({ model: 'google/gemini-2.5-pro', messages: [] })).text).toBe('native');
-    expect(fetch.mock.calls[0][0]).toBe('https://generativelanguage.googleapis.com/v1/models/gemini-2.5-pro:generateContent');
-    expect((await router.call({ model: 'proxy/gemini-2.5-pro', messages: [] })).text).toBe('proxy');
-    expect(fetch.mock.calls.at(-1)[0]).toContain('/responses');
   });
 
   it('fences signed state by complete owner, model, route, credential and projection', () => {

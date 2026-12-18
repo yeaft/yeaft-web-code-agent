@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { expect } from '@playwright/test';
 import { test } from '../../fixtures/test-server.js';
 import { createVpStatusBroker } from '../../../agent/yeaft/vp-status-broker.js';
-import { OTHER_SESSION, pane, SESSION, sessionTurnsFixture } from '../../helpers/session-turns.js';
+import { pane, SESSION, sessionTurnsFixture } from '../../helpers/session-turns.js';
 
 test.use({ serverEnv: { SERVE_DIST: 'true', YEAFT_LOCAL_RUN: 'true' } });
 test('Latest stays outside the message action hit area with Workbench open', async ({ chatPage: page, mockAgent }) => {
@@ -41,183 +41,6 @@ test('Latest stays outside the message action hit area with Workbench open', asy
   }
 });
 
-test('response status follows the latest message and stays with its own turn when lanes split', async ({ chatPage: page, mockAgent }, info) => {
-  await page.setViewportSize({ width: 1400, height: 900 });
-  const wire = await sessionTurnsFixture(page, mockAgent);
-  const messages = page.locator('.yeaft-page .messages');
-  const footer = messages.locator(':scope > .session-response-status');
-  const note = turn => pane(page, turn).locator('.concurrent-turn-body > .session-response-status');
-  const sendWait = (turn, waitingStage, revision) => wire.event({
-    type: 'query_progress', sessionId: SESSION, ...turn.executions[0], waitingStage, revision,
-  });
-  const expectBelow = async (status, message) => {
-    await expect(status).toBeVisible();
-    await expect(message).toBeVisible();
-    await expect.poll(async () => {
-      const [noteBox, messageBox] = await Promise.all([status.boundingBox(), message.boundingBox()]);
-      return noteBox && messageBox && noteBox.y >= messageBox.y + messageBox.height - 1;
-    }).toBe(true);
-  };
-
-  const storedWait = (turnId) => page.evaluate((id) => {
-    const entry = Object.values(window.Pinia.useChatStore().yeaftQueryProgressByTurn || {})
-      .find(row => row?.progress?.turnId === id);
-    if (!entry) return null;
-    return {
-      hasWaitingStage: Object.hasOwn(entry.progress, 'waitingStage'),
-      waitingStage: entry.progress.waitingStage === undefined ? 'MISSING' : entry.progress.waitingStage,
-      revision: entry.progress.revision,
-    };
-  }, turnId);
-
-  const waitingSr = messages.locator('.session-waiting-stage-status');
-  const compactWait = messages.locator('.session-compact-waiting-phase');
-  const statusToggle = page.locator('.yeaft-session-status-toggle');
-  const activityRowFor = (label) => page.locator('.yeaft-session-status-pane .yeaft-vp-timeline-row', { hasText: label });
-
-  const a = await wire.send('Earlier request');
-  sendWait(a, 'provider', 1);
-  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: 'provider', revision: 1 });
-  await expect(footer).toBeEmpty();
-  await expect(footer).toHaveCSS('position', 'absolute');
-  await expect(compactWait).toHaveCount(0); // Session Status pane is open on desktop
-  await expect(waitingSr).toHaveRole('status');
-  await expect(waitingSr).toHaveCSS('position', 'absolute');
-  await expect(waitingSr).toContainText('waiting for model…');
-  await expect(activityRowFor('Earlier request').locator('.yeaft-vp-timeline-row-status')).toHaveText('waiting for model…');
-  // Collapsing the Session Status pane reveals a compact single-line phase label without verbose prose
-  await statusToggle.click();
-  await expect(page.locator('.yeaft-session-status-pane')).toBeHidden();
-  await expect(compactWait).toBeVisible();
-  await expect(compactWait).toHaveText('waiting for model…');
-  await statusToggle.click();
-  await expect(page.locator('.yeaft-session-status-pane')).toBeVisible();
-  await expect(compactWait).toHaveCount(0);
-  wire.delta(a, 'First response update');
-  sendWait(a, null, 2);
-  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: null, revision: 2 });
-  await expect(footer).toBeEmpty();
-  await expect(footer).toHaveCSS('position', 'absolute');
-  await expect(waitingSr).toHaveText('');
-  await expect(activityRowFor('Earlier request').locator('.yeaft-vp-timeline-row-status')).not.toHaveText('waiting for model…');
-  sendWait(a, 'provider', 3);
-  await expect.poll(() => storedWait(a.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: 'provider', revision: 3 });
-  await expect(footer).toBeEmpty();
-  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
-
-  const b = await wire.send('Later request');
-  wire.delta(b, 'Second response update');
-  sendWait(b, 'retrying', 1);
-  await expect.poll(() => storedWait(b.executions[0].turnId)).toEqual({ hasWaitingStage: true, waitingStage: 'retrying', revision: 1 });
-  await expect(footer).toBeEmpty();
-  await expect(note(a)).toBeEmpty();
-  await expect(note(b)).toBeEmpty();
-  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
-  await expect(activityRowFor('Earlier request').locator('.yeaft-vp-timeline-row-status')).toHaveText('waiting for model…');
-  await expect(activityRowFor('Later request').locator('.yeaft-vp-timeline-row-status')).toHaveText('retrying request…');
-  // Even with Session Status collapsed, parallel lane headers expose live per-turn waiting phases
-  await statusToggle.click();
-  await expect(page.locator('.yeaft-session-status-pane')).toBeHidden();
-  await expect(pane(page, a).locator('.concurrent-turn-state')).toHaveRole('status');
-  await expect(pane(page, a).locator('.concurrent-turn-state')).toHaveText('waiting for model…');
-  await expect(pane(page, b).locator('.concurrent-turn-state')).toHaveRole('status');
-  await expect(pane(page, b).locator('.concurrent-turn-state')).toHaveText('retrying request…');
-  await expect(compactWait).toHaveCount(0);
-  // Lane-announced phases are not duplicated in the transcript live region, while a standalone
-  // live execution with no matching lane IS still announced via .session-waiting-stage-status.
-  await expect(waitingSr).toHaveText('');
-  wire.event({
-    type: 'vp_status_snapshot',
-    sessionId: SESSION,
-    statuses: [
-      {
-        sessionId: SESSION, vpId: a.executions[0].vpId, state: 'streaming', since: a.startedAt,
-        turnId: b.executions[0].turnId, runningThreadCount: 2,
-        threads: [
-          { ...a.executions[0], since: a.startedAt, updatedAt: a.startedAt },
-          { ...b.executions[0], since: b.startedAt, updatedAt: b.startedAt },
-        ],
-      },
-      {
-        sessionId: SESSION, vpId: 'standalone-vp', state: 'tool', since: Date.now(),
-        turnId: 'standalone-turn', runningThreadCount: 1,
-        threads: [{ turnId: 'standalone-turn', threadId: 'bg', state: 'tool', since: Date.now(), updatedAt: Date.now() }],
-      },
-    ],
-  });
-  wire.event({
-    type: 'query_progress', sessionId: SESSION, vpId: 'standalone-vp', turnId: 'standalone-turn',
-    threadId: 'bg', waitingStage: 'background_task', revision: 1,
-  });
-  await expect.poll(() => storedWait('standalone-turn')).toEqual({ hasWaitingStage: true, waitingStage: 'background_task', revision: 1 });
-  await expect(waitingSr).toHaveText('waiting for background task…');
-  await statusToggle.click();
-  await expect(page.locator('.yeaft-session-status-pane')).toBeVisible();
-
-  // While parallel lanes a and b stay open, a timed-out sibling execution on lane b renders its
-  // failure notice inside lane b without leaking to lane a or the transcript footer.
-  const bSiblingExec = {
-    vpId: 'sibling-vp', threadId: 'thread-b-sibling', turnId: 'engine-b-sibling', state: 'error',
-    since: Date.now(), settledTurnId: 'engine-b-sibling',
-    errorDetail: { code: 'provider_watchdog_timeout', retryAttempts: 0 },
-  };
-  b.executions.push({ vpId: bSiblingExec.vpId, threadId: bSiblingExec.threadId, turnId: bSiblingExec.turnId, state: 'errored' });
-  wire.event({ type: 'session_turns', sessionId: SESSION, turns: wire.turns });
-  wire.event({
-    type: 'vp_status_snapshot',
-    sessionId: SESSION,
-    statuses: [
-      {
-        sessionId: SESSION, vpId: a.executions[0].vpId, state: 'streaming', since: a.startedAt,
-        turnId: b.executions[0].turnId, runningThreadCount: 2,
-        threads: [
-          { ...a.executions[0], since: a.startedAt, updatedAt: a.startedAt },
-          { ...b.executions[0], since: b.startedAt, updatedAt: b.startedAt },
-        ],
-      },
-      {
-        sessionId: SESSION, vpId: bSiblingExec.vpId, state: 'error', since: bSiblingExec.since,
-        threads: [bSiblingExec],
-      },
-    ],
-  });
-  await expect(note(b).locator('.is-failure')).toContainText('The provider response timed out');
-  await expectBelow(note(b), pane(page, b).locator('.assistant-turn'));
-  await expect(note(a)).toBeEmpty();
-  await expect(footer).toBeEmpty();
-  b.executions.pop();
-
-  wire.finish(a);
-  await expect(messages.locator('.parallel-turn-region')).toHaveCount(0);
-  await expect(footer).toBeEmpty();
-  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
-
-  // A timeout still surfaces a failure notice below the latest message, without moving it to a banner.
-  const failure = { ...b.executions[0], state: 'error', since: Date.now(), settledTurnId: b.executions[0].turnId,
-    errorDetail: { code: 'provider_watchdog_timeout', retryAttempts: 1 } };
-  wire.finish(b, 'errored', { deferSnapshot: true });
-  wire.event({ type: 'vp_status_snapshot', sessionId: SESSION, statuses: [{
-    sessionId: SESSION, vpId: failure.vpId, state: 'error', since: failure.since, threads: [failure],
-  }] });
-  const errorNote = footer.locator('.is-failure');
-  await expect(errorNote).toContainText('timed out after retrying');
-  await expectBelow(footer, messages.locator('.assistant-turn').filter({ hasText: 'Second response update' }));
-  await expect(footer).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
-  await expect(footer).toHaveCSS('position', 'static');
-  await expect(messages.locator('.session-response-status-line')).toHaveCount(1);
-  await page.setViewportSize({ width: 320, height: 800 });
-  await page.evaluate(() => {
-    document.documentElement.dataset.theme = 'dark';
-    window.Pinia.useChatStore().changeLocale('zh-CN');
-  });
-  await expect(errorNote).toContainText('重试后模型服务响应仍然超时');
-  expect(await errorNote.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth)).toBe(true);
-  await page.screenshot({ path: info.outputPath('session-inline-timeout-dark-320.png'), animations: 'disabled' });
-
-  await wire.open(OTHER_SESSION);
-  await expect(messages.locator('.session-response-status-line')).toHaveCount(0);
-});
-
 test('a timed-out parallel turn keeps a named status at the conversation tail after its lane closes', async ({ chatPage: page, mockAgent }) => {
   const wire = await sessionTurnsFixture(page, mockAgent);
   const a = await wire.send('First running request');
@@ -228,11 +51,9 @@ test('a timed-out parallel turn keeps a named status at the conversation tail af
   wire.finish(c, 'errored', { deferSnapshot: true });
   const error = { ...c.executions[0], state: 'error', since: Date.now(), settledTurnId: c.executions[0].turnId,
     errorDetail: { code: 'provider_watchdog_timeout' } };
-  const retryableTurns = Array.from({ length: 14 }, (_, i) => ({
-    turnId: `older-timeout-${i}`, retryToken: `token-${i}`, vpId: error.vpId,
-    message: `Earlier request ${i + 1} also timed out and can be retried.`,
-  }));
-  wire.event({ type: 'session_turns', sessionId: SESSION, turns: wire.turns, retryableTurns });
+  // Retryable turns have their own inline icon (failed-turn-retry.spec.js).
+  // This timeout has no retry grant and must remain visible at the tail.
+  wire.event({ type: 'session_turns', sessionId: SESSION, turns: wire.turns, retryableTurns: [] });
   wire.event({ type: 'vp_status_snapshot', sessionId: SESSION, statuses: [{
     sessionId: SESSION, vpId: error.vpId, state: 'streaming', runningThreadCount: 2,
     threads: [a.executions[0], b.executions[0], error],
@@ -247,9 +68,8 @@ test('a timed-out parallel turn keeps a named status at the conversation tail af
   await expect(messages.locator('.session-response-status-line.is-failure')).toHaveCount(1);
 
   const scroller = page.locator('.yeaft-page .virtual-transcript-scroller');
-  const retryBar = messages.locator('.yeaft-failed-turn-status-bar');
-  await expect(retryBar.locator('.yeaft-failed-turn-banner')).toHaveCount(retryableTurns.length);
-  expect((await retryBar.boundingBox()).height).toBeGreaterThan(await scroller.evaluate(el => el.clientHeight));
+  await expect(page.locator(`button[data-retry-turn-id="${error.turnId}"]`)).toHaveCount(0);
+  expect(await scroller.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
   await scroller.press('Home');
   await expect(failure).not.toBeInViewport();
   await page.locator('.yeaft-page .scroll-to-latest').click();

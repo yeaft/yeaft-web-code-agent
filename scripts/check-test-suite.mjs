@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, relative, resolve } from 'node:path';
@@ -125,10 +126,10 @@ export async function collectUnitCases({ rootDir = process.cwd(), configFile = '
 }
 
 /** Browser list is always fresh and unfiltered, regardless of configured grep. */
-export function collectBrowserCases({ rootDir = process.cwd(), configFile = 'e2e/playwright.config.js', expectedFiles = E2E_TEST_FILES } = {}) {
+export async function collectBrowserCases({ rootDir = process.cwd(), configFile = 'e2e/playwright.config.js', expectedFiles = E2E_TEST_FILES } = {}) {
   const require = createRequire(import.meta.url);
   const wrapper = resolve(dirname(fileURLToPath(import.meta.url)), 'test-suite-playwright.config.mjs');
-  const browserReport = execFileSync(process.execPath, [require.resolve('@playwright/test/cli'), 'test', `--config=${wrapper}`,
+  const { stdout: browserReport } = await promisify(execFile)(process.execPath, [require.resolve('@playwright/test/cli'), 'test', `--config=${wrapper}`,
     '--list', '--reporter=json', '--forbid-only'], {
     cwd: rootDir, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 60000,
     env: { ...process.env, YEAFT_TEST_SUITE_PLAYWRIGHT_CONFIG: resolve(rootDir, configFile) },
@@ -137,7 +138,7 @@ export function collectBrowserCases({ rootDir = process.cwd(), configFile = 'e2e
 }
 
 /** Bound the isolated collector so import side effects cannot hang the gate. */
-export function collectTestCaseCounts({ rootDir = process.cwd() } = {}) {
+export async function collectTestCaseCounts({ rootDir = process.cwd() } = {}) {
   const outputDir = mkdtempSync(resolve(tmpdir(), 'yeaft-test-suite-'));
   const outputFile = resolve(outputDir, 'tests.json');
   try {
@@ -145,7 +146,7 @@ export function collectTestCaseCounts({ rootDir = process.cwd() } = {}) {
       cwd: rootDir, stdio: 'pipe', timeout: 180000,
     });
     const unit = JSON.parse(readFileSync(outputFile, 'utf8'));
-    return { unit, browser: collectBrowserCases({ rootDir }) };
+    return { unit, browser: await collectBrowserCases({ rootDir }) };
   } finally {
     rmSync(outputDir, { recursive: true, force: true });
   }
@@ -171,10 +172,10 @@ export function reportCaseCounts({ unit, browser }) {
   return { unit, browser, total };
 }
 
-function main() {
+async function main() {
   try {
     assertReviewedTestFiles();
-    reportCaseCounts(collectTestCaseCounts());
+    reportCaseCounts(await collectTestCaseCounts());
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
@@ -195,5 +196,5 @@ if (isMainModule(import.meta.url)) {
       console.error(error.message);
       process.exit(1);
     }
-  } else main();
+  } else await main();
 }

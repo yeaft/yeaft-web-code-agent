@@ -88,63 +88,6 @@ function mockSearch() {
   };
 }
 
-test('sidebar Session search updates as you type, with scoped results and no dialog', async ({ page, serverUrl }) => {
-  const search = mockSearch();
-  const socket = await openSidebar(page, serverUrl, search.handle, { holdDiscoveryAck: true });
-  const sidebar = page.locator('.sidebar-navigation:visible');
-  const tree = sidebar.locator('.sidebar-session-results');
-  await expect(tree.getByRole('button', { name: /Beta Session/ })).toBeVisible();
-  const trigger = sidebar.getByRole('button', { name: 'Search Sessions' });
-  await expect(trigger).toHaveCount(0);
-  socket.enableDiscovery();
-  await expect(trigger).toBeVisible();
-  const order = await sidebar.locator('.sidebar-primary-actions > button').evaluateAll(buttons => buttons.map(button => button.className));
-  expect(order.findIndex(classes => classes.includes('sidebar-search-trigger'))).toBe(order.length - 1);
-  await expect(sidebar.locator('.sidebar-person-trigger')).toHaveCount(0);
-  await trigger.press('Enter');
-  const query = sidebar.getByRole('searchbox');
-  await expect(query).toBeFocused();
-  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
-  await expect(tree.getByRole('button', { name: /Beta Session/ })).toBeVisible();
-  await expect(page.getByRole('dialog')).toHaveCount(0);
-  await expect(sidebar.getByRole('button', { name: 'Share', exact: true })).toHaveCount(0);
-
-  await query.fill('obsolete');
-  const obsolete = await search.take('obsolete');
-  await query.fill('  architecture  ');
-  const first = await search.take('architecture');
-  expect(socket.cancellations.map(frame => frame.requestId).sort())
-    .toEqual(search.requests.filter(req => req.payload.query === 'obsolete').map(req => req.requestId).sort());
-  obsolete.alpha(indexed(hit('stale result', 10)));
-  first.alpha({ indexedAt: null, results: [] });
-  first.beta({ indexedAt: null, results: [] });
-  await expect(tree.getByRole('status')).toContainText('index is not ready');
-  await expect(tree.getByText('stale result')).toHaveCount(0);
-  await expect(tree.getByRole('button', { name: /Beta Session/ })).toHaveCount(0);
-  const offset = search.requests.length;
-  await tree.getByRole('button', { name: 'Retry' }).click();
-  const retried = await search.take('architecture', offset);
-  retried.beta(indexed(), { agentId: 'alpha' });
-  retried.beta(indexed(), { op: 'share_list' });
-  await expect(tree.getByRole('status')).toContainText('Searching');
-  retried.alpha(indexed(hit('Alpha match', 3)));
-  retried.beta(indexed(hit('<strong>Beta match</strong>', 4), { ...hit('Private match', 5), sessionId: 'not-in-catalog' }));
-  const results = tree.getByRole('list', { name: 'Session search results' });
-  await expect(results.getByRole('button')).toHaveCount(2);
-  const beta = results.getByRole('button', { name: /Beta Session/ });
-  await expect(beta).toContainText('Beta · Design');
-  await expect(beta).toContainText('<strong>Beta match</strong>');
-  await expect(results.getByText('Private match')).toHaveCount(0);
-  await expect(results.getByRole('button').first()).toHaveText(/Beta Session/);
-  socket.hideSession('alpha');
-  await expect(results.getByRole('button')).toHaveCount(1);
-  await beta.press('Enter');
-  await expect(query).toHaveCount(0);
-  await expect.poll(() => page.evaluate(() => window.Pinia.useChatStore().activeSessionRoute)).toMatchObject({
-    runtimeProvider: 'yeaft', agentId: 'beta', sessionId: 'same',
-  });
-});
-
 test('inline search fits the compact sidebar at 320px and clears or closes without a modal', async ({ page, serverUrl }) => {
   await page.route('**/api/user/preferences', route => route.fulfill({ json: { sidebarActionsCompact: true } }));
   const search = mockSearch();

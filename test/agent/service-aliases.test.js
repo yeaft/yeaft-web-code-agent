@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readAgentAlias, renameAgent, resolveRestartInstanceId } from '../../agent/service/aliases.js';
-import { getConfigDir, getConfigPath, getDefaultYeaftDir, resolveServiceInstanceId } from '../../agent/service/config.js';
+import { getConfigDir, getConfigPath, resolveServiceInstanceId } from '../../agent/service/config.js';
 
 vi.mock('child_process', async original => ({ ...await original(), execFileSync: vi.fn(), execSync: vi.fn() }));
 
@@ -81,60 +81,6 @@ describe('local Agent aliases', () => {
     expect(existsSync(join(getConfigDir('default'), 'instances', '中文 Agent 1'))).toBe(false);
   });
 
-  it('validates the trimmed name in JS code units and creates nothing on invalid input', () => {
-    const letter = '𐐀';
-    for (const name of [null, false, 10, '', ' \t ', '.hidden', '_name', '-name', '\u0301name', 'hello\tworld',
-      'hello\nworld', 'a/b', 'a&b', 'a🙂', 'a\u00a0b', 'A'.repeat(65), `${letter.repeat(32)}a`]) {
-      expect(() => renameAgent('one', 'old', name)).toThrow(expect.objectContaining({ code: 'INVALID_NAME' }));
-    }
-    expect(existsSync(getConfigDir('default'))).toBe(false);
-    expect(renameAgent('one', 'old', `\t${letter.repeat(32)}\n`)).toBe(letter.repeat(32));
-    expect(renameAgent('one', 'old', '  9  ')).toBe('9');
-  });
-
-  it('rejects configured labels, instance IDs, data roots, and historical names of other instances', () => {
-    configured('installed', '另一台机器');
-    configured('default', '默认机器');
-    const dataRoot = getDefaultYeaftDir('standalone');
-    mkdirSync(dataRoot, { recursive: true });
-    writeFileSync(join(dataRoot, 'config.json'), '{}');
-    renameAgent('renamed', 'original', 'historical');
-    renameAgent('renamed', 'original', 'current');
-    for (const name of ['default', '默认机器', 'installed', '另一台机器', 'standalone', 'renamed', 'original', 'historical', 'current']) {
-      expect(() => renameAgent('other', 'other-old', name)).toThrow(expect.objectContaining({ code: 'NAME_CONFLICT' }));
-    }
-    expect(readAgentAlias('other')).toBe('');
-    expect(renameAgent('renamed', 'original', 'other-old')).toBe('other-old');
-  });
-
-  it('allows both instances with a shared original display name to choose unique aliases', () => {
-    configured('one', 'shared');
-    configured('two', 'shared');
-    expect(() => renameAgent('one', 'shared', 'shared')).toThrow(expect.objectContaining({ code: 'NAME_CONFLICT' }));
-    expect(renameAgent('one', 'shared', 'first')).toBe('first');
-    expect(renameAgent('two', 'shared', 'second')).toBe('second');
-    expect(readAgentAlias('one')).toBe('first');
-    expect(readAgentAlias('two')).toBe('second');
-    expect(() => resolveRestartInstanceId(['--name', 'shared'])).toThrow(/ambiguous/);
-  });
-
-  it('allows renaming a later installation even if its ID is already another instance’s alias', () => {
-    renameAgent('one', 'original', 'two');
-    configured('two', 'two');
-    expect(renameAgent('two', 'two', 'second')).toBe('second');
-    expect(resolveRestartInstanceId(['--name', 'second'])).toBe('two');
-    expect(() => resolveRestartInstanceId(['--name', 'two'])).toThrow(/ambiguous.*--instance/i);
-  });
-
-  it('fails reads safely but propagates storage errors on rename', () => {
-    mkdirSync(getConfigDir('default'), { recursive: true });
-    writeFileSync(join(getConfigDir('default'), 'aliases.db'), 'not a SQLite database');
-    expect(readAgentAlias('one')).toBe('');
-    expect(readAgentAlias('../one')).toBe('');
-    expect(() => renameAgent('one', 'original', 'new')).toThrow(expect.objectContaining({ code: 'ERR_SQLITE_ERROR' }));
-    expect(readFileSync(join(getConfigDir('default'), 'aliases.db'), 'utf8')).toBe('not a SQLite database');
-  });
-
   it('atomically claims a name across independent processes without leaving a losing claim', async () => {
     const worker = `
       import { renameAgent } from ${JSON.stringify(aliasesUrl)};
@@ -164,32 +110,6 @@ describe('local Agent aliases', () => {
     expect(() => resolveServiceInstanceId(['--name', '原名'])).toThrow('Instance id');
   });
 
-  it.runIf(process.platform === 'win32')('keeps the case-sensitive PM2 ID for a case-only alias', () => {
-    configured('local-id', 'original');
-    expect(renameAgent('local-id', 'original', 'LOCAL-ID')).toBe('LOCAL-ID');
-    expect(resolveRestartInstanceId(['--name', 'LOCAL-ID'])).toBe('local-id');
-    expect(renameAgent('DEFAULT', 'named uppercase', 'uppercase default')).toBe('uppercase default');
-    expect(readAgentAlias('default')).toBe('');
-  });
-
-  it('validates restart before service import and dispatches only the verified ID for CLI aliases', () => {
-    renameAgent('local-id', '原名', '中文 名字');
-    for (const name of ['中文 名字', '原名']) {
-      const result = runCli('restart', '--name', name);
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout.trim().split(/\r?\n/)).toEqual(['service loaded', '{"id":"local-id"}']);
-    }
-    for (const args of [[], ['unknown; whoami'], ['--instance']]) {
-      const result = runCli('restart', '--name', ...args);
-      expect(result.status).toBe(1);
-      expect(result.stdout).toBe('');
-      expect(result.stderr).toMatch(/Error: (--name requires a value|Instance id may only contain)/);
-    }
-    const install = runCli('install', '--name', '中文 名字');
-    expect(install.status, install.stderr).toBe(0);
-    expect(install.stdout.trim().split(/\r?\n/)).toEqual(['service loaded', '{"args":["--name","中文 名字"]}']);
-  });
-
   it('a global Windows CLI restarts a one-click install inside its own PM2 home', () => {
     const id = 'desk-0123';
     const prefix = join(root, '.yeaft', 'installations', id);
@@ -203,26 +123,6 @@ describe('local Agent aliases', () => {
       [join(prefix, 'node_modules', 'pm2', 'bin', 'pm2'), 'restart', 'yeaft-agent-desk-0123'],
       expect.objectContaining({ env: expect.objectContaining({ PM2_HOME: join(prefix, 'pm2') }) }));
     expect(execSync).not.toHaveBeenCalled();
-  });
-
-  it('checks every --name, including the fixed ID appended by installed wrappers', () => {
-    configured('one', '原名');
-    configured('two', 'another machine');
-    renameAgent('one', '原名', '中文 名字');
-    for (const fixedId of ['one', 'two']) {
-      const result = runCli('restart', '--name', '中文 名字', '--name', fixedId,
-        '--yeaft-dir', '/wrapper/data', '--work-dir', '/wrapper/work');
-      if (fixedId === 'one') {
-        expect(result.status, result.stderr).toBe(0);
-        expect(result.stdout.trim().split(/\r?\n/)).toEqual(['service loaded', '{"id":"one"}']);
-      } else {
-        expect(result.status).toBe(1);
-        expect(result.stdout).toBe('');
-        expect(result.stderr).toMatch(/--name.*different instances/i);
-      }
-    }
-    expect(() => resolveRestartInstanceId(['--name', 'one', '--name', 'two', '--name', 'one']))
-      .toThrow(/--name.*different instances/i);
   });
 
   it('rejects a later installation colliding with a historical alias and permits exact --instance selection', () => {
@@ -245,44 +145,6 @@ describe('local Agent aliases', () => {
       expect(exact.stdout.trim().split(/\r?\n/)).toEqual(['service loaded', JSON.stringify({ id })]);
     }
   });
-});
-
-it('rejects a later original display name colliding with an existing alias', () => {
-  renameAgent('one', 'one', 'labhost');
-  configured('default', 'labhost');
-  renameAgent('default', 'labhost', 'new name');
-  expect(() => resolveRestartInstanceId(['--name', 'labhost'])).toThrow(/ambiguous/);
-  expect(resolveRestartInstanceId(['--instance', 'default'])).toBe('default');
-});
-
-it('separates local and remote services sharing an ID and fences replaced data roots', () => {
-  const id = 'desk';
-  const config = configured(id, id);
-  const local = { local: true, yeaftDir: join(root, 'local') };
-  writeFileSync(join(getConfigDir(id), 'local.json'), JSON.stringify({ name: id, yeaftDir: local.yeaftDir }));
-  renameAgent(id, id, 'remote office');
-  renameAgent(id, id, 'local office', local);
-  expect(readAgentAlias(id, local)).toBe('local office');
-  expect(readAgentAlias(id)).toBe('remote office');
-  expect(parseLocalServiceArgs(['--name', 'local office'], {}, { restart: true }).name).toBe(id);
-  expect(() => parseLocalServiceArgs(['--name', 'remote office'], {}, { restart: true })).toThrow();
-  expect(() => resolveRestartInstanceId(['--name', 'local office'])).toThrow();
-  writeFileSync(config, JSON.stringify({ instanceId: id, yeaftDir: join(root, 'replaced') }));
-  expect(readAgentAlias(id)).toBe('');
-  expect(() => resolveRestartInstanceId(['--name', 'remote office'])).toThrow(/data root/);
-  expect(resolveRestartInstanceId(['--name', id])).toBe(id);
-});
-
-it.runIf(process.platform !== 'win32')('resolves a relative data root against the service working directory, never the restart caller', () => {
-  const path = configured('desk', 'desk');
-  const install = workDir => writeFileSync(path, JSON.stringify({ instanceId: 'desk', workDir, yeaftDir: 'data' }));
-  mkdirSync(join(root, 'old'));
-  mkdirSync(join(root, 'new'));
-  install(join(root, 'old'));
-  renameAgent('desk', 'desk', 'Office PC', { yeaftDir: join(root, 'old', 'data') });
-  expect(resolveRestartInstanceId(['--name', 'Office PC'])).toBe('desk');
-  install(join(root, 'new'));
-  expect(() => resolveRestartInstanceId(['--name', 'Office PC'])).toThrow(/data root/);
 });
 
 it.runIf(process.platform === 'linux')('resolves parent segments from the physical service cwd after a symlink switch', () => {

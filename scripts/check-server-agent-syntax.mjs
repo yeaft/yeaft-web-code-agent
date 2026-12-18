@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { workerBudget } from './test-schedule.mjs';
+import { promisify } from 'node:util';
 import { readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,21 +24,23 @@ function collectJsFiles(dir, out = []) {
 }
 
 const files = roots.flatMap((root) => collectJsFiles(join(repoRoot, root))).sort();
+const check = promisify(execFile);
+const pending = files.values();
 const failures = [];
 
-for (const file of files) {
-  try {
-    execFileSync(process.execPath, ['--check', file], {
-      cwd: repoRoot,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      encoding: 'utf8',
-    });
-  } catch (error) {
-    const rel = relative(repoRoot, file);
-    const stderr = error.stderr || error.message || String(error);
-    failures.push({ file: rel, stderr });
+async function checkNextFiles() {
+  for (const file of pending) {
+    try {
+      await check(process.execPath, ['--check', file], { cwd: repoRoot, timeout: 30000 });
+    } catch (error) {
+      const stderr = error.stderr || error.message || String(error);
+      failures.push({ file: relative(repoRoot, file), stderr });
+    }
   }
 }
+
+await Promise.all(Array.from({ length: workerBudget() }, checkNextFiles));
+failures.sort((a, b) => a.file.localeCompare(b.file));
 
 if (failures.length > 0) {
   console.error(`server/agent syntax check failed for ${failures.length} file(s):`);

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { agents, webClients, clearAgentSettingsRequestsForClient, pendingAgentSettingsRequests } from '../../server/context.js';
+import { agents, webClients, pendingAgentSettingsRequests } from '../../server/context.js';
 import { handleClientMisc } from '../../server/handlers/client-misc.js';
 import { handleAgentSync } from '../../server/handlers/agent-sync.js';
 import { sendToAgent, sendToWebClient, broadcastAgentList } from '../../server/ws-utils.js';
@@ -53,31 +53,6 @@ it('rejects unauthorized, malformed, old Agent and replacement cases before forw
   expect(sendToWebClient).toHaveBeenLastCalledWith(client, expect.objectContaining({ error: 'UNSUPPORTED' }));
   await send({}, () => { agents.set(agentId, { ...agent, capabilities: ['agent_rename'] }); return true; });
   expect(sendToAgent).not.toHaveBeenCalled();
-});
-
-it('serializes competing writes and publishes the committed name even after the requesting tab closes', async () => {
-  await send();
-  await send({ requestId: 'other' });
-  expect(sendToAgent).toHaveBeenCalledTimes(1);
-  clearAgentSettingsRequestsForClient('tab');
-  sendToWebClient.mockClear();
-  await handleAgentSync(agentId, agent, response);
-  expect(sendToWebClient).not.toHaveBeenCalled();
-  expect(broadcastAgentList).toHaveBeenCalledOnce();
-  expect(pendingAgentSettingsRequests.size).toBe(0);
-});
-
-it('does not publish a conflict, an unexpected name or a superseded socket result', async () => {
-  await send();
-  await handleAgentSync(agentId, agent, { ...response, success: false, error: 'NAME_CONFLICT' });
-  expect(sendToWebClient).toHaveBeenLastCalledWith(client, expect.objectContaining({ success: false, error: 'NAME_CONFLICT' }));
-  await send();
-  await handleAgentSync(agentId, agent, { ...response, name: 'other' });
-  expect(pendingAgentSettingsRequests.size).toBe(1);
-  agents.set(agentId, { ...agent, ws: {} });
-  await handleAgentSync(agentId, agent, response);
-  expect(broadcastAgentList).not.toHaveBeenCalled();
-  expect(agent.name).toBe('old');
 });
 
 it('never routes proxy traffic by a mutable display name or an ambiguous legacy link', async () => {

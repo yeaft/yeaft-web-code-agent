@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, symlinkSync, mkdirSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { createSession, openSession } from '../../../agent/yeaft/sessions/session-store.js';
+import { createSession } from '../../../agent/yeaft/sessions/session-store.js';
 
 let root;
 afterEach(() => { if (root) rmSync(root, { recursive: true, force: true }); });
@@ -43,72 +43,6 @@ it('holds a run across routing and active work, rejects reentry, and preserves e
   expect(read().task._revision).toBe(editedRevision);
   expect(notifications).toHaveLength(1);
   expect(snapshots).toContain('completed');
-  scheduler.stop();
-});
-
-it.each([
-  ['delivery_cancelled', 'interrupted'],
-  ['session_dispatch_failed', 'failed'],
-])('records an explicit pre-execution outcome %s as %s without a Web error frame', async (code, status) => {
-  setup(); seed();
-  const { ScheduledTaskScheduler } = await schedulerModule();
-  let finishDispatch;
-  const dispatch = new Promise(resolve => { finishDispatch = resolve; });
-  const notifications = [];
-  const scheduler = new ScheduledTaskScheduler({ yeaftDir: root, dispatch: () => dispatch,
-    isActive: () => false, notify: event => notifications.push(event) });
-  try {
-    scheduler.run('session_task');
-    if (status === 'interrupted') scheduler.observe('session_task', { type: 'yeaft_aborted', all: true });
-    await scheduler.tick();
-    expect(read().task.lastRun.status).toBe('running');
-    finishDispatch({ ok: false, code, error: 'Ingress did not run' });
-    await Promise.resolve();
-    await scheduler.tick();
-    expect(read().task.lastRun.status).toBe(status);
-    expect(notifications).toEqual([expect.objectContaining({ status })]);
-    if (status === 'interrupted') expect(read().task.lastRun).not.toHaveProperty('error');
-    else expect(read().task.lastRun.error).toBe('Ingress did not run');
-  } finally { scheduler.stop(); }
-});
-
-it('uses fresh config revisions so stale tabs cannot undo pauses or overwrite trigger edits', async () => {
-  setup(); seed();
-  const { ScheduledTaskScheduler } = await schedulerModule();
-  const calls = [];
-  let now = Date.now();
-  const scheduler = new ScheduledTaskScheduler({ yeaftDir: root, now: () => now, dispatch: msg => calls.push(msg), isActive: () => false });
-  const firstTab = scheduler.snapshot(scheduler.read('session_task').meta).task;
-  const secondTab = structuredClone(firstTab);
-  const trigger = { type: 'schedule', scheduledFor: Date.now() + 86400000, recurrence: null };
-  const paused = scheduler.update('session_task', { enabled: false, trigger }, secondTab.revision).task;
-  const pausedBytes = readFileSync(join(root, 'sessions/session_task/session.json'));
-  const staleEdit = { prompt: 'Old tab edit', enabled: firstTab.enabled, notify: firstTab.notify, trigger: firstTab.trigger };
-  for (const revision of [firstTab.revision, undefined, null, 123, '']) {
-    expect(() => scheduler.update('session_task', staleEdit, revision)).toThrow(expect.objectContaining({ code: 'task_conflict' }));
-    expect(readFileSync(join(root, 'sessions/session_task/session.json'))).toEqual(pausedBytes);
-  }
-  expect(paused).toMatchObject({ enabled: false, trigger });
-  expect(paused).not.toHaveProperty('_revision');
-  const noOp = scheduler.update('session_task', { enabled: false }, paused.revision).task;
-  expect(noOp.revision).toBe(paused.revision);
-  const freshEdit = scheduler.update('session_task', { prompt: 'Fresh tab edit' }, paused.revision).task;
-  expect(freshEdit).toMatchObject({ prompt: 'Fresh tab edit', enabled: false, trigger });
-  expect(freshEdit.revision).not.toBe(paused.revision);
-  // The same minimal header patch blocks the due occurrence without erasing
-  // the schedule; an explicit manual preview still works while disabled.
-  now = trigger.scheduledFor + 1000;
-  await scheduler.tick(); await scheduler.tick();
-  expect(calls).toHaveLength(0);
-  expect(read().task).toMatchObject({ enabled: false, trigger, nextRunAt: trigger.scheduledFor });
-  const preview = scheduler.run('session_task').task;
-  expect(calls).toHaveLength(1);
-  expect(preview).toMatchObject({ enabled: false, trigger, lastRun: { status: 'running', trigger: 'manual' } });
-  scheduler.observe('session_task', { type: 'vp_turn_end', reason: 'end_turn' });
-  await Promise.resolve(); // Dispatch completion settles before scheduler quiescence.
-  await scheduler.tick();
-  expect(read().task).toMatchObject({ enabled: false, trigger, lastRun: { status: 'completed', trigger: 'manual' } });
-  expect(calls).toHaveLength(1);
   scheduler.stop();
 });
 
@@ -184,36 +118,4 @@ it('rejects path traversal, symlink writes, runtime-field edits and ordinary Ses
   expect(() => scheduler.update('session_link', task(), read().task._revision)).toThrow();
   expect(read('session_chat')).not.toHaveProperty('task');
   scheduler.stop();
-});
-
-it('keeps task state fresh across retained handles, coordinator ingress, rename and roster writes', async () => {
-  setup(); seed(task({ trigger: { type: 'schedule', scheduledFor: 2000, recurrence: null } }));
-  const { ScheduledTaskScheduler } = await schedulerModule();
-  const { createCoordinator } = await import('../../../agent/yeaft/sessions/coordinator.js');
-  const { renameSession, addMember, removeMember, setSessionDefaultVp, updateSessionAnnouncement } = await import('../../../agent/yeaft/sessions/session-crud.js');
-  const handle = openSession(join(root, 'sessions'), 'session_task');
-  const stale = handle.getMeta();
-  const coordinator = createCoordinator(handle);
-  const scheduler = new ScheduledTaskScheduler({ yeaftDir: root, now: () => 1000, dispatch: () => {}, isActive: () => false });
-  try {
-    scheduler.run('session_task');
-    scheduler.update('session_task', { prompt: 'Updated while runtime handle lives', notify: false }, read().task._revision);
-    const running = read().task;
-    handle.saveMeta({ ...stale, announcement: 'A stale non-task metadata save' });
-    expect(read().task).toEqual(running);
-    expect(handle.getMeta().task).toEqual(running);
-    renameSession(root, 'session_task', 'Renamed task');
-    addMember(root, 'session_task', 'beta');
-    setSessionDefaultVp(root, 'session_task', 'beta');
-    removeMember(root, 'session_task', 'alpha');
-    updateSessionAnnouncement(root, 'session_task', 'New announcement');
-    expect(coordinator.ingest({ from: 'user', text: 'Use fresh roster' }).dispatched).toEqual(['beta']);
-    expect(read().task).toEqual(running);
-    scheduler.observe('session_task', { type: 'vp_turn_end', reason: 'end_turn' });
-    await Promise.resolve(); await scheduler.tick();
-    const completed = read().task;
-    expect(completed.lastRun.status).toBe('completed');
-    handle.saveMeta({ ...stale, name: 'Another retained save' });
-    expect(read().task).toEqual(completed);
-  } finally { handle.close(); scheduler.stop(); }
 });

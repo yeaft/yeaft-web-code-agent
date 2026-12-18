@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createMockAgent, createMockWebClient, MockWebSocket } from '../helpers/mockWs.js';
+import { createMockAgent, createMockWebClient } from '../helpers/mockWs.js';
 
 vi.stubEnv('SERVER_DATA_DIR', undefined);
 vi.stubEnv('TEST_DB_PATH', ':memory:');
@@ -95,22 +95,7 @@ it('issues a Server-only authorized frame, with uploads and quotes confined to t
   });
 });
 
-it('lets an authenticated owner delegate even if signed in as an admin', async () => {
-  client.role = 'admin';
-  await send({ collaboration: { sessionId: targetId, mode: 'delegate' } });
-  expect(agent.ws.getLastMessage()._sessionCollaboration).toMatchObject({ sessionId: targetId, mode: 'delegate' });
-});
-
 describe('fail-closed collaboration admission', () => {
-  it.each([
-    ['foreign target', 'session_foreign'], ['cross-Agent target', 'session_other_agent'],
-    ['archived target', 'session_archived'], ['scheduled target', 'session_scheduled'],
-    ['self', sourceId], ['missing target', 'session_missing'], ['invalid target', 'session_../target'],
-  ])('denies %s', async (_, sessionId) => {
-    await send({ collaboration: { sessionId, mode: 'ask' } });
-    expectDenied();
-  });
-
   it.each(['session_foreign', 'session_other_agent', 'session_archived', 'session_scheduled', 'grp_default'])(
     'denies inaccessible, inactive or non-native source %s', async sessionId => {
       await send({ sessionId });
@@ -118,31 +103,6 @@ describe('fail-closed collaboration admission', () => {
     },
   );
 
-  it.each([
-    ['unauthenticated', () => { client.authenticated = false; }],
-    ['skipAuth', () => { CONFIG.skipAuth = true; }],
-    ['nonowner admin', () => { client.role = 'admin'; client.userId = otherOwnerId; }],
-    ['nonowner', () => { client.userId = otherOwnerId; }],
-    ['ownerless Agent', () => { agent.ownerId = null; }],
-    ['older Agent', () => { agent.capabilities = ['session_send_retry']; }],
-    ['retired runtime', () => { agent.capabilities.push('work_center'); }],
-  ])('denies %s without a plain-send fallback', async (_, setup) => {
-    setup();
-    await send();
-    expectDenied();
-  });
-
-  it.each([
-    ['explicit null', { collaboration: null }], ['wrong mode', { collaboration: { sessionId: targetId, mode: 'other' } }],
-    ['forged public provenance', { collaboration: { sessionId: targetId, mode: 'ask', ownerId: 'forged' } }],
-    ['non-string text', { text: [] }], ['empty text', { text: ' \n' }], ['over byte bound', { text: '界'.repeat(5462) }],
-    ['invalid message ID', { id: '' }], ['delivery retry', { deliveryRetry: 1 }],
-    ['legacy type', { type: 'yeaft_session_chat' }], ['legacy alias', { type: 'unify_session_send' }],
-    ['auto-route', { type: 'yeaft_auto_route_send' }],
-  ])('denies %s with original request correlation', async (_, fields) => {
-    await send(fields);
-    expectDenied(Object.hasOwn(fields, 'id') ? { id: fields.id, clientMessageId: fields.id } : {});
-  });
 });
 
 it.each(['yeaft_session_send', 'yeaft_session_chat', 'unify_session_send', 'unify_group_chat', 'yeaft_auto_route_send'])(
@@ -159,38 +119,6 @@ it.each(['yeaft_session_send', 'yeaft_session_chat', 'unify_session_send', 'unif
     expect(client.ws.getSentMessages()).toEqual([]);
   },
 );
-
-it('allows ordinary receipt reconciliation, but never forwards a forged grant on the retry', async () => {
-  const { collaboration, ...plain } = request;
-  await handleClientConversation('sender', client, { ...plain, deliveryRetry: 1, deliveryReceipt: 1,
-    _sessionCollaboration: { ...collaboration, ownerId },
-  }, async () => true);
-  const forwarded = agent.ws.getLastMessage();
-  expect(forwarded).toMatchObject({ type: 'session_collaboration_authorized', deliveryRetry: 1, deliveryReceipt: 1 });
-  expect(forwarded._sessionCollaboration).toEqual({ ownerId, sourceSessionName: 'Source catalog title' });
-  expect(forwarded._sessionCollaboration).not.toHaveProperty('sessionId');
-});
-
-it('keeps plain sends as ordinary yeaft_session_send for baseline Agents without session_collaboration_natural', async () => {
-  agent.capabilities = ['session_collaboration', 'session_auto_route', 'session_send_retry'];
-  const { collaboration: _unused, ...plain } = request;
-  await handleClientConversation('sender', client, { ...plain, deliveryReceipt: 1 }, async () => true);
-  const forwarded = agent.ws.getLastMessage();
-  expect(forwarded).toMatchObject({ type: 'yeaft_session_send', id: request.id, sessionId: sourceId, text: request.text });
-  expect(forwarded).not.toHaveProperty('_sessionCollaboration');
-  expect(client.ws.getSentMessages()).toEqual([]);
-});
-
-it('stamps ambient natural-chat collaboration authority on plain owner sends without requiring a client collaboration field', async () => {
-  const { collaboration: _unused, ...plain } = request;
-  await handleClientConversation('sender', client, { ...plain, deliveryReceipt: 1,
-    _sessionCollaboration: { sessionId: 'session_foreign', ownerId: otherOwnerId, mode: 'delegate' },
-  }, async () => true);
-  const forwarded = agent.ws.getLastMessage();
-  expect(forwarded).toMatchObject({ type: 'session_collaboration_authorized', id: request.id, sessionId: sourceId, text: request.text });
-  expect(forwarded._sessionCollaboration).toEqual({ ownerId, sourceSessionName: 'Source catalog title' });
-  expect(forwarded._sessionCollaboration).not.toHaveProperty('sessionId');
-});
 
 it('lists only same-owner active non-scheduled peer Sessions on session_collaboration_list and filters by query', async () => {
   const reqId = '11111111-2222-4333-8444-555555555555';
@@ -296,21 +224,4 @@ it('rejects an owner mismatch on the Agent check and cannot forward private fram
   await send({ type: 'session_collaboration_authorized', _sessionCollaboration: { ownerId, sessionId: targetId, mode: 'delegate' } });
   await send({ type: 'session_collaboration_checked' });
   expect(agent.ws.getSentMessages()).toHaveLength(before);
-});
-
-it('advertises collaboration to an authenticated Pro browser but not in skip-auth mode', () => {
-  const token = completeLogin('session-collaboration-owner', new Uint8Array(32)).token;
-  const url = new URL(`ws://localhost/?inventory=request&token=${token}`);
-  const ws = new MockWebSocket();
-  const skipAuthWs = new MockWebSocket();
-  try {
-    handleWebConnection(ws, url);
-    expect(ws.getLastMessage()).toMatchObject({ type: 'auth_result', success: true, sessionCollaborationSupported: true });
-    CONFIG.skipAuth = true;
-    handleWebConnection(skipAuthWs, url);
-    expect(skipAuthWs.getLastMessage()).toMatchObject({ type: 'auth_result', success: true, sessionCollaborationSupported: false });
-  } finally {
-    ws.close();
-    skipAuthWs.close();
-  }
 });

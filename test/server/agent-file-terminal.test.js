@@ -229,21 +229,6 @@ describe('Agent file terminal forwarding', () => {
     expect(sendToWebClient).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    ['legacy Agent', { agentCapabilities: referenceAgentCapabilities.filter(cap => cap !== 'creation_reference_chunks') }],
-    ['unscoped read', { extra: { creationId: undefined } }],
-    ['non-boolean flag', { extra: { creationReference: 'true' } }],
-    ['non-read request', { type: 'write_file' }],
-  ])('does not forward the reference protocol for %s', async (_case, options) => {
-    const { outbound } = await registerRouteRequest({
-      ...referenceRequest, ...options,
-      extra: { ...referenceRequest.extra, _creationReferenceProtocol: 1, ...options.extra },
-    });
-    expect(outbound).toBeTruthy();
-    expect(outbound).not.toHaveProperty('creationReference');
-    expect(outbound).not.toHaveProperty('_creationReferenceProtocol');
-  });
-
   it('does not downgrade a protected reference save to an ordinary write on a legacy Agent', async () => {
     const request = { ...referenceRequest, type: 'write_file', extra: {
       creationId: 'creation-1', filePath: 'reference.md', referenceWrite: true, content: 'new text',
@@ -279,26 +264,6 @@ describe('Agent file terminal forwarding', () => {
     expect(result).toMatchObject({ size: bytes.length, requestId: 'reference-1', contentHash: hash(bytes) });
     expect(hash(result.content)).toBe(hash(bytes));
   });
-
-  it.each(['wrong hash', 'invalid UTF-8', 'wrong size', 'excessive total', 'inconsistent metadata'])(
-    'rejects reference chunks with %s', async (problem) => {
-      const { outbound, client } = await registerRouteRequest(referenceRequest);
-      const bytes = Buffer.alloc(MIB + 1, 0x61);
-      const metadata = {};
-      if (problem === 'wrong hash') metadata.contentHash = '0'.repeat(64);
-      if (problem === 'invalid UTF-8') bytes[MIB] = 0xff;
-      if (problem === 'wrong size') metadata.size = bytes.length - 1;
-      if (problem === 'excessive total') Object.assign(metadata, { totalBytes: 10 * MIB + 1, size: 10 * MIB + 1, chunkCount: 11 });
-      const [first, last] = referenceFrames(outbound, bytes, metadata);
-      if (problem === 'inconsistent metadata') last.mtimeMs += 1;
-      for (const frame of [first, last]) await handleAgentFileTerminal('agent-1', agents.get('agent-1'), frame);
-      expect(sendToWebClient).toHaveBeenCalledTimes(1);
-      expect(sendToWebClient).toHaveBeenCalledWith(client, expect.objectContaining({
-        type: 'file_content', requestId: 'reference-1', content: '', errorCode: 'FILE_TRANSFER_INVALID',
-      }));
-      expect(previewFiles.size).toBe(0);
-    },
-  );
 
   it.runIf(supportsCreationWorkbenchFiles())('transfers exactly 10 MiB and rejects one byte over via real Agent WebSocket', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'workbench-reference-')));

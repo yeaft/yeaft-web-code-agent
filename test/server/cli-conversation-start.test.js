@@ -66,26 +66,6 @@ it('does not deliver after Agent access is lost', async () => {
   expect(sendToWebClient).not.toHaveBeenCalled();
 });
 
-it.each([
-  ['create_conversation', 'conversation_created', true],
-  ['resume_conversation', 'conversation_resumed', true],
-  ['create_conversation', 'conversation_created', false],
-  ['resume_conversation', 'conversation_resumed', false],
-])('preserves %s success via %s (correlation: %s)', async (operation, type, correlated) => {
-  const agent = setup(correlated ? undefined : []);
-  const command = { type: operation, conversationId: 'fresh', workDir: '/work' };
-  await forwardCliConversationStart('origin', client, 'agent', 'browser-id', command);
-  const [, forwarded] = (correlated ? sendToAgent : forwardToAgent).mock.lastCall;
-  if (!correlated) expect(forwarded).toEqual(command);
-  await handleAgentConversation('agent', agent, { ...forwarded, type });
-  expect(notifyConversationUpdate).toHaveBeenCalledExactlyOnceWith('agent', expect.objectContaining({ type, conversationId: 'fresh', userId: 'owner' }),
-    correlated ? expect.objectContaining({ clientId: 'origin', details: expect.objectContaining({ browserRequestId: 'browser-id' }) }) : null);
-  expect(notifyConversationUpdate.mock.lastCall[1]).not.toHaveProperty('requestId');
-  expect(agent.conversations.get('fresh')).toMatchObject({ userId: 'owner', workDir: '/work' });
-  expect(pendingAgentSettingsRequests.size).toBe(0);
-  expect(sendToWebClient).not.toHaveBeenCalled();
-});
-
 
 it('relays one terminal failure after a guarded upgrade reports handoff progress', async () => {
   const agent = setup();

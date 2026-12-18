@@ -1,5 +1,15 @@
+import { relative } from 'node:path';
 import { defineConfig } from 'vitest/config';
-import { CORE_TEST_FILES } from './scripts/test-suite-manifest.mjs';
+import { BaseSequencer } from 'vitest/node';
+import { CORE_TEST_FILES, normalizeTestPath } from './scripts/test-suite-manifest.mjs';
+import { workerBudget, testPriority } from './scripts/test-schedule.mjs';
+
+class LongTestsFirst extends BaseSequencer {
+  async sort(files) {
+    const priority = spec => testPriority(normalizeTestPath(relative(this.ctx.config.root, spec.moduleId)));
+    return (await super.sort(files)).sort((a, b) => priority(a) - priority(b));
+  }
+}
 
 export default defineConfig({
   plugins: [{
@@ -15,7 +25,12 @@ export default defineConfig({
     testTimeout: 10000,
     hookTimeout: 10000,
     pool: 'forks',
-    fileParallelism: false,
+    isolate: true,
+    maxWorkers: workerBudget(),
+    // Share only Node's compiled bytecode, never module state or test results.
+    env: { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE ?? `${import.meta.dirname}/node_modules/.cache/vitest-node` },
+    sequence: { sequencer: LongTestsFirst },
+    setupFiles: ['./test/helpers/isolate-db.js'],
     // The full gate runs every registered Vitest file. New test files belong in the manifest.
     include: [...CORE_TEST_FILES],
     // Dot-dir worktrees may appear at different depths depending on who
