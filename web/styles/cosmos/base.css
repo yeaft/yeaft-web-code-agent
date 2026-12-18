@@ -380,6 +380,24 @@
 }
 
 /* ── Toast & Drag Ghost ── */
+.cosmos-intelligence-alert {
+  position: fixed;
+  inset-inline-end: max(12px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+  z-index: 74;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  padding: 8px 12px;
+  background: var(--surface-0);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+}
+
 .cosmos-toast {
   position: fixed;
   left: 50%;

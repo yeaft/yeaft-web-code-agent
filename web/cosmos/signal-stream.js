@@ -4,7 +4,7 @@
  * Unifies all actionable planetary signals into a single priority-ordered feed
  * anchored to the top-right corner of the universe:
  *   0. waiting — AskUser prompts requiring confirmation (amber)
- *   1. unread  — Finished background replies & scheduled task completions (planet atmosphere accent)
+ *   1. unread  — Intelligence issues, finished background replies & scheduled task completions
  *   2. running — Lightweight 1-line active turns that smoothly evolve in-place into unread replies on completion
  */
 import { formatRelativeTime } from './agent-projection.js';
@@ -38,6 +38,7 @@ function scheduledStatusText(notice, t) {
  */
 export function computeSignalStateSignature(item) {
   if (!item || !item.kind) return '';
+  if (item.intelligenceId) return `intelligence\u001f${item.intelligenceId}`;
   if (item.kind === 'waiting') {
     const askToken = item.askRequestId || item.askTurnId || item.preview || '';
     return `waiting\u001f${askToken}`;
@@ -65,6 +66,7 @@ export function buildCosmosSignalStream({
   projectedAgents = [],
   agentToPlanet = {},
   scheduledTaskNotifications = [],
+  intelligenceSignals = [],
   dismissedSignals = null,
   activeDrawerKey = '',
   nowMs = Date.now(),
@@ -215,12 +217,39 @@ export function buildCosmosSignalStream({
     });
   }
 
+  for (const issue of intelligenceSignals || []) {
+    if (!issue?.id || !['day', 'week', 'month'].includes(issue.period)) continue;
+    const signalKey = `intelligence:${issue.id}`;
+    if (bySignalKey.has(signalKey)) continue;
+    const activityAt = parseMs(issue.createdAt);
+    bySignalKey.set(signalKey, {
+      signalKey,
+      kind: 'unread',
+      priority: issue.alert ? 0.5 : 1,
+      agentName: t?.('cosmos.signals.intelligenceTitle') || 'Cosmic Web',
+      sessionTitle: t?.(`cosmos.signals.intelligencePeriod.${issue.period}`) || issue.period,
+      preview: issue.alert
+        ? (t?.('cosmos.signals.intelligenceAlert') || 'A major intelligence alert is ready')
+        : (t?.('cosmos.signals.intelligenceReady') || 'An intelligence issue is ready'),
+      intelligenceId: issue.id,
+      intelligenceAlert: issue.alert === true,
+      activityAt,
+      timeLabel: formatRelativeTime(activityAt, nowMs, isEn),
+      dismissible: true,
+    });
+  }
+
   const rawItems = Array.from(bySignalKey.values());
   const rawSignatures = {};
   const items = [];
   for (const item of rawItems) {
     const stateSignature = computeSignalStateSignature(item);
     item.stateSignature = stateSignature;
+    // Issue dismissals come from the server snapshot, never the Session dismissal cache.
+    if (item.intelligenceId) {
+      items.push(item);
+      continue;
+    }
     rawSignatures[item.signalKey] = stateSignature;
     const dismissedSig = readDismissedSignature(dismissedSignals, item.signalKey);
     if (dismissedSig && dismissedSig === stateSignature) continue;

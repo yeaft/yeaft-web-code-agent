@@ -136,6 +136,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/web/waiting-hoops.test.js",
   "test/web/cosmos-ui.test.js",
   "test/web/cosmos-web-evidence.test.js",
+  "test/web/cosmos-intelligence-signals.test.js",
   "test/web/cosmos-creations.test.js",
   "test/web/cosmos-web.test.js",
   "test/web/boss-key.test.js",

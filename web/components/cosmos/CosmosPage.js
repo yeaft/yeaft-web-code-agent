@@ -150,8 +150,12 @@ export function buildCosmicWebDispatchMessage(
 
 export default {
   name: 'CosmosPage',
-  props: { initialSession: { type: Object, default: null } },
-  emits: ['initial-session-opened'],
+  props: {
+    initialSession: { type: Object, default: null },
+    markIntelligenceRead: { type: Function, default: null },
+    offerIntelligenceDesktop: { type: Boolean, default: false },
+  },
+  emits: ['initial-session-opened', 'enable-intelligence-desktop'],
   components: {
     CosmosQuickComposer,
     CosmosConversationDrawer,
@@ -623,6 +627,8 @@ export default {
         :stream-hidden="signalStreamHidden"
         :suppressed="constantsOpen || isObservingEvent"
         :suppress-floating="signalFloatingSuppressed"
+        :offer-intelligence-desktop="offerIntelligenceDesktop"
+        @enable-intelligence-desktop="$emit('enable-intelligence-desktop')"
         @open-signal="onOpenSignal"
         @dismiss-signal="onDismissSignal"
         @mark-all-read="onMarkAllSignalsRead"
@@ -1125,6 +1131,7 @@ export default {
       projectedAgents: projectedAgentList.value,
       agentToPlanet: assignments.value.agentToPlanet,
       scheduledTaskNotifications: store.scheduledTaskNotifications || [],
+      intelligenceSignals: cosmicWebStore.intelligenceSignals,
       dismissedSignals: activeDismissedSignals.value,
       activeDrawerKey: activeDrawerSessionKey.value,
       nowMs: nowTick.value,
@@ -2969,7 +2976,22 @@ export default {
       return false;
     }
 
+    function openIntelligenceIssue(issueId) {
+      closeSignalPopover();
+      constantsOpen.value = false;
+      voyageOverlayRef.value?.closeAtlas?.();
+      webOverlayRef.value?.closeDomainMenu?.();
+      if (currentBand.value !== 'web' || scaleBand(anim.targetScaleLog) !== 'web') {
+        jumpToScale(24);
+        // The issue reader must open even if the canvas is idle or still loading.
+        anim.scaleLog = 24;
+        currentBand.value = 'web';
+      }
+      return cosmicWebStore.openDailyBriefing({ issueId });
+    }
+
     function onOpenSignal(item) {
+      if (item?.intelligenceId) return openIntelligenceIssue(item.intelligenceId);
       if (!item?.agentId) return;
       const targetSession = item.session || { id: item.sessionId, runtimeProvider: 'yeaft' };
       if (!projectedAgentsMap.value[item.agentId] || !hasProjectedOrKnownSession(item.agentId, targetSession)) {
@@ -2988,8 +3010,15 @@ export default {
       openSessionInDrawer(item.agentId, targetSession);
     }
 
+    async function markIntelligenceRead(id) {
+      const result = await props.markIntelligenceRead?.(id);
+      if (result === false) showToast($t('cosmos.signals.intelligenceReadFailed'));
+      return result === true;
+    }
+
     function onDismissSignal(item, { forceAcknowledge = false } = {}) {
       if (!item) return;
+      if (item.intelligenceId) return markIntelligenceRead(item.intelligenceId);
       const sig = item.stateSignature || computeSignalStateSignature(item);
       if (item.signalKey && sig) {
         if (typeof store.dismissCosmosSignal === 'function') {
@@ -3007,15 +3036,17 @@ export default {
       }
     }
 
-    function onMarkAllSignalsRead() {
+    async function onMarkAllSignalsRead() {
+      const items = signalStream.value.items;
       if (typeof store.acknowledgeAllYeaftSessionSignals === 'function') {
         store.acknowledgeAllYeaftSessionSignals();
       } else {
-        for (const item of signalStream.value.items) {
-          if (item.kind === 'unread') onDismissSignal(item);
+        for (const item of items) {
+          if (item.kind === 'unread' && !item.intelligenceId) onDismissSignal(item);
         }
       }
-      if (signalPopoverOpen.value && signalStream.value.waitingCount === 0 && signalStream.value.runningCount === 0) {
+      const results = await Promise.all(items.filter(item => item.intelligenceId).map(onDismissSignal));
+      if (results.every(Boolean) && signalPopoverOpen.value && signalStream.value.waitingCount === 0 && signalStream.value.runningCount === 0) {
         closeSignalPopover({ restoreFocus: true });
       }
     }
@@ -3935,7 +3966,7 @@ export default {
       onClickGalaxyStar, onDblClickGalaxyStar, openGalaxyCreation,
       onHoverCardEnter, onHoverCardLeave, onHoverCardFocusOut, onStageWheel, jumpToScale,
       openSessionJump, openSessionInDrawer, openAgentConversationFromQuick, openCosmosSessionSearch, onDrawerSelectSession, toggleWorkbenchWiden, closeQuickComposer, closeDrawer, onReturnToGalaxy,
-      onToggleConstants, onToggleSignalTrigger, focusSignalTrigger, closeSignalPopover, onOpenSignal, onDismissSignal, onMarkAllSignalsRead,
+      onToggleConstants, onToggleSignalTrigger, focusSignalTrigger, closeSignalPopover, openIntelligenceIssue, onOpenSignal, onDismissSignal, onMarkAllSignalsRead,
       openQuickComposerFromDrawer, onDrawerResizeStart, onDrawerResize, onDrawerResizeEnd, onDrawerResizeReset,
       emitTelemetryBeam, onAutoRouted, jumpToWaitingAgent, assignFromMenu,
       onObserveEvent, onFocusDistantEvent, onReturnFromEvent, onStopEvent, onToggleAutoEvents, onToggleAutoZoom, onTogglePauseEvent, onReplayEvent, onNextRandomEvent, onSetEventZoom, onResetEventView, onScrubEvent,
