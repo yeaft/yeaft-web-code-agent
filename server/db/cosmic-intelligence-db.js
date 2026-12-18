@@ -161,13 +161,18 @@ export function signals(userId) {
     .map(row => ({ ...row, alert: !!row.alert, desktop: !!row.desktop }));
 }
 
-// A lost response must not consume delivery. The same client can resume its
-// short lease; a different client can take over only once it expires.
+// Replaying a lost response must not extend the lease. Once it expires, the
+// previous holder yields two polling intervals to other devices. Enforce this
+// in SQLite even if that client never receives a response to back off on.
 export function claim(userId, id, token, now) {
-  return !!sql(`UPDATE cw_intelligence_issues SET lease_token=?, lease_until=?
-    WHERE user_id=? AND id=? AND state='ready' AND read=0 AND notify=1 AND desktop=1 AND claimed=0
-    AND created_at>? AND (lease_until<=? OR lease_token=?)`)
-    .run(token, now + 120_000, userId, id, now - DAY_MS, now, token).changes;
+  const row = sql(`UPDATE cw_intelligence_issues SET lease_token=$token,
+      lease_until=CASE WHEN lease_until>$now THEN lease_until ELSE $now+120000 END
+    WHERE user_id=$user AND id=$id AND state='ready' AND read=0 AND notify=1 AND desktop=1 AND claimed=0
+      AND created_at>$cutoff AND (
+        (lease_token=$token AND lease_until>$now+10000) OR
+        (lease_until<=$now AND (lease_token IS NOT $token OR lease_until<=$now-120000))
+      ) RETURNING lease_until`).get({ token, now, user: userId, id, cutoff: now - DAY_MS });
+  return row ? row.lease_until - now : 0;
 }
 
 export function delivered(userId, id, token) {

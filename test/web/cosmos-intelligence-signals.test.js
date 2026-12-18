@@ -135,6 +135,20 @@ describe('root-owned intelligence signal polling', () => {
     expect(a.notices).toHaveLength(1);
   });
 
+  it('yields the next polling window after consecutive lost claim responses', async () => {
+    const issue = item('daily', { desktop: true });
+    const fetcher = vi.fn(async url => {
+      if (url.endsWith('/signals')) return ok({ items: [issue] });
+      throw Error('claim response lost');
+    });
+    const a = makeClient({ fetcher });
+    a.bind(); await idle();
+    await a.client.refresh();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/claim'))).toHaveLength(2);
+    expect(a.notices).toHaveLength(0);
+  });
+
   it('does not consume a desktop claim without permission, and refreshes after a user grant', async () => {
     const fetcher = vi.fn(async url => url.endsWith('/signals')
       ? ok({ items: [item('week', { period: 'week', desktop: true })] }) : ok({ claimed: true }));

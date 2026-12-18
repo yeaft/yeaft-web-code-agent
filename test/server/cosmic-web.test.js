@@ -228,7 +228,7 @@ describe('Cosmic intelligence repository', () => {
     const latest = days.at(-1);
     expect(intelligence.signals('alice').map(({ id }) => id)).toEqual([browserOnly.id, ...days.slice(-9).reverse().map(({ id }) => id)]);
     expect(intelligence.signals('alice')[1]).toEqual({ id: latest.id, date: latest.date, period: 'day', alert: false, createdAt: latest.createdAt, desktop: true });
-    const claim = (owner, id) => intelligence.claim(owner, id, 'client', latest.createdAt);
+    const claim = (owner, id) => intelligence.claim(owner, id, 'client', latest.createdAt) > 0;
     expect(claim('bob', latest.id)).toBe(false);
     expect(claim('alice', silent.id)).toBe(false);
     expect(claim('alice', browserOnly.id)).toBe(false);

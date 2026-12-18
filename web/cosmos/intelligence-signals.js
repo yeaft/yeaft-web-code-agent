@@ -108,8 +108,16 @@ export function createIntelligenceSignals({
     if (!canNotify() || session.backoff.get(item.id) > Date.now()) return;
     const started = Date.now();
     const result = await request(session, '/claim', item.id, session.token);
-    if (!isCurrent(session) || !result?.claimed || !isUnread(session, item.id) || !canNotify()
-      || Date.now() - started > REQUEST_MS) return;
+    if (!isCurrent(session)) return;
+    if (!result) {
+      if (session.uncertain.has(item.id)) session.backoff.set(item.id, started + 180_000);
+      session.uncertain.add(item.id);
+      return;
+    }
+    session.uncertain.delete(item.id);
+    const leaseMs = result.leaseMs ?? 120_000;
+    if (!result.claimed || !isUnread(session, item.id) || !canNotify()
+      || Date.now() - started > REQUEST_MS || Date.now() - started >= leaseMs) return;
     // If show never fires or this platform rejects window notifications, give
     // another device a chance after lease expiry instead of continually renewing.
     session.backoff.set(item.id, started + 240_000);
@@ -122,7 +130,7 @@ export function createIntelligenceSignals({
       session.desktop.set(item.id, notice);
       notice.onshow = () => {
         if (!isCurrent(session) || session.desktop.get(item.id) !== notice) return;
-        if (Date.now() - started >= 120_000) return closeDesktop(session, item.id);
+        if (Date.now() - started >= leaseMs) return closeDesktop(session, item.id);
         session.shown.add(item.id);
         void acknowledge(session, item.id);
       };
@@ -212,7 +220,7 @@ export function createIntelligenceSignals({
     active = next ? {
       ...next, controller: new AbortController(), items: [], reads: new Map(),
       token: Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join(''),
-      desktop: new Map(), shown: new Set(), delivered: new Set(), backoff: new Map(), alerted: new Set(), poll: null,
+      desktop: new Map(), shown: new Set(), delivered: new Set(), uncertain: new Set(), backoff: new Map(), alerted: new Set(), poll: null,
     } : null;
     publish([]);
     // Auth may update owner, generation and authenticated state in one synchronous action.

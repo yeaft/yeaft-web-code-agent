@@ -207,7 +207,8 @@ export function createIntelligence({ now, active, preferences, clusters, request
     claim(user, body) {
       check(user);
       checkLease(body);
-      return { claimed: settingsFor(user).settings.desktop && db.claim(user, body.id, body.token, now()) };
+      const leaseMs = settingsFor(user).settings.desktop ? db.claim(user, body.id, body.token, now()) : 0;
+      return { claimed: leaseMs > 0, leaseMs };
     },
     delivered(user, body) {
       check(user);

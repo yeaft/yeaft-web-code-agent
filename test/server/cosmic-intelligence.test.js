@@ -74,7 +74,15 @@ describe('Personal intelligence', () => {
     expect((await claim(first)).body.claimed).toBe(true);
     expect((await claim(second)).body.claimed).toBe(false);
     expect(intel.signals(user.id).items[0].desktop).toBe(true);
-    time += 121000;
+    // A keeps losing responses at every 60s poll. The second poll must not renew
+    // the lease, and A cannot reclaim before B's next offset poll at 150s.
+    time += 60_000;
+    expect((await claim(first)).body).toEqual({ claimed: true, leaseMs: 60_000 });
+    time += 30_000;
+    expect((await claim(second)).body.claimed).toBe(false);
+    time += 30_000;
+    expect((await claim(first)).body.claimed).toBe(false);
+    time += 30_000;
     expect((await claim(second)).body.claimed).toBe(true);
     expect((await ack(first)).body.delivered).toBe(false);
     expect((await ack(second)).body.delivered).toBe(true);
