@@ -340,6 +340,80 @@ const mark = (el, text) => el.evaluate((node, target) => {
   node.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
 }, text);
 
+test('reference panes: drag, keyboard, reset, restore and keep manuscript space with versions open', async ({ page }) => {
+  await page.setViewportSize({ width: 1580, height: 840 });
+  await writingFixture(page, sentence, async ({ snapshot, editor }) => {
+    await openRefs(page);
+    const rail = page.locator('.writing-rail'), grip = page.locator('.writing-resize');
+    const widths = el => el.evaluate(node => node.offsetWidth);
+    async function drag(handle, dx) {
+      const { x, y, width, height } = await handle.boundingBox();
+      await page.mouse.move(x + width / 2, y + height / 2);
+      await page.mouse.down();
+      await page.mouse.move(x + width / 2 + dx, y + height / 2, { steps: 4 });
+      await page.mouse.up();
+    }
+    await expect(grip).toBeVisible();
+    await drag(grip, -80);
+    await expect.poll(() => widths(rail)).toBe(420);
+    await grip.press('ArrowRight');
+    await expect.poll(() => snapshot()?.board.width).toBe(404);
+    await page.reload();
+    await expect.poll(() => widths(rail)).toBe(404);
+    await page.locator('.canvas-versions-trigger').click();
+    const side = page.locator('.canvas-side-resize'), versions = page.locator('.canvas-versions-panel');
+    await expect(side).toBeVisible();
+    await drag(side, 40);
+    await expect.poll(() => widths(versions)).toBe(400);
+    await side.dblclick();
+    await expect.poll(() => widths(versions)).toBe(440);
+    await grip.press('End');
+    expect(await widths(page.locator('.canvas-doc-scroll'))).toBeGreaterThanOrEqual(340);
+    await page.setViewportSize({width: 1150, height: 840});
+    await expect(side).toBeHidden();
+    await expect(grip).toBeVisible();
+    await grip.press('Home');
+    await expect.poll(() => widths(versions)).toBe(340);
+    await expect(rail).toBeVisible();
+    await expect(editor).toHaveValue(sentence);
+    await page.locator('.focus-writing').click();
+    await expect(page.getByRole('separator')).toHaveCount(0);
+    await page.locator('.focus-writing').click();
+    await page.setViewportSize({width: 320, height: 760});
+    await expect(page.getByRole('separator')).toHaveCount(0);
+  });
+});
+
+test('reference limit: a 10 MiB UTF-8 plan supports local edits, never saves an unreadable oversized file', async ({page}) => {
+  test.setTimeout(90000);
+  const limit = 10 * 1024 * 1024;
+  const tail = '\r\n# Last\r\nEnd\r\n';
+  const line = '文'.repeat(85) + '\n';
+  const rest = limit - Buffer.byteLength(tail);
+  const prefix = line.repeat(Math.floor(rest / 256)) + 'x'.repeat(rest % 256);
+  const sources = { 'plan.md': prefix + tail };
+  await writingFixture(page, sentence, async ({ editor }) => {
+    await openRefs(page);
+    await pin(page, 'plan.md');
+    const cards = page.locator('.ref-card');
+    await cards.first().locator('.ref-headings').selectOption('0', { timeout: 30000 });
+    await expect(cards.last().locator('.ref-text')).toHaveValue('End\n');
+    await cards.last().locator('.ref-start-edit').click();
+    await cards.last().locator('.ref-edit').fill('# Last\nEnd!\n');
+    await cards.last().locator('.ref-save').click();
+    await expect(page.locator('.ref-notice')).toContainText('10 MiB');
+    expect(sources['plan.md'] === prefix + tail).toBe(true);
+    await cards.last().locator('.ref-edit').fill('# Last\n完\n');
+    await cards.last().locator('.ref-save').click();
+    await expect.poll(() => sources['plan.md'] === prefix + tail.replace('End', '完')).toBe(true);
+    await expect(editor).toHaveValue(sentence);
+    sources['plan.md'] += 'x';
+    await page.locator('.ref-refresh').click();
+    await expect(cards.first()).toContainText('10 MiB', { timeout: 20000 });
+    await expect(cards.first().locator('.ref-text')).toHaveCount(0);
+  }, { sources });
+});
+
 test('reference J/L: compose across three sources, update only second heading, stale external edit keeps both sides', async ({ page }) => {
   const sources = { 'story.md': '# Day\r\nFirst\r\n# Day\r\nSecond\r\n# End\r\nLater', 'speaker.md': 'Ada: careful', 'world.txt': 'A quiet room' };
   await writingFixture(page, sentence, async ({ editor, selectLast, release, calls, snapshot }) => {

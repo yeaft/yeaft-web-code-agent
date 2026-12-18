@@ -27,6 +27,7 @@ import SvgPreview from '../files/SvgPreview.js';
 import CanvasInlineEditPopover from './CanvasInlineEditPopover.js';
 import CanvasReadingQaPopover, { isAgentAiCapable } from './CanvasReadingQaPopover.js';
 import CanvasReviewPanel from './CanvasReviewPanel.js';
+import PaneResizeHandle from '../PaneResizeHandle.js';
 import CanvasVersionsPanel from './CanvasVersionsPanel.js';
 import CanvasVersionCompareStage from './CanvasVersionCompareStage.js';
 
@@ -571,7 +572,7 @@ export function applyTextReplacement(content, anchor) {
 
 export default {
   name: 'FileCanvasView',
-  components: { SvgPreview, InlineActions, InlineDesk, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel, CanvasVersionsPanel, CanvasVersionCompareStage },
+  components: { SvgPreview, InlineActions, InlineDesk, CanvasInlineEditPopover, CanvasReadingQaPopover, CanvasReviewPanel, CanvasVersionsPanel, CanvasVersionCompareStage, PaneResizeHandle },
   props: {
     file: { type: Object, required: true },
     routeKey: { type: String, default: '' },
@@ -998,7 +999,7 @@ export default {
           >{{ tr('creation.versions.tabReference', 'Reference') }}</button>
         </div>
 
-        <div class="canvas-doc-layout" :class="{ 'focus-writing-mode': focusWriting, 'has-versions-open': showVersionsButton && versionsOpen, 'is-narrow-ref': showVersionsButton && versionsOpen && versionsNarrowTab === 'reference' }">
+        <div class="canvas-doc-layout" :class="{ 'focus-writing-mode': focusWriting, 'has-versions-open': showVersionsButton && versionsOpen, 'is-narrow-ref': showVersionsButton && versionsOpen && versionsNarrowTab === 'reference', 'stack-writing-tools': panes.stack }">
           <CanvasReadingQaPopover
             :visible="studyQaPanel.visible"
             scope="document"
@@ -1163,7 +1164,12 @@ export default {
             </div>
           </div>
 
-          <InlineDesk v-if="writing.supported" :key="writing.key" ref="desk" v-show="docMode === 'edit' && !compareStageVisible && (desk?.open || (desk?.ready && desk?.state.board.open))"
+          <PaneResizeHandle v-if="panes.wide && panes.rail && desk.ready" class="writing-resize"
+            :controls="paneId + '-writing'" :label="desk.state.board.open ? $t('creation.ref.width') : $t('creation.writing.title')"
+            :min-size="248" :max-limit="panes.railMax" :min-remaining="340" :default-size="340"
+            :model-value="panes.width" @update:model-value="desk.state.board.width = $event" />
+          <InlineDesk v-if="writing.supported" :key="writing.key" ref="desk" v-show="panes.rail"
+            :id="paneId + '-writing'" :style="{ '--reference-width': panes.width + 'px' }"
             :workspace-files="workspaceFiles" :source-busy="sourceBusy"
             :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :resume-view-key="resumeViewKey"
             :file="file" :file-path="persistedDocKey" :model-session-id="modelSessionId" :route-key="routeKey" :category="category"
@@ -1171,7 +1177,12 @@ export default {
             @change="writing.publish" @dismiss="writing.dismiss" @resume="writing.resume" @locate="writing.locate" />
 
           <!-- Document Versions & Compare Panel (mutually exclusive with Review) -->
+          <PaneResizeHandle v-if="panes.wide && panes.side && !panes.stack" class="canvas-side-resize"
+            :controls="paneId + '-' + panes.side" :label="reviewOpen ? tr('creation.review.panelTitle', 'Review Team') : tr('creation.versions.panelTitle', 'Versions')"
+            :min-size="300" :max-limit="panes.sideMax" :min-remaining="340" :default-size="reviewOpen ? 340 : 440"
+            :model-value="panes.sideWidth" @update:model-value="resizeSide" />
           <CanvasVersionsPanel
+            :id="paneId + '-versions'" :style="panes.style"
             :visible="showVersionsButton && versionsOpen"
             :agent-id="agentId"
             :creation-id="creationId"
@@ -1232,6 +1243,7 @@ export default {
 
           <!-- Multi-Lens Review Panel -->
           <CanvasReviewPanel
+            :id="paneId + '-review'" :style="panes.style"
             :visible="reviewOpen"
             :agent-id="agentId"
             :creation-id="creationId"
@@ -2741,6 +2753,45 @@ export default {
       if (visible) tocOpen.value = false;
     });
 
+    // Measure the actual canvas (not the viewport): the file tree and chat
+    // can both resize independently. Never persist a temporary width clamp.
+    const paneId = `creation-canvas-${Vue.getCurrentInstance()?.uid}`;
+    const canvasWidth = Vue.ref(0);
+    Vue.watch(docScrollRef, (el, _, cleanup) => {
+      const layout = el?.parentElement;
+      if (!layout || !props.creationId || typeof ResizeObserver === 'undefined') return;
+      const measure = () => { canvasWidth.value = layout.clientWidth; };
+      const observer = new ResizeObserver(measure);
+      observer.observe(layout);
+      measure();
+      cleanup(() => observer.disconnect());
+    });
+    const sideKey = Vue.computed(() => props.resumeViewKey && `${props.resumeViewKey}:canvas-widths`);
+    const sideSizes = Vue.ref({});
+    Vue.watch(sideKey, key => { sideSizes.value = readCreationResume(key) || {}; }, { immediate: true });
+    const panes = Vue.computed(() => {
+      const desk = inline.desk.value;
+      const rail = writing.supported && docMode.value === 'edit' && !compareStageVisible.value
+        && !!(desk?.open || (desk?.ready && desk.state.board.open));
+      const side = reviewOpen.value ? 'review' : showVersionsButton.value && versionsOpen.value ? 'versions' : '';
+      const wide = !!props.creationId && canvasWidth.value > 720 && !focusWriting.value && !compareStageVisible.value;
+      const available = canvasWidth.value - 340;
+      const stack = wide && rail && !!side && available < 660;
+      const both = rail && side && !stack;
+      const preferred = sideSizes.value[side];
+      const sideWidth = Math.max(300, Math.min(720, available - (both ? 248 : 0),
+        Number.isInteger(preferred) ? preferred : side === 'review' ? 340 : 440));
+      const railMax = Math.min(660, available - (both ? sideWidth : 0));
+      const width = Math.max(248, Math.min(railMax, Number(desk?.state.board.width) || 340));
+      const sideMax = Math.min(720, available - (both ? width : 0));
+      const style = wide ? { width: `${stack ? width : sideWidth}px`, minWidth: '0', maxWidth: 'none', boxSizing: 'border-box' } : null;
+      return { wide, rail, side, stack, width, railMax, sideWidth, sideMax, style };
+    });
+    function resizeSide(width) {
+      sideSizes.value[panes.value.side] = width;
+      writeCreationResume(sideKey.value, sideSizes.value);
+    }
+
     const toggleVersions = () => {
       if (versionsOpen.value) {
         closeVersionsPanel();
@@ -3657,7 +3708,7 @@ export default {
       docScrollRef,
       readerContentRef,
       editorRef,
-      focusWriting, writing, desk: inline.desk, actions: inline.actions, previewMark: inline.previewMark,
+      focusWriting, panes, paneId, resizeSide, writing, desk: inline.desk, actions: inline.actions, previewMark: inline.previewMark,
       selectionBar,
       activePopoverVisible,
       activePopoverTop,

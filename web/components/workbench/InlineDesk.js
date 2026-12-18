@@ -45,8 +45,7 @@ export default {
     return { ...flow, refs, tr, label, delta, exceeds, send, line, exportDraft, copyDraft };
   },
   template: `
-    <div class="writing-rail" :class="{ 'has-board': ready && state.board.open, 'has-queue': open }"
-      :style="{ '--reference-width': state.board.width + 'px' }">
+    <div class="writing-rail" :class="{ 'has-board': ready && state.board.open, 'has-queue': open }">
     <ReferencePanel v-if="ready && state.board.open" :desk="refs" />
     <aside v-show="open" class="writing-desk" :aria-label="tr('title')" @keydown.esc.stop="close">
       <header class="writing-bar">

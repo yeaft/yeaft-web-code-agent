@@ -2998,7 +2998,8 @@
 
 .canvas-fuse-head > .pane-resize-handle:is(:hover, :focus-visible, .is-dragging)::after {
   height: 100%;
-  background: var(--text-secondary);
+  width: 2px;
+  background: var(--accent-blue);
 }
 
 .canvas-fuse-head,

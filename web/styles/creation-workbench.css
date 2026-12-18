@@ -636,7 +636,7 @@
   overflow: hidden;
 }
 
-.creation-wb-docs-pane > .pane-resize-handle {
+:is(.creation-wb-docs-pane, .canvas-doc-layout) > .pane-resize-handle {
   position: relative;
   z-index: 1;
   flex: 0 0 8px;
@@ -645,10 +645,20 @@
   touch-action: none;
 }
 
-.creation-wb-docs-pane > .pane-resize-handle:is(:hover, :focus-visible, .is-dragging)::after {
+:is(.creation-wb-docs-pane, .canvas-doc-layout) > .pane-resize-handle::after {
   content: '';
   position: absolute;
-  inset: 0 3px;
+  inset: 0;
+  margin: auto;
+  width: 3px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background: var(--border-color);
+}
+
+:is(.creation-wb-docs-pane, .canvas-doc-layout) > .pane-resize-handle:is(:hover, :focus-visible, .is-dragging)::after {
+  height: 100%;
+  width: 2px;
   background: var(--accent-blue);
 }
 

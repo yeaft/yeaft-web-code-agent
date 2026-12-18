@@ -1,4 +1,5 @@
 const labels = {
+  tooLarge: ['参考原件不能超过 10 MiB。请缩短内容后重试。','Reference files cannot exceed 10 MiB. Shorten the content and retry.'],
   quota: ['草稿容量不足。请先保存其他草稿，或只固定需要修改的选段。','Draft limit reached. Save other drafts or pin just the passage to edit.'],
   queued: ['已加入写作待办','Added to writing queue'], renew: ['原件已变动，核对后重新授权','Source changed. Review and reauthorize'],
   title: ['参考区','References'], focus: ['沉浸','Focus'], close: ['收起参考区','Close references'],

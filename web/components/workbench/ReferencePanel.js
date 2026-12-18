@@ -40,7 +40,6 @@ export default {
         </select>
         <details class="ref-settings">
           <summary>{{ tr('settings') }}</summary>
-          <label>{{ tr('width') }}<input type="range" min="248" max="660" step="8" v-model.number="board.width" /></label>
           <label><input type="checkbox" v-model="board.follow" />{{ tr('follow') }}</label>
           <button v-for="(path,i) of board.excluded" :key="path" class="btn-secondary" @click="board.excluded.splice(i,1)">{{ tr('allow') }} · {{ path }}</button>
         </details>
@@ -117,7 +116,7 @@ export default {
               </div>
             </details>
           </template>
-          <div v-else role="status">{{ tr('missingSource') }} <button class="btn-secondary" @click="desk.refresh(c.path)">{{ tr('refresh') }}</button>
+          <div v-else role="status">{{ tr(desk.oversized.has(c.path) ? 'tooLarge' : 'missingSource') }} <button class="btn-secondary" @click="desk.refresh(c.path)">{{ tr('refresh') }}</button>
             <select :aria-label="tr('rebind')" @change="desk.rebind(c,$event.target.value)"><option value="" disabled>{{ tr('rebind') }}</option><option v-for="p in desk.paths" :key="p">{{ p }}</option></select>
           </div>
           <details class="ref-more">

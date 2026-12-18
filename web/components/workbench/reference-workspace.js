@@ -7,7 +7,8 @@ import { sourcePath, identity, rawOffset, normalize, sections, pinRange, relocat
 
 const uid = () => globalThis.crypto?.randomUUID?.() || `pin-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const tr = key => t(`creation.ref.${key}`);
-const maxBytes = 2 * 1024 * 1024;
+const maxBytes = 10 * 1024 * 1024;
+const exceedsLimit = text => typeof text === 'string' && (text.length > maxBytes || new TextEncoder().encode(text).length > maxBytes);
 const sha = value => /^[a-f0-9]{64}$/.test(value);
 const snapshot = (file, card) => {
   const span = file && relocate(file, card.anchor);
@@ -28,6 +29,7 @@ export function useReferenceWorkspace(props, flow, emit) {
   const once = reactive(new Map());
   const files = shallowReactive(new Map()), revisions = shallowReactive(new Map()), loading = reactive(new Set());
   const selections = shallowReactive(new Map()), pending = new Map();
+  const oversized = reactive(new Set());
   const problem = ref(''), saving = ref(''), idea = ref(''), working = ref(''), note = ref('');
   const denied = computed(() => deniedPaths(board.value));
   const same = path => identity(path) === identity(props.filePath);
@@ -56,8 +58,16 @@ export function useReferenceWorkspace(props, flow, emit) {
   const read = async path => {
     if (closed || !paths.value.includes(path) || same(path)) return null;
     if (pending.has(path)) return pending.get(path);
-    const request = transport.request(props, { type: 'read_file', filePath: path })
-      .then(reply => libraryReadResponse(reply, maxBytes)).then(file => sha(file?.contentHash) ? file : null)
+    const request = transport.request(props, { type: 'read_file', filePath: path, creationReference: true })
+      .then(reply => {
+        if (reply.errorCode === 'REFERENCE_TOO_LARGE' || reply.size > maxBytes || exceedsLimit(reply.content)) {
+          oversized.add(path);
+          return null;
+        }
+        oversized.delete(path);
+        const file = libraryReadResponse(reply, maxBytes);
+        return sha(file?.contentHash) ? file : null;
+      })
       .catch(() => null).finally(() => pending.delete(path));
     pending.set(path, request);
     return request;
@@ -230,6 +240,7 @@ export function useReferenceWorkspace(props, flow, emit) {
       problem.value = tr('stale'); return;
     }
     const patch = undo ? { content: last.before } : patchSource(file, span, draft);
+    if (exceedsLimit(patch.content)) { problem.value = tr('tooLarge'); return; }
     if (patch.content === file.content) { delete card.edit; return; }
     saving.value = path;
     problem.value = '';
@@ -317,7 +328,7 @@ export function useReferenceWorkspace(props, flow, emit) {
     }
     if (flow.propose(card.result.text, pos.start, pos.end, queue)) problem.value = queue ? tr('queued') : '';
   }
-  return reactive({ board, available, mentions, resolvePin, visible, paths, files, revisions, saving, once, problem, working, idea, note, library, denied,
+  return reactive({ board, available, mentions, resolvePin, visible, paths, files, oversized, revisions, saving, once, problem, working, idea, note, library, denied,
     syncError: flow.syncError, prefs: flow.prefs, target: computed(() => props.selection), tr, same, busy, view, reader, toggle,
     pin, unpin, move, select, hasSelection: c => { const s = selections.get(c.id); return s && s.start !== s.end && s.hash === view(c)?.hash; }, clip, rebind, locate, mount, changePolicy, excluded, bound, refreshAll, refresh,
     edit, save, link, jump: card => emit('locate', card.link), remember, explore, use,
