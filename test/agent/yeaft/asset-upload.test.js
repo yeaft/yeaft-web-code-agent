@@ -103,12 +103,20 @@ it('stops a deleted Session’s in-flight image without delaying other Sessions'
     if (frame.type === 'yeaft_asset_chunk') outbox.removeSession('session');
     frames.push(frame);
   };
-  outbox.enqueue(candidate('a'.repeat(600 * 1024)));
-  outbox.enqueue({ ...candidate('YWJj'), sessionId: 'other-session' });
+  // Equal file timestamps are ordered by delivery ID. Start the chunked upload
+  // first so the other Session must make progress *after* cancellation.
+  const cancelledId = '01-cancelled-image';
+  const otherId = '02-surviving-image';
+  outbox.enqueue({ ...candidate('a'.repeat(600 * 1024)), deliveryId: cancelledId });
+  outbox.enqueue({ ...candidate('YWJj'), sessionId: 'other-session', deliveryId: otherId });
   await outbox.drain();
-  expect(frames.map(frame => [frame.type, frame.index])).toEqual([['yeaft_asset_chunk', 0], ['yeaft_asset_put', undefined]]);
-  expect(frames.at(-1).sessionId).toBe('other-session');
+  expect(frames).toMatchObject([
+    { type: 'yeaft_asset_chunk', index: 0, deliveryId: cancelledId, asset: { sessionId: 'session' } },
+    { type: 'yeaft_asset_put', deliveryId: otherId, sessionId: 'other-session' },
+  ]);
   expect(outbox.list()).toHaveLength(1);
+  expect(outbox.acknowledge(otherId)).toBe(true);
+  expect(outbox.list()).toEqual([]);
 });
 
 
