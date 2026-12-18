@@ -27,6 +27,7 @@ import { safeFetch } from './safe-fetch.js';
 import { cleanText, extractMarkupMedia, normalizeMedia, parseAttributes, parseFeedXml, parseTimestamp, resolveHttpUrl, scanMarkup } from './rss-parser.js';
 import { canonicalizeUrl } from './clusterer.js';
 
+export const SOURCE_EXCERPT_LIMIT = 1000;
 const record = (title, url, publishedAt, summaryExcerpt, hasHotMetric, media = []) => ({ title, url, publishedAt, summaryExcerpt, hasHotMetric, media });
 const segment = value => encodeURIComponent(value ?? '');
 const browser = { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' };
@@ -263,7 +264,7 @@ export async function fetchSource(sourceOrId, { fetcher = safeFetch, dnsLookup, 
     seen.add(canonical);
     const cleanedExcerpt = isRss ? String(k.summaryExcerpt ?? '') : cleanText(k.summaryExcerpt);
     const boundedExcerpt = (!isRss && typeof sanitizeExcerpt === 'function' ? sanitizeExcerpt(cleanedExcerpt) : cleanedExcerpt)
-      .replace(/\s+/gu, ' ').trim().slice(0, 1000);
+      .replace(/\s+/gu, ' ').trim().slice(0, SOURCE_EXCERPT_LIMIT);
     return [record(title, canonical, Math.min((isRss || ['36kr-quick', 'ithome'].includes(source.id) ? k.publishedAt : parseTimestamp(k.publishedAt)) ?? now, now), boundedExcerpt, !!k.hasHotMetric,
       isRss ? (k.media ?? []) : normalizeMedia([...(k.media ?? []), ...extractMarkupMedia(k.summaryExcerpt, canonical)], base))];
   }).sort((a, b) => b.publishedAt - a.publishedAt).slice(0, 60);

@@ -187,6 +187,7 @@ export default {
 
       // Failed media URLs (graceful hide on upstream error)
       failedMediaUrls: {},
+      decorativeCovers: {},
 
       // Keyboard navigation cursor index
       focusedFeedIdx: -1,
@@ -390,7 +391,7 @@ export default {
       return buildArticleFallbackMedia(
         this.webStore.articleData,
         this.articleRenderResult.inlineMedia,
-        this.failedMediaUrls,
+        { ...this.failedMediaUrls, ...this.decorativeCovers },
       );
     },
     articleQuality() {
@@ -692,6 +693,7 @@ export default {
       this.composerInput = '';
       this.agentPickerOpen = false;
       this.failedMediaUrls = {};
+      this.decorativeCovers = {};
       this.activePerspective = this.webStore?.prefs?.defaultPerspective || 'balanced';
       this.$nextTick(() => this.resetComposerHeight());
       if (id) {
@@ -701,6 +703,7 @@ export default {
     },
     'webStore.sourceSelectionRev'() {
       this.failedMediaUrls = {};
+      this.decorativeCovers = {};
     },
     'webStore.explicitSourceSwitchRev'() {
       this.composerInput = '';
@@ -2296,7 +2299,7 @@ export default {
                     :alt="m.caption || activeCluster?.headline || ''"
                     loading="lazy"
                     class="cw-media-img"
-                    @load="isDecorativeCover($event.target) && onMediaError(m)"
+                    @load="isDecorativeCover($event.target) && (decorativeCovers[m.proxyUrl] = true)"
                     @error="onMediaError(m)"
                   />
                   <span v-if="m.caption" class="cw-media-caption">{{ m.caption }}</span>

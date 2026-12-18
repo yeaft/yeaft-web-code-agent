@@ -98,6 +98,7 @@ export default {
       briefAgentId: '',
       copySuccess: false,
       failedMediaUrls: {},
+      decorativeCovers: {},
       PERSPECTIVE_OPTIONS,
     };
   },
@@ -175,7 +176,7 @@ export default {
       return buildArticleFallbackMedia(
         this.webStore.articleData,
         this.articleRenderResult.inlineMedia,
-        this.failedMediaUrls,
+        { ...this.failedMediaUrls, ...this.decorativeCovers },
       );
     },
     articleQuality() {
@@ -409,10 +410,12 @@ export default {
       this.agentPickerOpen = false;
       this.copySuccess = false;
       this.failedMediaUrls = {};
+      this.decorativeCovers = {};
       this.$nextTick(() => this.resetComposerHeight());
     },
     'webStore.sourceSelectionRev'() {
       this.failedMediaUrls = {};
+      this.decorativeCovers = {};
     },
     'webStore.explicitSourceSwitchRev'() {
       this.composerInput = '';
@@ -1226,7 +1229,7 @@ export default {
                     :alt="m.caption || cluster?.headline || ''"
                     loading="lazy"
                     class="cw-media-img"
-                    @load="isDecorativeCover($event.target) && onMediaError(m)"
+                    @load="isDecorativeCover($event.target) && (decorativeCovers[m.proxyUrl] = true)"
                     @error="onMediaError(m)"
                   />
                   <span v-if="m.caption" class="cw-media-caption">{{ m.caption }}</span>

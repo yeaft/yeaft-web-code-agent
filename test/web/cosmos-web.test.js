@@ -4227,6 +4227,9 @@ describe('Cosmic Web — Pinia store & interactive overlay', () => {
     expect(wrapper.find('.cw-article-flow').element.firstElementChild.classList.contains('cw-article-prose')).toBe(true);
     expect(wrapper.find('.cw-article-flow .cw-media-img').attributes('src')).toBe(img2Proxy);
     expect(wrapper.find('.cw-article-notice').exists()).toBe(true);
+    await wrapper.find('.cw-article-flow .cw-media-img').trigger('load'); // zero-size test image
+    expect(wrapper.find('.cw-article-flow .cw-media-tile').exists()).toBe(false);
+    expect(wrapper.vm.failedMediaUrls[img2Proxy]).toBeUndefined();
 
     // Search-only, blocked, truncated, and articleError + retry states render clean CTAs without auto-running AI
     webStore.articleData = { itemId: 'it-b', title: 'Hot Search', markdown: '', blocks: [], media: [], quality: 'search_only' };

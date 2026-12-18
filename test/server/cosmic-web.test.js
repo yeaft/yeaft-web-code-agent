@@ -413,6 +413,34 @@ describe('clean article', () => {
     expect(await svc.article('alice', row.cluster_id)).toMatchObject({ quality: 'blocked', markdown: '', summaryExcerpt: 'Localized 中文摘要' });
   });
 
+  it('keeps security reporting readable on cold and warm reads', async () => {
+    const text = 'The security team is performing security verification before the rollout.';
+    const url = 'https://example.com/rollout';
+    ingestCosmicWebItems(source(), [item('Rollout', url)], NOW);
+    const row = db.findItemBySourceUrl('fixture', null, url);
+    const fetcher = vi.fn(async u => response(`<article>${text}</article>`, u));
+    const svc = makeService({ fetcher });
+    expect((await svc.article('alice', row.cluster_id)).markdown).toBe(text);
+    expect((await svc.article('alice', row.cluster_id)).markdown).toBe(text);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(extractCleanArticle('<main>Performing security verification. Please wait while we verify your browser.</main>', url).quality).toBe('blocked');
+  });
+
+  it('requests the full article at the flash clipping boundary and retains the excerpt if blocked', async () => {
+    const feed = BUILTIN_SOURCES.find(s => s.id === '36kr-quick');
+    const url = 'https://www.36kr.com/newsflashes/88';
+    const summaryExcerpt = '文'.repeat(1000);
+    ingestCosmicWebItems(feed, [{ ...item('Long flash', url), summaryExcerpt }], NOW);
+    const row = db.findItemBySourceUrl(feed.id, null, url);
+    const fetcher = vi.fn().mockResolvedValueOnce(response(challenge, url))
+      .mockResolvedValueOnce(response(`<article>${summaryExcerpt}详情末尾</article>`, url));
+    const svc = makeService({ fetcher });
+    expect(await svc.article('alice', row.cluster_id)).toMatchObject({ quality: 'blocked', summaryExcerpt });
+    expect((await svc.article('alice', row.cluster_id, { force: true })).markdown).toContain('详情末尾');
+    expect((await svc.article('alice', row.cluster_id)).markdown).toContain('详情末尾');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
   it('backfills 36kr flash text from the listing and reads it without fetching the detail wall', async () => {
     const feed = BUILTIN_SOURCES.find(s => s.id === '36kr-quick');
     const html = `<div class="newsflash-item"><a class="item-title" href="/newsflashes/1">Flash</a>

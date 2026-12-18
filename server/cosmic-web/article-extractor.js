@@ -1015,16 +1015,16 @@ export function isSecurityInterstitial(text) {
   if (typeof text !== 'string' || !text || text.length > 1500) return false;
   const compact = text.replace(/\s+/gu, '');
   return (/正在进行安全检测|正在进行安全验证/.test(compact) && /系统正在检测当前网络环境|为保障您的访问安全/.test(compact))
-    || /checking your browser before accessing|performing security verification|verifying you are human\. This may take/i.test(text);
+    || (/checking your browser before accessing|performing security verification|verifying you are human/i.test(text)
+      && /please wait|this may take (?:a few|several) seconds|needs to review the security of your connection/i.test(text));
 }
 
-/** Plain text from a listing, not HTML or authored Markdown. The feed caps excerpts at 1,000 characters. */
+/** Complete flash from the listing, not HTML or authored Markdown. */
 export function flashArticle(item, clusterId) {
   const markdown = escapeMd(item.summaryExcerpt);
-  const truncated = item.summaryExcerpt.length >= 1000;
   return { ...extractCleanArticle(null, item.url, item.title), clusterId, itemId: item.id,
     summaryExcerpt: item.summaryExcerpt, markdown, blocks: [{ type: 'markdown', markdown }],
-    quality: truncated ? 'partial' : 'full', truncated };
+    quality: 'full' };
 }
 
 export function extractCleanArticle(html, sourceUrl, fallbackTitle = '', { isPrivateSource = false } = {}) {

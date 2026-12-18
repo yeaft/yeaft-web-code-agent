@@ -6,7 +6,7 @@ import * as db from '../db/cosmic-web-db.js';
 import { webClients } from '../context.js';
 import { sendToWebClient } from '../ws-utils.js';
 import { BUILTIN_DOMAINS, BUILTIN_SOURCES } from './catalog.js';
-import { fetchSource } from './sources.js';
+import { fetchSource, SOURCE_EXCERPT_LIMIT } from './sources.js';
 import { safeFetch, validateExternalUrl } from './safe-fetch.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { cleanText, normalizeMedia, parseAttributesLinear, parseTimestamp, scanMarkup } from './rss-parser.js';
@@ -949,7 +949,10 @@ export function createCosmicWebService({ fetcher = safeFetch, dnsLookup, now = D
     const { force, preserveCacheOnBlocked } = selection;
     const isForced = force === true || force === '1';
     const cached = cachedArticleFor(userId, item.id);
+    // At the clipping boundary the reader already shows the excerpt while we fetch the rest.
+    // Never put a potentially clipped listing in the detail cache.
     if (!isForced && !c.isPrivateSource && item.sourceId === '36kr-quick' && item.summaryExcerpt
+        && item.summaryExcerpt.length < SOURCE_EXCERPT_LIMIT
         && !isSecurityInterstitial(item.summaryExcerpt) && cached?.quality !== 'full'
         && !(cached?.quality === 'partial' && cached.markdown?.length >= item.summaryExcerpt.length)) {
       const result = flashArticle(item, id);
