@@ -73,6 +73,34 @@ export function openCosmicWebDb(customPath = resolveCosmicWebDbPath()) {
         user_id TEXT NOT NULL, cache_key TEXT NOT NULL, value_json TEXT NOT NULL, expires_at INTEGER NOT NULL,
         PRIMARY KEY(user_id, cache_key)
       );
+      CREATE TABLE IF NOT EXISTS cw_intelligence_settings (
+        user_id TEXT PRIMARY KEY NOT NULL, settings_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cw_intelligence_issues (
+        id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, date TEXT NOT NULL,
+        period TEXT NOT NULL CHECK(period IN ('day', 'week', 'month')),
+        state TEXT NOT NULL CHECK(state IN ('running', 'failed', 'ready')), started_at INTEGER NOT NULL,
+        created_at INTEGER, headline TEXT, overview TEXT, result_json TEXT, events_json TEXT,
+        read INTEGER NOT NULL DEFAULT 0, alert INTEGER NOT NULL DEFAULT 0,
+        notify INTEGER NOT NULL DEFAULT 0, desktop INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(user_id, date, period)
+      );
+      CREATE INDEX IF NOT EXISTS cw_intelligence_issues_recent
+        ON cw_intelligence_issues(user_id, created_at DESC, id) WHERE state='ready';
+      -- Explicitly watched outlooks and their history outlive archive retention.
+      CREATE TABLE IF NOT EXISTS cw_intelligence_watches (
+        id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, date TEXT NOT NULL,
+        issue_id TEXT NOT NULL, outlook_index INTEGER NOT NULL, outlook_json TEXT NOT NULL,
+        watched_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, evidence_at INTEGER NOT NULL,
+        last_date TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'watching',
+        UNIQUE(user_id, id), UNIQUE(user_id, issue_id, outlook_index)
+      );
+      CREATE TABLE IF NOT EXISTS cw_intelligence_watch_updates (
+        user_id TEXT NOT NULL, watch_id TEXT NOT NULL, date TEXT NOT NULL, issue_id TEXT NOT NULL,
+        status TEXT NOT NULL, reason TEXT NOT NULL, event_ids_json TEXT NOT NULL,
+        PRIMARY KEY(user_id, watch_id, date),
+        FOREIGN KEY(user_id, watch_id) REFERENCES cw_intelligence_watches(user_id, id) ON DELETE CASCADE
+      );
     `);
     conn.exec('BEGIN IMMEDIATE');
     const clusterColumns = new Set(conn.prepare('PRAGMA table_info(cw_clusters)').all().map(column => column.name));
@@ -111,7 +139,8 @@ export function cosmicWebTransaction(fn) {
 export function purgeUserCosmicWebData(userId) {
   if (!userId) throw new Error('Expected Cosmic Web user');
   return cosmicWebTransaction(() => {
-    for (const table of ['cw_user_prefs', 'cw_user_cluster_state', 'cw_ai_cache']) {
+    for (const table of ['cw_user_prefs', 'cw_user_cluster_state', 'cw_ai_cache',
+      'cw_intelligence_settings', 'cw_intelligence_issues', 'cw_intelligence_watches']) {
       sql(`DELETE FROM ${table} WHERE user_id=?`).run(userId);
     }
     // Article cache is scoped by item, not user; private entries cascade from cw_items.

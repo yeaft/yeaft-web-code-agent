@@ -10,6 +10,7 @@ import express from 'express';
 import supertest from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '../../server/db/cosmic-web-db.js';
+import * as intelligence from '../../server/db/cosmic-intelligence-db.js';
 import { safeFetch, validateExternalUrl } from '../../server/cosmic-web/safe-fetch.js';
 import { createMediaProxy, toProxyMediaUrl } from '../../server/cosmic-web/media-proxy.js';
 import { extractCommunityEnrichment } from '../../server/cosmic-web/community-extractor.js';
@@ -86,6 +87,200 @@ function agent(id, ownerId, caps = ['cosmic_web_briefing', 'cosmic_web_research'
   agents.set(id, { ownerId, name: id, capabilities: caps, encryptOutbound: false, ws: { readyState: 1, send: value => frames.push(JSON.parse(value)) } });
   return frames;
 }
+
+describe('Cosmic intelligence repository', () => {
+  const DAY = 24 * HOUR;
+  const date = now => new Date(now).toISOString().slice(0, 10);
+  const evidence = (id, publishedAt) => ({ id, publishedAt, title: id, summary: 'Public evidence', source: 'Wire', domain: 'ai', sourceCount: 1 });
+  const original = evidence('initial', NOW - HOUR);
+  const outlook = { claim: 'A release will ship', horizonDays: 90, reason: 'Roadmap', support: 'Milestones', counter: 'Delays', eventIds: [original.id] };
+  const report = { headline: 'Daily intelligence', overview: 'Results', highlights: [{ text: 'New evidence', eventIds: [original.id] }],
+    insights: [], outlooks: [outlook], updates: [], reviewed: true };
+  const publish = (user, now, { period = 'day', result = report, events = [original], flags } = {}) => {
+    const id = intelligence.reserve(user, date(now), period, now - 1000);
+    expect(id).toEqual(expect.any(String));
+    return intelligence.publish(user, id, result, events, now, flags);
+  };
+
+  it('stores scoped settings and only enumerates explicitly enabled subscribers', () => {
+    expect(intelligence.settings('alice')).toBeNull();
+    intelligence.saveSettings('alice', { enabled: true, focus: '星报', retentionDays: 30 });
+    intelligence.saveSettings('bob', { enabled: false });
+    intelligence.saveSettings('eve', { enabled: 'true' });
+    expect(intelligence.settings('alice')).toEqual({ enabled: true, focus: '星报', retentionDays: 30 });
+    expect(intelligence.subscribers()).toEqual(['alice']);
+    intelligence.saveSettings('alice', { enabled: false });
+    expect(intelligence.settings('alice')).toEqual({ enabled: false });
+    expect(intelligence.subscribers()).toEqual([]);
+  });
+
+  it('fences stale and failed attempts without retrying implicitly or replacing immutable ready issues', () => {
+    const day = date(NOW);
+    const first = intelligence.reserve('alice', day, 'day', NOW);
+    expect(intelligence.lookup('alice', day, 'day')).toEqual({ id: first, state: 'running', startedAt: NOW });
+    expect(intelligence.issue('alice', first)).toBeNull();
+    expect(intelligence.issues('alice')).toEqual([]);
+    expect(intelligence.lookup('bob', day, 'day')).toBeNull();
+    expect(intelligence.reserve('alice', day, 'week', NOW)).not.toBe(first);
+    expect(intelligence.reserve('bob', day, 'day', NOW)).not.toBe(first);
+    expect(intelligence.reserve('alice', day, 'day', NOW + 300_000, true)).toBeNull();
+    expect(intelligence.reserve('alice', day, 'day', NOW + 300_001)).toBeNull();
+    const second = intelligence.reserve('alice', day, 'day', NOW + 300_001, true);
+    expect(second).toEqual(expect.any(String));
+    expect(second).not.toBe(first);
+    expect(intelligence.fail('alice', first)).toBe(false);
+    expect(intelligence.fail('bob', second)).toBe(false);
+    expect(intelligence.publish('alice', first, report, [original], NOW + 300_002)).toBeNull();
+    expect(intelligence.publish('bob', second, report, [original], NOW + 300_002)).toBeNull();
+    expect(intelligence.fail('alice', second)).toBe(true);
+    expect(intelligence.reserve('alice', day, 'day', NOW + 300_003)).toBeNull();
+    const third = intelligence.reserve('alice', day, 'day', NOW + 300_003, true);
+    const ready = intelligence.publish('alice', third, report, [original], NOW + 300_004);
+    const expected = { id: third, date: day, period: 'day', headline: report.headline, read: false, alert: false, createdAt: NOW + 300_004 };
+    expect(ready).toEqual({ ...expected, ...report, events: [original] });
+    expect(intelligence.issues('alice')).toEqual([expected]);
+    expect(intelligence.issue('bob', third)).toBeNull();
+    expect(intelligence.reserve('alice', day, 'day', NOW + DAY, true)).toBeNull();
+    expect(intelligence.publish('alice', third, { ...report, headline: 'Overwrite' }, [], NOW + DAY)).toBeNull();
+    expect(intelligence.issue('alice', third)).toEqual(ready);
+  });
+
+  it('keeps the watch snapshot and only advances it with newer daily evidence while nonterminal', () => {
+    const initial = publish('alice', NOW);
+    expect(intelligence.watch('bob', initial.id, 0, NOW)).toBe(false);
+    expect(intelligence.watch('alice', initial.id, 1, NOW)).toBe(false);
+    expect(intelligence.watch('alice', initial.id, '0', NOW)).toBe(false);
+    expect(intelligence.watch('alice', initial.id, 0, NOW)).toBe(true);
+    expect(intelligence.watch('alice', initial.id, 0, NOW)).toBe(true);
+    const [watched] = intelligence.watches('alice', NOW);
+    expect(intelligence.watches('alice', NOW)).toEqual([{ ...outlook, id: watched.id, issueId: initial.id, index: 0,
+      date: date(NOW), status: 'watching', updates: [] }]);
+    expect(intelligence.unwatch('bob', watched.id)).toBe(false);
+    const review = (user, offset, status, { period = 'day', event = evidence(`news-${offset}`, NOW + offset * DAY - HOUR), flags } = {}) => {
+      const update = { watchId: watched.id, status, reason: 'Evidence changed', eventIds: [event.id] };
+      return publish(user, NOW + offset * DAY, { period, result: { ...report, updates: [update] }, events: [event], flags });
+    };
+    expect(review('alice', 1, 'stronger', { event: original }).alert).toBe(false);
+    expect(review('bob', 2, 'refuted').alert).toBe(false);
+    expect(review('alice', 2, 'weaker', { period: 'week' }).alert).toBe(false);
+    const stronger = review('alice', 2, 'stronger');
+    expect(stronger.alert).toBe(true);
+    expect(review('alice', 2, 'confirmed', { period: 'month' }).alert).toBe(false);
+    expect(review('alice', 3, 'stronger').alert).toBe(false);
+    const terminal = review('alice', 4, 'confirmed', { flags: { alerts: false } });
+    expect(terminal.alert).toBe(false);
+    expect(review('alice', 5, 'refuted').alert).toBe(false);
+    expect(intelligence.watches('alice', NOW + 91 * DAY)).toEqual([{ ...watched, status: 'confirmed', updates: [
+      { date: date(NOW + 4 * DAY), issueId: terminal.id, status: 'confirmed', reason: 'Evidence changed', eventIds: ['news-4'] },
+      { date: date(NOW + 3 * DAY), issueId: intelligence.lookup('alice', date(NOW + 3 * DAY), 'day').id,
+        status: 'stronger', reason: 'Evidence changed', eventIds: ['news-3'] },
+      { date: date(NOW + 2 * DAY), issueId: stronger.id, status: 'stronger', reason: 'Evidence changed', eventIds: ['news-2'] },
+    ] }]);
+    expect(intelligence.issue('alice', initial.id).outlooks).toEqual([outlook]);
+    expect(intelligence.unwatch('alice', watched.id)).toBe(true);
+    expect(intelligence.watches('alice', NOW)).toEqual([]);
+    expect(db.getCosmicWebDb().prepare('SELECT count(*) AS count FROM cw_intelligence_watch_updates').get().count).toBe(0);
+  });
+
+  it('limits watches without breaking idempotency and expires from the original issue, not bookmark time', () => {
+    const result = { ...report, outlooks: [outlook, { ...outlook, horizonDays: 1 }, { ...outlook, claim: 'Another outlook' }] };
+    const entries = Array.from({ length: 5 }, (_, i) => publish('alice', NOW + i * DAY, { result }));
+    for (const { id } of entries.slice(0, 4)) {
+      for (let index = 0; index < 3; index++) expect(intelligence.watch('alice', id, index, NOW + 4 * DAY)).toBe(true);
+    }
+    expect(intelligence.watch('alice', entries[4].id, 0, NOW + 4 * DAY)).toBe(false);
+    expect(intelligence.watch('alice', entries[0].id, 0, NOW + 4 * DAY)).toBe(true);
+    const active = intelligence.watches('alice', NOW + 4 * DAY);
+    expect(active).toHaveLength(12);
+    const expired = active.find(watch => watch.issueId === entries[3].id && watch.index === 1);
+    expect(expired.status).toBe('expired');
+    const newer = evidence('new', NOW + 4 * DAY - HOUR);
+    const attempt = publish('alice', NOW + 5 * DAY, { events: [newer], result: { ...report,
+      updates: [{ watchId: expired.id, status: 'confirmed', reason: 'Late', eventIds: [newer.id] }] } });
+    expect(attempt.alert).toBe(false);
+    expect(intelligence.watches('alice', NOW + 5 * DAY).find(watch => watch.id === expired.id).updates).toEqual([]);
+  });
+
+  it('rolls watch history back with a failed publication', () => {
+    const initial = publish('alice', NOW);
+    intelligence.watch('alice', initial.id, 0, NOW);
+    const [watched] = intelligence.watches('alice', NOW);
+    const id = intelligence.reserve('alice', date(NOW + DAY), 'day', NOW + DAY);
+    const result = { ...report, updates: [{ watchId: watched.id, status: 'confirmed', reason: 'Shipped', eventIds: ['release'] }] };
+    const events = [evidence('release', NOW + DAY - HOUR)];
+    db.getCosmicWebDb().exec(`CREATE TRIGGER block_publication BEFORE UPDATE OF created_at ON cw_intelligence_issues
+      BEGIN SELECT RAISE(ABORT, 'test publication failure'); END;`);
+    expect(() => intelligence.publish('alice', id, result, events, NOW + DAY)).toThrow('test publication failure');
+    expect(intelligence.watches('alice', NOW + DAY)).toEqual([watched]);
+    expect(intelligence.lookup('alice', date(NOW + DAY), 'day').state).toBe('running');
+    expect(intelligence.signals('alice').map(signal => signal.id)).toEqual([initial.id]);
+    db.getCosmicWebDb().exec('DROP TRIGGER block_publication');
+    expect(intelligence.publish('alice', id, result, events, NOW + DAY).alert).toBe(true);
+    expect(intelligence.watches('alice', NOW + DAY)[0].updates).toHaveLength(1);
+  });
+
+  it('bounds signals and daily history and persists scoped read and one-shot desktop claims', () => {
+    const result = { ...report, overview: 'v'.repeat(500) };
+    const days = Array.from({ length: 13 }, (_, i) => publish('alice', NOW + i * DAY, { result, flags: { desktop: true } }));
+    const silent = publish('alice', NOW + 12 * DAY + HOUR, { period: 'week', flags: { notify: false, desktop: true } });
+    const browserOnly = publish('alice', NOW + 12 * DAY + 2 * HOUR, { period: 'month' });
+    publish('bob', NOW + 12 * DAY + 3 * HOUR);
+    const latest = days.at(-1);
+    expect(intelligence.signals('alice').map(({ id }) => id)).toEqual([browserOnly.id, ...days.slice(-9).reverse().map(({ id }) => id)]);
+    expect(intelligence.signals('alice')[1]).toEqual({ id: latest.id, date: latest.date, period: 'day', alert: false, createdAt: latest.createdAt, desktop: true });
+    expect(intelligence.claim('bob', latest.id)).toBe(false);
+    expect(intelligence.claim('alice', silent.id)).toBe(false);
+    expect(intelligence.claim('alice', browserOnly.id)).toBe(false);
+    expect(intelligence.claim('alice', latest.id)).toBe(true);
+    db.resetCosmicWebDbForTest(join(dir, 'cosmic-web.db'));
+    expect(intelligence.claim('alice', latest.id)).toBe(false);
+    expect(intelligence.signals('alice')[1].desktop).toBe(false);
+    expect(intelligence.read('bob', latest.id)).toBe(false);
+    expect(intelligence.read('alice', latest.id)).toBe(true);
+    expect(intelligence.read('alice', latest.id)).toBe(true);
+    expect(intelligence.signals('alice').some(({ id }) => id === latest.id)).toBe(false);
+    const history = intelligence.history('alice', NOW);
+    expect(history).toHaveLength(12);
+    expect(history[0]).toEqual({ date: latest.date, headline: result.headline, overview: 'v'.repeat(400) });
+    expect(intelligence.history('alice', NOW + 12 * DAY + 1)).toEqual([]);
+    expect(intelligence.history('bob', NOW)).toHaveLength(1);
+  });
+
+  it('prunes by per-user retention and marks stale work failed; account purge also deletes retained watches', () => {
+    intelligence.saveSettings('alice', { enabled: true, retentionDays: 30 });
+    intelligence.saveSettings('bob', { enabled: true, retentionDays: 60 });
+    const source = publish('alice', NOW);
+    intelligence.watch('alice', source.id, 0, NOW);
+    const [{ id: watchId }] = intelligence.watches('alice', NOW);
+    const newEvent = evidence('new', NOW + DAY - HOUR);
+    publish('alice', NOW + DAY, { events: [newEvent], result: { ...report,
+      updates: [{ watchId, status: 'stronger', reason: 'Progress', eventIds: ['new'] }] } });
+    const bob = publish('bob', NOW);
+    const eve = publish('eve', NOW);
+    const abandoned = intelligence.reserve('alice', date(NOW + 31 * DAY), 'day', NOW + 31 * DAY);
+    intelligence.prune(NOW + 31 * DAY + 300_000);
+    expect(intelligence.issue('alice', source.id)).toBeNull();
+    expect(intelligence.issue('bob', bob.id)).toEqual(bob);
+    expect(intelligence.lookup('alice', date(NOW + 31 * DAY), 'day').state).toBe('running');
+    intelligence.prune(NOW + 31 * DAY + 300_001);
+    expect(intelligence.lookup('alice', date(NOW + 31 * DAY), 'day')).toMatchObject({ id: abandoned, state: 'failed' });
+    expect(intelligence.publish('alice', abandoned, report, [original], NOW + 31 * DAY + 300_002)).toBeNull();
+    expect(intelligence.reserve('alice', date(NOW + 31 * DAY), 'day', NOW + 31 * DAY + 300_002)).toBeNull();
+    expect(intelligence.watches('alice', NOW + 31 * DAY)[0]).toMatchObject({ claim: outlook.claim, status: 'stronger',
+      updates: [{ status: 'stronger' }] });
+    intelligence.prune(NOW + 61 * DAY);
+    expect(intelligence.issue('bob', bob.id)).toBeNull();
+    expect(intelligence.issue('eve', eve.id)).toEqual(eve);
+    db.purgeUserCosmicWebData('alice');
+    expect(intelligence.settings('alice')).toBeNull();
+    expect(intelligence.lookup('alice', date(NOW + 31 * DAY), 'day')).toBeNull();
+    expect(intelligence.watches('alice', NOW + 61 * DAY)).toEqual([]);
+    expect(db.getCosmicWebDb().prepare('SELECT count(*) AS count FROM cw_intelligence_watch_updates').get().count).toBe(0);
+    expect(intelligence.subscribers()).toEqual(['bob']);
+    intelligence.prune(NOW + 91 * DAY);
+    expect(intelligence.issue('eve', eve.id)).toBeNull();
+  });
+});
 
 describe('safe outbound fetch', () => {
   it.each(['http://127.0.0.1', 'http://2130706433', 'http://10.0.0.1', 'http://169.254.169.254', 'http://100.64.0.1',
