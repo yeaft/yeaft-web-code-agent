@@ -31,7 +31,7 @@ export function writingGenerator(store, scope) {
           if (!job || job.agentId !== agentId || job.creationId !== creationId || job.filePath !== filePath) {
             reject(new Error('STALE'));
           } else if (job.status === 'completed' && typeof job.revisedText === 'string') {
-            if (job.mode !== mode || job.canApply !== !['extract', 'diagnose'].includes(mode)) reject(new Error('Invalid writing response'));
+            if (job.mode !== mode || job.canApply !== !['extract', 'diagnose', 'explore'].includes(mode)) reject(new Error('Invalid writing response'));
             else resolve(job.revisedText);
           } else if (job.status !== 'running') reject(new Error(job.error || job.status));
         }, { immediate: true });

@@ -11,6 +11,7 @@ import { sendWorkbenchResult } from './request-routing.js';
 
 export const MAX_WORKBENCH_PREVIEW_BYTES = 100 * 1024 * 1024;
 const MAX_RESPONSE_IMAGE_PREVIEW_BYTES = 20 * 1024 * 1024;
+const MAX_CREATION_REFERENCE_BYTES = 10 * 1024 * 1024;
 export const WORKBENCH_FILE_CHUNK_BYTES = 1024 * 1024;
 export const WORKBENCH_VIDEO_CHUNK_BYTES = 1024 * 1024;
 
@@ -35,6 +36,28 @@ function assertPreviewSize(size, limitBytes) {
   error.code = 'FILE_PREVIEW_TOO_LARGE';
   error.details = { sizeBytes: size, limitBytes };
   throw error;
+}
+
+function assertCreationReferenceSize(size) {
+  if (size <= MAX_CREATION_REFERENCE_BYTES) return;
+  throw Object.assign(new Error('Reference file exceeds the 10 MiB limit.'), {
+    code: 'REFERENCE_TOO_LARGE', details: { sizeBytes: size, limitBytes: MAX_CREATION_REFERENCE_BYTES },
+  });
+}
+
+async function readCreationReference(handle, fileStat) {
+  // Do not readFile(): an external writer can grow the file after fstat.
+  const buffer = Buffer.alloc(fileStat.size);
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+    if (!bytesRead) break;
+    offset += bytesRead;
+  }
+  const after = await handle.stat();
+  assertCreationReferenceSize(after.size);
+  if (offset !== buffer.length || after.size !== fileStat.size || after.mtimeMs !== fileStat.mtimeMs) throw staleFile();
+  return buffer;
 }
 
 async function canonicalWorkspaceReadPath(filePath, workDir, errorMessage = 'File is outside the active workspace.') {
@@ -213,14 +236,16 @@ async function sendBinaryFile(msg, base, buffer, mimeType) {
     return;
   }
 
+  await sendFileChunks(msg, { ...base, binary: true, mimeType }, buffer);
+}
+
+async function sendFileChunks(msg, base, buffer) {
   const chunkCount = Math.ceil(buffer.length / WORKBENCH_FILE_CHUNK_BYTES);
   for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
     const start = chunkIndex * WORKBENCH_FILE_CHUNK_BYTES;
     const outcome = await sendWorkbenchResult(ctx, msg, {
       ...base,
       type: 'file_content_chunk',
-      binary: true,
-      mimeType,
       chunkIndex,
       chunkCount,
       totalBytes: buffer.length,
@@ -238,10 +263,16 @@ export async function handleReadFile(msg) {
   console.log('[Agent] handleReadFile received:', { filePath, conversationId, workDir: msg.workDir });
   const conv = ctx.conversations.get(conversationId);
   const workDir = msg.workDir || conv?.workDir || ctx.CONFIG.workDir;
+  // The protocol marker is echoed only by a Server that can assemble text.
+  const creationReference = hasCreationScope(msg) && msg.creationReference === true
+    && msg._creationReferenceProtocol === 1 && Boolean(msg._workbenchRequestId);
 
   try {
     const { resolved, fileStat, buffer, ext, mimeType } = await withWorkbenchReadFile(msg, filePath, workDir, async (resolved, handle) => {
       const ext = extname(resolved).toLowerCase();
+      const fileStat = await handle.stat();
+      if (!fileStat.isFile()) throw new Error('Path is not a regular file.');
+      if (creationReference) assertCreationReferenceSize(fileStat.size);
       if (msg.responseImagePreview && !BINARY_EXTENSIONS[ext]?.startsWith('image/')) {
         throw new Error('Response preview only supports image files.');
       }
@@ -254,8 +285,11 @@ export async function handleReadFile(msg) {
       const limitBytes = msg.responseImagePreview ? MAX_RESPONSE_IMAGE_PREVIEW_BYTES : MAX_WORKBENCH_PREVIEW_BYTES;
       // Downloads use byte-preserving chunks even for large UTF-8 text files.
       let mimeType = BINARY_EXTENSIONS[ext] || (msg.download === true ? 'application/octet-stream' : undefined);
-      const fileStat = await handle.stat();
-      if (!fileStat.isFile()) throw new Error('Path is not a regular file.');
+      if (creationReference) {
+        const buffer = await readCreationReference(handle, fileStat);
+        if (!mimeType && isBinaryFileContent(buffer)) mimeType = 'application/octet-stream';
+        return { resolved, fileStat, buffer, ext, mimeType };
+      }
       if (mimeType) assertPreviewSize(fileStat.size, limitBytes);
       // Keep the existing text-file size behavior. Unknown binary files are
       // classified from a bounded prefix before allocating their full contents.
@@ -291,8 +325,6 @@ export async function handleReadFile(msg) {
         size: fileStat.size,
       }, buffer, mimeType);
     } else {
-      const content = buffer.toString('utf-8');
-
       // 检测语言
       const langMap = {
         '.js': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript',
@@ -312,24 +344,29 @@ export async function handleReadFile(msg) {
         '.php': 'php', '.swift': 'swift'
       };
 
-      console.log('[Agent] Sending file_content:', { filePath: resolved, contentLen: content.length, conversationId });
-      sendWorkbenchResult(ctx, msg, {
-        type: 'file_content',
+      const base = {
         conversationId,
         requestId,
         _requestUserId,
         _requestClientId,
         filePath: resolved,
         requestedFilePath: filePath,
-        content,
         mtimeMs: fileStat.mtimeMs,
         size: fileStat.size,
         ...(hasCreationScope(msg) && { contentHash: sha256(buffer) }),
         language: langMap[ext] || null
-      });
+      };
+      if (creationReference && buffer.length > WORKBENCH_FILE_CHUNK_BYTES) {
+        await sendFileChunks(msg, { ...base, binary: false }, buffer);
+      } else {
+        const content = buffer.toString('utf-8');
+        console.log('[Agent] Sending file_content:', { filePath: resolved, contentLen: content.length, conversationId });
+        const outcome = await sendWorkbenchResult(ctx, msg, { ...base, type: 'file_content', content });
+        if (creationReference && outcome === 'dropped') await reportFileTransferDropped(msg, base);
+      }
     }
   } catch (e) {
-    sendWorkbenchResult(ctx, msg, {
+    await sendWorkbenchResult(ctx, msg, {
       type: 'file_content',
       conversationId,
       requestId,
@@ -347,7 +384,7 @@ export async function handleReadFile(msg) {
 
 const staleFile = () => Object.assign(new Error('File changed on disk since it was loaded.'), { code: 'FILE_CONFLICT' });
 
-async function validateCreationFileContents(handle, requireTextTarget, expectedContentHash) {
+async function validateCreationFileContents(handle, requireTextTarget, expectedContentHash, maxBytes = Infinity) {
   const hash = expectedContentHash != null ? createHash('sha256') : null;
   let decoder = requireTextTarget ? new TextDecoder('utf-8', { fatal: true }) : null;
   let binary = false;
@@ -355,6 +392,7 @@ async function validateCreationFileContents(handle, requireTextTarget, expectedC
   for (let offset = 0; ;) {
     const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
     if (!bytesRead) break;
+    if (offset + bytesRead > maxBytes) throw staleFile();
     const slice = chunk.subarray(0, bytesRead);
     hash?.update(slice);
     if (decoder) {
@@ -520,9 +558,28 @@ export async function writePinnedCreationTextFile({
   });
 }
 
+// Linux exchange may update ctime even when bytes did not change. Only
+// dispose of the displaced inode under an intact read lease and after
+// verifying the same source; otherwise preserve the inode, not a snapshot.
+function guardReferenceExchange(expectedHash) {
+  return async ({ displacedHandle, displacedLease, displacedStat, originalAfter, promoteToRecovery }) => {
+    if (displacedLease?.status === 'acquired' && displacedStat && originalAfter
+      && displacedStat.dev === originalAfter.dev && displacedStat.ino === originalAfter.ino
+      && displacedStat.size <= BigInt(MAX_CREATION_REFERENCE_BYTES)) {
+      try {
+        await validateCreationFileContents(displacedHandle, false, expectedHash, MAX_CREATION_REFERENCE_BYTES);
+        if (await displacedLease.checkIntact()) return;
+      } catch { /* the original is still recoverable by name */ }
+    }
+    const recoveryPath = await promoteToRecovery();
+    throw Object.assign(staleFile(), { recoveryPath });
+  };
+}
+
 export async function handleWriteFile(msg) {
   const { conversationId, filePath, content, requestId, _requestUserId, _requestClientId } = msg;
   const reply = { type: 'file_saved', conversationId, requestId, _requestUserId, _requestClientId, requestedFilePath: filePath };
+  let referenceDir;
   if (typeof content !== 'string') {
     return sendWorkbenchResult(ctx, msg, {
       ...reply, filePath, success: false, error: 'File content must be a string.', errorCode: 'INVALID_CONTENT',
@@ -531,13 +588,22 @@ export async function handleWriteFile(msg) {
 
   try {
     const encoded = Buffer.from(content, 'utf-8');
+    if (hasCreationScope(msg) && msg.requireTextTarget === true && (!content.isWellFormed() || hasBinaryControlBytes(encoded))) {
+      throw Object.assign(new Error('Cannot write binary control bytes to a text Canvas document.'), { code: 'FILE_IS_BINARY' });
+    }
     const conv = ctx.conversations.get(conversationId);
     const workDir = msg.workDir || conv?.workDir || ctx.CONFIG.workDir;
     let resolved, postStat;
     if (hasCreationScope(msg)) {
       const { expectedContentHash } = msg;
+      if (msg.referenceWrite === true) {
+        assertCreationReferenceSize(encoded.length);
+        if (!expectedContentHash || msg.requireTextTarget !== true || !Array.isArray(msg.expectedWritingLocks)
+          || msg.expectedWritingLocks.length) throw staleFile();
+      }
       [resolved, postStat] = await withCreationFiles(msg, async files => {
         const path = files.target(filePath, { strictDescendant: true });
+        if (msg.referenceWrite === true) referenceDir = dirname(path);
         const save = () => serializeCreationFileAccess(path, () => files.save(path, encoded, async (handle, preStat) => {
           if ((msg.expectedSize != null && Number.isFinite(Number(msg.expectedSize)) && Number(preStat.size) !== Number(msg.expectedSize))
             || (msg.expectedMtimeMs != null && Number.isFinite(Number(msg.expectedMtimeMs)) && Math.abs(Number(preStat.mtimeNs) / 1e6 - Number(msg.expectedMtimeMs)) > 2)) {
@@ -547,9 +613,13 @@ export async function handleWriteFile(msg) {
             if (expectedContentHash != null && (typeof expectedContentHash !== 'string' || !/^[0-9a-f]{64}$/.test(expectedContentHash))) {
               throw staleFile();
             }
-            await validateCreationFileContents(handle, msg.requireTextTarget === true, expectedContentHash);
+            await validateCreationFileContents(handle, msg.requireTextTarget === true, expectedContentHash,
+              referenceDir ? MAX_CREATION_REFERENCE_BYTES : Infinity);
           }
-        }, { allowCreate: msg.expectedMtimeMs == null && msg.expectedSize == null && expectedContentHash == null }));
+        }, {
+          allowCreate: msg.expectedMtimeMs == null && msg.expectedSize == null && expectedContentHash == null,
+          onAfterPublish: msg.referenceWrite === true ? guardReferenceExchange(expectedContentHash) : undefined,
+        }));
         const result = msg.expectedWritingLocks === undefined ? await save()
           : await ctx.creationBridge.withWritingLocks(msg, path, save);
         return [path, result];
@@ -566,6 +636,7 @@ export async function handleWriteFile(msg) {
   } catch (e) {
     return sendWorkbenchResult(ctx, msg, {
       ...reply, filePath, success: false, error: e.message, errorCode: e.code || null,
+      ...(referenceDir && e.recoveryPath && { recoveryFile: relative(referenceDir, e.recoveryPath) }),
     });
   }
 }

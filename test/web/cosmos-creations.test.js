@@ -8301,6 +8301,40 @@ describe('Creation document versions helpers & store', () => {
     }
   });
 
+  it('resizes adjacent fusion columns including the merged draft, skipping unavailable versions', async () => {
+    const Stage = (await import('../../web/components/workbench/CanvasVersionCompareStage.js')).default;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback) { this.callback = callback; }
+      observe(element) {
+        Object.defineProperty(element, 'clientWidth', { configurable: true, value: 996 });
+        this.callback();
+      }
+      disconnect() {}
+    });
+    const versions = ['running', 'failed', 'running'].map((status, i) => ({ id: `m${i}`, status, label: `Model ${i}` }));
+    const stage = render(Stage, { props: { visible: true, batch: { key: 'batch:resize', versions } } });
+    try {
+      await flushPromises();
+      const handles = stage.findAll('[role="separator"]');
+      expect(handles).toHaveLength(2);
+      expect(handles[1].attributes('aria-label')).toContain('Model 2');
+      const widths = () => stage.get('.canvas-fuse-grid').element.style.getPropertyValue('--fuse-widths').split(' ').map(parseFloat);
+      expect(widths()).toEqual([300, 300, 360]);
+      await handles[0].trigger('keydown', { key: 'ArrowRight' });
+      expect(widths()).toEqual([316, 284, 360]);
+      await handles[1].trigger('keydown', { key: 'End' });
+      expect(widths()).toEqual([316, 492, 152]);
+      await handles[1].trigger('dblclick');
+      expect(widths()).toEqual([300, 300, 360]);
+      await stage.setProps({ batch: { key: 'batch:resize', versions: versions.slice(0, 2) } });
+      expect(stage.findAll('[role="separator"]')).toHaveLength(1);
+      expect(widths()).toHaveLength(2);
+    } finally {
+      stage.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps selection fusion limited to the captured passage and never saves a fragment as a whole chapter', async () => {
     const { useCreationDocVersionsStore, docVersionContentKey } = await import('../../web/stores/creation-doc-versions.js');
     const CanvasVersionCompareStage = (await import('../../web/components/workbench/CanvasVersionCompareStage.js')).default;
@@ -9366,5 +9400,68 @@ describe('Inline writing library — character roles and narrative scope', () =>
     expect(large.references).toHaveLength(4);
     for (const ref of large.references) expect(Buffer.byteLength(JSON.stringify(ref))).toBeLessThanOrEqual(8 * 1024);
     expect(Buffer.byteLength(JSON.stringify(large.references))).toBeLessThanOrEqual(32 * 1024);
+  });
+});
+
+
+describe('Creation reference workspace: resolve from the original, never from display order', () => {
+  it('distinguishes renamed siblings, rejects deleted or duplicated bodies and ignores headings inside code', async () => {
+    const { sections, pinRange, relocate } = await import('../../web/utils/creation-references.js');
+    const content = '# Plan\n## Day\nOne\n## Day\nTwo\n### Part\n```\n# example\n```\n## End\n';
+    const file = { content, contentHash: 'A' };
+    const headings = sections(content);
+    expect(headings.map(h => h.title)).toEqual(['Plan','Day','Day','Part','End']);
+    const h = headings[2];
+    const anchor = pinRange(file,h.start,h.end,true);
+    const updated = 'Intro\n' + content.replace('## Day\nTwo','## Night\nTwo');
+    const range = relocate({content:updated},anchor);
+    expect(updated.slice(range.start,range.end)).toBe('## Night\nTwo\n### Part\n```\n# example\n```\n');
+    expect(relocate({content: content.slice(0,h.start) + content.slice(h.end)},anchor)).toBeNull();
+    expect(relocate({content: content + content},anchor)).toBeNull();
+  });
+  it('never promotes an originally ambiguous section to the last surviving duplicate', async () => {
+    const { pinRange, relocate } = await import('../../web/utils/creation-references.js');
+    const text = '# A\nB\n';
+    const file = {content:text.repeat(2),contentHash:'v1'};
+    const a = pinRange(file,text.length,text.length*2,true);
+    expect(relocate(file,a).start).toBe(text.length);
+    expect(relocate({content:text,contentHash:'v2'},a)).toBeNull();
+  });
+  it('tracks a bounded quote through prefix inserts and patches only its original span, preserving mixed newlines', async () => {
+    const { pinRange, relocate, patchSource, rawOffset } = await import('../../web/utils/creation-references.js');
+    const file = {content:'A\r\nQ\nB\r\nQ\nC',contentHash:'A'};
+    const start = file.content.lastIndexOf('Q');
+    expect(rawOffset(file.content,6)).toBe(start);
+    const a = pinRange(file,start,start+1);
+    const updated = {content:'Intro\r\n' + file.content};
+    const span = relocate(updated,a);
+    expect(span.start).toBe(start + 7);
+    expect(patchSource(updated,span,'Question\nAnswer').content).toBe('Intro\r\nA\r\nQ\nB\r\nQuestion\r\nAnswer\nC');
+    expect(relocate({content:'A\r\nQ\nB\r\nC'},a)).toBeNull();
+  });
+  it('does not move the second repeated quote to the first based only on a transferred right neighbor', async () => {
+    const { pinRange, relocate } = await import('../../web/utils/creation-references.js');
+    const q = 'QUOTE', block = c => c.repeat(48);
+    const content = block('a') + q + block('b') + block('c') + q + block('d');
+    const start = content.lastIndexOf(q);
+    const anchor = pinRange({ content, contentHash: 'first' },start,start+q.length);
+    const moved = block('a') + q + block('d') + block('e') + q + block('f');
+    expect(relocate({content:moved,contentHash:'second'},anchor)).toBeNull();
+  });
+  it('does not even read excluded or unapproved files, including case aliases, facts and stage-bound files', async () => {
+    const { collectReferences, newBoard, deniedPaths, permittedItems } = await import('../../web/utils/creation-references.js');
+    const board = newBoard();
+    board.cards = ['draft','spoiler','voice','character','plan'].map((name,i) => ({ id:name, path:name+'.md', policy:['read','auto','style','auto','auto'][i] }));
+    board.excluded = ['Spoiler.md'];
+    const items = [{source:{path:'character.md'}},{source:{path:'spoiler.md'}},{facts:[{origin:{path:'VOICE.md'}}]}];
+    expect(permittedItems(items,deniedPaths(board))).toEqual([items[0],{facts:[]}]);
+    const paths = [];
+    const read = async path => { paths.push(path); return {content:'Topical fact\nDO_NOT_SEND'}; };
+    const args = { board, items, request:{selectedText:'topical',instruction:''}, references:[], once:new Set(['spoiler','character']), read };
+    const refs = await collectReferences(args);
+    expect(paths).toEqual(['voice.md','plan.md']);
+    expect(refs[1].text).toBe('Topical fact');
+    expect(JSON.stringify(refs)).not.toContain('DO_NOT_SEND');
+    expect(await collectReferences({...args, request:{textOnly:true}})).toEqual([]);
   });
 });

@@ -125,6 +125,13 @@ describe('Creation folder workspaces', () => {
     await service.close();
     service = createCreationService({ yeaftDir: dir });
     expect(req('get_writing_state', key)).toEqual({ revision: 1, state });
+    const board = { cards: [{ id: 'plan', path: 'interview.txt', policy: 'read' }], notes: [], excluded: ['future.md'] };
+    expect(req('set_writing_state', { ...key, revision: 1, state: { ...state, board } })).toEqual({ revision: 2 });
+    const legacy = { ...key, revision: 2, state: { ...state, tasks: [] } };
+    expect(req('set_writing_state', legacy)).toEqual({ revision: 3 });
+    expect(req('set_writing_state', legacy)).toEqual({ revision: 3 });
+    expect(req('get_writing_state', key).state.board).toEqual(board);
+    expect(() => req('set_writing_state', { ...key, revision: 3, state: { ...state, board: { ...board, cards: [null] } } })).toThrow(err('INVALID_REQUEST'));
   });
   it('defaults missing linkage on old records and validates, trims, and clears linkage', () => {
     const id = 'book';
@@ -907,12 +914,18 @@ describe('Creation folder workspaces', () => {
     if (type === 'file symlink') symlinkSync(target, blocked, 'file');
     if (type === 'file') writeFileSync(blocked, 'not a directory');
     if (type === 'directory') mkdirSync(blocked);
-    const before = readdirSync(rootDir, { recursive: true }).sort();
+    // A blocked directory may link back to this fixture's parent. Snapshot
+    // entries, not link targets: recursive readdir can follow the cycle.
+    const inventory = folder => readdirSync(folder, { withFileTypes: true }).flatMap(entry => {
+      const path = join(folder, entry.name);
+      return entry.isDirectory() ? [path, ...inventory(path)] : [path];
+    }).sort();
+    const before = inventory(rootDir);
     const payload = { importKey: 'bind-folder:preflight', initializeFolder: true, rootDir, textSources: ['Upload'],
       starterNode: relative === 'docs/Chapter' ? { type: 'folder', title: 'Chapter' } : { title: 'Draft', content: 'Draft' } };
     expect(() => req('create_creation', payload)).toThrow(err('INVALID_PATH'));
     expect(readFileSync(target, 'utf8')).toBe('unchanged');
-    expect(readdirSync(rootDir, { recursive: true }).sort()).toEqual(before);
+    expect(inventory(rootDir)).toEqual(before);
     expect(store.listCreations()).toEqual([]);
     expect(store.all('SELECT * FROM creation_import_keys')).toEqual([]);
     expect(store.all('SELECT * FROM creation_materialization_journal')).toEqual([]);
@@ -2428,6 +2441,28 @@ print(json.dumps({name: os.getxattr(path, name).hex() for name in os.listxattr(p
     } finally { once.mockRestore(); }
   });
 
+  it.runIf(process.platform === 'linux')('reference saves keep concurrent writes through an already open descriptor recoverable', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    const { bindingRevision } = await bridge.resolveWorkspaceBinding(owner, creationId);
+    const save = (before, content) => invoke(handleWriteFile, { filePath, content, referenceWrite: true,
+      requireTextTarget: true, expectedWritingLocks: [], expectedBindingRevision: bindingRevision,
+      expectedContentHash: createHash('sha256').update(before).digest('hex') });
+    expect(await save('inside', 'normal')).toMatchObject({ success: true });
+    expect(readdirSync(dirname(target))).toEqual(['note.txt']);
+    const writer = await open(target, 'r+');
+    let response;
+    try {
+      response = await save('normal', 'from reference');
+      await writer.write('from another editor', 0);
+      await writer.sync();
+    } finally { await writer.close(); }
+    expect(response).toMatchObject({ success: false, errorCode: 'FILE_CONFLICT' });
+    expect(response.recoveryFile).toMatch(/^note\.txt\.concurrent-backup-/);
+    expect(readFileSync(join(dirname(target), response.recoveryFile), 'utf8')).toBe('from another editor');
+    expect(readFileSync(target, 'utf8')).toBe('from reference');
+  });
+
   it('serializes canonical-path saves and rejects the stale hash even with identical metadata', async () => {
     const filePath = 'docs/note.txt';
     const target = join(root, filePath);
@@ -2497,6 +2532,15 @@ print(json.dumps({name: os.getxattr(path, name).hex() for name in os.listxattr(p
     expect(await invoke(handleWriteFile, { filePath, content: 'replacement', requireTextTarget: true }))
       .toMatchObject({ success: false, errorCode: 'FILE_IS_BINARY', error: 'Cannot overwrite a binary file from text Canvas.' });
     expect(readFileSync(target)).toEqual(bytes);
+  });
+
+  it('refuses binary control characters in submitted text before replacing a healthy source', async () => {
+    const filePath = 'docs/note.txt';
+    const target = join(root, filePath);
+    writeFileSync(target, 'safe');
+    expect(await invoke(handleWriteFile, { filePath, content: 'idea\0end', requireTextTarget: true }))
+      .toMatchObject({ success: false, errorCode: 'FILE_IS_BINARY' });
+    expect(readFileSync(target, 'utf8')).toBe('safe');
   });
 
   it.each(['edited in place', 'replaced'])('rejects a text save when a multi-chunk file is %s mid-scan', async change => {

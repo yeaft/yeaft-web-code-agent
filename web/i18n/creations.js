@@ -3,10 +3,11 @@
  */
 import { zh as actionsZh, en as actionsEn } from './inline-actions.js';
 import { zh as libraryZh, en as libraryEn } from './inline-library.js';
+import { zh as refsZh, en as refsEn } from './reference-workspace.js';
 import { zh as writingZh, en as writingEn } from './inline-writing.js';
 
 export const zhCN = {
-  ...actionsZh, ...libraryZh, ...writingZh,
+  ...actionsZh, ...libraryZh, ...writingZh, ...refsZh,
   // Kinds & Celestial prototypes
   'creation.kind.all': '全部',
   'creation.kind.book': '书籍',
@@ -282,6 +283,7 @@ export const zhCN = {
   // Creation Workbench Panel
   'creation.workbench.title': '创作画布',
   'creation.workbench.docs': '文档',
+  'creation.workbench.resizeTree': '调整文档树宽度',
   'creation.workbench.images': '图片',
   'creation.workbench.videos': '视频',
   'creation.workbench.sources': '资料',
@@ -818,7 +820,7 @@ export const zhCN = {
 };
 
 export const en = {
-  ...actionsEn, ...libraryEn, ...writingEn,
+  ...actionsEn, ...libraryEn, ...writingEn, ...refsEn,
   // Kinds & Celestial prototypes
   'creation.kind.all': 'All',
   'creation.kind.book': 'Book',
@@ -1094,6 +1096,7 @@ export const en = {
   // Creation Workbench Panel
   'creation.workbench.title': 'Creation',
   'creation.workbench.docs': 'Docs',
+  'creation.workbench.resizeTree': 'Resize document tree',
   'creation.workbench.images': 'Images',
   'creation.workbench.videos': 'Videos',
   'creation.workbench.sources': 'Sources',

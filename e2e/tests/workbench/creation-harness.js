@@ -44,7 +44,10 @@ Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveS
     { id: 'model-b', ref: 'provider/model-b', provider: 'provider', label: 'Model B', effortOptions: ['medium'] },
     { id: 'model-c', ref: 'provider/model-c', provider: 'provider', label: 'Model C', effortOptions: ['high', 'max'] },
   ] } },
-  agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced', ...(window.writingRPC || query.has('writing') ? ['creation_inline_writing'] : [])] }] });
+  agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced', 'creation_reference_chunks', 'creation_reference_safe_write', ...(window.writingRPC || query.has('writing') ? ['creation_inline_writing'] : [])] }] });
+window.useReadOnlyReferenceAgent = () => {
+  chat.agents[0].capabilities = chat.agents[0].capabilities.filter(key => key !== 'creation_reference_safe_write');
+};
 window.writingEvent = event => creations.handleCreationEvent({ agentId: route.agentId, event });
 window.sessionSends = [];
 window.editRequests = [];

@@ -200,6 +200,8 @@ function canonicalWorkbenchMessage(msg, resolved, { canonicalWorkDir = false } =
     _requestUserId: _ignoredUserId,
     _requestClientId: _ignoredClientId,
     _workbenchRequestId: _ignoredRequestId,
+    creationReference: _ignoredReference,
+    _creationReferenceProtocol: _ignoredReferenceProtocol,
     creationId,
     ...clientFields
   } = msg || {};
@@ -243,6 +245,7 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
     requestType: msg.type,
     responseImagePreview: msg.type === 'read_file' && msg.responseImagePreview === true,
     creationId: canonical.creationId ?? null,
+    creationReferencePath: canonical.creationReference === true ? canonical.filePath : null,
     expectedResponseTypes,
     publicRequestId: typeof msg.requestId === 'string' ? msg.requestId : null,
     terminalId: msg.terminalId || null,
@@ -276,9 +279,16 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
 async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical }) {
   const creationScoped = msg.creationId != null && msg.creationId !== '';
   const agent = agents.get(agentId);
-  if (!canonical || (creationScoped && (resolved.legacy || !agentSupportsCreationWorkbenchFiles(agent)))) {
+  if (!canonical || (creationScoped && (resolved.legacy || !agentSupportsCreationWorkbenchFiles(agent)))
+    || (msg.type === 'write_file' && msg.referenceWrite === true && (!creationScoped || !agent?.capabilities?.includes('creation_reference_safe_write')))) {
     await denyWorkbenchRoute(client, msg);
     return true;
+  }
+  if (creationScoped && msg.type === 'read_file' && msg.creationReference === true
+      && typeof canonical.filePath === 'string' && canonical.filePath.length > 0
+      && agentSupportsWorkbenchRequestCorrelation(agent)
+      && agent.capabilities.includes('creation_reference_chunks')) {
+    canonical = { ...canonical, creationReference: true, _creationReferenceProtocol: 1 };
   }
   const outbound = correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical });
   if (!outbound) return false;

@@ -25,6 +25,7 @@ import { addCanvasContextRef } from '../../utils/canvas-context.js';
 import CreationCreateModal from './CreationCreateModal.js';
 import FolderPickerDialog from '../FolderPickerDialog.js';
 import NavigationIcon from '../NavigationIcon.js';
+import PaneResizeHandle from '../PaneResizeHandle.js';
 import SvgPreview from '../files/SvgPreview.js';
 
 const IGNORED_DIRS = new Set([
@@ -349,7 +350,7 @@ function formatSize(bytes) {
 
 export default {
   name: 'CreationTab',
-  components: { FileCanvasView, CreationCreateModal, FolderPickerDialog, NavigationIcon, SvgPreview },
+  components: { FileCanvasView, CreationCreateModal, FolderPickerDialog, NavigationIcon, PaneResizeHandle, SvgPreview },
   props: {
     routeKey: { type: String, required: true },
     runtimeProvider: { type: String, required: true },
@@ -708,7 +709,8 @@ export default {
           ></div>
 
           <!-- Collapsible Documents Directory Tree -->
-          <aside v-if="docTreeOpen" class="creation-wb-doc-tree" @click.stop>
+          <aside v-if="docTreeOpen" :id="docTreeId" class="creation-wb-doc-tree"
+                 :style="{ '--doc-tree-width': docTreeWidth + 'px' }" @click.stop>
             <div class="creation-wb-doc-tree-head">
               <span class="creation-wb-doc-tree-label">{{ tr('creation.workbench.docs', 'Documents') }}</span>
               <div class="creation-wb-doc-tree-actions">
@@ -750,6 +752,7 @@ export default {
                 }"
                 :style="{ paddingLeft: (8 + node.depth * 14) + 'px' }"
                 :title="node.relPath"
+                :draggable="node.type === 'file'" @dragstart="dragReference($event, node)"
                 @click="onDocTreeClick(node)"
               >
                 <span v-if="node.type === 'folder'" class="creation-wb-tree-caret" aria-hidden="true">
@@ -778,9 +781,13 @@ export default {
               </button>
             </div>
           </aside>
+          <PaneResizeHandle v-if="docTreeOpen && !isNarrowContainer" pane="previous"
+            :controls="docTreeId" :label="tr('creation.workbench.resizeTree', 'Resize document tree')"
+            :min-size="170" :max-limit="460" :min-remaining="560" :default-size="220"
+            :model-value="docTreeWidth" @update:model-value="resizeDocTree" />
 
           <!-- Document Canvas -->
-          <div class="creation-wb-doc-canvas">
+          <div class="creation-wb-doc-canvas" @dragover="dragOverReference" @drop="dropReference">
             <FileCanvasView
               v-if="activeDocFile"
               :file="activeDocFile"
@@ -803,7 +810,7 @@ export default {
               :show-promote-folder="false"
               :show-doc-tree-toggle="true"
               :doc-tree-open="docTreeOpen"
-              :workspace-files="workspaceTextFiles"
+              ref="writingCanvas" :workspace-files="workspaceTextFiles" :source-busy="sourceBusy"
               :read-workspace-file="readWorkspaceFileForRefs"
               :current-content-hash="activeDocCurrentHash"
               :external-focus-batch="canvasFocusBatch"
@@ -1217,6 +1224,17 @@ export default {
 
     const activeModality = Vue.ref('docs');
     const docTreeOpen = Vue.ref(true);
+    const docTreeId = `creation-doc-tree-${instance?.uid}`;
+    const docTreeKey = Vue.computed(() => creationResumeKey(browserOwnerId.value, 'doc-tree'));
+    const docTreeWidth = Vue.ref(220);
+    Vue.watch(docTreeKey, key => {
+      const width = readCreationResume(key)?.width;
+      docTreeWidth.value = Number.isInteger(width) && width >= 170 && width <= 460 ? width : 220;
+    }, { immediate: true });
+    function resizeDocTree(width) {
+      docTreeWidth.value = width;
+      writeCreationResume(docTreeKey.value, { width });
+    }
     const isNarrowContainer = Vue.ref(false);
     const addMenuOpen = Vue.ref(false);
     const moreMenuOpen = Vue.ref(false);
@@ -3959,6 +3977,32 @@ export default {
       return out;
     });
 
+    const writingCanvas = Vue.ref(null);
+    const sourceBusy = path => {
+      const entry = workspaceTextFiles.value.find(file => file.relPath === path);
+      if (!entry || entry.path === activeDocPath.value) return true;
+      const draft = getDraft(activeRootDir.value, entry.path);
+      return Boolean(draft?.isDirty || draft?.saving || draft?.unconfirmedApply || draft?.diskChangedOnDisk);
+    };
+    const referenceType = 'application/x-yeaft-creation-reference';
+    const dragReference = (event, node) => {
+      if (node.type !== 'file' || !writingCanvas.value?.desk?.ready) return;
+      event.dataTransfer.setData(referenceType, JSON.stringify([props.workspaceGeneration, node.relPath]));
+      event.dataTransfer.effectAllowed = 'copy';
+    };
+    const dragOverReference = event => {
+      if (event.dataTransfer?.types.includes(referenceType)) event.preventDefault();
+    };
+    const dropReference = event => {
+      const payload = event.dataTransfer?.getData(referenceType);
+      if (!payload) return;
+      event.preventDefault();
+      try {
+        const [generation, path] = JSON.parse(payload);
+        if (generation === props.workspaceGeneration && writingCanvas.value?.desk?.ready) writingCanvas.value.desk.refs.pin(path);
+      } catch { /* Ignore malformed external drops. */ }
+    };
+
     const activeDocCurrentHash = Vue.computed(() => {
       const draft = activeDocDraft.value;
       if (!draft) return '';
@@ -4242,8 +4286,8 @@ export default {
       activeSwatchClass,
       activeDocStatus,
       activeModality,
-      docTreeOpen,
-      isNarrowContainer,
+      docTreeOpen, writingCanvas, sourceBusy, dragReference, dragOverReference, dropReference,
+      isNarrowContainer, docTreeId, docTreeWidth, resizeDocTree,
       addMenuOpen,
       moreMenuOpen,
       scanning,

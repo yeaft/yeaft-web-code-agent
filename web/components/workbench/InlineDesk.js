@@ -3,20 +3,23 @@ import { t } from '../../utils/i18n.js';
 import { attachCreationExcerpt } from '../../utils/creation-library-mentions.js';
 import { useInlineWorkflow, writingDelta } from '../../utils/inline-workflow.js';
 import { inlineActionById } from '../../utils/inline-actions.js';
+import ReferencePanel from './ReferencePanel.js';
+import { useReferenceWorkspace } from './reference-workspace.js';
 import InlineLibrary from './InlineLibrary.js';
 
 export default {
-  name: 'InlineDesk', components: { InlineLibrary },
+  name: 'InlineDesk', components: { InlineLibrary, ReferencePanel },
   props: {
     agentId: String, creationId: String, bindingRevision: String, filePath: String, modelSessionId: String,
     category: String, routeKey: String, resumeViewKey: String, file: Object, disabled: Boolean,
-    editor: Object, selection: Object, markdownPaths: Array,
+    editor: Object, selection: Object, markdownPaths: Array, workspaceFiles: Array, sourceBusy: Function,
   },
   emits: ['change', 'resume', 'locate', 'dismiss'],
   setup(props, { emit }) {
     const tr = key => t(`creation.writing.${key}`);
     const flow = useInlineWorkflow(props, useCreationsStore(), emit, tr);
     const { state, prefs, current, notice } = flow;
+    const refs = useReferenceWorkspace(props, flow, emit);
     const label = item => inlineActionById(item.action) ? t(`creation.actions.${item.action}`) : item.action;
     const delta = Vue.computed(() => current.value?.status === 'ready' ? writingDelta(current.value) : { add: 0, del: 0 });
     const exceeds = Vue.computed(() => prefs.value.chapterBudget != null && state.net + delta.value.add - delta.value.del > prefs.value.chapterBudget);
@@ -39,9 +42,11 @@ export default {
       try { await navigator.clipboard.writeText(props.file.content); notice.value = t('common.copied'); }
       catch { notice.value = t('creation.canvas.selectionCopyFailed'); }
     }
-    return { ...flow, tr, label, delta, exceeds, send, line, exportDraft, copyDraft };
+    return { ...flow, refs, tr, label, delta, exceeds, send, line, exportDraft, copyDraft };
   },
   template: `
+    <div class="writing-rail" :class="{ 'has-board': ready && state.board.open, 'has-queue': open }">
+    <ReferencePanel v-if="ready && state.board.open" :desk="refs" />
     <aside v-show="open" class="writing-desk" :aria-label="tr('title')" @keydown.esc.stop="close">
       <header class="writing-bar">
         <button type="button" class="btn-ghost" @click="show()">{{ tr('title') }} · {{ pending.length }}</button>
@@ -92,7 +97,7 @@ export default {
               <select v-model="current.targetId"><option value="">{{ tr('auto') }}</option><option v-for="c of library.items.filter(x => x.kind === 'character')" :value="c.id" :key="c.id">{{ c.label }}</option></select>
             </label>
             <button class="btn-ghost" @click="current.refIds = undefined">{{ tr('auto') }}</button>
-            <label v-for="r in library.items" :key="r.id" class="writing-check">
+            <label v-for="r in refs.mentions.items" :key="r.id" class="writing-check">
               <input type="checkbox" :checked="(current.refIds || current.references?.map(x => x.id) || []).includes(r.id)"
                 @change="current.refIds = [...new Set([...(current.refIds || current.references?.map(x => x.id) || []).filter(id => id !== r.id), ...($event.target.checked ? [r.id] : [])])]" />{{ r.label }}
             </label>
@@ -168,10 +173,11 @@ export default {
             <button class="btn-ghost" @click="exportDraft">{{ tr('exportDraft') }}</button>
           </div>
         </template>
-        <InlineLibrary ref="libraryRef" :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :file-path="filePath"
+        <InlineLibrary ref="libraryRef" :denied="refs.denied" :pins="refs.available" :resolve-pin="refs.resolvePin" :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :file-path="filePath"
           :category="category" :fiction="prefs.fiction === true" :selection="selection?.original || ''" :selection-start="selection?.start" :markdown-paths="markdownPaths"
           :content="file.content" :route-key="routeKey" :library="library" :generate="generate" @send-reference="send" />
       </template>
     </aside>
+    </div>
   `,
 };

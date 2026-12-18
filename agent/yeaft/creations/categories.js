@@ -135,6 +135,7 @@ export const WRITING_MODES = Object.freeze({
   replace: { canApply: true, task: 'Revise only selectedText. Return only the replacement text.' },
   insert: { canApply: true, task: 'Write only the new text to insert at the cursor, between before and after. selectedText is empty. Do not repeat either neighbor or output a replacement for it.' },
   weave: { canApply: true, task: 'Insert only. Preserve every original character in order, including punctuation, whitespace and dialogue. Return the full selectedText with additions interleaved, never the surrounding text.' },
+  explore: { canApply: false, task: 'Explore only the selected reference excerpt as requested. Return notes, not manuscript prose. Label hypothetical ideas as possibilities, never as established facts. Do not invent evidence or attributed quotations.' },
   diagnose: { canApply: false, task: 'Return a read-only diagnosis of selectedText: specific issues, supporting evidence and possible next steps. Do not return replacement prose.' },
   extract: { canApply: false, task: 'Return a read-only extraction of the requested information, or the key points if none are specified. Use exact quotations when asked, distinguish sources, and do not return a rewrite or a patch.' },
 });

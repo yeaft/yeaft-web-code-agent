@@ -935,6 +935,21 @@ export class CreationStore {
           : ![state.library, state.prefs].every(v => v && typeof v === 'object' && !Array.isArray(v)))) {
         fail('INVALID_REQUEST', 'Invalid writing state');
       }
+      // A pre-reference client only knows the original sidecar fields. Its
+      // next acknowledged task update must not silently erase the board.
+      if (path && !Object.hasOwn(state, 'board') && row) {
+        const { board } = JSON.parse(row.data);
+        if (board) state = { ...state, board };
+      }
+      if (path && Object.hasOwn(state, 'board')) {
+        const board = state.board;
+        if (!board || !Array.isArray(board.cards) || board.cards.length > 32
+          || !Array.isArray(board.notes) || !Array.isArray(board.excluded)
+          || new Set(board.cards.map(c => c?.id)).size !== board.cards.length
+          || board.cards.some(c => !c || typeof c.id !== 'string' || !c.id || !['read','auto','style'].includes(c.policy)
+            || typeof c.path !== 'string' || !/\.(?:md|mdx|markdown|txt)$/i.test(c.path)
+            || normalizeDocFilePath(c.path) !== c.path)) fail('INVALID_REQUEST', 'Invalid reference workspace');
+      }
       const encoded = JSON.stringify(state);
       if (revision !== current) {
         if (revision === current - 1 && row?.data === encoded) return { revision: current };

@@ -76,7 +76,7 @@ export function recommendedInlineActions({ selection = '', cursor, category, fic
     return ['rephrase', 'polish', 'clarify', 'concise', 'diagnostic'];
   }
   const topical = fiction ? ['pace', 'dialogue', 'movement'] : (Object.hasOwn(categoryActions, category) ? categoryActions[category] : ['clarify', 'declutter']);
-  return ['concise', 'polish', ...topical, 'diagnostic'].slice(0, 5);
+  return ['concise', 'polish', 'expand', ...topical.slice(0, 1), 'diagnostic'];
 }
 
 const scopePrompt = {

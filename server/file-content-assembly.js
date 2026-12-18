@@ -1,6 +1,7 @@
 import { MAX_PREVIEW_FILE_BYTES } from './preview-files.js';
 
 const MAX_CHUNK_BYTES = 1024 * 1024;
+export const MAX_CREATION_REFERENCE_BYTES = 10 * 1024 * 1024;
 const MAX_ASSEMBLIES = 64;
 // Keep aggregate buffering bounded while allowing one maximum-size transfer.
 const MAX_ASSEMBLY_BYTES = 128 * 1024 * 1024;
@@ -40,7 +41,7 @@ function decodeChunk(content) {
   return buffer;
 }
 
-export function appendFileContentChunk(agentId, msg) {
+export function appendFileContentChunk(agentId, msg, { maxBytes = MAX_PREVIEW_FILE_BYTES } = {}) {
   prune();
   const requestId = msg?._workbenchRequestId;
   const chunkIndex = Number(msg?.chunkIndex);
@@ -48,9 +49,9 @@ export function appendFileContentChunk(agentId, msg) {
   const totalBytes = Number(msg?.totalBytes);
   if (!agentId || !requestId
       || !Number.isSafeInteger(chunkIndex) || chunkIndex < 0
-      || !Number.isSafeInteger(chunkCount) || chunkCount < 2 || chunkCount > Math.ceil(MAX_PREVIEW_FILE_BYTES / MAX_CHUNK_BYTES)
+      || !Number.isSafeInteger(chunkCount) || chunkCount < 2 || chunkCount > Math.ceil(maxBytes / MAX_CHUNK_BYTES)
       || !Number.isSafeInteger(totalBytes) || totalBytes <= MAX_CHUNK_BYTES
-      || totalBytes > MAX_PREVIEW_FILE_BYTES
+      || totalBytes > maxBytes
       || chunkIndex >= chunkCount) return { status: 'invalid' };
   const buffer = decodeChunk(msg.content);
   if (!buffer) return { status: 'invalid' };
@@ -76,6 +77,11 @@ export function appendFileContentChunk(agentId, msg) {
       conversationId: msg.conversationId,
       routeKey: msg.workbenchRouteKey,
       workspaceGeneration: msg.workbenchWorkspaceGeneration,
+      binary: msg.binary,
+      contentHash: msg.contentHash,
+      language: msg.language,
+      mtimeMs: msg.mtimeMs,
+      size: msg.size,
       nextIndex: 0,
       receivedBytes: 0,
       chunks: [],
@@ -91,7 +97,9 @@ export function appendFileContentChunk(agentId, msg) {
       || assembly.mimeType !== msg.mimeType || assembly.filePath !== msg.filePath
       || assembly.requestedFilePath !== msg.requestedFilePath
       || assembly.conversationId !== msg.conversationId || assembly.routeKey !== msg.workbenchRouteKey
-      || assembly.workspaceGeneration !== msg.workbenchWorkspaceGeneration) {
+      || assembly.workspaceGeneration !== msg.workbenchWorkspaceGeneration || assembly.binary !== msg.binary
+      || (msg.binary === false && (assembly.contentHash !== msg.contentHash || assembly.language !== msg.language
+        || assembly.mtimeMs !== msg.mtimeMs || assembly.size !== msg.size))) {
     return invalid(keyValue);
   }
   if (assemblyBytes + buffer.length > MAX_ASSEMBLY_BYTES) return invalid(keyValue, 'capacity');

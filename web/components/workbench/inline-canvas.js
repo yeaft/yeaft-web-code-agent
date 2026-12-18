@@ -61,6 +61,7 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
     const editor = editorRef.value;
     if (editor && !item.conflict) {
       const pos = normalized(props.file.content.slice(0, item.start)).length;
+      editor.focus({ preventScroll: true });
       editor.scrollTop = Math.max(0, caretY(editor, pos) - editor.clientHeight / 3);
       editor.setSelectionRange(pos, pos + normalized(item.original).length);
       nextTick(dismiss);
