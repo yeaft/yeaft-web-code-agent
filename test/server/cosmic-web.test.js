@@ -98,13 +98,21 @@ describe('safe outbound fetch', () => {
   it('rejects mixed DNS answers and pins a public answer with original TLS SNI', async () => {
     await expect(validateExternalUrl('https://example.com', { dnsLookup: async () => [...await dns(), { address: '192.168.1.3' }] })).rejects.toThrow('private');
     const lookup = vi.fn(dns);
+    let pinnedLookup;
     const requestImpl = transport((url, opts) => {
       expect(url.hostname).toBe('example.com'); expect(opts.servername).toBe('example.com'); expect(opts.agent).toBe(false);
-      const cb = vi.fn(); opts.lookup(url.hostname, { all: true }, cb);
-      expect(cb).toHaveBeenCalledWith(null, [{ address: '93.184.216.34', family: 4 }]);
+      pinnedLookup = opts.lookup;
       return stream([Buffer.from('{"value":1}')]);
     });
     const res = await safeFetch('https://example.com', { requestImpl, dnsLookup: lookup });
+    for (const all of [false, true]) {
+      const cb = vi.fn();
+      pinnedLookup('example.com', { all }, cb);
+      expect(cb).not.toHaveBeenCalled(); // TLS setup must finish before connect can fail.
+      await new Promise(resolve => setImmediate(resolve));
+      expect(cb.mock.calls).toEqual([all ? [null, await dns()] : [null, '93.184.216.34', 4]]);
+    }
+    expect(lookup).toHaveBeenCalledTimes(1);
     expect(lookup).toHaveBeenCalledWith('example.com', { all: true });
     expect(res.json()).toEqual({ value: 1 });
   });
@@ -1668,8 +1676,8 @@ describe('2.0 graph and AI contracts', () => {
     expect(JSON.stringify(r4AgentAi.mock.lastCall[0].payload)).not.toContain('LEGACYTRUNCUSER');
     expect(r4CapturedPrompts.at(-1)).not.toContain('LEGACYTRUNCUSER');
     // Public source legacy unversioned cache row is still reused directly by aiBrief without forcing an article refetch
-    const pubDetailForLegacy = await svc.cluster('alice', pubId);
-    const pubLegacyItemId = pubDetailForLegacy.items[0].id;
+    // Reuse the ingested item ID; opening the cluster starts background network enrichment.
+    const pubLegacyItemId = afterItems[0].id;
     db.setArticleCache('alice', pubLegacyItemId, {
       title: 'Public legacy cache', markdown: 'Public legacy article body',
       quality: 'full', itemId: pubLegacyItemId, clusterId: pubId, summaryExcerpt: 'Public legacy',
