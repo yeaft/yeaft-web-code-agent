@@ -8,7 +8,7 @@ export default {
       <nav v-if="shown" class="turn-rail" :aria-label="$t('message.turnRail')"
         :style="{ height: height + 'px', top: shift + 'px', '--tick-size': pitch + 'px' }"
         @pointerenter="prime" @wheel.stop @touchstart.stop @touchmove.stop @pointerdown.stop @pointerleave="leave">
-        <button v-if="more || loading" class="turn-rail-more" type="button" @click="older"
+        <button v-if="more || loading" class="turn-rail-more" :class="{ 'is-failed': failed }" type="button" @click="older"
           :disabled="loading" :aria-label="$t(moreLabel)" :title="$t(moreLabel)">{{ loading ? '…' : failed ? '↻' : '⌃' }}</button>
         <div ref="list" class="turn-rail-list" tabindex="0" role="listbox" :aria-label="$t('message.turnRail')"
           :aria-activedescendant="selected >= range.start && selected < range.end ? uid + selected : undefined"
@@ -41,7 +41,7 @@ export default {
     const host = Vue.ref(null);
     const list = Vue.ref(null);
     const available = Vue.ref(0);
-    const pitch = Vue.ref(18);
+    const pitch = Vue.ref(15);
     const offset = Vue.ref(0);
     const mounted = Vue.shallowRef(new Set());
     const active = Vue.ref('');
@@ -60,7 +60,7 @@ export default {
       return store.yeaftHasMoreHistory || store.hasHiddenYeaftMessages || failed.value;
     });
     const moreLabel = Vue.computed(() => loading.value ? 'yeaft.outline.loading' : failed.value ? 'message.railRetry' : 'message.loadMore');
-    const capacity = Vue.computed(() => Math.min(28, Math.floor(available.value * 0.66 / pitch.value)) * pitch.value);
+    const capacity = Vue.computed(() => Math.min(19, Math.floor(available.value * 0.66 / pitch.value)) * pitch.value);
     const height = Vue.computed(() => Math.min(entries.value.length * pitch.value, capacity.value));
     // Let the first pages grow upwards, without moving the latest ticks away from the mouse.
     const shift = Vue.computed(() => more.value || loading.value ? (capacity.value - height.value) / 2 : 0);
@@ -90,7 +90,7 @@ export default {
       const resize = () => {
         available.value = container.clientHeight;
         host.value.style.setProperty('--rail-preview-width', `${Math.max(1, container.clientWidth - 60)}px`);
-        pitch.value = container.clientWidth < 480 || window.matchMedia('(pointer: coarse)').matches ? 26 : 18;
+        pitch.value = container.clientWidth < 480 || window.matchMedia('(pointer: coarse)').matches ? 26 : 15;
       };
       resize();
       if (typeof ResizeObserver !== 'undefined') {
