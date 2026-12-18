@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { agents } from '../context.js';
+import { validIntelligence } from './intelligence-evidence.js';
 import { CONFIG } from '../config.js';
 import { sendToAgent } from '../ws-utils.js';
 import { resolveHttpUrl } from './rss-parser.js';
@@ -15,6 +16,7 @@ const keyFor = (agentId, requestId) => JSON.stringify([agentId, requestId]);
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
 export function requiredCapabilityForMode(mode = 'brief') {
+  if (mode === 'intelligence') return 'cosmic_web_intelligence';
   if (mode === 'follow_up') return 'cosmic_web_follow_up';
   if (mode === 'topic_radar') return 'cosmic_web_radar';
   return 'cosmic_web_briefing';
@@ -167,7 +169,7 @@ export async function requestCosmicWebAi({ userId, userRole, agentId, mode, pers
   if (liveForUser >= 2) throw fail(429, 'Too many active briefing requests');
 
   // Shared deadline covers BOTH legacy wait time and remote execution.
-  const deadlineAt = Date.now() + requestTimeoutMs;
+  const deadlineAt = Date.now() + (mode === 'intelligence' ? 180_000 : requestTimeoutMs);
   let wokeFromLegacyWait = false;
   const handoffLegacySlotIfUnused = () => {
     if (wokeFromLegacyWait && agents.get(agentId) === agent && agent.ws?.readyState === 1
@@ -297,6 +299,7 @@ const answers = result => list(result.media, 0, 6, media) && list(result.citatio
 
 export function validateCosmicWebAiResult(result, mode) {
   if (!object(result)) return false;
+  if (mode === 'intelligence') return validIntelligence(result);
   if (mode === 'topic_radar') return !!(only(result, ['items', 'searchCount', 'excerptVersion']) && list(result.items, 0, 20, radarItem) && count(result.searchCount) && optional(result.excerptVersion, count));
   if (mode === 'follow_up') return !!(only(result, ['question', 'answer', 'bullets', 'media', 'citations', 'followUps', 'researched', 'searchCount', 'evidenceCount']) &&
     text(result.question, 500) && text(result.answer, 6000) && !hasUnsafeMarkdown(result.answer) && list(result.bullets, 0, 6, bullet) && answers(result));

@@ -36,10 +36,10 @@ export function issue(userId, id) {
   return { ...thin(summary), overview, ...JSON.parse(result_json), events: JSON.parse(events_json) };
 }
 
-export function history(userId, sinceMs) {
+export function history(userId, sinceMs, limit = 12) {
   return sql(`SELECT date, headline, overview FROM cw_intelligence_issues
     WHERE user_id=? AND period='day' AND state='ready' AND created_at>=?
-    ORDER BY date DESC LIMIT 12`).all(userId, sinceMs)
+    ORDER BY date DESC LIMIT ?`).all(userId, sinceMs, limit)
     .map(({ date, headline, overview }) => ({ date, headline, overview: overview.slice(0, 400) }));
 }
 
@@ -72,6 +72,7 @@ function applyWatchUpdates(userId, id, date, updates, events, now) {
   const advance = sql(`UPDATE cw_intelligence_watches SET status=?, evidence_at=?, last_date=? WHERE user_id=? AND id=?`);
   const append = sql(`INSERT INTO cw_intelligence_watch_updates(user_id, watch_id, date, issue_id, status, reason, event_ids_json)
     VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  const applied = [];
   let significant = false;
   for (const { watchId, status, reason, eventIds } of updates) {
     if (!updateStatuses.has(status) || !eventIds.every(eventId => eventTimes.has(eventId))) continue;
@@ -81,9 +82,10 @@ function applyWatchUpdates(userId, id, date, updates, events, now) {
     if (!(evidenceAt > watch.evidence_at)) continue;
     append.run(userId, watchId, date, id, status, reason, JSON.stringify(eventIds));
     advance.run(status, evidenceAt, date, userId, watchId);
+    applied.push({ watchId, status, reason, eventIds });
     if (status !== watch.status) significant = true;
   }
-  return significant;
+  return { significant, applied };
 }
 
 // The caller supplies the independently validated result and its public evidence snapshot.
@@ -93,13 +95,24 @@ export function publish(userId, id, result, events, now, { notify = true, deskto
       WHERE user_id=? AND id=? AND state='running'`).get(userId, id);
     if (!slot) return null;
     const { headline, overview, highlights, insights, outlooks, updates, reviewed } = result;
-    const significant = slot.period === 'day' && reviewed && updates.length > 0 &&
-      applyWatchUpdates(userId, id, slot.date, updates, events, now);
+    const { significant, applied } = slot.period === 'day' && reviewed && updates.length > 0
+      ? applyWatchUpdates(userId, id, slot.date, updates, events, now) : { significant: false, applied: [] };
     sql(`UPDATE cw_intelligence_issues SET state='ready', created_at=?, headline=?, overview=?, result_json=?,
       events_json=?, notify=?, desktop=?, alert=? WHERE user_id=? AND id=? AND state='running'`)
-      .run(now, headline, overview, JSON.stringify({ highlights, insights, outlooks, updates, reviewed }),
+      .run(now, headline, overview, JSON.stringify({ highlights, insights, outlooks, updates: applied, reviewed }),
         JSON.stringify(events), Number(!!notify), Number(!!desktop), Number(!!(alerts && significant)), userId, id);
     return issue(userId, id);
+  });
+}
+
+/** Scope analysis to the original issue creation time, even after its archive expires. */
+export function watchInputs(userId, now, date, contextSince) {
+  return sql(`SELECT id, date, outlook_json, expires_at FROM cw_intelligence_watches
+    WHERE user_id=? AND last_date<? AND expires_at>? AND status IN ('watching','stronger','weaker')
+    ORDER BY watched_at DESC, id LIMIT 12`).all(userId, date, now).flatMap(row => {
+    const { claim, horizonDays, support, counter } = JSON.parse(row.outlook_json);
+    if (row.expires_at - horizonDays * DAY_MS < contextSince) return [];
+    return [{ id: row.id, date: row.date, claim, horizonDays, support, counter }];
   });
 }
 

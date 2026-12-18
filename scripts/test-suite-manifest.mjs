@@ -103,6 +103,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/server/agent-file-terminal.test.js",
   "test/server/auth-token-uniqueness.test.js",
   "test/server/cosmic-web.test.js",
+  "test/server/cosmic-intelligence.test.js",
   "test/server/creation-relay.test.js",
   "test/server/person-relay.test.js",
   "test/server/request-auth.test.js",
