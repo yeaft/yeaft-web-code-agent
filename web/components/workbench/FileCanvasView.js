@@ -717,13 +717,24 @@ export default {
             </div>
 
             <template v-if="writing.supported && docMode === 'edit' && !compareStageVisible">
-              <button type="button" class="canvas-tool-btn reference-toggle" @mousedown.prevent :disabled="!desk?.ready"
-                :aria-expanded="desk?.state.board.open" @click="desk.refs.toggle()">{{ $t('creation.ref.title') }}</button>
-              <button type="button" class="canvas-tool-btn focus-writing" :aria-pressed="focusWriting" @click="focusWriting = !focusWriting">{{ $t('creation.ref.focus') }}</button>
+              <button type="button" class="canvas-tool-btn reference-toggle" :class="{ active: desk?.state.board.open && !focusWriting }" @mousedown.prevent :disabled="!desk?.ready"
+                :aria-expanded="desk?.state.board.open && !focusWriting" @click="focusWriting && desk.state.board.open ? focusWriting = false : desk.refs.toggle()">
+                <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <rect x="2.5" y="3.5" width="15" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.5" />
+                  <path d="M12.5 4v12" stroke="currentColor" stroke-width="1.5" />
+                </svg>{{ $t('creation.ref.title') }}
+              </button>
+              <button type="button" class="canvas-tool-btn focus-writing" :class="{ active: focusWriting }"
+                :aria-label="$t('creation.ref.focus')" :title="$t('creation.ref.focus')" :aria-pressed="focusWriting" @click="focusWriting = !focusWriting">
+                <svg width="15" height="15" viewBox="0 0 20 20" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none">
+                  <path :d="focusWriting ? 'M3 7h4V3m6 0v4h4m0 6h-4v4m-6 0v-4H3' : 'M3 7V3h4m6 0h4v4m0 6v4h-4m-6 0H3v-4'" />
+                </svg><span>{{ $t('creation.ref.focus') }}</span>
+              </button>
               <button class="canvas-tool-btn" type="button" @mousedown.prevent @click="writing.invoke()" :disabled="!desk?.ready"
                 :aria-label="$t('creation.writing.insertHint')" :title="$t('creation.writing.insertHint')">＋</button>
-              <button class="canvas-tool-btn" type="button" @mousedown.prevent @click="desk.open ? desk.close() : desk.show()"
-                :aria-expanded="desk?.open">{{ $t('creation.writing.title') }} {{ desk?.pending.length || 0 }}{{ desk?.syncError ? ' !' : '' }}</button>
+              <button class="canvas-tool-btn" :class="{ active: desk?.open && !focusWriting }" type="button" @mousedown.prevent
+                @click="focusWriting && desk.open ? focusWriting = false : desk.open ? desk.close() : desk.show()"
+                :aria-expanded="desk?.open && !focusWriting">{{ $t('creation.writing.title') }} {{ desk?.pending.length || 0 }}{{ desk?.syncError ? ' !' : '' }}</button>
             </template>
             <button
               v-if="isMarkdown && headings.length > 1 && !compareStageVisible"

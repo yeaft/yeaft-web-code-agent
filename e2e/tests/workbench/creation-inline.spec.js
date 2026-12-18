@@ -348,7 +348,14 @@ test('reference J/L: compose across three sources, update only second heading, s
     const cards = page.locator('.ref-card');
     await cards.first().locator('.ref-headings').selectOption('1');
     const second = cards.nth(1);
-    await expect(second.locator('.ref-text')).toHaveValue('# Day\nSecond\n');
+    await expect(second.locator('.ref-text')).toHaveValue('Second\n');
+    await expect(second.locator('.ref-fold')).toContainText('Day');
+    // The title is in the card header, but all offsets still include its CRLF.
+    await mark(second.locator('.ref-text'),'econ');
+    await second.locator('.ref-clip').click();
+    await expect(cards.last().locator('.ref-text')).toHaveValue('econ');
+    await cards.last().locator('.ref-more summary').click();
+    await cards.last().locator('.ref-unpin').click();
     for (const [path, part] of [['speaker.md','careful'],['world.txt','quiet']]) {
       await pin(page,path);
       await expect(cards.last().locator('.ref-text')).toHaveValue(sources[path]);
@@ -359,8 +366,10 @@ test('reference J/L: compose across three sources, update only second heading, s
     await expect(cards).toHaveCount(6);
     sources['story.md'] = 'Intro\r\n' + sources['story.md'].replace('First\r\n# Day', 'First\r\n# Night');
     await page.locator('.ref-refresh').click();
-    await expect(second.locator('.ref-text')).toHaveValue('# Night\nSecond\n');
+    await expect(second.locator('.ref-text')).toHaveValue('Second\n');
+    await expect(second.locator('.ref-fold')).toContainText('Night');
     await second.locator('.ref-start-edit').click();
+    await expect(second.locator('.ref-edit')).toHaveValue('# Night\nSecond\n');
     await second.locator('.ref-edit').fill('# Night\nRevised\n');
     await second.locator('.ref-save').click();
     await expect(second.locator('.ref-edit')).toHaveCount(0);
@@ -486,6 +495,8 @@ test('reference K: document-specific layout, scroll, draft, notes and focus surv
     await page.evaluate(() => document.documentElement.dataset.theme = 'dark');
     await expect(cards.first()).toBeVisible();
     await expect(editor).toBeVisible();
+    await expect.poll(() => page.locator('.reference-panel').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    expect(await editor.evaluate(el => el.clientHeight)).toBeGreaterThan(80);
     await page.screenshot({path: '.yeaft/mobile.png'});
   }, { sources });
 });

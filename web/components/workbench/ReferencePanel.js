@@ -6,7 +6,7 @@ export default {
     const pick = Vue.ref(''), template = Vue.ref(''), title = Vue.ref('');
     const actions = ['ideas','alternatives','outcome','logic','missing','motive','outline','summary','conflicts'];
     const presets = ['plan','interview','research','profile','article','scene'];
-    const label = card => card.title || card.anchor?.title || card.path.split('/').at(-1);
+    const label = card => card.title || props.desk.reader(card)?.title || card.anchor?.title || card.path.split('/').at(-1);
     function reorder(e, index) {
       if (!e.dataTransfer.types.includes('application/x-creation-pin')) return;
       e.stopPropagation();
@@ -28,7 +28,7 @@ export default {
   template: `
     <aside class="reference-panel" :aria-label="tr('title')" @keydown.esc.stop="desk.toggle()">
       <header class="ref-bar">
-        <strong>{{ tr('title') }}</strong>
+        <strong>{{ tr('title') }} <small v-if="board.cards.length">{{ board.cards.length }}</small></strong>
         <button type="button" class="btn-ghost ref-layout" @click="board.tabs = !board.tabs">{{ tr(board.tabs ? 'cards' : 'tabs') }}</button>
         <button type="button" class="btn-ghost ref-refresh" @click="desk.refreshAll()">{{ tr('refresh') }}</button>
         <button type="button" class="btn-ghost" :aria-label="tr('close')" @click="desk.toggle()">×</button>
@@ -38,7 +38,7 @@ export default {
           <option value="" disabled>＋ {{ tr('open') }}</option>
           <option v-for="path of desk.paths" :key="path" :value="path">{{ path }}</option>
         </select>
-        <details>
+        <details class="ref-settings">
           <summary>{{ tr('settings') }}</summary>
           <label>{{ tr('width') }}<input type="range" min="248" max="660" step="8" v-model.number="board.width" /></label>
           <label><input type="checkbox" v-model="board.follow" />{{ tr('follow') }}</label>
@@ -46,14 +46,14 @@ export default {
         </details>
       </div>
       <p v-if="desk.syncError" role="alert">{{ desk.syncError }}</p>
-      <button v-if="desk.problem" class="btn-secondary" role="status" @click="desk.problem = ''">{{ desk.problem }} ×</button>
-      <small v-if="!board.cards.length">{{ tr('hint') }}</small>
+      <div v-if="desk.problem" class="ref-notice" role="status">{{ desk.problem }} <button class="btn-ghost" :aria-label="tr('close')" @click="desk.problem = ''">×</button></div>
+      <small v-if="!board.cards.length" class="ref-empty">{{ tr('hint') }}</small>
       <div class="ref-tabs" v-if="board.tabs">
         <button v-for="c of board.cards" :key="c.id" class="btn-ghost" :aria-pressed="c.id === board.active" @click="board.active = c.id">{{ label(c) }}</button>
       </div>
-      <article v-for="c of desk.visible" :key="c.id" class="ref-card" :class="{linked: c.id === board.active && board.follow}"
+      <article v-for="c of desk.visible" :key="c.id" class="ref-card" :data-progress="c.progress" :class="{linked: c.id === board.active && board.follow}"
         @dragover.prevent @drop.prevent="reorder($event, board.cards.indexOf(c))">
-        <div class="ref-row">
+        <div class="ref-row ref-card-heading">
           <button type="button" class="btn-ghost ref-fold" :aria-expanded="!c.folded" :title="c.path" draggable="true"
             @dragstart="$event.dataTransfer.setData('application/x-creation-pin', c.id)" @click="c.folded = !c.folded">{{ c.folded ? '▸' : '▾' }} {{ label(c) }}</button>
           <select class="ref-progress" v-model="c.progress" :aria-label="tr('progress')">
@@ -61,7 +61,9 @@ export default {
           </select>
         </div>
         <template v-if="!c.folded">
-          <small v-if="c.anchor || c.title">{{ c.path }}</small>
+          <button v-if="c.anchor && !c.edit && desk.view(c)" type="button" class="btn-ghost ref-source" @click="desk.locate(c)"
+            :aria-label="tr('source') + ': ' + c.path" :title="tr('source')">{{ c.path }} <span aria-hidden="true">↗</span></button>
+          <small class="ref-path" v-else-if="c.anchor || c.title">{{ c.path }}</small>
           <template v-if="c.edit">
             <label>{{ tr('editing') }} {{ c.path }}<textarea class="ref-text ref-edit" v-model="c.edit.draft" :disabled="!!desk.saving" @keydown.ctrl.s.prevent.stop="desk.save(c)"></textarea></label>
             <div class="ref-row">
@@ -71,20 +73,19 @@ export default {
             <span v-if="desk.view(c)?.hash !== c.edit.hash" role="alert">{{ tr('stale') }}</span>
           </template>
           <template v-else-if="desk.view(c)">
-            <textarea class="ref-text" readonly :aria-label="label(c)" :ref="el => desk.mount(c, el)" :value="desk.view(c).text"
+            <textarea class="ref-text" readonly rows="3" :aria-label="label(c)" :ref="el => desk.mount(c, el)" :value="desk.reader(c).text"
               @scroll="c.scroll = $event.target.scrollTop" @select="desk.select(c, $event.target)" @mouseup="desk.select(c, $event.target)"></textarea>
-            <div class="ref-row">
-              <button class="btn-ghost ref-clip" @mousedown.prevent @click="desk.clip(c)">{{ tr('clip') }}</button>
+            <div class="ref-row ref-commands">
+              <button v-if="desk.hasSelection(c)" class="btn-ghost ref-clip" @mousedown.prevent @click="desk.clip(c)">{{ tr('clip') }}</button>
               <select v-if="!c.anchor && desk.headings(c).length" class="ref-headings" :aria-label="tr('section')"
                 @change="desk.clip(c, desk.headings(c)[$event.target.value]); $event.target.value = ''">
                 <option value="">{{ tr('section') }}</option><option v-for="(h,i) of desk.headings(c)" :key="h.start" :value="i">{{ i+1 }} · {{ h.title }}</option>
               </select>
-              <button v-if="c.anchor" class="btn-ghost" @click="desk.locate(c)">{{ tr('source') }}</button>
               <button v-if="!desk.same(c.path)" class="btn-ghost ref-start-edit" :disabled="desk.busy(c.path)" @click="desk.edit(c)">{{ tr('edit') }}</button>
               <button v-if="desk.revisions.get(c.path)?.id === c.id" class="btn-ghost" @click="desk.save(c,true)">{{ tr('undo') }}</button>
             </div>
             <details class="ref-policy" v-if="!desk.same(c.path)">
-              <summary>{{ tr('context') }} · {{ tr(desk.excluded(c.path) ? 'exclude' : c.policy) }} {{ desk.once.has(c.id) ? '＋1' : '' }}</summary>
+              <summary>{{ tr('context') }} · {{ tr(desk.excluded(c.path) ? 'exclude' : c.policy) }}{{ desk.once.has(c.id) ? ' ＋1' : '' }}</summary>
               <select :aria-label="tr('context')" :value="desk.excluded(c.path) ? 'exclude' : c.policy" :disabled="desk.excluded(c.path)" @change="desk.changePolicy(c,$event.target.value)">
                 <option v-for="k of ['read','auto','style','exclude']" :key="k" :value="k" :disabled="k === 'auto' && desk.bound(c.path)">{{ tr(k) }}</option>
               </select>
@@ -92,7 +93,8 @@ export default {
               <small v-if="desk.bound(c.path)">{{ tr('bound') }}</small>
               <label v-else-if="!desk.excluded(c.path) && c.policy !== 'style'"><input type="checkbox" :checked="desk.once.has(c.id)" @change="$event.target.checked ? desk.once.set(c.id, desk.view(c).hash) : desk.once.delete(c.id)" />{{ tr('once') }}</label>
               <template v-if="!desk.excluded(c.path) && c.policy !== 'style'">
-                <select v-model="c.prompt" :aria-label="tr('explore')"><option v-for="a of actions" :key="a" :value="tr(a)">{{ tr(a) }}</option></select>
+                <select :value="actions.find(a => c.prompt === tr(a)) || ''" @change="c.prompt = tr($event.target.value)" :aria-label="tr('explore')">
+                  <option disabled value="">{{ tr('chooseAction') }}</option><option v-for="a of actions" :key="a" :value="a">{{ tr(a) }}</option></select>
                 <textarea v-model="c.prompt" rows="2" maxlength="1800" :placeholder="tr('ideas')" :aria-label="tr('request')"></textarea>
                 <select v-if="desk.library.length" :aria-label="tr('mention')" @change="(c.mentions ||= []).push($event.target.value); $event.target.value = ''">
                   <option value="" disabled>@ {{ tr('mention') }}</option><option v-for="row in desk.library" :key="row.id" :value="row.id">{{ row.label }}</option>

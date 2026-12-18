@@ -27,14 +27,14 @@ export function useReferenceWorkspace(props, flow, emit) {
   const paths = computed(() => [...new Set((props.workspaceFiles || []).map(x => sourcePath(x.relPath)).filter(Boolean))]);
   const once = reactive(new Map());
   const files = shallowReactive(new Map()), revisions = shallowReactive(new Map()), loading = reactive(new Set());
-  const selections = new Map(), pending = new Map();
+  const selections = shallowReactive(new Map()), pending = new Map();
   const problem = ref(''), saving = ref(''), idea = ref(''), working = ref(''), note = ref('');
   const denied = computed(() => deniedPaths(board.value));
   const same = path => identity(path) === identity(props.filePath);
   const has = card => !closed && cards.value.includes(card);
   const visible = computed(() => board.value.tabs ? cards.value.filter(c => c.id === board.value.active) : cards.value);
   const busy = path => !paths.value.includes(path) || same(path) || props.sourceBusy?.(path);
-  let closed = false, timer, generation = 0;
+  let closed = false, timer, savedTimer, generation = 0;
   const manuscript = computed(() => ({ content: props.file.content, contentHash: `draft:${props.file.bufferVersion}` }));
   const get = path => same(path) ? manuscript.value : files.get(path);
   const snapshots = new WeakMap(), outlines = new WeakMap();
@@ -83,6 +83,7 @@ export function useReferenceWorkspace(props, flow, emit) {
   };
   const deactivate = () => {
     clearInterval(timer);
+    clearTimeout(savedTimer);
     window.removeEventListener('focus', refreshAll);
     generation++;
     if (working.value) flow.stopJob(working.value);
@@ -122,8 +123,18 @@ export function useReferenceWorkspace(props, flow, emit) {
     const list = cards.value, from = list.findIndex(c => c.id === id);
     if (from >= 0 && index >= 0 && index < list.length) list.splice(index, 0, ...list.splice(from, 1));
   }
-  function select(card, el) {
+  // For a pinned section its live heading is already the card title. Keep
+  // the raw span (including the heading) for edits and offset all selections.
+  function reader(card) {
     const snap = view(card);
+    if (!snap || !card.anchor?.section) return snap;
+    const heading = /^ {0,3}#{1,6}[ \t]+([^\r\n]*)(?:\r\n?|\n|$)/.exec(snap.text);
+    if (!heading) return snap;
+    return { ...snap, title: heading[1].trim(), start: snap.start + heading[0].length,
+      text: snap.text.slice(heading[0].length) };
+  }
+  function select(card, el) {
+    const snap = reader(card);
     if (!snap || normalize(snap.text) !== el.value) return;
     const start = snap.start + rawOffset(snap.text, el.selectionStart), end = snap.start + rawOffset(snap.text, el.selectionEnd);
     selections.set(card.id, { start, end, hash: snap.hash });
@@ -248,6 +259,8 @@ export function useReferenceWorkspace(props, flow, emit) {
       once.delete(card.id);
       card.policy = 'read';
       problem.value = tr('saved');
+      clearTimeout(savedTimer);
+      savedTimer = setTimeout(() => { if (problem.value === tr('saved')) problem.value = ''; }, 2500);
     } catch { problem.value = tr('stale'); }
     finally { saving.value = ''; void refresh(path); }
   }
@@ -305,8 +318,8 @@ export function useReferenceWorkspace(props, flow, emit) {
     if (flow.propose(card.result.text, pos.start, pos.end, queue)) problem.value = queue ? tr('queued') : '';
   }
   return reactive({ board, available, mentions, resolvePin, visible, paths, files, revisions, saving, once, problem, working, idea, note, library, denied,
-    syncError: flow.syncError, prefs: flow.prefs, target: computed(() => props.selection), tr, same, busy, view, toggle,
-    pin, unpin, move, select, clip, rebind, locate, mount, changePolicy, excluded, bound, refreshAll, refresh,
+    syncError: flow.syncError, prefs: flow.prefs, target: computed(() => props.selection), tr, same, busy, view, reader, toggle,
+    pin, unpin, move, select, hasSelection: c => { const s = selections.get(c.id); return s && s.start !== s.end && s.hash === view(c)?.hash; }, clip, rebind, locate, mount, changePolicy, excluded, bound, refreshAll, refresh,
     edit, save, link, jump: card => emit('locate', card.link), remember, explore, use,
     cancel: id => { if (working.value === id) { generation++; working.value = ''; flow.stopJob(id); } }, headings });
 }
