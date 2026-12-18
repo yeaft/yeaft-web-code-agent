@@ -386,6 +386,21 @@ test('reference panes: drag, keyboard, reset, restore and keep manuscript space 
   });
 });
 
+test('references: reconnecting to a read-only Agent keeps the unsaved source draft without downgrading the write', async ({page}) => {
+  const sources = { 'notes.txt': 'original' };
+  await writingFixture(page, sentence, async () => {
+    await openRefs(page);
+    await pin(page, 'notes.txt');
+    await page.locator('.ref-start-edit').click();
+    await page.locator('.ref-edit').fill('keep this edit');
+    await page.evaluate(() => window.useReadOnlyReferenceAgent());
+    await page.locator('.ref-save').click();
+    await expect(page.locator('.ref-notice')).toContainText('Update the Agent');
+    await expect(page.locator('.ref-edit')).toHaveValue('keep this edit');
+    expect(sources['notes.txt']).toBe('original');
+  }, { sources });
+});
+
 test('reference limit: a 10 MiB UTF-8 plan supports local edits, never saves an unreadable oversized file', async ({page}) => {
   test.setTimeout(90000);
   const limit = 10 * 1024 * 1024;

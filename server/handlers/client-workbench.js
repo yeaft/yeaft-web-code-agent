@@ -280,7 +280,7 @@ async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, ms
   const creationScoped = msg.creationId != null && msg.creationId !== '';
   const agent = agents.get(agentId);
   if (!canonical || (creationScoped && (resolved.legacy || !agentSupportsCreationWorkbenchFiles(agent)))
-    || (msg.type === 'write_file' && msg.referenceWrite === true && (!creationScoped || !agent?.capabilities?.includes('creation_reference_chunks')))) {
+    || (msg.type === 'write_file' && msg.referenceWrite === true && (!creationScoped || !agent?.capabilities?.includes('creation_reference_safe_write')))) {
     await denyWorkbenchRoute(client, msg);
     return true;
   }

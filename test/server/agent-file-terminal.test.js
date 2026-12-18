@@ -85,7 +85,7 @@ function routeClient(userId, overrides = {}) {
 const MIB = 1024 * 1024;
 const referenceAgentCapabilities = [
   'workbench_session_routes', 'workbench_request_correlation', 'workbench_file_content_chunks',
-  'creation_workbench_files', 'creation_reference_chunks',
+  'creation_workbench_files', 'creation_reference_chunks', 'creation_reference_safe_write',
 ];
 const referenceRequest = {
   type: 'read_file', requestId: 'reference-1', agentCapabilities: referenceAgentCapabilities,
@@ -248,9 +248,10 @@ describe('Agent file terminal forwarding', () => {
     const request = { ...referenceRequest, type: 'write_file', extra: {
       creationId: 'creation-1', filePath: 'reference.md', referenceWrite: true, content: 'new text',
     } };
-    const legacy = await registerRouteRequest({ ...request,
-      agentCapabilities: referenceAgentCapabilities.filter(cap => cap !== 'creation_reference_chunks') });
-    expect(legacy.outbound).toBeNull();
+    for (const agentCapabilities of [['creation_workbench_files', 'workbench_session_routes', 'workbench_request_correlation'],
+      referenceAgentCapabilities.filter(cap => cap !== 'creation_reference_safe_write')]) {
+      expect((await registerRouteRequest({ ...request, agentCapabilities })).outbound).toBeNull();
+    }
     const current = await registerRouteRequest(request);
     expect(current.outbound).toMatchObject({ referenceWrite: true, _requestUserId: 'user-1' });
   });

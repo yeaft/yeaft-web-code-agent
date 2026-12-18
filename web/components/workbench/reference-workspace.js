@@ -19,7 +19,9 @@ const snapshot = (file, card) => {
  * durable; file bytes are read through the current scoped workbench route. */
 export function useReferenceWorkspace(props, flow, emit) {
   const { computed, watch, ref, reactive, shallowReactive } = Vue;
-  const chat = Vue.inject('workbench-store', null) || useChatStore();
+  const store = useChatStore();
+  const chat = Vue.inject('workbench-store', null) || store;
+  const safeWrite = computed(() => store.agents?.find(a => a.id === props.agentId)?.capabilities?.includes('creation_reference_safe_write'));
   const versions = useCreationDocVersionsStore();
   const transport = createInlineLibraryTransport(chat, window, sourcePath);
   const board = computed(() => flow.state.board);
@@ -226,6 +228,7 @@ export function useReferenceWorkspace(props, flow, emit) {
     return { references: signature === grants() ? refs.filter(r => r.id === id) : [] };
   }
   function edit(card, append = '') {
+    if (!safeWrite.value) { problem.value = tr('upgrade'); return; }
     const snap = view(card);
     if (!snap || card.edit || busy(card.path) || !sha(snap.hash)) return;
     const draft = normalize(snap.text) + (append ? `\n${append}\n` : '');
@@ -234,6 +237,7 @@ export function useReferenceWorkspace(props, flow, emit) {
     card.edit = { hash: snap.hash, draft };
   }
   async function save(card, undo = false) {
+    if (!safeWrite.value) { problem.value = tr('upgrade'); return; }
     if (!has(card) || busy(card.path) || saving.value || (undo && card.edit)) return;
     const path = card.path, file = files.get(path), span = view(card), last = revisions.get(path);
     const draft = card.edit?.draft;
@@ -247,7 +251,7 @@ export function useReferenceWorkspace(props, flow, emit) {
     problem.value = '';
     try {
       await flow.verify();
-      if (!has(card) || busy(path) || card.path !== path || card.edit?.draft !== draft || file !== files.get(path)) throw new Error();
+      if (!safeWrite.value || !has(card) || busy(path) || card.path !== path || card.edit?.draft !== draft || file !== files.get(path)) throw new Error();
       const result = await transport.request(props, { type: 'write_file', filePath: path, content: patch.content, referenceWrite: true,
         requireTextTarget: true, expectedWritingLocks: [], expectedContentHash: file.contentHash,
         ...(Number.isFinite(file.mtimeMs) ? { expectedMtimeMs: file.mtimeMs } : {}),
