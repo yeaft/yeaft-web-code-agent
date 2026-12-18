@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { ConversationStore } from '../../../../agent/yeaft/conversation/persist.js';
 import { isHumanRequest, planSessionMerge } from '../../../../agent/yeaft/conversation/session-history.js';
 import {
-  __historyIndexForTest, closeConversationHistoryIndexes, recallConversationTurns, searchConversationIndex,
+  __historyIndexForTest, closeConversationHistoryIndexes, recallConversationTurns, retireConversationHistoryIndex, searchConversationIndex,
 } from '../../../../agent/yeaft/conversation/history-index.js';
 import { markConversationDirty } from '../../../../agent/yeaft/conversation/history-index-state.js';
-import { createSessionFromSpec, mergeSessions } from '../../../../agent/yeaft/sessions/session-crud.js';
+import { createSessionFromSpec, deleteSession, mergeSessions } from '../../../../agent/yeaft/sessions/session-crud.js';
 import { persistYeaftAttachments } from '../../../../agent/yeaft/attachments.js';
 import { readSessionAttachmentChunk } from '../../../../agent/yeaft/session-attachment-read.js';
 
@@ -131,6 +131,42 @@ describe('Session history recall latency', () => {
     } finally {
       chmodSync(primary, 0o700);
     }
+  });
+
+  it('drains a cold rebuild retired by synchronous Session deletion before releasing the root', async () => {
+    const dir = root();
+    const { id } = createSessionFromSpec(dir, { name: 'Retire', roster: ['omni'], defaultVpId: 'omni' });
+    request(new ConversationStore(dir), id, 'cold index', 1);
+    await expect(searchConversationIndex(dir, id, 'cold', { _waitForBuild: false }))
+      .rejects.toMatchObject({ code: 'index_building' });
+    const manager = [...__historyIndexForTest.managers.values()].find(index => index.ownerRoot === dir);
+    const build = manager.rebuildPromise;
+    expect(build).toBeTruthy();
+    try {
+      deleteSession(dir, id);
+      expect(manager.closed).toBe(true);
+      await closeConversationHistoryIndexes();
+      expect(manager.rebuildPromise).toBeNull();
+      expect(__historyIndexForTest.readManifest(dir, id)).toBeNull();
+    } finally {
+      await Promise.allSettled([build]);
+    }
+  });
+
+  it('does not reuse the same database paths while the previous manager is closing', async () => {
+    const { dir, sessionId, manager, topic } = await warmRecall();
+    const hold = Promise.withResolvers();
+    manager.rebuildPromise = hold.promise;
+    const retiring = retireConversationHistoryIndex(dir, sessionId);
+    try {
+      expect(await recallConversationTurns(dir, sessionId, topic))
+        .toMatchObject({ turns: [], meta: { status: 'not_ready', reason: 'index_busy' } });
+    } finally {
+      hold.resolve();
+      await retiring;
+    }
+    await searchConversationIndex(dir, sessionId, topic);
+    expect([...__historyIndexForTest.managers.values()].some(index => index.ownerRoot === dir && index !== manager)).toBe(true);
   });
 
   it('falls back immediately without a queued lease when all index workers are refreshing', async () => {

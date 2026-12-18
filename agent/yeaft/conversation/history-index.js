@@ -27,6 +27,9 @@ const DESTRUCTIVE_MUTATION_REASONS = new Set([
 ]);
 let requestCounter = 0;
 const managers = new Map();
+// Session CRUD invalidates synchronously. A detached manager still owns its
+// generation files until the last rebuild and query worker have drained.
+const retiring = new Map();
 let managerAdmission = Promise.resolve();
 let managerAdmissions = 0;
 
@@ -362,8 +365,12 @@ class SessionHistoryIndex {
           });
         } catch (error) {
           rmSync(databasePath, { force: true });
-          if (error?.code === 'source_changed' && attempt + 1 < MAX_REBUILD_RETRIES) continue;
+          if (!this.closed && error?.code === 'source_changed' && attempt + 1 < MAX_REBUILD_RETRIES) continue;
           throw error;
+        }
+        if (this.closed) {
+          for (const suffix of ['', '-wal', '-shm']) rmSync(`${databasePath}${suffix}`, { force: true });
+          return null;
         }
         const currentRevision = readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId);
         if (currentRevision !== sourceRevision) {
@@ -385,10 +392,6 @@ class SessionHistoryIndex {
           entryCount: result.entryCount,
           builtAt: new Date().toISOString(),
         };
-        if (this.closed) {
-          for (const suffix of ['', '-wal', '-shm']) rmSync(`${databasePath}${suffix}`, { force: true });
-          return manifest;
-        }
         writeManifest(this.ownerRoot, this.sessionId, manifest);
         await this.#activate(manifest);
         return manifest;
@@ -518,6 +521,13 @@ class SessionHistoryIndex {
   }
 }
 
+function detachManager(key, manager) {
+  managers.delete(key);
+  const closing = manager.close().finally(() => retiring.delete(key));
+  retiring.set(key, closing);
+  return closing;
+}
+
 async function acquireHistoryIndexManager(ownerRoot, sessionId, deadline = null) {
   const key = managerKey(ownerRoot, sessionId);
   if (deadline !== null) {
@@ -529,6 +539,7 @@ async function acquireHistoryIndexManager(ownerRoot, sessionId, deadline = null)
   }
   for (;;) {
     const manager = await withManagerAdmission(async () => {
+      if (retiring.has(key)) return null;
       const existing = managers.get(key);
       if (existing?.acquire()) return existing;
       if (managers.size >= MAX_HISTORY_INDEX_MANAGERS) {
@@ -536,8 +547,7 @@ async function acquireHistoryIndexManager(ownerRoot, sessionId, deadline = null)
           .filter(([, current]) => current.evictable)
           .sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt)[0];
         if (!candidate) return null;
-        managers.delete(candidate[0]);
-        await candidate[1].close();
+        await detachManager(candidate[0], candidate[1]);
       }
       if (deadline !== null && Date.now() >= deadline) return null;
       const created = new SessionHistoryIndex(ownerRoot, sessionId);
@@ -546,7 +556,7 @@ async function acquireHistoryIndexManager(ownerRoot, sessionId, deadline = null)
       return created;
     });
     if (manager || deadline !== null) return manager;
-    await new Promise(resolve => setTimeout(resolve, 5));
+    await (retiring.get(key) ?? new Promise(resolve => setTimeout(resolve, 5)));
   }
 }
 
@@ -565,9 +575,11 @@ async function requestConversationHistoryIndex(ownerRoot, sessionId, op, payload
 export async function retireConversationHistoryIndex(ownerRoot, sessionId) {
   const key = managerKey(ownerRoot, sessionId);
   const manager = managers.get(key);
-  if (!manager) return false;
-  managers.delete(key);
-  await manager.close();
+  if (!manager) {
+    await retiring.get(key);
+    return false;
+  }
+  await detachManager(key, manager);
   return true;
 }
 
@@ -649,10 +661,11 @@ export async function readConversationIndexWindow(ownerRoot, sessionId, anchor) 
 }
 
 export async function closeConversationHistoryIndexes({ releaseMutationState = true } = {}) {
-  const closing = Array.from(managers.values(), manager => manager.close());
-  managers.clear();
-  await Promise.allSettled(closing);
-  flushConversationIndexMutations(null, { release: releaseMutationState });
+  await withManagerAdmission(async () => {
+    for (const [key, manager] of managers) detachManager(key, manager);
+    await Promise.allSettled(retiring.values());
+    flushConversationIndexMutations(null, { release: releaseMutationState });
+  });
 }
 
 export const __historyIndexForTest = {
