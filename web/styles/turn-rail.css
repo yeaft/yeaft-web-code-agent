@@ -124,6 +124,20 @@
   border: none;
   border-radius: var(--radius-sm);
 }
+/* On phones the rail replaces the outer chat gutter. Keep 24px of the
+   30px column for taps and the last 6px for dragging, clear of the text. */
+@media (max-width: 768px) {
+  .chat-container:has(> .turn-rail-host.has-rail) {
+    --turn-rail-width: 30px;
+    padding-right: env(safe-area-inset-right, 0px) !important;
+  }
+  .turn-rail-tick { padding-right: 6px; }
+  .turn-rail-tick.is-mounted::after { left: 1px; }
+  .turn-rail-track { width: 6px; }
+  .turn-rail-track i { right: 2px; }
+  /* Center the icon 6px + half a resting mark from the edge. */
+  .turn-rail-more { width: 24px; }
+}
 .turn-rail-more:is(:hover, :focus-visible) { opacity: 1; }
 @media (hover: hover) and (pointer: fine) {
   .turn-rail:not(:hover, :focus-within) .turn-rail-more:not(:disabled, .is-failed) { opacity: 0; }

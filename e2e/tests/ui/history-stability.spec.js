@@ -214,6 +214,35 @@ test('cold history paints a single stable tail from the first frame', async ({ c
 test.describe('touch turn navigation', () => {
   test.use({ hasTouch: true });
 
+  test('phone marks hug the edge without stealing taps from the transcript', async ({ chatPage: page, mockAgent }, info) => {
+    await openHistory(page, mockAgent, 30);
+    const rail = page.locator('.turn-rail');
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 760 });
+      await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, width === 320 ? 'light' : 'dark');
+      await page.screenshot({ path: info.outputPath(`edge-${width}.png`), animations: 'disabled' });
+      const layout = await rail.evaluate(nav => {
+        const chat = nav.closest('.chat-container');
+        const edge = chat.getBoundingClientRect().right;
+        const text = chat.querySelector('.virtual-transcript').getBoundingClientRect();
+        const tick = nav.querySelector('.is-current');
+        const end = tick.getBoundingClientRect().right - parseFloat(getComputedStyle(tick).paddingRight);
+        const track = nav.querySelector('.turn-rail-track');
+        const left = nav.getBoundingClientRect().left;
+        return { inset: edge - end, gutter: edge - text.right, gap: left - text.right,
+          hit: (track?.getBoundingClientRect().left ?? edge) - left, overflow: chat.scrollWidth - chat.clientWidth };
+      });
+      expect.soft(layout.inset).toBeLessThanOrEqual(6);
+      expect.soft(layout.gutter).toBeLessThanOrEqual(30);
+      expect.soft(layout.gap).toBeGreaterThanOrEqual(0);
+      expect.soft(layout.hit).toBeGreaterThanOrEqual(24);
+      expect.soft(layout.overflow).toBe(0);
+    }
+    const target = rail.getByRole('option', { name: 'Prompt 28:' });
+    await target.tap();
+    await expect(target).toHaveAttribute('aria-current', 'step');
+  });
+
   test('the current mark paints at full width and stays put through a short final page', async ({ chatPage: page, mockAgent }) => {
     await page.evaluate(() => {
       const frames = [];
