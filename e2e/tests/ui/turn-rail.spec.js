@@ -47,19 +47,19 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   const preview = page.locator('.turn-rail-preview');
   await expect(active).toHaveAttribute('aria-label', /^Question 120:/);
   await expect(list.locator('.is-mounted')).not.toHaveCount(0);
-  // The marks differ in contrast, never in size. The full row remains clickable.
+  // The profile follows the reading position, not the hover preview.
   const mark = option => option.evaluate(el => {
     const style = getComputedStyle(el, '::before');
-    return [style.width, style.height, el.clientHeight];
+    return [style.width, style.height, el.clientHeight, parseFloat(style.borderRadius) > 0];
   });
-  expect(await mark(active)).toEqual(['9px', '3px', 15]);
-  expect(await mark(tick(115))).toEqual(await mark(active));
+  await expect.poll(() => mark(active)).toEqual(['21px', '2px', 10, true]);
+  expect(await mark(tick(115))).toEqual(['6px', '2px', 10, true]);
   await tick(115).hover();
   await expect(page.locator('.turn-rail-track')).toBeVisible();
   await expect(page.locator('.turn-rail-more')).toHaveCount(0);
   await expect(preview).toContainText('115 / 120');
   await expect(preview).toContainText('Question 115:');
-  expect(await mark(tick(115))).toEqual(await mark(active));
+  expect(await mark(active)).toEqual(['21px', '2px', 10, true]);
   await expect(page.locator('.turn-rail-track i')).not.toHaveCSS('opacity', '0');
   expect(await preview.locator('span').evaluate(el => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight))).toBeLessThanOrEqual(2.1);
   expect(await list.getByRole('option').count()).toBeLessThanOrEqual(30);
@@ -102,6 +102,10 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   await expect(active).toHaveAttribute('aria-label', /^Question 11:/);
   await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   await page.mouse.move(0, 0);
+  await expect.poll(() => list.locator('.turn-rail-tick').evaluateAll(ticks => {
+    const current = ticks.findIndex(el => el.hasAttribute('aria-current'));
+    return ticks.slice(current - 4, current + 5).map(el => parseFloat(getComputedStyle(el, '::before').width));
+  })).toEqual([6, 8, 11, 16, 21, 16, 11, 8, 6]);
   await expect(page.locator('.turn-rail-track i')).toHaveCSS('opacity', '0');
   await expect.poll(() => active.evaluate(el => getComputedStyle(el, '::after').opacity)).toBe('0');
   await page.screenshot({ path: info.outputPath('rest.png'), animations: 'disabled' });

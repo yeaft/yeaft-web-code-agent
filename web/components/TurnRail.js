@@ -1,5 +1,7 @@
 import { buildTurnRail, railWindow, turnViewport } from '../utils/turn-rail.js';
 
+const DESKTOP_PITCH = 10;
+
 export default {
   name: 'TurnRail',
   props: { blocks: Array, jump: Function, loadMore: Function },
@@ -16,6 +18,7 @@ export default {
           <div :style="{ height: range.length + 'px' }">
             <div v-for="{ entry, index } in ticks" :key="entry.key" :id="uid + index" role="option"
               :aria-selected="selected === index" :aria-current="index === activeIndex ? 'step' : undefined"
+              :data-distance="activeIndex < 0 ? null : Math.abs(index - activeIndex)"
               :aria-label="entry.snippet || $t('yeaft.outline.nonText')"
               class="turn-rail-tick" :class="{ 'is-mounted': mounted.has(entry.rowId), 'is-current': index === activeIndex, 'is-preview': selected === index && !!preview }"
               :style="{ top: index * pitch + 'px' }" @pointermove="point($event, index)" @click="choose(entry)"></div>
@@ -41,7 +44,7 @@ export default {
     const host = Vue.ref(null);
     const list = Vue.ref(null);
     const available = Vue.ref(0);
-    const pitch = Vue.ref(15);
+    const pitch = Vue.ref(DESKTOP_PITCH);
     const offset = Vue.ref(0);
     const mounted = Vue.shallowRef(new Set());
     const active = Vue.ref('');
@@ -90,7 +93,7 @@ export default {
       const resize = () => {
         available.value = container.clientHeight;
         host.value.style.setProperty('--rail-preview-width', `${Math.max(1, container.clientWidth - 60)}px`);
-        pitch.value = container.clientWidth < 480 || window.matchMedia('(pointer: coarse)').matches ? 26 : 15;
+        pitch.value = container.clientWidth < 480 || window.matchMedia('(pointer: coarse)').matches ? 26 : DESKTOP_PITCH;
       };
       resize();
       if (typeof ResizeObserver !== 'undefined') {
