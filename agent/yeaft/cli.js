@@ -1470,6 +1470,8 @@ export async function pruneDeletedSessionTurnsOffline(yeaftDir, sessionId) {
 }
 
 async function main() {
+  // Help must not wait for models.dev or an open stdin pipe from a launcher.
+  if (process.argv.length === 3 && ['--help', '-h'].includes(process.argv[2])) return showHelp();
   const args = parseArgs(process.argv);
   if (args.modelEffort !== null) {
     const normalizedEffort = normalizeEffort(String(args.modelEffort).trim(), true);
@@ -1592,7 +1594,10 @@ async function main() {
     }
   }
 
-  // No input and not interactive — show help
+  showHelp();
+}
+
+function showHelp() {
   console.log('Yeaft Yeaft CLI');
   console.log();
   console.log('Usage:');
@@ -1626,7 +1631,14 @@ async function main() {
   console.log('  --skip-skills         Skip skill loading');
 }
 
-const isDirectRun = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// npm links the executable on Unix. Node resolves the module URL, but
+// argv[1] still names the link. Importing the CLI must not invoke main().
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  const entry = fileURLToPath(import.meta.url);
+  if (resolve(process.argv[1]) === entry) return true;
+  try { return realpathSync(process.argv[1]) === entry; } catch { return false; }
+})();
 if (isDirectRun) {
   const disposeSignalCleanup = installManagedCliSignalCleanup();
   const cleanupManagedCli = () => {

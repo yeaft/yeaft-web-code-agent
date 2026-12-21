@@ -111,11 +111,17 @@ jobs:
           RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
         run: |
           VERSION=${RELEASE_TAG#v}
-          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          npm version "$VERSION" --no-git-tag-version --allow-same-version --workspaces=false
+          npm run prepack
+          cd ..
+          node scripts/stage-agent-packages.mjs "$RUNNER_TEMP/agent-stage"
           mkdir -p "$RUNNER_TEMP/agent-package"
-          npm pack --pack-destination "$RUNNER_TEMP/agent-package"
+          for package in "$RUNNER_TEMP/agent-stage"/*; do
+            (cd "$package" && npm pack --offline --ignore-scripts --pack-destination "$RUNNER_TEMP/agent-package")
+          done
+          node scripts/check-agent-tarballs.mjs "$RUNNER_TEMP/agent-package" "$VERSION"
           cd "$RUNNER_TEMP/agent-package"
-          sha512sum "yeaft-webchat-agent-${VERSION}.tgz" > SHA512SUMS
+          sha512sum *.tgz > SHA512SUMS
 
       - uses: actions/upload-artifact@v4
         id: upload

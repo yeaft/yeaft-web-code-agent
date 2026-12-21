@@ -17,6 +17,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
+import { binaryHashes, toolsVersion } from './cli-platforms.js';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { gunzipSync, inflateRawSync } from 'node:zlib';
@@ -178,6 +180,27 @@ function inspectManagedBinary(name, { yeaftDir, platform, arch }) {
   }
 }
 
+// Resolve from the installed Agent, never from a session's workspace. The
+// optional package contains data only: don't import or run code to locate it.
+function inspectPackagedBinary(name, platform, arch) {
+  const target = `${platform}-${arch}`;
+  const binarySha256 = binaryHashes[target]?.[name];
+  if (!binarySha256 || !selectAsset(name, platform, arch)) return null;
+  try {
+    const pkg = `@yeaft/tools-${target}`;
+    const manifest = createRequire(import.meta.url).resolve(`${pkg}/package.json`);
+    const metadata = JSON.parse(readFileSync(manifest, 'utf8'));
+    if (metadata.name !== pkg || metadata.version !== toolsVersion) return null;
+    const path = join(dirname(manifest), 'bin', executableName(name, platform));
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.size > MAX_BINARY_BYTES || !canExecute(path, platform)
+      || hashFile(path) !== binarySha256) return null;
+    return { path, binarySha256 };
+  } catch {
+    return null; // Optional dependency omitted, incompatible, or damaged.
+  }
+}
+
 function resolveExternalCommand(name, { yeaftDir, env, platform }) {
   const spec = TOOL_SPECS[name];
   const managedBinDir = managedCliBinDir(yeaftDir);
@@ -202,7 +225,8 @@ export function resolveManagedCliCommand(name, options = {}) {
   const yeaftDir = resolve(options.yeaftDir || DEFAULT_ROOT);
   const managed = inspectManagedBinary(name, { yeaftDir, platform, arch });
   if (managed.valid) return managed.path;
-  return resolveExternalCommand(name, { yeaftDir, env, platform });
+  return resolveExternalCommand(name, { yeaftDir, env, platform })
+    || inspectPackagedBinary(name, platform, arch)?.path || null;
 }
 
 function selectAsset(name, platform, arch) {
@@ -288,7 +312,10 @@ async function updateState(yeaftDir, update) {
   }
 }
 
-async function downloadArchive(asset, fetchFn, timeoutMs) {
+/** Shared by the release packer and fallback installer. Only accept pinned upstream archives. */
+export async function downloadManagedCliArchive(name, platform, arch, fetchFn = fetch, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
+  const asset = selectAsset(name, platform, arch);
+  if (!asset) throw new Error(`Unsupported ${name} for ${platform}-${arch}`);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -402,7 +429,10 @@ function extractZipBinary(archive, binaryFileName) {
 }
 
 export function extractManagedCliBinary(archive, archiveName, commandName, platform = process.platform) {
-  const binaryFileName = executableName(commandName, platform);
+  return extractManagedCliFile(archive, archiveName, executableName(commandName, platform));
+}
+
+export function extractManagedCliFile(archive, archiveName, binaryFileName) {
   if (archiveName.endsWith('.tar.gz')) return extractTarBinary(archive, binaryFileName);
   if (archiveName.endsWith('.zip')) return extractZipBinary(archive, binaryFileName);
   throw new Error(`unsupported archive format: ${archiveName}`);
@@ -464,7 +494,7 @@ async function installOne(name, options) {
       const external = resolveExternalCommand(name, { yeaftDir, platform, env });
       if (external) return { name, status: 'available', path: external, source: 'system' };
     }
-    const archive = await downloadArchive(asset, fetchFn, timeoutMs);
+    const archive = await downloadManagedCliArchive(name, platform, arch, fetchFn, timeoutMs);
     const binary = extractManagedCliBinary(archive, asset.fileName, name, platform);
     if (binary.length === 0) throw new Error('archive contained an empty binary');
     const temporary = `${installedPath}.${process.pid}.${Date.now()}.tmp`;
@@ -554,10 +584,13 @@ export function ensureManagedCliTools(options = {}) {
           const external = managed.exists
             ? null
             : resolveExternalCommand(name, { yeaftDir, platform, env });
+          const packaged = !managed.valid && !external && inspectPackagedBinary(name, platform, arch);
           if (managed.valid) {
             result = { name, status: 'available', path: managed.path };
           } else if (external) {
             result = { name, status: 'available', path: external, source: 'system' };
+          } else if (packaged) {
+            result = { name, status: 'available', path: packaged.path, source: 'package' };
           } else {
             const failure = failures[name];
             if (!options.force && Number.isFinite(failure?.at) && now - failure.at < FAILURE_COOLDOWN_MS) {
@@ -696,12 +729,12 @@ export async function prepareManagedCliToolEnvironment(
   await managedCliToolReady(ready, name);
 
   const managed = inspectManagedBinary(name, { yeaftDir, platform, arch });
-  if (!managed.valid) {
-    const command = resolveExternalCommand(name, { yeaftDir, platform, env });
-    return { name, activated: false, command };
-  }
+  const command = !managed.valid && resolveExternalCommand(name, { yeaftDir, platform, env });
+  if (command) return { name, activated: false, command };
+  const verified = managed.valid ? managed : inspectPackagedBinary(name, platform, arch);
+  if (!verified) return { name, activated: false, command: null };
 
-  const isolated = createIsolatedManagedCommand(name, managed, platform);
+  const isolated = createIsolatedManagedCommand(name, verified, platform);
   prependDirectoryToPath(isolated.binDir, env, platform);
   return { name, activated: true, ...isolated };
 }
