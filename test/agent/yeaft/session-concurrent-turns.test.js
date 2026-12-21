@@ -94,6 +94,30 @@ it('recovers visible history behind an unfinished tool without skipping a late r
   expectAnswer(frames().find(row => row.type === 'yeaft_history_chunk' && row.requestId === 'legacy'));
 });
 
+it('does not cut overlapping tools or discard the first turn of a long offline delta', async () => {
+  const { store, sessionId } = setup({});
+  const append = row => store.append({ sessionId, ...row });
+  const start = append({ role: 'user', content: 'first' });
+  append({ role: 'assistant', content: '', toolCalls: [{ id: 'tool', name: 'FileRead', input: {} }] });
+  const middle = append({ role: 'user', content: 'second' });
+  append({ role: 'assistant', content: '', toolCalls: [{ id: 'ask', name: 'AskUser', input: { question: 'Continue?' } }] });
+  append({ role: 'tool', toolCallId: 'tool', content: 'ok' });
+  const read = async (requestId, afterSeq) => {
+    await bridge.handleYeaftLoadHistory({ sessionId, requestId, afterSeq });
+    return frames().find(row => row.type === 'yeaft_history_chunk' && row.requestId === requestId);
+  };
+  const recent = await read('overlap');
+  append({ role: 'tool', toolCallId: 'ask', content: JSON.stringify({ answers: { 'Continue?': 'Yes' } }) });
+  const offline = Array.from({ length: 6 }, (_, i) => append({ role: 'user', content: 'offline-' + i }).id);
+  for (const cursor of [recent.latestSeq, store.getMessageSeqById(middle.id)]) {
+    const delta = await read('after-' + cursor, cursor);
+    expect(delta.messages.map(row => row.id)).toEqual(expect.arrayContaining(offline));
+    expect(delta.messages.flatMap(row => row.askUserResults || [])).toContainEqual(
+      expect.objectContaining({ toolCallId: 'ask', status: 'answered', answers: { 'Continue?': 'Yes' } }));
+  }
+  expect(recent.latestSeq).toBe(store.getMessageSeqById(start.id));
+});
+
 it('runs overlapping same-VP user turns with visible partial peer context, supplements and isolated stop; replays durable grouping', async () => {
   const first = deferred(); const second = deferred();
   const requests = [];
