@@ -95,6 +95,8 @@ try {
 }
 ```
 
+npm 发布包把 `yeaft` CLI 合并为单个入口文件。Windows、Linux 和 macOS 的 x64、arm64 通过可选依赖 `@yeaft/tools-<os>-<cpu>` 安装预编译的 `rg` 和 `fd`；除 Windows arm64 和 macOS arm64 外，还包含 `dust`。Agent 在使用前校验二进制文件，不注册全局命令。已有的系统工具、已校验的用户安装、缺失时自动下载和内置实现均保留。
+
 推荐安装默认只使用 CPU：`ONNXRUNTIME_NODE_INSTALL_CUDA=skip` 跳过 ONNX Runtime 的额外 CUDA 二进制下载，而不是禁用 npm 安装脚本。安装时仍会下载可选的 `@huggingface/transformers` npm 包及 ONNX Runtime 等原生依赖；Recall 的模型文件仅在首次显式、非空 Recall 时才可能下载。不要使用 `--ignore-scripts` 代替该设置，否则可能破坏原生依赖。可选依赖安装失败或被省略时，Recall 会明确降级；`YEAFT_PERSON_EMBEDDING_DOWNLOAD=0` 只控制模型下载，不控制 npm 安装。
 
 `yeaft-agent local` 使用 named Agent instance。不传 `--name` 时，name 是经过清理的计算机 hostname；这里显式指定：

@@ -4,7 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { publishTool } from '../scripts/publish-agent-tools.mjs';
+import { binaryHashes, toolsVersion } from '../agent/yeaft/cli-platforms.js';
+import { managedCliToolSpecs } from '../agent/yeaft/managed-cli.js';
 
 const script = fileURLToPath(new URL('../scripts/publish-agent-npm.sh', import.meta.url));
 const resolveScript = fileURLToPath(new URL('../scripts/resolve-agent-npm-artifact.sh', import.meta.url));
@@ -36,6 +39,27 @@ esac
 
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
+});
+
+it('pins all supported binaries and never replaces an existing platform version', () => {
+  const name = '@yeaft/tools-linux-x64';
+  for (const [command, spec] of Object.entries(managedCliToolSpecs)) {
+    for (const target of Object.keys(spec.assets)) expect(binaryHashes[target][command]).toMatch(/^[a-f0-9]{64}$/);
+  }
+  const present = { status: 0, stdout: integrity };
+  const run = vi.fn().mockReturnValue(present);
+  publishTool(name, tarball, registry, run);
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(run.mock.calls[0][1].slice(0, 3)).toEqual(['view', `${name}@${toolsVersion}`, 'dist.integrity']);
+  run.mockReturnValueOnce({ status: 0, stdout: 'sha512-other' });
+  expect(() => publishTool(name, tarball, registry, run)).toThrow('Integrity conflict');
+  run.mockReturnValueOnce({ status: 1, stderr: 'E403' });
+  expect(() => publishTool(name, tarball, registry, run)).toThrow('Cannot verify');
+  expect(run.mock.calls.every(([, args]) => args[0] === 'view')).toBe(true);
+  run.mockClear().mockReturnValueOnce({ status: 1, stderr: 'E404' }).mockReturnValueOnce({ status: 1 });
+  publishTool(name, tarball, registry, run);
+  expect(run.mock.calls.map(([, args]) => args[0])).toEqual(['view', 'publish', 'view']);
+  expect(run.mock.calls[1][1]).toContain('--ignore-scripts');
 });
 
 function publish(overrides = {}) {

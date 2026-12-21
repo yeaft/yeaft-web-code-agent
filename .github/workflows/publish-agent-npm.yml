@@ -71,8 +71,11 @@ jobs:
         working-directory: ${{ runner.temp }}/agent-package
         env:
           RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
           NPM_REGISTRY: ${{ inputs.registry }}
           NODE_AUTH_TOKEN: ${{ secrets.registry-token }}
         run: |
           VERSION=${RELEASE_TAG#v}
+          node "$GITHUB_WORKSPACE/scripts/publish-agent-tools.mjs" "$NPM_REGISTRY"
+          (cd "$GITHUB_WORKSPACE" && sh scripts/verify-dev-release.sh verify "$RELEASE_TAG" "$RELEASE_COMMIT")
           sh "$GITHUB_WORKSPACE/scripts/publish-agent-npm.sh" "./yeaft-webchat-agent-${VERSION}.tgz" "$NPM_REGISTRY" "$VERSION"

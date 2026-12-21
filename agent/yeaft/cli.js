@@ -1626,7 +1626,14 @@ async function main() {
   console.log('  --skip-skills         Skip skill loading');
 }
 
-const isDirectRun = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// npm links the executable on Unix. Node resolves the module URL, but
+// argv[1] still names the link. Importing the CLI must not invoke main().
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  const entry = fileURLToPath(import.meta.url);
+  if (resolve(process.argv[1]) === entry) return true;
+  try { return realpathSync(process.argv[1]) === entry; } catch { return false; }
+})();
 if (isDirectRun) {
   const disposeSignalCleanup = installManagedCliSignalCleanup();
   const cleanupManagedCli = () => {

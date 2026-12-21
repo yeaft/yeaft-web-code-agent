@@ -95,6 +95,8 @@ try {
 }
 ```
 
+The published npm package bundles the `yeaft` CLI and uses an optional `@yeaft/tools-<os>-<cpu>` dependency for prebuilt `rg` and `fd` on Windows, Linux and macOS (x64/arm64). It also includes `dust` except on Windows arm64 and macOS arm64. The Agent verifies the binaries before use and does not install global commands. Existing system tools, verified user installations, fallback downloads and built-in implementations remain supported.
+
 The recommended install defaults to CPU: `ONNXRUNTIME_NODE_INSTALL_CUDA=skip` skips ONNX Runtime's extra CUDA binary download, not npm lifecycle scripts. Installation still downloads the optional `@huggingface/transformers` npm package and native dependencies such as ONNX Runtime; Recall model files may download only on the first explicit, nonempty Recall. Do not substitute `--ignore-scripts`, which can break native dependencies. If optional dependencies fail to install or are omitted, Recall reports a fallback. `YEAFT_PERSON_EMBEDDING_DOWNLOAD=0` controls model downloads, not npm installation.
 
 `yeaft-agent local` uses a named Agent instance. Without `--name`, the name is the sanitized computer hostname; this example makes it explicit:

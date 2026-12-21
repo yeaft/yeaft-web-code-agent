@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 const execFileAsync = promisify(execFile);
-const CLI_PATH = resolve(import.meta.dirname, '../../../agent/yeaft/cli.js');
+const CLI_PATH = process.env.YEAFT_TEST_PACKAGED_CLI || resolve(import.meta.dirname, '../../../agent/yeaft/cli.js');
 
 const tempDirs = [];
 const servers = [];
