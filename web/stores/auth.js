@@ -53,12 +53,13 @@ function bindYeaftHistoryOwner(ownerId) {
 }
 
 function clearYeaftHistoryOwner() {
-  discardReloadTail(activeYeaftHistoryOwnerId);
+  const cleanup = discardReloadTail(activeYeaftHistoryOwnerId);
   try { globalThis.Pinia?.useChatStore?.()?.bindScheduledTaskNotificationOwner?.(null); } catch {}
   clearPluginBrowserState();
   clearVpBrowserState();
   clearYeaftHistoryMemory();
   activeYeaftHistoryOwnerId = null;
+  return cleanup;
 }
 
 const SESSION_REFRESH_INTERVAL_MS = 30 * 60 * 1000;
@@ -1085,7 +1086,7 @@ export const useAuthStore = defineStore('auth', {
     reset() {
       const hadSession = Boolean(this.isAuthenticated || this.userId);
       if (LEGACY_PRODUCT_SURFACES_ENABLED) clearWorkCenterBrowserOwner();
-      clearYeaftHistoryOwner();
+      const cleanup = clearYeaftHistoryOwner();
       if (hadSession) {
         clearLocalCosmosPreferences(undefined, { includeUiMode: true });
         try {
@@ -1114,6 +1115,7 @@ export const useAuthStore = defineStore('auth', {
       this.qrCode = null;
       this.error = null;
       this.loading = false;
+      return cleanup;
     }
   }
 });

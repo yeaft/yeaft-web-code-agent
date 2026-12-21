@@ -355,6 +355,23 @@ describe('IndexedDB recent Session snapshots', () => {
       const [scope, record] = put.mock.calls[0];
       expect(scope).toEqual(['owner', 'agent-1', 's']);
       expect(JSON.stringify(record)).not.toContain('secret prompt');
+      const live = { type: 'user', id: 'm13', messageId: 'm13', sessionId: 's', content: 'live',
+        stableKey: yeaftPersistedMessageIdentity('agent-1', 's', 'm13') };
+      source.messagesMap['yeaft-1'].push(live);
+      source.yeaftSessionHistoryState[key].replaySeq = 13;
+      await saveReloadTail(source, auth, 'agent-1', 's');
+      expect(put).toHaveBeenCalledTimes(1); // never skip an unprojected durable m13
+      handleYeaftHistoryChunk(source, { agentId: 'agent-1', sessionId: 's', conversationId: 'yeaft-1',
+        mode: 'delta', latestSeq: 13, streamId: 'stream', revision: 1,
+        messages: [{ role: 'user', id: 'm13', content: 'live' }] });
+      expect(live).toMatchObject({ seq: 13, isHistory: true });
+      expect(source.messagesMap['yeaft-1'].filter(row => row.id === 'm13')).toHaveLength(1);
+      await saveReloadTail(source, auth, 'agent-1', 's');
+      expect(put).toHaveBeenCalledTimes(2);
+      vi.spyOn(db, 'touchTail').mockResolvedValue(null);
+      const day = 86400000;
+      const now = Date.now();
+      vi.spyOn(Date, 'now').mockReturnValue(now + 45 * day);
       for (const reason of ['ok', 'account', 'session', 'agent', 'expired', 'key', 'switched', 'timeout']) {
         discardReloadTail(null);
         const store = fresh();
@@ -372,14 +389,16 @@ describe('IndexedDB recent Session snapshots', () => {
         expect(tryDiskBootstrap(store, identity, store.currentAgent, store.yeaftActiveSessionFilter, resume)).toBe(true);
         if (reason === 'switched') store.yeaftActiveSessionFilter = 'another';
         if (reason === 'timeout') await vi.waitFor(() => expect(resume).toHaveBeenCalledOnce());
-        complete(reason === 'expired' ? { ...record, savedAt: 0 } : record);
+        complete({ ...record, lastAccessed: Date.now() - 14 * day + (reason === 'expired' ? 0 : 1) });
         await new Promise(resolve => setTimeout(resolve, 0));
         expect(resume).toHaveBeenCalledTimes(reason === 'switched' ? 0 : 1);
         if (reason === 'ok') {
+          expect(db.touchTail).toHaveBeenCalledOnce();
           expect(store.messagesMap['yeaft-1']).toHaveLength(10);
           expect(store.yeaftSessionHistoryState[key]).toMatchObject({ latestSeq: 12, oldestSeq: 3, hasMore: true });
         } else expect(store.messagesMap['yeaft-1']).toBeUndefined();
       }
+      expect(db.touchTail).toHaveBeenCalledOnce();
     } finally {
       discardReloadTail(null);
       vi.unstubAllGlobals();

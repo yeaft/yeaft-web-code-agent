@@ -1,21 +1,37 @@
 // An optional bounded read-through cache. Never reopen the retired full transcript DB.
 const DB = 'yeaft-session-tails';
 const STORE = 'tails';
-const LIMIT = 16;
-export const TAIL_TTL = 24 * 60 * 60 * 1000;
+export const TAIL_IDLE_MS = 14 * 24 * 60 * 60 * 1000;
 let opening;
 
 function open() {
   if (!opening) {
     opening = new Promise((resolve, reject) => {
-      const request = indexedDB.open(DB, 1);
+      const request = indexedDB.open(DB, 2);
+      // Some private browsers or a blocked upgrade may never finish opening.
+      // Don't let optional writes or the logout cleanup wait indefinitely.
+      let abandoned = false;
+      const timer = setTimeout(() => { abandoned = true; resolve(null); }, 1500);
       request.onupgradeneeded = () => {
-        const table = request.result.createObjectStore(STORE);
-        table.createIndex('time', 'savedAt');
+        const table = request.result.objectStoreNames.contains(STORE)
+          ? request.transaction.objectStore(STORE) : request.result.createObjectStore(STORE);
+        table.createIndex('access', 'lastAccessed');
+        if (table.indexNames.contains('time')) {
+          table.deleteIndex('time');
+          const cursor = table.openCursor();
+          cursor.onsuccess = () => {
+            const row = cursor.result;
+            if (!row) return;
+            row.update({ ...row.value, lastAccessed: row.value.savedAt });
+            row.continue();
+          };
+        }
       };
-      request.onerror = () => reject(request.error);
+      request.onerror = () => { clearTimeout(timer); reject(request.error); };
       request.onsuccess = () => {
+        clearTimeout(timer);
         const db = request.result;
+        if (abandoned) { db.close(); return; }
         db.onversionchange = db.onclose = () => { db.close(); opening = null; };
         resolve(db);
       };
@@ -47,17 +63,35 @@ export function deleteTail(owner, agentId, sessionId) {
     : IDBKeyRange.bound([owner], [owner, []])));
 }
 
+// A snapshot is one contiguous history page. Every restore loads all its turns;
+// evicting individual rows would leave holes behind the incremental cursor.
+export function touchTail(key, now = Date.now()) {
+  return run('readwrite', table => {
+    const request = table.get(key);
+    request.onsuccess = () => {
+      const current = request.result;
+      if (current && current.lastAccessed < now) table.put({ ...current, lastAccessed: now }, key);
+    };
+  });
+}
+
 export function putTail(key, record) {
   return run('readwrite', table => {
-    table.put(record, key);
-    // Visit only keys, never deserialize other Sessions to enforce retention.
-    let count = 0;
-    const cursor = table.index('time').openKeyCursor(null, 'prev');
-    cursor.onsuccess = () => {
-      const row = cursor.result;
-      if (!row) return;
-      if (++count > LIMIT || row.key < Date.now() - TAIL_TTL) table.delete(row.primaryKey);
-      row.continue();
+    const now = Date.now();
+    const cutoff = now - TAIL_IDLE_MS;
+    const request = table.get(key);
+    request.onsuccess = () => {
+      // A late background sync must not undo a visit from a newer tab.
+      const lastAccessed = Math.max(request.result?.lastAccessed || 0, record.lastAccessed);
+      if (lastAccessed > cutoff) table.put({ ...record, lastAccessed }, key);
+      // Only scan expired keys, not every stored conversation.
+      const cursor = table.index('access').openKeyCursor(IDBKeyRange.upperBound(cutoff));
+      cursor.onsuccess = () => {
+        const row = cursor.result;
+        if (!row) return;
+        table.delete(row.primaryKey);
+        row.continue();
+      };
     };
   });
 }

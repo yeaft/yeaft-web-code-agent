@@ -1,7 +1,7 @@
 import { sidebarCatalogAuthIsCurrent } from './sidebar-session-catalog.js';
 import { yeaftHistoryIdentityKey, yeaftPersistedMessageIdentity } from './yeaft-history-identity.js';
-import { pruneYeaftHistoryCache } from './yeaft-history-cache.js';
-import { deleteTail, putTail, readTail, TAIL_TTL } from './yeaft-tail-db.js';
+import { pruneYeaftHistoryCache, yeaftHistoryRowSeq } from './yeaft-history-cache.js';
+import { deleteTail, putTail, readTail, touchTail, TAIL_IDLE_MS } from './yeaft-tail-db.js';
 import { encrypt, decrypt } from '../../utils/encryption.js';
 
 const MAX_CHARS = 1024 * 1024;
@@ -55,7 +55,9 @@ function snapshot(store, auth, agentId, sessionId) {
     if (turns === RECENT_HISTORY_TURNS) { trimmed = true; break; }
     // A reply may be newer than the last verified cursor. Let the delta replay
     // those rows rather than persisting the live overlay or skipping a tool.
-    if (row.seq > latestSeq || (!row.isHistory && !Number.isFinite(row.seq))) continue;
+    const seq = yeaftHistoryRowSeq(row);
+    if (seq > latestSeq) continue;
+    if (!row.isHistory && !Number.isFinite(seq) && !row.stableKey?.includes('\u001fmessage:')) continue;
     if (rows.length >= MAX_ROWS || !validRow(row, agentId, sessionId, latestSeq)) return;
     rows.push(row);
     if (row.type === 'user') turns++;
@@ -76,7 +78,9 @@ export function saveReloadTail(store, auth, agentId, sessionId) {
     const tail = snapshot(store, auth, agentId, sessionId);
     if (!tail || JSON.stringify(tail).length > MAX_CHARS) return;
     const payload = auth.skipAuth ? tail : encrypt(tail, auth.sessionKey);
-    return putTail([auth.userId, agentId, sessionId], { savedAt: tail.savedAt, payload });
+    const key = yeaftHistoryIdentityKey(agentId, sessionId);
+    const lastAccessed = store.yeaftHistoryCacheState?.[key]?.lastAccessed ?? tail.savedAt;
+    return putTail([auth.userId, agentId, sessionId], { lastAccessed, payload });
   } catch { /* No storage or serialization failure may interrupt history commit. */ }
 }
 
@@ -107,9 +111,12 @@ export function tryDiskBootstrap(store, auth, agentId, sessionId, resume) {
         || store.currentAgent !== agentId || store.yeaftActiveSessionFilter !== sessionId
         || store.yeaftSessionHistoryState[key]?.loading) return;
     try {
-      if (record && Date.now() - record.savedAt < TAIL_TTL) {
+      const idle = Date.now() - record?.lastAccessed;
+      if (idle >= 0 && idle < TAIL_IDLE_MS) {
         const tail = auth.skipAuth ? record.payload : decrypt(record.payload, auth.sessionKey);
-        if (tail) restoreReloadTail(store, auth, agentId, sessionId, tail);
+        if (tail && restoreReloadTail(store, auth, agentId, sessionId, tail)) {
+          touchTail([userId, agentId, sessionId]);
+        }
       }
     } catch { /* Corrupt or unreadable cache: fetch recent history instead. */ }
     resume();
@@ -120,9 +127,8 @@ export function tryDiskBootstrap(store, auth, agentId, sessionId, resume) {
 function restoreReloadTail(store, auth, agentId, sessionId, tail) {
   const key = yeaftHistoryIdentityKey(agentId, sessionId);
   const { rows, latestSeq, oldestSeq, hasMore, streamId, revision } = tail;
-  const age = Date.now() - tail.savedAt;
   if (tail.owner !== auth.userId || tail.agentId !== agentId || tail.sessionId !== sessionId
-      || !(age >= 0 && age < TAIL_TTL) || !eligible(store, auth, agentId, sessionId, key)
+      || !eligible(store, auth, agentId, sessionId, key)
       || store.yeaftSessionHistoryState[key] || typeof streamId !== 'string' || !streamId
       || ![latestSeq, oldestSeq, revision].every(n => Number.isSafeInteger(n) && n >= 0)
       || oldestSeq > latestSeq || typeof hasMore !== 'boolean'

@@ -212,6 +212,27 @@ test('F5 restores ten turns together before the delta arrives', async ({ chatPag
   await expect.poll(() => pending.length).toBe(1);
   pending[0](40);
   await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
+  // Age the payload, not the visit: commonly loaded Sessions have no fixed TTL.
+  await page.evaluate(async () => {
+    const db = await new Promise(resolve => {
+      const request = indexedDB.open('yeaft-session-tails');
+      request.onsuccess = () => resolve(request.result);
+    });
+    const tx = db.transaction('tails', 'readwrite');
+    const table = tx.objectStore('tails');
+    const cursor = table.openCursor();
+    cursor.onsuccess = () => {
+      const item = cursor.result;
+      const day = 86400000;
+      const old = Date.now() - 45 * day;
+      const record = { payload: { ...item.value.payload, savedAt: old }, lastAccessed: Date.now() - 13 * day };
+      item.update(record);
+      for (let i = 0; i < 17; i++) table.put(record, ['other', 'a', `recent-${i}`]);
+      table.put({ ...record, lastAccessed: Date.now() - 14 * day }, ['other', 'a', 'cold']);
+    };
+    await new Promise(resolve => { tx.oncomplete = resolve; });
+    db.close();
+  });
   reload.waiting = true;
   await page.addInitScript(() => {
     window.tailFrames = [];
@@ -236,6 +257,15 @@ test('F5 restores ten turns together before the delta arrives', async ({ chatPag
   expect(await page.evaluate(() => window.stopProbe())).toEqual([0]);
   expect(pending).toHaveLength(1);
   expect(await page.evaluate(() => [...new Set(window.tailFrames)])).toEqual([10]);
+  await expect.poll(() => page.evaluate(async () => {
+    const db = await new Promise(resolve => {
+      const request = indexedDB.open('yeaft-session-tails');
+      request.onsuccess = () => resolve(request.result);
+    });
+    const request = db.transaction('tails').objectStore('tails').getAllKeys();
+    db.close();
+    return new Promise(resolve => { request.onsuccess = () => resolve(request.result.map(key => key[2]).sort()); });
+  })).toEqual(['steady-history', ...Array.from({ length: 17 }, (_, i) => `recent-${i}`)].sort());
 });
 
 test('new tab restores the disk tail, replaces a deleted revision and purges it on logout', async ({ chatPage, mockAgent }) => {

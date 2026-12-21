@@ -1,5 +1,6 @@
 import { fetchYeaftToolStats } from './helpers/tool-stats.js';
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../utils/legacy-product-surfaces.js';
+import { touchTail } from './helpers/yeaft-tail-db.js';
 import { RECENT_HISTORY_TURNS, tryDiskBootstrap, saveReloadTail, discardReloadTail } from './helpers/yeaft-reload-tail.js';
 import { useAuthStore } from './auth.js';
 import { availableSessionHistoryRows, sameSessionRoute, sessionNavigationHistory } from '../utils/session-navigation-history.js';
@@ -7833,6 +7834,10 @@ export const useChatStore = defineStore('chat', {
       if (targetAgentId && next) {
         this.markYeaftSessionRead(next, targetAgentId);
         touchYeaftHistoryCache(this, targetAgentId, next);
+        if (!repeatedSelection && this.yeaftSessionHistoryState[yeaftHistoryIdentityKey(targetAgentId, next)]?.loaded) {
+          const auth = useAuthStore();
+          if (auth.userId && sidebarCatalogAuthIsCurrent(this, auth)) touchTail([auth.userId, targetAgentId, next]);
+        }
       }
       const repeatedSelection = !force && next === prev;
 

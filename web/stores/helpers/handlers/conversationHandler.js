@@ -817,7 +817,11 @@ function existingAskUserRow(existingRows, scope) {
 
 function formatYeaftHistoryMessages(incomingMessages, msgSessionId, mode, existingRows, agentId = null) {
   const existingIds = new Set((existingRows || [])
-    .map(row => stableHistoryRowId(normalizeHistoryRowIdentity(row, agentId)))
+    // A settled live row can already have a durable key but no history projection.
+    // Let commitDurable merge its confirmation before advancing the reload cursor.
+    .map(row => normalizeHistoryRowIdentity(row, agentId))
+    .filter(row => mode !== 'delta' || row?.isHistory || row?.isStreaming)
+    .map(stableHistoryRowId)
     .filter(Boolean));
   const seenIds = new Set();
   const formatted = [];
