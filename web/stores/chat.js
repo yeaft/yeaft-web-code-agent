@@ -382,10 +382,9 @@ function clearYeaftAgentRuntimeState(state, agentId) {
   );
 }
 
-// Bootstrap pane window when no delta cursor is known yet (cold start, or
-// a session the UI has never seen). User-confirmed: 5 turns is the sweet
-// spot — small enough to paint instantly, large enough to give context.
-const YEAFT_RECENT_TURNS = 5;
+// Cold/recent UI requests only. Resident turns and incremental sync are not capped here.
+const RECENT_HISTORY_TURNS = 10;
+const MAX_BOOTSTRAP_BACKFILL_PAGES = 10;
 const YEAFT_HISTORY_DELTA_ROWS = 100;
 const YEAFT_HISTORY_DELTA_BYTES = 512 * 1024;
 const YEAFT_SESSION_INVENTORY_TIMEOUT_MS = 15_000;
@@ -3382,7 +3381,32 @@ export const useChatStore = defineStore('chat', {
       return request;
     },
     finishYeaftHistoryLoad(msg, patch = {}, frame = 'chunk') {
-      return finishYeaftHistoryLoad(this, msg, patch, frame);
+      const committed = finishYeaftHistoryLoad(this, msg, patch, frame);
+      // A single tool-heavy turn can exhaust the disk scan or frame budget.
+      // Paint each chunk immediately, then fill only the missing user prompts.
+      // Never chase cache gaps, manual scrollback, or a non-advancing cursor.
+      if (frame === 'chunk' && committed?.serverHasMore && !committed.paginationError
+          && Number.isFinite(committed.serverOldestFetchedSeq)
+          && (msg.mode === 'recent' || (msg.mode === 'older' && committed.mode === 'prefetch')
+            || (msg.mode === 'delta' && !msg.hasMoreAfter))
+          && (committed.requestedBeforeSeqs?.length || 0) < MAX_BOOTSTRAP_BACKFILL_PAGES) {
+        const { sessionId, agentId } = msg;
+        queueMicrotask(() => {
+          const active = activeYeaftHistoryIdentity(this);
+          if (this.currentView !== 'yeaft' || active.sessionId !== sessionId || active.agentId !== agentId
+              || activeYeaftHistoryLoadState(this)?.generation !== committed.generation) return;
+          const rows = this.messagesMap[this.yeaftConversationId] || [];
+          // Count the same user prompts as the rail, not assistant/tool rows or detached jumps.
+          let missing = RECENT_HISTORY_TURNS;
+          for (let i = rows.length - 1; i >= 0 && missing; i--) {
+            const row = rows[i];
+            if ((row.sessionId ?? row.groupId) === sessionId && row.type === 'user'
+                && !row._historyWindowDetached && !row._historyWindowPrefetched) missing--;
+          }
+          if (missing) this.loadMoreYeaftHistory(missing, { agentId, sessionId, background: true });
+        });
+      }
+      return committed;
     },
     isCurrentYeaftHistoryResponse(msg) {
       return isCurrentYeaftHistoryResponse(this, msg);
@@ -3612,7 +3636,7 @@ export const useChatStore = defineStore('chat', {
         if (Number.isFinite(sessionState.revision)) payload.revision = sessionState.revision;
       } else {
         payload.limit = needHistoryReplay
-          ? Math.max(YEAFT_RECENT_TURNS, needsDeletionReplay ? deletionRefresh.replayLimit : 0) : 0;
+          ? Math.max(RECENT_HISTORY_TURNS, needsDeletionReplay ? deletionRefresh.replayLimit : 0) : 0;
       }
       const perfTraceId = createPerfTraceId();
       payload.perfTraceId = perfTraceId;
@@ -8926,10 +8950,13 @@ export const useChatStore = defineStore('chat', {
       }
       const lastSeenDbId = msgHelpers.maxDbMessageId(this.messagesMap[conversationId]);
       return this.requestChatHistory(conversationId, lastSeenDbId === null
-        ? { mode: 'recent', turns: 5 }
+        ? { mode: 'recent' }
         : { mode: 'delta', afterMessageId: lastSeenDbId });
     },
-    requestChatHistory(conversationId, { mode = 'recent', turns = null, beforeId = null, afterMessageId = null } = {}) {
+    requestChatHistory(conversationId, {
+      mode = 'recent', turns = mode === 'recent' ? RECENT_HISTORY_TURNS : null,
+      beforeId = null, afterMessageId = null,
+    } = {}) {
       if (!conversationId) return null;
       const catalogKey = chatCatalogKey(conversationId);
       if (this.chatHistoryRequestIdSupported !== true && this.chatHistoryRequests[catalogKey]?.loading) {
@@ -9166,7 +9193,7 @@ export const useChatStore = defineStore('chat', {
                   // Load messages for chat conversations that aren't cached
                   if (panel.conversationId && !this.messagesMap[panel.conversationId]) {
                     this.messagesMap[panel.conversationId] = [];
-                    this.requestChatHistory(panel.conversationId, { mode: 'recent', turns: 5 });
+                    this.requestChatHistory(panel.conversationId, { mode: 'recent' });
                   }
                 }
                 localStorage.removeItem('splitPanesSaved');
@@ -9261,7 +9288,7 @@ export const useChatStore = defineStore('chat', {
       // Ensure messagesMap entry exists
       if (!this.messagesMap[conversationId]) {
         this.messagesMap[conversationId] = [];
-        this.requestChatHistory(conversationId, { mode: 'recent', turns: 5 });
+        this.requestChatHistory(conversationId, { mode: 'recent' });
       }
       this.saveOpenSessions();
     },
@@ -9744,7 +9771,7 @@ export const useChatStore = defineStore('chat', {
       const payload = {
         type: 'yeaft_load_history',
         agentId: targetAgentId,
-        limit: Math.max(YEAFT_RECENT_TURNS, deletionRefresh?.needsReplay ? deletionRefresh.replayLimit : 0),
+        limit: Math.max(RECENT_HISTORY_TURNS, deletionRefresh?.needsReplay ? deletionRefresh.replayLimit : 0),
         sessionId,
         requestId: historyRequest.requestId,
         perfTraceId,

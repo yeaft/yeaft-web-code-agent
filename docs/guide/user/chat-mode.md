@@ -78,7 +78,7 @@ Two buttons on the right side of the chat header:
 
 If the server restarts or the connection drops, sessions can resume:
 
-- Click the **↻ refresh button** in the chat header to re-sync the last 5 turns from the Agent
+- Click the **↻ refresh button** in the chat header to re-sync the last 10 turns from the Agent
 - Agents store sessions at `~/.claude/projects/<hash>/sessions/<sessionId>.jsonl`
 - The same sessionId resumes across restarts as long as the jsonl file is intact
 

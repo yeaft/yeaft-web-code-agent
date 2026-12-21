@@ -7,15 +7,20 @@
   pointer-events: none;
 }
 
+.chat-container { --turn-rail-width: 38px; }
+@media (hover: hover) and (pointer: fine) and (min-width: 480px) {
+  /* Leave 36px for preview/selection beside the independent 10px drag strip. */
+  .chat-container { --turn-rail-width: 46px; }
+}
 .chat-container > .turn-rail-host.has-rail ~ .messages {
-  padding-inline-end: max(38px, var(--c-drawer-gutter, 0px)) !important;
+  padding-inline-end: max(var(--turn-rail-width), var(--c-drawer-gutter, 0px)) !important;
 }
 
 .turn-rail {
   position: absolute;
   right: 0;
   transform: translateY(-50%);
-  width: 38px;
+  width: var(--turn-rail-width, 38px);
   pointer-events: auto;
   user-select: none;
   color: var(--p-ink, var(--text-primary));
@@ -52,16 +57,16 @@
 }
 .turn-rail-tick::before {
   content: '';
-  width: 6px;
+  width: 12px;
   height: 2px;
   border-radius: var(--radius-pill);
   background: currentColor;
   opacity: .28;
 }
 /* Taper toward the reading position, keeping the right edge and hit area fixed. */
-.turn-rail-tick[data-distance="3"]::before { width: 8px; }
-.turn-rail-tick[data-distance="2"]::before { width: 11px; }
-.turn-rail-tick[data-distance="1"]::before { width: 16px; }
+.turn-rail-tick[data-distance="3"]::before { width: 13px; }
+.turn-rail-tick[data-distance="2"]::before { width: 15px; }
+.turn-rail-tick[data-distance="1"]::before { width: 17px; }
 .turn-rail-tick.is-preview::before { opacity: .65; }
 .turn-rail-tick.is-current::before { width: 21px; opacity: .94; }
 /* Contiguous mounted runs, including overscan, not the entire resident cache. */

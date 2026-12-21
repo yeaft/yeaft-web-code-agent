@@ -224,8 +224,7 @@ export async function handleAgentConversation(agentId, agent, msg) {
         } catch (e) {
           console.error('Failed to sync history to DB:', e.message);
         }
-        // 从 DB 读取最后 5 turns 发给前端
-        const { messages: recentMessages, hasMore } = messageDb.getRecentTurns(msg.conversationId, 5);
+        const { messages: recentMessages, hasMore } = messageDb.getRecentTurns(msg.conversationId);
         delete msg.historyMessages;
         msg.dbMessages = recentMessages;
         msg.hasMoreMessages = hasMore;

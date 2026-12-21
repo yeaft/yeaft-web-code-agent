@@ -39,6 +39,52 @@ function mkStore(overrides = {}) {
 
 describe('Yeaft conversation loading state', () => {
 
+  it('restores CLI conversations with ten recent turns or just the delta over resident history', async () => {
+    await import('../../../web/stores/chat.js');
+    const { restoreLastViewedConversation } = await import('../../../web/stores/helpers/handlers/agentHandler.js');
+    vi.useFakeTimers();
+    try {
+      for (const count of [0, 26]) {
+        const cached = Array.from({ length: count }, (_, i) => ({ dbMessageId: i + 1 }));
+        const store = mkStore({ ...storeOptions.chat.actions, chatHistoryRequests: {},
+          currentView: 'chat', lastViewedConversation: 'cli', conversations: [{ id: 'cli', agentId: 'agent-1' }],
+          chatSessionState: count ? { cli: { hasMoreOlder: true } } : {},
+          messagesMap: { cli: cached }, sendWsMessage: vi.fn(() => true) });
+        expect(restoreLastViewedConversation(store)).toBe(true);
+        const synced = store.sendWsMessage.mock.calls.map(([m]) => m).filter(m => m.type === 'sync_messages');
+        expect(synced).toHaveLength(1);
+        expect(synced[0].turns).toBe(count ? undefined : 10);
+        expect(synced[0].afterMessageId).toBe(count || undefined);
+        expect(store.hasMoreMessages).toBe(count > 0);
+        if (count) expect(store.messagesMap.cli).toBe(cached);
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('fills only missing prompts on warm return and stops on a switch, cursor stall or page budget', async () => {
+    await import('../../../web/stores/chat.js');
+    const key = yeaftHistoryIdentityKey('agent-1', 's');
+    const row = { sessionId: 's', type: 'user' };
+    for (const reason of ['fill', 'full', 'switch', 'stall', 'budget', 'manual', 'short']) {
+      const state = { requestId: 'id', generation: 1, mode: reason === 'manual' ? 'older' : 'delta',
+        serverHasMore: reason !== 'short', serverOldestFetchedSeq: 40,
+        paginationError: reason === 'stall' ? 'history_cursor_no_progress' : null,
+        requestedBeforeSeqs: reason === 'budget' ? Array.from({ length: 10 }, (_, i) => 50 - i) : [] };
+      const store = mkStore({ yeaftActiveSessionFilter: 's', yeaftSessionHistoryState: { [key]: state },
+        messagesMap: { 'yeaft-1': [...Array(reason === 'full' ? 12 : 7).fill(row),
+          { ...row, sessionId: 'other' }, { ...row, type: 'assistant' }, { ...row, _historyWindowDetached: true }] },
+        loadMoreYeaftHistory: vi.fn() });
+      storeOptions.chat.actions.finishYeaftHistoryLoad.call(store, {
+        agentId: 'agent-1', sessionId: 's', requestId: 'id', mode: state.mode,
+      });
+      if (reason === 'switch') store.yeaftActiveSessionFilter = 'other';
+      await Promise.resolve();
+      if (reason === 'fill') expect(store.loadMoreYeaftHistory).toHaveBeenCalledExactlyOnceWith(3,
+        { agentId: 'agent-1', sessionId: 's', background: true });
+      else expect(store.loadMoreYeaftHistory).not.toHaveBeenCalled();
+    }
+  });
+
   it('projects resident history without reading message bodies or exposing prefetched and other Session rows', async () => {
     const { sliceScopedYeaftMessagesByRecentTurns: project, hasHiddenScopedYeaftMessageTurns: hidden } =
       await import('../../../web/stores/helpers/yeaft-message-window.js');

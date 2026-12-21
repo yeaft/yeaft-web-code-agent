@@ -9432,6 +9432,7 @@ export async function handleYeaftModelSwitch(msg) {
  * group) never bleeds into the active group's pane.
  */
 export async function handleYeaftLoadHistory(msg) {
+  const defaultRecentTurns = 10;
   const sessionId = (msg && typeof msg.sessionId === 'string' && msg.sessionId) || null;
   const requestId = typeof msg?.requestId === 'string' && msg.requestId ? msg.requestId : null;
   const requestClientId = typeof msg?._requestClientId === 'string' && msg._requestClientId ? msg._requestClientId : null;
@@ -9477,7 +9478,7 @@ export async function handleYeaftLoadHistory(msg) {
     if (delta.blockedByToolPair) {
       // Show later turns even if the missing result never arrives. Keep the
       // cursor before the call so a delayed result can still be reconciled.
-      return emitVisibleHistoryReplay({ store, sessionId, limit: 5, requestId, requestClientId,
+      return emitVisibleHistoryReplay({ store, sessionId, limit: defaultRecentTurns, requestId, requestClientId,
         perfTraceId, cursorCeiling: delta.latestSeq });
     }
     const emitStart = perfNowMs();
@@ -9522,7 +9523,7 @@ export async function handleYeaftLoadHistory(msg) {
     // history pane, not engine context). Keep the bootstrap window small so
     // opening a group can paint the latest messages quickly; older rows are
     // paged via `yeaft_load_more_history` when the user scrolls upward.
-    const limit = (typeof msg.limit === 'number') ? msg.limit : 10;
+    const limit = (typeof msg.limit === 'number') ? msg.limit : defaultRecentTurns;
     const loadStart = perfNowMs();
     await emitVisibleHistoryReplay({ store: session.conversationStore, sessionId, limit, requestId, requestClientId, perfTraceId });
     traceDuration('history.store_load_recent', loadStart, { detail: { limit } });
@@ -9531,7 +9532,7 @@ export async function handleYeaftLoadHistory(msg) {
   if (!session) {
     const yeaftDir = ctx.CONFIG?.yeaftDir || DEFAULT_YEAFT_DIR;
     const afterMessageId = (msg && typeof msg.afterMessageId === 'string') ? msg.afterMessageId : null;
-    const limit = (typeof msg.limit === 'number') ? msg.limit : 10;
+    const limit = (typeof msg.limit === 'number') ? msg.limit : defaultRecentTurns;
     ensureYeaftConversationId();
 
     let sessionMetaForRuntime = null;

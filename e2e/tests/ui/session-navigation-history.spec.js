@@ -266,6 +266,7 @@ for (const mode of ['classic', 'cosmos']) {
     await page.keyboard.press('Alt+W');
     await expect(latest('beta', 61)).toBeInViewport();
     await expect.poll(() => requests.length).toBe(6);
+    expect(requests.slice(0, 2).map(r => r.limit)).toEqual([10, 10]);
     expect(requests.slice(2).map(r => r.afterSeq)).toEqual([60, 60, 60, 62]);
     for (const request of requests.slice(2)) {
       expect(request).toMatchObject({ streamId: `stream-${request.agentId}`, revision: 1 });

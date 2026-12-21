@@ -270,6 +270,14 @@ async function durableIds(page) {
 test('recovers the same complete transcript by pagination after a real fold revision reset', async ({ chatPage, mockAgent, persistedHistory }) => {
   test.setTimeout(60000);
   await openSession(chatPage, mockAgent.agentId);
+  // No scroll or manual pagination: the last tool-heavy turn spans disk windows.
+  const questions = () => chatPage.evaluate(id => (window.Pinia.useChatStore().messagesMap[id] || [])
+    .filter(row => row.type === 'user').map(row => row.content), CONVERSATION);
+  await expect.poll(questions).toEqual([
+    ...Array.from({ length: 9 }, (_, i) => 'Older prompt ' + (OLDER_TURNS - 9 + i)),
+    'Run all 120 checks and keep the screenshots',
+  ]);
+  expect(persistedHistory.responses[0]).toMatchObject({ mode: 'recent', turns: 10, hasMore: true });
   await expectLongTurn(chatPage);
   await expectOlderPrompts(chatPage);
   const before = await durableIds(chatPage);

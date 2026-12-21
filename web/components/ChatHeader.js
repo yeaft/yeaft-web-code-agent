@@ -266,7 +266,7 @@ export default {
       store.startRefreshTimeout(effectiveConvId.value);
       // Refresh is stale-while-revalidate. Keep the current pane visible for
       // idle and streaming turns alike; the response merges by stable ids.
-      const requestId = store.requestChatHistory(effectiveConvId.value, { mode: 'recent', turns: 5 });
+      const requestId = store.requestChatHistory(effectiveConvId.value, { mode: 'recent' });
       if (!requestId) store.setRefreshingSession(effectiveConvId.value, false);
     };
 

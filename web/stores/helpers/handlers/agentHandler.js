@@ -72,11 +72,12 @@ export function restoreLastViewedConversation(store, agentSetup) {
   // 设置 conversation 状态
   store.activeConversations = [lastViewed];
   store.currentWorkDir = conv.workDir;
-  store.messagesMap[lastViewed] = [];
+  store.messagesMap[lastViewed] ??= [];
+  store.loadingMoreMessages = false;
+  store.hasMoreMessages = !!store.chatSessionState[lastViewed]?.hasMoreOlder;
   store.sendWsMessage({ type: 'select_conversation', conversationId: lastViewed });
 
-
-  store.requestChatHistory?.(lastViewed, { mode: 'recent', turns: 5 });
+  store.syncChatConversationHistory(lastViewed);
   store.sendWsMessage({ type: 'refresh_conversation', conversationId: lastViewed });
 
   return true;
@@ -473,7 +474,7 @@ export function handleAgentList(store, msg) {
             afterMessageId: lastMessageId,
           });
         } else {
-          store.requestChatHistory?.(store.currentConversation, { mode: 'recent', turns: 5 });
+          store.requestChatHistory?.(store.currentConversation, { mode: 'recent' });
         }
         store.sendWsMessage({
           type: 'refresh_conversation',

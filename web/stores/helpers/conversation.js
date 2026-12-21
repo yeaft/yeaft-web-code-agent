@@ -528,7 +528,7 @@ export function appendColumn(store, conversationId) {
   if (!store.messagesMap[conversationId]) {
     store.messagesMap[conversationId] = [];
     // Load messages from server with a generation-scoped request.
-    store.requestChatHistory?.(conversationId, { mode: 'recent', turns: 5 });
+    store.requestChatHistory?.(conversationId, { mode: 'recent' });
   }
 
   saveOpenSessions(store);
