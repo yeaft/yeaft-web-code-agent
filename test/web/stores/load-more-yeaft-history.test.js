@@ -371,7 +371,8 @@ describe('IndexedDB recent Session snapshots', () => {
       vi.spyOn(db, 'touchTail').mockResolvedValue(null);
       const day = 86400000;
       const now = Date.now();
-      vi.spyOn(Date, 'now').mockReturnValue(now + 45 * day);
+      vi.useFakeTimers();
+      vi.setSystemTime(now + 45 * day);
       for (const reason of ['ok', 'account', 'session', 'agent', 'expired', 'key', 'switched', 'timeout']) {
         discardReloadTail(null);
         const store = fresh();
@@ -388,9 +389,17 @@ describe('IndexedDB recent Session snapshots', () => {
         read.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
         expect(tryDiskBootstrap(store, identity, store.currentAgent, store.yeaftActiveSessionFilter, resume)).toBe(true);
         if (reason === 'switched') store.yeaftActiveSessionFilter = 'another';
-        if (reason === 'timeout') await vi.waitFor(() => expect(resume).toHaveBeenCalledOnce());
+        if (reason === 'ok') {
+          // A cold browser can take >100ms even though the entire tail is on disk.
+          await vi.advanceTimersByTimeAsync(200);
+          expect(resume).not.toHaveBeenCalled();
+        }
+        if (reason === 'timeout') {
+          await vi.advanceTimersByTimeAsync(300);
+          expect(resume).toHaveBeenCalledOnce();
+        }
         complete({ ...record, lastAccessed: Date.now() - 14 * day + (reason === 'expired' ? 0 : 1) });
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await vi.advanceTimersByTimeAsync(0);
         expect(resume).toHaveBeenCalledTimes(reason === 'switched' ? 0 : 1);
         if (reason === 'ok') {
           expect(db.touchTail).toHaveBeenCalledOnce();
@@ -401,6 +410,7 @@ describe('IndexedDB recent Session snapshots', () => {
       expect(db.touchTail).toHaveBeenCalledOnce();
     } finally {
       discardReloadTail(null);
+      vi.useRealTimers();
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
     }

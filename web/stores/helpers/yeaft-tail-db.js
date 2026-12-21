@@ -4,6 +4,12 @@ const STORE = 'tails';
 export const TAIL_IDLE_MS = 14 * 24 * 60 * 60 * 1000;
 let opening;
 
+// Open in parallel with Agent discovery. No conversation is read until its
+// owner, Agent and Session have been checked by the bootstrap path.
+export function warmTailDatabase() {
+  try { if (globalThis.indexedDB) void open(); } catch { /* storage disabled */ }
+}
+
 function open() {
   if (!opening) {
     opening = new Promise((resolve, reject) => {

@@ -3,6 +3,7 @@
  */
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../utils/legacy-product-surfaces.js';
 import { discardReloadTail } from './helpers/yeaft-reload-tail.js';
+import { warmTailDatabase } from './helpers/yeaft-tail-db.js';
 import { decodeKey } from '../utils/encryption.js';
 import {
   bindWorkCenterBrowserOwner,
@@ -46,6 +47,7 @@ function bindYeaftHistoryOwner(ownerId) {
   try { globalThis.Pinia?.useChatStore?.()?.bindScheduledTaskNotificationOwner?.(nextOwnerId); } catch {}
   if (activeYeaftHistoryOwnerId !== nextOwnerId) {
     if (activeYeaftHistoryOwnerId) discardReloadTail(activeYeaftHistoryOwnerId);
+    if (nextOwnerId) warmTailDatabase();
     clearYeaftHistoryMemory();
     clearVpBrowserState();
   }

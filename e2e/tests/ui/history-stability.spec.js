@@ -67,7 +67,12 @@ test('loading older turns keeps the reading row mounted and still through the la
   await page.getByRole('option', { name: 'Prompt 21:' }).click();
   await recordPrompt(page, 'Prompt 21:');
   // Trigger prefetch without moving the viewport by a physical wheel delta.
-  await page.locator('.chat-container').dispatchEvent('wheel', { deltaY: -1 });
+  await page.locator('.chat-container').evaluate(el => {
+    // WebKit actually scrolls on an uncancelled synthetic wheel. Let the
+    // component receive the input, then suppress only the native movement.
+    el.addEventListener('wheel', event => event.preventDefault(), { once: true, passive: false });
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -1, bubbles: true, cancelable: true }));
+  });
   await expect.poll(() => pending.length).toBe(1);
   pending[0](0);
   await expect(page.locator('.turn-rail-track')).toBeVisible();

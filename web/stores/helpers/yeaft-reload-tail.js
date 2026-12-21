@@ -6,7 +6,8 @@ import { encrypt, decrypt } from '../../utils/encryption.js';
 
 const MAX_CHARS = 1024 * 1024;
 const MAX_ROWS = 2000;
-const DISK_WAIT_MS = 100;
+// A cold WebKit/Firefox open can overlap selection even after prewarming.
+const DISK_WAIT_MS = 300;
 export const RECENT_HISTORY_TURNS = 10;
 let lookup;
 const attempted = new Set();
