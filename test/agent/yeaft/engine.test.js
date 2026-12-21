@@ -80,7 +80,35 @@ beforeEach(() => {
 });
 
 describe('Engine', () => {
-  it('refreshes recall after a persisted answer and sends old related history on the next turn without a rebuild', async () => {
+  it('skips automatic indexing through the complete recent window, but not explicit search or older history', async () => {
+    const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-short-recall-'));
+    const sessionId = 'short-recall';
+    const topic = 'src/retention-policy.js';
+    const conversationStore = new ConversationStore(yeaftDir);
+    const engine = new Engine({ adapter: mockAdapter, trace, yeaftDir, conversationStore,
+      config: { model: 'gpt-4.1', projectDocMaxBytes: 0, yeaft: { recentTurnsLimit: 12 } } });
+    const query = async () => {
+      mockAdapter.pushResponse([{ type: 'text_delta', text: 'Archive here.' }, { type: 'stop', stopReason: 'end_turn' }]);
+      for await (const _ of engine.query({ prompt: topic, sessionId })) { /* drain */ }
+    };
+    const manager = () => [...__historyIndexForTest.managers.values()].find(index => index.ownerRoot === yeaftDir);
+    try {
+      await query();
+      expect(manager()).toBeUndefined();
+      for (let i = 1; i < 12; i++) conversationStore.append({ sessionId, role: 'user', content: `Weather ${i}` });
+      await query();
+      expect(manager()).toBeUndefined();
+      expect(JSON.stringify(mockAdapter.callLog[1].messages)).toContain('Archive here.');
+      expect((await searchConversationIndex(yeaftDir, sessionId, topic)).results.length).toBeGreaterThan(0);
+      await query();
+      expect(JSON.stringify(mockAdapter.callLog[2].messages)).toContain('Archive here.');
+    } finally {
+      await closeConversationHistoryIndexes();
+      rmSync(yeaftDir, { recursive: true, force: true });
+    }
+  }, 10_000);
+
+  it('reuses the verified index across answers until an unindexed turn leaves the recent window', async () => {
     const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-engine-fast-recall-'));
     const sessionId = 'fast-recall';
     const topic = 'src/retention-policy.js';
@@ -105,21 +133,24 @@ describe('Engine', () => {
       };
       await query('This is the newly persisted answer.');
       expect(conversationStore.loadRecentBySession(sessionId, 1).at(-1).content).toBe('This is the newly persisted answer.');
-      await vi.waitFor(() => {
-        expect(manager.activeManifest.generation).toBeGreaterThan(firstGeneration);
-        expect(manager.rebuildPromise).toBeNull();
-      }, { timeout: 4_000 });
-      const rebuild = vi.spyOn(manager, 'rebuild').mockImplementation(() => new Promise(() => {}));
-      try {
-        await query('Second answer.');
-        expect(rebuild).not.toHaveBeenCalled();
-        expect(mockAdapter.callLog).toHaveLength(2);
-        const messages = JSON.stringify(mockAdapter.callLog[1].messages);
-        expect(messages).toContain(oldAnswer);
-        expect(messages).toContain('This is the newly persisted answer.');
-      } finally {
-        rebuild.mockRestore();
+      expect(manager.rebuildTimer).toBeFalsy();
+      const rebuild = vi.spyOn(manager, 'rebuild');
+      await query('Second answer.');
+      const messages = JSON.stringify(mockAdapter.callLog[1].messages);
+      expect(messages).toContain(oldAnswer);
+      expect(messages).toContain('This is the newly persisted answer.');
+      for (let i = 0; i < 8; i++) {
+        append('user', `Recent survey ${i}`);
+        append('assistant', 'Snow.');
       }
+      await query('Window now full.');
+      expect(JSON.stringify(mockAdapter.callLog[2].messages)).toContain(oldAnswer);
+      expect(rebuild).not.toHaveBeenCalled();
+      expect(manager.activeManifest.generation).toBe(firstGeneration);
+      await query('First unindexed turn is now outside the window.');
+      expect(rebuild).toHaveBeenCalledTimes(1);
+      await manager.rebuildPromise;
+      expect(manager.activeManifest.generation).toBe(firstGeneration + 1);
     } finally {
       await closeConversationHistoryIndexes();
       rmSync(yeaftDir, { recursive: true, force: true });

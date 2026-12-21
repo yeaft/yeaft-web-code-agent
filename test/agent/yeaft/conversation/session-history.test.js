@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { ConversationStore } from '../../../../agent/yeaft/conversation/persist.js';
 import { __historyIndexForTest, closeConversationHistoryIndexes, recallConversationTurns, searchConversationIndex } from '../../../../agent/yeaft/conversation/history-index.js';
@@ -49,11 +51,48 @@ describe('Session history recall latency', () => {
     return { dir, store, sessionId, topic, original, manager, generation: manager.activeManifest.generation };
   }
 
+  it('lets a one-shot process exit even when the cold recall worker cannot finish', async () => {
+    const dir = root();
+    const moduleUrl = new URL('../../../../agent/yeaft/conversation/history-index.js', import.meta.url).href;
+    writeFileSync(join(dir, 'hold.mjs'), `
+      import { workerData } from 'node:worker_threads';
+      if (workerData?.mode === 'rebuild') await new Promise(resolve => setTimeout(resolve, 30000));
+    `);
+    writeFileSync(join(dir, 'query.mjs'), `
+      import { recallConversationTurns, __historyIndexForTest } from ${JSON.stringify(moduleUrl)};
+      const result = await recallConversationTurns(process.cwd(), 'cold', 'src/archive.js', { beforeSeq: 99 });
+      if (![...__historyIndexForTest.managers.values()][0]?.rebuildPromise) throw new Error('expected cold build');
+      console.log(result.meta.reason);
+    `);
+    const { stdout } = await promisify(execFile)(process.execPath, ['--import', './hold.mjs', 'query.mjs'], {
+      cwd: dir, timeout: 8000,
+    });
+    expect(stdout.trim()).toBe('index_building');
+  });
+
+  it('only reuses an appended reply when its opening user is covered, and never serves stale search', async () => {
+    const { dir, store, sessionId, topic, original, manager, generation } = await warmRecall();
+    const recent = store.append({ sessionId, role: 'user', content: 'Planning' });
+    await searchConversationIndex(dir, sessionId, topic);
+    const partialGeneration = manager.activeManifest.generation;
+    expect(partialGeneration).toBeGreaterThan(generation);
+    store.append({ sessionId, role: 'assistant', content: 'fresh-marker' });
+    const current = store.append({ sessionId, role: 'user', content: topic });
+    const hit = await recallConversationTurns(dir, sessionId, topic, { beforeSeq: current.seq, recentStartSeq: recent.seq });
+    expect(hit.meta).toMatchObject({ verifiedPrefix: true, indexGeneration: partialGeneration });
+    expect(hit.turns.map(turn => turn.userSeq)).toEqual([original.user.seq]);
+    expect((await searchConversationIndex(dir, sessionId, 'fresh-marker')).results).toHaveLength(1);
+    expect(manager.activeManifest.generation).toBeGreaterThan(partialGeneration);
+  });
+
   it('discards a proven prefix hit if a deletion commits during lookup', async () => {
     const { dir, store, sessionId, topic, original } = await warmRecall();
+    const recent = request(store, sessionId, 'weather', 2);
     const current = store.append({ sessionId, role: 'user', content: topic });
     const barrier = new Int32Array(new SharedArrayBuffer(8));
-    const pending = recallConversationTurns(dir, sessionId, topic, { beforeSeq: current.seq, _testBarrier: barrier.buffer });
+    const pending = recallConversationTurns(dir, sessionId, topic, {
+      beforeSeq: current.seq, recentStartSeq: recent.user.seq, _testBarrier: barrier.buffer,
+    });
     try {
       await vi.waitFor(() => expect(Atomics.load(barrier, 0)).toBe(1));
       store.deleteSessionTurn(sessionId, original.user.id);

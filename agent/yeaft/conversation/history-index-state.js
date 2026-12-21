@@ -333,8 +333,10 @@ export function fingerprintConversationSources(ownerRoot, sessionId, options) {
   }
 }
 
-/** Prove that removing exactly the fenced user row recovers the full indexed source. */
-export function isIndexedPrefixBeforeUser(ownerRoot, sessionId, source, indexed, beforeSeq) {
+/** Prove the full indexed source by subtracting a bounded, append-only suffix.
+ * Without a provider window only the current user is allowed outside the index.
+ */
+export function isIndexedPrefixBeforeUser(ownerRoot, sessionId, source, indexed, beforeSeq, recentStartSeq = beforeSeq) {
   if (!Number.isSafeInteger(beforeSeq) || beforeSeq < 1 || !source.fileDigests) return false;
   const fileDelta = source.files - indexed.files;
   const appendBytes = source.bytes - indexed.bytes;
@@ -362,14 +364,26 @@ export function isIndexedPrefixBeforeUser(ownerRoot, sessionId, source, indexed,
     }
     if (createHash('sha256').update(raw).digest('hex') !== tail.digest
       || (prefixBytes !== 0 && raw[prefixBytes - 1] !== 10)
-      || raw.indexOf(10, prefixBytes) !== raw.length - 1) return false;
-    row = JSON.parse(raw.toString('utf8', prefixBytes));
+      || raw.at(-1) !== 10) return false;
+    if (!Number.isSafeInteger(recentStartSeq) || recentStartSeq < 1 || recentStartSeq > beforeSeq) return false;
+    let previous = indexed.newestSeq ?? 0;
+    for (let start = prefixBytes; start < raw.length;) {
+      const end = raw.indexOf(10, start);
+      row = JSON.parse(raw.toString('utf8', start, end));
+      if (row?.sessionId !== sessionId || !Number.isSafeInteger(row.seq)
+        || row.seq < recentStartSeq || row.seq <= previous || row.foldedMessageIds?.length
+        || typeof row.id !== 'string' || !/^m\d+$/.test(row.id) || Number(row.id.slice(1)) !== row.seq) return false;
+      // An appended answer could extend the last indexed turn. Its opening
+      // user must be in the provider window, never in the older recall bucket.
+      if (start === prefixBytes && !indexed.includesRecentUser
+        && (row.role !== 'user' || !isVisibleConversationRow(row))) return false;
+      previous = row.seq;
+      start = end + 1;
+    }
   } catch {
     return false;
   }
-  if (row?.sessionId !== sessionId || row.role !== 'user' || row.seq !== beforeSeq
-    || typeof row.id !== 'string' || !/^m\d+$/.test(row.id) || Number(row.id.slice(1)) !== beforeSeq
-    || !isVisibleConversationRow(row) || row.foldedMessageIds?.length) return false;
+  if (row?.role !== 'user' || row.seq !== beforeSeq || !isVisibleConversationRow(row)) return false;
 
   const hash = sourceHash(sessionId);
   for (const file of source.fileDigests) {

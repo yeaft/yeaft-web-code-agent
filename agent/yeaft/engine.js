@@ -46,7 +46,7 @@ import {
   fitProviderRequestToContext,
   compactPendingToolResults,
 } from './history-window.js';
-import { recallConversationTurns, scheduleConversationRecallRefresh } from './conversation/history-index.js';
+import { recallConversationTurns } from './conversation/history-index.js';
 import { parseSeqFromId } from './conversation/persist.js';
 import { readSessionTurnDeletions, sessionDeletionGeneration, sessionDeletionProjection } from './conversation/turn-deletion-journal.js';
 import { findExistingSessionYeaftDir } from './sessions/session-crud.js';
@@ -2232,9 +2232,6 @@ export class Engine {
       if (retryLifecycle.usageAnchor) {
         retryLifecycle.subAgentUsage.setAnchor(this.#conversationStore, retryLifecycle.usageAnchor);
       }
-      if (this.#yeaftDir && this.#sessionId && scenario !== 'work-item' && !isSubAgent) {
-        scheduleConversationRecallRefresh(this.#yeaftDir, this.#sessionId);
-      }
       if (signal) {
         try { signal.removeEventListener('abort', onExternalAbort); } catch { /* ignore */ }
       }
@@ -2412,8 +2409,9 @@ export class Engine {
         // paths to this Session before exposing them to the model.
         const attachmentOptions = { yeaftDir: this.#yeaftDir, sessionId: runtimeSessionId, legacyRoot: process.cwd(),
           maxImageBytes: this.#config?.yeaft?.maxImageBytes };
+        const coverage = {};
         const tail = referencePersistedAttachmentHistory(
-          await loadHistory.call(this.#conversationStore, runtimeSessionId, recentTurnCap, { beforeSeq }),
+          await loadHistory.call(this.#conversationStore, runtimeSessionId, recentTurnCap, { beforeSeq, coverage }),
           attachmentOptions,
         );
         const peerExecutions = new Set(peerTurnIds);
@@ -2428,11 +2426,14 @@ export class Engine {
             const { toolCalls, thinkingBlocks, providerState, ...textOnly } = m;
             return textOnly;
           });
-        if (relatedTurnCap > 0 && this.#yeaftDir) {
+        if (coverage.complete && relatedTurnCap > 0) {
+          historyRecallMeta = { source: 'messages', status: 'skipped', reason: 'recent_covers_history' };
+          historyRecallMs = 0;
+        } else if (relatedTurnCap > 0 && this.#yeaftDir) {
           const recallStart = perfNowMs();
           try {
             const recalled = await recallConversationTurns(this.#yeaftDir, runtimeSessionId, prompt, {
-              beforeSeq, limit: relatedTurnCap,
+              beforeSeq, recentStartSeq: coverage.recentStartSeq, limit: relatedTurnCap,
             });
             relatedHistoryTurns = (recalled.turns || []).map(turn => ({
               ...turn,

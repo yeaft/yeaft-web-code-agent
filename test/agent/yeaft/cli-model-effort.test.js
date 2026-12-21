@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -176,7 +176,7 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
         '--model', 'copilot/gpt-6.2-sol',
         '--effort', 'xhigh',
         '--cwd', workDir,
-        'Reply with OK',
+        'Reply with OK about src/retention-policy.js',
       ],
       {
         env: cliEnv(yeaftDir),
@@ -195,6 +195,7 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
     expect(initFrame?.model_effort).toBe('xhigh');
     expect(turnStartFrame?.model_effort).toBe('xhigh');
     expect(resultFrame?.model_effort).toBe('xhigh');
+    expect(existsSync(join(yeaftDir, 'conversation-index', 'databases'))).toBe(false);
     expect(resultFrame?.is_error).toBe(false);
 
     expect(requests).toHaveLength(1);
