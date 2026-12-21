@@ -2376,6 +2376,7 @@ function loadVisibleGroupHistoryPage(store, sessionId, limit, beforeSeq = null, 
       const page = store.loadVisibleBySession(sessionId, beforeSeq, limit, opts);
       return {
         messages: (page.messages || []).map(projectPersistedToVisibleHistoryEntry).filter(Boolean),
+        latestSeq: page.latestSeq,
         oldestSeq: (typeof page.oldestSeq === 'number') ? page.oldestSeq : null,
         nextBeforeSeq: (typeof page.nextBeforeSeq === 'number') ? page.nextBeforeSeq : null,
         hasMore: !!page.hasMore,
@@ -2630,9 +2631,7 @@ async function emitVisibleHistoryReplay({ store, sessionId, limit, cursorCeiling
       .filter(Boolean);
 
   if (sessionId) {
-    const latestSeq = replayEntries.length
-      ? parseSeqFromId(replayEntries[replayEntries.length - 1]?.id)
-      : null;
+    const latestSeq = visiblePage.latestSeq ?? parseSeqFromId(replayEntries.at(-1)?.id);
     const chunk = await emitHistoryChunk({
       sessionId,
       messages: replayEntries,

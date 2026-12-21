@@ -78,8 +78,20 @@ it('recovers visible history behind an unfinished tool without skipping a late r
   const recovered = await read('recover');
   expect(recovered.messages.map(row => row.id)).toEqual(expect.arrayContaining([next.id, answer.id]));
   expect(recovered).toMatchObject({ mode: 'recent', latestSeq: afterSeq });
+  await bridge.handleYeaftLoadHistory({ sessionId, requestId: 'ordinary', limit: 5 });
+  const ordinary = frames().find(row => row.type === 'yeaft_history_chunk' && row.requestId === 'ordinary');
   const result = append({ role: 'tool', toolCallId: 'unclosed', content: JSON.stringify({ answers: { 'Continue?': 'Yes' } }) });
-  expect(await read('complete')).toMatchObject({ mode: 'delta', latestSeq: store.getMessageSeqById(result.id) });
+  const expectAnswer = chunk => expect(chunk.messages.flatMap(row => row.askUserResults || []))
+    .toContainEqual(expect.objectContaining({ toolCallId: 'unclosed', status: 'answered', answers: { 'Continue?': 'Yes' } }));
+  await bridge.handleYeaftLoadHistory({ sessionId, requestId: 'return', afterSeq: ordinary.latestSeq, streamId, revision });
+  expectAnswer(frames().find(row => row.type === 'yeaft_history_chunk' && row.requestId === 'return'));
+  expect(ordinary.latestSeq).toBe(afterSeq);
+  const complete = await read('complete');
+  expect(complete).toMatchObject({ mode: 'delta', latestSeq: store.getMessageSeqById(result.id) });
+  expectAnswer(complete);
+  // An older Web/Agent combination may already have crossed the call.
+  await bridge.handleYeaftLoadHistory({ sessionId, requestId: 'legacy', afterSeq: store.getMessageSeqById(answer.id), streamId, revision });
+  expectAnswer(frames().find(row => row.type === 'yeaft_history_chunk' && row.requestId === 'legacy'));
 });
 
 it('runs overlapping same-VP user turns with visible partial peer context, supplements and isolated stop; replays durable grouping', async () => {
