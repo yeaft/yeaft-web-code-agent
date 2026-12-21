@@ -18,7 +18,8 @@ export default {
         <div ref="list" class="turn-rail-list" tabindex="0" role="listbox" :aria-label="$t('message.turnRail')"
           :aria-activedescendant="selected >= range.start && selected < range.end ? uid + selected : undefined"
           @scroll="scrolled" @wheel="wheel" @keydown="keyDown" @focus="focus" @blur="blur" @pointerleave="leave"
-          @pointerup="release" @pointercancel="release" @contextmenu="compact && $event.preventDefault()">
+          @pointermove="scrub" @touchmove="preventPan" @pointerup="finishHold" @pointercancel="cancelHold"
+          @contextmenu="compact && $event.preventDefault()">
           <div :style="{ height: range.length + 'px' }">
             <div v-for="{ entry, index } in ticks" :key="entry.key" :id="uid + index" role="option"
               :aria-selected="selected === index" :aria-current="index === activeIndex ? 'step' : undefined"
@@ -186,28 +187,57 @@ export default {
       keyboard = false;
       cursor.value = entries.value[index]?.key;
     }
-    // Keep taps and native swipes immediate. Holding opens a larger target
-    // list; releasing that same finger must not also activate a question.
+    // Keep the marks under the finger until lift. Only then spread them
+    // apart for a deliberate second tap. A quick swipe stays native.
+    let press;
     function hold(event, entry) {
+      if (event.pointerType === 'touch' && !event.isPrimary) return;
       release();
       held = false;
-      if (!compact.value || event.pointerType !== 'touch' || !event.isPrimary || picking.value) return;
+      if (!compact.value || event.pointerType !== 'touch') return;
+      press = { id: event.pointerId, x: event.clientX, y: event.clientY };
       holdTimer = setTimeout(() => {
         if (!list.value || !entries.value.some(item => item.key === entry.key)) return;
         held = true;
         list.value.focus({ preventScroll: true });
         keyboard = true;
         cursor.value = entry.key;
-        picking.value = true;
       }, 350);
     }
-    function release() { clearTimeout(holdTimer); }
+    function scrub(event) {
+      if (press?.id !== event.pointerId) return;
+      if (!held) {
+        if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 8) release();
+        return;
+      }
+      // Touch implicitly captures the starting tick, not the tick under it.
+      const el = list.value;
+      const y = Math.max(0, Math.min(el.clientHeight - 1, event.clientY - el.getBoundingClientRect().top));
+      const entry = entries.value[Math.floor((el.scrollTop + y) / pitch.value)];
+      if (entry) cursor.value = entry.key;
+    }
+    function preventPan(event) {
+      // touch-action cannot change after pointerdown. Only cancel scrolling
+      // once the long press has won, never on a normal list swipe.
+      if (press && held && event.cancelable) event.preventDefault();
+    }
+    function finishHold(event) {
+      if (press?.id !== event.pointerId) return;
+      if (held) picking.value = true;
+      release();
+    }
+    function cancelHold(event) {
+      if (press?.id !== event.pointerId) return;
+      if (held) blur();
+      else release();
+    }
+    function release() { clearTimeout(holdTimer); press = null; }
     function clickTick(event, entry) {
       if (!held || !event.detail) choose(entry);
     }
     function leave() { if (!keyboard) cursor.value = ''; }
     function focus() {
-      if (!list.value?.matches(':focus-visible')) return;
+      if (press || !list.value?.matches(':focus-visible')) return;
       prime();
       keyboard = true;
       picking.value = true;
@@ -274,6 +304,6 @@ export default {
     }
     return { uid, host, list, shown, range, ticks, entries, activeIndex, selected, mounted, pitch, height, shift, notice, preview, previewTop,
       compact, more, failed, loading, showBusy, moreLabel, prime, older, scrolled, wheel, keyDown, point,
-      hold, release, clickTick, leave, focus, blur, startDrag, drag, stopDrag };
+      hold, scrub, preventPan, finishHold, cancelHold, clickTick, leave, focus, blur, startDrag, drag, stopDrag };
   },
 };
