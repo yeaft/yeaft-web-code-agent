@@ -22,10 +22,10 @@ async function openHistory(page, mockAgent, count, reload = null) {
         streamId: 'steady', revision: 1, latestSeq: 60, messages: [] });
       return;
     }
-    const send = (start, end, mode) => mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode, streamId: 'steady', revision: 1,
-      messages: rows.slice(start, end), oldestSeq: start + 1, latestSeq: 60, hasMore: start > 0 });
+    const send = (start, end, mode, hasMore = start > 0) => mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode, streamId: 'steady', revision: 1,
+      messages: rows.slice(start, end), oldestSeq: start + 1, latestSeq: 60, hasMore });
     if (request.type === 'yeaft_load_history' && request.limit !== 0) send(60 - count * 2, 60, 'recent');
-    if (request.type === 'yeaft_load_more_history') pending.push(start => send(start, request.beforeSeq - 1, 'older'));
+    if (request.type === 'yeaft_load_more_history') pending.push((start, hasMore) => send(start, request.beforeSeq - 1, 'older', hasMore));
     if (request.type === 'yeaft_load_history_outline') mockAgent.send({ type: 'yeaft_history_outline', ...base, error: 'unavailable' });
   });
   mockAgent.send({ type: 'agent_capabilities_updated', capabilities: ['session_history_safe_delta', 'session_history_outline', 'workbench_session_routes', 'plaintext-ok'] });
@@ -209,6 +209,58 @@ test('cold history paints a single stable tail from the first frame', async ({ c
   expect([...new Set(frames.map(f => f[0]))]).toEqual([1, 5, 10]);
   expect([...new Set(frames.map(f => f[1]))]).toHaveLength(1);
   expect(frames.every(f => f[2] === 0)).toBe(true);
+});
+
+test.describe('touch turn navigation', () => {
+  test.use({ hasTouch: true });
+
+  test('the current mark paints at full width and stays put through a short final page', async ({ chatPage: page, mockAgent }) => {
+    await page.evaluate(() => {
+      const frames = [];
+      function sample() {
+        const ticks = document.querySelectorAll('.turn-rail-tick');
+        const current = document.querySelector('.turn-rail-tick.is-current');
+        if (ticks.length || frames.length) frames.push([ticks.length, current?.ariaLabel,
+          current && getComputedStyle(current, '::before').width, current?.getBoundingClientRect().top]);
+        requestAnimationFrame(sample);
+      }
+      window.framesSeen = frames;
+      sample();
+    });
+    const pending = await openHistory(page, mockAgent, 3);
+    await expect.poll(() => pending.length).toBe(1);
+    await page.waitForFunction(() => window.framesSeen.length >= 3);
+    // End the history at 14 turns, before the rail reaches its 19-mark cap.
+    pending[0](32, false);
+    await expect(page.locator('.turn-rail-more')).toHaveCount(0);
+    await expect(page.locator('.turn-rail-tick')).toHaveCount(14);
+    await page.waitForFunction(() => window.framesSeen.filter(f => f[0] === 14).length >= 5);
+    const frames = await page.evaluate(() => window.framesSeen);
+    expect([...new Set(frames.map(f => f[0]))]).toEqual([3, 14]);
+    expect(frames.every(([, name, width, top]) => name === 'Prompt 30:' && width === '21px' && top === frames[0][3])).toBe(true);
+  });
+
+  test('compact taps navigate; holding exposes large targets without committing', async ({ chatPage: page, mockAgent }) => {
+    await openHistory(page, mockAgent, 10);
+    await page.setViewportSize({ width: 360, height: 760 });
+    const list = page.getByRole('listbox');
+    const option = n => list.getByRole('option', { name: `Prompt ${n}:` });
+    await expect(list).toHaveCSS('height', '120px');
+    await option(26).tap();
+    await expect(option(26)).toHaveAttribute('aria-current', 'step');
+    await expect(page.locator('.msg-row.msg-flash')).toHaveCount(0);
+    expect(mockAgent.messages('yeaft_load_history_outline')).toHaveLength(0);
+    const touch = { pointerType: 'touch', isPrimary: true, pointerId: 7 };
+    await option(28).dispatchEvent('pointerdown', touch);
+    await expect(page.locator('.turn-rail-preview')).toContainText('Prompt 28:');
+    await option(28).dispatchEvent('pointerup', touch);
+    await option(28).dispatchEvent('click', { detail: 1 });
+    await expect(option(26)).toHaveAttribute('aria-current', 'step');
+    await expect(option(28)).toHaveCSS('height', '26px');
+    await option(28).tap();
+    await expect(option(28)).toHaveAttribute('aria-current', 'step');
+    await expect(list).toHaveCSS('height', '120px');
+  });
 });
 
 test('F5 restores ten turns together before the delta arrives', async ({ chatPage: page, mockAgent }) => {
