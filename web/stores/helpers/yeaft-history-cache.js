@@ -36,11 +36,6 @@ export function yeaftHistoryRowSeq(row) {
   return leading ? Number(leading[1]) : null;
 }
 
-function rowBytes(row) {
-  try { return new TextEncoder().encode(JSON.stringify(row)).length; }
-  catch { return 0; }
-}
-
 function isUnsafeResidentRow(row) {
   if (!row) return false;
   if (row.isStreaming || row.status === 'pending') return true;
@@ -232,7 +227,6 @@ function summarizeRows(rows) {
   const durable = rows.filter(isDurableYeaftHistoryRow);
   return {
     rowCount: durable.length,
-    byteCount: durable.reduce((sum, row) => sum + rowBytes(row), 0),
     ranges: compactRanges(durable),
   };
 }
@@ -253,9 +247,11 @@ function pruneOneSession(store, { conversationId, agentId, sessionId, incomingRo
   const keptScoped = scoped.filter(row => (
     !isDurableYeaftHistoryRow(row) || selectedDurableRows.has(row)
   ));
-  const keptSet = new Set(keptScoped);
-  const nextRows = allRows.filter(row => rowSessionId(row) !== sessionId || keptSet.has(row));
-  allRows.splice(0, allRows.length, ...nextRows);
+  if (keptScoped.length < scoped.length) {
+    const keptSet = new Set(keptScoped);
+    const nextRows = allRows.filter(row => rowSessionId(row) !== sessionId || keptSet.has(row));
+    allRows.splice(0, allRows.length, ...nextRows);
+  }
   const summary = summarizeRows(keptScoped);
   const key = yeaftHistoryIdentityKey(agentId, sessionId);
   const previous = store.yeaftHistoryCacheState?.[key] || null;

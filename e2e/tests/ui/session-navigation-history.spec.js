@@ -174,6 +174,20 @@ for (const mode of ['classic', 'cosmos']) {
     }
     await active(page).toEqual(beta.routeRef);
     await expect(latest('beta')).toBeInViewport();
+    // Scroll into the overscan row. Mounting its unmeasured predecessor
+    // must not move this row again once the requested scroll is complete.
+    const drift = await list.evaluate(async el => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      for (let i = 0; i < 5; i++) await frame();
+      const row = el.querySelector('.virtual-transcript-item');
+      const offset = () => row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -500, bubbles: true }));
+      el.scrollTop += offset() + 80;
+      const top = offset();
+      for (let i = 0; i < 6; i++) await frame();
+      return row.isConnected && row.previousElementSibling ? Math.abs(offset() - top) : Infinity;
+    });
+    expect(drift).toBeLessThan(3);
     await list.hover();
     await page.mouse.wheel(0, -3400);
     await expect(latest('beta')).not.toBeInViewport();
@@ -188,8 +202,26 @@ for (const mode of ['classic', 'cosmos']) {
     await page.keyboard.press('Alt+Q');
     await active(page).toEqual(alpha.routeRef);
     await expect(latest('alpha')).toBeInViewport();
+    // The first window itself must contain the saved paragraph. Checking only
+    // the final DOM misses a complete mount and teardown of the latest replies.
+    await page.evaluate(() => {
+      window.firstWindow = new Promise(resolve => {
+        const observer = new MutationObserver(records => {
+          for (const record of records) for (const node of record.addedNodes) {
+            if (node.nodeType !== 1) continue;
+            const transcript = node.matches('.virtual-transcript') ? node : node.querySelector('.virtual-transcript');
+            if (!transcript) continue;
+            observer.disconnect();
+            resolve([...transcript.querySelectorAll('.turn-text > p')].map(p => p.textContent.split(' ')[0]));
+            return;
+          }
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+      });
+    });
     await page.keyboard.press('Alt+W');
     await active(page).toEqual(beta.routeRef);
+    expect(await page.evaluate(() => window.firstWindow)).toContain(before.id);
     await expect.poll(async () => (await reading())?.id).toBe(before.id);
     expect(Math.abs((await reading()).offset - before.offset)).toBeLessThan(4);
     await wire.deliverDelta();

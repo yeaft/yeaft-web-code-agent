@@ -97,6 +97,9 @@ export function sliceScopedYeaftMessagesByRecentTurns(
   _focusWindowKey = null,
 ) {
   const safeTurns = Math.max(1, Number.isFinite(visibleTurns) ? Math.floor(visibleTurns) : DEFAULT_VISIBLE_TURNS);
+  // Resident history is normally unbounded at the projection layer. Keep
+  // ownership/prefetch filtering, but don't regroup every row on each switch.
+  if (safeTurns === Infinity) return messages.filter(msg => messageMatchesSession(msg, sessionId));
   const scoped = [];
   const spans = [];
   let current = null;
@@ -152,6 +155,7 @@ export function hasHiddenYeaftMessageTurns(messages = [], visibleTurns = DEFAULT
 
 export function hasHiddenScopedYeaftMessageTurns(messages = [], sessionId = null, visibleTurns = DEFAULT_VISIBLE_TURNS) {
   const safeTurns = Math.max(1, visibleTurns || DEFAULT_VISIBLE_TURNS);
+  if (safeTurns === Infinity) return false;
   let count = 0;
   let current = null;
   const finish = () => {
