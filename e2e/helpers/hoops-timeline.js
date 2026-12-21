@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { expect } from '@playwright/test';
@@ -13,7 +14,8 @@ export async function expectHoopsTimeline() {
   const frameMs = 1000 / 60;
   const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   const frames = Array.from({ length: Math.ceil(HOOPS_LOOP_MS / frameMs) }, (_, i) => resolveHoopsPlay(i * frameMs));
-  expect([...new Set(frames.map(p => p.id))]).toEqual(['pullup', 'floater', 'layup', 'replay']);
+  const ids = ['pullup', 'floater', 'layup', 'replay', 'catch', 'fade', 'euro'];
+  expect([...new Set(frames.map(p => p.id))]).toEqual(ids);
   let last = frames[0];
   const makes = [];
   for (const frame of frames.slice(1)) {
@@ -25,33 +27,41 @@ export async function expectHoopsTimeline() {
     }
     last = frame;
   }
-  expect(makes).toEqual([2, 4, 6, 9]);
-  expect(resolveHoopsPlay(HOOPS_LOOP_MS)).toMatchObject({ id: 'pullup', shot: 'court', points: 9 });
+  expect(makes).toEqual([2, 4, 6, 9, 12, 14, 16]);
+  expect(resolveHoopsPlay(HOOPS_LOOP_MS)).toMatchObject({ id: 'pullup', shot: 'court', points: 16 });
   expect(resolveHoopsPlay(-100)).toEqual(frames[0]);
 
+  // Keep the 60 Hz invariant checks local. One Playwright report step per
+  // joint per frame can consume the whole browser scenario timeout.
   last = undefined;
   for (const frame of frames) {
-    expect(frame.shot).toBe('court');
+    const label = `${frame.id} ${frame.beat} ${frame.sinceMake.toFixed(3)}s`;
+    assert.equal(frame.shot, 'court', label);
     const { players, ball, view } = frame.capture;
-    expect(Object.keys(players)).toContain('guard');
+    assert.ok(players.guard, label);
     const ballXY = [ball.x, ball.y];
     const { radius } = ball;
+    if (frame.id === 'catch' && !ball.held && frame.capture.sinceRelease < 0) {
+      const { points, size } = players.hero;
+      const head = points[1].map((v, j) => (v + points[2][j]) / 2);
+      assert.ok(distance(head, ballXY) > radius + size * 0.076, label);
+    }
     if (frame.sinceMake >= 0 && ball.y <= -131) {
-      expect(Math.abs(ball.x - 286) + radius).toBeLessThan(12);
+      assert.ok(Math.abs(ball.x - 286) + radius < 12, label);
     }
     // Account for the 8px/6px top/bottom fades on a nominal 219×100 stage.
-    expect(Math.abs(ball.x - view.x) + radius).toBeLessThan(1.095 * view.height);
-    expect(ball.y - radius).toBeGreaterThan(view.y - 0.42 * view.height);
-    expect(ball.y + radius).toBeLessThan(view.y + 0.44 * view.height);
+    assert.ok(Math.abs(ball.x - view.x) + radius < 1.095 * view.height, label);
+    assert.ok(ball.y - radius > view.y - 0.42 * view.height, label);
+    assert.ok(ball.y + radius < view.y + 0.44 * view.height, label);
     for (const [name, player] of Object.entries(players)) {
-      expect(player.points).toHaveLength(19);
-      expect(player.points.every(point => point.every(Number.isFinite))).toBe(true);
+      assert.equal(player.points.length, 19, label);
+      assert.ok(player.points.every(point => point.every(Number.isFinite)), label);
       if (last?.id === frame.id) {
         const before = last.capture.players[name].points;
-        expect(Math.max(...player.points.map((point, i) => distance(point, before[i])))).toBeLessThan(0.16 * player.size);
+        assert.ok(Math.max(...player.points.map((point, i) => distance(point, before[i]))) < 0.16 * player.size, label);
       }
     }
-    if (last?.id === frame.id) expect(distance(ballXY, [last.capture.ball.x, last.capture.ball.y])).toBeLessThan(20);
+    if (last?.id === frame.id) assert.ok(distance(ballXY, [last.capture.ball.x, last.capture.ball.y]) < 20, label);
     last = frame;
   }
 
@@ -59,26 +69,42 @@ export async function expectHoopsTimeline() {
   const release = opening.findIndex(frame => frame.beat === 'release');
   const make = opening.findIndex(frame => frame.beat === 'swish');
   expect(release * frameMs).toBeLessThan(2300);
-  expect((make - release) * frameMs).toBeLessThan(1000);
-  for (const id of ['pullup', 'floater', 'layup', 'replay']) {
+  // The long two now flies under gravity at the same scale as the 10ft rim.
+  expect((make - release) * frameMs).toBeGreaterThan(1050);
+  expect((make - release) * frameMs).toBeLessThan(1250);
+  for (const id of ids) {
     const play = frames.filter(frame => frame.id === id);
     const finish = play.slice(play.findIndex(frame => frame.beat === 'release'));
     const through = finish.findIndex(frame => frame.beat === 'swish');
     expect(finish[through - 1].capture.ball.y).toBeLessThan(-155);
     expect(finish[through].capture.ball.y).toBeGreaterThanOrEqual(-155);
     expect(finish.some(frame => frame.capture.ball.y > -12)).toBe(true);
+    const air = finish.slice(0, through).map(frame => frame.capture.ball);
+    expect(air.some(ball => ball.y < -165)).toBe(true);
+    expect(air.some((ball, i) => i && ball.x < air[i - 1].x)).toBe(id === 'layup');
+    // The ball clears the front iron. The bank reverses horizontal motion
+    // without breaking the vertical parabola (15.5 units per foot).
+    for (let i = 1; i < air.length - 1; i++) {
+      const { x, y, radius } = air[i];
+      assert.ok(Math.hypot(Math.abs(x - 286) - 11.625, y + 155) > radius, id);
+      const gravity = (air[i - 1].y - 2 * y + air[i + 1].y) * 3600;
+      assert.ok(Math.abs(gravity - 32.174 * 15.5) < 0.0005, `${id} gravity at ${i}`);
+    }
+    const plant = play.find(frame => frame.capture.sinceRelease >= -180).capture.players.hero;
+    const frontToe = Math.max(plant.points[15][0], plant.points[16][0]);
+    expect(frontToe < 286 - 23.75 * 15.5).toBe(play[0].worth === 3);
     // The full board, basket and shooter share the frame after release.
     for (const { capture: { view, players } } of finish) {
-      expect(339 - view.x).toBeLessThan(1.09 * view.height);
-      expect(view.y + 210).toBeLessThan(0.45 * view.height);
-      expect(players.hero.points.every(([x, y]) => Math.abs(x - view.x) < 1.09 * view.height
-        && Math.abs(y - view.y) < 0.44 * view.height)).toBe(true);
+      assert.ok(339 - view.x < 1.09 * view.height, id);
+      assert.ok(view.y + 210 < 0.45 * view.height, id);
+      assert.ok(players.hero.points.every(([x, y]) => Math.abs(x - view.x) < 1.09 * view.height
+        && Math.abs(y - view.y) < 0.44 * view.height), id);
     }
   }
   expect(resolveHoopsPlay(HOOPS_POSTER_MS)).toMatchObject({ shot: 'court', capture: { ball: { held: true } } });
   expect(HOOPS_STILLS.every((ms, i) => ms >= 0 && ms < HOOPS_LOOP_MS && (i === 0 || ms > HOOPS_STILLS[i - 1]))).toBe(true);
   const stills = HOOPS_STILLS.map(resolveHoopsPlay);
-  for (const id of ['pullup', 'floater', 'layup', 'replay']) {
+  for (const id of ids) {
     expect(stills.some(p => p.id === id && p.shot === 'court')).toBe(true);
     expect(stills.some(p => p.id === id && p.beat === 'swish')).toBe(true);
   }
