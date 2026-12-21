@@ -34,7 +34,7 @@
 .turn-rail-list:focus-visible:has(.is-preview) { outline: none; }
 .turn-rail-list:focus-visible .is-preview::before {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
-  outline-offset: 3px;
+  outline-offset: 1px;
   border-radius: var(--radius-pill);
 }
 .turn-rail-list:focus-visible, .turn-rail-more:focus-visible {
@@ -46,24 +46,29 @@
   height: var(--tick-size);
   display: flex;
   align-items: center;
-  justify-content: center;
-  padding-right: 5px;
+  justify-content: flex-end;
+  padding-right: 11px;
   cursor: pointer;
 }
 .turn-rail-tick::before {
   content: '';
-  width: 9px;
-  height: 3px;
+  width: 6px;
+  height: 2px;
+  border-radius: var(--radius-pill);
   background: currentColor;
-  opacity: .22;
+  opacity: .28;
 }
-.turn-rail-tick.is-preview::before { opacity: .56; }
-.turn-rail-tick.is-current::before { opacity: .74; }
+/* Taper toward the reading position, keeping the right edge and hit area fixed. */
+.turn-rail-tick[data-distance="3"]::before { width: 8px; }
+.turn-rail-tick[data-distance="2"]::before { width: 11px; }
+.turn-rail-tick[data-distance="1"]::before { width: 16px; }
+.turn-rail-tick.is-preview::before { opacity: .65; }
+.turn-rail-tick.is-current::before { width: 21px; opacity: .94; }
 /* Contiguous mounted runs, including overscan, not the entire resident cache. */
 .turn-rail-tick.is-mounted::after {
   position: absolute;
   content: '';
-  left: 5px;
+  left: 2px;
   height: 100%;
   width: 1px;
   background: currentColor;
@@ -92,6 +97,7 @@
   .turn-rail-tick::before, .turn-rail-tick::after, .turn-rail-track i {
     transition: opacity var(--duration-fast) var(--ease-out);
   }
+  .turn-rail-tick::before { transition-property: opacity, width; }
 }
 .turn-rail-more {
   position: absolute;
