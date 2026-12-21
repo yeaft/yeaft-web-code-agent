@@ -14,7 +14,7 @@ export async function expectHoopsTimeline() {
   const frameMs = 1000 / 60;
   const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   const frames = Array.from({ length: Math.ceil(HOOPS_LOOP_MS / frameMs) }, (_, i) => resolveHoopsPlay(i * frameMs));
-  const ids = ['pullup', 'floater', 'layup', 'replay', 'catch', 'fade', 'euro'];
+  const ids = ['pullup', 'floater', 'layup', 'replay'];
   expect([...new Set(frames.map(p => p.id))]).toEqual(ids);
   let last = frames[0];
   const makes = [];
@@ -27,8 +27,8 @@ export async function expectHoopsTimeline() {
     }
     last = frame;
   }
-  expect(makes).toEqual([2, 4, 6, 9, 12, 14, 16]);
-  expect(resolveHoopsPlay(HOOPS_LOOP_MS)).toMatchObject({ id: 'pullup', shot: 'court', points: 16 });
+  expect(makes).toEqual([2, 4, 6, 9]);
+  expect(resolveHoopsPlay(HOOPS_LOOP_MS)).toMatchObject({ id: 'pullup', shot: 'court', points: 9 });
   expect(resolveHoopsPlay(-100)).toEqual(frames[0]);
 
   // Keep the 60 Hz invariant checks local. One Playwright report step per
@@ -41,15 +41,10 @@ export async function expectHoopsTimeline() {
     assert.ok(players.guard, label);
     const ballXY = [ball.x, ball.y];
     const { radius } = ball;
-    if (frame.id === 'catch' && !ball.held && frame.capture.sinceRelease < 0) {
-      const { points, size } = players.hero;
-      const head = points[1].map((v, j) => (v + points[2][j]) / 2);
-      assert.ok(distance(head, ballXY) > radius + size * 0.076, label);
-    }
     if (frame.sinceMake >= 0 && ball.y <= -131) {
       assert.ok(Math.abs(ball.x - 286) + radius < 12, label);
     }
-    // Account for the 8px/6px top/bottom fades on a nominal 219Ã—100 stage.
+    // Account for the 8px/6px top/bottom fades on a nominal 219×100 stage.
     assert.ok(Math.abs(ball.x - view.x) + radius < 1.095 * view.height, label);
     assert.ok(ball.y - radius > view.y - 0.42 * view.height, label);
     assert.ok(ball.y + radius < view.y + 0.44 * view.height, label);
@@ -74,6 +69,32 @@ export async function expectHoopsTimeline() {
   expect((make - release) * frameMs).toBeLessThan(1250);
   for (const id of ids) {
     const play = frames.filter(frame => frame.id === id);
+    // The slow crossover shuffles in depth. In the three drives the feet
+    // must actually split, then a shoe should stay put under a moving hip.
+    if (id !== 'replay') {
+      for (const role of ['hero', 'guard']) {
+        const run = play.filter(frame => frame.capture.sinceRelease < (role === 'hero' ? -400 : 0))
+          .map(frame => frame.capture.players[role]);
+        const split = run.map(({ points, size }) => Math.abs(points[13][0] - points[14][0]) / size);
+        expect(Math.max(...split), `${id} ${role} stride`).toBeGreaterThan(role === 'hero' ? 0.46 : 0.32);
+        for (const side of [0, 1]) {
+          const planted = run.some(({ points, size }, i) => {
+            const next = run[i + 5]?.points;
+            return next && Math.abs(next[9][0] - points[9][0]) > size * 0.08
+              && Math.abs(next[13 + side][0] - points[13 + side][0]) < size * 0.005;
+          });
+          assert.ok(planted, `${id} ${role} foot ${side}`);
+        }
+      }
+    }
+    for (const { capture: { sinceRelease, players, ball } } of play) {
+      if (sinceRelease < -250 || sinceRelease > 180) continue;
+      const { points, size, delivery } = players.hero;
+      const reach = distance(points[8], [ball.x, ball.y]);
+      assert.ok(reach >= ball.radius, `${id} wrist inside ball at ${sinceRelease}`);
+      if (sinceRelease <= 0) assert.ok(reach < ball.radius + 0.08 * size, `${id} lost contact`);
+      assert.ok(delivery.flex < 1.25, `${id} wrist overextended`);
+    }
     const finish = play.slice(play.findIndex(frame => frame.beat === 'release'));
     const through = finish.findIndex(frame => frame.beat === 'swish');
     expect(finish[through - 1].capture.ball.y).toBeLessThan(-155);

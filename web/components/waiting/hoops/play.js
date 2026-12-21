@@ -1,6 +1,5 @@
 /** Time-addressable playlist. All finishes stay on the court. */
 import { choreograph } from './choreography.js';
-import { classics } from './classics.js';
 import { CAPTURE } from './capture.js';
 import floater from './floater.js';
 import layup from './layup.js';
@@ -15,7 +14,7 @@ const replay = {
 
 let totalMs = 0;
 let totalPoints = 0;
-const playlist = [pullup, floater, layup, replay, ...classics].map(spec => {
+const playlist = [pullup, floater, layup, replay].map(spec => {
   const play = choreograph(spec);
   const entry = { ...play, start: totalMs, points: totalPoints };
   totalMs += play.make + 835;
