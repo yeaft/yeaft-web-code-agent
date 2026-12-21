@@ -4,22 +4,18 @@ import { blend, rgb } from '../stage.js';
 import { JOINT as J } from './tracks.js';
 
 const middle = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-const turn = angle => Math.atan2(Math.sin(angle), Math.cos(angle));
 
 // A single curved outline from wrist to fingertips. The thumb opens away
 // from the palm as the ball arrives. The fingers curl as a group, not a fork.
 function hand(ctx, spread, curl) {
-  const thumb = 2.2 + 1.15 * spread;
+  const thumb = 2.05 + 0.7 * spread;
   ctx.beginPath();
   ctx.moveTo(-0.65, -1.33);
-  ctx.bezierCurveTo(1, -1.34, 2.9, -thumb, 5.2, -thumb);
-  ctx.quadraticCurveTo(6, -thumb + 0.3, 5.35, -thumb + 0.8);
-  ctx.lineTo(4.45, -1.47);
-  ctx.bezierCurveTo(6.6, -1.55, 8.6, curl - 1.8, 9.85, curl - 0.65);
-  ctx.quadraticCurveTo(10.55, curl + 0.2, 9.48, curl + 0.37);
-  ctx.lineTo(8.7, curl + 0.26);
-  ctx.quadraticCurveTo(8.65, curl + 1, 7.65, curl + 0.88);
-  ctx.bezierCurveTo(5.4, 1.46, 4.7, 2.4, 2.2, 1.78);
+  ctx.bezierCurveTo(1.7, -1.35, 2.7, -thumb, 4.8, -thumb);
+  ctx.quadraticCurveTo(5.8, -thumb, 5.2, -1.56);
+  ctx.bezierCurveTo(7.5, -1.4, 8.3, curl - 1.65, 9.45, curl - 0.58);
+  ctx.quadraticCurveTo(10.05, curl + 0.48, 8.82, curl + 0.51);
+  ctx.bezierCurveTo(6.5, curl + 0.58, 4.7, 2.28, 2.2, 1.65);
   ctx.quadraticCurveTo(0.1, 1.27, -0.65, 1.34);
   ctx.closePath();
 }
@@ -92,8 +88,8 @@ export function drawPlayer(ctx, camera, player, tone, surface, ball, sinceReleas
     const toe = p[J.toeL + side], heel = p[J.heelL + side];
     const dx = toe[0] - heel[0], dy = toe[1] - heel[1];
     const length = Math.max(7, Math.hypot(dx, dy));
-    const reach = Math.min(1, Math.abs(dx) / 8);
-    const pitch = Math.asin(0.83 * dy / length) * reach;
+    const reach = Math.min(1, Math.abs(dx) / 8 + Math.abs(dy) / 15);
+    const pitch = Math.asin(0.96 * dy / length) * reach;
     limb(p[J.hipL + side], p[J.kneeL + side], p[J.ankleL + side], 7.45, 2.28, () => {
       ctx.scale(dx < 0 ? -1 : 1, 1);
       ctx.rotate(pitch);
@@ -105,31 +101,41 @@ export function drawPlayer(ctx, camera, player, tone, surface, ball, sinceReleas
   function arm(side) {
     const wrist = p[J.wristL + side], elbow = p[J.elbowL + side];
     const forearm = Math.atan2(wrist[1] - elbow[1], wrist[0] - elbow[0]);
-    let angle = forearm, spread = 0, snap = 0;
+    let flex = 0, spread = 0, curl = 0.72;
     if (ball) {
       const dx = ball.x / unit - wrist[0], dy = ball.y / unit - wrist[1];
       spread = Math.max(0, Math.min(1, (24 - Math.hypot(dx, dy)) / 11));
-      const contact = Math.atan2(dy, dx) + (side ? 1 : -1) * 0.91;
-      angle += Math.max(-1.35, Math.min(1.35, turn(contact - angle))) * spread;
-      if (side && sinceRelease > 0) {
-        snap = Math.min(1, sinceRelease / 105, Math.max(0, (520 - sinceRelease) / 220));
-        angle += turn(0.51 - angle) * snap;
+      // Tangential contact without an atan2 branch cut: a ball crossing
+      // behind the wrist must not flip the palm from one limit to the other.
+      const contact = Math.atan2(dy, dx) + (side ? 1 : -1) * 0.82;
+      flex = Math.sin(contact - forearm) * spread * Math.min(1, Math.hypot(dx, dy) / 6);
+      curl -= spread * 1.48;
+      if (side && player.delivery) {
+        const pose = player.delivery;
+        flex += (pose.flex - flex) * pose.weight;
+        curl += (pose.curl * 1.7 - curl) * pose.weight;
       }
     }
     function palm() {
-      ctx.rotate(angle);
+      ctx.rotate(forearm + flex);
       ctx.scale(1, side ? 1 : -1);
-      hand(ctx, spread, 1.25 - spread * 2.4 + snap * 1.3);
+      hand(ctx, spread, curl);
     }
     limb(p[J.shoulderL + side], elbow, wrist, 5.6, 1.52, palm);
     // The ball covers the far hand, but the near fingers wrap over it.
-    if (spread > 0 && (side ? player.armRFront : player.armLFront)) {
+    if (spread > 0 && sinceRelease < 45 && (side ? player.armRFront : player.armLFront)) {
       nearHand = () => {
         ctx.save();
         ctx.scale(unit, unit);
         ctx.translate(...wrist);
         ctx.fillStyle = ink;
-        ctx.globalAlpha *= spread;
+        ctx.globalAlpha *= spread * Math.min(1, (45 - sinceRelease) / 55);
+        // Only wrap the fingers over the rim of the ball. At this scale
+        // drawing the entire palm on top reads as a hole in the ball.
+        ctx.beginPath();
+        ctx.rect(-12, -12, 24, 24);
+        ctx.arc(ball.x / unit - wrist[0], ball.y / unit - wrist[1], 0.63 * ball.radius / unit, 0, 2 * Math.PI);
+        ctx.clip('evenodd');
         palm();
         ctx.fill();
         ctx.restore();

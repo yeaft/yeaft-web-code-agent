@@ -1,7 +1,8 @@
 /** One court coordinate system for the drive, shot, net and first bounce. */
 import { createTrackSampler } from './tracks.js';
 import { BOARD_X, FOOT, HOOP } from './floor.js';
-import { settleStride } from './footwork.js';
+import { limitReach, settleStride } from './footwork.js';
+import { settleRelease } from './release.js';
 
 const BALL_RADIUS = 6.25;
 const GRAVITY = 32.174 * FOOT;
@@ -17,9 +18,6 @@ const shots = {
   floater: { angle: 56, view: [163, -108, 310], settle: [179, -95, 282] },
   layup: { angle: 64, view: [252, -91, 296], settle: [265, -91, 296], bank: true },
   replay: { angle: 50, view: [56, -129, 351], settle: [67, -100, 285], offset: -111 },
-  catch: { angle: 49, view: [48, -137, 369], settle: [59, -100, 285] },
-  fade: { angle: 53, view: [145, -115, 306], settle: [148, -98, 275] },
-  euro: { offset: -24, angle: 66, view: [232, -93, 285], settle: [258, -95, 282] },
 };
 
 // Solve for time of flight from the actual hand position. On glass only
@@ -60,13 +58,15 @@ function drop(t, vx, vy) {
 }
 
 export function choreograph(spec) {
-  const track = spec.sample || createTrackSampler(spec);
+  const track = createTrackSampler(spec);
   const shot = shots[spec.id];
   const fire = spec.release * 1000 / spec.fps;
   function sample(frame) {
     const capture = track(frame);
-    if (!spec.sample) settleStride(spec.id, frame, capture.players.hero);
-    // Register the step-back outside the arc and the scoop short of the rim.
+    settleStride(spec.id, frame, capture);
+    limitReach(capture.players.hero);
+    limitReach(capture.players.guard);
+    // Register the step-back outside the arc.
     if (shot.offset) {
       capture.ball.x += shot.offset;
       capture.view.x += shot.offset;
@@ -94,6 +94,7 @@ export function choreograph(spec) {
       view.y = mix(view.y, target(1), open);
       view.height = mix(view.height, target(2), open);
       ball.radius = mix(players.hero.size * 0.062, BALL_RADIUS, open);
+      settleRelease(spec.id, elapsed, capture);
       if (elapsed >= 0) {
         [ball.x, ball.y] = path.position(elapsed);
         ball.held = ball.hidden = false;
