@@ -3523,7 +3523,7 @@ export const useChatStore = defineStore('chat', {
       return requested;
     },
 
-    requestYeaftSessionBootstrap({ forceSessionReady = false, catchUpHistory = false, forceHistoryReplay = false } = {}) {
+    requestYeaftSessionBootstrap({ forceSessionReady = false, catchUpHistory = false, forceHistoryReplay = false, navigation = false } = {}) {
       if (!this.currentAgent) return;
       const activeSessionId = resolveActiveYeaftSessionId(this);
       const targetAgentId = activeSessionId
@@ -3544,10 +3544,13 @@ export const useChatStore = defineStore('chat', {
       // Reconnect only fetches the active Session. Validate any other loaded
       // Session against its durable identity when it is next opened.
       const needsReconnectValidation = yeaftHistoryNeedsReconnectValidation(this, sessionState);
-      const canValidateWithDelta = typeof sessionState?.streamId === 'string' && sessionState.streamId.length > 0
+      // Older Agents cannot distinguish an empty tail from one blocked by
+      // an unfinished tool call. Keep their original navigation replay.
+      const canValidateWithDelta = (!navigation || this.hasAgentCapability(targetAgentId, 'session_history_safe_delta'))
+        && typeof sessionState?.streamId === 'string' && sessionState.streamId.length > 0
         && Number.isFinite(sessionState.revision) && latestSeq !== null
         && (hasCachedSessionRows || sessionState.count === 0);
-      const validateCache = needsReconnectValidation || (catchUpHistory && sessionState?.loaded);
+      const validateCache = needsReconnectValidation || ((catchUpHistory || navigation) && sessionState?.loaded);
       const mustReplay = needsDeletionReplay || (validateCache && !canValidateWithDelta);
       const needHistoryReplay = !!activeSessionId && (mustReplay
         ? !sessionState?.loading
@@ -7830,7 +7833,7 @@ export const useChatStore = defineStore('chat', {
         this.requestYeaftSessionBootstrap({
           forceSessionReady: true,
           forceHistoryReplay: true,
-          catchUpHistory: !!opts.catchUpHistory,
+          navigation: !!opts.navigation,
         });
       }
 
@@ -8907,7 +8910,7 @@ export const useChatStore = defineStore('chat', {
         const refresh = sameSessionRoute(this.activeSessionRoute, descriptor.routeRef);
         const wasSyncing = this.isSessionHistorySyncing(descriptor.routeRef);
         this.enterYeaft(agentId, { deferBootstrap: true });
-        this.setActiveSessionFilter(sessionId, { agentId, force: !refresh, catchUpHistory: !refresh, navigationFrom });
+        this.setActiveSessionFilter(sessionId, { agentId, force: !refresh, navigation: !refresh, navigationFrom });
         if (refresh && !wasSyncing) this.reloadYeaftMessages();
         return sameSessionRoute(this.activeSessionRoute, descriptor.routeRef);
       }

@@ -2842,7 +2842,7 @@ export class ConversationStore {
    * @param {string} sessionId
    * @param {number|null} afterSeq — exclusive lower bound
    * @param {{ limit?: number, maxBytes?: number }} [opts]
-   * @returns {{ messages: object[], latestSeq: number|null, hasMoreAfter: boolean }}
+   * @returns {{ messages: object[], latestSeq: number|null, hasMoreAfter: boolean, blockedByToolPair?: boolean }}
    */
   loadAfterSeqByGroup(sessionId, afterSeq, opts = {}) {
     if (!sessionId) return { messages: [], latestSeq: null, hasMoreAfter: false };
@@ -2949,7 +2949,11 @@ export class ConversationStore {
     return {
       messages: projectVisibleSessionMessages(sliced),
       latestSeq: safeCursorSeq,
-      hasMoreAfter,
+      // An unfinished call may outlive its process. Drain any safe prefix
+      // first; at the blocked cursor the bridge must serve a recent window
+      // rather than report that the browser already has the entire tail.
+      hasMoreAfter: hasMoreAfter || (pendingToolResultIds.size > 0 && safeCursorSeq > cutoff),
+      blockedByToolPair: pendingToolResultIds.size > 0 && safeCursorSeq <= cutoff,
     };
   }
 

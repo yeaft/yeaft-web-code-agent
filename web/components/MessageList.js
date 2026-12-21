@@ -1850,8 +1850,9 @@ export default {
         blockOffset: block ? offsetFromTop(block) : 0 };
     };
     const restoreReadingPosition = async (position, identity, generation) => {
+      const split = splitActive.value;
       await Vue.nextTick();
-      const current = () => identity === virtualTranscriptIdentity.value && !splitActive.value
+      const current = () => identity === virtualTranscriptIdentity.value && split === splitActive.value
         && generation === readingTransferGeneration && !!virtualTranscriptRef.value;
       if (!current()) return;
       // A keyed remount creates a new virtualizer with bottom-follow enabled.
@@ -1899,10 +1900,11 @@ export default {
       const identity = virtualTranscriptIdentity.value;
       renderedIdentity = identity;
       const position = positions?.get(identity);
-      if (splitActive.value) pauseAutoFollow({ forSplit: true });
-      else if (position && historyBlocks.value.some(block => block.id === position.itemKey)) {
+      if (position && historyBlocks.value.some(block => block.id === position.itemKey)) {
         pauseAutoFollow();
         void restoreReadingPosition(position, identity, readingTransferGeneration);
+      } else if (splitActive.value) {
+        pauseAutoFollow({ forSplit: true });
       } else {
         resumeAutoFollow();
         Vue.nextTick(scrollToBottom);

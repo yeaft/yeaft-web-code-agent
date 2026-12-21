@@ -2616,7 +2616,7 @@ function emitLegacyHistoryOutputFrames(replayEntries) {
   }
 }
 
-async function emitVisibleHistoryReplay({ store, sessionId, limit, beforeSeq = null, mode = 'recent', requestId = null, requestClientId = null, perfTraceId = null }) {
+async function emitVisibleHistoryReplay({ store, sessionId, limit, cursorCeiling = Infinity, beforeSeq = null, mode = 'recent', requestId = null, requestClientId = null, perfTraceId = null }) {
   const historyMetadata = sessionId && typeof store.getSessionHistoryMetadata === 'function'
     ? store.getSessionHistoryMetadata(sessionId)
     : null;
@@ -2640,7 +2640,7 @@ async function emitVisibleHistoryReplay({ store, sessionId, limit, beforeSeq = n
       oldestSeq: visiblePage.oldestSeq,
       nextBeforeSeq: visiblePage.nextBeforeSeq,
       hasMore: visiblePage.hasMore,
-      latestSeq: Number.isFinite(latestSeq) ? latestSeq : null,
+      latestSeq: Number.isFinite(latestSeq) ? Math.min(latestSeq, cursorCeiling) : null,
       streamId: historyMetadata?.streamId || null,
       revision: historyMetadata?.revision ?? null,
       turns: limit,
@@ -9464,18 +9464,42 @@ export async function handleYeaftLoadHistory(msg) {
   const metadataOnly = msg && Number.isFinite(msg.limit) && msg.limit <= 0;
   let historyAlreadyReplayed = false;
 
-  const replayHistoryFromStore = async () => {
-    if (metadataOnly) return;
-    // Delta path: caller knows the latest seq (or message id) it has cached
-    // and wants only the messages that arrived after that cursor. Returns
-    // mode:'delta' so the frontend can append+dedupe instead of replacing
-    // the pane.
+  const replayDelta = async (store, afterSeq, historyMetadata, cold = false) => {
     const deltaLimit = Number.isFinite(msg?.maxRows)
       ? Math.min(500, Math.max(1, Math.floor(msg.maxRows)))
       : 100;
     const deltaMaxBytes = Number.isFinite(msg?.maxBytes)
       ? Math.min(2 * 1024 * 1024, Math.max(32 * 1024, Math.floor(msg.maxBytes)))
       : 512 * 1024;
+    const loadStart = perfNowMs();
+    const loadSmallerDelta = makeDeltaHistoryLoader(store, sessionId, afterSeq, deltaLimit, deltaMaxBytes);
+    const delta = loadSmallerDelta();
+    traceDuration('history.store_load_delta', loadStart, { detail: { count: delta.messages.length, afterSeq, cold } });
+    if (delta.blockedByToolPair) {
+      // Show later turns even if the missing result never arrives. Keep the
+      // cursor before the call so a delayed result can still be reconciled.
+      return emitVisibleHistoryReplay({ store, sessionId, limit: 5, requestId, requestClientId,
+        perfTraceId, cursorCeiling: delta.latestSeq });
+    }
+    const emitStart = perfNowMs();
+    const chunk = await emitHistoryChunk({
+      sessionId, messages: delta.messages, mode: 'delta', loadSmallerDelta,
+      latestSeq: delta.latestSeq, afterSeq, hasMoreAfter: delta.hasMoreAfter,
+      streamId: historyMetadata?.streamId || null, revision: historyMetadata?.revision ?? null,
+      requestId, requestClientId, perfTraceId,
+    });
+    if (chunk) {
+      traceDuration('history.emit_chunk', emitStart, { detail: { mode: 'delta', count: chunk.messages.length, cold } });
+      sendHistoryChunkCompletion(chunk);
+    }
+  };
+
+  const replayHistoryFromStore = async () => {
+    if (metadataOnly) return;
+    // Delta path: caller knows the latest seq (or message id) it has cached
+    // and wants only the messages that arrived after that cursor. Returns
+    // mode:'delta' so the frontend can append+dedupe instead of replacing
+    // the pane.
     const historyMetadata = typeof session.conversationStore.getSessionHistoryMetadata === 'function'
       ? session.conversationStore.getSessionHistoryMetadata(sessionId)
       : null;
@@ -9491,29 +9515,7 @@ export async function handleYeaftLoadHistory(msg) {
       afterSeq = session.conversationStore.getMessageSeqById(afterMessageId);
     }
     if (sessionId && afterSeq !== null && typeof session.conversationStore.loadAfterSeqByGroup === 'function') {
-      const loadStart = perfNowMs();
-      const loadSmallerDelta = makeDeltaHistoryLoader(session.conversationStore, sessionId, afterSeq, deltaLimit, deltaMaxBytes);
-      const delta = loadSmallerDelta();
-      traceDuration('history.store_load_delta', loadStart, { detail: { count: delta.messages?.length || 0, afterSeq } });
-      const emitStart = perfNowMs();
-      const chunk = await emitHistoryChunk({
-        sessionId,
-        messages: delta.messages,
-        mode: 'delta',
-        loadSmallerDelta,
-        latestSeq: delta.latestSeq,
-        afterSeq,
-        hasMoreAfter: delta.hasMoreAfter,
-        streamId: historyMetadata?.streamId || null,
-        revision: historyMetadata?.revision ?? null,
-        requestId,
-        requestClientId,
-        perfTraceId,
-      });
-      if (chunk) {
-        traceDuration('history.emit_chunk', emitStart, { detail: { mode: 'delta', count: chunk.messages.length } });
-        sendHistoryChunkCompletion(chunk);
-      }
+      await replayDelta(session.conversationStore, afterSeq, historyMetadata);
       return;
     }
 
@@ -9529,12 +9531,6 @@ export async function handleYeaftLoadHistory(msg) {
 
   if (!session) {
     const yeaftDir = ctx.CONFIG?.yeaftDir || DEFAULT_YEAFT_DIR;
-    const deltaLimit = Number.isFinite(msg?.maxRows)
-      ? Math.min(500, Math.max(1, Math.floor(msg.maxRows)))
-      : 100;
-    const deltaMaxBytes = Number.isFinite(msg?.maxBytes)
-      ? Math.min(2 * 1024 * 1024, Math.max(32 * 1024, Math.floor(msg.maxBytes)))
-      : 512 * 1024;
     const afterMessageId = (msg && typeof msg.afterMessageId === 'string') ? msg.afterMessageId : null;
     const limit = (typeof msg.limit === 'number') ? msg.limit : 10;
     ensureYeaftConversationId();
@@ -9577,29 +9573,7 @@ export async function handleYeaftLoadHistory(msg) {
     // Match the warm path: stale or unresolvable cursors require a recent
     // replay, not an empty delta that leaves a partial browser cache intact.
     if (sessionId && afterSeq !== null && typeof coldStore.loadAfterSeqByGroup === 'function') {
-      const loadStart = perfNowMs();
-      const loadSmallerDelta = makeDeltaHistoryLoader(coldStore, sessionId, afterSeq, deltaLimit, deltaMaxBytes);
-      const delta = loadSmallerDelta();
-      traceDuration('history.store_load_delta', loadStart, { detail: { count: delta.messages?.length || 0, afterSeq, cold: true } });
-      const emitStart = perfNowMs();
-      const chunk = await emitHistoryChunk({
-        sessionId,
-        messages: delta.messages,
-        mode: 'delta',
-        loadSmallerDelta,
-        latestSeq: delta.latestSeq,
-        afterSeq,
-        hasMoreAfter: delta.hasMoreAfter,
-        streamId: historyMetadata?.streamId || null,
-        revision: historyMetadata?.revision ?? null,
-        requestId,
-        requestClientId,
-        perfTraceId,
-      });
-      if (chunk) {
-        traceDuration('history.emit_chunk', emitStart, { detail: { mode: 'delta', count: chunk.messages.length, cold: true } });
-        sendHistoryChunkCompletion(chunk);
-      }
+      await replayDelta(coldStore, afterSeq, historyMetadata, true);
     } else if (!metadataOnly) {
       const replayStart = perfNowMs();
       await emitVisibleHistoryReplay({ store: coldStore, sessionId, limit, mode: 'recent', requestId, requestClientId, perfTraceId });

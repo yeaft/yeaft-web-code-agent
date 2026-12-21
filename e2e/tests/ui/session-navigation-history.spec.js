@@ -13,7 +13,7 @@ const middle = native('alpha', 'middle', 'Middle Session');
 const branch = native('alpha', 'branch', 'Branch Session');
 const cli = { ...beta, title: 'CLI Session', catalogKey: 'chat:cli', runtimeProvider: 'copilot',
   routeRef: { runtimeProvider: 'copilot', agentId: 'beta', sessionId: 'cli' } };
-const capabilities = ['workbench_session_routes', 'file_editor', 'creation_workbench_files'];
+const capabilities = ['workbench_session_routes', 'file_editor', 'creation_workbench_files', 'session_history_safe_delta'];
 const agents = [
   { id: 'alpha', name: 'Alpha', online: true, capabilities, conversations: [] },
   { id: 'beta', name: 'Beta', online: true, capabilities, conversations: [] }, // CLI is initially catalog-only
@@ -227,6 +227,14 @@ for (const mode of ['classic', 'cosmos']) {
       await select(page, middle);
       await expect.poll(() => requests.filter(r => r.sessionId === 'middle').length).toBe(3);
       for (const request of requests.filter(r => r.sessionId === 'middle')) expect(request.limit).toBeGreaterThan(0);
+      // A rolling downgrade can leave a valid-looking stream cursor in the browser.
+      await page.evaluate(() => {
+        const agent = window.Pinia.useChatStore().agents.find(row => row.id === 'alpha');
+        agent.capabilities = agent.capabilities.filter(c => c !== 'session_history_safe_delta');
+      });
+      await select(page, alpha);
+      await expect.poll(() => requests.at(-1)?.sessionId).toBe('same');
+      expect(requests.at(-1).limit).toBeGreaterThan(0);
     }
   });
 

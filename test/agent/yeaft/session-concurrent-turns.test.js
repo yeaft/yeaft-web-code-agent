@@ -59,6 +59,29 @@ function setup(adapter, roster = ['omni'], config = {}, sceneId, { enableTasks =
 const frames = () => [...(ctx.ws?.sent || []), ...ctx.outboundSendQueue.map(item => item.msg)];
 const events = type => frames().filter(frame => frame.event?.type === type);
 
+it('recovers visible history behind an unfinished tool without skipping a late result', async () => {
+  const { store, sessionId } = setup({});
+  const append = row => store.append({ sessionId, ...row });
+  const cursor = append({ role: 'user', content: 'cached' });
+  const afterSeq = store.getMessageSeqById(cursor.id);
+  const { streamId, revision } = store.getSessionHistoryMetadata(sessionId);
+  const read = async requestId => {
+    await bridge.handleYeaftLoadHistory({ sessionId, requestId, streamId, revision, afterSeq });
+    return frames().find(row => row.type === 'yeaft_history_chunk' && row.requestId === requestId);
+  };
+  expect(await read('unchanged')).toMatchObject({ mode: 'delta', messages: [], latestSeq: afterSeq });
+  append({ role: 'assistant', content: '', toolCalls: [{ id: 'unclosed', name: 'AskUser', input: { question: 'Continue?' } }] });
+  const next = append({ role: 'user', content: 'next question' });
+  const answer = append({ role: 'assistant', content: 'visible answer' });
+  const prefix = store.loadAfterSeqByGroup(sessionId, 0);
+  expect(prefix).toMatchObject({ latestSeq: afterSeq, hasMoreAfter: true, blockedByToolPair: false });
+  const recovered = await read('recover');
+  expect(recovered.messages.map(row => row.id)).toEqual(expect.arrayContaining([next.id, answer.id]));
+  expect(recovered).toMatchObject({ mode: 'recent', latestSeq: afterSeq });
+  const result = append({ role: 'tool', toolCallId: 'unclosed', content: JSON.stringify({ answers: { 'Continue?': 'Yes' } }) });
+  expect(await read('complete')).toMatchObject({ mode: 'delta', latestSeq: store.getMessageSeqById(result.id) });
+});
+
 it('runs overlapping same-VP user turns with visible partial peer context, supplements and isolated stop; replays durable grouping', async () => {
   const first = deferred(); const second = deferred();
   const requests = [];
