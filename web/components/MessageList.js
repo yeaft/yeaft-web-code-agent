@@ -1066,7 +1066,7 @@ export default {
     // Track if user is at bottom (within threshold). `autoFollowPaused` is the
     // stronger user-intent latch: once the user scrolls into history, live
     // updates must not pull the transcript back down until they explicitly
-    // return to the latest row or switch sessions.
+    // return to the latest row.
     const isAtBottom = Vue.ref(true);
     const activeLongResponseOriginId = Vue.ref('');
     const autoFollowPaused = Vue.ref(false);
@@ -1825,18 +1825,18 @@ export default {
       { immediate: true }
     );
 
-    // Transfer the surviving lane's reading position by stable row id. A
+    // Restore a Session or transfer a surviving lane by stable row id. A
     // visible Markdown block is a better anchor than a pixel offset when the
     // same text reflows from a narrow lane to the wider transcript.
-    const laneRows = (root) => Array.from(root?.querySelectorAll('.virtual-transcript-item > .message-block > .msg-row, .virtual-transcript-item > .msg-row') || []);
+    const transcriptRows = (root) => Array.from(root?.querySelectorAll('.virtual-transcript-item > .message-block > .msg-row, .virtual-transcript-item > .msg-row') || []);
     const markdownBlocks = (row) => Array.from(row.querySelectorAll('.turn-text > *'));
-    const captureLaneReadingPosition = (body) => {
+    const captureReadingPosition = (body, root = body) => {
       const { top, bottom } = body.getBoundingClientRect();
       const visible = (el) => {
         const rect = el.getBoundingClientRect();
-        return rect.bottom > top && rect.top < bottom;
+        return rect.bottom > top + 24 && rect.top < bottom;
       };
-      const row = laneRows(body).find(visible);
+      const row = transcriptRows(root).find(visible);
       if (!row?.dataset.msgId) return null;
       const itemKey = row.closest('.virtual-transcript-item')?.dataset.virtualId;
       if (!itemKey) return null;
@@ -1845,25 +1845,70 @@ export default {
       const block = markdown[blockIndex];
       const offsetFromTop = (el) => el.getBoundingClientRect().top - top;
       return { itemKey, rowId: row.dataset.msgId, rowOffset: offsetFromTop(row), blockIndex,
-        blockPrefix: block?.textContent?.slice(0, 64), blockOffset: block ? offsetFromTop(block) : 0 };
+        // Only a live lane transfer needs a text check; never cache text.
+        blockPrefix: root === body ? block?.textContent?.slice(0, 64) : undefined,
+        blockOffset: block ? offsetFromTop(block) : 0 };
     };
-    const restoreLaneReadingPosition = async (position, identity, generation) => {
+    const restoreReadingPosition = async (position, identity, generation) => {
       await Vue.nextTick();
       const current = () => identity === virtualTranscriptIdentity.value && !splitActive.value
         && generation === readingTransferGeneration && !!virtualTranscriptRef.value;
-      if (!current() || !await virtualTranscriptRef.value.scrollToKey(position.itemKey, { align: 'start' }) || !current()) return;
-      const findRow = () => laneRows(virtualTranscriptRef.value?.$el).find(el => el.dataset.msgId === position.rowId);
+      if (!current()) return;
+      // A keyed remount creates a new virtualizer with bottom-follow enabled.
+      const transcript = virtualTranscriptRef.value;
+      transcript.setBottomFollowEnabled(false);
+      if (!await transcript.scrollToKey(position.itemKey, { align: 'start' }) || !current()) return;
+      const findRow = () => transcriptRows(transcript.$el).find(el => el.dataset.msgId === position.rowId);
       const findBlock = () => {
         const row = findRow();
         const block = row && markdownBlocks(row)[position.blockIndex];
-        return position.blockPrefix && block?.textContent?.startsWith(position.blockPrefix) ? block : null;
+        return !position.blockPrefix || block?.textContent?.startsWith(position.blockPrefix) ? block : null;
       };
       // Streaming may replace the Markdown DOM; resolve the anchor again after
       // measurements instead of pinning a detached paragraph or its old offset.
-      if (findBlock()) virtualTranscriptRef.value.anchorTarget(position.itemKey, findBlock, { offset: position.blockOffset });
-      else if (findRow()) virtualTranscriptRef.value.anchorTarget(position.itemKey, findRow, { offset: position.rowOffset });
+      if (findBlock()) transcript.anchorTarget(position.itemKey, findBlock, { offset: position.blockOffset });
+      else if (findRow()) transcript.anchorTarget(position.itemKey, findRow, { offset: position.rowOffset });
     };
 
+    // Capture the outgoing DOM before Vue replaces the keyed virtual list.
+    // On full page remounts store.currentAgent may already point at the new
+    // Session, so use the identity that actually rendered this component.
+    const positions = store.transcriptReadingPositions;
+    let renderedIdentity = virtualTranscriptIdentity.value;
+    const rememberReadingPosition = () => {
+      const body = containerRef.value;
+      const root = virtualTranscriptRef.value?.$el;
+      if (!positions || !root) return;
+      if (!autoFollowPaused.value) {
+        positions.delete(renderedIdentity);
+        return;
+      }
+      if (!body?.clientHeight) return;
+      positions.delete(renderedIdentity);
+      if (checkIfAtBottom()) return;
+      const position = captureReadingPosition(body, root);
+      if (!position) return;
+      positions.set(renderedIdentity, position);
+      if (positions.size > 100) positions.delete(positions.keys().next().value);
+    };
+    Vue.onBeforeUnmount(() => {
+      rememberReadingPosition();
+      readingTransferGeneration++;
+    });
+    const enterTranscript = () => {
+      const identity = virtualTranscriptIdentity.value;
+      renderedIdentity = identity;
+      const position = positions?.get(identity);
+      if (splitActive.value) pauseAutoFollow({ forSplit: true });
+      else if (position && historyBlocks.value.some(block => block.id === position.itemKey)) {
+        pauseAutoFollow();
+        void restoreReadingPosition(position, identity, readingTransferGeneration);
+      } else {
+        resumeAutoFollow();
+        Vue.nextTick(scrollToBottom);
+      }
+    };
+    Vue.watch(virtualTranscriptIdentity, rememberReadingPosition);
     Vue.watch([virtualTranscriptIdentity, splitActive], ([identity, active], [previousIdentity, wasActive]) => {
       if (active) {
         readingPaneId = null;
@@ -1875,8 +1920,8 @@ export default {
         const survivor = currentPendingTurns.value[0];
         const pausedPane = survivor?.userTurnId === readingPaneId
           ? concurrentTurnsRef.value?.pausedPaneBody(readingPaneId) : null;
-        const position = pausedPane && captureLaneReadingPosition(pausedPane);
-        if (position) void restoreLaneReadingPosition(position, identity, ++readingTransferGeneration);
+        const position = pausedPane && captureReadingPosition(pausedPane);
+        if (position) void restoreReadingPosition(position, identity, ++readingTransferGeneration);
         else if (resumeFollowingAfterSplit && !pausedPane) {
           resumeAutoFollow();
           smartScrollToBottom();
@@ -1911,9 +1956,7 @@ export default {
       for (const key of Object.keys(assistantTurnActionStates)) delete assistantTurnActionStates[key];
       for (const key of Object.keys(toolExpandStates)) delete toolExpandStates[key];
       for (const key of Object.keys(messageTurnCollapseStates)) delete messageTurnCollapseStates[key];
-      if (splitActive.value) pauseAutoFollow({ forSplit: true });
-      else resumeAutoFollow();
-      Vue.nextTick(() => { if (!splitActive.value) scrollToBottom(); });
+      enterTranscript();
     });
 
     const flashMsgId = Vue.ref(null);
@@ -2026,8 +2069,7 @@ export default {
       if (typeof ResizeObserver !== 'undefined') {
         responseNavigationResizeObserver = new ResizeObserver(scheduleResponseNavigationUpdate);
       }
-      if (splitActive.value) pauseAutoFollow({ forSplit: true });
-      else scrollToBottom();
+      enterTranscript();
       Vue.nextTick(scheduleResponseNavigationUpdate);
       if (containerRef.value) {
         containerRef.value.addEventListener('wheel', onWheel, { passive: true });

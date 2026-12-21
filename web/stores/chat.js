@@ -829,6 +829,8 @@ export const useChatStore = defineStore('chat', {
     // ★ Multi-column: active conversations (max 3), replaces old currentConversation
     activeConversations: [],  // [convId, ...] — first element is primary
     currentWorkDir: null,
+    // Page-local reading anchors survive MessageList remounts, never persisted.
+    transcriptReadingPositions: new Map(),
     // ★ Multi-column: unified message store, replaces old messages[] + messagesCache{}
     messagesMap: {},  // { [conversationId]: messages[] }
     _messageUiKeySequence: 0,
@@ -3542,15 +3544,17 @@ export const useChatStore = defineStore('chat', {
       // Reconnect only fetches the active Session. Validate any other loaded
       // Session against its durable identity when it is next opened.
       const needsReconnectValidation = yeaftHistoryNeedsReconnectValidation(this, sessionState);
-      const canValidateWithDelta = typeof sessionState?.streamId === 'string'
-        && Number.isFinite(sessionState?.revision) && latestSeq !== null;
-      const mustReplay = needsDeletionReplay || (needsReconnectValidation && !canValidateWithDelta);
+      const canValidateWithDelta = typeof sessionState?.streamId === 'string' && sessionState.streamId.length > 0
+        && Number.isFinite(sessionState.revision) && latestSeq !== null
+        && (hasCachedSessionRows || sessionState.count === 0);
+      const validateCache = needsReconnectValidation || (catchUpHistory && sessionState?.loaded);
+      const mustReplay = needsDeletionReplay || (validateCache && !canValidateWithDelta);
       const needHistoryReplay = !!activeSessionId && (mustReplay
         ? !sessionState?.loading
         : msgHelpers.shouldReplayYeaftSessionHistory({ sessionState, hasCachedSessionRows, force: !!forceHistoryReplay }));
       const needHistoryCatchUp = !!activeSessionId
         && !needHistoryReplay
-        && msgHelpers.shouldCatchUpLoadedYeaftSession(sessionState, catchUpHistory || needsReconnectValidation);
+        && msgHelpers.shouldCatchUpLoadedYeaftSession(sessionState, validateCache);
       if (!needSessionReady && !needHistoryReplay && !needHistoryCatchUp) return false;
       // Route session-scoped history through the single resolver (sessions
       // store → per-session cache → currentAgent), same as every other
@@ -4361,6 +4365,10 @@ export const useChatStore = defineStore('chat', {
       const sessionKey = targetAgentId && targetSessionId
         ? yeaftHistoryIdentityKey(targetAgentId, targetSessionId)
         : null;
+      if (!preserveTranscript) {
+        if (sessionKey) this.transcriptReadingPositions?.delete(`yeaft\u001f${sessionKey}`);
+        else this.transcriptReadingPositions?.clear();
+      }
       const remainingPendingWindows = {};
       for (const [pendingKey, pending] of Object.entries(this._yeaftHistoryWindowPendingByKey || {})) {
         const matches = !sessionKey
@@ -7822,6 +7830,7 @@ export const useChatStore = defineStore('chat', {
         this.requestYeaftSessionBootstrap({
           forceSessionReady: true,
           forceHistoryReplay: true,
+          catchUpHistory: !!opts.catchUpHistory,
         });
       }
 
@@ -8892,13 +8901,14 @@ export const useChatStore = defineStore('chat', {
       this.closeSessionSidebar();
       this.activeCatalogKey = descriptor.catalogKey;
       if (runtimeProvider === 'yeaft') {
-        // A catalog click is also an explicit freshness request, including a
-        // repeated click on the already-active Session. Keep the cached pane
-        // visible while reloadYeaftMessages replaces its persisted window.
+        // A repeated click is a manual refresh. Navigation instead validates
+        // the cached tail once, including when two Agents share a Session id
+        // (enterYeaft changes currentAgent before the filter is applied).
+        const refresh = sameSessionRoute(this.activeSessionRoute, descriptor.routeRef);
         const wasSyncing = this.isSessionHistorySyncing(descriptor.routeRef);
         this.enterYeaft(agentId, { deferBootstrap: true });
-        this.setActiveSessionFilter(sessionId, { agentId, force: false, navigationFrom });
-        if (!wasSyncing) this.reloadYeaftMessages();
+        this.setActiveSessionFilter(sessionId, { agentId, force: !refresh, catchUpHistory: !refresh, navigationFrom });
+        if (refresh && !wasSyncing) this.reloadYeaftMessages();
         return sameSessionRoute(this.activeSessionRoute, descriptor.routeRef);
       }
       if (!this.conversations.includes(cli)) this.conversations.push(cli);
@@ -10314,6 +10324,7 @@ export const useChatStore = defineStore('chat', {
       this.conversations = [];
       this.activeConversations = [];
       this.messagesMap = {};
+      this.transcriptReadingPositions = new Map();
       clearSessionTurns(this);
       this.conversationTitles = {};
       this.customConversationTitles = {};
