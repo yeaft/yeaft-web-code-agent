@@ -326,3 +326,64 @@ describe('Yeaft conversation loading state', () => {
     ]);
   });
 });
+
+describe('IndexedDB recent Session snapshots', () => {
+  it('encrypts the ten-turn projection and rejects stale owners, scopes, keys, expiry and delayed reads', async () => {
+    const db = await import('../../../web/stores/helpers/yeaft-tail-db.js');
+    const { saveReloadTail, tryDiskBootstrap, discardReloadTail } = await import('../../../web/stores/helpers/yeaft-reload-tail.js');
+    const { yeaftPersistedMessageIdentity } = await import('../../../web/stores/helpers/yeaft-history-identity.js');
+    const nacl = (await import('tweetnacl')).default;
+    vi.stubGlobal('nacl', { ...nacl, util: (await import('tweetnacl-util')).default });
+    vi.stubGlobal('pako', (await import('pako')).default);
+    vi.stubGlobal('indexedDB', {});
+    const put = vi.spyOn(db, 'putTail').mockResolvedValue(null);
+    const read = vi.spyOn(db, 'readTail');
+    const key = yeaftHistoryIdentityKey('agent-1', 's');
+    const auth = { userId: 'owner', isAuthenticated: true, sessionKey: nacl.randomBytes(32), authGeneration: 1 };
+    const fresh = () => mkStore({ yeaftActiveSessionFilter: 's', yeaftConversationIdsByAgent: { 'agent-1': 'yeaft-1' },
+      sidebarCatalogOwnerId: 'owner', sidebarCatalogAuthGeneration: 1, syncActiveYeaftHistoryLoad: vi.fn(),
+      hasAgentCapability: () => true, hasKnownYeaftSession: () => true });
+    try {
+      const source = fresh();
+      source.yeaftSessionHistoryState[key] = { loaded: true, revision: 1, streamId: 'stream', latestSeq: 30, replaySeq: 12 };
+      source.messagesMap['yeaft-1'] = Array.from({ length: 12 }, (_, i) => ({
+        seq: i + 1, id: `m${i + 1}`, sessionId: 's', type: 'user', content: `secret prompt ${i + 1}`, isHistory: true,
+        stableKey: yeaftPersistedMessageIdentity('agent-1', 's', `m${i + 1}`),
+      }));
+      source.messagesMap['yeaft-1'].push({ type: 'assistant', sessionId: 's', isStreaming: true, seq: 30 });
+      await saveReloadTail(source, auth, 'agent-1', 's');
+      const [scope, record] = put.mock.calls[0];
+      expect(scope).toEqual(['owner', 'agent-1', 's']);
+      expect(JSON.stringify(record)).not.toContain('secret prompt');
+      for (const reason of ['ok', 'account', 'session', 'agent', 'expired', 'key', 'switched', 'timeout']) {
+        discardReloadTail(null);
+        const store = fresh();
+        const identity = { ...auth };
+        if (reason === 'account') store.sidebarCatalogOwnerId = identity.userId = 'other';
+        if (reason === 'agent') {
+          store.currentAgent = 'b';
+          store.yeaftConversationIdsByAgent.b = 'yeaft-1';
+        }
+        if (reason === 'session') store.yeaftActiveSessionFilter = 'other';
+        if (reason === 'key') identity.sessionKey = nacl.randomBytes(32);
+        const resume = vi.fn();
+        let complete;
+        read.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+        expect(tryDiskBootstrap(store, identity, store.currentAgent, store.yeaftActiveSessionFilter, resume)).toBe(true);
+        if (reason === 'switched') store.yeaftActiveSessionFilter = 'another';
+        if (reason === 'timeout') await vi.waitFor(() => expect(resume).toHaveBeenCalledOnce());
+        complete(reason === 'expired' ? { ...record, savedAt: 0 } : record);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(resume).toHaveBeenCalledTimes(reason === 'switched' ? 0 : 1);
+        if (reason === 'ok') {
+          expect(store.messagesMap['yeaft-1']).toHaveLength(10);
+          expect(store.yeaftSessionHistoryState[key]).toMatchObject({ latestSeq: 12, oldestSeq: 3, hasMore: true });
+        } else expect(store.messagesMap['yeaft-1']).toBeUndefined();
+      }
+    } finally {
+      discardReloadTail(null);
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+});

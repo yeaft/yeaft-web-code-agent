@@ -2,6 +2,7 @@
  * Authentication store for managing login state
  */
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../utils/legacy-product-surfaces.js';
+import { discardReloadTail } from './helpers/yeaft-reload-tail.js';
 import { decodeKey } from '../utils/encryption.js';
 import {
   bindWorkCenterBrowserOwner,
@@ -44,6 +45,7 @@ function bindYeaftHistoryOwner(ownerId) {
   const nextOwnerId = String(ownerId || '').trim() || null;
   try { globalThis.Pinia?.useChatStore?.()?.bindScheduledTaskNotificationOwner?.(nextOwnerId); } catch {}
   if (activeYeaftHistoryOwnerId !== nextOwnerId) {
+    if (activeYeaftHistoryOwnerId) discardReloadTail(activeYeaftHistoryOwnerId);
     clearYeaftHistoryMemory();
     clearVpBrowserState();
   }
@@ -51,6 +53,7 @@ function bindYeaftHistoryOwner(ownerId) {
 }
 
 function clearYeaftHistoryOwner() {
+  discardReloadTail(activeYeaftHistoryOwnerId);
   try { globalThis.Pinia?.useChatStore?.()?.bindScheduledTaskNotificationOwner?.(null); } catch {}
   clearPluginBrowserState();
   clearVpBrowserState();
@@ -830,6 +833,7 @@ export const useAuthStore = defineStore('auth', {
         this.userId = profile?.userId || null;
         if (LEGACY_PRODUCT_SURFACES_ENABLED) bindWorkCenterBrowserOwner(this.userId);
         if (previousUserId !== this.userId) {
+          discardReloadTail(activeYeaftHistoryOwnerId);
           clearYeaftHistoryMemory();
           clearVpBrowserState();
         }

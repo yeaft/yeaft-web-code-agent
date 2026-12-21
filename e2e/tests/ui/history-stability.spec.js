@@ -3,7 +3,7 @@ import { test } from '../../fixtures/test-server.js';
 
 test.use({ serverEnv: { YEAFT_LOCAL_RUN: 'true', SERVE_DIST: process.env.SERVE_DIST || 'false' } });
 
-async function openHistory(page, mockAgent, count) {
+async function openHistory(page, mockAgent, count, reload = null) {
   const sessionId = 'steady-history';
   const rows = Array.from({ length: 60 }, (_, i) => ({
     id: `m${i + 1}`, seq: i + 1, sessionId, ts: 1700000000000 + i * 1000,
@@ -14,13 +14,21 @@ async function openHistory(page, mockAgent, count) {
   mockAgent._messageHandlers.push(request => {
     if (request.sessionId !== sessionId) return;
     const base = { requestId: request.requestId, _requestClientId: request._requestClientId, sessionId, conversationId: 'yeaft-steady' };
-    const send = (start, end, mode) => mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode,
+    if (reload?.waiting && request.type === 'yeaft_load_history' && request.limit !== 0) {
+      reload.request = request;
+      reload.reset = () => mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode: 'recent',
+        streamId: 'steady', revision: 2, messages: rows.slice(0, 4), oldestSeq: 1, latestSeq: 4, hasMore: false });
+      reload.respond = () => mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode: 'delta',
+        streamId: 'steady', revision: 1, latestSeq: 60, messages: [] });
+      return;
+    }
+    const send = (start, end, mode) => mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode, streamId: 'steady', revision: 1,
       messages: rows.slice(start, end), oldestSeq: start + 1, latestSeq: 60, hasMore: start > 0 });
     if (request.type === 'yeaft_load_history' && request.limit !== 0) send(60 - count * 2, 60, 'recent');
     if (request.type === 'yeaft_load_more_history') pending.push(start => send(start, request.beforeSeq - 1, 'older'));
     if (request.type === 'yeaft_load_history_outline') mockAgent.send({ type: 'yeaft_history_outline', ...base, error: 'unavailable' });
   });
-  mockAgent.send({ type: 'agent_capabilities_updated', capabilities: ['session_history_outline', 'workbench_session_routes', 'plaintext-ok'] });
+  mockAgent.send({ type: 'agent_capabilities_updated', capabilities: ['session_history_safe_delta', 'session_history_outline', 'workbench_session_routes', 'plaintext-ok'] });
   await page.waitForFunction(id => window.Pinia.useChatStore().hasAgentCapability(id, 'session_history_outline'), mockAgent.agentId);
   mockAgent.send({ type: 'yeaft_output', event: { type: 'session_list_updated', sessions: [
     { id: sessionId, name: sessionId, roster: ['omni'], defaultVpId: 'omni', workDir: '/tmp/test' },
@@ -55,6 +63,7 @@ async function recordPrompt(page, text) {
 
 test('loading older turns keeps the reading row mounted and still through the last page', async ({ chatPage: page, mockAgent }) => {
   const pending = await openHistory(page, mockAgent, 10);
+  await expect(page.locator('.chat-container')).toHaveCSS('scrollbar-width', 'none');
   await page.getByRole('option', { name: 'Prompt 21:' }).click();
   await recordPrompt(page, 'Prompt 21:');
   // Trigger prefetch without moving the viewport by a physical wheel delta.
@@ -167,4 +176,95 @@ test('outline retry is centered on the normal ticks on desktop and narrow screen
     });
     expect.soft(Math.abs(error)).toBeLessThanOrEqual(1);
   }
+});
+
+test('cold history paints a single stable tail from the first frame', async ({ chatPage: page, mockAgent }) => {
+  await page.evaluate(() => {
+    const frames = [];
+    function sample() {
+      const chat = document.querySelector('.chat-container');
+      const last = [...document.querySelectorAll('[data-rail-prompt]')].find(el => el.textContent.includes('Prompt 30:'));
+      if (last || frames.length) frames.push([document.querySelectorAll('.turn-rail-tick').length,
+        last ? Math.round(last.getBoundingClientRect().top) : null, chat && chat.scrollHeight - chat.scrollTop - chat.clientHeight]);
+      requestAnimationFrame(sample);
+    }
+    window.framesSeen = frames;
+    sample();
+  });
+  const pending = await openHistory(page, mockAgent, 1);
+  await expect.poll(() => pending.length).toBe(1);
+  await page.waitForFunction(() => window.framesSeen.some(f => f[0] === 1));
+  pending[0](50);
+  await expect.poll(() => pending.length).toBe(2);
+  await page.waitForFunction(() => window.framesSeen.some(f => f[0] === 5));
+  pending[1](40);
+  await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
+  await page.waitForFunction(() => window.framesSeen.filter(f => f[0] === 10).length >= 8);
+  const frames = await page.evaluate(() => window.framesSeen);
+  expect([...new Set(frames.map(f => f[0]))]).toEqual([1, 5, 10]);
+  expect([...new Set(frames.map(f => f[1]))]).toHaveLength(1);
+  expect(frames.every(f => f[2] === 0)).toBe(true);
+});
+
+test('F5 restores ten turns together before the delta arrives', async ({ chatPage: page, mockAgent }) => {
+  const reload = {};
+  const pending = await openHistory(page, mockAgent, 3, reload);
+  await expect.poll(() => pending.length).toBe(1);
+  pending[0](40);
+  await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
+  reload.waiting = true;
+  await page.addInitScript(() => {
+    window.tailFrames = [];
+    function sample() {
+      const count = document.querySelectorAll('.turn-rail-tick').length;
+      if (count || window.tailFrames.length) window.tailFrames.push(count);
+      requestAnimationFrame(sample);
+    }
+    requestAnimationFrame(sample);
+  });
+  await page.reload();
+  await page.waitForFunction(id => window.Pinia?.useChatStore?.().agents.some(a => a.id === id), mockAgent.agentId, { timeout: 5000 });
+  mockAgent.send({ type: 'yeaft_output', event: { type: 'session_list_updated', sessions: [
+    { id: 'steady-history', name: 'steady-history', roster: ['omni'], defaultVpId: 'omni', workDir: '/tmp/test' },
+  ] } });
+  await expect.poll(() => reload.request?.type).toBe('yeaft_load_history');
+  expect(reload.request).toMatchObject({ afterSeq: 60, streamId: 'steady', revision: 1 });
+  await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
+  await recordPrompt(page, 'Prompt 30:');
+  reload.respond();
+  await page.waitForFunction(() => !window.Pinia.useChatStore().yeaftLoadingMoreHistory);
+  expect(await page.evaluate(() => window.stopProbe())).toEqual([0]);
+  expect(pending).toHaveLength(1);
+  expect(await page.evaluate(() => [...new Set(window.tailFrames)])).toEqual([10]);
+});
+
+test('new tab restores the disk tail, replaces a deleted revision and purges it on logout', async ({ chatPage, mockAgent }) => {
+  const reload = {};
+  await openHistory(chatPage, mockAgent, 10, reload);
+  const page = await chatPage.context().newPage();
+  const url = chatPage.url();
+  await chatPage.close();
+  reload.waiting = true;
+  await page.goto(url);
+  await page.waitForFunction(id => window.Pinia?.useChatStore?.().agents.some(a => a.id === id), mockAgent.agentId);
+  mockAgent.send({ type: 'yeaft_output', event: { type: 'session_list_updated', sessions: [
+    { id: 'steady-history', name: 'steady-history', roster: ['omni'], defaultVpId: 'omni', workDir: '/tmp/test' },
+  ] } });
+  await expect.poll(() => reload.request?.afterSeq).toBe(60);
+  await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
+  reload.reset();
+  await expect(page.locator('.turn-rail-tick')).toHaveCount(2);
+  await expect(page.getByText('Prompt 30:', { exact: true })).toHaveCount(0);
+  const revisions = () => page.evaluate(async () => {
+    const db = await new Promise(resolve => {
+      const request = indexedDB.open('yeaft-session-tails');
+      request.onsuccess = () => resolve(request.result);
+    });
+    const request = db.transaction('tails').objectStore('tails').getAll();
+    db.close();
+    return new Promise(resolve => { request.onsuccess = () => resolve(request.result.map(row => row.payload.revision)); });
+  });
+  await expect.poll(revisions).toEqual([2]);
+  await page.evaluate(() => window.Pinia.useAuthStore().reset());
+  await expect.poll(revisions).toEqual([]);
 });

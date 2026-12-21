@@ -1242,7 +1242,7 @@ export function handleYeaftHistoryChunk(store, msg) {
     revision: Number.isFinite(msg.revision) ? msg.revision : (prevState.revision ?? null),
     // Metadata-only completion and older pages do not reconcile the tail.
     ...(msg.requestId && (mode === 'recent' || mode === 'delta')
-      ? { validatedConnectionGeneration: store.chatHistoryConnectionGeneration ?? 0 }
+      ? { validatedConnectionGeneration: store.chatHistoryConnectionGeneration ?? 0, replaySeq: msg.latestSeq }
       : {}),
   };
   let nextState = mode === 'delta'

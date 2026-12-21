@@ -1,5 +1,6 @@
 import { fetchYeaftToolStats } from './helpers/tool-stats.js';
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../utils/legacy-product-surfaces.js';
+import { RECENT_HISTORY_TURNS, tryDiskBootstrap, saveReloadTail, discardReloadTail } from './helpers/yeaft-reload-tail.js';
 import { useAuthStore } from './auth.js';
 import { availableSessionHistoryRows, sameSessionRoute, sessionNavigationHistory } from '../utils/session-navigation-history.js';
 import {
@@ -383,7 +384,6 @@ function clearYeaftAgentRuntimeState(state, agentId) {
 }
 
 // Cold/recent UI requests only. Resident turns and incremental sync are not capped here.
-const RECENT_HISTORY_TURNS = 10;
 const MAX_BOOTSTRAP_BACKFILL_PAGES = 10;
 const YEAFT_HISTORY_DELTA_ROWS = 100;
 const YEAFT_HISTORY_DELTA_BYTES = 512 * 1024;
@@ -3382,6 +3382,10 @@ export const useChatStore = defineStore('chat', {
     },
     finishYeaftHistoryLoad(msg, patch = {}, frame = 'chunk') {
       const committed = finishYeaftHistoryLoad(this, msg, patch, frame);
+      if (frame === 'chunk' && committed && !msg.hasMoreAfter && typeof window !== 'undefined'
+          && (msg.mode === 'recent' || msg.mode === 'delta' || committed.mode === 'prefetch')) {
+        saveReloadTail(this, useAuthStore(), msg.agentId, msg.sessionId);
+      }
       // A single tool-heavy turn can exhaust the disk scan or frame budget.
       // Paint each chunk immediately, then fill only the missing user prompts.
       // Never chase cache gaps, manual scrollback, or a non-advancing cursor.
@@ -3554,6 +3558,10 @@ export const useChatStore = defineStore('chat', {
         ? resolveAgentIdForSession(this, activeSessionId)
         : this.currentAgent;
       const sessionKey = yeaftHistoryIdentityKey(targetAgentId, activeSessionId);
+      if (activeSessionId && typeof window !== 'undefined'
+          && tryDiskBootstrap(this, useAuthStore(), targetAgentId, activeSessionId, () => {
+            this.requestYeaftSessionBootstrap({ forceSessionReady: true, catchUpHistory: true, forceHistoryReplay: true, navigation });
+          })) return true;
       const sessionState = activeSessionId
         ? this.yeaftSessionHistoryState[sessionKey]
         : null;
@@ -4376,6 +4384,9 @@ export const useChatStore = defineStore('chat', {
     } = {}) {
       const targetAgentId = agentId || null;
       const targetSessionId = sessionId || null;
+      if (targetAgentId && targetSessionId && !cacheOnly && typeof window !== 'undefined') {
+        discardReloadTail(useAuthStore().userId, targetAgentId, targetSessionId);
+      }
       if (!preserveLiveRows && !cacheOnly) clearSessionTurns(this, targetAgentId, targetSessionId);
       if (!targetAgentId && !targetSessionId) {
         for (const pending of Object.values(this._yeaftTurnDeletePending || {})) {
