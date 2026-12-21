@@ -4372,10 +4372,11 @@ export const useChatStore = defineStore('chat', {
       preserveLiveRows = false,
       preserveSessionOwner = false,
       preserveTranscript = false,
+      cacheOnly = false,
     } = {}) {
       const targetAgentId = agentId || null;
       const targetSessionId = sessionId || null;
-      if (!preserveLiveRows) clearSessionTurns(this, targetAgentId, targetSessionId);
+      if (!preserveLiveRows && !cacheOnly) clearSessionTurns(this, targetAgentId, targetSessionId);
       if (!targetAgentId && !targetSessionId) {
         for (const pending of Object.values(this._yeaftTurnDeletePending || {})) {
           settleYeaftTurnDeletion(this, pending, { ok: false, errorCode: 'stale' });
@@ -4384,7 +4385,7 @@ export const useChatStore = defineStore('chat', {
         this.yeaftUnreadSessionKeys = {};
         this.clearYeaftSessionPreview();
         clearCosmosDismissedSignalsForScope(this);
-      } else if (targetAgentId && targetSessionId && !preserveLiveRows) {
+      } else if (targetAgentId && targetSessionId && !preserveLiveRows && !cacheOnly) {
         this.clearYeaftSessionPreview(targetSessionId, targetAgentId);
         this.markYeaftSessionRead(targetSessionId, targetAgentId);
         clearCosmosDismissedSignalsForScope(this, { agentId: targetAgentId, sessionId: targetSessionId });

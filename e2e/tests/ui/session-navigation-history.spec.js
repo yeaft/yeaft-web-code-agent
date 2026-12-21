@@ -19,7 +19,7 @@ const agents = [
   { id: 'beta', name: 'Beta', online: true, capabilities, conversations: [] }, // CLI is initially catalog-only
 ];
 
-async function open(page, url, mode, bossTarget = mode === 'cosmos', historyRequests = null) {
+async function open(page, url, mode, bossTarget = mode === 'cosmos', historyRequests = null, deepHistory = false) {
   await page.setViewportSize({ width: 1280, height: 800 });
   const { origin, host } = new URL(url);
   await page.route(/.*/, route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -59,6 +59,21 @@ async function open(page, url, mode, bossTarget = mode === 'cosmos', historyRequ
     });
     route.onMessage(raw => {
       const msg = JSON.parse(String(raw));
+      if (deepHistory && ['yeaft_load_more_history', 'yeaft_load_history'].includes(msg.type) && msg.sessionId) {
+        if (msg.limit === 0) return;
+        historyRequests.push(msg);
+        const { requestId, sessionId, agentId, beforeSeq } = msg;
+        const last = beforeSeq ? beforeSeq - 1 : 540;
+        const first = beforeSeq ? Math.max(1, beforeSeq - msg.turns) : 41;
+        const messages = Array.from({ length: last - first + 1 }, (_, index) => {
+          const seq = first + index;
+          return { id: `m${seq}`, seq, sessionId, userTurnId: `u${seq}`, role: 'user', content: `History #${seq}` };
+        });
+        push({ type: 'yeaft_history_chunk', requestId, agentId, sessionId, conversationId: `fixture-${agentId}`,
+          mode: beforeSeq ? 'older' : 'recent', streamId: `stream-${agentId}`, revision: 1,
+          messages, latestSeq: 540, oldestSeq: first, hasMore: first > 1 });
+        return;
+      }
       if (historyRequests && msg.type === 'yeaft_load_history' && msg.sessionId) {
         if (msg.limit === 0) return;
         historyRequests.push(msg);
@@ -188,6 +203,40 @@ test('scrolling up from the tail compensates a shrinking spacer only once even i
     return { first, previous, offsets };
   });
   expect(result).toEqual({ first: 'row8', previous: 'row7', offsets: Array(6).fill(-30) });
+});
+
+test('scrolling beyond 500 turns retains both ends until budget eviction and reopens cold', async ({ page, serverUrl }) => {
+  test.setTimeout(60_000);
+  const requests = [];
+  await open(page, serverUrl, 'classic', true, requests, true);
+  await page.keyboard.press('Alt+Q');
+  const list = page.locator('.virtual-transcript-scroller:visible');
+  await expect(list.getByText('History #540', { exact: true })).toBeInViewport();
+  await list.hover();
+  // A single upward gesture may prefetch more than one page.
+  await expect.poll(async () => {
+    await page.mouse.wheel(0, -200000);
+    return page.evaluate(() => window.Pinia.useChatStore().messagesMap['fixture-alpha'].length);
+  }).toBe(540);
+  await page.mouse.wheel(0, -200000);
+  await expect(list.getByText('History #1', { exact: true })).toBeInViewport();
+  expect(requests.filter(msg => msg.beforeSeq).map(msg => msg.beforeSeq)).toEqual([41, 21]);
+  await page.mouse.wheel(0, 200000);
+  await expect(list.getByText('History #540', { exact: true })).toBeInViewport();
+  await select(page, beta);
+  await active(page).toEqual(beta.routeRef);
+  await page.waitForFunction(() => window.Pinia.useChatStore().messagesMap['fixture-beta']?.length === 500);
+  expect(await page.evaluate(async () => {
+    const { enforceYeaftHistoryBudget } = await import('/stores/helpers/yeaft-history-cache.js');
+    const store = window.Pinia.useChatStore();
+    enforceYeaftHistoryBudget(store, { maxBytes: 1 });
+    return ['alpha', 'beta'].map(id => store.messagesMap[`fixture-${id}`].length);
+  })).toEqual([0, 500]);
+  await page.keyboard.press('Alt+W');
+  await active(page).toEqual(alpha.routeRef);
+  await page.waitForFunction(() => window.Pinia.useChatStore().messagesMap['fixture-alpha']?.length === 500);
+  expect(requests.at(-1).agentId).toBe('alpha');
+  expect(requests.at(-1).afterSeq).toBeUndefined();
 });
 
 for (const mode of ['classic', 'cosmos']) {

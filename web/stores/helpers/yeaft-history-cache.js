@@ -5,6 +5,7 @@ export const YEAFT_HISTORY_MAX_TURNS = 500;
 
 export const YEAFT_HISTORY_CACHE_LIMITS = Object.freeze({
   maxTurnsPerSession: YEAFT_HISTORY_MAX_TURNS,
+  maxBytes: 128 * 1024 * 1024,
 });
 
 function rowSessionId(row) {
@@ -38,7 +39,8 @@ export function yeaftHistoryRowSeq(row) {
 
 function isUnsafeResidentRow(row) {
   if (!row) return false;
-  if (row.isStreaming || row.status === 'pending') return true;
+  if (row.isStreaming || row.status === 'pending' || row.deliveryState === 'pending'
+      || row.deliveryState === 'unconfirmed' || row.deliveryState === 'rejected') return true;
   if (row.type === 'tool-use' && (row.askPending || (!row.hasResult
     && (row.toolName === 'AskUser' || row.toolName === 'AskUserQuestion')))) return true;
   if (row.type !== 'user' || !row.clientMessageId) return false;
@@ -73,8 +75,7 @@ function residentTurns(rows) {
 }
 
 /**
- * Bound all resident rows for one Session (or one Chat conversation when
- * sessionId is null). Unlike durable history pruning, this also covers live
+ * Bound automatic retention for one native Session. This also covers live
  * assistant/tool projections that have no standalone persisted message id.
  * Whole user turns are retained so eviction never leaves an orphan response.
  */
@@ -90,10 +91,18 @@ export function pruneConversationMessageRetention(store, {
   }
   const matchesScope = row => rowSessionId(row) === sessionId;
   const scopedRows = allRows.filter(matchesScope);
+  const key = yeaftHistoryIdentityKey(agentId, sessionId);
+  if (!scopedRows.length) return { evictedRows: 0, keptRows: 0 };
+  if (store.yeaftHistoryCacheState?.[key]?.expanded || scopedRows.length <= (limits.maxTurnsPerSession ?? YEAFT_HISTORY_MAX_TURNS)) {
+    recordSession(store, { conversationId, agentId, sessionId }, scopedRows);
+    enforceYeaftHistoryBudget(store, limits);
+    const keptRows = store.yeaftHistoryCacheState[key] ? scopedRows.length : 0;
+    return { evictedRows: scopedRows.length - keptRows, keptRows };
+  }
   const turns = residentTurns(scopedRows);
-  if (turns.length === 0) return { evictedRows: 0, keptRows: 0 };
 
-  const protectedTurns = turns.filter(turn => turn.protected);
+  const protectedTurns = turns.filter(turn => turn.protected
+    || turn.rows.some(row => row._historyWindowDetached));
   const selected = new Set(protectedTurns);
   const maxTurns = Number.isFinite(limits.maxTurnsPerSession)
     ? Math.max(0, Math.floor(limits.maxTurnsPerSession))
@@ -109,30 +118,13 @@ export function pruneConversationMessageRetention(store, {
   }
   const keptRows = new Set(turns.filter(turn => selected.has(turn)).flatMap(turn => turn.rows));
   const evicted = scopedRows.filter(row => !keptRows.has(row));
-  if (evicted.length === 0) return { evictedRows: 0, keptRows: keptRows.size };
-  const nextRows = allRows.filter(row => !matchesScope(row) || keptRows.has(row));
-  allRows.splice(0, allRows.length, ...nextRows);
-
-  const key = yeaftHistoryIdentityKey(agentId, sessionId);
-  const previousCache = store.yeaftHistoryCacheState?.[key] || null;
-  const summary = summarizeRows(scopedRows.filter(row => keptRows.has(row)));
-  const previousRanges = JSON.stringify(previousCache?.ranges || []);
-  const rangeEpoch = previousRanges === JSON.stringify(summary.ranges)
-    ? (Number(previousCache?.rangeEpoch) || 0)
-    : (Number(previousCache?.rangeEpoch) || 0) + 1;
-  store.yeaftHistoryCacheState = {
-    ...(store.yeaftHistoryCacheState || {}),
-    [key]: {
-      ...(previousCache || {}),
-      agentId,
-      sessionId,
-      conversationId,
-      lastAccessed: Date.now(),
-      rangeEpoch,
-      ...summary,
-    },
-  };
-
+  if (evicted.length) {
+    const nextRows = allRows.filter(row => !matchesScope(row) || keptRows.has(row));
+    allRows.splice(0, allRows.length, ...nextRows);
+  }
+  const summary = recordSession(store, { conversationId, agentId, sessionId }, [...keptRows]);
+  enforceYeaftHistoryBudget(store, limits);
+  if (!store.yeaftHistoryCacheState[key]) return { evictedRows: scopedRows.length, keptRows: 0 };
   if (evicted.some(isDurableYeaftHistoryRow)) {
     const oldestResidentSeq = summary.ranges[0]?.startSeq ?? null;
     const previousHistory = store.yeaftSessionHistoryState?.[key] || {};
@@ -223,53 +215,79 @@ function compactRanges(rows) {
   return ranges;
 }
 
-function summarizeRows(rows) {
-  const durable = rows.filter(isDurableYeaftHistoryRow);
-  return {
-    rowCount: durable.length,
-    ranges: compactRanges(durable),
-  };
+// Estimate data retained by the projection, not browser heap or wire size.
+// Count string lengths and object slots without copying/serializing text or
+// executing accessors. Use raw data to avoid subscribing to nested Vue state.
+function estimateBytes(rows) {
+  const seen = new Set();
+  const stack = rows.slice();
+  let bytes = 0;
+  while (stack.length) {
+    const value = stack.pop();
+    if (typeof value === 'string') bytes += value.length * 2;
+    if (!value || typeof value !== 'object') continue;
+    const raw = globalThis.Vue?.toRaw?.(value) ?? value;
+    if (seen.has(raw)) continue;
+    seen.add(raw);
+    bytes += 64;
+    for (const key of Object.keys(raw)) {
+      bytes += 16;
+      stack.push(Object.getOwnPropertyDescriptor(raw, key)?.value);
+    }
+  }
+  return bytes;
 }
 
-function touchIncomingRows(rows, incomingRows, now) {
-  const keys = new Set((incomingRows || []).map(row => row?.stableKey).filter(Boolean));
-  if (keys.size === 0) return;
-  for (const row of rows) {
-    if (row?.stableKey && keys.has(row.stableKey)) row._historyCacheTouchedAt = now;
-  }
-}
-
-function pruneOneSession(store, { conversationId, agentId, sessionId, incomingRows, now, limits }) {
-  const allRows = store.messagesMap?.[conversationId] || [];
-  const scoped = allRows.filter(row => rowSessionId(row) === sessionId);
-  touchIncomingRows(scoped, incomingRows, now);
-  const selectedDurableRows = chooseDurableRows(scoped, limits);
-  const keptScoped = scoped.filter(row => (
-    !isDurableYeaftHistoryRow(row) || selectedDurableRows.has(row)
-  ));
-  if (keptScoped.length < scoped.length) {
-    const keptSet = new Set(keptScoped);
-    const nextRows = allRows.filter(row => rowSessionId(row) !== sessionId || keptSet.has(row));
-    allRows.splice(0, allRows.length, ...nextRows);
-  }
-  const summary = summarizeRows(keptScoped);
+function recordSession(store, { conversationId, agentId, sessionId, now = Date.now(), expanded }, rows) {
   const key = yeaftHistoryIdentityKey(agentId, sessionId);
-  const previous = store.yeaftHistoryCacheState?.[key] || null;
-  const previousRanges = JSON.stringify(previous?.ranges || []);
-  const rangeEpoch = previousRanges === JSON.stringify(summary.ranges)
-    ? (Number(previous?.rangeEpoch) || 0)
-    : (Number(previous?.rangeEpoch) || 0) + 1;
-  store.yeaftHistoryCacheState = {
-    ...(store.yeaftHistoryCacheState || {}),
-    [key]: {
-      agentId,
-      sessionId,
-      conversationId,
-      lastAccessed: now,
-      rangeEpoch,
-      ...summary,
-    },
+  const previous = store.yeaftHistoryCacheState?.[key];
+  const durable = rows.filter(isDurableYeaftHistoryRow);
+  const ranges = compactRanges(durable);
+  const changed = JSON.stringify(previous?.ranges || []) !== JSON.stringify(ranges);
+  const entry = {
+    agentId, sessionId, conversationId,
+    lastAccessed: previous?.lastAccessed ?? now,
+    visits: previous?.visits ?? 1,
+    expanded: !!(expanded || previous?.expanded),
+    estimatedBytes: estimateBytes(rows),
+    rangeEpoch: (previous?.rangeEpoch || 0) + Number(changed),
+    rowCount: durable.length,
+    ranges,
   };
+  store.yeaftHistoryCacheState = { ...store.yeaftHistoryCacheState, [key]: entry };
+  return entry;
+}
+
+// A visit loses half its weight every ten minutes. Compare visits per byte,
+// so a large, infrequently read transcript is cheaper to reload than many hot ones.
+function heat(entry, now) {
+  return entry.visits * 2 ** (-Math.max(0, now - entry.lastAccessed) / 600_000);
+}
+
+/** Soft page-wide budget. Never punch a hole between a reading position and
+ * the synced tail: discard only whole idle Sessions, including their cursors. */
+export function enforceYeaftHistoryBudget(store, limits = YEAFT_HISTORY_CACHE_LIMITS, now = Date.now(),
+  activeKey = activeYeaftHistoryIdentity(store).sessionKey) {
+  const budget = limits.maxBytes ?? YEAFT_HISTORY_CACHE_LIMITS.maxBytes;
+  const entries = Object.entries(store.yeaftHistoryCacheState || {});
+  let total = entries.reduce((sum, [, entry]) => sum + (entry.estimatedBytes || 0), 0);
+  if (total <= budget) return;
+  const score = entry => heat(entry, now) / Math.max(1, entry.estimatedBytes);
+  entries.sort(([, a], [, b]) => score(a) - score(b) || a.lastAccessed - b.lastAccessed);
+  for (const [key, entry] of entries) {
+    if (total <= budget) break;
+    const { agentId, sessionId, conversationId } = entry;
+    const history = store.yeaftSessionHistoryState?.[key];
+    if (key === activeKey || !entry.estimatedBytes || history?.loading
+        || Object.values(store._yeaftHistoryWindowPendingByKey || {}).some(p => p.agentId === agentId && p.sessionId === sessionId)
+        || store._yeaftTurnDeletePending?.[key] || store.yeaftTurnDeleteHistoryBySession?.[key]?.needsReplay
+        || store.isYeaftSessionProcessing?.(sessionId, agentId)
+        || store.yeaftConversationIdsByAgent?.[agentId] !== conversationId) continue;
+    const rows = store.messagesMap[conversationId] || [];
+    if (rows.some(row => rowSessionId(row) === sessionId && isUnsafeResidentRow(row))) continue;
+    store.clearYeaftHistoryMemory({ agentId, sessionId, cacheOnly: true, preserveSessionOwner: true });
+    total -= entry.estimatedBytes;
+  }
 }
 
 export function countResidentYeaftHistoryTurns(store, conversationId, sessionId) {
@@ -282,21 +300,39 @@ export function touchYeaftHistoryCache(store, agentId, sessionId, now = Date.now
   if (!agentId || !sessionId) return;
   const key = yeaftHistoryIdentityKey(agentId, sessionId);
   const entry = store.yeaftHistoryCacheState?.[key];
-  if (!entry) return;
-  store.yeaftHistoryCacheState = {
-    ...(store.yeaftHistoryCacheState || {}),
-    [key]: { ...entry, lastAccessed: now },
-  };
+  if (entry) {
+    store.yeaftHistoryCacheState = {
+      ...store.yeaftHistoryCacheState,
+      [key]: { ...entry, lastAccessed: now, visits: heat(entry, now) + 1 },
+    };
+  }
+  // The sessions store still points at the previous Session during activation.
+  enforceYeaftHistoryBudget(store, YEAFT_HISTORY_CACHE_LIMITS, now, key);
 }
 
 export function pruneYeaftHistoryCache(store, {
-  conversationId,
-  agentId,
-  sessionId,
-  incomingRows = [],
-  now = Date.now(),
+  conversationId, agentId, sessionId, mode, incomingRows = [], now = Date.now(),
   limits = YEAFT_HISTORY_CACHE_LIMITS,
 } = {}) {
   if (!store || !conversationId || !agentId || !sessionId) return;
-  pruneOneSession(store, { conversationId, agentId, sessionId, incomingRows, now, limits });
+  const key = yeaftHistoryIdentityKey(agentId, sessionId);
+  const previous = store.yeaftHistoryCacheState?.[key];
+  if (mode === 'delta' && !incomingRows.length && previous?.conversationId === conversationId) return;
+  const allRows = store.messagesMap?.[conversationId] || [];
+  const scoped = allRows.filter(row => rowSessionId(row) === sessionId);
+  // The cursor advances on an older page. Trimming either end would silently
+  // lose that page or invalidate latestSeq. Preserve the contiguous transcript
+  // through later deltas, replays and terminal events until whole-cache eviction.
+  const expanded = previous?.expanded || (mode === 'older' && store.yeaftSessionHistoryState?.[key]?.mode !== 'prefetch');
+  let kept = scoped;
+  if (!expanded && scoped.length > (limits.maxTurnsPerSession ?? YEAFT_HISTORY_MAX_TURNS)) {
+    const selected = chooseDurableRows(scoped, limits);
+    kept = scoped.filter(row => !isDurableYeaftHistoryRow(row) || selected.has(row));
+    if (kept.length < scoped.length) {
+      const keptSet = new Set(kept);
+      const next = allRows.filter(row => rowSessionId(row) !== sessionId || keptSet.has(row));
+      allRows.splice(0, allRows.length, ...next);
+    }
+  }
+  recordSession(store, { conversationId, agentId, sessionId, now, expanded }, kept);
 }
