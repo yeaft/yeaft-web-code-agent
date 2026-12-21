@@ -442,7 +442,11 @@ function recallTurns(request) {
     const maxTurnRows = cap(request.maxTurnRows, RECALL_LIMITS.maxTurnRows);
     const maxTurnBytes = cap(request.maxTurnBytes, RECALL_LIMITS.maxTurnBytes);
     const maxReadBytes = cap(request.maxReadBytes, RECALL_LIMITS.maxReadBytes);
-    const beforeSeq = Number.isFinite(request.beforeSeq) ? request.beforeSeq : Number.MAX_SAFE_INTEGER;
+    const fence = Number.isFinite(request.beforeSeq) ? request.beforeSeq : Number.MAX_SAFE_INTEGER;
+    // The engine already scores all loaded turns in memory, including turns
+    // evicted by the token budget. Never return a partially indexed recent turn.
+    const beforeSeq = Number.isSafeInteger(request.recentStartSeq) && request.recentStartSeq > 0
+      && request.recentStartSeq < fence ? request.recentStartSeq : fence;
     const meta = {
       status: 'ready', reason: 'no_match', terms, indexGeneration: generation,
       candidateRowsRead: 0, boundaryRowsRead: 0, turnRowsRead: 0, readBytes: 0,
@@ -454,9 +458,14 @@ function recallTurns(request) {
     const sourceBefore = currentSourceToken({ includeFileDigests: true });
     if (sourceBefore.fingerprint !== indexMeta.raw_source_fingerprint) {
       const newest = db.prepare('SELECT MAX(entry_end_seq) AS seq FROM entries WHERE session_id=?').get(workerData.sessionId);
-      const indexed = { files: Number(indexMeta.source_files), bytes: Number(indexMeta.source_bytes), fingerprint: indexMeta.raw_source_fingerprint };
-      if ((newest.seq != null && newest.seq >= beforeSeq)
-        || !isIndexedPrefixBeforeUser(workerData.ownerRoot, workerData.sessionId, sourceBefore, indexed, request.beforeSeq)) {
+      const indexed = {
+        files: Number(indexMeta.source_files), bytes: Number(indexMeta.source_bytes),
+        fingerprint: indexMeta.raw_source_fingerprint, newestSeq: newest.seq,
+        includesRecentUser: newest.seq >= beforeSeq && !!db.prepare(
+          "SELECT 1 FROM entries WHERE session_id=? AND entry_end_seq=? AND role='user'",
+        ).get(workerData.sessionId, beforeSeq),
+      };
+      if (!isIndexedPrefixBeforeUser(workerData.ownerRoot, workerData.sessionId, sourceBefore, indexed, request.beforeSeq, beforeSeq)) {
         return { turns: [], meta: { ...meta, status: 'not_ready', reason: 'proof_unavailable' } };
       }
       meta.verifiedPrefix = true;

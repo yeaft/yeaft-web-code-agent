@@ -2161,16 +2161,19 @@ export class ConversationStore {
    * that cap is not a turn limit and must not truncate a tool-heavy query's
    * context. Yield between bounded scan batches; never mutate the transcript.
    * Stable user identities, not equal prompt text, define human turns.
+   * Optional coverage reports whether recall can add older rows and the oldest
+   * loaded user boundary. Unknown/folded history must not claim full coverage.
    * @returns {Promise<object[]>} Complete past turns before the durable user fence.
    */
-  async loadProviderHistoryBySession(sessionId, turnsLimit = 20, { beforeSeq = Infinity } = {}) {
+  async loadProviderHistoryBySession(sessionId, turnsLimit = 20, { beforeSeq = Infinity, coverage } = {}) {
     if (!sessionId || !(turnsLimit > 0)) return [];
     const kept = [];
     const pending = [];
     const identities = new Set();
     let scanned = 0;
     let bytes = 0;
-    for (const row of this.#iterateSessionRows(sessionId, { beforeSeq, desc: true })) {
+    const bounds = coverage ? {} : null;
+    for (const row of this.#iterateSessionRows(sessionId, { beforeSeq, desc: true, bounds })) {
       scanned += 1;
       bytes += Buffer.byteLength(JSON.stringify(row));
       if (scanned > 32768 || bytes > 64 * 1024 * 1024) {
@@ -2190,6 +2193,11 @@ export class ConversationStore {
       } else pending.push(row);
     }
     // Pending rows without their opening user are not a complete past turn.
+    if (coverage) {
+      const first = parseSeqFromId(kept.at(-1)?.id);
+      coverage.complete = !bounds.folded && (identities.size < turnsLimit || first === bounds.firstSeq);
+      coverage.recentStartSeq = !bounds.folded && Number.isSafeInteger(first) ? first : undefined;
+    }
     return pairSanitize(kept.reverse());
   }
 
@@ -3991,6 +3999,13 @@ export class ConversationStore {
     const foldedIds = new Set(requiresFilter
       ? foldedMessageIdsFrom(segmentStore.readAllRaw({ includeCold: true }).filter(row => !projection.deletedIds.has(row.id)))
       : index?.foldedMessageIds || []);
+    if (opts.bounds) {
+      // At exactly the turn cap, use existing metadata rather than scanning
+      // the previous turn's (potentially very large) tool tail.
+      opts.bounds.folded = foldedIds.size > 0;
+      opts.bounds.firstSeq = (index?.segments || []).reduce((first, segment) =>
+        Math.min(first, segment.firstSeq), legacyEntries.at(-1)?.seq ?? Infinity);
+    }
     // Use the effective fold set for both segment and legacy rows.
     const segments = segmentStore.scan({ includeCold: true, ...opts, projection: 'transcript' });
     let segment = segments.next();

@@ -89,7 +89,7 @@ function writeManifest(ownerRoot, sessionId, manifest) {
   writeAtomic(path, `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
-function spawnOneShot(mode, data) {
+function spawnOneShot(mode, data, onStart) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('./history-index-worker.js', import.meta.url), {
       workerData: { mode, ...data },
@@ -110,6 +110,8 @@ function spawnOneShot(mode, data) {
     worker.on('exit', code => {
       if (!settled && code !== 0) reject(new Error(`history index rebuild worker exited ${code}`));
     });
+    // Register after the message listener, which implicitly refs the port.
+    onStart?.(worker);
   });
 }
 
@@ -138,7 +140,7 @@ class HistoryIndexQueryWorker {
       const pending = this.pending.get(message?.requestId);
       if (!pending) return;
       this.pending.delete(message.requestId);
-      if (this.pending.size === 0) this.worker.unref();
+      if (pending.foreground && ![...this.pending.values()].some(read => read.foreground)) this.worker.unref();
       if (message.error) {
         const error = new Error(message.error);
         if (message.code) error.code = message.code;
@@ -163,8 +165,11 @@ class HistoryIndexQueryWorker {
   request(op, payload) {
     const requestId = `history-index-${process.pid}-${++requestCounter}`;
     return new Promise((resolve, reject) => {
-      this.pending.set(requestId, { resolve, reject });
-      this.worker.ref();
+      // The recall deadline timer already owns liveness until the caller
+      // stops waiting. Only strict/interactive reads need a worker ref.
+      const foreground = op !== 'recall-turns';
+      this.pending.set(requestId, { resolve, reject, foreground });
+      if (foreground) this.worker.ref();
       this.worker.postMessage({ requestId, op, payload });
     });
   }
@@ -190,12 +195,11 @@ class SessionHistoryIndex {
     this.activeManifest = null;
     this.rebuildPromise = null;
     this.reconcilePromise = null;
-    this.rebuildTimer = null;
+    this.rebuildWorker = null;
     this.idleTimer = null;
     this.lastUsedAt = Date.now();
     this.leases = 0;
     this.closed = false;
-    this.usedByRecall = false;
   }
 
   touch() {
@@ -217,12 +221,14 @@ class SessionHistoryIndex {
   acquire() {
     if (this.closed) return false;
     this.leases += 1;
+    this.rebuildWorker?.ref();
     this.touch();
     return true;
   }
 
   release() {
     if (this.leases > 0) this.leases -= 1;
+    if (!this.leases && !this.closed) this.rebuildWorker?.unref();
     this.touch();
   }
 
@@ -300,24 +306,12 @@ class SessionHistoryIndex {
     }
   }
 
-  scheduleRebuild() {
-    if (this.closed || this.rebuildTimer || this.rebuildPromise || !this.active) return;
-    this.rebuildTimer = setTimeout(() => {
-      this.rebuildTimer = null;
-      this.rebuild().catch(error => {
-        console.warn('[history-index] background rebuild failed:', error?.message || error);
-      });
-    }, 50);
-    if (typeof this.rebuildTimer.unref === 'function') this.rebuildTimer.unref();
-  }
-
   async ensureReady({ allowStale = true, waitForBuild = true } = {}) {
     if (this.active) {
       const revision = readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId);
-      if (Number(this.activeManifest?.sourceRevision) !== revision) {
-        this.scheduleRebuild();
-        if (!allowStale) await this.rebuild();
-      }
+      // Outline reconciles after serving the page; recall verifies its own
+      // source. Neither needs a second timer racing that work.
+      if (!allowStale && Number(this.activeManifest?.sourceRevision) !== revision) await this.rebuild();
       return this.active;
     }
 
@@ -346,8 +340,6 @@ class SessionHistoryIndex {
   async rebuild() {
     if (this.rebuildPromise) return this.rebuildPromise;
     if (this.closed) throw new Error('history index manager closed');
-    if (this.rebuildTimer) clearTimeout(this.rebuildTimer);
-    this.rebuildTimer = null;
     this.rebuildPromise = (async () => {
       for (let attempt = 0; attempt < MAX_REBUILD_RETRIES; attempt += 1) {
         const previous = readManifest(this.ownerRoot, this.sessionId);
@@ -362,6 +354,9 @@ class SessionHistoryIndex {
             databasePath,
             generation,
             sourceRevision,
+          }, worker => {
+            this.rebuildWorker = worker;
+            if (!this.leases && !this.closed) worker.unref();
           });
         } catch (error) {
           rmSync(databasePath, { force: true });
@@ -401,9 +396,10 @@ class SessionHistoryIndex {
     try {
       return await this.rebuildPromise;
     } finally {
+      this.rebuildWorker = null;
       this.rebuildPromise = null;
-      const revision = readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId);
-      if (this.active && Number(this.activeManifest?.sourceRevision) !== revision) this.scheduleRebuild();
+      // A later request will verify or rebuild. Do not turn the bounded
+      // retry loop into an unbounded timer chain during sustained writes.
     }
   }
 
@@ -430,10 +426,9 @@ class SessionHistoryIndex {
   }
 
   // Try the immutable generation before joining any rebuild. The worker can
-  // prove that the current user is the only raw change and is outside the
-  // recall fence. Without that proof, keep the shared readiness/read budget.
+  // prove that all changes are appends covered by the recent window and
+  // current user. Without that proof, keep the shared readiness/read budget.
   async recall(payload, deadline) {
-    this.usedByRecall = true;
     const notReady = reason => ({ turns: [], meta: { status: 'not_ready', reason } });
     const withinDeadline = run => withinRecallDeadline(deadline, run);
     const read = async () => {
@@ -450,7 +445,6 @@ class SessionHistoryIndex {
       if (this.closed || worker !== this.active || manifest !== this.activeManifest
         || revision !== readConversationMutationRevision(this.ownerRoot, 'session', this.sessionId)
         || result.meta?.reason === 'stale_result') {
-        this.scheduleRebuild();
         return notReady('stale_result');
       }
       return result;
@@ -511,8 +505,8 @@ class SessionHistoryIndex {
     this.closed = true;
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
-    if (this.rebuildTimer) clearTimeout(this.rebuildTimer);
-    this.rebuildTimer = null;
+    // Explicit retirement (notably Session deletion) still drains writers.
+    this.rebuildWorker?.ref();
     await Promise.allSettled([this.rebuildPromise].filter(Boolean));
     if (this.active) await this.active.close();
     this.active = null;
@@ -583,15 +577,6 @@ export async function retireConversationHistoryIndex(ownerRoot, sessionId) {
   return true;
 }
 
-/** Keep a previously used recall index warm after durable turn writes. */
-export function scheduleConversationRecallRefresh(ownerRoot, sessionId) {
-  const manager = managers.get(managerKey(ownerRoot, sessionId));
-  if (!manager?.usedByRecall || !manager.activeManifest) return;
-  if (readConversationMutationRevision(ownerRoot, 'session', sessionId) !== Number(manager.activeManifest.sourceRevision)) {
-    manager.scheduleRebuild();
-  }
-}
-
 export async function searchConversationIndex(ownerRoot, sessionId, query, opts = {}) {
   return requestConversationHistoryIndex(ownerRoot, sessionId, 'search', {
     query,
@@ -603,6 +588,8 @@ export async function searchConversationIndex(ownerRoot, sessionId, query, opts 
 /**
  * Recall complete visible user/assistant turns from this owner-root Session.
  * beforeSeq excludes that user turn and all later rows (exclusive seq fence).
+ * recentStartSeq, when supplied by the provider reader, excludes the window
+ * it already scores in memory and bounds the suffix eligible for reuse.
  * limit defaults to 5, capped at 5; 0 disables recall.
  * maxTurnRows/maxTurnBytes/maxReadBytes may only lower hard worker caps. Canonical message IDs identify entries; their
  * sourceMessageIds preserve all persisted identities, including aggregated VP
@@ -627,6 +614,7 @@ export async function recallConversationTurns(ownerRoot, sessionId, prompt, opts
     return await requestConversationHistoryIndex(ownerRoot, sessionId, 'recall-turns', {
       prompt: typeof prompt === 'string' ? prompt.slice(0, 4096) : '',
       beforeSeq: opts.beforeSeq,
+      recentStartSeq: opts.recentStartSeq,
       limit,
       maxTurnRows: opts.maxTurnRows,
       maxTurnBytes: opts.maxTurnBytes,
