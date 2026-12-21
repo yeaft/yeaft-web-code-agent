@@ -47,6 +47,9 @@ export function drawCourt(ctx, camera, colors, width) {
 export function drawNet(ctx, camera, colors, play, front) {
   const x = camera.x(HOOP[0]);
   const y = camera.y(HOOP[1]);
+  if (y <= 0) return;
+  ctx.save();
+  ctx.globalAlpha *= Math.min(1, y / 12);
   const r = HOOP_RADIUS * camera.k;
   const t = Math.max(0, play.sinceMake);
   const kick = Math.sin(t * 19) * Math.exp(-t * 5);
@@ -76,4 +79,5 @@ export function drawNet(ctx, camera, colors, play, front) {
   ctx.lineWidth = Math.max(1, r * 0.23);
   ctx.strokeStyle = rgb(colors.rim);
   ctx.stroke();
+  ctx.restore();
 }

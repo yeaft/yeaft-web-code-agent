@@ -17,7 +17,11 @@ export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdro
   const drawn = { x: camera.x(ball.x), y: camera.y(ball.y), radius: camera.k * ball.radius };
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
-  if (backdrop) drawCourt(backdrop, camera, colors, width);
+  if (backdrop) {
+    drawCourt(backdrop, camera, colors, width);
+    drawNet(backdrop, camera, colors, play, false);
+    drawNet(backdrop, camera, colors, play, true);
+  }
   drawCourt(ctx, camera, colors, width);
   const distant = blend(colors.soft, colors.surface, 0.31);
   // Contact shadows locate the floor even when both feet are in the air.
