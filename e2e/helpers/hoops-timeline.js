@@ -41,6 +41,11 @@ export async function expectHoopsTimeline() {
     assert.ok(players.guard, label);
     const ballXY = [ball.x, ball.y];
     const { radius } = ball;
+    if (frame.id === 'catch' && !ball.held && frame.capture.sinceRelease < 0) {
+      const { points, size } = players.hero;
+      const head = points[1].map((v, j) => (v + points[2][j]) / 2);
+      assert.ok(distance(head, ballXY) > radius + size * 0.076, label);
+    }
     if (frame.sinceMake >= 0 && ball.y <= -131) {
       assert.ok(Math.abs(ball.x - 286) + radius < 12, label);
     }

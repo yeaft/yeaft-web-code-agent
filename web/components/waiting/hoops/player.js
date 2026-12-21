@@ -92,11 +92,12 @@ export function drawPlayer(ctx, camera, player, tone, surface, ball, sinceReleas
     const toe = p[J.toeL + side], heel = p[J.heelL + side];
     const dx = toe[0] - heel[0], dy = toe[1] - heel[1];
     const length = Math.max(7, Math.hypot(dx, dy));
-    const pitch = Math.asin(0.83 * dy / length);
+    const reach = Math.min(1, Math.abs(dx) / 8);
+    const pitch = Math.asin(0.83 * dy / length) * reach;
     limb(p[J.hipL + side], p[J.kneeL + side], p[J.ankleL + side], 7.45, 2.28, () => {
       ctx.scale(dx < 0 ? -1 : 1, 1);
       ctx.rotate(pitch);
-      shoe(ctx, Math.min(1, Math.abs(dx) / 8));
+      shoe(ctx, reach);
     });
   }
 
