@@ -4443,6 +4443,13 @@ export const useChatStore = defineStore('chat', {
         ? new Set([scopedConversationId || (targetAgentId === this.currentAgent ? this.yeaftConversationId : null)].filter(Boolean))
         : new Set(Object.values(this.yeaftConversationIdsByAgent || {}).filter(Boolean));
       if (!sessionKey && this.yeaftConversationId) conversationIds.add(this.yeaftConversationId);
+      // A retained source is merged into the new bridge on foreground return.
+      // Discard the same Session there too, or cleared rows can reappear.
+      for (const [owner, promotion] of Object.entries(this._yeaftPendingConversationPromotions || {})) {
+        if ((!sessionKey || owner === targetAgentId) && promotion.sourceConversationId) {
+          conversationIds.add(promotion.sourceConversationId);
+        }
+      }
       const nextMessagesMap = { ...(this.messagesMap || {}) };
       for (const conversationId of conversationIds) {
         if (preserveTranscript || !Array.isArray(nextMessagesMap[conversationId])) continue;

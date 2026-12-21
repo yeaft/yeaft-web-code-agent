@@ -47,6 +47,13 @@ function isUnsafeResidentRow(row) {
   return !row.dbMessageId && !persistedMessageId(row);
 }
 
+// Keep the anchor as soon as the user requests older history. A concurrent
+// terminal or outline response must not trim it before the page commits.
+function hasPinnedHistory(store, key) {
+  const load = store.yeaftSessionHistoryState?.[key];
+  return store.yeaftHistoryCacheState?.[key]?.expanded || (load?.loading && load.mode === 'older');
+}
+
 function residentTurns(rows) {
   const turns = [];
   const byUserTurn = new Map();
@@ -93,7 +100,7 @@ export function pruneConversationMessageRetention(store, {
   const scopedRows = allRows.filter(matchesScope);
   const key = yeaftHistoryIdentityKey(agentId, sessionId);
   if (!scopedRows.length) return { evictedRows: 0, keptRows: 0 };
-  if (store.yeaftHistoryCacheState?.[key]?.expanded || scopedRows.length <= (limits.maxTurnsPerSession ?? YEAFT_HISTORY_MAX_TURNS)) {
+  if (hasPinnedHistory(store, key) || scopedRows.length <= (limits.maxTurnsPerSession ?? YEAFT_HISTORY_MAX_TURNS)) {
     recordSession(store, { conversationId, agentId, sessionId }, scopedRows);
     enforceYeaftHistoryBudget(store, limits);
     const keptRows = store.yeaftHistoryCacheState[key] ? scopedRows.length : 0;
@@ -283,8 +290,12 @@ export function enforceYeaftHistoryBudget(store, limits = YEAFT_HISTORY_CACHE_LI
         || store._yeaftTurnDeletePending?.[key] || store.yeaftTurnDeleteHistoryBySession?.[key]?.needsReplay
         || store.isYeaftSessionProcessing?.(sessionId, agentId)
         || store.yeaftConversationIdsByAgent?.[agentId] !== conversationId) continue;
-    const rows = store.messagesMap[conversationId] || [];
-    if (rows.some(row => rowSessionId(row) === sessionId && isUnsafeResidentRow(row))) continue;
+    // A background session_ready can leave the visible source around until
+    // the next foreground frame merges it. Both copies must be safe to drop.
+    const promotion = store._yeaftPendingConversationPromotions?.[agentId];
+    const ids = [conversationId, promotion?.sourceConversationId].filter(Boolean);
+    if (ids.some(id => store.messagesMap[id]?.some(row =>
+      rowSessionId(row) === sessionId && isUnsafeResidentRow(row)))) continue;
     store.clearYeaftHistoryMemory({ agentId, sessionId, cacheOnly: true, preserveSessionOwner: true });
     total -= entry.estimatedBytes;
   }
@@ -325,7 +336,7 @@ export function pruneYeaftHistoryCache(store, {
   // through later deltas, replays and terminal events until whole-cache eviction.
   const expanded = previous?.expanded || (mode === 'older' && store.yeaftSessionHistoryState?.[key]?.mode !== 'prefetch');
   let kept = scoped;
-  if (!expanded && scoped.length > (limits.maxTurnsPerSession ?? YEAFT_HISTORY_MAX_TURNS)) {
+  if (!expanded && !hasPinnedHistory(store, key) && scoped.length > (limits.maxTurnsPerSession ?? YEAFT_HISTORY_MAX_TURNS)) {
     const selected = chooseDurableRows(scoped, limits);
     kept = scoped.filter(row => !isDurableYeaftHistoryRow(row) || selected.has(row));
     if (kept.length < scoped.length) {

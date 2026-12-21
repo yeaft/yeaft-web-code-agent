@@ -128,6 +128,61 @@ describe('Yeaft conversation loading state', () => {
   });
 
 
+  it('pins the boundary and request metadata while the first older page races terminal delivery', async () => {
+    const { pruneConversationMessageRetention, pruneYeaftHistoryCache } = await import('../../../web/stores/helpers/yeaft-history-cache.js');
+    const scope = { agentId: 'agent-1', sessionId: 's', conversationId: 'yeaft-1' };
+    const key = yeaftHistoryIdentityKey(scope.agentId, scope.sessionId);
+    const rows = [41, 42].map(seq => ({ sessionId: 's', type: 'user', seq, id: `m${seq}` }));
+    const store = mkStore({ yeaftActiveSessionFilter: 's', messagesMap: { 'yeaft-1': rows },
+      yeaftSessionHistoryState: { [key]: { loaded: true, serverOldestFetchedSeq: 41, pendingPageBeforeSeq: 41 } },
+      finishYeaftHistoryLoad(...args) { finishYeaftHistoryLoad(this, ...args); } });
+    const { requestId } = beginYeaftHistoryLoad(store, { ...scope, mode: 'older', preserveLoaded: true });
+    rows.push({ sessionId: 's', type: 'user', seq: 43, id: 'm43' });
+    const limits = { maxTurnsPerSession: 2 };
+    pruneConversationMessageRetention(store, { ...scope, limits });
+    pruneYeaftHistoryCache(store, { ...scope, limits }); // Concurrent outline response.
+    expect(store.yeaftSessionHistoryState[key].pendingPageBeforeSeq).toBe(41);
+    handleYeaftHistoryChunk(store, { ...scope, requestId, mode: 'older', oldestSeq: 40, hasMore: true,
+      messages: [{ id: 'm40', seq: 40, role: 'user', content: 'Q40' }] });
+    expect(rows.map(row => row.seq)).toEqual([40, 41, 42, 43]);
+    expect(store.yeaftSessionHistoryState[key].serverOldestFetchedSeq).toBe(40);
+  });
+
+  it('removes idle history from both bridge projections without losing sibling or live rows', async () => {
+    await import('../../../web/stores/chat.js');
+    const { pruneYeaftHistoryCache, enforceYeaftHistoryBudget } = await import('../../../web/stores/helpers/yeaft-history-cache.js');
+    const { migrateYeaftConversationState, rememberYeaftConversationPromotion } =
+      await import('../../../web/stores/helpers/yeaft-conversation-state.js');
+    for (const readyFirst of [true, false]) {
+      const key = yeaftHistoryIdentityKey('a', 's');
+      const store = mkStore({ ...storeOptions.chat.actions, currentAgent: 'b', yeaftActiveSessionFilter: 'b',
+        yeaftConversationId: 'cb', yeaftConversationIdsByAgent: { a: 'old', b: 'cb' },
+        messagesMap: { old: [{ sessionId: 's', id: 'm1', type: 'user', content: 'stale' },
+          { sessionId: 'other', id: 'm2', type: 'user', content: 'keep' }] },
+        yeaftSessionHistoryState: { [key]: { loaded: true, streamId: 'old' } }, syncActiveYeaftHistoryLoad: vi.fn() });
+      pruneYeaftHistoryCache(store, { agentId: 'a', sessionId: 's', conversationId: 'old' });
+      const ready = () => {
+        migrateYeaftConversationState(store, 'old', 'new', { removeSource: false });
+        rememberYeaftConversationPromotion(store, 'a', 'old', 'new');
+        store.yeaftConversationIdsByAgent.a = 'new';
+      };
+      if (readyFirst) ready();
+      handleYeaftHistoryChunk(store, { agentId: 'a', sessionId: 's', conversationId: 'new', mode: 'delta',
+        messages: [{ id: 'm3', seq: 3, role: 'assistant', content: 'tail' }] });
+      if (!readyFirst) ready();
+      store.messagesMap.old.push({ sessionId: 's', type: 'assistant', isStreaming: true });
+      enforceYeaftHistoryBudget(store, { maxBytes: 0 });
+      expect(store.yeaftHistoryCacheState[key]).toBeDefined();
+      store.messagesMap.old.pop();
+      enforceYeaftHistoryBudget(store, { maxBytes: 0 });
+      expect(store.yeaftHistoryCacheState[key]).toBeUndefined();
+      expect(store.yeaftSessionHistoryState[key]).toBeUndefined();
+      for (const id of ['old', 'new']) expect(store.messagesMap[id].map(row => row.content)).toEqual(['keep']);
+      migrateYeaftConversationState(store, 'old', 'new');
+      expect(store.messagesMap.new.some(row => row.sessionId === 's')).toBe(false);
+    }
+  });
+
   it('evicts whole idle Sessions by decaying visits per byte, then requires a cold replay', async () => {
     await import('../../../web/stores/chat.js');
     const { pruneYeaftHistoryCache, enforceYeaftHistoryBudget, touchYeaftHistoryCache } =

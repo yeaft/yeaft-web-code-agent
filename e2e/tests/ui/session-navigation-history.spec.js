@@ -213,11 +213,16 @@ test('scrolling beyond 500 turns retains both ends until budget eviction and reo
   const list = page.locator('.virtual-transcript-scroller:visible');
   await expect(list.getByText('History #540', { exact: true })).toBeInViewport();
   await list.hover();
+  const promptCount = id => page.evaluate(agentId => (window.Pinia.useChatStore().messagesMap[`fixture-${agentId}`] || [])
+    .filter(row => row.sessionId === 'same' && row.type === 'user').length, id);
   // A single upward gesture may prefetch more than one page.
   await expect.poll(async () => {
     await page.mouse.wheel(0, -200000);
-    return page.evaluate(() => window.Pinia.useChatStore().messagesMap['fixture-alpha'].length);
+    return promptCount('alpha');
   }).toBe(540);
+  const seqs = await page.evaluate(() => window.Pinia.useChatStore().messagesMap['fixture-alpha']
+    .filter(row => row.sessionId === 'same' && row.type === 'user').map(row => row.seq));
+  expect(seqs).toEqual(Array.from({ length: 540 }, (_, i) => i + 1));
   await page.mouse.wheel(0, -200000);
   await expect(list.getByText('History #1', { exact: true })).toBeInViewport();
   expect(requests.filter(msg => msg.beforeSeq).map(msg => msg.beforeSeq)).toEqual([41, 21]);
@@ -225,16 +230,17 @@ test('scrolling beyond 500 turns retains both ends until budget eviction and reo
   await expect(list.getByText('History #540', { exact: true })).toBeInViewport();
   await select(page, beta);
   await active(page).toEqual(beta.routeRef);
-  await page.waitForFunction(() => window.Pinia.useChatStore().messagesMap['fixture-beta']?.length === 500);
-  expect(await page.evaluate(async () => {
+  await expect.poll(() => promptCount('beta')).toBe(500);
+  await page.evaluate(async () => {
     const { enforceYeaftHistoryBudget } = await import('/stores/helpers/yeaft-history-cache.js');
     const store = window.Pinia.useChatStore();
     enforceYeaftHistoryBudget(store, { maxBytes: 1 });
-    return ['alpha', 'beta'].map(id => store.messagesMap[`fixture-${id}`].length);
-  })).toEqual([0, 500]);
+  });
+  expect(await promptCount('alpha')).toBe(0);
+  expect(await promptCount('beta')).toBe(500);
   await page.keyboard.press('Alt+W');
   await active(page).toEqual(alpha.routeRef);
-  await page.waitForFunction(() => window.Pinia.useChatStore().messagesMap['fixture-alpha']?.length === 500);
+  await expect.poll(() => promptCount('alpha')).toBe(500);
   expect(requests.at(-1).agentId).toBe('alpha');
   expect(requests.at(-1).afterSeq).toBeUndefined();
 });
