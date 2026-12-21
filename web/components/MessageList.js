@@ -2028,7 +2028,9 @@ export default {
       if (!row) return false;
       if (turn) concurrentTurnsRef.value?.anchorRow?.(turn.userTurnId, block.id, row, { align: 'start' });
       else virtualTranscriptRef.value?.anchorTarget?.(block.id, findPrompt, { align: 'start' });
-      flashMessageRow(originMessageId);
+      // The rail already indicates the destination. Reserve the row flash
+      // for jumps without a persistent marker, such as the origin button.
+      if (generation === null) flashMessageRow(originMessageId);
       return true;
     };
 

@@ -86,6 +86,10 @@ Claude Code Chat 是 Yeaft 最早支持的会话后端 — 把本地的 Claude C
 - Agent 把 session 存在 `~/.claude/projects/<工作目录哈希>/sessions/<sessionId>.jsonl`
 - 同一个 sessionId 可以跨重启恢复，前提是 jsonl 文件还在
 
+## 按回合跳转
+
+对话右侧的每条短线代表一次提问，较长的高亮线标出当前回合。点按短线可直接跳转。手机上如果不好点准，长按短线可展开间距并预览问题，松手后再点选。使用键盘时，按 Tab 聚焦导航，用上下方向键预览，按 Enter 跳转。
+
 ## 上下文用量指示器
 
 聊天头部右上角的百分比徽章告诉你当前上下文窗口用了多少：

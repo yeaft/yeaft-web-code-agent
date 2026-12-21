@@ -1,6 +1,9 @@
 import { buildTurnRail, railWindow, turnViewport } from '../utils/turn-rail.js';
 
 const DESKTOP_PITCH = 10;
+const COMPACT_PITCH = 12;
+const PICKER_PITCH = 26;
+const BUSY_DELAY = 180;
 
 export default {
   name: 'TurnRail',
@@ -11,17 +14,19 @@ export default {
         :style="{ height: height + 'px', top: shift + 'px', '--tick-size': pitch + 'px' }"
         @pointerenter="prime" @wheel.stop @touchstart.stop @touchmove.stop @pointerdown.stop @pointerleave="leave">
         <button v-if="more || loading" class="turn-rail-more" :class="{ 'is-failed': failed }" type="button" @click="older"
-          :disabled="loading" :aria-label="$t(moreLabel)" :title="$t(moreLabel)">{{ loading ? '…' : failed ? '↻' : '⌃' }}</button>
+          :disabled="loading" :aria-label="$t(moreLabel)" :title="$t(moreLabel)">{{ showBusy ? '…' : failed ? '↻' : '⌃' }}</button>
         <div ref="list" class="turn-rail-list" tabindex="0" role="listbox" :aria-label="$t('message.turnRail')"
           :aria-activedescendant="selected >= range.start && selected < range.end ? uid + selected : undefined"
-          @scroll="scrolled" @wheel="wheel" @keydown="keyDown" @focus="focus" @blur="blur" @pointerleave="leave">
+          @scroll="scrolled" @wheel="wheel" @keydown="keyDown" @focus="focus" @blur="blur" @pointerleave="leave"
+          @pointerup="release" @pointercancel="release" @contextmenu="compact && $event.preventDefault()">
           <div :style="{ height: range.length + 'px' }">
             <div v-for="{ entry, index } in ticks" :key="entry.key" :id="uid + index" role="option"
               :aria-selected="selected === index" :aria-current="index === activeIndex ? 'step' : undefined"
               :data-distance="activeIndex < 0 ? null : Math.abs(index - activeIndex)"
               :aria-label="entry.snippet || $t('yeaft.outline.nonText')"
               class="turn-rail-tick" :class="{ 'is-mounted': mounted.has(entry.rowId), 'is-current': index === activeIndex, 'is-preview': selected === index && !!preview }"
-              :style="{ top: index * pitch + 'px' }" @pointermove="point($event, index)" @click="choose(entry)"></div>
+              :style="{ top: index * pitch + 'px' }" @pointermove="point($event, index)"
+              @pointerdown="hold($event, entry)" @click="clickTick($event, entry)"></div>
           </div>
         </div>
         <div v-if="range.max" class="turn-rail-track" aria-hidden="true" @pointerdown="startDrag" @pointermove="drag"
@@ -44,7 +49,9 @@ export default {
     const host = Vue.ref(null);
     const list = Vue.ref(null);
     const available = Vue.ref(0);
-    const pitch = Vue.ref(DESKTOP_PITCH);
+    const compact = Vue.ref(false);
+    const picking = Vue.ref(false);
+    const pitch = Vue.computed(() => !compact.value ? DESKTOP_PITCH : picking.value ? PICKER_PITCH : COMPACT_PITCH);
     const offset = Vue.ref(0);
     const mounted = Vue.shallowRef(new Set());
     const active = Vue.ref('');
@@ -62,21 +69,35 @@ export default {
       if (indexed.value && outline.value?.loaded) return outline.value.hasMore;
       return store.yeaftHasMoreHistory || store.hasHiddenYeaftMessages || failed.value;
     });
+    const showBusy = Vue.ref(false);
+    Vue.watch(loading, (busy, _, cleanup) => {
+      if (!busy) { showBusy.value = false; return; }
+      const delay = setTimeout(() => { showBusy.value = true; }, BUSY_DELAY);
+      cleanup(() => clearTimeout(delay));
+    }, { immediate: true });
     const moreLabel = Vue.computed(() => loading.value ? 'yeaft.outline.loading' : failed.value ? 'message.railRetry' : 'message.loadMore');
     const capacity = Vue.computed(() => Math.min(19, Math.floor(available.value * 0.66 / pitch.value)) * pitch.value);
     const height = Vue.computed(() => Math.min(entries.value.length * pitch.value, capacity.value));
-    // Let the first pages grow upwards, without moving the latest ticks away from the mouse.
-    const shift = Vue.computed(() => more.value || loading.value ? (capacity.value - height.value) / 2 : 0);
+    // Keep the bottom edge fixed even when a short final page removes the arrow.
+    const anchored = Vue.ref(false);
+    Vue.watchEffect(() => {
+      if (entries.value.length && (more.value || loading.value)) anchored.value = true;
+    });
+    const shift = Vue.computed(() => anchored.value ? (capacity.value - height.value) / 2 : 0);
     const shown = Vue.computed(() => height.value > 0 && (entries.value.length > 1 || more.value || loading.value));
     const range = Vue.computed(() => railWindow(entries.value.length, pitch.value, height.value, offset.value));
     const ticks = Vue.computed(() => entries.value.slice(range.value.start, range.value.end)
       .map((entry, i) => ({ entry, index: range.value.start + i })));
-    const activeIndex = Vue.computed(() => active.value ? entries.value.findIndex(entry => entry.rowId === active.value) : -1);
+    // The follow target is known before the virtual rows' first layout pass.
+    const atTail = Vue.ref(true);
+    const activeIndex = Vue.computed(() => atTail.value ? entries.value.length - 1
+      : active.value ? entries.value.findIndex(entry => entry.rowId === active.value) : -1);
     const preview = Vue.computed(() => cursor.value && entries.value.find(entry => entry.key === cursor.value));
     const selected = Vue.computed(() => preview.value ? entries.value.indexOf(preview.value) : activeIndex.value);
     const previewTop = Vue.computed(() => Math.max(0, Math.min(height.value, (selected.value + 0.5) * pitch.value - range.value.offset)));
-    let observer, dragging, timer, keyboard = false, generation = 0;
-    function measure(pinned, following = false) {
+    let observer, dragging, timer, holdTimer;
+    let held = false, keyboard = false, generation = 0;
+    function measure(pinned, following = true) {
       const container = host.value?.parentElement;
       if (!container) return;
       const rows = [...container.querySelectorAll('.virtual-transcript-item [data-rail-prompt]')];
@@ -85,7 +106,8 @@ export default {
       if (view.mounted.length !== mounted.value.size || view.mounted.some(id => !mounted.value.has(id))) mounted.value = new Set(view.mounted);
       // During resize and streaming a following transcript can briefly report
       // the previous turn's geometry while VirtualTranscript remeasures the tail.
-      active.value = following ? entries.value.at(-1)?.rowId || view.active || '' : view.active || '';
+      atTail.value = following;
+      if (view.active) active.value = view.active;
     }
     expose({ measure });
     Vue.onMounted(() => {
@@ -93,7 +115,7 @@ export default {
       const resize = () => {
         available.value = container.clientHeight;
         host.value.style.setProperty('--rail-preview-width', `${Math.max(1, container.clientWidth - 60)}px`);
-        pitch.value = container.clientWidth < 480 || window.matchMedia('(pointer: coarse)').matches ? 26 : DESKTOP_PITCH;
+        compact.value = container.clientWidth < 480 || window.matchMedia('(pointer: coarse)').matches;
       };
       resize();
       if (typeof ResizeObserver !== 'undefined') {
@@ -102,7 +124,7 @@ export default {
       }
       measure();
     });
-    Vue.onBeforeUnmount(() => { observer?.disconnect(); clearTimeout(timer); generation++; });
+    Vue.onBeforeUnmount(() => { observer?.disconnect(); clearTimeout(timer); release(); generation++; });
     function scroll(top) {
       if (!list.value) return;
       list.value.scrollTop = Math.max(0, Math.min(range.value.max, top));
@@ -121,11 +143,14 @@ export default {
       const index = next.findIndex(entry => entry.key === anchor);
       if (index >= 0 && index !== first) scroll(offset.value + (index - first) * pitch.value);
     }, { flush: 'post' });
-    Vue.watch([active, height, list], () => { if (!dragging && !cursor.value) reveal(activeIndex.value); }, { flush: 'post' });
+    const currentKey = Vue.computed(() => entries.value[activeIndex.value]?.key);
+    Vue.watch([currentKey, height, list], () => { if (!dragging && !cursor.value) reveal(activeIndex.value); }, { flush: 'post' });
+    Vue.watch(pitch, () => reveal(selected.value), { flush: 'post' });
     // A deliberate visit can fill up to six 50-entry outline pages (~150 questions).
     // No transcript loads on hover, no background scan on every Session switch.
     let remaining = 0;
-    function prime() {
+    function prime(event) {
+      if (event?.pointerType === 'touch') return;
       if (indexed.value && !outline.value?.loaded && !failed.value && more.value) older();
     }
     function older() {
@@ -161,15 +186,35 @@ export default {
       keyboard = false;
       cursor.value = entries.value[index]?.key;
     }
+    // Keep taps and native swipes immediate. Holding opens a larger target
+    // list; releasing that same finger must not also activate a question.
+    function hold(event, entry) {
+      release();
+      held = false;
+      if (!compact.value || event.pointerType !== 'touch' || !event.isPrimary || picking.value) return;
+      holdTimer = setTimeout(() => {
+        if (!list.value || !entries.value.some(item => item.key === entry.key)) return;
+        held = true;
+        list.value.focus({ preventScroll: true });
+        keyboard = true;
+        cursor.value = entry.key;
+        picking.value = true;
+      }, 350);
+    }
+    function release() { clearTimeout(holdTimer); }
+    function clickTick(event, entry) {
+      if (!held || !event.detail) choose(entry);
+    }
     function leave() { if (!keyboard) cursor.value = ''; }
     function focus() {
       if (!list.value?.matches(':focus-visible')) return;
       prime();
       keyboard = true;
+      picking.value = true;
       cursor.value = entries.value[activeIndex.value]?.key || entries.value[0]?.key;
       reveal(selected.value);
     }
-    function blur() { keyboard = false; leave(); }
+    function blur() { release(); picking.value = false; keyboard = false; leave(); }
     function keyDown(event) {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const page = Math.max(1, Math.floor(height.value / pitch.value) - 1);
@@ -181,6 +226,7 @@ export default {
       if (!Number.isFinite(target)) return;
       event.preventDefault();
       keyboard = true;
+      picking.value = true;
       cursor.value = entries.value[Math.max(0, Math.min(entries.value.length - 1, target))]?.key;
       reveal(selected.value);
       if (target <= 0 && indexed.value) older();
@@ -189,12 +235,23 @@ export default {
       if (!entry) return;
       const current = ++generation;
       clearTimeout(timer);
-      cursor.value = '';
-      notice.value = entry.result ? 'yeaft.outline.loading' : '';
-      const ok = await props.jump(entry);
+      blur();
+      notice.value = '';
+      if (entry.result) timer = setTimeout(() => { notice.value = 'yeaft.outline.loading'; }, BUSY_DELAY);
+      let ok;
+      try {
+        ok = await props.jump(entry);
+      } finally {
+        if (generation === current) {
+          clearTimeout(timer);
+          notice.value = '';
+        }
+      }
       if (generation !== current) return;
-      notice.value = ok === false ? 'message.railError' : '';
-      if (notice.value) timer = setTimeout(() => { notice.value = ''; }, 3000);
+      if (ok === false) {
+        notice.value = 'message.railError';
+        timer = setTimeout(() => { notice.value = ''; }, 3000);
+      }
     }
     function startDrag(event) {
       if (event.button !== 0) return;
@@ -216,6 +273,7 @@ export default {
       if (offset.value <= 1 && indexed.value) older();
     }
     return { uid, host, list, shown, range, ticks, entries, activeIndex, selected, mounted, pitch, height, shift, notice, preview, previewTop,
-      more, failed, loading, moreLabel, prime, older, scrolled, wheel, keyDown, point, leave, focus, blur, choose, startDrag, drag, stopDrag };
+      compact, more, failed, loading, showBusy, moreLabel, prime, older, scrolled, wheel, keyDown, point,
+      hold, release, clickTick, leave, focus, blur, startDrag, drag, stopDrag };
   },
 };

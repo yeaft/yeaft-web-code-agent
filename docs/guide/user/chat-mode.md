@@ -82,6 +82,10 @@ If the server restarts or the connection drops, sessions can resume:
 - Agents store sessions at `~/.claude/projects/<hash>/sessions/<sessionId>.jsonl`
 - The same sessionId resumes across restarts as long as the jsonl file is intact
 
+## Jump between turns
+
+Each mark on the right represents a question. The longer, highlighted mark shows the current turn. Tap a mark to jump directly. On touchscreens, press and hold to spread the marks apart and preview a question, then release and tap your choice. With a keyboard, Tab to the rail, preview questions with the up and down arrows, and press Enter to jump.
+
 ## Context usage indicator
 
 The percent badge top-right of the chat header tells you how much of the context window is used:
