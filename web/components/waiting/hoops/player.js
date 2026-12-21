@@ -1,245 +1,72 @@
-/**
- * Clean architectural athlete renderer for the basketball waiting animation:
- * draws each player from their 19 motion-captured joints (hoops/tracks.js) in
- * crisp monochrome graphite/slate silhouette tones (matching the product's
- * Dragon Ball waiting scene aesthetic), with thin page-coloured separation
- * gaps where limbs cross so arms, legs and head always read as distinct human
- * anatomy at 50-80 px height without noisy jersey stripes, collars or facial
- * smudges.
- *
- * Paints directly onto `ctx` (no offscreen scratch buffer) using opaque tones
- * blended toward `colors.surface` for depth haze / fade-outs, so `destination-out`
- * separation gaps cut cleanly to the stage backdrop for every player alike
- * (matching `stick/figure.js` and `dragon/draw.js`).
- */
+/** Round, jointed figures. Each continuous stroke gets a narrow keyline so
+ * overlapping limbs are readable even on the smallest waiting stage. */
 import { blend, rgb } from '../stage.js';
-import { JOINT } from './tracks.js';
+import { JOINT as J } from './tracks.js';
 
-const TAU = Math.PI * 2;
+const middle = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
 
-/**
- * Append a smooth tapered capsule between (ax, ay, ra) and (bx, by, rb) to `path`.
- */
-function capsule(path, ax, ay, ra, bx, by, rb) {
-  const dx = bx - ax;
-  const dy = by - ay;
-  const dist = Math.hypot(dx, dy);
-  if (dist <= Math.abs(ra - rb) + 1e-3) {
-    const [cx, cy, r] = ra >= rb ? [ax, ay, ra] : [bx, by, rb];
-    if (r > 0.1) {
-      path.moveTo(cx + r, cy);
-      path.arc(cx, cy, r, 0, TAU);
-    }
-    return;
-  }
-  const base = Math.atan2(dy, dx);
-  const spread = Math.acos(Math.max(-1, Math.min(1, (ra - rb) / dist)));
-  path.moveTo(ax + ra * Math.cos(base + spread), ay + ra * Math.sin(base + spread));
-  path.arc(ax, ay, ra, base + spread, base + TAU - spread);
-  path.arc(bx, by, rb, base - spread, base + spread);
-  path.closePath();
-}
+export function drawPlayer(ctx, camera, player, tone, surface, ball) {
+  const h = player.size * camera.k;
+  const gap = Math.max(0.56, h * 0.014);
+  const ink = rgb(blend(surface, tone, player.presence));
+  const far = rgb(blend(surface, tone, player.presence * 0.72));
+  const edge = rgb(surface, player.presence);
+  const p = player.points.map(([x, y]) => [camera.x(x), camera.y(y)]);
+  const hip = middle(p[J.hipL], p[J.hipR]);
+  const shoulder = middle(p[J.shoulderL], p[J.shoulderR]);
+  const head = middle(p[J.top], p[J.neck]);
 
-/**
- * Clear a thin breathing gap (`destination-out`, scaled by `fade` when an
- * exiting player fades toward the page) around a crossing limb, then fill the
- * limb in `fillStyle`.
- */
-function paintPart(ctx, gap, fade, fillStyle, build) {
-  if (gap > 0.25 && fade > 0.02) {
-    const halo = new Path2D();
-    build(halo, gap);
-    ctx.save();
-    ctx.globalCompositeOperation = 'destination-out';
-    ctx.fillStyle = rgb([0, 0, 0], fade);
-    ctx.fill(halo);
-    ctx.restore();
-  }
-  const body = new Path2D();
-  build(body, 0);
-  ctx.fillStyle = fillStyle;
-  ctx.fill(body);
-}
-
-/**
- * Soft elliptical ground shadow beneath each foot, thinning as the foot lifts.
- */
-export function drawPlayerShadow(ctx, camera, player, shade) {
-  const S = player.size * camera.k;
-  const pts = player.points;
-  const presence = player.presence ?? 1;
-  if (presence <= 0.01) return;
-  for (const [toeIdx, heelIdx, floor] of [
-    [JOINT.toeL, JOINT.heelL, player.floorL],
-    [JOINT.toeR, JOINT.heelR, player.floorR],
-  ]) {
-    const tx = camera.x(pts[toeIdx][0]);
-    const ty = camera.y(pts[toeIdx][1]);
-    const hx = camera.x(pts[heelIdx][0]);
-    const hy = camera.y(pts[heelIdx][1]);
-    const fy = camera.y(floor);
-    const lift = Math.max(0, (fy - Math.max(ty, hy)) / Math.max(1, S));
-    const fade = Math.max(0, 1 - lift * 2.4) * presence;
-    if (fade <= 0.02) continue;
-    const cx = 0.5 * (tx + hx);
-    const rx = Math.max(2.2, (0.5 * Math.abs(tx - hx) + 0.055 * S) * (1 + 0.4 * lift));
-    const ry = Math.max(1.0, 0.022 * S * (1 - 0.3 * lift));
-    ctx.fillStyle = rgb(shade, 0.14 * fade);
+  function stroke(width, color, ...points) {
     ctx.beginPath();
-    ctx.ellipse(cx, fy, rx, ry, 0, 0, TAU);
-    ctx.fill();
+    ctx.moveTo(...points[0]);
+    for (let i = 1; i < points.length; i++) ctx.lineTo(...points[i]);
+    ctx.lineWidth = h * width + 2 * gap;
+    ctx.strokeStyle = edge;
+    ctx.stroke();
+    ctx.lineWidth = h * width;
+    ctx.strokeStyle = color;
+    ctx.stroke();
   }
-}
 
-export function createKit(spec) {
-  return spec;
-}
+  function leg(side, color) {
+    const ankle = p[J.ankleL + side];
+    const toe = p[J.toeL + side];
+    const heel = p[J.heelL + side];
+    // Keep a foot visible even when the camera sees the shoe end-on.
+    const dx = toe[0] - heel[0];
+    const dy = toe[1] - heel[1];
+    const length = Math.max(h * 0.065, Math.hypot(dx, dy));
+    const sole = [ankle[0], ankle[1] + h * 0.042];
+    const tip = [sole[0] + h * 0.095 * dx / length, sole[1] + h * 0.061 * dy / length];
+    stroke(0.076, color, p[J.hipL + side], p[J.kneeL + side], ankle, sole, tip);
+  }
 
-/**
- * Draw one athlete at real proportions (1:7.8 head-to-height, broad deltoids,
- * athletic chest-to-waist taper, loose knee-length basketball shorts, sculpted
- * calves and low-profile sneakers) in clean monochrome ink/slate tones.
- *
- * @param {CanvasRenderingContext2D} ctx
- * @param {object} camera
- * @param {object} player
- * @param {object} kit `{ near, far, vest, shortsNear, shortsFar, surface }`
- * @param {number} [haze=0] Depth mix toward `kit.surface` (0 = foreground, 1 = faded into page).
- * @param {(ctx: CanvasRenderingContext2D) => void} [between] Optional callback (held ball) between torso/head and front arms.
- */
-export function drawPlayer(ctx, camera, player, kit, haze = 0, between) {
-  const presence = player.presence ?? 1;
-  if (presence <= 0.01) return;
-
-  const P = idx => [camera.x(player.points[idx][0]), camera.y(player.points[idx][1])];
-  const S = player.size * camera.k;
-  const gap = Math.max(0.65, 0.010 * S);
-
-  const surfaceMix = Math.min(1, Math.max(0, haze));
-  const tone = base => rgb(surfaceMix > 0.001 ? blend(base, kit.surface, surfaceMix) : base, presence);
-
-  const nearCol = tone(kit.near);
-  const farCol = tone(kit.far);
-  const vestCol = tone(kit.vest || kit.near);
-  const shortsNear = tone(kit.shortsNear || kit.near);
-  const shortsFar = tone(kit.shortsFar || kit.far);
-
-  const nose = P(JOINT.nose);
-  const top = P(JOINT.top);
-  const neck = P(JOINT.neck);
-  const shoL = P(JOINT.shoulderL);
-  const shoR = P(JOINT.shoulderR);
-  const elbL = P(JOINT.elbowL);
-  const elbR = P(JOINT.elbowR);
-  const wriL = P(JOINT.wristL);
-  const wriR = P(JOINT.wristR);
-  const hipL = P(JOINT.hipL);
-  const hipR = P(JOINT.hipR);
-  const kneeL = P(JOINT.kneeL);
-  const kneeR = P(JOINT.kneeR);
-  const ankL = P(JOINT.ankleL);
-  const ankR = P(JOINT.ankleR);
-  const toeL = P(JOINT.toeL);
-  const toeR = P(JOINT.toeR);
-  const heelL = P(JOINT.heelL);
-  const heelR = P(JOINT.heelR);
-
-  const shMid = [0.5 * (shoL[0] + shoR[0]), 0.5 * (shoL[1] + shoR[1])];
-  const hipMid = [0.5 * (hipL[0] + hipR[0]), 0.5 * (hipL[1] + hipR[1])];
-
-  const drawLeg = (hip, knee, ank, heel, toe, isNear) => {
-    const col = isNear ? nearCol : farCol;
-    const sCol = isNear ? shortsNear : shortsFar;
-    const hem = [hip[0] + 0.64 * (knee[0] - hip[0]), hip[1] + 0.64 * (knee[1] - hip[1])];
-    const calf = [knee[0] + 0.30 * (ank[0] - knee[0]), knee[1] + 0.30 * (ank[1] - knee[1])];
-    paintPart(ctx, isNear ? gap * 0.85 : 0, presence, col, (path, g) => {
-      capsule(path, hem[0], hem[1], 0.033 * S + g, knee[0], knee[1], 0.028 * S + g);
-      capsule(path, knee[0], knee[1], 0.028 * S + g, calf[0], calf[1], 0.032 * S + g);
-      capsule(path, calf[0], calf[1], 0.032 * S + g, ank[0], ank[1], 0.019 * S + g);
-      capsule(path, heel[0], heel[1], 0.026 * S + g, toe[0], toe[1], 0.020 * S + g);
-    });
-    paintPart(ctx, 0, presence, sCol, (path, g) => {
-      capsule(path, hip[0], hip[1], 0.055 * S + g, hem[0], hem[1], 0.049 * S + g);
-    });
-  };
-
-  const drawArm = (sho, elb, wri, isFront) => {
-    const col = isFront ? nearCol : farCol;
-    const fore = [elb[0] + 0.28 * (wri[0] - elb[0]), elb[1] + 0.28 * (wri[1] - elb[1])];
-    const dx = wri[0] - elb[0];
-    const dy = wri[1] - elb[1];
-    const fl = Math.hypot(dx, dy) || 1;
-    const hand = [wri[0] + (dx / fl) * 0.036 * S, wri[1] + (dy / fl) * 0.036 * S];
-    if (isFront && gap > 0.25 && presence > 0.02) {
-      const midUpper = [sho[0] + 0.38 * (elb[0] - sho[0]), sho[1] + 0.38 * (elb[1] - sho[1])];
-      const halo = new Path2D();
-      capsule(halo, midUpper[0], midUpper[1], 0.028 * S + gap, elb[0], elb[1], 0.023 * S + gap);
-      capsule(halo, elb[0], elb[1], 0.023 * S + gap, fore[0], fore[1], 0.024 * S + gap);
-      capsule(halo, fore[0], fore[1], 0.024 * S + gap, wri[0], wri[1], 0.017 * S + gap);
-      capsule(halo, wri[0], wri[1], 0.019 * S + gap, hand[0], hand[1], 0.021 * S + gap);
-      ctx.save();
-      ctx.globalCompositeOperation = 'destination-out';
-      ctx.fillStyle = rgb([0, 0, 0], presence);
-      ctx.fill(halo);
-      ctx.restore();
+  function arm(side, color) {
+    const wrist = p[J.wristL + side];
+    const elbow = p[J.elbowL + side];
+    let dx = wrist[0] - elbow[0];
+    let dy = wrist[1] - elbow[1];
+    if (ball && Math.hypot(wrist[0] - ball.x, wrist[1] - ball.y) < h * 0.17) {
+      dx = ball.x - wrist[0];
+      dy = ball.y - wrist[1];
     }
-    const body = new Path2D();
-    capsule(body, sho[0], sho[1], 0.032 * S, elb[0], elb[1], 0.023 * S);
-    capsule(body, elb[0], elb[1], 0.023 * S, fore[0], fore[1], 0.024 * S);
-    capsule(body, fore[0], fore[1], 0.024 * S, wri[0], wri[1], 0.017 * S);
-    capsule(body, wri[0], wri[1], 0.019 * S, hand[0], hand[1], 0.021 * S);
-    ctx.fillStyle = col;
-    ctx.fill(body);
-  };
-
-  // 1. Far leg & back arms
-  if (player.legLNear) {
-    drawLeg(hipR, kneeR, ankR, heelR, toeR, false);
-  } else {
-    drawLeg(hipL, kneeL, ankL, heelL, toeL, false);
-  }
-  if (!player.armLFront) drawArm(shoL, elbL, wriL, false);
-  if (!player.armRFront) drawArm(shoR, elbR, wriR, false);
-
-  // 2. Torso
-  const shSpan = Math.hypot(shoR[0] - shoL[0], shoR[1] - shoL[1]);
-  const hipSpan = Math.hypot(hipR[0] - hipL[0], hipR[1] - hipL[1]);
-  const chestR = Math.max(0.068 * S, Math.min(0.112 * S, 0.46 * shSpan + 0.028 * S));
-  const waistR = Math.max(0.054 * S, Math.min(0.084 * S, 0.45 * hipSpan + 0.024 * S));
-  const chestPt = [hipMid[0] + 0.72 * (shMid[0] - hipMid[0]), hipMid[1] + 0.72 * (shMid[1] - hipMid[1])];
-  paintPart(ctx, 0, presence, vestCol, (path, g) => {
-    capsule(path, shMid[0], shMid[1], chestR * 0.94 + g, chestPt[0], chestPt[1], chestR + g);
-    capsule(path, chestPt[0], chestPt[1], chestR + g, hipMid[0], hipMid[1], waistR + g);
-  });
-
-  // 3. Near leg
-  if (player.legLNear) {
-    drawLeg(hipL, kneeL, ankL, heelL, toeL, true);
-  } else {
-    drawLeg(hipR, kneeR, ankR, heelR, toeR, true);
+    const reach = 0.045 * h / Math.max(1, Math.hypot(dx, dy));
+    stroke(0.059, color, p[J.shoulderL + side], elbow, wrist, [wrist[0] + dx * reach, wrist[1] + dy * reach]);
   }
 
-  // 4. Clean athletic head & neck
-  let hdx = top[0] - neck[0];
-  let hdy = top[1] - neck[1];
-  const hl = Math.hypot(hdx, hdy) || 1;
-  const hLen = Math.max(0.105 * S, Math.min(0.135 * S, hl));
-  hdx = (hdx / hl) * hLen;
-  hdy = (hdy / hl) * hLen;
-  const facePullX = Math.max(-0.018 * S, Math.min(0.018 * S, (nose[0] - (neck[0] + 0.5 * hdx)) * 0.35));
-  const skull = [neck[0] + 0.64 * hdx + facePullX * 0.4, neck[1] + 0.64 * hdy];
-  const jaw = [neck[0] + 0.36 * hdx + facePullX, neck[1] + 0.36 * hdy + 0.008 * S];
-  paintPart(ctx, 0, presence, nearCol, (path) => {
-    capsule(path, neck[0], neck[1], 0.025 * S, jaw[0], jaw[1], 0.023 * S);
-  });
-  paintPart(ctx, gap * 0.7, presence, nearCol, (path, g) => {
-    capsule(path, jaw[0], jaw[1], 0.039 * S + g, skull[0], skull[1], 0.046 * S + g);
-  });
-
-  // 5. Held basketball between body/head and front arms
-  if (between) between(ctx);
-
-  // 6. Front arms
-  if (player.armLFront) drawArm(shoL, elbL, wriL, true);
-  if (player.armRFront) drawArm(shoR, elbR, wriR, true);
+  const nearLeg = player.legLNear ? 0 : 1;
+  leg(1 - nearLeg, far);
+  if (!player.armLFront) arm(0, far);
+  if (!player.armRFront) arm(1, far);
+  stroke(0.142, ink, hip, shoulder);
+  leg(nearLeg, ink);
+  if (player.armLFront) arm(0, ink);
+  if (player.armRFront) arm(1, ink);
+  ctx.beginPath();
+  ctx.arc(...head, h * 0.076, 0, Math.PI * 2);
+  ctx.strokeStyle = edge;
+  ctx.lineWidth = 2 * gap;
+  ctx.stroke();
+  ctx.fillStyle = ink;
+  ctx.fill();
 }

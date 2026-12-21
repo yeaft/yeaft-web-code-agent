@@ -19,7 +19,6 @@
  *   view    centre x, centre y and height of the stage's picture.
  * Positions are (value * unit + origin); stature and height are value * unit.
  */
-import { CAPTURE } from './capture.js';
 
 /** Index of each joint in a player's `points`. */
 export const JOINT = {
@@ -142,14 +141,3 @@ export function createTrackSampler(spec) {
     };
   };
 }
-
-export const CAPTURE_FRAMES = CAPTURE.at[CAPTURE.at.length - 1];
-export const CAPTURE_FPS = CAPTURE.fps;
-export const RELEASE_FRAME = CAPTURE.release;
-export const PLAYERS = Object.keys(CAPTURE.players);
-export const sampleCapture = createTrackSampler(CAPTURE);
-
-/** The three-point line as it lies in the capture's space: an ellipse [cx, cy, a, b] sheared by `k`. */
-export const ARC = CAPTURE.arc;
-/** The far edge of the floor: y at x = 0 and its slope. */
-export const FLOOR_EDGE = CAPTURE.edge;

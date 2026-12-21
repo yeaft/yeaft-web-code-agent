@@ -1,85 +1,87 @@
-/**
- * Decodes and samples motion-captured basketball possessions onto the shared
- * 19-joint figure format (see hoops/tracks.js).
- *
- * Unlike the old hand-keyed IK puppetry, every play here carries stabilised
- * real-video joint tracks (LEB128 zigzag delta-varint + base64) in court units
- * where the right-hand rim is at HOOP = [286, -155] with HOOP_RADIUS = 12.
- */
+/** One court coordinate system for the drive, shot, net and first bounce. */
 import { createTrackSampler } from './tracks.js';
 
 export const HOOP = [286, -155];
 export const HOOP_RADIUS = 12;
-const GRAVITY = 475;
-
-const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+const BALL_RADIUS = 6.25;
+const GRAVITY = 820;
 const mix = (a, b, t) => a + (b - a) * t;
+function ease(time, from, to) {
+  const t = Math.max(0, Math.min(1, (time - from) / (to - from)));
+  return t * t * (3 - 2 * t);
+}
 
-/**
- * Prepare one motion-captured court possession for `play.js`.
- */
+// Release-to-contact times. The bank hits glass before crossing the rim.
+const shots = {
+  pullup: { flight: 810, view: [114, -114, 308], settle: [130, -100, 268] },
+  floater: { flight: 775, view: [163, -101, 305], settle: [179, -95, 282] },
+  layup: { flight: 495, view: [259, -91, 296], settle: [265, -91, 296], bank: [275, 299, -179] },
+  replay: { flight: 945, view: [115, -123, 332], settle: [110, -100, 272] },
+};
+
+function arc(a, b, ms) {
+  const seconds = (b[0] - a[0]) / 1000;
+  const u = (ms - a[0]) / (b[0] - a[0]);
+  return [mix(a[1], b[1], u), mix(a[2], b[2], u) - GRAVITY * seconds ** 2 * u * (1 - u) / 2];
+}
+
+/** Continue at the entry velocity. The cords arrest lateral motion and slow
+ * the fall before gravity takes over below the net. Time is in seconds. */
+function drop(t, vx, vy) {
+  const exit = 0.145;
+  const drag = Math.min(t, exit);
+  const speed = 155;
+  const depth = vy * drag + (speed - vy) * drag ** 2 / (2 * exit);
+  const fall = t - drag;
+  const floor = -HOOP[1] - BALL_RADIUS;
+  const hit = (Math.sqrt(speed ** 2 + 2 * GRAVITY * (floor - depth)) - speed) / GRAVITY;
+  const bounce = fall - hit;
+  const y = bounce < 0 ? depth + speed * fall + GRAVITY * fall ** 2 / 2
+    : floor - 0.62 * (speed + GRAVITY * hit) * bounce + GRAVITY * bounce ** 2 / 2;
+  const x = Math.sign(vx) * 3 * (1 - Math.exp(-Math.abs(vx) * t / 3)) + vx * 0.08 * fall;
+  return [HOOP[0] + x, HOOP[1] + y];
+}
+
 export function choreograph(spec) {
-  const sampleTrack = createTrackSampler(spec);
-  const frames = spec.at[spec.at.length - 1];
-  const waypoints = spec.waypoints;
-  const targets = waypoints.slice(1);
+  const sample = createTrackSampler(spec);
+  const shot = shots[spec.id];
+  const fire = spec.release * 1000 / spec.fps;
+  const end = [shot.flight, ...HOOP];
+  let release;
 
-  const flight = (ms) => {
-    const seg = waypoints.length > 2 && ms >= waypoints[1][0] ? 1 : 0;
-    const a = waypoints[seg];
-    const b = waypoints[seg + 1];
-    const u = clamp((ms - a[0]) / (b[0] - a[0]), 0, 1);
-    const seconds = (b[0] - a[0]) / 1000;
-    return {
-      x: mix(a[1], b[1], u),
-      y: mix(a[2], b[2], u) - 0.5 * GRAVITY * seconds ** 2 * u * (1 - u),
-      held: false,
-    };
-  };
-
-  let spins = null;
-  const spinAt = (ms) => {
-    if (!spins) {
-      spins = new Float32Array(frames + 2);
-      for (let f = 0; f <= frames; f += 1) {
-        const loose = !sampleTrack(f).ball.held;
-        spins[f + 1] = spins[f] + (loose ? (f >= spec.release ? -(10.5 / spec.fps) : (9.0 / spec.fps)) : 0);
-      }
+  function airborne(ms) {
+    if (!release) {
+      const { ball } = sample(spec.release);
+      release = [0, ball.x, ball.y];
     }
-    if (ms > spec.duration) {
-      return spins[frames] - 0.0105 * (ms - spec.duration);
-    }
-    const frame = clamp((ms / 1000) * spec.fps, 0, frames);
-    const whole = Math.min(frames, Math.floor(frame));
-    return spins[whole] + (spins[whole + 1] - spins[whole]) * (frame - whole);
-  };
+    const from = shot.bank || release;
+    if (shot.bank && ms < shot.bank[0]) return arc(release, shot.bank, ms);
+    if (ms < shot.flight) return arc(from, end, ms);
+    const dt = (end[0] - from[0]) / 1000;
+    return drop((ms - end[0]) / 1000, (end[1] - from[1]) / dt, (end[2] - from[2]) / dt + GRAVITY * dt / 2);
+  }
 
   return {
-    ...spec,
-    targets,
-    flight,
-    spinAt,
+    ...spec, fire, make: fire + shot.flight,
     sample(ms) {
-      const frame = clamp((ms / 1000) * spec.fps, 0, frames);
-      const capture = sampleTrack(frame);
-      if (ms >= spec.fire) {
-        const air = flight(ms);
-        const releaseBall = sampleTrack(spec.release).ball;
-        capture.ball.x = air.x;
-        capture.ball.y = air.y;
-        capture.ball.floor = mix(releaseBall.floor, 0, clamp((ms - spec.fire) / 450, 0, 1));
-        capture.ball.held = false;
-        capture.ball.hidden = false;
+      const capture = sample(ms * spec.fps / 1000);
+      const { players, ball, view } = capture;
+      const elapsed = ms - fire;
+      // Open ahead of the release, then ease back towards the players as
+      // the ball descends. Neither the board nor the shooter leaves frame.
+      const open = ease(elapsed, -780, 0);
+      const settle = ease(elapsed - shot.flight, -290, 130);
+      const target = i => mix(shot.view[i], shot.settle[i], settle);
+      view.x = mix(view.x, target(0), open);
+      view.y = mix(view.y, target(1), open);
+      view.height = mix(view.height, target(2), open);
+      ball.radius = mix(players.hero.size * 0.062, BALL_RADIUS, open);
+      if (elapsed >= 0) {
+        [ball.x, ball.y] = airborne(elapsed);
+        ball.held = ball.hidden = false;
+        ball.floor *= 1 - ease(elapsed, 0, shot.flight);
       }
-      const backMs = Math.max(0, ms - 14);
-      const before = backMs >= spec.fire
-        ? flight(backMs)
-        : sampleTrack(clamp((backMs / 1000) * spec.fps, 0, frames)).ball;
-      return {
-        capture,
-        trail: [capture.ball.x - before.x, capture.ball.y - before.y],
-        spin: spinAt(ms),
-      };
+      return capture;
     },
   };
 }
