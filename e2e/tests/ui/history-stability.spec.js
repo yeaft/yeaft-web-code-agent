@@ -8,7 +8,7 @@ async function openHistory(page, mockAgent, count) {
   const rows = Array.from({ length: 60 }, (_, i) => ({
     id: `m${i + 1}`, seq: i + 1, sessionId, ts: 1700000000000 + i * 1000,
     userTurnId: `turn-${i >> 1}`, role: i % 2 ? 'assistant' : 'user',
-    content: i % 2 ? `Response ${i} ${'Long response. '.repeat(i === 39 || i === 53 ? 640 : 64)}` : `Prompt ${1 + (i >> 1)}:`,
+    content: i % 2 ? `Response ${i} ${'Long response. '.repeat(i === 39 || i === 53 ? 640 : count === 1 ? 1 : 64)}` : `Prompt ${1 + (i >> 1)}:`,
   }));
   const pending = [];
   mockAgent._messageHandlers.push(request => {
@@ -65,6 +65,20 @@ test('loading older turns keeps the reading row mounted and still through the la
   expect(await page.evaluate(() => window.stopProbe())).toEqual([0]);
 });
 
+test('a page arriving at scrollTop zero does not shift the first paragraph on remeasurement', async ({ chatPage: page, mockAgent }) => {
+  const pending = await openHistory(page, mockAgent, 10);
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.locator('.chat-container').evaluate(el => {
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -1, bubbles: true }));
+    el.scrollTop = 0;
+  });
+  await expect.poll(() => pending.length).toBe(1);
+  await recordPrompt(page, 'Prompt 21:');
+  pending[0](20);
+  await expect(page.locator('.turn-rail-track')).toBeVisible();
+  expect(await page.evaluate(() => window.stopProbe())).toEqual([0]);
+});
+
 test('automatic backfill keeps the latest prompt in place', async ({ chatPage: page, mockAgent }) => {
   const pending = await openHistory(page, mockAgent, 3);
   await expect.poll(() => pending.length).toBe(1);
@@ -73,6 +87,47 @@ test('automatic backfill keeps the latest prompt in place', async ({ chatPage: p
   await expect.poll(() => pending.length).toBe(2);
   pending[1](40);
   await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
+  expect(await page.evaluate(() => window.stopProbe())).toEqual([0]);
+});
+
+test('removing the load hint near the bottom preserves a paused reader', async ({ chatPage: page, mockAgent }) => {
+  const pending = await openHistory(page, mockAgent, 3);
+  await expect.poll(() => pending.length).toBe(1);
+  await page.locator('.chat-container').evaluate(el => {
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -1, bubbles: true }));
+    el.scrollTop = el.scrollHeight - el.clientHeight - 20;
+  });
+  await recordPrompt(page, 'Prompt 30:');
+  pending[0](0);
+  await expect(page.locator('.turn-rail-track')).toBeVisible();
+  expect(await page.evaluate(() => window.stopProbe())).toEqual([0]);
+});
+
+test('short tail stays visible when backfill measures a new window above it', async ({ chatPage: page, mockAgent }) => {
+  const pending = await openHistory(page, mockAgent, 1);
+  await expect.poll(() => pending.length).toBe(1);
+  // Deterministic short rows and one unexpectedly tall predecessor.
+  await page.addStyleTag({ content: `
+    .virtual-transcript-item { height: 100px; }
+    .virtual-transcript-item[data-virtual-index="25"] { height: 1800px; }
+  ` });
+  await page.setViewportSize({ width: 1100, height: 980 });
+  await page.locator('.chat-container').evaluate(el => {
+    const gaps = new Set();
+    let raf;
+    function sample() {
+      gaps.add(Math.round(el.scrollHeight - el.scrollTop - el.clientHeight));
+      raf = requestAnimationFrame(sample);
+    }
+    sample();
+    window.stopProbe = async () => {
+      for (let i = 0; i < 10; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+      cancelAnimationFrame(raf);
+      return [...gaps];
+    };
+  });
+  pending[0](0);
+  await expect(page.locator('.turn-rail-track')).toBeVisible();
   expect(await page.evaluate(() => window.stopProbe())).toEqual([0]);
 });
 

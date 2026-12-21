@@ -188,25 +188,30 @@ export default {
       finish?.();
     });
 
+    // A prepend or a measurement can replace a spacer with very different
+    // real heights without changing the last message. Pin the new tail in
+    // the same patch, before an observer can paint the old scroll position.
+    Vue.watch([topSpacerHeight, () => visibleEntries.value[0]?.key], () => {
+      const scroller = scrollEl.value;
+      if (scroller && bottomFollowEnabled.value && props.initialAlign === 'end') {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+    }, { flush: 'post' });
+
     function preserveAnchorAcrossItems(previous, next, generation) {
       const scroller = scrollEl.value;
       if (!scroller || !previous.length || !next.length) return;
-      if (bottomFollowEnabled.value) {
-        if (props.initialAlign !== 'end' || getVirtualItemKey(previous[0]) === getVirtualItemKey(next[0])) return;
-        // Backfill changes the top spacer without changing the last message.
-        // Follow the tail in this patch, not a frame later via ResizeObserver.
-        afterItemsPatched = () => {
-          if (generation !== itemChangeGeneration || !bottomFollowEnabled.value || !scrollEl.value) return;
-          scroller.scrollTop = scroller.scrollHeight;
-        };
-        return;
-      }
+      if (bottomFollowEnabled.value) return;
+      // A removed sibling may already have clamped scrollTop before the
+      // child watcher runs. Use the same pre-layout base as reconcileGeometry.
+      const originDelta = readTranscriptContentTop() - transcriptContentTop;
+      const base = Math.abs(originDelta) >= HEIGHT_CHANGE_THRESHOLD ? geometryScrollTop : scroller.scrollTop;
       const previousLayout = buildVirtualOffsets(previous, heightCache, {
         itemGap: props.itemGap,
         estimateHeight: props.estimateHeight,
       });
       const { visibleStart } = computeVirtualWindowFromLayout(previous, previousLayout, {
-        scrollTop: scroller.scrollTop - transcriptContentTop,
+        scrollTop: base - transcriptContentTop,
         viewportHeight: scroller.clientHeight || viewportHeight.value,
         overscan: 0,
       });
@@ -219,8 +224,7 @@ export default {
       // Project the same viewport BEFORE Vue diffs the rows. Waiting until the
       // next frame evicts the text being read and paints unrelated history.
       const element = itemEls.get(key);
-      const base = scroller.scrollTop;
-      const top = element && element.getBoundingClientRect().top - (readTranscriptContentTop() - transcriptContentTop);
+      const top = element && element.getBoundingClientRect().top - originDelta + scroller.scrollTop - base;
       scrollTop.value = Math.max(0, base + delta);
       const owner = scrollAdjustmentGeneration;
       afterItemsPatched = () => {
@@ -233,11 +237,17 @@ export default {
         // Its measured displacement includes any removed load-more banner;
         // consume queued geometry compensation so it cannot be applied twice.
         cancelPendingBottomFollow({ preserveTarget: true });
+        const mountedStart = virtualWindow.value.start;
         seedMountedHeights();
         transcriptContentTop = readTranscriptContentTop();
         scroller.scrollTop += element.getBoundingClientRect().top - top;
-        // Seeding the overscan row may itself queue a new render.
         scrollTop.value = scroller.scrollTop;
+        // At the very top, fractional DOM heights can move the projection
+        // across a row boundary. Settle the extra predecessor before paint.
+        if (virtualWindow.value.start < mountedStart) {
+          const baseTop = scroller.scrollTop;
+          Vue.nextTick(() => settleNewPredecessors(mountedStart, generation, baseTop));
+        }
       };
     }
 
