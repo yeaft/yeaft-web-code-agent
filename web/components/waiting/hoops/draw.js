@@ -32,14 +32,18 @@ export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdro
   const lift = Math.max(0, ball.floor - ball.y - ball.radius);
   shadow(ctx, drawn.x, camera.y(ball.floor), drawn.radius, colors.ink, 0.19 / (1 + lift / 40));
   if (ball.hidden) drawBall(ctx, drawn, colors);
+  let nearHand;
   for (const role of ['wing', 'big', 'guard', 'hero']) {
     const player = players[role];
     if (!player || player.presence < 0.01) continue;
     const tone = role === 'hero' ? colors.ink : role === 'guard' ? colors.soft : distant;
-    drawPlayer(ctx, camera, player, tone, colors.surface, role === 'hero' ? drawn : null, play.capture.sinceRelease);
+    nearHand = drawPlayer(ctx, camera, player, tone, colors.surface, role === 'hero' ? drawn : null, play.capture.sinceRelease);
   }
   drawNet(ctx, camera, colors, play, false);
-  if (!ball.hidden) drawBall(ctx, drawn, colors);
+  if (!ball.hidden) {
+    drawBall(ctx, drawn, colors);
+    nearHand?.();
+  }
   drawNet(ctx, camera, colors, play, true);
 
   if (play.points > 0) {
