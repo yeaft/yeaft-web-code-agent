@@ -4372,10 +4372,11 @@ export const useChatStore = defineStore('chat', {
       preserveLiveRows = false,
       preserveSessionOwner = false,
       preserveTranscript = false,
+      cacheOnly = false,
     } = {}) {
       const targetAgentId = agentId || null;
       const targetSessionId = sessionId || null;
-      if (!preserveLiveRows) clearSessionTurns(this, targetAgentId, targetSessionId);
+      if (!preserveLiveRows && !cacheOnly) clearSessionTurns(this, targetAgentId, targetSessionId);
       if (!targetAgentId && !targetSessionId) {
         for (const pending of Object.values(this._yeaftTurnDeletePending || {})) {
           settleYeaftTurnDeletion(this, pending, { ok: false, errorCode: 'stale' });
@@ -4384,7 +4385,7 @@ export const useChatStore = defineStore('chat', {
         this.yeaftUnreadSessionKeys = {};
         this.clearYeaftSessionPreview();
         clearCosmosDismissedSignalsForScope(this);
-      } else if (targetAgentId && targetSessionId && !preserveLiveRows) {
+      } else if (targetAgentId && targetSessionId && !preserveLiveRows && !cacheOnly) {
         this.clearYeaftSessionPreview(targetSessionId, targetAgentId);
         this.markYeaftSessionRead(targetSessionId, targetAgentId);
         clearCosmosDismissedSignalsForScope(this, { agentId: targetAgentId, sessionId: targetSessionId });
@@ -4442,6 +4443,13 @@ export const useChatStore = defineStore('chat', {
         ? new Set([scopedConversationId || (targetAgentId === this.currentAgent ? this.yeaftConversationId : null)].filter(Boolean))
         : new Set(Object.values(this.yeaftConversationIdsByAgent || {}).filter(Boolean));
       if (!sessionKey && this.yeaftConversationId) conversationIds.add(this.yeaftConversationId);
+      // A retained source is merged into the new bridge on foreground return.
+      // Discard the same Session there too, or cleared rows can reappear.
+      for (const [owner, promotion] of Object.entries(this._yeaftPendingConversationPromotions || {})) {
+        if ((!sessionKey || owner === targetAgentId) && promotion.sourceConversationId) {
+          conversationIds.add(promotion.sourceConversationId);
+        }
+      }
       const nextMessagesMap = { ...(this.messagesMap || {}) };
       for (const conversationId of conversationIds) {
         if (preserveTranscript || !Array.isArray(nextMessagesMap[conversationId])) continue;

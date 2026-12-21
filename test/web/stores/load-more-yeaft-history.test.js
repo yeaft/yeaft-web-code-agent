@@ -102,6 +102,141 @@ describe('Yeaft conversation loading state', () => {
     expect(hidden(rows, 's', 1)).toBe(true);
   });
 
+  it('retains the entire explicitly paged prefix past 500 turns through delta and terminal cleanup', async () => {
+    const { pruneConversationMessageRetention } = await import('../../../web/stores/helpers/yeaft-history-cache.js');
+    const scope = { agentId: 'agent-1', sessionId: 's', conversationId: 'yeaft-1' };
+    const key = yeaftHistoryIdentityKey(scope.agentId, scope.sessionId);
+    const store = mkStore({ yeaftActiveSessionFilter: 's' });
+    const page = (mode, first, last) => handleYeaftHistoryChunk(store, {
+      ...scope, mode, oldestSeq: first, latestSeq: Math.max(last, 540), hasMore: first > 1,
+      messages: Array.from({ length: last - first + 1 }, (_, index) => {
+        const seq = first + index;
+        return { id: `m${seq}`, seq, role: 'user', content: `Q${seq}`, userTurnId: `u${seq}` };
+      }),
+    });
+    page('recent', 41, 540);
+    page('older', 21, 40);
+    const rows = store.messagesMap[scope.conversationId];
+    expect(rows[0].content).toBe('Q21');
+    expect(store.yeaftSessionHistoryState[key].oldestSeq).toBe(21);
+    page('older', 1, 20);
+    expect(store.yeaftSessionHistoryState[key].hasMore).toBe(false);
+    page('delta', 541, 541);
+    pruneConversationMessageRetention(store, scope);
+    expect(rows.map(row => row.seq)).toEqual(Array.from({ length: 541 }, (_, index) => index + 1));
+    expect(store.yeaftHistoryCacheState[key].ranges).toEqual([{ startSeq: 1, endSeq: 541 }]);
+  });
+
+
+  it('pins the boundary and request metadata while the first older page races terminal delivery', async () => {
+    const { pruneConversationMessageRetention, pruneYeaftHistoryCache } = await import('../../../web/stores/helpers/yeaft-history-cache.js');
+    const scope = { agentId: 'agent-1', sessionId: 's', conversationId: 'yeaft-1' };
+    const key = yeaftHistoryIdentityKey(scope.agentId, scope.sessionId);
+    const rows = [41, 42].map(seq => ({ sessionId: 's', type: 'user', seq, id: `m${seq}` }));
+    const store = mkStore({ yeaftActiveSessionFilter: 's', messagesMap: { 'yeaft-1': rows },
+      yeaftSessionHistoryState: { [key]: { loaded: true, serverOldestFetchedSeq: 41, pendingPageBeforeSeq: 41 } },
+      finishYeaftHistoryLoad(...args) { finishYeaftHistoryLoad(this, ...args); } });
+    const { requestId } = beginYeaftHistoryLoad(store, { ...scope, mode: 'older', preserveLoaded: true });
+    rows.push({ sessionId: 's', type: 'user', seq: 43, id: 'm43' });
+    const limits = { maxTurnsPerSession: 2 };
+    pruneConversationMessageRetention(store, { ...scope, limits });
+    pruneYeaftHistoryCache(store, { ...scope, limits }); // Concurrent outline response.
+    expect(store.yeaftSessionHistoryState[key].pendingPageBeforeSeq).toBe(41);
+    handleYeaftHistoryChunk(store, { ...scope, requestId, mode: 'older', oldestSeq: 40, hasMore: true,
+      messages: [{ id: 'm40', seq: 40, role: 'user', content: 'Q40' }] });
+    expect(rows.map(row => row.seq)).toEqual([40, 41, 42, 43]);
+    expect(store.yeaftSessionHistoryState[key].serverOldestFetchedSeq).toBe(40);
+  });
+
+  it('removes idle history from both bridge projections without losing sibling or live rows', async () => {
+    await import('../../../web/stores/chat.js');
+    const { pruneYeaftHistoryCache, enforceYeaftHistoryBudget } = await import('../../../web/stores/helpers/yeaft-history-cache.js');
+    const { migrateYeaftConversationState, rememberYeaftConversationPromotion } =
+      await import('../../../web/stores/helpers/yeaft-conversation-state.js');
+    for (const readyFirst of [true, false]) {
+      const key = yeaftHistoryIdentityKey('a', 's');
+      const store = mkStore({ ...storeOptions.chat.actions, currentAgent: 'b', yeaftActiveSessionFilter: 'b',
+        yeaftConversationId: 'cb', yeaftConversationIdsByAgent: { a: 'old', b: 'cb' },
+        messagesMap: { old: [{ sessionId: 's', id: 'm1', type: 'user', content: 'stale' },
+          { sessionId: 'other', id: 'm2', type: 'user', content: 'keep' }] },
+        yeaftSessionHistoryState: { [key]: { loaded: true, streamId: 'old' } }, syncActiveYeaftHistoryLoad: vi.fn() });
+      pruneYeaftHistoryCache(store, { agentId: 'a', sessionId: 's', conversationId: 'old' });
+      const ready = () => {
+        migrateYeaftConversationState(store, 'old', 'new', { removeSource: false });
+        rememberYeaftConversationPromotion(store, 'a', 'old', 'new');
+        store.yeaftConversationIdsByAgent.a = 'new';
+      };
+      if (readyFirst) ready();
+      handleYeaftHistoryChunk(store, { agentId: 'a', sessionId: 's', conversationId: 'new', mode: 'delta',
+        messages: [{ id: 'm3', seq: 3, role: 'assistant', content: 'tail' }] });
+      if (!readyFirst) ready();
+      store.messagesMap.old.push({ sessionId: 's', type: 'assistant', isStreaming: true });
+      enforceYeaftHistoryBudget(store, { maxBytes: 0 });
+      expect(store.yeaftHistoryCacheState[key]).toBeDefined();
+      store.messagesMap.old.pop();
+      enforceYeaftHistoryBudget(store, { maxBytes: 0 });
+      expect(store.yeaftHistoryCacheState[key]).toBeUndefined();
+      expect(store.yeaftSessionHistoryState[key]).toBeUndefined();
+      for (const id of ['old', 'new']) expect(store.messagesMap[id].map(row => row.content)).toEqual(['keep']);
+      migrateYeaftConversationState(store, 'old', 'new');
+      expect(store.messagesMap.new.some(row => row.sessionId === 's')).toBe(false);
+    }
+  });
+
+  it('evicts whole idle Sessions by decaying visits per byte, then requires a cold replay', async () => {
+    await import('../../../web/stores/chat.js');
+    const { pruneYeaftHistoryCache, enforceYeaftHistoryBudget, touchYeaftHistoryCache } =
+      await import('../../../web/stores/helpers/yeaft-history-cache.js');
+    const { shouldReplayYeaftSessionHistory } = await import('../../../web/stores/helpers/messages.js');
+    const key = yeaftHistoryIdentityKey;
+    const store = mkStore({ ...storeOptions.chat.actions, currentAgent: 'a', yeaftActiveSessionFilter: 'same',
+      yeaftConversationId: 'ca', yeaftConversationIdsByAgent: { a: 'ca', b: 'cb' },
+      yeaftSessionAgentById: { same: 'b' }, resolveYeaftSessionAgentId: () => 'a', messagesMap: { ca: [], cb: [] },
+      yeaftUnreadSessionKeys: { [key('b', 'same')]: true },
+      isYeaftSessionProcessing: id => id === 'running', syncActiveYeaftHistoryLoad: vi.fn(),
+      transcriptReadingPositions: new Map(),
+    });
+    const add = (agentId, sessionId, length, extra = {}) => {
+      const conversationId = store.yeaftConversationIdsByAgent[agentId];
+      const id = key(agentId, sessionId);
+      store.messagesMap[conversationId].push({ type: 'user', sessionId, seq: 1 },
+        { type: 'assistant', sessionId, seq: 2, toolResult: { content: 'x'.repeat(length) }, ...extra });
+      store.yeaftSessionHistoryState[id] = { loaded: true, latestSeq: 2, generation: 1 };
+      pruneYeaftHistoryCache(store, { agentId, sessionId, conversationId, now: 1 });
+      return id;
+    };
+    const active = add('a', 'same', 9000);
+    const cold = add('b', 'same', 4000);
+    const hot = add('b', 'warm', 5000);
+    const small = add('b', 'tiny', 100);
+    const protectedKeys = [active, add('a', 'running', 8000), add('a', 'pending', 8000, { isStreaming: true }),
+      add('a', 'ask', 8000, { type: 'tool-use', askPending: true }), add('b', 'loading', 8000),
+      add('b', 'unsent', 8000, { type: 'user', deliveryState: 'unconfirmed' })];
+    store.yeaftSessionHistoryState[key('b', 'loading')].loading = true;
+    touchYeaftHistoryCache(store, 'b', 'warm', 2);
+    // Background responses do not count as visits or erase past visits.
+    pruneYeaftHistoryCache(store, { agentId: 'b', sessionId: 'same', conversationId: 'cb', now: 3 });
+    const total = () => Object.values(store.yeaftHistoryCacheState).reduce((n, entry) => n + entry.estimatedBytes, 0);
+    const maxBytes = total() - store.yeaftHistoryCacheState[cold].estimatedBytes;
+    enforceYeaftHistoryBudget(store, { maxBytes }, 4);
+    expect(total()).toBe(maxBytes);
+    expect(store.yeaftHistoryCacheState[hot]).toBeDefined();
+    expect(store.yeaftHistoryCacheState[small]).toBeDefined();
+    expect(store.messagesMap.cb.some(row => row.sessionId === 'same')).toBe(false);
+    expect(store.yeaftSessionHistoryState[cold]).toBeUndefined();
+    expect(shouldReplayYeaftSessionHistory({ sessionState: store.yeaftSessionHistoryState[cold],
+      hasCachedSessionRows: false, force: true })).toBe(true);
+    expect(store.yeaftUnreadSessionKeys[cold]).toBe(true);
+    expect(store.yeaftSessionAgentById.same).toBe('b');
+    expect(store.messagesMap.ca.filter(row => row.sessionId === 'same')).toHaveLength(2);
+    add('b', 'new', 5000);
+    touchYeaftHistoryCache(store, 'b', 'new', 1_800_001);
+    enforceYeaftHistoryBudget(store, { maxBytes: total() - 1 }, 1_800_001);
+    expect(store.yeaftHistoryCacheState[hot]).toBeUndefined();
+    enforceYeaftHistoryBudget(store, { maxBytes: 0 });
+    expect(Object.keys(store.yeaftHistoryCacheState).sort()).toEqual(protectedKeys.sort());
+  });
+
   it('updates cache ranges without serializing bodies or rewriting rows unless a turn is evicted', async () => {
     const { pruneYeaftHistoryCache } = await import('../../../web/stores/helpers/yeaft-history-cache.js');
     const content = vi.fn(() => 'long reply');

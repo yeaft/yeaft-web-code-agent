@@ -26,6 +26,7 @@ import {
 import {
   isDurableYeaftHistoryRow,
   pruneYeaftHistoryCache,
+  enforceYeaftHistoryBudget,
 } from '../yeaft-history-cache.js';
 import { commitYeaftHistoryPage } from '../yeaft-history-pagination.js';
 import { conversationRepositoryFor } from '../conversation-repository.js';
@@ -758,15 +759,13 @@ export function handleYeaftHistoryWindow(store, msg) {
     mode: 'window',
   });
   const incomingWindowRows = formatted.length > 0 ? formatted : promoted;
-  const activeIdentity = activeYeaftHistoryIdentity(store);
   pruneYeaftHistoryCache(store, {
     conversationId,
     agentId: sessionAgentId,
     sessionId,
     incomingRows: incomingWindowRows,
-    activeAgentId: activeIdentity.agentId,
-    activeSessionId: activeIdentity.sessionId,
   });
+  enforceYeaftHistoryBudget(store);
   return conversationId;
 }
 
@@ -1202,14 +1201,12 @@ export function handleYeaftHistoryChunk(store, msg) {
     }
   }
 
-  const activeIdentityBeforeCache = activeYeaftHistoryIdentity(store);
   pruneYeaftHistoryCache(store, {
     conversationId: convId,
     agentId: sessionAgentId,
     sessionId: msgSessionId,
-    incomingRows: formatted,
-    activeAgentId: activeIdentityBeforeCache.agentId,
-    activeSessionId: activeIdentityBeforeCache.sessionId,
+    incomingRows: incomingMessages,
+    mode,
   });
 
   const sessionKey = yeaftHistoryIdentityKey(msg.agentId || null, msgSessionId);
@@ -1281,15 +1278,19 @@ export function handleYeaftHistoryChunk(store, msg) {
       [sessionKey]: nextState,
     };
   }
+  if (!msg.hasMoreAfter) enforceYeaftHistoryBudget(store);
   if (mode === 'delta' && msg.hasMoreAfter === true
       && Number.isFinite(nextState.latestSeq)
       && nextState.latestSeq > Number(msg.afterSeq ?? -1)
       && typeof store.continueYeaftHistoryDelta === 'function') {
-    queueMicrotask(() => store.continueYeaftHistoryDelta(
-      msgSessionId,
-      sessionAgentId,
-      nextState.latestSeq,
-    ));
+    queueMicrotask(() => {
+      // A switch can evict an idle cache between delta pages. Never recreate
+      // its cursor without the prefix, or supersede a newer bootstrap.
+      const current = store.yeaftSessionHistoryState?.[sessionKey];
+      if (current?.loaded && current.generation === nextState.generation && current.latestSeq === nextState.latestSeq) {
+        store.continueYeaftHistoryDelta(msgSessionId, sessionAgentId, nextState.latestSeq);
+      }
+    });
   }
   const activeIdentity = activeYeaftHistoryIdentity(store);
   const activeSessionMatches = activeIdentity.sessionId === (msgSessionId || null);

@@ -163,8 +163,8 @@ function findMatchingRow(rows, incoming) {
 /**
  * Repository boundary for one Pinia chat store. All Yeaft durable history and
  * ephemeral optimistic/streaming rows converge here before the reactive
- * projection changes. IndexedDB stores only `durableRows()` snapshots; live
- * overlays remain memory-only until a persisted history row reconciles them.
+ * projection changes. Both durable history and live overlays are held only
+ * in page memory; the Agent owns the persisted transcript.
  */
 export class ConversationRepository {
   constructor(store) {

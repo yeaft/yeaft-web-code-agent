@@ -169,7 +169,11 @@ A text `@mention` written by a VP is not a runtime handoff. VP-to-VP transfer mu
 
 When you switch Sessions within a page, the conversation returns to the message and paragraph you were reading, even if new replies arrived. If you left at the bottom or selected **Latest**, it keeps following new replies.
 
-The browser caches loaded history in memory, separately for each Agent and Session (normally up to 500 turns). When you return, it displays cached messages first and checks the history version with the Agent for updates. Deletions, version changes, interrupted tools, or an older Agent can require a recent replay. Reloading the page clears both the cache and reading positions.
+Each browser tab caches Session history in memory, separately for each Agent and Session. Automatic retention normally keeps up to 500 turns. Scrolling further back keeps the earlier pages and the latest messages together, even beyond 500 turns.
+
+The tab targets 128 MiB of estimated message data. When over budget it drops whole idle caches, favoring recently and frequently visited Sessions and smaller transcripts. The active Session and ongoing work are protected, so this is not a hard memory limit. Reopening an evicted Session fetches recent history from the Agent. No messages are deleted on the Agent.
+
+When you return to a cached Session, it displays cached messages first and checks the history version with the Agent for updates. Deletions, version changes, interrupted tools, or an older Agent can require a recent replay. Reloading the page (including Ctrl+F5) clears both the cache and reading positions.
 
 Each mark on the right of the transcript represents a question. The current question stands out in higher contrast. Hover or focus the rail to see a faint line marking the rows currently rendered. Hover for a two-line preview, click to jump, or use the arrow keys and Enter. Scroll the rail or drag its thumb independently of the conversation. The upper arrow loads older entries. On Agents with history indexing, browsing loads only outline pages; selecting a distant question requests a bounded history window. **Latest** resumes following new replies.
 
