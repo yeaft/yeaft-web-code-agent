@@ -507,6 +507,27 @@ function askUserToolIdentity(row, toolCallId) {
   ].join('\u0000');
 }
 
+// Compute the resume cursor before projection folds results into their
+// assistant row. Calls can span later user turns, not just adjacent rows.
+function recentHistoryCursor(rows) {
+  const pending = new Set();
+  let safe = Math.max(0, parseSeqFromId(rows[0]?.id) - 1);
+  for (const row of rows) {
+    if (row.role === 'assistant' && Array.isArray(row.toolCalls)) {
+      for (const call of row.toolCalls) {
+        const key = askUserToolIdentity(row, call?.id);
+        if (key) pending.add(key);
+      }
+    } else if (row.role === 'tool') {
+      pending.delete(askUserToolIdentity(row, row.toolCallId));
+    }
+    // The row before the oldest open call is not necessarily safe: a
+    // different call may have started before it and finished after it.
+    if (!pending.size) safe = parseSeqFromId(row.id);
+  }
+  return safe;
+}
+
 function parseAskUserResult(toolCall, toolResult) {
   if (!toolCall || toolCall.name !== 'AskUser' || typeof toolCall.id !== 'string' || !toolCall.id
       || !toolResult || toolResult.isError) return null;
@@ -2745,7 +2766,7 @@ export class ConversationStore {
    * @param {string} sessionId
    * @param {number|null} beforeSeq — exclusive upper bound, or null for newest
    * @param {number} [turnsLimit=DEFAULT_RECENT_TURNS]
-   * @returns {{ messages: object[], oldestSeq: number|null, hasMore: boolean }}
+   * @returns {{ messages: object[], oldestSeq: number|null, hasMore: boolean, latestSeq?: number }} latestSeq is a pair-safe resume cursor for the recent page only.
    */
   loadVisibleBySession(sessionId, beforeSeq, turnsLimit = DEFAULT_RECENT_TURNS, opts = {}) {
     if (!sessionId || !(turnsLimit > 0)) return { messages: [], oldestSeq: null, hasMore: false };
@@ -2775,6 +2796,7 @@ export class ConversationStore {
     const oldestSeq = messages.length ? parseSeqFromId(messages[0].id) : null;
     return {
       messages,
+      ...(Number.isFinite(cutoff) ? {} : { latestSeq: recentHistoryCursor(rows) }),
       oldestSeq: Number.isFinite(oldestSeq) ? oldestSeq : null,
       nextBeforeSeq: Number.isFinite(page.nextBeforeSeq)
         ? Math.min(page.nextBeforeSeq, oldestSeq)
@@ -2842,7 +2864,7 @@ export class ConversationStore {
    * @param {string} sessionId
    * @param {number|null} afterSeq — exclusive lower bound
    * @param {{ limit?: number, maxBytes?: number }} [opts]
-   * @returns {{ messages: object[], latestSeq: number|null, hasMoreAfter: boolean }}
+   * @returns {{ messages: object[], latestSeq: number|null, hasMoreAfter: boolean, blockedByToolPair?: boolean }}
    */
   loadAfterSeqByGroup(sessionId, afterSeq, opts = {}) {
     if (!sessionId) return { messages: [], latestSeq: null, hasMoreAfter: false };
@@ -2852,6 +2874,7 @@ export class ConversationStore {
     if (cutoff === null) return { messages: [], latestSeq: null, hasMoreAfter: false };
     const after = [];
     const pendingToolResultIds = new Set();
+    const unmatchedResults = new Set();
     const completedBeforeCursor = new Set();
     const boundaryAssistants = [];
     let boundaryLookbackRows = 0;
@@ -2910,7 +2933,11 @@ export class ConversationStore {
             if (typeof toolCall?.id === 'string' && toolCall.id) pendingToolResultIds.add(toolCall.id);
           }
         } else if (m.role === 'tool' && typeof m.toolCallId === 'string') {
-          pendingToolResultIds.delete(m.toolCallId);
+          // A legacy or live cursor may already be past the call and a
+          // later user turn. A bare result cannot be projected as a delta.
+          if (m.toolCallId && !pendingToolResultIds.delete(m.toolCallId)) {
+            unmatchedResults.add(askUserToolIdentity(m, m.toolCallId));
+          }
         }
       }
       if (pendingToolResultIds.size === 0 && Number.isFinite(seq)) {
@@ -2936,6 +2963,23 @@ export class ConversationStore {
           const seq = parseSeqFromId(message?.id);
           return Number.isFinite(seq) && seq <= safeCursorSeq;
         });
+    if (unmatchedResults.size) {
+      // Old/live cursors can land between a call and a result across user
+      // turns. Recover only the matching assistants, without replacing an
+      // otherwise valid delta with a shorter recent window. One bounded
+      // reverse scan per page, never one scan per result.
+      const recovered = [];
+      let scanned = 0;
+      for (const row of this.#iterateSessionRows(sessionId, { beforeSeq: cutoff + 1, desc: true, projection: 'transcript' })) {
+        if (++scanned > DELTA_TOOL_PAIR_EXTENSION_CAP) break;
+        if (row.sessionId !== sessionId || row.role !== 'assistant' || !isVisibleConversationRow(row)
+            || !Array.isArray(row.toolCalls)) continue;
+        const matched = row.toolCalls.filter(call => unmatchedResults.delete(askUserToolIdentity(row, call?.id)));
+        if (matched.length) recovered.push({ ...row, toolCalls: matched });
+        if (!unmatchedResults.size) break;
+      }
+      pairSafeRows.unshift(...recovered.reverse());
+    }
     const sliced = pairSanitize(pairSafeRows);
     let hasMoreAfter = false;
     if (stoppedAtBudget) {
@@ -2949,7 +2993,11 @@ export class ConversationStore {
     return {
       messages: projectVisibleSessionMessages(sliced),
       latestSeq: safeCursorSeq,
-      hasMoreAfter,
+      // An unfinished call may outlive its process. Drain any safe prefix
+      // first; at the blocked cursor the bridge must serve a recent window
+      // rather than report that the browser already has the entire tail.
+      hasMoreAfter: hasMoreAfter || (pendingToolResultIds.size > 0 && safeCursorSeq > cutoff),
+      blockedByToolPair: pendingToolResultIds.size > 0 && safeCursorSeq <= cutoff,
     };
   }
 

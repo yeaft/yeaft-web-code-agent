@@ -13,13 +13,13 @@ const middle = native('alpha', 'middle', 'Middle Session');
 const branch = native('alpha', 'branch', 'Branch Session');
 const cli = { ...beta, title: 'CLI Session', catalogKey: 'chat:cli', runtimeProvider: 'copilot',
   routeRef: { runtimeProvider: 'copilot', agentId: 'beta', sessionId: 'cli' } };
-const capabilities = ['workbench_session_routes', 'file_editor', 'creation_workbench_files'];
+const capabilities = ['workbench_session_routes', 'file_editor', 'creation_workbench_files', 'session_history_safe_delta'];
 const agents = [
   { id: 'alpha', name: 'Alpha', online: true, capabilities, conversations: [] },
   { id: 'beta', name: 'Beta', online: true, capabilities, conversations: [] }, // CLI is initially catalog-only
 ];
 
-async function open(page, url, mode, bossTarget = mode === 'cosmos') {
+async function open(page, url, mode, bossTarget = mode === 'cosmos', historyRequests = null) {
   await page.setViewportSize({ width: 1280, height: 800 });
   const { origin, host } = new URL(url);
   await page.route(/.*/, route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -35,6 +35,7 @@ async function open(page, url, mode, bossTarget = mode === 'cosmos') {
   let wire;
   let holdSnapshot = false;
   let held;
+  let releaseDelta;
   await page.routeWebSocket(/.*/, route => {
     if (new URL(route.url()).host !== host) return route.close();
     wire = route;
@@ -58,16 +59,40 @@ async function open(page, url, mode, bossTarget = mode === 'cosmos') {
     });
     route.onMessage(raw => {
       const msg = JSON.parse(String(raw));
-      if (msg.type === 'select_agent') {
+      if (historyRequests && msg.type === 'yeaft_load_history' && msg.sessionId) {
+        if (msg.limit === 0) return;
+        historyRequests.push(msg);
+        const { requestId, sessionId, agentId } = msg;
+        const delta = Number.isFinite(msg.afterSeq);
+        const start = msg.afterSeq ?? 0;
+        const end = delta && agentId === 'beta' ? 62 : 60;
+        const messages = Array.from({ length: end - start }, (_, index) => start + index).map(i => ({
+          id: `m${i + 1}`, seq: i + 1, sessionId, userTurnId: `turn-${i >> 1}`, role: i % 2 ? 'assistant' : 'user',
+          content: i % 2 ? Array.from({ length: 5 }, (_, j) => `${agentId}-${i}-${j} ${'Reading context. '.repeat(24)}`).join('\n\n') : `Question ${i}`,
+        }));
+        const reply = () => push({ type: 'yeaft_history_chunk', requestId, agentId, sessionId, conversationId: `fixture-${agentId}`,
+          mode: delta ? 'delta' : 'recent',
+          ...(sessionId === 'same' ? { streamId: `stream-${agentId}`, revision: 1 } : {}),
+          messages, latestSeq: end, oldestSeq: 1, hasMore: false });
+        if (delta && messages.length) releaseDelta = reply;
+        else reply();
+      } else if (msg.type === 'select_agent') {
         const agent = agents.find(agent => agent.id === msg.agentId);
         if (agent) push({ type: 'agent_selected', agentId: agent.id, agentName: agent.name, requestId: msg.requestId,
           workDir: '/fixture', capabilities, conversations: agent.conversations });
+      } else if (historyRequests && msg.type === 'scheduled_task_notifications_read') {
+        // There are no notification records for the synthetic Sessions.
+        return;
       } else upstream.send(raw);
     });
   });
   await page.goto(url);
   await ready(page);
   return {
+    async deliverDelta() {
+      await expect.poll(() => !!releaseDelta).toBe(true);
+      releaseDelta();
+    },
     snapshot(rows) {
       catalog = rows;
       wire.send(JSON.stringify({ ...snapshot, catalog }));
@@ -134,6 +159,85 @@ test('Classic navigates across Agents and providers, skips a missing row, branch
 });
 
 for (const mode of ['classic', 'cosmos']) {
+  test(`${mode} returns to the same paragraph without replaying cached history`, async ({ page, serverUrl }) => {
+    const requests = [];
+    const wire = await open(page, serverUrl, mode, true, requests);
+    await page.keyboard.press('Alt+Q');
+    await active(page).toEqual(alpha.routeRef);
+    const list = page.locator('.virtual-transcript-scroller:visible');
+    const latest = (agent, index = 59) => list.locator('.turn-text > p').filter({ hasText: `${agent}-${index}-4` });
+    await expect(latest('alpha')).toBeInViewport();
+    if (mode === 'classic') await select(page, beta);
+    else {
+      await page.keyboard.press('Control+k');
+      await page.locator('.cosmos-history-drawer').getByRole('button', { name: new RegExp(beta.title) }).click();
+    }
+    await active(page).toEqual(beta.routeRef);
+    await expect(latest('beta')).toBeInViewport();
+    await list.hover();
+    await page.mouse.wheel(0, -3400);
+    await expect(latest('beta')).not.toBeInViewport();
+    const reading = () => list.evaluate(el => {
+      const top = el.getBoundingClientRect().top;
+      const p = Array.from(el.querySelectorAll('.turn-text > p')).find(p => p.getBoundingClientRect().bottom > top + 24);
+      return p && { id: p.textContent.split(' ')[0], offset: Math.round(p.getBoundingClientRect().top - top) };
+    });
+    await expect.poll(async () => (await reading())?.id).toMatch(/^beta-/);
+    const before = await reading();
+    expect(requests.map(r => r.agentId)).toEqual(['alpha', 'beta']);
+    await page.keyboard.press('Alt+Q');
+    await active(page).toEqual(alpha.routeRef);
+    await expect(latest('alpha')).toBeInViewport();
+    await page.keyboard.press('Alt+W');
+    await active(page).toEqual(beta.routeRef);
+    await expect.poll(async () => (await reading())?.id).toBe(before.id);
+    expect(Math.abs((await reading()).offset - before.offset)).toBeLessThan(4);
+    await wire.deliverDelta();
+    await page.waitForFunction(() => window.Pinia.useChatStore().activeYeaftHistoryState?.latestSeq === 62);
+    expect((await reading()).id).toBe(before.id);
+    await page.locator('.scroll-to-latest:visible').click();
+    await expect(latest('beta', 61)).toBeInViewport();
+    await page.keyboard.press('Alt+Q');
+    await active(page).toEqual(alpha.routeRef);
+    await page.keyboard.press('Alt+W');
+    await expect(latest('beta', 61)).toBeInViewport();
+    await expect.poll(() => requests.length).toBe(6);
+    expect(requests.slice(2).map(r => r.afterSeq)).toEqual([60, 60, 60, 62]);
+    for (const request of requests.slice(2)) {
+      expect(request).toMatchObject({ streamId: `stream-${request.agentId}`, revision: 1 });
+      expect(request.limit).toBeUndefined();
+    }
+    if (mode === 'classic') {
+      // Same Agent, no remount. A legacy Session without a version must
+      // still refresh, as must an explicit click on the active Session.
+      await select(page, alpha);
+      await expect(latest('alpha')).toBeInViewport();
+      await list.hover();
+      await page.mouse.wheel(0, -3400);
+      await expect(latest('alpha')).not.toBeInViewport();
+      await expect.poll(async () => (await reading())?.id).toMatch(/^alpha-/);
+      const anchor = await reading();
+      await select(page, middle);
+      await expect(latest('alpha')).toBeInViewport();
+      await select(page, alpha);
+      await expect.poll(async () => (await reading())?.id).toBe(anchor.id);
+      await select(page, middle);
+      await expect.poll(() => requests.filter(r => r.sessionId === 'middle').length).toBe(2);
+      await page.waitForFunction(() => window.Pinia.useChatStore().activeYeaftHistoryState?.loading === false);
+      await select(page, middle);
+      await expect.poll(() => requests.filter(r => r.sessionId === 'middle').length).toBe(3);
+      for (const request of requests.filter(r => r.sessionId === 'middle')) expect(request.limit).toBeGreaterThan(0);
+      // A rolling downgrade can leave a valid-looking stream cursor in the browser.
+      await page.evaluate(() => {
+        const agent = window.Pinia.useChatStore().agents.find(row => row.id === 'alpha');
+        agent.capabilities = agent.capabilities.filter(c => c !== 'session_history_safe_delta');
+      });
+      await select(page, alpha);
+      await expect.poll(() => requests.at(-1)?.sessionId).toBe('same');
+      expect(requests.at(-1).limit).toBeGreaterThan(0);
+    }
+  });
+
   test(`${mode} Alt+Q then Alt+W restores the source workbench`, async ({ page, serverUrl }) => {
     await open(page, serverUrl, mode, true);
     await page.keyboard.press('Alt+Q');
