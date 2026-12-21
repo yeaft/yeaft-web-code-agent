@@ -1,12 +1,13 @@
-/** A side elevation of the entire basket, registered to the flight path. */
+/** A projected basket, registered to the flight path. */
 import { rgb } from '../stage.js';
-import { BOARD_X, drawFloor, FOOT, HOOP, MID_X } from './floor.js';
+import { BOARD_X, courtAxes, drawFloor, FOOT, HOOP, MID_X } from './floor.js';
 
 const HOOP_RADIUS = 0.75 * FOOT;
 
 export function drawCourt(ctx, camera, colors, width) {
   drawFloor(ctx, camera, colors);
   drawBasket(ctx, camera, colors, width, 1);
+  if (camera.baseline) return;
   // The opposite end is visible on a wide transcript, beyond midcourt.
   const far = { ...camera, x: x => camera.x(2 * MID_X - x) };
   if (far.x(274) < 0) return;
@@ -17,14 +18,23 @@ export function drawCourt(ctx, camera, colors, width) {
 
 function drawBasket(ctx, camera, colors, width, direction) {
   const { x, y, k } = camera;
-  if (Math.min(x(274), x(422)) > width || Math.max(x(274), x(422)) < 0 || y(-155) < 0) return;
+  if (y(-155) < 0) return;
+  if (!camera.baseline && (Math.min(x(274), x(422)) > width || Math.max(x(274), x(422)) < 0)) return;
   // Avoid a disconnected support poking out of the top on wide displays.
   ctx.save();
   ctx.globalAlpha *= Math.min(1, y(-155) / 12);
 
+  const [a, b, c, d] = courtAxes(camera);
+  function project(px, py, z = 0) {
+    const depth = HOOP[0] - px;
+    return [HOOP[0] + a * depth + direction * c * z, py + b * depth + d * z];
+  }
   function path(...points) {
     ctx.beginPath();
-    for (const [px, py] of points) ctx.lineTo(x(px), y(py));
+    for (const point of points) {
+      const [px, py] = project(...point);
+      ctx.lineTo(x(px), y(py));
+    }
     ctx.stroke();
   }
   ctx.lineJoin = 'round';
@@ -39,7 +49,7 @@ function drawBasket(ctx, camera, colors, width, direction) {
   ctx.fill();
   ctx.strokeStyle = rgb(colors.rig);
   function glass(z, height) {
-    return [BOARD_X - direction * 0.18 * z * FOOT, (0.24 * z - height) * FOOT];
+    return [BOARD_X, -height * FOOT, z * FOOT];
   }
   path(glass(3, 9.5), glass(-3, 9.5), glass(-3, 13), glass(3, 13), glass(3, 9.5));
   ctx.fillStyle = rgb(colors.rig, 0.1);
@@ -63,7 +73,7 @@ export function drawNet(ctx, camera, colors, play, front) {
   const r = HOOP_RADIUS * camera.k;
   const t = Math.max(0, play?.sinceMake ?? 0);
   const kick = Math.sin(t * 19) * Math.exp(-t * 5);
-  const side = play?.id === 'layup' ? -1 : 1;
+  const side = camera.baseline ? -1 : 1;
   const depth = play ? (play.capture.ball.y - HOOP[1]) / HOOP_RADIUS : 0;
   const tilt = front ? 1 : -1;
   ctx.lineWidth = Math.max(0.48, r * 0.095);

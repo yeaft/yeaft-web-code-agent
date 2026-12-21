@@ -1,24 +1,24 @@
 /* Keep the figures neutral; reserve orange for the ball and rim. */
 .hoops-scene {
-  --hoops-ink: #26282a;
+  --hoops-ink: #424951;
   --hoops-soft: #82898e;
   --hoops-surface: var(--bg-main);
   --hoops-line: #c9ccce;
   --hoops-rig: #9a9da3;
   --hoops-net: #979b9d;
   --hoops-rim: #e4572e;
-  --hoops-ball: #e07a2e;
+  --hoops-ball: #e97129;
   --hoops-text: var(--text-muted);
 }
 
 [data-theme="dark"] .hoops-scene {
-  --hoops-ink: #e4e6ec;
+  --hoops-ink: #d8dedf;
   --hoops-soft: #92999d;
   --hoops-surface: var(--bg-main);
   --hoops-line: #5a5d62;
   --hoops-rig: #666a72;
   --hoops-net: #8c877f;
   --hoops-rim: #db5530;
-  --hoops-ball: #d9772f;
+  --hoops-ball: #ff994f;
   --hoops-text: var(--text-muted);
 }
