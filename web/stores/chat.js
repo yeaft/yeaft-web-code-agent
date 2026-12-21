@@ -7820,6 +7820,7 @@ export const useChatStore = defineStore('chat', {
       const ownerChanged = !!next && next === prev && !!targetAgentId
         && !!this.currentAgent && targetAgentId !== this.currentAgent;
       const force = !!opts.force || ownerChanged;
+      const repeatedSelection = !force && next === prev;
       this.yeaftActiveSessionFilter = next;
       // Agent selection and catalog projection are one operation. Do this
       // before every history early-return so an already-loaded Session cannot
@@ -7839,7 +7840,6 @@ export const useChatStore = defineStore('chat', {
           if (auth.userId && sidebarCatalogAuthIsCurrent(this, auth)) touchTail([auth.userId, targetAgentId, next]);
         }
       }
-      const repeatedSelection = !force && next === prev;
 
       // Session activation is atomic: commit its owning Agent conversation and
       // both visible pointers before history de-duplication can return early.
