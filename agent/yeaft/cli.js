@@ -1470,6 +1470,8 @@ export async function pruneDeletedSessionTurnsOffline(yeaftDir, sessionId) {
 }
 
 async function main() {
+  // Help must not wait for models.dev or an open stdin pipe from a launcher.
+  if (process.argv.length === 3 && ['--help', '-h'].includes(process.argv[2])) return showHelp();
   const args = parseArgs(process.argv);
   if (args.modelEffort !== null) {
     const normalizedEffort = normalizeEffort(String(args.modelEffort).trim(), true);
@@ -1592,7 +1594,10 @@ async function main() {
     }
   }
 
-  // No input and not interactive — show help
+  showHelp();
+}
+
+function showHelp() {
   console.log('Yeaft Yeaft CLI');
   console.log();
   console.log('Usage:');

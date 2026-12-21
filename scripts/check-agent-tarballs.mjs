@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,6 +41,10 @@ try {
   const results = await ready;
   assert.deepEqual(downloads, []);
   for (const result of results) {
+    if (!binaryHashes[`${process.platform}-${process.arch}`][result.name]) {
+      assert.equal(result.status, 'unsupported');
+      continue;
+    }
     assert.equal(result.source, 'package');
     assert.equal(cli.resolveManagedCliCommand(result.name, options), result.path);
     execFileSync(result.path, ['--version'], { timeout: 5000 });
@@ -51,7 +56,7 @@ try {
   const link = join(temp, 'yeaft');
   if (process.platform !== 'win32') symlinkSync(entry, link);
   writeFileSync(join(temp, 'models_dev_cache.json'), '{}');
-  const help = execFileSync(process.execPath, [process.platform === 'win32' ? entry : link, '--help'], {
+  const { stdout: help } = await promisify(execFile)(process.execPath, [process.platform === 'win32' ? entry : link, '--help'], {
     cwd: temp, env: { ...process.env, YEAFT_DIR: temp }, timeout: 15000, encoding: 'utf8',
   });
   assert.match(help, /--output-format/);
@@ -62,7 +67,15 @@ try {
   });
   const original = results.find(item => item.name === 'rg').path;
   writeFileSync(original, 'invalid executable');
-  assert.equal(cli.resolveManagedCliCommand('rg', { ...options, env: { PATH: '' } }), null);
+  const fallback = { ...options, env: { PATH: '' }, fetchFn: url => {
+    downloads.push(url);
+    return new Response('corrupt archive');
+  } };
+  assert.equal(cli.resolveManagedCliCommand('rg', fallback), null);
+  const retried = await cli.ensureManagedCliTools(fallback);
+  assert.equal(downloads.length, 1);
+  assert.match(retried.find(item => item.name === 'rg').reason, /checksum mismatch/);
+  assert.equal(cli.resolveManagedCliCommand('rg', fallback), null);
 } finally {
   rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
 }
