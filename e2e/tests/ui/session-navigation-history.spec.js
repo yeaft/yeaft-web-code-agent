@@ -158,6 +158,38 @@ test('Classic navigates across Agents and providers, skips a missing row, branch
   await active(page).toEqual(branch.routeRef);
 });
 
+test('scrolling up from the tail compensates a shrinking spacer only once even if the browser clamps scrollTop', async ({ page, serverUrl }) => {
+  await open(page, serverUrl, 'classic');
+  const result = await page.evaluate(async () => {
+    const { default: Transcript } = await import('/components/VirtualTranscript.js');
+    const el = document.body.appendChild(document.createElement('div'));
+    el.style.cssText = 'position:fixed;inset:0;height:800px;overflow:auto;overflow-anchor:none';
+    const transcript = Vue.ref();
+    const items = Array.from({ length: 10 }, (_, i) => ({ id: `row${i}`, height: i === 9 ? 900 : 400 }));
+    const app = Vue.createApp({ render: () => Vue.h(Transcript, {
+      ref: transcript, items, itemGap: 0, initialAlign: 'end',
+      estimateHeight: (row, index) => index === 7 ? 1500 : row.height,
+    }, { default: ({ item }) => Vue.h('div', { style: { height: `${item.height}px` } }) }) });
+    app.mount(el);
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    for (let i = 0; i < 5; i++) await frame();
+    transcript.value.setBottomFollowEnabled(false);
+    const row = el.querySelector('[data-virtual-id="row8"]');
+    const first = el.querySelector('.virtual-transcript-item').dataset.virtualId;
+    el.scrollTop += row.getBoundingClientRect().top + 30;
+    const offsets = [];
+    for (let i = 0; i < 6; i++) {
+      await frame();
+      offsets.push(row.getBoundingClientRect().top);
+    }
+    const previous = row.previousElementSibling?.dataset.virtualId;
+    app.unmount();
+    el.remove();
+    return { first, previous, offsets };
+  });
+  expect(result).toEqual({ first: 'row8', previous: 'row7', offsets: Array(6).fill(-30) });
+});
+
 for (const mode of ['classic', 'cosmos']) {
   test(`${mode} returns to the same paragraph without replaying cached history`, async ({ page, serverUrl }) => {
     const requests = [];
@@ -174,6 +206,20 @@ for (const mode of ['classic', 'cosmos']) {
     }
     await active(page).toEqual(beta.routeRef);
     await expect(latest('beta')).toBeInViewport();
+    // Scroll into the overscan row. Mounting its unmeasured predecessor
+    // must not move this row again once the requested scroll is complete.
+    const drift = await list.evaluate(async el => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      for (let i = 0; i < 5; i++) await frame();
+      const row = el.querySelector('.virtual-transcript-item');
+      const offset = () => row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -500, bubbles: true }));
+      el.scrollTop += offset() + 80;
+      const top = offset();
+      for (let i = 0; i < 6; i++) await frame();
+      return row.isConnected && row.previousElementSibling ? Math.abs(offset() - top) : Infinity;
+    });
+    expect(drift).toBeLessThan(3);
     await list.hover();
     await page.mouse.wheel(0, -3400);
     await expect(latest('beta')).not.toBeInViewport();
@@ -188,8 +234,26 @@ for (const mode of ['classic', 'cosmos']) {
     await page.keyboard.press('Alt+Q');
     await active(page).toEqual(alpha.routeRef);
     await expect(latest('alpha')).toBeInViewport();
+    // The first window itself must contain the saved paragraph. Checking only
+    // the final DOM misses a complete mount and teardown of the latest replies.
+    await page.evaluate(() => {
+      window.firstWindow = new Promise(resolve => {
+        const observer = new MutationObserver(records => {
+          for (const record of records) for (const node of record.addedNodes) {
+            if (node.nodeType !== 1) continue;
+            const transcript = node.matches('.virtual-transcript') ? node : node.querySelector('.virtual-transcript');
+            if (!transcript) continue;
+            observer.disconnect();
+            resolve([...transcript.querySelectorAll('.turn-text > p')].map(p => p.textContent.split(' ')[0]));
+            return;
+          }
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+      });
+    });
     await page.keyboard.press('Alt+W');
     await active(page).toEqual(beta.routeRef);
+    expect(await page.evaluate(() => window.firstWindow)).toContain(before.id);
     await expect.poll(async () => (await reading())?.id).toBe(before.id);
     expect(Math.abs((await reading()).offset - before.offset)).toBeLessThan(4);
     await wire.deliverDelta();

@@ -17,6 +17,7 @@ export default {
     itemGap: { type: Number, default: virtualTranscriptDefaults.itemGap },
     estimateHeight: { type: Function, default: estimateVirtualItemHeight },
     initialAlign: { type: String, default: 'start' },
+    initialItemKey: { type: String, default: '' },
     scrollContainer: { type: String, default: '.chat-container' },
   },
   emits: ['scroll-state'],
@@ -51,7 +52,11 @@ export default {
   setup(props, { emit, expose }) {
     const rootRef = Vue.ref(null);
     const scrollEl = Vue.ref(null);
-    let initialEndPending = props.initialAlign === 'end';
+    // A saved reading position is a mount hint, not a controlled scroll prop.
+    // Evicted/deleted keys and empty cold starts still use normal tail follow.
+    const initialIndex = props.initialItemKey
+      ? props.items.findIndex((item, index) => getVirtualItemKey(item, index) === props.initialItemKey) : -1;
+    let initialEndPending = initialIndex < 0 && props.initialAlign === 'end';
     const scrollTop = Vue.ref(initialEndPending ? Number.MAX_SAFE_INTEGER : 0);
     const viewportHeight = Vue.ref(virtualTranscriptDefaults.viewportHeight);
     const heightCache = Vue.reactive({});
@@ -68,7 +73,7 @@ export default {
     let pendingScrollBaseTop = null;
     let pendingScrollToBottom = false;
     let scrollAdjustmentGeneration = 0;
-    const bottomFollowEnabled = Vue.ref(true);
+    const bottomFollowEnabled = Vue.ref(initialIndex < 0);
     let activeTargetKey = null;
     let activeTargetAlign = 'start';
     let activeTargetOffset = 0;
@@ -114,6 +119,7 @@ export default {
       itemGap: props.itemGap,
       estimateHeight: props.estimateHeight,
     }));
+    if (initialIndex >= 0) scrollTop.value = virtualLayout.value.offsets[initialIndex];
     const virtualWindow = Vue.computed(() => computeVirtualWindowFromLayout(props.items, virtualLayout.value, {
       // Following owns the tail window, even while DOM heights are settling.
       // Selecting rows from a transient/clamped DOM scrollTop can unmount the
@@ -221,8 +227,38 @@ export default {
       if (rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = null;
+        const previousStart = virtualWindow.value.start;
         readScrollState();
+        if (virtualWindow.value.start < previousStart && !bottomFollowEnabled.value && !activeTargetKey) {
+          const generation = itemChangeGeneration;
+          // The browser may clamp scrollTop when a short row replaces a tall
+          // spacer. Apply the delta to the user's position before that patch.
+          const baseTop = scrollTop.value;
+          Vue.nextTick(() => settleNewPredecessors(previousStart, generation, baseTop));
+        }
       });
+    }
+
+    // Scrolling into resident history replaces part of the top spacer with
+    // actual rows. Reconcile only the new rows above the viewport before paint;
+    // waiting for ResizeObserver would show the wrong paragraph for a frame.
+    function settleNewPredecessors(previousStart, generation, baseTop) {
+      const el = scrollEl.value;
+      if (!el || generation !== itemChangeGeneration || bottomFollowEnabled.value || activeTargetKey) return;
+      const { items, visibleStart } = virtualWindow.value;
+      const { heights } = virtualLayout.value;
+      let delta = 0;
+      for (const { key, index } of items) {
+        if (index >= previousStart || index >= visibleStart) break;
+        const height = Math.ceil(itemEls.get(key)?.getBoundingClientRect().height || 0);
+        if (!height || height === heights[index]) continue;
+        heightCache[key] = height;
+        delta += height - heights[index];
+      }
+      if (delta) {
+        el.scrollTop = baseTop + delta;
+        readScrollState();
+      }
     }
 
     function scheduleScrollAdjustment({ delta = 0, baseTop, toBottom = false } = {}, generation = scrollAdjustmentGeneration) {
@@ -473,13 +509,17 @@ export default {
       // real height may be many viewports above the estimate on a phone.
       // Seed the mounted slice before projecting the corrected DOM scrollTop,
       // otherwise that scrollTop can evict the target before the first RAF.
+      seedMountedHeights();
+      scrollTop.value = virtualLayout.value.offsets[safeIndex];
+      scheduleTargetAlignment(key, align);
+      return true;
+    }
+
+    function seedMountedHeights() {
       for (const [mountedKey, element] of itemEls) {
         const height = Math.ceil(element.getBoundingClientRect().height);
         if (height > 0) heightCache[mountedKey] = height;
       }
-      scrollTop.value = virtualLayout.value.offsets[safeIndex];
-      scheduleTargetAlignment(key, align);
-      return true;
     }
 
     function scrollToKey(key, options = {}) {
@@ -522,7 +562,8 @@ export default {
 
     Vue.onMounted(() => {
       scrollEl.value = rootRef.value?.closest?.(props.scrollContainer) || rootRef.value?.parentElement || null;
-      syncInitialPosition();
+      if (initialIndex >= 0) seedMountedHeights();
+      if (initialIndex < 0 || !alignTarget(props.initialItemKey)) syncInitialPosition();
       transcriptContentTop = readTranscriptContentTop();
       geometryScrollTop = Number(scrollEl.value?.scrollTop || 0);
       lastGeometryDOMTop = geometryScrollTop;

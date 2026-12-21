@@ -39,6 +39,46 @@ function mkStore(overrides = {}) {
 
 describe('Yeaft conversation loading state', () => {
 
+  it('projects resident history without reading message bodies or exposing prefetched and other Session rows', async () => {
+    const { sliceScopedYeaftMessagesByRecentTurns: project, hasHiddenScopedYeaftMessageTurns: hidden } =
+      await import('../../../web/stores/helpers/yeaft-message-window.js');
+    const content = vi.fn(() => 'older');
+    const first = { groupId: 's', type: 'user', get content() { return content(); } };
+    const last = { sessionId: 's', type: 'user', content: 'newer' };
+    const rows = [first, { ...last, sessionId: 'other' }, { ...last, _historyWindowPrefetched: true }, last];
+    const visible = project(rows, 's');
+    expect(hidden(rows, 's')).toBe(false);
+    expect(content).not.toHaveBeenCalled();
+    expect(visible).toHaveLength(2);
+    expect(visible[0]).toBe(first);
+    expect(visible[1]).toBe(last);
+    expect(project(rows, 's', 1)).toEqual([last]);
+    expect(hidden(rows, 's', 1)).toBe(true);
+  });
+
+  it('updates cache ranges without serializing bodies or rewriting rows unless a turn is evicted', async () => {
+    const { pruneYeaftHistoryCache } = await import('../../../web/stores/helpers/yeaft-history-cache.js');
+    const content = vi.fn(() => 'long reply');
+    const rows = [
+      { sessionId: 's', seq: 1, type: 'user' },
+      { sessionId: 's', seq: 2, type: 'assistant', get content() { return content(); } },
+      { sessionId: 'other', seq: 3, type: 'user' },
+      { sessionId: 's', seq: 4, type: 'user' },
+    ];
+    const splice = vi.spyOn(rows, 'splice');
+    const store = { messagesMap: { c: rows } };
+    const scope = { agentId: 'a', sessionId: 's', conversationId: 'c' };
+    const summary = () => store.yeaftHistoryCacheState[yeaftHistoryIdentityKey('a', 's')];
+    pruneYeaftHistoryCache(store, scope);
+    pruneYeaftHistoryCache(store, scope);
+    expect(splice).not.toHaveBeenCalled();
+    expect(content).not.toHaveBeenCalled();
+    expect(summary()).toMatchObject({ rangeEpoch: 1, rowCount: 3, ranges: [{ startSeq: 1, endSeq: 2 }, { startSeq: 4, endSeq: 4 }] });
+    pruneYeaftHistoryCache(store, { ...scope, limits: { maxTurnsPerSession: 1 } });
+    expect(rows.map(row => row.seq)).toEqual([3, 4]);
+    expect(summary()).toMatchObject({ rangeEpoch: 2, rowCount: 1, ranges: [{ startSeq: 4, endSeq: 4 }] });
+  });
+
   it('keeps the active Agent cursor intact when a same-id Session chunk arrives late from another Agent', () => {
     const sessionId = 'session_default';
     const agentAKey = yeaftHistoryIdentityKey('agent-a', sessionId);

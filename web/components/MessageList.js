@@ -162,6 +162,7 @@ export default {
           :key="virtualTranscriptIdentity"
           ref="virtualTranscriptRef"
           :items="historyBlocks"
+          :initial-item-key="store.transcriptReadingPositions?.get(virtualTranscriptIdentity)?.itemKey"
           :estimate-height="estimateMessageBlockHeight"
           initial-align="end"
           :overscan="1"
@@ -1855,11 +1856,12 @@ export default {
       const current = () => identity === virtualTranscriptIdentity.value && split === splitActive.value
         && generation === readingTransferGeneration && !!virtualTranscriptRef.value;
       if (!current()) return;
-      // A keyed remount creates a new virtualizer with bottom-follow enabled.
       const transcript = virtualTranscriptRef.value;
       transcript.setBottomFollowEnabled(false);
-      if (!await transcript.scrollToKey(position.itemKey, { align: 'start' }) || !current()) return;
       const findRow = () => transcriptRows(transcript.$el).find(el => el.dataset.msgId === position.rowId);
+      // A warm mount already rendered the saved block. Lane transfers can
+      // still need a random jump when the row isn't in the current window.
+      if (!findRow() && (!await transcript.scrollToKey(position.itemKey, { align: 'start' }) || !current())) return;
       const findBlock = () => {
         const row = findRow();
         const block = row && markdownBlocks(row)[position.blockIndex];
