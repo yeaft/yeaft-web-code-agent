@@ -44,7 +44,7 @@ export async function expectHoopsTimeline() {
     if (frame.sinceMake >= 0 && ball.y <= -131) {
       assert.ok(Math.abs(ball.x - 286) + radius < 12, label);
     }
-    // Account for the 8px/6px top/bottom fades on a nominal 219×100 stage.
+    // Account for the 8px/6px top/bottom fades on a nominal 219Ã—100 stage.
     assert.ok(Math.abs(ball.x - view.x) + radius < 1.095 * view.height, label);
     assert.ok(ball.y - radius > view.y - 0.42 * view.height, label);
     assert.ok(ball.y + radius < view.y + 0.44 * view.height, label);
@@ -80,8 +80,13 @@ export async function expectHoopsTimeline() {
         for (const side of [0, 1]) {
           const planted = run.some(({ points, size }, i) => {
             const next = run[i + 5]?.points;
-            return next && Math.abs(next[9][0] - points[9][0]) > size * 0.08
-              && Math.abs(next[13 + side][0] - points[13 + side][0]) < size * 0.005;
+            if (!next || Math.abs(next[9][0] - points[9][0]) <= size * 0.08) return false;
+            return run.slice(i, i + 6).every(player => {
+              const [x, y] = player.points[13 + side];
+              const floor = side ? player.floorR : player.floorL;
+              return Math.abs(x - points[13 + side][0]) < size * 0.005
+                && Math.abs(floor - y - player.size * 0.075) < size * 0.01;
+            });
           });
           assert.ok(planted, `${id} ${role} foot ${side}`);
         }
