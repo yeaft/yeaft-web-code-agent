@@ -107,7 +107,11 @@
 .turn-rail-more {
   position: absolute;
   bottom: 100%;
-  width: 33px;
+  /* Center on the 12px resting mark, not the wider desktop hit area. */
+  right: 0;
+  width: 34px;
+  display: grid;
+  place-items: center;
   height: 26px;
   padding: 0;
   cursor: pointer;

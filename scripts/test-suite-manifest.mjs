@@ -128,6 +128,7 @@ export const E2E_TEST_FILES = Object.freeze([
   "e2e/tests/ui/query-progress.spec.js",
   "e2e/tests/ui/response-presentation.spec.js",
   "e2e/tests/ui/scheduled-tasks.spec.js",
+  "e2e/tests/ui/history-stability.spec.js",
   "e2e/tests/ui/session-navigation-history.spec.js",
   "e2e/tests/ui/session-fork-merge.spec.js",
   "e2e/tests/ui/session-parallel-turns.spec.js",
