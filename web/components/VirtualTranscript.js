@@ -179,37 +179,66 @@ export default {
       if (!alignInitialEnd()) readScrollState();
     }
 
-    function offsetForKey(items, key) {
-      const index = items.findIndex((item, itemIndex) => getVirtualItemKey(item, itemIndex) === key);
-      if (index < 0) return null;
-      const layout = buildVirtualOffsets(items, heightCache, {
-        itemGap: props.itemGap,
-        estimateHeight: props.estimateHeight,
-      });
-      return layout.offsets[index] || 0;
-    }
+    // The sibling mutation observer can read the old DOM scrollTop before
+    // nextTick. Finish the handoff in Vue's post-patch phase, before it runs.
+    let afterItemsPatched = null;
+    Vue.onUpdated(() => {
+      const finish = afterItemsPatched;
+      afterItemsPatched = null;
+      finish?.();
+    });
 
     function preserveAnchorAcrossItems(previous, next, generation) {
       const scroller = scrollEl.value;
-      if (!scroller || bottomFollowEnabled.value || previous.length === 0 || next.length === 0) return;
+      if (!scroller || !previous.length || !next.length) return;
+      if (bottomFollowEnabled.value) {
+        if (props.initialAlign !== 'end' || getVirtualItemKey(previous[0]) === getVirtualItemKey(next[0])) return;
+        // Backfill changes the top spacer without changing the last message.
+        // Follow the tail in this patch, not a frame later via ResizeObserver.
+        afterItemsPatched = () => {
+          if (generation !== itemChangeGeneration || !bottomFollowEnabled.value || !scrollEl.value) return;
+          scroller.scrollTop = scroller.scrollHeight;
+        };
+        return;
+      }
       const previousLayout = buildVirtualOffsets(previous, heightCache, {
         itemGap: props.itemGap,
         estimateHeight: props.estimateHeight,
       });
-      const previousWindow = computeVirtualWindowFromLayout(previous, previousLayout, {
-        scrollTop: scroller.scrollTop || 0,
+      const { visibleStart } = computeVirtualWindowFromLayout(previous, previousLayout, {
+        scrollTop: scroller.scrollTop - transcriptContentTop,
         viewportHeight: scroller.clientHeight || viewportHeight.value,
         overscan: 0,
       });
-      const anchorIndex = Math.min(previous.length - 1, previousWindow.visibleStart);
-      const anchorKey = getVirtualItemKey(previous[anchorIndex], anchorIndex);
-      const previousOffset = previousLayout.offsets[anchorIndex] || 0;
-      Vue.nextTick(() => {
-        if (generation !== itemChangeGeneration) return;
-        const nextOffset = offsetForKey(next, anchorKey);
-        if (!Number.isFinite(nextOffset)) return;
-        scheduleScrollAdjustment({ delta: nextOffset - previousOffset });
-      });
+      const key = getVirtualItemKey(previous[visibleStart], visibleStart);
+      const index = itemIndexByKey.get(key);
+      if (index == null) return;
+      const delta = virtualLayout.value.offsets[index] - previousLayout.offsets[visibleStart];
+      if (!delta) return;
+
+      // Project the same viewport BEFORE Vue diffs the rows. Waiting until the
+      // next frame evicts the text being read and paints unrelated history.
+      const element = itemEls.get(key);
+      const base = scroller.scrollTop;
+      const top = element && element.getBoundingClientRect().top - (readTranscriptContentTop() - transcriptContentTop);
+      scrollTop.value = Math.max(0, base + delta);
+      const owner = scrollAdjustmentGeneration;
+      afterItemsPatched = () => {
+        if (generation !== itemChangeGeneration || owner !== scrollAdjustmentGeneration || !scrollEl.value) return;
+        if (!element || itemEls.get(key) !== element) {
+          scroller.scrollTop = base + delta;
+          return;
+        }
+        // The first real predecessor may be much taller than its estimate.
+        // Its measured displacement includes any removed load-more banner;
+        // consume queued geometry compensation so it cannot be applied twice.
+        cancelPendingBottomFollow({ preserveTarget: true });
+        seedMountedHeights();
+        transcriptContentTop = readTranscriptContentTop();
+        scroller.scrollTop += element.getBoundingClientRect().top - top;
+        // Seeding the overscan row may itself queue a new render.
+        scrollTop.value = scroller.scrollTop;
+      };
     }
 
     function scheduleReadScrollState() {
