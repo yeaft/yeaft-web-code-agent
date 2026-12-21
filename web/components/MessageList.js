@@ -1,3 +1,4 @@
+import { RECENT_HISTORY_TURNS } from '../stores/helpers/yeaft-reload-tail.js';
 import { useAuthStore } from '../stores/auth.js';
 import AgentInstaller from './AgentInstaller.js';
 import MessageItem from './MessageItem.js';
@@ -115,7 +116,7 @@ export default {
       </div>
 
       <!-- Messages when in conversation -->
-      <div v-else class="messages" :class="{ 'has-concurrent-turns': splitActive }">
+      <div v-else class="messages" :class="{ 'has-concurrent-turns': splitActive, 'history-tail': partialTail }">
         <!-- A tool-only reply has no transcript row; parallel lanes already announce their state. -->
         <span v-if="toolsInStatus" class="response-sr-only session-tool-only-status" role="status">{{ !splitActive && turnProjection.hasToolOnlyResponse ? $t('chat.concurrent.running') : '' }}</span>
         <span v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" class="response-sr-only session-waiting-stage-status" role="status">{{ unannouncedWaitingStatuses.map(item => item.label ? (item.label + ': ' + $t('yeaft.vpTimeline.status.' + item.stage)) : $t('yeaft.vpTimeline.status.' + item.stage)).join('; ') }}</span>
@@ -884,7 +885,38 @@ export default {
     });
     const turnGroups = Vue.computed(() => turnProjection.value.turns);
 
+    // Coalesce fast bootstrap pages before mounting Markdown and rail ticks.
+    // Never hide an existing pane (cache, manual refresh or a live response).
+    const partialTail = Vue.ref(false);
+    const batching = Vue.ref(false);
+    let batchTimer;
+    function endBatch() {
+      clearTimeout(batchTimer);
+      batching.value = false;
+    }
+    Vue.onBeforeUnmount(endBatch);
+    Vue.watch([virtualTranscriptIdentity, () => store.activeYeaftHistoryState], ([identity, load], [previous, before]) => {
+      if (identity !== previous) {
+        endBatch();
+        partialTail.value = false;
+        return;
+      }
+      const firstPage = store.currentView === 'yeaft' && before?.loading && !before.loaded
+        && load?.loaded && load.mode === 'recent' && !load.loading;
+      if (!firstPage && !batching.value) return;
+      if (!load?.serverHasMore || load.error || load.paginationError || (!firstPage && load.mode !== 'prefetch')
+          || store.messages.some(row => !row.isHistory)
+          || store.messages.filter(row => row.type === 'user').length >= RECENT_HISTORY_TURNS) {
+        endBatch();
+      } else if (firstPage) {
+        partialTail.value = true;
+        batching.value = true;
+        batchTimer = setTimeout(endBatch, 180);
+      }
+    });
+    const waitingForBatch = Vue.computed(() => batching.value && store.messages.every(row => row.isHistory));
     const messageBlocks = Vue.computed(() => {
+      if (waitingForBatch.value) return [];
       // Group one user row plus the following AI replies into one virtual item.
       // That keeps reply context attached during virtualization. VirtualTranscript
       // limits DOM mounting, so response bodies do not need a second collapse layer.
@@ -1106,7 +1138,7 @@ export default {
 
     const showInitialMessagesLoading = Vue.computed(() => {
       if (!store.activeConversationId || messageBlocks.value.length > 0) return false;
-      if (store.currentView === 'yeaft') return !!store.yeaftInitialHistoryLoading;
+      if (store.currentView === 'yeaft') return waitingForBatch.value || !!store.yeaftInitialHistoryLoading;
       return !!store.sessionLoading;
     });
 
@@ -2153,6 +2185,7 @@ export default {
       hasStreamingMessage,
       nowMs,
       showTypingDots,
+      partialTail,
       showInitialMessagesLoading,
       showYeaftOlderHistoryLoading,
       showSessionLoadingOverlay,

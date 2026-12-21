@@ -2,6 +2,8 @@
  * Authentication store for managing login state
  */
 import { LEGACY_PRODUCT_SURFACES_ENABLED } from '../utils/legacy-product-surfaces.js';
+import { discardReloadTail } from './helpers/yeaft-reload-tail.js';
+import { warmTailDatabase } from './helpers/yeaft-tail-db.js';
 import { decodeKey } from '../utils/encryption.js';
 import {
   bindWorkCenterBrowserOwner,
@@ -44,6 +46,8 @@ function bindYeaftHistoryOwner(ownerId) {
   const nextOwnerId = String(ownerId || '').trim() || null;
   try { globalThis.Pinia?.useChatStore?.()?.bindScheduledTaskNotificationOwner?.(nextOwnerId); } catch {}
   if (activeYeaftHistoryOwnerId !== nextOwnerId) {
+    if (activeYeaftHistoryOwnerId) discardReloadTail(activeYeaftHistoryOwnerId);
+    if (nextOwnerId) warmTailDatabase();
     clearYeaftHistoryMemory();
     clearVpBrowserState();
   }
@@ -51,11 +55,13 @@ function bindYeaftHistoryOwner(ownerId) {
 }
 
 function clearYeaftHistoryOwner() {
+  const cleanup = discardReloadTail(activeYeaftHistoryOwnerId);
   try { globalThis.Pinia?.useChatStore?.()?.bindScheduledTaskNotificationOwner?.(null); } catch {}
   clearPluginBrowserState();
   clearVpBrowserState();
   clearYeaftHistoryMemory();
   activeYeaftHistoryOwnerId = null;
+  return cleanup;
 }
 
 const SESSION_REFRESH_INTERVAL_MS = 30 * 60 * 1000;
@@ -830,6 +836,7 @@ export const useAuthStore = defineStore('auth', {
         this.userId = profile?.userId || null;
         if (LEGACY_PRODUCT_SURFACES_ENABLED) bindWorkCenterBrowserOwner(this.userId);
         if (previousUserId !== this.userId) {
+          discardReloadTail(activeYeaftHistoryOwnerId);
           clearYeaftHistoryMemory();
           clearVpBrowserState();
         }
@@ -1081,7 +1088,7 @@ export const useAuthStore = defineStore('auth', {
     reset() {
       const hadSession = Boolean(this.isAuthenticated || this.userId);
       if (LEGACY_PRODUCT_SURFACES_ENABLED) clearWorkCenterBrowserOwner();
-      clearYeaftHistoryOwner();
+      const cleanup = clearYeaftHistoryOwner();
       if (hadSession) {
         clearLocalCosmosPreferences(undefined, { includeUiMode: true });
         try {
@@ -1110,6 +1117,7 @@ export const useAuthStore = defineStore('auth', {
       this.qrCode = null;
       this.error = null;
       this.loading = false;
+      return cleanup;
     }
   }
 });

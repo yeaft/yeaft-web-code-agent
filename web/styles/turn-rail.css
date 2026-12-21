@@ -12,6 +12,9 @@
   /* Leave 36px for preview/selection beside the independent 10px drag strip. */
   .chat-container { --turn-rail-width: 46px; }
 }
+/* Only this scrollport is redundant. Keep native input and nested scrollbars. */
+.chat-container:has(> .turn-rail-host.has-rail) { scrollbar-width: none; }
+.chat-container:has(> .turn-rail-host.has-rail)::-webkit-scrollbar { display: none; }
 .chat-container > .turn-rail-host.has-rail ~ .messages {
   padding-inline-end: max(var(--turn-rail-width), var(--c-drawer-gutter, 0px)) !important;
 }

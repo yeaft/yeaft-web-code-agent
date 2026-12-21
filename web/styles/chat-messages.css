@@ -452,8 +452,15 @@
   outline-offset: 1px;
 }
 
-/* Initial message history loading */
+/* Short partial pages have no scroll range. Give the tail the same bottom
+   edge as a full page while older turns fill the missing space above it. */
+.messages.history-tail { min-height: 100%; }
+.messages.history-tail > .virtual-transcript { margin-block-start: auto; }
+
+/* Avoid a spinner flash when the first reply is faster than a human glance. */
+@keyframes show-history-loader { from { opacity: 0; } to { opacity: 1; } }
 .initial-message-loading {
+  animation: show-history-loader 80ms ease 180ms backwards;
   min-height: 240px;
   display: flex;
   flex-direction: column;
