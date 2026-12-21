@@ -30,6 +30,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { join } from 'path';
 import { loadConfig } from './config.js';
+import { flushAgentPerfTrace, recordAgentPerfTrace } from './perf-trace.js';
 import { DebugTrace } from './debug-trace.js';
 import { loadSession } from './session.js';
 import { listModels, normalizeEffort, resolveModel, parseModelRef, resolveContextWindow, resolveMaxOutputTokens } from './models.js';
@@ -941,6 +942,15 @@ async function runStreamJson(config, args) {
   console.info = writeDiagnostic;
   console.debug = writeDiagnostic;
 
+  // Anonymous text input gets a fresh UUID and exactly one root prompt. There
+  // is no earlier turn to recall and no next prompt to benefit from warming
+  // the SQLite index. A referenced rebuild worker would keep Node alive even
+  // after delivery. Keep canonical persistence and task rescue unchanged.
+  const oneShot = !args.sessionId && !input;
+  const timing = oneShot && process.env.YEAFT_CLI_TIMING === '1';
+  const tracePhase = (phase, extra = {}) => {
+    if (timing) recordAgentPerfTrace(config, { traceId: sessionId, sessionId, phase, ...extra });
+  };
   const streamExcludeTools = args.inputFormat === 'stream-json'
     ? CLI_PEER_TOOL_NAMES
     : [...CLI_PEER_TOOL_NAMES, 'AskUser'];
@@ -953,6 +963,7 @@ async function runStreamJson(config, args) {
     skipMCP: args.skipMCP,
     skipSkills: args.skipSkills,
     excludeTools: streamExcludeTools,
+    onConfigLoaded: oneShot ? runtime => { runtime.yeaft.relatedTurnsLimit = 0; } : null,
     configOverrides: {
       ...effectiveConfig,
       ...(effectiveConfig.modelEffort ? { modelEffort: effectiveConfig.modelEffort } : {}),
@@ -960,6 +971,13 @@ async function runStreamJson(config, args) {
     managedCliReady: args.managedCliReady,
   });
   const { engine, conversationStore, skillManager, toolRegistry } = loaded;
+  if (timing) {
+    tracePhase('cli.ready', { durationMs: performance.now(), detail: args.startupTiming });
+    process.once('exit', () => {
+      tracePhase('cli.exit', { durationMs: performance.now() });
+      flushAgentPerfTrace(config);
+    });
+  }
   const todoState = { value: [] };
   const asyncTaskOwners = new Map();
   const rescuedTaskIds = new Set();
@@ -1232,6 +1250,7 @@ async function runStreamJson(config, args) {
     const turnOptions = {
       prompt,
       messages: loadStreamHistory(),
+      ...(timing ? { inboundEnvelope: { _perfTraceId: sessionId } } : {}),
       sessionId,
       workDir,
       model: loaded.config.model,
@@ -1253,6 +1272,7 @@ async function runStreamJson(config, args) {
   };
 
   const recordResult = (result) => {
+    tracePhase('cli.result', { durationMs: performance.now(), ok: result?.is_error === false });
     hadError ||= result?.is_error === true;
     return result;
   };
@@ -1289,6 +1309,7 @@ async function runStreamJson(config, args) {
     await drainTaskLifecycle();
     await sessionRunner?.close();
     await loaded.shutdown();
+    tracePhase('cli.shutdown', { durationMs: performance.now() });
     console.log = originalConsole.log;
     console.info = originalConsole.info;
     console.debug = originalConsole.debug;
@@ -1495,6 +1516,7 @@ async function main() {
     return;
   }
 
+  args.startupTiming = { entryMs: performance.now() };
   // Prime the models.dev community catalog so resolveContextWindow /
   // resolveMaxOutputTokens — called synchronously from loadConfig and the
   // engine hot path — can return real per-model limits instead of falling
@@ -1508,6 +1530,7 @@ async function main() {
     // best-effort; resolver falls back to config / DEFAULT.
   }
 
+  args.startupTiming.catalogReadyMs = performance.now();
   // Load config with CLI overrides (for --trace queries and dry-run, no session needed)
   const config = loadConfig({
     model: args.model,
@@ -1532,14 +1555,20 @@ async function main() {
   }
 
   const prepareManagedCli = async () => {
-    args.managedCliReady = ensureManagedCliTools({ yeaftDir: config.dir });
-    args.managedCliReady.then(results => {
-      if (results.some(result => result.status === 'installed')) {
-        console.error(`[Yeaft] managed CLI tools: ${summarizeManagedCliResults(results)}`);
-      }
-    }).catch(error => {
-      console.error(`[Yeaft] managed CLI setup failed; using built-in fallbacks: ${error?.message || error}`);
-    });
+    // A one-shot CLI must not need GitHub connectivity to run a prompt.
+    // Keep the resolved empty readiness handle for the native Node fallbacks;
+    // still activate an already verified rg for child shells below.
+    const oneShot = !args.interactive && !args.sessionId && args.inputFormat === 'text';
+    if (!oneShot || process.env.YEAFT_SKIP_MANAGED_CLI_INSTALLS === 'false') {
+      args.managedCliReady = ensureManagedCliTools({ yeaftDir: config.dir });
+      args.managedCliReady.then(results => {
+        if (results.some(result => result.status === 'installed')) {
+          console.error(`[Yeaft] managed CLI tools: ${summarizeManagedCliResults(results)}`);
+        }
+      }).catch(error => {
+        console.error(`[Yeaft] managed CLI setup failed; using built-in fallbacks: ${error?.message || error}`);
+      });
+    }
     try {
       await prepareManagedCliToolEnvironment(args.managedCliReady, 'rg', {
         yeaftDir: config.dir,
@@ -1564,6 +1593,7 @@ async function main() {
       throw new Error('stream-json output requires a prompt, piped stdin, or --input-format stream-json');
     }
     await prepareManagedCli();
+    args.startupTiming.rgReadyMs = performance.now();
     await runStreamJson(config, args);
     return;
   }
