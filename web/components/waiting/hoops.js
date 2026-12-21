@@ -1,4 +1,4 @@
-// Basketball waiting stage: four tracked drives and continuous court finishes.
+// Basketball waiting stage: tracked and keyed possessions and continuous court finishes.
 import { resolveHoopsCamera } from './hoops/camera.js';
 import { drawHoopsFrame } from './hoops/draw.js';
 import { HOOPS_POSTER_MS, HOOPS_STILLS, resolveHoopsPlay } from './hoops/play.js';
