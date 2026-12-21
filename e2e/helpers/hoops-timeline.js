@@ -31,18 +31,14 @@ export async function expectHoopsTimeline() {
 
   last = undefined;
   for (const frame of frames) {
-    const court = frame.shot === 'court' && frame.id !== 'replay';
-    if (!court) {
-      if (frame.id !== 'replay' && frame.beat === 'swish' && frame.ball.y < 2) {
-        expect(Math.abs(frame.ball.x)).toBeLessThan(0.5);
-      }
-      last = undefined;
-      continue;
-    }
+    expect(frame.shot).toBe('court');
     const { players, ball, view } = frame.capture;
     expect(Object.keys(players)).toContain('guard');
     const ballXY = [ball.x, ball.y];
-    const radius = players.hero.size * 0.0617;
+    const { radius } = ball;
+    if (frame.sinceMake >= 0 && ball.y <= -131) {
+      expect(Math.abs(ball.x - 286) + radius).toBeLessThan(12);
+    }
     // Account for the 8px/6px top/bottom fades on a nominal 219×100 stage.
     expect(Math.abs(ball.x - view.x) + radius).toBeLessThan(1.095 * view.height);
     expect(ball.y - radius).toBeGreaterThan(view.y - 0.42 * view.height);
@@ -61,18 +57,23 @@ export async function expectHoopsTimeline() {
 
   const opening = frames.filter(frame => frame.id === 'pullup');
   const release = opening.findIndex(frame => frame.beat === 'release');
-  const cut = opening.findIndex(frame => frame.shot === 'rim');
   const make = opening.findIndex(frame => frame.beat === 'swish');
   expect(release * frameMs).toBeLessThan(2300);
   expect((make - release) * frameMs).toBeLessThan(1000);
-  expect((make - cut) * frameMs).toBeLessThan(150);
-  for (const id of ['pullup', 'floater', 'layup']) {
-    const index = frames.findIndex(frame => frame.id === id && frame.shot === 'rim');
-    const before = frames[index - 1];
-    const inRim = frames[index];
-    const { x, y } = before.capture.ball;
-    expect(distance([x, y], [286 + 12 * inRim.ball.x, -155 + 12 * inRim.ball.y])).toBeLessThan(14);
-    expect(Math.abs(before.spin - inRim.ball.spin)).toBeLessThan(0.25);
+  for (const id of ['pullup', 'floater', 'layup', 'replay']) {
+    const play = frames.filter(frame => frame.id === id);
+    const finish = play.slice(play.findIndex(frame => frame.beat === 'release'));
+    const through = finish.findIndex(frame => frame.beat === 'swish');
+    expect(finish[through - 1].capture.ball.y).toBeLessThan(-155);
+    expect(finish[through].capture.ball.y).toBeGreaterThanOrEqual(-155);
+    expect(finish.some(frame => frame.capture.ball.y > -12)).toBe(true);
+    // The full board, basket and shooter share the frame after release.
+    for (const { capture: { view, players } } of finish) {
+      expect(339 - view.x).toBeLessThan(1.09 * view.height);
+      expect(view.y + 210).toBeLessThan(0.45 * view.height);
+      expect(players.hero.points.every(([x, y]) => Math.abs(x - view.x) < 1.09 * view.height
+        && Math.abs(y - view.y) < 0.44 * view.height)).toBe(true);
+    }
   }
   expect(resolveHoopsPlay(HOOPS_POSTER_MS)).toMatchObject({ shot: 'court', capture: { ball: { held: true } } });
   expect(HOOPS_STILLS.every((ms, i) => ms >= 0 && ms < HOOPS_LOOP_MS && (i === 0 || ms > HOOPS_STILLS[i - 1]))).toBe(true);

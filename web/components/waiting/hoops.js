@@ -1,4 +1,4 @@
-// Basketball waiting stage: four real motion-captured possessions rendered as crisp minimalist ink silhouettes.
+// Basketball waiting stage: four tracked drives and continuous court finishes.
 import { resolveHoopsCamera } from './hoops/camera.js';
 import { drawHoopsFrame } from './hoops/draw.js';
 import { HOOPS_POSTER_MS, HOOPS_STILLS, resolveHoopsPlay } from './hoops/play.js';
@@ -12,8 +12,8 @@ export const scene = {
   stills: HOOPS_STILLS,
   tokens: {
     ink: '--hoops-ink', soft: '--hoops-soft', surface: '--hoops-surface',
-    line: '--hoops-line', arc: '--hoops-arc', rig: '--hoops-rig', net: '--hoops-net', rim: '--hoops-rim',
-    ball: '--hoops-ball', seam: '--hoops-seam', glint: '--hoops-glint', shade: '--hoops-shade', text: '--hoops-text',
+    line: '--hoops-line', rig: '--hoops-rig', net: '--hoops-net', rim: '--hoops-rim',
+    ball: '--hoops-ball', text: '--hoops-text',
   },
   paint(ctx, { elapsedMs, width, height, colors, core, backdrop }) {
     const play = resolveHoopsPlay(elapsedMs);

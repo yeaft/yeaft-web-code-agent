@@ -1,37 +1,24 @@
-/* Colours of the basketball waiting animation (components/waiting/hoops.js).
-   Minimalist ink-and-graphite visual language matching the Dragon Ball waiting
-   scene: athletes are crisp monochrome silhouettes in ink and slate tones on
-   the bare court line art, while the warm orange basketball and rim carry the
-   single focal accent. */
-
+/* Keep the figures neutral; reserve orange for the ball and rim. */
 .hoops-scene {
-  --hoops-ink: #252830;
-  --hoops-soft: #7e8594;
+  --hoops-ink: #26282a;
+  --hoops-soft: #82898e;
   --hoops-surface: var(--bg-main);
-  --hoops-line: #d6d1c9;
-  --hoops-arc: #b5afa6;
+  --hoops-line: #c9ccce;
   --hoops-rig: #9a9da3;
-  --hoops-net: #b9b4ab;
+  --hoops-net: #979b9d;
   --hoops-rim: #e4572e;
   --hoops-ball: #e07a2e;
-  --hoops-seam: #5a2a10;
-  --hoops-glint: #ffecd0;
-  --hoops-shade: #1f2230;
   --hoops-text: var(--text-muted);
 }
 
 [data-theme="dark"] .hoops-scene {
   --hoops-ink: #e4e6ec;
-  --hoops-soft: #7b8396;
+  --hoops-soft: #92999d;
   --hoops-surface: var(--bg-main);
   --hoops-line: #3a3733;
-  --hoops-arc: #565049;
   --hoops-rig: #666a72;
   --hoops-net: #8c877f;
   --hoops-rim: #db5530;
   --hoops-ball: #d9772f;
-  --hoops-seam: #4a210b;
-  --hoops-glint: #ffe2bd;
-  --hoops-shade: #07080c;
   --hoops-text: var(--text-muted);
 }
