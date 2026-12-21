@@ -158,6 +158,38 @@ test('Classic navigates across Agents and providers, skips a missing row, branch
   await active(page).toEqual(branch.routeRef);
 });
 
+test('scrolling up from the tail compensates a shrinking spacer only once even if the browser clamps scrollTop', async ({ page, serverUrl }) => {
+  await open(page, serverUrl, 'classic');
+  const result = await page.evaluate(async () => {
+    const { default: Transcript } = await import('/components/VirtualTranscript.js');
+    const el = document.body.appendChild(document.createElement('div'));
+    el.style.cssText = 'position:fixed;inset:0;height:800px;overflow:auto;overflow-anchor:none';
+    const transcript = Vue.ref();
+    const items = Array.from({ length: 10 }, (_, i) => ({ id: `row${i}`, height: i === 9 ? 900 : 400 }));
+    const app = Vue.createApp({ render: () => Vue.h(Transcript, {
+      ref: transcript, items, itemGap: 0, initialAlign: 'end',
+      estimateHeight: (row, index) => index === 7 ? 1500 : row.height,
+    }, { default: ({ item }) => Vue.h('div', { style: { height: `${item.height}px` } }) }) });
+    app.mount(el);
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    for (let i = 0; i < 5; i++) await frame();
+    transcript.value.setBottomFollowEnabled(false);
+    const row = el.querySelector('[data-virtual-id="row8"]');
+    const first = el.querySelector('.virtual-transcript-item').dataset.virtualId;
+    el.scrollTop += row.getBoundingClientRect().top + 30;
+    const offsets = [];
+    for (let i = 0; i < 6; i++) {
+      await frame();
+      offsets.push(row.getBoundingClientRect().top);
+    }
+    const previous = row.previousElementSibling?.dataset.virtualId;
+    app.unmount();
+    el.remove();
+    return { first, previous, offsets };
+  });
+  expect(result).toEqual({ first: 'row8', previous: 'row7', offsets: Array(6).fill(-30) });
+});
+
 for (const mode of ['classic', 'cosmos']) {
   test(`${mode} returns to the same paragraph without replaying cached history`, async ({ page, serverUrl }) => {
     const requests = [];

@@ -231,7 +231,10 @@ export default {
         readScrollState();
         if (virtualWindow.value.start < previousStart && !bottomFollowEnabled.value && !activeTargetKey) {
           const generation = itemChangeGeneration;
-          Vue.nextTick(() => settleNewPredecessors(previousStart, generation));
+          // The browser may clamp scrollTop when a short row replaces a tall
+          // spacer. Apply the delta to the user's position before that patch.
+          const baseTop = scrollTop.value;
+          Vue.nextTick(() => settleNewPredecessors(previousStart, generation, baseTop));
         }
       });
     }
@@ -239,7 +242,7 @@ export default {
     // Scrolling into resident history replaces part of the top spacer with
     // actual rows. Reconcile only the new rows above the viewport before paint;
     // waiting for ResizeObserver would show the wrong paragraph for a frame.
-    function settleNewPredecessors(previousStart, generation) {
+    function settleNewPredecessors(previousStart, generation, baseTop) {
       const el = scrollEl.value;
       if (!el || generation !== itemChangeGeneration || bottomFollowEnabled.value || activeTargetKey) return;
       const { items, visibleStart } = virtualWindow.value;
@@ -253,7 +256,7 @@ export default {
         delta += height - heights[index];
       }
       if (delta) {
-        el.scrollTop += delta;
+        el.scrollTop = baseTop + delta;
         readScrollState();
       }
     }
