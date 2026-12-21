@@ -1,5 +1,6 @@
-/** Time-addressable playlist. All four finishes stay on the court. */
+/** Time-addressable playlist. All finishes stay on the court. */
 import { choreograph } from './choreography.js';
+import { classics } from './classics.js';
 import { CAPTURE } from './capture.js';
 import floater from './floater.js';
 import layup from './layup.js';
@@ -14,7 +15,7 @@ const replay = {
 
 let totalMs = 0;
 let totalPoints = 0;
-const playlist = [pullup, floater, layup, replay].map(spec => {
+const playlist = [pullup, floater, layup, replay, ...classics].map(spec => {
   const play = choreograph(spec);
   const entry = { ...play, start: totalMs, points: totalPoints };
   totalMs += play.make + 835;
@@ -41,7 +42,9 @@ export function resolveHoopsPlay(elapsedMs) {
   while (next > 0 && local < play.beats[next][0]) next -= 1;
   let beat = play.beats[next][1];
   if (sinceMake >= 0) beat = 'swish';
-  else if (sinceMake >= -0.18) beat = 'drop';
-  else if (local >= play.fire) beat = play.id === 'layup' && sinceMake >= -0.22 ? 'bank' : 'release';
+  else if (local >= play.fire) {
+    if (sinceMake >= -0.16) beat = 'drop';
+    else beat = local >= play.bankAt ? 'bank' : 'release';
+  }
   return { id: play.id, worth: play.worth, points, shot: 'court', beat, sinceMake, capture: play.sample(local) };
 }

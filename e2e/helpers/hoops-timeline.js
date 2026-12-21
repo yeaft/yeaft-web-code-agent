@@ -13,7 +13,8 @@ export async function expectHoopsTimeline() {
   const frameMs = 1000 / 60;
   const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   const frames = Array.from({ length: Math.ceil(HOOPS_LOOP_MS / frameMs) }, (_, i) => resolveHoopsPlay(i * frameMs));
-  expect([...new Set(frames.map(p => p.id))]).toEqual(['pullup', 'floater', 'layup', 'replay']);
+  const ids = ['pullup', 'floater', 'layup', 'replay', 'catch', 'fade', 'euro'];
+  expect([...new Set(frames.map(p => p.id))]).toEqual(ids);
   let last = frames[0];
   const makes = [];
   for (const frame of frames.slice(1)) {
@@ -25,8 +26,8 @@ export async function expectHoopsTimeline() {
     }
     last = frame;
   }
-  expect(makes).toEqual([2, 4, 6, 9]);
-  expect(resolveHoopsPlay(HOOPS_LOOP_MS)).toMatchObject({ id: 'pullup', shot: 'court', points: 9 });
+  expect(makes).toEqual([2, 4, 6, 9, 12, 14, 16]);
+  expect(resolveHoopsPlay(HOOPS_LOOP_MS)).toMatchObject({ id: 'pullup', shot: 'court', points: 16 });
   expect(resolveHoopsPlay(-100)).toEqual(frames[0]);
 
   last = undefined;
@@ -59,14 +60,29 @@ export async function expectHoopsTimeline() {
   const release = opening.findIndex(frame => frame.beat === 'release');
   const make = opening.findIndex(frame => frame.beat === 'swish');
   expect(release * frameMs).toBeLessThan(2300);
-  expect((make - release) * frameMs).toBeLessThan(1000);
-  for (const id of ['pullup', 'floater', 'layup', 'replay']) {
+  // The long two now flies under gravity at the same scale as the 10ft rim.
+  expect((make - release) * frameMs).toBeGreaterThan(1050);
+  expect((make - release) * frameMs).toBeLessThan(1250);
+  for (const id of ids) {
     const play = frames.filter(frame => frame.id === id);
     const finish = play.slice(play.findIndex(frame => frame.beat === 'release'));
     const through = finish.findIndex(frame => frame.beat === 'swish');
     expect(finish[through - 1].capture.ball.y).toBeLessThan(-155);
     expect(finish[through].capture.ball.y).toBeGreaterThanOrEqual(-155);
     expect(finish.some(frame => frame.capture.ball.y > -12)).toBe(true);
+    const air = finish.slice(0, through).map(frame => frame.capture.ball);
+    expect(air.some(ball => ball.y < -165)).toBe(true);
+    expect(air.some((ball, i) => i && ball.x < air[i - 1].x)).toBe(id === 'layup');
+    // The ball clears the front iron. The bank reverses horizontal motion
+    // without breaking the vertical parabola (15.5 units per foot).
+    for (let i = 1; i < air.length - 1; i++) {
+      const { x, y, radius } = air[i];
+      expect(Math.hypot(Math.abs(x - 286) - 11.625, y + 155)).toBeGreaterThan(radius);
+      expect((air[i - 1].y - 2 * y + air[i + 1].y) * 3600).toBeCloseTo(32.174 * 15.5, 3);
+    }
+    const plant = play.find(frame => frame.capture.sinceRelease >= -180).capture.players.hero;
+    const frontToe = Math.max(plant.points[15][0], plant.points[16][0]);
+    expect(frontToe < 286 - 23.75 * 15.5).toBe(play[0].worth === 3);
     // The full board, basket and shooter share the frame after release.
     for (const { capture: { view, players } } of finish) {
       expect(339 - view.x).toBeLessThan(1.09 * view.height);
@@ -78,7 +94,7 @@ export async function expectHoopsTimeline() {
   expect(resolveHoopsPlay(HOOPS_POSTER_MS)).toMatchObject({ shot: 'court', capture: { ball: { held: true } } });
   expect(HOOPS_STILLS.every((ms, i) => ms >= 0 && ms < HOOPS_LOOP_MS && (i === 0 || ms > HOOPS_STILLS[i - 1]))).toBe(true);
   const stills = HOOPS_STILLS.map(resolveHoopsPlay);
-  for (const id of ['pullup', 'floater', 'layup', 'replay']) {
+  for (const id of ids) {
     expect(stills.some(p => p.id === id && p.shot === 'court')).toBe(true);
     expect(stills.some(p => p.id === id && p.beat === 'swish')).toBe(true);
   }

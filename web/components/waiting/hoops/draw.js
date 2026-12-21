@@ -36,7 +36,7 @@ export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdro
     const player = players[role];
     if (!player || player.presence < 0.01) continue;
     const tone = role === 'hero' ? colors.ink : role === 'guard' ? colors.soft : distant;
-    drawPlayer(ctx, camera, player, tone, colors.surface, role === 'hero' ? drawn : null);
+    drawPlayer(ctx, camera, player, tone, colors.surface, role === 'hero' ? drawn : null, play.capture.sinceRelease);
   }
   drawNet(ctx, camera, colors, play, false);
   if (!ball.hidden) drawBall(ctx, drawn, colors);
@@ -47,6 +47,11 @@ export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdro
     ctx.font = `600 ${10 * scale}px ${colors.font}`;
     ctx.textBaseline = 'middle';
     ctx.fillStyle = rgb(colors.text);
-    ctx.fillText(String(play.points), core.x + 7 * scale, core.y + 16 * scale);
+    const score = String(play.points);
+    const left = core.x + 7 * scale, top = core.y + 16 * scale;
+    ctx.strokeStyle = rgb(colors.surface);
+    ctx.lineWidth = 2.5 * scale;
+    ctx.strokeText(score, left, top);
+    ctx.fillText(score, left, top);
   }
 }

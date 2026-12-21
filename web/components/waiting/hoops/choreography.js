@@ -1,28 +1,45 @@
 /** One court coordinate system for the drive, shot, net and first bounce. */
 import { createTrackSampler } from './tracks.js';
+import { BOARD_X, FOOT, HOOP } from './floor.js';
+import { settleStride } from './footwork.js';
 
-export const HOOP = [286, -155];
-export const HOOP_RADIUS = 12;
 const BALL_RADIUS = 6.25;
-const GRAVITY = 820;
+const GRAVITY = 32.174 * FOOT;
 const mix = (a, b, t) => a + (b - a) * t;
 function ease(time, from, to) {
   const t = Math.max(0, Math.min(1, (time - from) / (to - from)));
   return t * t * (3 - 2 * t);
 }
 
-// Release-to-contact times. The bank hits glass before crossing the rim.
+// Angle above horizontal, then framing at release and after the bounce.
 const shots = {
-  pullup: { flight: 810, view: [114, -114, 308], settle: [130, -100, 268] },
-  floater: { flight: 775, view: [163, -101, 305], settle: [179, -95, 282] },
-  layup: { flight: 495, view: [259, -91, 296], settle: [265, -91, 296], bank: [275, 299, -179] },
-  replay: { flight: 945, view: [115, -123, 332], settle: [110, -100, 272] },
+  pullup: { angle: 48, view: [108, -122, 325], settle: [116, -98, 277] },
+  floater: { angle: 56, view: [163, -108, 310], settle: [179, -95, 282] },
+  layup: { angle: 64, view: [252, -91, 296], settle: [265, -91, 296], bank: true },
+  replay: { angle: 50, view: [56, -129, 351], settle: [67, -100, 285], offset: -111 },
+  catch: { angle: 49, view: [48, -137, 369], settle: [59, -100, 285] },
+  fade: { angle: 53, view: [145, -115, 306], settle: [148, -98, 275] },
+  euro: { offset: -24, angle: 66, view: [232, -93, 285], settle: [258, -95, 282] },
 };
 
-function arc(a, b, ms) {
-  const seconds = (b[0] - a[0]) / 1000;
-  const u = (ms - a[0]) / (b[0] - a[0]);
-  return [mix(a[1], b[1], u), mix(a[2], b[2], u) - GRAVITY * seconds ** 2 * u * (1 - u) / 2];
+// Solve for time of flight from the actual hand position. On glass only
+// horizontal speed reverses; height and vertical velocity stay continuous.
+function trajectory({ x, y }, shot) {
+  const contactX = BOARD_X - BALL_RADIUS;
+  const dx = shot.bank ? contactX - x + (contactX - HOOP[0]) / 0.65 : HOOP[0] - x;
+  const rise = dx * Math.tan(shot.angle * Math.PI / 180);
+  const flight = Math.sqrt(2 * (rise + HOOP[1] - y) / GRAVITY);
+  const vx = dx / flight, vy = rise / flight;
+  const bank = shot.bank ? (contactX - x) / vx : Infinity;
+  return {
+    flight: flight * 1000, bank: bank * 1000,
+    position(ms) {
+      const t = ms / 1000;
+      if (t >= flight) return drop(t - flight, shot.bank ? -0.65 * vx : vx, GRAVITY * flight - vy);
+      const left = t < bank ? x + vx * t : contactX - 0.65 * vx * (t - bank);
+      return [left, y - vy * t + GRAVITY * t * t / 2];
+    },
+  };
 }
 
 /** Continue at the entry velocity. The cords arrest lateral motion and slow
@@ -30,7 +47,7 @@ function arc(a, b, ms) {
 function drop(t, vx, vy) {
   const exit = 0.145;
   const drag = Math.min(t, exit);
-  const speed = 155;
+  const speed = Math.min(155, vy);
   const depth = vy * drag + (speed - vy) * drag ** 2 / (2 * exit);
   const fall = t - drag;
   const floor = -HOOP[1] - BALL_RADIUS;
@@ -43,43 +60,44 @@ function drop(t, vx, vy) {
 }
 
 export function choreograph(spec) {
-  const sample = createTrackSampler(spec);
+  const track = spec.sample || createTrackSampler(spec);
   const shot = shots[spec.id];
   const fire = spec.release * 1000 / spec.fps;
-  const end = [shot.flight, ...HOOP];
-  let release;
-
-  function airborne(ms) {
-    if (!release) {
-      const { ball } = sample(spec.release);
-      release = [0, ball.x, ball.y];
+  function sample(frame) {
+    const capture = track(frame);
+    if (!spec.sample) settleStride(spec.id, frame, capture.players.hero);
+    // Register the step-back outside the arc and the scoop short of the rim.
+    if (shot.offset) {
+      capture.ball.x += shot.offset;
+      capture.view.x += shot.offset;
+      for (const player of Object.values(capture.players)) {
+        for (const point of player.points) point[0] += shot.offset;
+      }
     }
-    const from = shot.bank || release;
-    if (shot.bank && ms < shot.bank[0]) return arc(release, shot.bank, ms);
-    if (ms < shot.flight) return arc(from, end, ms);
-    const dt = (end[0] - from[0]) / 1000;
-    return drop((ms - end[0]) / 1000, (end[1] - from[1]) / dt, (end[2] - from[2]) / dt + GRAVITY * dt / 2);
+    return capture;
   }
+  const path = trajectory(sample(spec.release).ball, shot);
 
   return {
-    ...spec, fire, make: fire + shot.flight,
+    ...spec, fire, make: fire + path.flight, bankAt: fire + path.bank,
     sample(ms) {
       const capture = sample(ms * spec.fps / 1000);
       const { players, ball, view } = capture;
       const elapsed = ms - fire;
+      capture.sinceRelease = elapsed;
       // Open ahead of the release, then ease back towards the players as
       // the ball descends. Neither the board nor the shooter leaves frame.
       const open = ease(elapsed, -780, 0);
-      const settle = ease(elapsed - shot.flight, -290, 130);
+      const settle = ease(elapsed - path.flight, -290, 130);
       const target = i => mix(shot.view[i], shot.settle[i], settle);
       view.x = mix(view.x, target(0), open);
       view.y = mix(view.y, target(1), open);
       view.height = mix(view.height, target(2), open);
       ball.radius = mix(players.hero.size * 0.062, BALL_RADIUS, open);
       if (elapsed >= 0) {
-        [ball.x, ball.y] = airborne(elapsed);
+        [ball.x, ball.y] = path.position(elapsed);
         ball.held = ball.hidden = false;
-        ball.floor *= 1 - ease(elapsed, 0, shot.flight);
+        ball.floor *= 1 - ease(elapsed, 0, path.flight);
       }
       return capture;
     },
