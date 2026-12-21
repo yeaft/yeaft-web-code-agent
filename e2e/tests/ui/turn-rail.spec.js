@@ -19,7 +19,7 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
     if (request.sessionId !== sessionId) return;
     const base = { requestId: request.requestId, _requestClientId: request._requestClientId, sessionId, conversationId };
     if (request.type === 'yeaft_load_history' && request.limit !== 0) {
-      mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode: 'recent', messages: rows.slice(-24), oldestSeq: 217, latestSeq: 240, hasMore: true });
+      mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode: 'recent', messages: rows.slice(-2 * request.limit), oldestSeq: 241 - 2 * request.limit, latestSeq: 240, hasMore: true });
     } else if (request.type === 'yeaft_load_history_outline') {
       if (request.requestId.startsWith('history_anchor_')) {
         relocations.push(() => mockAgent.send({ type: 'yeaft_history_outline', ...base,
@@ -46,6 +46,8 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   const tick = n => list.getByRole('option', { name: `Question ${n}:` });
   const preview = page.locator('.turn-rail-preview');
   await expect(active).toHaveAttribute('aria-label', /^Question 120:/);
+  await expect(list.getByRole('option')).toHaveCount(10);
+  await expect(tick(111)).toBeVisible();
   await expect(list.locator('.is-mounted')).not.toHaveCount(0);
   // The profile follows the reading position, not the hover preview.
   const mark = option => option.evaluate(el => {
@@ -53,10 +55,13 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
     return [style.width, style.height, el.clientHeight, parseFloat(style.borderRadius) > 0];
   });
   await expect.poll(() => mark(active)).toEqual(['21px', '2px', 10, true]);
-  expect(await mark(tick(115))).toEqual(['6px', '2px', 10, true]);
-  await tick(115).hover();
+  expect(await mark(tick(115))).toEqual(['12px', '2px', 10, true]);
+  // Even the shortest tick accepts hover and click well to the left of its ink.
+  await tick(115).hover({ position: { x: 2, y: 5 } });
   await expect(page.locator('.turn-rail-track')).toBeVisible();
   await expect(page.locator('.turn-rail-more')).toHaveCount(0);
+  const hit = await tick(115).boundingBox();
+  expect((await page.locator('.turn-rail-track').boundingBox()).x - hit.x).toBeGreaterThanOrEqual(36);
   await expect(preview).toContainText('115 / 120');
   await expect(preview).toContainText('Question 115:');
   expect(await mark(active)).toEqual(['21px', '2px', 10, true]);
@@ -64,7 +69,7 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   expect(await preview.locator('span').evaluate(el => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight))).toBeLessThanOrEqual(2.1);
   expect(await list.getByRole('option').count()).toBeLessThanOrEqual(30);
   expect(windows).toHaveLength(0);
-  await tick(115).click();
+  await tick(115).click({ position: { x: 2, y: 5 } });
   await expect(active).toHaveAttribute('aria-label', /^Question 115:/);
   await expect(page.locator('[data-rail-prompt]').filter({ hasText: 'Question 115:' })).toBeInViewport();
   expect(windows).toHaveLength(0);
@@ -105,7 +110,7 @@ test('120 questions: browse lightweight pages, jump across gaps, ignore late win
   await expect.poll(() => list.locator('.turn-rail-tick').evaluateAll(ticks => {
     const current = ticks.findIndex(el => el.hasAttribute('aria-current'));
     return ticks.slice(current - 4, current + 5).map(el => parseFloat(getComputedStyle(el, '::before').width));
-  })).toEqual([6, 8, 11, 16, 21, 16, 11, 8, 6]);
+  })).toEqual([12, 13, 15, 17, 21, 17, 15, 13, 12]);
   await expect(page.locator('.turn-rail-track i')).toHaveCSS('opacity', '0');
   await expect.poll(() => active.evaluate(el => getComputedStyle(el, '::after').opacity)).toBe('0');
   await page.screenshot({ path: info.outputPath('rest.png'), animations: 'disabled' });

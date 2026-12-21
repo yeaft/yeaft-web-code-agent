@@ -82,7 +82,7 @@ Claude Code Chat 是 Yeaft 最早支持的会话后端 — 把本地的 Claude C
 
 服务重启 / 网络断了，会话可以恢复：
 
-- 聊天头部 **↻ 刷新按钮**重新从 Agent 同步最近 5 轮消息
+- 聊天头部 **↻ 刷新按钮**重新从 Agent 同步最近 10 轮消息
 - Agent 把 session 存在 `~/.claude/projects/<工作目录哈希>/sessions/<sessionId>.jsonl`
 - 同一个 sessionId 可以跨重启恢复，前提是 jsonl 文件还在
 

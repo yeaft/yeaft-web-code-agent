@@ -62,6 +62,7 @@ const events = type => frames().filter(frame => frame.event?.type === type);
 it('recovers visible history behind an unfinished tool without skipping a late result', async () => {
   const { store, sessionId } = setup({});
   const append = row => store.append({ sessionId, ...row });
+  const earlier = Array.from({ length: 10 }, (_, i) => append({ role: 'user', content: 'earlier-' + i }).id);
   const cursor = append({ role: 'user', content: 'cached' });
   const afterSeq = store.getMessageSeqById(cursor.id);
   const { streamId, revision } = store.getSessionHistoryMetadata(sessionId);
@@ -78,6 +79,8 @@ it('recovers visible history behind an unfinished tool without skipping a late r
   const recovered = await read('recover');
   expect(recovered.messages.map(row => row.id)).toEqual(expect.arrayContaining([next.id, answer.id]));
   expect(recovered).toMatchObject({ mode: 'recent', latestSeq: afterSeq });
+  expect(recovered.messages.filter(row => row.role === 'user').map(row => row.id))
+    .toEqual([...earlier.slice(-8), cursor.id, next.id]);
   await bridge.handleYeaftLoadHistory({ sessionId, requestId: 'ordinary', limit: 5 });
   const ordinary = frames().find(row => row.type === 'yeaft_history_chunk' && row.requestId === 'ordinary');
   const result = append({ role: 'tool', toolCallId: 'unclosed', content: JSON.stringify({ answers: { 'Continue?': 'Yes' } }) });

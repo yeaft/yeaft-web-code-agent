@@ -29,7 +29,7 @@ export const messageDb = {
     return stmts.getMessagesBeforeId.all(sessionId, beforeId, limit).reverse();
   },
 
-  getRecentTurns(sessionId, turnCount = 5) {
+  getRecentTurns(sessionId, turnCount = 10) {
     const userIds = stmts.getRecentUserMessageIds.all(sessionId, turnCount);
     if (userIds.length === 0) return { messages: [], hasMore: false };
     const oldestUserId = userIds[userIds.length - 1].id;
