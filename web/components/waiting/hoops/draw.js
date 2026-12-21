@@ -1,9 +1,8 @@
 /** Players and basket share a camera throughout the possession. */
-import { blend, rgb } from '../stage.js';
+import { rgb } from '../stage.js';
 import { drawBall } from './ball.js';
 import { drawCourt, drawNet } from './court.js';
 import { drawPlayer } from './player.js';
-import { JOINT } from './tracks.js';
 
 function shadow(ctx, x, y, radius, color, alpha) {
   ctx.fillStyle = rgb(color, alpha);
@@ -23,27 +22,15 @@ export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdro
     drawNet(backdrop, camera, colors, play, true);
   }
   drawCourt(ctx, camera, colors, width);
-  const distant = blend(colors.soft, colors.surface, 0.31);
-  // Contact shadows locate the floor even when both feet are in the air.
-  for (const { points, size, floorL, floorR, presence } of Object.values(players)) {
-    const x = (points[JOINT.ankleL][0] + points[JOINT.ankleR][0]) / 2;
-    shadow(ctx, camera.x(x), camera.y((floorL + floorR) / 2), size * camera.k * 0.19, colors.ink, 0.1 * presence);
+  for (const player of Object.values(players)) {
+    shadow(ctx, camera.x(player.shadow), camera.y(player.floor), player.scale * camera.k * 19, colors.ink, 0.1);
   }
   const lift = Math.max(0, ball.floor - ball.y - ball.radius);
   shadow(ctx, drawn.x, camera.y(ball.floor), drawn.radius, colors.ink, 0.19 / (1 + lift / 40));
-  if (ball.hidden) drawBall(ctx, drawn, colors);
-  let nearHand;
-  for (const role of ['wing', 'big', 'guard', 'hero']) {
-    const player = players[role];
-    if (!player || player.presence < 0.01) continue;
-    const tone = role === 'hero' ? colors.ink : role === 'guard' ? colors.soft : distant;
-    nearHand = drawPlayer(ctx, camera, player, tone, colors.surface, role === 'hero' ? drawn : null, play.capture.sinceRelease);
-  }
+  drawPlayer(ctx, camera, players.guard, colors.soft, colors.surface);
+  drawPlayer(ctx, camera, players.hero, colors.ink, colors.surface);
   drawNet(ctx, camera, colors, play, false);
-  if (!ball.hidden) {
-    drawBall(ctx, drawn, colors);
-    nearHand?.();
-  }
+  drawBall(ctx, drawn, colors);
   drawNet(ctx, camera, colors, play, true);
 
   if (play.points > 0) {

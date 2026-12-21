@@ -1,28 +1,42 @@
 /** Time-addressable playlist. All finishes stay on the court. */
 import { choreograph } from './choreography.js';
-import { CAPTURE } from './capture.js';
-import floater from './floater.js';
-import layup from './layup.js';
-import pullup from './pullup.js';
+import side from './side.js';
+import front from './front.js';
 
-const replay = {
-  ...CAPTURE, id: 'replay', worth: 3,
-  stills: [8, 40, 72, 92, 110, 126, 138, 146].map(f => f * 1000 / CAPTURE.fps),
-  beats: [[0, 'handle'], [68, 'hesitation'], [84, 'escape'], [118, 'gather'], [137, 'rise']]
-    .map(([f, beat]) => [f * 1000 / CAPTURE.fps, beat]),
-};
+// Keep the lens planted through the change of direction. Only pull back
+// for the shot, then let the players land before cutting to the next angle.
+const possessions = [
+  {
+    ...side, id: 'stepback', worth: 3, baseline: false, guardScale: 0.9,
+    gather: 100, release: 134, angle: 49, pan: 625,
+    close: [-52, -64, 170], wide: [50, -129, 342], settle: [64, -102, 280],
+    beats: [[0, 'handle'], [64, 'hesitation'], [76, 'escape'], [100, 'gather'], [122, 'rise']],
+    stills: [4, 24, 48, 72, 84, 96, 116, 132, 165],
+  },
+  {
+    ...front, id: 'pullup', worth: 2, baseline: true, guardScale: 0.87,
+    gather: 46, release: 72, angle: 50, pan: 590,
+    close: [411, -123, 191], wide: [373, -128, 332], settle: [369, -96, 296],
+    beats: [[0, 'handle'], [34, 'bounce'], [46, 'gather'], [56, 'rise']],
+    stills: [3, 21, 34, 46, 56, 70, 95],
+  },
+];
 
 let totalMs = 0;
 let totalPoints = 0;
-const playlist = [pullup, floater, layup, replay].map(spec => {
+const playlist = possessions.map(spec => {
   const play = choreograph(spec);
-  const entry = { ...play, start: totalMs, points: totalPoints };
+  const entry = {
+    ...play, start: totalMs, points: totalPoints,
+    beats: play.beats.map(([frame, beat]) => [frame * 1000 / 60, beat]),
+    stills: play.stills.map(frame => frame * 1000 / 60),
+  };
   totalMs += play.make + 835;
   totalPoints += play.worth;
   return entry;
 });
 export const HOOPS_LOOP_MS = totalMs;
-export const HOOPS_POSTER_MS = pullup.stills[4];
+export const HOOPS_POSTER_MS = playlist[0].stills[6];
 export const HOOPS_STILLS = playlist.flatMap(play => [
   ...play.stills, play.make + 48,
 ].map(ms => ms + play.start));
@@ -43,7 +57,7 @@ export function resolveHoopsPlay(elapsedMs) {
   if (sinceMake >= 0) beat = 'swish';
   else if (local >= play.fire) {
     if (sinceMake >= -0.16) beat = 'drop';
-    else beat = local >= play.bankAt ? 'bank' : 'release';
+    else beat = 'release';
   }
   return { id: play.id, worth: play.worth, points, shot: 'court', beat, sinceMake, capture: play.sample(local) };
 }

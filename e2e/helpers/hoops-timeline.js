@@ -5,16 +5,19 @@ import { expect } from '@playwright/test';
 
 // Run the time-addressable scene separately from the wall clock in the existing
 // waiting-stage scenario. Bundle here so the check also works with SERVE_DIST.
-const scene = fileURLToPath(new URL('../../web/components/waiting/hoops/play.js', import.meta.url));
+const resolveDir = fileURLToPath(new URL('../../web/components/waiting/hoops/', import.meta.url));
 
 export async function expectHoopsTimeline() {
-  const { outputFiles } = await build({ entryPoints: [scene], bundle: true, write: false, format: 'esm', platform: 'node' });
+  const { outputFiles } = await build({
+    stdin: { contents: "export * from './play.js'; export { contours } from './player.js';", resolveDir },
+    bundle: true, write: false, format: 'esm', platform: 'node',
+  });
   const api = Buffer.from(outputFiles[0].contents).toString('base64');
-  const { HOOPS_LOOP_MS, HOOPS_POSTER_MS, HOOPS_STILLS, resolveHoopsPlay } = await import('data:text/javascript;base64,' + api);
+  const { HOOPS_LOOP_MS, HOOPS_POSTER_MS, HOOPS_STILLS, contours, resolveHoopsPlay } = await import('data:text/javascript;base64,' + api);
   const frameMs = 1000 / 60;
   const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   const frames = Array.from({ length: Math.ceil(HOOPS_LOOP_MS / frameMs) }, (_, i) => resolveHoopsPlay(i * frameMs));
-  const ids = ['pullup', 'floater', 'layup', 'replay'];
+  const ids = ['stepback', 'pullup'];
   expect([...new Set(frames.map(p => p.id))]).toEqual(ids);
   let last = frames[0];
   const makes = [];
@@ -27,12 +30,12 @@ export async function expectHoopsTimeline() {
     }
     last = frame;
   }
-  expect(makes).toEqual([2, 4, 6, 9]);
-  expect(resolveHoopsPlay(HOOPS_LOOP_MS)).toMatchObject({ id: 'pullup', shot: 'court', points: 9 });
+  expect(makes).toEqual([3, 5]);
+  expect(resolveHoopsPlay(HOOPS_LOOP_MS)).toMatchObject({ id: 'stepback', shot: 'court', points: 5 });
   expect(resolveHoopsPlay(-100)).toEqual(frames[0]);
 
   // Keep the 60 Hz invariant checks local. One Playwright report step per
-  // joint per frame can consume the whole browser scenario timeout.
+  // vertex per frame can consume the whole browser scenario timeout.
   last = undefined;
   for (const frame of frames) {
     const label = `${frame.id} ${frame.beat} ${frame.sinceMake.toFixed(3)}s`;
@@ -49,57 +52,41 @@ export async function expectHoopsTimeline() {
     assert.ok(ball.y - radius > view.y - 0.42 * view.height, label);
     assert.ok(ball.y + radius < view.y + 0.44 * view.height, label);
     for (const [name, player] of Object.entries(players)) {
-      assert.equal(player.points.length, 19, label);
-      assert.ok(player.points.every(point => point.every(Number.isFinite)), label);
+      const paths = contours(player.shape);
+      assert.ok(paths.length && paths.every(path => path.length >= 3), label);
+      const vertices = paths.flat().map(([x, y]) => [player.x + x * player.scale, player.y + y * player.scale]);
+      assert.ok(vertices.every(([x, y]) => Math.abs(x - view.x) < 1.09 * view.height
+        && Math.abs(y - view.y) < 0.42 * view.height && y < player.floor + 5), label);
+      if (name === 'hero' && frame.capture.sinceRelease >= -220 && frame.capture.sinceRelease <= 0) {
+        assert.ok(vertices.some(p => distance(p, ballXY) < radius + 3), `lost contact: ${label}`);
+      }
       if (last?.id === frame.id) {
-        const before = last.capture.players[name].points;
-        assert.ok(Math.max(...player.points.map((point, i) => distance(point, before[i]))) < 0.16 * player.size, label);
+        const before = last.capture.players[name];
+        assert.ok(Math.hypot(player.x - before.x, player.y - before.y) < 5, label);
       }
     }
+    assert.ok(ball.y + radius <= ball.floor + 0.01, label);
     if (last?.id === frame.id) assert.ok(distance(ballXY, [last.capture.ball.x, last.capture.ball.y]) < 20, label);
     last = frame;
   }
 
-  const opening = frames.filter(frame => frame.id === 'pullup');
-  const release = opening.findIndex(frame => frame.beat === 'release');
-  const make = opening.findIndex(frame => frame.beat === 'swish');
-  expect(release * frameMs).toBeLessThan(2300);
-  // The long two now flies under gravity at the same scale as the 10ft rim.
-  expect((make - release) * frameMs).toBeGreaterThan(1050);
-  expect((make - release) * frameMs).toBeLessThan(1250);
   for (const id of ids) {
     const play = frames.filter(frame => frame.id === id);
-    // The slow crossover shuffles in depth. In the three drives the feet
-    // must actually split, then a shoe should stay put under a moving hip.
-    if (id !== 'replay') {
-      for (const role of ['hero', 'guard']) {
-        const run = play.filter(frame => frame.capture.sinceRelease < (role === 'hero' ? -400 : 0))
-          .map(frame => frame.capture.players[role]);
-        const split = run.map(({ points, size }) => Math.abs(points[13][0] - points[14][0]) / size);
-        expect(Math.max(...split), `${id} ${role} stride`).toBeGreaterThan(role === 'hero' ? 0.46 : 0.32);
-        for (const side of [0, 1]) {
-          const planted = run.some(({ points, size }, i) => {
-            const next = run[i + 5]?.points;
-            if (!next || Math.abs(next[9][0] - points[9][0]) <= size * 0.08) return false;
-            return run.slice(i, i + 6).every(player => {
-              const [x, y] = player.points[13 + side];
-              const floor = side ? player.floorR : player.floorL;
-              return Math.abs(x - points[13 + side][0]) < size * 0.005
-                && Math.abs(floor - y - player.size * 0.075) < size * 0.01;
-            });
-          });
-          assert.ok(planted, `${id} ${role} foot ${side}`);
-        }
-      }
-    }
-    for (const { capture: { sinceRelease, players, ball } } of play) {
-      if (sinceRelease < -250 || sinceRelease > 180) continue;
-      const { points, size, delivery } = players.hero;
-      const reach = distance(points[8], [ball.x, ball.y]);
-      assert.ok(reach >= ball.radius, `${id} wrist inside ball at ${sinceRelease}`);
-      if (sinceRelease <= 0) assert.ok(reach < ball.radius + 0.08 * size, `${id} lost contact`);
-      assert.ok(delivery.flex < 1.25, `${id} wrist overextended`);
-    }
+    const side = id === 'stepback';
+    expect(play[0].capture.view.baseline).toBe(!side);
+    // Measured on screen, not just in court space: tracking the player
+    // too tightly used to cancel the entire change of direction.
+    const screenX = ({ capture: { players, view } }) => (players.hero.x - view.x) / view.height;
+    const run = play.filter(frame => frame.beat === 'handle');
+    expect(screenX(run.at(-1)) - screenX(run[0])).toBeGreaterThan(side ? 0.35 : 0.1);
+    expect(new Set(run.map(f => f.capture.players.hero.shape)).size).toBeGreaterThan(run.length * 0.9);
+    if (side) expect(screenX(run.at(-1)) - screenX(play[116])).toBeGreaterThan(0.35);
+    const dribbles = play.filter(frame => frame.capture.sinceRelease < 0);
+    const contacts = dribbles.filter(({ capture: { ball } }, i) => {
+      const lift = b => b.floor - b.y - b.radius;
+      return lift(ball) < 2 && (!i || lift(dribbles[i - 1].capture.ball) >= 2);
+    });
+    expect(contacts.length).toBe(side ? 3 : 1);
     const finish = play.slice(play.findIndex(frame => frame.beat === 'release'));
     const through = finish.findIndex(frame => frame.beat === 'swish');
     expect(finish[through - 1].capture.ball.y).toBeLessThan(-155);
@@ -107,9 +94,8 @@ export async function expectHoopsTimeline() {
     expect(finish.some(frame => frame.capture.ball.y > -12)).toBe(true);
     const air = finish.slice(0, through).map(frame => frame.capture.ball);
     expect(air.some(ball => ball.y < -165)).toBe(true);
-    expect(air.some((ball, i) => i && ball.x < air[i - 1].x)).toBe(id === 'layup');
-    // The ball clears the front iron. The bank reverses horizontal motion
-    // without breaking the vertical parabola (15.5 units per foot).
+    expect(air.some((ball, i) => i && ball.x < air[i - 1].x)).toBe(!side);
+    // The ball clears the front iron and retains gravity in both views.
     for (let i = 1; i < air.length - 1; i++) {
       const { x, y, radius } = air[i];
       assert.ok(Math.hypot(Math.abs(x - 286) - 11.625, y + 155) > radius, id);
@@ -117,14 +103,13 @@ export async function expectHoopsTimeline() {
       assert.ok(Math.abs(gravity - 32.174 * 15.5) < 0.0005, `${id} gravity at ${i}`);
     }
     const plant = play.find(frame => frame.capture.sinceRelease >= -180).capture.players.hero;
-    const frontToe = Math.max(plant.points[15][0], plant.points[16][0]);
-    expect(frontToe < 286 - 23.75 * 15.5).toBe(play[0].worth === 3);
-    // The full board, basket and shooter share the frame after release.
-    for (const { capture: { view, players } } of finish) {
-      assert.ok(339 - view.x < 1.09 * view.height, id);
+    const toes = contours(plant.shape).flat().filter(([, y]) => y > 70);
+    expect(toes.length).toBeGreaterThan(0);
+    const minDistance = Math.min(...toes.map(([x]) => Math.hypot(plant.x + x - 286, plant.floor / 0.24)));
+    expect(minDistance > 23.75 * 15.5).toBe(play[0].worth === 3);
+    for (const { capture: { view } } of finish) {
+      assert.ok(Math.abs(286 - view.x) + 60 < 1.09 * view.height, id);
       assert.ok(view.y + 210 < 0.45 * view.height, id);
-      assert.ok(players.hero.points.every(([x, y]) => Math.abs(x - view.x) < 1.09 * view.height
-        && Math.abs(y - view.y) < 0.44 * view.height), id);
     }
   }
   expect(resolveHoopsPlay(HOOPS_POSTER_MS)).toMatchObject({ shot: 'court', capture: { ball: { held: true } } });

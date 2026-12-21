@@ -46,11 +46,19 @@ function markings() {
 }
 const lines = markings();
 
+// Basis vectors of the two court planes (length and width). The basket
+// and floor must rotate together, including the depth of the support.
+const side = [-1, 0, -0.18, 0.24];
+const sin = Math.sqrt(1 - 0.52 ** 2);
+const baselineView = [0.52, -sin * 0.24, sin, 0.52 * 0.24];
+export const courtAxes = camera => camera.baseline ? baselineView : side;
+
 export function drawFloor(ctx, camera, colors) {
   const scale = camera.k * FOOT;
   ctx.save();
   ctx.translate(camera.x(HOOP[0]), camera.y(0));
-  ctx.transform(-scale, 0, -0.18 * scale, 0.24 * scale, 0, 0);
+  const [a, b, c, d] = courtAxes(camera);
+  ctx.transform(a * scale, b * scale, c * scale, d * scale, 0, 0);
   // Stroke in screen space so the foreshortened lines don't vanish.
   ctx.fillStyle = rgb(colors.line, 0.15);
   ctx.beginPath();
