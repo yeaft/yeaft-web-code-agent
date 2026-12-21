@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { conversationIndexManifestPath } from '../../../agent/yeaft/conversation/history-index-state.js';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -17,7 +18,7 @@ function makeTempDir(prefix) {
   return dir;
 }
 
-async function startMockResponsesServer(buildEvents = null) {
+async function startMockResponsesServer(buildEvents = null, { holdOpen = false } = {}) {
   const requests = [];
   const server = createServer((req, res) => {
     let raw = '';
@@ -48,7 +49,8 @@ async function startMockResponsesServer(buildEvents = null) {
       for (const evt of events) {
         res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
       }
-      res.end();
+      // A completed response is terminal even if the proxy delays EOF.
+      if (!holdOpen) res.end();
     });
   });
 
@@ -106,6 +108,46 @@ afterEach(async () => {
 });
 
 describe('CLI and loadConfig modelEffort propagation', () => {
+  it('delivers one anonymous turn without installing helpers or warming recall, even with delayed SSE EOF', async () => {
+    const root = makeTempDir('yeaft-cli-cold-');
+    const work = makeTempDir('yeaft-cli-cold-work-');
+    const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'Glob',
+      arguments: JSON.stringify({ pattern: '*.cjs' }), status: 'completed' };
+    const { baseUrl } = await startMockResponsesServer(count => count === 1 ? [
+      { type: 'response.completed', response: { id: 'resp_glob', status: 'completed', output: [item] } },
+    ] : null, { holdOpen: true });
+    writeTestConfig(root, baseUrl);
+    const probe = join(work, 'probe.cjs');
+    writeFileSync(probe, `
+      const fetch = global.fetch;
+      global.fetch = (url, opts) => {
+        if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, opts);
+        console.error('unexpected network fetch');
+        throw new Error('offline');
+      };`);
+    const env = { ...cliEnv(root), PATH: work, YEAFT_CLI_TIMING: '1' };
+    delete env.YEAFT_SKIP_MANAGED_CLI_INSTALLS;
+    const { stdout, stderr } = await execFileAsync(process.execPath, ['--require', probe, CLI_PATH,
+      '--output-format', 'stream-json', '--skip-mcp', '--skip-skills', '--cwd', work, 'Explain zebrafish habitat sentinel'], {
+      env, timeout: 20_000,
+    });
+    const frames = stdout.trim().split('\n').map(line => JSON.parse(line));
+    const results = frames.filter(f => f.type === 'result');
+    expect(results).toEqual([expect.objectContaining({ result: 'OK', is_error: false })]);
+    expect(frames.at(-1)).toEqual(results[0]);
+    expect(existsSync(conversationIndexManifestPath(root, results[0].session_id))).toBe(false);
+    expect(stderr).not.toContain('unexpected network fetch');
+    expect(frames.find(f => f.type === 'tool' && f.subtype === 'result')).toMatchObject({
+      is_error: false, content: expect.stringContaining('probe.cjs'),
+    });
+    const folder = join(root, 'perf-traces');
+    const traces = readdirSync(folder).flatMap(name => readFileSync(join(folder, name), 'utf8').trim().split('\n').map(JSON.parse));
+    expect(traces.map(row => row.phase)).toEqual(expect.arrayContaining([
+      'cli.ready', 'tool.complete', 'llm.dispatch', 'llm.first_text', 'llm.request_complete', 'cli.result', 'cli.shutdown', 'cli.exit',
+    ]));
+    expect(JSON.stringify(traces)).not.toMatch(/sentinel|test-key/);
+  }, 25_000);
+
   it.each([false, true])('delivers a finite Bash exit in stream-json, but not a persistent exit (persistent=%s)', async (persistent) => {
     const yeaftDir = makeTempDir('yeaft-cli-shell-');
     const workDir = makeTempDir('yeaft-cli-shell-work-');

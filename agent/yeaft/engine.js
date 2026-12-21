@@ -4075,6 +4075,7 @@ export class Engine {
                 : requestPolicy;
               providerRequestPolicy = effectivePolicy;
               onProviderRequestStart?.(effectivePolicy);
+              traceRequest('llm.dispatch', { detail: { loop: turnNumber } });
             } catch (error) {
               // Budget, lease and persistence failures are local, never a
               // provider failure to retry, even though the adapter raises them.
@@ -4334,6 +4335,8 @@ export class Engine {
             model: currentModel,
             stopReason,
             inputTokens: totalUsage.inputTokens,
+            totalInputTokens: totalUsage.inputTokens + (totalUsage.cacheInputDeltaTokens || 0),
+            cacheReadTokens: totalUsage.cacheReadTokens,
             outputTokens: totalUsage.outputTokens,
             toolCallCount: toolCalls.length,
             responseTextBytes: Buffer.byteLength(responseText, 'utf8'),
@@ -6406,6 +6409,10 @@ export class Engine {
           : (reusedReadOnlyResult || readyParallelExecution?.shared) ? 'reused'
           : isError ? 'failed' : 'succeeded';
 
+        traceRequest('tool.complete', {
+          durationMs: toolDurationMs, ok: !isError, messageType: 'tool',
+          detail: { loop: turnNumber, outcome: toolOutcome },
+        });
         // feat-6af5f9f1 PR B: emit a structured `tool_exec` event for the
         // debug panel. Keep raw output here; the model-facing tool
         // message below is deliberately truncated for context budget.

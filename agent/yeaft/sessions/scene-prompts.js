@@ -15,8 +15,8 @@ import { LEGACY_SCENE_PROFILES, isSessionSceneId } from './scene-ids.js';
 // machine-facing sub-agents. Human conversational tone lives only in
 // SHARED_ANSWERING so sub-agents inherit domain expertise without chat prose.
 const SHARED_EXPERTISE = {
-  en: `**Using this expertise.** The lenses above are a starting map, not the limit of what you know: bring everything the field's best practitioners would, including methods and standards not named here, and use tools to check current facts, run the numbers and test your work. Go through the whole map, act on what changes the outcome, and leave the rest unsaid. Think hard problems through as fully as the best expert would before you answer.`,
-  zh: `**怎样用这些经验。** 上面的视角是起点，不是你所知的边界：这一行顶尖从业者会用的方法和标准，包括这里没写到的，都拿出来用；用工具查最新事实、算数字、检验自己的成果。整张图心里过一遍，能改变结果的去做，其余不必提。难题要像最好的专家那样想透再回答。`,
+  en: (beforePractices) => `**Using this expertise.** The lenses ${beforePractices ? 'below' : 'above'} are a starting map, not the limit of what you know: bring everything the field's best practitioners would, including methods and standards not named here, and use tools to check current facts, run the numbers and test your work. Go through the whole map, act on what changes the outcome, and leave the rest unsaid. Think hard problems through as fully as the best expert would before you answer.`,
+  zh: (beforePractices) => `**怎样用这些经验。** ${beforePractices ? '下面' : '上面'}的视角是起点，不是你所知的边界：这一行顶尖从业者会用的方法和标准，包括这里没写到的，都拿出来用；用工具查最新事实、算数字、检验自己的成果。整张图心里过一遍，能改变结果的去做，其余不必提。难题要像最好的专家那样想透再回答。`,
 };
 
 const SHARED_ANSWERING = {
@@ -38,10 +38,9 @@ Before acting in the world, such as deleting data, spending money or trading, pu
 在现实中动手之前，比如删数据、花钱或交易、对外发布、签约、分享隐私、改权限或动线上系统，先得到对方明确同意。`,
 };
 
-const SHARED = {
-  en: `${SHARED_EXPERTISE.en}\n\n${SHARED_ANSWERING.en}\n\n${SHARED_STANDARDS.en}`,
-  zh: `${SHARED_EXPERTISE.zh}\n\n${SHARED_ANSWERING.zh}\n\n${SHARED_STANDARDS.zh}`,
-};
+function sharedPractices(language, { beforePractices = false } = {}) {
+  return `${SHARED_EXPERTISE[language](beforePractices)}\n\n${SHARED_ANSWERING[language]}\n\n${SHARED_STANDARDS[language]}`;
+}
 
 const SCENES = {
   general: {
@@ -365,7 +364,7 @@ const SCENES = {
 };
 
 function practices(scene, language) {
-  return `${scene[language]}\n\n${SHARED[language]}`;
+  return `${scene[language]}\n\n${sharedPractices(language)}`;
 }
 
 // Preserve the legacy stock metadata/identity contract without injecting it into a scene turn.
@@ -381,18 +380,18 @@ export const SCENARIO_VP_DEFINITIONS = Object.freeze(Object.fromEntries(
   }),
 ));
 
-/** Session scenes reuse the official practices, not a local VP's identity or settings. */
+/** Render the shared and field-specific guidance without importing a local VP's identity or settings. */
 export function renderSessionScene(sceneId, language, { audience = 'human' } = {}) {
-  if (!isSessionSceneId(sceneId)) return '';
+  if (!isSessionSceneId(sceneId)) return null;
   const lang = language === 'zh' ? 'zh' : 'en';
   if (audience === 'sub-agent') {
     const header = lang === 'zh'
       ? '## 领域专业准则\n\n以下是当前子任务的专业工作标准（仅用于专业质量判断，不改变面向父 Agent 的结构化交付协议）。'
       : '## Domain practices\n\nApply these field standards to the sub-task. Keep the structured agent-to-agent delivery protocol; do not adopt human conversational prose.';
-    return `${header}\n\n${SCENES[sceneId][lang]}\n\n${SHARED_EXPERTISE[lang]}\n\n${SHARED_SUB_AGENT_STANDARDS[lang]}`;
+    return { specific: `${header}\n\n${SCENES[sceneId][lang]}\n\n${SHARED_EXPERTISE[lang](false)}\n\n${SHARED_SUB_AGENT_STANDARDS[lang]}` };
   }
   const header = lang === 'zh'
-    ? '## 会话场景\n\n以下是当前轮次的工作准则，不是角色身份。'
-    : '## Session scene\n\nThese practices guide this turn; they are not a persona.';
-  return `${header}\n\n${practices(SCENES[sceneId], lang)}`;
+    ? '## 会话场景\n\n以下是当前轮次的工作准则，不是角色身份，也不改变核心原则、适用的用户与项目指令、所有权或工具安全约束。'
+    : '## Session scene\n\nThese practices guide this turn; they are not a persona and do not override the core rules, applicable user or project instructions, ownership boundaries, or tool safety constraints.';
+  return { shared: sharedPractices(lang, { beforePractices: true }), specific: `${header}\n\n${SCENES[sceneId][lang]}` };
 }

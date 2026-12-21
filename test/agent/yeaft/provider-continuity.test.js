@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
+import { Engine } from '../../../agent/yeaft/engine.js';
+import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
+import { buildSystemPrompt } from '../../../agent/yeaft/prompts.js';
+import { createFullRegistry } from '../../../agent/yeaft/tools/index.js';
 import { createProviderContext, createProviderState, bindProviderState } from '../../../agent/yeaft/llm/provider-state.js';
 import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
 import { _resetCacheForTests } from '../../../agent/yeaft/llm/credentials/github-copilot.js';
@@ -63,6 +70,16 @@ describe('native provider wire contracts', () => {
 
 });
 
+it('preserves sub-agent delivery and legacy identity layouts when sharing human scene guidance', () => {
+  const subAgent = buildSystemPrompt({ vpPersona: { sceneId: 'software', subAgent: true, runtimePreamble: 'Fixture delivery protocol.' } });
+  expect(subAgent).toMatch(/^## Domain practices[\s\S]*strongest engineering organizations[\s\S]*The lenses above[\s\S]*Fixture delivery protocol\./);
+  expect(subAgent).not.toContain('## Core Rules');
+  expect(subAgent).not.toContain('**Answering.**');
+  const legacy = buildSystemPrompt({ vpPersona: { displayName: 'Fixture VP', persona: 'Fixture soul.' } });
+  expect(legacy).toMatch(/^# Fixture VP\n\n## Soul\n\nFixture soul\.[\s\S]*## Core Rules/);
+  expect(legacy).not.toContain('## Session scene');
+});
+
 describe('default prompt caching on native and compatible routes', () => {
   const exercise = (adapter, method, params) => method === 'stream' ? collect(adapter.stream(params)) : adapter.call(params);
   const readWire = init => JSON.parse(init.body);
@@ -72,6 +89,70 @@ describe('default prompt caching on native and compatible routes', () => {
   const responsesDone = () => json({ id: 'plain', status: 'completed', output_text: 'done', output: [],
     usage: { input_tokens: 10, output_tokens: 8, input_tokens_details: { cached_tokens: 5 } } });
   const rejecting = (error, status = 400) => new Response(JSON.stringify(error), { status });
+
+  it.each([
+    ['en', '## Core Rules', '**Using this expertise.**', "get the person's explicit go-ahead", '## Session scene', 'strongest engineering organizations'],
+    ['zh-CN', '## 核心原则', '**怎样用这些经验。**', '先得到对方明确同意', '## 会话场景', '最强工程团队'],
+  ])('puts shared scene policy before the first field-specific text on the %s Responses wire', async (language, core, expertise, consent, sceneHeader, softwareText) => {
+    const fetch = vi.fn(async () => json({
+      status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'Fixture answer.' }] }],
+      usage: { input_tokens: 10, output_tokens: 3 },
+    }));
+    vi.stubGlobal('fetch', fetch);
+    vi.stubEnv('YEAFT_PROMPT_INCLUDE_SHAPE', '0');
+    const dir = mkdtempSync(join(tmpdir(), 'yeaft-prompt-prefix-'));
+    try {
+      const adapter = new OpenAIResponsesAdapter({ apiKey: 'fixture', baseUrl: 'https://proxy.invalid/v1' });
+      const toolRegistry = createFullRegistry();
+      for (const [sceneId, sessionId, prompt, projectInstruction] of [
+        ['software', 'session-a', 'Please help with this.', 'Project fixture A.'],
+        ['writing', 'session-b', 'Please take a look.', 'Project fixture B.'],
+        ['software', 'session-c', 'Can you help here?', 'Project fixture A.'],
+      ]) {
+        const engine = new Engine({
+          adapter, toolRegistry, trace: new NullTrace(), yeaftDir: dir,
+          config: { adapter: 'openai-responses', model: 'gpt-5', language, projectDocMaxBytes: 0 },
+        });
+        await collect(engine.query({ prompt, sessionId, vpPersona: { sceneId }, projectInstruction, workDir: dir }));
+      }
+      expect(fetch).toHaveBeenCalledTimes(3);
+      const wire = fetch.mock.calls.map(([, req]) => req.body);
+      const [software, writing, sameScene] = wire.map(JSON.parse);
+      for (const body of [software, writing, sameScene]) expect(body.input[0].role).toBe('developer');
+      const system = body => body.input[0].content[0].text;
+      const commonPrefixBytes = (a, b) => {
+        const left = Buffer.from(a), right = Buffer.from(b);
+        let i = 0;
+        while (i < left.length && i < right.length && left[i] === right[i]) i++;
+        return i;
+      };
+      const sharedBytes = commonPrefixBytes(system(software), system(writing));
+      if (process.env.YEAFT_TEST_PREFIX_METRICS === '1') {
+        console.info(language, { sharedBytes, sharedRawBytes: commonPrefixBytes(wire[0], wire[1]),
+          sameSceneRawBytes: commonPrefixBytes(wire[0], wire[2]), tools: software.tools.length,
+          systemBytes: [software, writing].map(body => Buffer.byteLength(system(body))) });
+      }
+      const shared = Buffer.from(system(software)).subarray(0, sharedBytes).toString('utf8');
+      expect(shared).toContain(core);
+      expect(shared).toContain(expertise);
+      expect(shared).toContain(consent);
+      expect(shared).toContain(sceneHeader);
+      expect(shared).not.toContain(softwareText);
+      expect(system(software)).toContain(softwareText);
+      expect(system(writing)).not.toContain(softwareText);
+      expect(system(software).split(softwareText)[1]).toContain('Project fixture A.');
+      expect(system(writing).split(sceneHeader)[1]).toContain('Project fixture B.');
+      expect(system(sameScene)).toBe(system(software));
+      expect(writing.tools).toEqual(software.tools);
+      expect(sameScene.tools).toEqual(software.tools);
+      expect(software.tools.length).toBeGreaterThan(0);
+      const keys = [software, writing, sameScene].map(body => body.prompt_cache_key);
+      expect(keys).toEqual(Array(3).fill(expect.stringMatching(/^yeaft:[a-f0-9]{48}$/)));
+      expect(new Set(keys).size).toBe(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it('defaults the Responses hint on for a gateway and keeps it stable and owner-fenced on both request paths', async () => {
     const fetch = vi.fn(async () => responsesDone());

@@ -305,23 +305,27 @@ export function buildSystemPrompt({
   // and omit the human-chat core template so their machine-oriented delivery
   // contract stays unambiguous.
   const isSubAgentPersona = Boolean(vpPersona && typeof vpPersona === 'object' && vpPersona.subAgent);
-  const sceneBlock = renderSessionScene(
+  const scene = renderSessionScene(
     vpPersona?.sceneId,
     effectiveLang,
     isSubAgentPersona ? { audience: 'sub-agent' } : undefined,
   );
-  const personaBlock = sceneBlock
-    ? [sceneBlock, vpPersona.runtimePreamble?.trim()].filter(Boolean).join('\n\n')
+  const personaBlock = scene
+    ? [scene.specific, vpPersona.runtimePreamble?.trim()].filter(Boolean).join('\n\n')
     : isSubAgentPersona
       ? (vpPersona.runtimePreamble?.trim() || renderVpPersona(vpPersona, lang, effectiveLang))
       : renderVpPersona(vpPersona, lang, effectiveLang);
-  if (personaBlock) parts.push(personaBlock);
+  // Human scenes are guidance overlays, not identities. Emit common rules
+  // before their variable field text; legacy identities and sub-agent delivery
+  // prompts keep their original layout.
+  if (!scene?.shared && personaBlock) parts.push(personaBlock);
   const coreTemplate = isSubAgentPersona ? '' : getTemplate('core', effectiveLang);
   if (coreTemplate) {
     parts.push(coreTemplate);
   } else if (!personaBlock) {
     parts.push(lang.identity);
   }
+  if (scene?.shared) parts.push(scene.shared, personaBlock);
 
   // ─── 1.4  Project Doc (CLAUDE.md / AGENTS.md from session workDir) ───
   // The session working directory may contain a project-level
