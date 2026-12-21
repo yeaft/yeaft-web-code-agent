@@ -214,6 +214,35 @@ test('cold history paints a single stable tail from the first frame', async ({ c
 test.describe('touch turn navigation', () => {
   test.use({ hasTouch: true });
 
+  test('phone marks hug the edge without stealing taps from the transcript', async ({ chatPage: page, mockAgent }, info) => {
+    await openHistory(page, mockAgent, 30);
+    const rail = page.locator('.turn-rail');
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 760 });
+      await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, width === 320 ? 'light' : 'dark');
+      await page.screenshot({ path: info.outputPath(`edge-${width}.png`), animations: 'disabled' });
+      const layout = await rail.evaluate(nav => {
+        const chat = nav.closest('.chat-container');
+        const edge = chat.getBoundingClientRect().right;
+        const text = chat.querySelector('.virtual-transcript').getBoundingClientRect();
+        const tick = nav.querySelector('.is-current');
+        const end = tick.getBoundingClientRect().right - parseFloat(getComputedStyle(tick).paddingRight);
+        const track = nav.querySelector('.turn-rail-track');
+        const left = nav.getBoundingClientRect().left;
+        return { inset: edge - end, gutter: edge - text.right, gap: left - text.right,
+          hit: (track?.getBoundingClientRect().left ?? edge) - left, overflow: chat.scrollWidth - chat.clientWidth };
+      });
+      expect.soft(layout.inset).toBeLessThanOrEqual(6);
+      expect.soft(layout.gutter).toBeLessThanOrEqual(30);
+      expect.soft(layout.gap).toBeGreaterThanOrEqual(0);
+      expect.soft(layout.hit).toBeGreaterThanOrEqual(24);
+      expect.soft(layout.overflow).toBe(0);
+    }
+    const target = rail.getByRole('option', { name: 'Prompt 28:' });
+    await target.tap();
+    await expect(target).toHaveAttribute('aria-current', 'step');
+  });
+
   test('the current mark paints at full width and stays put through a short final page', async ({ chatPage: page, mockAgent }) => {
     await page.evaluate(() => {
       const frames = [];
@@ -240,6 +269,43 @@ test.describe('touch turn navigation', () => {
     expect(frames.every(([, name, width, top]) => name === 'Prompt 30:' && width === '21px' && top === frames[0][3])).toBe(true);
   });
 
+  test('a held finger scrubs visible marks without panning; an immediate swipe still scrolls', async ({ chatPage: page, mockAgent, browserName }) => {
+    test.skip(browserName !== 'chromium', 'Native touch injection uses CDP');
+    await openHistory(page, mockAgent, 30);
+    await page.setViewportSize({ width: 390, height: 760 });
+    const list = page.locator('.turn-rail-list');
+    const preview = page.locator('.turn-rail-preview');
+    const option = n => list.getByRole('option', { name: `Prompt ${n}:` });
+    await expect(option(30)).toBeInViewport();
+    const top = () => list.evaluate(el => el.scrollTop);
+    const initial = await top();
+    const cdp = await page.context().newCDPSession(page);
+    const send = async (type, n) => {
+      const box = n && await option(n).boundingBox();
+      await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: box ? [{ x: box.x + 10, y: box.y + box.height / 2 }] : [] });
+    };
+    await send('touchStart', 23);
+    await expect(preview).toContainText('Prompt 23:');
+    await send('touchMove', 18);
+    await expect(preview).toContainText('Prompt 18:');
+    await send('touchMove', 27);
+    await expect(preview).toContainText('Prompt 27:');
+    expect(await top()).toBe(initial);
+    await send('touchEnd');
+    await expect(option(27)).toHaveCSS('height', '26px');
+    await expect(option(30)).toHaveAttribute('aria-current', 'step');
+    await expect(preview).toContainText('Prompt 27:');
+    await option(27).tap();
+    await expect(option(27)).toHaveAttribute('aria-current', 'step');
+    await expect(preview).toHaveCount(0);
+    const beforeSwipe = await top();
+    await send('touchStart', 18);
+    await send('touchMove', 25);
+    await send('touchEnd');
+    await expect.poll(top).toBeLessThan(beforeSwipe);
+    await expect(preview).toHaveCount(0);
+  });
+
   test('compact taps navigate; holding exposes large targets without committing', async ({ chatPage: page, mockAgent }) => {
     await openHistory(page, mockAgent, 10);
     await page.setViewportSize({ width: 360, height: 760 });
@@ -252,7 +318,17 @@ test.describe('touch turn navigation', () => {
     expect(mockAgent.messages('yeaft_load_history_outline')).toHaveLength(0);
     const touch = { pointerType: 'touch', isPrimary: true, pointerId: 7 };
     await option(28).dispatchEvent('pointerdown', touch);
-    await expect(page.locator('.turn-rail-preview')).toContainText('Prompt 28:');
+    const preview = page.locator('.turn-rail-preview');
+    await expect(preview).toContainText('Prompt 28:');
+    const next = await option(24).boundingBox();
+    // Touch moves keep targeting the originally pressed mark.
+    await option(28).dispatchEvent('pointermove', { ...touch, clientY: next.y + next.height / 2 });
+    await expect(preview).toContainText('Prompt 24:');
+    await option(28).dispatchEvent('pointercancel', touch);
+    await expect(preview).toHaveCount(0);
+    await expect(option(26)).toHaveAttribute('aria-current', 'step');
+    await option(28).dispatchEvent('pointerdown', touch);
+    await expect(preview).toContainText('Prompt 28:');
     await option(28).dispatchEvent('pointerup', touch);
     await option(28).dispatchEvent('click', { detail: 1 });
     await expect(option(26)).toHaveAttribute('aria-current', 'step');

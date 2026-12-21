@@ -84,7 +84,7 @@ If the server restarts or the connection drops, sessions can resume:
 
 ## Jump between turns
 
-Each mark on the right represents a question. The longer, highlighted mark shows the current turn. Tap a mark to jump directly. On touchscreens, press and hold to spread the marks apart and preview a question, then release and tap your choice. With a keyboard, Tab to the rail, preview questions with the up and down arrows, and press Enter to jump.
+Each mark on the right represents a question. The longer, highlighted mark shows the current turn. Tap a mark to jump directly. On touchscreens, hold a mark and slide up or down to preview questions without moving the conversation. Lift your finger to spread the marks apart, then tap your choice. With a keyboard, Tab to the rail, preview questions with the up and down arrows, and press Enter to jump.
 
 ## Context usage indicator
 
