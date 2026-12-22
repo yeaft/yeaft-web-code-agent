@@ -1,0 +1,173 @@
+import { createHash } from 'node:crypto';
+import WebSocket from 'ws';
+import {
+  DEFAULT_SSE_MAX_LINE_BYTES, LLMAbortError, LLMHeadersTimeoutError, LLMServerError,
+  classifyAuthError, serializeModelRequestBody, getModelFetchAdmission,
+} from './adapter.js';
+import { requestOwner } from './provider-state.js';
+import { responsesSocketUrl } from './responses-endpoint.js';
+
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const terminal = new Set(['response.completed', 'response.incomplete', 'response.failed', 'response.error']);
+
+/** Resolve only after Upgrade. Never follow redirects with credentials or echo server bodies. */
+function connect(url, apiKey, signal, handshakeTimeout) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new LLMAbortError());
+    const socket = new WebSocket(url, {
+      headers: { Authorization: `Bearer ${apiKey}` }, handshakeTimeout,
+      maxPayload: DEFAULT_SSE_MAX_LINE_BYTES, perMessageDeflate: false,
+      // Do not allow hosts-file overrides to send a cleartext bearer token elsewhere.
+      ...(new URL(url).hostname === 'localhost' && url.startsWith('ws:')
+        ? { lookup: (_name, _opts, done) => done(null, '127.0.0.1', 4), family: 4 } : {}),
+    });
+    const abort = () => { reject(new LLMAbortError()); socket.terminate(); };
+    signal?.addEventListener('abort', abort, { once: true });
+    const detach = () => signal?.removeEventListener('abort', abort);
+    socket.once('open', () => { detach(); resolve(socket); });
+    socket.once('close', detach);
+    socket.once('unexpected-response', (req, res) => {
+      const status = res.statusCode;
+      reject([401, 403].includes(status) ? classifyAuthError(status, '')
+        : new Error(`Responses WebSocket upgrade rejected (HTTP ${status})`));
+      res.destroy();
+      socket.terminate();
+    });
+    // Also covers the idle period and termination during handshake.
+    socket.on('error', err => {
+      detach();
+      reject(new Error(`Responses WebSocket connection failed (${err.code || 'upgrade/TLS'}). Check URL and certificate.`));
+    });
+  });
+}
+
+export async function checkResponsesSocket({ baseUrl, apiKey }) {
+  const url = responsesSocketUrl(baseUrl);
+  if (!url || typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('WebSocket URL and API key required');
+  const socket = await connect(url, apiKey, null, 7000);
+  socket.terminate();
+  return { source: 'websocket-upgrade' };
+}
+
+// One response per lease. Re-encode one complete JSON object per SSE line so
+// the existing parser owns tool validation, usage, filtering and stop semantics.
+function receive(socket, signal, timeout, onResponseHeaders) {
+  let controller;
+  let ended = false;
+  let first = true;
+  const timer = setTimeout(() => fail(new LLMHeadersTimeoutError()), timeout);
+  const abort = () => fail(new LLMAbortError());
+  const closed = () => fail(new LLMServerError('Responses WebSocket closed before completion', 0));
+  function detach() {
+    ended = true;
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+    socket.off('message', message).off('close', closed).off('error', closed);
+  }
+  function fail(error) {
+    if (ended) return;
+    detach();
+    controller.error(error);
+    socket.terminate();
+  }
+  function message(data, binary) {
+    try {
+      const event = binary ? null : JSON.parse(data.toString());
+      if (typeof event?.type !== 'string') throw new Error();
+      if (first) {
+        first = false;
+        clearTimeout(timer);
+        onResponseHeaders?.();
+      }
+      if (event.type === 'error' || event.type === 'response.cancelled') {
+        event.error ??= { code: event.code || event.type, message: event.message || event.type };
+        event.type = 'response.error';
+      }
+      if (event.type === 'response.completed' && (!event.response || (event.response.status && event.response.status !== 'completed'))) {
+        throw new Error();
+      }
+      controller.enqueue(Buffer.from(`data: ${JSON.stringify(event)}\n\n`));
+      if (terminal.has(event.type)) {
+        detach();
+        controller.close();
+      } else if (controller.desiredSize <= 0) socket.pause();
+    } catch { fail(new Error('Invalid Responses WebSocket event')); }
+  }
+  const stream = new ReadableStream({
+    start(value) { controller = value; },
+    pull() { socket.resume(); },
+    cancel() { detach(); socket.terminate(); },
+  }, new ByteLengthQueuingStrategy({ highWaterMark: 256 * 1024 }));
+  signal?.addEventListener('abort', abort, { once: true });
+  socket.on('message', message).once('close', closed).once('error', closed);
+  return { response: new Response(stream, { headers: { 'content-type': 'text/event-stream' } }), detach };
+}
+
+/** Adapter-local. Engine creates a fresh identity object per query. Never share
+ * an in-flight connection, or trust an ID from disk, extraBody or another turn. */
+export class ResponsesWebSocket {
+  #idle = new WeakMap();
+
+  async dispatch({ url, apiKey, body, context, identity, signal, beforeRequestDispatch, onRequestStart,
+    getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes, exposure }) {
+    const owner = requestOwner(identity);
+    const key = !exposure.single && owner && context.capabilities.nativeReasoningState && !body.conversation && !body.background ? identity : null;
+    const { input, stream, ...params } = body;
+    const scope = key && digest([owner, context.origin, params]);
+    const prior = key && this.#idle.get(key);
+    let socket;
+    let receiveLease;
+    let saved = false;
+    const frame = { ...params, type: 'response.create', input };
+    exposure.release = () => {
+      receiveLease?.detach();
+      if (!saved) socket?.terminate();
+    };
+    if (prior) {
+      this.#idle.delete(key);
+      clearTimeout(prior.timer);
+      socket = prior.socket;
+      socket.off('close', prior.discard).off('message', prior.unexpected);
+      if (socket.readyState === WebSocket.OPEN && scope === prior.scope && input.length > prior.length
+          && digest(input.slice(0, prior.length)) === prior.prefix) {
+        frame.previous_response_id = prior.id;
+        frame.input = input.slice(prior.length);
+      } else {
+        socket.terminate();
+        socket = null;
+      }
+    }
+    const { body: serialized } = serializeModelRequestBody(frame, maxRequestBodyBytes);
+    const limit = getHeadersTimeoutMs?.() ?? 120000;
+    if (limit <= 0) throw new LLMHeadersTimeoutError();
+    socket ??= await connect(url, apiKey, signal, Math.min(15000, limit));
+    await beforeRequestDispatch?.();
+    await getModelFetchAdmission()?.();
+    if (signal?.aborted) throw new LLMAbortError();
+    if (socket.readyState !== WebSocket.OPEN) throw new LLMServerError('Responses WebSocket disconnected before dispatch', 0);
+    const timeout = getHeadersTimeoutMs?.() ?? limit;
+    if (timeout <= 0) throw new LLMHeadersTimeoutError();
+    onRequestStart?.(timeout);
+    if (signal?.aborted) throw new LLMAbortError();
+    receiveLease = receive(socket, signal, timeout, onResponseHeaders);
+    exposure.replayUnsafe = true;
+    socket.send(serialized, error => { if (error) socket.terminate(); });
+    exposure.commit = (id, output) => {
+      if (!key || !stream || typeof id !== 'string' || !id || signal?.aborted || socket.readyState !== WebSocket.OPEN) return;
+      const prefix = digest([...input, ...output]);
+      const old = this.#idle.get(key);
+      if (old) { clearTimeout(old.timer); old.socket.terminate(); }
+      const timer = setTimeout(() => socket.terminate(), 60000).unref();
+      const discard = () => {
+        clearTimeout(timer);
+        if (this.#idle.get(key)?.socket === socket) this.#idle.delete(key);
+      };
+      socket.once('close', discard);
+      const unexpected = () => socket.terminate();
+      socket.once('message', unexpected);
+      this.#idle.set(key, { scope, prefix, length: input.length + output.length, id, socket, timer, discard, unexpected });
+      saved = true;
+    };
+    return { response: receiveLease.response, body: frame, effectiveContext: context };
+  }
+}

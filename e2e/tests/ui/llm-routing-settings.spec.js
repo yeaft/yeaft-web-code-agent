@@ -39,6 +39,17 @@ test('LLM settings round-trip the fast model and sub-agent routing defaults', as
     await openSettings();
     await expect(design.locator('option:checked')).toHaveText('Auto (X-High target)');
     await expect(review.locator('option:checked')).toHaveText('Auto (X-High target)');
+    const url = settings.getByRole('textbox', { name: 'Base URL' });
+    const check = settings.getByRole('button', { name: 'Test WebSocket' });
+    await expect(check).toHaveCount(0);
+    await url.fill('wss://provider.invalid/v1');
+    await check.click();
+    const probe = await mockAgent.waitForMessage('discover_llm_models');
+    expect(probe).toMatchObject({ providerType: 'responses-websocket', baseUrl: 'wss://provider.invalid/v1' });
+    mockAgent.send({ type: 'llm_models_discovered', requestId: probe.requestId, source: 'websocket-upgrade' });
+    await expect(settings.getByText(/WebSocket handshake succeeded/)).toBeVisible();
+    await url.fill('ws://127.0.0.1:6629/v1');
+    await expect(settings.getByText(/WebSocket handshake succeeded/)).toHaveCount(0);
     await review.selectOption('medium');
     await fastModel.selectOption(fast);
     await frontend.selectOption(main);
@@ -47,6 +58,7 @@ test('LLM settings round-trip the fast model and sub-agent routing defaults', as
 
     await settings.getByRole('button', { name: 'Close' }).click();
     await openSettings();
+    await expect(url).toHaveValue('ws://127.0.0.1:6629/v1');
     await expect(fastModel).toHaveValue(fast);
     await expect(frontend).toHaveValue(main);
     await expect(review).toHaveValue('medium');

@@ -93,6 +93,8 @@ That's enough — the engine will run.
 | `protocol` | `'anthropic' \| 'openai-responses' \| 'openai-chat-completions' \| 'gemini'` | — | provider default wire protocol |
 | `models` | `(string \| ModelEntry)[]` | ✓ | supported model list |
 
+For **OpenAI Responses**, the base URL selects the transport. Keep `https://` for HTTP/SSE or use `wss://proxy.example/v1` for WebSocket. A local proxy without TLS can use `ws://127.0.0.1:6629/v1` (loopback only). The Agent adds `/responses` if needed. **Test WebSocket** checks the handshake only, not model availability. Use a separate provider for supported models. Within a tool loop, only an exact history prefix on the same connection can use `previous_response_id`. There is no silent HTTP fallback.
+
 ### Model Entry
 
 Both shapes can be mixed:

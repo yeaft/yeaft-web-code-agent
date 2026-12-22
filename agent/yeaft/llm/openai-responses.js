@@ -58,6 +58,8 @@ import {
 } from '../models.js';
 
 import { createProviderContext, createProviderState, replayProviderState, providerStateBytes, applyResponsesContinuity, reasoningUsage, reportedUsageFields, hasUsageCounts } from './provider-state.js';
+import { responsesSocketUrl } from './responses-endpoint.js';
+import { ResponsesWebSocket } from './responses-websocket.js';
 import { fetchWithPromptCacheFallback } from './prompt-cache.js';
 import { imageMimeFromBase64 } from '../image-dimensions.js';
 import { requestImagePolicy } from './request-image-policy.js';
@@ -199,6 +201,8 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
   #apiKey;
   #baseUrl;
   #streamIdlePolicy;
+  #socketUrl;
+  #transport;
 
   /**
    * @param {{ apiKey: string, baseUrl?: string, streamIdleTimeoutMs?: number, highEffortStreamIdleTimeoutMs?: number }} config
@@ -207,6 +211,8 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     super({ apiKey, baseUrl, streamIdleTimeoutMs, highEffortStreamIdleTimeoutMs });
     this.#apiKey = apiKey;
     this.#baseUrl = (baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '');
+    this.#socketUrl = responsesSocketUrl(this.#baseUrl);
+    if (this.#socketUrl) this.#transport = new ResponsesWebSocket();
     this.#streamIdlePolicy = { streamIdleTimeoutMs, highEffortStreamIdleTimeoutMs };
   }
 
@@ -346,7 +352,11 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     return input;
   }
 
-  async #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, beforeRequestDispatch, onRequestStart, maxRequestBodyBytes }) {
+  async #dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, beforeRequestDispatch, onRequestStart, maxRequestBodyBytes, exposure, identity }) {
+    if (this.#transport) {
+      return this.#transport.dispatch({ url: this.#socketUrl, apiKey: this.#apiKey, body: requestBody, context, identity,
+        signal, beforeRequestDispatch, onRequestStart, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes, exposure });
+    }
     let promptCachingStatus = cacheKeySent ? 'sent-unverified' : 'not-sent';
     let nativeReasoningActive = Boolean(requestBody.include?.includes('reasoning.encrypted_content'));
     let includeFallbackTriggered = false;
@@ -456,12 +466,14 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     // run. Any failure after that point (failed JSON, cut or malformed stream,
     // idle timeout) is flagged so the Engine never replays it. HTTP rejections
     // happen before generation and keep their ordinary retry.
-    const exposure = { replayUnsafe: false };
+    const exposure = { replayUnsafe: false, single: params.singleResponse === true };
     try {
       yield* this.#streamResponse(params, exposure);
     } catch (error) {
       if (exposure.replayUnsafe && error && typeof error === 'object' && !(error instanceof LLMAbortError)) error.replayUnsafe = true;
       throw error;
+    } finally {
+      exposure.release?.();
     }
   }
 
@@ -510,7 +522,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     const idleMs = resolveStreamIdleTimeoutMs(this.#streamIdlePolicy, effortDecision.effective, streamIdleTimeoutMs, minStreamIdleTimeoutMs);
     // Provider-hosted tools (web search, code interpreter, remote MCP) may have
     // run during a response that then fails; the Engine never replays those.
-    const replayUnsafe = Array.isArray(body.tools) && body.tools.some(tool => tool?.type !== 'function');
+    const replayUnsafe = Boolean(this.#transport) || Array.isArray(body.tools) && body.tools.some(tool => tool?.type !== 'function');
     const unusable = event => (replayUnsafe ? { ...event, replayUnsafe: true } : event);
 
     const url = `${this.#baseUrl}/responses`;
@@ -526,12 +538,12 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       codecs,
       developerSystem,
     );
-    const { response, errorBody, body: wireBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
+    const { response, errorBody, body: wireBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, exposure, identity: requestIdentity, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
       cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, beforeRequestDispatch,
       onRequestStart: headersTimeoutMs => onRequestStart?.({ effort: effortDecision.effective, streamIdleTimeoutMs: idleMs, headersTimeoutMs,
         replayUnsafe: replayUnsafe || Boolean(body.background || body.conversation || body.previous_response_id),
       }) });
-    const rawRequest = redactRawRequest({ url, method: 'POST', headers, body: wireBody });
+    const rawRequest = redactRawRequest({ url: this.#socketUrl || url, method: this.#transport ? 'WS' : 'POST', headers, body: wireBody });
 
     if (!response.ok) {
       // Capture error response too, then throw. Parity with anthropic.js.
@@ -651,7 +663,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       while (!sawTerminalEvent) {
         const { done, value } = await readStreamChunkWithIdleTimeout(reader, {
           signal,
-          idleMs,
+          idleMs: this.#transport && !idleMs ? 900000 : idleMs,
           providerLabel: 'OpenAI',
         });
         if (done) break;
@@ -861,6 +873,9 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
               yield call;
             }
             if (state) yield { type: 'provider_state', providerState: state, providerStateBytes: providerStateBytes(state) };
+            if (state && sawToolCall && !malformedStream && type === 'response.completed' && Array.isArray(respObj.output)) {
+              exposure.commit?.(respObj.id, outputArr);
+            }
             yield unusable({ type: 'stop', stopReason: this.#mapStopReason(respObj, sawToolCall) });
           } else if (type === 'response.failed' || type === 'response.error') {
             sawTerminalEvent = true;
@@ -948,7 +963,25 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
    * expose them, mirror the stream() instrumentation. Parity with
    * anthropic.js's `call()`.
    */
-  async call({ model, system, messages, tools, maxTokens = 4096, effort, effortSource, effortContext = {}, extraBody, providerContext, requestIdentity, onProviderDiagnostics, effortConstraint = null, onEffortDecision = null, signal, beforeRequestDispatch, onRequestStart, maxRequestBodyBytes }) {
+  async call(params) {
+    if (!this.#transport) return this.#callHttp(params);
+    // WS is always a stream, including side queries. Do not borrow the main query's continuation.
+    const result = { text: '', providerState: null };
+    for await (const event of this.stream({ ...params, maxTokens: params.maxTokens ?? 4096, singleResponse: true,
+      onRequestStart: policy => params.onRequestStart?.(policy.headersTimeoutMs) })) {
+      if (event.type === 'error') throw event.error;
+      if (event.type === 'text_delta') result.text += event.text;
+      if (event.type === 'provider_state') result.providerState = event.providerState;
+      if (event.type === 'stop') result.stopReason = event.stopReason;
+      if (event.type === 'usage') {
+        const { type, reportedTokenFields, usageIncomplete, ...usage } = event;
+        result.usage = usage;
+      }
+    }
+    return result;
+  }
+
+  async #callHttp({ model, system, messages, tools, maxTokens = 4096, effort, effortSource, effortContext = {}, extraBody, providerContext, requestIdentity, onProviderDiagnostics, effortConstraint = null, onEffortDecision = null, signal, beforeRequestDispatch, onRequestStart, maxRequestBodyBytes }) {
     if (signal?.aborted) throw new LLMAbortError();
 
     const context = providerContext || createProviderContext({ protocol: 'openai-responses', baseUrl: this.#baseUrl, staticApiKey: this.#apiKey, model });

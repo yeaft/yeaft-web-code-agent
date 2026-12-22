@@ -459,6 +459,11 @@ function getModelFetchDispatcher() {
 
 const modelFetchAdmission = new AsyncLocalStorage();
 
+/** WebSocket sends must recheck the same revocable-data lease as HTTP. */
+export function getModelFetchAdmission() {
+  return modelFetchAdmission.getStore();
+}
+
 /** Request-local admission for callers sending revocable data; retries inherit it. */
 export function withModelFetchAdmission(admit, run) {
   return modelFetchAdmission.run(admit, run);
