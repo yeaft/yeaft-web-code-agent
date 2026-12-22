@@ -116,7 +116,7 @@ export async function discoverGitHubCopilotModels({ fetchFn = fetch, getTokenFn 
 }
 
 // A cleartext loopback bearer must not enter an environment or global proxy.
-const directLoopback = new Agent();
+let directLoopback;
 
 export function openAIModelsUrl(baseUrl) {
   const raw = String(baseUrl || '').trim();
@@ -147,7 +147,7 @@ export async function discoverOpenAICompatibleModels({ baseUrl, apiKey, fetchFn 
   const url = openAIModelsUrl(baseUrl);
   const res = await fetchFn(url, {
     method: 'GET',
-    ...(socketUrl?.startsWith('ws:') ? { dispatcher: directLoopback } : {}),
+    ...(socketUrl?.startsWith('ws:') ? { dispatcher: directLoopback ??= new Agent() } : {}),
     ...(socketUrl ? { redirect: 'error', signal: AbortSignal.timeout(10000) } : {}),
     headers: {
       Authorization: `Bearer ${apiKey}`,
