@@ -113,6 +113,7 @@ export function createUserPreferencesState(auth, { request = (...args) => fetch(
   let initialLoadInFlight = false;
   let queue = Promise.resolve();
   let pendingWrites = 0;
+  let shortcutEpoch = 0;
 
   const options = (signal, { keepalive = false } = {}) => ({
     signal,
@@ -187,6 +188,7 @@ export function createUserPreferencesState(auth, { request = (...args) => fetch(
     if (!authenticated() || (!ready.value && !allowBeforeReady)) return Promise.resolve(false);
     const expectedGeneration = generation;
     const expectedRevision = ++revision;
+    const expectedShortcutEpoch = shortcutEpoch;
     initialLoadInFlight = false;
     const wasIdle = pendingWrites === 0;
     pendingPatches.set(expectedRevision, patch);
@@ -199,7 +201,8 @@ export function createUserPreferencesState(auth, { request = (...args) => fetch(
       const { signal, done } = timedSignal(keepalive ? null : controller?.signal, SAVE_TIMEOUT_MS);
       try {
         // An optimistic edit queued after a rejected edit must not reuse a remote device's revision.
-        if (patch.shortcuts && patch.shortcuts.revision !== (confirmed.shortcuts?.revision ?? 0) + 1) {
+        if (patch.shortcuts && (expectedShortcutEpoch !== shortcutEpoch
+            || patch.shortcuts.revision !== (confirmed.shortcuts?.revision ?? 0) + 1)) {
           throw new Error('conflict');
         }
         const response = await request('/api/user/preferences', {
@@ -215,6 +218,9 @@ export function createUserPreferencesState(auth, { request = (...args) => fetch(
         return true;
       } catch {
         if (generation === expectedGeneration) {
+          // A sidebar write may return a different device's same-numbered revision.
+          // Invalidate every snapshot derived from this failed optimistic write.
+          if (patch.shortcuts) shortcutEpoch++;
           for (const field of patchFieldKeys(patch)) failedFields.add(field);
           error.value = 'save';
         }

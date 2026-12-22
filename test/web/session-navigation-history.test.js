@@ -117,7 +117,9 @@ it('rejects queued shortcuts based on a lost update and fences account switches'
   const writes = [];
   const request = async (_, options) => {
     if (options.method === 'PATCH') {
-      writes.push(JSON.parse(options.body));
+      const patch = JSON.parse(options.body);
+      if (patch.sidebarActionsCompact) return { ok: true, json: async () => ({ ...patch, shortcuts: { ...remote } }) };
+      writes.push(patch);
       return { ok: false, status: 409 };
     }
     return { ok: true, json: async () => ({ shortcuts: auth.userId === 'owner' ? { ...remote } : null }) };
@@ -128,7 +130,9 @@ it('rejects queued shortcuts based on a lost update and fences account switches'
     await account.refresh();
     remote.revision = 2;
     state.save({ bossKeyTargets: [route('first')] });
+    const sidebar = account.saveSidebarActionsCompact(true);
     state.save({ bossKeyTargets: [route('second')] });
+    expect(await sidebar).toBe(true);
     await vi.waitFor(() => expect(state.syncError.value).toBe(true));
     expect(writes).toHaveLength(1);
     expect(state.preferences.value.bossKeyTargets).toEqual([route('other-device')]);

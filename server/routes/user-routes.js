@@ -167,6 +167,7 @@ function isValidCosmosConfigPatch(value) {
  */
 export function registerUserRoutes(app, {
   requireAuth,
+  requireSessionAuth,
   requireAdmin,
   containerService = containerAgentService,
 }) {
@@ -194,7 +195,7 @@ export function registerUserRoutes(app, {
     }
   });
 
-  app.get('/api/user/preferences', requireAuth, (req, res) => {
+  app.get('/api/user/preferences', requireSessionAuth, (req, res) => {
     try {
       const user = loadCurrentUser(req);
       if (!user) {
@@ -208,7 +209,7 @@ export function registerUserRoutes(app, {
     }
   });
 
-  app.patch('/api/user/preferences', requireAuth, (req, res) => {
+  app.patch('/api/user/preferences', requireSessionAuth, (req, res) => {
     try {
       const user = loadCurrentUser(req);
       if (!user) {
