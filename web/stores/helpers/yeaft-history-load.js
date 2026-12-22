@@ -1,6 +1,8 @@
 import { yeaftHistoryIdentityKey } from './yeaft-history-identity.js';
 
-export const YEAFT_HISTORY_LOAD_TIMEOUT_MS = 15_000;
+export const YEAFT_HISTORY_SLOW_MS = 15_000;
+export const YEAFT_HISTORY_LOAD_TIMEOUT_MS = 60_000;
+export const YEAFT_HISTORY_PAGE_TIMEOUT_MS = 15_000;
 
 function normalizeRequestId(value) {
   return typeof value === 'string' && value ? value : null;
@@ -64,6 +66,7 @@ export function beginYeaftHistoryLoad(store, {
     // begin from a partially initialized state.
     loaded: !!previous.loaded,
     loading: true,
+    slow: false,
     error: null,
     requestId,
     generation,
@@ -72,7 +75,6 @@ export function beginYeaftHistoryLoad(store, {
     requestedAt: Date.now(),
     latestSeq: Number.isFinite(latestSeq) ? latestSeq : (previous.latestSeq ?? null),
   };
-  delete next.completionSeen;
   if (!preserveLoaded) {
     // A recent replay supersedes any delta request. Keep committed pagination,
     // but always retire the delta in-flight fence so a failed/empty replay
@@ -112,36 +114,21 @@ export function isCurrentYeaftHistoryResponse(store, msg = {}) {
   return pendingRequestId === null;
 }
 
-export function finishYeaftHistoryLoad(store, msg = {}, patch = {}, frame = 'chunk') {
+export function finishYeaftHistoryLoad(store, msg = {}, patch = {}) {
   if (!isCurrentYeaftHistoryResponse(store, msg)) return null;
   const sessionId = msg.sessionId ?? msg.groupId ?? null;
   const agentId = msg.agentId || store?.yeaftSessionAgentById?.[sessionId] || null;
   const sessionKey = yeaftHistoryIdentityKey(agentId, sessionId);
   const previous = loadState(store, sessionKey) || {};
-  const responseRequestId = normalizeRequestId(msg.requestId);
-  const completionBeforeChunk = responseRequestId !== null && frame === 'completion';
   const next = {
     ...previous,
-    ...(completionBeforeChunk ? {} : patch),
-    ...(completionBeforeChunk ? { completionSeen: true } : {}),
+    ...patch,
+    loading: false,
+    slow: false,
     error: null,
+    requestId: null,
+    completedAt: Date.now(),
   };
-  if (completionBeforeChunk) {
-    // `history_loaded` is metadata, not the data commit. The encrypted server
-    // relay can deliver this small frame before the compressed chunk, so retain
-    // the request fence until the chunk arrives. Ignoring the patch here also
-    // avoids double-counting a delta when its chunk applies the same metadata.
-    next.loading = true;
-    next.requestId = responseRequestId;
-  } else {
-    // The chunk is the authoritative commit point. It can retire the request
-    // without waiting for a completion frame, preserving older-history and
-    // legacy Agent paths that emit only a chunk.
-    next.loading = false;
-    next.requestId = null;
-    next.completedAt = Date.now();
-    delete next.completionSeen;
-  }
   store.yeaftSessionHistoryState = {
     ...(store.yeaftSessionHistoryState || {}),
     [sessionKey]: next,
@@ -150,18 +137,35 @@ export function finishYeaftHistoryLoad(store, msg = {}, patch = {}, frame = 'chu
   return next;
 }
 
-export function failYeaftHistoryLoad(store, { agentId, sessionId, requestId, error = 'history_load_failed' } = {}) {
+export function markYeaftHistoryLoadSlow(store, { agentId, sessionId, requestId }) {
+  const sessionKey = yeaftHistoryIdentityKey(agentId, sessionId);
+  const previous = loadState(store, sessionKey);
+  if (!previous?.loading || previous.requestId !== requestId) return false;
+  store.yeaftSessionHistoryState = {
+    ...store.yeaftSessionHistoryState,
+    [sessionKey]: { ...previous, slow: true },
+  };
+  return true;
+}
+
+export function failYeaftHistoryLoad(store, {
+  agentId, sessionId, requestId, error = 'history_load_failed', acceptLateChunk = false,
+} = {}) {
   if (!agentId || !sessionId || !requestId) return false;
   const sessionKey = yeaftHistoryIdentityKey(agentId, sessionId);
   const previous = loadState(store, sessionKey);
-  if (!previous || previous.requestId !== requestId || !previous.loading) return false;
+  if (!previous || previous.requestId !== requestId
+      || (!previous.loading && (acceptLateChunk || previous.error !== 'history_load_timeout'))) return false;
   store.yeaftSessionHistoryState = {
     ...(store.yeaftSessionHistoryState || {}),
     [sessionKey]: {
       ...previous,
       loading: false,
+      slow: false,
       error,
-      requestId: null,
+      // Only the current read can recover. Retry replaces this ID, and
+      // interruption/eviction retires it with the rest of the request state.
+      requestId: acceptLateChunk ? requestId : null,
       syncingAfterSeq: null,
       completedAt: Date.now(),
     },
@@ -174,9 +178,9 @@ export function failYeaftHistoryLoad(store, { agentId, sessionId, requestId, err
 // committed cache but release the request fences so revalidation can start.
 export function interruptYeaftHistoryLoads(store) {
   const entries = Object.entries(store.yeaftSessionHistoryState || {});
-  if (!entries.some(([, state]) => state.loading)) return;
-  store.yeaftSessionHistoryState = Object.fromEntries(entries.map(([key, state]) => [key, state.loading
-    ? { ...state, loading: false, requestId: null, syncingAfterSeq: null }
+  if (!entries.some(([, state]) => state.loading || state.requestId)) return;
+  store.yeaftSessionHistoryState = Object.fromEntries(entries.map(([key, state]) => [key, state.loading || state.requestId
+    ? { ...state, loading: false, slow: false, requestId: null, syncingAfterSeq: null }
     : state]));
   syncActiveYeaftHistoryLoad(store);
 }

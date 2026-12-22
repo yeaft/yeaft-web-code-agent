@@ -687,6 +687,7 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
         effort: effortDecision.effective,
         streamIdleTimeoutMs: idleMs,
         headersTimeoutMs,
+        replayUnsafe: classifyProviderHostedTools(requestBody.tools) || Boolean(requestBody.web_search_options),
       }),
     });
 

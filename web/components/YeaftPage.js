@@ -23,6 +23,7 @@ import YeaftDebugPanel from './YeaftDebugPanel.js';
 import VpTimelinePane from './VpTimelinePane.js';
 import YeaftSessionActions from './YeaftSessionActions.js';
 import YeaftConversationOutline from './YeaftConversationOutline.js';
+import YeaftHistoryLoadError from './YeaftHistoryLoadError.js';
 import WorkCenterPage from './WorkCenterPage.js';
 import { parseMentions } from '../utils/parseMentions.js';
 import { sessionActivityRows } from '../stores/helpers/session-activity.js';
@@ -110,7 +111,7 @@ export function visibleSessionStatusTasks(taskMap) {
 
 export default {
   name: 'YeaftPage',
-  components: { DigitalPersonPage, ScheduledTaskBar, ScheduledTaskNotifications, NavigationIcon, ChatInput, AgentInstaller, MessageList, SettingsPanel, AgentSettingsPanel, YeaftSidebar, SessionSidebarResizeHandle, SessionInviteModal, SessionCreateModal, SessionSceneSelect, SessionSettingsModal, PluginCenterPage, WorkbenchPanel, WorkCenterPage, YeaftDebugPanel, VpTimelinePane, YeaftSessionActions, YeaftConversationOutline },
+  components: { DigitalPersonPage, ScheduledTaskBar, ScheduledTaskNotifications, NavigationIcon, ChatInput, AgentInstaller, MessageList, SettingsPanel, AgentSettingsPanel, YeaftSidebar, SessionSidebarResizeHandle, SessionInviteModal, SessionCreateModal, SessionSceneSelect, SessionSettingsModal, PluginCenterPage, WorkbenchPanel, WorkCenterPage, YeaftDebugPanel, VpTimelinePane, YeaftSessionActions, YeaftConversationOutline, YeaftHistoryLoadError },
   template: `
     <div class="yeaft-page" ref="pageRef">
       <!-- Mobile sidebar overlay -->
@@ -213,14 +214,20 @@ export default {
 
         <div class="yeaft-conversation-body">
           <div
-            v-if="!showSettings && !showOnboardingGuide && (store.yeaftSessionHydrateError || store.yeaftHistoryLoadError)"
+            v-if="!showSettings && !showOnboardingGuide && store.yeaftSessionHydrateError"
             class="yeaft-history-load-error"
             :class="{ 'has-messages': store.yeaftVisibleMessages.length > 0 }"
             role="alert"
           >
-            <span>{{ $t(store.yeaftSessionHydrateError ? 'yeaft.sessionInventory.error' : (store.yeaftHistoryLoadError === 'history_payload_too_large' ? 'yeaft.historyLoad.tooLarge' : 'yeaft.historyLoad.error')) }}</span>
-            <button type="button" class="btn-secondary" @click="store.yeaftSessionHydrateError ? retryConversationInventory() : reloadMessages()">{{ $t(store.yeaftSessionHydrateError ? 'yeaft.sessionInventory.retry' : 'yeaft.historyLoad.retry') }}</button>
+            <span>{{ $t('yeaft.sessionInventory.error') }}</span>
+            <button type="button" class="btn-secondary" @click="retryConversationInventory()">{{ $t('yeaft.sessionInventory.retry') }}</button>
           </div>
+          <YeaftHistoryLoadError
+            v-else-if="!showSettings && !showOnboardingGuide && store.yeaftHistoryLoadError"
+            :error="store.yeaftHistoryLoadError"
+            :has-messages="store.yeaftVisibleMessages.length > 0"
+            @retry="reloadMessages"
+          />
         <p v-if="deleteTurnStatus" class="yeaft-delete-turn-status" role="status">{{ $t('yeaft.deleteTurn.' + deleteTurnStatus) }}</p>
         <!-- H2.f.6: YeaftFeatureDetailView removed — cross-thread aggregation
              retired with the multi-thread engine; the task-detail view had
@@ -1079,7 +1086,7 @@ export default {
     const cancelYeaft = () => {
       const gs = sessionsStore();
       const sessionId = store.yeaftActiveSessionFilter || gs?.activeSessionId || null;
-      if (sessionId) store.cancelYeaftSession(sessionId);
+      if (sessionId) store.cancelYeaftSession(sessionId, { keepCheckpoint: true });
     };
 
     const toggleSidebar = () => {

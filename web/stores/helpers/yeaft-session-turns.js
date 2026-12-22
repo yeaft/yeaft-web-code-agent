@@ -2,6 +2,7 @@ import { isRetiredYeaftConversation } from './yeaft-conversation-generation.js';
 import { yeaftSessionIdentityKey } from './yeaft-session-identity.js';
 
 const id = value => typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : null;
+const RESUME_UNAVAILABLE = new Set(['unsafe', 'forceTerminated', 'checkpointUnavailable', 'checkpointTooLarge']);
 const PAUSE_STATES = new Set(['pausing', 'paused']);
 export const LIVE_SESSION_TURN_STATES = new Set(['routing', 'queued', 'running', 'cancelling', 'waiting', 'thinking', 'streaming', 'tool', 'retrying']);
 const STATES = new Set(['routing', 'queued', 'running', 'cancelling', 'waiting', 'thinking', 'streaming', 'tool', 'retrying', 'interrupted', 'completed', 'stopped', 'aborted', 'error', 'errored']);
@@ -25,7 +26,8 @@ export function normalizeSessionTurn(row) {
     executions: (Array.isArray(row.executions) ? row.executions : []).flatMap(execution => {
       if (!id(execution?.vpId)) return [];
       return [{ vpId: execution.vpId, threadId: id(execution.threadId), turnId: id(execution.turnId),
-        state: STATES.has(execution.state) ? execution.state : row.state }];
+        state: STATES.has(execution.state) ? execution.state : row.state,
+        ...(RESUME_UNAVAILABLE.has(execution.resumeUnavailable) ? { resumeUnavailable: execution.resumeUnavailable } : {}) }];
     }),
   };
 }

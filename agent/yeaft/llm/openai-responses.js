@@ -528,7 +528,9 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     );
     const { response, errorBody, body: wireBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
       cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, beforeRequestDispatch,
-      onRequestStart: headersTimeoutMs => onRequestStart?.({ effort: effortDecision.effective, streamIdleTimeoutMs: idleMs, headersTimeoutMs }) });
+      onRequestStart: headersTimeoutMs => onRequestStart?.({ effort: effortDecision.effective, streamIdleTimeoutMs: idleMs, headersTimeoutMs,
+        replayUnsafe: replayUnsafe || Boolean(body.background || body.conversation || body.previous_response_id),
+      }) });
     const rawRequest = redactRawRequest({ url, method: 'POST', headers, body: wireBody });
 
     if (!response.ok) {

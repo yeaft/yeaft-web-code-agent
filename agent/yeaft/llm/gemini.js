@@ -356,7 +356,9 @@ export class GeminiAdapter extends LLMAdapter {
     if (signal?.aborted) throw new LLMAbortError();
     try {
       const timeoutMs = params.getHeadersTimeoutMs?.();
-      if (timeoutMs !== 0) params.onRequestStart?.({ effort: effectiveEffort, streamIdleTimeoutMs: idleMs, headersTimeoutMs: timeoutMs });
+      if (timeoutMs !== 0) params.onRequestStart?.({ effort: effectiveEffort, streamIdleTimeoutMs: idleMs, headersTimeoutMs: timeoutMs,
+        replayUnsafe: Array.isArray(body.tools) && body.tools.some(tool => !tool || Object.keys(tool).some(key => key !== 'functionDeclarations')),
+      });
       response = await fetchWithHeadersTimeout(url, { method: 'POST', headers, body: serialized, signal }, timeoutMs);
       params.onResponseHeaders?.();
       if (response.status === 413) {

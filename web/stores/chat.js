@@ -123,8 +123,11 @@ import {
   failYeaftHistoryLoad,
   finishYeaftHistoryLoad,
   isCurrentYeaftHistoryResponse,
+  markYeaftHistoryLoadSlow,
   syncActiveYeaftHistoryLoad,
   YEAFT_HISTORY_LOAD_TIMEOUT_MS,
+  YEAFT_HISTORY_PAGE_TIMEOUT_MS,
+  YEAFT_HISTORY_SLOW_MS,
   yeaftHistoryNeedsReconnectValidation,
 } from './helpers/yeaft-history-load.js';
 import {
@@ -3366,31 +3369,36 @@ export const useChatStore = defineStore('chat', {
       const request = beginYeaftHistoryLoad(this, options);
       if (!request) return null;
       const { agentId, sessionId } = options || {};
-      setTimeout(() => {
-        if (failYeaftHistoryLoad(this, {
-          agentId,
-          sessionId,
-          requestId: request.requestId,
-          error: 'history_load_timeout',
-        })) {
-          if (this.yeaftTurnDeleteHistoryBySession?.[request.sessionKey]?.needsReplay) {
+      const scope = { agentId, sessionId, requestId: request.requestId };
+      const waitsForTail = request.state.mode === 'recent' || request.state.mode === 'delta';
+      if (waitsForTail) {
+        setTimeout(() => {
+          if (markYeaftHistoryLoadSlow(this, scope)
+              && this.yeaftTurnDeleteHistoryBySession?.[request.sessionKey]?.needsReplay) {
+            // Do not extend the lifetime of a transcript invalidated by deletion.
             this.dropYeaftInvalidatedTranscript(agentId, sessionId);
           }
-          console.warn(`[Yeaft] history load timed out for ${agentId}/${sessionId}`);
-        }
-      }, YEAFT_HISTORY_LOAD_TIMEOUT_MS);
+        }, YEAFT_HISTORY_SLOW_MS);
+      }
+      setTimeout(() => {
+        if (failYeaftHistoryLoad(this, {
+          ...scope,
+          error: 'history_load_timeout',
+          acceptLateChunk: waitsForTail,
+        })) console.warn(`[Yeaft] history load timed out for ${agentId}/${sessionId}`);
+      }, waitsForTail ? YEAFT_HISTORY_LOAD_TIMEOUT_MS : YEAFT_HISTORY_PAGE_TIMEOUT_MS);
       return request;
     },
-    finishYeaftHistoryLoad(msg, patch = {}, frame = 'chunk') {
-      const committed = finishYeaftHistoryLoad(this, msg, patch, frame);
-      if (frame === 'chunk' && committed && !msg.hasMoreAfter && typeof window !== 'undefined'
+    finishYeaftHistoryLoad(msg, patch = {}) {
+      const committed = finishYeaftHistoryLoad(this, msg, patch);
+      if (committed && !msg.hasMoreAfter && typeof window !== 'undefined'
           && (msg.mode === 'recent' || msg.mode === 'delta' || committed.mode === 'prefetch')) {
         saveReloadTail(this, useAuthStore(), msg.agentId, msg.sessionId);
       }
       // A single tool-heavy turn can exhaust the disk scan or frame budget.
       // Paint each chunk immediately, then fill only the missing user prompts.
       // Never chase cache gaps, manual scrollback, or a non-advancing cursor.
-      if (frame === 'chunk' && committed?.serverHasMore && !committed.paginationError
+      if (committed?.serverHasMore && !committed.paginationError
           && Number.isFinite(committed.serverOldestFetchedSeq)
           && (msg.mode === 'recent' || (msg.mode === 'older' && committed.mode === 'prefetch')
             || (msg.mode === 'delta' && !msg.hasMoreAfter))
@@ -6550,8 +6558,8 @@ export const useChatStore = defineStore('chat', {
               agentId: msg.agentId || null,
               requestId: event.requestId || msg.requestId || null,
             };
-            if (!this.isCurrentYeaftHistoryResponse(historyResponse)
-                && (historyResponse.requestId || this.yeaftTurnDeleteHistoryBySession?.[yeaftHistoryIdentityKey(msg.agentId, event.sessionId)])) break;
+            if ((historyResponse.requestId || event.sessionId != null)
+                && !this.isCurrentYeaftHistoryResponse(historyResponse)) break;
             const responseAgentId = msg.agentId || null;
             const responseSessionId = event.sessionId ?? null;
             const sessionKey = yeaftHistoryIdentityKey(responseAgentId, responseSessionId);
@@ -6566,7 +6574,10 @@ export const useChatStore = defineStore('chat', {
               detail: { mode: event.mode || 'recent', count: event.count || 0, hasMore: !!event.hasMore },
             });
             }
-          // History messages already rendered via assistant output frame data path.
+            // Completion can overtake the compressed chunk. Only that chunk
+            // commits data or clears the wait/error, even after a timeout.
+            if (historyResponse.requestId) break;
+          // Legacy history messages already rendered via assistant output frame data path.
           // This event just signals completion + carries cursors:
           //   mode:'recent' (default) — full pane replay; stamp oldestSeq /
           //     hasMore for the "Load older" hint AND latestSeq so the next
@@ -6606,15 +6617,10 @@ export const useChatStore = defineStore('chat', {
                   latestSeq: nextLatest,
                   syncingAfterSeq: null,
                 };
-            const completedState = historyResponse.requestId
-              ? this.finishYeaftHistoryLoad(historyResponse, nextState, 'completion')
-              : null;
-            if (!completedState) {
-              this.yeaftSessionHistoryState = {
-                ...this.yeaftSessionHistoryState,
-                [sessionKey]: nextState,
-              };
-            }
+            this.yeaftSessionHistoryState = {
+              ...this.yeaftSessionHistoryState,
+              [sessionKey]: nextState,
+            };
             const activeKey = yeaftHistoryIdentityKey(
               responseAgentId ? this.currentAgent : null,
               this.yeaftActiveSessionFilter ?? null,
@@ -6624,7 +6630,7 @@ export const useChatStore = defineStore('chat', {
                 this.yeaftHasMoreHistory = nextState.hasMore;
                 this.yeaftOldestLoadedSeq = nextState.serverOldestFetchedSeq;
               }
-              this.yeaftLoadingMoreHistory = !!completedState?.loading;
+              this.yeaftLoadingMoreHistory = false;
             } else if (this.yeaftLoadingMoreHistory) {
               const activeState = this.yeaftSessionHistoryState[activeKey] || null;
               this.yeaftLoadingMoreHistory = !!activeState?.loading;
@@ -9546,13 +9552,16 @@ export const useChatStore = defineStore('chat', {
       if (activeConversationId) delete this.processingConversations[activeConversationId];
       clearYeaftAgentRuntimeState(this, this.currentAgent);
     },
-    cancelYeaftSession(sessionId, { agentId = null, waitForAck = false } = {}) {
+    cancelYeaftSession(sessionId, { agentId = null, waitForAck = false, keepCheckpoint = false } = {}) {
       const targetAgentId = resolveAgentIdForSession(this, sessionId, agentId);
       if (!targetAgentId || !sessionId) return false;
       const sent = this.sendWsMessage({
         type: 'yeaft_abort_all',
         agentId: targetAgentId,
         sessionId,
+        // Composer Stop still cancels the entire Session. Only the Agent
+        // knows whether one unambiguous execution can be continued later.
+        ...(keepCheckpoint ? { keepCheckpoint: true } : {}),
       });
       if (sent === false) return false;
       // Task controls keep the runtime projection until an authoritative ack/end.

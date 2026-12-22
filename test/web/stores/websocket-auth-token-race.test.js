@@ -121,6 +121,79 @@ async function lifecycleFixture() {
 }
 
 describe('native Session history and delete turn on reconnect', () => {
+  it('waits beyond 15s, recovers after the deadline and fences superseded or disconnected history', async () => {
+    const { store, sockets, open, deliver } = await lifecycleFixture();
+    const { yeaftHistoryIdentityKey: key } = await import('../../../web/stores/helpers/yeaft-history-identity.js');
+    const agent = { id: 'a', online: true, capabilities: [] };
+    store.currentView = 'yeaft';
+    store.currentAgent = 'a';
+    store.yeaftConversationIdsByAgent = { a: 'conv' };
+    store.yeaftConversationId = 'conv';
+    store.yeaftActiveSessionFilter = 's';
+    store.loadOpenedYeaftSessionsForConnectedAgents = vi.fn();
+    open();
+    deliver({ type: 'agent_list', agents: [agent] });
+    // Keep the fake socket healthy while advancing only the history deadline.
+    store.stopHeartbeat();
+    const scope = { agentId: 'a', sessionId: 's', conversationId: 'conv' };
+    const state = () => store.yeaftSessionHistoryState[key('a', 's')];
+    const requests = () => sockets.at(-1).sent.map(JSON.parse).filter(m => m.type === 'yeaft_load_history' && m.requestId);
+    const lastId = () => requests().at(-1).requestId;
+    const completion = requestId => deliver({ type: 'yeaft_output', ...scope, requestId,
+      event: { type: 'history_loaded', sessionId: 's', count: 900, latestSeq: 900 } });
+    const chunk = (requestId, seq, patch = {}) => deliver({ type: 'yeaft_history_chunk', ...scope, requestId,
+      mode: 'recent', messages: [{ id: `m${seq}`, role: 'user', content: `History ${seq}`, seq }],
+      latestSeq: seq, oldestSeq: seq, hasMore: true, ...patch });
+    const reload = () => {
+      expect(store.reloadYeaftMessages()).toBe(true);
+      return lastId();
+    };
+    const initial = lastId();
+    vi.advanceTimersByTime(16_000);
+    expect(state()).toMatchObject({ loading: true, slow: true, error: null, requestId: initial });
+    completion(initial);
+    expect(state()).toMatchObject({ loaded: false, loading: true, requestId: initial, count: 0 });
+    chunk(initial, 1);
+    expect(state()).toMatchObject({ loaded: true, loading: false, slow: false, error: null, latestSeq: 1 });
+    completion(initial);
+    expect(state().latestSeq).toBe(1);
+
+    expect(store.continueYeaftHistoryDelta('s', 'a', 1)).toBe(true);
+    const slowRefresh = lastId();
+    expect(requests().at(-1).afterSeq).toBe(1);
+    const live = { id: 'live', sessionId: 's', agentId: 'a', type: 'assistant', isStreaming: true, content: 'Streaming' };
+    store.messagesMap.conv.push(live);
+    vi.advanceTimersByTime(59_999);
+    expect(state()).toMatchObject({ loaded: true, loading: true, error: null, hasMore: true, oldestSeq: 1 });
+    expect(store.messagesMap.conv).toContain(live);
+    vi.advanceTimersByTime(1);
+    expect(state()).toMatchObject({ loaded: true, loading: false, error: 'history_load_timeout', requestId: slowRefresh });
+    completion(slowRefresh);
+    chunk(slowRefresh, 2, { agentId: 'b' });
+    chunk(slowRefresh, 2, { sessionId: 'other' });
+    expect(state()).toMatchObject({ loading: false, error: 'history_load_timeout', latestSeq: 1 });
+    chunk(slowRefresh, 2, { mode: 'delta', hasMore: false });
+    expect(state()).toMatchObject({ loading: false, error: null, requestId: null, latestSeq: 2 });
+    expect(store.messagesMap.conv).toContain(live);
+    expect(store.messagesMap.conv.map(row => row.id)).toEqual(expect.arrayContaining(['m1', 'm2']));
+
+    const superseded = reload();
+    vi.advanceTimersByTime(60_000);
+    const retry = reload();
+    expect(retry).not.toBe(superseded);
+    expect(store.reloadYeaftMessages()).toBe(retry);
+    expect(requests()).toHaveLength(4);
+    chunk(superseded, 3);
+    expect(state()).toMatchObject({ loading: true, requestId: retry, latestSeq: 2 });
+    vi.advanceTimersByTime(60_000);
+    sockets.at(-1).onclose({ code: 1006 });
+    expect(state().requestId).toBeNull();
+    open();
+    deliver({ type: 'agent_list', agents: [agent] });
+    chunk(retry, 3);
+    expect(state().latestSeq).toBe(2);
+    expect(store.messagesMap.conv.some(row => row.id === 'm3')).toBe(false);
+  });
   it('recovers after a suspended socket stops responding, then revalidates inactive cached Session history on selection', async () => {
     const { store, sockets, open, deliver, helpers } = await lifecycleFixture();
     const page = new EventTarget();

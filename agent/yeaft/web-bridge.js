@@ -438,7 +438,7 @@ function scheduleHistoryInventory(runtime) {
   }, 100).unref?.();
 }
 
-function scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestClientId }) {
+function scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestClientId, inventoryHydrated }) {
   const replaySession = session;
   const replayConversationId = yeaftConversationId;
   setTimeout(async () => {
@@ -488,7 +488,9 @@ function scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestC
         tasks: replaySession.taskManager ? replaySession.taskManager.listActiveTasks() : [],
       }, { sessionId });
       if (sessionId) { replayPendingUserPrompts(sessionId); publishSessionTurns(sessionId, { requestId, requestClientId }); }
-      scheduleHistoryInventory(replaySession);
+      // Modern Web has its own catalog bootstrap; registration, explicit list
+      // and CRUD still publish inventory. Don't rescan every Session on switch.
+      if (!inventoryHydrated) scheduleHistoryInventory(replaySession);
       try {
         getVpStatusBroker().broadcastSnapshot({ requestId, requestClientId });
       } catch (err) {
@@ -536,6 +538,9 @@ const turnAbortMeta = new Map();
 // A checkpoint is not a transcript and must not outlive the owning runtime.
 // Keep a small, bounded working set; no files or browser payloads contain it.
 const failedTurnRetries = new Map();
+// AbortSignal is one-shot, but a subsequent force stop must still revoke
+// permission to checkpoint while the first interruption is settling.
+const resumableInterrupts = new Map();
 const RETRY_STATE_TTL = 30 * 60_000;
 const MAX_RETRY_STATE_BYTES = 64 * 1024 * 1024;
 let failedRetryBytes = 0;
@@ -549,6 +554,9 @@ function forgetFailedTurnRetry(turnId) {
 }
 
 function clearFailedTurnRetries(sessionId = null, thread = null) {
+  for (const [id, entry] of resumableInterrupts) {
+    if ((!sessionId || entry.sessionId === sessionId) && (!thread || entry.thread === thread)) resumableInterrupts.delete(id);
+  }
   for (const [id, entry] of failedTurnRetries) {
     if ((!sessionId || entry.sessionId === sessionId) && (!thread || entry.thread === thread)) forgetFailedTurnRetry(id);
   }
@@ -588,6 +596,9 @@ function retryStateWeight(entry) {
 }
 
 function revokeFailedTurnRetries(matches) {
+  for (const [id, entry] of resumableInterrupts) {
+    if (matches(entry)) resumableInterrupts.delete(id);
+  }
   const sessions = new Set();
   for (const [turnId, entry] of failedTurnRetries) {
     if (!matches(entry)) continue;
@@ -601,7 +612,7 @@ function rememberFailedTurnRetry(entry) {
   const { turnId, sessionId, thread } = entry;
   // Don't pin the thread/Engine or its registry a second time for sizing.
   const bytes = retryStateWeight({ state: entry.state, envelope: entry.envelope, history: entry.history });
-  if (bytes > MAX_RETRY_STATE_BYTES / 2) return;
+  if (bytes > MAX_RETRY_STATE_BYTES / 2) return false;
   clearFailedTurnRetries(sessionId, thread);
   const evicted = new Set();
   while (failedTurnRetries.size >= 24 || failedRetryBytes + bytes > MAX_RETRY_STATE_BYTES) {
@@ -614,9 +625,10 @@ function rememberFailedTurnRetry(entry) {
     publishSessionTurns(sessionId);
   }, RETRY_STATE_TTL);
   timer.unref?.();
-  failedTurnRetries.set(turnId, { ...entry, bytes, timer, retryToken: randomUUID() });
+  failedTurnRetries.set(turnId, { ...entry, bytes, timer, retryToken: randomUUID(), expiresAt: Date.now() + RETRY_STATE_TTL });
   failedRetryBytes += bytes;
   for (const id of evicted) if (id !== sessionId) publishSessionTurns(id);
+  return true;
 }
 /**
  * Per-VP status broker — the agent-side authority for VP timeline
@@ -1521,8 +1533,13 @@ function hydrateSessionTurns(sessionId, store) {
 
 function publishSessionTurns(sessionId, extra = {}) {
   if (!sessionId) return;
+  const retrySupported = ctx.serverCapabilities?.has('session_turn_retry');
   const turns = [...userTurnsFor(sessionId).values()].map(turn => {
-    const executions = [...turn.executions.values()].map(execution => ({ ...execution }));
+    const executions = [...turn.executions.values()].map(({ resumeUnavailable, ...execution }) => {
+      const checkpoint = failedTurnRetries.get(execution.turnId);
+      return resumeUnavailable && (!retrySupported || !checkpoint || checkpoint.expiresAt <= Date.now())
+        ? { ...execution, resumeUnavailable } : execution;
+    });
     const active = executions.filter(execution => ['queued', 'running', 'cancelling'].includes(execution.state));
     const state = active.length
       ? (active.every(execution => execution.state === 'cancelling') ? 'cancelling' : 'running')
@@ -1542,9 +1559,9 @@ function publishSessionTurns(sessionId, extra = {}) {
       ...(activeSince > 0 ? { activeSince } : {}), ...(endedAt > 0 ? { endedAt } : {}), state, executions };
   });
   const retryableTurns = [...failedTurnRetries.values()]
-    .filter(row => row.sessionId === sessionId && !turnAbortMeta.has(row.turnId))
-    .map(({ turnId, vpId, threadId, retryToken, message, preview, userTurnId, preferredMode }) => ({
-      turnId, vpId, threadId, retryToken, message, preview, userTurnId, preferredMode,
+    .filter(row => retrySupported && row.sessionId === sessionId && !turnAbortMeta.has(row.turnId) && row.expiresAt > Date.now())
+    .map(({ turnId, vpId, threadId, retryToken, message, preview, userTurnId, preferredMode, interruption }) => ({
+      turnId, vpId, threadId, retryToken, message, preview, userTurnId, preferredMode, interruption,
     }));
   sendSessionEvent({ type: 'session_turns', turns, retryableTurns }, { sessionId, ...extra });
 }
@@ -1595,6 +1612,7 @@ function observeUserExecution(event, sessionId, turnId) {
     const visible = visibleExecutionText.get(turnId);
     if (visible) visible.state = execution.state;
     if (event.type === 'vp_turn_end') {
+      if (event.detail?.resumeUnavailable) execution.resumeUnavailable = event.detail.resumeUnavailable;
       turn.state = execution.state;
       // Normal end, stop and queued-abort all arrive here; the root ends with its last execution.
       if (![...turn.executions.values()].some(row => ['queued', 'running', 'cancelling'].includes(row.state))) {
@@ -2371,33 +2389,28 @@ function loadVisibleGroupHistoryPage(store, sessionId, limit, beforeSeq = null, 
   if (!store || !sessionId || !(limit > 0)) return { messages: [], oldestSeq: null, hasMore: false };
 
   let rows = [];
-  try {
-    if (typeof store.loadVisibleBySession === 'function') {
-      const page = store.loadVisibleBySession(sessionId, beforeSeq, limit, opts);
-      return {
-        messages: (page.messages || []).map(projectPersistedToVisibleHistoryEntry).filter(Boolean),
-        latestSeq: page.latestSeq,
-        oldestSeq: (typeof page.oldestSeq === 'number') ? page.oldestSeq : null,
-        nextBeforeSeq: (typeof page.nextBeforeSeq === 'number') ? page.nextBeforeSeq : null,
-        hasMore: !!page.hasMore,
-      };
-    } else if (typeof store.loadOlderBySession === 'function') {
-      // Compatibility fallback for older test doubles: use an unbounded raw
-      // prefix, then project/slice visible rows below.
-      rows = store.loadOlderBySession(sessionId, beforeSeq, Infinity).messages || [];
-    } else if (Number.isFinite(beforeSeq)) {
-      const all = typeof store.loadAllBySession === 'function'
-        ? store.loadAllBySession(sessionId)
-        : store.loadRecentBySession(sessionId, Infinity);
-      rows = all.filter(m => parseSeqFromId(m?.id) < beforeSeq);
-    } else if (typeof store.loadAllBySession === 'function') {
-      rows = store.loadAllBySession(sessionId);
-    } else {
-      rows = store.loadRecentBySession(sessionId, Infinity);
-    }
-  } catch (err) {
-    console.error('[Yeaft] visible history page load failed:', err?.message || err);
-    return { messages: [], oldestSeq: null, hasMore: false };
+  if (typeof store.loadVisibleBySession === 'function') {
+    const page = store.loadVisibleBySession(sessionId, beforeSeq, limit, opts);
+    return {
+      messages: (page.messages || []).map(projectPersistedToVisibleHistoryEntry).filter(Boolean),
+      latestSeq: page.latestSeq,
+      oldestSeq: (typeof page.oldestSeq === 'number') ? page.oldestSeq : null,
+      nextBeforeSeq: (typeof page.nextBeforeSeq === 'number') ? page.nextBeforeSeq : null,
+      hasMore: !!page.hasMore,
+    };
+  } else if (typeof store.loadOlderBySession === 'function') {
+    // Compatibility fallback for older test doubles: use an unbounded raw
+    // prefix, then project/slice visible rows below.
+    rows = store.loadOlderBySession(sessionId, beforeSeq, Infinity).messages || [];
+  } else if (Number.isFinite(beforeSeq)) {
+    const all = typeof store.loadAllBySession === 'function'
+      ? store.loadAllBySession(sessionId)
+      : store.loadRecentBySession(sessionId, Infinity);
+    rows = all.filter(m => parseSeqFromId(m?.id) < beforeSeq);
+  } else if (typeof store.loadAllBySession === 'function') {
+    rows = store.loadAllBySession(sessionId);
+  } else {
+    rows = store.loadRecentBySession(sessionId, Infinity);
   }
 
   const visible = projectVisibleSessionMessages(rows)
@@ -2481,11 +2494,15 @@ async function sendHistoryFrame(frame, errorFrame) {
     return false;
   }
   const sendStart = frame.perfTraceId ? perfNowMs() : null;
+  const queuedFrames = ctx.outboundSendQueue?.length || 0;
+  const queuedBytes = ctx.outboundSendQueueBytes || 0;
+  scheduleHistoryEventLoopTrace({ perfTraceId: frame.perfTraceId, phase: 'history.outbound_tick',
+    sessionId: frame.sessionId, messageType: frame.type });
   const outcome = await sendToServer(frame);
   if (sendStart !== null) recordAgentPerfTrace(ctx.CONFIG, {
     traceId: frame.perfTraceId, phase: 'history.outbound_send', sessionId: frame.sessionId,
     messageType: frame.type, durationMs: perfNowMs() - sendStart, ok: outcome === 'sent',
-    detail: { mode: frame.mode },
+    detail: { mode: frame.mode, queuedFrames, queuedBytes },
   });
   if (outcome === 'dropped' && canRelayError) await sendToServer({ ...errorFrame, error: 'history_delivery_failed' });
   // Buffered frames can be evicted before reconnect; never promise success.
@@ -3503,6 +3520,7 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
         console.warn('[Yeaft] driveVp: runVpTurn failed', vpId, err?.message || err);
       } finally {
         peerSignal?.removeEventListener('abort', abortPeer);
+        resumableInterrupts.delete(turnId);
         turnAbortCtrls.delete(turnId);
         turnAbortMeta.delete(turnId);
         if (vpAborts.get(key) === vpAbort) vpAborts.delete(key);
@@ -7068,11 +7086,6 @@ function startSessionLoadInBackground({ sessionId = null, sessionMeta = null, pe
   const promise = ensureSessionLoaded({ sessionId, sessionMeta, perfTraceId })
     .then(async (loaded) => {
       if (typeof traceDuration === 'function') traceDuration(phase, start, { detail: { background: true } });
-      if (sessionId && loaded?.conversationStore) {
-        const hydrateStart = perfNowMs();
-        setGroupHistory(sessionId, hydrateGroupHistory(sessionId));
-        if (typeof traceDuration === 'function') traceDuration('history.hydrate_group_history', hydrateStart, { detail: { background: true } });
-      }
       return loaded;
     })
     .catch((err) => {
@@ -7151,7 +7164,8 @@ async function runVpTurnWithEscalation(args) {
           threadId: threadId || 'main',
           turnId,
           reason: timeout ? 'errored' : 'aborted',
-          detail: timeout || { reason: 'abort_escalation', graceMs: ESCALATE_AFTER_ABORT_MS },
+          detail: { ...(timeout || { reason: 'abort_escalation', graceMs: ESCALATE_AFTER_ABORT_MS }),
+            resumeUnavailable: 'forceTerminated' },
           ts: Date.now(),
         }, { sessionId, vpId, threadId: threadId || 'main', turnId });
       } catch { /* never crash WS pipeline */ }
@@ -7285,6 +7299,8 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
   let engineTerminalDetail = null;
   let handlerCtx = null;
   let retryState = null;
+  let retryStateFromAbort = false;
+  let resumeUnavailable = null;
   let preferredRetryMode = 'plain';
   const owner = captureRuntimeOwner();
   const markEngineTerminal = (reason, detail = null) => {
@@ -7329,7 +7345,10 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       result_text: '',
       ...(watchdogFailure ? { is_error: true } : { stopped: true }),
     }, envelope);
-    emitVpTurnEnd(watchdogFailure ? 'errored' : 'aborted', watchdogFailure || detail);
+    const interrupted = watchdogFailure || vpAbort.signal.reason === 'session_stop';
+    emitVpTurnEnd(watchdogFailure ? 'errored' : 'aborted', interrupted
+      ? { ...(watchdogFailure || detail), resumeUnavailable: resumeUnavailable || 'unsafe' }
+      : detail);
   };
 
   try {
@@ -7341,6 +7360,10 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         console.error(`[Yeaft] query timeout after ${timeoutMs / 1000}s of silence — aborting VP ${vpId}`);
         watchdogFailure = providerWatchdogFailure(timeoutMs);
         if (escalationState) escalationState.watchdogFailure = watchdogFailure;
+        if (!vpAbort.signal.aborted && turnAbortCtrls.get(turnId) === vpAbort) {
+          resumableInterrupts.set(turnId, { sessionId, vpId, threadId, turnId, thread,
+            userTurnId: inboundEnvelope?._userTurnId, ctrl: vpAbort, kind: 'watchdog' });
+        }
         try { vpAbort.abort(); } catch { /* best-effort */ }
       },
     });
@@ -7381,6 +7404,11 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       delete retryEnvelopeBase._sessionCollaboration;
       delete retryEnvelopeBase._creationDocVersions;
       delete retryEnvelopeBase._creationDocVersionsAuth;
+      // Retry reauthorizes the target Session and its Project, not the
+      // original send's discovery, shared knowledge or personal Share grants.
+      delete retryEnvelopeBase._knowledgeSessionIds;
+      delete retryEnvelopeBase._agentSessionIds;
+      delete retryEnvelopeBase._shareOwnerId;
       let peerIsolationActive = Boolean(grant?.isolateTurn);
       let sawNonRootHumanContext = Boolean(retry?.history?.sawNonRootHumanContext);
       const canUseGrant = grant && sourceRow?.userAuthored === true && !sourceRow._unpersisted
@@ -7498,8 +7526,20 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
 
       const inboundInjectedBy = inboundEnvelope?.msg?.meta?.injectedBy;
       const inboundIsInternal = inboundInjectedBy === 'route_forward' || inboundInjectedBy === 'task_result';
-      const retryEnabled = !grant?.legacyTarget && !!thread && !!owner && !!inboundEnvelope?._persistedUserMessage && !inboundInjectedBy
+      // Ambient collaboration is available on ordinary sends. An unused grant
+      // is stripped on Retry; a turn that consumed it cannot carry peer context
+      // across a relay that does not renew collaboration authority.
+      const retryEnabled = !grant?.legacyTarget && !inboundEnvelope?._sessionPeer && !!thread && !!owner
+        && inboundEnvelope?._persistedUserMessage?.userAuthored === true && !inboundEnvelope._persistedUserMessage._unpersisted && !inboundInjectedBy
         && !turnSessionMeta?.task && ctx.serverCapabilities?.has('session_turn_retry');
+      if (retry && !retryEnabled) {
+        // Never fall through to a new query if continuation admission changed
+        // while reopening runtime state (e.g. a Relay capability downgrade).
+        turnEndReason = 'errored';
+        turnEndDetail = { resumeUnavailable: 'checkpointUnavailable' };
+        sendSessionOutputFrame({ type: 'result', result_text: '', is_error: true }, envelope);
+        return;
+      }
       const workDir = normalizeSessionWorkDir(turnSessionMeta?.workDir);
 
       handlerCtx = {
@@ -7657,7 +7697,8 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
             if (!querySignal.aborted) restoreWatchdog();
           });
         },
-        ...(retryEnabled ? { manualRetry: { state: retry?.state, mode: retry?.mode } } : {}),
+        ...(retryEnabled ? { manualRetry: { state: retry?.state, mode: retry?.mode,
+          isResumableInterrupt: () => !peerIsolationActive && resumableInterrupts.get(turnId)?.ctrl === vpAbort } } : {}),
         onProviderRequestStart: policy => {
           handlerCtx.visibleQueryProgress.phase('provider');
           if (policy) watchdog.setTimeoutMs(queryTimeoutMsForProviderRequest(policy));
@@ -7681,8 +7722,10 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
             messageType: event?.type || null,
           });
         }
-        if (event.type === 'error' && event.manualRetryState) {
+        if (event.resumeUnavailable) resumeUnavailable = event.resumeUnavailable;
+        if (event.manualRetryState) {
           retryState = event.manualRetryState;
+          retryStateFromAbort = event.type === 'aborted';
           if (['LLMContextError', 'ProviderContextBudgetError', 'LLMRequestTooLargeError'].includes(event.error?.name)
               || event.error?.code === 'CONTEXT_COMPACTION_FAILED') preferredRetryMode = 'compact';
         }
@@ -7702,29 +7745,40 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
 
       if (escalationState?.escalated) return;
 
-      if (watchdogFailure || engineTerminalReason === 'aborted' || (inboundEnvelope?._sessionPeer && vpAbort.signal.aborted)) {
-        finishAbortedTurn(engineTerminalDetail);
-        return;
-      }
-      if (engineTerminalReason === 'error') {
-        turnEndReason = 'errored';
-        turnEndDetail = engineTerminalDetail;
-        if (retryState && !vpAbort.signal.aborted && isCurrentRuntimeOwner(owner) && !thread?.pendingQueries.length
-            && !sessionUserTurns.get(sessionId)?.get(inboundEnvelope._userTurnId)?.cancelled
+      const interrupt = resumableInterrupts.get(turnId);
+      const interrupted = watchdogFailure || engineTerminalReason === 'aborted';
+      if ((interrupted && retryStateFromAbort && interrupt?.ctrl === vpAbort) || (engineTerminalReason === 'error' && !vpAbort.signal.aborted)) {
+        const retryRoot = sessionUserTurns.get(sessionId)?.get(inboundEnvelope._userTurnId);
+        // Only this Session's deletion generation is checked at admission.
+        // Never replay results whose source can be revoked independently.
+        const includesExternalEvidence = toolCallsAccum.some(call => call.name === 'CreationDocVersions'
+          || call.name === 'SharedKnowledgeSearch' || call.name === 'SessionList'
+          || (call.name === 'HistorySearch' && (call.input?.scope ?? 'session') !== 'session'));
+        if (retryState && !peerIsolationActive && !includesExternalEvidence && isCurrentRuntimeOwner(owner)
+            && retryRoot && !thread?.pendingQueries.length
+            && (!retryRoot.cancelled || interrupt?.kind === 'stopped' && interrupt.stoppedRoot === retryRoot)
             && (!projectContextBySession.has(sessionId) || projectKey === retryProjectKey(projectContextBySession.get(sessionId), sessionId))
             && !vpInboxes.get(threadKey(sessionId, vpId, threadId))?.length) {
-          const retryEnvelope = { ...retryEnvelopeBase };
-          if (grant && !grant.legacyTarget && !sawNonRootHumanContext) retryEnvelope._sessionCollaboration = grant;
-          rememberFailedTurnRetry({ sessionId, vpId, threadId, turnId, userTurnId: inboundEnvelope._userTurnId,
-            owner, thread, workDir, projectKey, envelope: retryEnvelope, state: retryState, preferredMode: preferredRetryMode,
-            message: turnEndDetail?.message || null,
+          const kept = rememberFailedTurnRetry({ sessionId, vpId, threadId, turnId, userTurnId: inboundEnvelope._userTurnId,
+            owner, thread, workDir, projectKey, envelope: retryEnvelopeBase, state: retryState, preferredMode: preferredRetryMode,
+            interruption: interrupt?.kind, stoppedRoot: interrupt?.stoppedRoot,
+            message: watchdogFailure?.message || engineTerminalDetail?.message || null,
             preview: String(inboundEnvelope.msg?.text || '').slice(0, 100),
             history: { assistantTextParts, toolCallsAccum, toolResultsAccum, thinkingBlocksAccum, appendedUserPrompts,
               peerContextSeen, sawNonRootHumanContext,
               presentations: handlerCtx.presentations, presentationTextPartsCount: handlerCtx.presentationTextPartsCount,
               queryProgressWireRevision: handlerCtx.queryProgressWireRevision },
           });
-        }
+          resumeUnavailable = kept ? 'checkpointUnavailable' : 'checkpointTooLarge';
+        } else if (retryState) resumeUnavailable = 'unsafe';
+      }
+      if (interrupted || (inboundEnvelope?._sessionPeer && vpAbort.signal.aborted)) {
+        finishAbortedTurn(engineTerminalDetail);
+        return;
+      }
+      if (engineTerminalReason === 'error') {
+        turnEndReason = 'errored';
+        turnEndDetail = { ...engineTerminalDetail, ...(resumeUnavailable ? { resumeUnavailable } : {}) };
         flushStreamTextBatch(handlerCtx, envelope, { resetImmediate: true });
         sendSessionOutputFrame({
           type: 'result',
@@ -8339,11 +8393,17 @@ export function handleYeaftAbortThread(_msg = {}) {
   return { aborted, all: false };
 }
 
+function allowStoppedCheckpoint(turnId, meta, ctrl, root, thread, stoppedRoot) {
+  if (!thread || !root || !ctrl || ctrl.signal.aborted || thread.pendingQueries?.length || vpInboxes.get(meta.key)?.length) return;
+  resumableInterrupts.set(turnId, { ...meta, turnId, thread, userTurnId: root.userTurnId,
+    ctrl, kind: 'stopped', stoppedRoot: stoppedRoot ? root : null });
+}
+
 /**
  * Abort all in-flight Yeaft runtime work.
  * With sessionId set, abort only work owned by that Yeaft Session.
  *
- * @param {{ sessionId?: string }} msg
+ * @param {{ sessionId?: string, keepCheckpoint?: boolean }} msg
  * @returns {{ aborted: string[], all: boolean }}
  */
 export function handleYeaftAbortAll(msg = {}) {
@@ -8356,11 +8416,22 @@ export function handleYeaftAbortAll(msg = {}) {
     try { currentAbortCtrl.abort(); aborted.push('main'); } catch { /* best-effort */ }
   }
   if (!sessionId) currentAbortCtrl = null;
-  // Also abort all per-VP turn controllers.
+  // Composer Stop must still cancel the entire Session (including queued
+  // work). Never choose one of several executions from a stale browser view.
+  const composerStop = sessionId && msg.keepCheckpoint === true;
+  if (composerStop && !pendingSessionIngress.get(sessionId)?.size) {
+    const targets = [...turnAbortMeta].filter(([, meta]) => meta.sessionId === sessionId);
+    if (targets.length === 1) {
+      const [[turnId, meta]] = targets;
+      const root = sessionUserTurns.get(sessionId)?.get(executionUserTurnId(sessionId, turnId));
+      const thread = vpThreads.get(vpKey(sessionId, meta.vpId))?.get(meta.threadId);
+      if (root && !root.cancelled) allowStoppedCheckpoint(turnId, meta, turnAbortCtrls.get(turnId), root, thread, false);
+    }
+  }
   for (const [turnId, ctrl] of turnAbortCtrls) {
     const meta = turnAbortMeta.get(turnId);
     if (sessionId && meta?.sessionId !== sessionId) continue;
-    try { if (!ctrl.signal.aborted) { ctrl.abort(); aborted.push(turnId); } } catch { /* best-effort */ }
+    try { if (!ctrl.signal.aborted) { ctrl.abort(composerStop ? 'session_stop' : undefined); aborted.push(turnId); } } catch { /* best-effort */ }
     turnAbortCtrls.delete(turnId);
     turnAbortMeta.delete(turnId);
   }
@@ -8394,17 +8465,23 @@ export async function handleYeaftSessionRetry(msg = {}) {
   if (isUpgradeAdmissionClosed()) return respond(false, UPGRADE_ADMISSION_ERROR);
   const entry = failedTurnRetries.get(turnId);
   const root = ctx.CONFIG?.yeaftDir;
-  if (!root || !entry || entry.sessionId !== sessionId || entry.retryToken !== retryToken
+  if (!ctx.serverCapabilities?.has('session_turn_retry') || !root || !entry || entry.sessionId !== sessionId || entry.retryToken !== retryToken
       || !isCurrentRuntimeOwner(entry.owner) || !['plain', 'compact'].includes(mode)) {
     return respond(false, 'This failed request is no longer available to retry.');
+  }
+  if (entry.expiresAt <= Date.now()) {
+    forgetFailedTurnRetry(turnId);
+    publishSessionTurns(sessionId);
+    return respond(false, 'The continuation checkpoint has expired.');
   }
   const { thread, vpId, threadId, userTurnId } = entry;
   // Project scope is stamped by the current Server, never by the browser or
   // the failed turn. A moved Session cannot replay its old provider context.
   const authoritativeProject = normalizeProjectContext(_projectContext, sessionId);
+  const retryRoot = sessionUserTurns.get(sessionId)?.get(userTurnId);
   if (!_dispatchId || !authoritativeProject || entry.projectKey !== retryProjectKey(authoritativeProject, sessionId)
       || (projectContextBySession.has(sessionId) && entry.projectKey !== retryProjectKey(projectContextBySession.get(sessionId), sessionId))
-      || sessionUserTurns.get(sessionId)?.get(userTurnId)?.cancelled) {
+      || !retryRoot || (retryRoot.cancelled && entry.stoppedRoot !== retryRoot)) {
     forgetFailedTurnRetry(turnId);
     publishSessionTurns(sessionId);
     return respond(false, 'This Session has changed; the failed request cannot be retried.');
@@ -8438,6 +8515,7 @@ export async function handleYeaftSessionRetry(msg = {}) {
   // Claim synchronously before any await or send. Even delayed requests from
   // another tab cannot consume a newer failure's one-use token.
   forgetFailedTurnRetry(turnId);
+  if (entry.stoppedRoot === retryRoot) retryRoot.cancelled = false;
   thread.userTurnId = userTurnId;
   thread.status = 'typing';
   thread.userInputClosed = true;
@@ -8513,6 +8591,10 @@ export function handleYeaftAbortTurn(msg = {}) {
     const rootTurn = sessionUserTurns.get(meta?.sessionId)?.get(rootId);
     if (rootTurn && msg.userTurnId) rootTurn.cancelled = true;
     const targetThread = vpThreads.get(vpKey(meta?.sessionId, meta?.vpId))?.get(meta?.threadId);
+    if (sessionId && meta?.sessionId === sessionId && rootTurn
+        && (msg.userTurnId ? !msg.turnId && msg.userTurnId === rootId && turnIds.length === 1 : msg.turnId && !rootTurn.cancelled)) {
+      allowStoppedCheckpoint(turnId, meta, ctrl, rootTurn, targetThread, !!msg.userTurnId);
+    }
     if (targetThread?.pendingQueries) targetThread.pendingQueries.length = 0;
     if (ctrl && !ctrl.signal.aborted) {
       const execution = rootTurn?.executions.get(turnId);
@@ -8520,7 +8602,7 @@ export function handleYeaftAbortTurn(msg = {}) {
         execution.state = 'cancelling';
         publishSessionTurns(meta.sessionId);
       }
-      try { ctrl.abort(); turnAborted = true; } catch { /* best-effort */ }
+      try { ctrl.abort(msg.userTurnId || msg.turnId ? 'session_stop' : undefined); turnAborted = true; } catch { /* best-effort */ }
     } else if (removeQueuedVpTurn(turnId)) {
       turnAborted = true;
       emitQueuedTurnAbort(meta, turnId);
@@ -9457,12 +9539,7 @@ export async function handleYeaftLoadHistory(msg) {
       sessionLoaded: !!session,
     },
   });
-  if (sessionId && session) {
-    hydrateSessionTurns(sessionId, session.conversationStore);
-    publishSessionTurns(sessionId, { requestId, requestClientId });
-  }
-  const metadataOnly = msg && Number.isFinite(msg.limit) && msg.limit <= 0;
-  let historyAlreadyReplayed = false;
+  const metadataOnly = Number.isFinite(msg?.limit) && msg.limit <= 0;
 
   const replayDelta = async (store, afterSeq, historyMetadata, cold = false) => {
     const deltaLimit = Number.isFinite(msg?.maxRows)
@@ -9494,130 +9571,70 @@ export async function handleYeaftLoadHistory(msg) {
     }
   };
 
-  const replayHistoryFromStore = async () => {
-    if (metadataOnly) return;
-    // Delta path: caller knows the latest seq (or message id) it has cached
-    // and wants only the messages that arrived after that cursor. Returns
-    // mode:'delta' so the frontend can append+dedupe instead of replacing
-    // the pane.
-    const historyMetadata = typeof session.conversationStore.getSessionHistoryMetadata === 'function'
-      ? session.conversationStore.getSessionHistoryMetadata(sessionId)
-      : null;
-    const cacheIdentityMatches = !msg?.streamId || (
-      msg.streamId === historyMetadata?.streamId
-      && Number(msg.revision) === Number(historyMetadata?.revision)
-    );
-    const afterSeqRaw = cacheIdentityMatches && msg && Number.isFinite(msg.afterSeq) ? msg.afterSeq : null;
-    const afterMessageId = (msg && typeof msg.afterMessageId === 'string') ? msg.afterMessageId : null;
-    let afterSeq = afterSeqRaw;
-    // A message-id cursor cannot bypass a stream/revision reset either.
-    if (cacheIdentityMatches && afterSeq === null && afterMessageId && typeof session.conversationStore.getMessageSeqById === 'function') {
-      afterSeq = session.conversationStore.getMessageSeqById(afterMessageId);
-    }
-    if (sessionId && afterSeq !== null && typeof session.conversationStore.loadAfterSeqByGroup === 'function') {
-      await replayDelta(session.conversationStore, afterSeq, historyMetadata);
-      return;
-    }
-
-    // `msg.limit` is the replay-scrollback request from the frontend (UI
-    // history pane, not engine context). Keep the bootstrap window small so
-    // opening a group can paint the latest messages quickly; older rows are
-    // paged via `yeaft_load_more_history` when the user scrolls upward.
-    const limit = (typeof msg.limit === 'number') ? msg.limit : defaultRecentTurns;
-    const loadStart = perfNowMs();
-    await emitVisibleHistoryReplay({ store: session.conversationStore, sessionId, limit, requestId, requestClientId, perfTraceId });
-    traceDuration('history.store_load_recent', loadStart, { detail: { limit } });
-  };
-
-  if (!session) {
-    const yeaftDir = ctx.CONFIG?.yeaftDir || DEFAULT_YEAFT_DIR;
-    const afterMessageId = (msg && typeof msg.afterMessageId === 'string') ? msg.afterMessageId : null;
-    const limit = (typeof msg.limit === 'number') ? msg.limit : defaultRecentTurns;
+  const cold = !session;
+  let sessionMeta = null;
+  if (cold) {
     ensureYeaftConversationId();
-
-    let sessionMetaForRuntime = null;
-    const historyYeaftDir = yeaftDir;
     if (sessionId) {
       try {
-        migrateRegisteredWorkDirSessions(yeaftDir);
-        const metaDir = join(sessionsRoot(yeaftDir), sessionId);
-        sessionMetaForRuntime = loadSessionMeta(metaDir);
+        const root = ctx.CONFIG?.yeaftDir || DEFAULT_YEAFT_DIR;
+        migrateRegisteredWorkDirSessions(root);
+        sessionMeta = loadSessionMeta(join(sessionsRoot(root), sessionId));
       } catch (err) {
         console.warn('[Yeaft] load_history project-store migration failed:', err?.message || err);
       }
     }
-
-    // First paint must not wait for full Yeaft runtime boot (MCP connects,
-    // skill scans, memory index sync). The conversation segment store is the
-    // source of truth and can be opened cheaply, so replay the visible message
-    // window immediately, then finish loadSession below for actual turns.
-    const coldStoreStart = perfNowMs();
-    const coldStore = new ConversationStore(historyYeaftDir);
+  }
+  const runtime = session;
+  const store = runtime?.conversationStore || new ConversationStore(ctx.CONFIG?.yeaftDir || DEFAULT_YEAFT_DIR);
+  const replayStart = perfNowMs();
+  const replay = () => {
     if (sessionId) {
-      hydrateSessionTurns(sessionId, coldStore);
+      hydrateSessionTurns(sessionId, store);
       publishSessionTurns(sessionId, { requestId, requestClientId });
     }
-    const historyMetadata = sessionId && typeof coldStore.getSessionHistoryMetadata === 'function'
-      ? coldStore.getSessionHistoryMetadata(sessionId)
-      : null;
-    const cacheIdentityMatches = !msg?.streamId || (
-      msg.streamId === historyMetadata?.streamId
-      && Number(msg.revision) === Number(historyMetadata?.revision)
-    );
-    const afterSeqRaw = cacheIdentityMatches && msg && Number.isFinite(msg.afterSeq) ? msg.afterSeq : null;
-    traceDuration('history.cold_store_open', coldStoreStart);
-    let afterSeq = afterSeqRaw;
-    if (cacheIdentityMatches && afterSeq === null && afterMessageId && typeof coldStore.getMessageSeqById === 'function') {
-      afterSeq = coldStore.getMessageSeqById(afterMessageId);
+    if (metadataOnly && !cold) return;
+    const metadata = sessionId ? store.getSessionHistoryMetadata?.(sessionId) : null;
+    const matches = !msg?.streamId || (msg.streamId === metadata?.streamId
+      && Number(msg.revision) === Number(metadata?.revision));
+    if (cold) traceDuration('history.cold_store_open', replayStart);
+    // Never let a message-id cursor bypass a stream/revision reset either.
+    if (matches && sessionId && store.loadAfterSeqByGroup) {
+      const afterSeq = Number.isFinite(msg?.afterSeq) ? msg.afterSeq
+        : (typeof msg?.afterMessageId === 'string' && msg.afterMessageId
+          ? store.getMessageSeqById?.(msg.afterMessageId) : null);
+      if (Number.isFinite(afterSeq)) return replayDelta(store, afterSeq, metadata, cold);
     }
-    // Match the warm path: stale or unresolvable cursors require a recent
-    // replay, not an empty delta that leaves a partial browser cache intact.
-    if (sessionId && afterSeq !== null && typeof coldStore.loadAfterSeqByGroup === 'function') {
-      await replayDelta(coldStore, afterSeq, historyMetadata, true);
-    } else if (!metadataOnly) {
-      const replayStart = perfNowMs();
-      await emitVisibleHistoryReplay({ store: coldStore, sessionId, limit, mode: 'recent', requestId, requestClientId, perfTraceId });
-      traceDuration('history.cold_replay', replayStart, { detail: { mode: 'recent', limit } });
+    if (metadataOnly) return;
+    const limit = typeof msg?.limit === 'number' ? msg.limit : defaultRecentTurns;
+    return emitVisibleHistoryReplay({ store, sessionId, limit, requestId, requestClientId, perfTraceId });
+  };
+  try {
+    const delivery = store.withSessionHistoryRead ? store.withSessionHistoryRead(sessionId, replay) : replay();
+    traceDuration('history.prepare_replay', replayStart, { detail: { cold, metadataOnly } });
+    await delivery;
+  } catch (err) {
+    console.warn('[Yeaft] Session history read failed:', err?.message || err);
+    traceDuration('history.handler_total', perfStart, { ok: false });
+    if (sessionId && !metadataOnly) {
+      const failure = { type: 'yeaft_history_chunk', sessionId, requestId, _requestClientId: requestClientId,
+        conversationId: yeaftConversationId, mode: 'recent', messages: [], error: 'history_load_failed' };
+      await sendHistoryFrame(failure, failure);
     }
-    historyAlreadyReplayed = true;
-
-    // Full runtime boot can be expensive (skills and MCP discovery).
-    // It is not needed to render persisted history, so keep this
-    // request short and let message-send await the same single-flight boot when
-    // the user actually submits a turn.
-    startSessionLoadInBackground({ sessionId, sessionMeta: sessionMetaForRuntime, perfTraceId, traceDuration, tracePerf });
-  } else {
-    const replayStart = perfNowMs();
-    await replayHistoryFromStore();
-    traceDuration('history.replay_from_store', replayStart);
-    historyAlreadyReplayed = true;
-  }
-
-  if (session && sessionId) {
-    // Re-entering an existing session with a (possibly new) group filter:
-    // re-seed THIS group's history from disk so it doesn't carry stale
-    // in-memory state into the next turn's context. Do not mark it hydrated
-    // before the runtime exists; that would cache an empty tape and starve the
-    // next user turn of persisted context.
-    const hydrateStart = perfNowMs();
-    setGroupHistory(sessionId, hydrateGroupHistory(sessionId));
-    traceDuration('history.hydrate_group_history_final', hydrateStart);
-  }
-
-  // Always replay session_ready so refresh / reconnect rebuilds UI state, but
-  // never make the history response wait for bulky metadata snapshots. The
-  // first visible chunk has already been sent above; defer metadata to the next
-  // tick so the browser can paint messages before VP/session snapshots.
-  if (session) scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestClientId });
-
-  if (historyAlreadyReplayed) {
-    traceDuration('history.handler_total', perfStart, { ok: true });
     return;
   }
-
-  const replayStart = perfNowMs();
-  await replayHistoryFromStore();
-  traceDuration('history.replay_from_store', replayStart);
+  traceDuration(cold ? 'history.cold_replay' : 'history.replay_from_store', replayStart);
+  if (cold) {
+    startSessionLoadInBackground({ sessionId, sessionMeta, perfTraceId, traceDuration, tracePerf });
+  } else if (runtime === session) {
+    // UI scrollback is not model context. Refresh an idle tape lazily on its
+    // next use, without replacing an in-progress turn's partial tool history.
+    const entry = sessionContexts.get(sessionId);
+    if (entry && !sessionHasActiveWork(sessionId)) entry.historyHydrated = false;
+  }
+  if (session) scheduleYeaftLoadHistoryMetadataReplay(sessionId, {
+    requestId, requestClientId, inventoryHydrated: msg?._inventoryHydrated === true,
+  });
   traceDuration('history.handler_total', perfStart, { ok: true });
 }
 
@@ -9949,8 +9966,11 @@ export async function handleYeaftLoadMoreHistory(msg) {
     });
   } catch (err) {
     console.error('[Yeaft] loadOlderBySession failed:', err.message);
-    result = { messages: [], oldestSeq: null, hasMore: false };
     tracePerf('history_more.store_error', { ok: false, detail: { errorName: err?.name || null, errorMessage: err?.message || String(err) } });
+    const failure = { type: 'yeaft_history_chunk', sessionId, requestId, _requestClientId: requestClientId,
+      conversationId: yeaftConversationId, mode: 'older', messages: [], error: 'history_load_failed', pageKind, cacheEpoch };
+    await sendHistoryFrame(failure, failure);
+    return;
   }
 
   // Wire shape mirrors handleYeaftLoadHistory's projection: only visible

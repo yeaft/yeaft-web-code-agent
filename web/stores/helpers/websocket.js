@@ -458,6 +458,7 @@ export function connect(store) {
     interruptAgentRenames(store);
     console.log('[WS] Disconnected:', event.code, event.reason);
     store.interruptYeaftTurnDeletions?.();
+    interruptYeaftHistoryLoads(store);
     store.interruptYeaftTurnRetries?.();
     store.authenticated = false;
     store.yeaftSessionDeleteTurnSupported = false;

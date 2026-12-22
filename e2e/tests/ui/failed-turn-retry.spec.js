@@ -41,6 +41,7 @@ test('a retryable failure has one icon on its own turn and resumes without a new
   });
   ack(authorized, false);
   await expect(retryButton).toBeEnabled();
+  await expect(page.locator('.messages')).toContainText('The Agent could not continue this execution.');
   await expect(page.locator('.messages')).not.toContainText('relay_unavailable');
   await page.evaluate(() => {
     const chat = window.Pinia.useChatStore();
@@ -76,4 +77,36 @@ test('a retryable failure has one icon on its own turn and resumes without a new
   wire.event({ type: 'vp_turn_start', ...execution, userTurnId: first.userTurnId, retry: true });
   await expect(page.locator('.messages')).toContainText('Partial build output');
   expect(mockAgent.messages('yeaft_session_send')).toHaveLength(2);
+});
+
+test('a stopped execution can continue only while its checkpoint is retained', async ({ chatPage: page, mockAgent }) => {
+  const sessionId = 'session_continue_execution';
+  await page.evaluate(() => localStorage.setItem('locale', 'en'));
+  await page.reload();
+  const wire = await sessionTurnsFixture(page, mockAgent, { sessionId });
+  const root = await wire.send('Continue the existing task');
+  const [execution] = root.executions;
+  await page.locator('[data-message-composer] .stop-btn').click();
+  expect(await mockAgent.waitForMessage('yeaft_abort_all')).toMatchObject({ sessionId, keepCheckpoint: true });
+  wire.finish(root, 'aborted', { deferSnapshot: true });
+  const turns = [{ ...root, state: 'aborted', executions: [{ ...execution, state: 'aborted', resumeUnavailable: 'checkpointUnavailable' }] }];
+  const checkpoint = { ...execution, userTurnId: root.userTurnId, retryToken: 'checkpoint', interruption: 'stopped' };
+  wire.event({ type: 'session_turns', turns, retryableTurns: [checkpoint] });
+  const button = page.getByRole('button', { name: 'Continue execution', exact: true });
+  await expect(button).toBeVisible();
+  await expect(page.getByText('The continuation checkpoint is no longer available.')).toHaveCount(0);
+  await button.click();
+  const request = await mockAgent.waitForMessage('session_turn_retry_authorized');
+  expect(request).toMatchObject({ sessionId, turnId: execution.turnId, retryToken: 'checkpoint', mode: 'plain' });
+  // The checkpoint can expire between snapshot and admission.
+  mockAgent.send({ type: 'yeaft_session_retry_result', sessionId, turnId: request.turnId, requestId: request.requestId,
+    _requestClientId: request._requestClientId, _dispatchId: request._dispatchId, ok: false, error: 'expired' });
+  wire.event({ type: 'session_turns', turns, retryableTurns: [] });
+  await expect(button).toHaveCount(0);
+  await expect(page.getByText('The continuation checkpoint is no longer available.')).toBeVisible();
+  turns[0].executions[0].resumeUnavailable = 'forceTerminated';
+  wire.event({ type: 'session_turns', turns, retryableTurns: [] });
+  await expect(page.getByText('This execution was force-stopped before a safe continuation point could be confirmed.')).toBeVisible();
+  expect(mockAgent.messages('yeaft_session_send')).toHaveLength(1);
+  expect(mockAgent.messages('session_turn_retry_authorized')).toHaveLength(1);
 });

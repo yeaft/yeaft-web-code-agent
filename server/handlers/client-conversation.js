@@ -592,6 +592,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
         console.warn('[Server] yeaft session hydrate failed:', hydrateError);
       }
       client.inventorySnapshotRequested = true;
+      client.sessionInventoryHydrated = hydrateError === null;
       await broadcastAgentList();
       await sendToWebClient(client, {
         type: 'yeaft_session_hydrate_complete',
@@ -1553,6 +1554,7 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
       // catch-up — re-sending the whole pane instead of an empty delta.
       const forwarded = {
         type: 'yeaft_load_history',
+        ...(client.sessionInventoryHydrated ? { _inventoryHydrated: true } : {}),
         limit: msg.limit,
         sessionId: msg.sessionId || null,
         ...(typeof msg.requestId === 'string' ? { requestId: msg.requestId } : {}),
@@ -1944,7 +1946,10 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
       const abortAllAgentId = msg.agentId || client.currentAgent;
       if (!abortAllAgentId) return;
       if (!await checkAgentAccess(abortAllAgentId)) return;
-      await forwardToAgent(abortAllAgentId, { type: 'yeaft_abort_all', sessionId: msg.sessionId || null });
+      await forwardToAgent(abortAllAgentId, {
+        type: 'yeaft_abort_all', sessionId: msg.sessionId || null,
+        ...(typeof msg.sessionId === 'string' && msg.sessionId && msg.keepCheckpoint === true ? { keepCheckpoint: true } : {}),
+      });
       break;
     }
 

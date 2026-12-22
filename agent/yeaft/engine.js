@@ -2180,12 +2180,18 @@ export class Engine {
     this.#acceptedAsyncTaskResults.clear();
     this.#pendingAsyncTaskConfirmIds.clear();
 
+    // Retirement can clear async escrow synchronously. Remember whether it was
+    // unsettled when cancellation arrived.
+    let abortHadUnsettledTasks = false;
     const onExternalAbort = () => {
       if (!abortCtrl.signal.aborted) {
         // Tag the reason so the emitted `aborted` event reflects the
         // external trigger. Callers that pass a signal without invoking
         // engine.abort() get the neutral tag 'external'.
         if (!this.#abortReason) this.#abortReason = 'external';
+        abortHadUnsettledTasks = Boolean(this.#pendingAsyncTaskIds.size
+          || this.#acceptedAsyncTaskResults.size || this.#pendingAsyncTaskConfirmIds.size
+          || this.#pendingTaskResultUpdates.length || this.#pendingTaskResultMessages.length);
         this.retireAsyncTasks('query_external');
         try { abortCtrl.abort(); } catch { /* ignore */ }
       }
@@ -2203,6 +2209,7 @@ export class Engine {
     const runSignal = abortCtrl.signal;
 
     const retryLifecycle = {
+      hasAbortEscrow: () => abortHadUnsettledTasks,
       pendingContinuation: null,
       lastPersistedPartial: null,
       subAgentUsage: manualRetry?.state?.subAgentUsage ?? new TurnSubAgentUsage(),
@@ -3285,6 +3292,9 @@ export class Engine {
       // for diagnosis; `stopReason` is the normalized value the loop acts on.
       let providerStopLabel = null;
       let stopReplayUnsafe = false;
+      let hostedProviderWork = false;
+      let providerDispatchSafe = false;
+      let sawProviderStop = false;
       const totalUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cacheInputDeltaTokens: 0 };
       let completeInputUsage = false;
       // Raw provider exchange is diagnostic source data, not model context or
@@ -3389,6 +3399,40 @@ export class Engine {
         : progressReportPending;
       // Only a paused operation or an immutable signed prefix carries its
       // snapshot forward. Ordinary retries can drop speculative sections.
+      const checkpointForRetry = (persistedPartial, pendingManualContinuation) => {
+        if (responseText) {
+          conversationMessages.push({ role: 'assistant', content: responseText, incomplete: true, responseKind: 'progress' });
+          // A model-only cue, never a new transcript user row.
+          conversationMessages.push({ role: 'user', userAuthored: false, content: RETRY_CONTINUATION_PROMPT });
+          fullResponseText += responseText;
+        } else if (pendingManualContinuation) {
+          conversationMessages.push(pendingManualContinuation);
+        }
+        if (persistedPartial) lastPersistedAssistantTextMessage = persistedPartial;
+        // Private, process-local state. The Session bridge sizes and owns
+        // this checkpoint; it must never be serialized onto the wire.
+        return {
+          conversationMessages, turnStartIdx, relatedHistoryTurns, queryStartedAt,
+          deletionGeneration: postCompactState.deletionGeneration, readOnlyToolReuseDisabled,
+          queryProgress, subAgentUsage, queryNumber, queryToolCount, completedMutationKeys, queryDuplicateCounts, queryDuplicateSuppressions,
+          queryValidationFailures, duplicateReminderAwaitingResponse, discoveredToolNames, stickyActiveToolNames, discoveryTraversals,
+          projectDocLoadedPathHints, projectDocScopes: [...projectDocContext.selectedScopes],
+          signedAnthropicPrefix, rolloverSeed, rolloverSummary, rolloverCursor, rolloverCount,
+          rolloverUserRequests, successfulRequestsSinceRollover, compactedToolCallIds, deduplicatedToolCallIds,
+          learnedRequestBodyCap, mediaByteBudget, viewImageToolPaths, viewImagePartPaths,
+          toolImageProvenance: projectToolImages.provenance,
+          singleImageDimensionMode, repeatedToolResultRefs, completeReadResultIds,
+          turnNumber, continueTurns, consecutiveEmptyMaxTokens, pauseContinueTurns, toolLoopTurns, fullResponseText,
+          displayImageAnchorMessage, lastPersistedAssistantMessage, lastPersistedAssistantTextMessage,
+          currentModel, primaryModelAtLastBoundary, lastSuccessfulModel, lastSuccessfulEffort,
+          cumulativeInputTokens, cumulativeOutputTokens, contentPolicyRecoveryAttempts, providerContextScale,
+        };
+      };
+      const canCheckpoint = () => manualRetry && !pendingServerOperation && !hostedProviderWork
+        && !hasFinalPublication() && !queryProgress.hasUncertainMutation && !this.#pendingAsyncTaskIds.size
+        && !this.#acceptedAsyncTaskResults.size && !this.#pendingAsyncTaskConfirmIds.size
+        && !this.#pendingTaskResultUpdates.length && !this.#pendingTaskResultMessages.length
+        && !this.#pendingUserMessages.length;
       let requestProjectDoc = pendingServerOperationRoute?.projectDoc ?? projectDocContext;
       if (!pendingServerOperation && signedAnthropicPrefix?.fullProjectDoc && projectDocContext.scoped) {
         requestProjectDoc = selectProjectDocContext(projectDocSource, { forcedScopes: ['*'] });
@@ -4065,6 +4109,9 @@ export class Engine {
             // Logical bookkeeping is idempotent, but a second HTTP dispatch
             // (including cache fallback) must consume its own child allowance.
             try {
+              // The wire body can launch provider-side tools before any SSE event.
+              hostedProviderWork ||= requestPolicy?.replayUnsafe === true;
+              providerDispatchSafe = requestPolicy?.replayUnsafe === false;
               commitDispatch(!legacyDispatchReserved);
               legacyDispatchReserved = false;
               if (onProviderRequestRoute) observeRequestRoute(dispatchedModel);
@@ -4097,6 +4144,8 @@ export class Engine {
         if (!hasCaptureStream) {
           commitDispatch();
           legacyDispatchReserved = true;
+          // In-process legacy adapters dispatch only Engine-owned tools.
+          providerDispatchSafe = true;
         }
 
         // Snapshot task results carried by this exact request. Request start
@@ -4104,8 +4153,8 @@ export class Engine {
         // the provider processes anything. Ack only after a normal stream end
         // that included the provider's terminal stop event.
         const requestAsyncTaskIds = deliveredTaskIds;
-        let sawProviderStop = false;
         for await (let event of providerStream) {
+          hostedProviderWork ||= event.replayUnsafe === true;
           // Stream-only adapters have no dispatch hook. Receiving an event
           // confirms the request ran; do not guess an unreported effort.
           if (onProviderRequestRoute && !routeObserved) observeRequestRoute();
@@ -4500,7 +4549,14 @@ export class Engine {
             );
             if (updatedPartial) retryLifecycle.lastPersistedPartial = updatedPartial;
           }
+          const continuation = retryLifecycle.pendingContinuation;
           retryLifecycle.pendingContinuation = null;
+          const manualRetryState = signal?.aborted && manualRetry?.isResumableInterrupt?.()
+            && providerDispatchSafe && !sawProviderStop && toolCalls.length === 0
+            && !executionPolicy?.finalize && !progressReporting && !prepareProviderRequest
+            && err?.replayUnsafe !== true && !(err instanceof LLMPolicyError)
+            && !retryLifecycle.hasAbortEscrow() && canCheckpoint()
+            ? checkpointForRetry(abortedPartial, continuation) : null;
           traceRequest('llm.request_abort', {
             durationMs: perfNowMs() - requestPerfStart,
             ok: false,
@@ -4512,7 +4568,8 @@ export class Engine {
             },
           });
           endAttemptTrace('aborted');
-          yield { type: 'aborted', reason: this.#abortReason || 'external', turnNumber, threadId };
+          yield { type: 'aborted', reason: this.#abortReason || 'external', turnNumber, threadId,
+            ...(manualRetryState ? { manualRetryState } : {}) };
           yield { type: 'turn_end', turnNumber, stopReason: 'aborted', threadId, terminal: true };
           break;
         }
@@ -5061,10 +5118,7 @@ export class Engine {
         // This is a failed model request, not failed/ambiguous tool dispatch.
         // Do not hand out checkpoints for provider-managed work, policy
         // refusals, completed publications, or unsettled asynchronous results.
-        const canResume = manualRetry && canReplayProviderRequest && !pendingServerOperation
-          && !hasFinalPublication() && !queryProgress.hasUncertainMutation && !this.#pendingAsyncTaskIds.size
-          && !this.#acceptedAsyncTaskResults.size && !this.#pendingTaskResultUpdates.length
-          && !this.#pendingTaskResultMessages.length && !(err instanceof LLMPolicyError)
+        const canResume = canCheckpoint() && canReplayProviderRequest && !(err instanceof LLMPolicyError)
           && err.code !== 'refusal' && !err.stop?.stopDetails
           && (retryEligible || err instanceof LLMAuthError || err instanceof LLMContextError
             || err instanceof LLMRequestTooLargeError || err instanceof LLMImageLimitError
@@ -5186,35 +5240,8 @@ export class Engine {
           errorEvent.retryAttempts = consecutiveRetryableErrors;
           errorEvent.maxRetries = retryPolicy.maxRetries;
         }
-        if (canResume) {
-          if (responseText) {
-            conversationMessages.push({ role: 'assistant', content: responseText, incomplete: true, responseKind: 'progress' });
-            // A model-only cue, never a new transcript user row.
-            conversationMessages.push({ role: 'user', userAuthored: false, content: RETRY_CONTINUATION_PROMPT });
-            fullResponseText += responseText;
-          } else if (pendingManualContinuation) {
-            conversationMessages.push(pendingManualContinuation);
-          }
-          if (persistedErrorPartial) lastPersistedAssistantTextMessage = persistedErrorPartial;
-          // Private, process-local state. The Session bridge sizes and owns
-          // this checkpoint; it must never be serialized onto the wire.
-          errorEvent.manualRetryState = {
-            conversationMessages, turnStartIdx, relatedHistoryTurns, queryStartedAt,
-            deletionGeneration: postCompactState.deletionGeneration, readOnlyToolReuseDisabled,
-            queryProgress, subAgentUsage, queryNumber, queryToolCount, completedMutationKeys, queryDuplicateCounts, queryDuplicateSuppressions,
-            queryValidationFailures, duplicateReminderAwaitingResponse, discoveredToolNames, stickyActiveToolNames, discoveryTraversals,
-            projectDocLoadedPathHints, projectDocScopes: [...projectDocContext.selectedScopes],
-            signedAnthropicPrefix, rolloverSeed, rolloverSummary, rolloverCursor, rolloverCount,
-            rolloverUserRequests, successfulRequestsSinceRollover, compactedToolCallIds, deduplicatedToolCallIds,
-            learnedRequestBodyCap, mediaByteBudget, viewImageToolPaths, viewImagePartPaths,
-            toolImageProvenance: projectToolImages.provenance,
-            singleImageDimensionMode, repeatedToolResultRefs, completeReadResultIds,
-            turnNumber, continueTurns, consecutiveEmptyMaxTokens, pauseContinueTurns, toolLoopTurns, fullResponseText,
-            displayImageAnchorMessage, lastPersistedAssistantMessage, lastPersistedAssistantTextMessage,
-            currentModel, primaryModelAtLastBoundary, lastSuccessfulModel, lastSuccessfulEffort,
-            cumulativeInputTokens, cumulativeOutputTokens, contentPolicyRecoveryAttempts, providerContextScale,
-          };
-        }
+        if (canResume) errorEvent.manualRetryState = checkpointForRetry(persistedErrorPartial, pendingManualContinuation);
+        else if (manualRetry) errorEvent.resumeUnavailable = 'unsafe';
         yield errorEvent;
         yield {
           type: 'turn_end',

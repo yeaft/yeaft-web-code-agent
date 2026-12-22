@@ -136,10 +136,16 @@ async function sendNow(msg, queuedSocket, isCurrent) {
   return 'sent';
 }
 
+// Yield for timers and I/O during sustained output, not once per tiny frame.
+// A Session snapshot and its history must stay FIFO, including under encryption.
+const DRAIN_BATCH_FRAMES = 16;
+const DRAIN_BATCH_BYTES = 256 * 1024;
+
 function scheduleOutboundDrain() {
   if (ctx.outboundSendQueueActive) return;
   ctx.outboundSendQueueActive = true;
   setImmediate(async () => {
+    let frames = 0, bytes = 0;
     try {
       while (ctx.outboundSendQueue.length > 0) {
         const item = ctx.outboundSendQueue.shift();
@@ -153,7 +159,11 @@ function scheduleOutboundDrain() {
           const outcome = msg ? bufferMessage(msg, 'Send failed') : 'dropped';
           item?.resolve?.(outcome);
         }
-        await new Promise(resolve => setImmediate(resolve));
+        bytes += item?.bytes || 0;
+        if (++frames >= DRAIN_BATCH_FRAMES || bytes >= DRAIN_BATCH_BYTES) {
+          if (ctx.outboundSendQueue.length) await new Promise(resolve => setImmediate(resolve));
+          frames = bytes = 0;
+        }
       }
     } finally {
       ctx.outboundSendQueueActive = false;
