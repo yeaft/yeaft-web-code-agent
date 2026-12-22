@@ -2,6 +2,8 @@
 
 Quick reference for keyboard shortcuts in the Yeaft Web UI.
 
+Custom shortcuts, Boss key destinations and their order sync to your account on sign-in and when the page regains focus. Open the device with your existing settings first to import them. The privacy cover only affects the current tab.
+
 ## Global
 
 | Shortcut | Action |
@@ -91,4 +93,4 @@ Yeaft's `/` menu lists the current Agent's enabled Skills. Select the model and 
 
 - On macOS, swap **Ctrl** for **Cmd** (except for explicit Ctrl+Shift combos)
 - Most shortcuts mirror VS Code conventions — familiar = consistent
-- To reset: refresh the page; all in-memory shortcut state returns to default
+- Use Reset shortcuts in Settings to restore the default bindings.

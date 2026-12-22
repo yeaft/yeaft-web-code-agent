@@ -1,5 +1,5 @@
 import { expect } from '@playwright/test';
-import { test } from '../../fixtures/test-server.js';
+import { isolatedPreferencesTest as test } from '../../fixtures/test-server.js';
 
 test.use({ serverEnv: { YEAFT_LOCAL_RUN: 'true', SERVE_DIST: process.env.BOSS_KEY_PRODUCTION || 'false' }, uiMode: null });
 
@@ -141,4 +141,38 @@ test('Galaxy jumps between planets; the miss screen stays usable at 320px and re
   await route(page).toEqual(alpha.routeRef);
   await expect(cover(page)).toHaveCount(0);
   await expect(page.locator('.cosmos-drawer-titles')).toContainText(alpha.title);
+});
+
+test('Account shortcuts migrate once and follow a second browser without overwriting newer edits', async ({ page, browser, serverUrl }) => {
+  const api = `${serverUrl}/api/user/preferences`;
+  const read = async () => (await (await page.request.get(api)).json()).shortcuts;
+  await open(page, serverUrl, { targets: [beta.routeRef, alpha.routeRef], binding: 'Alt+Y' });
+  await expect.poll(read).toMatchObject({ revision: 1, bindings: { bossKey: 'Alt+Y' }, bossKeyTargets: [beta.routeRef, alpha.routeRef] });
+  const initial = await read();
+  const other = await browser.newPage();
+  try {
+    await open(other, serverUrl, { mode: 'cosmos', targets: [alpha.routeRef] });
+    await other.keyboard.press('Alt+Y');
+    await route(other).toEqual(beta.routeRef);
+    expect(await other.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'e', code: 'KeyE', altKey: true, bubbles: true, cancelable: true,
+    })))).toBe(false);
+    await other.getByRole('button', { name: 'Cosmic Constants' }).click();
+    await other.locator('.cosmos-cfg-settings').click();
+    await settings(other).getByRole('button', { name: 'Clear Boss key Session for Alpha' }).click();
+    await settings(other).getByRole('button', { name: 'Clear Boss key Session for Beta' }).click();
+    await settings(other).locator('.user-shortcuts-record[aria-labelledby^="shortcut-label-bossKey"]').click();
+    await other.keyboard.press('Alt+Z');
+    await expect.poll(read).toMatchObject({ revision: 4, bindings: { bossKey: 'Alt+Z' }, bossKeyTargets: [] });
+    expect((await page.request.get(api, { headers: { 'X-Preferences-Owner': 'someone-else' } })).status()).toBe(403);
+    const write = shortcuts => page.request.patch(api, { data: { shortcuts } });
+    expect((await write({ ...initial, revision: 2 })).status()).toBe(409);
+    expect((await write({ ...initial, revision: 5, bossKeyTargets: [alpha.routeRef, alpha.routeRef] })).status()).toBe(400);
+    const refreshed = page.waitForResponse(r => r.url() === api && r.request().method() === 'GET');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await refreshed;
+    await page.keyboard.press('Alt+Z');
+    await expect(cover(page)).toBeVisible();
+    await expect(cover(other)).toHaveCount(0);
+  } finally { await other.close(); }
 });

@@ -72,16 +72,23 @@ describe('request authentication', () => {
 
   it('persists, merges, and validates cloud cosmosConfig through /api/user/preferences', () => {
     issue('cosmos-prefs-user');
+    const requireSessionAuth = () => {};
     const getRoutes = new Map();
     const patchRoutes = new Map();
     const app = {
-      get(path, ...handlers) { getRoutes.set(path, handlers.at(-1)); },
-      patch(path, ...handlers) { patchRoutes.set(path, handlers.at(-1)); },
+      get(path, ...handlers) {
+        if (path === '/api/user/preferences') expect(handlers[0]).toBe(requireSessionAuth);
+        getRoutes.set(path, handlers.at(-1));
+      },
+      patch(path, ...handlers) {
+        if (path === '/api/user/preferences') expect(handlers[0]).toBe(requireSessionAuth);
+        patchRoutes.set(path, handlers.at(-1));
+      },
       put() {},
       post() {},
       delete() {},
     };
-    registerUserRoutes(app, { requireAuth() {}, requireAdmin() {} });
+    registerUserRoutes(app, { requireAuth() {}, requireSessionAuth, requireAdmin() {} });
 
     const callRoute = (map, path, body = undefined) => {
       const res = {

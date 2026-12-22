@@ -1,3 +1,4 @@
+import { useUserPreferences } from './user-preferences.js';
 import { useAuthStore } from '../stores/auth.js';
 import { normalizeBossKeyTargets } from './boss-key.js';
 
@@ -114,16 +115,24 @@ function sanitizePreferences(value, { migrateLegacy = false, migratePreHistory =
 }
 
 /**
- * Browser-local user ownership. No anonymous/shared fallback and no Agent-scoped persistence.
+ * Use the account snapshot once available. Legacy browser data can only initialize an empty account.
  * Exported separately for focused tests; production consumers use useUserShortcuts().
  */
-export function createUserShortcutsState(auth, { storage = () => globalThis.localStorage } = {}) {
-  const preferences = Vue.ref(defaultUserShortcuts());
+export function createUserShortcutsState(auth, { storage = () => globalThis.localStorage, account = null } = {}) {
+  const local = Vue.ref(null);
+  const syncError = Vue.ref(false);
+  const preferences = Vue.computed(() => sanitizePreferences(account?.preferences.value.shortcuts ?? local.value));
+  let generation = 0;
+  let latestWrite = 0;
+  let importedGeneration = -1;
   const ownerId = Vue.ref(null);
   const scope = Vue.effectScope(true);
   scope.run(() => Vue.watch(
-    () => auth.isAuthenticated && auth.userId ? String(auth.userId) : null,
-    owner => {
+    [() => auth.isAuthenticated && auth.userId ? String(auth.userId) : null, () => auth.authGeneration],
+    ([owner]) => {
+      generation++;
+      syncError.value = false;
+      local.value = null;
       ownerId.value = owner;
       let value = null;
       try {
@@ -134,13 +143,33 @@ export function createUserShortcutsState(auth, { storage = () => globalThis.loca
           const previous = !current && target?.getItem(PRE_HISTORY_STORAGE_PREFIX + suffix);
           const legacy = !current && !previous && target?.getItem(LEGACY_STORAGE_PREFIX + suffix);
           value = JSON.parse(current || previous || legacy || 'null');
-          preferences.value = sanitizePreferences(value, { migrateLegacy: !!legacy, migratePreHistory: !current });
+          if (value) local.value = sanitizePreferences(value, { migrateLegacy: !!legacy, migratePreHistory: !current });
           return;
         }
       } catch (_) {}
-      preferences.value = sanitizePreferences(value);
     },
     { immediate: true, flush: 'sync' },
+  ));
+  async function publish(next, importing = false) {
+    const epoch = generation;
+    const write = ++latestWrite;
+    const revision = (account.preferences.value.shortcuts?.revision ?? 0) + 1;
+    syncError.value = false;
+    if (await account.saveShortcuts({ ...next, revision })) return;
+    if (epoch !== generation || write !== latestWrite) return;
+    // Another device may already have published its first snapshot. Never retry a stale write.
+    await account.refresh();
+    if (epoch === generation && write === latestWrite) {
+      syncError.value = !importing || !account.preferences.value.shortcuts;
+    }
+  }
+  if (account) scope.run(() => Vue.watch(
+    [ownerId, local, account.ready, () => account.preferences.value.shortcuts],
+    ([owner, legacy, ready, remote]) => {
+      if (!owner || !ready || !legacy || remote || importedGeneration === generation) return;
+      importedGeneration = generation;
+      void publish(legacy, true);
+    }, { immediate: true },
   ));
   const save = update => {
     if (!ownerId.value) return { ok: false, error: 'unauthenticated' };
@@ -154,16 +183,24 @@ export function createUserShortcutsState(auth, { storage = () => globalThis.loca
       next.bindings[action] = validation.binding;
     }
     const sanitized = sanitizePreferences(next);
+    if (account) {
+      if (!account.ready.value) {
+        void account.refresh();
+        return { ok: false, error: 'sync' };
+      }
+      void publish(sanitized);
+      return { ok: true };
+    }
     try {
       const target = storage();
       if (!target) return { ok: false, error: 'storage' };
       target.setItem(STORAGE_PREFIX + encodeURIComponent(ownerId.value), JSON.stringify(sanitized));
     } catch (_) { return { ok: false, error: 'storage' }; }
-    preferences.value = sanitized;
+    local.value = sanitized;
     return { ok: true };
   };
   return {
-    preferences: Vue.readonly(preferences), ownerId: Vue.readonly(ownerId), save,
+    syncError: Vue.readonly(syncError), preferences: Vue.readonly(preferences), ownerId: Vue.readonly(ownerId), save,
     reset: () => save({ bindings: DEFAULT_BINDINGS }),
     dispose: () => scope.stop(),
   };
@@ -172,6 +209,6 @@ export function createUserShortcutsState(auth, { storage = () => globalThis.loca
 /** Shared reactive { preferences: Ref, ownerId: Ref, save(patch), reset() }; save returns { ok, error? }. */
 export function useUserShortcuts() {
   const auth = useAuthStore();
-  if (!instances.has(auth)) instances.set(auth, createUserShortcutsState(auth));
+  if (!instances.has(auth)) instances.set(auth, createUserShortcutsState(auth, { account: useUserPreferences() }));
   return instances.get(auth);
 }

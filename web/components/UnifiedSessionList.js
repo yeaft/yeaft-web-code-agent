@@ -141,17 +141,6 @@ export default {
   setup() {
     const userPreferences = useUserPreferences();
     const auth = useAuthStore();
-    Vue.onMounted(() => {
-      window.addEventListener('focus', userPreferences.refresh);
-      document.addEventListener('visibilitychange', refreshWhenVisible);
-    });
-    Vue.onBeforeUnmount(() => {
-      window.removeEventListener('focus', userPreferences.refresh);
-      document.removeEventListener('visibilitychange', refreshWhenVisible);
-    });
-    function refreshWhenVisible() {
-      if (document.visibilityState === 'visible') void userPreferences.refresh();
-    }
     return {
       searchId: Vue.useId(),
       searchOwner: Vue.computed(() => auth.authGeneration),

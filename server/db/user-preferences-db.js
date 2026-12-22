@@ -33,6 +33,7 @@ function toPreferences(row) {
     sidebarActionsCompact: !!row?.sidebar_actions_compact,
     sidebarCollapsedProjects: parseJsonObject(row?.sidebar_collapsed_projects ?? '{}'),
     sidebarCollapsedSections: parseJsonObject(row?.sidebar_collapsed_sections ?? '{}'),
+    shortcuts: row?.shortcuts ? parseJsonObject(row.shortcuts) : null,
     cosmosConfig: parseJsonObject(row?.cosmos_config ?? '{}'),
   };
 }
@@ -57,8 +58,12 @@ export const userPreferencesDb = {
       const existingCosmos = parseJsonObject(existingRow?.cosmos_config ?? '{}');
       cosmosJson = JSON.stringify(mergeCosmosConfig(existingCosmos, patch.cosmosConfig));
     }
-    return toPreferences(stmts.upsertUserPreferences.get(
-      userId, ratio, compact, projects, sections, cosmosJson, ratio, compact, cosmosJson,
-    ));
+    // Revision 1 imports legacy settings only if no device has initialized them yet.
+    const shortcuts = patch.shortcuts ? JSON.stringify(patch.shortcuts) : null;
+    if (patch.shortcuts?.revision > 1 && !stmts.getUserPreferences.get(userId)) return null;
+    const row = stmts.upsertUserPreferences.get(
+      userId, ratio, compact, projects, sections, cosmosJson, shortcuts, ratio, compact, cosmosJson,
+    );
+    return row ? toPreferences(row) : null;
   },
 };

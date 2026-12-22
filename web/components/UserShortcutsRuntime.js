@@ -53,9 +53,10 @@ export default {
         return;
       }
       const step = sessionNavigationShortcutStep(event, bindings);
-      if (!step || !props.moveSession?.(step)) return;
+      if (!step) return;
       event.preventDefault();
       event.stopImmediatePropagation();
+      props.moveSession?.(step);
     };
     Vue.onMounted(() => {
       window.addEventListener('keydown', onNavigationKey, true);

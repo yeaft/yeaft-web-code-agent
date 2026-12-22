@@ -355,6 +355,7 @@ const migrations = [
     CHECK (json_valid(sidebar_collapsed_projects) AND json_type(sidebar_collapsed_projects) = 'object')`,
   `ALTER TABLE user_preferences ADD COLUMN sidebar_collapsed_sections TEXT NOT NULL DEFAULT '{}'
     CHECK (json_valid(sidebar_collapsed_sections) AND json_type(sidebar_collapsed_sections) = 'object')`,
+  `ALTER TABLE user_preferences ADD COLUMN shortcuts TEXT CHECK (shortcuts IS NULL OR json_valid(shortcuts))`,
   `ALTER TABLE user_preferences ADD COLUMN cosmos_config TEXT NOT NULL DEFAULT '{}'
     CHECK (json_valid(cosmos_config) AND json_type(cosmos_config) = 'object')`,
   `ALTER TABLE sessions ADD COLUMN user_id TEXT REFERENCES users(id)`,
@@ -970,15 +971,15 @@ export const stmts = {
   `),
 
   getUserPreferences: db.prepare(`
-    SELECT sidebar_projects_ratio, sidebar_actions_compact, sidebar_collapsed_projects, sidebar_collapsed_sections, cosmos_config
+    SELECT sidebar_projects_ratio, sidebar_actions_compact, sidebar_collapsed_projects, sidebar_collapsed_sections, cosmos_config, shortcuts
     FROM user_preferences WHERE user_id = ?
   `),
 
   upsertUserPreferences: db.prepare(`
     INSERT INTO user_preferences (
-      user_id, sidebar_projects_ratio, sidebar_actions_compact, sidebar_collapsed_projects, sidebar_collapsed_sections, cosmos_config
+      user_id, sidebar_projects_ratio, sidebar_actions_compact, sidebar_collapsed_projects, sidebar_collapsed_sections, cosmos_config, shortcuts
     )
-    VALUES (?, COALESCE(?, 0.5), COALESCE(?, 0), ?, ?, COALESCE(?, '{}'))
+    VALUES (?, COALESCE(?, 0.5), COALESCE(?, 0), ?, ?, COALESCE(?, '{}'), ?)
     ON CONFLICT(user_id) DO UPDATE SET
       sidebar_projects_ratio = COALESCE(?, user_preferences.sidebar_projects_ratio),
       sidebar_actions_compact = COALESCE(?, user_preferences.sidebar_actions_compact),
@@ -988,8 +989,11 @@ export const stmts = {
       sidebar_collapsed_sections = json_patch(
         user_preferences.sidebar_collapsed_sections, excluded.sidebar_collapsed_sections
       ),
-      cosmos_config = COALESCE(?, user_preferences.cosmos_config)
-    RETURNING sidebar_projects_ratio, sidebar_actions_compact, sidebar_collapsed_projects, sidebar_collapsed_sections, cosmos_config
+      cosmos_config = COALESCE(?, user_preferences.cosmos_config),
+      shortcuts = COALESCE(excluded.shortcuts, user_preferences.shortcuts)
+    WHERE excluded.shortcuts IS NULL OR json_extract(excluded.shortcuts, '$.revision') =
+      COALESCE(json_extract(user_preferences.shortcuts, '$.revision'), 0) + 1
+    RETURNING sidebar_projects_ratio, sidebar_actions_compact, sidebar_collapsed_projects, sidebar_collapsed_sections, cosmos_config, shortcuts
   `),
 
   // Invitation 操作
