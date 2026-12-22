@@ -103,8 +103,8 @@ export default {
             <p>{{ current.guidance }}</p>
             <div v-for="r in current.references" :key="r.id"><strong>{{ r.label }} · {{ r.source }}</strong><blockquote>{{ r.text }}</blockquote></div>
             <label><input type="checkbox" v-model="current.textOnly" />{{ tr('bodyOnly') }}</label>
-            <label v-if="library.items?.length">{{ tr('target') }}
-              <select :value="current.targetId || ''" @change="setWritingTarget(current, $event.target.value)"><option value="">{{ tr('auto') }}</option><option v-for="c of library.items.filter(x => x.kind === 'character')" :value="c.id" :key="c.id">{{ c.label }}</option></select>
+            <label v-if="refs.mentions.items.some(x => x.kind === 'character') || current.targetId">{{ tr('target') }}
+              <select :value="current.targetId || ''" @change="setWritingTarget(current, $event.target.value)"><option value="">{{ tr('auto') }}</option><option v-for="c of refs.mentions.items.filter(x => x.kind === 'character')" :value="c.id" :key="c.id">{{ c.label }}</option></select>
             </label>
             <button class="btn-ghost" @click="current.refIds = undefined">{{ tr('auto') }}</button>
             <label v-for="r in refs.mentions.items" :key="r.id" class="writing-check">

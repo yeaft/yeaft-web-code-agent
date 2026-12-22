@@ -3,6 +3,7 @@ function messages(strings, labels) {
 }
 
 export const zh = messages({
+  voiceLimit: '含说话人最多使用 6 项资料，请移除一项。',
   'character-voice': '润色对白', speaker: '说话人', infer: '根据上下文判断', back: '返回',
   voiceHint: '姓名或说话习惯，如：寡言的哥哥', dialogueHint: '可补充要求，如：明明关心她，嘴上却不肯承认',
   spoken: '自然口语', distinctive: '突出口吻', subtle: '含蓄表达', adjust: '调整',
@@ -33,6 +34,7 @@ export const zh = messages({
 });
 
 export const en = messages({
+  voiceLimit: 'Use up to 6 references including the speaker. Remove one to continue.',
   'character-voice': 'Polish dialogue', speaker: 'Speaker', infer: 'Infer from context', back: 'Back',
   voiceHint: 'Name or voice, e.g. a reserved older brother', dialogueHint: 'Optional: He cares but won’t say so directly',
   spoken: 'Conversational', distinctive: 'Distinctive voice', subtle: 'Subtle', adjust: 'Adjust',

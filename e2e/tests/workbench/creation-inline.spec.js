@@ -27,7 +27,9 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
     const request = JSON.parse(raw);
     calls.push(request);
     await wait;
-    const text = request.instructions?.includes('Mode: diagnose') ? 'Repeated weekday in the last clause.' : answer;
+    const candidate = typeof answer === 'function' ? answer(calls.length) : answer;
+    if (candidate === null) { res.writeHead(400); res.end('Fixture refused this request'); return; }
+    const text = request.instructions?.includes('Mode: diagnose') ? 'Repeated weekday in the last clause.' : candidate;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const send = data => res.write(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
     send({ type: 'response.output_text.delta', delta: text });
@@ -480,4 +482,69 @@ test('inline: quick editor follows the theme at 320px and accepts a temporary vo
     release();
     await expect(editor).toHaveValue(body);
   }, { answer: 'I’ll bring you more wood.' });
+});
+
+const voiceScene = { schema: 1, prefs: {}, library: {
+  scenes: { 'README.md': { speaker: 'lee', viewpoint: 'lee' } },
+  items: [
+    { kind: 'character', label: 'Mo', id: 'mo', facts: [{ text: 'MO_VOICE', knowledge: 'public' }] },
+    { kind: 'character', label: 'Lee', id: 'lee', facts: [{ text: 'LEE_SECRET', knowledge: 'restricted', knownTo: ['lee'] }] },
+  ],
+} };
+const dialogue = '“It will be fine.”';
+async function polishAs(page, selectLast, speaker, run = 'Add to queue') {
+  await selectLast(dialogue);
+  const popup = page.locator('.writing-popover');
+  await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+  await popup.getByRole('combobox', { name: 'Speaker' }).selectOption(speaker);
+  await popup.getByRole('button', { name: run }).click();
+}
+
+test('inline: failed speaker switch and history restore cannot reattribute a previous suggestion', async ({ page }) => {
+  await writingFixture(page, dialogue, async ({ selectLast, calls, release, snapshot }) => {
+    release();
+    await polishAs(page, selectLast, 'mo', 'Generate now');
+    const desk = page.locator('.writing-desk');
+    const refine = desk.getByRole('button', { name: 'Rewrite / refine' });
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await desk.locator('summary').filter({ hasText: 'References used' }).click();
+    await desk.locator('.writing-task select').selectOption('lee');
+    await refine.click();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('failed');
+    await refine.click();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await desk.locator('summary').filter({ hasText: 'Revision history' }).click();
+    await desk.getByRole('button', { name: 'Restore suggestion' }).first().click();
+    await refine.click();
+    await expect.poll(() => calls.length).toBe(4);
+    for (const request of calls.slice(1)) {
+      expect(JSON.stringify(request)).toContain('Speaker: Lee');
+      expect(JSON.stringify(request)).not.toMatch(/MO_VOICE|MO_ONLY/);
+    }
+  }, { project: voiceScene, answer: n => n === 1 ? 'MO_ONLY' : n === 2 ? null : 'LEE_ONLY' });
+});
+
+test('inline: combining tasks keeps an explicit speaker, refuses conflicting speakers', async ({ page }) => {
+  await writingFixture(page, dialogue, async ({ selectLast, calls, release, snapshot }) => {
+    const desk = page.locator('.writing-desk');
+    async function combine() {
+      await page.getByRole('button', { name: /Writing queue 2/ }).click();
+      await desk.locator('.writing-list button').first().click();
+      await desk.getByRole('button', { name: 'Combine similar tasks' }).click();
+    }
+    await polishAs(page, selectLast, 'mo');
+    await polishAs(page, selectLast, 'mo');
+    await combine();
+    await desk.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).toContain('Speaker: Mo');
+    expect(JSON.stringify(calls[0])).not.toContain('LEE_SECRET');
+    release();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await desk.getByRole('button', { name: 'Close', exact: true }).click();
+    await polishAs(page, selectLast, 'lee');
+    await combine();
+    await expect(desk).toContainText('Different speakers');
+    expect(calls).toHaveLength(1);
+  }, { project: voiceScene, answer: 'All right.' });
 });

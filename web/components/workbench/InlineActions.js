@@ -98,7 +98,9 @@ export default {
       if (this.activeAction === freeAction || this.activeAction?.label) return ['object', 'emotion', 'tone', 'stop'];
       return Object.hasOwn(actionDetails, this.activeAction?.id) ? actionDetails[this.activeAction.id] : ['tone'];
     },
+    voiceOverLimit() { return this.voice && this.speakerId && !this.refIds.includes(this.speakerId) && this.refIds.length >= maxRefs; },
     canSubmit() {
+      if (this.voiceOverLimit) return false;
       if (this.voice && this.speakerId && !this.speakers.some(person => person.id === this.speakerId)) return false;
       return this.hasTarget && this.activeAction && (this.activeAction !== freeAction || !!this.intent.trim());
     },
@@ -323,6 +325,7 @@ export default {
             <button type="button" class="btn-secondary" v-for="item of mentionItems" :key="item.id" :disabled="refIds.length >= 6" @click="mention(item)">@{{ item.label }} {{ item.source?.title || item.source?.path }}</button>
             <button type="button" class="btn-ghost" v-for="item of referenceItems.filter(r => refIds.includes(r.id))" :key="item.id" @click="refIds = refIds.filter(id => id !== item.id)">{{ item.label }} ×</button>
           </div>
+          <p v-if="voiceOverLimit" role="alert" class="inline-action-danger">{{ tr('voiceLimit') }}</p>
           <details class="inline-action-details">
             <summary><NavigationIcon name="chevron" :size="14" />{{ tr(effectiveMode) }} · {{ tr('adjust') }}</summary>
             <label class="inline-action-line"><span>{{ tr('mode') }}</span>
