@@ -8,6 +8,9 @@ import { requestOwner } from './provider-state.js';
 import { responsesSocketUrl } from './responses-endpoint.js';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+// ws exposes the underlying Node socket at upgrade. Only idle connections
+// may be unref'ed; active requests must keep a one-shot CLI alive.
+const networkSockets = new WeakMap();
 const terminal = new Set(['response.completed', 'response.incomplete', 'response.failed', 'response.error']);
 
 /** Resolve only after Upgrade. Never follow redirects with credentials or echo server bodies. */
@@ -24,6 +27,7 @@ function connect(url, apiKey, signal, handshakeTimeout) {
     const abort = () => { reject(new LLMAbortError()); socket.terminate(); };
     signal?.addEventListener('abort', abort, { once: true });
     const detach = () => signal?.removeEventListener('abort', abort);
+    socket.once('upgrade', res => networkSockets.set(socket, res.socket));
     socket.once('open', () => { detach(); resolve(socket); });
     socket.once('close', detach);
     socket.once('unexpected-response', (req, res) => {
@@ -108,8 +112,59 @@ function receive(socket, signal, timeout, onResponseHeaders) {
   return { stale: firstFrame.promise, response: new Response(stream, { headers: { 'content-type': 'text/event-stream' } }), detach };
 }
 
-/** Adapter-local. Engine creates a fresh identity object per query. Never share
- * an in-flight connection, or trust an ID from disk, extraBody or another turn. */
+// Completed history re-encodes plain assistant text without response-only
+// envelope metadata. Never normalize away reasoning, tools or annotations.
+function finalPrefix(output) {
+  if (output.length !== 1) return output;
+  const { id, status, type, role, content, ...extra } = output[0];
+  if (type !== 'message' || role !== 'assistant' || !Array.isArray(content)
+      || (status && status !== 'completed')) return output;
+  return [{ type, role, ...extra, content: content.map(part => {
+    if (part?.type !== 'output_text') return part;
+    const { type, text, ...copy } = part;
+    for (const field of ['annotations', 'logprobs']) {
+      if (Array.isArray(copy[field]) && !copy[field].length) delete copy[field];
+    }
+    return { type, text, ...copy };
+  }) }];
+}
+
+// Keep only hashes and connection metadata, not request payloads, callback
+// closures or the previous query's abort tree, while waiting for a follow-up.
+function idleConnection(entry, signal, unmanaged, key) {
+  const { socket } = entry;
+  let onDiscard;
+  const detachAbort = () => {
+    signal?.removeEventListener('abort', close);
+    signal = null;
+  };
+  const discard = () => {
+    clearTimeout(timer);
+    detachAbort();
+    socket.off('close', discard).off('message', close);
+    if (unmanaged?.get(key) === entry) unmanaged.delete(key);
+    onDiscard?.();
+    onDiscard = null;
+  };
+  const close = () => { discard(); socket.terminate(); };
+  let timer = setTimeout(close, 60_000).unref();
+  signal?.addEventListener('abort', close, { once: true });
+  socket.once('close', discard).once('message', close);
+  return Object.assign(entry, {
+    discard, close,
+    open: () => socket.readyState === WebSocket.OPEN,
+    park(callback) {
+      onDiscard = callback;
+      detachAbort();
+      clearTimeout(timer);
+      timer = setTimeout(close, 300_000).unref();
+      networkSockets.get(socket)?.unref();
+    },
+  });
+}
+
+/** Without an Engine checkout, only the original identity object can
+ * continue tool calls. No response ID is ever taken from disk or extraBody. */
 export class ResponsesWebSocket {
   #idle = new WeakMap();
 
@@ -119,8 +174,10 @@ export class ResponsesWebSocket {
     const owner = requestOwner(identity);
     const key = !exposure.single && owner && context.capabilities.nativeReasoningState && !body.conversation && !body.background ? identity : null;
     const { input, stream, ...params } = body;
-    const scope = key && digest([owner, context.origin, params]);
-    const prior = !fresh && key && this.#idle.get(key);
+    const turn = key && exposure.turn;
+    const route = key && digest([owner, context.origin, url]);
+    const scope = key && digest(params);
+    const prior = !fresh && key && (turn ? turn.take() : this.#idle.get(key));
     let socket;
     let receiveLease;
     let saved = false;
@@ -132,11 +189,15 @@ export class ResponsesWebSocket {
     if (prior) {
       prior.discard();
       socket = prior.socket;
-      socket.off('close', prior.discard).off('message', prior.unexpected);
-      if (socket.readyState === WebSocket.OPEN && scope === prior.scope && input.length > prior.length
-          && digest(input.slice(0, prior.length)) === prior.prefix) {
-        frame.previous_response_id = prior.id;
-        frame.input = input.slice(prior.length);
+      if (prior.transport === this && prior.route === route && socket.readyState === WebSocket.OPEN) {
+        networkSockets.get(socket)?.ref();
+        if (scope === prior.scope && input.length > prior.length && digest(input.slice(0, prior.length)) === prior.prefix) {
+          frame.previous_response_id = prior.id;
+          frame.input = input.slice(prior.length);
+        } else if (!turn) {
+          socket.terminate();
+          socket = null;
+        }
       } else {
         socket.terminate();
         socket = null;
@@ -149,6 +210,12 @@ export class ResponsesWebSocket {
     await beforeRequestDispatch?.();
     await getModelFetchAdmission()?.();
     if (signal?.aborted) throw new LLMAbortError();
+    // A parked socket may have expired during admission. No bytes have
+    // been sent; rebuild the request without its connection-local ID.
+    if (prior && !fresh && socket.readyState !== WebSocket.OPEN) {
+      exposure.release();
+      return this.dispatch(options, true);
+    }
     if (socket.readyState !== WebSocket.OPEN) throw new LLMServerError('Responses WebSocket disconnected before dispatch', 0);
     const timeout = getHeadersTimeoutMs?.() ?? limit;
     if (timeout <= 0) throw new LLMHeadersTimeoutError();
@@ -162,22 +229,16 @@ export class ResponsesWebSocket {
       exposure.replayUnsafe = false;
       return this.dispatch(options, true);
     }
-    exposure.commit = (id, output) => {
+    exposure.commit = (id, output, final) => {
       if (!key || !stream || typeof id !== 'string' || !id || signal?.aborted || socket.readyState !== WebSocket.OPEN) return;
-      const prefix = digest([...input, ...output]);
-      const old = this.#idle.get(key);
-      if (old) { old.discard(); old.socket.terminate(); }
-      const unexpected = () => socket.terminate();
-      const timer = setTimeout(unexpected, 60000).unref();
-      signal?.addEventListener('abort', unexpected, { once: true });
-      const discard = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', unexpected);
-        if (this.#idle.get(key)?.socket === socket) this.#idle.delete(key);
-      };
-      socket.once('close', discard);
-      socket.once('message', unexpected);
-      this.#idle.set(key, { scope, prefix, length: input.length + output.length, id, socket, discard, unexpected });
+      const prefix = digest([...input, ...(final ? finalPrefix(output) : output)]);
+      const candidate = idleConnection({ transport: this, route, scope, prefix,
+        length: input.length + output.length, id, socket, final }, signal, turn ? null : this.#idle, key);
+      if (turn) turn.save(candidate);
+      else {
+        this.#idle.get(key)?.close();
+        this.#idle.set(key, candidate);
+      }
       saved = true;
     };
     return { response: receiveLease.response, body: frame, effectiveContext: context };

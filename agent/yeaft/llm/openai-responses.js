@@ -466,7 +466,8 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     // run. Any failure after that point (failed JSON, cut or malformed stream,
     // idle timeout) is flagged so the Engine never replays it. HTTP rejections
     // happen before generation and keep their ordinary retry.
-    const exposure = { replayUnsafe: false, single: params.singleResponse === true };
+    const exposure = { replayUnsafe: false, single: params.singleResponse === true,
+      turn: this.#transport && !params.singleResponse ? params.responsesTurn : null };
     try {
       yield* this.#streamResponse(params, exposure);
     } catch (error) {
@@ -510,7 +511,10 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     body.model = model; // Origin binding must describe the actual dispatched model.
     const hadExplicitParallelToolCalls = body.parallel_tool_calls !== undefined;
     const hadExplicitReasoningInclude = Array.isArray(body.include) && body.include.includes('reasoning.encrypted_content');
-    const cacheKeySent = applyResponsesContinuity(body, { context, identity: requestIdentity, input, onProviderDiagnostics });
+    // Only the transport and prompt cache use the stable Web conversation
+    // lane. Native reasoning replay remains fenced to the execution thread.
+    const socketIdentity = exposure.turn?.lane ? { ...requestIdentity, threadId: exposure.turn.lane } : requestIdentity;
+    const cacheKeySent = applyResponsesContinuity(body, { context, identity: socketIdentity, input, onProviderDiagnostics });
     const autoParallelToolCallsSent = !hadExplicitParallelToolCalls && body.parallel_tool_calls === true;
     const autoReasoningIncludeSent = !hadExplicitReasoningInclude && Boolean(body.include?.includes('reasoning.encrypted_content'));
     normalizeEffortPayload(body, 'openai-responses');
@@ -538,7 +542,7 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
       codecs,
       developerSystem,
     );
-    const { response, errorBody, body: wireBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, exposure, identity: requestIdentity, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
+    const { response, errorBody, body: wireBody, effectiveContext } = await this.#dispatch({ url, headers, requestBody, signal, exposure, identity: socketIdentity, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
       cacheKeySent, autoParallelToolCallsSent, autoReasoningIncludeSent, buildFallbackInput, context, onProviderDiagnostics, beforeRequestDispatch,
       onRequestStart: headersTimeoutMs => onRequestStart?.({ effort: effortDecision.effective, streamIdleTimeoutMs: idleMs, headersTimeoutMs,
         replayUnsafe: replayUnsafe || Boolean(body.background || body.conversation || body.previous_response_id),
@@ -873,8 +877,8 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
               yield call;
             }
             if (state) yield { type: 'provider_state', providerState: state, providerStateBytes: providerStateBytes(state) };
-            if (state && sawToolCall && !malformedStream && type === 'response.completed' && Array.isArray(respObj.output)) {
-              exposure.commit?.(respObj.id, outputArr);
+            if (state && (sawToolCall || exposure.turn) && !malformedStream && type === 'response.completed' && Array.isArray(respObj.output)) {
+              exposure.commit?.(respObj.id, outputArr, !sawToolCall);
             }
             yield unusable({ type: 'stop', stopReason: this.#mapStopReason(respObj, sawToolCall) });
           } else if (type === 'response.failed' || type === 'response.error') {

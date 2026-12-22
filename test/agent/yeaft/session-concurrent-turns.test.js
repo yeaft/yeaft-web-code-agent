@@ -3,6 +3,9 @@ import { setTimeout as realTimeout } from 'node:timers';
 import { mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { fixtureDir } from '../../helpers/fixture-dir.js';
 import { join } from 'node:path';
+import { WebSocketServer } from 'ws';
+import { once } from 'node:events';
+import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
 import ctx from '../../../agent/context.js';
 import * as bridge from '../../../agent/yeaft/web-bridge.js';
 import { flushAgentPerfTrace } from '../../../agent/yeaft/perf-trace.js';
@@ -59,6 +62,48 @@ function setup(adapter, roster = ['omni'], config = {}, sceneId, { enableTasks =
 }
 const frames = () => [...(ctx.ws?.sent || []), ...ctx.outboundSendQueue.map(item => item.msg)];
 const events = type => frames().filter(frame => frame.event?.type === type);
+
+it('continues plain Web chat across user turns without reusing runtime thread IDs', async () => {
+  const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  const requests = [], connections = [];
+  server.on('connection', socket => {
+    connections.push(socket);
+    socket.on('message', data => {
+      requests.push(JSON.parse(data));
+      const n = requests.length;
+      socket.send(JSON.stringify({ type: 'response.output_text.delta', delta: 'ok' }));
+      socket.send(JSON.stringify({ type: 'response.completed', response: {
+        id: 'r' + n, status: 'completed', output: [{ type: 'message', id: 'msg' + n, status: 'completed', role: 'assistant',
+          content: [{ type: 'output_text', annotations: [], text: 'ok' }] }], usage: { input_tokens: 7, output_tokens: 1 },
+      } }));
+    });
+  });
+  try {
+    await once(server, 'listening');
+    const provider = { name: 'gateway', protocol: 'openai-responses', models: ['gpt-5'],
+      baseUrl: 'ws://127.0.0.1:' + server.address().port, apiKey: 'fixture' };
+    const { send } = setup(new AdapterRouter({ providers: [provider] }), ['omni'],
+      { model: 'gateway/gpt-5', projectDocMaxBytes: 0 });
+    for (const prompt of ['one', 'two', 'three']) {
+      await send(prompt, prompt);
+      await bridge.__testDrainVpDrivers();
+    }
+    expect(new Set(events('vp_turn_start').map(frame => frame.threadId)).size).toBe(3);
+    expect(new Set(requests.map(r => r.prompt_cache_key)).size).toBe(1);
+    expect(requests).toHaveLength(3);
+    expect(connections).toHaveLength(1);
+    for (const n of [1, 2]) {
+      expect(requests[n].previous_response_id).toBe('r' + n);
+      expect(requests[n].input).toEqual([{ type: 'message', role: 'user',
+        content: [{ type: 'input_text', text: n === 1 ? 'two' : 'three' }] }]);
+    }
+    await bridge.__testResetVpState();
+    await until(() => !server.clients.size);
+  } finally {
+    for (const client of server.clients) client.terminate();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
 
 it('reads each recent segment once per replay, releases it before delivery, and leaves idle context lazy', async () => {
   const { store, sessionId } = setup({});

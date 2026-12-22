@@ -93,7 +93,11 @@
 | `protocol` | `'anthropic' \| 'openai-responses' \| 'openai-chat-completions' \| 'gemini'` | — | provider 级默认 wire 协议 |
 | `models` | `(string \| ModelEntry)[]` | ✓ | 该 provider 支持的 model 列表 |
 
-**OpenAI Responses** 根据基础 URL 选择传输方式。保留 `https://` 走 HTTP/SSE，改成 `wss://proxy.example/v1` 走 WebSocket。本机未启用 TLS 的代理可用 `ws://127.0.0.1:6629/v1`（仅限回环）。Agent 会自动补上 `/responses`。**测试 WebSocket** 只验证握手，不调用模型。建议将支持 WebSocket 的模型单独配成一个提供商。同一工具循环内，只有连接仍在且历史前缀完全匹配时才使用 `previous_response_id` 增量续传；不会静默切换回 HTTP。
+**OpenAI Responses** 根据基础 URL 选择传输方式。保留 `https://` 走 HTTP/SSE，改成 `wss://proxy.example/v1` 走 WebSocket。本机未启用 TLS 的代理可用 `ws://127.0.0.1:6629/v1`（仅限回环）。Agent 会自动补上 `/responses`。**测试 WebSocket** 只验证握手，不调用模型。建议将支持 WebSocket 的模型单独配成一个提供商。不会静默切换回 HTTP。
+
+普通 Web 对话按 Session 和 VP 缓存空闲连接，CLI 按对话引擎和线程复用。不同对话或同时进行的请求不共用在途连接。成功结束后最多空闲 5 分钟，每个 Agent 进程最多保留 32 条已交卷的空闲连接，超出时优先释放最早归还的连接。
+
+工具循环和连续追问都可增量续传。只有同一连接上请求设置与历史前缀匹配时，才用 `previous_response_id` 加新增输入；仍会发送工具定义等请求参数。若历史压缩、已完成的工具记录或推理项退出上下文，则重新发送当前完整输入，不必重新握手。连接已关闭时重新连接，不从磁盘恢复响应 ID。传输字节减少不代表计费 Token 等比例下降。
 
 ### Model entry
 

@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
+import { ResponsesSession } from '../../../agent/yeaft/llm/responses-session.js';
 import { Engine } from '../../../agent/yeaft/engine.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
@@ -73,7 +74,7 @@ it('tests Upgrade only, rejects cleartext remote credentials and validates model
   expect(requests).toEqual([]);
 });
 
-it('runs the Engine through two tools, sends only new inputs and closes after final text', async ({ onTestFinished }) => {
+it('runs the Engine through two tools, sends only new inputs and resyncs when completed tools leave history', async ({ onTestFinished }) => {
   const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-response-ws-'));
   onTestFinished(() => rmSync(yeaftDir, { recursive: true, force: true }));
   const { router, connections, requests } = await fixture((ws, send, n) => {
@@ -97,6 +98,14 @@ it('runs the Engine through two tools, sends only new inputs and closes after fi
     expect(requests[n].input[0]).toMatchObject({ type: 'function_call_output', call_id: `tc${n}` });
     expect(requests[n].input.some(item => item.type === 'function_call')).toBe(false);
   }
+  const next = await collect(engine.query({ prompt: 'Next', sessionId: 's', messages: [
+    { role: 'user', content: 'Read twice' }, { role: 'assistant', content: 'ok' },
+  ] }));
+  expect(next.filter(e => e.type === 'error')).toEqual([]);
+  expect(connections).toHaveLength(1);
+  expect(requests[3]).not.toHaveProperty('previous_response_id');
+  expect(requests[3].input.map(item => item.role)).toEqual(['developer', 'user', 'assistant', 'user']);
+  engine.closeResponsesSession();
   await vi.waitFor(() => expect(server.clients.size).toBe(0));
 });
 
@@ -225,4 +234,87 @@ it('closes on Stop during a tool and never retries a stale-ID error after accept
   expect(requests[2].previous_response_id).toBe('r1');
   expect(events.at(-1)).toMatchObject({ type: 'error', retryable: false, replayUnsafe: true });
   expect(requests).toHaveLength(3);
+});
+
+// Each call is a new query identity, even when the checkout owner is the same.
+async function follow(router, slot, messages, owner = {}, extra = {}) {
+  const responsesTurn = slot.begin();
+  const req = params();
+  const out = await collect(router.stream({ ...req, ...extra, messages, responsesTurn,
+    requestIdentity: { ...req.requestIdentity, ...owner } }));
+  responsesTurn.finish(out.at(-1)?.stopReason === 'end_turn');
+  return out;
+}
+const first = [{ role: 'user', content: 'one' }];
+const second = [...first, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'two' }];
+
+it('keeps independent sessions live, isolates scopes and resyncs edits without reconnecting', async () => {
+  const { router, provider, connections, requests } = await fixture((ws, send, n) => send(done([text], 'r' + n)));
+  const a = new ResponsesSession(), b = new ResponsesSession();
+  const controller = new AbortController();
+  await follow(router, a, first, {}, { signal: controller.signal });
+  controller.abort(); // after checkout return, this signal no longer owns the socket
+  await follow(router, b, first, { sessionId: 'b' });
+  await Promise.all([follow(router, a, second), follow(router, b, second, { sessionId: 'b' })]);
+  expect(connections).toHaveLength(2);
+  expect(requests.slice(2).map(r => r.previous_response_id).sort()).toEqual(['r1', 'r2']);
+  expect(requests.slice(2).map(r => r.input.length)).toEqual([1, 1]);
+  await follow(router, a, [{ role: 'user', content: 'replacement' }]);
+  await follow(router, a, second, {}, { maxTokens: 1234 });
+  expect(connections).toHaveLength(2);
+  for (const owner of [{ threadId: 'other' }, { vpId: 'other' }, { sessionId: 'other' }, { ownerScope: 'other' }]) {
+    await follow(router, a, first, owner);
+  }
+  router.refreshProviders([provider]);
+  await follow(router, a, second, { ownerScope: 'other' });
+  expect(connections).toHaveLength(7);
+  for (const frame of requests.slice(4)) expect(frame).not.toHaveProperty('previous_response_id');
+  a.close(); b.close();
+  await vi.waitFor(() => expect(server.clients.size).toBe(0));
+});
+
+it('does not drop hidden reasoning, replay a failed turn or continue a closed connection', async () => {
+  const { router, connections, requests } = await fixture((ws, send, n) => {
+    if (n === 1) send(done([{ type: 'reasoning', summary: [], encrypted_content: 'sealed' }, text]));
+    else if (n === 3) send({ type: 'error', error: { code: 'unsupported' } });
+    else send(done([text], 'r' + n));
+  });
+  const lane = new ResponsesSession();
+  await follow(router, lane, first);
+  await follow(router, lane, second);
+  expect(connections).toHaveLength(1);
+  expect(requests[1].input).toHaveLength(3);
+  expect((await follow(router, lane, first)).at(-1).type).toBe('error');
+  await follow(router, lane, second);
+  expect(connections).toHaveLength(2);
+  for (const ws of server.clients) ws.terminate();
+  await vi.waitFor(() => expect(server.clients.size).toBe(0));
+  await follow(router, lane, first);
+  expect(connections).toHaveLength(3);
+  for (const frame of requests) expect(frame).not.toHaveProperty('previous_response_id');
+  lane.close();
+});
+
+it('checks out exclusively, rejects late returns and bounds only parked sockets', async () => {
+  const { router, connections, requests } = await fixture((ws, send, n) => send(done([text], 'r' + n)));
+  const lane = new ResponsesSession();
+  const older = lane.begin();
+  await collect(router.stream({ ...params(), messages: first, responsesTurn: older }));
+  await follow(router, lane, first);
+  older.finish(true);
+  await follow(router, lane, second);
+  expect(connections).toHaveLength(2);
+  expect(requests[2].previous_response_id).toBe('r2');
+  const outstanding = lane.begin();
+  await collect(router.stream({ ...params(), responsesTurn: outstanding }));
+  lane.close();
+  outstanding.finish(true);
+  await vi.waitFor(() => expect(server.clients.size).toBe(0));
+  const slots = Array.from({ length: 33 }, () => new ResponsesSession());
+  for (const slot of slots) await follow(router, slot, first);
+  await vi.waitFor(() => expect(server.clients.size).toBe(32));
+  await follow(router, slots[0], second);
+  expect(requests.at(-1)).not.toHaveProperty('previous_response_id');
+  for (const slot of slots) slot.close();
+  await vi.waitFor(() => expect(server.clients.size).toBe(0));
 });

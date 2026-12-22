@@ -574,6 +574,7 @@ export function createCliSessionRunner({
     async close() {
       closed = true;
       await drain();
+      for (const engine of engines.values()) engine.closeResponsesSession?.();
       handle.close();
     },
   };
