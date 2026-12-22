@@ -519,6 +519,133 @@ it('retries the same failed turn in both modes, retains completed tools and fenc
   expect(events('vp_turn_start').map(frame => frame.turnId)).toEqual([first.turnId, first.turnId, first.turnId]);
 });
 
+function retryProjection(sessionId) {
+  return events('session_turns').filter(frame => frame.sessionId === sessionId).at(-1)?.event;
+}
+function requestContinuation(sessionId, entry, requestId) {
+  return bridge.handleYeaftSessionRetry({ sessionId, turnId: entry.turnId, retryToken: entry.retryToken, mode: 'plain',
+    requestId, _requestClientId: 'owner-tab', _dispatchId: requestId, _projectContext: { sessionIds: [] } });
+}
+
+it.each(['stopped', 'watchdog'])('continues a %s provider stream from the original loop after completed writes', async interruption => {
+  let writes = 0;
+  const requests = [];
+  let waiting = false;
+  const { sessionId, send, toolRegistry, store } = setup({
+    captureStream(params) { return this.stream(params); },
+    async *stream({ messages, signal, onRequestStart }) {
+      onRequestStart({ replayUnsafe: false });
+      requests.push(structuredClone(messages));
+      if (requests.length === 1 || requests.length === 3) {
+        yield { type: 'tool_call', name: 'TestWrite', input: { id: 1 }, id: requests.length === 1 ? 'write' : 'duplicate' };
+        yield { type: 'stop', stopReason: 'tool_use' };
+      } else if (requests.length === 2) {
+        yield { type: 'text_delta', text: 'Already saved.' };
+        waiting = true;
+        if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      } else {
+        yield { type: 'text_delta', text: 'Done.' };
+        yield { type: 'stop', stopReason: 'end_turn' };
+      }
+    },
+  });
+  ctx.serverCapabilities.add('session_turn_retry');
+  toolRegistry.register({ name: 'TestWrite', description: 'Simulate a write', inputSchema: { type: 'object' },
+    async execute() { writes++; return 'saved'; } });
+  if (interruption === 'watchdog') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  // Authenticated relays also offer an unused ambient collaboration grant.
+  if (interruption === 'stopped') {
+    expect(await admitNaturalChatCollaboration(sessionId, [], 'Please save once', 'interrupt-root')).toMatchObject({ ok: true });
+  } else await send('interrupt-root', 'Please save once');
+  await until(() => waiting);
+  if (interruption === 'stopped') bridge.handleYeaftAbortTurn({ sessionId, userTurnId: 'interrupt-root' });
+  else await vi.advanceTimersByTimeAsync(330_000);
+  await bridge.__testDrainVpDrivers();
+  const [checkpoint] = retryProjection(sessionId).retryableTurns;
+  const originalTurnId = events('vp_turn_start').at(-1).turnId;
+  expect(checkpoint).toMatchObject({ turnId: originalTurnId, interruption, retryToken: expect.any(String) });
+  expect(events('vp_turn_end').at(-1).event.reason).toBe(interruption === 'stopped' ? 'aborted' : 'errored');
+  expect(JSON.stringify(frames())).not.toContain('manualRetryState');
+  await bridge.handleYeaftLoadHistory({ sessionId, limit: 0, requestId: 'reconnect' });
+  expect(retryProjection(sessionId).retryableTurns).toEqual([checkpoint]);
+  ctx.serverCapabilities.delete('session_turn_retry');
+  await bridge.handleYeaftLoadHistory({ sessionId, limit: 0, requestId: 'older-relay' });
+  expect(retryProjection(sessionId).retryableTurns).toEqual([]);
+  await requestContinuation(sessionId, checkpoint, 'unsupported-relay');
+  expect(frames().find(frame => frame.requestId === 'unsupported-relay')).toMatchObject({ ok: false });
+  ctx.serverCapabilities.add('session_turn_retry');
+  await requestContinuation(sessionId, checkpoint, 'continue');
+  await bridge.__testDrainVpDrivers();
+  expect(frames().find(frame => frame.requestId === 'continue')).toMatchObject({ type: 'yeaft_session_retry_result', ok: true });
+  expect(retryProjection(sessionId).retryableTurns).toEqual([]);
+  expect(events('vp_turn_start').map(frame => frame.turnId)).toEqual([originalTurnId, originalTurnId]);
+  expect(events('vp_turn_start').at(-1).event).toMatchObject({ retry: true });
+  expect(requests).toHaveLength(4);
+  expect(requests[2]).toEqual(expect.arrayContaining([
+    expect.objectContaining({ role: 'tool', toolCallId: 'write', content: 'saved' }),
+    expect.objectContaining({ role: 'assistant', content: 'Already saved.' }),
+  ]));
+  expect(writes).toBe(1);
+  expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user' && row.userAuthored === true)).toHaveLength(1);
+});
+
+it.each(['hosted provider tools', 'pending local tool', 'unsettled async task', 'force stop race', 'escalation', 'expired'])('fences an interrupted provider checkpoint: %s', async boundary => {
+  const settle = deferred();
+  let waiting = false;
+  let writes = 0;
+  let requests = 0;
+  const { sessionId, send, toolRegistry } = setup({
+    async *stream({ signal, onRequestStart }) {
+      requests++;
+      onRequestStart({ replayUnsafe: boundary === 'hosted provider tools' });
+      if (boundary === 'unsettled async task' && requests === 1) {
+        yield { type: 'tool_call', name: 'TestWrite', id: 'async-write', input: {} };
+        yield { type: 'stop', stopReason: 'tool_use' };
+        return;
+      }
+      if (boundary === 'pending local tool') yield { type: 'tool_call', name: 'TestWrite', id: 'pending-write', input: {} };
+      waiting = true;
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      if (boundary === 'force stop race' || boundary === 'escalation') await settle.promise;
+    },
+  });
+  ctx.serverCapabilities.add('session_turn_retry');
+  toolRegistry.register({ name: 'TestWrite', description: 'Must not dispatch', inputSchema: { type: 'object' },
+    async execute(_input, toolCtx) {
+      writes++;
+      if (boundary === 'unsettled async task') toolCtx.registerAsyncTask('unfinished-write');
+      return 'dispatched';
+    } });
+  if (boundary === 'escalation') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  if (boundary === 'expired') vi.useFakeTimers({ toFake: ['Date'] });
+  await send('interrupted', 'Original request');
+  await until(() => waiting);
+  bridge.handleYeaftAbortTurn({ sessionId, userTurnId: 'interrupted' });
+  if (boundary === 'force stop race') {
+    bridge.handleYeaftAbortAll({ sessionId });
+    settle.resolve();
+  }
+  if (boundary === 'escalation') await vi.advanceTimersByTimeAsync(15_000);
+  await bridge.__testDrainVpDrivers();
+  if (boundary === 'escalation') {
+    settle.resolve();
+    await vi.advanceTimersByTimeAsync(1);
+  }
+  if (boundary === 'expired') {
+    const [entry] = retryProjection(sessionId).retryableTurns;
+    expect(entry).toBeDefined();
+    // No timer has run yet; admission still enforces wall-clock expiry.
+    vi.setSystemTime(Date.now() + 30 * 60_000 + 1);
+    await requestContinuation(sessionId, entry, 'expired');
+    expect(frames().find(frame => frame.requestId === 'expired')).toMatchObject({ ok: false, error: expect.stringContaining('expired') });
+  }
+  expect(retryProjection(sessionId).retryableTurns).toEqual([]);
+  expect(retryProjection(sessionId).turns.find(row => row.userTurnId === 'interrupted').executions[0].resumeUnavailable)
+    .toBe(boundary === 'escalation' ? 'forceTerminated' : boundary === 'expired' ? 'checkpointUnavailable' : 'unsafe');
+  expect(writes).toBe(boundary === 'unsettled async task' ? 1 : 0);
+  expect(events('vp_turn_end')).toHaveLength(1);
+});
+
 it.each(['RPC timeout', 'confirmed nonzero exit'])('does not allow provider retry after a mutable tool fails with unknown effects: %s', async mode => {
   const name = mode === 'RPC timeout' ? 'TestWrite' : 'Bash';
   let requests = 0;

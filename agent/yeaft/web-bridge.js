@@ -538,6 +538,9 @@ const turnAbortMeta = new Map();
 // A checkpoint is not a transcript and must not outlive the owning runtime.
 // Keep a small, bounded working set; no files or browser payloads contain it.
 const failedTurnRetries = new Map();
+// AbortSignal is one-shot, but a subsequent force stop must still revoke
+// permission to checkpoint while the first interruption is settling.
+const resumableInterrupts = new Map();
 const RETRY_STATE_TTL = 30 * 60_000;
 const MAX_RETRY_STATE_BYTES = 64 * 1024 * 1024;
 let failedRetryBytes = 0;
@@ -551,6 +554,9 @@ function forgetFailedTurnRetry(turnId) {
 }
 
 function clearFailedTurnRetries(sessionId = null, thread = null) {
+  for (const [id, entry] of resumableInterrupts) {
+    if ((!sessionId || entry.sessionId === sessionId) && (!thread || entry.thread === thread)) resumableInterrupts.delete(id);
+  }
   for (const [id, entry] of failedTurnRetries) {
     if ((!sessionId || entry.sessionId === sessionId) && (!thread || entry.thread === thread)) forgetFailedTurnRetry(id);
   }
@@ -590,6 +596,9 @@ function retryStateWeight(entry) {
 }
 
 function revokeFailedTurnRetries(matches) {
+  for (const [id, entry] of resumableInterrupts) {
+    if (matches(entry)) resumableInterrupts.delete(id);
+  }
   const sessions = new Set();
   for (const [turnId, entry] of failedTurnRetries) {
     if (!matches(entry)) continue;
@@ -603,7 +612,7 @@ function rememberFailedTurnRetry(entry) {
   const { turnId, sessionId, thread } = entry;
   // Don't pin the thread/Engine or its registry a second time for sizing.
   const bytes = retryStateWeight({ state: entry.state, envelope: entry.envelope, history: entry.history });
-  if (bytes > MAX_RETRY_STATE_BYTES / 2) return;
+  if (bytes > MAX_RETRY_STATE_BYTES / 2) return false;
   clearFailedTurnRetries(sessionId, thread);
   const evicted = new Set();
   while (failedTurnRetries.size >= 24 || failedRetryBytes + bytes > MAX_RETRY_STATE_BYTES) {
@@ -616,9 +625,10 @@ function rememberFailedTurnRetry(entry) {
     publishSessionTurns(sessionId);
   }, RETRY_STATE_TTL);
   timer.unref?.();
-  failedTurnRetries.set(turnId, { ...entry, bytes, timer, retryToken: randomUUID() });
+  failedTurnRetries.set(turnId, { ...entry, bytes, timer, retryToken: randomUUID(), expiresAt: Date.now() + RETRY_STATE_TTL });
   failedRetryBytes += bytes;
   for (const id of evicted) if (id !== sessionId) publishSessionTurns(id);
+  return true;
 }
 /**
  * Per-VP status broker — the agent-side authority for VP timeline
@@ -1523,8 +1533,13 @@ function hydrateSessionTurns(sessionId, store) {
 
 function publishSessionTurns(sessionId, extra = {}) {
   if (!sessionId) return;
+  const retrySupported = ctx.serverCapabilities?.has('session_turn_retry');
   const turns = [...userTurnsFor(sessionId).values()].map(turn => {
-    const executions = [...turn.executions.values()].map(execution => ({ ...execution }));
+    const executions = [...turn.executions.values()].map(({ resumeUnavailable, ...execution }) => {
+      const checkpoint = failedTurnRetries.get(execution.turnId);
+      return resumeUnavailable && (!retrySupported || !checkpoint || checkpoint.expiresAt <= Date.now())
+        ? { ...execution, resumeUnavailable } : execution;
+    });
     const active = executions.filter(execution => ['queued', 'running', 'cancelling'].includes(execution.state));
     const state = active.length
       ? (active.every(execution => execution.state === 'cancelling') ? 'cancelling' : 'running')
@@ -1544,9 +1559,9 @@ function publishSessionTurns(sessionId, extra = {}) {
       ...(activeSince > 0 ? { activeSince } : {}), ...(endedAt > 0 ? { endedAt } : {}), state, executions };
   });
   const retryableTurns = [...failedTurnRetries.values()]
-    .filter(row => row.sessionId === sessionId && !turnAbortMeta.has(row.turnId))
-    .map(({ turnId, vpId, threadId, retryToken, message, preview, userTurnId, preferredMode }) => ({
-      turnId, vpId, threadId, retryToken, message, preview, userTurnId, preferredMode,
+    .filter(row => retrySupported && row.sessionId === sessionId && !turnAbortMeta.has(row.turnId) && row.expiresAt > Date.now())
+    .map(({ turnId, vpId, threadId, retryToken, message, preview, userTurnId, preferredMode, interruption }) => ({
+      turnId, vpId, threadId, retryToken, message, preview, userTurnId, preferredMode, interruption,
     }));
   sendSessionEvent({ type: 'session_turns', turns, retryableTurns }, { sessionId, ...extra });
 }
@@ -1597,6 +1612,7 @@ function observeUserExecution(event, sessionId, turnId) {
     const visible = visibleExecutionText.get(turnId);
     if (visible) visible.state = execution.state;
     if (event.type === 'vp_turn_end') {
+      if (event.detail?.resumeUnavailable) execution.resumeUnavailable = event.detail.resumeUnavailable;
       turn.state = execution.state;
       // Normal end, stop and queued-abort all arrive here; the root ends with its last execution.
       if (![...turn.executions.values()].some(row => ['queued', 'running', 'cancelling'].includes(row.state))) {
@@ -3504,6 +3520,7 @@ function ensureDriverRunning(sessionId, vpId, threadId = 'main') {
         console.warn('[Yeaft] driveVp: runVpTurn failed', vpId, err?.message || err);
       } finally {
         peerSignal?.removeEventListener('abort', abortPeer);
+        resumableInterrupts.delete(turnId);
         turnAbortCtrls.delete(turnId);
         turnAbortMeta.delete(turnId);
         if (vpAborts.get(key) === vpAbort) vpAborts.delete(key);
@@ -7147,7 +7164,8 @@ async function runVpTurnWithEscalation(args) {
           threadId: threadId || 'main',
           turnId,
           reason: timeout ? 'errored' : 'aborted',
-          detail: timeout || { reason: 'abort_escalation', graceMs: ESCALATE_AFTER_ABORT_MS },
+          detail: { ...(timeout || { reason: 'abort_escalation', graceMs: ESCALATE_AFTER_ABORT_MS }),
+            resumeUnavailable: 'forceTerminated' },
           ts: Date.now(),
         }, { sessionId, vpId, threadId: threadId || 'main', turnId });
       } catch { /* never crash WS pipeline */ }
@@ -7281,6 +7299,8 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
   let engineTerminalDetail = null;
   let handlerCtx = null;
   let retryState = null;
+  let retryStateFromAbort = false;
+  let resumeUnavailable = null;
   let preferredRetryMode = 'plain';
   const owner = captureRuntimeOwner();
   const markEngineTerminal = (reason, detail = null) => {
@@ -7325,7 +7345,10 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       result_text: '',
       ...(watchdogFailure ? { is_error: true } : { stopped: true }),
     }, envelope);
-    emitVpTurnEnd(watchdogFailure ? 'errored' : 'aborted', watchdogFailure || detail);
+    const interrupted = watchdogFailure || vpAbort.signal.reason === 'session_stop';
+    emitVpTurnEnd(watchdogFailure ? 'errored' : 'aborted', interrupted
+      ? { ...(watchdogFailure || detail), resumeUnavailable: resumeUnavailable || 'unsafe' }
+      : detail);
   };
 
   try {
@@ -7337,6 +7360,10 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         console.error(`[Yeaft] query timeout after ${timeoutMs / 1000}s of silence — aborting VP ${vpId}`);
         watchdogFailure = providerWatchdogFailure(timeoutMs);
         if (escalationState) escalationState.watchdogFailure = watchdogFailure;
+        if (!vpAbort.signal.aborted && turnAbortCtrls.get(turnId) === vpAbort) {
+          resumableInterrupts.set(turnId, { sessionId, vpId, threadId, turnId, thread,
+            userTurnId: inboundEnvelope?._userTurnId, ctrl: vpAbort, kind: 'watchdog' });
+        }
         try { vpAbort.abort(); } catch { /* best-effort */ }
       },
     });
@@ -7494,8 +7521,20 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
 
       const inboundInjectedBy = inboundEnvelope?.msg?.meta?.injectedBy;
       const inboundIsInternal = inboundInjectedBy === 'route_forward' || inboundInjectedBy === 'task_result';
-      const retryEnabled = !grant?.legacyTarget && !!thread && !!owner && !!inboundEnvelope?._persistedUserMessage && !inboundInjectedBy
+      // Ambient collaboration is available on ordinary sends. An unused grant
+      // is stripped on Retry; a turn that consumed it cannot carry peer context
+      // across a relay that does not renew collaboration authority.
+      const retryEnabled = !grant?.legacyTarget && !inboundEnvelope?._sessionPeer && !!thread && !!owner
+        && inboundEnvelope?._persistedUserMessage?.userAuthored === true && !inboundEnvelope._persistedUserMessage._unpersisted && !inboundInjectedBy
         && !turnSessionMeta?.task && ctx.serverCapabilities?.has('session_turn_retry');
+      if (retry && !retryEnabled) {
+        // Never fall through to a new query if continuation admission changed
+        // while reopening runtime state (e.g. a Relay capability downgrade).
+        turnEndReason = 'errored';
+        turnEndDetail = { resumeUnavailable: 'checkpointUnavailable' };
+        sendSessionOutputFrame({ type: 'result', result_text: '', is_error: true }, envelope);
+        return;
+      }
       const workDir = normalizeSessionWorkDir(turnSessionMeta?.workDir);
 
       handlerCtx = {
@@ -7653,7 +7692,8 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
             if (!querySignal.aborted) restoreWatchdog();
           });
         },
-        ...(retryEnabled ? { manualRetry: { state: retry?.state, mode: retry?.mode } } : {}),
+        ...(retryEnabled ? { manualRetry: { state: retry?.state, mode: retry?.mode,
+          isResumableInterrupt: () => !peerIsolationActive && resumableInterrupts.get(turnId)?.ctrl === vpAbort } } : {}),
         onProviderRequestStart: policy => {
           handlerCtx.visibleQueryProgress.phase('provider');
           if (policy) watchdog.setTimeoutMs(queryTimeoutMsForProviderRequest(policy));
@@ -7677,8 +7717,10 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
             messageType: event?.type || null,
           });
         }
-        if (event.type === 'error' && event.manualRetryState) {
+        if (event.resumeUnavailable) resumeUnavailable = event.resumeUnavailable;
+        if (event.manualRetryState) {
           retryState = event.manualRetryState;
+          retryStateFromAbort = event.type === 'aborted';
           if (['LLMContextError', 'ProviderContextBudgetError', 'LLMRequestTooLargeError'].includes(event.error?.name)
               || event.error?.code === 'CONTEXT_COMPACTION_FAILED') preferredRetryMode = 'compact';
         }
@@ -7698,29 +7740,38 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
 
       if (escalationState?.escalated) return;
 
-      if (watchdogFailure || engineTerminalReason === 'aborted' || (inboundEnvelope?._sessionPeer && vpAbort.signal.aborted)) {
-        finishAbortedTurn(engineTerminalDetail);
-        return;
-      }
-      if (engineTerminalReason === 'error') {
-        turnEndReason = 'errored';
-        turnEndDetail = engineTerminalDetail;
-        if (retryState && !vpAbort.signal.aborted && isCurrentRuntimeOwner(owner) && !thread?.pendingQueries.length
-            && !sessionUserTurns.get(sessionId)?.get(inboundEnvelope._userTurnId)?.cancelled
+      const interrupt = resumableInterrupts.get(turnId);
+      const interrupted = watchdogFailure || engineTerminalReason === 'aborted';
+      if ((interrupted && retryStateFromAbort && interrupt?.ctrl === vpAbort) || (engineTerminalReason === 'error' && !vpAbort.signal.aborted)) {
+        const retryRoot = sessionUserTurns.get(sessionId)?.get(inboundEnvelope._userTurnId);
+        // A fresh Creation grant is exclusively for new accesses; do not make
+        // evidence from the old grant available for provider replay.
+        const includesCreationAccess = toolCallsAccum.some(call => call.name === 'CreationDocVersions');
+        if (retryState && !peerIsolationActive && !includesCreationAccess && isCurrentRuntimeOwner(owner)
+            && retryRoot && !thread?.pendingQueries.length
+            && (!retryRoot.cancelled || interrupt?.kind === 'stopped' && interrupt.stoppedRoot === retryRoot)
             && (!projectContextBySession.has(sessionId) || projectKey === retryProjectKey(projectContextBySession.get(sessionId), sessionId))
             && !vpInboxes.get(threadKey(sessionId, vpId, threadId))?.length) {
-          const retryEnvelope = { ...retryEnvelopeBase };
-          if (grant && !grant.legacyTarget && !sawNonRootHumanContext) retryEnvelope._sessionCollaboration = grant;
-          rememberFailedTurnRetry({ sessionId, vpId, threadId, turnId, userTurnId: inboundEnvelope._userTurnId,
-            owner, thread, workDir, projectKey, envelope: retryEnvelope, state: retryState, preferredMode: preferredRetryMode,
-            message: turnEndDetail?.message || null,
+          const kept = rememberFailedTurnRetry({ sessionId, vpId, threadId, turnId, userTurnId: inboundEnvelope._userTurnId,
+            owner, thread, workDir, projectKey, envelope: retryEnvelopeBase, state: retryState, preferredMode: preferredRetryMode,
+            interruption: interrupt?.kind, stoppedRoot: interrupt?.stoppedRoot,
+            message: watchdogFailure?.message || engineTerminalDetail?.message || null,
             preview: String(inboundEnvelope.msg?.text || '').slice(0, 100),
             history: { assistantTextParts, toolCallsAccum, toolResultsAccum, thinkingBlocksAccum, appendedUserPrompts,
               peerContextSeen, sawNonRootHumanContext,
               presentations: handlerCtx.presentations, presentationTextPartsCount: handlerCtx.presentationTextPartsCount,
               queryProgressWireRevision: handlerCtx.queryProgressWireRevision },
           });
-        }
+          resumeUnavailable = kept ? 'checkpointUnavailable' : 'checkpointTooLarge';
+        } else if (retryState) resumeUnavailable = 'unsafe';
+      }
+      if (interrupted || (inboundEnvelope?._sessionPeer && vpAbort.signal.aborted)) {
+        finishAbortedTurn(engineTerminalDetail);
+        return;
+      }
+      if (engineTerminalReason === 'error') {
+        turnEndReason = 'errored';
+        turnEndDetail = { ...engineTerminalDetail, ...(resumeUnavailable ? { resumeUnavailable } : {}) };
         flushStreamTextBatch(handlerCtx, envelope, { resetImmediate: true });
         sendSessionOutputFrame({
           type: 'result',
@@ -8390,17 +8441,23 @@ export async function handleYeaftSessionRetry(msg = {}) {
   if (isUpgradeAdmissionClosed()) return respond(false, UPGRADE_ADMISSION_ERROR);
   const entry = failedTurnRetries.get(turnId);
   const root = ctx.CONFIG?.yeaftDir;
-  if (!root || !entry || entry.sessionId !== sessionId || entry.retryToken !== retryToken
+  if (!ctx.serverCapabilities?.has('session_turn_retry') || !root || !entry || entry.sessionId !== sessionId || entry.retryToken !== retryToken
       || !isCurrentRuntimeOwner(entry.owner) || !['plain', 'compact'].includes(mode)) {
     return respond(false, 'This failed request is no longer available to retry.');
+  }
+  if (entry.expiresAt <= Date.now()) {
+    forgetFailedTurnRetry(turnId);
+    publishSessionTurns(sessionId);
+    return respond(false, 'The continuation checkpoint has expired.');
   }
   const { thread, vpId, threadId, userTurnId } = entry;
   // Project scope is stamped by the current Server, never by the browser or
   // the failed turn. A moved Session cannot replay its old provider context.
   const authoritativeProject = normalizeProjectContext(_projectContext, sessionId);
+  const retryRoot = sessionUserTurns.get(sessionId)?.get(userTurnId);
   if (!_dispatchId || !authoritativeProject || entry.projectKey !== retryProjectKey(authoritativeProject, sessionId)
       || (projectContextBySession.has(sessionId) && entry.projectKey !== retryProjectKey(projectContextBySession.get(sessionId), sessionId))
-      || sessionUserTurns.get(sessionId)?.get(userTurnId)?.cancelled) {
+      || !retryRoot || (retryRoot.cancelled && entry.stoppedRoot !== retryRoot)) {
     forgetFailedTurnRetry(turnId);
     publishSessionTurns(sessionId);
     return respond(false, 'This Session has changed; the failed request cannot be retried.');
@@ -8434,6 +8491,7 @@ export async function handleYeaftSessionRetry(msg = {}) {
   // Claim synchronously before any await or send. Even delayed requests from
   // another tab cannot consume a newer failure's one-use token.
   forgetFailedTurnRetry(turnId);
+  if (entry.stoppedRoot === retryRoot) retryRoot.cancelled = false;
   thread.userTurnId = userTurnId;
   thread.status = 'typing';
   thread.userInputClosed = true;
@@ -8509,6 +8567,9 @@ export function handleYeaftAbortTurn(msg = {}) {
     const rootTurn = sessionUserTurns.get(meta?.sessionId)?.get(rootId);
     if (rootTurn && msg.userTurnId) rootTurn.cancelled = true;
     const targetThread = vpThreads.get(vpKey(meta?.sessionId, meta?.vpId))?.get(meta?.threadId);
+    const canInterrupt = sessionId && meta?.sessionId === sessionId && rootTurn && targetThread
+      && !targetThread.pendingQueries?.length && !vpInboxes.get(meta.key)?.length
+      && (msg.userTurnId ? !msg.turnId && msg.userTurnId === rootId && turnIds.length === 1 : msg.turnId && !rootTurn.cancelled);
     if (targetThread?.pendingQueries) targetThread.pendingQueries.length = 0;
     if (ctrl && !ctrl.signal.aborted) {
       const execution = rootTurn?.executions.get(turnId);
@@ -8516,7 +8577,10 @@ export function handleYeaftAbortTurn(msg = {}) {
         execution.state = 'cancelling';
         publishSessionTurns(meta.sessionId);
       }
-      try { ctrl.abort(); turnAborted = true; } catch { /* best-effort */ }
+      if (canInterrupt) resumableInterrupts.set(turnId, { sessionId, vpId: meta.vpId, threadId: meta.threadId,
+        turnId, thread: targetThread, userTurnId: rootId, ctrl, kind: 'stopped',
+        stoppedRoot: msg.userTurnId ? rootTurn : null });
+      try { ctrl.abort(msg.userTurnId || msg.turnId ? 'session_stop' : undefined); turnAborted = true; } catch { /* best-effort */ }
     } else if (removeQueuedVpTurn(turnId)) {
       turnAborted = true;
       emitQueuedTurnAbort(meta, turnId);

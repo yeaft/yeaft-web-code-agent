@@ -446,7 +446,10 @@ export class AnthropicAdapter extends LLMAdapter {
 
     const { response, errorBody, body: wireBody } = await this.#dispatch({ url, headers, requestBody, signal, getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes,
       withoutCache: caching.sent ? () => this.#uncachedBody(body, replayed, imageLimits) : undefined, context, onProviderDiagnostics, beforeRequestDispatch,
-      onRequestStart: headersTimeoutMs => onRequestStart?.({ effort: effortDecision.effective, streamIdleTimeoutMs: idleMs, headersTimeoutMs }) });
+      onRequestStart: headersTimeoutMs => onRequestStart?.({ effort: effortDecision.effective, streamIdleTimeoutMs: idleMs, headersTimeoutMs,
+        replayUnsafe: Boolean(requestBody.mcp_servers?.length) || (Array.isArray(requestBody.tools)
+          && requestBody.tools.some(tool => !tool || (tool.type != null && tool.type !== 'custom'))),
+      }) });
     // Capture the final request after any pre-generation cache field rejection.
     const rawRequest = redactRawRequest({ url, method: 'POST', headers, body: wireBody });
 

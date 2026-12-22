@@ -188,7 +188,7 @@ export default {
               @fork-from-turn="$emit('fork-from-turn', $event)" />
           </template>
           <template #after="{ turn }">
-            <SessionResponseStatus :items="responseStatus.byUserTurn.get(turn.userTurnId)" />
+            <SessionResponseStatus :items="responseStatus.byUserTurn.get(turn.userTurnId)" @retry="retryFailedTurn" />
             <SessionLaneWait v-if="toolsInStatus && !hideWaitingAnimation && laneWaiting(turn)"
               :preference="store.waitingAnimation" :seed="turn.startedAt" :clock-key="waitClockKey + ':' + turn.userTurnId" :status="waitingStatus || ''" />
           </template>
@@ -201,7 +201,7 @@ export default {
           :key="card.key"
           :card="card"
         />
-        <SessionResponseStatus v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" ref="transcriptStatusRef" :items="responseStatus.transcript" />
+        <SessionResponseStatus v-if="store.activeSessionRoute?.runtimeProvider === 'yeaft'" ref="transcriptStatusRef" :items="responseStatus.transcript" @retry="retryFailedTurn" />
         <!--
           task-708: per-VP typing is now an avatar-attached badge on
           every VP-attributed AssistantTurn (see VpSpeakerHeader →
@@ -1376,10 +1376,13 @@ export default {
       if (route?.runtimeProvider !== 'yeaft') return placement;
 
       const retryTurns = new Set(retryableFailedTurns.value.map(row => row.turnId));
+      const unavailable = currentSessionTurns.value.flatMap(root => root.executions
+        .filter(execution => execution.turnId && execution.resumeUnavailable && !retryTurns.has(execution.turnId))
+        .map(execution => ({ ...execution, userTurnId: root.userTurnId })));
+      const unavailableIds = new Set(unavailable.map(execution => execution.turnId));
       const failures = _props.sessionActivity.flatMap(row => (row.errors || [])
-        .filter(error => error.turnId && !retryTurns.has(error.turnId) && (error.code === 'provider_watchdog_timeout' || ['stream_idle_timeout', 'response_headers_timeout', 'upstream_headers_timeout', 'request_retry_time_exhausted'].includes(error.reason)))
+        .filter(error => error.turnId && !retryTurns.has(error.turnId) && !unavailableIds.has(error.turnId) && (error.code === 'provider_watchdog_timeout' || ['stream_idle_timeout', 'response_headers_timeout', 'upstream_headers_timeout', 'request_retry_time_exhausted'].includes(error.reason)))
         .map(error => ({ ...error, vpId: row.vpId, userTurnId: row.userTurnId })));
-      if (!failures.length) return placement;
 
       const userTurnByExecution = new Map();
       for (const turn of currentSessionTurns.value) {
@@ -1406,6 +1409,15 @@ export default {
         }
         transcript.push(item);
       };
+      for (const execution of unavailable) {
+        add(execution, { key: 'resume:' + execution.turnId, failed: true, resumeUnavailable: execution.resumeUnavailable });
+      }
+      // Before history arrives (or if there is no visible response block),
+      // the authoritative checkpoint is still actionable at the transcript tail.
+      const placed = new Set([...executionRetriesByBlock.value.values()].flat().map(retry => retry.turnId));
+      for (const retry of retryableFailedTurns.value) {
+        if (!placed.has(retry.turnId)) add(retry, { key: 'retry:' + retry.turnId, retry });
+      }
       for (const failure of failures) {
         add(failure, { key: 'failure:' + failure.turnId, failed: true,
           kind: failure.reason === 'request_retry_time_exhausted' ? 'retryBudgetReached'

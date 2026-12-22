@@ -37,7 +37,8 @@ export function hydratePersistedSessionTurns(turns, rows) {
     if (row.turnId && !knownExecutions.has(row.turnId)) {
       const state = row.incomplete ? 'interrupted' : 'completed';
       turn.executions.set(row.turnId, { vpId: row.speakerVpId || null, threadId: row.threadId || 'main',
-        turnId: row.turnId, state });
+        turnId: row.turnId, state,
+        ...(state === 'interrupted' ? { resumeUnavailable: 'checkpointUnavailable' } : {}) });
       if (!runtimeRoots.has(userTurnId)) turn.state = state;
     }
   }
