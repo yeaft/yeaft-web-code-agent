@@ -58,9 +58,9 @@ export async function expectHoopsTimeline() {
       assert.ok(paths.length && paths.every(path => path.length >= 3), label);
       const vertices = paths.flat().map(([x, y]) => [player.x + x * player.scale, player.y + y * player.scale]);
       assert.ok(vertices.every(([, y]) => y < player.floor + 5), label);
-      if (frame.id === 'floater' && (name === 'guard' || frame.capture.sinceRelease > 300)) {
-        // The overhead source crops out the defender first, then the shooter.
-        const end = name === 'hero' ? 40 : -20;
+      if (frame.id === 'floater' && (name === 'guard' || (name === 'hero' && frame.capture.sinceRelease > 300))) {
+        // The overhead source crops out the trailing guard first, then the shooter.
+        const end = name === 'hero' ? 40 : -16;
         const remaining = end - frame.capture.sinceRelease / frameMs;
         if (remaining <= 0) assert.equal(player.opacity, 0, label);
         if (remaining >= 15) assert.equal(player.opacity, 1, label);
@@ -127,8 +127,27 @@ export async function expectHoopsTimeline() {
     }
     if (id === 'crossover') {
       const clearance = play.map(({ capture: { players: { guard } } }) => guard.floor - guard.y);
-      expect(Math.min(...clearance)).toBeLessThan(40);
+      // Source frames 13–16: the drive checks, but the defender carries on.
+      const check = play.filter(frame => frame.beat === 'hesitation');
+      const gain = role => check.at(-1).capture.players[role].x - check[0].capture.players[role].x;
+      expect(gain('guard')).toBeGreaterThan(35);
+      expect(gain('hero')).toBeLessThan(12);
+      expect(contacts.map(frame => play.indexOf(frame))).toEqual([6, 45, 67, 91]);
+      expect(clearance.findIndex(h => h < 40)).toBeGreaterThan(85);
+      expect(clearance.findIndex(h => h < 40)).toBeLessThan(96);
       expect(clearance.at(-1)).toBeGreaterThan(85);
+    }
+    if (id === 'floater') {
+      // The carry crosses the body, but the drive continues towards the rim.
+      const carry = play.filter(frame => frame.capture.ball.held);
+      expect(screenX(carry[0]) - screenX(carry.at(-1))).toBeGreaterThan(0.45);
+      const { hero, guard, help } = finish[0].capture.players;
+      expect(guard.opacity).toBe(0);
+      expect(help.opacity).toBe(1);
+      expect(help.x).toBeGreaterThan(286);
+      expect(help.x).toBeLessThan(hero.x);
+      expect(help.floor - help.y).toBeGreaterThan(105);
+      expect(finish[through].capture.players.help.floor - finish[through].capture.players.help.y).toBeLessThan(100);
     }
     if (id === 'deep') {
       // A quick zoom at the apex can make a forward shot appear to reverse.

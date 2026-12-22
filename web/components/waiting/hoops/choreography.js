@@ -96,7 +96,14 @@ export function choreograph(spec) {
         x: mix(close[0], mix(wide[0], spec.settle[0], sweep), open),
         y: target(1, follow?.y), height: target(2, follow?.height), baseline: spec.baseline,
       };
-      return { players: { hero, guard }, ball, view, sinceRelease: elapsed };
+      const players = { hero, guard };
+      // The baseline view picks up the rim defender as the drive enters the lane.
+      if (spec.help) {
+        const local = Math.max(0, frame - spec.helpStart);
+        players.help = sampleContour(spec.help, local / 2, spec.helpScale);
+        players.help.opacity = ease(local, 0, 15);
+      }
+      return { players, ball, view, sinceRelease: elapsed };
     },
   };
 }

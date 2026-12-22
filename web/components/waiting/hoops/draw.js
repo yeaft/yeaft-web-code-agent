@@ -28,6 +28,7 @@ export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdro
   const lift = Math.max(0, ball.floor - ball.y - ball.radius);
   shadow(ctx, drawn.x, camera.y(ball.floor), drawn.radius, colors.ink, 0.19 / (1 + lift / 40));
   drawPlayer(ctx, camera, players.guard, colors.soft, colors.surface);
+  if (players.help) drawPlayer(ctx, camera, players.help, colors.soft, colors.surface);
   drawPlayer(ctx, camera, players.hero, colors.ink, colors.surface);
   drawNet(ctx, camera, colors, play, false);
   drawBall(ctx, drawn, colors);
