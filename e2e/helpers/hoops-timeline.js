@@ -147,7 +147,11 @@ export async function expectHoopsTimeline() {
       expect(help.x).toBeGreaterThan(286);
       expect(help.x).toBeLessThan(hero.x);
       expect(help.floor - help.y).toBeGreaterThan(105);
-      expect(finish[through].capture.players.help.floor - finish[through].capture.players.help.y).toBeLessThan(100);
+      const landed = finish[through].capture.players.help;
+      expect(landed.floor - landed.y).toBeLessThan(100);
+      // A late pan must not pull the floater backwards as it drops.
+      const shot = finish.slice(0, through + 1).map(({ capture: { ball, view } }) => (ball.x - view.x) / view.height);
+      assert.ok(shot.every((x, i) => !i || x < shot[i - 1]), id);
     }
     if (id === 'deep') {
       // A quick zoom at the apex can make a forward shot appear to reverse.

@@ -34,7 +34,7 @@ const possessions = [
   {
     ...floater, id: 'floater', worth: 2, baseline: true, guardScale: 0.93,
     gather: 64, release: 128, angle: 59, pan: 790,
-    close: [417, -96, 204], wide: [374, -112, 270], settle: [310, -102, 244],
+    close: [417, -96, 204], wide: [360, -112, 270], settle: [350, -102, 244],
     helpStart: 64, helpScale: 1.065, fadeOut: true,
     beats: [[0, 'handle'], [46, 'escape'], [64, 'gather'], [110, 'rise']],
     stills: [6, 22, 39, 52, 72, 90, 106, 119, 128, 140],
