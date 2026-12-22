@@ -1,6 +1,9 @@
 .inline-actions {
   min-width: 0;
-  font-size: var(--font-size-xs);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  container-type: inline-size;
+  overflow-wrap: anywhere;
 }
 
 .inline-actions-bar {
@@ -12,13 +15,55 @@
 
 .inline-actions .btn-ghost {
   min-width: 0;
-  min-height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  min-height: var(--control-height-sm);
   font-size: inherit;
   white-space: normal;
   overflow-wrap: anywhere;
   padding: var(--space-0-5) var(--space-2);
 }
 
+.inline-quick-bar .btn-ghost { color: var(--text-primary); }
+.inline-actions .inline-more { margin-inline-start: auto; }
+.inline-tools {
+  border-block-start: 1px solid var(--border-color);
+  padding-top: var(--space-1-5);
+  margin-top: var(--space-1-5);
+}
+.inline-tools .inline-intent {
+  margin-inline-end: auto;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+.inline-panel-heading strong { flex: 1; min-width: 0; font-weight: 600; }
+.inline-panel-heading .btn-ghost, .inline-tools .btn-ghost:has(svg) { padding-inline: var(--space-1-5); }
+.inline-actions .inline-voice { background: var(--bg-subtle); padding: var(--space-0-5); border-radius: var(--radius-md); }
+.inline-voice .btn-ghost { flex: 1 1 auto; padding-inline: var(--space-1); }
+.inline-actions .inline-voice [aria-pressed="true"] {
+  border-color: var(--border-color);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.inline-submit { justify-content: flex-end; gap: var(--space-2); }
+.inline-actions-panel:has(.inline-submit) { grid-template-columns: minmax(0, 1fr) auto; }
+.inline-actions-panel:has(.inline-submit) > * { grid-column: 1 / -1; }
+.inline-actions-panel > .inline-action-details:not([open]) { grid-column: 1; align-self: center; }
+.inline-action-details:not([open]) + .inline-submit { grid-column: 2; }
+@container (max-width: 355px) {
+  .inline-actions-panel:has(.inline-submit) > :is(.inline-action-details, .inline-submit) { grid-column: 1 / -1; }
+}
+.inline-action-line {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-2);
+}
+.inline-action-line > span { min-width: 3em; color: var(--text-secondary); }
 .inline-actions button:focus-visible,
 .inline-actions summary:focus-visible {
   outline: 2px solid var(--focus-ring-color);
@@ -36,10 +81,8 @@
 .inline-actions-panel {
   display: grid;
   gap: var(--space-2);
-  padding-block: var(--space-2);
-  max-height: min(336px, 52vh);
-  overflow: auto;
-  overscroll-behavior: contain;
+  grid-template-columns: minmax(0, 1fr);
+  padding: var(--space-2) var(--space-1) var(--space-1);
 }
 
 .inline-actions-fields {
@@ -59,14 +102,33 @@
   box-sizing: border-box;
   min-width: 0;
   width: 100%;
-  padding: var(--space-1) var(--space-2);
+  padding: var(--space-1-5) var(--space-2);
   font: inherit;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  background-color: var(--bg-input);
 }
 
-.inline-actions-panel textarea { resize: vertical; }
+.inline-actions-panel select:not([multiple]) { padding-inline-end: 32px; text-overflow: ellipsis; }
+.inline-actions-panel textarea { resize: vertical; min-height: 4.5em; line-height: 1.55; }
+.inline-actions-panel :is(input, textarea)::placeholder { color: var(--text-muted); }
+.inline-actions-panel :is(input:not([type="checkbox"]), textarea, select):focus {
+  outline: none;
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
 .inline-action-check { display: flex; align-items: center; gap: var(--space-1); }
-.inline-action-details summary { cursor: pointer; }
-.inline-action-dismiss { justify-self: start; }
+.inline-action-details summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  min-height: var(--control-height-sm);
+  cursor: pointer;
+}
+.inline-action-details[open] summary svg { transform: rotate(90deg); }
 
 .inline-action-results {
   list-style: none;

@@ -27,7 +27,9 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
     const request = JSON.parse(raw);
     calls.push(request);
     await wait;
-    const text = request.instructions?.includes('Mode: diagnose') ? 'Repeated weekday in the last clause.' : answer;
+    const candidate = typeof answer === 'function' ? answer(calls.length) : answer;
+    if (candidate === null) { res.writeHead(400); res.end('Fixture refused this request'); return; }
+    const text = request.instructions?.includes('Mode: diagnose') ? 'Repeated weekday in the last clause.' : candidate;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const send = data => res.write(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
     send({ type: 'response.output_text.delta', delta: text });
@@ -422,4 +424,127 @@ test('reference grants: in-flight manuscript work cannot consume a later one-sho
     await expect.poll(() => calls.length).toBe(2);
     expect(JSON.stringify(calls[1])).toContain('ONLY_AFTER_OPT_IN');
   }, { sources });
+});
+
+test('inline: polish dialogue binds the selected speaker, not the scene default, and filters future knowledge', async ({ page }) => {
+  const body = '“I will bring you some more firewood.”';
+  const project = { schema: 1, prefs: {}, library: { scenes: { 'README.md': { speaker: 'first', viewpoint: 'first', progress: 1 } }, items: [
+    { kind: 'character', id: 'first', label: 'Lin', aliases: ['Teacher'], facts: [{ text: 'OTHER_VOICE', knowledge: 'public' }] },
+    { kind: 'character', id: 'second', label: 'Ada', aliases: ['Teacher'], facts: [{ text: 'ADA_CLIPPED_SPEECH', knowledge: 'public' },
+      { text: 'NOT_YET_REVEALED', knowledge: 'public', revealAt: 4 }] },
+    { kind: 'rule', id: 'form', label: 'Style', facts: [{ text: 'STYLE_CARD', knowledge: 'public' }] },
+  ] } };
+  await writingFixture(page, body, async ({ editor, selectLast, calls, release, snapshot }) => {
+    await selectLast(body);
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await popup.getByRole('combobox', { name: 'Speaker' }).selectOption('second');
+    await popup.getByRole('button', { name: 'Subtle' }).click();
+    await popup.locator('textarea').fill('Still affectionate @Sty');
+    await popup.getByRole('button', { name: '@Style' }).click();
+    await popup.getByRole('button', { name: 'Add to queue' }).click();
+    await expect.poll(() => snapshot()?.tasks[0]?.targetId).toBe('second');
+    expect(calls).toHaveLength(0);
+    await page.reload();
+    await expect(editor).toHaveValue(body);
+    await page.getByRole('button', { name: /Writing queue 1/ }).click();
+    await page.locator('.writing-desk').getByRole('button', { name: 'Run chapter', exact: true }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    const wire = JSON.stringify(calls[0]);
+    for (const token of ['Speaker: Ada', 'ADA_CLIPPED_SPEECH', 'STYLE_CARD', 'Still affectionate', 'subtext']) expect(wire).toContain(token);
+    expect(wire).not.toMatch(/OTHER_VOICE|NOT_YET_REVEALED/);
+    release();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await expect(editor).toHaveValue(body);
+  }, { project, answer: '“I’ll bring more wood.”' });
+});
+
+test('inline: quick editor follows the theme at 320px and accepts a temporary voice without a library', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  const body = 'More firewood for you.';
+  await writingFixture(page, body, async ({ editor, selectLast, calls, release }) => {
+    await selectLast(body);
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Custom instruction' }).click();
+    const input = popup.locator('textarea');
+    await input.fill('More natural');
+    expect(await input.evaluate(el => {
+      const style = getComputedStyle(el);
+      return style.color === getComputedStyle(el.closest('.writing-popover')).color && style.backgroundColor !== 'rgb(255, 255, 255)';
+    })).toBe(true);
+    await popup.getByRole('button', { name: 'Back' }).click();
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await popup.getByRole('textbox', { name: 'Speaker' }).fill('A reserved older brother');
+    expect(await popup.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth)).toBe(true);
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).toContain('A reserved older brother');
+    release();
+    await expect(editor).toHaveValue(body);
+  }, { answer: 'I’ll bring you more wood.' });
+});
+
+const voiceScene = { schema: 1, prefs: {}, library: {
+  scenes: { 'README.md': { speaker: 'lee', viewpoint: 'lee' } },
+  items: [
+    { kind: 'character', label: 'Mo', id: 'mo', facts: [{ text: 'MO_VOICE', knowledge: 'public' }] },
+    { kind: 'character', label: 'Lee', id: 'lee', facts: [{ text: 'LEE_SECRET', knowledge: 'restricted', knownTo: ['lee'] }] },
+  ],
+} };
+const dialogue = '“It will be fine.”';
+async function polishAs(page, selectLast, speaker, run = 'Add to queue') {
+  await selectLast(dialogue);
+  const popup = page.locator('.writing-popover');
+  await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+  await popup.getByRole('combobox', { name: 'Speaker' }).selectOption(speaker);
+  await popup.getByRole('button', { name: run }).click();
+}
+
+test('inline: failed speaker switch and history restore cannot reattribute a previous suggestion', async ({ page }) => {
+  await writingFixture(page, dialogue, async ({ selectLast, calls, release, snapshot }) => {
+    release();
+    await polishAs(page, selectLast, 'mo', 'Generate now');
+    const desk = page.locator('.writing-desk');
+    const refine = desk.getByRole('button', { name: 'Rewrite / refine' });
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await desk.locator('summary').filter({ hasText: 'References used' }).click();
+    await desk.locator('.writing-task select').selectOption('lee');
+    await refine.click();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('failed');
+    await refine.click();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await desk.locator('summary').filter({ hasText: 'Revision history' }).click();
+    await desk.getByRole('button', { name: 'Restore suggestion' }).first().click();
+    await refine.click();
+    await expect.poll(() => calls.length).toBe(4);
+    for (const request of calls.slice(1)) {
+      expect(JSON.stringify(request)).toContain('Speaker: Lee');
+      expect(JSON.stringify(request)).not.toMatch(/MO_VOICE|MO_ONLY/);
+    }
+  }, { project: voiceScene, answer: n => n === 1 ? 'MO_ONLY' : n === 2 ? null : 'LEE_ONLY' });
+});
+
+test('inline: combining tasks keeps an explicit speaker, refuses conflicting speakers', async ({ page }) => {
+  await writingFixture(page, dialogue, async ({ selectLast, calls, release, snapshot }) => {
+    const desk = page.locator('.writing-desk');
+    async function combine() {
+      await page.getByRole('button', { name: /Writing queue 2/ }).click();
+      await desk.locator('.writing-list button').first().click();
+      await desk.getByRole('button', { name: 'Combine similar tasks' }).click();
+    }
+    await polishAs(page, selectLast, 'mo');
+    await polishAs(page, selectLast, 'mo');
+    await combine();
+    await desk.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).toContain('Speaker: Mo');
+    expect(JSON.stringify(calls[0])).not.toContain('LEE_SECRET');
+    release();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await desk.getByRole('button', { name: 'Close', exact: true }).click();
+    await polishAs(page, selectLast, 'lee');
+    await combine();
+    await expect(desk).toContainText('Different speakers');
+    expect(calls).toHaveLength(1);
+  }, { project: voiceScene, answer: 'All right.' });
 });

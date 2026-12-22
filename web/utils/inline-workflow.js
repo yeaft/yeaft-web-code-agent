@@ -229,19 +229,18 @@ export function useInlineWorkflow(props, store, emit, t) {
         return;
       }
       const sameContext = item.scope === scope && item.resolvedTargetId === (ctx.targetId || '')
+        && (item.action !== 'character-voice' || item.versions.at(-1)?.instruction === instruction)
         && item.guidance === ctx.guidance && JSON.stringify(item.references) === JSON.stringify(ctx.references);
-      // Inferred people must be re-resolved when the author changes scene roles.
-      item.resolvedTargetId = ctx.targetId || '';
-      item.references = ctx.references;
-      item.guidance = ctx.guidance;
       const feedback = item.feedback;
       const previous = sameContext ? item.replacement || item.diagnosis || '' : '';
       const result = await generate({ id: item.id, mode: item.mode, selectedText: item.original, instruction,
-        before, after, references: item.references, guidance: item.guidance, related: batch.value && !small ? related(item) : '', previous, feedback });
+        before, after, references: ctx.references, guidance: ctx.guidance, related: batch.value && !small ? related(item) : '', previous, feedback });
       if (!valid()) return;
-      if (scope !== sceneKey()) throw new Error(t('scopeChanged'));
-      item.scope = scope;
+      if (scope !== sceneKey() || launchedWith !== consent()) throw new Error(t('scopeChanged'));
       if (!safeText(result)) throw new Error(t('invalid'));
+      // Publish provenance only with a successful candidate. A cancelled or
+      // failed retry must not relabel an older draft as the new speaker's.
+      Object.assign(item, { scope, resolvedTargetId: ctx.targetId || '', references: ctx.references, guidance: ctx.guidance });
       item.versions.push({ text: result, feedback, instruction, mode: item.mode, scope, anchorVersion: item.anchorVersion || 0 });
       item.feedback = '';
       item.reviewed = false;
@@ -276,10 +275,17 @@ export function useInlineWorkflow(props, store, emit, t) {
     const group = pending.value.filter(x => overlaps(x, item) && !x.conflict && x.status !== 'paused');
     if (group.length < 2) return;
     if (group.some(x => x.status === 'running' || x.mode !== item.mode)) { notice.value = t('different'); return; }
+    if (group.some(x => x.action === 'character-voice')) {
+      const compatible = x => x.action === item.action && x.targetId === item.targetId
+        && !!x.textOnly === !!item.textOnly && JSON.stringify(x.refIds) === JSON.stringify(item.refIds)
+        && (item.targetId || (x.instruction === item.instruction && x.start === item.start && x.end === item.end));
+      if (!group.every(compatible)) { notice.value = t('differentVoices'); return; }
+    }
     const start = Math.min(...group.map(x => x.start)), end = Math.max(...group.map(x => x.end));
-    const instruction = group.map(x => x.instruction).join('\n');
+    const instruction = [...new Set(group.map(x => x.instruction))].join('\n');
     for (const other of group) if (other !== item) reject(other);
-    Object.assign(item, range(start, end), { instruction, status: 'pending', scope: null, targetId: '', anchorVersion: (item.anchorVersion || 0) + 1 });
+    Object.assign(item, range(start, end), { instruction, status: 'pending', scope: null,
+      targetId: item.action === 'character-voice' ? item.targetId : '', anchorVersion: (item.anchorVersion || 0) + 1 });
     show(item);
   }
   function stopAll() { stopBatch = true; pending.value.forEach(stop); }
@@ -306,6 +312,10 @@ export function useInlineWorkflow(props, store, emit, t) {
   function restore(item, version) {
     if (version.scope !== sceneKey()) { notice.value = t('scopeChanged'); return; }
     if ((version.anchorVersion || 0) !== (item.anchorVersion || 0)) { notice.value = t('BASELINE_CONFLICT'); return; }
+    // Historical versions carry the scene but not their resolved references.
+    // Permit local review, never forward them under the last run's identity.
+    Object.assign(item, { resolvedTargetId: null, references: [], guidance: '', scope: version.scope,
+      replacement: '', diagnosis: '' });
     if (version.mode === 'diagnose') { item.diagnosis = version.text; item.status = 'diagnosed'; }
     else { item.replacement = version.text; item.status = 'ready'; }
     item.mode = version.mode;

@@ -1,7 +1,8 @@
+import NavigationIcon from '../NavigationIcon.js';
 import { getLocale, t } from '../../utils/i18n.js';
 import { zh, en } from '../../i18n/inline-actions.js';
 import {
-  INLINE_ACTIONS, buildInlineAction, inlineActionById, inlineModes, inlineActionSearchRank,
+  INLINE_ACTIONS, buildInlineAction, setWritingTarget, inlineActionById, inlineModes, inlineActionSearchRank,
   recommendedInlineActions, resolveInlineMode, validInlineWordCount,
 } from '../../utils/inline-actions.js';
 
@@ -23,6 +24,7 @@ const actionDetails = {
 
 export default {
   name: 'InlineActions',
+  components: { NavigationIcon },
   // The host owns persistence and all manuscript positions. Only this project's prefs
   // are mutated here (pinned, recent, last, custom, defaults, autoShow, fiction, chapterBudget).
   props: {
@@ -37,7 +39,7 @@ export default {
   data() {
     return {
       panel: '', query: '', activeIndex: 0, activeAction: null, intent: '', queue: false,
-      mode: 'auto', refIds: [], details: {}, error: '', draft: null,
+      mode: 'auto', refIds: [], details: {}, error: '', draft: null, speakerId: '',
     };
   },
   computed: {
@@ -48,9 +50,17 @@ export default {
     customActions() { return list(this.prefs.custom).filter(a => a?.id && a.label && a.instruction); },
     available() { return [...INLINE_ACTIONS, ...this.customActions]; },
     pinned() { return [...new Set(list(this.prefs.pinned))].filter(id => this.byId(id)).slice(0, maxPins); },
+    speakers() { return this.referenceItems.filter(item => item.kind === 'character'); },
+    voice() { return this.activeAction?.id === 'character-voice'; },
     recommended() {
       const ids = recommendedInlineActions({ selection: this.selection, cursor: this.cursor, category: this.category, fiction: this.fiction });
-      return [...new Set([...this.pinned, ...ids])].map(id => this.byId(id)).filter(this.isAvailable).slice(0, 5);
+      // Book is the default creation category, not “fiction”. Do not require a
+      // preference, quotation marks or a pre-existing profile to polish speech.
+      const dialogue = !this.cursor && (this.category === 'book' || this.fiction || this.speakers.length || /[“”「」『』"]/u.test(this.selection));
+      const quick = [...this.pinned];
+      if (dialogue && ids[3] === 'clarify') ids.splice(3, 1);
+      if (dialogue) quick.push('character-voice');
+      return [...new Set([...quick, ...ids])].map(id => this.byId(id)).filter(this.isAvailable).slice(0, 5);
     },
     recent() { return list(this.prefs.recent).map(id => this.byId(id)).filter(this.isAvailable).slice(0, maxRecent); },
     lastAction() {
@@ -75,13 +85,23 @@ export default {
       return this.referenceItems.filter(item => !this.refIds.includes(item.id)
         && [item.label, ...list(item.aliases)].some(name => typeof name === 'string' && name.normalize('NFKC').toLowerCase().includes(query))).slice(0, 6);
     },
+    panelTitle() {
+      if (this.panel === 'compose') return this.label(this.activeAction);
+      if (this.panel === 'search') return this.tr('toolbar');
+      if (this.panel === 'custom' && this.draft?.id) return this.tr('editCustom');
+      return this.tr(this.panel);
+    },
     actionDefaultMode() { return resolveInlineMode(this.activeAction, this.cursor); },
     effectiveMode() { return resolveInlineMode(this.activeAction, this.cursor, this.mode); },
     detailFields() {
+      if (this.voice) return [];
       if (this.activeAction === freeAction || this.activeAction?.label) return ['object', 'emotion', 'tone', 'stop'];
       return Object.hasOwn(actionDetails, this.activeAction?.id) ? actionDetails[this.activeAction.id] : ['tone'];
     },
+    voiceOverLimit() { return this.voice && this.speakerId && !this.refIds.includes(this.speakerId) && this.refIds.length >= maxRefs; },
     canSubmit() {
+      if (this.voiceOverLimit) return false;
+      if (this.voice && this.speakerId && !this.speakers.some(person => person.id === this.speakerId)) return false;
       return this.hasTarget && this.activeAction && (this.activeAction !== freeAction || !!this.intent.trim());
     },
   },
@@ -108,7 +128,7 @@ export default {
     },
     setDefault(key, value) { this.prefs.defaults = { ...this.defaults, [key]: value }; },
     resetPanel() {
-      Object.assign(this, { panel: '', activeAction: null, query: '', intent: '', mode: 'auto', refIds: [], details: {}, error: '', draft: null });
+      Object.assign(this, { panel: '', activeAction: null, speakerId: '', query: '', intent: '', mode: 'auto', refIds: [], details: {}, error: '', draft: null });
     },
     async focusSearch() {
       this.resetPanel();
@@ -117,27 +137,29 @@ export default {
       await this.$nextTick();
       this.$refs.search?.focus();
     },
-    toggleSearch() {
-      if (this.panel === 'search') this.resetPanel();
-      else this.focusSearch();
-    },
     toggleOptions() {
-      const open = this.panel !== 'options';
       this.resetPanel();
-      if (open) {
-        this.panel = 'options';
-        this.$nextTick(() => this.$refs.optionsMode?.focus());
-      }
+      this.panel = 'options';
+      this.$nextTick(() => this.$refs.optionsMode?.focus({ preventScroll: true }));
+    },
+    back() {
+      this.resetPanel();
+      this.$nextTick(() => this.$refs.more?.focus({ preventScroll: true }));
+    },
+    quick(action) {
+      if (action.id === 'character-voice') this.choose(action);
+      else this.dispatch(action);
     },
     choose(action) {
+      this.speakerId = '';
       this.activeAction = action;
       this.intent = '';
-      this.mode = this.modes.includes(this.defaults.mode) && action.mode !== 'diagnose' ? this.defaults.mode : 'auto';
+      this.mode = this.modes.includes(this.defaults.mode) && this.defaults.mode !== this.actionDefaultMode && action.mode !== 'diagnose' ? this.defaults.mode : 'auto';
       this.refIds = this.validRefs(action.refIds);
-      this.details = {};
+      this.details = this.voice ? { voice: 'spoken' } : {};
       this.error = '';
       this.panel = 'compose';
-      this.$nextTick(() => this.$refs.intent?.focus());
+      this.$nextTick(() => (this.$refs.speaker || this.$refs.intent)?.focus({ preventScroll: true }));
     },
     openFree() { this.choose(freeAction); },
     mention(item) {
@@ -153,7 +175,7 @@ export default {
       const count = this.results.length;
       const index = Math.min(this.activeIndex, count - 1);
       if (event.key === 'Enter') {
-        if (event.shiftKey) this.dispatch(this.results[index], { queue: true });
+        if (event.shiftKey && this.results[index].id !== 'character-voice') this.dispatch(this.results[index], { queue: true });
         else this.choose(this.results[index]);
       } else {
         this.activeIndex = (index + (event.key === 'ArrowDown' ? 1 : count - 1)) % count;
@@ -179,7 +201,7 @@ export default {
       else if (this.pinned.length < maxPins) this.prefs.pinned = [...this.pinned, id];
     },
     pinLabel(id) { return this.tr(this.pinned.includes(id) ? 'unpin' : this.pinned.length >= maxPins ? 'pinsFull' : 'pin'); },
-    dispatch(action, { mode, queue = this.queue, intent = '', details = {}, refIds = action.refIds, defaults = this.defaults } = {}) {
+    dispatch(action, { mode, queue = this.queue, intent = '', details = {}, refIds = action.refIds, defaults = this.defaults, targetId } = {}) {
       if (!this.hasTarget) return;
       this.error = '';
       const scope = resolveInlineMode(action, this.cursor, mode ?? defaults.mode);
@@ -199,13 +221,16 @@ export default {
         // Do not store the selection, freeform modifiers, or bound character IDs as repeat state.
         this.prefs.last = { id: action.id, mode: scope, strength: options.strength, length: options.length, min: options.min, max: options.max };
       }
+      if (targetId) setWritingTarget(payload, targetId);
       this.$emit('action', payload);
     },
     submit(queue) {
-      if (this.canSubmit) this.dispatch(this.activeAction, { mode: this.mode, queue, intent: this.intent, details: this.details, refIds: this.refIds });
+      if (this.canSubmit) this.dispatch(this.activeAction, { mode: this.mode, queue, intent: this.intent, details: this.details, refIds: this.refIds,
+        targetId: this.voice ? this.speakerId : '' });
     },
     repeat() {
-      if (this.lastAction) this.dispatch(this.lastAction, { defaults: this.prefs.last, refIds: [] });
+      if (this.lastAction?.id === 'character-voice') this.choose(this.lastAction);
+      else if (this.lastAction) this.dispatch(this.lastAction, { defaults: this.prefs.last, refIds: [] });
     },
     editCustom(action) {
       this.draft = action ? { ...action, refIds: this.validRefs(action.refIds) } : { label: '', instruction: '', mode: 'auto', refIds: [] };
@@ -234,18 +259,28 @@ export default {
   },
   template: `
     <div class="inline-actions" @mousedown.stop="preserveSelection" @keydown.esc.stop="onEscape">
-      <div class="inline-actions-bar" role="group" :aria-label="tr('toolbar')">
+      <div v-if="!panel" class="inline-actions-bar inline-quick-bar" role="group" :aria-label="tr('toolbar')">
         <button v-for="action in recommended" :key="action.id" type="button" class="btn-ghost inline-action-quick"
-          :title="quickTitle(action)" :aria-label="quickTitle(action)" :disabled="!hasTarget" @click="dispatch(action)">
+          :title="quickTitle(action)" :aria-label="quickTitle(action)" :disabled="!hasTarget" @click="quick(action)">
           {{ label(action) }}<small v-if="scope(action) === 'weave'" class="inline-action-badge">{{ tr('weaveBadge') }}</small>
           <small v-else-if="scope(action) === 'diagnose' && action.mode !== 'diagnose'" class="inline-action-badge">{{ tr('diagnoseBadge') }}</small>
         </button>
-        <button type="button" class="btn-ghost" :aria-expanded="panel === 'search'" @click="toggleSearch">{{ tr('more') }}</button>
-        <button type="button" class="btn-ghost" :aria-expanded="panel === 'compose' && activeAction?.id === 'free'" @click="openFree">{{ tr('intent') }}</button>
-        <button type="button" class="btn-ghost" :aria-expanded="panel === 'options'" @click="toggleOptions">{{ tr('options') }}</button>
-        <span v-if="queue" class="inline-action-label">{{ tr('queue') }}</span>
+        <button type="button" ref="more" class="btn-ghost inline-more" @click="focusSearch">{{ tr('more') }} <NavigationIcon name="down" :size="14" /></button>
       </div>
-      <div v-if="panel" class="inline-actions-panel">
+      <div v-if="!panel" class="inline-actions-bar inline-tools">
+        <button type="button" class="btn-ghost inline-intent" @click="openFree">{{ tr('intent') }}</button>
+        <span v-if="queue" class="inline-action-label">{{ tr('queue') }}</span>
+        <slot />
+        <button type="button" class="btn-ghost" :aria-label="tr('options')" :title="tr('options')" @click="toggleOptions"><NavigationIcon name="settings" /></button>
+        <button type="button" class="btn-ghost" :aria-label="tr('close')" :title="tr('close')" @click="$emit('close')"><NavigationIcon name="close" /></button>
+      </div>
+      <template v-else>
+        <div class="inline-actions-bar inline-panel-heading">
+          <button type="button" class="btn-ghost" :aria-label="tr('back')" :title="tr('back')" @click="back"><NavigationIcon name="back" /></button>
+          <strong>{{ panelTitle }}</strong>
+          <button type="button" class="btn-ghost" :aria-label="tr('close')" :title="tr('close')" @click="$emit('close')"><NavigationIcon name="close" /></button>
+        </div>
+        <div class="inline-actions-panel" :key="panel">
         <template v-if="panel === 'search'">
           <input ref="search" v-model="query" type="search" spellcheck="false" :placeholder="tr('search')" :aria-label="tr('search')" @keydown="onSearchKey" />
           <span class="inline-action-label">{{ tr('searchKeys') }}</span>
@@ -272,23 +307,33 @@ export default {
           </div>
         </template>
         <template v-else-if="panel === 'compose'">
-          <div class="inline-actions-bar">
-            <button type="button" class="btn-ghost" @click="focusSearch">{{ tr('more') }}</button>
-            <span>{{ label(activeAction) }}</span>
-          </div>
-          <textarea ref="intent" v-model="intent" rows="2" maxlength="950" :placeholder="tr('instruction')" :aria-label="tr('instruction')" @keydown="onIntentKey"></textarea>
+          <template v-if="voice">
+            <label class="inline-action-line"><span>{{ tr('speaker') }}</span>
+              <select v-if="speakers.length" ref="speaker" v-model="speakerId">
+                <option value="">{{ tr('infer') }}</option>
+                <option v-for="person of speakers" :key="person.id" :value="person.id">{{ [person.label, person.source?.title, person.source?.path].filter(Boolean).join(' · ') }}</option>
+              </select>
+              <input v-else ref="speaker" v-model="details.speaker" type="text" maxlength="96" :placeholder="tr('voiceHint')" />
+            </label>
+            <div class="inline-actions-bar inline-voice" role="group" :aria-label="tr('tone')">
+              <button v-for="key in ['spoken','distinctive','subtle']" :key="key" type="button" class="btn-ghost"
+                :aria-pressed="details.voice === key" @click="details.voice = key">{{ tr(key) }}</button>
+            </div>
+          </template>
+          <textarea ref="intent" v-model="intent" rows="2" maxlength="950" :placeholder="tr(voice ? 'dialogueHint' : 'instruction')" :aria-label="tr('intent')" @keydown="onIntentKey"></textarea>
           <div v-if="mentionItems.length || refIds.length" class="inline-actions-bar">
             <button type="button" class="btn-secondary" v-for="item of mentionItems" :key="item.id" :disabled="refIds.length >= 6" @click="mention(item)">@{{ item.label }} {{ item.source?.title || item.source?.path }}</button>
             <button type="button" class="btn-ghost" v-for="item of referenceItems.filter(r => refIds.includes(r.id))" :key="item.id" @click="refIds = refIds.filter(id => id !== item.id)">{{ item.label }} ×</button>
           </div>
-          <label class="inline-action-field">{{ tr('mode') }}
-            <select v-model="mode" :disabled="activeAction.mode === 'diagnose'">
-              <option value="auto">{{ tr(actionDefaultMode) }}</option>
-              <option v-for="value in modes" :key="value" :value="value">{{ tr(value) }}</option>
-            </select>
-          </label>
+          <p v-if="voiceOverLimit" role="alert" class="inline-action-danger">{{ tr('voiceLimit') }}</p>
           <details class="inline-action-details">
-            <summary>{{ tr('options') }}</summary>
+            <summary><NavigationIcon name="chevron" :size="14" />{{ tr(effectiveMode) }} · {{ tr('adjust') }}</summary>
+            <label class="inline-action-line"><span>{{ tr('mode') }}</span>
+              <select v-model="mode" :disabled="activeAction.mode === 'diagnose'">
+                <option value="auto">{{ tr(actionDefaultMode) }}</option>
+                <option v-for="value in modes.filter(value => value !== actionDefaultMode)" :key="value" :value="value">{{ tr(value) }}</option>
+              </select>
+            </label>
             <div class="inline-actions-fields">
               <template v-if="effectiveMode !== 'diagnose'">
                 <label class="inline-action-field">{{ tr('strength') }}
@@ -317,7 +362,7 @@ export default {
               </select>
             </label>
           </details>
-          <div class="inline-actions-bar">
+          <div class="inline-actions-bar inline-submit">
             <button type="button" class="btn-primary" :disabled="!canSubmit" @click="submit(false)">{{ tr('run') }}</button>
             <button type="button" class="btn-secondary" :disabled="!canSubmit" @click="submit(true)">{{ tr('queue') }}</button>
           </div>
@@ -356,7 +401,6 @@ export default {
             <span class="inline-action-label">{{ tr('lock') }}</span>
             <button v-for="(key, level) in { fixed: 'fixed', proof: 'lockProof', meaning: 'meaning' }" :key="level" type="button" class="btn-ghost" @click="$emit('lock', level)">{{ tr(key) }}</button>
           </div>
-          <button type="button" class="btn-ghost inline-action-dismiss" @click="resetPanel">{{ tr('close') }}</button>
         </template>
         <template v-else-if="panel === 'custom'">
           <label class="inline-action-field">{{ tr('name') }}
@@ -381,7 +425,8 @@ export default {
             <button v-if="draft.id" type="button" class="btn-ghost inline-action-danger" @click="deleteCustom">{{ tr('remove') }}</button>
           </div>
         </template>
-      </div>
+        </div>
+      </template>
       <p v-if="error" class="inline-action-danger" role="alert">{{ tr(error) }}</p>
     </div>
   `,

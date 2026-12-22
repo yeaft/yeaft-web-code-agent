@@ -19,6 +19,7 @@ const labels = {
   insert: ['光标插入', 'Insert at caret'], replace: ['仅替换选区', 'Replace selection'], weave: ['只穿插', 'Interleave'], diagnose: ['只诊断', 'Diagnosis only'],
   run: ['立即生成', 'Generate now'], cancel: ['取消', 'Cancel'], accept: ['接受', 'Accept'], reject: ['拒绝', 'Reject'], delete: ['删除待办', 'Delete task'],
   refine: ['重新生成 / 追改', 'Rewrite / refine'], feedback: ['再短些，只动最后一句…', 'Shorter, only the last sentence…'],
+  differentVoices: ['说话人或使用的资料不同，不能合并。请分别处理。', 'Different speakers or references. Handle these tasks separately.'],
   merge: ['合并同类任务', 'Combine similar tasks'], different: ['范围模式不同或正在执行，请先跳过或取消一项。', 'Different scopes or busy. Skip or cancel one first.'],
   intent: ['编辑要求与原文', 'Instruction and original'], manual: ['手改建议', 'Edit suggestion'], read: ['连读', 'Read in place'], diff: ['差异', 'Diff'], original: ['原文', 'Original'],
   refs: ['已参考', 'References used'], target: ['对象', 'Subject'], auto: ['重新自动匹配', 'Auto-match again'], sent: ['已引用到会话，请在发送前确认片段。', 'Quoted in chat. Check the excerpt before sending.'],
