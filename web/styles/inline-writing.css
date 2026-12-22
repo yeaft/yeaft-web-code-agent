@@ -1,6 +1,6 @@
 .canvas-inline-popover.writing-popover {
   box-sizing: border-box;
-  max-height: min(60vh, 470px);
+  max-height: min(75vh, 470px, calc(100% - 12px));
   overflow: auto;
   overscroll-behavior: contain;
 }

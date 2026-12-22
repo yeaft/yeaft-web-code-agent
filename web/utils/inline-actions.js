@@ -18,6 +18,9 @@ const definitions = [
   ['movement', '动', 'dong dongzuo dz shentai', 'weave', '补写可见的动作、停顿或神态，用具体行为传达状态，不写内心解释。', 'Add visible movement, pauses, or expressions to convey state through behavior rather than internal explanation.'],
   ['appearance', '貌', 'mao waimao wm', 'weave', '从当前视角补一处有用的外貌细节，避免堆砌形容词。', 'Add one useful physical detail from the current viewpoint without piling on adjectives.'],
   ['dialogue', '对', 'dui duibai db', 'weave', '补充符合人物口吻的对白，不用对白复述旁白。', 'Add dialogue consistent with the characters’ voices without restating narration.'],
+  ['character-voice', '', 'runse duibai duihua juese kouwen rsdb 角色 对话 人物口吻', 'replace',
+    '按说话人的性格、用词习惯、身份和与听者的关系润色已有对白。保留原意、称呼、引号、叙述和其他人的台词；不新增情节或解释。没有档案时只依据原文和作者要求。',
+    'Polish existing dialogue in the speaker’s own voice, diction, register and relationship to the listener. Preserve intent, forms of address, quotation marks, narration and other speakers’ lines. Add no events or commentary. Without a profile use only the text and author’s direction.'],
   ['dialogueTone', '', 'yuqi yq kouqi', 'replace', '调整对白语气，保留每句话的用意和人物关系，不新增事实。', 'Adjust the tone of dialogue without changing intent, relationships, or facts.'],
   ['subtext', '', 'qiantai ci qiantaici qtc', 'replace', '让人物的言外之意可从措辞、停顿和回应感受到，不把潜台词直接说透。', 'Convey unstated intent through wording, pauses, and replies without spelling it out.'],
   ['interest', '趣', 'qu quwei qw', 'weave', '补一处符合原文风格和语境的趣味细节，不硬塞笑话或新设定。', 'Add an engaging detail in the existing voice and context without shoehorning in jokes or new lore.'],
@@ -85,6 +88,11 @@ const scopePrompt = {
   weave: ['把补充内容穿插到选区内；原文的每个字符和顺序必须保留，不得替换或删除。', 'Weave additions into the selection; preserve every original character and its order without replacement or deletion.'],
   diagnose: ['只读诊断；指出具体位置、问题及改法，不改原文，也不生成替换正文。', 'Diagnose without editing; identify locations, issues, and possible improvements, but do not generate replacement prose.'],
 };
+const voicePrompt = {
+  spoken: ['让台词读起来像自然交谈，去掉书面腔。', 'Make the lines sound spoken, not written.'],
+  distinctive: ['突出人物独有的句式、节奏和用词，不堆砌口头禅。', 'Bring out distinctive rhythm and diction without overusing catchphrases.'],
+  subtle: ['让潜台词从措辞和停顿中透出，不直接点破情绪。', 'Suggest subtext through phrasing and pauses rather than naming emotions.'],
+};
 const strengthPrompt = {
   proof: ['力度：只修拼写、标点、语法等明显错误，不换措辞。', 'Strength: only fix clear spelling, punctuation, or grammar errors; do not rephrase.'],
   light: ['力度：轻改，只做实现目标所需的最小修改。', 'Strength: make the smallest edits needed to satisfy the request.'],
@@ -108,6 +116,10 @@ export function buildInlineAction(action, {
   const isZh = locale.startsWith('zh');
   const lang = isZh ? 0 : 1;
   const instruction = [action.instruction || (isZh ? action.zhPrompt : action.enPrompt)];
+  if (action.id === 'character-voice') {
+    if (options.speaker?.trim()) instruction.push((isZh ? '说话人: ' : 'Speaker: ') + options.speaker.trim());
+    if (Object.hasOwn(voicePrompt, options.voice)) instruction.push(voicePrompt[options.voice][lang]);
+  }
   if (intent.trim()) instruction.push(`${isZh ? '具体要求：' : 'Specific request: '}${intent.trim()}`);
   for (const [field, label] of [['object', ['对象', 'Subject']], ['emotion', ['情绪', 'Emotion']], ['tone', ['语气', 'Tone']], ['stop', ['停止点', 'Stopping point']]]) {
     if (typeof options[field] === 'string' && options[field].trim()) instruction.push(`${label[lang]}: ${options[field].trim()}`);
@@ -143,6 +155,16 @@ export function parseInlineMarker(text, { atCaret = false } = {}) {
   const fiction = ['scenery', 'inner', 'emotionBeat', 'movement', 'appearance', 'dialogue', 'interest'].includes(action.id);
   return buildInlineAction(action, { intent: match[2], queue: true, fiction,
     mode: atCaret && action.mode === 'weave' ? 'insert' : action.mode });
+}
+
+// A manual reference list replaces automatic recall. Make the speaker an
+// explicit, removable entry too, including when correcting a queued task.
+export function setWritingTarget(task, id) {
+  if (task.action === 'character-voice' && Array.isArray(task.refIds)) {
+    const others = task.refIds.filter(ref => ref !== task.targetId);
+    task.refIds = id ? [...new Set([id, ...others])] : others;
+  }
+  task.targetId = id;
 }
 
 export function inlineActionById(id) {

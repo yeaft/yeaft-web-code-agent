@@ -70,12 +70,34 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
       nextTick(dismiss);
     }
   }
+  // A compact toolbar can expand into a form. Measure the actual popup, not
+  // the old toolbar estimate, so focusing a field never scrolls the manuscript.
+  const popup = ref(null);
+  let anchorY = 0;
+  function placePopup() {
+    const scroller = docScrollRef.value;
+    if (!popup.value || !scroller) return;
+    const height = popup.value.offsetHeight;
+    const limit = scroller.clientHeight - height - 6;
+    const below = anchorY + 26, above = anchorY - height - 24;
+    const top = below <= limit || (above < 6 && anchorY < scroller.clientHeight / 2) ? below : above;
+    editorSelection.top = scroller.scrollTop + Math.max(6, Math.min(limit, top));
+  }
+  Vue.watch(popup, (el, _, cleanup) => {
+    if (!el) return;
+    const observer = new ResizeObserver(placePopup);
+    observer.observe(el);
+    observer.observe(docScrollRef.value);
+    cleanup(() => observer.disconnect());
+  }, { flush: 'post' });
   function position(e) {
     const editor = editorRef.value, scroller = docScrollRef.value;
     if (!editor || !scroller) return;
     const rect = scroller.getBoundingClientRect();
     const y = e?.clientY ? e.clientY - rect.top : editor.getBoundingClientRect().top - rect.top + caretY(editor, editor.selectionEnd) - editor.scrollTop;
-    editorSelection.top = scroller.scrollTop + Math.max(6, Math.min(rect.height - 135, y + 150 > rect.height ? y - 146 : y + 26));
+    anchorY = y;
+    editorSelection.top = scroller.scrollTop + 6;
+    nextTick(placePopup);
     editorSelection.left = Math.max(8, Math.min(rect.width - 428, (e?.clientX || rect.left + rect.width / 2) - rect.left - 170));
   }
   function selected(e) {
@@ -142,6 +164,6 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
     showCanvasNotice(t('creation.writing.guard'));
     return false;
   }
-  return { desk, actions, cursor, key, supported, target, previewTask, previewMark, changes, dismiss, resume,
+  return { desk, actions, popup, cursor, key, supported, target, previewTask, previewMark, changes, dismiss, resume,
     selected, beforeInput, invoke, action, locate, publish, keydown, contextMenu, guard };
 }

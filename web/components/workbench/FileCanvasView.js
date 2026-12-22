@@ -1077,17 +1077,15 @@ export default {
             />
 
             <template v-else-if="writing.supported">
-              <div v-if="desk?.ready && (activePopoverVisible || writing.cursor) && !writing.previewTask" class="canvas-inline-popover writing-popover"
+              <div v-if="desk?.ready && (activePopoverVisible || writing.cursor) && !writing.previewTask" ref="writingPopup" class="canvas-inline-popover writing-popover"
                 role="dialog" :aria-label="$t('creation.writing.title')" @keydown.esc.stop="writing.resume()" @mousedown.stop
                 :style="{top: activePopoverTop + 'px', left: activePopoverLeft + 'px'}">
                 <InlineActions ref="actions" :key="JSON.stringify([writing.target?.start,writing.target?.end])" :prefs="desk.prefs" :library="desk.refs.mentions"
                   :selection="writing.target?.original || ''" :category="category" :cursor="writing.cursor"
-                  @action="writing.action" @lock="writing.action({level: $event})" @close="writing.resume()" />
-                <div class="writing-row">
+                  @action="writing.action" @lock="writing.action({level: $event})" @close="writing.resume()">
                   <button v-if="copyableSelection" type="button" class="btn-ghost" @mousedown.prevent @click="copyActiveSelection">{{ $t('common.copy') }}</button>
                   <button v-if="canKeepEditorSelection" type="button" class="btn-ghost" @mousedown.prevent @click="quoteActiveSelection">{{ $t('creation.canvas.keepSelection') }}</button>
-                  <button class="btn-ghost" @mousedown.prevent @click="writing.resume()">{{ $t('creation.writing.close') }}</button>
-                </div>
+                </InlineActions>
               </div>
             </template>
             <!-- Older Agents keep their selection workflow. -->
@@ -3729,7 +3727,7 @@ export default {
       docScrollRef,
       readerContentRef,
       editorRef,
-      focusWriting, panes, paneId, resizeSide, resizeStack, stackSplit, writing, desk: inline.desk, actions: inline.actions, previewMark: inline.previewMark,
+      focusWriting, panes, paneId, resizeSide, resizeStack, stackSplit, writing, desk: inline.desk, actions: inline.actions, writingPopup: inline.popup, previewMark: inline.previewMark,
       selectionBar,
       activePopoverVisible,
       activePopoverTop,

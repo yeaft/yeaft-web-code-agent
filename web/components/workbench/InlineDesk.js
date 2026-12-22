@@ -2,7 +2,7 @@ import { useCreationsStore } from '../../stores/creations.js';
 import { t } from '../../utils/i18n.js';
 import { attachCreationExcerpt } from '../../utils/creation-library-mentions.js';
 import { useInlineWorkflow, writingDelta } from '../../utils/inline-workflow.js';
-import { inlineActionById } from '../../utils/inline-actions.js';
+import { inlineActionById, setWritingTarget } from '../../utils/inline-actions.js';
 import PaneResizeHandle, { paneSplitStyle } from '../PaneResizeHandle.js';
 import NavigationIcon from '../NavigationIcon.js';
 import ReferencePanel from './ReferencePanel.js';
@@ -49,7 +49,7 @@ export default {
       try { await navigator.clipboard.writeText(props.file.content); notice.value = t('common.copied'); }
       catch { notice.value = t('creation.canvas.selectionCopyFailed'); }
     }
-    return { ...flow, refs, tr, label, delta, exceeds, send, line, exportDraft, copyDraft, queuePaneId, queueSize, queueSplit, queueStyle };
+    return { ...flow, refs, tr, label, setWritingTarget, delta, exceeds, send, line, exportDraft, copyDraft, queuePaneId, queueSize, queueSplit, queueStyle };
   },
   template: `
     <div class="writing-rail" :class="{ 'has-board': ready && state.board.open, 'has-queue': open, 'pane-split': ready && state.board.open && open }" :style="queueStyle">
@@ -90,7 +90,7 @@ export default {
           <p v-if="locked(current)" role="alert">{{ tr('LOCKED') }}</p>
           <p v-if="current.error" role="alert">{{ current.error }}</p>
           <div v-if="current.status === 'choose'" class="writing-row">
-            <button v-for="person of current.candidates" :key="person.id" class="btn-secondary" @click="current.targetId = person.id; run(current, true)">{{ person.label }}</button>
+            <button v-for="person of current.candidates" :key="person.id" class="btn-secondary" @click="setWritingTarget(current, person.id); run(current, true)">{{ person.label }}</button>
             <button class="btn-secondary" @click="current.textOnly = true; run(current, true)">{{ tr('bodyOnly') }}</button>
           </div>
           <details :open="current.status === 'pending'">
@@ -104,7 +104,7 @@ export default {
             <div v-for="r in current.references" :key="r.id"><strong>{{ r.label }} · {{ r.source }}</strong><blockquote>{{ r.text }}</blockquote></div>
             <label><input type="checkbox" v-model="current.textOnly" />{{ tr('bodyOnly') }}</label>
             <label v-if="library.items?.length">{{ tr('target') }}
-              <select v-model="current.targetId"><option value="">{{ tr('auto') }}</option><option v-for="c of library.items.filter(x => x.kind === 'character')" :value="c.id" :key="c.id">{{ c.label }}</option></select>
+              <select :value="current.targetId || ''" @change="setWritingTarget(current, $event.target.value)"><option value="">{{ tr('auto') }}</option><option v-for="c of library.items.filter(x => x.kind === 'character')" :value="c.id" :key="c.id">{{ c.label }}</option></select>
             </label>
             <button class="btn-ghost" @click="current.refIds = undefined">{{ tr('auto') }}</button>
             <label v-for="r in refs.mentions.items" :key="r.id" class="writing-check">

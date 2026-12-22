@@ -194,7 +194,10 @@ export async function resolveInlineLibrary({ items = [], scene = {}, request = {
   const automatic = mentioned.filter(item => !collisions.has(item));
   const pinned = items.filter(item => pins.has(item.id) && (requested || item.kind !== 'character' || (!role && !backgroundOnly.test(action))));
   const topicalBackground = [selected, direction].flatMap(text => characterMatches(background, text).map(hit => hit.item));
-  const pool = role && !target && !requested ? [] : distinct([...(target && !requested ? [target] : []), ...pinned,
+  // Prioritize the bound voice within the reference budget, never override
+  // the author's manual exclusions when retrying from the writing queue.
+  const includeTarget = target && (!requested || (action === 'character-voice' && pins.has(target.id)));
+  const pool = role && !target && !requested ? [] : distinct([...(includeTarget ? [target] : []), ...pinned,
     ...(!requested ? [...automatic, ...topicalBackground, ...background.filter(item => item.always)] : [])]);
   const references = [];
   let remaining = MAX_TOTAL_REFERENCE_BYTES;
