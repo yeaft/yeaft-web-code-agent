@@ -142,12 +142,16 @@ export async function expectHoopsTimeline() {
         return Math.max(...sole.map(([x]) => x + hero.x));
       });
       expect(Math.max(...plant) - Math.min(...plant)).toBeLessThan(5);
-      // Source frames 13–16: the drive checks, but the defender carries on.
+      // The drive checks, but the defender carries on. Sample his fall at
+      // full cadence: translating a held outline misses the weight transfer.
       const check = play.filter(frame => frame.beat === 'hesitation');
       const gain = role => check.at(-1).capture.players[role].x - check[0].capture.players[role].x;
       expect(gain('guard')).toBeGreaterThan(35);
       expect(gain('hero')).toBeLessThan(12);
-      expect(contacts.map(frame => play.indexOf(frame))).toEqual([6, 45, 67, 91]);
+      const fall = play.slice(62, 104).map(frame => frame.capture.players.guard.shape);
+      expect(new Set(fall).size).toBeGreaterThan(fall.length * 0.9);
+      // Contacts on exposures 145, 186, 208 and 230, starting at 141.
+      expect(contacts.map(frame => play.indexOf(frame))).toEqual([4, 45, 67, 89]);
       expect(clearance.findIndex(h => h < 40)).toBeGreaterThan(85);
       expect(clearance.findIndex(h => h < 40)).toBeLessThan(96);
       expect(clearance.at(-1)).toBeGreaterThan(85);
