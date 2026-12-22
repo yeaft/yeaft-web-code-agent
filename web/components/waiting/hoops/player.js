@@ -20,7 +20,9 @@ export function contours(encoded) {
 
 export function drawPlayer(ctx, camera, player, tone, surface) {
   const unit = camera.k * player.scale;
+  if (player.opacity === 0) return;
   ctx.save();
+  ctx.globalAlpha *= player.opacity ?? 1;
   ctx.translate(camera.x(player.x), camera.y(player.y));
   ctx.scale(unit, unit);
   ctx.fillStyle = rgb(tone);
