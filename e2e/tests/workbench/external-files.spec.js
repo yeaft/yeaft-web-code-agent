@@ -405,6 +405,28 @@ async function expectOriginalOwner(page, harness) {
   });
 }
 
+test('overflowing file breadcrumbs keep a themed draggable scrollbar', async ({ page, harness }) => {
+  await selectExternalFolder(page, harness);
+  await page.locator('.tree-name').filter({ hasText: /^external\.txt$/ }).click();
+  const path = page.locator('.file-content-path');
+  await expect(path).toContainText('external.txt');
+  for (const theme of ['light', 'dark']) {
+    const style = await path.evaluate((nav, theme) => {
+      document.documentElement.dataset.theme = theme;
+      nav.style.maxWidth = '120px';
+      nav.scrollLeft = nav.scrollWidth;
+      return {
+        scrolled: nav.scrollLeft > 0,
+        height: getComputedStyle(nav, '::-webkit-scrollbar').height,
+        track: getComputedStyle(nav, '::-webkit-scrollbar-track').backgroundColor,
+        thumb: getComputedStyle(nav, '::-webkit-scrollbar-thumb').backgroundColor,
+        border: getComputedStyle(nav.parentElement).borderBottomColor,
+      };
+    }, theme);
+    expect(style).toMatchObject({ scrolled: true, height: '8px', track: 'rgba(0, 0, 0, 0)', thumb: style.border });
+  }
+});
+
 test('ordinary Session Files selects, reads and saves outside workDir without moving Agent/session ownership', async ({ page, harness }) => {
   await selectExternalFolder(page, harness);
   await expectOriginalOwner(page, harness);
