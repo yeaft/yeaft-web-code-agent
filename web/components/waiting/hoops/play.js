@@ -9,14 +9,14 @@ const possessions = [
   {
     ...side, id: 'stepback', worth: 3, baseline: false, guardScale: 0.9,
     gather: 100, release: 134, angle: 49, pan: 625,
-    close: [-52, -64, 170], wide: [50, -129, 342], settle: [64, -102, 280],
+    close: [-52, -62, 157], wide: [50, -129, 342], settle: [64, -102, 274],
     beats: [[0, 'handle'], [64, 'hesitation'], [76, 'escape'], [100, 'gather'], [122, 'rise']],
     stills: [4, 24, 48, 72, 84, 96, 116, 132, 165],
   },
   {
     ...front, id: 'pullup', worth: 2, baseline: true, guardScale: 0.87,
     gather: 46, release: 72, angle: 50, pan: 590,
-    close: [411, -123, 191], wide: [373, -128, 332], settle: [369, -96, 296],
+    close: [411, -123, 174], wide: [373, -128, 332], settle: [369, -102, 254],
     beats: [[0, 'handle'], [34, 'bounce'], [46, 'gather'], [56, 'rise']],
     stills: [3, 21, 34, 46, 56, 70, 95],
   },

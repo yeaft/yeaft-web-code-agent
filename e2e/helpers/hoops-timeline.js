@@ -92,6 +92,16 @@ export async function expectHoopsTimeline() {
     expect(finish[through - 1].capture.ball.y).toBeLessThan(-155);
     expect(finish[through].capture.ball.y).toBeGreaterThanOrEqual(-155);
     expect(finish.some(frame => frame.capture.ball.y > -12)).toBe(true);
+    // The old clips ended before the ball dropped. A moving camera or a
+    // sliding, frozen pose must not count as a follow-through or recovery.
+    for (const role of ['hero', 'guard']) {
+      const poses = finish.map(frame => frame.capture.players[role]);
+      for (let i = 12; i < poses.length; i++) {
+        assert.ok(poses.slice(i - 12, i).some(p => p.shape !== poses[i].shape), `${id}: frozen ${role} at ${i}`);
+      }
+      const recovery = poses.slice(through);
+      expect(Math.abs(recovery.at(-1).x - recovery[0].x)).toBeGreaterThan(20);
+    }
     const air = finish.slice(0, through).map(frame => frame.capture.ball);
     expect(air.some(ball => ball.y < -165)).toBe(true);
     expect(air.some((ball, i) => i && ball.x < air[i - 1].x)).toBe(!side);
