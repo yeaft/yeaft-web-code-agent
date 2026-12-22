@@ -155,7 +155,7 @@ export default {
              affordance can drive either mode without leaking state. -->
         <div v-if="showInitialMessagesLoading" class="initial-message-loading" role="status" aria-live="polite">
           <div class="initial-message-loading-spinner" aria-hidden="true"></div>
-          <div class="initial-message-loading-text">{{ initialMessagesLoadingText || $t('chat.session.loadingHistory') }}</div>
+          <div class="initial-message-loading-text">{{ store.currentView === 'yeaft' && store.activeYeaftHistoryState?.slow ? $t('yeaft.historyLoad.slow') : (initialMessagesLoadingText || $t('chat.session.loadingHistory')) }}</div>
         </div>
         <div v-else-if="(store.loadingMoreMessages && store.currentView !== 'yeaft') || showYeaftOlderHistoryLoading" class="loading-more">{{ $t('message.loadingMore') }}</div>
         <button v-else-if="(store.hasMoreMessages && store.currentView !== 'yeaft') || store.yeaftHasMoreHistory || store.hasHiddenYeaftMessages" type="button" class="load-more-hint" @click="onClickLoadMore">{{ $t('message.loadMore') }}</button>

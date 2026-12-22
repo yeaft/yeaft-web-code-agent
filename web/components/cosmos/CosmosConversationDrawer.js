@@ -25,6 +25,7 @@ import {
 } from '../SessionSceneSelect.js';
 import WorkbenchPanel from '../WorkbenchPanel.js';
 import YeaftConversationOutline from '../YeaftConversationOutline.js';
+import YeaftHistoryLoadError from '../YeaftHistoryLoadError.js';
 import { parseMentions } from '../../utils/parseMentions.js';
 import {
   buildModelSelectionRows,
@@ -87,6 +88,7 @@ export default {
     ScheduledTaskBar,
     WorkbenchPanel,
     YeaftConversationOutline,
+    YeaftHistoryLoadError,
   },
   props: {
     agent: { type: Object, required: true },
@@ -556,6 +558,12 @@ export default {
           </div>
 
           <template v-else>
+            <YeaftHistoryLoadError
+              v-if="isYeaftView && store.yeaftHistoryLoadError"
+              :error="store.yeaftHistoryLoadError"
+              :has-messages="store.yeaftVisibleMessages.length > 0"
+              @retry="store.reloadYeaftMessages()"
+            />
             <MessageList
               ref="messageListRef"
               :hide-speaker-identity="ordinarySession"

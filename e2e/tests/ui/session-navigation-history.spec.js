@@ -19,7 +19,7 @@ const agents = [
   { id: 'beta', name: 'Beta', online: true, capabilities, conversations: [] }, // CLI is initially catalog-only
 ];
 
-async function open(page, url, mode, bossTarget = mode === 'cosmos', historyRequests = null, deepHistory = false) {
+async function open(page, url, mode, bossTarget = mode === 'cosmos', historyRequests = null, deepHistory = false, onHistoryReply = null) {
   await page.setViewportSize({ width: 1280, height: 800 });
   const { origin, host } = new URL(url);
   await page.route(/.*/, route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -89,7 +89,8 @@ async function open(page, url, mode, bossTarget = mode === 'cosmos', historyRequ
           mode: delta ? 'delta' : 'recent',
           ...(sessionId === 'same' ? { streamId: `stream-${agentId}`, revision: 1 } : {}),
           messages, latestSeq: end, oldestSeq: 1, hasMore: false });
-        if (delta && messages.length) releaseDelta = reply;
+        if (onHistoryReply) onHistoryReply(reply);
+        else if (delta && messages.length) releaseDelta = reply;
         else reply();
       } else if (msg.type === 'select_agent') {
         const agent = agents.find(agent => agent.id === msg.agentId);
@@ -247,6 +248,67 @@ test('scrolling beyond 500 turns retains both ends until budget eviction and reo
 });
 
 for (const mode of ['classic', 'cosmos']) {
+  test(`${mode} keeps slow native history recoverable and cached messages readable`, async ({ page, serverUrl }) => {
+    test.setTimeout(65_000);
+    await page.clock.install();
+    const requests = [];
+    const replies = [];
+    await open(page, serverUrl, mode, true, requests, false, reply => replies.push(reply));
+    await page.keyboard.press('Alt+Q');
+    await active(page).toEqual(alpha.routeRef);
+    await expect.poll(() => replies.length).toBe(1);
+    const slow = page.getByText('Still loading conversation history. This is taking longer than usual.');
+    const alert = page.locator('.yeaft-history-load-error[role="alert"]');
+    if (mode === 'cosmos') await page.clock.fastForward(16_000);
+    // Classic crosses the old 15s deadline in wall-clock time.
+    await expect(slow).toBeVisible({ timeout: 19_000 });
+    await expect(alert).toHaveCount(0);
+    if (mode === 'cosmos') {
+      await page.clock.fastForward(44_000);
+      await expect(alert).toContainText('Loading conversation history timed out.');
+      await expect(alert.getByRole('button', { name: 'Retry loading' })).toBeVisible();
+    }
+    replies[0]();
+    await expect(alert).toHaveCount(0);
+    const list = page.locator('.virtual-transcript-scroller:visible');
+    await expect(list.getByText(/^alpha-59-4/)).toBeInViewport();
+    await list.hover();
+    await page.mouse.wheel(0, -1800);
+    await expect(list.getByText(/^alpha-59-4/)).not.toBeInViewport();
+    const reading = () => list.evaluate(el => {
+      const top = el.getBoundingClientRect().top;
+      const p = [...el.querySelectorAll('.turn-text > p')].find(p => p.getBoundingClientRect().bottom > top + 24);
+      return p && { id: p.textContent.split(' ')[0], offset: Math.round(p.getBoundingClientRect().top - top) };
+    });
+    await expect.poll(async () => (await reading())?.id).toMatch(/^alpha-/);
+    const before = await reading();
+    const refresh = () => page.evaluate(() => window.Pinia.useChatStore().reloadYeaftMessages());
+    expect(await refresh()).toBe(true);
+    await expect.poll(() => replies.length).toBe(2);
+    await page.clock.fastForward(16_000);
+    await expect(slow).toHaveCount(0);
+    await expect(alert).toHaveCount(0);
+    expect(await reading()).toEqual(before);
+    await page.clock.fastForward(44_000);
+    await expect(alert).toContainText('You can keep reading the messages already loaded.');
+    expect((await reading()).id).toBe(before.id);
+    replies[1]();
+    await expect(alert).toHaveCount(0);
+    expect((await reading()).id).toBe(before.id);
+
+    expect(await refresh()).toBe(true);
+    await expect.poll(() => replies.length).toBe(3);
+    await page.clock.fastForward(60_000);
+    await alert.getByRole('button', { name: 'Retry loading' }).click();
+    await expect.poll(() => replies.length).toBe(4);
+    expect(requests[3].requestId).not.toBe(requests[2].requestId);
+    replies[2]();
+    replies[3]();
+    await page.waitForFunction(() => window.Pinia.useChatStore().activeYeaftHistoryState?.loading === false);
+    await expect(alert).toHaveCount(0);
+    expect((await reading()).id).toBe(before.id);
+  });
+
   test(`${mode} Alt+R visits latest unread first across Agents and feeds Back`, async ({ page, serverUrl }) => {
     await open(page, serverUrl, mode, true);
     await page.keyboard.press('Alt+Q');

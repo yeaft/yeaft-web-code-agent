@@ -1275,7 +1275,7 @@ export function handleYeaftHistoryChunk(store, msg) {
         syncingAfterSeq: null,
       };
   if (msg.requestId && typeof store.finishYeaftHistoryLoad === 'function') {
-    store.finishYeaftHistoryLoad(msg, nextState, 'chunk');
+    store.finishYeaftHistoryLoad(msg, nextState);
   } else if (store.yeaftSessionHistoryState) {
     store.yeaftSessionHistoryState = {
       ...store.yeaftSessionHistoryState,
