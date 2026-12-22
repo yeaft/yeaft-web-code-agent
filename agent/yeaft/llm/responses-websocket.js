@@ -5,20 +5,20 @@ import {
   classifyAuthError, serializeModelRequestBody, getModelFetchAdmission,
 } from './adapter.js';
 import { requestOwner } from './provider-state.js';
+import { acquireSocket, muxHeader, parkSocket, upgraded } from './responses-mux.js';
 import { responsesSocketUrl } from './responses-endpoint.js';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-// ws exposes the underlying Node socket at upgrade. Only idle connections
-// may be unref'ed; active requests must keep a one-shot CLI alive.
-const networkSockets = new WeakMap();
+// Negotiated v1 proxy limit, including the routing envelope.
+const muxFrameBytes = 16 * 1024 * 1024;
 const terminal = new Set(['response.completed', 'response.incomplete', 'response.failed', 'response.error']);
 
 /** Resolve only after Upgrade. Never follow redirects with credentials or echo server bodies. */
-function connect(url, apiKey, signal, handshakeTimeout) {
+function connect(url, apiKey, signal, handshakeTimeout, offerMux = false) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new LLMAbortError());
     const socket = new WebSocket(url, {
-      headers: { Authorization: `Bearer ${apiKey}` }, handshakeTimeout,
+      headers: { Authorization: `Bearer ${apiKey}`, ...(offerMux ? { [muxHeader]: '1' } : {}) }, handshakeTimeout,
       maxPayload: DEFAULT_SSE_MAX_LINE_BYTES, perMessageDeflate: false, agent: false,
       // Do not allow hosts-file overrides to send a cleartext bearer token elsewhere.
       ...(new URL(url).hostname === 'localhost' && url.startsWith('ws:')
@@ -27,7 +27,7 @@ function connect(url, apiKey, signal, handshakeTimeout) {
     const abort = () => { reject(new LLMAbortError()); socket.terminate(); };
     signal?.addEventListener('abort', abort, { once: true });
     const detach = () => signal?.removeEventListener('abort', abort);
-    socket.once('upgrade', res => networkSockets.set(socket, res.socket));
+    socket.once('upgrade', res => upgraded(socket, res, offerMux));
     socket.once('open', () => { detach(); resolve(socket); });
     socket.once('close', detach);
     socket.once('unexpected-response', (req, res) => {
@@ -78,7 +78,7 @@ function receive(socket, signal, timeout, onResponseHeaders) {
   }
   function message(data, binary) {
     try {
-      const event = binary ? null : JSON.parse(data.toString());
+      const event = socket.streamId ? data : binary ? null : JSON.parse(data.toString());
       if (typeof event?.type !== 'string') throw new Error();
       if (first) {
         first = false;
@@ -99,12 +99,17 @@ function receive(socket, signal, timeout, onResponseHeaders) {
       if (terminal.has(event.type)) {
         detach();
         controller.close();
-      } else if (controller.desiredSize <= 0) socket.pause();
+      } else if (controller.desiredSize <= 0) {
+        // Never pause other lanes behind a slow consumer. Limit this lane's
+        // outstanding data instead, allowing a full-size event in one read.
+        if (!socket.streamId) socket.pause();
+        else if (controller.desiredSize < -muxFrameBytes) fail(new LLMServerError('Responses stream consumer too slow', 0));
+      }
     } catch { fail(new Error('Invalid Responses WebSocket event')); }
   }
   const stream = new ReadableStream({
     start(value) { controller = value; },
-    pull() { socket.resume(); },
+    pull() { if (!socket.streamId) socket.resume(); },
     cancel() { detach(); socket.terminate(); },
   }, new ByteLengthQueuingStrategy({ highWaterMark: 256 * 1024 }));
   signal?.addEventListener('abort', abort, { once: true });
@@ -119,6 +124,9 @@ function finalPrefix(output) {
   const { id, status, type, role, content, ...extra } = output[0];
   if (type !== 'message' || role !== 'assistant' || !Array.isArray(content)
       || (status && status !== 'completed')) return output;
+  // Copilot Astra marks even a plain completed answer with this phase.
+  // Commentary and other non-final phases must still force a full resync.
+  if (extra.phase === 'final_answer') delete extra.phase;
   return [{ type, role, ...extra, content: content.map(part => {
     if (part?.type !== 'output_text') return part;
     const { type, text, ...copy } = part;
@@ -158,7 +166,7 @@ function idleConnection(entry, signal, unmanaged, key) {
       detachAbort();
       clearTimeout(timer);
       timer = setTimeout(close, 300_000).unref();
-      networkSockets.get(socket)?.unref();
+      parkSocket(socket, true);
     },
   });
 }
@@ -174,6 +182,7 @@ export class ResponsesWebSocket {
     const owner = requestOwner(identity);
     const key = !exposure.single && owner && context.capabilities.nativeReasoningState && !body.conversation && !body.background ? identity : null;
     const { input, stream, ...params } = body;
+    delete params.stream_id; // routing is transport-owned, never from extraBody
     const turn = key && exposure.turn;
     const route = key && digest([owner, context.origin, url]);
     const scope = key && digest(params);
@@ -190,7 +199,7 @@ export class ResponsesWebSocket {
       prior.discard();
       socket = prior.socket;
       if (prior.transport === this && prior.route === route && socket.readyState === WebSocket.OPEN) {
-        networkSockets.get(socket)?.ref();
+        parkSocket(socket, false);
         if (scope === prior.scope && input.length > prior.length && digest(input.slice(0, prior.length)) === prior.prefix) {
           frame.previous_response_id = prior.id;
           frame.input = input.slice(prior.length);
@@ -203,10 +212,22 @@ export class ResponsesWebSocket {
         socket = null;
       }
     }
-    const { body: serialized } = serializeModelRequestBody(frame, maxRequestBodyBytes);
+    // Preserve preflight validation before a new handshake. On reused lanes
+    // serialize just once, after adding the actual stream ID.
+    const preflight = !socket && maxRequestBodyBytes != null
+      ? serializeModelRequestBody(frame, maxRequestBodyBytes) : null;
     const limit = getHeadersTimeoutMs?.() ?? 120000;
     if (limit <= 0) throw new LLMHeadersTimeoutError();
-    socket ??= await connect(url, apiKey, signal, Math.min(15000, limit));
+    if (!socket) {
+      const origin = context.origin;
+      const poolKey = owner && origin?.providerId && digest([owner.instanceScope, owner.ownerScope,
+        origin.providerId, origin.credentialScopeId, url, apiKey]);
+      socket = await acquireSocket(poolKey, (offer, ms) => connect(url, apiKey, signal, ms, offer), signal, Math.min(15000, limit));
+    }
+    if (socket.streamId) frame.stream_id = socket.streamId;
+    const { body: serialized } = socket.streamId
+      ? serializeModelRequestBody(frame, Math.min(maxRequestBodyBytes ?? Infinity, muxFrameBytes))
+      : preflight ?? serializeModelRequestBody(frame, maxRequestBodyBytes);
     await beforeRequestDispatch?.();
     await getModelFetchAdmission()?.();
     if (signal?.aborted) throw new LLMAbortError();
