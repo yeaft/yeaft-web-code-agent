@@ -1,4 +1,5 @@
 import { yeaftHistoryIdentityKey } from './yeaft-history-identity.js';
+import { clearPendingYeaftHistoryPage } from './yeaft-history-pagination.js';
 
 export const YEAFT_HISTORY_SLOW_MS = 15_000;
 export const YEAFT_HISTORY_LOAD_TIMEOUT_MS = 60_000;
@@ -76,10 +77,10 @@ export function beginYeaftHistoryLoad(store, {
     latestSeq: Number.isFinite(latestSeq) ? latestSeq : (previous.latestSeq ?? null),
   };
   if (!preserveLoaded) {
-    // A recent replay supersedes any delta request. Keep committed pagination,
-    // but always retire the delta in-flight fence so a failed/empty replay
-    // cannot permanently block the next catch-up.
+    // With a new tail fence, keep committed cursors but retire the superseded
+    // request's in-flight work. A failed replay can then retry the same page.
     next.syncingAfterSeq = null;
+    clearPendingYeaftHistoryPage(next);
     if (!previous.loaded) {
       next.hasMore = false;
       next.oldestSeq = null;

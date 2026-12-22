@@ -14,6 +14,8 @@ import { _resetAgentRegistry } from '../../../agent/yeaft/tools/agent.js';
 import { loadSessionConfig, resolveSessionConfig, saveSessionConfig } from '../../../agent/yeaft/sessions/session-config.js';
 import { createSession } from '../../../agent/yeaft/sessions/session-store.js';
 import { sessionsRoot } from '../../../agent/yeaft/sessions/session-crud.js';
+import { SkillChangeProbe } from '../../../agent/yeaft/skill-change-probe.js';
+import { SkillManager } from '../../../agent/yeaft/skills.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 
 const roots = [];
@@ -38,6 +40,32 @@ afterEach(async () => {
   __testSetSession(null);
   _resetAgentRegistry();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
+});
+
+it('probes layered skills off-thread without installing stale data or reloading unchanged skills', async () => {
+  const user = makeDir(), project = makeDir();
+  const write = (dir, body) => writeFileSync(join(dir, 'test.md'), '---\nname: test\ndescription: test\n---\n' + body);
+  write(user, 'base'); write(project, 'override');
+  const manager = new SkillManager([user, project], { tierByDir: { [user]: 'user', [project]: 'project' } });
+  manager.load();
+  const load = vi.spyOn(manager, 'load');
+  const probe = new SkillChangeProbe();
+  try {
+    expect(await probe.changed(manager)).toBe(false);
+    write(user, 'shadowed');
+    expect(await probe.changed(manager)).toBe(false);
+    write(project, 'modified');
+    expect(await probe.changed(manager)).toBe(true);
+    expect(load).not.toHaveBeenCalled();
+    expect(manager.get('test').content).toContain('override');
+    manager.load();
+    expect(await probe.changed(manager)).toBe(false);
+    rmSync(join(project, 'test.md'));
+    expect(await probe.changed(manager)).toBe(true);
+    const pending = probe.changed(manager);
+    probe.stop();
+    expect(await pending).toBe(false);
+  } finally { probe.stop(); }
 });
 
 describe('Yeaft session-scoped model config', () => {

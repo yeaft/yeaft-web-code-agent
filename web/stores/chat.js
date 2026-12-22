@@ -387,8 +387,6 @@ function clearYeaftAgentRuntimeState(state, agentId) {
   );
 }
 
-// Cold/recent UI requests only. Resident turns and incremental sync are not capped here.
-const MAX_BOOTSTRAP_BACKFILL_PAGES = 10;
 const YEAFT_HISTORY_DELTA_ROWS = 100;
 const YEAFT_HISTORY_DELTA_BYTES = 512 * 1024;
 const YEAFT_SESSION_INVENTORY_TIMEOUT_MS = 15_000;
@@ -3395,14 +3393,12 @@ export const useChatStore = defineStore('chat', {
           && (msg.mode === 'recent' || msg.mode === 'delta' || committed.mode === 'prefetch')) {
         saveReloadTail(this, useAuthStore(), msg.agentId, msg.sessionId);
       }
-      // A single tool-heavy turn can exhaust the disk scan or frame budget.
-      // Paint each chunk immediately, then fill only the missing user prompts.
-      // Never chase cache gaps, manual scrollback, or a non-advancing cursor.
+      // A tool-heavy turn can use up the tail's scan/frame budget. Try one
+      // older page for missing prompts after a complete tail, but never chain
+      // older reads to hit a turn target. Leave the frontier for user scrollback.
       if (committed?.serverHasMore && !committed.paginationError
           && Number.isFinite(committed.serverOldestFetchedSeq)
-          && (msg.mode === 'recent' || (msg.mode === 'older' && committed.mode === 'prefetch')
-            || (msg.mode === 'delta' && !msg.hasMoreAfter))
-          && (committed.requestedBeforeSeqs?.length || 0) < MAX_BOOTSTRAP_BACKFILL_PAGES) {
+          && (msg.mode === 'recent' || (msg.mode === 'delta' && !msg.hasMoreAfter))) {
         const { sessionId, agentId } = msg;
         queueMicrotask(() => {
           const active = activeYeaftHistoryIdentity(this);
@@ -8961,10 +8957,9 @@ export const useChatStore = defineStore('chat', {
         // the cached tail once, including when two Agents share a Session id
         // (enterYeaft changes currentAgent before the filter is applied).
         const refresh = sameSessionRoute(this.activeSessionRoute, descriptor.routeRef);
-        const wasSyncing = this.isSessionHistorySyncing(descriptor.routeRef);
         this.enterYeaft(agentId, { deferBootstrap: true });
         this.setActiveSessionFilter(sessionId, { agentId, force: !refresh, navigation: !refresh, navigationFrom });
-        if (refresh && !wasSyncing) this.reloadYeaftMessages();
+        if (refresh) this.reloadYeaftMessages();
         return sameSessionRoute(this.activeSessionRoute, descriptor.routeRef);
       }
       if (!this.conversations.includes(cli)) this.conversations.push(cli);
@@ -9773,7 +9768,9 @@ export const useChatStore = defineStore('chat', {
       // empty conversation during the round trip.
 
       const activeRequest = this.yeaftSessionHistoryState?.[sessionKey];
-      if (activeRequest?.loading) {
+      // Only reuse a tail read. Taking the scoped request fence away from an
+      // older page makes its late chunk, error and timeout harmless.
+      if (activeRequest?.loading && !['older', 'prefetch'].includes(activeRequest.mode)) {
         if (!activeRequest.requestId) return false;
         this._yeaftManualHistoryRefresh = {
           agentId: targetAgentId,

@@ -58,6 +58,7 @@
 
 import { existsSync, readFileSync, readdirSync, writeFileSync, unlinkSync, mkdirSync, statSync, lstatSync, realpathSync } from 'fs';
 import { join, basename, sep, dirname, resolve, delimiter } from 'path';
+import { createHash } from 'node:crypto';
 import { platform, homedir } from 'os';
 import { fileURLToPath } from 'url';
 import { listWorkspaceDirectory, readWorkspaceFile } from './workspace-file.js';
@@ -1011,7 +1012,21 @@ export class SkillManager {
         references: skill._references || [],
         templates: skill._templates || [],
       }));
-    return JSON.stringify(records);
+    return createHash('sha256').update(JSON.stringify(records)).digest('hex');
+  }
+
+  /** Cloneable discovery settings only; the worker never receives live skill bodies. */
+  scanDescriptor() {
+    return {
+      dirs: this.skillsDirs,
+      options: {
+        userDir: this.#userDir,
+        tierByDir: Object.fromEntries(this.#tierByDir),
+        ignorePathsByDir: Object.fromEntries(this.#ignorePathsByDir),
+        secureWorkspaceByDir: Object.fromEntries(this.#secureWorkspaceByDir),
+      },
+      fingerprint: this.#snapshotHash,
+    };
   }
 
   /**

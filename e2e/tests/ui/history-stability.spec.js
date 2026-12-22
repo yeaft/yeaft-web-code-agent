@@ -135,9 +135,7 @@ test('automatic backfill keeps the latest prompt in place', async ({ chatPage: p
   const pending = await openHistory(page, mockAgent, 3);
   await expect.poll(() => pending.length).toBe(1);
   await recordPrompt(page, 'Prompt 30:');
-  pending[0](50);
-  await expect.poll(() => pending.length).toBe(2);
-  pending[1](40);
+  pending[0](40);
   await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
   expect(await page.evaluate(() => window.stopProbe())).toEqual([0]);
 });
@@ -237,14 +235,11 @@ test('cold history paints a single stable tail from the first frame', async ({ c
   const pending = await openHistory(page, mockAgent, 1);
   await expect.poll(() => pending.length).toBe(1);
   await page.waitForFunction(() => window.framesSeen.some(f => f[0] === 1));
-  pending[0](50);
-  await expect.poll(() => pending.length).toBe(2);
-  await page.waitForFunction(() => window.framesSeen.some(f => f[0] === 5));
-  pending[1](40);
+  pending[0](40);
   await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
   await page.waitForFunction(() => window.framesSeen.filter(f => f[0] === 10).length >= 8);
   const frames = await page.evaluate(() => window.framesSeen);
-  expect([...new Set(frames.map(f => f[0]))]).toEqual([1, 5, 10]);
+  expect([...new Set(frames.map(f => f[0]))]).toEqual([1, 10]);
   expect([...new Set(frames.map(f => f[1]))]).toHaveLength(1);
   expect(frames.every(f => f[2] === 0)).toBe(true);
 });

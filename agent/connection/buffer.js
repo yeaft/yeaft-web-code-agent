@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import ctx from '../context.js';
+import { perfNowMs, recordAgentPerfTrace } from '../yeaft/perf-trace.js';
 import { encrypt, decrypt, isEncrypted } from '../encryption.js';
 
 export const BUFFERABLE_TYPES = new Set([
@@ -117,6 +118,21 @@ function sendTransferChunk(socket, data) {
   });
 }
 
+const isHistoryFrame = msg => msg.type === 'yeaft_history_chunk' || msg.type === 'yeaft_history_window';
+
+// ws.send returning means accepted by ws, not flushed or acknowledged. Observe
+// the write callback without blocking subsequent frames or retaining the body.
+function historyWriteTrace(socket, { perfTraceId, type, sessionId, mode }, bytes) {
+  const config = ctx.CONFIG;
+  const started = perfNowMs();
+  const bufferedBytes = socket.bufferedAmount || 0;
+  return error => recordAgentPerfTrace(config, {
+    traceId: perfTraceId, phase: 'history.socket_write', sessionId, messageType: type,
+    durationMs: perfNowMs() - started, ok: !error, bytes,
+    detail: { mode, bufferedBytes, current: socket === ctx.ws },
+  });
+}
+
 async function sendNow(msg, queuedSocket, isCurrent) {
   if (isCurrent && !isCurrent()) return 'dropped';
   const socket = ctx.ws;
@@ -132,7 +148,9 @@ async function sendNow(msg, queuedSocket, isCurrent) {
   if (isCurrent && !isCurrent()) return 'dropped';
   const data = JSON.stringify(payload);
   if (CONNECTION_SCOPED_TYPES.has(msg.type)) return sendTransferChunk(socket, data);
-  socket.send(data);
+  if (isHistoryFrame(msg) && msg.perfTraceId) {
+    socket.send(data, historyWriteTrace(socket, msg, Buffer.byteLength(data)));
+  } else socket.send(data);
   return 'sent';
 }
 
@@ -141,35 +159,47 @@ async function sendNow(msg, queuedSocket, isCurrent) {
 const DRAIN_BATCH_FRAMES = 16;
 const DRAIN_BATCH_BYTES = 256 * 1024;
 
-function scheduleOutboundDrain() {
-  if (ctx.outboundSendQueueActive) return;
-  ctx.outboundSendQueueActive = true;
-  setImmediate(async () => {
-    let frames = 0, bytes = 0;
-    try {
-      while (ctx.outboundSendQueue.length > 0) {
-        const item = ctx.outboundSendQueue.shift();
-        ctx.outboundSendQueueBytes = Math.max(0, Number(ctx.outboundSendQueueBytes || 0) - Number(item?.bytes || 0));
-        const msg = item?.msg ?? item;
-        try {
-          const outcome = await sendNow(msg, item?.socket, item?.isCurrent);
-          item?.resolve?.(outcome);
-        } catch (e) {
-          console.error(`[WS] Error sending message ${msg?.type}:`, e.message);
-          const outcome = msg ? bufferMessage(msg, 'Send failed') : 'dropped';
-          item?.resolve?.(outcome);
-        }
-        bytes += item?.bytes || 0;
-        if (++frames >= DRAIN_BATCH_FRAMES || bytes >= DRAIN_BATCH_BYTES) {
-          if (ctx.outboundSendQueue.length) await new Promise(resolve => setImmediate(resolve));
-          frames = bytes = 0;
-        }
+// A history reply often follows an already queued turn snapshot. Bring only
+// the initial wake-up forward, never reorder the FIFO or bypass a batch yield.
+let pendingDrain = null;
+function scheduleOutboundDrain(history = false) {
+  if (!ctx.outboundSendQueueActive) {
+    ctx.outboundSendQueueActive = true;
+    pendingDrain = setImmediate(drainOutbound);
+  }
+  if (history && pendingDrain) {
+    clearImmediate(pendingDrain);
+    pendingDrain = null;
+    queueMicrotask(drainOutbound);
+  }
+}
+
+async function drainOutbound() {
+  pendingDrain = null;
+  let frames = 0, bytes = 0;
+  try {
+    while (ctx.outboundSendQueue.length > 0) {
+      const item = ctx.outboundSendQueue.shift();
+      ctx.outboundSendQueueBytes = Math.max(0, Number(ctx.outboundSendQueueBytes || 0) - Number(item?.bytes || 0));
+      const msg = item?.msg ?? item;
+      try {
+        const outcome = await sendNow(msg, item?.socket, item?.isCurrent);
+        item?.resolve?.(outcome);
+      } catch (e) {
+        console.error(`[WS] Error sending message ${msg?.type}:`, e.message);
+        const outcome = msg ? bufferMessage(msg, 'Send failed') : 'dropped';
+        item?.resolve?.(outcome);
       }
-    } finally {
-      ctx.outboundSendQueueActive = false;
-      if (ctx.outboundSendQueue.length > 0) scheduleOutboundDrain();
+      bytes += item?.bytes || 0;
+      if (++frames >= DRAIN_BATCH_FRAMES || bytes >= DRAIN_BATCH_BYTES) {
+        if (ctx.outboundSendQueue.length) await new Promise(resolve => setImmediate(resolve));
+        frames = bytes = 0;
+      }
     }
-  });
+  } finally {
+    ctx.outboundSendQueueActive = false;
+    if (ctx.outboundSendQueue.length > 0) scheduleOutboundDrain();
+  }
 }
 
 export async function sendToServer(msg, { isCurrent } = {}) {
@@ -196,7 +226,7 @@ export async function sendToServer(msg, { isCurrent } = {}) {
     ctx.outboundSendQueue.push({ msg, bytes, resolve, reject, isCurrent, socket: connectionScoped ? ctx.ws : null });
     ctx.outboundSendQueueBytes = Number(ctx.outboundSendQueueBytes || 0) + bytes;
   });
-  scheduleOutboundDrain();
+  scheduleOutboundDrain(isHistoryFrame(msg));
   return promise;
 }
 

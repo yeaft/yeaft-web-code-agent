@@ -44,6 +44,7 @@ import {
   removeManagedProjectSkill,
   removeManagedSkill,
 } from './skills.js';
+import { SkillChangeProbe } from './skill-change-probe.js';
 import { buildPluginCatalog, buildPluginSkillDetail, createPluginSkillManager, resolveMcpPluginPolicy } from './plugins.js';
 import { MCPManager } from './mcp.js';
 import {
@@ -1309,6 +1310,7 @@ const baseRuntimeLoadPromises = new Map();
 let baseRuntime = null;
 let activeRuntimeKey = BASE_RUNTIME_KEY;
 let skillReloadTimer = null;
+let skillChangeProbe = null;
 let skillReloadRunning = false;
 let skillReloadOwner = null;
 let runtimeGeneration = 0;
@@ -3917,13 +3919,22 @@ function startSkillHotReload(owner = captureRuntimeOwner()) {
   }
   stopSkillHotReload();
   skillReloadOwner = owner;
-  const timer = setInterval(() => {
+  const probe = new SkillChangeProbe();
+  skillChangeProbe = probe;
+  const timer = setInterval(async () => {
     if (!isCurrentRuntimeOwner(owner)) {
       if (skillReloadTimer === timer) stopSkillHotReload(owner);
       return;
     }
-    try { reloadActiveSkills(owner); }
-    catch (err) { console.warn('[Yeaft] skill hot reload failed:', err?.message || err); }
+    try {
+      const manager = activeSkillRuntime(owner)?.skillManager;
+      if (!manager) return;
+      if (manager.scanDescriptor && !await probe.changed(manager)) return;
+      // A background scan is only a hint. Never install an old snapshot over
+      // a managed edit, project switch or runtime replacement.
+      if (skillReloadTimer === timer && isCurrentRuntimeOwner(owner)
+          && activeSkillRuntime(owner)?.skillManager === manager) reloadActiveSkills(owner);
+    } catch (err) { console.warn('[Yeaft] skill hot reload failed:', err?.message || err); }
   }, SKILL_RELOAD_INTERVAL_MS);
   skillReloadTimer = timer;
   timer.unref?.();
@@ -3937,6 +3948,8 @@ function stopSkillHotReload(owner = null) {
     return false;
   }
   if (skillReloadTimer) clearInterval(skillReloadTimer);
+  skillChangeProbe?.stop();
+  skillChangeProbe = null;
   skillReloadTimer = null;
   skillReloadOwner = null;
   skillReloadRunning = false;

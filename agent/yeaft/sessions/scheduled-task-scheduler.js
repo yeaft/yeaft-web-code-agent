@@ -1,4 +1,5 @@
 import { lstatSync, readdirSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { validateSessionId } from './ids.js';
@@ -9,6 +10,12 @@ import { advanceScheduledTask, normalizeScheduledTask, publicScheduledTask } fro
 // Internal-only ingress fence. Browser JSON cannot supply or bypass this hook.
 export const SCHEDULED_TASK_DISPATCH_GUARD = Symbol('scheduled-task-dispatch-guard');
 const POLL_MS = 1000;
+
+// A negative hint only. A task or changed file must always pass read() and
+// the synchronous claim checks; a stat result never authorizes a dispatch.
+function stamp(stat) {
+  return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(':');
+}
 
 /** Instance-owned scheduler. All metadata transitions are synchronous, fresh-read,
  * atomic replacements; no openSession handle can create a deleted directory.
@@ -30,6 +37,9 @@ export class ScheduledTaskScheduler {
     this.runs = new Map();
     this.retryAfter = new Map();
     this.timer = null;
+    this.ordinary = new Map();
+    this.poll = null;
+    this.generation = 0;
   }
 
   read(sessionId) {
@@ -38,11 +48,13 @@ export class ScheduledTaskScheduler {
     const dir = join(root, sessionId);
     const path = join(dir, SESSION_META_FILE);
     try {
-      const rootStat = lstatSync(root), stat = lstatSync(dir), fileStat = lstatSync(path);
+      const rootStat = lstatSync(root), stat = lstatSync(dir), fileStat = lstatSync(path, { bigint: true });
       if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || !stat.isDirectory()
         || stat.isSymbolicLink() || !fileStat.isFile() || fileStat.isSymbolicLink()) throw new Error('Invalid Session path');
       const meta = loadSessionMeta(dir);
       if (!meta || meta.id !== sessionId) throw new Error('Session not found');
+      if (meta.task) this.ordinary.delete(sessionId);
+      else this.ordinary.set(sessionId, stamp(fileStat));
       return { meta, path, identity: `${stat.dev}:${stat.ino}:${meta.createdAt}` };
     } catch { throw new Error('Session not found or unsafe Session path'); }
   }
@@ -124,6 +136,9 @@ export class ScheduledTaskScheduler {
   }
 
   stop() {
+    this.generation++;
+    this.poll = null;
+    this.ordinary.clear();
     clearInterval(this.timer);
     this.timer = null;
     this.runs.clear();
@@ -223,11 +238,39 @@ export class ScheduledTaskScheduler {
     }
   }
 
-  async tick() {
+  tick() {
+    if (!this.poll) {
+      const generation = this.generation;
+      this.poll = this.pollOnce(generation).finally(() => {
+        if (generation === this.generation) this.poll = null;
+      });
+    }
+    return this.poll;
+  }
+
+  async pollOnce(generation) {
+    const ids = new Set(this.ids());
+    const candidates = new Set(ids);
+    const root = join(this.yeaftDir, 'sessions');
+    for (const id of this.ordinary.keys()) if (!ids.has(id)) this.ordinary.delete(id);
+    // Avoid re-opening every ordinary chat every second. Limit concurrent
+    // lookups, and defer all mutations until after the last async boundary.
+    const checks = [...this.ordinary];
+    for (let i = 0; i < checks.length; i += 16) {
+      await Promise.all(checks.slice(i, i + 16).map(async ([id, known]) => {
+        try {
+          const dir = join(root, id);
+          if (!(await lstat(dir)).isDirectory()) return;
+          const file = await lstat(join(dir, SESSION_META_FILE), { bigint: true });
+          if (file.isFile() && stamp(file) === known && !this.runs.has(id)) candidates.delete(id);
+        } catch { /* read() below owns missing/unsafe path handling */ }
+      }));
+      if (generation !== this.generation) return;
+    }
     // Inspect due occurrences before retiring tracked runs: an occurrence elapsed
     // during a manual run is busy/missed, even if its runtime just became idle.
     // Manual run/finish themselves never change nextRunAt or _scheduledRuns.
-    for (const id of this.ids()) {
+    for (const id of candidates) {
       if ((this.retryAfter.get(id) || 0) > this.now()) continue;
       try {
         const row = this.read(id), task = row.meta.task;

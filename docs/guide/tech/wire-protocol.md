@@ -177,6 +177,12 @@ Legacy aliases: `yeaft_session_chat` and `unify_group_chat` are accepted for com
 
 新 Web 建立连接时带 `inventory=request`，只走认证后的 `get_agents` 清单同步，不再额外接收认证定时器推送的完整快照。旧客户端仍可在原连接上收到定时推送。已认证的旧连接从后台恢复时，用带 `probeId` 的心跳探测；等待 3 秒无匹配响应才换连接，换连接后仍按现有规则补拉当前 Session 历史。
 
+### Session 历史加载
+
+Web 通过 `yeaft_load_history` 拉取最近消息或增量，收到最新页（或最后一段增量）后，如果还不足 10 轮，最多再自动请求一次 `yeaft_load_more_history`。单轮工具记录过长时，首屏可能少于 10 轮；主动上翻仍沿已提交的游标继续。刷新最新消息会取代同一 Agent、同一 Session 正在进行的旧页请求，不取消 Agent 已开始的读取；Web 按请求 ID 丢弃迟到的旧页和错误。已有最新页或增量请求时，重复刷新复用该请求。
+
+排查慢加载时，用同一 `perfTraceId` 对照 Web、Server 和 Agent 的记录。Agent 的 `history.outbound_send` 包含排队到 WebSocket 接受消息的时间；`history.socket_write` 从调用 `ws.send` 计到本机写回调，`bufferedBytes` 是写入前的积压量。两段时间可能重叠，不能简单相加，写回调也不代表对端已经收到。对照 `history.outbound_tick` 和 Server 的 `relay.agent_output_received` 区分本机事件循环延迟、发送积压与中继延迟。
+
 ## ask-user Round-Trip
 
 A tool can prompt the user via a dedicated wire:
