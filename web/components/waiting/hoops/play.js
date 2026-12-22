@@ -25,11 +25,11 @@ const possessions = [
     stills: [12, 42, 64, 78, 102, 115, 146, 158, 168, 182, 207],
   },
   {
-    ...crossover, id: 'crossover', worth: 3, baseline: false, guardScale: 1.055, guardInFront: true,
-    gather: 96, release: 184, angle: 49.8, pan: 930,
-    close: [-165, -32, 162], wide: [52, -112, 346], settle: [69, -92, 295],
-    beats: [[0, 'handle'], [60, 'hesitation'], [76, 'escape'], [96, 'gather'], [164, 'rise']],
-    stills: [6, 33, 45, 67, 82, 91, 105, 129, 158, 177, 186, 212],
+    ...crossover, id: 'crossover', worth: 3, baseline: false, guardScale: 1.055, guardInFront: true, guardStride: 1,
+    gather: 97, release: 184, angle: 49.8, pan: 865,
+    close: [-174, -32, 158], wide: [52, -111, 346], settle: [69, -92, 295],
+    beats: [[0, 'handle'], [57, 'hesitation'], [72, 'escape'], [97, 'gather'], [164, 'rise']],
+    stills: [4, 33, 45, 67, 82, 89, 105, 129, 158, 177, 186, 212],
   },
   {
     ...floater, id: 'floater', worth: 2, baseline: true, guardScale: 0.93,

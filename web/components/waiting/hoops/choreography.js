@@ -67,7 +67,7 @@ export function choreograph(spec) {
       const frame = ms * 0.06;
       const elapsed = ms - fire;
       const { ball, ...hero } = sampleContour(spec.hero, frame, 1, true);
-      const guard = sampleContour(spec.guard, frame / 2, spec.guardScale);
+      const guard = sampleContour(spec.guard, frame / (spec.guardStride ?? 2), spec.guardScale);
       if (spec.guardInFront) guard.foreground = true;
       // The overhead clip loses the defender before the shot and the
       // shooter on landing. Dissolve each during its last 250 ms of motion.
