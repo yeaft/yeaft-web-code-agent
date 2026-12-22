@@ -59,6 +59,55 @@ function setup(adapter, roster = ['omni'], config = {}, sceneId, { enableTasks =
 const frames = () => [...(ctx.ws?.sent || []), ...ctx.outboundSendQueue.map(item => item.msg)];
 const events = type => frames().filter(frame => frame.event?.type === type);
 
+it('reads each recent segment once per replay, releases it before delivery, and leaves idle context lazy', async () => {
+  const { store, sessionId } = setup({});
+  const append = content => store.append({ role: 'user', sessionId, content });
+  const user = append('probe-first-request');
+  const parse = vi.spyOn(JSON, 'parse');
+  const context = vi.spyOn(store, 'loadRecentBySession');
+  const load = (requestId, opts) => bridge.handleYeaftLoadHistory({ sessionId, requestId, limit: 5, ...opts });
+  try {
+    await load('first');
+    const parses = parse.mock.calls.filter(([raw]) => typeof raw === 'string'
+      && raw.includes('probe-first-request') && !raw.includes('yeaft_history_chunk'));
+    expect(parses).toHaveLength(1);
+    expect(context).not.toHaveBeenCalled();
+    const next = append('probe-next-request');
+    await load('second', { afterSeq: store.getMessageSeqById(user.id) });
+    expect(frames().find(row => row.type === 'yeaft_history_chunk' && row.requestId === 'second').messages)
+      .toContainEqual(expect.objectContaining({ id: next.id }));
+    expect(bridge.__testGroupHistory(sessionId).at(-1).content).toBe('probe-next-request');
+  } finally { parse.mockRestore(); context.mockRestore(); }
+});
+
+it('reports a disk error instead of committing an empty recent or older page', async () => {
+  const { store, sessionId } = setup({});
+  vi.spyOn(store, 'loadVisibleBySession').mockImplementation(() => { throw Error('read failed'); });
+  const req = { sessionId, _requestClientId: 'reader' };
+  await bridge.handleYeaftLoadHistory({ ...req, requestId: 'first' });
+  await bridge.handleYeaftLoadMoreHistory({ ...req, beforeSeq: 5, requestId: 'second' });
+  expect(frames().filter(row => row.type === 'yeaft_history_chunk')).toMatchObject([
+    { mode: 'recent', requestId: 'first', _requestClientId: 'reader', error: 'history_load_failed' },
+    { mode: 'older', requestId: 'second', _requestClientId: 'reader', error: 'history_load_failed' },
+  ]);
+  expect(events('history_loaded')).toHaveLength(0);
+});
+
+it('keeps history and turn state in FIFO order without waiting one event loop per frame', async () => {
+  const { sessionId } = setup({});
+  const { sendToServer } = await import('../../../agent/connection/buffer.js');
+  const order = [];
+  ctx.ws.send = data => order.push(JSON.parse(data).index);
+  const send = i => sendToServer({ type: i === 3 ? 'yeaft_history_chunk' : 'yeaft_output', sessionId, index: i });
+  const pending = Array.from({ length: 60 }, (_, i) => send(i));
+  const firstSlice = await new Promise(resolve => setImmediate(() => resolve(order.length)));
+  await Promise.all(pending);
+  expect(order).toEqual(pending.map((_, i) => i));
+  expect(firstSlice).toBeGreaterThanOrEqual(4);
+  expect(firstSlice).toBeLessThan(pending.length);
+  expect(ctx.outboundSendQueueBytes).toBe(0);
+});
+
 it('recovers visible history behind an unfinished tool without skipping a late result', async () => {
   const { store, sessionId } = setup({});
   const append = row => store.append({ sessionId, ...row });

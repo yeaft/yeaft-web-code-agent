@@ -438,7 +438,7 @@ function scheduleHistoryInventory(runtime) {
   }, 100).unref?.();
 }
 
-function scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestClientId }) {
+function scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestClientId, inventoryHydrated }) {
   const replaySession = session;
   const replayConversationId = yeaftConversationId;
   setTimeout(async () => {
@@ -488,7 +488,9 @@ function scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestC
         tasks: replaySession.taskManager ? replaySession.taskManager.listActiveTasks() : [],
       }, { sessionId });
       if (sessionId) { replayPendingUserPrompts(sessionId); publishSessionTurns(sessionId, { requestId, requestClientId }); }
-      scheduleHistoryInventory(replaySession);
+      // Modern Web has its own catalog bootstrap; registration, explicit list
+      // and CRUD still publish inventory. Don't rescan every Session on switch.
+      if (!inventoryHydrated) scheduleHistoryInventory(replaySession);
       try {
         getVpStatusBroker().broadcastSnapshot({ requestId, requestClientId });
       } catch (err) {
@@ -2371,33 +2373,28 @@ function loadVisibleGroupHistoryPage(store, sessionId, limit, beforeSeq = null, 
   if (!store || !sessionId || !(limit > 0)) return { messages: [], oldestSeq: null, hasMore: false };
 
   let rows = [];
-  try {
-    if (typeof store.loadVisibleBySession === 'function') {
-      const page = store.loadVisibleBySession(sessionId, beforeSeq, limit, opts);
-      return {
-        messages: (page.messages || []).map(projectPersistedToVisibleHistoryEntry).filter(Boolean),
-        latestSeq: page.latestSeq,
-        oldestSeq: (typeof page.oldestSeq === 'number') ? page.oldestSeq : null,
-        nextBeforeSeq: (typeof page.nextBeforeSeq === 'number') ? page.nextBeforeSeq : null,
-        hasMore: !!page.hasMore,
-      };
-    } else if (typeof store.loadOlderBySession === 'function') {
-      // Compatibility fallback for older test doubles: use an unbounded raw
-      // prefix, then project/slice visible rows below.
-      rows = store.loadOlderBySession(sessionId, beforeSeq, Infinity).messages || [];
-    } else if (Number.isFinite(beforeSeq)) {
-      const all = typeof store.loadAllBySession === 'function'
-        ? store.loadAllBySession(sessionId)
-        : store.loadRecentBySession(sessionId, Infinity);
-      rows = all.filter(m => parseSeqFromId(m?.id) < beforeSeq);
-    } else if (typeof store.loadAllBySession === 'function') {
-      rows = store.loadAllBySession(sessionId);
-    } else {
-      rows = store.loadRecentBySession(sessionId, Infinity);
-    }
-  } catch (err) {
-    console.error('[Yeaft] visible history page load failed:', err?.message || err);
-    return { messages: [], oldestSeq: null, hasMore: false };
+  if (typeof store.loadVisibleBySession === 'function') {
+    const page = store.loadVisibleBySession(sessionId, beforeSeq, limit, opts);
+    return {
+      messages: (page.messages || []).map(projectPersistedToVisibleHistoryEntry).filter(Boolean),
+      latestSeq: page.latestSeq,
+      oldestSeq: (typeof page.oldestSeq === 'number') ? page.oldestSeq : null,
+      nextBeforeSeq: (typeof page.nextBeforeSeq === 'number') ? page.nextBeforeSeq : null,
+      hasMore: !!page.hasMore,
+    };
+  } else if (typeof store.loadOlderBySession === 'function') {
+    // Compatibility fallback for older test doubles: use an unbounded raw
+    // prefix, then project/slice visible rows below.
+    rows = store.loadOlderBySession(sessionId, beforeSeq, Infinity).messages || [];
+  } else if (Number.isFinite(beforeSeq)) {
+    const all = typeof store.loadAllBySession === 'function'
+      ? store.loadAllBySession(sessionId)
+      : store.loadRecentBySession(sessionId, Infinity);
+    rows = all.filter(m => parseSeqFromId(m?.id) < beforeSeq);
+  } else if (typeof store.loadAllBySession === 'function') {
+    rows = store.loadAllBySession(sessionId);
+  } else {
+    rows = store.loadRecentBySession(sessionId, Infinity);
   }
 
   const visible = projectVisibleSessionMessages(rows)
@@ -2481,11 +2478,15 @@ async function sendHistoryFrame(frame, errorFrame) {
     return false;
   }
   const sendStart = frame.perfTraceId ? perfNowMs() : null;
+  const queuedFrames = ctx.outboundSendQueue?.length || 0;
+  const queuedBytes = ctx.outboundSendQueueBytes || 0;
+  scheduleHistoryEventLoopTrace({ perfTraceId: frame.perfTraceId, phase: 'history.outbound_tick',
+    sessionId: frame.sessionId, messageType: frame.type });
   const outcome = await sendToServer(frame);
   if (sendStart !== null) recordAgentPerfTrace(ctx.CONFIG, {
     traceId: frame.perfTraceId, phase: 'history.outbound_send', sessionId: frame.sessionId,
     messageType: frame.type, durationMs: perfNowMs() - sendStart, ok: outcome === 'sent',
-    detail: { mode: frame.mode },
+    detail: { mode: frame.mode, queuedFrames, queuedBytes },
   });
   if (outcome === 'dropped' && canRelayError) await sendToServer({ ...errorFrame, error: 'history_delivery_failed' });
   // Buffered frames can be evicted before reconnect; never promise success.
@@ -7068,11 +7069,6 @@ function startSessionLoadInBackground({ sessionId = null, sessionMeta = null, pe
   const promise = ensureSessionLoaded({ sessionId, sessionMeta, perfTraceId })
     .then(async (loaded) => {
       if (typeof traceDuration === 'function') traceDuration(phase, start, { detail: { background: true } });
-      if (sessionId && loaded?.conversationStore) {
-        const hydrateStart = perfNowMs();
-        setGroupHistory(sessionId, hydrateGroupHistory(sessionId));
-        if (typeof traceDuration === 'function') traceDuration('history.hydrate_group_history', hydrateStart, { detail: { background: true } });
-      }
       return loaded;
     })
     .catch((err) => {
@@ -9457,12 +9453,7 @@ export async function handleYeaftLoadHistory(msg) {
       sessionLoaded: !!session,
     },
   });
-  if (sessionId && session) {
-    hydrateSessionTurns(sessionId, session.conversationStore);
-    publishSessionTurns(sessionId, { requestId, requestClientId });
-  }
-  const metadataOnly = msg && Number.isFinite(msg.limit) && msg.limit <= 0;
-  let historyAlreadyReplayed = false;
+  const metadataOnly = Number.isFinite(msg?.limit) && msg.limit <= 0;
 
   const replayDelta = async (store, afterSeq, historyMetadata, cold = false) => {
     const deltaLimit = Number.isFinite(msg?.maxRows)
@@ -9494,130 +9485,70 @@ export async function handleYeaftLoadHistory(msg) {
     }
   };
 
-  const replayHistoryFromStore = async () => {
-    if (metadataOnly) return;
-    // Delta path: caller knows the latest seq (or message id) it has cached
-    // and wants only the messages that arrived after that cursor. Returns
-    // mode:'delta' so the frontend can append+dedupe instead of replacing
-    // the pane.
-    const historyMetadata = typeof session.conversationStore.getSessionHistoryMetadata === 'function'
-      ? session.conversationStore.getSessionHistoryMetadata(sessionId)
-      : null;
-    const cacheIdentityMatches = !msg?.streamId || (
-      msg.streamId === historyMetadata?.streamId
-      && Number(msg.revision) === Number(historyMetadata?.revision)
-    );
-    const afterSeqRaw = cacheIdentityMatches && msg && Number.isFinite(msg.afterSeq) ? msg.afterSeq : null;
-    const afterMessageId = (msg && typeof msg.afterMessageId === 'string') ? msg.afterMessageId : null;
-    let afterSeq = afterSeqRaw;
-    // A message-id cursor cannot bypass a stream/revision reset either.
-    if (cacheIdentityMatches && afterSeq === null && afterMessageId && typeof session.conversationStore.getMessageSeqById === 'function') {
-      afterSeq = session.conversationStore.getMessageSeqById(afterMessageId);
-    }
-    if (sessionId && afterSeq !== null && typeof session.conversationStore.loadAfterSeqByGroup === 'function') {
-      await replayDelta(session.conversationStore, afterSeq, historyMetadata);
-      return;
-    }
-
-    // `msg.limit` is the replay-scrollback request from the frontend (UI
-    // history pane, not engine context). Keep the bootstrap window small so
-    // opening a group can paint the latest messages quickly; older rows are
-    // paged via `yeaft_load_more_history` when the user scrolls upward.
-    const limit = (typeof msg.limit === 'number') ? msg.limit : defaultRecentTurns;
-    const loadStart = perfNowMs();
-    await emitVisibleHistoryReplay({ store: session.conversationStore, sessionId, limit, requestId, requestClientId, perfTraceId });
-    traceDuration('history.store_load_recent', loadStart, { detail: { limit } });
-  };
-
-  if (!session) {
-    const yeaftDir = ctx.CONFIG?.yeaftDir || DEFAULT_YEAFT_DIR;
-    const afterMessageId = (msg && typeof msg.afterMessageId === 'string') ? msg.afterMessageId : null;
-    const limit = (typeof msg.limit === 'number') ? msg.limit : defaultRecentTurns;
+  const cold = !session;
+  let sessionMeta = null;
+  if (cold) {
     ensureYeaftConversationId();
-
-    let sessionMetaForRuntime = null;
-    const historyYeaftDir = yeaftDir;
     if (sessionId) {
       try {
-        migrateRegisteredWorkDirSessions(yeaftDir);
-        const metaDir = join(sessionsRoot(yeaftDir), sessionId);
-        sessionMetaForRuntime = loadSessionMeta(metaDir);
+        const root = ctx.CONFIG?.yeaftDir || DEFAULT_YEAFT_DIR;
+        migrateRegisteredWorkDirSessions(root);
+        sessionMeta = loadSessionMeta(join(sessionsRoot(root), sessionId));
       } catch (err) {
         console.warn('[Yeaft] load_history project-store migration failed:', err?.message || err);
       }
     }
-
-    // First paint must not wait for full Yeaft runtime boot (MCP connects,
-    // skill scans, memory index sync). The conversation segment store is the
-    // source of truth and can be opened cheaply, so replay the visible message
-    // window immediately, then finish loadSession below for actual turns.
-    const coldStoreStart = perfNowMs();
-    const coldStore = new ConversationStore(historyYeaftDir);
+  }
+  const runtime = session;
+  const store = runtime?.conversationStore || new ConversationStore(ctx.CONFIG?.yeaftDir || DEFAULT_YEAFT_DIR);
+  const replayStart = perfNowMs();
+  const replay = () => {
     if (sessionId) {
-      hydrateSessionTurns(sessionId, coldStore);
+      hydrateSessionTurns(sessionId, store);
       publishSessionTurns(sessionId, { requestId, requestClientId });
     }
-    const historyMetadata = sessionId && typeof coldStore.getSessionHistoryMetadata === 'function'
-      ? coldStore.getSessionHistoryMetadata(sessionId)
-      : null;
-    const cacheIdentityMatches = !msg?.streamId || (
-      msg.streamId === historyMetadata?.streamId
-      && Number(msg.revision) === Number(historyMetadata?.revision)
-    );
-    const afterSeqRaw = cacheIdentityMatches && msg && Number.isFinite(msg.afterSeq) ? msg.afterSeq : null;
-    traceDuration('history.cold_store_open', coldStoreStart);
-    let afterSeq = afterSeqRaw;
-    if (cacheIdentityMatches && afterSeq === null && afterMessageId && typeof coldStore.getMessageSeqById === 'function') {
-      afterSeq = coldStore.getMessageSeqById(afterMessageId);
+    if (metadataOnly && !cold) return;
+    const metadata = sessionId ? store.getSessionHistoryMetadata?.(sessionId) : null;
+    const matches = !msg?.streamId || (msg.streamId === metadata?.streamId
+      && Number(msg.revision) === Number(metadata?.revision));
+    if (cold) traceDuration('history.cold_store_open', replayStart);
+    // Never let a message-id cursor bypass a stream/revision reset either.
+    if (matches && sessionId && store.loadAfterSeqByGroup) {
+      const afterSeq = Number.isFinite(msg?.afterSeq) ? msg.afterSeq
+        : (typeof msg?.afterMessageId === 'string' && msg.afterMessageId
+          ? store.getMessageSeqById?.(msg.afterMessageId) : null);
+      if (Number.isFinite(afterSeq)) return replayDelta(store, afterSeq, metadata, cold);
     }
-    // Match the warm path: stale or unresolvable cursors require a recent
-    // replay, not an empty delta that leaves a partial browser cache intact.
-    if (sessionId && afterSeq !== null && typeof coldStore.loadAfterSeqByGroup === 'function') {
-      await replayDelta(coldStore, afterSeq, historyMetadata, true);
-    } else if (!metadataOnly) {
-      const replayStart = perfNowMs();
-      await emitVisibleHistoryReplay({ store: coldStore, sessionId, limit, mode: 'recent', requestId, requestClientId, perfTraceId });
-      traceDuration('history.cold_replay', replayStart, { detail: { mode: 'recent', limit } });
+    if (metadataOnly) return;
+    const limit = typeof msg?.limit === 'number' ? msg.limit : defaultRecentTurns;
+    return emitVisibleHistoryReplay({ store, sessionId, limit, requestId, requestClientId, perfTraceId });
+  };
+  try {
+    const delivery = store.withSessionHistoryRead ? store.withSessionHistoryRead(sessionId, replay) : replay();
+    traceDuration('history.prepare_replay', replayStart, { detail: { cold, metadataOnly } });
+    await delivery;
+  } catch (err) {
+    console.warn('[Yeaft] Session history read failed:', err?.message || err);
+    traceDuration('history.handler_total', perfStart, { ok: false });
+    if (sessionId && !metadataOnly) {
+      const failure = { type: 'yeaft_history_chunk', sessionId, requestId, _requestClientId: requestClientId,
+        conversationId: yeaftConversationId, mode: 'recent', messages: [], error: 'history_load_failed' };
+      await sendHistoryFrame(failure, failure);
     }
-    historyAlreadyReplayed = true;
-
-    // Full runtime boot can be expensive (skills and MCP discovery).
-    // It is not needed to render persisted history, so keep this
-    // request short and let message-send await the same single-flight boot when
-    // the user actually submits a turn.
-    startSessionLoadInBackground({ sessionId, sessionMeta: sessionMetaForRuntime, perfTraceId, traceDuration, tracePerf });
-  } else {
-    const replayStart = perfNowMs();
-    await replayHistoryFromStore();
-    traceDuration('history.replay_from_store', replayStart);
-    historyAlreadyReplayed = true;
-  }
-
-  if (session && sessionId) {
-    // Re-entering an existing session with a (possibly new) group filter:
-    // re-seed THIS group's history from disk so it doesn't carry stale
-    // in-memory state into the next turn's context. Do not mark it hydrated
-    // before the runtime exists; that would cache an empty tape and starve the
-    // next user turn of persisted context.
-    const hydrateStart = perfNowMs();
-    setGroupHistory(sessionId, hydrateGroupHistory(sessionId));
-    traceDuration('history.hydrate_group_history_final', hydrateStart);
-  }
-
-  // Always replay session_ready so refresh / reconnect rebuilds UI state, but
-  // never make the history response wait for bulky metadata snapshots. The
-  // first visible chunk has already been sent above; defer metadata to the next
-  // tick so the browser can paint messages before VP/session snapshots.
-  if (session) scheduleYeaftLoadHistoryMetadataReplay(sessionId, { requestId, requestClientId });
-
-  if (historyAlreadyReplayed) {
-    traceDuration('history.handler_total', perfStart, { ok: true });
     return;
   }
-
-  const replayStart = perfNowMs();
-  await replayHistoryFromStore();
-  traceDuration('history.replay_from_store', replayStart);
+  traceDuration(cold ? 'history.cold_replay' : 'history.replay_from_store', replayStart);
+  if (cold) {
+    startSessionLoadInBackground({ sessionId, sessionMeta, perfTraceId, traceDuration, tracePerf });
+  } else if (runtime === session) {
+    // UI scrollback is not model context. Refresh an idle tape lazily on its
+    // next use, without replacing an in-progress turn's partial tool history.
+    const entry = sessionContexts.get(sessionId);
+    if (entry && !sessionHasActiveWork(sessionId)) entry.historyHydrated = false;
+  }
+  if (session) scheduleYeaftLoadHistoryMetadataReplay(sessionId, {
+    requestId, requestClientId, inventoryHydrated: msg?._inventoryHydrated === true,
+  });
   traceDuration('history.handler_total', perfStart, { ok: true });
 }
 
@@ -9949,8 +9880,11 @@ export async function handleYeaftLoadMoreHistory(msg) {
     });
   } catch (err) {
     console.error('[Yeaft] loadOlderBySession failed:', err.message);
-    result = { messages: [], oldestSeq: null, hasMore: false };
     tracePerf('history_more.store_error', { ok: false, detail: { errorName: err?.name || null, errorMessage: err?.message || String(err) } });
+    const failure = { type: 'yeaft_history_chunk', sessionId, requestId, _requestClientId: requestClientId,
+      conversationId: yeaftConversationId, mode: 'older', messages: [], error: 'history_load_failed', pageKind, cacheEpoch };
+    await sendHistoryFrame(failure, failure);
+    return;
   }
 
   // Wire shape mirrors handleYeaftLoadHistory's projection: only visible

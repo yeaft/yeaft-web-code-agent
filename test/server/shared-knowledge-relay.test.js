@@ -81,6 +81,12 @@ it('routes request-scoped snapshots and Agent send rejections only to the reques
       agentId, sessionId: 'target', limit: 0, requestId: 'history-request',
     }, async () => true);
     const history = agent.ws.getLastMessage();
+    expect(history).not.toHaveProperty('_inventoryHydrated');
+    other.sessionInventoryHydrated = true;
+    await handleClientConversation('history-tab', other, { type: 'yeaft_load_history',
+      agentId, sessionId: 'target', limit: 5, requestId: 'next',
+    }, async () => true);
+    expect(agent.ws.getLastMessage()).toMatchObject({ _inventoryHydrated: true, requestId: 'next' });
     await handleAgentOutput(agentId, agent, { type: 'yeaft_output', requestId: history.requestId,
       _requestClientId: history._requestClientId, event: { type: 'vp_status_snapshot', statuses: [] } });
     await handleAgentOutput(agentId, agent, { type: 'yeaft_output', sessionId: 'target',

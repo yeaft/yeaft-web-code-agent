@@ -959,6 +959,7 @@ class SegmentStore {
     this.segmentDir = join(rootDir, SEGMENT_DIR);
     this.indexPath = join(rootDir, SEGMENT_INDEX_FILE);
     this.lineagePath = join(rootDir, SEGMENT_LINEAGE_FILE);
+    this.replayRows = null;
     this.index = null;
     this.lineage = null;
   }
@@ -1388,7 +1389,7 @@ class SegmentStore {
         || diskFiles.some((file, index) => file !== indexedFiles[index])) return false;
     return indexedSegments.every(segment => {
       const path = join(this.segmentDir, segment.file);
-      return existsSync(path) && statSync(path).size === Number(segment.bytes);
+      return statSync(path, { throwIfNoEntry: false })?.size === Number(segment.bytes);
     });
   }
 
@@ -1563,14 +1564,31 @@ class SegmentStore {
 
   #readSegment(file, { beforeSeq = Infinity, afterSeq = -Infinity, desc = false, includeCold = false, appendOrder = false } = {}) {
     const path = join(this.segmentDir, file);
+    const options = { beforeSeq, afterSeq, desc, includeCold, appendOrder };
+    const cache = this.replayRows;
+    if (cache?.rows.has(file)) return this.#selectSegmentRows(cache.rows.get(file), options);
     if (!existsSync(path)) return [];
-    return this.#parseSegmentRows(readFileSync(path, 'utf8'), { beforeSeq, afterSeq, desc, includeCold, appendOrder });
+    const raw = readFileSync(path, 'utf8');
+    if (cache && cache.remaining >= raw.length) {
+      const bytes = Buffer.byteLength(raw);
+      if (bytes <= cache.remaining) {
+        const rows = raw.split('\n').map(parseJsonLine);
+        cache.rows.set(file, rows);
+        cache.remaining -= bytes;
+        return this.#selectSegmentRows(rows, options);
+      }
+    }
+    return this.#parseSegmentRows(raw, options);
   }
 
-  #parseSegmentRows(raw, { beforeSeq = Infinity, afterSeq = -Infinity, desc = false, includeCold = false, appendOrder = false }) {
+  #parseSegmentRows(raw, options) {
+    return this.#selectSegmentRows(raw.split('\n'), options, true);
+  }
+
+  #selectSegmentRows(records, { beforeSeq = Infinity, afterSeq = -Infinity, desc = false, includeCold = false, appendOrder = false }, parse = false) {
     const rows = [];
-    for (const line of raw.split('\n')) {
-      const msg = parseJsonLine(line);
+    for (const record of records) {
+      const msg = parse ? parseJsonLine(record) : record;
       if (!msg) continue;
       const seq = parseSeqFromId(msg.id);
       if (Number.isFinite(beforeSeq) && seq >= beforeSeq) continue;
@@ -1604,6 +1622,7 @@ class SegmentStore {
  * sessions/<sessionId>/conversation/, all others go to chat/.
  */
 export class ConversationStore {
+  #replayStore = null;
   #dir;         // root dir (e.g. ~/.yeaft)
   #chatDir;     // ~/.yeaft/chat
   #sessionsDir; // ~/.yeaft/sessions — primary Session transcript store
@@ -2044,6 +2063,26 @@ export class ConversationStore {
   // ─── Read API ───────────────────────────────────────────
 
   /**
+   * Share index validation and the newest parsed segments across the synchronous
+   * part of one UI replay (turn evidence, cursor and page). Never share across
+   * await, writers or Session identities. The returned delivery promise is not
+   * awaited here: even a stalled socket must not retain this read cache.
+   */
+  withSessionHistoryRead(sessionId, read) {
+    if (!sessionId) return read();
+    const previous = this.#replayStore;
+    const store = new SegmentStore(this.#sessionConversationDir(sessionId));
+    store.replayRows = { rows: new Map(), remaining: 4 * SEGMENT_TARGET_BYTES };
+    this.#replayStore = store;
+    try { return read(); }
+    finally { this.#replayStore = previous; }
+  }
+
+  #transcriptStore(dir) {
+    return this.#replayStore?.rootDir === dir ? this.#replayStore : this.#segmentStoreForConversationDir(dir);
+  }
+
+  /**
    * Return the cache identity of one Session's user-visible history. `streamId`
    * includes the projection version and changes on clear/recreate; `revision`
    * changes on append/update/fold. Browser caches must match both before
@@ -2052,7 +2091,7 @@ export class ConversationStore {
    */
   getSessionHistoryMetadata(sessionId) {
     if (!sessionId) return null;
-    const store = this.#segmentStoreForConversationDir(this.#sessionConversationDir(sessionId));
+    const store = this.#transcriptStore(this.#sessionConversationDir(sessionId));
     const metadata = store.metadata();
     const deletions = readSessionTurnDeletions(this.#dir, sessionId).operations.length;
     return {
@@ -3984,7 +4023,8 @@ export class ConversationStore {
 
   *#iterateSessionRows(sessionId, opts = {}) {
     const primaryDir = this.#sessionConversationDir(sessionId);
-    const segmentStore = this.#segmentStoreForConversationDir(primaryDir);
+    const segmentStore = opts.projection === 'transcript'
+      ? this.#transcriptStore(primaryDir) : this.#segmentStoreForConversationDir(primaryDir);
     const legacyEntries = this.#sessionFileEntries('all', sessionId, opts);
     const { operations } = readSessionTurnDeletions(this.#dir, sessionId);
     const projection = sessionDeletionProjection(operations);
