@@ -164,6 +164,15 @@ export function planNextYeaftHistoryPage(state = {}, ranges = [], cacheEpoch = 0
   };
 }
 
+// Page work belongs to the request fence, not to the committed cursor.
+export function clearPendingYeaftHistoryPage(state) {
+  delete state.pendingPageKind;
+  delete state.pendingPageBeforeSeq;
+  delete state.pendingGapStopAtSeq;
+  delete state.pendingCacheEpoch;
+  delete state.pendingHistoryWorkKey;
+}
+
 /** Commit an authoritative recent/older response into pagination metadata. */
 export function commitYeaftHistoryPage(state = {}, {
   mode,
@@ -277,11 +286,7 @@ export function commitYeaftHistoryPage(state = {}, {
     oldestSeq: serverOldestFetchedSeq,
     paginationError,
   };
-  delete base.pendingPageKind;
-  delete base.pendingPageBeforeSeq;
-  delete base.pendingGapStopAtSeq;
-  delete base.pendingCacheEpoch;
-  delete base.pendingHistoryWorkKey;
+  clearPendingYeaftHistoryPage(base);
   return {
     ...base,
     hasMore: serverHasMore || gapQueue.length > 0,

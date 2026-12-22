@@ -61,21 +61,21 @@ describe('Yeaft conversation loading state', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('fills only missing prompts on warm return and stops on a switch, cursor stall or page budget', async () => {
+  it('fills only missing prompts after a complete warm return, unless switched, stalled or exhausted', async () => {
     await import('../../../web/stores/chat.js');
     const key = yeaftHistoryIdentityKey('agent-1', 's');
     const row = { sessionId: 's', type: 'user' };
-    for (const reason of ['fill', 'full', 'switch', 'stall', 'budget', 'manual', 'short']) {
+    for (const reason of ['fill', 'full', 'switch', 'stall', 'partial', 'manual', 'short']) {
       const state = { requestId: 'id', generation: 1, mode: reason === 'manual' ? 'older' : 'delta',
         serverHasMore: reason !== 'short', serverOldestFetchedSeq: 40,
-        paginationError: reason === 'stall' ? 'history_cursor_no_progress' : null,
-        requestedBeforeSeqs: reason === 'budget' ? Array.from({ length: 10 }, (_, i) => 50 - i) : [] };
+        paginationError: reason === 'stall' ? 'history_cursor_no_progress' : null };
       const store = mkStore({ yeaftActiveSessionFilter: 's', yeaftSessionHistoryState: { [key]: state },
         messagesMap: { 'yeaft-1': [...Array(reason === 'full' ? 12 : 7).fill(row),
           { ...row, sessionId: 'other' }, { ...row, type: 'assistant' }, { ...row, _historyWindowDetached: true }] },
         loadMoreYeaftHistory: vi.fn() });
       storeOptions.chat.actions.finishYeaftHistoryLoad.call(store, {
         agentId: 'agent-1', sessionId: 's', requestId: 'id', mode: state.mode,
+        hasMoreAfter: reason === 'partial',
       });
       if (reason === 'switch') store.yeaftActiveSessionFilter = 'other';
       await Promise.resolve();
@@ -83,6 +83,91 @@ describe('Yeaft conversation loading state', () => {
         { agentId: 'agent-1', sessionId: 's', background: true });
       else expect(store.loadMoreYeaftHistory).not.toHaveBeenCalled();
     }
+  });
+
+  it.each([true, false])('refresh supersedes an older request (background=%s) without changing its committed cursor until the reply', async (background) => {
+    await import('../../../web/stores/chat.js');
+    vi.useFakeTimers();
+    try {
+      const scope = { agentId: 'agent-1', sessionId: 's', conversationId: 'yeaft-1' };
+      const key = yeaftHistoryIdentityKey(scope.agentId, scope.sessionId);
+      const siblingKey = yeaftHistoryIdentityKey('agent-2', scope.sessionId);
+      const sibling = { loaded: true, loading: true, requestId: 'sibling-request', oldestSeq: 7 };
+      const sent = [];
+      const store = mkStore({ ...storeOptions.chat.actions, yeaftActiveSessionFilter: 's',
+        yeaftConversationIdsByAgent: { 'agent-1': 'yeaft-1', 'agent-2': 'yeaft-2' },
+        yeaftSessionHistoryState: { [siblingKey]: sibling }, sendWsMessage: msg => !!sent.push(msg) });
+      const state = () => store.yeaftSessionHistoryState[key];
+      const chunk = (requestId, mode, seq, patch = {}) => handleYeaftHistoryChunk(store, {
+        ...scope, requestId, mode, oldestSeq: seq, hasMore: true,
+        messages: [{ id: `m${seq}`, seq, role: 'user', content: `Q${seq}` }], ...patch,
+      });
+      const latestContents = () => store.messagesMap[scope.conversationId].map(row => row.content);
+      chunk(null, 'recent', 50, { latestSeq: 50 });
+      const live = { id: 'live', sessionId: 's', type: 'assistant', isStreaming: true, content: 'Live' };
+      store.messagesMap[scope.conversationId].push(live);
+      expect(store.loadMoreYeaftHistory(1, { background })).toBe(true);
+      const older = sent.at(-1);
+      expect(store.reloadYeaftMessages()).toBe(true);
+      const refresh = sent.at(-1);
+      expect(refresh).toMatchObject({ type: 'yeaft_load_history', agentId: scope.agentId, sessionId: scope.sessionId });
+      expect(refresh.requestId).not.toBe(older.requestId);
+      expect(store.reloadYeaftMessages()).toBe(refresh.requestId);
+      expect(sent).toHaveLength(2);
+      expect(state()).toMatchObject({ requestId: refresh.requestId, loading: true,
+        serverOldestFetchedSeq: 50, hasMore: true, latestSeq: 50 });
+      expect(state().pendingPageBeforeSeq).toBeUndefined();
+      chunk(older.requestId, 'older', 40, { error: 'history_load_failed' });
+      chunk(older.requestId, 'older', 40);
+      vi.advanceTimersByTime(15_000);
+      expect(state()).toMatchObject({ requestId: refresh.requestId, loading: true, error: null, serverOldestFetchedSeq: 50 });
+      expect(latestContents()).toEqual(['Q50', 'Live']);
+      chunk(refresh.requestId, 'recent', 60, { latestSeq: 60 });
+      chunk(older.requestId, 'older', 40);
+      expect(latestContents()).toEqual(['Q50', 'Q60', 'Live']);
+      expect(store.yeaftSessionHistoryState[siblingKey]).toBe(sibling);
+      expect(state()).toMatchObject({ loading: false, hasMore: true, serverOldestFetchedSeq: 60, latestSeq: 60 });
+      expect(store.loadMoreYeaftHistory(1)).toBe(true);
+      expect(sent.at(-1)).toMatchObject({ type: 'yeaft_load_more_history', beforeSeq: 60, pageKind: 'server' });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('stops automatic backfill without limiting manual pagination or independent search', async () => {
+    await import('../../../web/stores/chat.js');
+    vi.useFakeTimers();
+    try {
+      const scope = { agentId: 'agent-1', sessionId: 's', conversationId: 'yeaft-1' };
+      const sent = [];
+      const searchRequests = [];
+      const store = mkStore({ ...storeOptions.chat.actions, yeaftActiveSessionFilter: 's',
+        agents: [{ id: scope.agentId, capabilities: ['session_history_search'] }],
+        sendWsMessage: msg => !!(msg.type === 'yeaft_search_history' ? searchRequests : sent).push(msg) });
+      const chunk = (mode, seq) => handleYeaftHistoryChunk(store, {
+        ...scope, requestId: sent.at(-1).requestId, mode, oldestSeq: seq, latestSeq: 100, hasMore: true,
+        messages: [{ id: `m${seq}`, seq, role: 'assistant', content: `A${seq}` }],
+      });
+      expect(store.reloadYeaftMessages()).toBe(true);
+      chunk('recent', 100);
+      await Promise.resolve();
+      expect(sent).toHaveLength(2);
+      expect(sent.at(-1)).toMatchObject({ type: 'yeaft_load_more_history', beforeSeq: 100 });
+      expect(store.searchYeaftHistory('older match')).toBe(true);
+      const search = searchRequests[0];
+      expect(search).toMatchObject({ agentId: scope.agentId, sessionId: scope.sessionId, query: 'older match' });
+      chunk('older', 90);
+      await Promise.resolve();
+      expect(sent).toHaveLength(2);
+      expect(store.yeaftHasMoreHistory).toBe(true);
+      expect(store.handleYeaftHistorySearchResult({ ...search, results: [{ messageId: 'm10' }],
+        hasMore: true, nextBeforeSeq: 10 })).toBe(true);
+      expect(store.searchYeaftHistory('older match', { append: true })).toBe(true);
+      expect(searchRequests.at(-1)).toMatchObject({ beforeSeq: 10 });
+      expect(store.loadMoreYeaftHistory(1)).toBe(true);
+      expect(sent.at(-1)).toMatchObject({ type: 'yeaft_load_more_history', beforeSeq: 90 });
+      chunk('older', 80);
+      await Promise.resolve();
+      expect(sent).toHaveLength(3);
+    } finally { vi.useRealTimers(); }
   });
 
   it('projects resident history without reading message bodies or exposing prefetched and other Session rows', async () => {

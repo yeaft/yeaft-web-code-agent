@@ -63,6 +63,11 @@ async function open(page, url, mode, bossTarget = mode === 'cosmos', historyRequ
         if (msg.limit === 0) return;
         historyRequests.push(msg);
         const { requestId, sessionId, agentId, beforeSeq } = msg;
+        if (typeof deepHistory === 'function') {
+          deepHistory(msg, chunk => push({ type: 'yeaft_history_chunk', requestId, agentId, sessionId,
+            conversationId: `fixture-${agentId}`, mode: beforeSeq ? 'older' : 'recent', hasMore: true, ...chunk }));
+          return;
+        }
         const last = beforeSeq ? beforeSeq - 1 : 540;
         const first = beforeSeq ? Math.max(1, beforeSeq - msg.turns) : 41;
         const messages = Array.from({ length: last - first + 1 }, (_, index) => {
@@ -248,6 +253,52 @@ test('scrolling beyond 500 turns retains both ends until budget eviction and reo
 });
 
 for (const mode of ['classic', 'cosmos']) {
+  test(`${mode} prioritizes manual refresh over background scrollback and stops automatic backfill`, async ({ page, serverUrl }) => {
+    const requests = [];
+    const replies = [];
+    await open(page, serverUrl, mode, true, requests, (_request, send) => {
+      replies.push((seq, content, { latestSeq = seq, hasMore = true, role = 'user' } = {}) => send({
+        oldestSeq: seq, latestSeq, hasMore,
+        messages: [{ id: `m${seq}`, seq, role, content, userTurnId: `u${seq}` }],
+      }));
+    });
+    await page.keyboard.press('Alt+Q');
+    await active(page).toEqual(alpha.routeRef);
+    await expect.poll(() => replies.length).toBe(1);
+    replies[0](50, 'Previously loaded');
+    await expect.poll(() => replies.length).toBe(2);
+    expect(requests[1]).toMatchObject({ type: 'yeaft_load_more_history', beforeSeq: 50 });
+    const list = page.locator('.virtual-transcript-scroller:visible');
+    await expect(list.getByText('Previously loaded')).toBeVisible();
+    if (mode === 'classic') await select(page, alpha);
+    else await page.getByRole('button', { name: 'Refresh messages', exact: true }).click();
+    await expect.poll(() => replies.length).toBe(3);
+    expect(requests[2]).toMatchObject({ type: 'yeaft_load_history', agentId: 'alpha', sessionId: 'same' });
+    expect(requests[2].beforeSeq).toBeUndefined();
+    expect(requests[2].requestId).not.toBe(requests[1].requestId);
+    await expect(list.getByText('Previously loaded')).toBeVisible();
+
+    replies[2](60, 'Fresh tail');
+    await expect.poll(() => replies.length).toBe(4);
+    expect(requests[3]).toMatchObject({ type: 'yeaft_load_more_history', beforeSeq: 60 });
+    replies[1](40, 'Stale background result', { latestSeq: 50 });
+    replies[3](55, 'Backfilled assistant', { latestSeq: 60, role: 'assistant' });
+    await page.waitForFunction(() => {
+      const state = window.Pinia.useChatStore().activeYeaftHistoryState;
+      return state?.serverOldestFetchedSeq === 55 && !state.loading;
+    });
+    await expect(list.getByText('Fresh tail')).toBeVisible();
+    const contents = await page.evaluate(() => window.Pinia.useChatStore().messagesMap['fixture-alpha'].map(row => row.content));
+    expect(contents).toEqual(['Previously loaded', 'Backfilled assistant', 'Fresh tail']);
+    expect(requests).toHaveLength(4);
+
+    await list.locator('.load-more-hint').click();
+    await expect.poll(() => replies.length).toBe(5);
+    expect(requests[4]).toMatchObject({ type: 'yeaft_load_more_history', beforeSeq: 55 });
+    replies[4](54, 'Manually loaded older prompt', { latestSeq: 60, hasMore: false });
+    await expect(list.getByText('Manually loaded older prompt')).toBeVisible();
+  });
+
   test(`${mode} keeps slow native history recoverable and cached messages readable`, async ({ page, serverUrl }) => {
     test.setTimeout(65_000);
     await page.clock.install();

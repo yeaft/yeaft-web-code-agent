@@ -16,6 +16,40 @@ function seed(definition = task(), id = 'session_task') {
   h.close();
 }
 
+it('skips unchanged ordinary Sessions, notices replacements, and fences a stopped scan', async () => {
+  setup(); seed(undefined, 'session_task');
+  const dir = join(root, 'sessions');
+  createSession(dir, { id: 'session_chat', roster: [] }).close();
+  const { ScheduledTaskScheduler } = await schedulerModule();
+  const calls = [];
+  const scheduler = new ScheduledTaskScheduler({ yeaftDir: root, now: () => 1000,
+    dispatch: msg => calls.push(msg), isActive: () => false });
+  scheduler.start();
+  try {
+    const reads = [], original = scheduler.read.bind(scheduler);
+    scheduler.read = id => { reads.push(id); return original(id); };
+    await scheduler.tick();
+    expect(reads).not.toContain('session_chat');
+    expect(reads).toContain('session_task');
+    rmSync(join(dir, 'session_chat'), { recursive: true });
+    seed(task({ trigger: { type: 'schedule', scheduledFor: 900, recurrence: null } }), 'session_chat');
+    const pending = scheduler.tick();
+    scheduler.stop();
+    await pending;
+    expect(calls).toHaveLength(0);
+    scheduler.start();
+    await Promise.all([scheduler.tick(), scheduler.tick()]);
+    expect(calls.map(msg => msg.sessionId)).toEqual(['session_chat']);
+    rmSync(join(dir, 'session_task'), { recursive: true });
+    createSession(dir, { id: 'session_task', roster: [] }).close();
+    await scheduler.tick();
+    rmSync(join(dir, 'session_task'), { recursive: true });
+    seed(task({ trigger: { type: 'schedule', scheduledFor: 900, recurrence: null } }));
+    await scheduler.tick();
+    expect(calls.map(msg => msg.sessionId)).toEqual(['session_chat', 'session_task']);
+  } finally { scheduler.stop(); }
+});
+
 it('holds a run across routing and active work, rejects reentry, and preserves edits at completion', async () => {
   setup(); seed();
   const { ScheduledTaskScheduler } = await schedulerModule();

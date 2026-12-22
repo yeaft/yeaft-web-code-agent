@@ -5,6 +5,7 @@ import { fixtureDir } from '../../helpers/fixture-dir.js';
 import { join } from 'node:path';
 import ctx from '../../../agent/context.js';
 import * as bridge from '../../../agent/yeaft/web-bridge.js';
+import { flushAgentPerfTrace } from '../../../agent/yeaft/perf-trace.js';
 import { ConversationStore } from '../../../agent/yeaft/conversation/persist.js';
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
 import { DebugTrace, NullTrace } from '../../../agent/yeaft/debug-trace.js';
@@ -91,6 +92,36 @@ it('reports a disk error instead of committing an empty recent or older page', a
     { mode: 'older', requestId: 'second', _requestClientId: 'reader', error: 'history_load_failed' },
   ]);
   expect(events('history_loaded')).toHaveLength(0);
+});
+
+it('flushes a ready history burst before already scheduled slow check-phase work', async () => {
+  const { sessionId } = setup({});
+  const { sendToServer } = await import('../../../agent/connection/buffer.js');
+  const order = [];
+  ctx.ws.send = data => order.push(JSON.parse(data).type);
+  const background = new Promise(resolve => setImmediate(() => { order.push('background'); resolve(); }));
+  await Promise.all([sendToServer({ type: 'yeaft_output', sessionId }),
+    sendToServer({ type: 'yeaft_history_chunk', sessionId }), background]);
+  expect(order).toEqual(['yeaft_output', 'yeaft_history_chunk', 'background']);
+});
+
+it('traces socket completion separately without gating the queue or logging history bodies', async () => {
+  const { sessionId } = setup({});
+  const { sendToServer } = await import('../../../agent/connection/buffer.js');
+  const callbacks = [];
+  ctx.ws.bufferedAmount = 127;
+  ctx.ws.send = (_, cb) => callbacks.push(cb);
+  expect(await sendToServer({ type: 'yeaft_history_chunk', sessionId, mode: 'recent',
+    messages: [{ content: 'do-not-log-this' }], perfTraceId: 'socket-probe' })).toBe('sent');
+  expect(await sendToServer({ type: 'yeaft_output', sessionId })).toBe('sent');
+  expect(callbacks).toHaveLength(2);
+  callbacks[0](new Error('do-not-log-this'));
+  flushAgentPerfTrace(ctx.CONFIG);
+  const dir = join(root, 'perf-traces');
+  const log = readFileSync(join(dir, readdirSync(dir)[0]), 'utf8');
+  expect(log).not.toContain('do-not-log-this');
+  expect(JSON.parse(log.trim())).toMatchObject({ traceId: 'socket-probe', phase: 'history.socket_write',
+    ok: false, detail: { mode: 'recent', bufferedBytes: 127, current: true } });
 });
 
 it('keeps history and turn state in FIFO order without waiting one event loop per frame', async () => {
