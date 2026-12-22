@@ -407,6 +407,7 @@ export async function loadSession(options = {}) {
 
   /** Graceful shutdown: disconnect MCP and close runtime-owned resources. */
   async function shutdown() {
+    engine.closeResponsesSession();
     try {
       await mcpManager.disconnectAll();
     } catch {

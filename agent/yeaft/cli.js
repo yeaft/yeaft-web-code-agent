@@ -458,6 +458,9 @@ async function runREPL(config, args) {
     prompt: `yeaft> `,
   });
 
+  // No durable Session is created for the legacy REPL. Only its Responses
+  // socket needs a stable, process-local owner for this conversation.
+  let responsesReplId = randomUUID();
   let closeRequested = false;
   let lineQueue = Promise.resolve();
   let shutdownPromise = null;
@@ -745,6 +748,8 @@ async function runREPL(config, args) {
         }
 
         case 'clear':
+          engine.closeResponsesSession();
+          responsesReplId = randomUUID();
           conversationStore.clear();
           conversationMessages = [];
           console.log('Conversation history cleared (including persisted messages).');
@@ -795,6 +800,7 @@ async function runREPL(config, args) {
 
       for await (const event of engine.query({
         prompt: input,
+        responsesReplId,
         messages: conversationMessages,
         userEffort: args.modelEffort || null,
         ...(effectiveSceneId ? { vpPersona: { sceneId: effectiveSceneId } } : {}),

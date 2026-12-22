@@ -66,6 +66,7 @@ const MAIN_THREAD_ID = 'main';
 
 import { pickEffort, parseEffortPrefix, snapshotEffortDecision, stepDownRetryEffort, highestEffortAtOrBelow } from './effort.js';
 import { normalizeProtocolName } from './llm/router.js';
+import { ResponsesSession } from './llm/responses-session.js';
 import { bindProviderState, ProviderStateError, ProviderContextBudgetError } from './llm/provider-state.js';
 import {
   POST_COMPACT_CONTEXT_RATIO,
@@ -955,6 +956,9 @@ export class Engine {
 
   /** @type {{ scope: string, names: Set<string> }|null} — volatile conditional schemas for the live conversation. */
   #conversationToolActivation = null;
+  #responsesSession = new ResponsesSession();
+
+  closeResponsesSession() { this.#responsesSession.close(); }
 
   /** Derived post-response summaries, keyed by Session/VP/thread scope. */
   #postCompactSummaries = new Map();
@@ -2044,6 +2048,8 @@ export class Engine {
    *   every row generated as part of one externally accepted causal root.
    * @param {string[]} [params.agentSessionIds] - Host-authorized same-owner, same-Agent Session IDs for explicit HistorySearch scope only.
    * @param {string} [params.shareOwnerId] - Authenticated owner of saved Share items; never taken from tool input.
+   * @param {string} [params.responsesReplId] - Ephemeral scope for interactive CLI without a persistent Session.
+   * @param {ResponsesSession} [params.responsesSession] - Bridge-owned ordinary Web chat slot; never supplied by the wire.
    * @param {Function} [params.getPeerContext] - Bridge-owned bounded visible text
    *   updates, consumed at provider loop boundaries; never raw peer messages.
    * @param {string[]} [params.peerTurnIds] - Active peer executions whose durable
@@ -2065,9 +2071,16 @@ export class Engine {
     let terminalStopReason = 'error';
     let lastTurnNumber = 0;
     const publications = [];
+    // Web allocates a fresh execution thread per send. Its trusted bridge can
+    // lend us a conversation slot; direct/CLI queries stay thread-scoped.
+    const webSession = params.responsesSession;
+    const chat = (!params.scenario || params.scenario === 'chat') && !params.isSubAgent && !params.vpPersona?.subAgent;
+    const responsesTurn = chat ? (webSession || this.#responsesSession).begin(webSession
+      ? JSON.stringify(['web', params.inboundEnvelope?._sceneId || '', params.workDir || '', params.shareOwnerId || ''])
+      : null, params.responsesReplId) : null;
     try {
       const agentSessionIds = Array.isArray(params.agentSessionIds) ? params.agentSessionIds.slice() : null;
-      for await (const event of this.#queryLifecycle({ ...params, agentSessionIds })) {
+      for await (const event of this.#queryLifecycle({ ...params, agentSessionIds, responsesTurn })) {
         if (event?.type === 'response_presentation') publications.push(event.message);
         if (Number.isFinite(event?.turnNumber)) lastTurnNumber = event.turnNumber;
         if (event?.type === 'turn_end' && event.terminal === true) {
@@ -2098,6 +2111,7 @@ export class Engine {
         console.warn('[Engine] post-turn maintenance failed:', err?.message || err);
       }
     } finally {
+      responsesTurn?.finish(terminalEmitted && COMPLETED_STOP_REASONS.has(terminalStopReason) && !params.signal?.aborted);
       // A delivery intent is not a successful terminal state. Persist failures
       // (including consumers closing the generator) for reconnect/history replay.
       if (!terminalEmitted || !COMPLETED_STOP_REASONS.has(terminalStopReason)) {
@@ -2117,7 +2131,7 @@ export class Engine {
     }
   }
 
-  async *#queryLifecycle({ prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null, onSubAgentUsage = null } = {}) {
+  async *#queryLifecycle({ responsesTurn, prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null, onSubAgentUsage = null } = {}) {
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
       const error = new Error('prompt is required and must be a non-empty string');
       yield {
@@ -2209,6 +2223,7 @@ export class Engine {
     const runSignal = abortCtrl.signal;
 
     const retryLifecycle = {
+      responsesTurn,
       hasAbortEscrow: () => abortHadUnsettledTasks,
       pendingContinuation: null,
       lastPersistedPartial: null,
@@ -2886,6 +2901,12 @@ export class Engine {
     // Current-turn protocol stays on the live tape. Only the disposable
     // provider copy is compacted when its actual model-window budget is full.
     const turnStartIdx = resume?.turnStartIdx ?? conversationMessages.length - 1;
+    // Completed turns already covered by canonical history must not reappear
+    // as transient peer notes in a WebSocket continuation. A parallel peer's
+    // last output may not yet be durable at our user fence, so keep its feed.
+    const historyExecutions = retryLifecycle.responsesTurn?.lane ? new Set(conversationMessages.slice(0, turnStartIdx)
+      .filter(row => row.role === 'assistant' && row.responseKind === 'result' && row.turnId && !peerTurnIds.includes(row.turnId))
+      .map(row => row.turnId)) : null;
     let queryToolCount = resume?.queryToolCount ?? 0;
     const completedMutationKeys = resume?.completedMutationKeys ?? new Set();
     const priorMutationKeys = resume ? new Set(completedMutationKeys) : null;
@@ -3335,7 +3356,8 @@ export class Engine {
       // notes while resuming an Anthropic `pause_turn` server operation: the
       // continuation request must end on the exact paused assistant response.
       // Deferred updates drain as soon as the paused operation resolves.
-      const peerContext = !pendingServerOperation && typeof getPeerContext === 'function' ? getPeerContext() : '';
+      const webSocketChat = retryLifecycle.responsesTurn?.lane && /^wss?:/i.test(routedProvider?.baseUrl);
+      const peerContext = !pendingServerOperation && typeof getPeerContext === 'function' ? getPeerContext(webSocketChat ? historyExecutions : undefined) : '';
       if (typeof peerContext === 'string' && peerContext) {
         conversationMessages.push({ role: 'user', content: peerContext });
       }
@@ -3630,6 +3652,14 @@ export class Engine {
         let wireMessages = stripMetaForWire(pendingContinuationForRequest
           ? [...requestHistory, pendingContinuationForRequest]
           : requestHistory);
+        // The bridge adds a routing mention to the live prompt, not to the
+        // durable user row. Only project an exact, plain wrapper back to the
+        // canonical text; quoted, attached or otherwise augmented inputs stay intact.
+        if (webSocketChat && persistedQueryUser?.id && typeof persistedQueryUser.content === 'string'
+            && prompt === '@vp-' + requestIdentity.vpId + ' ' + persistedQueryUser.content) {
+          wireMessages = wireMessages.map(row => row.role === 'user' && row.id === persistedQueryUser.id && row.content === prompt
+            ? { ...row, content: persistedQueryUser.content } : row);
+        }
         // Publication metadata belongs to transcript/UI, including history
         // supplied on later turns. Only its plain summary enters model input.
         wireMessages = wireMessages.map(message => {
@@ -4085,6 +4115,7 @@ export class Engine {
           effort: resolvedEffort,
           effortConstraint,
           requestIdentity,
+          responsesTurn: retryLifecycle.responsesTurn,
           controlReentry,
           getHeadersTimeoutMs,
           onEffortDecision: decision => {

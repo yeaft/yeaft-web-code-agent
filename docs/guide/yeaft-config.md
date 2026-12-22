@@ -93,7 +93,11 @@ That's enough — the engine will run.
 | `protocol` | `'anthropic' \| 'openai-responses' \| 'openai-chat-completions' \| 'gemini'` | — | provider default wire protocol |
 | `models` | `(string \| ModelEntry)[]` | ✓ | supported model list |
 
-For **OpenAI Responses**, the base URL selects the transport. Keep `https://` for HTTP/SSE or use `wss://proxy.example/v1` for WebSocket. A local proxy without TLS can use `ws://127.0.0.1:6629/v1` (loopback only). The Agent adds `/responses` if needed. **Test WebSocket** checks the handshake only, not model availability. Use a separate provider for supported models. Within a tool loop, only an exact history prefix on the same connection can use `previous_response_id`. There is no silent HTTP fallback.
+For **OpenAI Responses**, the base URL selects the transport. Keep `https://` for HTTP/SSE or use `wss://proxy.example/v1` for WebSocket. A local proxy without TLS can use `ws://127.0.0.1:6629/v1` (loopback only). The Agent adds `/responses` if needed. **Test WebSocket** checks the handshake only, not model availability. Use a separate provider for supported models. There is no silent HTTP fallback.
+
+Ordinary Web chats cache an idle connection per Session and VP. CLI reuse is scoped to the conversation engine and thread. Separate conversations and concurrent requests never share an in-flight connection. After a successful turn, a connection can stay idle for up to five minutes. Each Agent process retains at most 32 such connections, evicting the oldest return first.
+
+Both tool loops and follow-up turns can send `previous_response_id` plus new input when the request settings and history prefix match on the same connection. Request parameters such as tool definitions are still sent. If history is compacted or completed tool or reasoning items leave context, the Agent sends the full current input without requiring a new handshake. A closed socket requires a new connection; response IDs are not recovered from disk. Fewer bytes on the wire do not imply proportionally fewer billed tokens.
 
 ### Model Entry
 

@@ -23,6 +23,7 @@ import { writeAtomic } from './storage/atomic.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { DEFAULT_YEAFT_DIR } from './init.js';
 import { Engine } from './engine.js';
+import { ResponsesSession } from './llm/responses-session.js';
 import {
   createSessionCollaboration, normalizeCollaborationScope, normalizeSessionPeer,
   sessionPeerPrompt, SESSION_COLLABORATION_CAPABILITY, SESSION_COLLABORATION_NATURAL_CAPABILITY, SESSION_COLLABORATION_TEXT_LIMIT,
@@ -700,8 +701,28 @@ const vpInboxes = new Map();
 const vpDrivers = new Map();
 /** @type {Map<string, import('./engine.js').Engine>} */
 const vpEngines = new Map();
+// One idle Responses slot per Session VP, independent of execution threads.
+const vpResponses = new Map();
+function responsesForVp(sessionId, vpId) {
+  const key = vpKey(sessionId, vpId);
+  if (!vpResponses.has(key)) vpResponses.set(key, new ResponsesSession());
+  return vpResponses.get(key);
+}
+function closeVpResponses(prefix = '') {
+  for (const [key, slot] of vpResponses) {
+    if (!key.startsWith(prefix)) continue;
+    slot.close();
+    vpResponses.delete(key);
+  }
+}
 /** @type {Map<string, string>} */
 const vpEngineConfigKeys = new Map();
+function clearVpEngines() {
+  closeVpResponses();
+  for (const engine of vpEngines.values()) engine.closeResponsesSession?.();
+  vpEngines.clear();
+  vpEngineConfigKeys.clear();
+}
 /** @type {Map<string, AbortController>} */
 const vpAborts = new Map();
 
@@ -984,6 +1005,7 @@ function retireCachedVpEngine(key, {
   if (!rescue) {
     try { engine.retireAsyncTasks?.(reason, { rescue: false }); } catch { /* best-effort */ }
   }
+  engine.closeResponsesSession?.();
   let aborted = false;
   try { aborted = engine.abort?.(reason) === true; } catch { /* best-effort */ }
   if (!aborted) {
@@ -1860,11 +1882,12 @@ async function classifyWithDeadline(params) {
   } finally { clearTimeout(timer); }
 }
 
-function peerVisibleContext(sessionId, ownTurnId, seen, sceneId) {
+function peerVisibleContext(sessionId, ownTurnId, seen, sceneId, historyExecutions) {
   const notes = [];
   let budget = 32000;
   for (const [turnId, row] of visibleExecutionText) {
     if (row.sessionId !== sessionId || turnId === ownTurnId || (!row.text && !row.prompt)) continue;
+    if (row.state === 'completed' && historyExecutions?.has(turnId)) continue;
     const previous = seen.get(turnId);
     const end = (row.textOffset || 0) + row.text.length;
     const state = row.state || 'running';
@@ -2021,6 +2044,7 @@ function invalidateGroupContext(sessionId, { abortRuntime = false } = {}) {
   if (!sessionId) return;
   sessionContexts.delete(sessionId);
   if (!abortRuntime) return;
+  closeVpResponses(`${sessionId}::`);
   const peerIngress = sessionPeerIntakes.get(sessionId);
   if (peerIngress) peerIngress.cancelled = true;
   clearFailedTurnRetries(sessionId);
@@ -3675,8 +3699,7 @@ export async function __testResetVpState() {
   clearFailedTurnRetries();
   vpInboxes.clear();
   vpDrivers.clear();
-  vpEngines.clear();
-  vpEngineConfigKeys.clear();
+  clearVpEngines();
   asyncTaskOwners.clear();
   sessionCopyEpochs.clear();
   modelReentryActivity.clear();
@@ -5407,6 +5430,7 @@ export function handleYeaftSessionRemoveMember(msg) {
     // Also drop the kicked VP's thread engines — the next time they're
     // added back they should start with fresh per-thread state.
     const removedPrefix = `${sessionId}::${vpId}::`;
+    closeVpResponses(`${sessionId}::`);
     for (const key of Array.from(vpEngines.keys())) {
       if (key.startsWith(removedPrefix)) {
         retireCachedVpEngine(key, { reason: 'session_member_removed', rescue: false });
@@ -7612,6 +7636,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       }
       let firstEngineEvent = false;
       const peerContextSeen = retry?.history.peerContextSeen || new Map();
+      const ordinaryChat = !retry && !inboundInjectedBy && !inboundEnvelope?._sessionPeer && !turnSessionMeta?.task;
       subAgentUsageSink = createSubAgentUsageSink({ conversationId: yeaftConversationId,
         sessionId, vpId, threadId, turnId, userTurnId: inboundEnvelope?._userTurnId }, event => {
         if (handlerCtx.queryProgressTerminal || vpAbort.signal.aborted) return;
@@ -7619,6 +7644,7 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         publishQueryProgress(handlerCtx);
       });
       for await (const event of vpEngine.query({
+        responsesSession: ordinaryChat ? responsesForVp(sessionId, vpId) : null,
         prompt,
         promptParts,
         messages: trimmedMessages,
@@ -7636,9 +7662,10 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
         // snapshot and this query's own tool replies during collaboration.
         getPeerContext: inboundEnvelope?._sessionPeer
           ? null
-          : () => {
+          : historyExecutions => {
             if (peerIsolationActive) return '';
-            const note = peerVisibleContext(sessionId, turnId, peerContextSeen, inboundEnvelope?._sceneId);
+            const note = peerVisibleContext(sessionId, turnId, peerContextSeen, inboundEnvelope?._sceneId,
+              historyExecutions);
             if (note) sawNonRootHumanContext = true;
             return note;
           },
@@ -9505,8 +9532,7 @@ export async function handleYeaftModelSwitch(msg) {
   // of going through handleYeaftUpdateSessionConfig(), so cached per-VP
   // Engines would otherwise keep the old effective config and drop newly
   // selected effort values until process restart.
-  vpEngines.clear();
-  vpEngineConfigKeys.clear();
+  clearVpEngines();
   asyncTaskOwners.clear();
 
   sendSessionEvent({
@@ -10065,8 +10091,7 @@ async function resetRuntimeSession() {
   turnAbortMeta.clear();
   vpInboxes.clear();
   vpDrivers.clear();
-  vpEngines.clear();
-  vpEngineConfigKeys.clear();
+  clearVpEngines();
   asyncTaskOwners.clear();
   sessionContexts.clear();
   sessionUserTurns.clear();
