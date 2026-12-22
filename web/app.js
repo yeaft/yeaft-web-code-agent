@@ -191,6 +191,19 @@ const App = {
       if (!owner || bossKeyCovered.value) return false;
       const rows = availableSessionHistoryRows(chatStore);
       if (!rows.length) return false;
+      if (step === 'unread') {
+        const available = new Map(rows.filter(row => row.runtimeProvider === 'yeaft')
+          .map(row => [row.catalogKey, row]));
+        for (const key of Object.keys(chatStore.yeaftUnreadSessionKeys).reverse()) {
+          const row = available.get(key);
+          if (!row) continue;
+          initialCosmosSession.value = null;
+          closeOldSurfaces();
+          // A normal selection clears just this unread flag and records a Back entry.
+          if (openSessionJump(row)) return true;
+        }
+        return false;
+      }
       return sessionNavigationHistory(chatStore, String(owner)).move(step, route => {
         const row = rows.find(candidate => sameSessionRoute(candidate.routeRef, route));
         if (!row || !canOpenSessionJump(row)) return false;

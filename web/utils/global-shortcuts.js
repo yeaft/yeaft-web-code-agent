@@ -58,7 +58,8 @@ export function sessionNavigationShortcutStep(event, bindings, doc = globalThis.
     && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229
     && !event.getModifierState?.('AltGraph');
   const matches = binding => deadAltE ? binding === 'Alt+E' : matchShortcut(event, binding);
-  const step = matches(bindings.previousSession) ? -1 : matches(bindings.nextSession) ? 1 : 0;
+  const step = matches(bindings.previousSession) ? -1 : matches(bindings.nextSession) ? 1
+    : matches(bindings.latestUnread) ? 'unread' : 0;
   return step && !isGlobalShortcutFocusBlocked(event, doc, { allowComposer: !deadAltE }) ? step : 0;
 }
 

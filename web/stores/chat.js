@@ -7704,12 +7704,11 @@ export const useChatStore = defineStore('chat', {
         && resolveAgentIdForSession(this, sessionId) === ownerAgentId;
       if (visible) return false;
       clearCosmosDismissedSignalsForScope(this, { agentId: ownerAgentId, sessionId });
-      if (this.yeaftUnreadSessionKeys?.[catalogKey]) return false;
-      this.yeaftUnreadSessionKeys = {
-        ...this.yeaftUnreadSessionKeys,
-        [catalogKey]: true,
-      };
-      return true;
+      // Non-numeric catalog keys retain arrival order, even within one millisecond.
+      // A later reply promotes an already unread Session without adding a second entry.
+      const { [catalogKey]: wasUnread, ...others } = this.yeaftUnreadSessionKeys || {};
+      this.yeaftUnreadSessionKeys = { ...others, [catalogKey]: true };
+      return !wasUnread;
     },
 
     markYeaftSessionRead(sessionId, agentId = null) {
