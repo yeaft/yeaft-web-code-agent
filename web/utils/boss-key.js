@@ -16,7 +16,7 @@ export function recentBossKeyAgents(sessions, now = Date.now()) {
 }
 const validId = value => typeof value === 'string' && value.trim() !== '' && value.length <= 512;
 
-/** A browser-local priority list. The first valid target per Agent wins. */
+/** An account priority list. The first valid target per Agent wins. */
 export function normalizeBossKeyTargets(value) {
   const targets = [];
   const seen = new Set();

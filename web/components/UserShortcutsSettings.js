@@ -5,7 +5,7 @@ export default {
   name: 'UserShortcutsSettings',
   components: { BossKeySettings },
   setup() {
-    const { preferences, ownerId, save, reset } = useUserShortcuts();
+    const { preferences, ownerId, syncError, save, reset } = useUserShortcuts();
     const recording = Vue.ref('');
     const error = Vue.ref(null);
     const suggestions = DEFAULT_BINDINGS;
@@ -32,11 +32,12 @@ export default {
       const result = reset();
       error.value = result.ok ? null : result;
     }
-    return { preferences, ownerId, recording, error, actions: SHORTCUT_ACTIONS, suggestions, persist, record, resetAll };
+    return { preferences, ownerId, syncError, recording, error, actions: SHORTCUT_ACTIONS, suggestions, persist, record, resetAll };
   },
   template: `
     <section class="user-shortcuts-settings" aria-labelledby="user-shortcuts-title">
       <h3 id="user-shortcuts-title">{{ $t('userShortcuts.title') }}</h3>
+      <p v-if="syncError" class="user-shortcuts-error" role="alert">{{ $t('userShortcuts.error.sync') }}</p>
       <div v-for="action in actions" :key="action" class="user-shortcuts-row">
         <div class="user-shortcuts-label">
           <span :id="'shortcut-label-' + action">{{ $t('userShortcuts.action.' + action) }}</span>

@@ -197,3 +197,12 @@ export const test = base.extend({
     await use(page);
   }
 });
+
+// Each shortcut scenario starts with a different legacy account snapshot.
+export const isolatedPreferencesTest = test.extend({
+  serverUrl: async ({ serverEnv }, use) => {
+    const server = new TestServer(await getAvailablePort());
+    Object.assign(server.env, serverEnv);
+    await useTestServer(server, started => use(started.url));
+  },
+});

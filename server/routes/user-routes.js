@@ -58,8 +58,42 @@ function isPlainObject(value) {
 }
 
 const preferenceFields = new Set([
-  'sidebarProjectsRatio', 'sidebarActionsCompact', 'sidebarCollapsedProjects', 'sidebarCollapsedSections', 'cosmosConfig',
+  'sidebarProjectsRatio', 'sidebarActionsCompact', 'sidebarCollapsedProjects', 'sidebarCollapsedSections', 'cosmosConfig', 'shortcuts',
 ]);
+// Reject stale tabs whose auth cookie now belongs to another account. Older clients omit the hint.
+function matchesPreferenceOwner(req, user) {
+  const owner = req.get('X-Preferences-Owner');
+  return !owner || owner === encodeURIComponent(CONFIG.skipAuth ? 'skip-auth' : String(user.id));
+}
+
+// Destinations are opaque bookmarks, not grants. Opening one still requires an authorized catalog row.
+function validShortcuts(value) {
+  if (!isPlainObject(value) || Object.keys(value).length !== 3
+      || !Number.isSafeInteger(value.revision) || value.revision < 1
+      || !isPlainObject(value.bindings) || !Array.isArray(value.bossKeyTargets)
+      || value.bossKeyTargets.length > 256) return false;
+  const actions = ['terminal', 'files', 'git', 'newSession', 'closeWorkbench', 'previousSession',
+    'nextSession', 'latestUnread', 'quickSend1', 'quickSend2', 'quickSend3', 'quickSend4', 'quickSend5', 'bossKey'];
+  const used = new Set();
+  if (Object.keys(value.bindings).length !== actions.length) return false;
+  for (const action of actions) {
+    const key = value.bindings[action];
+    if (key === '') continue;
+    if (typeof key !== 'string' || !/^(?:Ctrl\+)?(?:Meta\+)?(?:Alt\+)?(?:Shift\+)?[A-Z0-9]$/.test(key)
+        || !/^(Ctrl|Meta|Alt)\+/.test(key) || used.has(key)) return false;
+    used.add(key);
+  }
+  const agents = new Set();
+  for (const target of value.bossKeyTargets) {
+    if (!isPlainObject(target) || Object.keys(target).length !== 3
+        || !['yeaft', 'claude-code', 'copilot'].includes(target.runtimeProvider)
+        || ![target.agentId, target.sessionId].every(id => typeof id === 'string' && id.trim() && id.length <= 512)
+        || agents.has(target.agentId)) return false;
+    agents.add(target.agentId);
+  }
+  return true;
+}
+
 const unsafeMapKeys = new Set(['__proto__', 'constructor', 'prototype']);
 const cosmosConfigFields = new Set(['constants', 'planetBindings', 'drawerWidth', 'uiMode']);
 const cosmosPlanetIds = new Set(['mercury', 'venus', 'earth', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune']);
@@ -166,6 +200,7 @@ export function registerUserRoutes(app, {
       if (!user) {
         return res.status(404).json({ error: 'User not found' });
       }
+      if (!matchesPreferenceOwner(req, user)) return res.status(403).json({ error: 'Preference owner changed' });
       res.set('Cache-Control', 'private, no-store').json(userPreferencesDb.get(user.id));
     } catch (err) {
       console.error('Get preferences error:', err);
@@ -180,6 +215,7 @@ export function registerUserRoutes(app, {
         return res.status(404).json({ error: 'User not found' });
       }
 
+      if (!matchesPreferenceOwner(req, user)) return res.status(403).json({ error: 'Preference owner changed' });
       const body = req.body;
       if (!isPlainObject(body)
         || Object.keys(body).length === 0
@@ -192,17 +228,20 @@ export function registerUserRoutes(app, {
         || (Object.hasOwn(body, 'sidebarActionsCompact') && typeof body.sidebarActionsCompact !== 'boolean')
         || (Object.hasOwn(body, 'sidebarCollapsedProjects') && !isCollapseMap(body.sidebarCollapsedProjects))
         || (Object.hasOwn(body, 'sidebarCollapsedSections') && !isCollapseMap(body.sidebarCollapsedSections, true))
+        || (Object.hasOwn(body, 'shortcuts') && !validShortcuts(body.shortcuts))
         || (Object.hasOwn(body, 'cosmosConfig') && !isValidCosmosConfigPatch(body.cosmosConfig))) {
         return res.status(400).json({
           error: 'Expected a nonempty patch with only sidebarProjectsRatio (finite number between 0.15 and 0.85), '
             + 'sidebarActionsCompact (boolean), sidebarCollapsedProjects (boolean map, up to 1000 nonempty project IDs '
             + 'of at most 200 characters, excluding __proto__/constructor/prototype), '
             + 'sidebarCollapsedSections (boolean map with only projects/recents), and/or '
-            + 'cosmosConfig (validated constants, planetBindings, drawerWidth, uiMode)',
+            + 'shortcuts (revision, bindings, bossKeyTargets), cosmosConfig (validated constants, planetBindings, drawerWidth, uiMode)',
         });
       }
 
-      res.set('Cache-Control', 'private, no-store').json(userPreferencesDb.update(user.id, body));
+      const updated = userPreferencesDb.update(user.id, body);
+      if (!updated) return res.status(409).json({ error: 'Shortcut revision conflict' });
+      res.set('Cache-Control', 'private, no-store').json(updated);
     } catch (err) {
       console.error('Update preferences error:', err);
       res.status(500).json({ error: 'Failed to update preferences' });

@@ -33,6 +33,7 @@ export const en = {
   'userShortcuts.error.invalid': 'Use Ctrl, Meta or Alt with a letter or number; Shift is optional.',
   'userShortcuts.error.reserved': 'This combination conflicts with a browser or existing app shortcut.',
   'userShortcuts.error.conflict': 'This shortcut is already assigned to {action}. Clear it there first.',
+  'userShortcuts.error.sync': 'Could not save to your account. Check the latest settings and retry.',
   'userShortcuts.error.storage': 'Could not save preferences in this browser. Check browser storage permissions.',
   'userShortcuts.error.unauthenticated': 'Sign in before saving your shortcuts.',
 };
@@ -72,6 +73,7 @@ export const zhCN = {
   'userShortcuts.error.invalid': '请使用 Ctrl、Meta 或 Alt 搭配字母或数字，可加 Shift。',
   'userShortcuts.error.reserved': '该组合与浏览器或应用已有快捷键冲突。',
   'userShortcuts.error.conflict': '该组合已绑定“{action}”，请先清除原绑定。',
+  'userShortcuts.error.sync': '未能保存到账号，请确认最新设置后重试。',
   'userShortcuts.error.storage': '无法在此浏览器保存偏好，请检查浏览器存储权限。',
   'userShortcuts.error.unauthenticated': '请先登录再保存快捷键。',
 };

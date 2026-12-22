@@ -75,6 +75,18 @@ const App = {
     const sessionsStore = useSessionsStore();
     const authStore = useAuthStore();
     const userPreferences = useUserPreferences();
+    Vue.onMounted(() => {
+      window.addEventListener('focus', userPreferences.refresh);
+      document.addEventListener('visibilitychange', refreshWhenVisible);
+    });
+    Vue.onBeforeUnmount(() => {
+      window.removeEventListener('focus', userPreferences.refresh);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    });
+    function refreshWhenVisible() {
+      if (document.visibilityState === 'visible') void userPreferences.refresh();
+    }
+
     const creationsStore = useCreationsStore();
     const cosmicWebStore = useCosmicWebStore();
     const cosmosPage = Vue.ref(null);

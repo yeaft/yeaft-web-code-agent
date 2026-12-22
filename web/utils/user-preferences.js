@@ -64,6 +64,7 @@ function mergeCosmosConfig(base, patch) {
 
 function normalizePreferences(value) {
   return {
+    shortcuts: value?.shortcuts ?? null,
     sidebarActionsCompact: value?.sidebarActionsCompact === true,
     sidebarCollapsedProjects: normalizeCollapseMap(value?.sidebarCollapsedProjects),
     cosmosConfig: normalizeCosmosConfigPatch(value?.cosmosConfig),
@@ -119,6 +120,7 @@ export function createUserPreferencesState(auth, { request = (...args) => fetch(
     ...(keepalive ? { keepalive: true } : {}),
     headers: {
       'Content-Type': 'application/json',
+      'X-Preferences-Owner': encodeURIComponent(String(auth.userId)),
       ...(auth?.token ? { Authorization: `Bearer ${auth.token}` } : {}),
     },
   });
@@ -196,6 +198,10 @@ export function createUserPreferencesState(auth, { request = (...args) => fetch(
       if (generation !== expectedGeneration) return false;
       const { signal, done } = timedSignal(keepalive ? null : controller?.signal, SAVE_TIMEOUT_MS);
       try {
+        // An optimistic edit queued after a rejected edit must not reuse a remote device's revision.
+        if (patch.shortcuts && patch.shortcuts.revision !== (confirmed.shortcuts?.revision ?? 0) + 1) {
+          throw new Error('conflict');
+        }
         const response = await request('/api/user/preferences', {
           ...options(signal, { keepalive }), method: 'PATCH', body: JSON.stringify(patch),
         });
@@ -302,6 +308,7 @@ export function createUserPreferencesState(auth, { request = (...args) => fetch(
   ));
   return {
     preferences: Vue.readonly(preferences), ready: Vue.readonly(ready), error: Vue.readonly(error), pending,
+    saveShortcuts: shortcuts => savePatch({ shortcuts }),
     refresh, saveSidebarActionsCompact, saveSidebarProjectCollapsed, saveCosmosConfig,
     dispose() {
       generation++;
