@@ -127,6 +127,21 @@ export async function expectHoopsTimeline() {
     }
     if (id === 'crossover') {
       const clearance = play.map(({ capture: { players: { guard } } }) => guard.floor - guard.y);
+      // The defender crosses the driving lane on the near side of the camera.
+      // Keep the dribbler's head readable, even when their centres pass.
+      const overlap = play.filter(({ capture: { players: { hero, guard } } }) => Math.abs(hero.x - guard.x) < 10);
+      expect(overlap.length).toBeGreaterThan(5);
+      for (const { capture: { players: { hero, guard } } } of overlap) {
+        assert.ok(guard.foreground && guard.y - hero.y > 12, 'crossover: lost foreground separation');
+      }
+      // The outside shoe brakes before the defender falls. Check the actual
+      // sole vertices in court space, not just the head or shadow anchor.
+      const plant = play.slice(53, 65).map(({ capture: { players: { hero } } }) => {
+        const sole = contours(hero.shape).flat().filter(([, y]) => y + hero.y > hero.floor - 3);
+        assert.ok(sole.length, 'crossover: airborne during the stop');
+        return Math.max(...sole.map(([x]) => x + hero.x));
+      });
+      expect(Math.max(...plant) - Math.min(...plant)).toBeLessThan(5);
       // Source frames 13–16: the drive checks, but the defender carries on.
       const check = play.filter(frame => frame.beat === 'hesitation');
       const gain = role => check.at(-1).capture.players[role].x - check[0].capture.players[role].x;
