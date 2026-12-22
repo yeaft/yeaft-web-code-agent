@@ -62,7 +62,7 @@ const preferenceFields = new Set([
 ]);
 // Reject stale tabs whose auth cookie now belongs to another account. Older clients omit the hint.
 function matchesPreferenceOwner(req, user) {
-  const owner = req.get('X-Preferences-Owner');
+  const owner = req.headers?.['x-preferences-owner'];
   return !owner || owner === encodeURIComponent(CONFIG.skipAuth ? 'skip-auth' : String(user.id));
 }
 
