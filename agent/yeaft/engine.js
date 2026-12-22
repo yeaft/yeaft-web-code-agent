@@ -2048,6 +2048,7 @@ export class Engine {
    *   every row generated as part of one externally accepted causal root.
    * @param {string[]} [params.agentSessionIds] - Host-authorized same-owner, same-Agent Session IDs for explicit HistorySearch scope only.
    * @param {string} [params.shareOwnerId] - Authenticated owner of saved Share items; never taken from tool input.
+   * @param {string} [params.responsesReplId] - Ephemeral scope for interactive CLI without a persistent Session.
    * @param {ResponsesSession} [params.responsesSession] - Bridge-owned ordinary Web chat slot; never supplied by the wire.
    * @param {Function} [params.getPeerContext] - Bridge-owned bounded visible text
    *   updates, consumed at provider loop boundaries; never raw peer messages.
@@ -2076,7 +2077,7 @@ export class Engine {
     const chat = (!params.scenario || params.scenario === 'chat') && !params.isSubAgent && !params.vpPersona?.subAgent;
     const responsesTurn = chat ? (webSession || this.#responsesSession).begin(webSession
       ? JSON.stringify(['web', params.inboundEnvelope?._sceneId || '', params.workDir || '', params.shareOwnerId || ''])
-      : null) : null;
+      : null, params.responsesReplId) : null;
     try {
       const agentSessionIds = Array.isArray(params.agentSessionIds) ? params.agentSessionIds.slice() : null;
       for await (const event of this.#queryLifecycle({ ...params, agentSessionIds, responsesTurn })) {

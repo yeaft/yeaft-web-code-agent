@@ -469,6 +469,10 @@ export class OpenAIResponsesAdapter extends LLMAdapter {
     const exposure = { replayUnsafe: false, single: params.singleResponse === true,
       turn: this.#transport && !params.singleResponse ? params.responsesTurn : null };
     try {
+      if (exposure.turn?.replId && params.requestIdentity && !params.requestIdentity.sessionId) {
+        // Scope the WS projection only, never the Engine's transcript, tools or HTTP requests.
+        params = { ...params, requestIdentity: { ...params.requestIdentity, sessionId: 'repl:' + exposure.turn.replId } };
+      }
       yield* this.#streamResponse(params, exposure);
     } catch (error) {
       if (exposure.replayUnsafe && error && typeof error === 'object' && !(error instanceof LLMAbortError)) error.replayUnsafe = true;

@@ -16,7 +16,7 @@ export class ResponsesSession {
     this.#idle = null;
   }
 
-  begin(lane) {
+  begin(lane, replId) {
     const generation = ++this.#generation;
     let entry = this.#idle;
     this.#idle = null;
@@ -24,7 +24,7 @@ export class ResponsesSession {
     let updated = false;
     let finished = false;
     return {
-      lane,
+      lane, replId,
       take() {
         const prior = entry;
         entry = null;

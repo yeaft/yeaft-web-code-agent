@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -318,3 +318,28 @@ it('checks out exclusively, rejects late returns and bounds only parked sockets'
   for (const slot of slots) slot.close();
   await vi.waitFor(() => expect(server.clients.size).toBe(0));
 });
+
+it('continues a sessionless CLI REPL and starts fresh after /clear', async ({ onTestFinished }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'yeaft-response-repl-'));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const { provider, connections, requests } = await fixture((ws, send, n) => {
+    send({ type: 'response.output_text.delta', delta: 'ok' });
+    send(done([text], 'r' + n));
+  });
+  writeFileSync(join(dir, 'models_dev_cache.json'), '{}');
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ providers: [provider],
+    primaryModel: params().model, fastModel: params().model, language: 'en' }));
+  const run = promisify(execFile)(process.execPath, [resolve('agent/yeaft/cli.js'), '--interactive', '--skip-mcp', '--skip-skills'], {
+    cwd: dir, timeout: 20_000,
+    env: { ...process.env, YEAFT_DIR: dir, YEAFT_SKIP_MANAGED_CLI_INSTALLS: 'true' },
+  });
+  run.child.stdin.end('one\ntwo\n/clear\nthree\n/exit\n');
+  await run;
+  expect(requests).toHaveLength(3);
+  expect(connections).toHaveLength(2);
+  expect(requests[1].previous_response_id).toBe('r1');
+  expect(requests[1].input).toEqual([{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'two' }] }]);
+  expect(requests[2]).not.toHaveProperty('previous_response_id');
+  expect(requests[2].prompt_cache_key).not.toBe(requests[1].prompt_cache_key);
+  await vi.waitFor(() => expect(server.clients.size).toBe(0));
+}, 30_000);
