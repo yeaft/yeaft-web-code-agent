@@ -53,7 +53,7 @@ for (const width of [1280, 390]) {
     await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
     const after = await reply.boundingBox();
     expect(after.width).toBe(before.width);
-    expect(after.height).toBe(before.height);
+    expect(after.height).toBeCloseTo(before.height, 2); // Firefox fractional rect precision
     expect(Math.abs(after.y - before.y)).toBeLessThan(1); // scrollTop rounds to a CSS pixel
   });
 }
