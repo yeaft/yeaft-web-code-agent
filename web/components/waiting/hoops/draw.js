@@ -23,7 +23,7 @@ export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdro
   }
   drawCourt(ctx, camera, colors, width);
   for (const player of Object.values(players)) {
-    shadow(ctx, camera.x(player.shadow), camera.y(player.floor), player.scale * camera.k * 19, colors.ink, 0.1);
+    shadow(ctx, camera.x(player.shadow), camera.y(player.floor), player.scale * camera.k * 19, colors.ink, 0.1 * (player.opacity ?? 1));
   }
   const lift = Math.max(0, ball.floor - ball.y - ball.radius);
   shadow(ctx, drawn.x, camera.y(ball.floor), drawn.radius, colors.ink, 0.19 / (1 + lift / 40));

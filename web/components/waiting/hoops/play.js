@@ -2,6 +2,9 @@
 import { choreograph } from './choreography.js';
 import side from './side.js';
 import front from './front.js';
+import floater from './floater.js';
+import crossover from './crossover.js';
+import deep from './deep.js';
 
 // Keep the lens planted through the change of direction. Only pull back
 // for the shot. On the sideline, follow the ball as the players leave frame.
@@ -16,10 +19,33 @@ const possessions = [
   },
   {
     ...front, id: 'pullup', worth: 2, baseline: true, guardScale: 0.87,
-    gather: 46, release: 72, angle: 50, pan: 590,
-    close: [411, -123, 174], wide: [373, -128, 332], settle: [369, -102, 254],
-    beats: [[0, 'handle'], [34, 'bounce'], [46, 'gather'], [56, 'rise']],
-    stills: [3, 21, 34, 46, 56, 70, 95],
+    gather: 158, release: 184, angle: 50, pan: 590,
+    close: [389, -128, 180], wide: [373, -128, 332], settle: [369, -102, 254],
+    beats: [[0, 'handle'], [58, 'hesitation'], [82, 'escape'], [146, 'bounce'], [158, 'gather'], [168, 'rise']],
+    stills: [12, 42, 64, 78, 102, 115, 146, 158, 168, 182, 207],
+  },
+  {
+    ...crossover, id: 'crossover', worth: 3, baseline: false, guardScale: 1.055,
+    gather: 156, release: 254, angle: 49.8, pan: 710,
+    close: [-150, -37, 162], wide: [65, -112, 362], settle: [69, -92, 295],
+    beats: [[0, 'handle'], [98, 'hesitation'], [110, 'escape'], [156, 'gather'], [238, 'rise']],
+    stills: [6, 44, 68, 107, 130, 149, 183, 226, 245, 257, 283],
+  },
+  {
+    ...floater, id: 'floater', worth: 2, baseline: true, guardScale: 0.93,
+    gather: 80, release: 160, angle: 59, pan: 840,
+    close: [427, -110, 178], wide: [342, -108, 254], settle: [286, -102, 244],
+    follow: { y: -187, height: 146 }, fadeOut: true,
+    beats: [[0, 'handle'], [57, 'escape'], [80, 'gather'], [137, 'rise']],
+    stills: [7, 28, 48, 65, 87, 107, 127, 148, 160, 173],
+  },
+  {
+    ...deep, id: 'deep', worth: 3, baseline: false, guardScale: 1.025,
+    gather: 28, release: 68, angle: 48, pan: 730,
+    close: [-305, -48, 151], wide: [-10, -142, 408], settle: [310, -102, 247],
+    follow: { y: -282, height: 306 },
+    beats: [[0, 'handle'], [21, 'bounce'], [28, 'gather'], [57, 'rise']],
+    stills: [2, 12, 21, 31, 42, 53, 65, 79, 109],
   },
 ];
 
