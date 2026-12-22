@@ -140,7 +140,7 @@ export default {
               <label class="llm-field-label">{{ $t('settings.llm.baseUrl') }}</label>
               <input type="text" class="sp-input" v-model="provider.baseUrl"
                 :aria-label="$t('settings.llm.baseUrl')" :placeholder="$t('settings.llm.baseUrlPlaceholder')" @input="markDirty" />
-              <template v-if="provider.protocol === 'openai-responses'">
+              <template v-if="provider.protocol === 'openai-responses' || (!provider.protocol && isSocketUrl(provider.baseUrl))">
                 <small class="llm-field-hint">{{ $t('settings.llm.wsHint') }}</small>
                 <template v-if="isSocketUrl(provider.baseUrl)">
                   <button type="button" class="sp-btn" :disabled="discoveringModels || !provider.apiKey || !agentOnline" @click="checkSocket(idx)">

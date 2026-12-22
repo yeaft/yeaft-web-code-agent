@@ -2,6 +2,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { Engine } from '../../../agent/yeaft/engine.js';
@@ -146,4 +149,79 @@ it('does not replay, run partial tools or hang on error frames, malformed JSON, 
     baseUrl: `ws://127.0.0.1:${server.address().port}/v1`, apiKey: 'fixture', streamIdleTimeoutMs: 40 }] });
   await expect(collect(timed.stream(params()))).rejects.toMatchObject({ name: 'LLMStreamIdleTimeoutError', replayUnsafe: true });
   expect(requests).toHaveLength(5);
+});
+
+it('keeps localhost catalog and Upgrade off the environment proxy even when NO_PROXY is empty', async () => {
+  const proxyHit = vi.fn();
+  const proxy = createServer((req, res) => { proxyHit(); res.writeHead(403).end(); });
+  proxy.on('connect', (req, socket) => { proxyHit(); socket.destroy(); });
+  const catalog = createServer((req, res) => res.end(JSON.stringify({ data: [{ id: 'gpt-5' }] })));
+  const ws = new WebSocketServer({ server: catalog });
+  try {
+    for (const app of [proxy, catalog]) {
+      app.listen(0, '127.0.0.1');
+      await once(app, 'listening');
+    }
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) if (/^(https?|no|all)_proxy$/i.test(key)) delete env[key];
+    const httpProxy = `http://127.0.0.1:${proxy.address().port}`;
+    await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+      import { discoverLlmModels } from './agent/llm-model-discovery.js';
+      for (const providerType of ['openai-compatible', 'responses-websocket']) {
+        await discoverLlmModels({ providerType, baseUrl: 'ws://localhost:${catalog.address().port}/v1', apiKey: 'fixture' });
+      }
+    `], { timeout: 10000, env: { ...env, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: httpProxy, HTTPS_PROXY: httpProxy, NO_PROXY: '' } });
+    expect(proxyHit).not.toHaveBeenCalled();
+  } finally {
+    for (const client of ws.clients) client.terminate();
+    ws.close();
+    proxy.close();
+    catalog.close();
+  }
+}, 15000);
+
+it('re-admits one full WS request only for a first-frame stale ID rejection, without rerunning the tool', async () => {
+  const { router, requests, connections } = await fixture((ws, send, n) => {
+    if (n === 1) send(done([call]));
+    else if (n === 2) send({ type: 'error', status: 400, error: { code: 'previous_response_not_found' } });
+    else send(done());
+  });
+  const req = params();
+  const guard = vi.fn();
+  const out = await collect(router.stream(req));
+  expect(out.filter(event => event.type === 'tool_call')).toHaveLength(1);
+  const providerState = out.find(event => event.type === 'provider_state').providerState;
+  req.messages.push({ role: 'assistant', content: '', toolCalls: [{ id: 'tc', name: 'FileRead', input: {} }], providerState },
+    { role: 'tool', toolCallId: 'tc', content: 'already ran' });
+  const result = await collect(router.stream({ ...req, onRequestStart: guard }));
+  expect(result.filter(event => event.type === 'tool_call')).toHaveLength(0);
+  expect(result.at(-1)).toMatchObject({ type: 'stop', stopReason: 'end_turn' });
+  expect(guard).toHaveBeenCalledTimes(2);
+  expect(connections).toHaveLength(2);
+  expect(requests[1].previous_response_id).toBe('r1');
+  expect(requests[2]).not.toHaveProperty('previous_response_id');
+  expect(requests[2].input).toEqual([...requests[0].input, call, ...requests[1].input]);
+});
+
+it('closes on Stop during a tool and never retries a stale-ID error after acceptance', async () => {
+  const { router, requests } = await fixture((ws, send, n) => {
+    if (n <= 2) send(done([call]));
+    else {
+      send({ type: 'response.created', response: { id: 'accepted' } });
+      send({ type: 'error', error: { code: 'previous_response_not_found' } });
+    }
+  });
+  const controller = new AbortController();
+  await collect(router.stream({ ...params(), signal: controller.signal }));
+  controller.abort();
+  await vi.waitFor(() => expect(server.clients.size).toBe(0));
+  const req = params();
+  const out = await collect(router.stream(req));
+  const providerState = out.find(event => event.type === 'provider_state').providerState;
+  req.messages.push({ role: 'assistant', content: '', toolCalls: [{ id: 'tc', name: 'FileRead', input: {} }], providerState },
+    { role: 'tool', toolCallId: 'tc', content: 'already ran' });
+  const events = await collect(router.stream(req));
+  expect(requests[2].previous_response_id).toBe('r1');
+  expect(events.at(-1)).toMatchObject({ type: 'error', retryable: false, replayUnsafe: true });
+  expect(requests).toHaveLength(3);
 });

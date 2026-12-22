@@ -1,3 +1,4 @@
+import { Agent } from 'undici';
 import { responsesSocketUrl } from './yeaft/llm/responses-endpoint.js';
 import { getApiToken, copilotRequestHeaders } from './yeaft/llm/credentials/github-copilot.js';
 import { GEMINI_BASE_URL, geminiModelsUrl } from './yeaft/llm/gemini-endpoint.js';
@@ -114,6 +115,9 @@ export async function discoverGitHubCopilotModels({ fetchFn = fetch, getTokenFn 
   }
 }
 
+// A cleartext loopback bearer must not enter an environment or global proxy.
+const directLoopback = new Agent();
+
 export function openAIModelsUrl(baseUrl) {
   const raw = String(baseUrl || '').trim();
   if (!raw) throw new Error('OpenAI-compatible discovery requires a base URL.');
@@ -121,6 +125,7 @@ export function openAIModelsUrl(baseUrl) {
   const url = new URL(socketUrl || raw);
   if (socketUrl) {
     url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
+    if (url.protocol === 'http:' && url.hostname === 'localhost') url.hostname = '127.0.0.1';
     url.pathname = url.pathname.replace(/\/responses$/, '/models');
     return url.toString();
   }
@@ -141,6 +146,7 @@ export async function discoverOpenAICompatibleModels({ baseUrl, apiKey, fetchFn 
   const url = openAIModelsUrl(baseUrl);
   const res = await fetchFn(url, {
     method: 'GET',
+    ...(socketUrl?.startsWith('ws:') ? { dispatcher: directLoopback } : {}),
     ...(socketUrl ? { redirect: 'error', signal: AbortSignal.timeout(10000) } : {}),
     headers: {
       Authorization: `Bearer ${apiKey}`,

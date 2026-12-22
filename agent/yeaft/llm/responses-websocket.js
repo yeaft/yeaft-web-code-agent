@@ -16,7 +16,7 @@ function connect(url, apiKey, signal, handshakeTimeout) {
     if (signal?.aborted) return reject(new LLMAbortError());
     const socket = new WebSocket(url, {
       headers: { Authorization: `Bearer ${apiKey}` }, handshakeTimeout,
-      maxPayload: DEFAULT_SSE_MAX_LINE_BYTES, perMessageDeflate: false,
+      maxPayload: DEFAULT_SSE_MAX_LINE_BYTES, perMessageDeflate: false, agent: false,
       // Do not allow hosts-file overrides to send a cleartext bearer token elsewhere.
       ...(new URL(url).hostname === 'localhost' && url.startsWith('ws:')
         ? { lookup: (_name, _opts, done) => done(null, '127.0.0.1', 4), family: 4 } : {}),
@@ -54,12 +54,14 @@ export async function checkResponsesSocket({ baseUrl, apiKey }) {
 function receive(socket, signal, timeout, onResponseHeaders) {
   let controller;
   let ended = false;
+  const firstFrame = Promise.withResolvers();
   let first = true;
   const timer = setTimeout(() => fail(new LLMHeadersTimeoutError()), timeout);
   const abort = () => fail(new LLMAbortError());
   const closed = () => fail(new LLMServerError('Responses WebSocket closed before completion', 0));
   function detach() {
     ended = true;
+    firstFrame.resolve(false);
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
     socket.off('message', message).off('close', closed).off('error', closed);
@@ -76,6 +78,9 @@ function receive(socket, signal, timeout, onResponseHeaders) {
       if (typeof event?.type !== 'string') throw new Error();
       if (first) {
         first = false;
+        // Only a definitive rejection before any accepted event is safe to resend.
+        firstFrame.resolve(event.type === 'error' && !event.response
+          && ['previous_response_not_found', 'previous_response_id_not_found'].includes(event.error?.code || event.code));
         clearTimeout(timer);
         onResponseHeaders?.();
       }
@@ -100,7 +105,7 @@ function receive(socket, signal, timeout, onResponseHeaders) {
   }, new ByteLengthQueuingStrategy({ highWaterMark: 256 * 1024 }));
   signal?.addEventListener('abort', abort, { once: true });
   socket.on('message', message).once('close', closed).once('error', closed);
-  return { response: new Response(stream, { headers: { 'content-type': 'text/event-stream' } }), detach };
+  return { stale: firstFrame.promise, response: new Response(stream, { headers: { 'content-type': 'text/event-stream' } }), detach };
 }
 
 /** Adapter-local. Engine creates a fresh identity object per query. Never share
@@ -108,13 +113,14 @@ function receive(socket, signal, timeout, onResponseHeaders) {
 export class ResponsesWebSocket {
   #idle = new WeakMap();
 
-  async dispatch({ url, apiKey, body, context, identity, signal, beforeRequestDispatch, onRequestStart,
-    getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes, exposure }) {
+  async dispatch(options, fresh = false) {
+    const { url, apiKey, body, context, identity, signal, beforeRequestDispatch, onRequestStart,
+      getHeadersTimeoutMs, onResponseHeaders, maxRequestBodyBytes, exposure } = options;
     const owner = requestOwner(identity);
     const key = !exposure.single && owner && context.capabilities.nativeReasoningState && !body.conversation && !body.background ? identity : null;
     const { input, stream, ...params } = body;
     const scope = key && digest([owner, context.origin, params]);
-    const prior = key && this.#idle.get(key);
+    const prior = !fresh && key && this.#idle.get(key);
     let socket;
     let receiveLease;
     let saved = false;
@@ -124,8 +130,7 @@ export class ResponsesWebSocket {
       if (!saved) socket?.terminate();
     };
     if (prior) {
-      this.#idle.delete(key);
-      clearTimeout(prior.timer);
+      prior.discard();
       socket = prior.socket;
       socket.off('close', prior.discard).off('message', prior.unexpected);
       if (socket.readyState === WebSocket.OPEN && scope === prior.scope && input.length > prior.length
@@ -152,20 +157,27 @@ export class ResponsesWebSocket {
     receiveLease = receive(socket, signal, timeout, onResponseHeaders);
     exposure.replayUnsafe = true;
     socket.send(serialized, error => { if (error) socket.terminate(); });
+    if (frame.previous_response_id && await receiveLease.stale) {
+      exposure.release();
+      exposure.replayUnsafe = false;
+      return this.dispatch(options, true);
+    }
     exposure.commit = (id, output) => {
       if (!key || !stream || typeof id !== 'string' || !id || signal?.aborted || socket.readyState !== WebSocket.OPEN) return;
       const prefix = digest([...input, ...output]);
       const old = this.#idle.get(key);
-      if (old) { clearTimeout(old.timer); old.socket.terminate(); }
-      const timer = setTimeout(() => socket.terminate(), 60000).unref();
+      if (old) { old.discard(); old.socket.terminate(); }
+      const unexpected = () => socket.terminate();
+      const timer = setTimeout(unexpected, 60000).unref();
+      signal?.addEventListener('abort', unexpected, { once: true });
       const discard = () => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', unexpected);
         if (this.#idle.get(key)?.socket === socket) this.#idle.delete(key);
       };
       socket.once('close', discard);
-      const unexpected = () => socket.terminate();
       socket.once('message', unexpected);
-      this.#idle.set(key, { scope, prefix, length: input.length + output.length, id, socket, timer, discard, unexpected });
+      this.#idle.set(key, { scope, prefix, length: input.length + output.length, id, socket, discard, unexpected });
       saved = true;
     };
     return { response: receiveLease.response, body: frame, effectiveContext: context };
