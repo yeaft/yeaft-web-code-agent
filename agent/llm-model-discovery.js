@@ -1,3 +1,5 @@
+import { Agent } from 'undici';
+import { responsesSocketUrl } from './yeaft/llm/responses-endpoint.js';
 import { getApiToken, copilotRequestHeaders } from './yeaft/llm/credentials/github-copilot.js';
 import { GEMINI_BASE_URL, geminiModelsUrl } from './yeaft/llm/gemini-endpoint.js';
 import {
@@ -113,10 +115,21 @@ export async function discoverGitHubCopilotModels({ fetchFn = fetch, getTokenFn 
   }
 }
 
+// A cleartext loopback bearer must not enter an environment or global proxy.
+let directLoopback;
+
 export function openAIModelsUrl(baseUrl) {
   const raw = String(baseUrl || '').trim();
   if (!raw) throw new Error('OpenAI-compatible discovery requires a base URL.');
-  const url = new URL(raw);
+  const socketUrl = responsesSocketUrl(raw);
+  const url = new URL(socketUrl || raw);
+  if (socketUrl) {
+    url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
+    if (url.protocol === 'http:' && url.hostname === 'localhost') url.hostname = '127.0.0.1';
+    // Root proxies often redirect /models; never follow redirects carrying credentials.
+    url.pathname = url.pathname === '/responses' ? '/v1/models' : url.pathname.replace(/\/responses$/, '/models');
+    return url.toString();
+  }
   const pathname = url.pathname.replace(/\/+$/, '');
   if (pathname.endsWith('/models')) {
     url.pathname = pathname;
@@ -130,9 +143,12 @@ export function openAIModelsUrl(baseUrl) {
 
 export async function discoverOpenAICompatibleModels({ baseUrl, apiKey, fetchFn = fetch } = {}) {
   if (!apiKey) throw new Error('OpenAI-compatible discovery requires an API key.');
+  const socketUrl = responsesSocketUrl(baseUrl);
   const url = openAIModelsUrl(baseUrl);
   const res = await fetchFn(url, {
     method: 'GET',
+    ...(socketUrl?.startsWith('ws:') ? { dispatcher: directLoopback ??= new Agent() } : {}),
+    ...(socketUrl ? { redirect: 'error', signal: AbortSignal.timeout(10000) } : {}),
     headers: {
       Authorization: `Bearer ${apiKey}`,
       Accept: 'application/json',
@@ -140,12 +156,16 @@ export async function discoverOpenAICompatibleModels({ baseUrl, apiKey, fetchFn 
   });
   if (!res.ok) throw new Error(`Model discovery failed: HTTP ${res.status}`);
   const payload = await readJson(res);
-  const models = parseModelPayload(payload);
+  const catalog = Array.isArray(payload) ? payload : payload?.data ?? payload?.models;
+  // Respect explicit endpoint declarations. A missing catalog capability is not a denial.
+  const models = socketUrl && Array.isArray(catalog) ? uniqueIds(catalog.filter(entry =>
+    !Array.isArray(entry?.supported_endpoints) || entry.supported_endpoints.includes('ws:/responses')
+  )) : parseModelPayload(payload);
   if (models.length === 0) throw new Error('Model discovery returned no models.');
   return {
     provider: { baseUrl, protocol: 'openai-responses' },
     models,
-    providerModels: providerModelsFromIds(models),
+    providerModels: socketUrl ? models : providerModelsFromIds(models),
     source: 'live',
     warning: null,
   };
@@ -155,6 +175,10 @@ export async function discoverLlmModels(options = {}) {
   const providerType = options.providerType || options.provider || options.preset;
   if (providerType === 'github-copilot') return discoverGitHubCopilotModels(options);
   if (providerType === 'gemini' || options.protocol === 'gemini') return discoverGeminiModels(options);
+  if (providerType === 'responses-websocket') {
+    const { checkResponsesSocket } = await import('./yeaft/llm/responses-websocket.js');
+    return checkResponsesSocket(options);
+  }
   if (providerType === 'openai-compatible') return discoverOpenAICompatibleModels(options);
   throw new Error(`Unsupported provider preset: ${providerType || '(missing)'}`);
 }

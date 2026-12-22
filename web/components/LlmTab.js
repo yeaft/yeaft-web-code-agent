@@ -139,7 +139,16 @@ export default {
             <div v-if="!isManagedProvider(provider)" class="llm-field">
               <label class="llm-field-label">{{ $t('settings.llm.baseUrl') }}</label>
               <input type="text" class="sp-input" v-model="provider.baseUrl"
-                :placeholder="$t('settings.llm.baseUrlPlaceholder')" @input="markDirty" />
+                :aria-label="$t('settings.llm.baseUrl')" :placeholder="$t('settings.llm.baseUrlPlaceholder')" @input="markDirty" />
+              <template v-if="provider.protocol === 'openai-responses' || (!provider.protocol && isSocketUrl(provider.baseUrl))">
+                <small class="llm-field-hint">{{ $t('settings.llm.wsHint') }}</small>
+                <template v-if="isSocketUrl(provider.baseUrl)">
+                  <button type="button" class="sp-btn" :disabled="discoveringModels || !provider.apiKey || !agentOnline" @click="checkSocket(idx)">
+                    {{ $t(socketCheck?.provider === provider && socketCheck.pending ? 'settings.llm.wsChecking' : 'settings.llm.wsCheck') }}
+                  </button>
+                  <small role="status" class="llm-field-hint" :class="{ 'sp-error-text': socketCheck?.error }">{{ socketCheck?.provider === provider ? socketCheck.message : '' }}</small>
+                </template>
+              </template>
             </div>
 
             <div v-if="!isManagedProvider(provider)" class="llm-field">
@@ -358,6 +367,7 @@ export default {
       showApiKey: {},
       showPresetPicker: false,
       discoveringModels: false,
+      socketCheck: null,
       modelDiscoveryWarning: null,
       modelDiscoveryError: null,
       saveRefreshWarning: null,
@@ -445,6 +455,7 @@ export default {
       immediate: true
     },
     agentOnline(online) {
+      if (!online) this.cancelPendingDiscovery();
       // Auto-retry when agent comes online (and we haven't loaded yet)
       if (online && !this.currentConfig && this.effectiveAgentId) {
         this.requestConfig();
@@ -467,6 +478,31 @@ export default {
       } catch {
         this.$emit('message', this.$t('settings.msg.copyFailed'), true);
       }
+    },
+
+    isSocketUrl(url) {
+      return /^wss?:/i.test((url || '').trim());
+    },
+
+    async checkSocket(idx) {
+      const agentId = this.effectiveAgentId;
+      const provider = this.editableProviders[idx];
+      if (!agentId || !this.agentOnline || !provider?.apiKey || !this.isSocketUrl(provider.baseUrl)) return;
+      this.cancelPendingDiscovery();
+      this.discoveringModels = true;
+      const requestId = `llm-discovery-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      this._pendingDiscovery = { agentId, requestId };
+      this.socketCheck = { provider, pending: true };
+      this.chatStore.sendWsMessage({ type: 'discover_llm_models', agentId, requestId,
+        providerType: 'responses-websocket', baseUrl: provider.baseUrl.trim(), apiKey: provider.apiKey });
+      const result = await this.waitForModelDiscovery(agentId, requestId);
+      if (this._pendingDiscovery?.requestId !== requestId) return;
+      this._pendingDiscovery = null;
+      this.discoveringModels = false;
+      if (this.socketCheck?.provider !== provider || this.editableProviders[idx] !== provider) return;
+      const ok = result.source === 'websocket-upgrade' && !result.error;
+      this.socketCheck = { provider, error: !ok, message: ok ? this.$t('settings.llm.wsSuccess')
+        : this.$t('settings.llm.wsFailure') + (result.error ? ' ' + result.error : '') };
     },
 
     async refreshGeminiModels(idx) {
@@ -562,6 +598,7 @@ export default {
     },
 
     cancelPendingDiscovery() {
+      this.socketCheck = null;
       const resolvePending = this._resolvePendingDiscovery;
       if (this._discoveryTimer) clearInterval(this._discoveryTimer);
       this._discoveryTimer = null;
@@ -956,6 +993,7 @@ export default {
     },
 
     markDirty() {
+      if (this.socketCheck) this.cancelPendingDiscovery();
       this.draftRevision += 1;
       this.isDirty = true;
     },

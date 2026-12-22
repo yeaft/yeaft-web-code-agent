@@ -93,6 +93,8 @@
 | `protocol` | `'anthropic' \| 'openai-responses' \| 'openai-chat-completions' \| 'gemini'` | — | provider 级默认 wire 协议 |
 | `models` | `(string \| ModelEntry)[]` | ✓ | 该 provider 支持的 model 列表 |
 
+**OpenAI Responses** 根据基础 URL 选择传输方式。保留 `https://` 走 HTTP/SSE，改成 `wss://proxy.example/v1` 走 WebSocket。本机未启用 TLS 的代理可用 `ws://127.0.0.1:6629/v1`（仅限回环）。Agent 会自动补上 `/responses`。**测试 WebSocket** 只验证握手，不调用模型。建议将支持 WebSocket 的模型单独配成一个提供商。同一工具循环内，只有连接仍在且历史前缀完全匹配时才使用 `previous_response_id` 增量续传；不会静默切换回 HTTP。
+
 ### Model entry
 
 两种 shape 可混用：

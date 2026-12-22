@@ -96,7 +96,8 @@ export function createProviderContext({ protocol, baseUrl, providerId, credentia
       parallelToolCalls: Boolean(endpoint) && capabilities.translation !== true && (capabilities.parallelToolCalls ?? true) === true,
       eagerInputStreaming: protocol === 'anthropic' && enabled('eagerInputStreaming'),
     },
-    diagnostics: { capabilitySource: capabilities.translation ? 'translation-disabled' : native ? 'native-endpoint' : 'custom-endpoint-protocol' },
+    diagnostics: { capabilitySource: capabilities.translation ? 'translation-disabled' : native ? 'native-endpoint'
+      : protocol === 'openai-responses' && /^wss?:/.test(endpoint) ? 'responses-websocket' : 'custom-endpoint-protocol' },
   };
 }
 
@@ -252,7 +253,8 @@ export function createProviderState({ context, identity, items, responseId, requ
     return null;
   }
   if (!Array.isArray(items) || !items.length) return null;
-  // On unverified custom Responses gateways, only persist native replay state
+  // Explicit WebSocket routes also need the exact output prefix for zero-reasoning tool turns.
+  // On unverified custom HTTP Responses gateways, only persist native replay state
   // when the gateway actually returned a validated encrypted reasoning item.
   // Gateways that omit encrypted reasoning keep legacy function_call replay.
   if (context.protocol === 'openai-responses'

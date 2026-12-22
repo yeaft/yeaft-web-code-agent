@@ -13,6 +13,7 @@ import { join } from 'path';
 import { DEFAULT_YEAFT_DIR } from './init.js';
 import { geminiEffortCatalog, getThinkingCapability, normalizeEffort, resolveCatalogEffort, normalizeProviderModels, parseModelRef, resolveMaxOutputTokens, serializeModelForPersistence } from './models.js';
 import { inferProtocolFromModelId, normalizeProtocolName } from './llm/router.js';
+import { responsesSocketUrl } from './llm/responses-endpoint.js';
 import { withGeminiDefault } from './llm/gemini-endpoint.js';
 import { clampYeaftField, normaliseTelemetrySection, normaliseYeaftSection } from './config.js';
 import { normaliseBrowserRuntimeSection, validateBrowserRuntimeUpdate } from '../browser-runtime/config.js';
@@ -258,6 +259,13 @@ export function updateLlmConfig(update, dir) {
       if ((!provider.baseUrl && provider.protocol !== 'gemini') || (provider.baseUrl && typeof provider.baseUrl !== 'string')) {
         return { error: `Provider "${provider.name}" must have a baseUrl` };
       }
+      try {
+        if (responsesSocketUrl(provider.baseUrl) && (pp && pp !== 'openai-responses'
+          || normalizeProviderModels(provider).some(model => (normalizeProtocolName(model.protocol) || pp
+            || inferProtocolFromModelId(model.id) || 'openai-responses') !== 'openai-responses'))) {
+          return { error: 'WebSocket URLs require OpenAI Responses for every model in this provider.' };
+        }
+      } catch (error) { return { error: error.message }; }
       if (!Array.isArray(provider.models) || provider.models.length === 0) {
         return { error: `Provider "${provider.name}" must have at least one model` };
       }
