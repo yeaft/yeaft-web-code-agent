@@ -4,14 +4,15 @@ import side from './side.js';
 import front from './front.js';
 
 // Keep the lens planted through the change of direction. Only pull back
-// for the shot, then let the players land before cutting to the next angle.
+// for the shot. On the sideline, follow the ball as the players leave frame.
 const possessions = [
   {
     ...side, id: 'stepback', worth: 3, baseline: false, guardScale: 0.9,
     gather: 100, release: 134, angle: 49, pan: 625,
-    close: [-52, -62, 157], wide: [50, -129, 342], settle: [64, -102, 274],
+    close: [-52, -62, 157], wide: [50, -129, 342], settle: [315, -102, 242],
+    follow: { y: -211, height: 180 },
     beats: [[0, 'handle'], [64, 'hesitation'], [76, 'escape'], [100, 'gather'], [122, 'rise']],
-    stills: [4, 24, 48, 72, 84, 96, 116, 132, 165],
+    stills: [4, 24, 48, 72, 84, 96, 116, 132, 153],
   },
   {
     ...front, id: 'pullup', worth: 2, baseline: true, guardScale: 0.87,

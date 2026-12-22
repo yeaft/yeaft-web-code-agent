@@ -55,8 +55,19 @@ export async function expectHoopsTimeline() {
       const paths = contours(player.shape);
       assert.ok(paths.length && paths.every(path => path.length >= 3), label);
       const vertices = paths.flat().map(([x, y]) => [player.x + x * player.scale, player.y + y * player.scale]);
-      assert.ok(vertices.every(([x, y]) => Math.abs(x - view.x) < 1.09 * view.height
-        && Math.abs(y - view.y) < 0.42 * view.height && y < player.floor + 5), label);
+      assert.ok(vertices.every(([, y]) => y < player.floor + 5), label);
+      if (frame.id === 'stepback' && frame.capture.sinceRelease > 300) {
+        // Both players must clear the picture and the 24px blend before
+        // their footage ends. The camera must never reveal them again.
+        if (frame.capture.sinceRelease >= 720) {
+          const below = vertices.every(([, y]) => y > view.y + 0.52 * view.height);
+          const left = vertices.every(([x]) => x < view.x - 1.4 * view.height);
+          assert.ok(below || left, label);
+        }
+      } else {
+        assert.ok(vertices.every(([x, y]) => Math.abs(x - view.x) < 1.09 * view.height
+          && Math.abs(y - view.y) < 0.42 * view.height), label);
+      }
       if (name === 'hero' && frame.capture.sinceRelease >= -220 && frame.capture.sinceRelease <= 0) {
         assert.ok(vertices.some(p => distance(p, ballXY) < radius + 3), `lost contact: ${label}`);
       }
@@ -94,11 +105,13 @@ export async function expectHoopsTimeline() {
     expect(finish.some(frame => frame.capture.ball.y > -12)).toBe(true);
     // The old clips ended before the ball dropped. A moving camera or a
     // sliding, frozen pose must not count as a follow-through or recovery.
+    const visible = side ? finish.filter(frame => frame.capture.sinceRelease < 720) : finish;
     for (const role of ['hero', 'guard']) {
-      const poses = finish.map(frame => frame.capture.players[role]);
+      const poses = visible.map(frame => frame.capture.players[role]);
       for (let i = 12; i < poses.length; i++) {
         assert.ok(poses.slice(i - 12, i).some(p => p.shape !== poses[i].shape), `${id}: frozen ${role} at ${i}`);
       }
+      if (side) continue;
       const recovery = poses.slice(through);
       expect(Math.abs(recovery.at(-1).x - recovery[0].x)).toBeGreaterThan(20);
     }
