@@ -69,14 +69,25 @@ export function choreograph(spec) {
       const { ball, ...hero } = sampleContour(spec.hero, frame, 1, true);
       const guard = sampleContour(spec.guard, frame / 2, spec.guardScale);
       const open = ease(elapsed, -spec.pan, 120);
-      const settle = ease(elapsed - path.flight, -310, 170);
-      const target = i => mix(spec.close[i], mix(spec.wide[i], spec.settle[i], settle), open);
-      const view = { x: target(0), y: target(1), height: target(2), baseline: spec.baseline };
       ball.held = frame >= spec.gather && elapsed < 0;
       if (elapsed >= 0) {
         [ball.x, ball.y] = path.position(elapsed);
         ball.floor *= 1 - Math.min(1, elapsed / path.flight);
       }
+      // The sideline footage ends on the landing. Tilt up with the shot,
+      // leaving room ahead of the ball until the rim takes over as focal point.
+      const { follow, close, wide } = spec;
+      const pan = follow ? ease(elapsed, 245, 740) : 0;
+      const settle = ease(elapsed - path.flight, follow ? -495 : -310, 170);
+      const sweep = follow ? ease(elapsed, 65, path.flight + 175) : settle;
+      const target = (i, peak) => {
+        const high = follow ? mix(wide[i], peak, pan) : wide[i];
+        return mix(close[i], mix(high, spec.settle[i], settle), open);
+      };
+      const view = {
+        x: mix(close[0], mix(wide[0], spec.settle[0], sweep), open),
+        y: target(1, follow?.y), height: target(2, follow?.height), baseline: spec.baseline,
+      };
       return { players: { hero, guard }, ball, view, sinceRelease: elapsed };
     },
   };
