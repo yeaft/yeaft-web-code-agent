@@ -164,7 +164,8 @@ test('Classic navigates across Agents and providers, skips a missing row, branch
   await page.keyboard.press('Alt+Q');
   const cover = page.locator('.boss-key-cover');
   await expect(cover.getByRole('main').getByRole('status')).toHaveText('Loading...');
-  for (const chord of ['Alt+W', 'Alt+E']) await page.keyboard.press(chord);
+  await page.evaluate(() => window.Pinia.useChatStore().markYeaftSessionUnread('middle', 'alpha'));
+  for (const chord of ['Alt+W', 'Alt+E', 'Alt+R']) await page.keyboard.press(chord);
   await expect(cover).toBeVisible();
   await expect(page.locator('.yeaft-page, .chat-page, .cosmos-page')).toHaveCount(0);
   await cover.getByRole('button', { name: middle.title }).click();
@@ -246,6 +247,27 @@ test('scrolling beyond 500 turns retains both ends until budget eviction and reo
 });
 
 for (const mode of ['classic', 'cosmos']) {
+  test(`${mode} Alt+R visits latest unread first across Agents and feeds Back`, async ({ page, serverUrl }) => {
+    await open(page, serverUrl, mode, true);
+    await page.keyboard.press('Alt+Q');
+    await active(page).toEqual(alpha.routeRef);
+    await page.evaluate(() => {
+      const store = window.Pinia.useChatStore();
+      store.markYeaftSessionUnread('same', 'beta');
+      store.markYeaftSessionUnread('middle', 'alpha');
+      store.markYeaftSessionUnread('same', 'beta');
+      store.markYeaftSessionUnread('missing', 'beta');
+    });
+    for (const row of [beta, middle, middle]) {
+      await page.keyboard.press('Alt+R');
+      await active(page).toEqual(row.routeRef);
+      if (mode === 'cosmos') await expect(page.locator('.cosmos-drawer-titles')).toContainText(row.title);
+      else await expect(page.locator('.yeaft-page')).toBeVisible();
+    }
+    await page.keyboard.press('Alt+W');
+    await active(page).toEqual(beta.routeRef);
+  });
+
   test(`${mode} returns to the same paragraph without replaying cached history`, async ({ page, serverUrl }) => {
     const requests = [];
     const wire = await open(page, serverUrl, mode, true, requests);

@@ -2,7 +2,7 @@ import { useAuthStore } from '../stores/auth.js';
 import { normalizeBossKeyTargets } from './boss-key.js';
 
 export const SHORTCUT_ACTIONS = Object.freeze([
-  'terminal', 'files', 'git', 'newSession', 'closeWorkbench', 'previousSession', 'nextSession',
+  'terminal', 'files', 'git', 'newSession', 'closeWorkbench', 'previousSession', 'nextSession', 'latestUnread',
   'quickSend1', 'quickSend2', 'quickSend3', 'quickSend4', 'quickSend5', 'bossKey',
 ]);
 const STORAGE_PREFIX = 'yeaft:user-shortcuts:v3:';
@@ -12,7 +12,7 @@ const MODIFIERS = ['Ctrl', 'Meta', 'Alt', 'Shift'];
 const instances = new WeakMap();
 export const DEFAULT_BINDINGS = Object.freeze({
   terminal: 'Alt+T', files: 'Alt+O', git: 'Alt+G', newSession: 'Alt+N', closeWorkbench: 'Alt+Shift+W',
-  previousSession: 'Alt+W', nextSession: 'Alt+E',
+  previousSession: 'Alt+W', nextSession: 'Alt+E', latestUnread: 'Alt+R',
   quickSend1: 'Alt+1', quickSend2: 'Alt+2', quickSend3: 'Alt+3', quickSend4: 'Alt+4', quickSend5: 'Alt+5', bossKey: 'Alt+Q',
 });
 const LEGACY_RECOMMENDED_BINDINGS = Object.freeze({
