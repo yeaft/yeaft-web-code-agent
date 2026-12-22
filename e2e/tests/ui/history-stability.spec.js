@@ -24,7 +24,8 @@ async function openHistory(page, mockAgent, count, reload = null) {
     }
     const send = (start, end, mode, hasMore = start > 0) => mockAgent.send({ type: 'yeaft_history_chunk', ...base, mode, streamId: 'steady', revision: 1,
       messages: rows.slice(start, end), oldestSeq: start + 1, latestSeq: 60, hasMore });
-    if (request.type === 'yeaft_load_history' && request.limit !== 0) send(60 - count * 2, 60, 'recent');
+    // Zero complete turns: a frame limit split the last reply from its prompt.
+    if (request.type === 'yeaft_load_history' && request.limit !== 0) send(60 - Math.max(1, count * 2), 60, 'recent');
     if (request.type === 'yeaft_load_more_history') pending.push((start, hasMore) => send(start, request.beforeSeq - 1, 'older', hasMore));
     if (request.type === 'yeaft_load_history_outline') mockAgent.send({ type: 'yeaft_history_outline', ...base, error: 'unavailable' });
   });
@@ -34,9 +35,46 @@ async function openHistory(page, mockAgent, count, reload = null) {
     { id: sessionId, name: sessionId, roster: ['omni'], defaultVpId: 'omni', workDir: '/tmp/test' },
   ] } });
   await page.locator('.sidebar-session-row').filter({ hasText: sessionId }).click();
-  await expect(page.locator('.turn-rail-tick.is-current')).toHaveAttribute('aria-label', 'Prompt 30:');
+  if (count) await expect(page.locator('.turn-rail-tick.is-current')).toHaveAttribute('aria-label', 'Prompt 30:');
+  else await expect(page.locator('.markdown-body').filter({ hasText: 'Response 59 ' })).toBeVisible();
   return pending;
 }
+
+for (const width of [1280, 390]) {
+  test(`reply-only first page does not rewrap when prompts arrive at ${width}px`, async ({ chatPage: page, mockAgent }) => {
+    await page.setViewportSize({ width, height: 760 });
+    if (width === 390) await page.locator('.yeaft-topbar-sidebar-toggle:visible, .header-sidebar-toggle:visible').first().click();
+    const pending = await openHistory(page, mockAgent, 0);
+    await expect.poll(() => pending.length).toBe(1);
+    await expect(page.locator('.turn-rail')).toHaveCount(0);
+    const reply = page.locator('.markdown-body').filter({ hasText: 'Response 59 ' });
+    const before = await reply.boundingBox();
+    pending[0](40);
+    await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
+    const after = await reply.boundingBox();
+    expect(after.width).toBe(before.width);
+    expect(after.height).toBeCloseTo(before.height, 2); // Firefox fractional rect precision
+    expect(Math.abs(after.y - before.y)).toBeLessThan(1); // scrollTop rounds to a CSS pixel
+  });
+}
+
+test('late layout above the first viewport never pushes the tail away for a frame', async ({ chatPage: page, mockAgent }) => {
+  await openHistory(page, mockAgent, 10);
+  const gaps = await page.locator('.chat-container').evaluate(async el => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    for (let i = 0; i < 6; i++) await frame();
+    // Model an image gaining intrinsic height in the mounted overscan row.
+    const previous = [...el.querySelectorAll('.virtual-transcript-item')].at(-2);
+    previous.style.paddingBottom = '400px';
+    const gaps = [];
+    for (let i = 0; i < 6; i++) {
+      await frame();
+      gaps.push(Math.round(el.scrollHeight - el.scrollTop - el.clientHeight));
+    }
+    return [...new Set(gaps)];
+  });
+  expect(gaps).toEqual([0]);
+});
 
 // A final-position assertion alone misses an unmount or a flash between two good frames.
 async function recordPrompt(page, text) {

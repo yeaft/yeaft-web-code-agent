@@ -99,7 +99,10 @@ export default {
       if (typeof activeTargetElement === 'function' && Math.abs(delta) >= HEIGHT_CHANGE_THRESHOLD) {
         scheduleTargetAlignment(activeTargetKey, activeTargetAlign);
       } else if (bottomFollowEnabled.value && props.initialAlign === 'end') {
-        scheduleScrollAdjustment({ toBottom: true });
+        // ResizeObserver runs after animation callbacks. Waiting for another
+        // frame would paint the old scrollTop against the new row heights.
+        const scroller = scrollEl.value;
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
       } else if (Math.abs(delta) >= HEIGHT_CHANGE_THRESHOLD) {
         // Only the root's content origin belongs here. Row/prepend changes are
         // compensated separately; total scrollHeight would count them twice.

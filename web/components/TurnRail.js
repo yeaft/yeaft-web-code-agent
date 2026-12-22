@@ -9,7 +9,7 @@ export default {
   name: 'TurnRail',
   props: { blocks: Array, jump: Function, loadMore: Function },
   template: `
-    <div ref="host" class="turn-rail-host" :class="{ 'has-rail': shown }">
+    <div ref="host" class="turn-rail-host" :class="{ 'has-rail': reserveRail }">
       <nav v-if="shown" class="turn-rail" :aria-label="$t('message.turnRail')"
         :style="{ height: height + 'px', top: shift + 'px', '--tick-size': pitch + 'px' }"
         @pointerenter="prime" @wheel.stop @touchstart.stop @touchmove.stop @pointerdown.stop @pointerleave="leave">
@@ -86,6 +86,14 @@ export default {
     });
     const shift = Vue.computed(() => anchored.value ? (capacity.value - height.value) / 2 : 0);
     const shown = Vue.computed(() => height.value > 0 && (entries.value.length > 1 || more.value || loading.value));
+    // A bounded first page can contain only the end of a reply. Give it
+    // the final text width during backfill without inventing a clickable tick.
+    const reserveRail = Vue.computed(() => {
+      if (shown.value) return true;
+      if (!native.value || !props.blocks?.length || entries.value.length) return false;
+      const load = store.activeYeaftHistoryState;
+      return load?.mode === 'prefetch' && load.loading;
+    });
     const range = Vue.computed(() => railWindow(entries.value.length, pitch.value, height.value, offset.value));
     const ticks = Vue.computed(() => entries.value.slice(range.value.start, range.value.end)
       .map((entry, i) => ({ entry, index: range.value.start + i })));
@@ -302,7 +310,7 @@ export default {
       dragging = null;
       if (offset.value <= 1 && indexed.value) older();
     }
-    return { uid, host, list, shown, range, ticks, entries, activeIndex, selected, mounted, pitch, height, shift, notice, preview, previewTop,
+    return { uid, host, list, shown, reserveRail, range, ticks, entries, activeIndex, selected, mounted, pitch, height, shift, notice, preview, previewTop,
       compact, more, failed, loading, showBusy, moreLabel, prime, older, scrolled, wheel, keyDown, point,
       hold, scrub, preventPan, finishHold, cancelHold, clickTick, leave, focus, blur, startDrag, drag, stopDrag };
   },
