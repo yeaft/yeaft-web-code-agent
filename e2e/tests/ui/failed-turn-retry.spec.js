@@ -86,6 +86,8 @@ test('a stopped execution can continue only while its checkpoint is retained', a
   const wire = await sessionTurnsFixture(page, mockAgent, { sessionId });
   const root = await wire.send('Continue the existing task');
   const [execution] = root.executions;
+  await page.locator('[data-message-composer] .stop-btn').click();
+  expect(await mockAgent.waitForMessage('yeaft_abort_all')).toMatchObject({ sessionId, keepCheckpoint: true });
   wire.finish(root, 'aborted', { deferSnapshot: true });
   const turns = [{ ...root, state: 'aborted', executions: [{ ...execution, state: 'aborted', resumeUnavailable: 'checkpointUnavailable' }] }];
   const checkpoint = { ...execution, userTurnId: root.userTurnId, retryToken: 'checkpoint', interruption: 'stopped' };
@@ -93,6 +95,12 @@ test('a stopped execution can continue only while its checkpoint is retained', a
   const button = page.getByRole('button', { name: 'Continue execution', exact: true });
   await expect(button).toBeVisible();
   await expect(page.getByText('The continuation checkpoint is no longer available.')).toHaveCount(0);
+  await button.click();
+  const request = await mockAgent.waitForMessage('session_turn_retry_authorized');
+  expect(request).toMatchObject({ sessionId, turnId: execution.turnId, retryToken: 'checkpoint', mode: 'plain' });
+  // The checkpoint can expire between snapshot and admission.
+  mockAgent.send({ type: 'yeaft_session_retry_result', sessionId, turnId: request.turnId, requestId: request.requestId,
+    _requestClientId: request._requestClientId, _dispatchId: request._dispatchId, ok: false, error: 'expired' });
   wire.event({ type: 'session_turns', turns, retryableTurns: [] });
   await expect(button).toHaveCount(0);
   await expect(page.getByText('The continuation checkpoint is no longer available.')).toBeVisible();
@@ -100,5 +108,5 @@ test('a stopped execution can continue only while its checkpoint is retained', a
   wire.event({ type: 'session_turns', turns, retryableTurns: [] });
   await expect(page.getByText('This execution was force-stopped before a safe continuation point could be confirmed.')).toBeVisible();
   expect(mockAgent.messages('yeaft_session_send')).toHaveLength(1);
-  expect(mockAgent.messages('session_turn_retry_authorized')).toHaveLength(0);
+  expect(mockAgent.messages('session_turn_retry_authorized')).toHaveLength(1);
 });

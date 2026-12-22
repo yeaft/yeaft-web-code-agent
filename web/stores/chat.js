@@ -9552,13 +9552,16 @@ export const useChatStore = defineStore('chat', {
       if (activeConversationId) delete this.processingConversations[activeConversationId];
       clearYeaftAgentRuntimeState(this, this.currentAgent);
     },
-    cancelYeaftSession(sessionId, { agentId = null, waitForAck = false } = {}) {
+    cancelYeaftSession(sessionId, { agentId = null, waitForAck = false, keepCheckpoint = false } = {}) {
       const targetAgentId = resolveAgentIdForSession(this, sessionId, agentId);
       if (!targetAgentId || !sessionId) return false;
       const sent = this.sendWsMessage({
         type: 'yeaft_abort_all',
         agentId: targetAgentId,
         sessionId,
+        // Composer Stop still cancels the entire Session. Only the Agent
+        // knows whether one unambiguous execution can be continued later.
+        ...(keepCheckpoint ? { keepCheckpoint: true } : {}),
       });
       if (sent === false) return false;
       // Task controls keep the runtime projection until an authoritative ack/end.

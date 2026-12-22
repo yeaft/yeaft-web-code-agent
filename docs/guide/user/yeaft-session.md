@@ -143,7 +143,11 @@ After an Agent restart, a recent native Session message with no recorded executi
 
 The timestamp shows a small spinner only if delivery takes more than 250 ms. If delivery cannot be confirmed, **Retry send** retries the original message ID; there is no automatic resend on reconnect. The Agent acknowledges an already received message without running it again. If the message never arrived and its uploads expired, it is not resent without them.
 
-When a model request fails and the Agent can safely resume it, **Retry execution** appears on that turn. It continues without a new message or redispatching finished tools. For a context-size failure, it shrinks the model input without altering the original tool records. This action survives a browser refresh while the checkpoint is valid, but not an Agent restart or checkpoint expiry.
+When a model request fails and the Agent can safely resume it, **Retry execution** appears on that turn. It continues without a new message or redispatching finished tools. For a context-size failure, it shrinks the model input without altering the original tool records.
+
+If you stop while waiting for the model or the Agent stops an unresponsive request, choose **Continue execution** when the Agent confirms it is safe. The composer’s Stop button still stops the entire Session and only attempts to save a checkpoint for a single execution. Forced termination, uncertain writes, or outstanding background results prevent continuation. Checkpoints live in Agent memory for up to 30 minutes and may be evicted earlier. They survive a browser refresh but not an Agent restart.
+
+**Retry loading** only reads history. It never runs the task again. An initial load shows a slow-loading notice after 15 seconds and offers a retry after 60 seconds. A late reply can still load automatically unless the request was replaced or the connection closed. If a background refresh times out, previously loaded messages remain readable while valid.
 
 新执行可读取 Session 有界历史和其他未结束执行已公开的输入／正文，后续 loop 接收增量参考，不共享 thinking 或 provider 私有续接状态。并行仍使用同一个工作目录，不自动隔离文件写入；同时修改代码时应明确分工或使用独立 worktree。
 

@@ -1331,8 +1331,10 @@ RELEASE_BODY`;
             output.push(event);
             if (name === 'abort' && event.type === 'provider_activity') ctrl.abort();
           }
-          expect(policies[0]).toEqual({ effort: 'xhigh', streamIdleTimeoutMs: 10, headersTimeoutMs: expect.any(Number) });
-          expect(policies[1]).toEqual({ effort: 'xhigh', streamIdleTimeoutMs: 10, headersTimeoutMs: undefined });
+          // Only local tools are declared on this request. A provider returning
+          // a server tool anyway must still veto replay (asserted below).
+          expect(policies[0]).toEqual({ effort: 'xhigh', streamIdleTimeoutMs: 10, headersTimeoutMs: expect.any(Number), replayUnsafe: false });
+          expect(policies[1]).toEqual({ effort: 'xhigh', streamIdleTimeoutMs: 10, headersTimeoutMs: undefined, replayUnsafe: false });
           const persisted = conversationStore.loadRecentBySession(sessionId, 50);
           if (name === 'complete' || name === 'retry') {
             // One tool batch and one tool-result continuation, after one fresh

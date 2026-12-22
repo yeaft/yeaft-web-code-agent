@@ -1086,7 +1086,7 @@ export default {
     const cancelYeaft = () => {
       const gs = sessionsStore();
       const sessionId = store.yeaftActiveSessionFilter || gs?.activeSessionId || null;
-      if (sessionId) store.cancelYeaftSession(sessionId);
+      if (sessionId) store.cancelYeaftSession(sessionId, { keepCheckpoint: true });
     };
 
     const toggleSidebar = () => {

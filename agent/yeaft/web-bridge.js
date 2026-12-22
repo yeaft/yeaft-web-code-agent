@@ -7404,6 +7404,11 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       delete retryEnvelopeBase._sessionCollaboration;
       delete retryEnvelopeBase._creationDocVersions;
       delete retryEnvelopeBase._creationDocVersionsAuth;
+      // Retry reauthorizes the target Session and its Project, not the
+      // original send's discovery, shared knowledge or personal Share grants.
+      delete retryEnvelopeBase._knowledgeSessionIds;
+      delete retryEnvelopeBase._agentSessionIds;
+      delete retryEnvelopeBase._shareOwnerId;
       let peerIsolationActive = Boolean(grant?.isolateTurn);
       let sawNonRootHumanContext = Boolean(retry?.history?.sawNonRootHumanContext);
       const canUseGrant = grant && sourceRow?.userAuthored === true && !sourceRow._unpersisted
@@ -7744,10 +7749,12 @@ async function runVpTurn({ prompt, promptParts = null, sessionId, vpId, threadId
       const interrupted = watchdogFailure || engineTerminalReason === 'aborted';
       if ((interrupted && retryStateFromAbort && interrupt?.ctrl === vpAbort) || (engineTerminalReason === 'error' && !vpAbort.signal.aborted)) {
         const retryRoot = sessionUserTurns.get(sessionId)?.get(inboundEnvelope._userTurnId);
-        // A fresh Creation grant is exclusively for new accesses; do not make
-        // evidence from the old grant available for provider replay.
-        const includesCreationAccess = toolCallsAccum.some(call => call.name === 'CreationDocVersions');
-        if (retryState && !peerIsolationActive && !includesCreationAccess && isCurrentRuntimeOwner(owner)
+        // Only this Session's deletion generation is checked at admission.
+        // Never replay results whose source can be revoked independently.
+        const includesExternalEvidence = toolCallsAccum.some(call => call.name === 'CreationDocVersions'
+          || call.name === 'SharedKnowledgeSearch' || call.name === 'SessionList'
+          || (call.name === 'HistorySearch' && (call.input?.scope ?? 'session') !== 'session'));
+        if (retryState && !peerIsolationActive && !includesExternalEvidence && isCurrentRuntimeOwner(owner)
             && retryRoot && !thread?.pendingQueries.length
             && (!retryRoot.cancelled || interrupt?.kind === 'stopped' && interrupt.stoppedRoot === retryRoot)
             && (!projectContextBySession.has(sessionId) || projectKey === retryProjectKey(projectContextBySession.get(sessionId), sessionId))
@@ -8386,11 +8393,17 @@ export function handleYeaftAbortThread(_msg = {}) {
   return { aborted, all: false };
 }
 
+function allowStoppedCheckpoint(turnId, meta, ctrl, root, thread, stoppedRoot) {
+  if (!thread || !root || !ctrl || ctrl.signal.aborted || thread.pendingQueries?.length || vpInboxes.get(meta.key)?.length) return;
+  resumableInterrupts.set(turnId, { ...meta, turnId, thread, userTurnId: root.userTurnId,
+    ctrl, kind: 'stopped', stoppedRoot: stoppedRoot ? root : null });
+}
+
 /**
  * Abort all in-flight Yeaft runtime work.
  * With sessionId set, abort only work owned by that Yeaft Session.
  *
- * @param {{ sessionId?: string }} msg
+ * @param {{ sessionId?: string, keepCheckpoint?: boolean }} msg
  * @returns {{ aborted: string[], all: boolean }}
  */
 export function handleYeaftAbortAll(msg = {}) {
@@ -8403,11 +8416,22 @@ export function handleYeaftAbortAll(msg = {}) {
     try { currentAbortCtrl.abort(); aborted.push('main'); } catch { /* best-effort */ }
   }
   if (!sessionId) currentAbortCtrl = null;
-  // Also abort all per-VP turn controllers.
+  // Composer Stop must still cancel the entire Session (including queued
+  // work). Never choose one of several executions from a stale browser view.
+  const composerStop = sessionId && msg.keepCheckpoint === true;
+  if (composerStop && !pendingSessionIngress.get(sessionId)?.size) {
+    const targets = [...turnAbortMeta].filter(([, meta]) => meta.sessionId === sessionId);
+    if (targets.length === 1) {
+      const [[turnId, meta]] = targets;
+      const root = sessionUserTurns.get(sessionId)?.get(executionUserTurnId(sessionId, turnId));
+      const thread = vpThreads.get(vpKey(sessionId, meta.vpId))?.get(meta.threadId);
+      if (root && !root.cancelled) allowStoppedCheckpoint(turnId, meta, turnAbortCtrls.get(turnId), root, thread, false);
+    }
+  }
   for (const [turnId, ctrl] of turnAbortCtrls) {
     const meta = turnAbortMeta.get(turnId);
     if (sessionId && meta?.sessionId !== sessionId) continue;
-    try { if (!ctrl.signal.aborted) { ctrl.abort(); aborted.push(turnId); } } catch { /* best-effort */ }
+    try { if (!ctrl.signal.aborted) { ctrl.abort(composerStop ? 'session_stop' : undefined); aborted.push(turnId); } } catch { /* best-effort */ }
     turnAbortCtrls.delete(turnId);
     turnAbortMeta.delete(turnId);
   }
@@ -8567,9 +8591,10 @@ export function handleYeaftAbortTurn(msg = {}) {
     const rootTurn = sessionUserTurns.get(meta?.sessionId)?.get(rootId);
     if (rootTurn && msg.userTurnId) rootTurn.cancelled = true;
     const targetThread = vpThreads.get(vpKey(meta?.sessionId, meta?.vpId))?.get(meta?.threadId);
-    const canInterrupt = sessionId && meta?.sessionId === sessionId && rootTurn && targetThread
-      && !targetThread.pendingQueries?.length && !vpInboxes.get(meta.key)?.length
-      && (msg.userTurnId ? !msg.turnId && msg.userTurnId === rootId && turnIds.length === 1 : msg.turnId && !rootTurn.cancelled);
+    if (sessionId && meta?.sessionId === sessionId && rootTurn
+        && (msg.userTurnId ? !msg.turnId && msg.userTurnId === rootId && turnIds.length === 1 : msg.turnId && !rootTurn.cancelled)) {
+      allowStoppedCheckpoint(turnId, meta, ctrl, rootTurn, targetThread, !!msg.userTurnId);
+    }
     if (targetThread?.pendingQueries) targetThread.pendingQueries.length = 0;
     if (ctrl && !ctrl.signal.aborted) {
       const execution = rootTurn?.executions.get(turnId);
@@ -8577,9 +8602,6 @@ export function handleYeaftAbortTurn(msg = {}) {
         execution.state = 'cancelling';
         publishSessionTurns(meta.sessionId);
       }
-      if (canInterrupt) resumableInterrupts.set(turnId, { sessionId, vpId: meta.vpId, threadId: meta.threadId,
-        turnId, thread: targetThread, userTurnId: rootId, ctrl, kind: 'stopped',
-        stoppedRoot: msg.userTurnId ? rootTurn : null });
       try { ctrl.abort(msg.userTurnId || msg.turnId ? 'session_stop' : undefined); turnAborted = true; } catch { /* best-effort */ }
     } else if (removeQueuedVpTurn(turnId)) {
       turnAborted = true;

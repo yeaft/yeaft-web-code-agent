@@ -527,7 +527,8 @@ function requestContinuation(sessionId, entry, requestId) {
     requestId, _requestClientId: 'owner-tab', _dispatchId: requestId, _projectContext: { sessionIds: [] } });
 }
 
-it.each(['stopped', 'watchdog'])('continues a %s provider stream from the original loop after completed writes', async interruption => {
+it.each(['stopped', 'composer', 'watchdog'])('continues a %s provider stream from the original loop after completed writes', async source => {
+  const interruption = source === 'composer' ? 'stopped' : source;
   let writes = 0;
   const requests = [];
   let waiting = false;
@@ -558,7 +559,8 @@ it.each(['stopped', 'watchdog'])('continues a %s provider stream from the origin
     expect(await admitNaturalChatCollaboration(sessionId, [], 'Please save once', 'interrupt-root')).toMatchObject({ ok: true });
   } else await send('interrupt-root', 'Please save once');
   await until(() => waiting);
-  if (interruption === 'stopped') bridge.handleYeaftAbortTurn({ sessionId, userTurnId: 'interrupt-root' });
+  if (source === 'composer') bridge.handleYeaftAbortAll({ sessionId, keepCheckpoint: true });
+  else if (source === 'stopped') bridge.handleYeaftAbortTurn({ sessionId, userTurnId: 'interrupt-root' });
   else await vi.advanceTimersByTimeAsync(330_000);
   await bridge.__testDrainVpDrivers();
   const [checkpoint] = retryProjection(sessionId).retryableTurns;
@@ -587,6 +589,61 @@ it.each(['stopped', 'watchdog'])('continues a %s provider stream from the origin
   ]));
   expect(writes).toBe(1);
   expect(store.loadAllBySession(sessionId).filter(row => row.role === 'user' && row.userAuthored === true)).toHaveLength(1);
+});
+
+it.each(['SharedKnowledgeSearch', 'HistorySearch'])('does not replay revocable evidence from %s after Stop', async name => {
+  const requests = [];
+  const { sessionId, toolRegistry, store } = setup({ async *stream({ messages, signal, onRequestStart }) {
+    onRequestStart({ replayUnsafe: false });
+    requests.push(structuredClone(messages));
+    if (requests.length === 1) {
+      yield { type: 'tool_call', id: 'external-read', name, input: { scope: 'agent', keyword: 'source', query: 'source' } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+      return;
+    }
+    if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  } });
+  const source = createSessionFromSpec(root, { name: 'Source', roster: ['omni'], defaultVpId: 'omni' }).id;
+  const original = store.append({ sessionId: source, role: 'user', content: 'revocable source evidence' });
+  ctx.serverCapabilities.add('session_turn_retry');
+  ctx.serverCapabilities.add('session_shared_knowledge');
+  ctx.serverCapabilities.add('session_discovery');
+  toolRegistry.register({ name, description: 'Read authorized evidence', inputSchema: { type: 'object' },
+    isReadOnly: () => true, async execute(_, context) {
+      const ids = name === 'SharedKnowledgeSearch' ? context.knowledgeSessionIds : context.agentSessionIds;
+      return ids?.includes(source) ? original.content : 'unavailable';
+    } });
+  await bridge.handleYeaftSessionSend({ sessionId, id: 'reader', text: 'Read the source history',
+    _knowledgeSessionIds: [source], _agentSessionIds: [source] });
+  await until(() => requests.length === 2);
+  expect(JSON.stringify(requests[1])).toContain(original.content);
+  bridge.handleYeaftAbortAll({ sessionId, keepCheckpoint: true });
+  await bridge.__testDrainVpDrivers();
+  store.deleteSessionTurn(source, original.id);
+  const snapshot = retryProjection(sessionId);
+  expect(snapshot.retryableTurns).toEqual([]);
+  expect(snapshot.turns.find(turn => turn.userTurnId === 'reader').executions[0].resumeUnavailable).toBe('unsafe');
+  expect(requests).toHaveLength(2);
+});
+
+it('composer Stop aborts all parallel turns without choosing a checkpoint', async () => {
+  let started = 0;
+  const { send, sessionId } = setup({ async *stream({ signal, onRequestStart }) {
+    onRequestStart({ replayUnsafe: false });
+    started++;
+    yield { type: 'text_delta', text: 'working' };
+    if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  } });
+  ctx.serverCapabilities.add('session_turn_retry');
+  bridge.__testSetThreadClassifier(() => ({ decision: 'unrelated', targetThreadId: null }));
+  await send('first', 'Task one');
+  await until(() => started === 1);
+  await send('second', 'Independent task');
+  await until(() => started === 2);
+  expect(bridge.handleYeaftAbortAll({ sessionId, keepCheckpoint: true }).aborted).toHaveLength(2);
+  await bridge.__testDrainVpDrivers();
+  expect(events('vp_turn_end').map(f => f.event.reason)).toEqual(['aborted', 'aborted']);
+  expect(retryProjection(sessionId).retryableTurns).toEqual([]);
 });
 
 it.each(['hosted provider tools', 'pending local tool', 'unsettled async task', 'force stop race', 'escalation', 'expired'])('fences an interrupted provider checkpoint: %s', async boundary => {

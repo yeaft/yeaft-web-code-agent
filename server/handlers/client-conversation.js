@@ -1946,7 +1946,10 @@ export async function handleClientConversation(clientId, client, msg, checkAgent
       const abortAllAgentId = msg.agentId || client.currentAgent;
       if (!abortAllAgentId) return;
       if (!await checkAgentAccess(abortAllAgentId)) return;
-      await forwardToAgent(abortAllAgentId, { type: 'yeaft_abort_all', sessionId: msg.sessionId || null });
+      await forwardToAgent(abortAllAgentId, {
+        type: 'yeaft_abort_all', sessionId: msg.sessionId || null,
+        ...(typeof msg.sessionId === 'string' && msg.sessionId && msg.keepCheckpoint === true ? { keepCheckpoint: true } : {}),
+      });
       break;
     }
 

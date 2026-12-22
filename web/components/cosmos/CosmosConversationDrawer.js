@@ -1923,7 +1923,7 @@ export default {
 
     function cancelYeaft() {
       const sid = store.yeaftActiveSessionFilter || sessionsStore?.activeSessionId;
-      if (sid) store.cancelYeaftSession?.(sid);
+      if (sid) store.cancelYeaftSession?.(sid, { keepCheckpoint: true });
     }
 
     function setMessageQuote(quote) {
