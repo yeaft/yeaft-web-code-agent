@@ -110,3 +110,24 @@ test('a stopped execution can continue only while its checkpoint is retained', a
   expect(mockAgent.messages('yeaft_session_send')).toHaveLength(1);
   expect(mockAgent.messages('session_turn_retry_authorized')).toHaveLength(1);
 });
+
+test('historical checkpoints do not label a healthy turn or a recovered execution', async ({ chatPage: page, mockAgent }) => {
+  await page.evaluate(() => localStorage.setItem('locale', 'en'));
+  await page.reload();
+  const wire = await sessionTurnsFixture(page, mockAgent);
+  const old = await wire.send('Stopped task');
+  old.executions[0].resumeUnavailable = 'checkpointUnavailable';
+  wire.finish(old, 'aborted');
+  const notice = page.getByText('The continuation checkpoint is no longer available.');
+  await expect(notice).toBeVisible();
+  const current = await wire.send('Healthy task');
+  wire.delta(current, 'Normal response');
+  await expect(page.locator('.messages')).toContainText('Normal response');
+  await expect(notice).toHaveCount(0);
+  current.executions[0].resumeUnavailable = 'checkpointUnavailable';
+  wire.snapshot();
+  wire.finish(current);
+  await wire.open();
+  await expect(page.locator('.messages')).toContainText('Normal response');
+  await expect(notice).toHaveCount(0);
+});

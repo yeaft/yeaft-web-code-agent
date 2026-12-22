@@ -1409,7 +1409,11 @@ export default {
         }
         transcript.push(item);
       };
+      // Checkpoint explanations are local to the current response, not session-wide
+      // alerts. Snapshots can retain interrupted executions long after recovery.
       for (const execution of unavailable) {
+        if (!['interrupted', 'stopped', 'aborted', 'error', 'errored'].includes(execution.state)) continue;
+        if (!laneIds.has(execution.userTurnId) && execution.userTurnId !== latestUserTurnId) continue;
         add(execution, { key: 'resume:' + execution.turnId, failed: true, resumeUnavailable: execution.resumeUnavailable });
       }
       // Before history arrives (or if there is no visible response block),
