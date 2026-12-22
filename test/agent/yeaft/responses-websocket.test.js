@@ -54,6 +54,7 @@ it('tests Upgrade only, rejects cleartext remote credentials and validates model
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   const { provider, connections, requests } = await fixture();
   expect(responsesSocketUrl('wss://example.test/v1/responses/')).toBe('wss://example.test/v1/responses');
+  expect(openAIModelsUrl('ws://localhost:6629')).toBe('http://127.0.0.1:6629/v1/models');
   expect(openAIModelsUrl('wss://example.test/v1')).toBe('https://example.test/v1/models');
   const catalog = await discoverLlmModels({ ...provider, providerType: 'openai-compatible', fetchFn: async url => {
     expect(url).toBe(provider.baseUrl.replace('ws:', 'http:') + '/models');

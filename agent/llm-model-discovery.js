@@ -126,7 +126,8 @@ export function openAIModelsUrl(baseUrl) {
   if (socketUrl) {
     url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
     if (url.protocol === 'http:' && url.hostname === 'localhost') url.hostname = '127.0.0.1';
-    url.pathname = url.pathname.replace(/\/responses$/, '/models');
+    // Root proxies often redirect /models; never follow redirects carrying credentials.
+    url.pathname = url.pathname === '/responses' ? '/v1/models' : url.pathname.replace(/\/responses$/, '/models');
     return url.toString();
   }
   const pathname = url.pathname.replace(/\/+$/, '');
