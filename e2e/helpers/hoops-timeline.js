@@ -147,6 +147,21 @@ export async function expectHoopsTimeline() {
         const across = (foot.floor * a - dx * b) / (a * d - b * c) / 15.5;
         assert.ok(along > 9 && along < 14 && across < -22 && across > -25, 'lost the far corner');
       }
+      // At eye level the near arm must clear the foreground head (radius
+      // 7.65) and its outline. Check both the gap and the arm: moving the
+      // ball alone, or deleting a hidden wrist, must not pass this check.
+      for (const { capture } of play) {
+        if (capture.sinceRelease < -110 || capture.sinceRelease > 250) continue;
+        const crossings = [];
+        for (const path of contours(capture.players.hero.shape)) {
+          path.forEach(([x, y], i) => {
+            const [u, v] = path.at(i - 1);
+            if ((y < 0) !== (v < 0)) crossings.push(x - y * (u - x) / (v - y));
+          });
+        }
+        const filled = x => crossings.filter(edge => edge > x).length % 2;
+        assert.ok(!filled(9.5) && filled(14), `crossover: obscured arm at ${capture.sinceRelease} ms`);
+      }
       const release = finish[0].capture;
       expect(release.view.height).toBeLessThan(260);
       expect(release.ball.y).toBeLessThan(release.players.hero.y - 20);
