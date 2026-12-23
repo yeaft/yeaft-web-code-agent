@@ -62,6 +62,7 @@ export async function expectHoopsTimeline() {
     assert.ok(ball.y + radius < view.y + 0.44 * view.height, label);
     for (const [name, player] of Object.entries(players)) {
       const paths = contours(player.shape);
+      if (player.nearArm) paths.push(...contours(player.nearArm));
       assert.ok(paths.length && paths.every(path => path.length >= 3), label);
       const vertices = paths.flat().map(([x, y]) => [player.x + x * player.scale, player.y + y * player.scale]);
       assert.ok(vertices.every(([, y]) => y < player.floor + 5), label);
@@ -147,21 +148,31 @@ export async function expectHoopsTimeline() {
         const across = (foot.floor * a - dx * b) / (a * d - b * c) / 15.5;
         assert.ok(along > 9 && along < 14 && across < -22 && across > -25, 'lost the far corner');
       }
-      // At eye level the near arm must clear the foreground head (radius
-      // 7.65) and its outline. Check both the gap and the arm: moving the
-      // ball alone, or deleting a hidden wrist, must not pass this check.
-      for (const { capture } of play) {
-        if (capture.sinceRelease < -110 || capture.sinceRelease > 250) continue;
-        const crossings = [];
-        for (const path of contours(capture.players.hero.shape)) {
-          path.forEach(([x, y], i) => {
-            const [u, v] = path.at(i - 1);
-            if ((y < 0) !== (v < 0)) crossings.push(x - y * (u - x) / (v - y));
-          });
-        }
-        const filled = x => crossings.filter(edge => edge > x).length % 2;
-        assert.ok(!filled(9.5) && filled(14), `crossover: obscured arm at ${capture.sinceRelease} ms`);
+      // At the set point the ball crosses the face, not an arm's length
+      // to the side. The near forearm must still reach it in its own layer.
+      const set = play.filter(({ capture }) => capture.sinceRelease >= -155 && capture.sinceRelease < -85);
+      assert.ok(set.length >= 4);
+      for (const { capture: { players: { hero }, ball } } of set) {
+        const centre = [ball.x - hero.x, ball.y - hero.y];
+        const offset = Math.hypot(...centre);
+        assert.ok(offset > 7 && offset < 12 && centre[0] > 0, 'crossover: lost partial face overlap');
       }
+      for (const { capture: { players: { hero }, ball, sinceRelease } } of play) {
+        if (sinceRelease < -220 || sinceRelease > 250) continue;
+        assert.ok(hero.nearArm, 'crossover: missing foreground arm');
+        const arm = contours(hero.nearArm).flat();
+        assert.ok(arm.some(p => distance(p, [0, 11]) < 9), 'crossover: disconnected shoulder');
+        if (sinceRelease <= 0) {
+          const centre = [ball.x - hero.x, ball.y - hero.y];
+          assert.ok(arm.some(p => distance(p, centre) < ball.radius + 2), 'crossover: lost shooting hand');
+        }
+      }
+      // The shooter rises over the planted toe before leaving the floor.
+      const dip = play[306 - 141].capture.players.hero;
+      const rise = play[318 - 141].capture.players.hero;
+      const toeHeight = p => p.floor - p.y - Math.max(...contours(p.shape).flat().map(([, y]) => y));
+      assert.ok(Math.abs(toeHeight(dip)) < 1.5 && Math.abs(toeHeight(rise)) < 1.5);
+      assert.ok(dip.y - rise.y > 10 && toeHeight(finish[0].capture.players.hero) > 4);
       const release = finish[0].capture;
       expect(release.view.height).toBeLessThan(260);
       expect(release.ball.y).toBeLessThan(release.players.hero.y - 20);
