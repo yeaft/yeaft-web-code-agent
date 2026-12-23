@@ -1,6 +1,6 @@
 /** A projected basket, registered to the flight path. */
 import { rgb } from '../stage.js';
-import { BOARD_X, courtAxes, drawFloor, FOOT, HOOP, MID_X } from './floor.js';
+import { BOARD_X, CORNER_DEPTH, courtAxes, drawFloor, FOOT, HOOP, MID_X } from './floor.js';
 
 const HOOP_RADIUS = 0.75 * FOOT;
 
@@ -9,7 +9,13 @@ export function drawCourt(ctx, camera, colors, width) {
   drawBasket(ctx, camera, colors, width, 1);
   if (camera.baseline) return;
   // The opposite end is visible on a wide transcript, beyond midcourt.
-  const far = { ...camera, x: x => camera.x(2 * MID_X - x) };
+  const [a, b] = courtAxes(camera);
+  const length = 2 * (HOOP[0] - MID_X);
+  const far = {
+    ...camera,
+    x: x => camera.x(2 * HOOP[0] + a * length - x),
+    y: y => camera.y(y + b * length),
+  };
   if (far.x(274) < 0) return;
   drawBasket(ctx, far, colors, width, -1);
   drawNet(ctx, far, colors, null, false);
@@ -27,7 +33,7 @@ function drawBasket(ctx, camera, colors, width, direction) {
   const [a, b, c, d] = courtAxes(camera);
   function project(px, py, z = 0) {
     const depth = HOOP[0] - px;
-    return [HOOP[0] + a * depth + direction * c * z, py + b * depth + d * z];
+    return [HOOP[0] + a * depth + direction * c * z, py + direction * b * depth + d * z];
   }
   function path(...points) {
     ctx.beginPath();
@@ -71,6 +77,7 @@ export function drawNet(ctx, camera, colors, play, front) {
   ctx.save();
   ctx.globalAlpha *= Math.min(1, y / 12);
   const r = HOOP_RADIUS * camera.k;
+  const ratio = camera.corner ? CORNER_DEPTH : 0.24;
   const t = Math.max(0, play?.sinceMake ?? 0);
   const kick = Math.sin(t * 19) * Math.exp(-t * 5);
   const side = camera.baseline ? -1 : 1;
@@ -87,7 +94,7 @@ export function drawNet(ctx, camera, colors, play, front) {
         const a = Math.PI * (i + ((j + step) % 2)) / 4;
         const radius = 1 - 0.47 * u + 0.24 * swell * u;
         const dx = radius * Math.cos(a) + side * u * kick * 0.48;
-        const dy = (2 + 0.72 * kick) * u + tilt * 0.24 * radius * Math.sin(a);
+        const dy = (2 + 0.72 * kick) * u + tilt * ratio * radius * Math.sin(a);
         if (j === 0) ctx.moveTo(x + r * dx, y + r * dy);
         else ctx.lineTo(x + r * dx, y + r * dy);
       }
@@ -95,7 +102,7 @@ export function drawNet(ctx, camera, colors, play, front) {
   }
   ctx.stroke();
   ctx.beginPath();
-  ctx.ellipse(x, y, r, r * 0.24, 0, front ? 0 : Math.PI, front ? Math.PI : 2 * Math.PI);
+  ctx.ellipse(x, y, r, r * ratio, 0, front ? 0 : Math.PI, front ? Math.PI : 2 * Math.PI);
   ctx.lineWidth = Math.max(1, r * 0.23);
   ctx.strokeStyle = rgb(colors.rim);
   ctx.stroke();

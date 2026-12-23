@@ -9,11 +9,18 @@ const resolveDir = fileURLToPath(new URL('../../web/components/waiting/hoops/', 
 
 export async function expectHoopsTimeline() {
   const { outputFiles } = await build({
-    stdin: { contents: "export * from './play.js'; export { contours } from './player.js';", resolveDir },
+    stdin: { resolveDir, contents: `
+      export * from './play.js';
+      export { courtAxes, CORNER_DEPTH } from './floor.js';
+      export { resolveHoopsCamera } from './camera.js';
+      export { contours } from './player.js';
+    ` },
     bundle: true, write: false, format: 'esm', platform: 'node',
   });
   const api = Buffer.from(outputFiles[0].contents).toString('base64');
-  const { HOOPS_LOOP_MS, HOOPS_POSTER_MS, HOOPS_STILLS, contours, resolveHoopsPlay } = await import('data:text/javascript;base64,' + api);
+  const {
+    HOOPS_LOOP_MS, HOOPS_POSTER_MS, HOOPS_STILLS, contours, courtAxes, CORNER_DEPTH, resolveHoopsCamera, resolveHoopsPlay,
+  } = await import('data:text/javascript;base64,' + api);
   const frameMs = 1000 / 60;
   const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   const frames = Array.from({ length: Math.ceil(HOOPS_LOOP_MS / frameMs) }, (_, i) => resolveHoopsPlay(i * frameMs));
@@ -49,7 +56,7 @@ export async function expectHoopsTimeline() {
     if (frame.sinceMake >= 0 && ball.y <= -131) {
       assert.ok(Math.abs(ball.x - 286) + radius < 12, label);
     }
-    // Account for the 8px/6px top/bottom fades on a nominal 219×100 stage.
+    // Account for the 8px/6px top/bottom fades on a nominal 219Ãƒâ€”100 stage.
     assert.ok(Math.abs(ball.x - view.x) + radius < 1.095 * view.height, label);
     assert.ok(ball.y - radius > view.y - 0.42 * view.height, label);
     assert.ok(ball.y + radius < view.y + 0.44 * view.height, label);
@@ -126,6 +133,29 @@ export async function expectHoopsTimeline() {
       expect(Math.abs(recovery.at(-1).x - recovery[0].x)).toBeGreaterThan(20);
     }
     if (id === 'crossover') {
+      // Invert the rendered court basis at the final plant. A shot above
+      // the break can also be a three, but it is not this corner three.
+      const takeoff = play.find(p => p.capture.sinceRelease >= -180);
+      const camera = resolveHoopsCamera(takeoff, { x: 0, y: 0, width: 220, height: 100 });
+      const [a, b, c, d] = courtAxes(camera);
+      const foot = takeoff.capture.players.hero;
+      const sole = contours(foot.shape).flat().filter(([, y]) => y + foot.y >= foot.floor - 3);
+      assert.ok(sole.length);
+      for (const [x] of sole) {
+        const dx = foot.x + x - 286;
+        const along = (dx * d - foot.floor * c) / (a * d - b * c) / 15.5;
+        const across = (foot.floor * a - dx * b) / (a * d - b * c) / 15.5;
+        assert.ok(along > 9 && along < 14 && across < -22 && across > -25, 'lost the far corner');
+      }
+      const release = finish[0].capture;
+      expect(release.view.height).toBeLessThan(260);
+      expect(release.ball.y).toBeLessThan(release.players.hero.y - 20);
+      // In this view the ball leaves the hand above the projected rim.
+      expect(release.ball.y).toBeLessThan(-175);
+      expect(through).toBeGreaterThanOrEqual(70);
+      expect(through).toBeLessThanOrEqual(75);
+      const shot = finish.slice(0, through + 1).map(({ capture: { ball, view } }) => (ball.x - view.x) / view.height);
+      assert.ok(shot.every((x, i) => !i || x > shot[i - 1]), id);
       const clearance = play.map(({ capture: { players: { guard } } }) => guard.floor - guard.y);
       // The defender crosses the driving lane on the near side of the camera.
       // Keep the dribbler's head readable, even when their centres pass.
@@ -190,7 +220,7 @@ export async function expectHoopsTimeline() {
     const plant = play.find(frame => frame.capture.sinceRelease >= -180).capture.players.hero;
     const toes = contours(plant.shape).flat().filter(([, y]) => y > 70);
     expect(toes.length).toBeGreaterThan(0);
-    const minDistance = Math.min(...toes.map(([x]) => Math.hypot(plant.x + x - 286, plant.floor / 0.24)));
+    const minDistance = Math.min(...toes.map(([x]) => Math.hypot(plant.x + x - 286, plant.floor / (id === 'crossover' ? CORNER_DEPTH : 0.24))));
     if (id === 'deep') expect(minDistance).toBeGreaterThan(35 * 15.5);
     expect(minDistance > 23.75 * 15.5).toBe(play[0].worth === 3);
     for (const { capture: { view } } of finish) {
