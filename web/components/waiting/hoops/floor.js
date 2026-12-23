@@ -51,7 +51,14 @@ const lines = markings();
 const side = [-1, 0, -0.18, 0.24];
 const sin = Math.sqrt(1 - 0.52 ** 2);
 const baselineView = [0.52, -sin * 0.24, sin, 0.52 * 0.24];
-export const courtAxes = camera => camera.baseline ? baselineView : side;
+// The far-corner replay looks diagonally down the sideline. Use an
+// orthogonal basis before compressing depth so the corner stripe, basket
+// and projected shooting distance agree.
+export const CORNER_DEPTH = 0.30;
+const yawSin = 0.56;
+const yawCos = Math.sqrt(1 - yawSin ** 2);
+const cornerView = [-yawCos, yawSin * CORNER_DEPTH, yawSin, yawCos * CORNER_DEPTH];
+export const courtAxes = camera => camera.corner ? cornerView : camera.baseline ? baselineView : side;
 
 export function drawFloor(ctx, camera, colors) {
   const scale = camera.k * FOOT;

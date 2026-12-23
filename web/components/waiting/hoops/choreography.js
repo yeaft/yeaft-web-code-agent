@@ -1,6 +1,6 @@
 /** Time-addressable, offline rotoscoped motion. No bitmap decode, model or
  * skeleton on the render path. Coordinates share the court's 15.5 units/ft. */
-import { FOOT, HOOP } from './floor.js';
+import { CORNER_DEPTH, FOOT, HOOP } from './floor.js';
 
 const RADIUS = 6.25;
 const GRAVITY = 32.174 * FOOT;
@@ -12,9 +12,9 @@ function ease(time, from, to) {
 
 // Measure the shot along the court, not the foreshortened screen distance.
 // Orthographic projection is linear, so gravity is unchanged in either shot.
-function trajectory({ x, y, floor }, angle) {
+function trajectory({ x, y, floor }, { angle, corner }) {
   const dx = HOOP[0] - x;
-  const distance = Math.hypot(dx, floor / 0.24);
+  const distance = Math.hypot(dx, floor / (corner ? CORNER_DEPTH : 0.24));
   const rise = distance * Math.tan(angle * Math.PI / 180);
   const flight = Math.sqrt(2 * (rise + HOOP[1] - y + floor) / GRAVITY);
   const vx = dx / flight, vy = (rise + floor) / flight;
@@ -60,7 +60,7 @@ function sampleContour(rows, frame, scale, withBall = false) {
 
 export function choreograph(spec) {
   const fire = spec.release * 1000 / 60;
-  const path = trajectory(sampleContour(spec.hero, spec.release, 1, true).ball, spec.angle);
+  const path = trajectory(sampleContour(spec.hero, spec.release, 1, true).ball, spec);
   return {
     ...spec, fire, make: fire + path.flight,
     sample(ms) {
@@ -77,7 +77,7 @@ export function choreograph(spec) {
         hero.opacity = 1 - ease(frame, end - 15, end);
         guard.opacity = 1 - ease(frame, guardEnd - 15, guardEnd);
       }
-      const open = ease(elapsed, -spec.pan, 120);
+      const open = ease(elapsed, -spec.pan, spec.corner ? -85 : 120);
       ball.held = frame >= spec.gather && elapsed < 0;
       if (elapsed >= 0) {
         [ball.x, ball.y] = path.position(elapsed);
@@ -97,6 +97,15 @@ export function choreograph(spec) {
         x: mix(close[0], mix(wide[0], spec.settle[0], sweep), open),
         y: target(1, follow?.y), height: target(2, follow?.height), baseline: spec.baseline,
       };
+      if (spec.corner) {
+        // Climb with the drive, but keep the tighter lens through the wrist
+        // snap. Open vertically for the apex without panning past the ball.
+        const climb = ease(frame, 16, 136) * (1 - open);
+        const lift = ease(elapsed, -135, 515) * (1 - ease(elapsed, 620, 1330));
+        view.corner = true;
+        view.y -= 34 * climb + 40 * lift;
+        view.height += 103 * lift;
+      }
       const players = { hero, guard };
       // The baseline view picks up the rim defender as the drive enters the lane.
       if (spec.help) {
