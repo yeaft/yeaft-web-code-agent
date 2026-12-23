@@ -630,14 +630,14 @@ test('inline: a CAS loser after preflight cannot select or queue a rejected char
 });
 
 test('inline: a rejected alias on an existing ID cannot bind a queued voice', async ({ page }) => {
-  await writingFixture(page, '新人说：“等一等。”', async ({ selectLast, changeOtherTab, calls, release }) => {
+  await writingFixture(page, '老师问：“谁来？”\n新人说：“等一等。”', async ({ selectLast, changeOtherTab, calls, release }) => {
     const desk = page.locator('.writing-desk');
     await page.getByRole('button', { name: 'Writing queue 0' }).click();
     await desk.locator('.inline-library > summary').click();
     const card = desk.locator('.inline-library-card').filter({ hasText: '周先生' }).first();
     await card.locator('summary').first().click();
     await card.getByRole('button', { name: 'Edit card' }).click();
-    await desk.getByLabel('Aliases (comma-separated)').fill('新人');
+    await desk.getByLabel('Aliases (comma-separated)').fill('老师,新人');
     const other = structuredClone(speakers);
     other.library.items[1].aliases.push('新人');
     changeOtherTab(other, null, 1);
@@ -648,6 +648,13 @@ test('inline: a rejected alias on an existing ID cannot bind a queued voice', as
     await popup.getByRole('button', { name: 'Polish dialogue' }).click();
     await expect(popup.getByRole('button', { name: 'Add to queue' })).toBeDisabled();
     await expect(popup.locator('option[value="zhou"]')).toHaveCount(0);
+    await popup.getByRole('button', { name: 'Close' }).click();
+    // Both confirmed cards are teachers. Hiding an unconfirmed rename must
+    // not make the remaining teacher look like the sole possible speaker.
+    await selectLast('谁来？');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('button', { name: 'Add to queue' })).toBeDisabled();
+    await expect(popup.locator('option[value="ning"]:checked')).toHaveCount(0);
     await popup.getByRole('button', { name: 'Close' }).click();
     page.once('dialog', dialog => dialog.accept());
     await desk.getByRole('button', { name: 'Load synced version' }).click();

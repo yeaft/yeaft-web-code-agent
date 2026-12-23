@@ -32,6 +32,7 @@ export default {
     prefs: { type: Object, required: true },
     selection: { type: String, default: '' },
     before: { type: String, default: '' }, after: { type: String, default: '' }, addSpeaker: Function,
+    voicesReady: { type: Boolean, default: true },
     cursor: { type: Boolean, default: false },
     category: { type: String, default: '' },
     library: { type: Object, default: null },
@@ -107,7 +108,7 @@ export default {
     },
     voiceOverLimit() { return this.voice && this.speakerId && !this.refIds.includes(this.speakerId) && this.refIds.length >= maxRefs; },
     canSubmit() {
-      if (this.voiceOverLimit || this.newSpeaker || (this.voice && this.speakerId === null)) return false;
+      if (this.voiceOverLimit || this.newSpeaker || (this.voice && (!this.voicesReady || this.speakerId === null))) return false;
       if (this.voice && this.speakerId && !this.speakers.some(person => person.id === this.speakerId)) return false;
       return this.hasTarget && this.activeAction && (this.activeAction !== freeAction || !!this.intent.trim());
     },
@@ -116,6 +117,10 @@ export default {
     prefs() { this.resetPanel(); },
     cursor() { this.resetPanel(); },
     selection() { this.resetPanel(); },
+    voicesReady(ready) {
+      if (!this.voice || this.newSpeaker) return;
+      this.speakerId = ready && !this.speakers.length ? '' : null;
+    },
     bodyOnly(value) { if (value) this.refIds = []; },
     query() { this.activeIndex = 0; },
   },
@@ -161,7 +166,8 @@ export default {
     },
     choose(action) {
       this.activeAction = action;
-      this.speakerId = this.voice && this.speakers.length ? this.attribution.detected || null : '';
+      this.speakerId = '';
+      if (this.voice && (!this.voicesReady || this.speakers.length)) this.speakerId = this.voicesReady ? this.attribution.detected || null : null;
       this.intent = '';
       this.mode = this.modes.includes(this.defaults.mode) && this.defaults.mode !== this.actionDefaultMode && action.mode !== 'diagnose' ? this.defaults.mode : 'auto';
       this.refIds = this.validRefs(action.refIds);
@@ -361,10 +367,11 @@ export default {
                   <option value="">{{ tr('bodyOnly') }}</option>
                   <option v-for="person of otherSpeakers" :key="person.id" :value="person.id">{{ speakerLabel(person) }}</option>
                 </select>
-                <input v-else ref="speaker" v-model="details.speaker" type="text" maxlength="96" :placeholder="tr('voiceHint')" />
+                <input v-else ref="speaker" v-model="details.speaker" type="text" maxlength="96" :disabled="!voicesReady" :placeholder="tr('voiceHint')" />
               </label>
-              <button v-if="addSpeaker" type="button" class="btn-ghost" @click="createSpeaker" :title="tr('newSpeaker')" :aria-label="tr('newSpeaker')"><NavigationIcon name="add" /></button>
+              <button v-if="addSpeaker && voicesReady" type="button" class="btn-ghost" @click="createSpeaker" :title="tr('newSpeaker')" :aria-label="tr('newSpeaker')"><NavigationIcon name="add" /></button>
             </div>
+            <button v-if="!voicesReady" type="button" class="btn-ghost" @click="$emit('manage')">{{ tr('voiceSync') }}</button>
             <div class="inline-actions-bar inline-voice" role="group" :aria-label="tr('tone')">
               <button v-for="key in ['contextual','spoken','distinctive','subtle']" :key="key" type="button" class="btn-ghost"
                 :aria-pressed="details.voice === key" @click="details.voice = key">{{ tr(key) }}</button>

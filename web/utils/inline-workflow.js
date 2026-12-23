@@ -39,7 +39,13 @@ export function useInlineWorkflow(props, store, emit, t) {
     const keys = Array.isArray(items) ? items.filter(r => r?.kind === 'character').map(identity) : [];
     if (keys.length !== confirmed.value.size || keys.some(key => !confirmed.value.has(key))) confirmed.value = new Set(keys);
   });
-  const selectable = computed(() => (project.state.library.items || []).filter(row => row.kind !== 'character' || confirmed.value.has(identity(row))));
+  // Attribution needs the entire roster: dropping one of two people called
+  // “teacher” would turn a shared alias into a false positive.
+  const voicesReady = computed(() => {
+    const rows = (project.state.library.items || []).filter(row => row.kind === 'character');
+    return !syncError.value && rows.length === confirmed.value.size && rows.every(row => confirmed.value.has(identity(row)));
+  });
+  const selectable = computed(() => (project.state.library.items || []).filter(row => row.kind !== 'character' || voicesReady.value));
   const doc = writingRecord(store, props, props.filePath, {
     schema: 1, board: newBoard(), baseline: content(), tasks: [], locks: [], history: [], budget: '', net: 0,
   }, report);
@@ -180,6 +186,7 @@ export function useInlineWorkflow(props, store, emit, t) {
   }
   function annotate(spec, start, end) {
     if (blocked() || busy.value) return;
+    if (isVoiceAction(spec.action) && !voicesReady.value) return;
     const span = range(start, end);
     if (!span || ((spec.mode === 'insert') !== (start === end) && !spec.level && !spec.marker)) return;
     state.baseline = content();
@@ -243,6 +250,7 @@ export function useInlineWorkflow(props, store, emit, t) {
       await project.verify();
       if (!valid()) return;
       if (scope !== sceneKey() || item.conflict || launchedWith !== consent()) throw new Error(t('scopeChanged'));
+      if (isVoiceAction(item.action) && !item.textOnly && !voicesReady.value) throw new Error(t('syncError'));
       const small = /rephrase|word|synonym|换词/i.test(item.action);
       const radius = small ? 140 : 1200;
       const before = clean(content().slice(Math.max(0, item.start - radius), item.start));
@@ -410,7 +418,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     await Promise.all([doc.verify(), project.verify()]);
     if (closed || blocked()) throw new Error('STALE');
   }, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
-    syncError, notice, sync, saveSpeaker, selectable, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
+    syncError, notice, sync, saveSpeaker, selectable, voicesReady, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
     libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, stopAll, processBatch, diagnoseEdit,
     restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };
 }

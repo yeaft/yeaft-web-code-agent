@@ -1084,7 +1084,7 @@ export default {
                   :selection="writing.target?.original || ''" :category="category" :cursor="writing.cursor"
                   :before="writing.target ? file.content.slice(Math.max(0, writing.target.start - 500), writing.target.start) : ''"
                   :after="writing.target ? file.content.slice(writing.target.end, writing.target.end + 500) : ''"
-                  :add-speaker="desk.saveSpeaker" @manage="focusWriting = false; desk.show()"
+                  :add-speaker="desk.saveSpeaker" :voices-ready="desk.voicesReady" @manage="focusWriting = false; desk.show()"
                   @action="writing.action" @lock="writing.action({level: $event})" @close="writing.resume()">
                   <button v-if="copyableSelection" type="button" class="btn-ghost" @mousedown.prevent @click="copyActiveSelection">{{ $t('common.copy') }}</button>
                   <button v-if="canKeepEditorSelection" type="button" class="btn-ghost" @mousedown.prevent @click="quoteActiveSelection">{{ $t('creation.canvas.keepSelection') }}</button>
