@@ -1,4 +1,5 @@
 import { newBoard } from './creation-references.js';
+import { isVoiceAction } from './inline-actions.js';
 import { writingRecord } from './inline-state.js';
 import { writingGenerator } from './inline-generation.js';
 import { applyRanges, projectRanges, trackRanges, overlaps } from './inline-ranges.js';
@@ -229,7 +230,7 @@ export function useInlineWorkflow(props, store, emit, t) {
         return;
       }
       const sameContext = item.scope === scope && item.resolvedTargetId === (ctx.targetId || '')
-        && (item.action !== 'character-voice' || item.versions.at(-1)?.instruction === instruction)
+        && (!isVoiceAction(item.action) || item.versions.at(-1)?.instruction === instruction)
         && item.guidance === ctx.guidance && JSON.stringify(item.references) === JSON.stringify(ctx.references);
       const feedback = item.feedback;
       const previous = sameContext ? item.replacement || item.diagnosis || '' : '';
@@ -275,7 +276,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     const group = pending.value.filter(x => overlaps(x, item) && !x.conflict && x.status !== 'paused');
     if (group.length < 2) return;
     if (group.some(x => x.status === 'running' || x.mode !== item.mode)) { notice.value = t('different'); return; }
-    if (group.some(x => x.action === 'character-voice')) {
+    if (group.some(x => isVoiceAction(x.action))) {
       const compatible = x => x.action === item.action && x.targetId === item.targetId
         && !!x.textOnly === !!item.textOnly && JSON.stringify(x.refIds) === JSON.stringify(item.refIds)
         && (item.targetId || (x.instruction === item.instruction && x.start === item.start && x.end === item.end));
@@ -285,7 +286,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     const instruction = [...new Set(group.map(x => x.instruction))].join('\n');
     for (const other of group) if (other !== item) reject(other);
     Object.assign(item, range(start, end), { instruction, status: 'pending', scope: null,
-      targetId: item.action === 'character-voice' ? item.targetId : '', anchorVersion: (item.anchorVersion || 0) + 1 });
+      targetId: isVoiceAction(item.action) ? item.targetId : '', anchorVersion: (item.anchorVersion || 0) + 1 });
     show(item);
   }
   function stopAll() { stopBatch = true; pending.value.forEach(stop); }

@@ -9,6 +9,23 @@ import * as Vue from 'vue';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { workbenchWorkspaceGeneration } from '../../web/utils/workbench-route.js';
 import { applyRanges, projectRanges, trackRanges } from '../../web/utils/inline-ranges.js';
+import { dialogueSpeaker } from '../../web/utils/inline-library.js';
+
+it('attributes a dialogue turn without assuming the addressee is the speaker', () => {
+  const people = [
+    { id: 'ning', label: '宁溪', aliases: ['阿宁', '老师'] }, { id: 'zhou', label: '老周', aliases: ['老师'] },
+    { id: 'ada', label: 'Ada' },
+  ];
+  for (const [before, selectedText, after, id] of [
+    ['老周说：“坐。”阿宁对老周低声说：“我', '不坐', '了。”', 'ning'],
+    ['“', '不坐了', '。”阿宁答道。', 'ning'], ['阿宁：', '你先走。', '', 'ning'],
+    ['', '“Come back,”', ' said Ada.', 'ada'], ['Ada said, “', 'Wait.', '”', 'ada'],
+    ['阿宁说：', '', '', 'ning'], ['“', '老周，等一等。', '”', ''],
+    ['老周道：“好。”\n“', '好。', '”', ''], ['老师说：“', '等一下。', '”', ''],
+    ['她对老周说：“', '走。', '”', ''], ['老周说：', '“走。”阿宁问：“去哪？”', '', ''],
+    ['阿宁说：“', '走吧。', '”老周问：“去哪里？”', 'ning'],
+  ]) expect(dialogueSpeaker(people, { before, selectedText, after }).detected, before + selectedText + after).toBe(id);
+});
 
 // Expose reactive Pinia shim matching web/index.html runtime environment before importing web modules.
 globalThis.Vue = Vue;

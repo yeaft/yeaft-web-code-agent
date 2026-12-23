@@ -484,6 +484,89 @@ test('inline: quick editor follows the theme at 320px and accepts a temporary vo
   }, { answer: 'I’ll bring you more wood.' });
 });
 
+const speakers = { schema: 1, prefs: {}, library: {
+  scenes: { 'README.md': { speaker: 'zhou', viewpoint: 'zhou', progress: 1 } },
+  items: [
+    { kind: 'character', label: '周先生', aliases: ['老周', '老师'], id: 'zhou', facts: [{ text: 'ZHOU_VOICE', knowledge: 'public' }] },
+    { kind: 'character', label: '宁溪', aliases: ['阿宁', '老师'], id: 'ning', facts: [
+      { text: 'NING_DIALECT', knowledge: 'public' }, { text: 'LATER_SECRET', knowledge: 'public', revealAt: 2 },
+      { text: 'PRIVATE_DIARY', knowledge: 'restricted', knownTo: ['zhou'] },
+    ] },
+    { kind: 'character', label: 'Ada', id: 'ada', facts: [] },
+  ],
+} };
+
+test('inline: selecting only the inner words binds the attributed speaker and sends just permitted context', async ({ page }) => {
+  const body = '门外下起雨。\r\n阿宁对老周说：“我明天再来。”\r\nNEXT_SCENE';
+  await writingFixture(page, body, async ({ selectLast, calls, release, snapshot }) => {
+    await selectLast('明天再来');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('combobox', { name: 'Speaker' })).toHaveValue('ning');
+    await expect(popup.getByRole('button', { name: 'Auto', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    expect(calls).toHaveLength(0);
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    const wire = JSON.stringify(calls[0]);
+    for (const token of ['阿宁对老周说', '门外下起雨', 'Speaker: 宁溪', 'NING_DIALECT', 'Choose register']) expect(wire).toContain(token);
+    expect(wire).not.toMatch(/NEXT_SCENE|ZHOU_VOICE|LATER_SECRET|PRIVATE_DIARY/);
+    release();
+    await expect.poll(() => snapshot()?.tasks[0]?.original).toBe('明天再来');
+  }, { project: speakers, answer: '明儿来' });
+});
+
+test('inline: ambiguous shared title prompts before dispatch; manuscript only skips even the chapter speaker', async ({ page }) => {
+  await writingFixture(page, '老师问：“谁来？”', async ({ selectLast, calls, release }) => {
+    await selectLast('谁来？');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('button', { name: 'Generate now' })).toBeDisabled();
+    await expect(popup.locator('optgroup option')).toHaveCount(2);
+    expect(calls).toHaveLength(0);
+    await popup.getByRole('combobox', { name: 'Speaker' }).selectOption('');
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).not.toMatch(/NING_DIALECT|ZHOU_VOICE|Speaker:|PRIVATE_DIARY/);
+    release();
+  }, { project: speakers });
+});
+
+test('inline: create a project voice at the caret, reload and add dialogue without replacing text', async ({ page }) => {
+  const body = '夜色深了。阿宁低声道：';
+  await writingFixture(page, body, async ({ editor, libraryState, calls, release, snapshot }) => {
+    const popup = page.locator('.writing-popover');
+    const open = async () => {
+      await editor.focus();
+      await editor.press('Control+End');
+      await page.getByRole('button', { name: 'Insert or edit selection' }).click();
+      await popup.getByRole('button', { name: 'Add dialogue' }).click();
+    };
+    await open();
+    await popup.getByRole('button', { name: 'New character' }).click();
+    await popup.getByLabel('Name', { exact: true }).fill('宁溪');
+    await popup.getByLabel('Aliases').fill('阿宁，小宁');
+    await popup.getByLabel('Background and voice').fill('NING_SHORT_SENTENCES');
+    await popup.getByRole('button', { name: 'Save and select' }).click();
+    await expect.poll(() => libraryState()?.items?.[0]?.label).toBe('宁溪');
+    const id = libraryState().items[0].id;
+    await expect(popup.getByRole('combobox', { name: 'Speaker' })).toHaveValue(id);
+    await page.reload();
+    await expect(editor).toHaveValue(body);
+    await open();
+    await expect(popup.getByRole('combobox', { name: 'Speaker' })).toHaveValue(id);
+    expect(calls).toHaveLength(0);
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    const wire = JSON.stringify(calls[0]);
+    for (const token of ['Mode: insert', 'Speaker: 宁溪', 'NING_SHORT_SENTENCES', '阿宁低声道']) expect(wire).toContain(token);
+    release();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await expect(editor).toHaveValue(body);
+    await page.locator('.writing-accept').click();
+    await expect(editor).toHaveValue(body + '“走吧。”');
+  }, { answer: '“走吧。”' });
+});
+
 const voiceScene = { schema: 1, prefs: {}, library: {
   scenes: { 'README.md': { speaker: 'lee', viewpoint: 'lee' } },
   items: [

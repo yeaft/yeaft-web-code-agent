@@ -1,9 +1,10 @@
 import NavigationIcon from '../NavigationIcon.js';
 import { getLocale, t } from '../../utils/i18n.js';
 import { zh, en } from '../../i18n/inline-actions.js';
+import { dialogueSpeaker } from '../../utils/inline-library.js';
 import {
   INLINE_ACTIONS, buildInlineAction, setWritingTarget, inlineActionById, inlineModes, inlineActionSearchRank,
-  recommendedInlineActions, resolveInlineMode, validInlineWordCount,
+  recommendedInlineActions, resolveInlineMode, validInlineWordCount, isVoiceAction,
 } from '../../utils/inline-actions.js';
 
 const freeAction = Object.freeze({ id: 'free', mode: 'replace' });
@@ -30,6 +31,7 @@ export default {
   props: {
     prefs: { type: Object, required: true },
     selection: { type: String, default: '' },
+    before: { type: String, default: '' }, after: { type: String, default: '' }, addSpeaker: Function,
     cursor: { type: Boolean, default: false },
     category: { type: String, default: '' },
     library: { type: Object, default: null },
@@ -39,7 +41,7 @@ export default {
   data() {
     return {
       panel: '', query: '', activeIndex: 0, activeAction: null, intent: '', queue: false,
-      mode: 'auto', refIds: [], details: {}, error: '', draft: null, speakerId: '',
+      mode: 'auto', refIds: [], details: {}, error: '', draft: null, speakerId: '', newSpeaker: null,
     };
   },
   computed: {
@@ -51,15 +53,18 @@ export default {
     available() { return [...INLINE_ACTIONS, ...this.customActions]; },
     pinned() { return [...new Set(list(this.prefs.pinned))].filter(id => this.byId(id)).slice(0, maxPins); },
     speakers() { return this.referenceItems.filter(item => item.kind === 'character'); },
-    voice() { return this.activeAction?.id === 'character-voice'; },
+    voice() { return isVoiceAction(this.activeAction?.id); },
+    attribution() { return dialogueSpeaker(this.speakers, { before: this.before, selectedText: this.selection, after: this.after }); },
+    otherSpeakers() { return this.speakers.filter(person => !this.attribution.candidates.includes(person)); },
+    bodyOnly() { return this.voice && this.speakers.length > 0 && this.speakerId === ''; },
     recommended() {
       const ids = recommendedInlineActions({ selection: this.selection, cursor: this.cursor, category: this.category, fiction: this.fiction });
       // Book is the default creation category, not “fiction”. Do not require a
       // preference, quotation marks or a pre-existing profile to polish speech.
-      const dialogue = !this.cursor && (this.category === 'book' || this.fiction || this.speakers.length || /[“”「」『』"]/u.test(this.selection));
+      const dialogue = this.category === 'book' || this.fiction || this.speakers.length || /[“”「」『』"]/u.test(this.selection);
       const quick = [...this.pinned];
       if (dialogue && ids[3] === 'clarify') ids.splice(3, 1);
-      if (dialogue) quick.push('character-voice');
+      if (dialogue) quick.push(this.cursor ? 'dialogue' : 'character-voice');
       return [...new Set([...quick, ...ids])].map(id => this.byId(id)).filter(this.isAvailable).slice(0, 5);
     },
     recent() { return list(this.prefs.recent).map(id => this.byId(id)).filter(this.isAvailable).slice(0, maxRecent); },
@@ -70,7 +75,7 @@ export default {
     results() {
       const locale = getLocale();
       const query = this.query.trim();
-      return this.available.filter(action => this.isAvailable(action) && (query || this.fiction || !creativeIds.has(action.id)))
+      return this.available.filter(action => this.isAvailable(action) && (query || this.fiction || isVoiceAction(action.id) || !creativeIds.has(action.id)))
         .map(action => ({ action, rank: inlineActionSearchRank(action, query, locale) }))
         .filter(({ rank }) => rank).sort((a, b) => b.rank - a.rank).map(({ action }) => action);
     },
@@ -79,6 +84,7 @@ export default {
       return list(this.library?.items).filter(item => typeof item?.id === 'string' && item.id && item.label);
     },
     mentionItems() {
+      if (this.bodyOnly) return [];
       const match = /(?:^|\s)@([^\s@]*)$/u.exec(this.intent);
       if (!match) return [];
       const query = match[1].normalize('NFKC').toLowerCase();
@@ -100,7 +106,7 @@ export default {
     },
     voiceOverLimit() { return this.voice && this.speakerId && !this.refIds.includes(this.speakerId) && this.refIds.length >= maxRefs; },
     canSubmit() {
-      if (this.voiceOverLimit) return false;
+      if (this.voiceOverLimit || this.newSpeaker || (this.voice && this.speakerId === null)) return false;
       if (this.voice && this.speakerId && !this.speakers.some(person => person.id === this.speakerId)) return false;
       return this.hasTarget && this.activeAction && (this.activeAction !== freeAction || !!this.intent.trim());
     },
@@ -109,6 +115,7 @@ export default {
     prefs() { this.resetPanel(); },
     cursor() { this.resetPanel(); },
     selection() { this.resetPanel(); },
+    bodyOnly(value) { if (value) this.refIds = []; },
     query() { this.activeIndex = 0; },
   },
   methods: {
@@ -128,7 +135,7 @@ export default {
     },
     setDefault(key, value) { this.prefs.defaults = { ...this.defaults, [key]: value }; },
     resetPanel() {
-      Object.assign(this, { panel: '', activeAction: null, speakerId: '', query: '', intent: '', mode: 'auto', refIds: [], details: {}, error: '', draft: null });
+      Object.assign(this, { panel: '', activeAction: null, speakerId: '', newSpeaker: null, query: '', intent: '', mode: 'auto', refIds: [], details: {}, error: '', draft: null });
     },
     async focusSearch() {
       this.resetPanel();
@@ -143,25 +150,42 @@ export default {
       this.$nextTick(() => this.$refs.optionsMode?.focus({ preventScroll: true }));
     },
     back() {
+      if (this.newSpeaker) { this.newSpeaker = null; this.error = ''; return; }
       this.resetPanel();
       this.$nextTick(() => this.$refs.more?.focus({ preventScroll: true }));
     },
     quick(action) {
-      if (action.id === 'character-voice') this.choose(action);
+      if (isVoiceAction(action.id)) this.choose(action);
       else this.dispatch(action);
     },
     choose(action) {
-      this.speakerId = '';
       this.activeAction = action;
+      this.speakerId = this.voice && this.speakers.length ? this.attribution.detected || null : '';
       this.intent = '';
       this.mode = this.modes.includes(this.defaults.mode) && this.defaults.mode !== this.actionDefaultMode && action.mode !== 'diagnose' ? this.defaults.mode : 'auto';
       this.refIds = this.validRefs(action.refIds);
-      this.details = this.voice ? { voice: 'spoken' } : {};
+      this.details = this.voice ? { voice: 'contextual' } : {};
       this.error = '';
       this.panel = 'compose';
       this.$nextTick(() => (this.$refs.speaker || this.$refs.intent)?.focus({ preventScroll: true }));
     },
     openFree() { this.choose(freeAction); },
+    speakerLabel(person) {
+      return [person.label, person.id === this.attribution.detected && this.tr('detected'), person.source?.title, person.source?.path].filter(Boolean).join(' · ');
+    },
+    createSpeaker() {
+      this.newSpeaker = { name: '', aliases: '', brief: '' };
+      this.$nextTick(() => this.$refs.newName?.focus({ preventScroll: true }));
+    },
+    saveSpeaker() {
+      const id = this.addSpeaker(this.newSpeaker);
+      if (!id) { this.error = 'speakerError'; return; }
+      this.speakerId = id;
+      this.newSpeaker = null;
+      delete this.details.speaker;
+      this.error = '';
+      this.$nextTick(() => this.$refs.speaker?.focus({ preventScroll: true }));
+    },
     mention(item) {
       if (this.refIds.length >= maxRefs) return;
       this.refIds.push(item.id);
@@ -175,7 +199,7 @@ export default {
       const count = this.results.length;
       const index = Math.min(this.activeIndex, count - 1);
       if (event.key === 'Enter') {
-        if (event.shiftKey && this.results[index].id !== 'character-voice') this.dispatch(this.results[index], { queue: true });
+        if (event.shiftKey && !isVoiceAction(this.results[index].id)) this.dispatch(this.results[index], { queue: true });
         else this.choose(this.results[index]);
       } else {
         this.activeIndex = (index + (event.key === 'ArrowDown' ? 1 : count - 1)) % count;
@@ -222,14 +246,15 @@ export default {
         this.prefs.last = { id: action.id, mode: scope, strength: options.strength, length: options.length, min: options.min, max: options.max };
       }
       if (targetId) setWritingTarget(payload, targetId);
+      if (this.bodyOnly) payload.textOnly = true;
       this.$emit('action', payload);
     },
     submit(queue) {
-      if (this.canSubmit) this.dispatch(this.activeAction, { mode: this.mode, queue, intent: this.intent, details: this.details, refIds: this.refIds,
+      if (this.canSubmit) this.dispatch(this.activeAction, { mode: this.mode, queue, intent: this.intent, details: this.details, refIds: this.bodyOnly ? [] : this.refIds,
         targetId: this.voice ? this.speakerId : '' });
     },
     repeat() {
-      if (this.lastAction?.id === 'character-voice') this.choose(this.lastAction);
+      if (isVoiceAction(this.lastAction?.id)) this.choose(this.lastAction);
       else if (this.lastAction) this.dispatch(this.lastAction, { defaults: this.prefs.last, refIds: [] });
     },
     editCustom(action) {
@@ -277,7 +302,7 @@ export default {
       <template v-else>
         <div class="inline-actions-bar inline-panel-heading">
           <button type="button" class="btn-ghost" :aria-label="tr('back')" :title="tr('back')" @click="back"><NavigationIcon name="back" /></button>
-          <strong>{{ panelTitle }}</strong>
+          <strong>{{ newSpeaker ? tr('newSpeaker') : panelTitle }}</strong>
           <button type="button" class="btn-ghost" :aria-label="tr('close')" :title="tr('close')" @click="$emit('close')"><NavigationIcon name="close" /></button>
         </div>
         <div class="inline-actions-panel" :key="panel">
@@ -306,17 +331,34 @@ export default {
             <button type="button" class="btn-ghost" :disabled="customActions.length >= 30" @click="editCustom()">{{ tr('custom') }}</button>
           </div>
         </template>
+        <template v-else-if="newSpeaker">
+          <label class="inline-action-line"><span>{{ tr('speakerName') }}</span><input ref="newName" v-model="newSpeaker.name" maxlength="120" /></label>
+          <label class="inline-action-line"><span>{{ tr('aliases') }}</span><input v-model="newSpeaker.aliases" maxlength="1000" :placeholder="tr('aliasHint')" /></label>
+          <label class="inline-action-field">{{ tr('profile') }}<textarea v-model="newSpeaker.brief" rows="2" maxlength="500" :placeholder="tr('profileHint')"></textarea></label>
+          <small class="inline-action-label">{{ tr('profileScope') }}</small>
+          <div class="inline-actions-bar inline-submit">
+            <button type="button" class="btn-ghost" @click="newSpeaker = null; error = ''">{{ tr('cancel') }}</button>
+            <button type="button" class="btn-primary" :disabled="!newSpeaker.name.trim()" @click="saveSpeaker">{{ tr('saveSpeaker') }}</button>
+          </div>
+        </template>
         <template v-else-if="panel === 'compose'">
           <template v-if="voice">
-            <label class="inline-action-line"><span>{{ tr('speaker') }}</span>
-              <select v-if="speakers.length" ref="speaker" v-model="speakerId">
-                <option value="">{{ tr('infer') }}</option>
-                <option v-for="person of speakers" :key="person.id" :value="person.id">{{ [person.label, person.source?.title, person.source?.path].filter(Boolean).join(' · ') }}</option>
-              </select>
-              <input v-else ref="speaker" v-model="details.speaker" type="text" maxlength="96" :placeholder="tr('voiceHint')" />
-            </label>
+            <div class="inline-actions-bar inline-speaker">
+              <label class="inline-action-line"><span>{{ tr('speaker') }}</span>
+                <select v-if="speakers.length" ref="speaker" v-model="speakerId">
+                  <option :value="null" disabled>{{ tr('chooseSpeaker') }}</option>
+                  <optgroup v-if="attribution.candidates.length" :label="tr('nearby')">
+                    <option v-for="person of attribution.candidates" :key="person.id" :value="person.id">{{ speakerLabel(person) }}</option>
+                  </optgroup>
+                  <option value="">{{ tr('bodyOnly') }}</option>
+                  <option v-for="person of otherSpeakers" :key="person.id" :value="person.id">{{ speakerLabel(person) }}</option>
+                </select>
+                <input v-else ref="speaker" v-model="details.speaker" type="text" maxlength="96" :placeholder="tr('voiceHint')" />
+              </label>
+              <button v-if="addSpeaker" type="button" class="btn-ghost" @click="createSpeaker" :title="tr('newSpeaker')" :aria-label="tr('newSpeaker')"><NavigationIcon name="add" /></button>
+            </div>
             <div class="inline-actions-bar inline-voice" role="group" :aria-label="tr('tone')">
-              <button v-for="key in ['spoken','distinctive','subtle']" :key="key" type="button" class="btn-ghost"
+              <button v-for="key in ['contextual','spoken','distinctive','subtle']" :key="key" type="button" class="btn-ghost"
                 :aria-pressed="details.voice === key" @click="details.voice = key">{{ tr(key) }}</button>
             </div>
           </template>
@@ -356,7 +398,7 @@ export default {
                 <input v-model="details[field]" type="text" maxlength="96" />
               </label>
             </div>
-            <label v-if="referenceItems.length" class="inline-action-field">{{ tr('refs') }}
+            <label v-if="referenceItems.length && !bodyOnly" class="inline-action-field">{{ tr('refs') }}
               <select v-model="refIds" multiple size="3">
                 <option v-for="item in referenceItems" :key="item.id" :value="item.id" :disabled="refIds.length >= 6 && !refIds.includes(item.id)">{{ item.label }}{{ item.source?.path ? ' — ' + item.source.path : '' }}</option>
               </select>

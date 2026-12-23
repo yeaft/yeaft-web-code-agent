@@ -1,3 +1,5 @@
+import { isVoiceAction } from './inline-actions.js';
+
 // The host persists this plain project state; the library owns only items and scenes.
 export const MAX_LIBRARY_TEXT = 4000;
 const MAX_REFS = 6;
@@ -73,6 +75,43 @@ function characterMatches(items, text, exact = false) {
     ({ start, end } = hit);
   }
   return longest;
+}
+
+// Match the narration attached to THIS utterance, not a name inside it, a
+// previous turn, or the nearest person mentioned. Never read a profile here.
+export function dialogueSpeaker(items, { before = '', selectedText = '', after = '' }) {
+  const left = folded(before.slice(-500));
+  const right = folded(after.slice(0, 500).split(/[\r\n]/, 1)[0]);
+  const text = folded(selectedText.slice(0, 2000));
+  const nearby = () => distinct(characterMatches(items, `${left}\n${text}\n${right}`).map(hit => hit.item));
+  const result = people => ({ detected: people.length === 1 ? people[0].id : '', candidates: people.length ? people : nearby() });
+  if (selectedText.length > 2000 || /[\r\n]/u.test(text.trim())) return result([]);
+  const context = left + text + right;
+  const turns = [...context.matchAll(/“[^“”\r\n]*”|「[^「」\r\n]*」|『[^『』\r\n]*』|"[^"\r\n]*"/gu)]
+    .filter(m => m.index < left.length + text.length && m.index + m[0].length > left.length);
+  if (turns.length > 1) return result([]);
+  const [turn] = turns;
+  const prefix = turn ? context.slice(0, turn.index) : left.replace(/[“「『"]\s*$/u, '');
+  const suffix = turn ? context.slice(turn.index + turn[0].length) : '';
+  const lead = prefix.trimEnd().split(/[。！？!?;；\r\n“”「」『』"]/u).at(-1).trim();
+  const tail = suffix.split(/[。！？.!?;；\r\n“”「」『』"]/u, 1)[0].replace(/^[\s,，]+/u, '');
+  const people = [];
+  // A line label must match in full. Speech verbs may have an intervening
+  // listener (阿宁对老周说), but that listener is not the speaker.
+  if (lead.endsWith(':')) people.push(...characterMatches(items, lead.slice(0, -1).trim(), true));
+  const verb = /^(?:(?:轻声|低声|小声|笑着|冷冷地?|低声地|缓缓|忍不住|又|忙|轻轻地?)\s*)?(?:说道|问道|答道|喊道|回道|回答|开口|说|问|答|道|喊|says?|said|asks?|asked|replied|whispered)$/u;
+  for (const { item, start, end } of characterMatches(items, lead)) {
+    const rest = lead.slice(end).replace(/[:,，]\s*$/u, '').trim();
+    if (start && !/[，,、]\s*$/u.test(lead.slice(0, start))) continue;
+    if (verb.test(rest) || (/^[对向跟朝]/u.test(rest) && /(?:说|问|答|喊|道|开口|回答)$/u.test(rest) && !/[,，:]/u.test(rest))) people.push(item);
+  }
+  if (turn && !tail.includes(':')) {
+    for (const { item, start, end } of characterMatches(items, tail)) {
+      if ((!start && verb.test(tail.slice(end).split(/[,，:]/u, 1)[0].trim()))
+        || (verb.test(tail.slice(0, start).trim()) && !tail.slice(end).trim())) people.push(item);
+    }
+  }
+  return result(distinct(people));
 }
 
 function speakerCues(items, text) {
@@ -157,6 +196,13 @@ export async function resolveInlineLibrary({ items = [], scene = {}, request = {
   const explicitId = request.targetId || (dialogue ? request.speakerId : changeViewpoint ? request.viewpointId : request.subjectId);
   let target = find(explicitId);
   if (explicitId && !target) return blocked(shortlist);
+  // Markers and queued tasks set back to automatic use the same local cues
+  // as the popover. A shared alias cannot be resolved by a chapter default.
+  if (!target && isVoiceAction(action) && !roleLine && !subjectLine && chars.length) {
+    const hint = dialogueSpeaker(chars, request);
+    if (hint.detected) target = find(hint.detected);
+    else if (hint.candidates.length) return blocked(hint.candidates);
+  }
   if (!target && role) {
     if (shortlist.length > 1 || (changeViewpoint && !explicitDirection && shortlist.length)) return blocked(shortlist);
     const uncertain = ((pronouns || untaggedQuote) && !candidates.length)
@@ -196,7 +242,7 @@ export async function resolveInlineLibrary({ items = [], scene = {}, request = {
   const topicalBackground = [selected, direction].flatMap(text => characterMatches(background, text).map(hit => hit.item));
   // Prioritize the bound voice within the reference budget, never override
   // the author's manual exclusions when retrying from the writing queue.
-  const includeTarget = target && (!requested || (action === 'character-voice' && pins.has(target.id)));
+  const includeTarget = target && (!requested || (isVoiceAction(action) && pins.has(target.id)));
   const pool = role && !target && !requested ? [] : distinct([...(includeTarget ? [target] : []), ...pinned,
     ...(!requested ? [...automatic, ...topicalBackground, ...background.filter(item => item.always)] : [])]);
   const references = [];

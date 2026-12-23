@@ -354,6 +354,18 @@ export default {
       const original = item.facts?.[index];
       editor.value = { kind: item.kind, id: item.id, index, fact: entry(original), original };
     };
+    const newCard = (kind, label, aliases, brief, customKind) => {
+      const row = card(kind, label, splitAliases(aliases || ''), customKind);
+      if (brief) row.facts.push(entry({ text: brief, knowledge: 'public' }));
+      return row;
+    };
+    // Same project storage and public brief as the full card editor. Do not
+    // replace an unfinished card open in the writing desk.
+    const addSpeaker = ({ name, aliases, brief }) => {
+      if (busy.value || !name.trim() || items.value.length >= MAX_CARDS) return '';
+      const row = newCard('character', name.trim().slice(0, 120), aliases, brief.trim().slice(0, 500));
+      return append([row]) ? row.id : '';
+    };
     const commitEditor = draft => {
       const old = items.value.find(item => item.id === draft.id);
       if ((draft.id && !old) || (draft.index >= 0 && old?.facts?.[draft.index] !== draft.original)) return report('stale');
@@ -362,8 +374,7 @@ export default {
       const customKind = draft.customKind?.trim().slice(0, 60);
       if ((!old || !draft.fact) && (!label || !CARD_KINDS.includes(draft.kind) || (draft.kind === 'custom' && !customKind))) return report('invalid');
       if (!old && items.value.length >= MAX_CARDS) return report('limit');
-      let next = old || card(draft.kind, label, splitAliases(draft.aliases || ''), customKind);
-      if (!old && !draft.fact && draft.brief) next.facts.push(entry({ text: draft.brief, knowledge: 'public' }));
+      let next = old || newCard(draft.kind, label, draft.aliases, !draft.fact && draft.brief, customKind);
       if (draft.fact) {
         const fact = entry(draft.fact);
         if (fact.basis === 'speculation') { fact.knowledge = ''; fact.knownTo = []; }
@@ -655,7 +666,7 @@ export default {
       }
       emit('send-reference', result);
     });
-    expose({ resolve });
+    expose({ resolve, addSpeaker });
     const catalogueActive = Vue.ref(false);
     Vue.onMounted(() => { catalogueActive.value = true; });
     Vue.onActivated(() => { catalogueActive.value = true; });
