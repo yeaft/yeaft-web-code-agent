@@ -116,8 +116,8 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
     const snapshot = () => service.request({ op: 'get_writing_state', payload: { creationId: 'story', expectedBindingRevision: binding, filePath: 'README.md' } }).state;
     await expect(editor).toHaveValue(body.replace(/\r\n?/g, '\n'));
     await expect(page.locator('.inline-library')).toBeAttached();
-    const changeOtherTab = (state, filePath = 'README.md') => service.request({ op: 'set_writing_state', payload: { creationId: 'story',
-      expectedBindingRevision: binding, filePath, revision: 0, state } });
+    const changeOtherTab = (state, filePath = 'README.md', revision = 0) => service.request({ op: 'set_writing_state', payload: { creationId: 'story',
+      expectedBindingRevision: binding, filePath, revision, state } });
     const libraryState = () => service.request({ op: 'get_writing_state', payload: { creationId: 'story', expectedBindingRevision: binding, filePath: null } }).state?.library;
     await run({ calls, writes, release, editor, selectLast, snapshot, changeOtherTab, libraryState, archive });
     expect(errors).toEqual([]);
@@ -627,6 +627,40 @@ test('inline: a CAS loser after preflight cannot select or queue a rejected char
     await expect(popup.getByRole('textbox', { name: 'Speaker' })).toBeVisible();
     expect(libraryState().items.map(i => i.label)).not.toContain('新人');
   });
+});
+
+test('inline: a rejected alias on an existing ID cannot bind a queued voice', async ({ page }) => {
+  await writingFixture(page, '新人说：“等一等。”', async ({ selectLast, changeOtherTab, calls, release }) => {
+    const desk = page.locator('.writing-desk');
+    await page.getByRole('button', { name: 'Writing queue 0' }).click();
+    await desk.locator('.inline-library > summary').click();
+    const card = desk.locator('.inline-library-card').filter({ hasText: '周先生' }).first();
+    await card.locator('summary').first().click();
+    await card.getByRole('button', { name: 'Edit card' }).click();
+    await desk.getByLabel('Aliases (comma-separated)').fill('新人');
+    const other = structuredClone(speakers);
+    other.library.items[1].aliases.push('新人');
+    changeOtherTab(other, null, 1);
+    await desk.getByRole('button', { name: 'Save card' }).click();
+    await expect(desk).toContainText('Writing state not synced');
+    await selectLast('等一等');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('button', { name: 'Add to queue' })).toBeDisabled();
+    await expect(popup.locator('option[value="zhou"]')).toHaveCount(0);
+    await popup.getByRole('button', { name: 'Close' }).click();
+    page.once('dialog', dialog => dialog.accept());
+    await desk.getByRole('button', { name: 'Load synced version' }).click();
+    await expect(desk).not.toContainText('Writing state not synced');
+    await selectLast('等一等');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('combobox', { name: 'Speaker' })).toHaveValue('ning');
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).toContain('NING_DIALECT');
+    expect(JSON.stringify(calls[0])).not.toContain('ZHOU_VOICE');
+    release();
+  }, { project: speakers });
 });
 
 test('inline: retrying a lost project ACK confirms the same card exactly once', async ({ page }) => {

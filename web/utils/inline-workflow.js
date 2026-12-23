@@ -30,14 +30,16 @@ export function useInlineWorkflow(props, store, emit, t) {
   const preview = ref(''), libraryRef = ref(null), checked = ref([]), busy = ref(false), batch = ref(false);
   const content = () => props.file.content;
   const report = error => { syncError.value = error?.message || t('syncError'); };
-  // The editable library includes the recovery outbox. Only character IDs
-  // acknowledged by the Agent may appear in pickers or be bound to a task.
+  // The editable library includes the recovery outbox. A stable ID alone
+  // doesn't prove that a rename or new alias was acknowledged by the Agent.
+  const identity = row => JSON.stringify([row.id, row.label, row.aliases, row.source]);
   const confirmed = Vue.shallowRef(new Set());
   const project = writingRecord(store, props, null, { schema: 1, prefs: {}, library: {} }, report, saved => {
-    const ids = (saved?.library?.items || []).filter(r => r.kind === 'character').map(r => r.id);
-    if (ids.length !== confirmed.value.size || ids.some(id => !confirmed.value.has(id))) confirmed.value = new Set(ids);
+    const items = saved?.library?.items;
+    const keys = Array.isArray(items) ? items.filter(r => r?.kind === 'character').map(identity) : [];
+    if (keys.length !== confirmed.value.size || keys.some(key => !confirmed.value.has(key))) confirmed.value = new Set(keys);
   });
-  const selectable = computed(() => (project.state.library.items || []).filter(row => row.kind !== 'character' || confirmed.value.has(row.id)));
+  const selectable = computed(() => (project.state.library.items || []).filter(row => row.kind !== 'character' || confirmed.value.has(identity(row))));
   const doc = writingRecord(store, props, props.filePath, {
     schema: 1, board: newBoard(), baseline: content(), tasks: [], locks: [], history: [], budget: '', net: 0,
   }, report);
