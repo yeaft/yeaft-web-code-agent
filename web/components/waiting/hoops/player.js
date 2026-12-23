@@ -28,8 +28,20 @@ export function drawPlayer(ctx, camera, player, tone, surface) {
   ctx.fillStyle = rgb(tone);
   ctx.strokeStyle = rgb(surface);
   ctx.lineWidth = Math.max(1.6, 1.1 / unit);
+  drawContour(ctx, player.shape);
   ctx.beginPath();
-  for (const points of contours(player.shape)) {
+  ctx.arc(0, 0, 7.65, 0, 2 * Math.PI);
+  ctx.stroke();
+  ctx.fill();
+  // The shooting arm crosses the chest and face. Keep its silhouette
+  // in front of both, with the held ball drawn last by drawHoopsFrame.
+  if (player.nearArm) drawContour(ctx, player.nearArm);
+  ctx.restore();
+}
+
+function drawContour(ctx, encoded) {
+  ctx.beginPath();
+  for (const points of contours(encoded)) {
     const [x0, y0] = points[0];
     const [xn, yn] = points.at(-1);
     ctx.moveTo((xn + x0) / 2, (yn + y0) / 2);
@@ -42,9 +54,4 @@ export function drawPlayer(ctx, camera, player, tone, surface) {
   }
   ctx.stroke();
   ctx.fill('evenodd');
-  ctx.beginPath();
-  ctx.arc(0, 0, 7.65, 0, 2 * Math.PI);
-  ctx.stroke();
-  ctx.fill();
-  ctx.restore();
 }

@@ -53,8 +53,14 @@ function sampleContour(rows, frame, scale, withBall = false) {
   const i = Math.floor(f);
   const next = rows[Math.min(i + 1, rows.length - 1)];
   const at = k => mix(rows[i][k], next[k], f - i) / 4;
-  const player = { x: at(0), y: at(1), floor: at(2), shadow: at(3), scale, shape: rows[Math.round(f)].at(-1) };
-  if (withBall) player.ball = { x: at(4), y: at(5), floor: player.floor, radius: RADIUS };
+  const pose = rows[Math.round(f)];
+  // Four anchors plus the optional ball pair, then body and optional
+  // foreground arm. Both contours must come from the same exposure.
+  const player = { x: at(0), y: at(1), floor: at(2), shadow: at(3), scale, shape: pose[withBall ? 6 : 4] };
+  if (withBall) {
+    player.ball = { x: at(4), y: at(5), floor: player.floor, radius: RADIUS };
+    if (pose[7]) player.nearArm = pose[7];
+  }
   return player;
 }
 
