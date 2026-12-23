@@ -116,8 +116,8 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
     const snapshot = () => service.request({ op: 'get_writing_state', payload: { creationId: 'story', expectedBindingRevision: binding, filePath: 'README.md' } }).state;
     await expect(editor).toHaveValue(body.replace(/\r\n?/g, '\n'));
     await expect(page.locator('.inline-library')).toBeAttached();
-    const changeOtherTab = state => service.request({ op: 'set_writing_state', payload: { creationId: 'story',
-      expectedBindingRevision: binding, filePath: 'README.md', revision: 0, state } });
+    const changeOtherTab = (state, filePath = 'README.md') => service.request({ op: 'set_writing_state', payload: { creationId: 'story',
+      expectedBindingRevision: binding, filePath, revision: 0, state } });
     const libraryState = () => service.request({ op: 'get_writing_state', payload: { creationId: 'story', expectedBindingRevision: binding, filePath: null } }).state?.library;
     await run({ calls, writes, release, editor, selectLast, snapshot, changeOtherTab, libraryState, archive });
     expect(errors).toEqual([]);
@@ -531,6 +531,24 @@ test('inline: ambiguous shared title prompts before dispatch; manuscript only sk
   }, { project: speakers });
 });
 
+test('inline: a location modifier is not a speaker; only the confirmed voice reaches the model', async ({ page }) => {
+  const project = structuredClone(speakers);
+  project.library.scenes['README.md'].viewpoint = 'ning';
+  project.library.items[1].facts.push({ text: 'NING_ONLY', knowledge: 'restricted', knownTo: ['ning'] });
+  await writingFixture(page, '阿宁对面的老周说：“门没锁。”', async ({ selectLast, calls, release }) => {
+    await selectLast('门没锁');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('button', { name: 'Generate now' })).toBeDisabled();
+    await popup.getByRole('combobox', { name: 'Speaker' }).selectOption('zhou');
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).toContain('ZHOU_VOICE');
+    expect(JSON.stringify(calls[0])).not.toMatch(/NING_ONLY|NING_DIALECT/);
+    release();
+  }, { project });
+});
+
 test('inline: create a project voice at the caret, reload and add dialogue without replacing text', async ({ page }) => {
   const body = '夜色深了。阿宁低声道：';
   await writingFixture(page, body, async ({ editor, libraryState, calls, release, snapshot }) => {
@@ -567,6 +585,47 @@ test('inline: create a project voice at the caret, reload and add dialogue witho
   }, { answer: '“走吧。”' });
 });
 
+test('inline: competing project update keeps the unsaved character form, never selects a phantom card', async ({ page }) => {
+  await writingFixture(page, '“等一等。”', async ({ selectLast, calls, changeOtherTab, libraryState }) => {
+    await selectLast('等一等');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await popup.getByRole('button', { name: 'New character' }).click();
+    await popup.getByLabel('Name', { exact: true }).fill('新人');
+    changeOtherTab(speakers, null);
+    await popup.getByRole('button', { name: 'Save and select' }).click();
+    await expect(popup.getByRole('alert')).toBeVisible();
+    await expect(popup.getByLabel('Name', { exact: true })).toHaveValue('新人');
+    expect(libraryState().items).toHaveLength(3);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+test('inline: retrying a lost project ACK confirms the same card exactly once', async ({ page }) => {
+  await writingFixture(page, '“等一等。”', async ({ selectLast, libraryState }) => {
+    await page.evaluate(() => {
+      const forward = window.writingRPC;
+      window.writingRPC = async msg => {
+        const reply = await forward(msg);
+        if (msg.op !== 'set_writing_state' || msg.payload.filePath) return reply;
+        window.writingRPC = forward;
+        return { ok: false, error: 'Lost ACK', errorCode: 'TIMEOUT' };
+      };
+    });
+    await selectLast('等一等');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await popup.getByRole('button', { name: 'New character' }).click();
+    await popup.getByLabel('Name', { exact: true }).fill('新人');
+    await popup.getByRole('button', { name: 'Save and select' }).click();
+    await expect(popup.getByRole('alert')).toBeVisible();
+    const id = libraryState().items[0].id;
+    await popup.getByRole('button', { name: 'Save and select' }).click();
+    await expect(popup.getByRole('combobox', { name: 'Speaker' })).toHaveValue(id);
+    expect(libraryState().items).toHaveLength(1);
+  });
+});
+
 const voiceScene = { schema: 1, prefs: {}, library: {
   scenes: { 'README.md': { speaker: 'lee', viewpoint: 'lee' } },
   items: [
@@ -592,12 +651,14 @@ test('inline: failed speaker switch and history restore cannot reattribute a pre
     await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
     await desk.locator('summary').filter({ hasText: 'References used' }).click();
     await desk.locator('.writing-task select').selectOption('lee');
+    await expect(desk.locator('.writing-accept')).toBeDisabled();
     await refine.click();
     await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('failed');
     await refine.click();
     await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
     await desk.locator('summary').filter({ hasText: 'Revision history' }).click();
     await desk.getByRole('button', { name: 'Restore suggestion' }).first().click();
+    await expect(desk.locator('.writing-accept')).toBeDisabled();
     await refine.click();
     await expect.poll(() => calls.length).toBe(4);
     for (const request of calls.slice(1)) {

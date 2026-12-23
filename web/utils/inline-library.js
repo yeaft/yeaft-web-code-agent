@@ -100,17 +100,21 @@ export function dialogueSpeaker(items, { before = '', selectedText = '', after =
   // listener (阿宁对老周说), but that listener is not the speaker.
   if (lead.endsWith(':')) people.push(...characterMatches(items, lead.slice(0, -1).trim(), true));
   const verb = /^(?:(?:轻声|低声|小声|笑着|冷冷地?|低声地|缓缓|忍不住|又|忙|轻轻地?)\s*)?(?:说道|问道|答道|喊道|回道|回答|开口|说|问|答|道|喊|says?|said|asks?|asked|replied|whispered)$/u;
-  for (const { item, start, end } of characterMatches(items, lead)) {
-    const rest = lead.slice(end).replace(/[:,，]\s*$/u, '').trim();
-    if (start && !/[，,、]\s*$/u.test(lead.slice(0, start))) continue;
-    if (verb.test(rest) || (/^[对向跟朝]/u.test(rest) && /(?:说|问|答|喊|道|开口|回答)$/u.test(rest) && !/[,，:]/u.test(rest))) people.push(item);
-  }
-  if (turn && !tail.includes(':')) {
-    for (const { item, start, end } of characterMatches(items, tail)) {
-      if ((!start && verb.test(tail.slice(end).split(/[,，:]/u, 1)[0].trim()))
-        || (verb.test(tail.slice(0, start).trim()) && !tail.slice(end).trim())) people.push(item);
+  function attribute(clause, inverted = false) {
+    const hits = characterMatches(items, clause);
+    for (const { item, start, end } of hits) {
+      const rest = clause.slice(end).trim();
+      if (inverted && verb.test(clause.slice(0, start).trim()) && !rest) people.push(item);
+      if (start) continue;
+      // Require the whole intervening phrase to be a known listener plus a
+      // speech verb. In “阿宁对面的老周说” 对面 is a location, not 对 + name.
+      if (verb.test(rest) || hits.some(listener => listener.start > end
+        && /^[对向跟朝]$/u.test(clause.slice(end, listener.start).trim())
+        && verb.test(clause.slice(listener.end).trim()))) people.push(item);
     }
   }
+  attribute(lead.replace(/[:,，]$/u, '').split(/[,，]/u).at(-1).trim());
+  if (turn && !tail.includes(':')) attribute(tail.split(/[,，]/u, 1)[0].trim(), true);
   return result(distinct(people));
 }
 
@@ -200,6 +204,10 @@ export async function resolveInlineLibrary({ items = [], scene = {}, request = {
   // as the popover. A shared alias cannot be resolved by a chapter default.
   if (!target && isVoiceAction(action) && !roleLine && !subjectLine && chars.length) {
     const hint = dialogueSpeaker(chars, request);
+    if (instructionMatches.length && hint.candidates.length) {
+      const possible = distinct([...instructionMatches, ...hint.candidates]);
+      if (possible.length > 1) return blocked(possible);
+    }
     if (hint.detected) target = find(hint.detected);
     else if (hint.candidates.length) return blocked(hint.candidates);
   }

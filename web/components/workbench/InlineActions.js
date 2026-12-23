@@ -36,7 +36,7 @@ export default {
     category: { type: String, default: '' },
     library: { type: Object, default: null },
   },
-  emits: ['action', 'close', 'lock'],
+  emits: ['action', 'close', 'lock', 'manage'],
   expose: ['focusSearch'],
   data() {
     return {
@@ -54,6 +54,7 @@ export default {
     pinned() { return [...new Set(list(this.prefs.pinned))].filter(id => this.byId(id)).slice(0, maxPins); },
     speakers() { return this.referenceItems.filter(item => item.kind === 'character'); },
     voice() { return isVoiceAction(this.activeAction?.id); },
+    speakerPending() { return !!(this.newSpeaker?.saving || this.newSpeaker?.id); },
     attribution() { return dialogueSpeaker(this.speakers, { before: this.before, selectedText: this.selection, after: this.after }); },
     otherSpeakers() { return this.speakers.filter(person => !this.attribution.candidates.includes(person)); },
     bodyOnly() { return this.voice && this.speakers.length > 0 && this.speakerId === ''; },
@@ -177,8 +178,14 @@ export default {
       this.newSpeaker = { name: '', aliases: '', brief: '' };
       this.$nextTick(() => this.$refs.newName?.focus({ preventScroll: true }));
     },
-    saveSpeaker() {
-      const id = this.addSpeaker(this.newSpeaker);
+    async saveSpeaker() {
+      const draft = this.newSpeaker;
+      if (!draft || draft.saving) return;
+      draft.saving = true;
+      this.error = '';
+      const id = await this.addSpeaker(draft);
+      if (this.newSpeaker !== draft) return;
+      draft.saving = false;
       if (!id) { this.error = 'speakerError'; return; }
       this.speakerId = id;
       this.newSpeaker = null;
@@ -332,13 +339,14 @@ export default {
           </div>
         </template>
         <template v-else-if="newSpeaker">
-          <label class="inline-action-line"><span>{{ tr('speakerName') }}</span><input ref="newName" v-model="newSpeaker.name" maxlength="120" /></label>
-          <label class="inline-action-line"><span>{{ tr('aliases') }}</span><input v-model="newSpeaker.aliases" maxlength="1000" :placeholder="tr('aliasHint')" /></label>
-          <label class="inline-action-field">{{ tr('profile') }}<textarea v-model="newSpeaker.brief" rows="2" maxlength="500" :placeholder="tr('profileHint')"></textarea></label>
+          <label class="inline-action-line"><span>{{ tr('speakerName') }}</span><input ref="newName" v-model="newSpeaker.name" maxlength="120" :readonly="speakerPending" /></label>
+          <label class="inline-action-line"><span>{{ tr('aliases') }}</span><input v-model="newSpeaker.aliases" maxlength="1000" :placeholder="tr('aliasHint')" :readonly="speakerPending" /></label>
+          <label class="inline-action-field">{{ tr('profile') }}<textarea v-model="newSpeaker.brief" rows="2" maxlength="500" :placeholder="tr('profileHint')" :readonly="speakerPending"></textarea></label>
           <small class="inline-action-label">{{ tr('profileScope') }}</small>
           <div class="inline-actions-bar inline-submit">
-            <button type="button" class="btn-ghost" @click="newSpeaker = null; error = ''">{{ tr('cancel') }}</button>
-            <button type="button" class="btn-primary" :disabled="!newSpeaker.name.trim()" @click="saveSpeaker">{{ tr('saveSpeaker') }}</button>
+            <button v-if="error" type="button" class="btn-ghost" @click="$emit('manage')">{{ tr('manageSync') }}</button>
+            <button type="button" class="btn-ghost" :disabled="newSpeaker.saving" @click="back">{{ tr('cancel') }}</button>
+            <button type="button" class="btn-primary" :disabled="!newSpeaker.name.trim() || newSpeaker.saving" @click="saveSpeaker">{{ tr(newSpeaker.saving ? 'saving' : 'saveSpeaker') }}</button>
           </div>
         </template>
         <template v-else-if="panel === 'compose'">

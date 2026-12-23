@@ -10,6 +10,9 @@ const safeText = text => typeof text === 'string' && text.trim() && text.isWellF
 const live = item => !['accepted', 'rejected'].includes(item.status);
 const clean = text => text.replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '');
 const count = text => Array.from(text.replace(/\s/gu, '')).length;
+const voiceScope = item => isVoiceAction(item.action)
+  ? JSON.stringify([item.targetId || '', !!item.textOnly, item.refIds]) : undefined;
+const staleVoice = item => isVoiceAction(item.action) && item.voiceScope !== voiceScope(item);
 export function writingDelta(item) {
   const delta = { add: 0, del: 0 };
   for (const part of computeInlineDiff(item.original, item.replacement)) {
@@ -101,6 +104,23 @@ export function useInlineWorkflow(props, store, emit, t) {
   async function sync() {
     if (!ready.value) return load();
     try { await Promise.all([doc.verify(), project.verify()]); syncError.value = ''; } catch (error) { report(error); }
+  }
+  async function saveSpeaker(draft) {
+    if (closed || blocked() || busy.value) return '';
+    try {
+      // Avoid appending to a stale library. If the ACK is lost the outbox
+      // retries the exact same bytes, never append a second copy on retry.
+      await project.verify();
+      if (closed || blocked() || busy.value) return '';
+      if (!draft.id) draft.id = libraryRef.value?.addSpeaker(draft);
+      if (!draft.id) return '';
+      await project.flush();
+      if (!closed && syncError.value) await sync();
+      return !closed && project.state.library.items?.some(row => row.id === draft.id) ? draft.id : '';
+    } catch (error) {
+      if (!closed) report(error);
+      return '';
+    }
   }
   const online = () => { if (syncError.value) void sync(); };
   window.addEventListener('online', online);
@@ -241,8 +261,8 @@ export function useInlineWorkflow(props, store, emit, t) {
       if (!safeText(result)) throw new Error(t('invalid'));
       // Publish provenance only with a successful candidate. A cancelled or
       // failed retry must not relabel an older draft as the new speaker's.
-      Object.assign(item, { scope, resolvedTargetId: ctx.targetId || '', references: ctx.references, guidance: ctx.guidance });
-      item.versions.push({ text: result, feedback, instruction, mode: item.mode, scope, anchorVersion: item.anchorVersion || 0 });
+      Object.assign(item, { scope, voiceScope: voiceScope(item), resolvedTargetId: ctx.targetId || '', references: ctx.references, guidance: ctx.guidance });
+      item.versions.push({ text: result, feedback, instruction, mode: item.mode, scope, voiceScope: item.voiceScope, anchorVersion: item.anchorVersion || 0 });
       item.feedback = '';
       item.reviewed = false;
       if (item.mode === 'diagnose') { item.diagnosis = result; item.status = 'diagnosed'; }
@@ -315,7 +335,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     if ((version.anchorVersion || 0) !== (item.anchorVersion || 0)) { notice.value = t('BASELINE_CONFLICT'); return; }
     // Historical versions carry the scene but not their resolved references.
     // Permit local review, never forward them under the last run's identity.
-    Object.assign(item, { resolvedTargetId: null, references: [], guidance: '', scope: version.scope,
+    Object.assign(item, { resolvedTargetId: null, references: [], guidance: '', scope: version.scope, voiceScope: version.voiceScope,
       replacement: '', diagnosis: '' });
     if (version.mode === 'diagnose') { item.diagnosis = version.text; item.status = 'diagnosed'; }
     else { item.replacement = version.text; item.status = 'ready'; }
@@ -323,7 +343,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     item.reviewed = false;
   }
   function check(item) {
-    if (item.scope !== sceneKey()) return 'scopeChanged';
+    if (item.scope !== sceneKey() || staleVoice(item)) return 'scopeChanged';
     try { applyRanges(content(), [item], state.locks); return ''; }
     catch (error) { return error.code || 'INVALID_RANGE'; }
   }
@@ -335,7 +355,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     try {
       // A stale tab must not be able to ignore a newly added lock.
       await Promise.all([doc.verify(), project.verify()]);
-      if (!undoStep && !markerTask && items.some(item => item.scope !== sceneKey() || !state.tasks.includes(item)
+      if (!undoStep && !markerTask && items.some(item => item.scope !== sceneKey() || staleVoice(item) || !state.tasks.includes(item)
         || item.status !== 'ready' || collides(item))) throw Object.assign(new Error(), { code: 'scopeChanged' });
       if (closed || blocked() || original !== content() || snapshot !== JSON.stringify(items)
         || (!undoStep && items.some(item => !state.tasks.some(x => x.id === item.id)))) throw new Error('STALE');
@@ -378,7 +398,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     await Promise.all([doc.verify(), project.verify()]);
     if (closed || blocked()) throw new Error('STALE');
   }, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
-    syncError, notice, sync, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
+    syncError, notice, sync, saveSpeaker, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
     libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, stopAll, processBatch, diagnoseEdit,
     restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };
 }

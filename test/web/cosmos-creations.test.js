@@ -9,7 +9,7 @@ import * as Vue from 'vue';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { workbenchWorkspaceGeneration } from '../../web/utils/workbench-route.js';
 import { applyRanges, projectRanges, trackRanges } from '../../web/utils/inline-ranges.js';
-import { dialogueSpeaker } from '../../web/utils/inline-library.js';
+import { dialogueSpeaker, resolveInlineLibrary } from '../../web/utils/inline-library.js';
 
 it('attributes a dialogue turn without assuming the addressee is the speaker', () => {
   const people = [
@@ -24,7 +24,19 @@ it('attributes a dialogue turn without assuming the addressee is the speaker', (
     ['老周道：“好。”\n“', '好。', '”', ''], ['老师说：“', '等一下。', '”', ''],
     ['她对老周说：“', '走。', '”', ''], ['老周说：', '“走。”阿宁问：“去哪？”', '', ''],
     ['阿宁说：“', '走吧。', '”老周问：“去哪里？”', 'ning'],
+    ['阿宁对面的老周说：“', '门没锁。', '”', ''], ['阿宁跟老周一起说：“', '好。', '”', ''],
+    ['“', '门没锁。', '”阿宁对老周说。', 'ning'],
   ]) expect(dialogueSpeaker(people, { before, selectedText, after }).detected, before + selectedText + after).toBe(id);
+});
+
+it('does not silently override an explicit dialogue marker with a different nearby speaker', async () => {
+  const items = ['阿宁', '老周'].map(label => ({ kind: 'character', label, id: label }));
+  const result = await resolveInlineLibrary({ items, message: key => key, request: {
+    action: 'dialogue', before: '阿宁说：', instruction: '具体要求：老周接话',
+  } });
+  expect(result.blocked).toBe('chooseSpeaker');
+  expect(result.candidates.map(c => c.id).sort()).toEqual(['老周', '阿宁']);
+  expect(result.references).toEqual([]);
 });
 
 // Expose reactive Pinia shim matching web/index.html runtime environment before importing web modules.
