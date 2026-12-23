@@ -30,6 +30,7 @@ export default {
     selectionStart: { type: Number, default: null },
     markdownPaths: { type: Array, default: () => [] },
     library: { type: Object, required: true },
+    selectable: { type: Array, required: true },
     pins: { type: Array, default: () => [] }, resolvePin: Function,
     denied: { type: Set, default: () => new Set() },
     generate: { type: Function, default: null },
@@ -229,7 +230,7 @@ export default {
     const versions = safeStore(useCreationDocVersionsStore);
     const transport = typeof window !== 'undefined' && chat ? createInlineLibraryTransport(chat) : null;
     const items = Vue.computed(() => Array.isArray(props.library?.items) ? props.library.items : []);
-    const characters = Vue.computed(() => items.value.filter(row => row.kind === 'character'));
+    const characters = Vue.computed(() => props.selectable.filter(row => row.kind === 'character'));
     const query = Vue.ref('');
     const matches = Vue.computed(() => {
       const q = query.value.trim().replace(/^@/, '').toLowerCase();
@@ -644,7 +645,7 @@ export default {
       const revision = libraryRevision;
       const requestScope = scope();
       const reads = new Map();
-      const resolved = await resolveInlineLibrary({ items: permittedItems(items.value, props.denied), scene: scene.value, request: input, message: msg,
+      const resolved = await resolveInlineLibrary({ items: permittedItems(props.selectable, props.denied), scene: scene.value, request: input, message: msg,
         readExcerpt: async source => {
           if (!allowSourceRead || !source?.path || epoch !== token || revision !== libraryRevision) return null;
           if (!reads.has(source.path)) reads.set(source.path, readFile(source.path, requestScope));
@@ -673,10 +674,10 @@ export default {
     Vue.onDeactivated(() => { catalogueActive.value = false; });
     Vue.onBeforeUnmount(() => { catalogueActive.value = false; });
     Vue.watch(() => [catalogueActive.value, props.routeKey, props.agentId, props.creationId,
-      props.bindingRevision, props.filePath, props.library, props.denied, props.pins, auth?.userId],
+      props.bindingRevision, props.filePath, props.library, props.selectable, props.denied, props.pins, auth?.userId],
     ([active, routeKey, agentId, creationId], _, onCleanup) => {
       if (!active || !routeKey || !agentId || !creationId) return;
-      const candidates = permittedItems(items.value, props.denied).map(({ id, label, aliases, source }) => ({ id, label, aliases, path: source?.path }));
+      const candidates = permittedItems(props.selectable, props.denied).map(({ id, label, aliases, source }) => ({ id, label, aliases, path: source?.path }));
       onCleanup(registerCreationLibrary(routeKey, { candidates: [...candidates, ...props.pins], resolve: resolveReference }));
     }, { flush: 'sync', deep: true });
     return { msg, items, query, matches, characters, display, currentPath, currentMarkdown, scene, sceneDraft, saveScene, pin,

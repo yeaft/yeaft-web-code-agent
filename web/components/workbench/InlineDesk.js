@@ -185,7 +185,7 @@ export default {
         </template>
         <InlineLibrary ref="libraryRef" :denied="refs.denied" :pins="refs.available" :resolve-pin="refs.resolvePin" :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :file-path="filePath"
           :category="category" :fiction="prefs.fiction === true" :selection="selection?.original || ''" :selection-start="selection?.start" :markdown-paths="markdownPaths"
-          :content="file.content" :route-key="routeKey" :library="library" :generate="generate" @send-reference="send" />
+          :content="file.content" :route-key="routeKey" :library="library" :selectable="selectable" :generate="generate" @send-reference="send" />
       </template>
     </aside>
     </div>

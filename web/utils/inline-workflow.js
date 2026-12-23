@@ -12,7 +12,8 @@ const clean = text => text.replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '');
 const count = text => Array.from(text.replace(/\s/gu, '')).length;
 const voiceScope = item => isVoiceAction(item.action)
   ? JSON.stringify([item.targetId || '', !!item.textOnly, item.refIds]) : undefined;
-const staleVoice = item => isVoiceAction(item.action) && item.voiceScope !== voiceScope(item);
+const staleVoice = item => isVoiceAction(item.action)
+  && (item.voiceScope !== voiceScope(item) || item.voiceInstruction !== item.instruction);
 export function writingDelta(item) {
   const delta = { add: 0, del: 0 };
   for (const part of computeInlineDiff(item.original, item.replacement)) {
@@ -29,7 +30,14 @@ export function useInlineWorkflow(props, store, emit, t) {
   const preview = ref(''), libraryRef = ref(null), checked = ref([]), busy = ref(false), batch = ref(false);
   const content = () => props.file.content;
   const report = error => { syncError.value = error?.message || t('syncError'); };
-  const project = writingRecord(store, props, null, { schema: 1, prefs: {}, library: {} }, report);
+  // The editable library includes the recovery outbox. Only character IDs
+  // acknowledged by the Agent may appear in pickers or be bound to a task.
+  const confirmed = Vue.shallowRef(new Set());
+  const project = writingRecord(store, props, null, { schema: 1, prefs: {}, library: {} }, report, saved => {
+    const ids = (saved?.library?.items || []).filter(r => r.kind === 'character').map(r => r.id);
+    if (ids.length !== confirmed.value.size || ids.some(id => !confirmed.value.has(id))) confirmed.value = new Set(ids);
+  });
+  const selectable = computed(() => (project.state.library.items || []).filter(row => row.kind !== 'character' || confirmed.value.has(row.id)));
   const doc = writingRecord(store, props, props.filePath, {
     schema: 1, board: newBoard(), baseline: content(), tasks: [], locks: [], history: [], budget: '', net: 0,
   }, report);
@@ -261,7 +269,8 @@ export function useInlineWorkflow(props, store, emit, t) {
       if (!safeText(result)) throw new Error(t('invalid'));
       // Publish provenance only with a successful candidate. A cancelled or
       // failed retry must not relabel an older draft as the new speaker's.
-      Object.assign(item, { scope, voiceScope: voiceScope(item), resolvedTargetId: ctx.targetId || '', references: ctx.references, guidance: ctx.guidance });
+      Object.assign(item, { scope, voiceScope: voiceScope(item), voiceInstruction: isVoiceAction(item.action) ? instruction : undefined,
+        resolvedTargetId: ctx.targetId || '', references: ctx.references, guidance: ctx.guidance });
       item.versions.push({ text: result, feedback, instruction, mode: item.mode, scope, voiceScope: item.voiceScope, anchorVersion: item.anchorVersion || 0 });
       item.feedback = '';
       item.reviewed = false;
@@ -336,6 +345,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     // Historical versions carry the scene but not their resolved references.
     // Permit local review, never forward them under the last run's identity.
     Object.assign(item, { resolvedTargetId: null, references: [], guidance: '', scope: version.scope, voiceScope: version.voiceScope,
+      voiceInstruction: isVoiceAction(item.action) ? version.instruction : undefined,
       replacement: '', diagnosis: '' });
     if (version.mode === 'diagnose') { item.diagnosis = version.text; item.status = 'diagnosed'; }
     else { item.replacement = version.text; item.status = 'ready'; }
@@ -398,7 +408,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     await Promise.all([doc.verify(), project.verify()]);
     if (closed || blocked()) throw new Error('STALE');
   }, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
-    syncError, notice, sync, saveSpeaker, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
+    syncError, notice, sync, saveSpeaker, selectable, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
     libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, stopAll, processBatch, diagnoseEdit,
     restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };
 }

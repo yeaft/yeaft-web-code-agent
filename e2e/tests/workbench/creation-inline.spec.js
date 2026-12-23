@@ -601,6 +601,34 @@ test('inline: competing project update keeps the unsaved character form, never s
   });
 });
 
+test('inline: a CAS loser after preflight cannot select or queue a rejected character', async ({ page }) => {
+  await writingFixture(page, '新人说：“等一等。”', async ({ selectLast, changeOtherTab, libraryState }) => {
+    await page.exposeFunction('competingSave', () => changeOtherTab(speakers, null));
+    await page.evaluate(() => {
+      const forward = window.writingRPC;
+      window.writingRPC = async msg => {
+        if (msg.op === 'set_writing_state' && !msg.payload.filePath) {
+          window.writingRPC = forward;
+          await window.competingSave();
+        }
+        return forward(msg);
+      };
+    });
+    await selectLast('等一等');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await popup.getByRole('button', { name: 'New character' }).click();
+    await popup.getByLabel('Name', { exact: true }).fill('新人');
+    await popup.getByRole('button', { name: 'Save and select' }).click();
+    await expect(popup.getByRole('alert')).toBeVisible();
+    await popup.getByRole('button', { name: 'Cancel' }).click();
+    await popup.getByRole('button', { name: 'Back' }).click();
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('textbox', { name: 'Speaker' })).toBeVisible();
+    expect(libraryState().items.map(i => i.label)).not.toContain('新人');
+  });
+});
+
 test('inline: retrying a lost project ACK confirms the same card exactly once', async ({ page }) => {
   await writingFixture(page, '“等一等。”', async ({ selectLast, libraryState }) => {
     await page.evaluate(() => {
@@ -641,6 +669,34 @@ async function polishAs(page, selectLast, speaker, run = 'Add to queue') {
   await popup.getByRole('combobox', { name: 'Speaker' }).selectOption(speaker);
   await popup.getByRole('button', { name: run }).click();
 }
+
+test('inline: editing a dialogue marker direction invalidates the old voice even after history restore', async ({ page }) => {
+  await writingFixture(page, '入夜。', async ({ editor, calls, release, snapshot }) => {
+    await editor.press('Control+End');
+    await page.keyboard.insertText('【对：阿宁接话】');
+    await editor.press('Control+Enter');
+    await expect(editor).toHaveValue('入夜。');
+    await page.getByRole('button', { name: 'Writing queue 1' }).click();
+    const desk = page.locator('.writing-desk');
+    release();
+    await desk.getByRole('button', { name: 'Run chapter', exact: true }).click();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await desk.locator('.writing-list button').first().click();
+    await desk.locator('summary').filter({ hasText: 'Instruction and original' }).click();
+    const field = desk.getByLabel('Instruction and original');
+    await field.fill((await field.inputValue()).replace('阿宁接话', '老周接话'));
+    await expect(desk.locator('.writing-accept')).toBeDisabled();
+    await desk.getByRole('button', { name: 'Rewrite / refine' }).click();
+    await expect.poll(() => snapshot()?.tasks[0]?.versions.length).toBe(2);
+    expect(JSON.stringify(calls[0])).toContain('NING_DIALECT');
+    expect(JSON.stringify(calls[1])).toContain('ZHOU_VOICE');
+    await expect(desk.locator('.writing-accept')).toBeEnabled();
+    await desk.locator('summary').filter({ hasText: 'Revision history' }).click();
+    await desk.getByRole('button', { name: 'Restore suggestion' }).first().click();
+    await expect(desk.locator('.writing-accept')).toBeDisabled();
+    await expect(editor).toHaveValue('入夜。');
+  }, { project: speakers, answer: n => n === 1 ? '旧稿' : '新稿' });
+});
 
 test('inline: failed speaker switch and history restore cannot reattribute a previous suggestion', async ({ page }) => {
   await writingFixture(page, dialogue, async ({ selectLast, calls, release, snapshot }) => {
