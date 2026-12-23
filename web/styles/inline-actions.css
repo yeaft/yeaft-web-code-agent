@@ -64,6 +64,11 @@
   gap: var(--space-2);
 }
 .inline-action-line > span { min-width: 3em; color: var(--text-secondary); }
+.inline-speaker .inline-action-line { flex: 1; min-width: 0; }
+.inline-speaker .btn-ghost { padding-inline: var(--space-1); }
+@container (max-width: 335px) {
+  .inline-voice .btn-ghost { flex-basis: 45%; }
+}
 .inline-actions button:focus-visible,
 .inline-actions summary:focus-visible {
   outline: 2px solid var(--focus-ring-color);

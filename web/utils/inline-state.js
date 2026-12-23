@@ -3,7 +3,7 @@
 const drains = new Map();
 const encode = value => JSON.stringify(value);
 
-export function writingRecord(store, scope, path, initial, report) {
+export function writingRecord(store, scope, path, initial, report, onConfirmed) {
   const { agentId, creationId, bindingRevision, resumeViewKey } = scope;
   const payload = { creationId, filePath: path, expectedBindingRevision: bindingRevision };
   const key = `creation.writing:${encode([resumeViewKey, agentId, payload])}`;
@@ -46,6 +46,7 @@ export function writingRecord(store, scope, path, initial, report) {
       for (const k of Object.keys(initial)) if (Object.hasOwn(saved, k)) state[k] = saved[k];
     }
     stop = Vue.watch(state, dirty, { flush: 'sync' });
+    onConfirmed?.(result.state);
     if (local) dirty();
   }
   function dirty() {
@@ -71,8 +72,10 @@ export function writingRecord(store, scope, path, initial, report) {
           if (reply?.revision !== revision + 1) throw new Error('STALE');
           revision = reply.revision;
           error = null;
+          const confirmed = flight;
           flight = null;
           cache(null);
+          if (!disposed) onConfirmed?.(confirmed);
         } catch (e) {
           error = e;
           // A definitive rejection can't have advanced this revision. An ambiguous

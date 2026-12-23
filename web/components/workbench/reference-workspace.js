@@ -26,7 +26,7 @@ export function useReferenceWorkspace(props, flow, emit) {
   const transport = createInlineLibraryTransport(chat, window, sourcePath);
   const board = computed(() => flow.state.board);
   const cards = computed(() => board.value.cards);
-  const library = computed(() => flow.library.value.items || []);
+  const library = flow.selectable;
   const paths = computed(() => [...new Set((props.workspaceFiles || []).map(x => sourcePath(x.relPath)).filter(Boolean))]);
   const once = reactive(new Map());
   const files = shallowReactive(new Map()), revisions = shallowReactive(new Map()), loading = reactive(new Set());
@@ -209,7 +209,7 @@ export function useReferenceWorkspace(props, flow, emit) {
     }
   }
   const excluded = path => board.value.excluded.some(p => identity(p) === identity(path));
-  const bound = path => library.value.some(row => identity(row.source?.path) === identity(path)
+  const bound = path => (flow.library.value.items || []).some(row => identity(row.source?.path) === identity(path)
     || row.facts?.some(f => identity(f.origin?.path) === identity(path)));
   const available = computed(() => cards.value.filter(c => c.policy === 'auto' && !same(c.path) && !bound(c.path)
     && !denied.value.has(identity(c.path)) && !c.edit && c.approvedHash && view(c)?.hash === c.approvedHash)
@@ -217,7 +217,7 @@ export function useReferenceWorkspace(props, flow, emit) {
   const mentions = computed(() => ({ items: [...library.value.filter(r => !denied.value.has(identity(r.source?.path))), ...available.value] }));
   const grants = () => JSON.stringify([board.value.excluded, cards.value.map(c => [c.id, c.path, c.anchor, c.policy, c.approvedHash, !!c.edit])]);
   flow.referenceResolver.value = { grants, take() { const selected = new Map(once); once.clear(); return selected; },
-    collect: (request, selected, references) => collectReferences({ board: board.value, items: library.value,
+    collect: (request, selected, references) => collectReferences({ board: board.value, items: flow.library.value.items || [],
       once: selected, request, references, read: path => busy(path) ? null : read(path) }) };
 
   async function resolvePin(id) {

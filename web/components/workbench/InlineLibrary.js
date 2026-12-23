@@ -30,6 +30,7 @@ export default {
     selectionStart: { type: Number, default: null },
     markdownPaths: { type: Array, default: () => [] },
     library: { type: Object, required: true },
+    selectable: { type: Array, required: true },
     pins: { type: Array, default: () => [] }, resolvePin: Function,
     denied: { type: Set, default: () => new Set() },
     generate: { type: Function, default: null },
@@ -229,7 +230,7 @@ export default {
     const versions = safeStore(useCreationDocVersionsStore);
     const transport = typeof window !== 'undefined' && chat ? createInlineLibraryTransport(chat) : null;
     const items = Vue.computed(() => Array.isArray(props.library?.items) ? props.library.items : []);
-    const characters = Vue.computed(() => items.value.filter(row => row.kind === 'character'));
+    const characters = Vue.computed(() => props.selectable.filter(row => row.kind === 'character'));
     const query = Vue.ref('');
     const matches = Vue.computed(() => {
       const q = query.value.trim().replace(/^@/, '').toLowerCase();
@@ -354,6 +355,18 @@ export default {
       const original = item.facts?.[index];
       editor.value = { kind: item.kind, id: item.id, index, fact: entry(original), original };
     };
+    const newCard = (kind, label, aliases, brief, customKind) => {
+      const row = card(kind, label, splitAliases(aliases || ''), customKind);
+      if (brief) row.facts.push(entry({ text: brief, knowledge: 'public' }));
+      return row;
+    };
+    // Same project storage and public brief as the full card editor. Do not
+    // replace an unfinished card open in the writing desk.
+    const addSpeaker = ({ name, aliases, brief }) => {
+      if (busy.value || !name.trim() || items.value.length >= MAX_CARDS) return '';
+      const row = newCard('character', name.trim().slice(0, 120), aliases, brief.trim().slice(0, 500));
+      return append([row]) ? row.id : '';
+    };
     const commitEditor = draft => {
       const old = items.value.find(item => item.id === draft.id);
       if ((draft.id && !old) || (draft.index >= 0 && old?.facts?.[draft.index] !== draft.original)) return report('stale');
@@ -362,8 +375,7 @@ export default {
       const customKind = draft.customKind?.trim().slice(0, 60);
       if ((!old || !draft.fact) && (!label || !CARD_KINDS.includes(draft.kind) || (draft.kind === 'custom' && !customKind))) return report('invalid');
       if (!old && items.value.length >= MAX_CARDS) return report('limit');
-      let next = old || card(draft.kind, label, splitAliases(draft.aliases || ''), customKind);
-      if (!old && !draft.fact && draft.brief) next.facts.push(entry({ text: draft.brief, knowledge: 'public' }));
+      let next = old || newCard(draft.kind, label, draft.aliases, !draft.fact && draft.brief, customKind);
       if (draft.fact) {
         const fact = entry(draft.fact);
         if (fact.basis === 'speculation') { fact.knowledge = ''; fact.knownTo = []; }
@@ -633,7 +645,7 @@ export default {
       const revision = libraryRevision;
       const requestScope = scope();
       const reads = new Map();
-      const resolved = await resolveInlineLibrary({ items: permittedItems(items.value, props.denied), scene: scene.value, request: input, message: msg,
+      const resolved = await resolveInlineLibrary({ items: permittedItems(props.selectable, props.denied), scene: scene.value, request: input, message: msg,
         readExcerpt: async source => {
           if (!allowSourceRead || !source?.path || epoch !== token || revision !== libraryRevision) return null;
           if (!reads.has(source.path)) reads.set(source.path, readFile(source.path, requestScope));
@@ -655,17 +667,17 @@ export default {
       }
       emit('send-reference', result);
     });
-    expose({ resolve });
+    expose({ resolve, addSpeaker });
     const catalogueActive = Vue.ref(false);
     Vue.onMounted(() => { catalogueActive.value = true; });
     Vue.onActivated(() => { catalogueActive.value = true; });
     Vue.onDeactivated(() => { catalogueActive.value = false; });
     Vue.onBeforeUnmount(() => { catalogueActive.value = false; });
     Vue.watch(() => [catalogueActive.value, props.routeKey, props.agentId, props.creationId,
-      props.bindingRevision, props.filePath, props.library, props.denied, props.pins, auth?.userId],
+      props.bindingRevision, props.filePath, props.library, props.selectable, props.denied, props.pins, auth?.userId],
     ([active, routeKey, agentId, creationId], _, onCleanup) => {
       if (!active || !routeKey || !agentId || !creationId) return;
-      const candidates = permittedItems(items.value, props.denied).map(({ id, label, aliases, source }) => ({ id, label, aliases, path: source?.path }));
+      const candidates = permittedItems(props.selectable, props.denied).map(({ id, label, aliases, source }) => ({ id, label, aliases, path: source?.path }));
       onCleanup(registerCreationLibrary(routeKey, { candidates: [...candidates, ...props.pins], resolve: resolveReference }));
     }, { flush: 'sync', deep: true });
     return { msg, items, query, matches, characters, display, currentPath, currentMarkdown, scene, sceneDraft, saveScene, pin,

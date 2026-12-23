@@ -116,8 +116,8 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
     const snapshot = () => service.request({ op: 'get_writing_state', payload: { creationId: 'story', expectedBindingRevision: binding, filePath: 'README.md' } }).state;
     await expect(editor).toHaveValue(body.replace(/\r\n?/g, '\n'));
     await expect(page.locator('.inline-library')).toBeAttached();
-    const changeOtherTab = state => service.request({ op: 'set_writing_state', payload: { creationId: 'story',
-      expectedBindingRevision: binding, filePath: 'README.md', revision: 0, state } });
+    const changeOtherTab = (state, filePath = 'README.md', revision = 0) => service.request({ op: 'set_writing_state', payload: { creationId: 'story',
+      expectedBindingRevision: binding, filePath, revision, state } });
     const libraryState = () => service.request({ op: 'get_writing_state', payload: { creationId: 'story', expectedBindingRevision: binding, filePath: null } }).state?.library;
     await run({ calls, writes, release, editor, selectLast, snapshot, changeOtherTab, libraryState, archive });
     expect(errors).toEqual([]);
@@ -484,6 +484,217 @@ test('inline: quick editor follows the theme at 320px and accepts a temporary vo
   }, { answer: 'I’ll bring you more wood.' });
 });
 
+const speakers = { schema: 1, prefs: {}, library: {
+  scenes: { 'README.md': { speaker: 'zhou', viewpoint: 'zhou', progress: 1 } },
+  items: [
+    { kind: 'character', label: '周先生', aliases: ['老周', '老师'], id: 'zhou', facts: [{ text: 'ZHOU_VOICE', knowledge: 'public' }] },
+    { kind: 'character', label: '宁溪', aliases: ['阿宁', '老师'], id: 'ning', facts: [
+      { text: 'NING_DIALECT', knowledge: 'public' }, { text: 'LATER_SECRET', knowledge: 'public', revealAt: 2 },
+      { text: 'PRIVATE_DIARY', knowledge: 'restricted', knownTo: ['zhou'] },
+    ] },
+    { kind: 'character', label: 'Ada', id: 'ada', facts: [] },
+  ],
+} };
+
+test('inline: selecting only the inner words binds the attributed speaker and sends just permitted context', async ({ page }) => {
+  const body = '门外下起雨。\r\n阿宁对老周说：“我明天再来。”\r\nNEXT_SCENE';
+  await writingFixture(page, body, async ({ selectLast, calls, release, snapshot }) => {
+    await selectLast('明天再来');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('combobox', { name: 'Speaker' })).toHaveValue('ning');
+    await expect(popup.getByRole('button', { name: 'Auto', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    expect(calls).toHaveLength(0);
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    const wire = JSON.stringify(calls[0]);
+    for (const token of ['阿宁对老周说', '门外下起雨', 'Speaker: 宁溪', 'NING_DIALECT', 'Choose register']) expect(wire).toContain(token);
+    expect(wire).not.toMatch(/NEXT_SCENE|ZHOU_VOICE|LATER_SECRET|PRIVATE_DIARY/);
+    release();
+    await expect.poll(() => snapshot()?.tasks[0]?.original).toBe('明天再来');
+  }, { project: speakers, answer: '明儿来' });
+});
+
+test('inline: ambiguous shared title prompts before dispatch; manuscript only skips even the chapter speaker', async ({ page }) => {
+  await writingFixture(page, '老师问：“谁来？”', async ({ selectLast, calls, release }) => {
+    await selectLast('谁来？');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('button', { name: 'Generate now' })).toBeDisabled();
+    await expect(popup.locator('optgroup option')).toHaveCount(2);
+    expect(calls).toHaveLength(0);
+    await popup.getByRole('combobox', { name: 'Speaker' }).selectOption('');
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).not.toMatch(/NING_DIALECT|ZHOU_VOICE|Speaker:|PRIVATE_DIARY/);
+    release();
+  }, { project: speakers });
+});
+
+test('inline: a location modifier is not a speaker; only the confirmed voice reaches the model', async ({ page }) => {
+  const project = structuredClone(speakers);
+  project.library.scenes['README.md'].viewpoint = 'ning';
+  project.library.items[1].facts.push({ text: 'NING_ONLY', knowledge: 'restricted', knownTo: ['ning'] });
+  await writingFixture(page, '阿宁对面的老周说：“门没锁。”', async ({ selectLast, calls, release }) => {
+    await selectLast('门没锁');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('button', { name: 'Generate now' })).toBeDisabled();
+    await popup.getByRole('combobox', { name: 'Speaker' }).selectOption('zhou');
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).toContain('ZHOU_VOICE');
+    expect(JSON.stringify(calls[0])).not.toMatch(/NING_ONLY|NING_DIALECT/);
+    release();
+  }, { project });
+});
+
+test('inline: create a project voice at the caret, reload and add dialogue without replacing text', async ({ page }) => {
+  const body = '夜色深了。阿宁低声道：';
+  await writingFixture(page, body, async ({ editor, libraryState, calls, release, snapshot }) => {
+    const popup = page.locator('.writing-popover');
+    const open = async () => {
+      await editor.focus();
+      await editor.press('Control+End');
+      await page.getByRole('button', { name: 'Insert or edit selection' }).click();
+      await popup.getByRole('button', { name: 'Add dialogue' }).click();
+    };
+    await open();
+    await popup.getByRole('button', { name: 'New character' }).click();
+    await popup.getByLabel('Name', { exact: true }).fill('宁溪');
+    await popup.getByLabel('Aliases').fill('阿宁，小宁');
+    await popup.getByLabel('Background and voice').fill('NING_SHORT_SENTENCES');
+    await popup.getByRole('button', { name: 'Save and select' }).click();
+    await expect.poll(() => libraryState()?.items?.[0]?.label).toBe('宁溪');
+    const id = libraryState().items[0].id;
+    await expect(popup.getByRole('combobox', { name: 'Speaker' })).toHaveValue(id);
+    await page.reload();
+    await expect(editor).toHaveValue(body);
+    await open();
+    await expect(popup.getByRole('combobox', { name: 'Speaker' })).toHaveValue(id);
+    expect(calls).toHaveLength(0);
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    const wire = JSON.stringify(calls[0]);
+    for (const token of ['Mode: insert', 'Speaker: 宁溪', 'NING_SHORT_SENTENCES', '阿宁低声道']) expect(wire).toContain(token);
+    release();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await expect(editor).toHaveValue(body);
+    await page.locator('.writing-accept').click();
+    await expect(editor).toHaveValue(body + '“走吧。”');
+  }, { answer: '“走吧。”' });
+});
+
+test('inline: competing project update keeps the unsaved character form, never selects a phantom card', async ({ page }) => {
+  await writingFixture(page, '“等一等。”', async ({ selectLast, calls, changeOtherTab, libraryState }) => {
+    await selectLast('等一等');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await popup.getByRole('button', { name: 'New character' }).click();
+    await popup.getByLabel('Name', { exact: true }).fill('新人');
+    changeOtherTab(speakers, null);
+    await popup.getByRole('button', { name: 'Save and select' }).click();
+    await expect(popup.getByRole('alert')).toBeVisible();
+    await expect(popup.getByLabel('Name', { exact: true })).toHaveValue('新人');
+    expect(libraryState().items).toHaveLength(3);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+test('inline: a CAS loser after preflight cannot select or queue a rejected character', async ({ page }) => {
+  await writingFixture(page, '新人说：“等一等。”', async ({ selectLast, changeOtherTab, libraryState }) => {
+    await page.exposeFunction('competingSave', () => changeOtherTab(speakers, null));
+    await page.evaluate(() => {
+      const forward = window.writingRPC;
+      window.writingRPC = async msg => {
+        if (msg.op === 'set_writing_state' && !msg.payload.filePath) {
+          window.writingRPC = forward;
+          await window.competingSave();
+        }
+        return forward(msg);
+      };
+    });
+    await selectLast('等一等');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await popup.getByRole('button', { name: 'New character' }).click();
+    await popup.getByLabel('Name', { exact: true }).fill('新人');
+    await popup.getByRole('button', { name: 'Save and select' }).click();
+    await expect(popup.getByRole('alert')).toBeVisible();
+    await popup.getByRole('button', { name: 'Cancel' }).click();
+    await popup.getByRole('button', { name: 'Back' }).click();
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('textbox', { name: 'Speaker' })).toBeVisible();
+    expect(libraryState().items.map(i => i.label)).not.toContain('新人');
+  });
+});
+
+test('inline: a rejected alias on an existing ID cannot bind a queued voice', async ({ page }) => {
+  await writingFixture(page, '老师问：“谁来？”\n新人说：“等一等。”', async ({ selectLast, changeOtherTab, calls, release }) => {
+    const desk = page.locator('.writing-desk');
+    await page.getByRole('button', { name: 'Writing queue 0' }).click();
+    await desk.locator('.inline-library > summary').click();
+    const card = desk.locator('.inline-library-card').filter({ hasText: '周先生' }).first();
+    await card.locator('summary').first().click();
+    await card.getByRole('button', { name: 'Edit card' }).click();
+    await desk.getByLabel('Aliases (comma-separated)').fill('老师,新人');
+    const other = structuredClone(speakers);
+    other.library.items[1].aliases.push('新人');
+    changeOtherTab(other, null, 1);
+    await desk.getByRole('button', { name: 'Save card' }).click();
+    await expect(desk).toContainText('Writing state not synced');
+    await selectLast('等一等');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('button', { name: 'Add to queue' })).toBeDisabled();
+    await expect(popup.locator('option[value="zhou"]')).toHaveCount(0);
+    await popup.getByRole('button', { name: 'Close' }).click();
+    // Both confirmed cards are teachers. Hiding an unconfirmed rename must
+    // not make the remaining teacher look like the sole possible speaker.
+    await selectLast('谁来？');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('button', { name: 'Add to queue' })).toBeDisabled();
+    await expect(popup.locator('option[value="ning"]:checked')).toHaveCount(0);
+    await popup.getByRole('button', { name: 'Close' }).click();
+    page.once('dialog', dialog => dialog.accept());
+    await desk.getByRole('button', { name: 'Load synced version' }).click();
+    await expect(desk).not.toContainText('Writing state not synced');
+    await selectLast('等一等');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await expect(popup.getByRole('combobox', { name: 'Speaker' })).toHaveValue('ning');
+    await popup.getByRole('button', { name: 'Generate now' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).toContain('NING_DIALECT');
+    expect(JSON.stringify(calls[0])).not.toContain('ZHOU_VOICE');
+    release();
+  }, { project: speakers });
+});
+
+test('inline: retrying a lost project ACK confirms the same card exactly once', async ({ page }) => {
+  await writingFixture(page, '“等一等。”', async ({ selectLast, libraryState }) => {
+    await page.evaluate(() => {
+      const forward = window.writingRPC;
+      window.writingRPC = async msg => {
+        const reply = await forward(msg);
+        if (msg.op !== 'set_writing_state' || msg.payload.filePath) return reply;
+        window.writingRPC = forward;
+        return { ok: false, error: 'Lost ACK', errorCode: 'TIMEOUT' };
+      };
+    });
+    await selectLast('等一等');
+    const popup = page.locator('.writing-popover');
+    await popup.getByRole('button', { name: 'Polish dialogue' }).click();
+    await popup.getByRole('button', { name: 'New character' }).click();
+    await popup.getByLabel('Name', { exact: true }).fill('新人');
+    await popup.getByRole('button', { name: 'Save and select' }).click();
+    await expect(popup.getByRole('alert')).toBeVisible();
+    const id = libraryState().items[0].id;
+    await popup.getByRole('button', { name: 'Save and select' }).click();
+    await expect(popup.getByRole('combobox', { name: 'Speaker' })).toHaveValue(id);
+    expect(libraryState().items).toHaveLength(1);
+  });
+});
+
 const voiceScene = { schema: 1, prefs: {}, library: {
   scenes: { 'README.md': { speaker: 'lee', viewpoint: 'lee' } },
   items: [
@@ -500,6 +711,34 @@ async function polishAs(page, selectLast, speaker, run = 'Add to queue') {
   await popup.getByRole('button', { name: run }).click();
 }
 
+test('inline: editing a dialogue marker direction invalidates the old voice even after history restore', async ({ page }) => {
+  await writingFixture(page, '入夜。', async ({ editor, calls, release, snapshot }) => {
+    await editor.press('Control+End');
+    await page.keyboard.insertText('【对：阿宁接话】');
+    await editor.press('Control+Enter');
+    await expect(editor).toHaveValue('入夜。');
+    await page.getByRole('button', { name: 'Writing queue 1' }).click();
+    const desk = page.locator('.writing-desk');
+    release();
+    await desk.getByRole('button', { name: 'Run chapter', exact: true }).click();
+    await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
+    await desk.locator('.writing-list button').first().click();
+    await desk.locator('summary').filter({ hasText: 'Instruction and original' }).click();
+    const field = desk.getByLabel('Instruction and original');
+    await field.fill((await field.inputValue()).replace('阿宁接话', '老周接话'));
+    await expect(desk.locator('.writing-accept')).toBeDisabled();
+    await desk.getByRole('button', { name: 'Rewrite / refine' }).click();
+    await expect.poll(() => snapshot()?.tasks[0]?.versions.length).toBe(2);
+    expect(JSON.stringify(calls[0])).toContain('NING_DIALECT');
+    expect(JSON.stringify(calls[1])).toContain('ZHOU_VOICE');
+    await expect(desk.locator('.writing-accept')).toBeEnabled();
+    await desk.locator('summary').filter({ hasText: 'Revision history' }).click();
+    await desk.getByRole('button', { name: 'Restore suggestion' }).first().click();
+    await expect(desk.locator('.writing-accept')).toBeDisabled();
+    await expect(editor).toHaveValue('入夜。');
+  }, { project: speakers, answer: n => n === 1 ? '旧稿' : '新稿' });
+});
+
 test('inline: failed speaker switch and history restore cannot reattribute a previous suggestion', async ({ page }) => {
   await writingFixture(page, dialogue, async ({ selectLast, calls, release, snapshot }) => {
     release();
@@ -509,12 +748,14 @@ test('inline: failed speaker switch and history restore cannot reattribute a pre
     await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
     await desk.locator('summary').filter({ hasText: 'References used' }).click();
     await desk.locator('.writing-task select').selectOption('lee');
+    await expect(desk.locator('.writing-accept')).toBeDisabled();
     await refine.click();
     await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('failed');
     await refine.click();
     await expect.poll(() => snapshot()?.tasks[0]?.status).toBe('ready');
     await desk.locator('summary').filter({ hasText: 'Revision history' }).click();
     await desk.getByRole('button', { name: 'Restore suggestion' }).first().click();
+    await expect(desk.locator('.writing-accept')).toBeDisabled();
     await refine.click();
     await expect.poll(() => calls.length).toBe(4);
     for (const request of calls.slice(1)) {

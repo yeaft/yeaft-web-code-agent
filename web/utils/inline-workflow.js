@@ -1,4 +1,5 @@
 import { newBoard } from './creation-references.js';
+import { isVoiceAction } from './inline-actions.js';
 import { writingRecord } from './inline-state.js';
 import { writingGenerator } from './inline-generation.js';
 import { applyRanges, projectRanges, trackRanges, overlaps } from './inline-ranges.js';
@@ -9,6 +10,10 @@ const safeText = text => typeof text === 'string' && text.trim() && text.isWellF
 const live = item => !['accepted', 'rejected'].includes(item.status);
 const clean = text => text.replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '');
 const count = text => Array.from(text.replace(/\s/gu, '')).length;
+const voiceScope = item => isVoiceAction(item.action)
+  ? JSON.stringify([item.targetId || '', !!item.textOnly, item.refIds]) : undefined;
+const staleVoice = item => isVoiceAction(item.action)
+  && (item.voiceScope !== voiceScope(item) || item.voiceInstruction !== item.instruction);
 export function writingDelta(item) {
   const delta = { add: 0, del: 0 };
   for (const part of computeInlineDiff(item.original, item.replacement)) {
@@ -25,7 +30,22 @@ export function useInlineWorkflow(props, store, emit, t) {
   const preview = ref(''), libraryRef = ref(null), checked = ref([]), busy = ref(false), batch = ref(false);
   const content = () => props.file.content;
   const report = error => { syncError.value = error?.message || t('syncError'); };
-  const project = writingRecord(store, props, null, { schema: 1, prefs: {}, library: {} }, report);
+  // The editable library includes the recovery outbox. A stable ID alone
+  // doesn't prove that a rename or new alias was acknowledged by the Agent.
+  const identity = row => JSON.stringify([row.id, row.label, row.aliases, row.source]);
+  const confirmed = Vue.shallowRef(new Set());
+  const project = writingRecord(store, props, null, { schema: 1, prefs: {}, library: {} }, report, saved => {
+    const items = saved?.library?.items;
+    const keys = Array.isArray(items) ? items.filter(r => r?.kind === 'character').map(identity) : [];
+    if (keys.length !== confirmed.value.size || keys.some(key => !confirmed.value.has(key))) confirmed.value = new Set(keys);
+  });
+  // Attribution needs the entire roster: dropping one of two people called
+  // “teacher” would turn a shared alias into a false positive.
+  const voicesReady = computed(() => {
+    const rows = (project.state.library.items || []).filter(row => row.kind === 'character');
+    return !syncError.value && rows.length === confirmed.value.size && rows.every(row => confirmed.value.has(identity(row)));
+  });
+  const selectable = computed(() => (project.state.library.items || []).filter(row => row.kind !== 'character' || voicesReady.value));
   const doc = writingRecord(store, props, props.filePath, {
     schema: 1, board: newBoard(), baseline: content(), tasks: [], locks: [], history: [], budget: '', net: 0,
   }, report);
@@ -101,6 +121,23 @@ export function useInlineWorkflow(props, store, emit, t) {
     if (!ready.value) return load();
     try { await Promise.all([doc.verify(), project.verify()]); syncError.value = ''; } catch (error) { report(error); }
   }
+  async function saveSpeaker(draft) {
+    if (closed || blocked() || busy.value) return '';
+    try {
+      // Avoid appending to a stale library. If the ACK is lost the outbox
+      // retries the exact same bytes, never append a second copy on retry.
+      await project.verify();
+      if (closed || blocked() || busy.value) return '';
+      if (!draft.id) draft.id = libraryRef.value?.addSpeaker(draft);
+      if (!draft.id) return '';
+      await project.flush();
+      if (!closed && syncError.value) await sync();
+      return !closed && project.state.library.items?.some(row => row.id === draft.id) ? draft.id : '';
+    } catch (error) {
+      if (!closed) report(error);
+      return '';
+    }
+  }
   const online = () => { if (syncError.value) void sync(); };
   window.addEventListener('online', online);
   Vue.onBeforeUnmount(() => { closed = stopBatch = true; window.removeEventListener('online', online); });
@@ -149,6 +186,7 @@ export function useInlineWorkflow(props, store, emit, t) {
   }
   function annotate(spec, start, end) {
     if (blocked() || busy.value) return;
+    if (isVoiceAction(spec.action) && !voicesReady.value) return;
     const span = range(start, end);
     if (!span || ((spec.mode === 'insert') !== (start === end) && !spec.level && !spec.marker)) return;
     state.baseline = content();
@@ -212,6 +250,7 @@ export function useInlineWorkflow(props, store, emit, t) {
       await project.verify();
       if (!valid()) return;
       if (scope !== sceneKey() || item.conflict || launchedWith !== consent()) throw new Error(t('scopeChanged'));
+      if (isVoiceAction(item.action) && !item.textOnly && !voicesReady.value) throw new Error(t('syncError'));
       const small = /rephrase|word|synonym|换词/i.test(item.action);
       const radius = small ? 140 : 1200;
       const before = clean(content().slice(Math.max(0, item.start - radius), item.start));
@@ -229,7 +268,7 @@ export function useInlineWorkflow(props, store, emit, t) {
         return;
       }
       const sameContext = item.scope === scope && item.resolvedTargetId === (ctx.targetId || '')
-        && (item.action !== 'character-voice' || item.versions.at(-1)?.instruction === instruction)
+        && (!isVoiceAction(item.action) || item.versions.at(-1)?.instruction === instruction)
         && item.guidance === ctx.guidance && JSON.stringify(item.references) === JSON.stringify(ctx.references);
       const feedback = item.feedback;
       const previous = sameContext ? item.replacement || item.diagnosis || '' : '';
@@ -240,8 +279,9 @@ export function useInlineWorkflow(props, store, emit, t) {
       if (!safeText(result)) throw new Error(t('invalid'));
       // Publish provenance only with a successful candidate. A cancelled or
       // failed retry must not relabel an older draft as the new speaker's.
-      Object.assign(item, { scope, resolvedTargetId: ctx.targetId || '', references: ctx.references, guidance: ctx.guidance });
-      item.versions.push({ text: result, feedback, instruction, mode: item.mode, scope, anchorVersion: item.anchorVersion || 0 });
+      Object.assign(item, { scope, voiceScope: voiceScope(item), voiceInstruction: isVoiceAction(item.action) ? instruction : undefined,
+        resolvedTargetId: ctx.targetId || '', references: ctx.references, guidance: ctx.guidance });
+      item.versions.push({ text: result, feedback, instruction, mode: item.mode, scope, voiceScope: item.voiceScope, anchorVersion: item.anchorVersion || 0 });
       item.feedback = '';
       item.reviewed = false;
       if (item.mode === 'diagnose') { item.diagnosis = result; item.status = 'diagnosed'; }
@@ -275,7 +315,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     const group = pending.value.filter(x => overlaps(x, item) && !x.conflict && x.status !== 'paused');
     if (group.length < 2) return;
     if (group.some(x => x.status === 'running' || x.mode !== item.mode)) { notice.value = t('different'); return; }
-    if (group.some(x => x.action === 'character-voice')) {
+    if (group.some(x => isVoiceAction(x.action))) {
       const compatible = x => x.action === item.action && x.targetId === item.targetId
         && !!x.textOnly === !!item.textOnly && JSON.stringify(x.refIds) === JSON.stringify(item.refIds)
         && (item.targetId || (x.instruction === item.instruction && x.start === item.start && x.end === item.end));
@@ -285,7 +325,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     const instruction = [...new Set(group.map(x => x.instruction))].join('\n');
     for (const other of group) if (other !== item) reject(other);
     Object.assign(item, range(start, end), { instruction, status: 'pending', scope: null,
-      targetId: item.action === 'character-voice' ? item.targetId : '', anchorVersion: (item.anchorVersion || 0) + 1 });
+      targetId: isVoiceAction(item.action) ? item.targetId : '', anchorVersion: (item.anchorVersion || 0) + 1 });
     show(item);
   }
   function stopAll() { stopBatch = true; pending.value.forEach(stop); }
@@ -314,7 +354,8 @@ export function useInlineWorkflow(props, store, emit, t) {
     if ((version.anchorVersion || 0) !== (item.anchorVersion || 0)) { notice.value = t('BASELINE_CONFLICT'); return; }
     // Historical versions carry the scene but not their resolved references.
     // Permit local review, never forward them under the last run's identity.
-    Object.assign(item, { resolvedTargetId: null, references: [], guidance: '', scope: version.scope,
+    Object.assign(item, { resolvedTargetId: null, references: [], guidance: '', scope: version.scope, voiceScope: version.voiceScope,
+      voiceInstruction: isVoiceAction(item.action) ? version.instruction : undefined,
       replacement: '', diagnosis: '' });
     if (version.mode === 'diagnose') { item.diagnosis = version.text; item.status = 'diagnosed'; }
     else { item.replacement = version.text; item.status = 'ready'; }
@@ -322,7 +363,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     item.reviewed = false;
   }
   function check(item) {
-    if (item.scope !== sceneKey()) return 'scopeChanged';
+    if (item.scope !== sceneKey() || staleVoice(item)) return 'scopeChanged';
     try { applyRanges(content(), [item], state.locks); return ''; }
     catch (error) { return error.code || 'INVALID_RANGE'; }
   }
@@ -334,7 +375,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     try {
       // A stale tab must not be able to ignore a newly added lock.
       await Promise.all([doc.verify(), project.verify()]);
-      if (!undoStep && !markerTask && items.some(item => item.scope !== sceneKey() || !state.tasks.includes(item)
+      if (!undoStep && !markerTask && items.some(item => item.scope !== sceneKey() || staleVoice(item) || !state.tasks.includes(item)
         || item.status !== 'ready' || collides(item))) throw Object.assign(new Error(), { code: 'scopeChanged' });
       if (closed || blocked() || original !== content() || snapshot !== JSON.stringify(items)
         || (!undoStep && items.some(item => !state.tasks.some(x => x.id === item.id)))) throw new Error('STALE');
@@ -377,7 +418,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     await Promise.all([doc.verify(), project.verify()]);
     if (closed || blocked()) throw new Error('STALE');
   }, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
-    syncError, notice, sync, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
+    syncError, notice, sync, saveSpeaker, selectable, voicesReady, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
     libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, stopAll, processBatch, diagnoseEdit,
     restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };
 }

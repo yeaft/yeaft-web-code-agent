@@ -4,7 +4,13 @@ function messages(strings, labels) {
 
 export const zh = messages({
   voiceLimit: '含说话人最多使用 6 项资料，请移除一项。',
-  'character-voice': '润色对白', speaker: '说话人', infer: '根据上下文判断', back: '返回',
+  'character-voice': '润色对白', speaker: '说话人', back: '返回',
+  detected: '从原文识别', nearby: '附近人物', contextual: '随语境', chooseSpeaker: '请选择说话人', bodyOnly: '不指定，仅用正文',
+  newSpeaker: '新建人物卡', speakerName: '姓名', aliases: '别名', aliasHint: '昵称、称谓，用逗号分隔',
+  saving: '正在保存…', manageSync: '查看同步状态',
+  voiceSync: '人物资料尚未同步，查看写作待办',
+  profile: '背景与说话习惯（可选）', profileHint: '如：做过木匠，话少，关心人时总先问对方缺什么。',
+  profileScope: '存入本项目「写作资料」，描述可公开引用。秘密请另设受限条目。', saveSpeaker: '保存并选用', speakerError: '未能添加人物，请检查写作资料的同步状态和容量。',
   voiceHint: '姓名或说话习惯，如：寡言的哥哥', dialogueHint: '可补充要求，如：明明关心她，嘴上却不肯承认',
   spoken: '自然口语', distinctive: '突出口吻', subtle: '含蓄表达', adjust: '调整',
   toolbar: '行内动作', more: '更多', intent: '自由输入', repeat: '重复上次动作',
@@ -28,14 +34,20 @@ export const zh = messages({
   polish: '润色', concise: '精简', expand: '扩写', rephrase: '换词／换个说法',
   declutter: '去套话和重复', clarify: '澄清', logic: '理顺逻辑', evidence: '检查事实来源',
   example: '补例子', scenery: '环境', inner: '内心', emotionBeat: '情感', movement: '动作神态',
-  appearance: '外貌', dialogue: '对白', dialogueTone: '调整语气', subtext: '加强潜台词',
+  appearance: '外貌', dialogue: '补写对白', dialogueTone: '调整语气', subtext: '加强潜台词',
   interest: '增加趣味', viewpoint: '调整视角', fill: '补缺', transition: '转场／衔接',
   continue: '定向续写', pace: '调整节奏', diagnostic: '诊断', free: '自由指令',
 });
 
 export const en = messages({
   voiceLimit: 'Use up to 6 references including the speaker. Remove one to continue.',
-  'character-voice': 'Polish dialogue', speaker: 'Speaker', infer: 'Infer from context', back: 'Back',
+  'character-voice': 'Polish dialogue', speaker: 'Speaker', back: 'Back',
+  detected: 'From text', nearby: 'Nearby characters', contextual: 'Auto', chooseSpeaker: 'Choose a speaker', bodyOnly: 'No speaker · manuscript only',
+  newSpeaker: 'New character', speakerName: 'Name', aliases: 'Aliases', aliasHint: 'Nicknames or titles, comma-separated',
+  saving: 'Saving…', manageSync: 'Check sync',
+  voiceSync: 'Characters not synced. Check writing queue',
+  profile: 'Background and voice (optional)', profileHint: 'A quiet carpenter who shows concern by asking what people need.',
+  profileScope: 'Saved to this project’s writing library. This description is public; add secrets as restricted entries instead.', saveSpeaker: 'Save and select', speakerError: 'Could not add the character. Check library sync and storage limits.',
   voiceHint: 'Name or voice, e.g. a reserved older brother', dialogueHint: 'Optional: He cares but won’t say so directly',
   spoken: 'Conversational', distinctive: 'Distinctive voice', subtle: 'Subtle', adjust: 'Adjust',
   toolbar: 'Inline actions', more: 'More', intent: 'Custom instruction', repeat: 'Repeat last action',
@@ -59,7 +71,7 @@ export const en = messages({
   polish: 'Polish', concise: 'Condense', expand: 'Expand', rephrase: 'Rephrase',
   declutter: 'Remove filler', clarify: 'Clarify', logic: 'Strengthen logic', evidence: 'Check sources',
   example: 'Add example', scenery: 'Setting', inner: 'Inner thoughts', emotionBeat: 'Emotion', movement: 'Action and expression',
-  appearance: 'Appearance', dialogue: 'Dialogue', dialogueTone: 'Adjust tone', subtext: 'Add subtext',
+  appearance: 'Appearance', dialogue: 'Add dialogue', dialogueTone: 'Adjust tone', subtext: 'Add subtext',
   interest: 'Add interest', viewpoint: 'Adjust viewpoint', fill: 'Fill a gap', transition: 'Transition',
   continue: 'Continue here', pace: 'Adjust pacing', diagnostic: 'Diagnose', free: 'Free instruction',
 });
