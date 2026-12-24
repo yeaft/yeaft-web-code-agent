@@ -55,11 +55,12 @@ function sampleContour(rows, frame, scale, withBall = false) {
   const at = k => mix(rows[i][k], next[k], f - i) / 4;
   const pose = rows[Math.round(f)];
   // Four anchors plus the optional ball pair, then body and optional
-  // foreground arm. Both contours must come from the same exposure.
+  // foreground arm. Keep the open seams on that same exposure.
   const player = { x: at(0), y: at(1), floor: at(2), shadow: at(3), scale, shape: pose[withBall ? 6 : 4] };
   if (withBall) {
     player.ball = { x: at(4), y: at(5), floor: player.floor, radius: RADIUS };
     if (pose[7]) player.nearArm = pose[7];
+    if (pose[8]) player.seams = pose[8];
   }
   return player;
 }
@@ -84,7 +85,7 @@ export function choreograph(spec) {
         hero.opacity = 1 - ease(frame, end - 15, end);
         guard.opacity = 1 - ease(frame, guardEnd - 15, guardEnd);
       }
-      const open = ease(elapsed, -spec.pan, spec.corner ? -85 : 120);
+      const open = ease(elapsed, -spec.pan, spec.corner ? 0 : 120);
       ball.held = frame >= spec.gather && elapsed < 0;
       if (elapsed >= 0) {
         [ball.x, ball.y] = path.position(elapsed);
@@ -105,13 +106,15 @@ export function choreograph(spec) {
         y: target(1, follow?.y), height: target(2, follow?.height), baseline: spec.baseline,
       };
       if (spec.corner) {
-        // Climb with the drive, but keep the tighter lens through the wrist
-        // snap. Open vertically for the apex without panning past the ball.
-        const climb = ease(frame, 16, 136) * (1 - open);
+        // Follow the drive and keep both players framed until the shooter
+        // rises. Open vertically for the apex without panning past the ball.
+        const climb = ease(frame, 31, 119);
+        const gather = ease(frame, 90, 137);
+        const rise = ease(frame, 166, spec.release);
         const lift = ease(elapsed, -135, 515) * (1 - ease(elapsed, 620, 1330));
         view.corner = true;
-        view.y -= 34 * climb + 40 * lift;
-        view.height += 103 * lift;
+        view.y = mix(close[1] - 25 * climb - 17 * gather, view.y, rise) - 40 * lift;
+        view.height = mix(close[2] + 25 * gather, view.height, rise) + 108 * lift;
       }
       const players = { hero, guard };
       // The baseline view picks up the rim defender as the drive enters the lane.

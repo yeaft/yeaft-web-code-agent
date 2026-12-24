@@ -39,11 +39,21 @@ export function drawPlayer(ctx, camera, player, tone, surface) {
   }
   // The shooting arm crosses the chest and face. Keep its silhouette
   // in front of both, with the held ball drawn last by drawHoopsFrame.
-  if (player.nearArm) drawContour(ctx, player.nearArm);
+  if (player.nearArm) drawContour(ctx, player.nearArm, !player.seams);
+  // Open cut lines instead of a ring that detaches the deltoid.
+  if (player.seams) {
+    ctx.lineWidth = Math.max(0.7, 0.62 / unit);
+    ctx.beginPath();
+    for (const [start, ...points] of contours(player.seams)) {
+      ctx.moveTo(...start);
+      for (const point of points) ctx.lineTo(...point);
+    }
+    ctx.stroke();
+  }
   ctx.restore();
 }
 
-function drawContour(ctx, encoded) {
+function drawContour(ctx, encoded, outline = true) {
   ctx.beginPath();
   for (const points of contours(encoded)) {
     const [x0, y0] = points[0];
@@ -56,6 +66,6 @@ function drawContour(ctx, encoded) {
     }
     ctx.closePath();
   }
-  ctx.stroke();
+  if (outline) ctx.stroke();
   ctx.fill('evenodd');
 }
