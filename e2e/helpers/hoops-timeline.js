@@ -134,6 +134,17 @@ export async function expectHoopsTimeline() {
       expect(Math.abs(recovery.at(-1).x - recovery[0].x)).toBeGreaterThan(20);
     }
     if (id === 'crossover') {
+      // The one-colour uniform is defined by open strokes (not filled
+      // contours). Keep the hem and arm legible through the whole play.
+      for (const { capture: { players: { hero }, view, sinceRelease } } of play) {
+        assert.ok(hero.seams && hero.nearArm, 'crossover: missing silhouette layers');
+        const seams = contours(hero.seams);
+        assert.ok(seams.every(path => path.length >= 2 && path.flat().every(Number.isFinite)));
+        assert.ok(seams.some(path => path.some(([, y]) => y > 30 && y < 60)), 'crossover: missing uniform cuts');
+        if (sinceRelease >= -450 && sinceRelease < -240) {
+          assert.ok(view.height < 190, 'crossover: opened the lens before the dip');
+        }
+      }
       // Invert the rendered court basis at the final plant. A shot above
       // the break can also be a three, but it is not this corner three.
       const takeoff = play.find(p => p.capture.sinceRelease >= -180);
