@@ -971,7 +971,13 @@ async function runStreamJson(config, args) {
   const asyncTaskOwners = new Map();
   // A detached task can outlive the Engine's ownership of in-flight delivery.
   const taskRecoveryOwners = new Map();
-  const taskRecovery = createCliTaskRecovery();
+  const taskRecovery = createCliTaskRecovery({
+    loadTaskResult(snapshot, taskId) {
+      const owner = taskRecoveryOwners.get(taskId);
+      if (owner?.snapshot !== snapshot) return null;
+      return loaded.taskManager?.getTask?.(owner.sessionId, taskId, owner.vpId);
+    },
+  });
   const rescuedTaskIds = new Set();
   const pendingTaskRescues = new Set();
   const taskLifecycleWaiters = new Set();
@@ -1032,13 +1038,20 @@ async function runStreamJson(config, args) {
         || recoveredOwner.vpId !== context.vpId || recoveredOwner.threadId !== context.threadId)) return false;
     rescuedTaskIds.add(taskId);
     taskRecoveryOwners.delete(taskId);
+    const snapshot = recoveredOwner?.snapshot;
+    return taskRecovery.serialize(snapshot, () => runTaskRescue(context, snapshot));
+  };
+
+  const runTaskRescue = async (context, snapshot) => {
+    const { id: taskId, source } = context.task;
     try {
       // Wait for the source query's terminal evidence, not for another turn
       // on the same Engine. Undelivered events can arrive during its teardown.
-      const recoveryPrompt = await renderCliTaskRecovery(recoveredOwner?.snapshot, context.task);
+      const recoveryPrompt = await renderCliTaskRecovery(snapshot, context.task);
       const common = {
         prompt: context.content,
-        ...(recoveryPrompt ? { originalPrompt: recoveredOwner.snapshot.originalTask } : {}),
+        ...(recoveryPrompt ? { originalPrompt: snapshot.originalTask } : {}),
+        query: recoveryPrompt ? taskRecovery.forRescue(snapshot, context.task) : taskRecovery.query,
         sessionId,
         workDir,
         model: loaded.config.model,
@@ -1052,7 +1065,6 @@ async function runStreamJson(config, args) {
         ? await runStreamSessionTurn({
             runner: sessionRunner,
             ...common,
-            query: taskRecovery.query,
             recoveryPrompt,
             taskSource: source,
             internal: true,
@@ -1069,7 +1081,7 @@ async function runStreamJson(config, args) {
             userAlreadyPersisted: true,
           }, () => {
             // Bootstrap can assign a formal roster while waiting on the single engine tail.
-            if (sessionRunner || rawOwner !== null
+            if (sessionRunner || context.vpId !== null
                 || loadSessionMeta(join(sessionsRoot(loaded.yeaftDir), sessionId))) return null;
             if (source?.workDir && source.workDir !== workDir) return null;
             const lineage = [source?.causalRootId, source?.userTurnId, source?.turnId].filter(Boolean);

@@ -83,7 +83,7 @@ import { resolveThinking } from './router/thinking.js';
 import { findEffortModelEntry, normalizeRoutedEffort } from './sessions/session-config.js';
 import { approxTokens, computeBudget } from './memory/budget.js';
 import { sessionPeerHistoryText, SESSION_PEER_TRIGGER } from './sessions/session-collaboration.js';
-import { COLLAB_TOOL_POLICY, ToolExecutionTimeoutError, isToolErrorOutput, toolValidationError, localizeVisibleText, normalizeToolOutput, truncateToolResultIfNeeded } from './tools/registry.js';
+import { COLLAB_TOOL_POLICY, ToolExecutionTimeoutError, isToolErrorOutput, toolErrorEffect, toolValidationError, localizeVisibleText, normalizeToolOutput, truncateToolResultIfNeeded } from './tools/registry.js';
 import { isChildToolDispatchDenied } from './sub-agent/execution-control.js';
 import {
   BACKGROUND_TASK_TOOL_NAMES,
@@ -325,6 +325,31 @@ function isReadOnlyTool(engine, name, input) {
     return toolDefinitionFor(engine, name)?.isReadOnly?.(input) === true;
   } catch {
     return false;
+  }
+}
+
+function cliTaskMutationKey(engine, name, input) {
+  name = toolDefinitionFor(engine, name)?.name || name;
+  if (name === 'Bash' && input && typeof input === 'object') {
+    // Match CodeMode's implicit foreground defaults and ignore the UI label.
+    const { background, persistent, taskTitle, ...args } = input;
+    if (background !== undefined && background !== false) args.background = background;
+    if (persistent !== undefined && persistent !== false) args.persistent = persistent;
+    input = args;
+  }
+  return `${name}:${argsHashOf(input)}`;
+}
+
+async function executeWithCliTaskJournal(journal, key, execute) {
+  try {
+    const output = await execute();
+    // A failure is replayable only if the tool explicitly guarantees that
+    // nothing happened. A partial patch or nonzero shell exit can have written.
+    if (toolErrorEffect(output) !== 'none') journal.keys.add(key);
+    return output;
+  } catch (error) {
+    if (!isChildToolDispatchDenied(error)) journal.keys.add(key);
+    throw error;
   }
 }
 
@@ -2131,7 +2156,7 @@ export class Engine {
     }
   }
 
-  async *#queryLifecycle({ responsesTurn, cliTaskRecovery = false, prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null, onSubAgentUsage = null } = {}) {
+  async *#queryLifecycle({ responsesTurn, cliTaskRecovery = false, cliTaskMutationJournal = null, prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null, onSubAgentUsage = null } = {}) {
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
       const error = new Error('prompt is required and must be a non-empty string');
       yield {
@@ -2223,7 +2248,7 @@ export class Engine {
     const runSignal = abortCtrl.signal;
 
     const retryLifecycle = {
-      responsesTurn, cliTaskRecovery,
+      responsesTurn, cliTaskRecovery, cliTaskMutationJournal,
       hasAbortEscrow: () => abortHadUnsettledTasks,
       pendingContinuation: null,
       lastPersistedPartial: null,
@@ -2917,6 +2942,8 @@ export class Engine {
     let queryToolCount = resume?.queryToolCount ?? 0;
     const completedMutationKeys = resume?.completedMutationKeys ?? new Set();
     const priorMutationKeys = resume ? new Set(completedMutationKeys) : null;
+    const cliTaskJournal = retryLifecycle.cliTaskMutationJournal;
+    const cliTaskPriorKeys = cliTaskJournal?.suppress ? new Set(cliTaskJournal.keys) : null;
     // Duplicate policy is scoped to one user query. Only successful, real
     // executions increment these counters; errors and cache reuse do not.
     const queryDuplicateCounts = resume?.queryDuplicateCounts ?? new Map();
@@ -6129,7 +6156,8 @@ export class Engine {
           && duplicateCallPolicy === 'suppress'
           && successfulDuplicateCount >= DUP_TOOL_THRESHOLD - 1;
         let suppressionCount = queryDuplicateSuppressions.get(duplicateCallKey) || 0;
-        const completedBeforeRetry = priorMutationKeys?.has(duplicateCallKey);
+        const cliTaskKey = cliTaskJournal ? cliTaskMutationKey(this, tc.name, tc.input) : null;
+        const completedBeforeRetry = priorMutationKeys?.has(duplicateCallKey) || cliTaskPriorKeys?.has(cliTaskKey);
         const failureBlock = !readyParallelExecution && !skipped
           ? (completedBeforeRetry
             ? 'This exact operation already ran before the request failed. It was not dispatched again. Continue from the existing result or verify the current state.'
@@ -6345,7 +6373,15 @@ export class Engine {
               const callToolCtx = toolContextForCall(tc);
               if (tc.name === 'CodeMode' && this.#toolRegistry && registeredToolNameSet.has(tc.name)) {
                 callToolCtx.codeMode = {
-                  registry: this.#toolRegistry, context: toolContextForCall, allowed: toolAllowedForRequest,
+                  registry: cliTaskJournal ? {
+                    get: name => this.#toolRegistry.get(name),
+                    execute: (name, input, context) => {
+                      const execute = () => this.#toolRegistry.execute(name, input, context);
+                      if (isReadOnlyTool(this, name, input)) return execute();
+                      return executeWithCliTaskJournal(cliTaskJournal, cliTaskMutationKey(this, name, input), execute);
+                    },
+                  } : this.#toolRegistry,
+                  context: toolContextForCall, allowed: toolAllowedForRequest,
                   progress: queryProgress, checkpoint: pauseCheckpoint, prior: priorMutationKeys,
                   completed: manualRetry ? completedMutationKeys : null,
                   // The parent has no path hints, so it already passed the same
@@ -6355,7 +6391,9 @@ export class Engine {
               }
               if (this.#toolRegistry) {
                 toolErrorOutput = this.#toolRegistry.get(tc.name)?.errorOutput || null;
-                output = await this.#toolRegistry.execute(tc.name, tc.input, callToolCtx);
+                const execute = () => this.#toolRegistry.execute(tc.name, tc.input, callToolCtx);
+                output = await (cliTaskKey && !readOnlyTool
+                  ? executeWithCliTaskJournal(cliTaskJournal, cliTaskKey, execute) : execute());
               } else {
                 const tool = this.#tools.get(tc.name);
                 toolErrorOutput = tool.errorOutput || null;
@@ -6366,8 +6404,12 @@ export class Engine {
                 // Real production goes through #toolRegistry; the legacy path
                 // is exercised by tests and a few standalone tools. Aligning
                 // both paths keeps `ctx.cwd` semantics consistent.
-                const rawOutput = await tool.execute(tc.input, callToolCtx);
-                output = normalizeToolOutput(rawOutput);
+                if (cliTaskKey && !readOnlyTool) {
+                  output = await executeWithCliTaskJournal(cliTaskJournal, cliTaskKey,
+                    async () => normalizeToolOutput(await tool.execute(tc.input, callToolCtx)));
+                } else {
+                  output = normalizeToolOutput(await tool.execute(tc.input, callToolCtx));
+                }
               }
             }
             displayImages = extractDisplayImages(tc.name, output);
