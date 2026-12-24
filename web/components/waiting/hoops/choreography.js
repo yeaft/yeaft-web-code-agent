@@ -58,7 +58,7 @@ function sampleContour(rows, frame, scale, withBall = false) {
   const art = withBall ? 6 : 4;
   const player = {
     x: at(0), y: at(1), floor: at(2), shadow: at(3), scale,
-    shape: pose[art], seams: pose[art + 1], nearArm: pose[art + 2], trim: pose[art + 3],
+    shape: pose[art], seams: pose[art + 1], nearArm: pose[art + 2], armEdge: pose[art + 3],
   };
   if (withBall) player.ball = { x: at(4), y: at(5), floor: player.floor, radius: RADIUS };
   return player;
