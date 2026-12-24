@@ -11,6 +11,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { types } from 'node:util';
 import { Agent, EnvHttpProxyAgent } from 'undici';
 import { utf8PrefixWithinBytes } from '../utf8.js';
 
@@ -972,15 +973,10 @@ export function toWellFormedJson(value) {
   // boxed primitives, non-finite numbers, array holes, and omitted values.
   const serialized = JSON.stringify(value, (_key, child) => {
     if (typeof child === 'string') return child.toWellFormed();
-    // JSON.stringify invokes the replacer before unboxing String objects.
-    // String#valueOf checks the real [[StringData]] internal slot across realms;
-    // unlike instanceof or Object#toString, it cannot be spoofed by a caller.
-    if (child && typeof child === 'object') {
-      try {
-        return String.prototype.valueOf.call(child).toWellFormed();
-      } catch (err) {
-        if (!(err instanceof TypeError)) throw err;
-      }
+    // The replacer runs before JSON.stringify unboxes String objects. Use a
+    // cross-realm brand check instead of throwing on every request container.
+    if (types.isStringObject(child)) {
+      return String.prototype.valueOf.call(child).toWellFormed();
     }
     return child;
   });
