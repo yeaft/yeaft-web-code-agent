@@ -56,6 +56,23 @@ describe('opt-in bounded Code Mode', () => {
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toMatch(/^one/);
   });
 
+  it('excludes automatic and scheduled triggers from both exposure and execution', async () => {
+    const spy = vi.spyOn(registry, 'execute');
+    for (const options of [{ taskId: 'task_opaque' }, { cliTaskRecovery: true },
+      { inboundEnvelope: { msg: { meta: { injectedBy: 'task_result' } } } },
+      { inboundEnvelope: { msg: { meta: { scheduledTask: true } } } }]) {
+      const { end, requests } = await run([edit, check], options);
+      expect(requests[0].tools.map(t => t.name)).not.toContain('CodeMode');
+      expect(end.isError).toBe(true);
+    }
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('does not classify a rejected edit as an uncertain side effect', async () => {
+    const { end } = await run([{ ...edit, old_string: 'not present' }, check]);
+    expect(JSON.parse(end.output)).toMatchObject({ errorEffect: 'none', results: [{ op: 'FileEdit', ok: false }] });
+  });
+
   it('runs dependent operations in one model round, paired once on replay', async () => {
     const { end, requests } = await run([edit, check]);
     expect(end.isError, end.output).toBe(false);

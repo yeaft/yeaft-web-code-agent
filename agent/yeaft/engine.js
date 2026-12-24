@@ -2131,7 +2131,7 @@ export class Engine {
     }
   }
 
-  async *#queryLifecycle({ responsesTurn, prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null, onSubAgentUsage = null } = {}) {
+  async *#queryLifecycle({ responsesTurn, cliTaskRecovery = false, prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null, onSubAgentUsage = null } = {}) {
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
       const error = new Error('prompt is required and must be a non-empty string');
       yield {
@@ -2223,7 +2223,7 @@ export class Engine {
     const runSignal = abortCtrl.signal;
 
     const retryLifecycle = {
-      responsesTurn,
+      responsesTurn, cliTaskRecovery,
       hasAbortEscrow: () => abortHadUnsettledTasks,
       pendingContinuation: null,
       lastPersistedPartial: null,
@@ -2353,7 +2353,11 @@ export class Engine {
       && typeof vpPersona.vpId === 'string'
       ? vpPersona.vpId
       : (typeof senderVpId === 'string' ? senderVpId : null);
-    const postCompactScope = this.#postCompactScope({
+    // A delayed CLI rescue belongs to its original query, not the latest
+    // session head. Never load, invalidate or replace a newer summary here.
+    const isolatedRecovery = Boolean(retryLifecycle.cliTaskRecovery);
+    if (isolatedRecovery) messages = [];
+    const postCompactScope = isolatedRecovery ? null : this.#postCompactScope({
       sessionId: runtimeSessionId,
       vpId: queryVpId,
       threadId: runtimeThreadId,
@@ -2402,7 +2406,7 @@ export class Engine {
     // while message-history recall is evaluated as its replacement. Keep the
     // downstream memory pipeline intact behind this single switch so it can be
     // restored without migrating or deleting persisted memory data.
-    const useMessageHistory = scenario !== 'work-item' && !!runtimeSessionId && !vpPersona?.subAgent;
+    const useMessageHistory = !isolatedRecovery && scenario !== 'work-item' && !!runtimeSessionId && !vpPersona?.subAgent;
     // const useDreamMemory = scenario === 'work-item' || !!vpPersona?.subAgent
     //   || (!runtimeSessionId && !internalTrigger);
     const useDreamMemory = false;
@@ -2669,7 +2673,8 @@ export class Engine {
       : Array.from(this.#tools.keys()))
       .filter(name => (name !== 'PresentResponse' || canPublishResponse)
         && (name !== 'CodeMode' || (scenario === 'chat' && !isSubAgent && !vpPersona?.subAgent
-          && !peerTurnContext && !executionOrigin && !workCenterInstructions))
+          && !peerTurnContext && !internalTrigger && !taskId && !workCenterInstructions && !isolatedRecovery
+          && !inboundEnvelope?.msg?.meta?.scheduledTask && !inboundEnvelope?._sessionCollaboration))
         && (name !== 'SharedKnowledgeSearch' || knowledgeSessionIds?.length > 0)
         && (name !== 'SessionList' || allowsSessionList)
         && (name !== 'SessionCollaborate' || allowsSessionCollaboration)
@@ -2729,7 +2734,7 @@ export class Engine {
       initialActiveToolNames.add('SessionCollaborate');
     }
     let conversationToolNames = null;
-    if (scenario === 'chat' && !effortConstraint && !peerTurnContext && !executionOrigin && requestIdentity.sessionId) {
+    if (!isolatedRecovery && scenario === 'chat' && !effortConstraint && !peerTurnContext && !executionOrigin && requestIdentity.sessionId) {
       const scope = JSON.stringify([requestIdentity.sessionId, requestIdentity.vpId, runtimeThreadId, workDir || '']);
       if (this.#conversationToolActivation?.scope !== scope) {
         this.#conversationToolActivation = { scope, names: new Set() };
@@ -2857,7 +2862,7 @@ export class Engine {
       parentVpId: parentVpIdForNotif,
       threadId: runtimeThreadId,
     };
-    let pendingSubAgentNotifs = isSubAgentTurn ? [] : peekPendingNotifications(notifScope);
+    let pendingSubAgentNotifs = isSubAgentTurn || isolatedRecovery ? [] : peekPendingNotifications(notifScope);
     if (pendingSubAgentNotifs.length && postCompactScope && postCompactState.deletionGeneration) {
       const { operations } = readSessionTurnDeletions(postCompactScope.ownerRoot, runtimeSessionId);
       const { references } = sessionDeletionProjection(operations);
@@ -6807,7 +6812,7 @@ export class Engine {
     // The visible response is complete at the yield above. Only when the
     // consumer resumes past that boundary do we inspect pressure and launch
     // best-effort post compact. It never blocks this turn or the next one.
-    if (postCompactCandidate
+    if (!isolatedRecovery && postCompactCandidate
       && maxContextOccupancyRatio >= POST_COMPACT_CONTEXT_RATIO) {
       this.#schedulePostCompact(postCompactCandidate);
     }

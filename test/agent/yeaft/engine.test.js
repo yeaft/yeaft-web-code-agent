@@ -182,6 +182,33 @@ describe('Engine', () => {
       expect(override.system).toContain('Deliver requested drafts, code and plans in full');
     });
 
+    it('isolates delayed CLI recovery from the latest conversation history and post-compact in both directions', async () => {
+      const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-isolated-recovery-'));
+      const sessionId = 'isolated-recovery';
+      const artifact = postCompactPath(yeaftDir, { sessionId, vpId: 'omni', threadId: 'main' });
+      const conversationStore = new ConversationStore(yeaftDir);
+      try {
+        await savePostCompact(artifact, { summary: 'UNRELATED_DISK_CONTEXT', sourceTurnId: 'later-turn' });
+        conversationStore.append({ sessionId, role: 'user', content: 'UNRELATED_STORE_CONTEXT', userAuthored: true });
+        mockAdapter.call = vi.fn(async () => ({ text: 'do not write recovery compact' }));
+        const engine = new Engine({ adapter: mockAdapter, trace, conversationStore, yeaftDir,
+          config: { model: 'test-model', modelInfo: { contextWindow: 50000, maxOutput: 1024 }, maxOutputTokens: 1024 } });
+        for (const cliTaskRecovery of [true, false]) {
+          mockAdapter.pushResponse([{ type: 'text_delta', text: 'safe reply' },
+            { type: 'usage', inputTokens: cliTaskRecovery ? 43000 : 1000, outputTokens: 10 },
+            { type: 'stop', stopReason: 'end_turn' }]);
+          for await (const event of engine.query({ sessionId, senderVpId: 'omni', cliTaskRecovery,
+            prompt: cliTaskRecovery ? 'EVIDENCE_ONLY' : 'continue normally', userAlreadyPersisted: true,
+            messages: [{ role: 'user', content: 'UNRELATED_CALLER_CONTEXT' }] })) expect(event.type).not.toBe('error');
+        }
+        expect(JSON.stringify(mockAdapter.callLog[0])).not.toContain('UNRELATED_');
+        expect(JSON.stringify(mockAdapter.callLog[0].messages)).toContain('EVIDENCE_ONLY');
+        expect(mockAdapter.callLog[1].system).toContain('UNRELATED_DISK_CONTEXT');
+        expect(mockAdapter.call).not.toHaveBeenCalled();
+        expect((await loadPostCompact(artifact)).sourceTurnId).toBe('later-turn');
+      } finally { rmSync(yeaftDir, { recursive: true, force: true }); }
+    });
+
     it('fences old disk and memory compaction, including a background summary finishing after deletion', async () => {
       const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-delete-compaction-'));
       const sessionId = 'session_deleted_compact';

@@ -1,5 +1,5 @@
 import { defineTool } from './types.js';
-import { isToolErrorOutput } from './registry.js';
+import { isToolErrorOutput, toolErrorEffect } from './registry.js';
 import { argsHashOf } from '../tool-folding/index.js';
 import bash from './bash.js';
 import fileRead from './file-read.js';
@@ -58,7 +58,8 @@ async function execute(input, ctx) {
   const scope = ctx.codeMode;
   if (!scope) throw new Error('Code Mode is unavailable in this execution context.');
   const results = [];
-  const fail = error => JSON.stringify({ error, results, errorEffect: results.length && !readPlan(input) ? 'unknown' : 'none' });
+  let errorEffect = 'none';
+  const fail = error => JSON.stringify({ error, results, errorEffect });
   const check = ({ tool, call }) => {
     if (scope.registry.get(call.name) !== tool || !scope.allowed(call)) throw new Error(`${call.name} is unavailable.`);
     const block = scope.progress.blocked(call);
@@ -87,6 +88,7 @@ async function execute(input, ctx) {
         if (error.fatalToolTimeout) throw error;
       } finally {
         const readOnly = tool.isReadOnly(call.input);
+        if (!readOnly && (!isError || toolErrorEffect(output) !== 'none')) errorEffect = 'unknown';
         scope.progress.observe({ call, output, isError, readOnly });
         if (!readOnly && !isError) scope.completed?.add(`${call.name}:${argsHashOf(call.input)}`);
       }
