@@ -10,6 +10,12 @@ import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversati
 import { createSession, openSession, pruneDeletedCoordinatorMessages } from '../../../agent/yeaft/sessions/session-store.js';
 import { tryAcquireSessionTurnDeletion } from '../../../agent/yeaft/sessions/session-turn-fence.js';
 
+import { Engine } from '../../../agent/yeaft/engine.js';
+import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
+import { createFullRegistry } from '../../../agent/yeaft/tools/index.js';
+import { createCliTaskRecovery, renderCliTaskRecovery } from '../../../agent/yeaft/cli-task-recovery.js';
+import { savePostCompact, postCompactPath } from '../../../agent/yeaft/post-compact.js';
+
 const sessionId = 'session_turn_fence';
 const roots = [];
 function session() {
@@ -153,6 +159,54 @@ it.each([false, true])('binds recovery evidence to each actual envelope (interna
     await runner.close();
     handle.close();
   }
+});
+
+it('keeps failed-task isolation through real Engine forwarding and its return, without sharing owner receipts', async () => {
+  const { root, handle } = session();
+  const store = new ConversationStore(root);
+  const recovery = createCliTaskRecovery();
+  const source = { async *query() {
+    yield { type: 'turn_start', turnId: 'original' };
+    yield { type: 'error', error: new Error('OWNER_FAILURE') };
+  } };
+  let snapshot;
+  for await (const _ of recovery.query(source, { prompt: 'OWNER_ONLY' })) snapshot = recovery.forEngine(source);
+  const task = { id: 'task_1', source: { causalRootId: 'root-A', turnId: 'original', workDir: root } };
+  store.append({ sessionId, role: 'user', content: 'LATER_HISTORY', clientMessageId: 'root-B', causalRootId: 'root-B' });
+  for (const vpId of ['alpha', 'beta']) {
+    await savePostCompact(postCompactPath(root, { sessionId, vpId, threadId: 'main' }),
+      { summary: 'LATER_COMPACT', sourceTurnId: 'root-B' });
+  }
+  const requests = [];
+  const runner = createCliSessionRunner({
+    loaded: { yeaftDir: root, conversationStore: store }, sessionId, workDir: root,
+    personaFactory: vpId => ({ vpId }),
+    engineFactory: (_loaded, _session, vpId) => new Engine({
+      yeaftDir: root, sessionId, vpId, trace: new NullTrace(), toolRegistry: createFullRegistry(),
+      config: { model: 'test-model' }, conversationStore: store,
+      adapter: { async *stream({ system, messages }) {
+        requests.push({ vpId, payload: JSON.stringify({ system, messages }) });
+        if (requests.length === 1) {
+          yield { type: 'tool_call', id: 'forward', name: 'RouteForward', input: { to: 'beta', text: 'DELEGATED_TASK' } };
+          yield { type: 'stop', stopReason: 'tool_use' };
+        } else {
+          yield { type: 'text_delta', text: vpId === 'beta' ? 'DELEGATED_ANSWER' : 'done' };
+          yield { type: 'stop', stopReason: 'end_turn' };
+        }
+      } },
+    }),
+  });
+  try {
+    await runner.run('task result', { internal: true, taskId: task.id, taskSource: task.source,
+      routingIntent: { targetVpIds: ['alpha'], explicit: true }, query: recovery.forRescue(snapshot, task),
+      originalPrompt: snapshot.originalTask, recoveryPrompt: await renderCliTaskRecovery(snapshot, task) });
+    expect(requests.map(r => r.vpId)).toEqual(['alpha', 'beta', 'alpha']);
+    expect(requests[0].payload).toContain('OWNER_FAILURE');
+    expect(requests[1].payload).toContain('DELEGATED_TASK');
+    expect(requests[1].payload).not.toContain('OWNER_ONLY');
+    expect(requests[2].payload).toContain('DELEGATED_ANSWER');
+    for (const request of requests) expect(request.payload.match(/LATER_(COMPACT|HISTORY)/g)).toBeNull();
+  } finally { await runner.close(); handle.close(); }
 });
 
 it.each(['unrelated deletion', 'source deletion', 'workspace changed', 'owner replaced'])(

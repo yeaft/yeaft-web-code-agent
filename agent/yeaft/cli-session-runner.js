@@ -210,6 +210,9 @@ export function createCliSessionRunner({
       : null;
     const inboundMessageId = cleanString(envelope?.msg?.id);
     const includeCurrentRoot = envelope?.msg?.meta?.injectedBy === 'route_forward_result';
+    // Isolation belongs to the whole failed-query continuation. Only the
+    // exact task-result envelope, however, receives the owner's evidence.
+    const isolatedRecovery = Boolean(recovery && options.recoveryPrompt);
     const recoveryPrompt = taskResult?.recoveryPrompt;
     const originalPrompt = recoveryPrompt ? (taskResult.originalPrompt ?? recoveryPrompt) : prompt;
     // Engine.query() appends `prompt` itself. Exclude this root's durable user
@@ -217,7 +220,7 @@ export function createCliSessionRunner({
     // rows landed in the globally sequenced transcript. This preserves rows
     // completed by earlier accepted roots while preventing future prompts from
     // entering an earlier provider request.
-    const messages = recoveryPrompt ? [] : loaded.conversationStore
+    const messages = isolatedRecovery ? [] : loaded.conversationStore
       .loadSessionHistoryForVp(sessionId, vpId)
       .filter((message) => {
         if (inboundMessageId
@@ -264,6 +267,7 @@ export function createCliSessionRunner({
     };
     const queryOptions = {
       prompt: recoveryPrompt || prompt,
+      cliTaskRecovery: isolatedRecovery,
       messages,
       sessionId,
       workDir: meta.workDir || workDir,
