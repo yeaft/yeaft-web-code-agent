@@ -54,14 +54,13 @@ function sampleContour(rows, frame, scale, withBall = false) {
   const next = rows[Math.min(i + 1, rows.length - 1)];
   const at = k => mix(rows[i][k], next[k], f - i) / 4;
   const pose = rows[Math.round(f)];
-  // Four anchors plus the optional ball pair, then body and optional
-  // foreground arm. Keep the open seams on that same exposure.
-  const player = { x: at(0), y: at(1), floor: at(2), shadow: at(3), scale, shape: pose[withBall ? 6 : 4] };
-  if (withBall) {
-    player.ball = { x: at(4), y: at(5), floor: player.floor, radius: RADIUS };
-    if (pose[7]) player.nearArm = pose[7];
-    if (pose[8]) player.seams = pose[8];
-  }
+  // Keep the entire drawing on one exposure, even between anchor samples.
+  const art = withBall ? 6 : 4;
+  const player = {
+    x: at(0), y: at(1), floor: at(2), shadow: at(3), scale,
+    shape: pose[art], seams: pose[art + 1], nearArm: pose[art + 2], trim: pose[art + 3],
+  };
+  if (withBall) player.ball = { x: at(4), y: at(5), floor: player.floor, radius: RADIUS };
   return player;
 }
 
@@ -74,7 +73,6 @@ export function choreograph(spec) {
       const frame = ms * 0.06;
       const elapsed = ms - fire;
       const { ball, ...hero } = sampleContour(spec.hero, frame, 1, true);
-      if (spec.integratedHead) hero.integratedHead = true;
       const guard = sampleContour(spec.guard, frame / (spec.guardStride ?? 2), spec.guardScale);
       if (spec.guardInFront) guard.foreground = true;
       // The overhead clip loses the defender before the shot and the

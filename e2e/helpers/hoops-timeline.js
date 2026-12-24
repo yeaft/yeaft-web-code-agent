@@ -62,7 +62,14 @@ export async function expectHoopsTimeline() {
     assert.ok(ball.y + radius < view.y + 0.44 * view.height, label);
     for (const [name, player] of Object.entries(players)) {
       const paths = contours(player.shape);
-      if (player.nearArm) paths.push(...contours(player.nearArm));
+      const cuts = contours(player.seams);
+      assert.ok(cuts.length >= 4 && cuts.every(line => line.length >= 2 && line.flat().every(Number.isFinite)),
+        `${label}: missing ${name} uniform`);
+      if (player.nearArm) {
+        const arm = contours(player.nearArm);
+        assert.equal(arm.length, 1, `${label}: detached wrist`);
+        paths.push(...arm);
+      }
       assert.ok(paths.length && paths.every(path => path.length >= 3), label);
       const vertices = paths.flat().map(([x, y]) => [player.x + x * player.scale, player.y + y * player.scale]);
       assert.ok(vertices.every(([, y]) => y < player.floor + 5), label);
@@ -172,7 +179,7 @@ export async function expectHoopsTimeline() {
         if (sinceRelease < -220 || sinceRelease > 250) continue;
         // Sample the body alone, before the arm crosses the face. The neck
         // must connect to the head but stay narrower than the skull.
-        assert.ok(hero.integratedHead, 'crossover: circular head overlay');
+        assert.ok(hero.trim && contours(hero.trim).some(path => path.length >= 5), 'crossover: lost double hem');
         const [body] = contours(hero.shape);
         const widthAt = y => {
           const edges = [];

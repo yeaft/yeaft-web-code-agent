@@ -1,6 +1,6 @@
-/** Baked contours, including the negative space between crossing limbs.
- * Each subpath is a count and that many unsigned XY pairs. The local tile
- * is 160 units square, with the head at (80,40); stature is 100 units. */
+/** Baked contours. Each subpath is a count and that many unsigned XY pairs.
+ * The local tile is 160 units square, with the head at (80,40); stature
+ * is 100 units. Shape and nearArm are closed, seams and trim stay open. */
 import { rgb } from '../stage.js';
 
 export function contours(encoded) {
@@ -19,8 +19,10 @@ export function contours(encoded) {
 }
 
 export function drawPlayer(ctx, camera, player, tone, surface) {
-  const unit = camera.k * player.scale;
   if (player.opacity === 0) return;
+  const unit = camera.k * player.scale;
+  const body = outline(player.shape);
+  const arm = player.nearArm && outline(player.nearArm);
   ctx.save();
   ctx.globalAlpha *= player.opacity ?? 1;
   ctx.translate(camera.x(player.x), camera.y(player.y));
@@ -28,44 +30,48 @@ export function drawPlayer(ctx, camera, player, tone, surface) {
   ctx.fillStyle = rgb(tone);
   ctx.strokeStyle = rgb(surface);
   ctx.lineWidth = Math.max(1.6, 1.1 / unit);
-  drawContour(ctx, player.shape);
-  // A baked profile shares its outline with the neck and shoulders.
-  // The circular overlay would cut that connection at the jaw.
-  if (!player.integratedHead) {
-    ctx.beginPath();
-    ctx.arc(0, 0, 7.65, 0, 2 * Math.PI);
-    ctx.stroke();
-    ctx.fill();
+  ctx.stroke(body);
+  ctx.fill(body, 'evenodd');
+
+  // Cut into the figure only: no floating white lines on the court or on
+  // the other player. Omit the second hem when the two would read as one.
+  ctx.save();
+  ctx.clip(body, 'evenodd');
+  ctx.lineWidth = Math.max(0.82, 0.79 / unit);
+  drawCuts(ctx, player.seams);
+  if (player.trim && unit >= 0.52) drawCuts(ctx, player.trim);
+  // The sleeve opening follows the entire foreground arm, including the
+  // shoulder. Fill outside the clip so the wrist can reach past the face.
+  if (arm) {
+    ctx.lineWidth *= 2.15;
+    ctx.stroke(arm);
   }
-  // The shooting arm crosses the chest and face. Keep its silhouette
-  // in front of both, with the held ball drawn last by drawHoopsFrame.
-  if (player.nearArm) drawContour(ctx, player.nearArm, !player.seams);
-  // Open cut lines instead of a ring that detaches the deltoid.
-  if (player.seams) {
-    ctx.lineWidth = Math.max(0.7, 0.62 / unit);
-    ctx.beginPath();
-    for (const [start, ...points] of contours(player.seams)) {
-      ctx.moveTo(...start);
-      for (const point of points) ctx.lineTo(...point);
-    }
-    ctx.stroke();
-  }
+  ctx.restore();
+  if (arm) ctx.fill(arm, 'evenodd');
   ctx.restore();
 }
 
-function drawContour(ctx, encoded, outline = true) {
+function drawCuts(ctx, encoded) {
   ctx.beginPath();
+  for (const [start, ...points] of contours(encoded)) {
+    ctx.moveTo(...start);
+    for (const point of points) ctx.lineTo(...point);
+  }
+  ctx.stroke();
+}
+
+function outline(encoded) {
+  const path = new Path2D();
   for (const points of contours(encoded)) {
     const [x0, y0] = points[0];
     const [xn, yn] = points.at(-1);
-    ctx.moveTo((xn + x0) / 2, (yn + y0) / 2);
+    path.moveTo((xn + x0) / 2, (yn + y0) / 2);
     for (let i = 0; i < points.length; i++) {
       const [x, y] = points[i];
       const [u, v] = points[(i + 1) % points.length];
-      ctx.quadraticCurveTo(x, y, (x + u) / 2, (y + v) / 2);
+      path.quadraticCurveTo(x, y, (x + u) / 2, (y + v) / 2);
     }
-    ctx.closePath();
+    path.closePath();
   }
-  if (outline) ctx.stroke();
-  ctx.fill('evenodd');
+  return path;
 }
