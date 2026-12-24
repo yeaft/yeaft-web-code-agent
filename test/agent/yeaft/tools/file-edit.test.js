@@ -3,6 +3,7 @@ import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, r
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { matchesSnapshot } from '../../../../agent/yeaft/tools/file-snapshot.js';
 import fileEdit from '../../../../agent/yeaft/tools/file-edit.js';
 import fileRead from '../../../../agent/yeaft/tools/file-read.js';
 
@@ -118,6 +119,18 @@ describe('FileEdit', () => {
   ])('rejects malformed input before accessing the file (%j)', async (input, error) => {
     expect(await run(input)).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(error) });
     expect(readdirSync(cwd)).toEqual([]);
+  });
+
+  it('rechecks the same descriptor across chunk boundaries on metadata drift', async () => {
+    const bytes = Buffer.alloc(65537, 65);
+    writeFileSync(path, bytes);
+    const handle = await open(path, 'r');
+    try {
+      expect(await matchesSnapshot(handle, bytes)).toBe(true);
+      bytes[65536] = 66;
+      expect(await matchesSnapshot(handle, bytes)).toBe(false);
+      expect(await matchesSnapshot(handle, bytes.subarray(0, 65536))).toBe(false);
+    } finally { await handle.close(); }
   });
 
   it('bounds plans before repeated replacements amplify the input', async () => {

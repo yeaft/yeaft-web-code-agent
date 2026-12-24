@@ -1,6 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { resolve, extname, isAbsolute } from 'node:path';
+import { matchesSnapshot } from './file-snapshot.js';
 import { defineTool } from './types.js';
 import { checkPathAllowed } from './path-safety.js';
 import { isPersistedAttachmentNamespace, readPersistedAttachmentFile, resolvePersistedAttachmentPath, viewImageByteLimit } from '../attachments.js';
@@ -95,7 +96,12 @@ async function readProjectImage(path, maxBytes, expectedStat) {
       offset += bytesRead;
     }
     const after = await file.stat();
-    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) throw new Error('Image changed while reading');
+    // Windows filesystem filters can update ctime on read alone. Recheck
+    // bytes on the same descriptor instead of discarding a stable snapshot.
+    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs
+        || (after.ctimeMs !== stat.ctimeMs && (process.platform !== 'win32' || !await matchesSnapshot(file, buffer)))) {
+      throw new Error('Image changed while reading');
+    }
     return { buffer, modified: stat.mtime.toISOString() };
   } finally {
     await file.close();

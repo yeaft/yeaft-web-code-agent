@@ -5,6 +5,7 @@
  * with optional batched changes against one original snapshot.
  */
 
+import { matchesSnapshot } from './file-snapshot.js';
 import { defineTool } from './types.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, lstatSync, realpathSync, renameSync } from 'node:fs';
@@ -194,9 +195,11 @@ async function readSnapshot(path) {
     // Compare ctime strictly once we have the opened snapshot as the baseline.
     if (!sameSnapshot(entry, opened, process.platform === 'win32')) throw changedOnDisk();
     const bytes = await file.readFile();
-    if (!sameSnapshot(opened, await file.stat(STAT))) throw changedOnDisk();
+    const after = await file.stat(STAT);
+    if (!sameSnapshot(opened, after) && !(process.platform === 'win32'
+      && sameSnapshot(opened, after, true) && await matchesSnapshot(file, bytes))) throw changedOnDisk();
     if (!isUtf8(bytes)) throw new Error('FileEdit requires valid UTF-8 text.');
-    return { bytes, entry: opened };
+    return { bytes, entry: after };
   } finally {
     await file.close();
   }
