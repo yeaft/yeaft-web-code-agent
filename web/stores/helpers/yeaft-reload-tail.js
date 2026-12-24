@@ -52,7 +52,15 @@ function snapshot(store, auth, agentId, sessionId) {
   let trimmed = false;
   for (let i = all.length - 1; i >= 0; i--) {
     const row = globalThis.Vue?.toRaw?.(all[i]) ?? all[i];
-    if (row.sessionId !== sessionId || row._historyWindowDetached || row._historyWindowPrefetched) continue;
+    if (row.sessionId !== sessionId) continue;
+    if (row._historyWindowKey || row._historyWindowDetached || row._historyWindowPrefetched) {
+      // A detached search result outside the page is irrelevant. Inside it,
+      // never persist a cursor past a row that was not confirmed by the page.
+      const seq = yeaftHistoryRowSeq(row);
+      if (!Number.isSafeInteger(seq)) return;
+      if (seq >= (state.serverOldestFetchedSeq ?? 0) && seq <= latestSeq) return;
+      continue;
+    }
     if (turns === RECENT_HISTORY_TURNS) { trimmed = true; break; }
     // A reply may be newer than the last verified cursor. Let the delta replay
     // those rows rather than persisting the live overlay or skipping a tool.
