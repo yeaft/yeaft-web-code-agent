@@ -17,7 +17,7 @@ const loaders = new Map([
   ['image/png', 'VipsForeignLoadPngBuffer'], ['image/jpeg', 'VipsForeignLoadJpegBuffer'],
   ['image/gif', 'VipsForeignLoadNsgifBuffer'], ['image/webp', 'VipsForeignLoadWebpBuffer'],
 ]);
-const [mime, edgeArg, bytesArg, transformArg] = process.argv.slice(2);
+const [mime, edgeArg, bytesArg, operation] = process.argv.slice(2);
 const edge = Number(edgeArg), maxBytes = Number(bytesArg);
 if (!loaders.has(mime) || !Number.isSafeInteger(edge) || edge < 1 || edge > 8000
     || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 7_500_000) process.exit(1);
@@ -57,19 +57,37 @@ function ladder({ width, height }) {
   return rungs;
 }
 
-try {
+async function validatePixels() {
+  if (mime === 'image/png') {
+    // Sharp's PNG loader decodes only the default image, not APNG frames.
+    // A conforming APNG must declare animation before its first IDAT.
+    for (let offset = 8; offset + 12 <= size; offset += 12 + input.readUInt32BE(offset)) {
+      const type = input.readUInt32BE(offset + 4);
+      if (type === 0x6163544c) throw new Error('APNG frames cannot be verified'); // acTL
+      if (type === 0x49444154) break; // IDAT
+    }
+  }
+  // No resize or shortcut that can skip corrupt pixels. Decode all GIF/WebP
+  // frames within the aggregate pixel limit; keep raw scratch in this child.
+  const image = sharp(input, { limitInputPixels: MAX_SOURCE_PIXELS, animated: true, failOn: 'warning' });
+  await image.timeout({ seconds: 7 }).toColourspace('b-w').removeAlpha().raw({ depth: 'uchar' }).toBuffer();
+  process.stdout.write(Buffer.from([1]));
+}
+
+async function encodePreview() {
   const metadata = await sharp(input, { limitInputPixels: MAX_SOURCE_PIXELS, pages: 1 }).metadata();
   if (!metadata.width || !metadata.height) throw new Error('unreadable image');
-  if (transformArg) {
-    const { crop, resize } = JSON.parse(transformArg);
+  if (operation) {
+    const { crop, resize } = JSON.parse(operation);
     const image = sharp(input, { limitInputPixels: MAX_SOURCE_PIXELS, pages: 1, failOn: 'warning' }).timeout({ seconds: 7 });
     if (crop) image.extract({ left: crop.x, top: crop.y, width: crop.width, height: crop.height });
     if (resize) image.resize({ ...resize, fit: 'inside' });
     const output = await image.webp({ lossless: true, effort: 1 }).toBuffer();
     if (output.length > maxBytes) throw new Error('transformed image exceeds output budget');
     process.stdout.write(output);
+    return;
   }
-  const rungs = transformArg ? [] : ladder(metadata);
+  const rungs = ladder(metadata);
   for (let i = 0; i < rungs.length; i++) {
     // Never start a rung that could outlive the parent's kill timer.
     const seconds = Math.min(3, Math.floor((ENCODE_BUDGET_MS - process.uptime() * 1000) / 1000));
@@ -88,6 +106,11 @@ try {
       break;
     }
   }
+}
+
+try {
+  if (operation === 'validate') await validatePixels();
+  else await encodePreview();
 } catch {
   process.exitCode = 1;
 }

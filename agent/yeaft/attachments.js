@@ -285,12 +285,13 @@ function isWithin(root, path) {
 }
 
 /** Managed uploads never fall back to ordinary workspace/allowlist reads. */
-export function isPersistedAttachmentNamespace(path, { yeaftDir, legacyRoot = process.cwd() }) {
-  const legacy = resolve(legacyRoot, TEMP_UPLOAD_DIR);
-  if (isWithin(legacy, path)) return true;
-  if (!yeaftDir) return false;
-  const sessions = resolve(yeaftDir, 'sessions');
-  return isWithin(sessions, path) && relative(sessions, path).split(sep)[1]?.toLowerCase() === 'attachments';
+export function isPersistedAttachmentNamespace(path, { legacyRoot = process.cwd() } = {}) {
+  if (isWithin(resolve(legacyRoot, TEMP_UPLOAD_DIR), path)) return true;
+  // Data roots can be anywhere, including other instances' custom roots. The
+  // on-disk namespace is reserved at any depth, regardless of the read root.
+  const parts = resolve(path).split(sep);
+  return parts.some((part, i) => part.toLowerCase() === 'sessions'
+    && parts[i + 2]?.toLowerCase() === 'attachments');
 }
 
 // Check the trusted base itself and every descendant, including intermediate

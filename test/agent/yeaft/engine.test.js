@@ -420,13 +420,14 @@ describe('Engine', () => {
     it('sends ordered ViewImage slots through the Anthropic wire and persists only metadata', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'yeaft-image-batch-'));
       const sessionId = 'image-batch';
-      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jC1sAAAAASUVORK5CYII=';
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC';
+      const invalidPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jC1sAAAAASUVORK5CYII=';
       const gif = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-      for (const [path, base64] of [['repeated.png', png], ['unique.gif', gif], ['current.png', png]]) {
+      for (const [path, base64] of [['repeated.png', png], ['unique.gif', gif], ['current.png', png], ['broken.png', invalidPng]]) {
         writeFileSync(join(dir, path), Buffer.from(base64, 'base64'));
       }
       const requests = [];
-      const paths = ['repeated.png', 'missing.png', 'unique.gif', 'current.png'];
+      const paths = ['repeated.png', 'missing.png', 'unique.gif', 'broken.png', 'current.png'];
       let sharp;
       try { sharp = createRequire(new URL('../../../agent/package.json', import.meta.url))('sharp'); }
       catch (error) {
@@ -456,16 +457,24 @@ describe('Engine', () => {
         const toolResult = requests[1].messages.flatMap(row => row.content).find(part => part?.tool_use_id === 'image-call');
         const text = value => expect.objectContaining({ type: 'text', text: expect.stringContaining(value) });
         const image = data => expect.objectContaining({ type: 'image', source: expect.objectContaining({ data }) });
-        expect(toolResult.content).toEqual([text('image_not_found'), text('batch item 1: "repeated.png"'), text('duplicate content'),
-          text('batch item 3: "unique.gif"'), image(gif), text('batch item 4: "current.png"'), image(png)]);
+        expect(JSON.stringify(toolResult)).toContain('image_decode_failed');
+        expect(JSON.stringify(toolResult)).not.toContain(invalidPng);
         const execution = events.find(event => event.type === 'tool_end' && event.name === 'ViewImage');
-        expect(execution).toMatchObject({ isError: false, displayImages: [
-          expect.objectContaining({ resultIndex: 0 }), expect.objectContaining({ resultIndex: 2 }), expect.objectContaining({ resultIndex: 3 }),
-        ] });
         const history = store.loadRecentBySession(sessionId, 20).find(row => row.role === 'tool');
         expect(history.content).not.toMatch(/data:image|base64/);
-        expect(JSON.parse(history.content).results.map(item => [item.item, item.code ?? Boolean(item.imageAssetId)]))
-          .toEqual([[1, true], [2, 'image_not_found'], [3, true], [4, true]]);
+        if (sharp) {
+          expect(toolResult.content).toEqual([text('image_not_found'), text('batch item 1: "repeated.png"'), text('duplicate content'),
+            text('batch item 3: "unique.gif"'), image(gif), text('batch item 5: "current.png"'), image(png)]);
+          expect(execution).toMatchObject({ isError: false, displayImages: [
+            expect.objectContaining({ resultIndex: 0 }), expect.objectContaining({ resultIndex: 2 }), expect.objectContaining({ resultIndex: 4 }),
+          ] });
+          expect(JSON.parse(history.content).results.map(item => [item.item, item.code ?? Boolean(item.imageAssetId)]))
+            .toEqual([[1, true], [2, 'image_not_found'], [3, true], [4, 'image_decode_failed'], [5, true]]);
+        } else {
+          expect(toolResult).toMatchObject({ content: expect.stringContaining('image_batch_failed') });
+          expect(JSON.parse(history.content).images.map(item => item.code))
+            .toEqual(['image_decode_failed', 'image_not_found', 'image_decode_failed', 'image_decode_failed', 'image_decode_failed']);
+        }
         await run('Summarize the prior comparison');
         expect(JSON.stringify(requests[2])).not.toContain(png);
         expect(JSON.stringify(requests[2])).not.toContain(gif);

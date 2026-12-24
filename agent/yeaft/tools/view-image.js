@@ -6,7 +6,7 @@ import { defineTool } from './types.js';
 import { checkPathAllowed } from './path-safety.js';
 import { isPersistedAttachmentNamespace, readPersistedAttachmentFile, resolvePersistedAttachmentPath, viewImageByteLimit } from '../attachments.js';
 import { imageDimensionsFromBuffer, imageMimeFromHeader } from '../image-dimensions.js';
-import { MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, MAX_TRANSFORM_EDGE, createImageSlots, transformViewImage } from '../image-preview.js';
+import { MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, MAX_TRANSFORM_EDGE, createImageSlots, transformViewImage, validateViewImage } from '../image-preview.js';
 import { LLMAbortError } from '../llm/adapter.js';
 
 const EXT_TO_MIME = Object.freeze({
@@ -17,7 +17,7 @@ const ALLOWED_EXTS = Object.keys(EXT_TO_MIME);
 const MAX_BATCH = 5;
 const MAX_PATH = 4096;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
-const TRANSFORM_TIMEOUT_MS = 60_000;
+const IMAGE_WORKER_TIMEOUT_MS = 60_000;
 const MAX_ACTIVE_VIEWS = 4;
 const views = createImageSlots(MAX_ACTIVE_VIEWS);
 
@@ -36,8 +36,8 @@ const intProperty = (minimum, maximum) => ({ type: 'integer', minimum, maximum }
 const edgeProperty = intProperty(1, MAX_TRANSFORM_EDGE);
 const pathProperty = { type: 'string', minLength: 1, maxLength: MAX_PATH };
 
-// Keep original bytes (including animation) without decoding them in the
-// Agent. A recognizable signature/dimension alone is not a complete file.
+// Cheap preflight before any worker. A recognizable signature/dimension alone
+// is not a complete file, and a complete container may still fail to decode.
 function hasImageEnvelope(buffer, mime) {
   if (mime === 'image/png') {
     let offset = 8, hasPixels = false;
@@ -108,8 +108,8 @@ async function readProjectImage(path, maxBytes, expectedStat) {
   }
 }
 
-async function loadImage(filePath, { cwd, allowlist, attachmentOptions, canonicalAttachmentOptions, signal,
-  transformSignal, crop, resize, charge, maxBytes, maxOutputBytes }) {
+async function loadImage(filePath, { cwd, allowlist, attachmentOptions, canonicalLegacyRoot, signal,
+  workerSignal, batch, crop, resize, charge, maxBytes, maxOutputBytes }) {
   if (signal?.aborted) throw new LLMAbortError();
   if (filePath.split(/[/\\]/).includes('..')) return fail('Image paths must not contain `..` segments.', 'image_path_denied');
   if (process.platform === 'win32' && (/^[\\/]{2}[?.][\\/]/.test(filePath)
@@ -132,7 +132,7 @@ async function loadImage(filePath, { cwd, allowlist, attachmentOptions, canonica
       const roots = [cwd, ...allowlist].filter(root => !checkPathAllowed(absPath, root));
       const canonicalRoots = await Promise.all(roots.map(realRoot));
       if (canonicalRoots.every(root => checkPathAllowed(canonical, root))
-          || isPersistedAttachmentNamespace(canonical, canonicalAttachmentOptions)) return denyPath();
+          || isPersistedAttachmentNamespace(canonical, { legacyRoot: canonicalLegacyRoot })) return denyPath();
       const stat = await lstat(canonical);
       if (!stat.isFile()) return fail('Image path must point to a regular file.', 'image_not_regular');
       file = await readProjectImage(canonical, maxBytes, stat);
@@ -158,14 +158,20 @@ async function loadImage(filePath, { cwd, allowlist, attachmentOptions, canonica
   if (crop && (crop.x + crop.width > original.width || crop.y + crop.height > original.height)) {
     return fail(`Crop is outside the ${original.width}×${original.height} encoded image.`, 'image_crop_out_of_bounds');
   }
-  if (transformed) {
+  if (transformed || batch) {
+    let output;
     try {
-      buffer = await transformViewImage(buffer, { crop, resize }, maxOutputBytes, transformSignal);
+      output = transformed
+        ? await transformViewImage(buffer, { crop, resize }, maxOutputBytes, workerSignal)
+        : await validateViewImage(buffer, originalMime, workerSignal);
     } catch (error) {
-      if (signal?.aborted || !transformSignal.aborted) throw error;
-      return fail('Image transform time budget expired.', 'image_transform_failed');
+      if (signal?.aborted || !workerSignal.aborted) throw error;
+      return fail(`Image ${transformed ? 'transform' : 'decode'} time budget expired.`, transformed ? 'image_transform_failed' : 'image_decode_failed');
     }
-    if (!buffer) return fail('Image transform failed or exceeded its byte/time budget. Use a smaller resize or a valid source image; native image support is required.', 'image_transform_failed');
+    if (!output) return transformed
+      ? fail('Image transform failed or exceeded its byte/time budget. Use a smaller resize or a valid source image; native image support is required.', 'image_transform_failed')
+      : fail('Could not verify image pixels within the decode limits; native image support and a valid source are required.', 'image_decode_failed');
+    if (transformed) buffer = output;
   }
   const mediaType = transformed ? 'image/webp' : originalMime;
   const dimensions = transformed ? imageDimensionsFromBuffer(buffer) : original;
@@ -224,22 +230,19 @@ Paths must be inside the project, owned Session attachments, or an explicit host
     if (!await views.acquire(signal)) return JSON.stringify(fail('Too many simultaneous image views. Wait for pending views before opening more.', 'image_busy'));
     try {
       const { paths, batch, crop, resize } = parsed;
-      const deadline = crop || resize ? AbortSignal.timeout(TRANSFORM_TIMEOUT_MS) : undefined;
-      const transformSignal = deadline && signal ? AbortSignal.any([deadline, signal]) : deadline;
+      const deadline = crop || resize || batch ? AbortSignal.timeout(IMAGE_WORKER_TIMEOUT_MS) : undefined;
+      const workerSignal = deadline && signal ? AbortSignal.any([deadline, signal]) : deadline;
       const cwd = resolve(ctx?.cwd || process.cwd());
       const allowlist = (Array.isArray(ctx?.imageAllowlist) ? ctx.imageAllowlist : []).filter(path => typeof path === 'string' && isAbsolute(path));
       const attachmentOptions = { yeaftDir: ctx?.yeaftDir, sessionId: ctx?.sessionId, legacyRoot: process.cwd() };
-      const canonicalAttachmentOptions = {
-        yeaftDir: attachmentOptions.yeaftDir ? await realRoot(attachmentOptions.yeaftDir) : undefined,
-        legacyRoot: await realRoot(attachmentOptions.legacyRoot),
-      };
+      const canonicalLegacyRoot = await realRoot(attachmentOptions.legacyRoot);
       const maxBytes = Math.min(viewImageByteLimit(ctx?.maxImageBytes), MAX_SOURCE_BYTES);
       let remaining = MAX_SOURCE_BYTES;
       const charge = size => { remaining -= size; };
       const results = [];
       for (const path of paths) {
-        const entry = await loadImage(path, { cwd, allowlist, attachmentOptions, canonicalAttachmentOptions, signal,
-          transformSignal, crop, resize, charge, maxBytes: Math.min(maxBytes, remaining), maxOutputBytes: Math.min(maxBytes, MAX_OUTPUT_BYTES) });
+        const entry = await loadImage(path, { cwd, allowlist, attachmentOptions, canonicalLegacyRoot, signal,
+          workerSignal, batch, crop, resize, charge, maxBytes: Math.min(maxBytes, remaining), maxOutputBytes: Math.min(maxBytes, MAX_OUTPUT_BYTES) });
         results.push({ path, ...entry });
       }
       if (!batch) return JSON.stringify(results[0]);

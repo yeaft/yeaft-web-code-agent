@@ -67,12 +67,12 @@ export function createImageSlots(limit) {
 }
 const { acquire: acquireEncoder, release: releaseEncoder } = createImageSlots(MAX_ACTIVE_ENCODERS);
 
-function encodeInChild(input, mime, edge, maxBytes, signal, transform) {
+function runImageWorker(input, mime, edge, maxBytes, signal, operation) {
   return new Promise((resolve, reject) => {
     // Do not inherit credentials, preload flags or loader configuration.
     const env = process.platform === 'win32' && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {};
     const args = ['--max-old-space-size=64', WORKER, mime, String(edge), String(maxBytes)];
-    if (transform) args.push(JSON.stringify(transform));
+    if (operation) args.push(operation);
     const child = spawn(process.execPath, args, {
       stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env,
     });
@@ -124,7 +124,7 @@ export async function makeImagePreview(part, maxEdge, maxBase64Bytes, signal) {
   try {
     const input = Buffer.from(source.data, 'base64');
     if (input.length > MAX_SOURCE_BYTES) return null;
-    output = await encodeInChild(input, mime, maxEdge, Math.floor(maxBase64Bytes / 4) * 3, signal);
+    output = await runImageWorker(input, mime, maxEdge, Math.floor(maxBase64Bytes / 4) * 3, signal);
   } finally {
     releaseEncoder();
   }
@@ -141,7 +141,23 @@ export async function transformViewImage(input, transform, maxBytes, signal) {
   if (!supported.has(mime) || !size || size.width * size.height > MAX_SOURCE_PIXELS) return null;
   if (!await acquireEncoder(signal)) return null;
   try {
-    return await encodeInChild(input, mime, MAX_TRANSFORM_EDGE, maxBytes, signal, transform);
+    return await runImageWorker(input, mime, MAX_TRANSFORM_EDGE, maxBytes, signal, JSON.stringify(transform));
+  } finally {
+    releaseEncoder();
+  }
+}
+
+/** Require a positive decode acknowledgement. Missing native support, crashes
+ * and timeouts must not let an unvalidated original poison a whole batch. */
+export async function validateViewImage(input, mime, signal) {
+  if (signal?.aborted) throw new LLMAbortError();
+  if (input.length > MAX_SOURCE_BYTES || !supported.has(mime) || !await acquireEncoder(signal)) return false;
+  try {
+    const ack = await runImageWorker(input, mime, MAX_TRANSFORM_EDGE, 1, signal, 'validate');
+    return ack?.[0] === 1;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return false; // Includes a synchronous spawn error.
   } finally {
     releaseEncoder();
   }
