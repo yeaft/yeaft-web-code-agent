@@ -7,6 +7,9 @@ import { estimateContentPartTokens } from './history-window.js';
 const RECENT_TOOL_BATCHES = 3;
 export const MAX_REQUEST_IMAGES = 5;
 const TOOL_IMAGE_BASE64_CHARS = 3 * 1024 * 1024;
+// Responses comparisons can reuse an unchanged prefix across batches. Only
+// small frames can use the extra space, within the visual and wire caps.
+const MULTI_TOOL_IMAGE_BASE64_CHARS = 6 * 1024 * 1024;
 // If previewing fails, a single recent original can still be useful. Do not
 // combine this exception with other active tool images or bypass the route fitter.
 const SINGLE_IMAGE_BASE64_CHARS = 8 * 1024 * 1024;
@@ -30,19 +33,26 @@ export function activeToolImageBudget({ imagePolicy, count = imagePolicy?.count 
     toolImages: imagePolicy?.toolImages ?? true,
     estimate: imagePolicy?.anthropicLimits ? 'anthropic' : imagePolicy ? 'generic' : null,
     bytes: Math.min(mediaByteBudget, TOOL_IMAGE_BASE64_CHARS),
+    ...(imagePolicy?.retainComparisonPrefix && count > MAX_REQUEST_IMAGES
+      ? { comparisonBytes: Math.min(mediaByteBudget, MULTI_TOOL_IMAGE_BASE64_CHARS) } : {}),
     singleBytes: Math.min(mediaByteBudget, SINGLE_IMAGE_BASE64_CHARS),
     visualTokens,
   };
 }
 
-const emptyUsage = () => ({ count: 0, bytes: 0, visualTokens: 0 });
+const emptyUsage = () => ({ count: 0, bytes: 0, largeBytes: 0, visualTokens: 0 });
 const combined = (a, b) => ({ count: a.count + b.count, bytes: a.bytes + b.bytes,
-  visualTokens: a.visualTokens + b.visualTokens });
+  largeBytes: a.largeBytes + b.largeBytes, visualTokens: a.visualTokens + b.visualTokens });
 const charge = (usage, image) => Object.assign(usage, combined(usage, image));
 function limitReached(usage, image, budget, ignoreVisual = false) {
   if (usage.count >= budget.count) return 'count';
-  const bytesLimit = usage.count === 0 ? budget.singleBytes : budget.bytes;
-  if (usage.bytes + image.bytes > bytesLimit) return 'bytes';
+  // Account for large originals separately, independent of visit order. A
+  // new crop must not consume space reserved for an earlier original. A
+  // single oversized fallback still cannot coexist with ANY other image.
+  if (usage.count === 0) {
+    if (image.bytes > budget.singleBytes) return 'bytes';
+  } else if (usage.largeBytes + image.largeBytes > budget.bytes
+      || usage.bytes + image.bytes > (budget.comparisonBytes ?? budget.bytes)) return 'bytes';
   if (!ignoreVisual && usage.visualTokens + image.visualTokens > budget.visualTokens) return 'visual_tokens';
   return null;
 }
@@ -114,7 +124,9 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
       // Use the same conservative minimum and pixel estimate for retention.
       visualTokens = estimateContentPartTokens(part);
     }
-    cost = { count: 1, bytes: Buffer.byteLength(part.source.data, 'utf8'), visualTokens, estimate: budget.estimate };
+    const bytes = Buffer.byteLength(part.source.data, 'utf8');
+    cost = { count: 1, bytes, largeBytes: bytes > MODEL_IMAGE_TARGET_BASE64_CHARS ? bytes : 0,
+      visualTokens, estimate: budget.estimate };
     imageCosts.set(part, cost);
     return cost;
   };
@@ -247,6 +259,10 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
         seen.add(key);
         seen.add(wireKey);
         charge(prior ? carried : mutable, cost);
+        // If the preview quota ran out but this original fit, keep its wire
+        // representation on subsequent calls. Never pin an omitted image.
+        if (budget.comparisonBytes && fitted === part && cost.bytes > MODEL_IMAGE_TARGET_BASE64_CHARS
+            && !previews.has(key) && previews.size < 128) previews.set(key, null);
         if (fitted !== part) {
           previewImages++;
           // Identical files under distinct paths can share encoded bytes but not
@@ -261,8 +277,9 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
       }
       if (next) out[i] = { ...message, content: next.flat() };
     }
+    const { count, bytes, visualTokens } = combined(combined(frozen, mutable), carried);
     return { messages: duplicateImages || staleImages || previewImages ? out : messages,
-      duplicateImages, staleImages, previewImages, ...combined(combined(frozen, mutable), carried) };
+      duplicateImages, staleImages, previewImages, count, bytes, visualTokens };
   }
   // A new segment may carry a small, distinct selection of already delivered
   // views, without replaying their tool arcs. Leave the latest batch and user

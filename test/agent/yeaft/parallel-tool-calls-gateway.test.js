@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
 import { OpenAIChatCompletionsAdapter } from '../../../agent/yeaft/llm/openai-chat-completions.js';
-import { runShellCommand } from '../../../agent/yeaft/tools/bash.js';
+import { createBashTool, runShellCommand } from '../../../agent/yeaft/tools/bash.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -50,6 +50,23 @@ describe('provider-state parallelToolCalls default on custom gateways', () => {
 });
 
 describe('Bash concurrent foreground safety invariants', () => {
+  it('suggests a combined capability check only for actual missing dependencies, never replaying a command', async () => {
+    const runProcessImpl = vi.fn();
+    const bash = createBashTool({ runProcessImpl });
+    const run = async (code, stderr, extra = {}) => {
+      runProcessImpl.mockResolvedValueOnce({ code, stdout: 'partial progress', stderr, ...extra });
+      return JSON.parse(await bash.execute({ command: 'app --check' }, {
+        cwd: process.cwd(), runtimePlatform: { platform: 'darwin', defaultShell: '/bin/sh', shellFamily: 'posix' },
+      }));
+    };
+    const missing = '/bin/bash: line 1: identify: command not found';
+    expect(await run(127, missing)).toMatchObject({ exitCode: 127, replaySafe: false, hint: expect.stringContaining('command -v') });
+    expect(await run(1, "ModuleNotFoundError: No module named 'example'")).toMatchObject({ hint: expect.stringContaining('find_spec') });
+    expect(await run(1, 'AssertionError: command not found')).not.toHaveProperty('hint');
+    expect(await run(127, missing, { timedOut: true })).not.toHaveProperty('hint');
+    expect(runProcessImpl).toHaveBeenCalledTimes(4);
+  });
+
   it('assigns distinct systemd scope/service unit names to same-millisecond concurrent foreground calls', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
     const seenOptions = [];

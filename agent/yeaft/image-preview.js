@@ -23,7 +23,7 @@ export function createImageSlots(limit) {
   /** Bound CPU and memory with a short queue, not an instant refusal: answering
    * "no preview" because another Session is encoding would ship a large original.
    * Resolves true with a slot, or false after ENCODER_WAIT_MS without one. */
-  async function acquire(signal) {
+  async function acquire(signal, waitMs = ENCODER_WAIT_MS) {
     if (signal?.aborted) throw new LLMAbortError();
     if (active < limit) {
       active++;
@@ -48,7 +48,7 @@ export function createImageSlots(limit) {
       entry.timer = setTimeout(() => {
         leave();
         resolve(false);
-      }, ENCODER_WAIT_MS);
+      }, waitMs);
       entry.timer.unref?.();
       signal?.addEventListener('abort', entry.onAbort, { once: true });
       waiting.push(entry);
@@ -63,9 +63,14 @@ export function createImageSlots(limit) {
     }
     next.grant(); // Hand the slot directly to the next caller.
   }
-  return { acquire, release };
+  return { acquire, release, get active() { return active; } };
 }
-const { acquire: acquireEncoder, release: releaseEncoder } = createImageSlots(MAX_ACTIVE_ENCODERS);
+const encoders = createImageSlots(MAX_ACTIVE_ENCODERS);
+const { acquire: acquireEncoder, release: releaseEncoder } = encoders;
+export const encodersIdle = () => encoders.active === 0;
+// A view arriving just after an idle pair starts may wait one additional
+// worker lifetime. Keep automatic preview waits and the batch deadline intact.
+const VIEW_WAIT_MS = ENCODER_WAIT_MS + ENCODER_KILL_MS;
 
 function runImageWorker(input, mime, edge, maxBytes, signal, operation) {
   return new Promise((resolve, reject) => {
@@ -139,7 +144,7 @@ export async function transformViewImage(input, transform, maxBytes, signal) {
   const mime = imageMimeFromHeader(input);
   const size = imageDimensionsFromBuffer(input);
   if (!supported.has(mime) || !size || size.width * size.height > MAX_SOURCE_PIXELS) return null;
-  if (!await acquireEncoder(signal)) return null;
+  if (!await acquireEncoder(signal, VIEW_WAIT_MS)) return null;
   try {
     return await runImageWorker(input, mime, MAX_TRANSFORM_EDGE, maxBytes, signal, JSON.stringify(transform));
   } finally {
@@ -151,7 +156,7 @@ export async function transformViewImage(input, transform, maxBytes, signal) {
  * and timeouts must not let an unvalidated original poison a whole batch. */
 export async function validateViewImage(input, mime, signal) {
   if (signal?.aborted) throw new LLMAbortError();
-  if (input.length > MAX_SOURCE_BYTES || !supported.has(mime) || !await acquireEncoder(signal)) return false;
+  if (input.length > MAX_SOURCE_BYTES || !supported.has(mime) || !await acquireEncoder(signal, VIEW_WAIT_MS)) return false;
   try {
     const ack = await runImageWorker(input, mime, MAX_TRANSFORM_EDGE, 1, signal, 'validate');
     return ack?.[0] === 1;

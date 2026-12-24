@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, statfs } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { matchesSnapshot } from '../../../../agent/yeaft/tools/file-snapshot.js';
@@ -10,7 +11,8 @@ import { ToolRegistry } from '../../../../agent/yeaft/tools/registry.js';
 
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal();
-  return { ...fs, open: vi.fn(fs.open) };
+  // Keep descriptor-phase tests on the ordinary path even if /tmp is OverlayFS.
+  return { ...fs, open: vi.fn(fs.open), statfs: vi.fn(async () => ({ type: 0 })) };
 });
 describe('FileEdit', () => {
   let cwd;
@@ -77,6 +79,36 @@ describe('FileEdit', () => {
     });
   }
 
+  it.runIf(process.platform === 'linux')('permits only ctime drift on OverlayFS copy-up, never a changed writable snapshot', async () => {
+    statfs.mockResolvedValue({ type: 0x794c7630 });
+    const originalOpen = open.getMockImplementation();
+    let mismatch = false;
+    open.mockImplementation(async (name, flags) => {
+      const handle = await originalOpen(name, flags);
+      if (flags & constants.O_RDWR) {
+        // Force a real metadata-only ctime tick on writable open, even on tmpfs.
+        const before = lstatSync(name, { bigint: true });
+        await new Promise(resolve => setTimeout(resolve, 10));
+        chmodSync(name, Number(before.mode & 0o777n));
+        expect(lstatSync(name, { bigint: true }).ctimeNs).not.toEqual(before.ctimeNs);
+        if (mismatch) {
+          const read = handle.read.bind(handle);
+          vi.spyOn(handle, 'read').mockImplementation(async (...args) => {
+            const result = await read(...args);
+            if (result.bytesRead) result.buffer[0] ^= 1;
+            return result;
+          });
+        }
+      }
+      return handle;
+    });
+    writeFileSync(path, 'A');
+    expect(await run({ edits: [replacement('A', 'B')], expected_version: await version() })).toMatchObject({ success: true });
+    mismatch = true;
+    expect(await run(replacement('B', 'C'))).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/changed during/) });
+    expect(readFileSync(path, 'utf8')).toBe('B');
+  });
+
   it('applies unsorted edits and replace_all against the same original snapshot', async () => {
     writeFileSync(path, 'A|B|B|C');
     const identity = lstatSync(path, { bigint: true });
@@ -127,14 +159,25 @@ describe('FileEdit', () => {
     expect(await run({ edits, expected_version: await version() })).toMatchObject({ success: true });
   });
 
+  it('ignores a registered batch’s top-level false without overriding per-edit replace_all', async () => {
+    writeFileSync(path, 'A B B');
+    expect(await runRegistered({ edits: [replacement('A', 'X'), replacement('B', 'Y', true)], replace_all: false }))
+      .toMatchObject({ success: true, replacements: 3 });
+    expect(readFileSync(path, 'utf8')).toBe('X Y Y');
+  });
+
   it.each([
-    [{ edits: [], old_string: 'A', new_string: 'B' }, /either/],
+    [{ edits: [replacement('A', 'B')], old_string: 'A', replace_all: false }, /either/],
+    [{ edits: [replacement('A', 'B')], new_string: 'B', replace_all: false }, /either/],
+    [{ edits: [replacement('A', 'B')], replace_all: true }, /top-level replace_all/],
+    [{ edits: [replacement('A', 'B')], replace_all: 'false' }, /top-level replace_all/],
     [{ edits: [] }, /non-empty/],
     [{ edits: [{ old_string: '', new_string: 'B' }] }, /edits\[0\].*old_string/],
     [{ edits: [{ old_string: 'A', new_string: 'B', replace_all: 'false' }] }, /edits\[0\].*replace_all/],
     [{ old_string: 'A', new_string: 'B', expected_version: 'bad' }, /expected_version/],
   ])('rejects malformed input before accessing the file (%j)', async (input, error) => {
     expect(await run(input)).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(error) });
+    expect(open).not.toHaveBeenCalled();
     expect(readdirSync(cwd)).toEqual([]);
   });
 

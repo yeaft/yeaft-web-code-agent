@@ -208,7 +208,15 @@ async function runCommand(command, { cwd, timeout, signal, runtimePlatform, runP
 // Advisory only: command text is not a complete PowerShell AST, and a real
 // command failure can have the same exit code. Never rewrite or replay it.
 function shellFailureHint(command, platform, result) {
-  if (result.exitCode !== 1 || result.timedOut || result.terminationError) return undefined;
+  if (result.timedOut || result.terminationError) return undefined;
+  if (result.exitCode === 127 && platform.shellFamily === 'posix'
+      && /: [\w./+-]+: (?:command )?not found\s*$/m.test(result.stderr)) {
+    return 'A command appears unavailable. Prefer installed alternatives; if uncertain, use command -v for the remaining candidates together. Check partial effects before retrying.';
+  }
+  if (result.exitCode !== 1) return undefined;
+  if (/^ModuleNotFoundError: No module named ['"][\w.]+['"]\s*$/m.test(result.stderr)) {
+    return 'Check the active Python environment. For optional top-level modules use importlib.util.find_spec in one pass, then prefer available libraries. Do not assume a missing import needs installation.';
+  }
   if (!result.stdout?.trim() && !result.stderr?.trim()
       && /^(?:rg|git[ \t]+grep)[ \t]+[\w./:@= \t-]+$/.test(command.trim())) {
     return 'Exit 1 can mean no matches, not proof of a successful search. Prefer Grep for workspace searches; check the pattern and path before retrying.';

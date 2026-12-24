@@ -6,7 +6,7 @@ import { defineTool } from './types.js';
 import { checkPathAllowed } from './path-safety.js';
 import { isPersistedAttachmentNamespace, readPersistedAttachmentFile, resolvePersistedAttachmentPath, viewImageByteLimit } from '../attachments.js';
 import { imageDimensionsFromBuffer, imageMimeFromHeader } from '../image-dimensions.js';
-import { MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, MAX_TRANSFORM_EDGE, createImageSlots, transformViewImage, validateViewImage } from '../image-preview.js';
+import { MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, MAX_TRANSFORM_EDGE, createImageSlots, encodersIdle, transformViewImage, validateViewImage } from '../image-preview.js';
 import { LLMAbortError } from '../llm/adapter.js';
 
 const EXT_TO_MIME = Object.freeze({
@@ -108,7 +108,7 @@ async function readProjectImage(path, maxBytes, expectedStat) {
   }
 }
 
-async function loadImage(filePath, { cwd, allowlist, attachmentOptions, canonicalLegacyRoot, signal,
+async function prepareImage(filePath, { cwd, allowlist, attachmentOptions, canonicalLegacyRoot, signal,
   workerSignal, batch, crop, resize, charge, maxBytes, maxOutputBytes }) {
   if (signal?.aborted) throw new LLMAbortError();
   if (filePath.split(/[/\\]/).includes('..')) return fail('Image paths must not contain `..` segments.', 'image_path_denied');
@@ -158,6 +158,14 @@ async function loadImage(filePath, { cwd, allowlist, attachmentOptions, canonica
   if (crop && (crop.x + crop.width > original.width || crop.y + crop.height > original.height)) {
     return fail(`Crop is outside the ${original.width}×${original.height} encoded image.`, 'image_crop_out_of_bounds');
   }
+  // Defer CPU work until the pair has been admitted in input order. Each
+  // worker still sees only its own bytes, not a path or a sibling's data.
+  return () => renderImage({ filePath, absPath, attachment, modified, ext, buffer, originalMime, original,
+    transformed, batch, crop, resize, signal, workerSignal, maxOutputBytes });
+}
+
+async function renderImage({ filePath, absPath, attachment, modified, ext, buffer, originalMime, original,
+  transformed, batch, crop, resize, signal, workerSignal, maxOutputBytes }) {
   if (transformed || batch) {
     let output;
     try {
@@ -240,10 +248,27 @@ Paths must be inside the project, owned Session attachments, or an explicit host
       let remaining = MAX_SOURCE_BYTES;
       const charge = size => { remaining -= size; };
       const results = [];
-      for (const path of paths) {
-        const entry = await loadImage(path, { cwd, allowlist, attachmentOptions, canonicalLegacyRoot, signal,
-          workerSignal, batch, crop, resize, charge, maxBytes: Math.min(maxBytes, remaining), maxOutputBytes: Math.min(maxBytes, MAX_OUTPUT_BYTES) });
-        results.push({ path, ...entry });
+      // Reads charge a shared source-byte budget, so never race them. Overlap
+      // at most two decodes per view; the process-wide encoder FIFO still
+      // governs all views and previews. Drain both workers even on abort.
+      while (results.length < paths.length) {
+        const pair = [];
+        const width = views.active === 1 && encodersIdle() ? 2 : 1;
+        for (const path of paths.slice(results.length, results.length + width)) {
+          pair.push(await prepareImage(path, { cwd, allowlist, attachmentOptions, canonicalLegacyRoot, signal,
+            workerSignal, batch, crop, resize, charge, maxBytes: Math.min(maxBytes, remaining), maxOutputBytes: Math.min(maxBytes, MAX_OUTPUT_BYTES) }));
+        }
+        // Recheck after asynchronous reads, immediately before dispatch.
+        const render = entry => typeof entry === 'function' ? entry() : entry;
+        if (pair.length === 2 && (views.active > 1 || !encodersIdle())) {
+          results.push({ path: paths[results.length], ...await render(pair.shift()) });
+        }
+        const settled = await Promise.allSettled(pair.map(render));
+        if (signal?.aborted) throw new LLMAbortError();
+        for (const entry of settled) {
+          if (entry.status === 'rejected') throw entry.reason;
+          results.push({ path: paths[results.length], ...entry.value });
+        }
       }
       if (!batch) return JSON.stringify(results[0]);
       return JSON.stringify({ imageBatch: true, images: results,

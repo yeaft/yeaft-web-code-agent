@@ -284,6 +284,9 @@ if (process.argv[2] === 'write') {
     expect(recoveryRequest.input.some(item => item.type?.startsWith('function_call'))).toBe(false);
     expect(frames.filter(f => f.type === 'task' && f.subtype === 'completed')).toHaveLength(1);
     expect(frames.filter(f => f.type === 'tool' && f.subtype === 'start')).toHaveLength(2);
+    const tools = frames.filter(f => f.type === 'tool' && f.subtype === 'result');
+    expect(tools).toHaveLength(2);
+    for (const tool of tools) expect(tool.duration_ms).toBeGreaterThanOrEqual(0);
     expect(readFileSync(join(workDir, 'effect'), 'utf8')).toBe('written once\n');
   }, 25_000);
 

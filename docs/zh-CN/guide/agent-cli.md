@@ -150,6 +150,8 @@ printf '%s\n' '{"type":"user","message":{"role":"user","content":"列出这个�
       --output-format stream-json
 ```
 
+工具结果可带 `duration_ms`，表示这次工具调用耗时，不是两次 API 请求之间的间隔。并行调用的时间可能重叠；启动后台任务只计派发，不计任务完成时间。字段缺失表示未知，不是零。
+
 Stdout 是 JSONL。Event 包含 Session/turn identity，并可能包含 text/thinking delta、skill load、tool start/result、todo update、usage、turn stop、result 或 error。如果工具需要人工输入，必须使用 stream-json input，让调用方可以返回 answer。Engine event 是权威状态，不要根据展示文本重建状态。
 
 `result.usage`（或 `vp_results[].usage`）包含结果发出前已结束的子 Agent 用量。`total_input_tokens` 包括主、子 Agent 的缓存输入；`sub_agent_input_tokens` 和 `sub_agent_output_tokens` 已包含在合计内，不要另外相加。缓存明细只统计主 Agent。`sub_agent_usage` 是对应 `turn_id` 的累计快照，不是增量；子 Agent 如果迟于主轮结束，这个事件可能出现在该轮的 `result` 之后。普通 `usage` 事件仍仅记录主 Agent 的单次模型调用。
