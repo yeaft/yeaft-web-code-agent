@@ -115,7 +115,7 @@ Returns file contents with line numbers (like \`cat -n\`).
 Supports offset and limit for reading specific portions of large files.
 
 Guidelines:
-- Use absolute paths when possible
+- Prefer absolute paths. Request independent reads together; reuse current, complete evidence from other tools.
 - Read only the smallest range that answers the current question. A whole-file read is reasonable only when the file is at most 3000 lines and its full contents are actually needed.
 - Do not repeat a successful read with the same range. Continue only when the truncation marker or inspected content shows that another range is necessary.
 - Binary files are detected by extension and rejected
@@ -126,7 +126,7 @@ Guidelines:
 返回带行号的文件内容（类似 cat -n）。支持 offset/limit 读取大文件的特定部分。
 
 使用指南：
-- 尽量使用绝对路径
+- 优先用绝对路径。独立读取同轮发出，复用其他工具已返回的完整、最新证据。
 - 只读取能回答当前问题的最小范围。只有文件不超过 3000 行且确实需要全部内容时，才适合整文件读取
 - 不要用相同范围重复成功的读取。只有截断标记或已检查的内容表明仍需其他范围时才继续
 - 二进制文件通过扩展名识别并拒绝

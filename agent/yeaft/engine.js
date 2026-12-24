@@ -2668,6 +2668,8 @@ export class Engine {
         })
       : Array.from(this.#tools.keys()))
       .filter(name => (name !== 'PresentResponse' || canPublishResponse)
+        && (name !== 'CodeMode' || (scenario === 'chat' && !isSubAgent && !vpPersona?.subAgent
+          && !peerTurnContext && !executionOrigin && !workCenterInstructions))
         && (name !== 'SharedKnowledgeSearch' || knowledgeSessionIds?.length > 0)
         && (name !== 'SessionList' || allowsSessionList)
         && (name !== 'SessionCollaborate' || allowsSessionCollaboration)
@@ -6334,6 +6336,16 @@ export class Engine {
                 throw new LLMAbortError();
               }
               const callToolCtx = toolContextForCall(tc);
+              if (tc.name === 'CodeMode' && this.#toolRegistry && registeredToolNameSet.has(tc.name)) {
+                callToolCtx.codeMode = {
+                  registry: this.#toolRegistry, context: toolContextForCall, allowed: toolAllowedForRequest,
+                  progress: queryProgress, checkpoint: pauseCheckpoint, prior: priorMutationKeys,
+                  completed: manualRetry ? completedMutationKeys : null,
+                  // The parent has no path hints, so it already passed the same
+                  // all-scopes rule review as Bash. Recheck between writes.
+                  canContinue: write => !toolBatchBarrier && (!write || this.#getProjectDocBlock(workDir) === projectDocSource),
+                };
+              }
               if (this.#toolRegistry) {
                 toolErrorOutput = this.#toolRegistry.get(tc.name)?.errorOutput || null;
                 output = await this.#toolRegistry.execute(tc.name, tc.input, callToolCtx);
