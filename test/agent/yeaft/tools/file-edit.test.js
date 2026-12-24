@@ -6,16 +6,12 @@ import { join } from 'node:path';
 import { matchesSnapshot } from '../../../../agent/yeaft/tools/file-snapshot.js';
 import fileEdit from '../../../../agent/yeaft/tools/file-edit.js';
 import fileRead from '../../../../agent/yeaft/tools/file-read.js';
+import { ToolRegistry } from '../../../../agent/yeaft/tools/registry.js';
 
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal();
   return { ...fs, open: vi.fn(fs.open) };
 });
-vi.mock('node:fs', async importOriginal => {
-  const fs = await importOriginal();
-  return { ...fs, renameSync: vi.fn(fs.renameSync) };
-});
-
 describe('FileEdit', () => {
   let cwd;
   let path;
@@ -26,6 +22,7 @@ describe('FileEdit', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.resetAllMocks();
     rmSync(cwd, { recursive: true, force: true });
   });
@@ -68,14 +65,34 @@ describe('FileEdit', () => {
 
   const replacement = (old_string, new_string, replace_all) => ({ old_string, new_string, replace_all });
   const run = async (input, ctx = {}) => JSON.parse(await fileEdit.execute({ file_path: path, ...input }, { cwd, ...ctx }));
+  const runRegistered = async input => JSON.parse(await new ToolRegistry().register(fileEdit)
+    .execute('FileEdit', { file_path: path, ...input }, { cwd }));
   const version = async () => /observed version: ([a-f0-9]{16})\./.exec(await fileRead.execute({ file_path: path, limit: 1 }, { cwd }))[1];
+  function onOpen(hook) {
+    const originalOpen = open.getMockImplementation();
+    open.mockImplementation(async (name, ...args) => {
+      const handle = await originalOpen(name, ...args);
+      hook(handle);
+      return handle;
+    });
+  }
 
   it('applies unsorted edits and replace_all against the same original snapshot', async () => {
     writeFileSync(path, 'A|B|B|C');
+    const identity = lstatSync(path, { bigint: true });
+    let write;
+    let truncate;
+    onOpen(handle => {
+      write = vi.spyOn(handle, 'write');
+      truncate = vi.spyOn(handle, 'truncate');
+    });
     const result = await run({ edits: [replacement('C', ''), replacement('A', 'B'), replacement('B', 'A', true)] });
     expect(result).toMatchObject({ success: true, replacements: 4 });
     expect(readFileSync(path, 'utf8')).toBe('B|A|A|');
-    expect(renameSync).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('.yeaft-edit-'), path);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledExactlyOnceWith(Buffer.from('B|A|A|'), 0, 6, 0);
+    expect(truncate).toHaveBeenCalledExactlyOnceWith(6);
+    expect(lstatSync(path, { bigint: true })).toMatchObject({ dev: identity.dev, ino: identity.ino });
     expect(readdirSync(cwd)).toEqual(['source.txt']);
   });
 
@@ -135,67 +152,185 @@ describe('FileEdit', () => {
 
   it('bounds plans before repeated replacements amplify the input', async () => {
     writeFileSync(path, 'A'.repeat(1000));
+    let write;
+    onOpen(handle => { write = vi.spyOn(handle, 'write'); });
     expect(await run({ edits: Array(129).fill(replacement('A', 'B')) })).toHaveProperty('error');
     expect(await run({ edits: [replacement('A', 'X'.repeat(40000), true)] })).toHaveProperty('error');
     expect(readFileSync(path, 'utf8')).toBe('A'.repeat(1000));
-    expect(renameSync).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('bounds aggregate searches even when every edit has only one small match', async () => {
+    const source = `${'x'.repeat(2 * 1024 * 1024)}${Array.from({ length: 40 }, (_, i) => `|${i}|`).join('')}`;
+    writeFileSync(path, source);
+    const edits = Array.from({ length: 40 }, (_, i) => replacement(`|${i}|`, 'Y'));
+    expect(await run({ edits })).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/search budget/) });
+    expect(readFileSync(path, 'utf8')).toBe(source);
   });
 
   it('does not let concurrent FileEdit calls overwrite an already committed snapshot', async () => {
     writeFileSync(path, 'A B');
-    const originalOpen = open.getMockImplementation();
     const { promise, resolve } = Promise.withResolvers();
-    let stages = 0;
-    open.mockImplementation(async (name, ...args) => {
-      const handle = await originalOpen(name, ...args);
-      if (name.includes('.yeaft-edit-')) {
-        if (++stages === 2) resolve();
-        await promise;
-      }
-      return handle;
+    let snapshots = 0;
+    const writes = [];
+    onOpen(handle => {
+      writes.push(vi.spyOn(handle, 'write'));
+      const stat = handle.stat.bind(handle);
+      const statSpy = vi.spyOn(handle, 'stat').mockImplementation(async (...args) => {
+        const current = await stat(...args);
+        // Each caller has read its original bytes before either may commit.
+        if (statSpy.mock.calls.length === 2) {
+          if (++snapshots === 2) resolve();
+          await promise;
+        }
+        return current;
+      });
     });
     const outcomes = await Promise.all([run({ edits: [replacement('A', 'X')] }), run({ edits: [replacement('B', 'Y')] })]);
     expect(outcomes.filter(o => o.success)).toHaveLength(1);
     expect(outcomes.filter(o => !o.success)).toEqual([expect.objectContaining({ errorEffect: 'none', error: expect.stringMatching(/changed during/) })]);
     expect(['X B', 'A Y']).toContain(readFileSync(path, 'utf8'));
-    expect(renameSync).toHaveBeenCalledTimes(1);
+    expect(writes.flatMap(write => write.mock.calls)).toHaveLength(1);
     expect(readdirSync(cwd)).toEqual(['source.txt']);
   });
 
-  it('detects an external write after staging and cleans up without overwriting it', async () => {
-    writeFileSync(path, 'A B');
-    const originalOpen = open.getMockImplementation();
-    open.mockImplementation(async (name, ...args) => {
-      const handle = await originalOpen(name, ...args);
-      if (name.includes('.yeaft-edit-')) writeFileSync(path, 'A C');
-      return handle;
+  function afterSnapshot(action) {
+    let write;
+    onOpen(handle => {
+      write = vi.spyOn(handle, 'write');
+      const stat = handle.stat.bind(handle);
+      const statSpy = vi.spyOn(handle, 'stat').mockImplementation(async (...args) => {
+        const current = await stat(...args);
+        if (statSpy.mock.calls.length === 2) await action();
+        return current;
+      });
     });
+    return () => write;
+  }
+
+  it('does not overwrite an external write after reading the snapshot', async () => {
+    writeFileSync(path, 'A B');
+    const write = afterSnapshot(() => writeFileSync(path, 'A C'));
     expect(await run({ edits: [replacement('A', 'X')] })).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/changed during/) });
+    expect(write()).not.toHaveBeenCalled();
     expect(readFileSync(path, 'utf8')).toBe('A C');
-    expect(readdirSync(cwd)).toEqual(['source.txt']);
   });
 
-  it('keeps the original and removes the staging file when atomic rename fails', async () => {
+  it('refuses a replaced path after opening the original', async () => {
+    const moved = join(cwd, 'moved.txt');
+    writeFileSync(path, 'A B');
+    const write = afterSnapshot(() => {
+      renameSync(path, moved);
+      writeFileSync(path, 'A C');
+    });
+    expect(await run(replacement('A', 'X'))).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/changed during/) });
+    expect(write()).not.toHaveBeenCalled();
+    expect(readFileSync(path, 'utf8')).toBe('A C');
+    expect(readFileSync(moved, 'utf8')).toBe('A B');
+  });
+
+  it('restores the old content and size after a partial write, but reports unknown effects', async () => {
     writeFileSync(path, 'A');
-    renameSync.mockImplementationOnce(() => { throw Object.assign(new Error('write denied'), { code: 'EACCES' }); });
-    expect(await run({ edits: [replacement('A', 'B')] })).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/write denied/) });
+    onOpen(handle => {
+      const write = handle.write.bind(handle);
+      vi.spyOn(handle, 'write')
+        .mockImplementationOnce((bytes, offset, _length, position) => write(bytes, offset, 2, position))
+        .mockRejectedValueOnce(new Error('write denied'));
+    });
+    expect(await run({ edits: [replacement('A', 'B C')] })).toMatchObject({
+      errorEffect: 'unknown', error: expect.stringMatching(/write denied.*Restored original bytes/),
+    });
     expect(readFileSync(path, 'utf8')).toBe('A');
     expect(readdirSync(cwd)).toEqual(['source.txt']);
   });
 
-  it('does not publish staged content after cancellation', async () => {
+  it('reports failed restoration after an I/O error', async () => {
+    writeFileSync(path, 'AB');
+    onOpen(handle => {
+      const write = handle.write.bind(handle);
+      vi.spyOn(handle, 'truncate').mockRejectedValue(new Error('size update denied'));
+      vi.spyOn(handle, 'write').mockImplementationOnce(write)
+        .mockRejectedValueOnce(new Error('restore write denied'));
+    });
+    expect(await run(replacement('AB', 'C'))).toMatchObject({
+      errorEffect: 'unknown', error: expect.stringMatching(/size update denied.*Restoring.*failed.*restore write denied/),
+    });
+    expect(readFileSync(path, 'utf8')).toBe('CB');
+  });
+
+  it('does not write after cancellation during preflight', async () => {
     writeFileSync(path, 'A');
     const abort = new AbortController();
-    const originalOpen = open.getMockImplementation();
-    open.mockImplementation(async (name, ...args) => {
-      const handle = await originalOpen(name, ...args);
-      if (name.includes('.yeaft-edit-')) abort.abort();
-      return handle;
-    });
+    const write = afterSnapshot(() => abort.abort());
     expect(await run({ edits: [replacement('A', 'B')] }, { signal: abort.signal })).toMatchObject({ errorEffect: 'none' });
-    expect(renameSync).not.toHaveBeenCalled();
+    expect(write()).not.toHaveBeenCalled();
     expect(readFileSync(path, 'utf8')).toBe('A');
-    expect(readdirSync(cwd)).toEqual(['source.txt']);
+  });
+
+  it('does not commit after reporting a timeout during preflight', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    writeFileSync(path, 'A');
+    const pending = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    const closed = Promise.withResolvers();
+    let write;
+    onOpen(handle => {
+      const read = handle.read.bind(handle);
+      const close = handle.close.bind(handle);
+      write = vi.spyOn(handle, 'write');
+      vi.spyOn(handle, 'read').mockImplementationOnce(async (...args) => {
+        entered.resolve();
+        await pending.promise;
+        return read(...args);
+      });
+      vi.spyOn(handle, 'close').mockImplementation(async () => {
+        await close();
+        closed.resolve();
+      });
+    });
+    const running = runRegistered(replacement('A', 'B'));
+    await entered.promise;
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(await running).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/timed out/) });
+    pending.resolve();
+    await closed.promise;
+    expect(write).not.toHaveBeenCalled();
+    expect(readFileSync(path, 'utf8')).toBe('A');
+  });
+
+  it('reports the actual outcome instead of timing out once a write has been admitted', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    writeFileSync(path, 'A');
+    const { promise, resolve } = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    onOpen(handle => {
+      const write = handle.write.bind(handle);
+      vi.spyOn(handle, 'write').mockImplementationOnce(async (...args) => {
+        entered.resolve();
+        await promise;
+        return write(...args);
+      });
+    });
+    const running = runRegistered(replacement('A', 'B'));
+    await entered.promise;
+    await vi.advanceTimersByTimeAsync(90_000);
+    resolve();
+    expect(await running).toMatchObject({ success: true });
+    expect(readFileSync(path, 'utf8')).toBe('B');
+  });
+
+  it.skipIf(process.platform !== 'win32')('retains NTFS alternate streams when truncating the default stream', async ({ skip }) => {
+    writeFileSync(path, 'A B');
+    const stream = `${path}:yeaft-edit-test`;
+    try {
+      writeFileSync(stream, 'retained metadata');
+    } catch (error) {
+      if (['EINVAL', 'ENOTSUP', 'ENOENT'].includes(error.code)) return skip();
+      throw error;
+    }
+    expect(await run(replacement('A B', 'X'))).toMatchObject({ success: true });
+    expect(readFileSync(path, 'utf8')).toBe('X');
+    expect(readFileSync(stream, 'utf8')).toBe('retained metadata');
   });
 
   it('does not split hard links or rewrite malformed UTF-8 outside a match', async () => {

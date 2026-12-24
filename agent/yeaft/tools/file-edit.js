@@ -5,11 +5,11 @@
  * with optional batched changes against one original snapshot.
  */
 
-import { matchesSnapshot } from './file-snapshot.js';
+import { matchesSnapshot, readSnapshotBytes } from './file-snapshot.js';
 import { defineTool } from './types.js';
-import { createHash, randomUUID } from 'node:crypto';
-import { constants, lstatSync, realpathSync, renameSync } from 'node:fs';
-import { lstat, open, realpath, unlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { constants, lstatSync, realpathSync } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isUtf8 } from 'node:buffer';
 
@@ -18,14 +18,19 @@ import { isUtf8 } from 'node:buffer';
 const MAX_EDITS = 128;
 const MAX_MATCHES = 100_000;
 const MAX_INSERTED = 32 * 1024 * 1024;
+const MAX_SOURCE_BYTES = 16 * 1024 * 1024;
+const MAX_SCAN = 64 * 1024 * 1024;
+const PREFLIGHT_TIMEOUT_MS = 90_000;
 const STAT = { bigint: true };
 const VERSION_PATTERN = /^[0-9a-fA-F]{16}$/;
-const fail = (error, hint) => JSON.stringify({ errorEffect: 'none', error, ...(hint && { hint }) });
+const fail = (error, hint, errorEffect = 'none') => JSON.stringify({ errorEffect, error, ...(hint && { hint }) });
 
-function* findOccurrences(content, text, { replaceAll, keepCrlfWhole = true }) {
+function* findOccurrences(content, text, { replaceAll, keepCrlfWhole = true, scan }) {
   const splitsCrlf = index => content[index - 1] === '\r' && content[index] === '\n';
   let offset = 0;
   while (true) {
+    // Charge each needle probe, even if its match would split a CRLF and be skipped.
+    scan(text.length);
     const start = content.indexOf(text, offset);
     if (start === -1) return;
     const end = start + text.length;
@@ -54,14 +59,18 @@ function originalOffsetMapper(content) {
 
 // Report only the first two matches on ambiguity. replace_all selects
 // non-overlapping ranges left to right.
-function findEditRanges(content, oldString, replaceAll) {
-  let matches = findOccurrences(content, oldString, { replaceAll });
+function findEditRanges(content, oldString, replaceAll, normalizedContent, scan) {
+  scan(content.length);
+  let matches = findOccurrences(content, oldString, { replaceAll, scan });
   let first = matches.next();
   const normalize = first.done && oldString.includes('\n')
     && (content.includes('\r\n') || oldString.includes('\r\n'));
   if (normalize) {
-    matches = findOccurrences(content.replace(/\r\n/g, '\n'), oldString.replace(/\r\n/g, '\n'), {
-      replaceAll, keepCrlfWhole: false,
+    const normalized = normalizedContent();
+    // The fallback scans the normalized text and can traverse the original for offsets.
+    scan(normalized.length + content.length);
+    matches = findOccurrences(normalized, oldString.replace(/\r\n/g, '\n'), {
+      replaceAll, keepCrlfWhole: false, scan,
     });
     first = matches.next();
   }
@@ -120,12 +129,20 @@ function replacementFormatter(content) {
   };
 }
 
-function planEdits(content, edits, batch, target) {
+function planEdits(content, edits, batch, target, check) {
   const plan = [];
   let inserted = 0;
+  let remainingScan = MAX_SCAN;
+  const scan = length => {
+    check();
+    remainingScan -= length;
+    if (remainingScan < 0) throw new Error('Total edit search budget exceeded. Narrow the batch or the source text.');
+  };
+  let normalized;
+  const normalizedContent = () => normalized ??= content.replace(/\r\n/g, '\n');
   const label = index => batch ? `edits[${index}]: ` : '';
   for (const [index, { old_string, new_string, replace_all = false }] of edits.entries()) {
-    const { ranges, ambiguousAt } = findEditRanges(content, old_string, replace_all);
+    const { ranges, ambiguousAt } = findEditRanges(content, old_string, replace_all, normalizedContent, scan);
     if (ambiguousAt) return { failure: fail(
       `${label(index)}old_string is not unique in ${target}; first matches start at ${describeMatchStarts(content, ambiguousAt)}.`,
       'Include more exact context from the source evidence you already have. Use FileRead only if that context is missing. Set replace_all: true only if every non-overlapping match should change.',
@@ -179,68 +196,141 @@ const sameSnapshot = (a, b, ignoreCtime = false) => b?.isFile() && sameNode(a, b
   && a.mode === b.mode && a.uid === b.uid && a.gid === b.gid && a.nlink === b.nlink;
 const changedOnDisk = () => new Error('File or its parent changed during the edit. Check current source before retrying.');
 
-async function readSnapshot(path) {
-  const entry = await lstat(path, STAT);
+function checkEntry(entry) {
   if (entry.isSymbolicLink()) throw new Error('Cannot edit a symbolic link; specify the intended regular file directly.');
   if (!entry.isFile()) throw new Error('FileEdit requires a regular file.');
-  if (entry.nlink > 1n) throw new Error('Cannot atomically edit a file with multiple hard links.');
+  if (entry.nlink > 1n) throw new Error('Cannot edit a file with multiple hard links.');
   if (!(entry.mode & 0o222n)) throw new Error('Cannot edit a read-only file.');
-  if (entry.mode & 0o6000n) throw new Error('Cannot atomically edit a setuid or setgid file.');
-  // Opening without truncation checks the original file's effective write
-  // permission; rename alone only checks the directory on POSIX.
-  const file = await open(path, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  if (entry.mode & 0o6000n) throw new Error('Cannot edit a setuid or setgid file.');
+  if (entry.size > MAX_SOURCE_BYTES) throw new Error('FileEdit supports source files up to 16 MiB.');
+}
+
+async function readSnapshot(file, entry, check) {
+  const opened = await file.stat(STAT);
+  // Some Windows endpoint filters change only ctime on first data open.
+  if (!sameSnapshot(entry, opened, process.platform === 'win32')) throw changedOnDisk();
+  const bytes = await readSnapshotBytes(file, Number(opened.size), check);
+  const after = await file.stat(STAT);
+  if (!bytes || (!sameSnapshot(opened, after) && !(process.platform === 'win32'
+    && sameSnapshot(opened, after, true) && await matchesSnapshot(file, bytes, check)))) throw changedOnDisk();
+  if (!isUtf8(bytes)) throw new Error('FileEdit requires valid UTF-8 text.');
+  return { bytes, entry: after };
+}
+
+// Serialize only final validation and mutation, keyed by the opened identity
+// (path spellings, case aliases and junctions need not be identical).
+const commits = new Map();
+async function serializeCommit(entry, signal, commit) {
+  signal.throwIfAborted();
+  const key = `${entry.dev}:${entry.ino}`;
+  const previous = commits.get(key);
+  const done = Promise.withResolvers();
+  const tail = previous ? previous.then(() => done.promise) : done.promise;
+  commits.set(key, tail);
+  let cancel;
   try {
-    const opened = await file.stat(STAT);
-    // On Windows an endpoint filter can change only ctime on first data open.
-    // Compare ctime strictly once we have the opened snapshot as the baseline.
-    if (!sameSnapshot(entry, opened, process.platform === 'win32')) throw changedOnDisk();
-    const bytes = await file.readFile();
-    const after = await file.stat(STAT);
-    if (!sameSnapshot(opened, after) && !(process.platform === 'win32'
-      && sameSnapshot(opened, after, true) && await matchesSnapshot(file, bytes))) throw changedOnDisk();
-    if (!isUtf8(bytes)) throw new Error('FileEdit requires valid UTF-8 text.');
-    return { bytes, entry: after };
+    if (previous) {
+      const stopped = new Promise((_, reject) => {
+        cancel = () => reject(signal.reason);
+        signal.addEventListener('abort', cancel, { once: true });
+      });
+      await Promise.race([previous, stopped]);
+    }
+    signal.throwIfAborted();
+    return await commit();
   } finally {
-    await file.close();
+    if (cancel) signal.removeEventListener('abort', cancel);
+    done.resolve();
+    // An aborted waiter must not remove the still-running predecessor's fence.
+    void tail.then(() => { if (commits.get(key) === tail) commits.delete(key); });
   }
 }
 
-async function commitEdit({ path, requestedParent, parent, directory, entry, content, signal }) {
-  const temporary = join(parent, `.yeaft-edit-${randomUUID()}.tmp`);
-  signal?.throwIfAborted();
-  const file = await open(temporary, 'wx', 0o600);
-  let staged;
-  let committed = false;
-  try {
-    try {
-      staged = await file.stat(STAT);
-      await file.writeFile(content, 'utf8');
-      if (process.platform !== 'win32' && (staged.uid !== entry.uid || staged.gid !== entry.gid)) {
-        await file.chown(Number(entry.uid), Number(entry.gid));
-      }
-      await file.chmod(Number(entry.mode & 0o1777n));
-      await file.sync();
-      staged = await file.stat(STAT);
-    } finally {
-      await file.close();
-    }
-
-    // No await between the final checks and rename: concurrent FileEdit calls
-    // in this process cannot both publish a snapshot of the same original.
-    // Portable fs has no conditional rename for uncoordinated external writers.
-    signal?.throwIfAborted();
-    const current = name => lstatSync(name, { ...STAT, throwIfNoEntry: false });
-    if (realpathSync.native(requestedParent) !== parent || !sameNode(directory, current(parent))
-      || !sameSnapshot(staged, current(temporary)) || !sameSnapshot(entry, current(path))) throw changedOnDisk();
-    renameSync(temporary, path);
-    committed = true;
-  } finally {
-    if (!committed) {
-      // Don't unlink another entry if a writer replaced our staging path.
-      const current = await lstat(temporary, STAT).catch(() => null);
-      if (sameNode(staged, current)) await unlink(temporary).catch(() => {});
-    }
+async function writeBytes(file, bytes, previousLength) {
+  // Never truncate first: preserve as much of the old content as possible on error.
+  for (let offset = 0; offset < bytes.length;) {
+    const { bytesWritten } = await file.write(bytes, offset, bytes.length - offset, offset);
+    if (!bytesWritten) throw new Error('File write made no progress.');
+    offset += bytesWritten;
   }
+  if (bytes.length !== previousLength) await file.truncate(bytes.length);
+  await file.sync();
+}
+
+async function commitEdit({ file, path, requestedParent, parent, directory, entry, bytes, content, check, start }) {
+  check();
+  const before = await file.stat(STAT);
+  if (!sameSnapshot(entry, before) || !await matchesSnapshot(file, bytes, check)) throw changedOnDisk();
+  const after = await file.stat(STAT);
+  const current = name => lstatSync(name, { ...STAT, throwIfNoEntry: false });
+  if (!sameSnapshot(before, after, process.platform === 'win32')
+    || realpathSync.native(requestedParent) !== parent || !sameNode(directory, current(parent))
+    || !sameSnapshot(after, current(path))) throw changedOnDisk();
+
+  // No await from the last path check through write admission. External writers
+  // remain uncoordinated, but cannot redirect writes to a replacement inode.
+  start();
+  try {
+    await writeBytes(file, content, bytes.length);
+  } catch (error) {
+    try {
+      await writeBytes(file, bytes); // Normalize size, even if the failed write extended it only partly.
+    } catch (restoreError) {
+      throw new Error(`${error.message}. Restoring the original bytes also failed: ${restoreError.message}`, { cause: error });
+    }
+    throw new Error(`${error.message}. Restored original bytes, but metadata or other effects may have changed.`, { cause: error });
+  }
+}
+
+// A registry timeout races the entire tool without cancelling it. Use a local
+// deadline only until the first mutation is admitted. Once admitted, report the
+// actual result (including recovery), not a timeout with a pending write.
+function withPreflightDeadline(signal, edit) {
+  const timeout = new AbortController();
+  const stop = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+  const deadline = performance.now() + PREFLIGHT_TIMEOUT_MS;
+  const expired = new Error('FileEdit preflight timed out; no write was attempted.');
+  let timer;
+  const timedOut = new Promise(resolve => {
+    timer = setTimeout(() => {
+      timeout.abort(expired);
+      resolve(fail(expired.message));
+    }, PREFLIGHT_TIMEOUT_MS);
+  });
+  const check = () => {
+    stop.throwIfAborted();
+    // The timer may not yet have run if planning or a final synchronous check blocked it.
+    if (performance.now() >= deadline) throw expired;
+  };
+  return Promise.race([timedOut, edit(stop, check, () => {
+    check();
+    clearTimeout(timer);
+  })]).finally(() => clearTimeout(timer));
+}
+
+async function editOpenFile({ file, path, absPath, requestedParent, parent, directory, entry, replacements,
+  batch, target, expectedVersion, stop, check, start }) {
+  const snapshot = await readSnapshot(file, entry, check);
+  const { bytes } = snapshot;
+  check();
+  // FileRead reports the first 16 hex digits of SHA-256 over UTF-8 text.
+  // For valid UTF-8 the original bytes (including any BOM) are identical.
+  if (expectedVersion !== undefined && createHash('sha256').update(bytes).digest('hex').slice(0, 16) !== expectedVersion.toLowerCase()) {
+    return fail(`Observed version of ${target} changed.`, 'Check the current source and rebuild the edit against that snapshot.');
+  }
+  const plan = planEdits(bytes.toString('utf8'), replacements, batch, target, check);
+  if (plan.failure) return plan.failure;
+  const content = Buffer.from(plan.newContent, 'utf8');
+  check();
+  await serializeCommit(snapshot.entry, stop, () => commitEdit({
+    file, path, requestedParent, parent, directory, entry: snapshot.entry, bytes, content, check, start,
+  }));
+  return JSON.stringify({
+    success: true,
+    path: absPath,
+    replacements: plan.replacements,
+    message: `Replaced ${plan.replacements} occurrence(s) in ${absPath}`,
+  });
 }
 
 const editProperties = {
@@ -268,12 +358,12 @@ const editProperties = {
 export default defineTool({
   name: 'FileEdit',
   description: {
-    en: `Edit an existing regular UTF-8 file. Use edits for several related replacements in one file, or the top-level old_string/new_string fields for one replacement; do not mix the forms. All edits match the original snapshot and must not overlap. If any edit fails, none are written. Use ApplyPatch for changes that span files.
+    en: `Edit an existing regular UTF-8 file (up to 16 MiB). Use edits for several related replacements in one file, or the top-level old_string/new_string fields for one replacement; do not mix the forms. All edits match the original snapshot and must not overlap. All replacements are validated before writing to the original file. Write failures may have side effects; the write is not crash-atomic. Use ApplyPatch for changes that span files.
 
 Reuse current, exact source already in context. Use FileRead on the relevant lines only if that evidence is missing, stale, or incomplete. Copy the smallest unique old_string verbatim without display prefixes, preserving whitespace and indentation. If you have the observed version of that source, pass it as expected_version to reject changes to the file since then.
 
 Set replace_all: true only when every matching occurrence should change. LF and CRLF are equivalent only if there is no exact match; replacements preserve the file's line endings. Use FileWrite only to create a file or fully rewrite a short file.`,
-    zh: `编辑已有的 UTF-8 普通文件。同一文件的多处关联替换用 edits，单处替换也可用顶层 old_string/new_string；两种形式不能混用。所有改动都在原始快照中匹配且不得重叠，任一处失败均不写入。跨文件修改使用 ApplyPatch。
+    zh: `编辑已有的 UTF-8 普通文件（最多 16 MiB）。同一文件的多处关联替换用 edits，单处替换也可用顶层 old_string/new_string；两种形式不能混用。所有改动都在原始快照中匹配且不得重叠，全部通过校验后才写入原文件。写入失败可能有副作用；写入不保证崩溃原子性。跨文件修改使用 ApplyPatch。
 
 复用上下文中已有的最新准确源码；仅在证据缺失、过时或不完整时用 FileRead 读取相关行。原样复制最短且唯一的 old_string，保留空白和缩进，不要带显示前缀。若已有该源码的 observed version，将它作为 expected_version，防止覆盖此后改动。
 
@@ -313,6 +403,7 @@ Set replace_all: true only when every matching occurrence should change. LF and 
   isConcurrencySafe: () => false,
   isReadOnly: () => false,
   isDestructive: () => false,
+  timeoutMs: 0, // The preflight deadline must not race writes already in flight.
   async execute(input, ctx) {
     const { file_path, edits, expected_version } = input;
     if (typeof file_path !== 'string' || !file_path) return fail('file_path is required');
@@ -327,41 +418,61 @@ Set replace_all: true only when every matching occurrence should change. LF and 
     if (batch && edits.length > MAX_EDITS) return fail(`At most ${MAX_EDITS} edits are allowed`);
     const replacements = batch ? edits : [input];
     const target = JSON.stringify(file_path.length > 160 ? `${file_path.slice(0, 160)}…` : file_path);
+    let inputLength = 0;
     for (const [index, edit] of replacements.entries()) {
       const label = batch ? `edits[${index}]: ` : '';
       if (!edit || typeof edit !== 'object' || Array.isArray(edit)) return fail(`${label}expected a replacement object`);
       const { old_string, new_string, replace_all } = edit;
       // Direct callers may bypass schema validation. Empty needles cannot advance the search.
-      if (typeof old_string !== 'string' || !old_string.length || !old_string.isWellFormed()) return fail(`${label}old_string must be non-empty text`);
-      if (typeof new_string !== 'string' || !new_string.isWellFormed()) return fail(`${label}new_string must be text`);
+      if (typeof old_string !== 'string' || !old_string.length) return fail(`${label}old_string must be non-empty text`);
+      if (typeof new_string !== 'string') return fail(`${label}new_string must be text`);
+      inputLength += old_string.length + new_string.length;
+      if (inputLength > MAX_SCAN) return fail('Too much input text. Narrow the edit.');
+      if (!old_string.isWellFormed()) return fail(`${label}old_string must be non-empty text`);
+      if (!new_string.isWellFormed()) return fail(`${label}new_string must be text`);
       if (replace_all !== undefined && typeof replace_all !== 'boolean') return fail(`${label}replace_all must be a boolean`);
       if (old_string === new_string) return fail(`${label}old_string and new_string are identical for ${target}. Supply the intended change or omit the edit.`);
     }
 
     const absPath = resolve(ctx?.cwd || process.cwd(), file_path);
-    try {
-      const requestedParent = dirname(absPath);
-      const parent = await realpath(requestedParent);
-      const directory = await lstat(parent, STAT);
-      if (!directory.isDirectory()) throw changedOnDisk();
-      const path = join(parent, basename(absPath));
-      const { bytes, entry } = await readSnapshot(path);
-      // FileRead reports the first 16 hex digits of SHA-256 over UTF-8 text.
-      // For valid UTF-8 the original bytes (including any BOM) are identical.
-      if (expected_version !== undefined && createHash('sha256').update(bytes).digest('hex').slice(0, 16) !== expected_version.toLowerCase()) {
-        return fail(`Observed version of ${target} changed.`, 'Check the current source and rebuild the edit against that snapshot.');
+    return withPreflightDeadline(ctx?.signal, async (stop, check, admit) => {
+      let file;
+      let attempted = false;
+      let result;
+      let failure;
+      try {
+        check();
+        const requestedParent = dirname(absPath);
+        const parent = await realpath(requestedParent);
+        const directory = await lstat(parent, STAT);
+        if (!directory.isDirectory()) throw changedOnDisk();
+        const path = join(parent, basename(absPath));
+        const entry = await lstat(path, STAT);
+        checkEntry(entry);
+        check();
+        // No truncation and no second path-based open for mutation.
+        file = await open(path, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+        check();
+        result = await editOpenFile({ file, path, absPath, requestedParent, parent, directory, entry,
+          replacements, batch, target, expectedVersion: expected_version, stop, check, start: () => {
+            admit();
+            attempted = true;
+          },
+        });
+      } catch (error) {
+        failure = error instanceof Error ? error : new Error(String(error));
       }
-      const plan = planEdits(bytes.toString('utf8'), replacements, batch, target);
-      if (plan.failure) return plan.failure;
-      await commitEdit({ path, requestedParent, parent, directory, entry, content: plan.newContent, signal: ctx?.signal });
-      return JSON.stringify({
-        success: true,
-        path: absPath,
-        replacements: plan.replacements,
-        message: `Replaced ${plan.replacements} occurrence(s) in ${absPath}`,
-      });
-    } catch (err) {
-      return fail(err.code === 'ENOENT' ? `File not found: ${absPath}` : `Failed to edit file: ${err.message}`);
-    }
+      try {
+        await file?.close();
+      } catch (error) {
+        failure = new Error(`${failure ? `${failure.message}. ` : ''}Could not close the file: ${error.message}`);
+      }
+      if (failure) return fail(
+        !attempted && failure.code === 'ENOENT' ? `File not found: ${absPath}` : `Failed to edit file: ${failure.message ?? failure}`,
+        attempted ? 'Inspect the current file before retrying.' : undefined,
+        attempted ? 'unknown' : 'none',
+      );
+      return result;
+    });
   },
 });
