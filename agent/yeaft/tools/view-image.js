@@ -5,7 +5,7 @@ import { defineTool } from './types.js';
 import { checkPathAllowed } from './path-safety.js';
 import { isPersistedAttachmentNamespace, readPersistedAttachmentFile, resolvePersistedAttachmentPath, viewImageByteLimit } from '../attachments.js';
 import { imageDimensionsFromBuffer, imageMimeFromHeader } from '../image-dimensions.js';
-import { MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, MAX_TRANSFORM_EDGE, transformViewImage } from '../image-preview.js';
+import { MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, MAX_TRANSFORM_EDGE, createImageSlots, transformViewImage } from '../image-preview.js';
 import { LLMAbortError } from '../llm/adapter.js';
 
 const EXT_TO_MIME = Object.freeze({
@@ -18,7 +18,7 @@ const MAX_PATH = 4096;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const TRANSFORM_TIMEOUT_MS = 60_000;
 const MAX_ACTIVE_VIEWS = 4;
-let activeViews = 0;
+const views = createImageSlots(MAX_ACTIVE_VIEWS);
 
 function formatBytes(n) {
   if (n < 1024) return `${n}B`;
@@ -207,7 +207,6 @@ Paths must be inside the project, owned Session attachments, or an explicit host
       },
     },
     additionalProperties: false,
-    oneOf: [{ required: ['file_path'] }, { required: ['file_paths'] }],
   },
   isConcurrencySafe: () => true,
   isReadOnly: () => true,
@@ -216,8 +215,7 @@ Paths must be inside the project, owned Session attachments, or an explicit host
     if (!parsed) return JSON.stringify(fail('Provide either file_path or 1–5 file_paths, with an optional integer crop and/or resize. Transformed edges must be at most 2048 px.', 'image_input_invalid'));
     const { signal } = ctx || {};
     if (signal?.aborted) throw new LLMAbortError();
-    if (activeViews >= MAX_ACTIVE_VIEWS) return JSON.stringify(fail('Too many simultaneous image views. Wait for pending views before opening more.', 'image_busy'));
-    activeViews++;
+    if (!await views.acquire(signal)) return JSON.stringify(fail('Too many simultaneous image views. Wait for pending views before opening more.', 'image_busy'));
     try {
       const { paths, batch, crop, resize } = parsed;
       const deadline = crop || resize ? AbortSignal.timeout(TRANSFORM_TIMEOUT_MS) : undefined;
@@ -242,7 +240,7 @@ Paths must be inside the project, owned Session attachments, or an explicit host
       return JSON.stringify({ imageBatch: true, images: results,
         ...(results.every(entry => entry.error) ? fail('No batch images could be loaded; see per-item errors.', 'image_batch_failed') : {}) });
     } finally {
-      activeViews--;
+      views.release();
     }
   },
 });

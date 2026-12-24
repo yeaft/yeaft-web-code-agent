@@ -29,6 +29,13 @@ function fixture() {
 }
 
 describe('ViewImage owned Session attachments', () => {
+  it('queues independent single-image calls rather than rejecting everything beyond four', async () => {
+    const { ctx, read } = fixture();
+    writeFileSync(join(ctx.cwd, 'pixel.png'), png);
+    const results = await Promise.all(Array.from({ length: 10 }, () => read('pixel.png')));
+    for (const result of results) expect(result).toMatchObject({ width: 1, height: 1 });
+  });
+
   it('reads owned images at their exact size and rejects other Sessions, missing ownership, traversal and symlinked attachments without widening the instance allowlist', async () => {
     const { ctx, image, read } = fixture();
     const own = image(), other = image('other-session');
