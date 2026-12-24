@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Engine } from './engine.js';
+import { readSessionTurnDeletions } from './conversation/turn-deletion-journal.js';
 import { createRouter } from './routing/router.js';
 import { createLoopGuard } from './routing/loop-guard.js';
 import { createCoordinator } from './sessions/coordinator.js';
@@ -15,6 +17,8 @@ import { COLLAB_TOOL_POLICY } from './tools/registry.js';
 
 const MAX_ROUTE_FORWARD_RESULT_CHARS = 12_000;
 const MAX_ROUTE_FORWARD_PROMPT_CHARS = 60_000;
+const RECOVERY_FENCE_RETRY_MS = 25;
+const RECOVERY_FENCE_ATTEMPTS = 41;
 
 function cleanString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
@@ -179,11 +183,22 @@ export function createCliSessionRunner({
 
   let coordinator;
 
+  const recoveryOwnerMatches = (meta, recovery, vpId = recovery.vpId) => meta?.id === sessionId
+    && (recovery.sceneId ? vpId === SESSION_ASSISTANT_ID : meta.roster.includes(vpId))
+    && (!recovery.workDir || recovery.workDir === resolve(meta.workDir || workDir));
+
   const runEnvelope = async (vpId, envelope, options) => {
     const meta = handle.getMeta();
+    const recovery = envelope?._cliTurnContext?.recovery;
+    if (recovery && (!recoveryOwnerMatches(meta, recovery) || !recoveryOwnerMatches(meta, recovery, vpId))) {
+      return { vpId, result: '', error: null, stopReason: 'aborted', envelope };
+    }
     const engine = engineFor(vpId);
     const sceneId = envelope?._sceneId || null;
-    const prompt = envelope?.msg?.text || '';
+    // Recovery inputs belong only to the task-result envelope that owns them.
+    // RouteForward and its return get their own actual inbound prompts.
+    const taskResult = envelope?._cliTaskResult;
+    const prompt = taskResult?.prompt ?? envelope?.msg?.text ?? '';
     const persistedUserClientMessageId = typeof envelope?._persistedUserClientMessageId === 'string'
       ? envelope._persistedUserClientMessageId
       : null;
@@ -195,7 +210,8 @@ export function createCliSessionRunner({
       : null;
     const inboundMessageId = cleanString(envelope?.msg?.id);
     const includeCurrentRoot = envelope?.msg?.meta?.injectedBy === 'route_forward_result';
-    const recoveryPrompt = envelope?.msg?.meta?.injectedBy === 'task_result' ? options.recoveryPrompt : null;
+    const recoveryPrompt = taskResult?.recoveryPrompt;
+    const originalPrompt = recoveryPrompt ? (taskResult.originalPrompt ?? recoveryPrompt) : prompt;
     // Engine.query() appends `prompt` itself. Exclude this root's durable user
     // row and every later root turn, regardless of where their assistant/tool
     // rows landed in the globally sequenced transcript. This preserves rows
@@ -235,6 +251,7 @@ export function createCliSessionRunner({
       ingest(input, opts) {
         const report = coordinator.ingest({
           ...input,
+          ...(recovery ? { meta: { ...input.meta, taskResultLineage: recovery.lineage } } : {}),
           _cliRootOrder: envelope._cliRootOrder,
           _cliCausalRootId: envelope._cliCausalRootId,
           _cliTurnContext: envelope._cliTurnContext,
@@ -258,7 +275,7 @@ export function createCliSessionRunner({
       inboundEnvelope: envelope,
       userAlreadyPersisted: true,
       causalRootId,
-      threadId: 'main',
+      threadId: taskResult?.threadId || 'main',
       vpTurnId: envelope?.msg?.id || randomUUID(),
       collabToolPolicy: !sceneId && meta.roster.length > 1
         ? COLLAB_TOOL_POLICY.MULTI_VP
@@ -278,7 +295,7 @@ export function createCliSessionRunner({
     turnContext?.activeEngines.add(engine);
     try {
       const query = options.query
-        ? options.query(engine, queryOptions, options.originalPrompt)
+        ? options.query(engine, queryOptions, originalPrompt)
         : engine.query(queryOptions);
       for await (const event of query) {
         if (event.type === 'text_delta') resultText += event.text || '';
@@ -403,6 +420,7 @@ export function createCliSessionRunner({
             ? { routeForwardParent: aggregate.parentRouteForward }
             : {}),
           causedBy: aggregate.causedBy,
+          ...(turnContext.recovery ? { taskResultLineage: turnContext.recovery.lineage } : {}),
           routeForwardDispatchErrors: aggregate.dispatchErrors,
           routeForwardTruncatedAtFanOutCap: aggregate.truncatedAtFanOutCap,
         },
@@ -428,132 +446,162 @@ export function createCliSessionRunner({
     get meta() { return handle.getMeta(); },
     async run(prompt, options = {}) {
       if (closed) throw new Error('CLI Session runner is closed');
-      const meta = handle.getMeta();
-      const sceneId = options.internal
-        ? (isSessionSceneId(options.sceneId) ? options.sceneId : null)
-        : (meta.task
-            ? null
-            : (isSessionSceneId(options.sceneId)
-                ? options.sceneId
-                : loadSessionConfig(loaded.yeaftDir, sessionId).sceneId || null));
-      let routingIntent = options.routingIntent && typeof options.routingIntent === 'object'
-        ? options.routingIntent
-        : null;
-      if (sceneId && !options.internal && routingIntent) {
-        throw new Error('Scene Sessions do not accept explicit VP selectors');
+      let release = tryAcquireSessionTurn(sessionDir);
+      // A completion may arrive while an unrelated deletion is committing.
+      // Re-attempt admission, not the query, then validate against the committed journal.
+      for (let attempt = 1; !release && options.internal && attempt < RECOVERY_FENCE_ATTEMPTS; attempt++) {
+        await delay(RECOVERY_FENCE_RETRY_MS);
+        if (closed || !handle.getMeta()) return null;
+        release = tryAcquireSessionTurn(sessionDir);
       }
-      if (routingIntent) {
-        const rawTargets = Array.isArray(routingIntent.targetVpIds)
-          ? routingIntent.targetVpIds
-          : [];
-        const targetVpIds = [];
-        for (const rawTarget of rawTargets) {
-          const target = typeof rawTarget === 'string' ? rawTarget.trim() : '';
-          const resolved = sceneId && options.internal && target === SESSION_ASSISTANT_ID
-            ? target : resolveMemberId(meta, target);
-          if (!resolved) throw new Error(`Unknown stream-json target VP ${target || String(rawTarget)}: not in roster`);
-          if (!targetVpIds.includes(resolved)) targetVpIds.push(resolved);
-        }
-        if (routingIntent.broadcast === true) {
-          for (const vpId of meta.roster) {
-            if (!targetVpIds.includes(vpId)) targetVpIds.push(vpId);
-          }
-        }
-        if (targetVpIds.length === 0) throw new Error('stream-json routing intent requires at least one target VP');
-        routingIntent = Object.freeze({
-          targetVpIds: Object.freeze(targetVpIds),
-          broadcast: routingIntent.broadcast === true,
-          explicit: routingIntent.explicit === true,
-        });
-      }
-      const messageId = randomUUID();
-      const cancellationId = cleanString(options.cancellationId) || messageId;
-      if (activeTurnContexts.has(cancellationId)) {
-        throw new Error(`CLI Session cancellation id ${cancellationId} is already active`);
-      }
-      const turnContext = Object.freeze({
-        rootId: messageId,
-        cancellationId,
-        options: Object.freeze({ ...options }),
-        tasks: [],
-        claimedVpIds: new Set(),
-        routeForwardReturns: new Map(),
-        routeForwardReturnIds: new Set(),
-        cancellation: { cancelled: false, reason: null },
-        activeEngines: new Set(),
-      });
-      const release = tryAcquireSessionTurn(sessionDir);
       if (!release) {
         throw Object.assign(new Error('Session turn deletion in progress. Retry after it completes.'), {
           code: 'session_running',
         });
       }
-      activeTurnContexts.set(cancellationId, turnContext);
+      let turnContext;
       try {
-      const rootOrder = nextRootOrder++;
-      rootOrderByIdentity.set(messageId, rootOrder);
-      // The shared user row is the durability boundary. Validate structured
-      // routing above before this append so malformed machine selectors never
-      // enter the transcript or reach a provider.
-      let persistedUserClientMessageId = null;
-      if (!options.internal) {
-        const persistedUser = loaded.conversationStore.append({
-          role: 'user',
-          content: prompt,
-          sessionId,
-          threadId: 'main',
-          clientMessageId: messageId,
-          causalRootId: messageId,
-          userAuthored: true,
+        const meta = handle.getMeta();
+        if (!meta || meta.id !== sessionId) {
+          if (options.internal) return null;
+          throw new Error('Session not found');
+        }
+        const sceneId = options.internal
+          ? (isSessionSceneId(options.sceneId) ? options.sceneId : null)
+          : (meta.task
+              ? null
+              : (isSessionSceneId(options.sceneId)
+                  ? options.sceneId
+                  : loadSessionConfig(loaded.yeaftDir, sessionId).sceneId || null));
+        let routingIntent = options.routingIntent && typeof options.routingIntent === 'object'
+          ? options.routingIntent
+          : null;
+        if (sceneId && !options.internal && routingIntent) {
+          throw new Error('Scene Sessions do not accept explicit VP selectors');
+        }
+        let recovery = null;
+        if (options.internal) {
+          const targets = routingIntent?.targetVpIds;
+          if (routingIntent?.broadcast || !Array.isArray(targets) || targets.length !== 1
+              || typeof targets[0] !== 'string' || !targets[0]) return null;
+          const source = options.taskSource;
+          const lineage = [...new Set([source?.causalRootId, source?.userTurnId, source?.turnId]
+            .filter(id => typeof id === 'string' && id))];
+          recovery = { vpId: targets[0], sceneId, workDir: source?.workDir, lineage };
+          if (!recoveryOwnerMatches(meta, recovery)) return null;
+          if (lineage.length && readSessionTurnDeletions(loaded.yeaftDir, sessionId).operations
+            .some(op => lineage.some(id => op.referenceIds.includes(id)))) return null;
+        } else if (routingIntent) {
+          const rawTargets = Array.isArray(routingIntent.targetVpIds)
+            ? routingIntent.targetVpIds
+            : [];
+          const targetVpIds = [];
+          for (const rawTarget of rawTargets) {
+            const target = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+            const resolved = resolveMemberId(meta, target);
+            if (!resolved) throw new Error(`Unknown stream-json target VP ${target || String(rawTarget)}: not in roster`);
+            if (!targetVpIds.includes(resolved)) targetVpIds.push(resolved);
+          }
+          if (routingIntent.broadcast === true) {
+            for (const vpId of meta.roster) {
+              if (!targetVpIds.includes(vpId)) targetVpIds.push(vpId);
+            }
+          }
+          if (targetVpIds.length === 0) throw new Error('stream-json routing intent requires at least one target VP');
+          routingIntent = Object.freeze({
+            targetVpIds: Object.freeze(targetVpIds),
+            broadcast: routingIntent.broadcast === true,
+            explicit: routingIntent.explicit === true,
+          });
+        }
+        const messageId = randomUUID();
+        const cancellationId = cleanString(options.cancellationId) || messageId;
+        if (activeTurnContexts.has(cancellationId)) {
+          throw new Error(`CLI Session cancellation id ${cancellationId} is already active`);
+        }
+        const causalRootId = recovery?.lineage[0] || messageId;
+        turnContext = Object.freeze({
+          rootId: messageId,
+          recovery,
+          cancellationId,
+          options: Object.freeze({ ...options }),
+          tasks: [],
+          claimedVpIds: new Set(),
+          routeForwardReturns: new Map(),
+          routeForwardReturnIds: new Set(),
+          cancellation: { cancelled: false, reason: null },
+          activeEngines: new Set(),
         });
-        persistedUserClientMessageId = persistedUser?.clientMessageId || messageId;
-      }
-      const report = coordinator.ingest({
-        id: messageId,
-        from: options.internal ? 'tool' : 'user',
-        role: options.internal ? 'assistant' : 'user',
-        text: prompt,
-        ...(options.internal ? {
-          internal: true,
-          taskId: options.taskId || null,
-          meta: {
-            ...(options.meta || {}),
-            injectedBy: 'task_result',
-            ...(routingIntent?.targetVpIds?.[0]
-              ? { routeTargetVpId: routingIntent.targetVpIds[0] }
-              : {}),
-          },
-        } : {}),
-        ...(routingIntent ? { _routingIntent: routingIntent } : {}),
-        ...(persistedUserClientMessageId ? { _persistedUserClientMessageId: persistedUserClientMessageId } : {}),
-        _sceneId: sceneId,
-        _cliRootOrder: rootOrder,
-        _cliCausalRootId: messageId,
-        _cliTurnContext: turnContext,
-      });
-      const results = [];
-      let cursor = 0;
-      while (cursor < turnContext.tasks.length) {
-        const batch = turnContext.tasks.slice(cursor);
-        cursor += batch.length;
-        const completed = await Promise.all(batch);
-        results.push(...completed);
-        enqueueRouteForwardReturns(completed, turnContext);
-        await Promise.resolve();
-      }
-      return { report, results };
+        activeTurnContexts.set(cancellationId, turnContext);
+        const rootOrder = nextRootOrder++;
+        rootOrderByIdentity.set(messageId, rootOrder);
+        // The shared user row is the durability boundary. Validate structured
+        // routing above before this append so malformed machine selectors never
+        // enter the transcript or reach a provider.
+        let persistedUserClientMessageId = null;
+        if (!options.internal) {
+          const persistedUser = loaded.conversationStore.append({
+            role: 'user',
+            content: prompt,
+            sessionId,
+            threadId: 'main',
+            clientMessageId: messageId,
+            causalRootId: messageId,
+            userAuthored: true,
+          });
+          persistedUserClientMessageId = persistedUser?.clientMessageId || messageId;
+        }
+        const report = coordinator.ingest({
+          id: messageId,
+          from: recovery ? 'tool' : 'user',
+          role: recovery ? 'assistant' : 'user',
+          text: recovery ? '[Background task result]' : prompt,
+          ...(recovery ? {
+            internal: true,
+            taskId: options.taskId || null,
+            meta: {
+              threadId: options.meta?.threadId || 'main',
+              injectedBy: 'task_result',
+              routeTargetVpId: recovery.vpId,
+              taskResultLineage: recovery.lineage,
+            },
+            _cliTaskResult: {
+              prompt,
+              recoveryPrompt: options.recoveryPrompt,
+              originalPrompt: options.originalPrompt,
+              threadId: options.meta?.threadId,
+            },
+          } : {}),
+          ...(!recovery && routingIntent ? { _routingIntent: routingIntent } : {}),
+          ...(persistedUserClientMessageId ? { _persistedUserClientMessageId: persistedUserClientMessageId } : {}),
+          _sceneId: sceneId,
+          _cliRootOrder: rootOrder,
+          _cliCausalRootId: causalRootId,
+          _cliTurnContext: turnContext,
+        });
+        const results = [];
+        let cursor = 0;
+        while (cursor < turnContext.tasks.length) {
+          const batch = turnContext.tasks.slice(cursor);
+          cursor += batch.length;
+          const completed = await Promise.all(batch);
+          results.push(...completed);
+          enqueueRouteForwardReturns(completed, turnContext);
+          await Promise.resolve();
+        }
+        return { report, results };
       } finally {
         // A VP callback can throw while siblings are still writing durable rows
         // or queueing handoffs. Do not release admission until they all settle.
         try {
           let settled = 0;
-          while (settled < turnContext.tasks.length) {
+          while (turnContext && settled < turnContext.tasks.length) {
             const batch = turnContext.tasks.slice(settled);
             settled += batch.length;
             await Promise.allSettled(batch);
           }
         } finally {
-          activeTurnContexts.delete(cancellationId);
+          if (turnContext) activeTurnContexts.delete(turnContext.cancellationId);
           release();
         }
       }

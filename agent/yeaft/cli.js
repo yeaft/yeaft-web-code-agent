@@ -995,13 +995,18 @@ async function runStreamJson(config, args) {
   // An ad-hoc stream-json conversation has exactly one Engine and no VP roster.
   // Serialize both root turns and late task-result rescues on that same stable
   // process owner so a completion cannot race another query or invent a VP id.
-  const runSingleEngineTurn = (turnOptions) => {
-    const turn = singleEngineTail.catch(() => {}).then(() => runStreamTurn({
-      engine,
-      vpPersona: singleEngineVpPersona,
-      query: taskRecovery.query,
-      ...turnOptions,
-    }));
+  const runSingleEngineTurn = (turnOptions, prepare = null) => {
+    const turn = singleEngineTail.catch(() => {}).then(() => {
+      const prepared = prepare ? prepare() : {};
+      if (!prepared) return null;
+      return runStreamTurn({
+        engine,
+        vpPersona: singleEngineVpPersona,
+        query: taskRecovery.query,
+        ...turnOptions,
+        ...prepared,
+      });
+    });
     singleEngineTail = turn;
     return turn;
   };
@@ -1016,22 +1021,21 @@ async function runStreamJson(config, args) {
   const rescueTaskResult = async (context) => {
     const taskId = context?.task?.id;
     if (!taskId || !context?.content || rescuedTaskIds.has(taskId)) return false;
-    if (context.sessionId !== sessionId) return false;
-    if (sessionRunner && !context.vpId) return false;
+    if (context.sessionId !== sessionId || context.task.sessionId !== sessionId) return false;
+    const source = context.task.source;
+    const rawThread = source?.threadId || context.task.runtime?.threadId || 'main';
+    if (rawThread !== context.threadId) return false;
+    const rawOwner = context.task.ownerVpId ?? null;
+    if (rawOwner !== context.vpId || (sessionRunner ? !rawOwner : rawOwner !== null)) return false;
     const recoveredOwner = taskRecoveryOwners.get(taskId);
     if (recoveredOwner && (recoveredOwner.sessionId !== context.sessionId
         || recoveredOwner.vpId !== context.vpId || recoveredOwner.threadId !== context.threadId)) return false;
-    const source = context.task?.source;
-    const lineage = [source?.causalRootId, source?.userTurnId, source?.turnId].filter(Boolean);
     rescuedTaskIds.add(taskId);
     taskRecoveryOwners.delete(taskId);
     try {
       // Wait for the source query's terminal evidence, not for another turn
       // on the same Engine. Undelivered events can arrive during its teardown.
       const recoveryPrompt = await renderCliTaskRecovery(recoveredOwner?.snapshot, context.task);
-      if (source?.workDir && source.workDir !== resolve(sessionRunner?.meta.workDir || workDir)) return false;
-      if (lineage.length && readSessionTurnDeletions(loaded.yeaftDir, sessionId).operations
-        .some(op => lineage.some(id => op.referenceIds.includes(id)))) return false;
       const common = {
         prompt: context.content,
         ...(recoveryPrompt ? { originalPrompt: recoveredOwner.snapshot.originalTask } : {}),
@@ -1050,23 +1054,31 @@ async function runStreamJson(config, args) {
             ...common,
             query: taskRecovery.query,
             recoveryPrompt,
+            taskSource: source,
             internal: true,
-            sceneId: context.task.source?.sceneId || null,
-            meta: {
-              injectedBy: 'task_result',
-              routeTargetVpId: context.vpId,
-              threadId: context.threadId || 'main',
-            },
+            sceneId: source?.sceneId || null,
+            meta: { threadId: context.threadId },
             routingIntent: { targetVpIds: [context.vpId], explicit: true },
           })
         : await runSingleEngineTurn({
             ...common,
             ...(recoveryPrompt ? { prompt: recoveryPrompt } : {}),
-            messages: recoveryPrompt ? [] : loadStreamHistory(),
+            inboundEnvelope: { msg: { meta: { injectedBy: 'task_result' } } },
+            causalRootId: source?.causalRootId || source?.userTurnId || null,
             threadId: context.threadId || 'main',
             userAlreadyPersisted: true,
+          }, () => {
+            // Bootstrap can assign a formal roster while waiting on the single engine tail.
+            if (sessionRunner || rawOwner !== null
+                || loadSessionMeta(join(sessionsRoot(loaded.yeaftDir), sessionId))) return null;
+            if (source?.workDir && source.workDir !== workDir) return null;
+            const lineage = [source?.causalRootId, source?.userTurnId, source?.turnId].filter(Boolean);
+            if (lineage.length && readSessionTurnDeletions(loaded.yeaftDir, sessionId).operations
+              .some(op => lineage.some(id => op.referenceIds.includes(id)))) return null;
+            return { messages: recoveryPrompt ? [] : loadStreamHistory() };
           });
-      hadError ||= result?.is_error === true;
+      if (!result) return false;
+      hadError ||= result.is_error === true;
       return true;
     } catch (error) {
       hadError = true;

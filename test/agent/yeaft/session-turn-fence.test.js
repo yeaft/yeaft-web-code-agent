@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { createCliSessionRunner } from '../../../agent/yeaft/cli-session-runner.js';
+import { runStreamSessionTurn } from '../../../agent/yeaft/stdio-protocol.js';
 import { ConversationStore } from '../../../agent/yeaft/conversation/persist.js';
 import { closeConversationHistoryIndexes } from '../../../agent/yeaft/conversation/history-index.js';
 import { createSession, openSession, pruneDeletedCoordinatorMessages } from '../../../agent/yeaft/sessions/session-store.js';
@@ -88,3 +89,117 @@ it('fences deletion against queued CLI work across processes and resumes from th
     handle.close();
   }
 });
+
+
+it.each([false, true])('binds recovery evidence to each actual envelope (internal=%s)', async (internal) => {
+  const { root, handle } = session();
+  const store = new ConversationStore(root);
+  const requests = [];
+  const runner = createCliSessionRunner({
+    loaded: { yeaftDir: root, conversationStore: store }, sessionId, workDir: root,
+    personaFactory: () => ({}), engineFactory: () => ({}),
+  });
+  const routingIntent = { targetVpIds: ['alpha'], explicit: true };
+  const human = 'original user instructions';
+  const privateResult = 'raw task log with confidential field';
+  const handoff = 'specific delegated work';
+  const anchor = internal ? store.append({
+    sessionId, role: 'user', content: human, clientMessageId: 'source-root', causalRootId: 'source-root',
+  }) : null;
+  try {
+    const result = await runStreamSessionTurn({
+      runner, sessionId, routingIntent, internal, write() {},
+      prompt: internal ? privateResult : human,
+      ...(internal ? {
+        taskId: 'task_1', recoveryPrompt: 'bounded recovery evidence', originalPrompt: human,
+        taskSource: { causalRootId: 'source-root', turnId: 'source-vp-turn', workDir: root },
+        meta: { threadId: 'task-origin-thread' },
+      } : {}),
+      async *query(_engine, opts, originalPrompt) {
+        const { senderVpId: vp, inboundEnvelope, prompt, causalRootId, router, threadId } = opts;
+        const injectedBy = inboundEnvelope.msg.meta.injectedBy;
+        requests.push({ vp, injectedBy, prompt, originalPrompt, causalRootId, threadId });
+        if (requests.length === 1) {
+          expect(router.forward({ from: vp, to: 'beta', text: handoff, inboundEnvelope }).ok).toBe(true);
+          yield { type: 'turn_end', terminal: true, stopReason: 'tool_handoff' };
+        } else {
+          if (internal) store.append({ sessionId, role: 'assistant', content: 'delegated output',
+            causalRootId, turnId: opts.vpTurnId, speakerVpId: vp, threadId });
+          yield { type: 'text_delta', text: 'delegated output' };
+        }
+      },
+    });
+    expect(result.is_error).toBe(false);
+    expect(requests).toHaveLength(3);
+    expect(requests[0]).toMatchObject({ vp: 'alpha', originalPrompt: human,
+      prompt: internal ? 'bounded recovery evidence' : human,
+      threadId: internal ? 'task-origin-thread' : 'main' });
+    expect(requests[1]).toMatchObject({ vp: 'beta', injectedBy: 'route_forward', prompt: handoff, originalPrompt: handoff });
+    expect(requests[2]).toMatchObject({ vp: 'alpha', injectedBy: 'route_forward_result',
+      prompt: expect.stringContaining('delegated output') });
+    expect(requests[2].originalPrompt).toBe(requests[2].prompt);
+    expect(requests.map(row => row.causalRootId)).toEqual(Array(3).fill(internal ? 'source-root' : requests[0].causalRootId));
+    if (internal) {
+      const durable = readFileSync(join(handle.dir, 'messages', '000001.jsonl'), 'utf8');
+      expect(durable).not.toContain(privateResult);
+      expect(durable).not.toContain('bounded recovery evidence');
+      expect([...handle.streamMessages()]).toHaveLength(3);
+      expect(store.loadAllBySession(sessionId)).toHaveLength(3);
+      store.deleteSessionTurn(sessionId, anchor.id);
+      expect(store.loadAllBySession(sessionId)).toEqual([]);
+      expect([...handle.streamMessages()]).toEqual([]);
+    }
+  } finally {
+    await runner.close();
+    handle.close();
+  }
+});
+
+it.each(['unrelated deletion', 'source deletion', 'workspace changed', 'owner replaced'])(
+  'rechecks task recovery after the deletion fence: %s', async (change) => {
+    const { root, handle } = session();
+    const store = new ConversationStore(root);
+    const append = id => store.append({ sessionId, role: 'user', content: id, clientMessageId: id, causalRootId: id });
+    const source = append('source');
+    const unrelated = append('unrelated');
+    const calls = [];
+    const runner = createCliSessionRunner({
+      loaded: { yeaftDir: root, conversationStore: store }, sessionId, workDir: root,
+      personaFactory: () => ({}), engineFactory: () => ({ async *query(options) { calls.push(options); } }),
+    });
+    const rescue = target => runner.run('private task output', {
+      internal: true, taskId: 'task_2', taskSource: { causalRootId: 'source', workDir: root },
+      routingIntent: { targetVpIds: [target] },
+    });
+    const release = tryAcquireSessionTurnDeletion(handle.dir);
+    expect(release).toBeTypeOf('function');
+    try {
+      const recovery = rescue('alpha');
+      try {
+        if (change === 'unrelated deletion') store.deleteSessionTurn(sessionId, unrelated.id);
+        if (change === 'source deletion') store.deleteSessionTurn(sessionId, source.id);
+        if (change === 'workspace changed') handle.saveMeta({ ...handle.getMeta(), workDir: join(root, 'changed') });
+        if (change === 'owner replaced') handle.saveMeta({ ...handle.getMeta(), roster: ['vp-alpha', 'beta'], defaultVpId: 'beta' });
+        expect(calls).toEqual([]);
+      } finally { release(); }
+      const result = await recovery;
+      if (change === 'unrelated deletion') {
+        expect(result.report.dispatched).toEqual(['alpha']);
+        expect([...handle.streamMessages()].map(row => row.text)).toEqual(['[Background task result]']);
+        expect(calls).toHaveLength(1);
+        expect(calls[0]).toMatchObject({ prompt: 'private task output', causalRootId: 'source' });
+        // User selectors may resolve vp-alpha to alpha, but internal owners never do.
+        expect(await rescue('vp-alpha')).toBeNull();
+        expect(calls).toHaveLength(1);
+      } else {
+        expect(result).toBeNull();
+        expect(calls).toEqual([]);
+        expect([...handle.streamMessages()]).toEqual([]);
+      }
+    } finally {
+      release();
+      await runner.close();
+      handle.close();
+    }
+  },
+);
