@@ -150,7 +150,7 @@ function parseToolInput(argumentsJson, codec) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new LLMToolInputError('OpenAI returned non-object tool input');
   }
-  return decodeResponsesInput(input, codec);
+  return decodeResponsesInput(input, codec, argumentsJson);
 }
 
 // Match the bounded UnifiedToolCall identity accepted by the provider collector.

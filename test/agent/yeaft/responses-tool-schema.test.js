@@ -42,6 +42,109 @@ function strictSchema(schema, path, root = true) {
 }
 
 describe('Responses strict tool boundary', () => {
+  it('groups common built-ins without changing native input, descriptions, or external same-name tools', async () => {
+    const registry = createFullRegistry();
+    const fixtures = [
+      ['Bash', { command: 'echo "options": text' }, { background: false, timeout_ms: 0, taskTitle: '' }],
+      ['Grep', { pattern: 'needle' }, { path: 'src', output_mode: 'content', context: 0, fixed_strings: false }],
+      ['FileRead', { file_path: 'x' }, { offset: 0, limit: 1 }],
+      ['WebFetch', { url: 'https://example.test/' }, {}],
+      ['ReadTaskLog', { taskId: 'id' }, { offset: 0, tail: false }],
+    ];
+    const tools = registry.getToolDefs('en').filter(t => fixtures.some(([name]) => name === t.name));
+    expect(tools.map(t => t.name).sort()).toEqual(fixtures.map(([name]) => name).sort());
+    const before = structuredClone(tools);
+    vi.stubGlobal('fetch', vi.fn(async (_url, req) => {
+      const body = JSON.parse(req.body);
+      const items = fixtures.map(([name, base, options], i) => {
+        const source = tools.find(t => t.name === name).parameters;
+        const t = body.tools.find(t => t.name === name);
+        expect(t.strict).toBe(true);
+        strictSchema(t.parameters, name);
+        expect(t.parameters.required).toEqual([...source.required, 'options']);
+        const group = t.parameters.properties.options;
+        expect(group.type).toEqual(['object', 'null']);
+        expect(group.required).toEqual(Object.keys(source.properties).filter(key => !source.required.includes(key)));
+        for (const key of group.required) expect(group.properties[key].description).toBe(source.properties[key].description);
+        const dense = Object.fromEntries(group.required.map(key => [key, options[key] ?? null]));
+        return callItem(name, { ...base, options: Object.keys(options).length ? dense : null }, i);
+      });
+      return json(done(items));
+    }));
+    const result = await collect(responses().stream({ ...params, tools }));
+    expect(result.filter(e => e.type === 'tool_call').map(({ name, input }) => [name, input]))
+      .toEqual(fixtures.map(([name, base, options]) => [name, { ...base, ...options }]));
+    expect(tools).toEqual(before);
+
+    const bash = tools.find(t => t.name === 'Bash');
+    const external = asFunction({ ...bash, parameters: { ...bash.parameters, additionalProperties: false } });
+    vi.stubGlobal('fetch', vi.fn(async (_url, req) => {
+      const [wire] = JSON.parse(req.body).tools;
+      expect(wire.parameters.properties).not.toHaveProperty('options');
+      expect(wire.parameters.properties).toHaveProperty('background');
+      return json(done([callItem('Bash', { command: 'echo external', background: false })]));
+    }));
+    const externalResult = await collect(responses().stream({ ...params, tools, extraBody: { tools: [external] } }));
+    expect(externalResult.find(e => e.type === 'tool_call')?.input).toEqual({ command: 'echo external', background: false });
+  });
+
+  it('replays original wire items (including pre-grouped flat history) and reconstructs native-only history', async () => {
+    const tools = createFullRegistry().getToolDefs().filter(t => t.name === 'Bash');
+    const adapter = responses();
+    const requestIdentity = { instanceScope: 'i', ownerScope: 'o', sessionId: 's', vpId: 'v', threadId: 'main' };
+    const command = 'echo ok';
+    const background = false;
+    const grouped = callItem('Bash', { command, options: { background } });
+    const flat = callItem('Bash', { command, background });
+    for (const [item, initialTools] of [[grouped, tools], [flat, []], [flat, tools]]) {
+      vi.stubGlobal('fetch', vi.fn(async () => json(done([item]))));
+      const events = await collect(adapter.stream({ ...params, requestIdentity, tools: initialTools }));
+      expect(events.find(e => e.type === 'tool_call')?.input).toEqual({ command, background });
+      const state = events.find(e => e.type === 'provider_state')?.providerState;
+      expect(state?.items).toEqual([item]);
+      const toolCalls = [{ id: item.call_id, name: item.name, input: { command, background } }];
+      for (const providerState of [state, undefined]) {
+        const messages = [...params.messages, { role: 'assistant', content: '', toolCalls, providerState },
+          { role: 'tool', toolCallId: item.call_id, content: 'ok' }];
+        const fetch = vi.fn(async () => json(done()));
+        vi.stubGlobal('fetch', fetch);
+        expect((await collect(adapter.stream({ ...params, requestIdentity, tools, messages }))).at(-1).type).toBe('stop');
+        const wire = JSON.parse(fetch.mock.calls[0][1].body).input.find(i => i.type === 'function_call');
+        if (providerState) expect(wire).toEqual(item);
+        else expect(JSON.parse(wire.arguments)).toEqual({ command, options: { cwd: null, timeout_ms: null,
+          background, persistent: null, taskTitle: null } });
+      }
+    }
+  });
+
+  it.each([
+    '{"command":"echo ok","options":[true]}',
+    '{"command":"echo ok","options":"{}"}',
+    '{"command":"echo ok","options":{"command":"echo override"}}',
+    '{"command":"echo ok","options":{"__proto__":{"background":true}}}',
+    '{"command":"echo ok","options":{"unknown":null}}',
+    '{"command":"echo ok","options":{"background":"false"}}',
+    '{"command":"echo ok","background":true,"options":null}',
+    '{"command":"echo ok","background":null,"options":{"background":false}}',
+    '{"command":"echo ok","options":{"background":false,"backgr\\u006fund":true}}',
+    '{"command":"echo ok","options":{"persistent":true},"options":null}',
+    '{"command":"echo ok","co\\u006dmand":"echo override","options":null}',
+  ])('withholds the whole batch on invalid Bash options: %s', async args => {
+    const tools = createFullRegistry().getToolDefs().filter(t => t.name === 'Bash');
+    const good = callItem('Bash', { command: 'echo first', options: null });
+    const bad = { ...callItem('Bash', {}, '2'), arguments: args };
+    for (const reply of [() => json(done([good, bad])), () => sse([
+      { type: 'response.output_item.done', output_index: 0, item: good },
+      { type: 'response.output_item.done', output_index: 1, item: bad },
+      { type: 'response.completed', response: done([good]) },
+    ])]) {
+      vi.stubGlobal('fetch', vi.fn(async () => reply()));
+      const events = await collect(responses().stream({ ...params, tools }));
+      expect(events.map(e => e.type)).toEqual(['usage', 'error']);
+      expect(events.at(-1)).toMatchObject({ error: expect.any(LLMToolInputError), retryable: false });
+    }
+  });
+
   it('sends every registered Session, Person and Work Center function as strict without mutating its source contract', async () => {
     const source = createFullRegistry();
     source.registerAll([mcpListTools, mcpCallTool]);
