@@ -6429,7 +6429,10 @@ export class Engine {
             isError = toolErrorOutput === 'json-error-envelope' && isToolErrorOutput(output);
             // Publication acknowledgement waits for its strict durable write below.
             if (!pendingPresentations.has(tc.id)) {
-              yield { type: 'tool_end', id: tc.id, name: tc.name, output, displayImages, isError, threadId: this.currentThreadId };
+              // Parallel executions can finish long before their ordered delivery.
+              const durationMs = readyParallelExecution?.durationMs ?? (Date.now() - toolStartTime);
+              yield { type: 'tool_end', id: tc.id, name: tc.name, output, displayImages, isError,
+                ...(readyParallelExecution?.shared ? {} : { durationMs }), threadId: this.currentThreadId };
             }
             if (displayImages.some(image => image.deliveryQueued === true)
                 && lastPersistedAssistantMessage

@@ -132,6 +132,8 @@ printf '%s\n' '{"type":"user","message":{"role":"user","content":"List the repos
       --output-format stream-json
 ```
 
+Tool result events may include `duration_ms` (elapsed time for this tool call, not the interval between API requests). Parallel calls overlap. Background launches measure dispatch, not job completion. A missing duration is unknown, not zero.
+
 Stdout is JSONL. Events include Session/turn identity and may include text/thinking deltas, skill loads, tool start/result, todo updates, usage, turn stop, result, or error. If a tool needs human input, stream-json input is required so the caller can return an answer. Treat engine events as authoritative rather than reconstructing state from display text.
 
 `result.usage` (or `vp_results[].usage`) includes reported usage from sub-agent work that settled before the result. `total_input_tokens` includes cached input across the parent and children; `sub_agent_input_tokens` and `sub_agent_output_tokens` are already included in the totals. The cache-detail fields describe the parent only. A `sub_agent_usage` frame is a cumulative snapshot for its exact `turn_id`, not a delta; it can arrive after that turn's result if a child is still running. Ordinary `usage` frames still describe individual parent model calls.

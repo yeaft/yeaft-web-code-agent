@@ -339,6 +339,53 @@ async function assertActiveToolImageProjection() {
   });
 }
 
+describe('active tool image comparison budget', () => {
+  it('keeps the image prefix stable through successive comparisons and detail crops without recoding', async () => {
+    // Header-only fixtures: the projector estimates dimensions and size without decoding.
+    const makeShot = (id, size, width, height) => {
+      const bytes = Buffer.alloc(size, id);
+      bytes.write('GIF89a');
+      bytes.writeUInt16LE(width, 6);
+      bytes.writeUInt16LE(height, 8);
+      return { type: 'image', source: { type: 'base64', media_type: 'image/gif', data: bytes.toString('base64') } };
+    };
+    const batches = [110, 150, 180, 180, 80, 80].map((sizeKiB, batch) => {
+      const detail = batch >= 4;
+      const id = `view-${batch}`;
+      const shots = Array.from({ length: detail ? 1 : 5 }, (_, slot) =>
+        makeShot(batch * 5 + slot, sizeKiB * 1024, 650, detail ? 400 : 800));
+      return [call(id), result(id, ...shots)];
+    });
+    const imagePolicy = requestImagePolicy('openai-responses');
+    const preview = vi.fn();
+    const project = createActiveToolImageProjector({ preview });
+    const budget = activeToolImageBudget({ imagePolicy, contextWindow: 200_000 });
+    const tape = [];
+    let previous = [];
+    for (const batch of batches) {
+      tape.push(...batch);
+      const next = await project(tape, { budget });
+      expect(previous.findIndex((row, index) => row !== next.messages[index])).toBe(-1);
+      expect(next.messages === tape).toBe(true);
+      expect(next).toMatchObject({ count: imageParts(tape).length, staleImages: 0, previewImages: 0 });
+      previous = next.messages.slice();
+    }
+    expect(preview).not.toHaveBeenCalled();
+
+    for (const protocol of ['openai-chat-completions', 'anthropic', 'gemini']) {
+      expect(activeToolImageBudget({ imagePolicy: requestImagePolicy(protocol) })).not.toHaveProperty('comparisonBytes');
+    }
+    const byBody = await project(tape, { budget: activeToolImageBudget({ imagePolicy, mediaByteBudget: 3 * 1024 * 1024 }) });
+    expect(byBody.bytes).toBeLessThanOrEqual(3 * 1024 * 1024);
+    expect(byBody.count).toBeLessThan(22);
+    expect(byBody.messages[1].content[1].text).toContain('encoded size');
+    const byContext = await project(tape, { budget: activeToolImageBudget({ imagePolicy, contextWindow: 128_000 }) });
+    expect(byContext.count).toBeLessThan(22);
+    expect(byContext.messages[1].content[1].text).toContain('visual tokens');
+    expect(byContext.messages.at(-1)).toBe(tape.at(-1));
+  });
+});
+
 describe('bounded active-context rollover', () => {
   it('projects image evidence and visible facts within budget without rewriting the source or losing identity and instructions', async () => {
     await assertActiveToolImageProjection();

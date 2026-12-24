@@ -7,6 +7,9 @@ import { estimateContentPartTokens } from './history-window.js';
 const RECENT_TOOL_BATCHES = 3;
 export const MAX_REQUEST_IMAGES = 5;
 const TOOL_IMAGE_BASE64_CHARS = 3 * 1024 * 1024;
+// Responses comparisons can reuse an unchanged prefix across batches. Only
+// extend retention past the first five views, within the visual and wire caps.
+const MULTI_TOOL_IMAGE_BASE64_CHARS = 6 * 1024 * 1024;
 // If previewing fails, a single recent original can still be useful. Do not
 // combine this exception with other active tool images or bypass the route fitter.
 const SINGLE_IMAGE_BASE64_CHARS = 8 * 1024 * 1024;
@@ -30,6 +33,8 @@ export function activeToolImageBudget({ imagePolicy, count = imagePolicy?.count 
     toolImages: imagePolicy?.toolImages ?? true,
     estimate: imagePolicy?.anthropicLimits ? 'anthropic' : imagePolicy ? 'generic' : null,
     bytes: Math.min(mediaByteBudget, TOOL_IMAGE_BASE64_CHARS),
+    ...(imagePolicy?.retainComparisonPrefix && count > MAX_REQUEST_IMAGES
+      ? { comparisonBytes: Math.min(mediaByteBudget, MULTI_TOOL_IMAGE_BASE64_CHARS) } : {}),
     singleBytes: Math.min(mediaByteBudget, SINGLE_IMAGE_BASE64_CHARS),
     visualTokens,
   };
@@ -41,7 +46,8 @@ const combined = (a, b) => ({ count: a.count + b.count, bytes: a.bytes + b.bytes
 const charge = (usage, image) => Object.assign(usage, combined(usage, image));
 function limitReached(usage, image, budget, ignoreVisual = false) {
   if (usage.count >= budget.count) return 'count';
-  const bytesLimit = usage.count === 0 ? budget.singleBytes : budget.bytes;
+  const bytesLimit = usage.count === 0 ? budget.singleBytes
+    : usage.count >= MAX_REQUEST_IMAGES ? budget.comparisonBytes ?? budget.bytes : budget.bytes;
   if (usage.bytes + image.bytes > bytesLimit) return 'bytes';
   if (!ignoreVisual && usage.visualTokens + image.visualTokens > budget.visualTokens) return 'visual_tokens';
   return null;

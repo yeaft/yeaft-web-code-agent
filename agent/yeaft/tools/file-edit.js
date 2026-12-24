@@ -9,7 +9,7 @@ import { matchesSnapshot, readSnapshotBytes } from './file-snapshot.js';
 import { defineTool } from './types.js';
 import { createHash } from 'node:crypto';
 import { constants, lstatSync, realpathSync } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { lstat, open, realpath, statfs } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isUtf8 } from 'node:buffer';
 
@@ -22,6 +22,8 @@ const MAX_SOURCE_BYTES = 16 * 1024 * 1024;
 const MAX_SCAN = 64 * 1024 * 1024;
 const PREFLIGHT_TIMEOUT_MS = 90_000;
 const STAT = { bigint: true };
+const OVERLAYFS = 0x794c7630;
+const SAFE_OPEN = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const VERSION_PATTERN = /^[0-9a-fA-F]{16}$/;
 const fail = (error, hint, errorEffect = 'none') => JSON.stringify({ errorEffect, error, ...(hint && { hint }) });
 
@@ -257,15 +259,22 @@ async function writeBytes(file, bytes, previousLength) {
   await file.sync();
 }
 
-async function commitEdit({ file, path, requestedParent, parent, directory, entry, bytes, content, check, start }) {
-  check();
-  const before = await file.stat(STAT);
-  if (!sameSnapshot(entry, before) || !await matchesSnapshot(file, bytes, check)) throw changedOnDisk();
-  const after = await file.stat(STAT);
+async function commitEdit({ file, openForCommit, path, requestedParent, parent, directory, entry, bytes, content, check, start }) {
   const current = name => lstatSync(name, { ...STAT, throwIfNoEntry: false });
+  const sameParent = () => realpathSync.native(requestedParent) === parent && sameNode(directory, current(parent));
+  check();
+  if (openForCommit) {
+    // OverlayFS can copy up a lower-layer file on O_RDWR, advancing ctime
+    // without changing its identity or bytes. Allow that drift only across
+    // the writable open, against a snapshot taken on a read-only descriptor.
+    if (!sameParent() || !sameSnapshot(entry, current(path))) throw changedOnDisk();
+    file = await openForCommit();
+  }
+  const before = await file.stat(STAT);
+  if (!sameSnapshot(entry, before, Boolean(openForCommit)) || !await matchesSnapshot(file, bytes, check)) throw changedOnDisk();
+  const after = await file.stat(STAT);
   if (!sameSnapshot(before, after, process.platform === 'win32')
-    || realpathSync.native(requestedParent) !== parent || !sameNode(directory, current(parent))
-    || !sameSnapshot(after, current(path))) throw changedOnDisk();
+    || !sameParent() || !sameSnapshot(after, current(path))) throw changedOnDisk();
 
   // No await from the last path check through write admission. External writers
   // remain uncoordinated, but cannot redirect writes to a replacement inode.
@@ -308,9 +317,8 @@ function withPreflightDeadline(signal, edit) {
   })]).finally(() => clearTimeout(timer));
 }
 
-async function editOpenFile({ file, path, absPath, requestedParent, parent, directory, entry, replacements,
+async function editSnapshot({ file, openForCommit, path, absPath, requestedParent, parent, directory, snapshot, replacements,
   batch, target, expectedVersion, stop, check, start }) {
-  const snapshot = await readSnapshot(file, entry, check);
   const { bytes } = snapshot;
   check();
   // FileRead reports the first 16 hex digits of SHA-256 over UTF-8 text.
@@ -323,7 +331,7 @@ async function editOpenFile({ file, path, absPath, requestedParent, parent, dire
   const content = Buffer.from(plan.newContent, 'utf8');
   check();
   await serializeCommit(snapshot.entry, stop, () => commitEdit({
-    file, path, requestedParent, parent, directory, entry: snapshot.entry, bytes, content, check, start,
+    file, openForCommit, path, requestedParent, parent, directory, entry: snapshot.entry, bytes, content, check, start,
   }));
   return JSON.stringify({
     success: true,
@@ -385,8 +393,8 @@ Set replace_all: true only when every matching occurrence should change. LF and 
         minItems: 1, maxItems: MAX_EDITS,
         items: { type: 'object', properties: editProperties, required: ['old_string', 'new_string'] },
         description: {
-          en: 'Related edits matched against the same original snapshot; omit all top-level replacement fields',
-          zh: '基于同一原始快照的关联编辑；使用时省略所有顶层替换字段',
+          en: 'Related edits matched against the same original snapshot; omit top-level old_string/new_string. If present, top-level replace_all must be false and has no effect.',
+          zh: '基于同一原始快照的关联编辑；省略顶层 old_string/new_string。顶层 replace_all 若提供，必须为 false 且不起作用。',
         },
       },
       expected_version: {
@@ -411,8 +419,9 @@ Set replace_all: true only when every matching occurrence should change. LF and 
       return fail('expected_version must be a 16-digit hexadecimal observed version');
     }
     const batch = edits !== undefined;
-    if (batch && Object.keys(editProperties).some(key => input[key] !== undefined)) {
-      return fail('Supply either edits or top-level old_string/new_string/replace_all, not both.');
+    if (batch && (input.old_string !== undefined || input.new_string !== undefined
+      || (input.replace_all !== undefined && input.replace_all !== false))) {
+      return fail('Supply either edits or top-level old_string/new_string, not both. With edits, top-level replace_all must be omitted or false.');
     }
     if (batch && (!Array.isArray(edits) || edits.length === 0)) return fail('edits must be a non-empty array');
     if (batch && edits.length > MAX_EDITS) return fail(`At most ${MAX_EDITS} edits are allowed`);
@@ -437,6 +446,7 @@ Set replace_all: true only when every matching occurrence should change. LF and 
     const absPath = resolve(ctx?.cwd || process.cwd(), file_path);
     return withPreflightDeadline(ctx?.signal, async (stop, check, admit) => {
       let file;
+      let writable;
       let attempted = false;
       let result;
       let failure;
@@ -449,11 +459,18 @@ Set replace_all: true only when every matching occurrence should change. LF and 
         const path = join(parent, basename(absPath));
         const entry = await lstat(path, STAT);
         checkEntry(entry);
+        const overlay = process.platform === 'linux' && (await statfs(path)).type === OVERLAYFS;
         check();
-        // No truncation and no second path-based open for mutation.
-        file = await open(path, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+        file = await open(path, (overlay ? constants.O_RDONLY : constants.O_RDWR) | SAFE_OPEN);
         check();
-        result = await editOpenFile({ file, path, absPath, requestedParent, parent, directory, entry,
+        const snapshot = await readSnapshot(file, entry, check);
+        // Keep the original descriptor open so its inode can't be recycled
+        // between the read snapshot and the writable open.
+        const openForCommit = overlay ? async () => {
+          writable = await open(path, constants.O_RDWR | SAFE_OPEN);
+          return writable;
+        } : undefined;
+        result = await editSnapshot({ file, openForCommit, path, absPath, requestedParent, parent, directory, snapshot,
           replacements, batch, target, expectedVersion: expected_version, stop, check, start: () => {
             admit();
             attempted = true;
@@ -462,10 +479,13 @@ Set replace_all: true only when every matching occurrence should change. LF and 
       } catch (error) {
         failure = error instanceof Error ? error : new Error(String(error));
       }
-      try {
-        await file?.close();
-      } catch (error) {
-        failure = new Error(`${failure ? `${failure.message}. ` : ''}Could not close the file: ${error.message}`);
+      for (const handle of [writable, file]) {
+        if (!handle) continue;
+        try {
+          await handle.close();
+        } catch (error) {
+          failure = new Error(`${failure ? `${failure.message}. ` : ''}Could not close the file: ${error.message}`);
+        }
       }
       if (failure) return fail(
         !attempted && failure.code === 'ENOENT' ? `File not found: ${absPath}` : `Failed to edit file: ${failure.message ?? failure}`,

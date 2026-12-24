@@ -377,6 +377,7 @@ export function createStreamProjector({
           name: event.name,
           content: event.output,
           is_error: !!event.isError,
+          ...(Number.isFinite(event.durationMs) && event.durationMs >= 0 ? { duration_ms: event.durationMs } : {}),
           ...(Array.isArray(event.displayImages) && event.displayImages.length > 0
             ? { display_images: event.displayImages }
             : {}),

@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as previews from '../../../../agent/yeaft/image-preview.js';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -115,6 +116,37 @@ describe('ViewImage owned Session attachments', () => {
 });
 
 describe('ViewImage ordered batch and transforms', () => {
+  it('overlaps two isolated decoders, preserves input order and drains both on abort', async () => {
+    const { ctx } = fixture();
+    const paths = ['first.png', 'second.png', 'third.png'];
+    for (const path of paths) writeFileSync(join(ctx.cwd, path), png);
+    const pending = [];
+    const decode = vi.spyOn(previews, 'validateViewImage').mockImplementation(() => new Promise(resolve => pending.push(resolve)));
+    const run = signal => viewImage.execute({ file_paths: paths }, { ...ctx, signal });
+    const controller = new AbortController();
+    try {
+      const result = run();
+      await vi.waitFor(() => expect(pending).toHaveLength(2));
+      pending[1](true);
+      pending[0](false);
+      await vi.waitFor(() => expect(pending).toHaveLength(3));
+      pending[2](true);
+      expect(JSON.parse(await result).images.map(item => item.code || item.path)).toEqual([
+        'image_decode_failed', join(ctx.cwd, paths[1]), join(ctx.cwd, paths[2]),
+      ]);
+      const aborted = run(controller.signal);
+      await vi.waitFor(() => expect(pending).toHaveLength(5));
+      controller.abort();
+      pending[3](true);
+      pending[4](true);
+      await expect(aborted).rejects.toMatchObject({ name: 'LLMAbortError' });
+      expect(decode).toHaveBeenCalledTimes(5);
+    } finally {
+      decode.mockRestore();
+      for (const finish of pending) finish(false);
+    }
+  });
+
   it('keeps slots and independent errors, including denied attachments inside broadly allowlisted roots or reached via links', async () => {
     const { ctx, image, root } = fixture();
     const own = image(), other = image('foreign');
