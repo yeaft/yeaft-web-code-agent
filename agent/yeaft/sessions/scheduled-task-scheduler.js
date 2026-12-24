@@ -54,7 +54,21 @@ export class ScheduledTaskScheduler {
       const meta = loadSessionMeta(dir);
       if (!meta || meta.id !== sessionId) throw new Error('Session not found');
       if (meta.task) this.ordinary.delete(sessionId);
-      else this.ordinary.set(sessionId, stamp(fileStat));
+      else {
+        let observed = fileStat;
+        // On Windows a filter can update ctime on the first read alone. Do
+        // not cache a post-read stamp blindly: an actual task edit between
+        // stat and read must still be noticed on the next poll.
+        if (process.platform === 'win32') {
+          const after = lstatSync(path, { bigint: true });
+          if (after.isFile() && after.dev === fileStat.dev && after.ino === fileStat.ino
+            && after.size === fileStat.size && after.mtimeNs === fileStat.mtimeNs && after.ctimeNs !== fileStat.ctimeNs) {
+            const confirmed = loadSessionMeta(dir);
+            if (confirmed?.id === sessionId && !confirmed.task) observed = after;
+          }
+        }
+        this.ordinary.set(sessionId, stamp(observed));
+      }
       return { meta, path, identity: `${stat.dev}:${stat.ino}:${meta.createdAt}` };
     } catch { throw new Error('Session not found or unsafe Session path'); }
   }
