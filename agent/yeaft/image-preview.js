@@ -14,51 +14,58 @@ const ENCODER_KILL_MS = 10_000;
 // A short queue is better than shipping a large original; a long one would
 // stall the request. After this wait the caller keeps its reference path.
 const ENCODER_WAIT_MS = 10_000;
-let active = 0;
-const waiting = [];
+// Independent FIFO slots for reading and transforming images. Holding a read
+// slot while waiting for an encoder must not block encoder admission itself.
+export function createImageSlots(limit) {
+  let active = 0;
+  const waiting = [];
 
-/** Bound CPU and memory with a short queue, not an instant refusal: answering
- * "no preview" because another Session is encoding would ship a large original.
- * Resolves true with a slot, or false after ENCODER_WAIT_MS without one. */
-async function acquireEncoder(signal) {
-  if (active < MAX_ACTIVE_ENCODERS) {
-    active++;
-    return true;
+  /** Bound CPU and memory with a short queue, not an instant refusal: answering
+   * "no preview" because another Session is encoding would ship a large original.
+   * Resolves true with a slot, or false after ENCODER_WAIT_MS without one. */
+  async function acquire(signal) {
+    if (signal?.aborted) throw new LLMAbortError();
+    if (active < limit) {
+      active++;
+      return true;
+    }
+    return new Promise((resolve, reject) => {
+      const entry = { signal };
+      const leave = () => {
+        clearTimeout(entry.timer);
+        signal?.removeEventListener('abort', entry.onAbort);
+        const index = waiting.indexOf(entry);
+        if (index >= 0) waiting.splice(index, 1);
+      };
+      entry.grant = () => {
+        leave();
+        resolve(true);
+      };
+      entry.onAbort = () => {
+        leave();
+        reject(new LLMAbortError());
+      };
+      entry.timer = setTimeout(() => {
+        leave();
+        resolve(false);
+      }, ENCODER_WAIT_MS);
+      entry.timer.unref?.();
+      signal?.addEventListener('abort', entry.onAbort, { once: true });
+      waiting.push(entry);
+    });
   }
-  return new Promise((resolve, reject) => {
-    const entry = { signal };
-    const leave = () => {
-      clearTimeout(entry.timer);
-      signal?.removeEventListener('abort', entry.onAbort);
-      const index = waiting.indexOf(entry);
-      if (index >= 0) waiting.splice(index, 1);
-    };
-    entry.grant = () => {
-      leave();
-      resolve(true);
-    };
-    entry.onAbort = () => {
-      leave();
-      reject(new LLMAbortError());
-    };
-    entry.timer = setTimeout(() => {
-      leave();
-      resolve(false);
-    }, ENCODER_WAIT_MS);
-    entry.timer.unref?.();
-    signal?.addEventListener('abort', entry.onAbort, { once: true });
-    waiting.push(entry);
-  });
-}
 
-function releaseEncoder() {
-  const next = waiting.shift();
-  if (!next) {
-    active--;
-    return;
+  function release() {
+    const next = waiting.shift();
+    if (!next) {
+      active--;
+      return;
+    }
+    next.grant(); // Hand the slot directly to the next caller.
   }
-  next.grant(); // Hand the slot directly to the next caller.
+  return { acquire, release };
 }
+const { acquire: acquireEncoder, release: releaseEncoder } = createImageSlots(MAX_ACTIVE_ENCODERS);
 
 function encodeInChild(input, mime, edge, maxBytes, signal, transform) {
   return new Promise((resolve, reject) => {
