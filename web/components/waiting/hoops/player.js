@@ -29,10 +29,14 @@ export function drawPlayer(ctx, camera, player, tone, surface) {
   ctx.strokeStyle = rgb(surface);
   ctx.lineWidth = Math.max(1.6, 1.1 / unit);
   drawContour(ctx, player.shape);
-  ctx.beginPath();
-  ctx.arc(0, 0, 7.65, 0, 2 * Math.PI);
-  ctx.stroke();
-  ctx.fill();
+  // A baked profile shares its outline with the neck and shoulders.
+  // The circular overlay would cut that connection at the jaw.
+  if (!player.integratedHead) {
+    ctx.beginPath();
+    ctx.arc(0, 0, 7.65, 0, 2 * Math.PI);
+    ctx.stroke();
+    ctx.fill();
+  }
   // The shooting arm crosses the chest and face. Keep its silhouette
   // in front of both, with the held ball drawn last by drawHoopsFrame.
   if (player.nearArm) drawContour(ctx, player.nearArm);

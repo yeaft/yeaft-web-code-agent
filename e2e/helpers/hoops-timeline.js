@@ -159,6 +159,21 @@ export async function expectHoopsTimeline() {
       }
       for (const { capture: { players: { hero }, ball, sinceRelease } } of play) {
         if (sinceRelease < -220 || sinceRelease > 250) continue;
+        // Sample the body alone, before the arm crosses the face. The neck
+        // must connect to the head but stay narrower than the skull.
+        assert.ok(hero.integratedHead, 'crossover: circular head overlay');
+        const [body] = contours(hero.shape);
+        const widthAt = y => {
+          const edges = [];
+          for (const [i, [x, a]] of body.entries()) {
+            const [u, b] = body[(i + 1) % body.length];
+            if ((a <= y) !== (b <= y)) edges.push(x + (u - x) * (y - a) / (b - a));
+          }
+          // Ignore the far arm if it also crosses this scan line.
+          return Math.min(...edges.filter(x => x > 0)) - Math.max(...edges.filter(x => x <= 0));
+        };
+        const neck = widthAt(5), head = widthAt(-2);
+        assert.ok(Number.isFinite(head) && neck > 3 && neck < head * 0.7, 'crossover: lost neck silhouette');
         assert.ok(hero.nearArm, 'crossover: missing foreground arm');
         const arm = contours(hero.nearArm).flat();
         assert.ok(arm.some(p => distance(p, [0, 11]) < 9), 'crossover: disconnected shoulder');
