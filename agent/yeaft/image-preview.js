@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { imageDimensionsFromBase64, imageMimeFromHeader } from './image-dimensions.js';
+import { imageDimensionsFromBase64, imageDimensionsFromBuffer, imageMimeFromHeader } from './image-dimensions.js';
 import { LLMAbortError } from './llm/adapter.js';
 
-const MAX_SOURCE_BYTES = 20 * 1024 * 1024;
-const MAX_SOURCE_PIXELS = 32_000_000;
+export const MAX_SOURCE_BYTES = 20 * 1024 * 1024;
+export const MAX_SOURCE_PIXELS = 32_000_000;
+export const MAX_TRANSFORM_EDGE = 2048;
 const WORKER = fileURLToPath(new URL('./image-preview-worker.js', import.meta.url));
 const supported = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const MAX_ACTIVE_ENCODERS = 2;
@@ -59,11 +60,13 @@ function releaseEncoder() {
   next.grant(); // Hand the slot directly to the next caller.
 }
 
-function encodeInChild(input, mime, edge, maxBytes, signal) {
+function encodeInChild(input, mime, edge, maxBytes, signal, transform) {
   return new Promise((resolve, reject) => {
     // Do not inherit credentials, preload flags or loader configuration.
     const env = process.platform === 'win32' && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {};
-    const child = spawn(process.execPath, ['--max-old-space-size=64', WORKER, mime, String(edge), String(maxBytes)], {
+    const args = ['--max-old-space-size=64', WORKER, mime, String(edge), String(maxBytes)];
+    if (transform) args.push(JSON.stringify(transform));
+    const child = spawn(process.execPath, args, {
       stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env,
     });
     const chunks = [];
@@ -119,4 +122,20 @@ export async function makeImagePreview(part, maxEdge, maxBase64Bytes, signal) {
     releaseEncoder();
   }
   return output ? { type: 'image', source: { type: 'base64', media_type: 'image/webp', data: output.toString('base64') } } : null;
+}
+
+/** Explicit crop/resize: unlike an automatic preview, never change the
+ * requested geometry to fit the byte budget and never fall back to the source. */
+export async function transformViewImage(input, transform, maxBytes, signal) {
+  if (signal?.aborted) throw new LLMAbortError();
+  if (input.length > MAX_SOURCE_BYTES || maxBytes < 1) return null;
+  const mime = imageMimeFromHeader(input);
+  const size = imageDimensionsFromBuffer(input);
+  if (!supported.has(mime) || !size || size.width * size.height > MAX_SOURCE_PIXELS) return null;
+  if (!await acquireEncoder(signal)) return null;
+  try {
+    return await encodeInChild(input, mime, MAX_TRANSFORM_EDGE, maxBytes, signal, transform);
+  } finally {
+    releaseEncoder();
+  }
 }

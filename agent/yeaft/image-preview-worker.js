@@ -17,7 +17,7 @@ const loaders = new Map([
   ['image/png', 'VipsForeignLoadPngBuffer'], ['image/jpeg', 'VipsForeignLoadJpegBuffer'],
   ['image/gif', 'VipsForeignLoadNsgifBuffer'], ['image/webp', 'VipsForeignLoadWebpBuffer'],
 ]);
-const [mime, edgeArg, bytesArg] = process.argv.slice(2);
+const [mime, edgeArg, bytesArg, transformArg] = process.argv.slice(2);
 const edge = Number(edgeArg), maxBytes = Number(bytesArg);
 if (!loaders.has(mime) || !Number.isSafeInteger(edge) || edge < 1 || edge > 8000
     || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 7_500_000) process.exit(1);
@@ -60,7 +60,16 @@ function ladder({ width, height }) {
 try {
   const metadata = await sharp(input, { limitInputPixels: MAX_SOURCE_PIXELS, pages: 1 }).metadata();
   if (!metadata.width || !metadata.height) throw new Error('unreadable image');
-  const rungs = ladder(metadata);
+  if (transformArg) {
+    const { crop, resize } = JSON.parse(transformArg);
+    const image = sharp(input, { limitInputPixels: MAX_SOURCE_PIXELS, pages: 1, failOn: 'warning' }).timeout({ seconds: 7 });
+    if (crop) image.extract({ left: crop.x, top: crop.y, width: crop.width, height: crop.height });
+    if (resize) image.resize({ ...resize, fit: 'inside' });
+    const output = await image.webp({ lossless: true, effort: 1 }).toBuffer();
+    if (output.length > maxBytes) throw new Error('transformed image exceeds output budget');
+    process.stdout.write(output);
+  }
+  const rungs = transformArg ? [] : ladder(metadata);
   for (let i = 0; i < rungs.length; i++) {
     // Never start a rung that could outlive the parent's kill timer.
     const seconds = Math.min(3, Math.floor((ENCODE_BUDGET_MS - process.uptime() * 1000) / 1000));

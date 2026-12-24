@@ -29,6 +29,7 @@
  *     assistant turns and replays them verbatim on matching owner/origin/projection.
  */
 
+import { viewImageBatchLabels } from '../image-assets.js';
 import {
   enforceSubAgentEffortPayload,
   captureEffortDecision,
@@ -464,11 +465,14 @@ export class OpenAIChatCompletionsAdapter extends LLMAdapter {
         if (Array.isArray(msg.content)) {
           const textParts = [];
           const mediaParts = [];
+          const labels = viewImageBatchLabels(msg.content);
           for (const part of msg.content) {
             const translated = this.#translatePart(part);
             if (translated.type === 'text') {
               if (translated.text) textParts.push(translated.text);
             } else {
+              const label = labels.get(part);
+              if (label) mediaParts.push({ type: 'text', text: label });
               mediaParts.push(translated);
             }
           }

@@ -390,6 +390,72 @@ describe('Engine', () => {
     const router = model => new AdapterRouter({ providers: [{ name: 'gateway', protocol: 'anthropic',
       baseUrl: 'https://anthropic-gateway.invalid', apiKey: 'fixture-key', models: [model] }] });
 
+    it('sends ordered ViewImage slots through the Anthropic wire and persists only metadata', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'yeaft-image-batch-'));
+      const sessionId = 'image-batch';
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jC1sAAAAASUVORK5CYII=';
+      const gif = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+      for (const [path, base64] of [['repeated.png', png], ['unique.gif', gif], ['current.png', png]]) {
+        writeFileSync(join(dir, path), Buffer.from(base64, 'base64'));
+      }
+      const requests = [];
+      const paths = ['repeated.png', 'missing.png', 'unique.gif', 'current.png'];
+      let sharp;
+      try { sharp = createRequire(new URL('../../../agent/package.json', import.meta.url))('sharp'); }
+      catch (error) {
+        if (error.code !== 'MODULE_NOT_FOUND' && !/Could not load the .sharp. module/.test(error.message)) throw error;
+      }
+      if (sharp) writeFileSync(join(dir, 'large.png'), await sharp({ create: { width: 12, height: 8, channels: 3, background: '#c91810' } }).png().toBuffer());
+      vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+        requests.push(anthropicWireWithoutCache(init));
+        if (requests.length === 1) return response('image-call', 'ViewImage', { file_paths: paths });
+        if (sharp && requests.length === 3) return response('crop-call', 'ViewImage', { file_paths: ['large.png', 'unique.gif'],
+          crop: { x: 2, y: 2, width: 4, height: 2 }, resize: { width: 8, height: 8 } });
+        return response(`end-${requests.length}`);
+      }));
+      const store = new ConversationStore(dir);
+      const registry = new ToolRegistry();
+      registry.register({ ...viewImage, execute: (input, ctx) => viewImage.execute(input, { ...ctx, cwd: dir }) });
+      const engine = new Engine({ adapter: router('claude-opus-4.8'), trace, yeaftDir: dir, conversationStore: store,
+        toolRegistry: registry, config: { model: 'gateway/claude-opus-4.8', maxOutputTokens: 1024, projectDocMaxBytes: 0 } });
+      const run = async prompt => {
+        const events = [];
+        for await (const event of engine.query({ prompt, sessionId })) events.push(event);
+        expect(events.filter(event => event.type === 'error')).toEqual([]);
+        return events;
+      };
+      try {
+        const events = await run('Compare image batch');
+        const toolResult = requests[1].messages.flatMap(row => row.content).find(part => part?.tool_use_id === 'image-call');
+        const text = value => expect.objectContaining({ type: 'text', text: expect.stringContaining(value) });
+        const image = data => expect.objectContaining({ type: 'image', source: expect.objectContaining({ data }) });
+        expect(toolResult.content).toEqual([text('image_not_found'), text('batch item 1: "repeated.png"'), text('duplicate content'),
+          text('batch item 3: "unique.gif"'), image(gif), text('batch item 4: "current.png"'), image(png)]);
+        const execution = events.find(event => event.type === 'tool_end' && event.name === 'ViewImage');
+        expect(execution).toMatchObject({ isError: false, displayImages: [
+          expect.objectContaining({ resultIndex: 0 }), expect.objectContaining({ resultIndex: 2 }), expect.objectContaining({ resultIndex: 3 }),
+        ] });
+        const history = store.loadRecentBySession(sessionId, 20).find(row => row.role === 'tool');
+        expect(history.content).not.toMatch(/data:image|base64/);
+        expect(JSON.parse(history.content).results.map(item => [item.item, item.code ?? Boolean(item.imageAssetId)]))
+          .toEqual([[1, true], [2, 'image_not_found'], [3, true], [4, true]]);
+        await run('Summarize the prior comparison');
+        expect(JSON.stringify(requests[2])).not.toContain(png);
+        expect(JSON.stringify(requests[2])).not.toContain(gif);
+        if (sharp) {
+          const crop = requests[3].messages.flatMap(row => row.content).find(part => part?.tool_use_id === 'crop-call');
+          expect(crop.content.slice(0, 2)).toEqual([text('image_crop_out_of_bounds'), text('batch item 1: "large.png"')]);
+          expect(crop.content[2].source.media_type).toBe('image/webp');
+          expect(imageDimensionsFromBase64(crop.content[2].source.data)).toEqual({ width: 8, height: 4 });
+          expect(JSON.stringify(store.loadRecentBySession(sessionId, 20))).not.toContain(crop.content[2].source.data);
+        }
+      } finally {
+        vi.unstubAllGlobals();
+        await closeConversationHistoryIndexes();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 20_000);
+
     async function verifyImageLimitContinuation(mode) {
       const signed = mode !== 'unsigned';
       const gatewayRejects = mode === 'stricter-gateway';

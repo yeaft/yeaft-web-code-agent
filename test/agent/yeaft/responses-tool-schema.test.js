@@ -145,6 +145,35 @@ describe('Responses strict tool boundary', () => {
     }
   });
 
+  it('decodes nullable ViewImage options and keeps image slots native and ordered on the Responses wire', async () => {
+    const tools = createFullRegistry().getToolDefs('en').filter(entry => entry.name === 'ViewImage');
+    expect(tools).toHaveLength(1);
+    const input = { file_paths: ['one.png', 'two.webp'], resize: { width: 100, height: 100 } };
+    const request = callItem('ViewImage', { file_path: null, crop: null, ...input });
+    const fetch = vi.fn(async () => json(done([request])));
+    vi.stubGlobal('fetch', fetch);
+    const adapter = responses();
+    const events = await collect(adapter.stream({ ...params, tools }));
+    expect(events.find(event => event.type === 'tool_call')).toMatchObject({ id: request.call_id, input });
+    expect(events.find(event => event.type === 'tool_call').input).toEqual(input);
+    const schema = JSON.parse(fetch.mock.lastCall[1].body).tools.find(entry => entry.name === 'ViewImage').parameters;
+    expect(schema.properties.file_paths).toMatchObject({ type: ['array', 'null'], maxItems: 5 });
+    const text = value => ({ type: 'text', text: value });
+    const image = (media_type, data) => ({ type: 'image', source: { type: 'base64', media_type, data } });
+    const messages = [...params.messages,
+      { role: 'assistant', content: '', toolCalls: [{ id: request.call_id, name: 'ViewImage', input }] },
+      { role: 'tool', toolCallId: request.call_id, content: [text('ViewImage batch item 1: "one.png"'), image('image/png', 'YWJj'),
+        text('ViewImage batch item 2: "two.webp"'), image('image/webp', 'ZGVm')] }];
+    fetch.mockResolvedValueOnce(json(done()));
+    await adapter.call({ ...params, tools, messages });
+    const result = JSON.parse(fetch.mock.lastCall[1].body).input.find(entry => entry.type === 'function_call_output');
+    expect(result.call_id).toBe(request.call_id);
+    expect(result.output).toMatchObject([
+      { type: 'input_text', text: 'ViewImage batch item 1: "one.png"' }, { type: 'input_image', image_url: 'data:image/png;base64,YWJj' },
+      { type: 'input_text', text: 'ViewImage batch item 2: "two.webp"' }, { type: 'input_image', image_url: 'data:image/webp;base64,ZGVm' },
+    ]);
+  });
+
   it('sends every registered Session, Person and Work Center function as strict without mutating its source contract', async () => {
     const source = createFullRegistry();
     source.registerAll([mcpListTools, mcpCallTool]);

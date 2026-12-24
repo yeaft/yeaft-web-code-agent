@@ -2,6 +2,26 @@ import { createHash } from 'node:crypto';
 
 const SUPPORTED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const MAX_UI_IMAGE_BYTES = 20 * 1024 * 1024;
+const VIEW_IMAGE_BATCH_LABEL = /^ViewImage batch item [1-9]\d*: /;
+
+export const viewImageBatchLabel = (index, path) => `ViewImage batch item ${index + 1}: ${JSON.stringify(path)}`;
+
+/** Protocols that separate text and tool images need the surviving slots,
+ * not all requested slots. Omitted images have been replaced by text before
+ * this is called. A preview notice may sit between a label and its image. */
+export function viewImageBatchLabels(content) {
+  const labels = new Map();
+  let label;
+  // The first text block is raw tool metadata, never an attachment label.
+  for (const part of Array.isArray(content) ? content.slice(1) : []) {
+    if (part?.type === 'text' && VIEW_IMAGE_BATCH_LABEL.test(part.text)) label = part.text;
+    if (part?.type === 'image' && label) {
+      labels.set(part, label);
+      label = undefined;
+    }
+  }
+  return labels;
+}
 
 function parseJsonObject(value) {
   if (value && typeof value === 'object') return value;
@@ -39,16 +59,20 @@ export function extractDisplayImages(toolName, output) {
   const payload = parseJsonObject(output);
   const images = [];
   const seen = new Set();
-  for (const item of imageCandidates(payload)) {
+  const batch = toolName === 'ViewImage' && payload?.imageBatch === true && Array.isArray(payload.images);
+  const candidates = batch ? payload.images : imageCandidates(payload);
+  for (const [index, item] of candidates.entries()) {
     const dataUri = typeof item === 'string'
       ? item
       : (item?.dataUri || item?.image || (item?.data && item?.mimeType ? `data:${item.mimeType};base64,${item.data}` : null));
     const decoded = decodeDataUri(dataUri);
     if (!decoded) continue;
     const assetId = createHash('sha256').update(decoded.buffer).digest('hex');
-    if (seen.has(assetId)) continue;
+    // Keep ordered slots even when the bytes match. The request fitter can
+    // deduplicate native parts but must leave a slot marker.
+    if (!batch && seen.has(assetId)) continue;
     seen.add(assetId);
-    const filename = String(item?.filename || payload?.filename || payload?.path || `${toolName || 'image'}-${assetId.slice(0, 12)}`)
+    const filename = String(item?.filename || (batch ? item?.path : null) || payload?.filename || payload?.path || `${toolName || 'image'}-${assetId.slice(0, 12)}`)
       .split(/[/\\]/)
       .pop();
     images.push({
@@ -59,6 +83,7 @@ export function extractDisplayImages(toolName, output) {
       width: Number.isFinite(item?.width ?? payload?.width) ? Number(item?.width ?? payload.width) : null,
       height: Number.isFinite(item?.height ?? payload?.height) ? Number(item?.height ?? payload.height) : null,
       previewData: { data: decoded.data, mimeType: decoded.mimeType, filename },
+      ...(batch ? { resultIndex: index } : {}),
     });
   }
   return images;
@@ -76,7 +101,7 @@ export function imageMetadataForPersistence(image) {
   };
 }
 
-export function stripDisplayImageData(output, images) {
+export function stripDisplayImageData(output, images, toolName) {
   if (!Array.isArray(images) || images.length === 0) {
     return typeof output === 'string' ? output : JSON.stringify(output ?? '');
   }
@@ -87,5 +112,12 @@ export function stripDisplayImageData(output, images) {
   delete clean.images;
   delete clean.dataUri;
   if (typeof clean.data === 'string' && clean.data.length > 1024) delete clean.data;
+  if (toolName === 'ViewImage' && clean.imageBatch === true && Array.isArray(payload.images)) {
+    const assetIds = new Map(images.map(image => [image.resultIndex, image.assetId]));
+    clean.results = payload.images.map((item, index) => {
+      const { image, ...metadata } = item || {};
+      return { ...metadata, item: index + 1, imageAssetId: assetIds.get(index) };
+    });
+  }
   return JSON.stringify({ ...clean, imageAssetIds: images.map(image => image.assetId) });
 }

@@ -61,7 +61,7 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
   const keys = new WeakMap();
   const imageCosts = new WeakMap();
   const previews = new Map();
-  const imageAnnotations = new WeakSet();
+  const imageAnnotations = provenance?.imageAnnotations ?? new WeakSet();
   const previewAnnotations = new WeakSet();
   const previewOrigins = provenance?.previewOrigins ?? new WeakMap();
   const pathFor = provenance?.pathFor ?? new WeakMap();
@@ -314,7 +314,7 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
     return parts;
   };
   // Manual retry keeps only weak metadata, not the strong preview cache.
-  project.provenance = { previewOrigins, pathFor, toolEvidenceParts, carriedEvidenceParts };
+  project.provenance = { previewOrigins, pathFor, toolEvidenceParts, carriedEvidenceParts, imageAnnotations };
   project.pathOf = pathOf;
   project.markEvidence = markEvidence;
   project.rememberPreview = rememberPreview;
@@ -322,6 +322,7 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
   project.isToolEvidence = part => toolEvidenceParts.has(part);
   project.copySnapshot = messages => copySnapshot(messages, structuredClone(messages));
   project.isImageAnnotation = part => imageAnnotations.has(part);
+  project.markImageAnnotation = part => imageAnnotations.add(part);
   project.isPreviewAnnotation = part => previewAnnotations.has(part);
   return project;
 }

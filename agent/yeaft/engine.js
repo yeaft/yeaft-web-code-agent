@@ -96,7 +96,7 @@ import { discoverToolCapabilities } from './tools/discover-tools.js';
 import { agentBelongsToScope, getAgentRegistry } from './tools/agent.js';
 import { formatSubAgentModelCatalogNotice } from './sub-agent/selection.js';
 import { createPluginSkillManager } from './plugins.js';
-import { extractDisplayImages, stripDisplayImageData } from './image-assets.js';
+import { extractDisplayImages, stripDisplayImageData, viewImageBatchLabel } from './image-assets.js';
 import { acknowledgePendingNotifications, formatNotificationsForPrompt, peekPendingNotifications } from './sub-agent/notifications.js';
 import {
   DUP_TOOL_THRESHOLD,
@@ -6135,6 +6135,7 @@ export class Engine {
         let childDispatchDenied = false;
         let displayImages = [];
         let modelImages = [];
+        let batchImageSlots = [];
         let isError = false;
         let reusedReadOnlyResult = false;
         let reusedReadOnlyCallId = null;
@@ -6305,6 +6306,7 @@ export class Engine {
           if (!readOnlyToolReuseDisabled && cachedReadOnly && cacheableTool) {
             output = cachedReadOnly.output;
             modelImages = cachedReadOnly.modelImages || [];
+            batchImageSlots = cachedReadOnly.batchImageSlots || [];
             isError = Boolean(cachedReadOnly.isError);
             reusedReadOnlyResult = true;
             reusedReadOnlyCallId = cachedReadOnly.callId || null;
@@ -6372,7 +6374,10 @@ export class Engine {
                 type: 'image',
                 source: { type: 'base64', media_type: image.mimeType, data: image.previewData.data },
               }));
-              output = stripDisplayImageData(output, displayImages);
+              if (tc.name === 'ViewImage' && Array.isArray(tc.input?.file_paths)) {
+                batchImageSlots = displayImages.map(image => image.resultIndex);
+              }
+              output = stripDisplayImageData(output, displayImages, tc.name);
             }
             isError = toolErrorOutput === 'json-error-envelope' && isToolErrorOutput(output);
             // Publication acknowledgement waits for its strict durable write below.
@@ -6532,6 +6537,7 @@ export class Engine {
           readOnlyToolResults.set(duplicateKey, {
             output,
             modelImages,
+            batchImageSlots,
             isError,
             callId: tc.id,
           });
@@ -6563,7 +6569,15 @@ export class Engine {
           role: 'tool',
           toolCallId: tc.id,
           content: modelImages.length > 0
-            ? [{ type: 'text', text: contextOutput }, ...modelImages]
+            ? [{ type: 'text', text: contextOutput }, ...modelImages.flatMap((part, index) => {
+              const slot = batchImageSlots[index];
+              const path = tc.input?.file_paths?.[slot];
+              if (!Number.isInteger(slot) || typeof path !== 'string' || path.length > 4096) return [part];
+              const label = { type: 'text', text: viewImageBatchLabel(slot, path) };
+              viewImagePartPaths.set(part, path);
+              projectToolImages.markImageAnnotation(label);
+              return [label, part];
+            })]
             : contextOutput,
           isError,
         };

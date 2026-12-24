@@ -284,6 +284,15 @@ function isWithin(root, path) {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+/** Managed uploads never fall back to ordinary workspace/allowlist reads. */
+export function isPersistedAttachmentNamespace(path, { yeaftDir, legacyRoot = process.cwd() }) {
+  const legacy = resolve(legacyRoot, TEMP_UPLOAD_DIR);
+  if (isWithin(legacy, path)) return true;
+  if (!yeaftDir) return false;
+  const sessions = resolve(yeaftDir, 'sessions');
+  return isWithin(sessions, path) && relative(sessions, path).split(sep)[1]?.toLowerCase() === 'attachments';
+}
+
 // Check the trusted base itself and every descendant, including intermediate
 // directories. O_NOFOLLOW below also guards replacement of the final file.
 // This is not a sandbox against concurrently replaced ancestor directories.

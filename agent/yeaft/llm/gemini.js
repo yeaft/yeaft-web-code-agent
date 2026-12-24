@@ -4,6 +4,7 @@ import { getThinkingCapability, getGeminiThinkingProfile, resolveGeminiEffort, g
 import { GEMINI_BASE_URL, geminiModelsUrl } from './gemini-endpoint.js';
 import { EFFORT_LEVELS, resolveSubAgentEffort } from '../effort.js';
 import { imageMimeFromBase64 } from '../image-dimensions.js';
+import { viewImageBatchLabels } from '../image-assets.js';
 import { requestImagePolicy, supportsGeminiToolImages } from './request-image-policy.js';
 import {
   LLMAdapter, LLMRateLimitError, LLMServerError, LLMToolInputError, LLMContextError,
@@ -183,10 +184,14 @@ export class GeminiAdapter extends LLMAdapter {
         if (!call || resolved.has(msg.toolCallId)) throw new ProviderStateError('orphan or duplicate Gemini function response');
         resolved.add(msg.toolCallId);
         const parts = contentParts(msg.content);
-        const text = parts.filter(part => typeof part.text === 'string').map(part => part.text).join('\n');
+        const texts = parts.filter(part => typeof part.text === 'string').map(part => part.text);
         const images = parts.filter(part => part.inlineData || part.fileData);
+        if (images.length && toolImagesSupported && call.name === 'ViewImage') {
+          const labels = [...viewImageBatchLabels(msg.content).values()];
+          if (labels.length === images.length) texts.push(`Native image order (attached slots only):\n${labels.join('\n')}`);
+        }
         const functionResponse = { name: call.name, ...(call.nativeId ? { id: call.nativeId } : {}),
-          response: { [msg.isError ? 'error' : 'output']: text,
+          response: { [msg.isError ? 'error' : 'output']: texts.join('\n'),
             ...(images.length && !toolImagesSupported ? { attachmentNotice: 'Image tool output is not available on this model.' } : {}) },
           ...(images.length && toolImagesSupported ? { parts: images } : {}) };
         append('user', [{ functionResponse }], true);
