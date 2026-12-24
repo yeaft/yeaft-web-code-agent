@@ -54,6 +54,7 @@ import {
   runStreamSessionTurn,
 } from './stdio-protocol.js';
 import { createCliSessionRunner } from './cli-session-runner.js';
+import { createCliTaskRecovery, renderCliTaskRecovery } from './cli-task-recovery.js';
 import { emitStreamTaskEvent, taskResultReentryContext } from './tasks/result-delivery.js';
 import { TASK_RESULT_DELIVERY, taskResultDeliveryFor } from './tasks/store.js';
 import { buildStreamSubAgentFrame } from './sub-agent/public-event.js';
@@ -968,6 +969,9 @@ async function runStreamJson(config, args) {
   const { engine, conversationStore, skillManager, toolRegistry } = loaded;
   const todoState = { value: [] };
   const asyncTaskOwners = new Map();
+  // A detached task can outlive the Engine's ownership of in-flight delivery.
+  const taskRecoveryOwners = new Map();
+  const taskRecovery = createCliTaskRecovery();
   const rescuedTaskIds = new Set();
   const pendingTaskRescues = new Set();
   const taskLifecycleWaiters = new Set();
@@ -995,6 +999,7 @@ async function runStreamJson(config, args) {
     const turn = singleEngineTail.catch(() => {}).then(() => runStreamTurn({
       engine,
       vpPersona: singleEngineVpPersona,
+      query: taskRecovery.query,
       ...turnOptions,
     }));
     singleEngineTail = turn;
@@ -1011,15 +1016,25 @@ async function runStreamJson(config, args) {
   const rescueTaskResult = async (context) => {
     const taskId = context?.task?.id;
     if (!taskId || !context?.content || rescuedTaskIds.has(taskId)) return false;
+    if (context.sessionId !== sessionId) return false;
     if (sessionRunner && !context.vpId) return false;
+    const recoveredOwner = taskRecoveryOwners.get(taskId);
+    if (recoveredOwner && (recoveredOwner.sessionId !== context.sessionId
+        || recoveredOwner.vpId !== context.vpId || recoveredOwner.threadId !== context.threadId)) return false;
     const source = context.task?.source;
     const lineage = [source?.causalRootId, source?.userTurnId, source?.turnId].filter(Boolean);
-    if (sessionRunner && lineage.length && readSessionTurnDeletions(loaded.yeaftDir, sessionId).operations
-      .some(op => lineage.some(id => op.referenceIds.includes(id)))) return false;
     rescuedTaskIds.add(taskId);
+    taskRecoveryOwners.delete(taskId);
     try {
+      // Wait for the source query's terminal evidence, not for another turn
+      // on the same Engine. Undelivered events can arrive during its teardown.
+      const recoveryPrompt = await renderCliTaskRecovery(recoveredOwner?.snapshot, context.task);
+      if (source?.workDir && source.workDir !== resolve(sessionRunner?.meta.workDir || workDir)) return false;
+      if (lineage.length && readSessionTurnDeletions(loaded.yeaftDir, sessionId).operations
+        .some(op => lineage.some(id => op.referenceIds.includes(id)))) return false;
       const common = {
         prompt: context.content,
+        ...(recoveryPrompt ? { originalPrompt: recoveredOwner.snapshot.originalTask } : {}),
         sessionId,
         workDir,
         model: loaded.config.model,
@@ -1033,6 +1048,8 @@ async function runStreamJson(config, args) {
         ? await runStreamSessionTurn({
             runner: sessionRunner,
             ...common,
+            query: taskRecovery.query,
+            recoveryPrompt,
             internal: true,
             sceneId: context.task.source?.sceneId || null,
             meta: {
@@ -1044,7 +1061,8 @@ async function runStreamJson(config, args) {
           })
         : await runSingleEngineTurn({
             ...common,
-            messages: loadStreamHistory(),
+            ...(recoveryPrompt ? { prompt: recoveryPrompt } : {}),
+            messages: recoveryPrompt ? [] : loadStreamHistory(),
             threadId: context.threadId || 'main',
             userAlreadyPersisted: true,
           });
@@ -1081,15 +1099,20 @@ async function runStreamJson(config, args) {
       targetEngine.setAsyncTaskCoordinator({
         onRegister(taskId, ownerEngine) {
           if (!taskId) return;
-          asyncTaskOwners.set(taskId, {
+          const owner = {
             engine: ownerEngine,
             sessionId,
             vpId: vpId || null,
             threadId: ownerEngine.currentThreadId || 'main',
-          });
+          };
+          asyncTaskOwners.set(taskId, owner);
+          const snapshot = taskRecovery.forEngine(ownerEngine);
+          if (snapshot) taskRecoveryOwners.set(taskId, { ...owner, snapshot });
         },
         onUnregister: removeOwner,
-        onConsumed: removeOwner,
+        onConsumed(taskId, ownerEngine) {
+          if (removeOwner(taskId, ownerEngine)) taskRecoveryOwners.delete(taskId);
+        },
         onDeferred(taskId, ownerEngine) {
           const owner = removeOwner(taskId, ownerEngine);
           const task = loaded.taskManager?.getTask?.(sessionId, taskId);
@@ -1097,17 +1120,12 @@ async function runStreamJson(config, args) {
           const context = taskResultReentryContext({ event: 'completed', task }, { sessionId, owner });
           if (context) queueTaskRescue(context);
         },
-        onUndelivered(taskId, delivery, ownerEngine) {
+        onUndelivered(taskId, _delivery, ownerEngine) {
           const owner = removeOwner(taskId, ownerEngine);
           if (!owner || rescuedTaskIds.has(taskId)) return;
           const saved = loaded.taskManager?.getTask?.(owner.sessionId, taskId, owner.vpId);
-          queueTaskRescue({
-            task: saved || { id: taskId, kind: delivery?.taskKind, status: delivery?.taskStatus },
-            sessionId: delivery?.sessionId || owner.sessionId,
-            vpId: delivery?.vpId || owner.vpId,
-            threadId: delivery?.threadId || owner.threadId,
-            content: delivery?.content,
-          });
+          const context = taskResultReentryContext({ event: 'completed', task: saved }, { sessionId, owner });
+          if (context) queueTaskRescue(context);
         },
       });
     }
@@ -1251,6 +1269,7 @@ async function runStreamJson(config, args) {
     return sessionRunner
       ? runStreamSessionTurn({
           runner: sessionRunner,
+          query: taskRecovery.query,
           routingIntent,
           ...(args.scene ? { sceneId: args.scene } : {}),
           ...turnOptions,

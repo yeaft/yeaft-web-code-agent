@@ -195,12 +195,13 @@ export function createCliSessionRunner({
       : null;
     const inboundMessageId = cleanString(envelope?.msg?.id);
     const includeCurrentRoot = envelope?.msg?.meta?.injectedBy === 'route_forward_result';
+    const recoveryPrompt = envelope?.msg?.meta?.injectedBy === 'task_result' ? options.recoveryPrompt : null;
     // Engine.query() appends `prompt` itself. Exclude this root's durable user
     // row and every later root turn, regardless of where their assistant/tool
     // rows landed in the globally sequenced transcript. This preserves rows
     // completed by earlier accepted roots while preventing future prompts from
     // entering an earlier provider request.
-    const messages = loaded.conversationStore
+    const messages = recoveryPrompt ? [] : loaded.conversationStore
       .loadSessionHistoryForVp(sessionId, vpId)
       .filter((message) => {
         if (inboundMessageId
@@ -245,7 +246,7 @@ export function createCliSessionRunner({
       },
     };
     const queryOptions = {
-      prompt,
+      prompt: recoveryPrompt || prompt,
       messages,
       sessionId,
       workDir: meta.workDir || workDir,
@@ -276,7 +277,10 @@ export function createCliSessionRunner({
     const turnContext = envelope?._cliTurnContext;
     turnContext?.activeEngines.add(engine);
     try {
-      for await (const event of engine.query(queryOptions)) {
+      const query = options.query
+        ? options.query(engine, queryOptions, options.originalPrompt)
+        : engine.query(queryOptions);
+      for await (const event of query) {
         if (event.type === 'text_delta') resultText += event.text || '';
         else if (event.type === 'response_presentation') resultText += event.message?.content || '';
         else if (event.type === 'error' && !failed) {

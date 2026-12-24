@@ -524,6 +524,8 @@ export async function runStreamTurn({
   threadId = 'main',
   vpTurnId = null,
   userAlreadyPersisted = false,
+  query = (target, options) => target.query(options),
+  originalPrompt = prompt,
 }) {
   const effectiveUserEffort = userEffort !== undefined ? userEffort : modelEffort;
   const vpId = typeof vpPersona?.vpId === 'string' ? vpPersona.vpId : null;
@@ -541,7 +543,7 @@ export async function runStreamTurn({
     return answers;
   };
   try {
-    for await (const event of engine.query({
+    for await (const event of query(engine, {
       prompt,
       messages,
       sessionId,
@@ -561,7 +563,7 @@ export async function runStreamTurn({
       threadId,
       vpTurnId,
       userAlreadyPersisted,
-    })) {
+    }, originalPrompt)) {
       projector.project({ vpId, event, turnId: vpTurnId });
     }
   } catch (error) {
@@ -605,6 +607,9 @@ export async function runStreamSessionTurn({
   sceneId = null,
   taskId = null,
   meta = null,
+  query = null,
+  recoveryPrompt = null,
+  originalPrompt = prompt,
 }) {
   const effectiveUserEffort = userEffort !== undefined ? userEffort : modelEffort;
   const projector = createStreamProjector({ sessionId, write, workDir, model, modelEffort });
@@ -630,6 +635,9 @@ export async function runStreamSessionTurn({
       sceneId,
       taskId,
       meta,
+      query,
+      recoveryPrompt,
+      originalPrompt,
       onEvent: event => projector.project(event),
       askUser,
     });

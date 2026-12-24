@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -28,12 +28,18 @@ async function startMockResponsesServer(buildEvents = null) {
       try { body = JSON.parse(raw); } catch { body = raw; }
       requests.push({ method: req.method, url: req.url, body });
 
+      const scripted = buildEvents?.(requests.length);
+      if (scripted?.error) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: scripted.error } }));
+        return;
+      }
       res.writeHead(200, {
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
         connection: 'keep-alive',
       });
-      const events = buildEvents?.(requests.length) || [
+      const events = scripted || [
         { type: 'response.created', response: { id: 'resp_test_1', status: 'in_progress' } },
         { type: 'response.output_text.delta', delta: 'OK' },
         {
@@ -158,6 +164,91 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
       expect(resultInput).toContain('FINISHED SHELL FIXTURE');
     }
     expect(JSON.stringify(requests[1].body.input)).not.toContain('FINISHED SHELL FIXTURE');
+  }, 25_000);
+
+  it.each([false, true])('rescues a Bash result after a provider error without replaying work (formal=%s)', async (formal) => {
+    const yeaftDir = makeTempDir('yeaft-cli-rescue-');
+    const workDir = makeTempDir('yeaft-cli-rescue-work-');
+    writeFileSync(join(workDir, 'shell-fixture.cjs'), `const fs = require('node:fs');
+if (process.argv[2] === 'write') {
+  fs.appendFileSync('effect', 'written once\\n');
+  console.log('COMPLETED_WRITE_PROOF');
+  console.log('Bearer test-tool-secret');
+} else {
+  const timer = setInterval(() => {
+    if (!fs.existsSync('release')) return;
+    clearInterval(timer);
+    console.error('OUTSIDE_TAIL_PROOF ' + 'x'.repeat(5000));
+    console.error('BACKGROUND_FAILURE_PROOF Bearer test-log-secret');
+    process.exitCode = 1;
+  }, 20);
+  setTimeout(() => { clearInterval(timer); }, 8000).unref();
+}`);
+    const call = (mode, background) => ({
+      type: 'function_call', id: `fc_${mode}`, call_id: `call_${mode}`, name: 'Bash', status: 'completed',
+      arguments: JSON.stringify({ command: `${process.platform === 'win32' ? '& ' : ''}"${process.execPath}" shell-fixture.cjs ${mode}`, background }),
+    });
+    const { baseUrl, requests } = await startMockResponsesServer(count => {
+      if (count === 3) return { error: 'INJECTED_PROVIDER_FAILURE Bearer test-provider-secret' };
+      if (count > 3) return null;
+      const item = count === 1 ? call('write', false) : call('deferred', true);
+      return [
+        { type: 'response.output_item.done', output_index: 0, item },
+        { type: 'response.completed', response: { id: `resp_${count}`, status: 'completed', output: [item] } },
+      ];
+    });
+    writeTestConfig(yeaftDir, baseUrl);
+    const prompt = 'ORIGINAL_TASK_PROOF: write the marker once, then report on the background operation.';
+    const nextPrompt = 'UNRELATED_TURN_PROOF: say OK.';
+    const run = execFileAsync(process.execPath, [CLI_PATH, '--output-format', 'stream-json', '--input-format', 'stream-json',
+      '--skip-mcp', '--skip-skills', '--cwd', workDir], { env: cliEnv(yeaftDir), timeout: 20_000 });
+    const send = message => run.child.stdin.write(`${JSON.stringify({ type: 'user', ...message })}\n`);
+    send({ prompt, ...(formal ? { roster: ['operator', 'reviewer'], defaultVpId: 'operator', targetVpId: 'operator' } : {}) });
+    let pending = '';
+    let resultsSeen = 0;
+    run.child.stdout.setEncoding('utf8');
+    run.child.stdout.on('data', chunk => {
+      const lines = (pending + chunk).split('\n');
+      pending = lines.pop();
+      for (const line of lines) {
+        let frame;
+        try { frame = JSON.parse(line); } catch { continue; }
+        if (frame.type !== 'result') continue;
+        resultsSeen += 1;
+        if (resultsSeen === 1) send({ prompt: nextPrompt, ...(formal ? { targetVpId: 'reviewer' } : {}) });
+        if (resultsSeen === 2) {
+          writeFileSync(join(workDir, 'release'), 'yes');
+          run.child.stdin.end();
+        }
+      }
+    });
+    const failure = await run.catch(error => error);
+    expect(failure.code).toBe(1);
+    expect(failure.stdout, failure.stderr).not.toBe('');
+    const frames = failure.stdout.trim().split('\n').map(line => JSON.parse(line));
+    expect(frames.filter(f => f.type === 'result')).toEqual([
+      expect.objectContaining({ is_error: true, error: expect.stringContaining('INJECTED_PROVIDER_FAILURE') }),
+      expect.objectContaining({ is_error: false, ...(formal ? { dispatched_vp_ids: ['reviewer'] } : {}) }),
+      expect.objectContaining({ is_error: false, ...(formal ? { dispatched_vp_ids: ['operator'] } : {}) }),
+    ]);
+    expect(requests).toHaveLength(5);
+    const normalInput = JSON.stringify(requests[3].body.input);
+    expect(normalInput).toContain(nextPrompt);
+    expect(normalInput).toContain(prompt);
+    expect(normalInput).not.toContain('Source query failure:');
+    const recoveryRequest = requests[4].body;
+    const rescueInput = JSON.stringify(recoveryRequest.input);
+    expect(rescueInput).toContain(prompt);
+    expect(rescueInput).toContain('COMPLETED_WRITE_PROOF');
+    expect(rescueInput).toContain('exitCode: 1');
+    expect(rescueInput).toContain('BACKGROUND_FAILURE_PROOF');
+    expect(rescueInput).toContain('INJECTED_PROVIDER_FAILURE');
+    expect(rescueInput).not.toMatch(/test-(?:tool|log|provider)-secret|OUTSIDE_TAIL_PROOF|UNRELATED_TURN_PROOF/);
+    expect(recoveryRequest).not.toHaveProperty('previous_response_id');
+    expect(recoveryRequest.input.some(item => item.type?.startsWith('function_call'))).toBe(false);
+    expect(frames.filter(f => f.type === 'task' && f.subtype === 'completed')).toHaveLength(1);
+    expect(frames.filter(f => f.type === 'tool' && f.subtype === 'start')).toHaveLength(2);
+    expect(readFileSync(join(workDir, 'effect'), 'utf8')).toBe('written once\n');
   }, 25_000);
 
   it('propagates --effort xhigh through stream-json init frame and Responses wire payload', async () => {
