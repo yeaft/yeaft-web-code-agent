@@ -356,6 +356,16 @@ describe('active tool image comparison budget', () => {
       expect(next.count).toBe(i);
       expect(next.messages[1].content[1].text).toContain('encoded size');
     }
+    const newest = await project([...tape.slice(2), ...tape.slice(0, 2)], { budget });
+    expect(newest.count).toBe(1);
+    expect(newest.messages.at(-1).content[1]).toBe(huge);
+    const large = id => {
+      const binary = Buffer.from(bytes.subarray(0, 1800 * 1024));
+      binary[20] = id;
+      return { type: 'image', source: { ...huge.source, data: binary.toString('base64') } };
+    };
+    const pair = await project([call('big'), result('big', large(1), large(2))], { budget });
+    expect(pair.count).toBe(1); // uncompressed originals cannot borrow the small-frame reserve
   });
 
   it('keeps the image prefix stable through successive comparisons and detail crops without recoding', async () => {

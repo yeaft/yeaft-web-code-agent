@@ -273,17 +273,21 @@ it('preserves the Responses wire prefix when a five-image batch exceeds the per-
     return { type: 'image', source: { type: 'base64', media_type: 'image/gif', data: bytes.toString('base64') } };
   };
   const budget = activeToolImageBudget({ imagePolicy: requestImagePolicy('openai-responses') });
-  const preview = vi.fn(async part => image(100, Buffer.from(part.source.data, 'base64')[10]));
+  const preview = vi.fn(async part => image(60 * 1024, Buffer.from(part.source.data, 'base64')[10]));
   const project = createActiveToolImageProjector({ preview });
   const arc = (id, parts) => [{ role: 'assistant', content: '', toolCalls: [{ id, name: 'ViewImage', input: {} }] },
     { role: 'tool', toolCallId: id, content: [{ type: 'text', text: 'result' }, ...parts] }];
-  const tape = [...first, ...arc('one', Array.from({ length: 5 }, (_, i) => image(210 * 1024, i)))];
+  // 2 MiB original + 4 previews = 3,123,884 encoded bytes. The next
+  // 150 KiB crop crosses the 3 MiB base budget but fits the comparison tier.
+  const tape = [...first, ...arc('one', Array.from({ length: 5 }, (_, i) => image(i ? 210 * 1024 : 2 * 1024 * 1024, i)))];
   try {
     await follow(router, lane, (await project(tape, { budget })).messages);
-    expect(JSON.stringify(requests[0].input)).toContain('input_image');
-    tape.push({ role: 'assistant', content: 'ok' }, { role: 'user', content: 'detail' }, ...arc('two', [image(50, 8)]));
+    const shots = frame => frame.input.flatMap(item => Array.isArray(item.output) ? item.output.filter(part => part.type === 'input_image') : []);
+    expect(shots(requests[0])).toHaveLength(5);
+    tape.push({ role: 'assistant', content: 'ok' }, { role: 'user', content: 'detail' }, ...arc('two', [image(150 * 1024, 8)]));
     await follow(router, lane, (await project(tape, { budget })).messages);
     expect(requests[1].previous_response_id).toBe('r1');
+    expect(shots(requests[1])).toHaveLength(1);
     expect(preview).toHaveBeenCalledTimes(4);
   } finally { lane.close(); }
 });
