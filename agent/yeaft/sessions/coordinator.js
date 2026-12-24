@@ -82,12 +82,18 @@ export function createCoordinator(group, options = {}) {
     const isRouteForwardInjection = inputMeta.injectedBy === 'route_forward';
     const isRouteForwardResultInjection = inputMeta.injectedBy === 'route_forward_result';
     const isTaskResultInjection = inputMeta.injectedBy === 'task_result';
+    // Unlike user selectors, a task owner is an identity, not an alias or mention.
+    const taskResultOwner = inputMeta.routeTargetVpId;
+    if (isTaskResultInjection && !(isSessionSceneId(input._sceneId)
+      ? taskResultOwner === SESSION_ASSISTANT_ID : meta.roster.includes(taskResultOwner))) {
+      return { message: null, dispatched: [], fallback: null, errors: [{ error: 'task_owner_not_in_session' }] };
+    }
     const fromUser = input.from === 'user'
       || input.role === 'user'
       || isRouteForwardInjection
       || isRouteForwardResultInjection
       || isTaskResultInjection;
-    const forcedRouteTarget = (isRouteForwardInjection || isRouteForwardResultInjection || isTaskResultInjection)
+    const forcedRouteTarget = (isRouteForwardInjection || isRouteForwardResultInjection)
       && typeof inputMeta.routeTargetVpId === 'string'
       ? inputMeta.routeTargetVpId.trim()
       : (isRouteForwardInjection && typeof inputMeta.routeForwardTarget === 'string'
@@ -95,7 +101,7 @@ export function createCoordinator(group, options = {}) {
         : '');
     const sceneTurn = fromUser && !isRouteForwardInjection && !isRouteForwardResultInjection && !isTaskResultInjection
       && isSessionSceneId(input._sceneId);
-    const mentions = sceneTurn ? [] : routingIntent
+    const mentions = sceneTurn ? [] : isTaskResultInjection ? [taskResultOwner] : routingIntent
       ? (routingIntent.broadcast === true ? ['all'] : routingIntent.targetVpIds.slice())
       : (forcedRouteTarget ? [forcedRouteTarget] : parseMentions(input.text));
 
@@ -136,18 +142,20 @@ export function createCoordinator(group, options = {}) {
       role: input.role || (fromUser ? 'user' : 'assistant'),
     });
 
-    if (sceneTurn) {
-      const target = SESSION_ASSISTANT_ID;
-      const outcome = deliver(target, makeEnvelope(stored, meta, 'fallback', ephemeral));
+    if (sceneTurn || isTaskResultInjection) {
+      const target = isTaskResultInjection ? taskResultOwner : SESSION_ASSISTANT_ID;
+      if (isTaskResultInjection && Array.isArray(opts.taskMembers) && !opts.taskMembers.includes(target)) {
+        return { message: stored, dispatched: [], fallback: null, errors: [{ vpId: target, error: 'not_in_task_members' }] };
+      }
+      const outcome = deliver(target, makeEnvelope(stored, meta, sceneTurn ? 'fallback' : 'mention', ephemeral));
       const ok = outcome !== false && outcome?.ok !== false;
-      return { message: stored, dispatched: ok ? [target] : [], fallback: ok ? target : null,
+      return { message: stored, dispatched: ok ? [target] : [], fallback: sceneTurn && ok ? target : null,
         errors: ok ? [] : [{ vpId: target, error: outcome?.error || 'delivery_rejected' }] };
     }
 
     // Ask pre-flow which VPs (if any) should respond.
     const selection = selectRespondingVps({
-      meta: isTaskResultInjection && isSessionSceneId(input._sceneId) && forcedRouteTarget === SESSION_ASSISTANT_ID
-        ? { roster: [SESSION_ASSISTANT_ID], defaultVpId: SESSION_ASSISTANT_ID } : meta,
+      meta,
       fromUser,
       mentions,
       sender: input.from,

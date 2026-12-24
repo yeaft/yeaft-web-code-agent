@@ -165,6 +165,7 @@ function* readCoordinatorRows(dir) {
 
 function projectCoordinatorMessage(row, ids, references) {
   if (ids.has(row?.id) || (row?.userTurnId && ids.has(row.userTurnId))
+    || (Array.isArray(row?.meta?.taskResultLineage) && row.meta.taskResultLineage.some(id => references.has(id)))
     || (row?.meta?.synthetic && Array.isArray(row.meta.causedBy) && row.meta.causedBy.some(id => ids.has(id)))) return null;
   if (!references.has(row?.meta?.quote?.id || row?.meta?.quote?.messageId)) return row;
   const { quote, ...meta } = row.meta;

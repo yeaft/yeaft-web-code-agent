@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runInNewContext } from 'node:vm';
+import { toWellFormedJson } from '../../../agent/yeaft/llm/adapter.js';
 import { OpenAIResponsesAdapter } from '../../../agent/yeaft/llm/openai-responses.js';
 import { AnthropicAdapter } from '../../../agent/yeaft/llm/anthropic.js';
 import { createProviderContext, createProviderState, bindProviderState } from '../../../agent/yeaft/llm/provider-state.js';
@@ -31,6 +33,36 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   _resetCacheForTests();
+});
+
+describe('provider request JSON normalization', () => {
+  it('does not probe ordinary objects or arrays with the throwing String unbox operation', () => {
+    const unbox = vi.spyOn(String.prototype, 'valueOf');
+    let calls;
+    try {
+      toWellFormedJson({ input: [{ content: [{ text: 'plain' }] }] });
+      calls = unbox.mock.calls.length;
+    } finally {
+      unbox.mockRestore();
+    }
+    expect(calls).toBe(0);
+  });
+
+  it('keeps native JSON semantics and normalizes Unicode without changing safe own-key handling', () => {
+    const boxed = runInNewContext('new String("\\ud800🙂")');
+    boxed.toString = () => { throw new Error('must not call a boxed string override'); };
+    const spoofed = { [Symbol.toStringTag]: 'String', value: 'ordinary' };
+    const specialKeys = { ['__proto__']: { payload: 'own key' }, ['k\ud800']: 'first', 'k�': 'last' };
+    const normalized = toWellFormedJson({ boxed, spoofed, specialKeys, list: [, NaN, undefined], omitted: undefined,
+      withToJSON: { toJSON: () => '\udc00' } });
+
+    expect(JSON.stringify(normalized)).toBe('{' +
+      '"boxed":"�🙂","spoofed":{"value":"ordinary"},"specialKeys":{"__proto__":{"payload":"own key"},"k�":"last"},' +
+      '"list":[null,null,null],"withToJSON":"�"}');
+    expect(Object.getPrototypeOf(normalized.specialKeys)).toBeNull();
+    expect(Object.hasOwn(normalized.specialKeys, '__proto__')).toBe(true);
+    expect(specialKeys['k\ud800']).toBe('first');
+  });
 });
 
 describe('native provider wire contracts', () => {

@@ -58,6 +58,28 @@ describe('native Gemini adapter', () => {
     expect(result).toMatchObject({ text: 'ok', stopReason: 'end_turn' });
   });
 
+  it('maps native ViewImage response parts to surviving batch slots, without advertising images to Gemini 2', async () => {
+    global.fetch = vi.fn(async () => json(candidate([{ text: 'ok' }])));
+    const text = value => ({ type: 'text', text: value });
+    const image = data => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data } });
+    const messages = [...params.messages,
+      { role: 'assistant', content: '', toolCalls: [{ id: 'batch', name: 'ViewImage', input: {} }] },
+      { role: 'tool', toolCallId: 'batch', content: [text('metadata'), text('ViewImage batch item 1: "old.png"'),
+        text('[Image not sent]'), text('ViewImage batch item 2: "left.png"'), image('YWJj'),
+        text('ViewImage batch item 4: "right.png"'), image('ZGVm')] }];
+    const getReply = async model => {
+      await adapter().call({ ...params, model, messages });
+      return JSON.parse(global.fetch.mock.lastCall[1].body).contents.at(-1).parts[0].functionResponse;
+    };
+    const reply = await getReply('gemini-3-flash-preview');
+    expect(reply.parts.map(part => part.inlineData.data)).toEqual(['YWJj', 'ZGVm']);
+    expect(reply.response.output.split('Native image order (attached slots only):\n')[1]).toBe(
+      'ViewImage batch item 2: "left.png"\nViewImage batch item 4: "right.png"');
+    const unsupported = await getReply('gemini-2.5-flash');
+    expect(unsupported).not.toHaveProperty('parts');
+    expect(unsupported.response.output).not.toContain('Native image order');
+  });
+
   it('streams incremental public thought summaries/text and reports cumulative usage only once including thought cost', async () => {
     global.fetch = vi.fn(async () => sse([
       candidate([{ thought: true, text: 'plan' }], null),

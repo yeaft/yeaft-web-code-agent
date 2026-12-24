@@ -191,6 +191,30 @@ function hasOmissions(codec) {
   return false;
 }
 
+// Common calls to these built-ins omit most/all options. Avoid imposing the
+// extra wrapper on tools with only one or two optional fields, or on MCP and
+// caller-provided wire tools. Only simple scalar contracts can use this codec.
+const groupedBuiltins = new Set(['Bash', 'Grep', 'FileRead', 'WebFetch', 'ReadTaskLog']);
+const scalarTypes = new Set(['string', 'boolean', 'number', 'integer']);
+function groupOptions(name, source, schema, codec) {
+  if (!groupedBuiltins.has(name) || schema.type !== 'object' || codec?.kind !== 'object'
+      || Object.hasOwn(schema.properties, 'options')
+      || Object.keys(source).some(key => !['type', 'properties', 'required', 'additionalProperties'].includes(key) && !annotations.has(key))) return null;
+  const required = source.required ?? [];
+  if (!required.length || codec.fields.length < 3 || codec.fields.some(([, optional, child]) => !optional || child)
+      || !Object.values(source.properties).every(child => scalarTypes.has(child?.type))) return null;
+  const entries = codec.fields.map(([key]) => [key, schema.properties[key]]);
+  const field = key => [key, source.properties[key].type, ...(source.properties[key].enum ? [source.properties[key].enum] : [])];
+  return {
+    schema: { ...schema, required: [...required, 'options'], properties: Object.fromEntries([
+      ...required.map(key => [key, schema.properties[key]]),
+      ['options', { type: ['object', 'null'], description: 'Null when unused; null for unset fields.',
+        additionalProperties: false, required: entries.map(([key]) => key), properties: Object.fromEntries(entries) }],
+    ]) },
+    codec: { kind: 'options', required: required.map(field), fields: entries.map(([key]) => field(key)) },
+  };
+}
+
 /** Project an actual outgoing Responses tool list, including raw function
  * declarations from extraBody. Server-owned (non-function) tools are native. */
 export function projectResponsesTools(tools, { external = false } = {}) {
@@ -199,7 +223,10 @@ export function projectResponsesTools(tools, { external = false } = {}) {
   const wireTools = tools.map(tool => {
     if (tool?.type !== 'function') return tool;
     const source = tool.parameters ?? { type: 'object', properties: {}, additionalProperties: false };
-    let { schema, codec } = project(source, { external: external || tool.name?.startsWith('mcp__'), root: true });
+    const isExternal = external || tool.name?.startsWith('mcp__');
+    let { schema, codec } = project(source, { external: isExternal, root: true });
+    const grouped = !isExternal && groupOptions(tool.name, source, schema, codec);
+    if (grouped) ({ schema, codec } = grouped);
     if (schema.type !== 'object' || !withinBudget(schema)) {
       const fallback = packed(source);
       schema = { type: 'object', properties: { argumentsJson: fallback.schema }, required: ['argumentsJson'], additionalProperties: false };
@@ -219,10 +246,47 @@ function parsePacked(value) {
   try { return JSON.parse(value); } catch { throw invalidJson(); }
 }
 
+const invalidOptions = () => new LLMToolInputError('OpenAI returned invalid or conflicting tool options');
+function matchesScalar(value, type, allowed) {
+  const matchesType = type === 'integer' ? Number.isInteger(value) : type === 'number' ? Number.isFinite(value) : typeof value === type;
+  return matchesType && (!allowed || allowed.includes(value));
+}
+function decodeOptions(input, codec, argumentsJson) {
+  if (!record(input) || !codec.required.every(([key, type, allowed]) => Object.hasOwn(input, key)
+      && matchesScalar(input[key], type, allowed))) throw invalidOptions();
+  const grouped = Object.hasOwn(input, 'options');
+  const fields = new Map(codec.fields.map(([key, ...rules]) => [key, rules]));
+  const options = grouped ? input.options : input;
+  if (grouped && options !== null && !record(options)) throw invalidOptions();
+  const result = Object.fromEntries(codec.required.map(([key]) => [key, input[key]]));
+  if (grouped && Object.keys(input).some(key => key !== 'options' && !Object.hasOwn(result, key))) throw invalidOptions();
+  for (const [key, value] of Object.entries(options ?? {})) {
+    if (!grouped && Object.hasOwn(result, key)) continue;
+    if (!fields.has(key) || Object.hasOwn(result, key)) throw invalidOptions();
+    if (value === null) continue;
+    if (!matchesScalar(value, ...fields.get(key))) throw invalidOptions();
+    Object.defineProperty(result, key, { value, enumerable: true, configurable: true, writable: true });
+  }
+  // JSON.parse alone would silently let a repeated key replace a command or
+  // option. All accepted keys are unique even across the two object levels;
+  // scan string tokens in the already parsed JSON to catch escaped duplicates.
+  if (typeof argumentsJson === 'string') {
+    const seen = new Set();
+    for (const [match, colon] of argumentsJson.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?/gs)) {
+      if (!colon) continue;
+      const key = JSON.parse(match.slice(0, match.lastIndexOf('"') + 1));
+      if (seen.has(key)) throw invalidOptions();
+      seen.add(key);
+    }
+  }
+  return result;
+}
+
 /** Decode only the declared paths, never arbitrary strings that look like JSON.
  * This same codec is used to verify persisted native replay items. */
-export function decodeResponsesInput(input, codec) {
+export function decodeResponsesInput(input, codec, argumentsJson) {
   if (!codec) return input;
+  if (codec.kind === 'options') return decodeOptions(input, codec, argumentsJson);
   if (codec.kind === 'root-json') {
     const value = parsePacked(Object.hasOwn(input, 'argumentsJson') && input.argumentsJson);
     if (!record(value) || Object.keys(input).length !== 1) throw invalidJson();
@@ -260,6 +324,16 @@ export function encodeResponsesInput(input, codec) {
   if (!codec) return input;
   if (codec.kind === 'root-json') return { argumentsJson: JSON.stringify(input) };
   if (codec.kind === 'json') return JSON.stringify(input);
+  if (codec.kind === 'options' && record(input)) {
+    const result = { ...input };
+    // Don't overwrite a historical options field when reconstructing wire input.
+    // Valid native input for these built-ins never has an options property.
+    if (Object.hasOwn(result, 'options')) return result;
+    const options = Object.fromEntries(codec.fields.map(([key]) => [key, Object.hasOwn(input, key) ? input[key] : null]));
+    for (const [key] of codec.fields) delete result[key];
+    result.options = Object.values(options).every(value => value === null) ? null : options;
+    return result;
+  }
   if (codec.kind === 'nullable') return input === null ? input : encodeResponsesInput(input, codec.value);
   if (codec.kind === 'array') return Array.isArray(input) ? input.map(item => encodeResponsesInput(item, codec.item)) : input;
   if (codec.kind === 'union') {

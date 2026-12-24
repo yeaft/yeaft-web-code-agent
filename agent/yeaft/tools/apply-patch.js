@@ -641,9 +641,9 @@ async function preparePatch(cwd, fileDiffs) {
 export default defineTool({
   name: 'ApplyPatch',
   description: {
-    en: `Apply several related edits in one or more files. For a single focused edit, prefer FileEdit using one recent FileRead of the relevant lines.
+    en: `Apply related edits in one or more files. For exact replacements in one file, prefer FileEdit (use edits for several replacements).
 
-Write a context-anchored patch with bare @@ (no line numbers or counts). Copy exact current text and indentation from a recent FileRead, without its line numbers or prefixes. Prefix each unchanged context line with one space, each deletion with -, and each addition with +. Each file must change. Separate context blocks are checked in order; each must match uniquely.
+Write a context-anchored patch with bare @@ (no line numbers or counts). Reuse exact current source and indentation without display prefixes; use FileRead only when this evidence is missing, stale, or incomplete. Prefix each unchanged context line with one space, each deletion with -, and each addition with +. Each file must change. Separate context blocks are checked in order; each must match uniquely.
 
 *** Begin Patch
 *** Update File: src/settings.js
@@ -659,9 +659,9 @@ Write a context-anchored patch with bare @@ (no line numbers or counts). Copy ex
 Use one header per file, with hunks in source order. If needed, put a unique exact preceding line after @@ as an anchor, or use *** End of File to require that a hunk reaches EOF. Use paths relative to the working directory; no symlinks, deletes or renames. Already-generated standard unified diffs are accepted; do not hand-count their ranges.
 
 Validation finishes before any write. Runtime I/O failures can still leave partial changes.`,
-    zh: `在一个或多个文件中应用多处关联修改。单处修改优先使用 FileEdit，先用一次近期的 FileRead 读取相关行。
+    zh: `在一个或多个文件中应用关联修改。同一文件中的精确替换优先用 FileEdit（多处替换用 edits）。
 
-编写上下文锚点补丁时使用不带行号或行数的裸 @@。从近期的 FileRead 原样复制当前文本和缩进，不要带行号或显示前缀。未修改的上下文行以一个空格开头，删除行以 - 开头，新增行以 + 开头。每个文件必须有实际改动。独立上下文块按原文顺序校验，每块必须唯一匹配。
+编写上下文锚点补丁时使用不带行号或行数的裸 @@。复用准确的当前源码和缩进，不带显示前缀；仅在证据缺失、过时或不完整时使用 FileRead。未修改的上下文行以一个空格开头，删除行以 - 开头，新增行以 + 开头。每个文件必须有实际改动。独立上下文块按原文顺序校验，每块必须唯一匹配。
 
 *** Begin Patch
 *** Update File: src/settings.js

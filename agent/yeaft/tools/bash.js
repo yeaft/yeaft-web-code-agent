@@ -242,7 +242,7 @@ Guidelines:
 - In PowerShell prefer CLI-native output limits (e.g. git log -1 instead of piping to Select-Object -First 1). If a finite external command needs that pipeline, use Select-Object -First N -Wait to avoid ending the upstream command early.
 - Timeout defaults to 2 minutes (max 10 minutes)
 - Large outputs retain a bounded head/tail (256KB per stream); capture limits do not stop the command. Use background tasks for persistent full logs
-- Use absolute paths when possible
+- Prefer absolute paths and installed tools. Group independent checks; reuse valid results until relevant state changes. Preserve failure status.
 - Avoid interactive commands (no stdin support)
 - For short start-server + health-check + test/benchmark + cleanup flows, prefer a single self-contained foreground command (using the active shell’s cleanup idiom) instead of splitting into a background task and polling logs
 - Run commands expected to finish within tens of seconds in the foreground. Use background=true for longer finite tests/builds/benchmarks or work that can run alongside other steps. If the task promises automatic delivery, continue independent work or end your response to wait; don't poll or call WaitTask just to receive the result.
@@ -258,7 +258,7 @@ Guidelines:
 - PowerShell 优先用 CLI 自带的输出限制（例如用 git log -1，不接 Select-Object -First 1）。对会自行结束的外部命令必须用管道时，加 -Wait，避免提前结束上游命令。
 - 默认超时 2 分钟（最大 10 分钟）
 - 大输出有界保留首尾（每个流 256KB），不因输出上限终止命令；需要持久完整日志时使用后台任务
-- 尽量使用绝对路径
+- 优先用绝对路径和已有工具。合并独立检查，保留失败状态；相关状态未变化时复用有效验证结果。
 - 避免交互式命令（不支持 stdin）
 - 短时的“启服 + 探活 + 测试/压测 + 清理”优先在单条前台命令内闭环（按当前 shell 的方式清理），避免拆成后台任务反复轮询日志
 - 预计几十秒内完成的命令用前台。耗时较长或可并行执行的一次性测试、构建、基准测试使用 background=true；如果启动结果标明会自动回传，先做其他独立工作，或结束当前回复等待，不要为收结果调用 WaitTask 或轮询。

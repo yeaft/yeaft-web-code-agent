@@ -83,7 +83,7 @@ import { resolveThinking } from './router/thinking.js';
 import { findEffortModelEntry, normalizeRoutedEffort } from './sessions/session-config.js';
 import { approxTokens, computeBudget } from './memory/budget.js';
 import { sessionPeerHistoryText, SESSION_PEER_TRIGGER } from './sessions/session-collaboration.js';
-import { COLLAB_TOOL_POLICY, ToolExecutionTimeoutError, isToolErrorOutput, toolValidationError, localizeVisibleText, normalizeToolOutput, truncateToolResultIfNeeded } from './tools/registry.js';
+import { COLLAB_TOOL_POLICY, ToolExecutionTimeoutError, isToolErrorOutput, toolErrorEffect, toolValidationError, localizeVisibleText, normalizeToolOutput, truncateToolResultIfNeeded } from './tools/registry.js';
 import { isChildToolDispatchDenied } from './sub-agent/execution-control.js';
 import {
   BACKGROUND_TASK_TOOL_NAMES,
@@ -96,7 +96,7 @@ import { discoverToolCapabilities } from './tools/discover-tools.js';
 import { agentBelongsToScope, getAgentRegistry } from './tools/agent.js';
 import { formatSubAgentModelCatalogNotice } from './sub-agent/selection.js';
 import { createPluginSkillManager } from './plugins.js';
-import { extractDisplayImages, stripDisplayImageData } from './image-assets.js';
+import { extractDisplayImages, stripDisplayImageData, viewImageBatchLabel } from './image-assets.js';
 import { acknowledgePendingNotifications, formatNotificationsForPrompt, peekPendingNotifications } from './sub-agent/notifications.js';
 import {
   DUP_TOOL_THRESHOLD,
@@ -325,6 +325,31 @@ function isReadOnlyTool(engine, name, input) {
     return toolDefinitionFor(engine, name)?.isReadOnly?.(input) === true;
   } catch {
     return false;
+  }
+}
+
+function cliTaskMutationKey(engine, name, input) {
+  name = toolDefinitionFor(engine, name)?.name || name;
+  if (name === 'Bash' && input && typeof input === 'object') {
+    // Match CodeMode's implicit foreground defaults and ignore the UI label.
+    const { background, persistent, taskTitle, ...args } = input;
+    if (background !== undefined && background !== false) args.background = background;
+    if (persistent !== undefined && persistent !== false) args.persistent = persistent;
+    input = args;
+  }
+  return `${name}:${argsHashOf(input)}`;
+}
+
+async function executeWithCliTaskJournal(journal, key, execute) {
+  try {
+    const output = await execute();
+    // A failure is replayable only if the tool explicitly guarantees that
+    // nothing happened. A partial patch or nonzero shell exit can have written.
+    if (toolErrorEffect(output) !== 'none') journal.keys.add(key);
+    return output;
+  } catch (error) {
+    if (!isChildToolDispatchDenied(error)) journal.keys.add(key);
+    throw error;
   }
 }
 
@@ -2131,7 +2156,7 @@ export class Engine {
     }
   }
 
-  async *#queryLifecycle({ responsesTurn, prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null, onSubAgentUsage = null } = {}) {
+  async *#queryLifecycle({ responsesTurn, cliTaskRecovery = false, cliTaskMutationJournal = null, prompt, promptParts = null, messages = [], signal, turnConfig = null, userEffort = null, scenario = 'chat', isSubAgent = false, parentEffortDecision = null, subAgentTargetEffort = null, vpPersona, router, senderVpId, inboundEnvelope, taskId, taskMembers, sessionId, sessionMembers, projectSessionIds = null, agentSessionIds = null, shareOwnerId = null, projectInstruction = '', projectLabel = '', vpPlan, sessionAnnouncement, workCenterInstructions, workDir, userAlreadyPersisted = false, currentUserMessage = null, causalRootId = null, getCurrentTodos = null, setCurrentTodos = null, askUser = null, threadId = MAIN_THREAD_ID, vpTurnId = null, drainPendingUserMessages = null, getPeerContext = null, peerTurnIds = [], peerTurnContext = null, prepareProviderRequest = null, startProviderRequest = null, finishProviderRequest = null, failProviderRequest = null, closePendingUserInput = null, collabToolPolicy = null, onProviderRequestStart = null, onProviderRequestRoute = null, manualRetry = null, pauseAtCheckpoint = null, onSubAgentUsage = null } = {}) {
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
       const error = new Error('prompt is required and must be a non-empty string');
       yield {
@@ -2223,7 +2248,7 @@ export class Engine {
     const runSignal = abortCtrl.signal;
 
     const retryLifecycle = {
-      responsesTurn,
+      responsesTurn, cliTaskRecovery, cliTaskMutationJournal,
       hasAbortEscrow: () => abortHadUnsettledTasks,
       pendingContinuation: null,
       lastPersistedPartial: null,
@@ -2353,7 +2378,11 @@ export class Engine {
       && typeof vpPersona.vpId === 'string'
       ? vpPersona.vpId
       : (typeof senderVpId === 'string' ? senderVpId : null);
-    const postCompactScope = this.#postCompactScope({
+    // A delayed CLI rescue belongs to its original query, not the latest
+    // session head. Never load, invalidate or replace a newer summary here.
+    const isolatedRecovery = Boolean(retryLifecycle.cliTaskRecovery);
+    if (isolatedRecovery) messages = [];
+    const postCompactScope = isolatedRecovery ? null : this.#postCompactScope({
       sessionId: runtimeSessionId,
       vpId: queryVpId,
       threadId: runtimeThreadId,
@@ -2402,7 +2431,7 @@ export class Engine {
     // while message-history recall is evaluated as its replacement. Keep the
     // downstream memory pipeline intact behind this single switch so it can be
     // restored without migrating or deleting persisted memory data.
-    const useMessageHistory = scenario !== 'work-item' && !!runtimeSessionId && !vpPersona?.subAgent;
+    const useMessageHistory = !isolatedRecovery && scenario !== 'work-item' && !!runtimeSessionId && !vpPersona?.subAgent;
     // const useDreamMemory = scenario === 'work-item' || !!vpPersona?.subAgent
     //   || (!runtimeSessionId && !internalTrigger);
     const useDreamMemory = false;
@@ -2668,6 +2697,9 @@ export class Engine {
         })
       : Array.from(this.#tools.keys()))
       .filter(name => (name !== 'PresentResponse' || canPublishResponse)
+        && (name !== 'CodeMode' || (scenario === 'chat' && !isSubAgent && !vpPersona?.subAgent
+          && !peerTurnContext && !internalTrigger && !taskId && !workCenterInstructions && !isolatedRecovery
+          && !inboundEnvelope?.msg?.meta?.scheduledTask && !inboundEnvelope?._sessionCollaboration))
         && (name !== 'SharedKnowledgeSearch' || knowledgeSessionIds?.length > 0)
         && (name !== 'SessionList' || allowsSessionList)
         && (name !== 'SessionCollaborate' || allowsSessionCollaboration)
@@ -2727,7 +2759,7 @@ export class Engine {
       initialActiveToolNames.add('SessionCollaborate');
     }
     let conversationToolNames = null;
-    if (scenario === 'chat' && !effortConstraint && !peerTurnContext && !executionOrigin && requestIdentity.sessionId) {
+    if (!isolatedRecovery && scenario === 'chat' && !effortConstraint && !peerTurnContext && !executionOrigin && requestIdentity.sessionId) {
       const scope = JSON.stringify([requestIdentity.sessionId, requestIdentity.vpId, runtimeThreadId, workDir || '']);
       if (this.#conversationToolActivation?.scope !== scope) {
         this.#conversationToolActivation = { scope, names: new Set() };
@@ -2855,7 +2887,7 @@ export class Engine {
       parentVpId: parentVpIdForNotif,
       threadId: runtimeThreadId,
     };
-    let pendingSubAgentNotifs = isSubAgentTurn ? [] : peekPendingNotifications(notifScope);
+    let pendingSubAgentNotifs = isSubAgentTurn || isolatedRecovery ? [] : peekPendingNotifications(notifScope);
     if (pendingSubAgentNotifs.length && postCompactScope && postCompactState.deletionGeneration) {
       const { operations } = readSessionTurnDeletions(postCompactScope.ownerRoot, runtimeSessionId);
       const { references } = sessionDeletionProjection(operations);
@@ -2910,6 +2942,8 @@ export class Engine {
     let queryToolCount = resume?.queryToolCount ?? 0;
     const completedMutationKeys = resume?.completedMutationKeys ?? new Set();
     const priorMutationKeys = resume ? new Set(completedMutationKeys) : null;
+    const cliTaskJournal = retryLifecycle.cliTaskMutationJournal;
+    const cliTaskPriorKeys = cliTaskJournal?.suppress ? new Set(cliTaskJournal.keys) : null;
     // Duplicate policy is scoped to one user query. Only successful, real
     // executions increment these counters; errors and cache reuse do not.
     const queryDuplicateCounts = resume?.queryDuplicateCounts ?? new Map();
@@ -6122,7 +6156,8 @@ export class Engine {
           && duplicateCallPolicy === 'suppress'
           && successfulDuplicateCount >= DUP_TOOL_THRESHOLD - 1;
         let suppressionCount = queryDuplicateSuppressions.get(duplicateCallKey) || 0;
-        const completedBeforeRetry = priorMutationKeys?.has(duplicateCallKey);
+        const cliTaskKey = cliTaskJournal ? cliTaskMutationKey(this, tc.name, tc.input) : null;
+        const completedBeforeRetry = priorMutationKeys?.has(duplicateCallKey) || cliTaskPriorKeys?.has(cliTaskKey);
         const failureBlock = !readyParallelExecution && !skipped
           ? (completedBeforeRetry
             ? 'This exact operation already ran before the request failed. It was not dispatched again. Continue from the existing result or verify the current state.'
@@ -6133,6 +6168,7 @@ export class Engine {
         let childDispatchDenied = false;
         let displayImages = [];
         let modelImages = [];
+        let batchImageSlots = [];
         let isError = false;
         let reusedReadOnlyResult = false;
         let reusedReadOnlyCallId = null;
@@ -6303,6 +6339,7 @@ export class Engine {
           if (!readOnlyToolReuseDisabled && cachedReadOnly && cacheableTool) {
             output = cachedReadOnly.output;
             modelImages = cachedReadOnly.modelImages || [];
+            batchImageSlots = cachedReadOnly.batchImageSlots || [];
             isError = Boolean(cachedReadOnly.isError);
             reusedReadOnlyResult = true;
             reusedReadOnlyCallId = cachedReadOnly.callId || null;
@@ -6334,9 +6371,29 @@ export class Engine {
                 throw new LLMAbortError();
               }
               const callToolCtx = toolContextForCall(tc);
+              if (tc.name === 'CodeMode' && this.#toolRegistry && registeredToolNameSet.has(tc.name)) {
+                callToolCtx.codeMode = {
+                  registry: cliTaskJournal ? {
+                    get: name => this.#toolRegistry.get(name),
+                    execute: (name, input, context) => {
+                      const execute = () => this.#toolRegistry.execute(name, input, context);
+                      if (isReadOnlyTool(this, name, input)) return execute();
+                      return executeWithCliTaskJournal(cliTaskJournal, cliTaskMutationKey(this, name, input), execute);
+                    },
+                  } : this.#toolRegistry,
+                  context: toolContextForCall, allowed: toolAllowedForRequest,
+                  progress: queryProgress, checkpoint: pauseCheckpoint, prior: priorMutationKeys,
+                  completed: manualRetry ? completedMutationKeys : null,
+                  // The parent has no path hints, so it already passed the same
+                  // all-scopes rule review as Bash. Recheck between writes.
+                  canContinue: write => !toolBatchBarrier && (!write || this.#getProjectDocBlock(workDir) === projectDocSource),
+                };
+              }
               if (this.#toolRegistry) {
                 toolErrorOutput = this.#toolRegistry.get(tc.name)?.errorOutput || null;
-                output = await this.#toolRegistry.execute(tc.name, tc.input, callToolCtx);
+                const execute = () => this.#toolRegistry.execute(tc.name, tc.input, callToolCtx);
+                output = await (cliTaskKey && !readOnlyTool
+                  ? executeWithCliTaskJournal(cliTaskJournal, cliTaskKey, execute) : execute());
               } else {
                 const tool = this.#tools.get(tc.name);
                 toolErrorOutput = tool.errorOutput || null;
@@ -6347,8 +6404,12 @@ export class Engine {
                 // Real production goes through #toolRegistry; the legacy path
                 // is exercised by tests and a few standalone tools. Aligning
                 // both paths keeps `ctx.cwd` semantics consistent.
-                const rawOutput = await tool.execute(tc.input, callToolCtx);
-                output = normalizeToolOutput(rawOutput);
+                if (cliTaskKey && !readOnlyTool) {
+                  output = await executeWithCliTaskJournal(cliTaskJournal, cliTaskKey,
+                    async () => normalizeToolOutput(await tool.execute(tc.input, callToolCtx)));
+                } else {
+                  output = normalizeToolOutput(await tool.execute(tc.input, callToolCtx));
+                }
               }
             }
             displayImages = extractDisplayImages(tc.name, output);
@@ -6360,7 +6421,10 @@ export class Engine {
                 type: 'image',
                 source: { type: 'base64', media_type: image.mimeType, data: image.previewData.data },
               }));
-              output = stripDisplayImageData(output, displayImages);
+              if (tc.name === 'ViewImage' && Array.isArray(tc.input?.file_paths)) {
+                batchImageSlots = displayImages.map(image => image.resultIndex);
+              }
+              output = stripDisplayImageData(output, displayImages, tc.name);
             }
             isError = toolErrorOutput === 'json-error-envelope' && isToolErrorOutput(output);
             // Publication acknowledgement waits for its strict durable write below.
@@ -6520,6 +6584,7 @@ export class Engine {
           readOnlyToolResults.set(duplicateKey, {
             output,
             modelImages,
+            batchImageSlots,
             isError,
             callId: tc.id,
           });
@@ -6551,7 +6616,15 @@ export class Engine {
           role: 'tool',
           toolCallId: tc.id,
           content: modelImages.length > 0
-            ? [{ type: 'text', text: contextOutput }, ...modelImages]
+            ? [{ type: 'text', text: contextOutput }, ...modelImages.flatMap((part, index) => {
+              const slot = batchImageSlots[index];
+              const path = tc.input?.file_paths?.[slot];
+              if (!Number.isInteger(slot) || typeof path !== 'string' || path.length > 4096) return [part];
+              const label = { type: 'text', text: viewImageBatchLabel(slot, path) };
+              viewImagePartPaths.set(part, path);
+              projectToolImages.markImageAnnotation(label);
+              return [label, part];
+            })]
             : contextOutput,
           isError,
         };
@@ -6781,7 +6854,7 @@ export class Engine {
     // The visible response is complete at the yield above. Only when the
     // consumer resumes past that boundary do we inspect pressure and launch
     // best-effort post compact. It never blocks this turn or the next one.
-    if (postCompactCandidate
+    if (!isolatedRecovery && postCompactCandidate
       && maxContextOccupancyRatio >= POST_COMPACT_CONTEXT_RATIO) {
       this.#schedulePostCompact(postCompactCandidate);
     }

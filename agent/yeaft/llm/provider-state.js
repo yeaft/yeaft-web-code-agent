@@ -156,7 +156,7 @@ function projectItems(protocol, items, responsesArguments) {
           projection.content += part.text;
         }
       } else if (item.type === 'function_call' && nonempty(item.call_id) && nonempty(item.name) && typeof item.arguments === 'string') {
-        projection.toolCalls.push({ id: item.call_id, name: item.name, input: decodeResponsesInput(JSON.parse(item.arguments), codecs?.get(item.name)) });
+        projection.toolCalls.push({ id: item.call_id, name: item.name, input: decodeResponsesInput(JSON.parse(item.arguments), codecs?.get(item.name), item.arguments) });
       } else throw new ProviderStateError('unsupported Responses item');
     } else if (protocol === 'anthropic') {
       if (item.type === 'thinking' && typeof item.thinking === 'string' && nonempty(item.signature)) continue;

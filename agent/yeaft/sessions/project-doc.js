@@ -244,6 +244,11 @@ export function projectDocPathHintsFromToolCall(toolName, input = {}) {
   for (const key of ['file_path', 'path', 'cwd', 'workDir', 'notebook_path', 'output_path']) {
     if (typeof input?.[key] === 'string' && input[key].trim()) hints.push(input[key].trim());
   }
+  if (toolName === 'ViewImage' && Array.isArray(input?.file_paths)) {
+    for (const path of input.file_paths.slice(0, 5)) {
+      if (typeof path === 'string' && path.length <= 4096 && path.trim()) hints.push(path.trim());
+    }
+  }
   if (toolName === 'ApplyPatch' && typeof input?.patch === 'string') {
     try {
       // Use the writer's grammar: a hunk body can look like a file header.

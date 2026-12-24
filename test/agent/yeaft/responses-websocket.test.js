@@ -11,6 +11,7 @@ import { ResponsesSession } from '../../../agent/yeaft/llm/responses-session.js'
 import { Engine } from '../../../agent/yeaft/engine.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
+import fileRead from '../../../agent/yeaft/tools/file-read.js';
 import { AdapterRouter } from '../../../agent/yeaft/llm/router.js';
 import { withModelFetchAdmission } from '../../../agent/yeaft/llm/adapter.js';
 import { discoverLlmModels, openAIModelsUrl } from '../../../agent/llm-model-discovery.js';
@@ -74,25 +75,36 @@ it('tests Upgrade only, rejects cleartext remote credentials and validates model
   expect(requests).toEqual([]);
 });
 
-it('runs the Engine through two tools, sends only new inputs and resyncs when completed tools leave history', async ({ onTestFinished }) => {
+it('runs the Engine through two grouped tools, sends only new inputs and resyncs when completed tools leave history', async ({ onTestFinished }) => {
   const yeaftDir = mkdtempSync(join(tmpdir(), 'yeaft-response-ws-'));
   onTestFinished(() => rmSync(yeaftDir, { recursive: true, force: true }));
   const { router, connections, requests } = await fixture((ws, send, n) => {
-    if (n <= 2) send(done([{ ...call, call_id: `tc${n}`, id: `tool${n}` }], `r${n}`));
-    else { send({ type: 'response.output_text.delta', delta: 'ok' }); send(done()); }
+    if (n <= 2) {
+      const item = { ...call, call_id: `tc${n}`, id: `tool${n}`, arguments: JSON.stringify({ file_path: `file${n}`, options: { offset: 0, limit: n, column_offset: null } }) };
+      const split = item.arguments.indexOf('offset') + 2;
+      send({ type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '', status: 'in_progress' } });
+      for (const delta of [item.arguments.slice(0, split), item.arguments.slice(split)]) {
+        send({ type: 'response.function_call_arguments.delta', output_index: 0, delta });
+      }
+      send({ type: 'response.function_call_arguments.done', output_index: 0 });
+      send(done([item], `r${n}`));
+    } else { send({ type: 'response.output_text.delta', delta: 'ok' }); send(done()); }
   });
   const toolRegistry = new ToolRegistry();
   const execute = vi.fn(async () => 'file contents');
-  toolRegistry.register({ name: 'FileRead', description: 'Read', parameters: { type: 'object', properties: {} }, execute });
+  toolRegistry.register({ ...fileRead, execute });
   const engine = new Engine({ adapter: router, trace: new NullTrace(), toolRegistry, yeaftDir,
     config: { model: params().model, maxOutputTokens: 1024, projectDocMaxBytes: 0 } });
   const events = await collect(engine.query({ prompt: 'Read twice', sessionId: 's', threadId: 'main', messages: [] }));
   expect(events.filter(e => e.type === 'error')).toEqual([]);
-  expect(execute).toHaveBeenCalledTimes(2);
+  const nativeInputs = [1, 2].map(n => ({ file_path: `file${n}`, offset: 0, limit: n }));
+  expect(execute.mock.calls.map(([input]) => input)).toEqual(nativeInputs);
+  expect(events.filter(e => e.type === 'tool_call').map(e => e.input)).toEqual(nativeInputs);
   expect(requests).toHaveLength(3);
   expect(connections).toEqual(['/v1/responses']);
   expect(requests[0]).toMatchObject({ type: 'response.create', store: false, model: 'gpt-5' });
   expect(requests[0]).not.toHaveProperty('stream');
+  expect(requests[0].tools.find(t => t.name === 'FileRead')?.parameters.required).toEqual(['file_path', 'options']);
   for (const n of [1, 2]) {
     expect(requests[n].previous_response_id).toBe(`r${n}`);
     expect(requests[n].input[0]).toMatchObject({ type: 'function_call_output', call_id: `tc${n}` });

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import viewImage from '../../../../agent/yeaft/tools/view-image.js';
@@ -7,7 +8,12 @@ import { persistYeaftAttachments, persistedAttachmentPreviewPayload, referencePe
 import { imageDimensionsFromBase64 } from '../../../../agent/yeaft/image-dimensions.js';
 import { estimateContentPartTokens } from '../../../../agent/yeaft/history-window.js';
 
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jC1sAAAAASUVORK5CYII=', 'base64');
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC', 'base64');
+let sharp;
+try { sharp = createRequire(new URL('../../../../agent/package.json', import.meta.url))('sharp'); }
+catch (error) {
+  if (error.code !== 'MODULE_NOT_FOUND' && !/Could not load the .sharp. module/.test(error.message)) throw error;
+}
 const directories = [];
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
 function fixture() {
@@ -23,6 +29,13 @@ function fixture() {
 }
 
 describe('ViewImage owned Session attachments', () => {
+  it('queues independent single-image calls rather than rejecting everything beyond four', async () => {
+    const { ctx, read } = fixture();
+    writeFileSync(join(ctx.cwd, 'pixel.png'), png);
+    const results = await Promise.all(Array.from({ length: 10 }, () => read('pixel.png')));
+    for (const result of results) expect(result).toMatchObject({ width: 1, height: 1 });
+  });
+
   it('reads owned images at their exact size and rejects other Sessions, missing ownership, traversal and symlinked attachments without widening the instance allowlist', async () => {
     const { ctx, image, read } = fixture();
     const own = image(), other = image('other-session');
@@ -99,4 +112,144 @@ describe('ViewImage owned Session attachments', () => {
     expect(upload.promptParts[0].source.media_type).toBe('image/png');
   });
 
+});
+
+describe('ViewImage ordered batch and transforms', () => {
+  it('keeps slots and independent errors, including denied attachments inside broadly allowlisted roots or reached via links', async () => {
+    const { ctx, image, root } = fixture();
+    const own = image(), other = image('foreign');
+    const outside = join(root, 'outside.png');
+    writeFileSync(outside, png);
+    writeFileSync(join(ctx.cwd, 'local.png'), png);
+    symlinkSync(outside, join(ctx.cwd, 'outside-link.png'));
+    symlinkSync(other, join(ctx.cwd, 'foreign-link.png'));
+    const run = async (file_paths, imageAllowlist) => JSON.parse(await viewImage.execute({ file_paths }, { ...ctx, imageAllowlist }));
+    const result = await run(['local.png', other, 'not-found.png', own, 'foreign-link.png'], [ctx.yeaftDir]);
+    expect(result.code).toBe(sharp ? undefined : 'image_batch_failed');
+    expect(result.images.map(item => item.code ?? item.path)).toEqual([
+      sharp ? join(ctx.cwd, 'local.png') : 'image_decode_failed', 'image_path_denied', 'image_not_found',
+      sharp ? own : 'image_decode_failed', 'image_path_denied',
+    ]);
+    expect(result.images.map(item => Boolean(item.image))).toEqual([Boolean(sharp), false, false, Boolean(sharp), false]);
+    expect(await run(['outside-link.png', other], [ctx.yeaftDir])).toMatchObject({ code: 'image_batch_failed', images: [
+      { code: 'image_path_denied' }, { code: 'image_path_denied' },
+    ] });
+    // An in-root symlink into a foreign attachment still hits the ownership gate.
+    expect((await run(['foreign-link.png'], [root])).images[0]).toMatchObject({ code: 'image_path_denied' });
+    const allowed = (await run([outside], [root])).images[0];
+    if (sharp) expect(allowed).toHaveProperty('image');
+    else expect(allowed).toMatchObject({ code: 'image_decode_failed' });
+  });
+
+  it('denies other data roots through workspace and allowlist, including realpath aliases', async () => {
+    const { ctx, image, read, root } = fixture();
+    const own = image();
+    const defaultRoot = join(root, '.yeaft');
+    const defaultImage = join(defaultRoot, 'sessions', ctx.sessionId, 'attachments', 'default.png');
+    const namedImage = join(defaultRoot, 'instances', 'named', 'sessions', ctx.sessionId, 'attachments', 'named.png');
+    const customImage = join(ctx.cwd, 'custom-root', 'sessions', ctx.sessionId, 'attachments', 'custom.png');
+    const ordinary = join(defaultRoot, 'instances', 'named', 'sessions', ctx.sessionId, 'ordinary.png');
+    for (const path of [defaultImage, namedImage, customImage, ordinary]) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, png);
+    }
+    for (const [index, path] of [defaultImage, namedImage, customImage].entries()) {
+      expect(await read(path, { cwd: root })).toMatchObject({ code: 'image_path_denied' });
+      expect(await read(path, { imageAllowlist: [dirname(path)] })).toMatchObject({ code: 'image_path_denied' });
+      const link = join(ctx.cwd, `alias-${index}.png`);
+      symlinkSync(path, link);
+      expect(await read(link, { imageAllowlist: [root] })).toMatchObject({ code: 'image_path_denied' });
+    }
+    const alias = join(ctx.cwd, 'foreign-uploads');
+    symlinkSync(dirname(namedImage), alias, 'junction');
+    expect(await read(join(alias, 'named.png'), { cwd: root })).toMatchObject({ code: 'image_path_denied' });
+    expect(await read(own, { cwd: root })).toHaveProperty('image');
+    expect(await read(ordinary, { imageAllowlist: [root] })).toHaveProperty('image');
+  });
+
+  it('verifies original batch pixels without replacing original bytes or affecting single-image reads', async () => {
+    const { ctx, read } = fixture();
+    // This PNG has a valid signature, dimensions and complete IDAT/IEND lengths,
+    // but its IDAT does not decode in a strict raster decoder.
+    const invalid = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jC1sAAAAASUVORK5CYII=', 'base64');
+    const dataUrl = bytes => `data:image/png;base64,${bytes.toString('base64')}`;
+    writeFileSync(join(ctx.cwd, 'bad.png'), invalid);
+    writeFileSync(join(ctx.cwd, 'good.png'), png);
+    // Sharp only decodes the red default image of this two-frame APNG.
+    const animatedPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAABAAAAAQAAAAAAAAAAAAEACgAAWn8w0AAAAAxJREFUeJxj+M/AAAADAQEAyf6S7wAAABpmY1RMAAAAAQAAAAEAAAABAAAAAAAAAAAAAQAKAADBDNoEAAAAEGZkQVQAAAACeJxjYGD4DwABAwEAaL/t9AAAAABJRU5ErkJggg==', 'base64');
+    writeFileSync(join(ctx.cwd, 'animated.png'), animatedPng);
+    expect(await read('bad.png')).toMatchObject({ image: dataUrl(invalid) });
+    expect(await read('animated.png')).toMatchObject({ image: dataUrl(animatedPng) });
+    const result = JSON.parse(await viewImage.execute({ file_paths: ['bad.png', 'animated.png', 'good.png'] }, ctx));
+    for (const [index, path] of ['bad.png', 'animated.png'].entries()) {
+      expect(result.images[index]).toMatchObject({ path, code: 'image_decode_failed' });
+      expect(result.images[index]).not.toHaveProperty('image');
+    }
+    if (sharp) {
+      expect(result).not.toHaveProperty('error');
+      expect(result.images[2]).toMatchObject({ image: dataUrl(png) });
+    } else {
+      expect(result).toMatchObject({ code: 'image_batch_failed' });
+      expect(result.images[2]).toMatchObject({ code: 'image_decode_failed' });
+      expect(result.images[2]).not.toHaveProperty('image');
+    }
+  });
+
+  it('rejects malformed options, oversized headers and aggregate source exhaustion before decoding', async () => {
+    const { ctx } = fixture();
+    const run = async input => JSON.parse(await viewImage.execute(input, ctx));
+    const file_path = 'sample.png';
+    for (const input of [{}, { file_path, file_paths: [file_path] }, { file_paths: Array(6).fill(file_path) },
+      { file_paths: Array(2) }, { file_paths: ['x\0.png'] }, { file_path, resize: { width: 2049, height: 1 } },
+      { file_path, resize: { width: Infinity, height: 1 } }, { file_path, crop: { x: -1, y: 0, width: 1, height: 2 } },
+      { file_path, crop: { x: 0.5, y: 0, width: 1, height: 2 } }]) {
+      expect(await run(input)).toMatchObject({ code: 'image_input_invalid' });
+    }
+    const huge = Buffer.from(png);
+    huge.writeUInt32BE(10000, 16);
+    huge.writeUInt32BE(10000, 20);
+    writeFileSync(join(ctx.cwd, file_path), huge);
+    expect(await run({ file_path })).toMatchObject({ code: 'image_dimensions_invalid' });
+    writeFileSync(join(ctx.cwd, file_path), png.subarray(0, png.length - 12));
+    expect(await run({ file_path })).toMatchObject({ code: 'image_format_invalid' });
+    writeFileSync(join(ctx.cwd, file_path), png);
+    expect(await run({ file_path, crop: { x: 1, y: 0, width: 1, height: 1 } })).toMatchObject({ code: 'image_crop_out_of_bounds' });
+    for (const name of ['large-1.png', 'large-2.png']) {
+      const path = join(ctx.cwd, name);
+      writeFileSync(path, 'not a PNG');
+      truncateSync(path, 11 * 1024 * 1024);
+    }
+    expect((await run({ file_paths: ['large-1.png', 'large-2.png', file_path] })).images).toEqual([
+      expect.objectContaining({ code: 'image_format_unsupported' }), expect.objectContaining({ code: 'image_too_large', maxSize: 9 * 1024 * 1024 }),
+      expect.objectContaining(sharp ? { width: 1, height: 1 } : { code: 'image_decode_failed' }),
+    ]);
+    await expect(viewImage.execute({ file_path }, { ...ctx, signal: AbortSignal.abort() })).rejects.toMatchObject({ name: 'LLMAbortError' });
+  });
+
+  it('crops the original pixels before an aspect-preserving resize and never returns originals on transform failure', async () => {
+    const { ctx } = fixture();
+    const raw = Buffer.from([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+    const input = { file_path: 'colors.png', crop: { x: 1, y: 0, width: 1, height: 2 }, resize: { width: 4, height: 4 } };
+    const path = join(ctx.cwd, input.file_path);
+    const run = async (params = input) => JSON.parse(await viewImage.execute(params, ctx));
+    if (sharp) {
+      writeFileSync(path, await sharp(raw, { raw: { width: 2, height: 2, channels: 3 } }).png().toBuffer());
+      const cropOnly = await run({ file_path: input.file_path, crop: input.crop });
+      const decode = result => sharp(Buffer.from(result.image.split(',')[1], 'base64')).raw().toBuffer();
+      expect(await decode(cropOnly)).toEqual(Buffer.from([0, 255, 0, 255, 255, 255]));
+      const transformed = await run();
+      expect(transformed).toMatchObject({ media_type: 'image/webp', width: 2, height: 4,
+        original: { width: 2, height: 2 }, crop: input.crop, resize: input.resize });
+      expect((await decode(transformed)).subarray(0, 3)).toEqual(Buffer.from([0, 255, 0]));
+      expect(await run({ file_path: input.file_path, resize: { width: 4, height: 2 } })).toMatchObject({ width: 2, height: 2 });
+      const corrupt = await sharp(raw, { raw: { width: 2, height: 2, channels: 3 } }).png().toBuffer();
+      corrupt[corrupt.indexOf('IDAT') + 4] = 0;
+      writeFileSync(path, corrupt);
+      expect(await run()).toMatchObject({ code: 'image_transform_failed' });
+    }
+    writeFileSync(path, png.subarray(0, 24));
+    const malformed = await run({ file_path: input.file_path, resize: input.resize });
+    expect(malformed).toHaveProperty('error');
+    expect(malformed).not.toHaveProperty('image');
+  }, 20_000);
 });

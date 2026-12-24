@@ -6797,6 +6797,7 @@ async function dispatchAcceptedSessionSend({
         text,
         meta: {
           mentions: sceneId ? [] : mentions,
+          ...(msg[SCHEDULED_TASK_DISPATCH_GUARD] ? { scheduledTask: true } : {}),
           // Persisted form (no base64) — safe for jsonl-log.
           attachments: persistedAttachments,
           ...(quote ? { quote } : {}),

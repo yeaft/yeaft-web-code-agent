@@ -54,6 +54,28 @@ afterEach(() => {
 });
 
 describe('OpenAI Chat Completions protocol adapter & continuity', () => {
+  it('keeps surviving ViewImage slot labels next to their images in the follow-up user message', async () => {
+    const model = 'gpt-4.1';
+    const fetch = vi.fn(async () => json({ id: 'chatcmpl-1', model,
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }));
+    vi.stubGlobal('fetch', fetch);
+    const text = value => ({ type: 'text', text: value });
+    const image = data => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data } });
+    await new OpenAIChatCompletionsAdapter({ apiKey: 'fixture', baseUrl: 'https://chat.invalid/v1' }).call({ model, messages: [
+      { role: 'user', content: 'Compare screenshots' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'batch', name: 'ViewImage', input: {} }] },
+      { role: 'tool', toolCallId: 'batch', content: [text('metadata'), text('ViewImage batch item 1: "omitted.png"'),
+        text('[Image not sent]'), text('ViewImage batch item 3: "a.png"'), text('[Preview]'), image('YWJj'),
+        text('ViewImage batch item 4: "b.png"'), image('ZGVm')] },
+    ] });
+    const wire = JSON.parse(fetch.mock.lastCall[1].body).messages;
+    expect(wire.at(-2)).toMatchObject({ role: 'tool', tool_call_id: 'batch', content: expect.stringContaining('omitted.png') });
+    expect(wire.at(-1)).toEqual({ role: 'user', content: [text('[Attached media from tool result batch]'),
+      text('ViewImage batch item 3: "a.png"'), expect.objectContaining({ type: 'image_url', image_url: expect.objectContaining({ url: 'data:image/png;base64,YWJj' }) }),
+      text('ViewImage batch item 4: "b.png"'), expect.objectContaining({ type: 'image_url', image_url: expect.objectContaining({ url: 'data:image/png;base64,ZGVm' }) }),
+    ] });
+  });
+
   it('routes explicit openai-chat-completions (including Gemini/Claude models) and normalizes legacy aliases', async () => {
     const requests = [];
     vi.stubGlobal('fetch', vi.fn(async (url, init) => {

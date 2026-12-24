@@ -34,6 +34,7 @@ import discoverTools from './discover-tools.js';
 
 // --- P0 File tools ---
 import bash from './bash.js';
+import codeMode from './code-mode.js';
 import gitRead from './git-read.js';
 import fileRead from './file-read.js';
 import fileWrite from './file-write.js';
@@ -152,5 +153,6 @@ export const allTools = [
 export function createFullRegistry() {
   const registry = new ToolRegistry();
   registry.registerAll(allTools);
+  if (process.env.YEAFT_EXPERIMENTAL_CODE_MODE === '1') registry.register(codeMode);
   return registry;
 }
