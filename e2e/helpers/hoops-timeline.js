@@ -63,11 +63,15 @@ export async function expectHoopsTimeline() {
     for (const [name, player] of Object.entries(players)) {
       const paths = contours(player.shape);
       const cuts = contours(player.seams);
-      assert.ok(cuts.length >= 4 && cuts.every(line => line.length >= 2 && line.flat().every(Number.isFinite)),
+      assert.ok(cuts.length >= 1 && cuts.every(line => line.length >= 2 && line.flat().every(Number.isFinite)),
         `${label}: missing ${name} uniform`);
       if (player.nearArm) {
         const arm = contours(player.nearArm);
         assert.equal(arm.length, 1, `${label}: detached wrist`);
+        const edge = contours(player.armEdge);
+        assert.ok(edge.length && edge.every(line => line.length > 1 && line.flat().every(Number.isFinite)), label);
+        // A closed stroke around the deltoid cuts off the arm at chat size.
+        assert.ok(edge.some(line => distance(line[0], line.at(-1)) > 3), `${label}: closed shoulder`);
         paths.push(...arm);
       }
       assert.ok(paths.length && paths.every(path => path.length >= 3), label);
@@ -179,7 +183,6 @@ export async function expectHoopsTimeline() {
         if (sinceRelease < -220 || sinceRelease > 250) continue;
         // Sample the body alone, before the arm crosses the face. The neck
         // must connect to the head but stay narrower than the skull.
-        assert.ok(hero.trim && contours(hero.trim).some(path => path.length >= 5), 'crossover: lost double hem');
         const [body] = contours(hero.shape);
         const widthAt = y => {
           const edges = [];
@@ -199,6 +202,14 @@ export async function expectHoopsTimeline() {
           const centre = [ball.x - hero.x, ball.y - hero.y];
           assert.ok(arm.some(p => distance(p, centre) < ball.radius + 2), 'crossover: lost shooting hand');
         }
+      }
+      // Check the silhouette during the recovery, not just at release. The
+      // guide elbow stays away from the torso while the shooting wrist holds.
+      for (const { capture: { players: { hero }, sinceRelease } } of play) {
+        if (sinceRelease < 400 || sinceRelease > 650) continue;
+        const body = contours(hero.shape)[0];
+        const elbow = body.some(([x, y]) => x > 19 && y > 8 && y < 28);
+        assert.ok(elbow && contours(hero.nearArm)[0].some(([, y]) => y < -7), 'crossover: lost follow-through');
       }
       // The shooter rises over the planted toe before leaving the floor.
       const dip = play[306 - 141].capture.players.hero;

@@ -1,6 +1,6 @@
 /** Baked contours. Each subpath is a count and that many unsigned XY pairs.
  * The local tile is 160 units square, with the head at (80,40); stature
- * is 100 units. Shape and nearArm are closed, seams and trim stay open. */
+ * is 100 units. Shape and nearArm are closed, seams and armEdge stay open. */
 import { rgb } from '../stage.js';
 
 export function contours(encoded) {
@@ -34,17 +34,16 @@ export function drawPlayer(ctx, camera, player, tone, surface) {
   ctx.fill(body, 'evenodd');
 
   // Cut into the figure only: no floating white lines on the court or on
-  // the other player. Omit the second hem when the two would read as one.
+  // the other player. Keep fabric quieter than the crossing arm.
   ctx.save();
   ctx.clip(body, 'evenodd');
-  ctx.lineWidth = Math.max(0.82, 0.79 / unit);
+  ctx.lineWidth = Math.max(0.52, 0.42 / unit);
   drawCuts(ctx, player.seams);
-  if (player.trim && unit >= 0.52) drawCuts(ctx, player.trim);
-  // The sleeve opening follows the entire foreground arm, including the
-  // shoulder. Fill outside the clip so the wrist can reach past the face.
   if (arm) {
-    ctx.lineWidth *= 2.15;
-    ctx.stroke(arm);
+    // The fill covers half the stroke. Leave the shoulder open so the
+    // arm joins the torso instead of looking like a separate piece.
+    ctx.lineWidth = Math.max(1.38, 1.24 / unit);
+    drawCuts(ctx, player.armEdge);
   }
   ctx.restore();
   if (arm) ctx.fill(arm, 'evenodd');
