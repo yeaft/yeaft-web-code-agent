@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createCliTaskRecovery, renderCliTaskRecovery } from '../../../agent/yeaft/cli-task-recovery.js';
 const execFileAsync = promisify(execFile);
 const CLI_PATH = process.env.YEAFT_TEST_PACKAGED_CLI || resolve(import.meta.dirname, '../../../agent/yeaft/cli.js');
 
@@ -112,6 +113,31 @@ afterEach(async () => {
 });
 
 describe('CLI and loadConfig modelEffort propagation', () => {
+  it('keeps bounded write receipts across verification reads and fences recovery by source turn', async () => {
+    const recovery = createCliTaskRecovery();
+    const engine = { async *query() {
+      yield { type: 'turn_start', turnId: 'owner' };
+      yield { type: 'tool_end', name: 'FileEdit', output: JSON.stringify({ success: true, path: 'changed.js', message: 'private text' }) };
+      yield { type: 'tool_end', name: 'ApplyPatch', isError: true, output: JSON.stringify({ results: [
+        { file: 'committed.js', success: true }, { file: 'rejected.js', success: false },
+      ] }) };
+      for (let i = 0; i < 10; i++) yield { type: 'tool_end', name: 'FileRead', output: 'private contents' };
+      yield { type: 'error', error: new Error('injected') };
+    } };
+    let pending;
+    for await (const event of recovery.query(engine, { prompt: 'source' })) {
+      if (event.type !== 'turn_start') continue;
+      const snapshot = recovery.forEngine(engine);
+      expect(await renderCliTaskRecovery(snapshot, { source: { turnId: 'other' } })).toBeNull();
+      pending = renderCliTaskRecovery(snapshot, { source: { turnId: 'owner' } });
+    }
+    const prompt = await pending;
+    expect(prompt).toContain('changed.js');
+    expect(prompt).toContain('committed.js');
+    expect(prompt).not.toMatch(/private|rejected/);
+    expect(recovery.forEngine(engine)).toBeUndefined();
+  });
+
   it.each([false, true])('delivers a finite Bash exit in stream-json, but not a persistent exit (persistent=%s)', async (persistent) => {
     const yeaftDir = makeTempDir('yeaft-cli-shell-');
     const workDir = makeTempDir('yeaft-cli-shell-work-');
