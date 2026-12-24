@@ -46,6 +46,13 @@ function mergeRow(store, existing, incoming) {
   const childUsage = existing.type === 'assistant' && incoming.type === 'assistant'
     && existing.agentId === incoming.agentId && rowSessionId(existing) === rowSessionId(incoming)
     && existing.turnId === incoming.turnId ? mergeSubAgentUsage(existing, incoming) : {};
+  if (existing._historyWindowKey && incoming.isHistory && !incoming._historyWindowKey) {
+    // A regular page has reached this search result. It now belongs to the
+    // contiguous transcript and must survive the next search and reload.
+    delete existing._historyWindowKey;
+    delete existing._historyWindowPrefetched;
+    delete existing._historyWindowDetached;
+  }
   Object.assign(existing, incoming, childUsage);
   if (uiKey) existing.uiKey = uiKey;
   if (durable) {

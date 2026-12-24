@@ -413,6 +413,45 @@ describe('Yeaft conversation loading state', () => {
 });
 
 describe('IndexedDB recent Session snapshots', () => {
+  it('only caches search rows once a regular page confirms them, without advancing past missing rows', async () => {
+    const { handleYeaftHistoryWindow } = await import('../../../web/stores/helpers/handlers/conversationHandler.js');
+    const db = await import('../../../web/stores/helpers/yeaft-tail-db.js');
+    const { saveReloadTail } = await import('../../../web/stores/helpers/yeaft-reload-tail.js');
+    vi.stubGlobal('indexedDB', {});
+    const put = vi.spyOn(db, 'putTail').mockResolvedValue(null);
+    const auth = { userId: 'owner', isAuthenticated: true, skipAuth: true, authGeneration: 1 };
+    const scope = { agentId: 'agent-1', sessionId: 's', conversationId: 'yeaft-1' };
+    const rows = [95, 96, 97, 98, 99, 100].map(seq => ({ id: `m${seq}`, seq, ts: seq,
+      role: [96, 98].includes(seq) ? 'user' : 'assistant', content: `row ${seq}` }));
+    try {
+      for (const prefetch of [true, false]) {
+        const store = mkStore({ yeaftActiveSessionFilter: 's', yeaftConversationIdsByAgent: { 'agent-1': 'yeaft-1' },
+          sidebarCatalogOwnerId: 'owner', sidebarCatalogAuthGeneration: 1,
+          hasAgentCapability: () => true, hasKnownYeaftSession: () => true });
+        handleYeaftHistoryChunk(store, { ...scope, mode: 'recent', requestId: 'recent', streamId: 'stream',
+          revision: 1, latestSeq: 100, oldestSeq: 98, hasMore: true, messages: rows.slice(3) });
+        handleYeaftHistoryWindow(store, { ...scope, prefetch, messages: rows.slice(0, 3) });
+        handleYeaftHistoryChunk(store, { ...scope, mode: 'older', requestId: 'older', oldestSeq: 96,
+          hasMore: true, messages: rows.slice(1, 3) });
+        await saveReloadTail(store, auth, 'agent-1', 's');
+        const tail = put.mock.lastCall?.[1].payload;
+        expect(tail).toMatchObject({ oldestSeq: 96, latestSeq: 100, hasMore: true });
+        expect(tail.rows.map(row => row.seq)).toEqual([96, 97, 98, 99, 100]);
+        expect(store.messagesMap['yeaft-1']).toHaveLength(6);
+        put.mockClear();
+        // If a page advances across a search-only row without confirming it,
+        // retain the previous snapshot rather than caching a hole.
+        handleYeaftHistoryChunk(store, { ...scope, mode: 'older', requestId: 'hidden', oldestSeq: 94,
+          hasMore: true, messages: [] });
+        await saveReloadTail(store, auth, 'agent-1', 's');
+        expect(put).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
   it('encrypts the ten-turn projection and rejects stale owners, scopes, keys, expiry and delayed reads', async () => {
     const db = await import('../../../web/stores/helpers/yeaft-tail-db.js');
     const { saveReloadTail, tryDiskBootstrap, discardReloadTail } = await import('../../../web/stores/helpers/yeaft-reload-tail.js');

@@ -52,7 +52,15 @@ function snapshot(store, auth, agentId, sessionId) {
   let trimmed = false;
   for (let i = all.length - 1; i >= 0; i--) {
     const row = globalThis.Vue?.toRaw?.(all[i]) ?? all[i];
-    if (row.sessionId !== sessionId || row._historyWindowDetached || row._historyWindowPrefetched) continue;
+    if (row.sessionId !== sessionId) continue;
+    if (row._historyWindowKey || row._historyWindowDetached || row._historyWindowPrefetched) {
+      // A detached search result outside the page is irrelevant. Inside it,
+      // never persist a cursor past a row that was not confirmed by the page.
+      const seq = yeaftHistoryRowSeq(row);
+      if (!Number.isSafeInteger(seq)) return;
+      if (seq >= (state.serverOldestFetchedSeq ?? 0) && seq <= latestSeq) return;
+      continue;
+    }
     if (turns === RECENT_HISTORY_TURNS) { trimmed = true; break; }
     // A reply may be newer than the last verified cursor. Let the delta replay
     // those rows rather than persisting the live overlay or skipping a tool.
@@ -63,7 +71,11 @@ function snapshot(store, auth, agentId, sessionId) {
     rows.push(row);
     if (row.type === 'user') turns++;
   }
-  if (!turns || (turns < RECENT_HISTORY_TURNS && state.serverHasMore)) return;
+  // Ten prompts is a target, not a completeness fence. A bounded scan can
+  // stop inside a single long reply even after the one automatic older page.
+  // Keep the confirmed suffix and its server frontier together so validation
+  // can resume in both directions without waiting for older history to paint.
+  if (!rows.length || (!turns && !state.serverHasMore)) return;
   rows.reverse();
   const hasMore = trimmed || !!state.serverHasMore;
   const oldestSeq = trimmed ? rows[0].seq : (state.serverOldestFetchedSeq ?? rows[0].seq);
@@ -136,7 +148,7 @@ function restoreReloadTail(store, auth, agentId, sessionId, tail) {
       || !Array.isArray(rows) || !rows.length || rows.length > MAX_ROWS
       || !rows.every(row => validRow(row, agentId, sessionId, latestSeq))) return false;
   const prompts = rows.filter(row => row.type === 'user').length;
-  if (!prompts || prompts > RECENT_HISTORY_TURNS || (hasMore && prompts < RECENT_HISTORY_TURNS)) return false;
+  if (prompts > RECENT_HISTORY_TURNS || (!prompts && !hasMore)) return false;
   const conversationId = store.yeaftConversationId;
   const existing = store.messagesMap[conversationId] || [];
   if (existing.some(row => (row.sessionId ?? row.groupId) === sessionId)) return false;

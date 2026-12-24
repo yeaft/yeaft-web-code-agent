@@ -372,6 +372,40 @@ test.describe('touch turn navigation', () => {
   });
 });
 
+for (const turns of [0, 1, 3]) {
+  test(`F5 shows a scan-limited tail (${turns} prompts) before Agent validation`, async ({ chatPage: page, mockAgent }) => {
+    const reload = {};
+    const pending = await openHistory(page, mockAgent, turns === 3 ? 1 : turns, reload);
+    await expect.poll(() => pending.length).toBe(1);
+    // Even the one automatic older page may not reach ten prompts. In the
+    // other cases refresh before that page is received.
+    if (turns === 3) {
+      pending[0](54);
+      await expect(page.locator('.turn-rail-tick')).toHaveCount(3);
+    }
+    reload.waiting = true;
+    await page.reload();
+    await page.waitForFunction(id => window.Pinia?.useChatStore?.().agents.some(a => a.id === id), mockAgent.agentId);
+    mockAgent.send({ type: 'yeaft_output', event: { type: 'session_list_updated', sessions: [
+      { id: 'steady-history', name: 'steady-history', roster: ['omni'], defaultVpId: 'omni', workDir: '/tmp/test' },
+    ] } });
+    await expect.poll(() => reload.request?.type).toBe('yeaft_load_history');
+    expect(reload.request).toMatchObject({ afterSeq: 60, streamId: 'steady', revision: 1 });
+    const reply = page.locator('.markdown-body').filter({ hasText: 'Response 59 ' });
+    await expect(reply).toBeVisible();
+    await expect(page.locator('.turn-rail-tick')).toHaveCount(turns);
+    const before = await reply.boundingBox();
+    reload.respond();
+    await expect.poll(() => pending.length).toBe(2);
+    expect(mockAgent.messages('yeaft_load_more_history').at(-1).beforeSeq).toBe(turns ? 61 - 2 * turns : 60);
+    pending[1](40);
+    await expect(page.locator('.turn-rail-tick')).toHaveCount(10);
+    const after = await reply.boundingBox();
+    expect(after.width).toBe(before.width);
+    expect(Math.abs(after.y - before.y)).toBeLessThan(1);
+  });
+}
+
 test('F5 restores ten turns together before the delta arrives', async ({ chatPage: page, mockAgent }) => {
   const reload = {};
   const pending = await openHistory(page, mockAgent, 3, reload);

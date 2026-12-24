@@ -820,6 +820,9 @@ function formatYeaftHistoryMessages(incomingMessages, msgSessionId, mode, existi
     // A settled live row can already have a durable key but no history projection.
     // Let commitDurable merge its confirmation before advancing the reload cursor.
     .map(row => normalizeHistoryRowIdentity(row, agentId))
+    // A search hit is not a committed page. Re-project it on a regular
+    // history response so the repository can promote the exact matching row.
+    .filter(row => mode === 'window' || !row?._historyWindowKey)
     .filter(row => mode !== 'delta' || row?.isHistory || row?.isStreaming)
     .map(stableHistoryRowId)
     .filter(Boolean));
