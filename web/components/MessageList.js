@@ -901,6 +901,11 @@ export default {
         partialTail.value = false;
         return;
       }
+      // A disk hit paints immediately, already validating via delta. Anchor
+      // short cached pages too, without putting them through the batch timer.
+      if (!before?.loaded && load?.loaded && load.mode === 'delta' && load.serverHasMore) {
+        partialTail.value = store.messages.filter(row => row.type === 'user').length < RECENT_HISTORY_TURNS;
+      }
       const firstPage = store.currentView === 'yeaft' && before?.loading && !before.loaded
         && load?.loaded && load.mode === 'recent' && !load.loading;
       if (!firstPage && !batching.value) return;

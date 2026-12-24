@@ -91,8 +91,9 @@ export default {
     const reserveRail = Vue.computed(() => {
       if (shown.value) return true;
       if (!native.value || !props.blocks?.length || entries.value.length) return false;
-      const load = store.activeYeaftHistoryState;
-      return load?.mode === 'prefetch' && load.loading;
+      // On reload the cached reply is already visible during delta validation,
+      // before prefetch starts. Keep its width stable across both requests.
+      return !!store.activeYeaftHistoryState?.serverHasMore;
     });
     const range = Vue.computed(() => railWindow(entries.value.length, pitch.value, height.value, offset.value));
     const ticks = Vue.computed(() => entries.value.slice(range.value.start, range.value.end)
