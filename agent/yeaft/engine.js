@@ -6120,13 +6120,14 @@ export class Engine {
                 const toolErrorOutput = this.#toolRegistry
                   ? this.#toolRegistry.get(call.name)?.errorOutput || null
                   : this.#tools.get(call.name)?.errorOutput || null;
+                const dispatchStart = perfNowMs();
                 try {
                   const output = this.#toolRegistry
                     ? await this.#toolRegistry.execute(call.name, call.input, callContext)
                     : normalizeToolOutput(await this.#tools.get(call.name).execute(call.input, callContext));
-                  return { call, startedAt, durationMs: Date.now() - startedAt, output, toolErrorOutput };
+                  return { call, startedAt, durationMs: Math.round(perfNowMs() - dispatchStart), output, toolErrorOutput };
                 } catch (error) {
-                  return { call, startedAt, durationMs: Date.now() - startedAt, error, toolErrorOutput };
+                  return { call, startedAt, durationMs: Math.round(perfNowMs() - dispatchStart), error, toolErrorOutput };
                 }
               })();
               executions.push(execution);
@@ -6165,6 +6166,10 @@ export class Engine {
 
         let output;
         let skippedDispatch = false;
+        // Tool latency excludes pre-dispatch pauses, ordering and publication.
+        // Parallel calls may have finished well before this result is emitted.
+        let dispatchStart;
+        let durationMs = readyParallelExecution?.shared ? undefined : readyParallelExecution?.durationMs;
         let childDispatchDenied = false;
         let displayImages = [];
         let modelImages = [];
@@ -6389,6 +6394,7 @@ export class Engine {
                   canContinue: write => !toolBatchBarrier && (!write || this.#getProjectDocBlock(workDir) === projectDocSource),
                 };
               }
+              dispatchStart = perfNowMs();
               if (this.#toolRegistry) {
                 toolErrorOutput = this.#toolRegistry.get(tc.name)?.errorOutput || null;
                 const execute = () => this.#toolRegistry.execute(tc.name, tc.input, callToolCtx);
@@ -6411,6 +6417,7 @@ export class Engine {
                   output = normalizeToolOutput(await tool.execute(tc.input, callToolCtx));
                 }
               }
+              durationMs = Math.round(perfNowMs() - dispatchStart);
             }
             displayImages = extractDisplayImages(tc.name, output);
             if (displayImages.length > 0) {
@@ -6429,10 +6436,8 @@ export class Engine {
             isError = toolErrorOutput === 'json-error-envelope' && isToolErrorOutput(output);
             // Publication acknowledgement waits for its strict durable write below.
             if (!pendingPresentations.has(tc.id)) {
-              // Parallel executions can finish long before their ordered delivery.
-              const durationMs = readyParallelExecution?.durationMs ?? (Date.now() - toolStartTime);
               yield { type: 'tool_end', id: tc.id, name: tc.name, output, displayImages, isError,
-                ...(readyParallelExecution?.shared ? {} : { durationMs }), threadId: this.currentThreadId };
+                ...(durationMs != null ? { durationMs } : {}), threadId: this.currentThreadId };
             }
             if (displayImages.some(image => image.deliveryQueued === true)
                 && lastPersistedAssistantMessage
@@ -6468,7 +6473,9 @@ export class Engine {
             isError = true;
             childDispatchDenied = isChildToolDispatchDenied(err);
             skippedDispatch ||= childDispatchDenied;
+            if (dispatchStart != null) durationMs ??= Math.round(perfNowMs() - dispatchStart);
             yield { type: 'tool_end', id: tc.id, name: tc.name, output, isError: true,
+              ...(!skippedDispatch && durationMs != null ? { durationMs } : {}),
               ...(childDispatchDenied ? { skipped: true } : {}), threadId: this.currentThreadId };
             if (err instanceof ToolExecutionTimeoutError) statsErrorCode = 'timeout';
             if (err?.fatalToolTimeout === true) fatalToolError = err;

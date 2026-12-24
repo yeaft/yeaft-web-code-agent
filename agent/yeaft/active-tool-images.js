@@ -46,8 +46,11 @@ const combined = (a, b) => ({ count: a.count + b.count, bytes: a.bytes + b.bytes
 const charge = (usage, image) => Object.assign(usage, combined(usage, image));
 function limitReached(usage, image, budget, ignoreVisual = false) {
   if (usage.count >= budget.count) return 'count';
+  // Extra retention is for small comparison frames only, never for a large
+  // original whose preview failed or was deferred by the per-call limit.
+  const comparison = usage.count >= MAX_REQUEST_IMAGES && image.bytes <= MODEL_IMAGE_TARGET_BASE64_CHARS;
   const bytesLimit = usage.count === 0 ? budget.singleBytes
-    : usage.count >= MAX_REQUEST_IMAGES ? budget.comparisonBytes ?? budget.bytes : budget.bytes;
+    : comparison ? budget.comparisonBytes ?? budget.bytes : budget.bytes;
   if (usage.bytes + image.bytes > bytesLimit) return 'bytes';
   if (!ignoreVisual && usage.visualTokens + image.visualTokens > budget.visualTokens) return 'visual_tokens';
   return null;
@@ -253,6 +256,10 @@ export function createActiveToolImageProjector({ pathForImage, preview = makeMod
         seen.add(key);
         seen.add(wireKey);
         charge(prior ? carried : mutable, cost);
+        // If the preview quota ran out but this original fit, keep its wire
+        // representation on subsequent calls. Never pin an omitted image.
+        if (budget.comparisonBytes && fitted === part && cost.bytes > MODEL_IMAGE_TARGET_BASE64_CHARS
+            && !previews.has(key) && previews.size < 128) previews.set(key, null);
         if (fitted !== part) {
           previewImages++;
           // Identical files under distinct paths can share encoded bytes but not

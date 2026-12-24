@@ -6,7 +6,7 @@ import { defineTool } from './types.js';
 import { checkPathAllowed } from './path-safety.js';
 import { isPersistedAttachmentNamespace, readPersistedAttachmentFile, resolvePersistedAttachmentPath, viewImageByteLimit } from '../attachments.js';
 import { imageDimensionsFromBuffer, imageMimeFromHeader } from '../image-dimensions.js';
-import { MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, MAX_TRANSFORM_EDGE, createImageSlots, transformViewImage, validateViewImage } from '../image-preview.js';
+import { MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, MAX_TRANSFORM_EDGE, createImageSlots, encodersIdle, transformViewImage, validateViewImage } from '../image-preview.js';
 import { LLMAbortError } from '../llm/adapter.js';
 
 const EXT_TO_MIME = Object.freeze({
@@ -251,13 +251,19 @@ Paths must be inside the project, owned Session attachments, or an explicit host
       // Reads charge a shared source-byte budget, so never race them. Overlap
       // at most two decodes per view; the process-wide encoder FIFO still
       // governs all views and previews. Drain both workers even on abort.
-      for (let i = 0; i < paths.length; i += 2) {
+      while (results.length < paths.length) {
         const pair = [];
-        for (const path of paths.slice(i, i + 2)) {
+        const width = views.active === 1 && encodersIdle() ? 2 : 1;
+        for (const path of paths.slice(results.length, results.length + width)) {
           pair.push(await prepareImage(path, { cwd, allowlist, attachmentOptions, canonicalLegacyRoot, signal,
             workerSignal, batch, crop, resize, charge, maxBytes: Math.min(maxBytes, remaining), maxOutputBytes: Math.min(maxBytes, MAX_OUTPUT_BYTES) }));
         }
-        const settled = await Promise.allSettled(pair.map(entry => typeof entry === 'function' ? entry() : entry));
+        // Recheck after asynchronous reads, immediately before dispatch.
+        const render = entry => typeof entry === 'function' ? entry() : entry;
+        if (pair.length === 2 && (views.active > 1 || !encodersIdle())) {
+          results.push({ path: paths[results.length], ...await render(pair.shift()) });
+        }
+        const settled = await Promise.allSettled(pair.map(render));
         if (signal?.aborted) throw new LLMAbortError();
         for (const entry of settled) {
           if (entry.status === 'rejected') throw entry.reason;

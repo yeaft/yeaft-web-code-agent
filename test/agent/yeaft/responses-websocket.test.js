@@ -7,6 +7,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
+import { activeToolImageBudget, createActiveToolImageProjector } from '../../../agent/yeaft/active-tool-images.js';
+import { requestImagePolicy } from '../../../agent/yeaft/llm/request-image-policy.js';
 import { ResponsesSession } from '../../../agent/yeaft/llm/responses-session.js';
 import { Engine } from '../../../agent/yeaft/engine.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
@@ -259,6 +261,32 @@ async function follow(router, slot, messages, owner = {}, extra = {}) {
 }
 const first = [{ role: 'user', content: 'one' }];
 const second = [...first, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'two' }];
+
+it('preserves the Responses wire prefix when a five-image batch exceeds the per-request preview count', async () => {
+  const { router, requests } = await fixture((ws, send, n) => send(done([text], 'r' + n)));
+  const lane = new ResponsesSession();
+  const image = (size, n) => {
+    const bytes = Buffer.alloc(size, n);
+    bytes.write('GIF89a');
+    bytes.writeUInt16LE(600, 6);
+    bytes.writeUInt16LE(400, 8);
+    return { type: 'image', source: { type: 'base64', media_type: 'image/gif', data: bytes.toString('base64') } };
+  };
+  const budget = activeToolImageBudget({ imagePolicy: requestImagePolicy('openai-responses') });
+  const preview = vi.fn(async part => image(100, Buffer.from(part.source.data, 'base64')[10]));
+  const project = createActiveToolImageProjector({ preview });
+  const arc = (id, parts) => [{ role: 'assistant', content: '', toolCalls: [{ id, name: 'ViewImage', input: {} }] },
+    { role: 'tool', toolCallId: id, content: [{ type: 'text', text: 'result' }, ...parts] }];
+  const tape = [...first, ...arc('one', Array.from({ length: 5 }, (_, i) => image(210 * 1024, i)))];
+  try {
+    await follow(router, lane, (await project(tape, { budget })).messages);
+    expect(JSON.stringify(requests[0].input)).toContain('input_image');
+    tape.push({ role: 'assistant', content: 'ok' }, { role: 'user', content: 'detail' }, ...arc('two', [image(50, 8)]));
+    await follow(router, lane, (await project(tape, { budget })).messages);
+    expect(requests[1].previous_response_id).toBe('r1');
+    expect(preview).toHaveBeenCalledTimes(4);
+  } finally { lane.close(); }
+});
 
 it('keeps independent sessions live, isolates scopes and resyncs edits without reconnecting', async () => {
   const { router, provider, connections, requests } = await fixture((ws, send, n) => send(done([text], 'r' + n)));

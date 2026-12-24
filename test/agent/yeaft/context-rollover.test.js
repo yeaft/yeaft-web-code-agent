@@ -340,6 +340,24 @@ async function assertActiveToolImageProjection() {
 }
 
 describe('active tool image comparison budget', () => {
+  it('never promotes a previously omitted oversized original when another small view arrives', async () => {
+    const project = createActiveToolImageProjector({ preview: async () => null });
+    const budget = activeToolImageBudget({ imagePolicy: requestImagePolicy('openai-responses') });
+    const bytes = Buffer.alloc(3 * 1024 * 1024);
+    bytes.write('GIF89a');
+    bytes.writeUInt16LE(1200, 6);
+    bytes.writeUInt16LE(800, 8);
+    const huge = { type: 'image', source: { type: 'base64', media_type: 'image/gif', data: bytes.toString('base64') } };
+    const tape = [call('large'), result('large', huge)];
+    for (let i = 1; i <= 5; i++) {
+      tape.push(call(`${i}`), result(`${i}`, image(`small-${i}`)));
+      if (i < 4) continue;
+      const next = await project(tape, { budget });
+      expect(next.count).toBe(i);
+      expect(next.messages[1].content[1].text).toContain('encoded size');
+    }
+  });
+
   it('keeps the image prefix stable through successive comparisons and detail crops without recoding', async () => {
     // Header-only fixtures: the projector estimates dimensions and size without decoding.
     const makeShot = (id, size, width, height) => {

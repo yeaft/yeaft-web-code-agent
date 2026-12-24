@@ -147,6 +147,32 @@ describe('ViewImage ordered batch and transforms', () => {
     }
   });
 
+  it('shares the two encoder slots across four concurrent views instead of timing out queued pairs', async () => {
+    const { ctx } = fixture();
+    writeFileSync(join(ctx.cwd, 'pixel.png'), png);
+    const slots = previews.createImageSlots(2);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const decode = vi.spyOn(previews, 'validateViewImage').mockImplementation(async (_, __, signal) => {
+      if (!await slots.acquire(signal)) return false;
+      try {
+        await new Promise(resolve => setTimeout(resolve, 6000));
+        return true;
+      } finally { slots.release(); }
+    });
+    try {
+      const completed = Promise.all(Array.from({ length: 4 }, () =>
+        viewImage.execute({ file_paths: ['pixel.png', 'pixel.png'] }, ctx)));
+      await vi.waitFor(() => expect(decode.mock.calls.length).toBeGreaterThanOrEqual(4));
+      await vi.advanceTimersByTimeAsync(12_000);
+      await vi.waitFor(() => expect(decode).toHaveBeenCalledTimes(8));
+      await vi.advanceTimersByTimeAsync(12_000);
+      for (const batch of await completed) expect(JSON.parse(batch).images.map(item => item.width)).toEqual([1, 1]);
+    } finally {
+      vi.useRealTimers();
+      decode.mockRestore();
+    }
+  });
+
   it('keeps slots and independent errors, including denied attachments inside broadly allowlisted roots or reached via links', async () => {
     const { ctx, image, root } = fixture();
     const own = image(), other = image('foreign');
