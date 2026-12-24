@@ -120,6 +120,14 @@ describe('FileEdit', () => {
     expect(readdirSync(cwd)).toEqual([]);
   });
 
+  it('bounds plans before repeated replacements amplify the input', async () => {
+    writeFileSync(path, 'A'.repeat(1000));
+    expect(await run({ edits: Array(129).fill(replacement('A', 'B')) })).toHaveProperty('error');
+    expect(await run({ edits: [replacement('A', 'X'.repeat(40000), true)] })).toHaveProperty('error');
+    expect(readFileSync(path, 'utf8')).toBe('A'.repeat(1000));
+    expect(renameSync).not.toHaveBeenCalled();
+  });
+
   it('does not let concurrent FileEdit calls overwrite an already committed snapshot', async () => {
     writeFileSync(path, 'A B');
     const originalOpen = open.getMockImplementation();

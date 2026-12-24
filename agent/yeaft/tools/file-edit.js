@@ -12,6 +12,11 @@ import { lstat, open, realpath, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isUtf8 } from 'node:buffer';
 
+// Limit expansion before materializing the plan: many matching edits can
+// otherwise multiply even a small input into an unbounded allocation.
+const MAX_EDITS = 128;
+const MAX_MATCHES = 100_000;
+const MAX_INSERTED = 32 * 1024 * 1024;
 const STAT = { bigint: true };
 const VERSION_PATTERN = /^[0-9a-fA-F]{16}$/;
 const fail = (error, hint) => JSON.stringify({ errorEffect: 'none', error, ...(hint && { hint }) });
@@ -116,6 +121,7 @@ function replacementFormatter(content) {
 
 function planEdits(content, edits, batch, target) {
   const plan = [];
+  let inserted = 0;
   const label = index => batch ? `edits[${index}]: ` : '';
   for (const [index, { old_string, new_string, replace_all = false }] of edits.entries()) {
     const { ranges, ambiguousAt } = findEditRanges(content, old_string, replace_all);
@@ -127,7 +133,13 @@ function planEdits(content, edits, batch, target) {
       `${label(index)}old_string not found in ${target}.`,
       'Check the exact text and indentation without display prefixes. Read the relevant lines only if your source evidence is stale or incomplete.',
     ) };
-    for (const range of ranges) plan.push({ ...range, index, new_string });
+    for (const range of ranges) {
+      inserted += new_string.length;
+      if (plan.length >= MAX_MATCHES || inserted > MAX_INSERTED) {
+        return { failure: fail('Too many replacements or too much replacement text. Narrow the edit.') };
+      }
+      plan.push({ ...range, index, new_string });
+    }
   }
 
   if (edits.length > 1) plan.sort((a, b) => a.start - b.start || a.index - b.index);
@@ -277,7 +289,7 @@ Set replace_all: true only when every matching occurrence should change. LF and 
       ...editProperties,
       edits: {
         type: 'array',
-        minItems: 1,
+        minItems: 1, maxItems: MAX_EDITS,
         items: { type: 'object', properties: editProperties, required: ['old_string', 'new_string'] },
         description: {
           en: 'Related edits matched against the same original snapshot; omit all top-level replacement fields',
@@ -294,7 +306,6 @@ Set replace_all: true only when every matching occurrence should change. LF and 
       },
     },
     required: ['file_path'],
-    oneOf: [{ required: ['old_string'] }, { required: ['edits'] }],
   },
   isConcurrencySafe: () => false,
   isReadOnly: () => false,
@@ -310,6 +321,7 @@ Set replace_all: true only when every matching occurrence should change. LF and 
       return fail('Supply either edits or top-level old_string/new_string/replace_all, not both.');
     }
     if (batch && (!Array.isArray(edits) || edits.length === 0)) return fail('edits must be a non-empty array');
+    if (batch && edits.length > MAX_EDITS) return fail(`At most ${MAX_EDITS} edits are allowed`);
     const replacements = batch ? edits : [input];
     const target = JSON.stringify(file_path.length > 160 ? `${file_path.slice(0, 160)}…` : file_path);
     for (const [index, edit] of replacements.entries()) {
