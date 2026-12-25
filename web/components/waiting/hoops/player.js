@@ -82,6 +82,8 @@ export function drawPainting(ctx, camera, player, tone, surface, layers) {
   }
   ctx.save();
   ctx.translate(camera.x(player.x), camera.y(player.y));
+  if (player.mirror) ctx.scale(-1, 1);
+  if (player.rotation) ctx.rotate(player.rotation * Math.PI / 180);
   ctx.scale(unit, unit);
   ctx.globalAlpha *= player.opacity ?? 1;
   ctx.strokeStyle = paper;

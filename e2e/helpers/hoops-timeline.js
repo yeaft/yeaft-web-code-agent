@@ -67,7 +67,7 @@ export async function expectHoopsTimeline() {
     assert.ok(players.guard, label);
     const ballXY = [ball.x, ball.y];
     const { radius } = ball;
-    if (frame.sinceMake >= 0 && ball.y <= -131) {
+    if (!frame.capture.overhead && frame.sinceMake >= 0 && ball.y <= -131) {
       assert.ok(Math.abs(ball.x - 286) + radius < 12, label);
     }
     // Account for the 8px/6px top/bottom fades on a nominal 219Ãƒâ€”100 stage.
@@ -90,13 +90,18 @@ export async function expectHoopsTimeline() {
       }
       assert.ok(paths.length && paths.every(path => path.length >= 3), label);
       const vertices = paths.flat().map(([x, y]) => [player.x + x * player.scale, player.y + y * player.scale]);
+      if (frame.capture.overhead) {
+        assert.ok(vertices.flat().every(Number.isFinite), label);
+        const before = last?.id === frame.id && last.capture.players[name];
+        if (before) assert.ok(distance([player.x, player.y], [before.x, before.y]) < 15, label);
+        if (name === 'hero' && ball.held) {
+          const grip = painted({ layers: player.shape.fingers }, true).flat();
+          assert.ok(grip.some(([x, y]) => distance([player.x + x * player.scale, player.y + y * player.scale], ballXY) < radius), `lost grip: ${label}`);
+        }
+        continue;
+      }
       assert.ok(vertices.every(([, y]) => y < player.floor + 5), label);
-      if (frame.id === 'floater' && name === 'guard') {
-        // The trailing guard leaves before the contest; the shooter stays.
-        const remaining = -16 - frame.capture.sinceRelease / frameMs;
-        if (remaining <= 0) assert.equal(player.opacity, 0, label);
-        if (remaining >= 15) assert.equal(player.opacity, 1, label);
-      } else if (followsBall(frame.id) && frame.capture.sinceRelease > 300) {
+      if (followsBall(frame.id) && frame.capture.sinceRelease > 300) {
         // Both players must clear the picture and the 24px blend before
         // their footage ends. The camera must never reveal them again.
         if (frame.capture.sinceRelease >= 720) {
@@ -116,7 +121,7 @@ export async function expectHoopsTimeline() {
         assert.ok(Math.hypot(player.x - before.x, player.y - before.y) < 5, label);
       }
     }
-    assert.ok(ball.y + radius <= ball.floor + 0.01, label);
+    if (!frame.capture.overhead) assert.ok(ball.y + radius <= ball.floor + 0.01, label);
     if (last?.id === frame.id) assert.ok(distance(ballXY, [last.capture.ball.x, last.capture.ball.y]) < 20, label);
     last = frame;
   }
@@ -133,6 +138,44 @@ export async function expectHoopsTimeline() {
     const cadence = id === 'floater' ? 4 : 1;
     expect(new Set(run.map(f => f.capture.players.hero.shape)).size).toBeGreaterThan(run.length * 0.9 / cadence);
     if (id === 'stepback') expect(screenX(run.at(-1)) - screenX(play[116])).toBeGreaterThan(0.35);
+    if (id === 'floater') {
+      // Above the glass the ball grows towards the camera, not along the
+      // sideline parabola. Check registration in the source film plane.
+      const at = n => play[(n - 13) * 4].capture;
+      const { hero, guard, wing } = at(31).players;
+      expect(guard.x).toBeLessThan(hero.x);
+      expect(wing.x).toBeGreaterThan(hero.x);
+      expect(hero.y).toBeLessThan(wing.y);
+      expect(at(38).players.hero.y).toBeGreaterThan(hero.y + 10);
+      expect(at(38).players.hero.x).toBeLessThan(hero.x - 30);
+      expect(at(45).players.hero.scale).toBeGreaterThan(1.5 * hero.scale);
+      expect(at(45).players.help.x).toBeLessThan(at(45).players.hero.x);
+      expect(at(48).players.help.y).toBeLessThan(at(42).players.help.y - 100);
+      expect(at(45).players.guard.y).toBeLessThan(at(45).view.y - at(45).view.height / 2 - 80);
+      expect(at(58).players.hero.y).toBeGreaterThan(at(58).view.y + at(58).view.height / 2);
+      const poses = role => new Set(play.map(f => f.capture.players[role]?.shape).filter(Boolean));
+      expect(poses('guard').size).toBe(29);
+      expect(poses('help').size).toBeGreaterThan(30);
+      expect(new Set(play.filter(f => f.capture.ball.held).map(f => f.capture.players.hero.shape)).size).toBeGreaterThanOrEqual(16);
+      // Two visible bounces, crossover from right to left, then a soft release.
+      const contacts = play.filter(({ capture: { ball } }, i) => i && i < 60
+        && play[i - 1].capture.ball.y < ball.y && play[i + 1].capture.ball.y <= ball.y);
+      expect(contacts.length).toBe(bounces[id]);
+      expect(at(32).ball.x).toBeGreaterThan(at(32).players.hero.x + 30);
+      expect(at(36).ball.x).toBeLessThan(at(36).players.hero.x - 10);
+      expect(at(45).ball.y).toBeLessThan(at(45).players.hero.y);
+      expect(at(55).ball.radius).toBeGreaterThan(3 * at(45).ball.radius);
+      const make = play.find(f => f.beat === 'swish').capture;
+      const { rim } = make.overhead;
+      expect(rim.y).toBeGreaterThan(make.view.y);
+      expect(distance([make.ball.x, make.ball.y], [rim.x, rim.y]) + make.ball.radius).toBeLessThan(rim.r);
+      expect(at(60).ball.y).toBeGreaterThan(at(60).overhead.rim.y + 40);
+      for (const { capture: { ball, overhead, view } } of play.slice(128)) {
+        assert.ok(Math.abs(overhead.rim.y - view.y) + overhead.rim.r < 0.45 * view.height, id);
+        if (overhead.time > 50 && overhead.time < 58) assert.ok(ball.y < overhead.rim.y + 24, id);
+      }
+      continue;
+    }
     const dribbles = play.filter(frame => frame.capture.sinceRelease < 0);
     const contacts = dribbles.filter(({ capture: { ball } }, i) => {
       const lift = b => b.floor - b.y - b.radius;
@@ -149,12 +192,11 @@ export async function expectHoopsTimeline() {
     const visible = followsBall(id) ? finish.filter(frame => frame.capture.sinceRelease < 720) : finish;
     for (const role of ['hero', 'guard']) {
       const poses = visible.map(frame => frame.capture.players[role]).filter(p => p.opacity !== 0);
-      if (id === 'floater' && role === 'guard') continue;
       expect(poses.length).toBeGreaterThan(35);
       for (let i = 12; i < poses.length; i++) {
         assert.ok(poses.slice(i - 12, i).some(p => p.shape !== poses[i].shape), `${id}: frozen ${role} at ${i}`);
       }
-      if (followsBall(id) || id === 'floater') continue;
+      if (followsBall(id)) continue;
       const recovery = poses.slice(through);
       expect(Math.abs(recovery.at(-1).x - recovery[0].x)).toBeGreaterThan(20);
     }
@@ -269,34 +311,6 @@ export async function expectHoopsTimeline() {
       expect(clearance.findIndex(h => h < 40)).toBeGreaterThan(85);
       expect(clearance.findIndex(h => h < 40)).toBeLessThan(96);
       expect(clearance.at(-1)).toBeGreaterThan(85);
-    }
-    if (id === 'floater') {
-      // The carry crosses the body, but the drive continues towards the rim.
-      const carry = play.filter(frame => frame.capture.ball.held);
-      expect(screenX(carry[0]) - screenX(carry.at(-1))).toBeGreaterThan(0.45);
-      const drawings = role => new Set(play.map(f => f.capture.players[role].shape));
-      expect(drawings('guard').size).toBe(29);
-      expect(drawings('help').size).toBeGreaterThan(40);
-      const gathered = play.slice(60, 129).filter((_, i) => i % 4 === 0);
-      expect(new Set(gathered.map(f => f.capture.players.hero.shape)).size).toBe(18);
-      for (const { capture: { players, ball } } of gathered) {
-        const { x, y, shape } = players.hero;
-        const fingers = painted({ layers: shape.fingers }, true).flat();
-        assert.ok(fingers.some(p => distance(p, [ball.x - x, ball.y - y]) < ball.radius), 'floater: lost the grip');
-      }
-      const { hero, guard, help } = finish[0].capture.players;
-      expect(guard.opacity).toBe(0);
-      expect(help.opacity).toBe(1);
-      expect(help.x).toBeGreaterThan(286);
-      expect(help.x).toBeLessThan(hero.x);
-      expect(help.floor - help.y).toBeGreaterThan(105);
-      for (const { capture: { players } } of finish) expect(players.hero.opacity ?? 1).toBe(1);
-      expect(finish.at(-1).capture.players.hero.x - finish[through].capture.players.hero.x).toBeGreaterThan(15);
-      const landed = finish[through].capture.players.help;
-      expect(landed.floor - landed.y).toBeLessThan(100);
-      // A late pan must not pull the floater backwards as it drops.
-      const shot = finish.slice(0, through + 1).map(({ capture: { ball, view } }) => (ball.x - view.x) / view.height);
-      assert.ok(shot.every((x, i) => !i || x < shot[i - 1]), id);
     }
     if (id === 'deep') {
       // A quick zoom at the apex can make a forward shot appear to reverse.

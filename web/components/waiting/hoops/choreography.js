@@ -48,45 +48,34 @@ function drop(t, vx, vy) {
 // Head, floor, contact shadow and (for the shooter) ball centre are in
 // quarter units. Interpolate anchors even on high-refresh displays; never
 // crossfade silhouettes or interpolate vertices across topology changes.
-function sampleContour(rows, frame, scale, withBall = false, paintings) {
+function sampleContour(rows, frame, scale, withBall = false) {
   const f = Math.min(frame, rows.length - 1);
   const i = Math.floor(f);
   const next = rows[Math.min(i + 1, rows.length - 1)];
   const at = k => mix(rows[i][k], next[k], f - i) / 4;
   const player = { x: at(0), y: at(1), floor: at(2), shadow: at(3), scale };
-  // Entire paintings change at 15 fps while the court tracks run at 60/30.
-  if (paintings) {
-    player.shape = paintings[Math.round(f / (withBall ? 4 : 2))];
-  } else {
-    const pose = rows[Math.round(f)];
-    const art = withBall ? 6 : 4;
-    player.shape = pose[art];
-    player.seams = pose[art + 1];
-    player.nearArm = pose[art + 2];
-    player.armEdge = pose[art + 3];
-  }
-  if (withBall) player.ball = { x: at(4), y: at(5), floor: player.floor, radius: paintings ? at(6) : RADIUS };
+  const pose = rows[Math.round(f)];
+  const art = withBall ? 6 : 4;
+  player.shape = pose[art];
+  player.seams = pose[art + 1];
+  player.nearArm = pose[art + 2];
+  player.armEdge = pose[art + 3];
+  if (withBall) player.ball = { x: at(4), y: at(5), floor: player.floor, radius: RADIUS };
   return player;
 }
 
 export function choreograph(spec) {
   const fire = spec.release * 1000 / 60;
-  const { paintings } = spec;
-  const release = sampleContour(spec.hero, spec.release, 1, true, paintings?.hero).ball;
+  const release = sampleContour(spec.hero, spec.release, 1, true).ball;
   const path = trajectory(release, spec);
   return {
     ...spec, fire, make: fire + path.flight,
     sample(ms) {
       const frame = ms * 0.06;
       const elapsed = ms - fire;
-      const { ball, ...hero } = sampleContour(spec.hero, frame, 1, true, paintings?.hero);
-      const guard = sampleContour(spec.guard, frame / (spec.guardStride ?? 2), spec.guardScale, false, paintings?.guard);
+      const { ball, ...hero } = sampleContour(spec.hero, frame, 1, true);
+      const guard = sampleContour(spec.guard, frame / (spec.guardStride ?? 2), spec.guardScale, false);
       if (spec.guardInFront) guard.foreground = true;
-      // The trailing defender leaves the overhead clip before the shot.
-      if (spec.fadeGuard) {
-        const guardEnd = 2 * (spec.guard.length - 1);
-        guard.opacity = 1 - ease(frame, guardEnd - 15, guardEnd);
-      }
       const open = ease(elapsed, -spec.pan, spec.corner ? 0 : 120);
       ball.held = frame >= spec.gather && elapsed < 0;
       if (elapsed >= 0) {
@@ -120,12 +109,6 @@ export function choreograph(spec) {
         view.height = mix(close[2] + 25 * gather, view.height, rise) + 108 * lift;
       }
       const players = { hero, guard };
-      // The baseline view picks up the rim defender as the drive enters the lane.
-      if (spec.help) {
-        const local = Math.max(0, frame - spec.helpStart);
-        players.help = sampleContour(spec.help, local / 2, spec.helpScale, false, paintings?.help);
-        players.help.opacity = ease(local, 0, 15);
-      }
       return { players, ball, view, sinceRelease: elapsed };
     },
   };
