@@ -60,8 +60,8 @@ test('one native Session turn shows its waiting indicator, retains the ordinary 
   await expect(hoops).toHaveAttribute('data-motion', 'live');
   await expect.poll(() => drawnPixels(hoops)).toBeGreaterThan(200);
   const rimStart = await expectHoopsTimeline();
-  // Exercise the film renderer, not just its positions. A failed layer or
-  // an unresolved palette must not leave the previous possession on screen.
+  // Inspect the actual chat canvas. A coloured video-sized rectangle, or a
+  // lost silhouette after a faulty layer transform, must not pass on timing alone.
   const seekRim = async (ms, beat) => {
     await page.clock.setFixedTime(start + Math.ceil(rimStart + ms));
     await expect(hoops).toHaveAttribute('data-beat', beat);
@@ -69,16 +69,26 @@ test('one native Session turn shows its waiting indicator, retains the ordinary 
       const { width, height } = canvas;
       const { data } = canvas.getContext('2d').getImageData(Math.round(width / 2 - 0.88 * height), 0,
         Math.floor(1.76 * height), height);
-      let paint = 0, jersey = 0;
+      let clear = 0, ink = 0, grey = 0, orange = 0, blue = 0;
       for (let i = 0; i < data.length; i += 4) {
-        if (data[i] - data[i + 2] > 130 && data[i + 1] > 120) paint++;
-        if (data[i + 2] - data[i] > 75 && data[i + 2] - data[i + 1] > 50) jersey++;
+        if (data[i + 3] < 40) clear++;
+        if (data[i + 3] < 210) continue;
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        if (r < 85 && b < 100) ink++;
+        if (r > 115 && r < 155 && b - r < 26) grey++;
+        if (r > 180 && g < 156 && r - b > 98) orange++;
+        if (b - r > 70) blue++;
       }
-      return { paint, jersey };
+      return { ink, grey, orange, blue, clear: clear * 4 / data.length };
     });
-    expect(colour.paint).toBeGreaterThan(200);
-    expect(colour.jersey).toBeGreaterThan(20);
+    expect(colour.clear).toBeGreaterThan(0.45);
+    expect(colour.blue).toBe(0);
+    expect(colour.grey).toBeGreaterThan(30);
+    expect(colour.orange).toBeGreaterThan(2);
+    // By the swish the shooter has run below the camera.
+    if (beat !== 'swish') expect(colour.ink).toBeGreaterThan(16);
   };
+  await seekRim(0, 'pass');
   await seekRim(2050, 'gather');
   await seekRim(3150, 'release');
   await seekRim(3900, 'swish');

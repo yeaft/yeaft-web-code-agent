@@ -15,9 +15,6 @@ export const scene = {
     ink: '--hoops-ink', soft: '--hoops-soft', surface: '--hoops-surface',
     line: '--hoops-line', rig: '--hoops-rig', net: '--hoops-net', rim: '--hoops-rim',
     ball: '--hoops-ball', text: '--hoops-text',
-    maple: '--hoops-maple', paint: '--hoops-paint', cobalt: '--hoops-cobalt',
-    navy: '--hoops-navy', white: '--hoops-white', graphite: '--hoops-graphite',
-    copper: '--hoops-copper', umber: '--hoops-umber',
   },
   paint(ctx, { elapsedMs, width, height, colors, core, backdrop }) {
     const play = resolveHoopsPlay(elapsedMs);

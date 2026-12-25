@@ -39,7 +39,7 @@ function checkRimFrame({ capture, beat }, previous, label) {
   }
 }
 
-function checkRimFilm(resolve, start, bounces) {
+function checkRimFilm(resolve, start, bounces, drawings) {
   // The actual frame delays alternate 70/60/70 ms. Seek in the playlist,
   // independently of the display sampling grid and the other shots' lengths.
   const film = Array.from({ length: 61 }, (_, n) => {
@@ -49,6 +49,32 @@ function checkRimFilm(resolve, start, bounces) {
     return shot.capture;
   });
   const at = n => film[n];
+  // The animation must use inked cels for the lead action, not silently
+  // fall back to moving a generic player along the same head track.
+  for (const [role, first, last] of [['drive', 5, 57], ['contest', 39, 60], ['pass', 0, 5],
+    ['closeout', 12, 41], ['retreat', 29, 42], ['seal', 46, 60], ['rebound', 43, 60]]) {
+    const sheet = drawings[role];
+    for (let n = first; n <= last; n++) {
+      const cel = sheet[n];
+      assert.ok(cel?.ink && cel.cut && cel.ink !== sheet[n - 1]?.ink, `missing or repeated drawing: ${role} ${n}`);
+      for (const curve of Object.values(cel)) {
+        // Both Path2D and the wrist binding read the same absolute integer paths.
+        assert.match(curve, /^M[MLQCZ0-9 -]+$/);
+        for (const segment of curve.match(/[MLQCZ][^MLQCZ]*/g)) {
+          const count = (segment.match(/-?\d+/g) || []).length;
+          assert.equal(count, { M: 2, L: 2, Q: 4, C: 6, Z: 0 }[segment[0]], `invalid path ${n}`);
+        }
+      }
+    }
+  }
+  for (let n = 29; n <= 45; n++) {
+    const { grip, reach } = drawings.drive[n];
+    assert.ok(grip && reach, `missing hand or forearm ${n}`);
+    const { ball, players: { hero } } = at(n);
+    const coords = grip.match(/-?\d+/g).map(Number);
+    assert.ok(coords.some((x, i) => i % 2 === 0 && distance(
+      [hero.head[0] + x / 10, hero.head[1] + coords[i + 1] / 10], [ball.x, ball.y]) < ball.radius), `missed ball ${n}`);
+  }
   assert.equal(resolve(start + 4069).id, 'floater');
   assert.equal(resolve(start + 4070).id, 'deep');
   assert.ok(distance(at(0).players.pass.right.tip, [at(0).ball.x, at(0).ball.y]) < at(0).ball.radius);
@@ -64,6 +90,7 @@ function checkRimFilm(resolve, start, bounces) {
   assert.ok(at(48).players.help.head[1] < at(42).players.help.head[1] - 100);
   for (let n = 46; n <= 49; n++) {
     const { help, hero, box, rebound } = at(n).players;
+    assert.ok(drawings.drive[n].front, `missing contact layer ${n}`);
     assert.ok(help.right.tip[1] < help.head[1] - 20 && distance(help.left.tip, hero.waist) < 14, `lost contest at ${n}`);
     assert.ok(box.head[0] < rebound.head[0] && rebound.head[0] < help.head[0]);
   }
@@ -87,12 +114,13 @@ export async function expectHoopsTimeline() {
       export { courtAxes, CORNER_DEPTH } from './floor.js';
       export { resolveHoopsCamera } from './camera.js';
       export { contours } from './player.js';
+      export * as drawings from './rim-ink.js';
     ` },
     bundle: true, write: false, format: 'esm', platform: 'node',
   });
   const api = Buffer.from(outputFiles[0].contents).toString('base64');
   const {
-    HOOPS_LOOP_MS, HOOPS_POSTER_MS, HOOPS_STILLS, contours, courtAxes, CORNER_DEPTH, resolveHoopsCamera, resolveHoopsPlay,
+    HOOPS_LOOP_MS, HOOPS_POSTER_MS, HOOPS_STILLS, contours, courtAxes, CORNER_DEPTH, resolveHoopsCamera, resolveHoopsPlay, drawings,
   } = await import('data:text/javascript;base64,' + api);
   const outlines = player => contours(player.shape);
   const frameMs = 1000 / 60;
@@ -186,7 +214,7 @@ export async function expectHoopsTimeline() {
     const side = id !== 'pullup' && id !== 'floater';
     expect(play[0].capture.view.baseline).toBe(!side);
     if (id === 'floater') {
-      checkRimFilm(resolveHoopsPlay, rimStart, bounces[id]);
+      checkRimFilm(resolveHoopsPlay, rimStart, bounces[id], drawings);
       continue;
     }
     // Measured on screen, not just in court space: tracking the player
