@@ -6,6 +6,79 @@ import { expect } from '@playwright/test';
 // Run the time-addressable scene separately from the wall clock in the existing
 // waiting-stage scenario. Bundle here so the check also works with SERVE_DIST.
 const resolveDir = fileURLToPath(new URL('../../web/components/waiting/hoops/', import.meta.url));
+const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+
+// Measured in the original 480 × 270 film gate. The pass pans faster than
+// the drive and the lob intentionally leaves the top, not either side.
+function checkRimFrame({ capture, beat }, previous, label) {
+  const { ball, overhead, players, view } = capture;
+  const { time, floor, rim } = overhead;
+  assert.ok(view.x === 240 && view.y === 135 && view.height === 270, label);
+  assert.ok(floor.length === 8 && floor.every(Number.isFinite), label);
+  assert.ok(ball.radius > 0 && ball.x > ball.radius && ball.x + ball.radius < 480, label);
+  assert.ok(ball.y + ball.radius <= 270, label);
+  if (ball.y < ball.radius) assert.ok(beat === 'release' && time > 44 && time < 55, label);
+  if (time >= 45) assert.ok(Math.abs(rim.y - 135) + rim.r < 0.45 * 270, label);
+  if (time > 50 && time < 58) assert.ok(ball.y < rim.y + 24, label);
+  if (previous) {
+    assert.ok(distance([previous.ball.x, previous.ball.y], [ball.x, ball.y]) < 20, label);
+    assert.ok(time >= previous.overhead.time && time - previous.overhead.time < 0.28, label);
+  }
+  for (const [name, p] of Object.entries(players)) {
+    assert.ok(p.radius > 0 && [p.gaze, p.pitch, p.yaw, ...p.head, ...p.waist].every(Number.isFinite), `${label}: ${name}`);
+    for (const side of [p.left, p.right]) {
+      assert.ok([side.shoulder, side.elbow, side.wrist, side.tip, side.knee, side.ankle, side.toe].every(
+        xy => xy.length === 2 && xy.every(Number.isFinite)), `${label}: ${name} limb`);
+    }
+    const before = previous?.players[name];
+    if (before) assert.ok(distance(before.head, p.head) < (time < 13 ? 20 : 15), `${label}: ${name} jumped`);
+  }
+  if (ball.held) {
+    const { left, right } = players.hero;
+    assert.ok([left, right].some(hand => distance(hand.tip, [ball.x, ball.y]) < ball.radius), `lost grip: ${label}`);
+  }
+}
+
+function checkRimFilm(resolve, start, bounces) {
+  // The actual frame delays alternate 70/60/70 ms. Seek in the playlist,
+  // independently of the display sampling grid and the other shots' lengths.
+  const film = Array.from({ length: 61 }, (_, n) => {
+    const shot = resolve(start + Math.round(n * 20 / 3) * 10);
+    assert.equal(shot.id, 'floater');
+    assert.ok(Math.abs(shot.capture.overhead.time - n) < 1e-6, `exposure ${n}`);
+    return shot.capture;
+  });
+  const at = n => film[n];
+  assert.equal(resolve(start + 4069).id, 'floater');
+  assert.equal(resolve(start + 4070).id, 'deep');
+  assert.ok(distance(at(0).players.pass.right.tip, [at(0).ball.x, at(0).ball.y]) < at(0).ball.radius);
+  assert.ok(at(4).ball.x < 90 && at(5).players.hero.head[0] < 0);
+  assert.ok(distance(at(8).players.hero.left.tip, [at(8).ball.x, at(8).ball.y]) < at(8).ball.radius);
+  const { hero, guard, wing } = at(31).players;
+  assert.ok(guard.head[0] < hero.head[0] && wing.head[0] > hero.head[0] && hero.head[1] < wing.head[1]);
+  assert.ok(hero.gaze < 0 && hero.gaze > -45 && hero.left.toe[1] > hero.right.toe[1] + 10);
+  assert.ok(at(38).players.hero.head[1] > hero.head[1] + 10 && at(38).players.hero.head[0] < hero.head[0] - 30);
+  assert.ok(at(45).players.hero.radius > 1.5 * at(13).players.hero.radius);
+  assert.ok(at(45).players.guard.head[1] < -75 && at(58).players.hero.head[1] > 270);
+  assert.ok(at(45).players.help.head[0] < at(45).players.hero.head[0]);
+  assert.ok(at(48).players.help.head[1] < at(42).players.help.head[1] - 100);
+  for (let n = 46; n <= 49; n++) {
+    const { help, hero, box, rebound } = at(n).players;
+    assert.ok(help.right.tip[1] < help.head[1] - 20 && distance(help.left.tip, hero.waist) < 14, `lost contest at ${n}`);
+    assert.ok(box.head[0] < rebound.head[0] && rebound.head[0] < help.head[0]);
+  }
+  const contacts = film.filter(({ ball }, i) => i >= 17 && i < 29 && at(i - 1).ball.y < ball.y && at(i + 1).ball.y <= ball.y);
+  assert.equal(contacts.length, bounces);
+  assert.ok(at(32).ball.x > at(32).players.hero.head[0] + 30 && at(36).ball.x < at(36).players.hero.head[0] - 10);
+  assert.ok(at(45).ball.y < at(45).players.hero.head[1]);
+  assert.deepEqual(film.flatMap(({ ball }, n) => ball.y + ball.radius < 0 ? [n] : []), [47, 48, 49, 50, 51]);
+  assert.ok(at(55).ball.radius > 3 * at(42).ball.radius);
+  const { ball, overhead: { rim } } = resolve(start + 3830).capture;
+  assert.equal(resolve(start + 3829).points, 8);
+  assert.equal(resolve(start + 3830).points, 10);
+  assert.ok(rim.y > 135 && distance([ball.x, ball.y], [rim.x, rim.y]) + ball.radius < rim.r);
+  assert.ok(at(60).ball.y > at(60).overhead.rim.y + 40);
+}
 
 export async function expectHoopsTimeline() {
   const { outputFiles } = await build({
@@ -13,30 +86,17 @@ export async function expectHoopsTimeline() {
       export * from './play.js';
       export { courtAxes, CORNER_DEPTH } from './floor.js';
       export { resolveHoopsCamera } from './camera.js';
-      export { contours, paintLayer } from './player.js';
+      export { contours } from './player.js';
     ` },
     bundle: true, write: false, format: 'esm', platform: 'node',
   });
   const api = Buffer.from(outputFiles[0].contents).toString('base64');
   const {
-    HOOPS_LOOP_MS, HOOPS_POSTER_MS, HOOPS_STILLS, contours, paintLayer, courtAxes, CORNER_DEPTH, resolveHoopsCamera, resolveHoopsPlay,
+    HOOPS_LOOP_MS, HOOPS_POSTER_MS, HOOPS_STILLS, contours, courtAxes, CORNER_DEPTH, resolveHoopsCamera, resolveHoopsPlay,
   } = await import('data:text/javascript;base64,' + api);
-  // Painted paths are absolute M/L/Q/C coordinates in tenths of a unit.
-  const painted = (shape, ink) => [...shape.layers, ...(shape.fingers ?? [])]
-    .filter(([style]) => (style === 0) === ink)
-    .map(layer => {
-      const { path, matrix: m } = paintLayer(layer);
-      const xy = path.match(/-?\d+/g).map(Number);
-      assert.equal(xy.length % 2, 0);
-      return Array.from({ length: xy.length / 2 }, (_, i) => {
-        const x = xy[2 * i], y = xy[2 * i + 1];
-        if (!m) return [x / 10, y / 10];
-        return [(m.a * x + m.c * y + m.e) / 10, (m.b * x + m.d * y + m.f) / 10];
-      });
-    });
-  const outlines = player => player.shape.layers ? painted(player.shape, true) : contours(player.shape);
+  const outlines = player => contours(player.shape);
   const frameMs = 1000 / 60;
-  const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const rimStart = HOOPS_STILLS.find(ms => resolveHoopsPlay(ms).id === 'floater');
   const frames = Array.from({ length: Math.ceil(HOOPS_LOOP_MS / frameMs) }, (_, i) => resolveHoopsPlay(i * frameMs));
   const bounces = { stepback: 3, pullup: 4, crossover: 4, floater: 2, deep: 1 };
   const ids = Object.keys(bounces);
@@ -64,19 +124,24 @@ export async function expectHoopsTimeline() {
     const label = `${frame.id} ${frame.beat} ${frame.sinceMake.toFixed(3)}s`;
     assert.equal(frame.shot, 'court', label);
     const { players, ball, view } = frame.capture;
+    if (frame.id === 'floater') {
+      checkRimFrame(frame, last?.id === frame.id ? last.capture : null, label);
+      last = frame;
+      continue;
+    }
     assert.ok(players.guard, label);
     const ballXY = [ball.x, ball.y];
     const { radius } = ball;
-    if (!frame.capture.overhead && frame.sinceMake >= 0 && ball.y <= -131) {
+    if (frame.sinceMake >= 0 && ball.y <= -131) {
       assert.ok(Math.abs(ball.x - 286) + radius < 12, label);
     }
-    // Account for the 8px/6px top/bottom fades on a nominal 219Ãƒâ€”100 stage.
+    // Account for the 8px/6px top/bottom fades on a nominal 219 × 100 stage.
     assert.ok(Math.abs(ball.x - view.x) + radius < 1.095 * view.height, label);
     assert.ok(ball.y - radius > view.y - 0.42 * view.height, label);
     assert.ok(ball.y + radius < view.y + 0.44 * view.height, label);
     for (const [name, player] of Object.entries(players)) {
       const paths = outlines(player);
-      const cuts = player.shape.layers ? painted(player.shape, false) : contours(player.seams);
+      const cuts = contours(player.seams);
       assert.ok(cuts.length >= 1 && cuts.every(line => line.length >= 2 && line.flat().every(Number.isFinite)),
         `${label}: missing ${name} uniform`);
       if (player.nearArm) {
@@ -90,16 +155,6 @@ export async function expectHoopsTimeline() {
       }
       assert.ok(paths.length && paths.every(path => path.length >= 3), label);
       const vertices = paths.flat().map(([x, y]) => [player.x + x * player.scale, player.y + y * player.scale]);
-      if (frame.capture.overhead) {
-        assert.ok(vertices.flat().every(Number.isFinite), label);
-        const before = last?.id === frame.id && last.capture.players[name];
-        if (before) assert.ok(distance([player.x, player.y], [before.x, before.y]) < 15, label);
-        if (name === 'hero' && ball.held) {
-          const grip = painted({ layers: player.shape.fingers }, true).flat();
-          assert.ok(grip.some(([x, y]) => distance([player.x + x * player.scale, player.y + y * player.scale], ballXY) < radius), `lost grip: ${label}`);
-        }
-        continue;
-      }
       assert.ok(vertices.every(([, y]) => y < player.floor + 5), label);
       if (followsBall(frame.id) && frame.capture.sinceRelease > 300) {
         // Both players must clear the picture and the 24px blend before
@@ -121,7 +176,7 @@ export async function expectHoopsTimeline() {
         assert.ok(Math.hypot(player.x - before.x, player.y - before.y) < 5, label);
       }
     }
-    if (!frame.capture.overhead) assert.ok(ball.y + radius <= ball.floor + 0.01, label);
+    assert.ok(ball.y + radius <= ball.floor + 0.01, label);
     if (last?.id === frame.id) assert.ok(distance(ballXY, [last.capture.ball.x, last.capture.ball.y]) < 20, label);
     last = frame;
   }
@@ -130,53 +185,25 @@ export async function expectHoopsTimeline() {
     const play = frames.filter(frame => frame.id === id);
     const side = id !== 'pullup' && id !== 'floater';
     expect(play[0].capture.view.baseline).toBe(!side);
+    if (id === 'floater') {
+      checkRimFilm(resolveHoopsPlay, rimStart, bounces[id]);
+      continue;
+    }
     // Measured on screen, not just in court space: tracking the player
     // too tightly used to cancel the entire change of direction.
     const screenX = ({ capture: { players, view } }) => (players.hero.x - view.x) / view.height;
     const run = play.filter(frame => frame.beat === 'handle');
     expect(screenX(run.at(-1)) - screenX(run[0])).toBeGreaterThan(id === 'stepback' ? 0.35 : 0.1);
-    const cadence = id === 'floater' ? 4 : 1;
-    expect(new Set(run.map(f => f.capture.players.hero.shape)).size).toBeGreaterThan(run.length * 0.9 / cadence);
+    expect(new Set(run.map(f => f.capture.players.hero.shape)).size).toBeGreaterThan(run.length * 0.9);
     if (id === 'stepback') expect(screenX(run.at(-1)) - screenX(play[116])).toBeGreaterThan(0.35);
-    if (id === 'floater') {
-      // Above the glass the ball grows towards the camera, not along the
-      // sideline parabola. Check registration in the source film plane.
-      const at = n => play[(n - 13) * 4].capture;
-      const { hero, guard, wing } = at(31).players;
-      expect(guard.x).toBeLessThan(hero.x);
-      expect(wing.x).toBeGreaterThan(hero.x);
-      expect(hero.y).toBeLessThan(wing.y);
-      expect(at(38).players.hero.y).toBeGreaterThan(hero.y + 10);
-      expect(at(38).players.hero.x).toBeLessThan(hero.x - 30);
-      expect(at(45).players.hero.scale).toBeGreaterThan(1.5 * hero.scale);
-      expect(at(45).players.help.x).toBeLessThan(at(45).players.hero.x);
-      expect(at(48).players.help.y).toBeLessThan(at(42).players.help.y - 100);
-      expect(at(45).players.guard.y).toBeLessThan(at(45).view.y - at(45).view.height / 2 - 80);
-      expect(at(58).players.hero.y).toBeGreaterThan(at(58).view.y + at(58).view.height / 2);
-      const poses = role => new Set(play.map(f => f.capture.players[role]?.shape).filter(Boolean));
-      expect(poses('guard').size).toBe(29);
-      expect(poses('help').size).toBeGreaterThan(30);
-      expect(new Set(play.filter(f => f.capture.ball.held).map(f => f.capture.players.hero.shape)).size).toBeGreaterThanOrEqual(16);
-      // Two visible bounces, crossover from right to left, then a soft release.
-      const contacts = play.filter(({ capture: { ball } }, i) => i && i < 60
-        && play[i - 1].capture.ball.y < ball.y && play[i + 1].capture.ball.y <= ball.y);
-      expect(contacts.length).toBe(bounces[id]);
-      expect(at(32).ball.x).toBeGreaterThan(at(32).players.hero.x + 30);
-      expect(at(36).ball.x).toBeLessThan(at(36).players.hero.x - 10);
-      expect(at(45).ball.y).toBeLessThan(at(45).players.hero.y);
-      expect(at(55).ball.radius).toBeGreaterThan(3 * at(45).ball.radius);
-      const make = play.find(f => f.beat === 'swish').capture;
-      const { rim } = make.overhead;
-      expect(rim.y).toBeGreaterThan(make.view.y);
-      expect(distance([make.ball.x, make.ball.y], [rim.x, rim.y]) + make.ball.radius).toBeLessThan(rim.r);
-      expect(at(60).ball.y).toBeGreaterThan(at(60).overhead.rim.y + 40);
-      for (const { capture: { ball, overhead, view } } of play.slice(128)) {
-        assert.ok(Math.abs(overhead.rim.y - view.y) + overhead.rim.r < 0.45 * view.height, id);
-        if (overhead.time > 50 && overhead.time < 58) assert.ok(ball.y < overhead.rim.y + 24, id);
-      }
-      continue;
-    }
-    const dribbles = play.filter(frame => frame.capture.sinceRelease < 0);
+    // Sample bounces on each source's own 60 Hz ticks. A fractional frame
+    // shift in the preceding play can skip the one-tick floor contact.
+    const localStart = frames.indexOf(play[0]) * frameMs;
+    const first = play[0].capture.sinceRelease;
+    const lead = Math.ceil(-first / frameMs - 1e-6);
+    const shotAt = localStart - first;
+    const dribbles = Array.from({ length: lead }, (_, i) => resolveHoopsPlay(shotAt - (lead - i) * frameMs + 1e-6));
+    assert.ok(dribbles.every(p => p.id === id && p.capture.sinceRelease < 0));
     const contacts = dribbles.filter(({ capture: { ball } }, i) => {
       const lift = b => b.floor - b.y - b.radius;
       return lift(ball) < 2 && (!i || lift(dribbles[i - 1].capture.ball) >= 2);
@@ -307,7 +334,7 @@ export async function expectHoopsTimeline() {
       const fall = play.slice(62, 104).map(frame => frame.capture.players.guard.shape);
       expect(new Set(fall).size).toBeGreaterThan(fall.length * 0.9);
       // Contacts on exposures 145, 186, 208 and 230, starting at 141.
-      expect(contacts.map(frame => play.indexOf(frame))).toEqual([4, 45, 67, 89]);
+      expect(contacts.map(frame => dribbles.indexOf(frame))).toEqual([4, 45, 67, 89]);
       expect(clearance.findIndex(h => h < 40)).toBeGreaterThan(85);
       expect(clearance.findIndex(h => h < 40)).toBeLessThan(96);
       expect(clearance.at(-1)).toBeGreaterThan(85);
@@ -345,4 +372,5 @@ export async function expectHoopsTimeline() {
     expect(stills.some(p => p.id === id && p.shot === 'court')).toBe(true);
     expect(stills.some(p => p.id === id && p.beat === 'swish')).toBe(true);
   }
+  return rimStart;
 }

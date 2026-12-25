@@ -33,8 +33,8 @@ const possessions = [
   },
   {
     ...overhead, id: 'floater', worth: 2,
-    beats: [[0, 'handle'], [46, 'escape'], [64, 'gather'], [110, 'rise']],
-    stills: [6, 22, 39, 52, 72, 90, 106, 119, 128, 140],
+    beats: [[0, 'pass'], [32, 'handle'], [72, 'escape'], [116, 'gather'], [156, 'rise']],
+    stills: [0, 20, 32, 60, 80, 104, 124, 144, 164, 176, 192, 220],
   },
   {
     ...deep, id: 'deep', worth: 3, baseline: false, guardScale: 1.025,
@@ -55,7 +55,7 @@ const playlist = possessions.map(spec => {
     beats: play.beats.map(([frame, beat]) => [frame * 1000 / 60, beat]),
     stills: play.stills.map(frame => frame * 1000 / 60),
   };
-  totalMs += play.make + 835;
+  totalMs += play.duration ?? (play.make + 835);
   totalPoints += play.worth;
   return entry;
 });
@@ -65,14 +65,20 @@ export const HOOPS_STILLS = playlist.flatMap(play => [
   ...play.stills, play.make + 48,
 ].map(ms => ms + play.start));
 
-export function resolveHoopsPlay(elapsedMs) {
+function slot(elapsedMs) {
   const time = Math.max(0, elapsedMs);
   const loop = Math.floor(time / HOOPS_LOOP_MS);
   const at = time - loop * HOOPS_LOOP_MS;
   let index = playlist.length - 1;
   while (index > 0 && at < playlist[index].start) index -= 1;
   const play = playlist[index];
-  const local = at - play.start;
+  return { loop, play, local: at - play.start };
+}
+
+export const isRimView = elapsedMs => slot(elapsedMs).play.id === 'floater';
+
+export function resolveHoopsPlay(elapsedMs) {
+  const { loop, play, local } = slot(elapsedMs);
   const sinceMake = (local - play.make) / 1000;
   const points = loop * totalPoints + play.points + (sinceMake >= 0 ? play.worth : 0);
   let next = play.beats.length - 1;

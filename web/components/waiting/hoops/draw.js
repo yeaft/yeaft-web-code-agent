@@ -13,12 +13,10 @@ function shadow(ctx, x, y, radius, color, alpha) {
 }
 
 export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdrop }) {
-  const { ball } = play.capture;
-  const drawn = { x: camera.x(ball.x), y: camera.y(ball.y), radius: camera.k * ball.radius };
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
-  if (play.capture.overhead) drawOverhead(ctx, camera, colors, play.capture, drawn, backdrop);
-  else drawSideline(ctx, camera, colors, play, drawn, backdrop, width);
+  if (play.capture.overhead) drawOverhead(ctx, camera, colors, play.capture, width);
+  else drawSideline(ctx, camera, colors, play, backdrop, width);
 
   if (play.points > 0) {
     const scale = core.height / 100;
@@ -34,8 +32,9 @@ export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdro
   }
 }
 
-function drawSideline(ctx, camera, colors, play, drawn, backdrop, width) {
+function drawSideline(ctx, camera, colors, play, backdrop, width) {
   const { players, ball } = play.capture;
+  const drawn = { x: camera.x(ball.x), y: camera.y(ball.y), radius: camera.k * ball.radius };
   if (backdrop) {
     drawCourt(backdrop, camera, colors, width);
     drawNet(backdrop, camera, colors, play, false);

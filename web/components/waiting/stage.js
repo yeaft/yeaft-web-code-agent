@@ -11,6 +11,8 @@
  *   className  Class on the stage root. The scene's stylesheet hangs its
  *              colour tokens on it, and tests find the scene by it.
  *   tokens     { key: '--css-token' } colours to resolve for `paint`.
+ *   singleLayer(elapsedMs) Optional. The current shot handles its own edges
+ *              and paints directly across the stage, even on a wide canvas.
  *   posterMs   Scene time of the frame held while the connection has
  *              stalled: nothing is progressing, so nothing moves.
  *   stills     Scene times of its key moments, in story order. With motion
@@ -122,7 +124,9 @@ function coreMask(ctx, core) {
 export function paintStageFrame(ctx, scene, frame, scratch) {
   const { width, height, dpr } = frame;
   const core = stageCore(width, height);
-  if (core.width >= width) return scene.paint(ctx, { ...frame, core });
+  if (core.width >= width || scene.singleLayer?.(frame.elapsedMs)) {
+    return scene.paint(ctx, { ...frame, core });
+  }
   if (!scratch.canvas) {
     scratch.canvas = document.createElement('canvas');
     scratch.ctx = scratch.canvas.getContext('2d');

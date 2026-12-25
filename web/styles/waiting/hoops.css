@@ -1,4 +1,4 @@
-/* Keep the figures neutral; reserve orange for the ball and rim. */
+/* Ink on the sideline; the view through the glass uses a coloured key. */
 .hoops-scene {
   --hoops-ink: #424951;
   --hoops-soft: #82898e;
@@ -9,6 +9,14 @@
   --hoops-rim: #e4572e;
   --hoops-ball: #e97129;
   --hoops-text: var(--text-muted);
+  --hoops-maple: #d3a792;
+  --hoops-paint: #fbbc0d;
+  --hoops-cobalt: #183898;
+  --hoops-navy: #202239;
+  --hoops-white: #f6f5ff;
+  --hoops-graphite: #151322;
+  --hoops-copper: #a45b3a;
+  --hoops-umber: #59332d;
 }
 
 [data-theme="dark"] .hoops-scene {
@@ -21,4 +29,12 @@
   --hoops-rim: #db5530;
   --hoops-ball: #ff994f;
   --hoops-text: var(--text-muted);
+  --hoops-maple: #986a5c;
+  --hoops-paint: #cb8c14;
+  --hoops-cobalt: #294cbc;
+  --hoops-navy: #192344;
+  --hoops-white: #e7edf5;
+  --hoops-graphite: #151624;
+  --hoops-copper: #b97455;
+  --hoops-umber: #73483b;
 }
