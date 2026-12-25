@@ -15,7 +15,7 @@ function shadow(ctx, x, y, radius, color, alpha) {
 export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdrop }) {
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
-  if (play.capture.overhead) drawOverhead(ctx, camera, colors, play.capture, width);
+  if (play.capture.overhead) drawOverhead(ctx, camera, colors, play.capture);
   else drawSideline(ctx, camera, colors, play, backdrop, width);
 
   if (play.points > 0) {
