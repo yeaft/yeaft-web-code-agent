@@ -379,6 +379,21 @@ if (mode === 'source' || mode === 'recovery') {
     expect(readFileSync(join(workDir, 'stage.txt'), 'utf8')).toBe('after\n');
   }, 25_000);
 
+  it.each(['en', 'zh-CN'])('sends dependency constraints in the software scene (%s)', async language => {
+    const yeaftDir = makeTempDir('yeaft-cli-imports-');
+    const workDir = makeTempDir('yeaft-cli-work-');
+    const { baseUrl, requests } = await startMockResponsesServer();
+    writeTestConfig(yeaftDir, baseUrl, { language });
+    await execFileAsync(process.execPath, [CLI_PATH, '--output-format', 'stream-json', '--scene', 'software',
+      '--skip-mcp', '--skip-skills', '--cwd', workDir, 'Review this code.'], {
+      env: cliEnv(yeaftDir), timeout: 15_000,
+    });
+    expect(requests).toHaveLength(1);
+    const instructions = requests[0].body.input.find(item => item.role === 'developer').content[0].text;
+    expect(instructions).toContain(language === 'en' ? 'standard library' : '标准库');
+    expect(instructions).toContain(language === 'en' ? 'original imports' : '原有导入');
+  }, 20_000);
+
   it('propagates --effort xhigh through stream-json init frame and Responses wire payload', async () => {
     const yeaftDir = makeTempDir('yeaft-cli-stream-');
     const workDir = makeTempDir('yeaft-cli-work-');
@@ -412,6 +427,9 @@ if (mode === 'source' || mode === 'recovery') {
     const resultFrame = frames.find(f => f.type === 'result');
 
     expect(initFrame?.model_effort).toBe('xhigh');
+    for (const phase of ['bootstrap', 'args', 'catalog', 'config', 'tools', 'session']) {
+      expect(initFrame.startup_ms[phase]).toBeGreaterThanOrEqual(0);
+    }
     expect(turnStartFrame?.model_effort).toBe('xhigh');
     expect(resultFrame?.model_effort).toBe('xhigh');
     expect(existsSync(join(yeaftDir, 'conversation-index', 'databases'))).toBe(false);

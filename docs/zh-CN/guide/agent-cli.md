@@ -152,6 +152,8 @@ printf '%s\n' '{"type":"user","message":{"role":"user","content":"列出这个�
 
 工具结果可带 `duration_ms`，表示这次工具调用耗时，不是两次 API 请求之间的间隔。并行调用的时间可能重叠；启动后台任务只计派发，不计任务完成时间。字段缺失表示未知，不是零。
 
+初始 `system/init` 事件的 `startup_ms` 分别记录 Node 启动与静态模块导入（`bootstrap`）、参数处理（`args`）、模型目录（`catalog`）、配置（`config`）、托管工具准备（`tools`）和 Session 初始化（`session`）的耗时，单位为毫秒。统计截止到发出初始事件前，不含容器准备、等待输入和模型响应。在 Docker 中，优先把 Agent 和依赖安装在 Linux 镜像或原生卷中，避免从 Windows 直接挂载 `node_modules`，这也能减少独立图片解码进程反复加载模块的开销。
+
 Stdout 是 JSONL。Event 包含 Session/turn identity，并可能包含 text/thinking delta、skill load、tool start/result、todo update、usage、turn stop、result 或 error。如果工具需要人工输入，必须使用 stream-json input，让调用方可以返回 answer。Engine event 是权威状态，不要根据展示文本重建状态。
 
 `result.usage`（或 `vp_results[].usage`）包含结果发出前已结束的子 Agent 用量。`total_input_tokens` 包括主、子 Agent 的缓存输入；`sub_agent_input_tokens` 和 `sub_agent_output_tokens` 已包含在合计内，不要另外相加。缓存明细只统计主 Agent。`sub_agent_usage` 是对应 `turn_id` 的累计快照，不是增量；子 Agent 如果迟于主轮结束，这个事件可能出现在该轮的 `result` 之后。普通 `usage` 事件仍仅记录主 Agent 的单次模型调用。
