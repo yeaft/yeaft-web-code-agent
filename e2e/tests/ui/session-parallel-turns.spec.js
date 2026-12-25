@@ -48,7 +48,8 @@ test('one native Session turn shows its waiting indicator, retains the ordinary 
   const chooseWaitingAnimation = choice => page.evaluate(value => window.Pinia.useChatStore().setWaitingAnimation(value), choice);
   // The default picks one at random; pin one to assert on it.
   await chooseWaitingAnimation('hoops');
-  await page.clock.setFixedTime(Date.now());
+  const start = Date.now();
+  await page.clock.setFixedTime(start);
   const turn = await wire.send('Single root question');
   // The chosen animation draws its first frame as soon as the wait starts,
   // with no waiting caption, dots, or time needed for an intro to finish.
@@ -58,7 +59,29 @@ test('one native Session turn shows its waiting indicator, retains the ordinary 
   await expect(dots).toHaveCount(0);
   await expect(hoops).toHaveAttribute('data-motion', 'live');
   await expect.poll(() => drawnPixels(hoops)).toBeGreaterThan(200);
-  await expectHoopsTimeline();
+  const rimStart = await expectHoopsTimeline();
+  // Exercise the film renderer, not just its positions. A failed layer or
+  // an unresolved palette must not leave the previous possession on screen.
+  const seekRim = async (ms, beat) => {
+    await page.clock.setFixedTime(start + Math.ceil(rimStart + ms));
+    await expect(hoops).toHaveAttribute('data-beat', beat);
+    const colour = await hoops.locator('canvas').evaluate(canvas => {
+      const { width, height } = canvas;
+      const { data } = canvas.getContext('2d').getImageData(Math.round(width / 2 - 0.88 * height), 0,
+        Math.floor(1.76 * height), height);
+      let paint = 0, jersey = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] - data[i + 2] > 130 && data[i + 1] > 120) paint++;
+        if (data[i + 2] - data[i] > 75 && data[i + 2] - data[i + 1] > 50) jersey++;
+      }
+      return { paint, jersey };
+    });
+    expect(colour.paint).toBeGreaterThan(200);
+    expect(colour.jersey).toBeGreaterThan(20);
+  };
+  await seekRim(2050, 'gather');
+  await seekRim(3150, 'release');
+  await seekRim(3900, 'swish');
   await page.clock.setSystemTime(Date.now());
   // Measure against the conversation's actual body text, including the
   // animation's vertical padding in the five-line budget.

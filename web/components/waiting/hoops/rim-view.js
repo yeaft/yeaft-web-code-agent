@@ -1,167 +1,206 @@
-/** Floor, players, net, ball and glass in depth order for the overhead shot. */
-import { rgb } from '../stage.js';
-import { drawBall } from './ball.js';
-import { drawPainting, drawPlayer } from './player.js';
+/** Depth order above the basket. Use film coordinates throughout; the
+ * waiting stage adds the score and extends the scene beyond the crop. */
+import { blend, rgb } from '../stage.js';
+import { hardwood } from './rim-court.js';
+import { athlete, grip, kit } from './rim-figure.js';
 
 const turn = Math.PI * 2;
-function floor(ctx, camera, colors, [x, y, u, v]) {
-  const w = Math.hypot(u - x, v - y);
-  const scale = camera.k * w;
-  ctx.save();
-  ctx.translate(camera.x((x + u) / 2), camera.y((y + v) / 2));
-  ctx.rotate(Math.atan2(v - y, u - x));
-  ctx.scale(scale, scale);
-  ctx.fillStyle = rgb(colors.line, 0.29);
-  ctx.strokeStyle = rgb(colors.line);
-  ctx.lineWidth = Math.max(0.006, 0.86 / scale);
-  ctx.beginPath();
-  ctx.moveTo(-0.74, 1.6);
-  ctx.lineTo(-0.5, 0);
-  ctx.lineTo(0.5, 0);
-  ctx.lineTo(0.74, 1.6);
-  ctx.fill();
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.ellipse(0, 0, 0.375, 0.25, 0, Math.PI, turn);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.ellipse(0, 0, 0.375, 0.29, 0, 0, Math.PI);
-  ctx.setLineDash([0.068, 0.064]);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.beginPath();
-  // Depth contracts as the lens tips down over the paint.
-  const top = 0.67 - Math.min(0.23, Math.max(0, (w - 245) / 1000));
-  ctx.ellipse(0, top + 0.22, 0.27, 0.22, 0, Math.PI, turn);
-  ctx.lineTo(0.27, 1.2);
-  ctx.moveTo(-0.27, top + 0.22);
-  ctx.lineTo(-0.27, 1.2);
+
+function glass(ctx, c) {
+  const steel = rgb(c.graphite);
+  const edge = rgb(blend(c.graphite, c.white, 0.26));
+  ctx.fillStyle = rgb(c.white, 0.1);
+  ctx.fillRect(-5, 1.56, 10, 4);
+  ctx.fillStyle = steel;
   for (const sign of [-1, 1]) {
-    ctx.moveTo(sign * 0.375, 0);
-    ctx.lineTo(sign * 0.47, 1.6);
-    for (const t of [0.09, 0.27, 0.46, 0.68]) {
-      const a = sign * (0.5 + 0.15 * t);
-      ctx.moveTo(a, t);
-      ctx.lineTo(a + sign * 0.04, t);
-      ctx.moveTo(sign * (0.375 + t * 0.059), t);
-      ctx.lineTo(sign * (0.336 + t * 0.059), t);
-    }
+    ctx.fillRect(sign * 5 - 0.12, 1.38, 0.22, 4);
+    ctx.fillRect(sign * 0.31 - 0.11, 2.45, 0.22, 3);
   }
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.ellipse(0, 0.93, 1.46, 1.3, 0, Math.PI, turn);
-  ctx.moveTo(-7, -0.75);
-  ctx.lineTo(7, -0.75);
-  ctx.moveTo(0.32, -0.75);
-  ctx.ellipse(0, -0.75, 0.32, 0.14, 0, 0, turn);
-  ctx.stroke();
-  ctx.restore();
+  ctx.fillRect(-0.57, 1.48, 1.14, 1.19);
+  ctx.fillRect(-5.96, 1.14, 11.92, 0.39);
+  ctx.fillRect(-4.99, 1.5, 9.98, 0.38);
+  ctx.fillStyle = rgb(blend(c.graphite, c.white, 0.12));
+  ctx.fillRect(-5.96, 1.14, 11.92, 0.07);
+  ctx.fillRect(-0.48, 1.68, 0.96, 0.72);
+  ctx.fillStyle = edge;
+  for (const sign of [-1, 1]) {
+    ctx.fillRect(0.35 * sign, 1.76, 0.07, 0.07);
+    ctx.fillRect(0.35 * sign, 2.26, 0.07, 0.07);
+    ctx.fillRect(0.58 * sign, 1.57, 4.12 * sign, 0.06);
+    ctx.fillRect(0.58 * sign, 1.74, 4.12 * sign, 0.05);
+    ctx.fillRect(4.93 * sign, 1.73, 0.04, 4);
+    ctx.fillStyle = rgb(c.white, 0.46);
+    ctx.fillRect(4.73 * sign, 1.84, 0.036, 4);
+    ctx.fillRect(4.11 * sign, 1.84, 0.04, 4);
+    ctx.fillRect(1.48 * sign, 1.8, 0.06, 1.52);
+    ctx.fillRect(1.48 * sign, 3.32, -sign * 1.48, 0.06);
+    ctx.fillStyle = rgb(c.rim);
+    ctx.fillRect(0.36 * sign, 2.61, 0.05 * sign, 2.9);
+    ctx.fillStyle = edge;
+  }
+  ctx.fillStyle = rgb(blend(c.rim, c.umber, 0.25));
+  ctx.fillRect(-0.39, 0.92, 0.78, 0.23);
 }
 
-function basket(ctx, camera, colors, { rim, time }, foreground) {
-  const r = camera.k * rim.r;
-  if (time < 37) return;
-  ctx.save();
-  ctx.translate(camera.x(rim.x), camera.y(rim.y));
-  ctx.rotate(rim.roll * Math.PI / 180);
-  ctx.scale(r, r);
-  if (foreground) {
-    // The top edge of the glass cuts across the near side of the picture.
-    const width = 5.9;
-    ctx.fillStyle = rgb(colors.rig, 0.8);
-    ctx.fillRect(-width, 1.23, width * 2, 0.22);
-    ctx.fillRect(-0.17, 0.94, 0.34, 0.31);
-    ctx.fillRect(-0.34, 1.45, 0.68, 0.39);
-    ctx.strokeStyle = rgb(colors.rig);
-    ctx.lineWidth = 0.065;
-    ctx.strokeRect(-1.25, 1.47, 2.5, 1.47);
-    ctx.strokeRect(-width + 0.7, 1.47, 2 * width - 1.4, 3.2);
-  }
-  // Looking through the rim, the mesh recedes toward a smaller opening.
-  // It follows the impact, then springs back as the ball passes below it.
-  const stretch = Math.max(0, Math.min(1, (time - 57) / 2, (65 - time) / 6));
-  const point = (angle, t) => {
-    const radius = 0.96 - (0.46 - 0.14 * stretch) * t;
-    return [radius * Math.cos(angle) - stretch * t * 0.15,
-      radius * 0.94 * Math.sin(angle) + (0.1 + stretch * 0.37) * t];
+function net(ctx, c, time, front) {
+  const clamp = x => Math.max(0, Math.min(1, x));
+  const pull = clamp((time - 57.15) / 1.56);
+  const open = Math.sin(pull * Math.PI);
+  const cord = (a, u) => {
+    // Knots fixed at the iron. The mouth opens, then the lower rows pull
+    // left and curl back around the ball as it passes below the glass.
+    const r = 0.97 - (0.56 - 0.15 * open + 0.07 * pull) * u;
+    const twist = 0.3 * pull * u;
+    return [Math.cos(a + twist) * r - 0.39 * pull * u,
+      Math.sin(a + twist) * r + u * (0.12 + 0.65 * pull)];
   };
-  ctx.beginPath();
-  for (let i = 0; i < 12; i++) {
-    const angle = turn * i / 12;
-    for (let j = 0; j < 3; j++) {
-      const a = angle + (j % 2) * turn / 24;
-      if (foreground !== (Math.sin(a) >= 0)) continue;
-      for (const side of [-1, 1]) {
-        ctx.moveTo(...point(a, j / 3));
-        ctx.lineTo(...point(a + side * turn / 24, (j + 1) / 3));
+  function mesh(row, near, opacity) {
+    if (opacity <= 0) return;
+    ctx.beginPath();
+    for (let i = 0; i < 12; i++) {
+      const a = turn * (i + 0.5 * (row % 2)) / 12;
+      if (near !== (Math.sin(a) >= 0)) continue;
+      for (const offset of [-1, 1]) {
+        const v = offset * turn / 24;
+        ctx.moveTo(...cord(a, row / 4));
+        ctx.quadraticCurveTo(...cord(a + v * 0.23, (row + 0.6) / 4), ...cord(a + v, (row + 1) / 4));
       }
     }
+    ctx.strokeStyle = rgb(c.umber, 0.22 * opacity);
+    ctx.lineWidth = 0.037;
+    ctx.stroke();
+    ctx.strokeStyle = rgb(c.white, 0.94 * opacity);
+    ctx.lineWidth = 0.021;
+    ctx.stroke();
   }
-  ctx.strokeStyle = rgb(colors.surface, 0.8);
-  ctx.lineWidth = Math.max(0.034, 0.85 / r);
-  ctx.stroke();
-  ctx.strokeStyle = rgb(colors.net, 0.85);
-  ctx.lineWidth = Math.max(0.017, 0.44 / r);
-  ctx.stroke();
+  for (let row = 0; row < 4; row++) {
+    mesh(row, front, front ? 1 : 0.83);
+    if (front) mesh(row, false, clamp((time - 58.87 + row * 0.29) / 0.9));
+  }
   ctx.beginPath();
-  ctx.ellipse(0, 0, 1, 0.94, 0, foreground ? 0 : Math.PI, foreground ? Math.PI : turn);
-  ctx.lineCap = 'butt';
-  ctx.lineWidth = Math.max(0.12, 2 / r);
-  ctx.strokeStyle = rgb(colors.surface);
+  ctx.arc(0, 0, 1, front ? 0 : Math.PI, front ? Math.PI : turn);
+  ctx.strokeStyle = rgb(blend(c.rim, c.umber, 0.56));
+  ctx.lineWidth = 0.095;
   ctx.stroke();
-  ctx.lineWidth = Math.max(0.078, 1.25 / r);
-  ctx.strokeStyle = rgb(colors.rim);
+  ctx.strokeStyle = rgb(blend(c.rim, c.ball, 0.23));
+  ctx.lineWidth = 0.067;
   ctx.stroke();
+}
+
+function basket(ctx, colors, { rim, time }, foreground) {
+  ctx.save();
+  ctx.translate(rim.x, rim.y);
+  ctx.rotate(rim.roll * Math.PI / 180);
+  ctx.scale(rim.r, rim.r * rim.depth);
+  net(ctx, colors, time, foreground);
+  if (foreground) glass(ctx, colors);
   ctx.restore();
 }
 
-function basketball(ctx, ball, colors, time) {
-  drawBall(ctx, ball, colors);
-  if (ball.radius < 4) return;
-  // A pair of curved seams makes the spin visible as the ball nears the lens.
+function basketball(ctx, ball, c, time) {
   ctx.save();
   ctx.translate(ball.x, ball.y);
-  ctx.rotate((time - 45) * 0.38);
   ctx.scale(ball.radius, ball.radius);
-  ctx.lineWidth = 0.046;
-  ctx.strokeStyle = rgb(colors.ink, 0.46);
+  const flight = Math.max(0, Math.min(1, (time - 51) / 4));
+  const light = ctx.createRadialGradient(-0.36, -0.5, 0.04, 0, 0, 1.05);
+  light.addColorStop(0, rgb(blend(c.ball, c.white, 0.13 - 0.11 * flight)));
+  light.addColorStop(0.45, rgb(blend(c.rim, c.umber, 0.36 + 0.16 * flight)));
+  light.addColorStop(1, rgb(blend(c.rim, c.umber, 0.9)));
   ctx.beginPath();
-  ctx.moveTo(-0.96, 0);
-  ctx.quadraticCurveTo(0, 0.44, 0.96, 0);
-  ctx.moveTo(0, -0.96);
-  ctx.quadraticCurveTo(-0.42, 0, 0, 0.96);
+  ctx.arc(0, 0, 1, 0, turn);
+  ctx.fillStyle = light;
+  ctx.fill();
+  ctx.lineWidth = Math.max(0.045, 0.69 / ball.radius);
+  ctx.strokeStyle = rgb(blend(c.umber, c.graphite, 0.44));
+  ctx.stroke();
+  ctx.clip();
+  ctx.rotate(time * 0.32);
+  ctx.strokeStyle = rgb(c.graphite, 0.62 - 0.18 * flight);
+  ctx.lineWidth = 0.037;
+  const spin = Math.sin(time * 0.74);
+  ctx.beginPath();
+  ctx.moveTo(-1, 0);
+  ctx.quadraticCurveTo(0, spin, 1, 0);
+  ctx.moveTo(0, -1);
+  ctx.quadraticCurveTo(-0.36, 0, 0, 1);
   for (const sign of [-1, 1]) {
-    ctx.moveTo(0.46 * sign, -0.84);
-    ctx.bezierCurveTo(sign, -0.46, 0.16 * sign, 0.29, 0.58 * sign, 0.78);
+    ctx.moveTo(sign * 0.44, -0.92);
+    ctx.bezierCurveTo(sign * 1.1, -0.3, sign * 0.08, 0.28, sign * 0.65, 0.8);
   }
   ctx.stroke();
   ctx.restore();
 }
 
-export function drawOverhead(ctx, camera, colors, capture, ball, backdrop) {
-  const { players, overhead } = capture;
+function visible({ head, waist, left, right, radius }) {
+  const pad = 2 * radius;
+  const points = [head, waist, ...Object.values(left), ...Object.values(right)];
+  return points.some(([x, y]) => x >= -57 - pad && x <= 537 + pad && y >= -pad && y <= 270 + pad);
+}
+
+function action(ctx, colors, { players, ball, overhead }, scale) {
   const { time } = overhead;
-  if (backdrop) {
-    floor(backdrop, camera, colors, overhead.key);
-    basket(backdrop, camera, colors, overhead, false);
-    basket(backdrop, camera, colors, overhead, true);
+  const palette = kit(colors);
+  ctx.fillStyle = rgb(colors.umber, 0.13);
+  for (const [name, { left, right, radius }] of Object.entries(players)) {
+    if ((name === 'hero' || name === 'help') && time > 39 && time < 51) continue;
+    for (const { toe, ankle } of [left, right]) {
+      ctx.beginPath();
+      ctx.ellipse((ankle[0] + toe[0]) / 2, (ankle[1] + toe[1]) / 2 + radius * 0.45,
+        radius * 1.25, radius * 0.38, Math.atan2(toe[1] - ankle[1], toe[0] - ankle[0]), 0, turn);
+      ctx.fill();
+    }
   }
-  floor(ctx, camera, colors, overhead.key);
-  const { guard, hero, help, box } = players;
-  if (players.wing) drawPlayer(ctx, camera, players.wing, colors.soft, colors.surface);
-  drawPlayer(ctx, camera, guard, colors.soft, colors.surface);
-  drawPlayer(ctx, camera, box, colors.soft, colors.surface);
-  if (players.rebound) {
-    ctx.save();
-    ctx.globalAlpha *= 0.89;
-    drawPlayer(ctx, camera, players.rebound, colors.ink, colors.surface);
-    ctx.restore();
+  // The closing defender cuts across the first dribble; later the blocker
+  // reaches over the white jersey while the two rebounders compete for space.
+  const draw = role => {
+    const player = players[role];
+    if (player && visible(player)) athlete(ctx, role, player, palette, time, scale);
+  };
+  draw('lead');
+  draw('trail');
+  draw('pass');
+  draw('corner');
+  draw('cutter');
+  draw('wide');
+  if (time >= 21) draw('guard');
+  draw('wing');
+  draw('box');
+  draw('rebound');
+  draw('hero');
+  if (time < 45) {
+    basketball(ctx, ball, colors, time);
+    if (players.hero) grip(ctx, players.hero, palette, time);
   }
-  drawPlayer(ctx, camera, hero, colors.ink, colors.surface);
-  if (help) drawPlayer(ctx, camera, help, colors.soft, colors.surface);
-  if (time >= 60) basketball(ctx, ball, colors, time);
-  basket(ctx, camera, colors, overhead, false);
-  if (time < 60) basketball(ctx, ball, colors, time);
-  if (hero.shape.fingers && time < 45.5) drawPainting(ctx, camera, hero, colors.ink, colors.surface, hero.shape.fingers);
-  basket(ctx, camera, colors, overhead, true);
+  if (time < 21) draw('guard');
+  draw('help');
+  if (time >= 40) basket(ctx, colors, overhead, false);
+  if (time >= 45) basketball(ctx, ball, colors, time);
+  if (time >= 40) basket(ctx, colors, overhead, true);
+}
+
+export function drawOverhead(ctx, camera, colors, capture, width) {
+  ctx.save();
+  ctx.translate(camera.x(0), camera.y(0));
+  ctx.scale(camera.k, camera.k);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(-58, -1, 596, 272);
+  ctx.clip();
+  hardwood(ctx, capture.overhead.floor, colors);
+  action(ctx, colors, capture, camera.k);
+  // The film is 16:9. Extend only the apron into the 11:5 stage, then feather
+  // back to the chat surface; keep the whole reference gate at full opacity.
+  const mask = ctx.createLinearGradient(-57, 0, 537, 0);
+  for (const [at, alpha] of [[0, 0], [0.09, 1], [0.91, 1], [1, 0]]) mask.addColorStop(at, rgb(colors.surface, alpha));
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.fillStyle = mask;
+  ctx.fillRect(-59, -1, 598, 272);
+  ctx.restore();
+  if (width > 594 * camera.k) {
+    // Continue only the quiet linework into the transcript, behind the
+    // already feathered picture. No second full-width canvas or matte.
+    ctx.globalCompositeOperation = 'destination-over';
+    hardwood(ctx, capture.overhead.floor, colors, true);
+  }
+  ctx.restore();
 }
