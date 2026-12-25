@@ -13,14 +13,28 @@ export async function expectHoopsTimeline() {
       export * from './play.js';
       export { courtAxes, CORNER_DEPTH } from './floor.js';
       export { resolveHoopsCamera } from './camera.js';
-      export { contours } from './player.js';
+      export { contours, paintLayer } from './player.js';
     ` },
     bundle: true, write: false, format: 'esm', platform: 'node',
   });
   const api = Buffer.from(outputFiles[0].contents).toString('base64');
   const {
-    HOOPS_LOOP_MS, HOOPS_POSTER_MS, HOOPS_STILLS, contours, courtAxes, CORNER_DEPTH, resolveHoopsCamera, resolveHoopsPlay,
+    HOOPS_LOOP_MS, HOOPS_POSTER_MS, HOOPS_STILLS, contours, paintLayer, courtAxes, CORNER_DEPTH, resolveHoopsCamera, resolveHoopsPlay,
   } = await import('data:text/javascript;base64,' + api);
+  // Painted paths are absolute M/L/Q/C coordinates in tenths of a unit.
+  const painted = (shape, ink) => [...shape.layers, ...(shape.fingers ?? [])]
+    .filter(([style]) => (style === 0) === ink)
+    .map(layer => {
+      const { path, matrix: m } = paintLayer(layer);
+      const xy = path.match(/-?\d+/g).map(Number);
+      assert.equal(xy.length % 2, 0);
+      return Array.from({ length: xy.length / 2 }, (_, i) => {
+        const x = xy[2 * i], y = xy[2 * i + 1];
+        if (!m) return [x / 10, y / 10];
+        return [(m.a * x + m.c * y + m.e) / 10, (m.b * x + m.d * y + m.f) / 10];
+      });
+    });
+  const outlines = player => player.shape.layers ? painted(player.shape, true) : contours(player.shape);
   const frameMs = 1000 / 60;
   const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   const frames = Array.from({ length: Math.ceil(HOOPS_LOOP_MS / frameMs) }, (_, i) => resolveHoopsPlay(i * frameMs));
@@ -61,8 +75,8 @@ export async function expectHoopsTimeline() {
     assert.ok(ball.y - radius > view.y - 0.42 * view.height, label);
     assert.ok(ball.y + radius < view.y + 0.44 * view.height, label);
     for (const [name, player] of Object.entries(players)) {
-      const paths = contours(player.shape);
-      const cuts = contours(player.seams);
+      const paths = outlines(player);
+      const cuts = player.shape.layers ? painted(player.shape, false) : contours(player.seams);
       assert.ok(cuts.length >= 1 && cuts.every(line => line.length >= 2 && line.flat().every(Number.isFinite)),
         `${label}: missing ${name} uniform`);
       if (player.nearArm) {
@@ -77,10 +91,9 @@ export async function expectHoopsTimeline() {
       assert.ok(paths.length && paths.every(path => path.length >= 3), label);
       const vertices = paths.flat().map(([x, y]) => [player.x + x * player.scale, player.y + y * player.scale]);
       assert.ok(vertices.every(([, y]) => y < player.floor + 5), label);
-      if (frame.id === 'floater' && (name === 'guard' || (name === 'hero' && frame.capture.sinceRelease > 300))) {
-        // The overhead source crops out the trailing guard first, then the shooter.
-        const end = name === 'hero' ? 40 : -16;
-        const remaining = end - frame.capture.sinceRelease / frameMs;
+      if (frame.id === 'floater' && name === 'guard') {
+        // The trailing guard leaves before the contest; the shooter stays.
+        const remaining = -16 - frame.capture.sinceRelease / frameMs;
         if (remaining <= 0) assert.equal(player.opacity, 0, label);
         if (remaining >= 15) assert.equal(player.opacity, 1, label);
       } else if (followsBall(frame.id) && frame.capture.sinceRelease > 300) {
@@ -117,7 +130,8 @@ export async function expectHoopsTimeline() {
     const screenX = ({ capture: { players, view } }) => (players.hero.x - view.x) / view.height;
     const run = play.filter(frame => frame.beat === 'handle');
     expect(screenX(run.at(-1)) - screenX(run[0])).toBeGreaterThan(id === 'stepback' ? 0.35 : 0.1);
-    expect(new Set(run.map(f => f.capture.players.hero.shape)).size).toBeGreaterThan(run.length * 0.9);
+    const cadence = id === 'floater' ? 4 : 1;
+    expect(new Set(run.map(f => f.capture.players.hero.shape)).size).toBeGreaterThan(run.length * 0.9 / cadence);
     if (id === 'stepback') expect(screenX(run.at(-1)) - screenX(play[116])).toBeGreaterThan(0.35);
     const dribbles = play.filter(frame => frame.capture.sinceRelease < 0);
     const contacts = dribbles.filter(({ capture: { ball } }, i) => {
@@ -260,12 +274,24 @@ export async function expectHoopsTimeline() {
       // The carry crosses the body, but the drive continues towards the rim.
       const carry = play.filter(frame => frame.capture.ball.held);
       expect(screenX(carry[0]) - screenX(carry.at(-1))).toBeGreaterThan(0.45);
+      const drawings = role => new Set(play.map(f => f.capture.players[role].shape));
+      expect(drawings('guard').size).toBe(29);
+      expect(drawings('help').size).toBeGreaterThan(40);
+      const gathered = play.slice(60, 129).filter((_, i) => i % 4 === 0);
+      expect(new Set(gathered.map(f => f.capture.players.hero.shape)).size).toBe(18);
+      for (const { capture: { players, ball } } of gathered) {
+        const { x, y, shape } = players.hero;
+        const fingers = painted({ layers: shape.fingers }, true).flat();
+        assert.ok(fingers.some(p => distance(p, [ball.x - x, ball.y - y]) < ball.radius), 'floater: lost the grip');
+      }
       const { hero, guard, help } = finish[0].capture.players;
       expect(guard.opacity).toBe(0);
       expect(help.opacity).toBe(1);
       expect(help.x).toBeGreaterThan(286);
       expect(help.x).toBeLessThan(hero.x);
       expect(help.floor - help.y).toBeGreaterThan(105);
+      for (const { capture: { players } } of finish) expect(players.hero.opacity ?? 1).toBe(1);
+      expect(finish.at(-1).capture.players.hero.x - finish[through].capture.players.hero.x).toBeGreaterThan(15);
       const landed = finish[through].capture.players.help;
       expect(landed.floor - landed.y).toBeLessThan(100);
       // A late pan must not pull the floater backwards as it drops.
@@ -288,7 +314,7 @@ export async function expectHoopsTimeline() {
       assert.ok(Math.abs(gravity - 32.174 * 15.5) < 0.0005, `${id} gravity at ${i}`);
     }
     const plant = play.find(frame => frame.capture.sinceRelease >= -180).capture.players.hero;
-    const toes = contours(plant.shape).flat().filter(([, y]) => y > 70);
+    const toes = outlines(plant).flat().filter(([, y]) => y > 70);
     expect(toes.length).toBeGreaterThan(0);
     const minDistance = Math.min(...toes.map(([x]) => Math.hypot(plant.x + x - 286, plant.floor / (id === 'crossover' ? CORNER_DEPTH : 0.24))));
     if (id === 'deep') expect(minDistance).toBeGreaterThan(35 * 15.5);
