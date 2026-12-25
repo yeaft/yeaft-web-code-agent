@@ -2,7 +2,7 @@
 import { choreograph } from './choreography.js';
 import side from './side.js';
 import front from './front.js';
-import floater from './floater.js';
+import { overhead } from './overhead.js';
 import crossover from './crossover.js';
 import deep from './deep.js';
 
@@ -32,10 +32,7 @@ const possessions = [
     stills: [4, 33, 45, 67, 82, 89, 105, 129, 158, 177, 190, 212],
   },
   {
-    ...floater, id: 'floater', worth: 2, baseline: true, guardScale: 0.93,
-    gather: 64, release: 128, angle: 57.9, pan: 790,
-    close: [407, -94, 195], wide: [360, -109, 270], settle: [350, -98, 256],
-    helpStart: 64, helpScale: 1.065, fadeGuard: true,
+    ...overhead, id: 'floater', worth: 2,
     beats: [[0, 'handle'], [46, 'escape'], [64, 'gather'], [110, 'rise']],
     stills: [6, 22, 39, 52, 72, 90, 106, 119, 128, 140],
   },
@@ -52,7 +49,7 @@ const possessions = [
 let totalMs = 0;
 let totalPoints = 0;
 const playlist = possessions.map(spec => {
-  const play = choreograph(spec);
+  const play = spec.sample ? spec : choreograph(spec);
   const entry = {
     ...play, start: totalMs, points: totalPoints,
     beats: play.beats.map(([frame, beat]) => [frame * 1000 / 60, beat]),

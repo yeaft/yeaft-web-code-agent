@@ -1,8 +1,9 @@
 /** Players and basket share a camera throughout the possession. */
 import { rgb } from '../stage.js';
+import { drawOverhead } from './rim-view.js';
 import { drawBall } from './ball.js';
 import { drawCourt, drawNet } from './court.js';
-import { drawPainting, drawPlayer } from './player.js';
+import { drawPlayer } from './player.js';
 
 function shadow(ctx, x, y, radius, color, alpha) {
   ctx.fillStyle = rgb(color, alpha);
@@ -12,32 +13,12 @@ function shadow(ctx, x, y, radius, color, alpha) {
 }
 
 export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdrop }) {
-  const { players, ball } = play.capture;
+  const { ball } = play.capture;
   const drawn = { x: camera.x(ball.x), y: camera.y(ball.y), radius: camera.k * ball.radius };
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
-  if (backdrop) {
-    drawCourt(backdrop, camera, colors, width);
-    drawNet(backdrop, camera, colors, play, false);
-    drawNet(backdrop, camera, colors, play, true);
-  }
-  drawCourt(ctx, camera, colors, width);
-  for (const player of Object.values(players)) {
-    shadow(ctx, camera.x(player.shadow), camera.y(player.floor), player.scale * camera.k * 19, colors.ink, 0.1 * (player.opacity ?? 1));
-  }
-  const lift = Math.max(0, ball.floor - ball.y - ball.radius);
-  shadow(ctx, drawn.x, camera.y(ball.floor), drawn.radius, colors.ink, 0.19 / (1 + lift / 40));
-  const { guard } = players;
-  if (!guard.foreground) drawPlayer(ctx, camera, guard, colors.soft, colors.surface);
-  if (players.help) drawPlayer(ctx, camera, players.help, colors.soft, colors.surface);
-  drawPlayer(ctx, camera, players.hero, colors.ink, colors.surface);
-  drawNet(ctx, camera, colors, play, false);
-  drawBall(ctx, drawn, colors);
-  const { hero } = players;
-  if (hero.shape.fingers) drawPainting(ctx, camera, hero, colors.ink, colors.surface, hero.shape.fingers);
-  // In the sideline crossover the drive passes behind the close defender.
-  if (guard.foreground) drawPlayer(ctx, camera, guard, colors.soft, colors.surface);
-  drawNet(ctx, camera, colors, play, true);
+  if (play.capture.overhead) drawOverhead(ctx, camera, colors, play.capture, drawn, backdrop);
+  else drawSideline(ctx, camera, colors, play, drawn, backdrop, width);
 
   if (play.points > 0) {
     const scale = core.height / 100;
@@ -51,4 +32,27 @@ export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdro
     ctx.strokeText(score, left, top);
     ctx.fillText(score, left, top);
   }
+}
+
+function drawSideline(ctx, camera, colors, play, drawn, backdrop, width) {
+  const { players, ball } = play.capture;
+  if (backdrop) {
+    drawCourt(backdrop, camera, colors, width);
+    drawNet(backdrop, camera, colors, play, false);
+    drawNet(backdrop, camera, colors, play, true);
+  }
+  drawCourt(ctx, camera, colors, width);
+  for (const player of Object.values(players)) {
+    shadow(ctx, camera.x(player.shadow), camera.y(player.floor), player.scale * camera.k * 19, colors.ink, 0.1 * (player.opacity ?? 1));
+  }
+  const lift = Math.max(0, ball.floor - ball.y - ball.radius);
+  shadow(ctx, drawn.x, camera.y(ball.floor), drawn.radius, colors.ink, 0.19 / (1 + lift / 40));
+  const { guard } = players;
+  if (!guard.foreground) drawPlayer(ctx, camera, guard, colors.soft, colors.surface);
+  drawPlayer(ctx, camera, players.hero, colors.ink, colors.surface);
+  drawNet(ctx, camera, colors, play, false);
+  drawBall(ctx, drawn, colors);
+  // In the sideline crossover the drive passes behind the close defender.
+  if (guard.foreground) drawPlayer(ctx, camera, guard, colors.soft, colors.surface);
+  drawNet(ctx, camera, colors, play, true);
 }
