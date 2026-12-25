@@ -64,7 +64,14 @@ describe('Bash concurrent foreground safety invariants', () => {
     expect(await run(1, "ModuleNotFoundError: No module named 'example'")).toMatchObject({ hint: expect.stringContaining('find_spec') });
     expect(await run(1, 'AssertionError: command not found')).not.toHaveProperty('hint');
     expect(await run(127, missing, { timedOut: true })).not.toHaveProperty('hint');
-    expect(runProcessImpl).toHaveBeenCalledTimes(4);
+    const colored = "\x1b[1;35mModuleNotFoundError\x1b[0m: \x1b[35mNo module named 'requests'\x1b[0m\r\n";
+    expect(await run(1, colored)).toMatchObject({
+      hint: expect.stringContaining('find_spec'), output: expect.stringContaining(colored), replaySafe: false,
+    });
+    expect(await run(127, '/bin/sh: 1: \x1b[31midentify\x1b[0m: not found')).toMatchObject({ hint: expect.stringContaining('command -v') });
+    expect(await run(1, `AssertionError: ${colored}`)).not.toHaveProperty('hint');
+    expect(await run(1, colored, { timedOut: true })).not.toHaveProperty('hint');
+    expect(runProcessImpl).toHaveBeenCalledTimes(8);
   });
 
   it('assigns distinct systemd scope/service unit names to same-millisecond concurrent foreground calls', async () => {

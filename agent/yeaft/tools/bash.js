@@ -12,6 +12,7 @@ import { defineTool } from './types.js';
 import { existsSync, statSync } from 'fs';
 import { dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
+import { stripVTControlCharacters } from 'node:util';
 import { buildShellInvocation, getRuntimePlatformInfo } from '../runtime-platform.js';
 import {
   wrapInvocationInSystemdUserScope,
@@ -208,13 +209,15 @@ async function runCommand(command, { cwd, timeout, signal, runtimePlatform, runP
 // Advisory only: command text is not a complete PowerShell AST, and a real
 // command failure can have the same exit code. Never rewrite or replay it.
 function shellFailureHint(command, platform, result) {
-  if (result.timedOut || result.terminationError) return undefined;
+  if (result.timedOut || result.terminationError || ![1, 127].includes(result.exitCode)) return undefined;
+  // Match colored terminal diagnostics without modifying the captured output.
+  const diagnostic = stripVTControlCharacters(result.stderr ?? '');
   if (result.exitCode === 127 && platform.shellFamily === 'posix'
-      && /: [\w./+-]+: (?:command )?not found\s*$/m.test(result.stderr)) {
+      && /: [\w./+-]+: (?:command )?not found\s*$/m.test(diagnostic)) {
     return 'A command appears unavailable. Prefer installed alternatives; if uncertain, use command -v for the remaining candidates together. Check partial effects before retrying.';
   }
   if (result.exitCode !== 1) return undefined;
-  if (/^ModuleNotFoundError: No module named ['"][\w.]+['"]\s*$/m.test(result.stderr)) {
+  if (/^ModuleNotFoundError: No module named ['"][\w.]+['"]\s*$/m.test(diagnostic)) {
     return 'Check the active Python environment. For optional top-level modules use importlib.util.find_spec in one pass, then prefer available libraries. Do not assume a missing import needs installation.';
   }
   if (!result.stdout?.trim() && !result.stderr?.trim()
@@ -222,7 +225,7 @@ function shellFailureHint(command, platform, result) {
     return 'Exit 1 can mean no matches, not proof of a successful search. Prefer Grep for workspace searches; check the pattern and path before retrying.';
   }
   if (platform.shellFamily !== 'powershell') return undefined;
-  if (/CategoryInfo\s*:\s*ParserError\b/i.test(result.stderr)) {
+  if (/CategoryInfo\s*:\s*ParserError\b/i.test(diagnostic)) {
     return 'Check PowerShell syntax: avoid Bash brace expansion, heredocs and && in Windows PowerShell. Use separate arguments and explicit exit checks; inspect side effects before retrying.';
   }
   if (!result.stdout?.trim() || result.stderr?.trim()) return undefined;

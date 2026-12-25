@@ -923,7 +923,8 @@ function writeStreamProtocolError({ write, sessionId, error }) {
   return result;
 }
 
-async function runStreamJson(config, args) {
+async function runStreamJson(config, args, startup) {
+  const sessionStart = performance.now();
   const sessionId = args.sessionId || `session_cli_${randomUUID()}`;
   const validation = validateSessionId(sessionId);
   if (!validation.ok) {
@@ -1177,6 +1178,7 @@ async function runStreamJson(config, args) {
   write({
     type: 'system',
     subtype: 'init',
+    startup_ms: { ...startup, session: Math.round(performance.now() - sessionStart) },
     session_id: sessionId,
     model: loaded.config.model,
     model_effort: loaded.config.modelEffort || null,
@@ -1519,6 +1521,7 @@ export async function pruneDeletedSessionTurnsOffline(yeaftDir, sessionId) {
 }
 
 async function main() {
+  const entry = performance.now();
   // Help must not wait for models.dev or an open stdin pipe from a launcher.
   if (process.argv.length === 3 && ['--help', '-h'].includes(process.argv[2])) return showHelp();
   const args = parseArgs(process.argv);
@@ -1546,6 +1549,7 @@ async function main() {
     return;
   }
 
+  const catalogStart = performance.now();
   // Prime the models.dev community catalog so resolveContextWindow /
   // resolveMaxOutputTokens — called synchronously from loadConfig and the
   // engine hot path — can return real per-model limits instead of falling
@@ -1559,6 +1563,7 @@ async function main() {
     // best-effort; resolver falls back to config / DEFAULT.
   }
 
+  const configStart = performance.now();
   // Load config with CLI overrides (for --trace queries and dry-run, no session needed)
   const config = loadConfig({
     model: args.model,
@@ -1614,8 +1619,17 @@ async function main() {
     if (!args.prompt && args.inputFormat !== 'stream-json' && process.stdin.isTTY) {
       throw new Error('stream-json output requires a prompt, piped stdin, or --input-format stream-json');
     }
+    const toolsStart = performance.now();
     await prepareManagedCli();
-    await runStreamJson(config, args);
+    // Phase durations, not timestamps. Include Node bootstrap and static imports
+    // before main; exclude parent process setup and waiting for the first turn.
+    await runStreamJson(config, args, {
+      bootstrap: Math.round(entry),
+      args: Math.round(catalogStart - entry),
+      catalog: Math.round(configStart - catalogStart),
+      config: Math.round(toolsStart - configStart),
+      tools: Math.round(performance.now() - toolsStart),
+    });
     return;
   }
   if (args.inputFormat === 'stream-json') {

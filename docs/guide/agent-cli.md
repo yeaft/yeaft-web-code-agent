@@ -132,6 +132,8 @@ printf '%s\n' '{"type":"user","message":{"role":"user","content":"List the repos
       --output-format stream-json
 ```
 
+The initial `system/init` event includes `startup_ms`: elapsed milliseconds for Node startup and static imports (`bootstrap`), argument handling (`args`), model catalog (`catalog`), configuration (`config`), managed tool preparation (`tools`), and Session setup (`session`). These measurements end before the init event; they exclude container setup, waiting for input, and model latency. In Docker, install the Agent and its dependencies in the Linux image or a native volume rather than bind-mounting `node_modules` from Windows. This also reduces repeated module loading costs for isolated image decoders.
+
 Tool result events may include `duration_ms` (elapsed time for this tool call, not the interval between API requests). Parallel calls overlap. Background launches measure dispatch, not job completion. A missing duration is unknown, not zero.
 
 Stdout is JSONL. Events include Session/turn identity and may include text/thinking deltas, skill loads, tool start/result, todo updates, usage, turn stop, result, or error. If a tool needs human input, stream-json input is required so the caller can return an answer. Treat engine events as authoritative rather than reconstructing state from display text.
