@@ -2,7 +2,7 @@
 import { rgb } from '../stage.js';
 import { drawBall } from './ball.js';
 import { drawCourt, drawNet } from './court.js';
-import { drawPlayer } from './player.js';
+import { drawPainting, drawPlayer } from './player.js';
 
 function shadow(ctx, x, y, radius, color, alpha) {
   ctx.fillStyle = rgb(color, alpha);
@@ -33,6 +33,8 @@ export function drawHoopsFrame(ctx, { play, camera, width, colors, core, backdro
   drawPlayer(ctx, camera, players.hero, colors.ink, colors.surface);
   drawNet(ctx, camera, colors, play, false);
   drawBall(ctx, drawn, colors);
+  const { hero } = players;
+  if (hero.shape.fingers) drawPainting(ctx, camera, hero, colors.ink, colors.surface, hero.shape.fingers);
   // In the sideline crossover the drive passes behind the close defender.
   if (guard.foreground) drawPlayer(ctx, camera, guard, colors.soft, colors.surface);
   drawNet(ctx, camera, colors, play, true);
