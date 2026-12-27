@@ -13,7 +13,7 @@ import {
 import {
   deleteWorkbenchRequest,
   getWorkbenchTerminalOwner,
-  registerWorkbenchRequest,
+  registerWorkbenchRequest, reserveLegacyUpload,
   registerWorkbenchTerminalOwner,
 } from '../workbench-correlation.js';
 
@@ -222,6 +222,48 @@ function canonicalWorkbenchMessage(msg, resolved, { canonicalWorkDir = false } =
   };
 }
 
+// Only the binary protocol can carry a slice. Rebuild legacy and cancel
+// messages from their wire fields so arbitrary JSON cannot bypass quotas.
+function uploadEnvelope(msg) {
+  const { type, agentId, conversationId, requestId, workbenchRoute, workbenchRouteKey,
+    workbenchWorkspaceGeneration, workDir, dirPath, creationId, expectedBindingRevision } = msg;
+  const header = { type, agentId, conversationId, requestId, workbenchRoute, workbenchRouteKey,
+    workbenchWorkspaceGeneration, workDir, dirPath };
+  if (creationId) Object.assign(header, { creationId, expectedBindingRevision });
+  if (msg.uploadChunk) {
+    const { id, name, size, offset, cancel, data } = msg.uploadChunk;
+    if (msg.files || (cancel !== true && !Buffer.isBuffer(data))) return null;
+    header.uploadChunk = cancel === true ? { id, name, size, cancel } : { id, name, size, offset };
+  }
+  if (Buffer.byteLength(JSON.stringify(header)) > 32768) return null;
+  if (header.uploadChunk) {
+    if (!header.uploadChunk.cancel) header.uploadChunk.data = msg.uploadChunk.data;
+  } else if (msg.files !== undefined) {
+    if (!Array.isArray(msg.files) || msg.files.length > 256) return null;
+    let encoded = 0;
+    header.files = [];
+    for (const file of msg.files) {
+      if (typeof file?.name !== 'string' || file.name.length > 255 || typeof file.data !== 'string') return null;
+      encoded += file.data.length;
+      if (encoded > 4 * Math.ceil(32 * 1024 * 1024 / 3) || /[^A-Za-z0-9+/=]/.test(file.data)) return null;
+      header.files.push({ name: file.name, data: file.data });
+    }
+  }
+  return header;
+}
+
+function uploadCost(msg) {
+  if (msg.type !== 'upload_to_dir') return 0;
+  if (msg.uploadChunk) return (msg.uploadChunk.data?.length || 0) + 65536;
+  return 65536 + (msg.files || []).reduce((n, file) => n + file.data.length + 2048, 0);
+}
+
+function timeoutReporter(client, ownerId, response) {
+  return async () => {
+    if (response && client.authenticated && client.userId === ownerId) await sendToWebClient(client, response);
+  };
+}
+
 function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical }) {
   if (resolved.legacy) {
     return {
@@ -250,16 +292,10 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
     publicRequestId: typeof msg.requestId === 'string' ? msg.requestId : null,
     terminalId: msg.terminalId || null,
     allowLegacyCorrelation: !supportsRequestCorrelation,
-    onTimeout: async () => {
-      if (!client.authenticated || client.userId !== registration.userId) return;
-      const response = workbenchFailureResponse({
-        agentId,
-        msg,
-        resolved,
-        error: 'Workbench request timed out',
-      });
-      if (response) await sendToWebClient(client, response);
-    },
+    uploadBytes: uploadCost(msg),
+    onTimeout: timeoutReporter(client, client.userId, workbenchFailureResponse({
+      agentId, msg, resolved, error: 'Workbench request timed out',
+    })),
   };
   const requestId = registerWorkbenchRequest(registration);
   if (!requestId) return null;
@@ -271,7 +307,7 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
   return {
     ...canonical,
     _workbenchRequestId: requestId,
-    ...(canonical.creationId || !supportsRequestCorrelation ? { _requestUserId: client.userId } : {}),
+    ...(canonical.creationId || (msg.type === 'upload_to_dir' && msg.uploadChunk) || !supportsRequestCorrelation ? { _requestUserId: client.userId } : {}),
     ...(!supportsRequestCorrelation ? { _requestClientId: clientId } : {}),
   };
 }
@@ -279,6 +315,17 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
 async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical }) {
   const creationScoped = msg.creationId != null && msg.creationId !== '';
   const agent = agents.get(agentId);
+  if (msg.type === 'upload_to_dir' && !resolved.legacy && (msg.uploadChunk || msg.workbenchWorkspaceGeneration)
+    && (msg.workbenchWorkspaceGeneration !== resolved.workspaceGeneration || msg.workbenchRouteKey !== resolved.routeKey)) {
+    await denyWorkbenchRoute(client, msg);
+    return true;
+  }
+  if (msg.type === 'upload_to_dir' && msg.uploadChunk && (creationScoped || resolved.legacy || msg.files
+    || (msg.uploadChunk.cancel !== true && !Buffer.isBuffer(msg.uploadChunk.data))
+    || !agent?.capabilities?.includes('workbench_upload_chunks') || !agentSupportsWorkbenchRequestCorrelation(agent))) {
+    await denyWorkbenchRoute(client, msg);
+    return true;
+  }
   if (!canonical || (creationScoped && (resolved.legacy || !agentSupportsCreationWorkbenchFiles(agent)))
     || (msg.type === 'write_file' && msg.referenceWrite === true && (!creationScoped || !agent?.capabilities?.includes('creation_reference_safe_write')))) {
     await denyWorkbenchRoute(client, msg);
@@ -291,12 +338,32 @@ async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, ms
     canonical = { ...canonical, creationReference: true, _creationReferenceProtocol: 1 };
   }
   const outbound = correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical });
+  const legacyUpload = msg.type === 'upload_to_dir' && resolved.legacy;
+  const release = legacyUpload ? reserveLegacyUpload(clientId, agentId, uploadCost(msg)) : null;
+  if (msg.type === 'upload_to_dir' && (!outbound || (legacyUpload && !release)
+    || (agent.ws?.bufferedAmount || 0) + uploadCost(msg) > 48 * 1024 * 1024)) {
+    release?.();
+    if (outbound) deleteWorkbenchRequest({ agentId, requestId: outbound._workbenchRequestId });
+    await sendToWebClient(client, workbenchFailureResponse({ agentId, msg, resolved, error: 'Upload queue full. Retry later.' }));
+    return true;
+  }
   if (!outbound) return false;
   if (msg.type === 'read_file' || msg.type === 'video_metadata' || msg.type === 'resolve_file_references') {
     console.log(`[Server] Forwarding ${msg.type} to agent ${agentId}, conv=${canonical.conversationId}${msg.filePath ? `, path=${msg.filePath}` : ''}`);
   }
   try {
-    if (creationScoped) {
+    if (legacyUpload) {
+      const sent = await sendToAgent(agent, outbound, {
+        shouldSend: () => agents.get(agentId) === agent,
+        onWritten: release,
+      });
+      if (!sent) release();
+    } else if (msg.type === 'upload_to_dir' && msg.uploadChunk) {
+      if (!await sendToAgent(agent, outbound)) {
+        deleteWorkbenchRequest({ agentId, requestId: outbound._workbenchRequestId });
+        await denyWorkbenchRoute(client, msg);
+      }
+    } else if (creationScoped) {
       // Encryption can yield: do not send a scoped request on a replaced connection.
       const sent = await sendToAgent(agent, outbound, {
         shouldSend: () => agents.get(agentId) === agent && agentSupportsCreationWorkbenchFiles(agent),
@@ -310,6 +377,7 @@ async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, ms
     }
     return true;
   } catch (error) {
+    release?.();
     if (outbound._workbenchRequestId) {
       deleteWorkbenchRequest({ agentId, requestId: outbound._workbenchRequestId });
     }
@@ -596,6 +664,11 @@ export async function handleClientWorkbench(clientId, client, msg, checkAgentAcc
       const fopAgentId = msg.agentId || client.currentAgent;
       if (!fopAgentId) return;
       if (!await checkAgentAccess(fopAgentId)) return;
+      if (msg.type === 'upload_to_dir') {
+        const envelope = uploadEnvelope(msg);
+        if (!envelope) { await denyWorkbenchRoute(client, msg); return; }
+        msg = envelope;
+      }
       const resolved = resolveWorkbenchRequest(client, msg, fopAgentId);
       if (!resolved) {
         await denyWorkbenchRoute(client, msg);

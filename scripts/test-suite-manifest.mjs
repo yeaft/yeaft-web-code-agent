@@ -4,6 +4,7 @@ const TEST_FILE_PATTERN = /\.(?:test|spec)\.(?:[cm]?[jt]sx?)$/;
 export const CORE_TEST_FILES = Object.freeze([
   "test/agent-installer.test.js",
   "test/agent/service-aliases.test.js",
+  "test/agent/workbench-upload.test.js",
   "test/server/agent-rename.test.js",
   "test/agent/rename-connection.test.js",
   "test/windows-installer.test.js",

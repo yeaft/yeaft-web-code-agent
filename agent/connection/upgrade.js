@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url';
 import { join, dirname } from 'path';
 import { platform, homedir } from 'os';
 import ctx from '../context.js';
+import { hasActiveUploads, shutdownUploads } from '../workbench/upload.js';
 import { getConfigDir, getServiceName, getPm2AppName, getLaunchdPlistPath, DEFAULT_INSTANCE_ID } from '../service.js';
 import {
   buildUpgradeInstallCommand,
@@ -97,6 +98,7 @@ function cleanupAndExit(exitCode, { maxCleanupMs = null } = {}) {
     const watchdog = maxCleanupMs ? setTimeout(() => process.exit(exitCode), maxCleanupMs) : null;
     watchdog?.unref();
     closeAgentRuntime();
+    await shutdownUploads();
     try {
       const { shutdownWorkCenter } = await import('../yeaft/work-center/bridge.js');
       await shutdownWorkCenter();
@@ -210,7 +212,7 @@ function compareCmp(cur, cmp) {
 class AgentBusyError extends Error {}
 
 function hasActiveWork() {
-  if (ctx.terminals.size || ctx.browserRuntime?.sessions?.size || ctx.creationBridge?.hasActiveWork?.()) return true;
+  if (hasActiveUploads() || ctx.terminals.size || ctx.browserRuntime?.sessions?.size || ctx.creationBridge?.hasActiveWork?.()) return true;
   for (const state of ctx.conversations.values()) {
     if (state.turnActive) return true;
   }

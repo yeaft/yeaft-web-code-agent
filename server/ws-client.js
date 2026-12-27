@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { parseUploadFrame } from '../agent/upload-frame.js';
 import { WebSocket } from 'ws';
 import { CONFIG } from './config.js';
 import { generateSkipAuthSession } from './auth.js';
@@ -167,6 +168,7 @@ export function handleWebConnection(ws, url, req = {}) {
     scheduledTaskReceiptProtocol: 1,
     scheduledTaskReceipts: scheduledTaskReceiptDb.getByUser(userId),
     workbenchRouteProtocol: WORKBENCH_ROUTE_PROTOCOL,
+    workbenchUploadProtocol: 1,
     browserRuntimeProtocol: BROWSER_RUNTIME_PROTOCOL,
     browserRuntimeSetupProtocol: BROWSER_RUNTIME_SETUP_PROTOCOL,
     browserRuntimeEnabled: CONFIG.browserRuntime.enabled,
@@ -178,10 +180,11 @@ export function handleWebConnection(ws, url, req = {}) {
     void sendAgentListToClient(client).catch(error => console.warn('[WS] Initial inventory failed:', error.message));
   }, 100);
 
-  ws.on('message', async (data) => {
+  ws.on('message', async (data, isBinary) => {
     const client = webClients.get(clientId);
     if (!requireValidClientSession(client)) return;
-    const msg = await parseMessage(data, client?.sessionKey);
+    if (isBinary && client.encryptOutbound !== false && !CONFIG.skipAuth) return;
+    const msg = isBinary ? parseUploadFrame(data) : await parseMessage(data, client?.sessionKey);
     if (!msg) return;
     if (msg.perfTraceId) {
       recordPerfTraceEvent({

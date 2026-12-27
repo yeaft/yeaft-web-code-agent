@@ -180,3 +180,14 @@ test.describe('Yeaft composer menus', () => {
     } finally { await touchContext.close(); }
   });
 });
+
+test('oversize attachment shows the configured per-file limit before upload', async ({ page, serverUrl }) => {
+  await openYeaftComposer(page, serverUrl);
+  const uploads = [];
+  page.on('request', request => { if (request.url().endsWith('/api/upload')) uploads.push(request); });
+  await page.evaluate(() => { window.Pinia.useAuthStore().maxFileSize = 1048576; });
+  const input = page.locator('.yeaft-session-input input[type=file]').first();
+  await input.setInputFiles({ name: 'large.pdf', mimeType: 'application/pdf', buffer: Buffer.alloc(1048577) });
+  await expect(page.locator('.file-op-feedback[role=alert]')).toContainText('1 MiB');
+  expect(uploads).toHaveLength(0);
+});

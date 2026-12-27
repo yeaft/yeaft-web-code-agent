@@ -32,7 +32,9 @@ export function prepareLocalRuntime({
 
   const runtimeAgentDir = join(runtimeDir, 'agent');
   mkdirSync(runtimeAgentDir, { recursive: true });
-  cpSync(join(agentDir, 'container-manager.js'), join(runtimeAgentDir, 'container-manager.js'));
+  for (const file of ['container-manager.js', 'upload-frame.js']) {
+    cpSync(join(agentDir, file), join(runtimeAgentDir, file));
+  }
 
   const { version } = JSON.parse(readFileSync(join(agentDir, 'package.json'), 'utf8'));
   writeFileSync(join(runtimeDir, 'version.json'), `${JSON.stringify({ version })}\n`);

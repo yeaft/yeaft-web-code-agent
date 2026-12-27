@@ -136,6 +136,10 @@ export default {
         <button v-if="store.connectionState === 'disconnected' && !store.networkOffline"
           type="button" class="btn-ghost composer-reconnect" @click="store.manualReconnect()">{{ $t('chat.connection.reconnect') }}</button>
       </div>
+      <div v-if="attachmentError" role="alert" class="file-op-feedback error">
+        {{ $t(attachmentError, { limit: attachmentLimit }) }}
+        <button type="button" class="btn-ghost" :aria-label="$t('common.close')" @click="attachmentError = ''">&times;</button>
+      </div>
       <MessageComposer
         ref="messageComposerRef"
         v-model="inputText"
@@ -148,6 +152,7 @@ export default {
         keyboard-send
         :attachments-enabled="attachmentsAllowed"
         :attachments="attachments"
+        :attachment-hint="$t('chatInput.uploadLimit', { limit: attachmentLimit })"
         :attachment-accept="SESSION_FILE_ACCEPT"
         @files-selected="addFiles"
         @retry-attachment="retryAttachment"
@@ -513,7 +518,13 @@ export default {
       // Explicit logical drafts survive the placeholder -> real conversation migration.
       store.currentAgent, effectiveDraftKey.value,
     ]);
+    const limitBytes = () => authStore.maxFileSize || 50 * 1024 * 1024;
+    const attachmentLimit = Vue.computed(() => limitBytes() % 1048576 === 0
+      ? `${limitBytes() / 1048576} MiB` : `${limitBytes()} B`);
     const attachmentQueue = useComposerAttachments({
+      validate(files) {
+        if (files.some(file => file.size > limitBytes())) throw new Error('chatInput.tooLarge');
+      },
       scope: attachmentScope,
       batchRows: sessionUploadBatches,
       enabled: () => attachmentsAllowed.value && !props.disabled && !isCompacting.value && !sending.value,
@@ -1017,6 +1028,7 @@ export default {
       inputRef,
       messageComposerRef,
       inputAreaRef,
+      attachmentLimit, attachmentError: attachmentQueue.error,
       attachments,
       uploading,
       sending,

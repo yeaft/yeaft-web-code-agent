@@ -160,6 +160,17 @@ export function sendWsMessage(store, msg) {
   }
 
   try {
+    if (msg.type === 'upload_to_dir' && msg.uploadChunk?.data instanceof Blob) {
+      if (store.serverEncryptionRequired || !store.workbenchUploadSupported) return false;
+      const { data, ...uploadChunk } = msg.uploadChunk;
+      const header = new TextEncoder().encode(JSON.stringify({ ...msg, uploadChunk }));
+      if (header.length > 32768 || data.size > 4 * 1024 * 1024) return false;
+      const prefix = new DataView(new ArrayBuffer(8));
+      prefix.setUint32(0, 0x59554631); // YUF1, see agent/upload-frame.js
+      prefix.setUint32(4, header.length);
+      store.ws.send(new Blob([prefix, header, data]));
+      return true;
+    }
     // feat-ws-plaintext-negotiation: plaintext path is the default for
     // new servers that announced acceptPlaintext in auth_result. Falls
     // back to encrypted for old servers — store.serverEncryptionRequired

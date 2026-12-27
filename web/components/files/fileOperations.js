@@ -1,3 +1,4 @@
+import { createUploads } from './uploads.js';
 import { confirmDialog } from '../../utils/dialog.js';
 import { getFileType } from './fileEditor.js';
 import { isSafeSameOriginPreviewUrl } from '../cosmos/creations/sanitize.js';
@@ -318,6 +319,8 @@ export function createFileOperations(store, refs) {
     dragState.dropTarget = null;
 
     if (!dragState.dragging && event.dataTransfer.files.length > 0 && entry.type === 'directory') {
+      event.stopPropagation();
+      externalDropActive.value = false;
       handleExternalFileDrop(event.dataTransfer.files, entry.path);
       return;
     }
@@ -368,53 +371,11 @@ export function createFileOperations(store, refs) {
     }
   };
 
-  const handleExternalFileDrop = async (fileList, targetDir) => {
-    if (!targetDir) return;
-
-    const files = [];
-    const readPromises = [];
-
-    for (const file of fileList) {
-      readPromises.push(
-        new Promise((resolve) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const base64 = btoa(
-              new Uint8Array(reader.result).reduce((data, byte) => data + String.fromCharCode(byte), '')
-            );
-            files.push({ name: file.name, data: base64 });
-            resolve();
-          };
-          reader.onerror = () => resolve();
-          reader.readAsArrayBuffer(file);
-        })
-      );
-    }
-
-    await Promise.all(readPromises);
-    if (files.length === 0) return;
-
-    fileOperating.value = true;
-    if (fileOpTimer) clearTimeout(fileOpTimer);
-    fileOpTimer = setTimeout(() => {
-      if (fileOperating.value) {
-        fileOperating.value = false;
-        showFileOpFeedback(false, 'Upload timed out');
-      }
-    }, 30000);
-
-    store.sendWsMessage({
-      type: 'upload_to_dir',
-      conversationId: store.currentConversation || '_explorer',
-      agentId: store.currentAgent,
-      files,
-      dirPath: targetDir,
-      workDir: getEffectiveWorkDir(),
-      _clientId: store.clientId
-    });
-  };
+  const uploads = createUploads(store, refs);
+  const handleExternalFileDrop = uploads.enqueue;
 
   const handleFileOpResult = (msg, loadTreeDirectory, treeRootPath) => {
+    if (uploads.accept(msg)) return;
     fileOperating.value = false;
     if (fileOpTimer) { clearTimeout(fileOpTimer); fileOpTimer = null; }
     showFileOpFeedback(msg.success, msg.success ? msg.message : (msg.error || 'Operation failed'));
@@ -437,6 +398,7 @@ export function createFileOperations(store, refs) {
   const cleanup = () => {
     if (fileOpFeedbackTimer) clearTimeout(fileOpFeedbackTimer);
     if (fileOpTimer) clearTimeout(fileOpTimer);
+    uploads.cleanup();
     pendingDownloads.clear();
   };
 
@@ -454,7 +416,7 @@ export function createFileOperations(store, refs) {
     ctxRename, confirmRename, ctxCopy, ctxMoveTo, ctxDelete, ctxDownload, downloadFile,
     onDragStart, onDragOver, onDragLeave, onDrop,
     onTreeDragOver, onTreeDragLeave, onTreeDrop, handleExternalFileDrop,
-    handleFileOpResult, takePendingDownload,
+    uploads, handleFileOpResult, takePendingDownload,
     cleanup
   };
 }

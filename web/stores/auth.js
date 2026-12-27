@@ -74,6 +74,7 @@ export const useAuthStore = defineStore('auth', {
     passwordResetEnabled: false,
     totpEnabled: false,
     registrationEnabled: false,
+    maxFileSize: 50 * 1024 * 1024,
     aadEnabled: false,
     aadClientId: null,
     aadTenantId: null,
@@ -149,6 +150,7 @@ export const useAuthStore = defineStore('auth', {
         this.passwordResetEnabled = !!data.passwordResetEnabled;
         this.totpEnabled = data.totpEnabled;
         this.registrationEnabled = data.registrationEnabled || false;
+        if (Number.isSafeInteger(data.maxFileSize) && data.maxFileSize > 0) this.maxFileSize = data.maxFileSize;
         this.aadEnabled = data.aadEnabled || false;
         this.aadClientId = data.aadClientId || null;
         this.aadTenantId = data.aadTenantId || null;

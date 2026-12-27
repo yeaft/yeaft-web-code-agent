@@ -52,7 +52,7 @@ RUN npm ci --workspace=server --omit=dev
 # Copy server source and the shared Docker Agent lifecycle manager imported by
 # server/container-agent-service.js. Keep the Server image dependency explicit.
 COPY server/*.js ./server/
-COPY agent/container-manager.js ./agent/container-manager.js
+COPY agent/container-manager.js agent/upload-frame.js ./agent/
 COPY server/handlers ./server/handlers/
 COPY server/routes ./server/routes/
 COPY server/db ./server/db/

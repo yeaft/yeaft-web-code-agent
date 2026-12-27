@@ -37,6 +37,7 @@ import { activeSessions, revokedSessions, revokedTokens } from '../../server/aut
 import { issueSessionToken, logout, verifyToken } from '../../server/auth/token.js';
 import { createCreationRelay, getClientRelayId } from '../../server/handlers/client-creation.js';
 import { createCreationBridge } from '../../agent/yeaft/creations/index.js';
+import { parseUploadFrame } from '../../agent/upload-frame.js';
 import { handleClientWorkbench } from '../../server/handlers/client-workbench.js';
 import { __testResetWorkbenchCorrelations, peekWorkbenchRequest } from '../../server/workbench-correlation.js';
 import { resolveAgentAccessError } from '../../server/ws-utils.js';
@@ -135,6 +136,71 @@ describe('Creation Workbench relay and previews', () => {
     state.users.get('alice').role = 'pro';
     state.workbenchSessions.set(JSON.stringify(['user-a', agentId, route.sessionId]), { id: route.sessionId, workDir });
     agent.capabilities.push('workbench_session_routes', 'workbench_request_correlation', 'workbench_video_stream', 'response_image_preview');
+  });
+
+  it('binds Files upload acks to the authenticated user and original browser, never Creation', async () => {
+    const request = { type: 'upload_to_dir', dirPath: workDir, workbenchWorkspaceGeneration: workspaceGeneration, workbenchRouteKey: routeKey, uploadChunk: { id: 'test', data: Buffer.from([255, 0, 42]) } };
+    await send({ ...request, creationId: undefined });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    agent.capabilities.push('workbench_upload_chunks');
+    await send(request);
+    await send({ ...request, creationId: undefined, workbenchWorkspaceGeneration: 'old' });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    await send({ ...request, creationId: undefined });
+    const outbound = parseUploadFrame(agent.ws.send.mock.calls.at(-1)[0]);
+    expect(outbound).toMatchObject({ _requestUserId: 'user-a', workbenchRouteKey: routeKey, uploadChunk: request.uploadChunk });
+    await handleAgentFileTerminal(agentId, agent, {
+      type: 'file_op_result', operation: 'upload', success: true, written: 123, complete: false,
+      _workbenchRequestId: outbound._workbenchRequestId, conversationId: outbound.conversationId,
+    });
+    expect(frame(client)).toMatchObject({ requestId: 'browser-1', written: 123, complete: false });
+    expect(other.ws.send).not.toHaveBeenCalled();
+  });
+
+  it('limits concurrent legacy uploads before encryption and releases on socket completion', async () => {
+    delete client.workbenchRouteProtocol;
+    agent.capabilities = [];
+    agent.encryptOutbound = true;
+    agent.sessionKey = new Uint8Array(32);
+    const request = { type: 'upload_to_dir', workbenchRoute: undefined, creationId: undefined,
+      dirPath: workDir, files: [{ name: 'file', data: 'A'.repeat(4194304) }] };
+    await Promise.all([send(request), send(request), send(request)]);
+    expect(agent.ws.send).toHaveBeenCalledTimes(2);
+    expect(frame(client).error).toContain('queue full');
+    agent.ws.send.mock.calls[0][1]();
+    await send(request);
+    expect(agent.ws.send).toHaveBeenCalledTimes(3);
+    for (const [, done] of agent.ws.send.mock.calls) done();
+  });
+
+  it('strips cancel extras and rejects legacy writes behind a blocked socket', async () => {
+    agent.capabilities.push('workbench_upload_chunks');
+    const common = { type: 'upload_to_dir', dirPath: workDir, creationId: undefined,
+      workbenchWorkspaceGeneration: workspaceGeneration, workbenchRouteKey: routeKey };
+    await send({ ...common, extra: 'extra', uploadChunk: { id: 'key', cancel: true, data: 'unused' } });
+    expect(frame(agent).uploadChunk).toEqual({ id: 'key', cancel: true });
+    expect(frame(agent).extra).toBeUndefined();
+    agent.ws.bufferedAmount = 48 * 1024 * 1024;
+    await send({ ...common, files: [{ name: 'file', data: 'YQ==' }] });
+    expect(agent.ws.send).toHaveBeenCalledTimes(1);
+    expect(frame(client).error).toContain('queue full');
+  });
+
+  it('bounds unacknowledged binary writes and releases capacity on ack', async () => {
+    agent.capabilities.push('workbench_upload_chunks');
+    const request = { type: 'upload_to_dir', dirPath: workDir, creationId: undefined,
+      workbenchWorkspaceGeneration: workspaceGeneration, workbenchRouteKey: routeKey,
+      uploadChunk: { id: 'test', data: Buffer.alloc(4194304) } };
+    await send(request);
+    await send(request);
+    await send(request);
+    expect(agent.ws.send).toHaveBeenCalledTimes(2);
+    expect(frame(client).error).toContain('queue full');
+    const sent = parseUploadFrame(agent.ws.send.mock.calls[0][0]);
+    await handleAgentFileTerminal(agentId, agent, { type: 'file_op_result', success: true,
+      _workbenchRequestId: sent._workbenchRequestId, conversationId: sent.conversationId });
+    await send(request);
+    expect(agent.ws.send).toHaveBeenCalledTimes(3);
   });
 
   it.each(['list_directory', 'read_file', 'write_file', 'upload_to_dir'])('stamps the authenticated owner on correlated %s', async type => {

@@ -1,4 +1,5 @@
 import WebSocket from 'ws';
+import { parseUploadFrame } from '../upload-frame.js';
 import { readAgentAlias } from '../service/aliases.js';
 import ctx from '../context.js';
 import { sendToServer, parseMessage } from './buffer.js';
@@ -77,10 +78,17 @@ export function connect(WebSocketImpl = WebSocket) {
     startAgentHeartbeat();
   });
 
-  socket.on('message', async (data) => {
+  socket.on('message', async (data, isBinary) => {
     if (socket !== ctx.ws) return;
     // 收到任何消息都说明连接活着
     ctx.lastPongAt = Date.now();
+
+    if (isBinary) {
+      if (ctx.serverEncryptionRequired || socket.readyState !== WebSocket.OPEN) return;
+      const upload = parseUploadFrame(data);
+      if (upload) handleMessage(upload, { socket }).catch(err => console.error('[WS] Upload failed:', err.message));
+      return;
+    }
 
     // Check for auth_required message (unencrypted)
     try {
