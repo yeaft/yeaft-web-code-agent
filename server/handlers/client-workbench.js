@@ -222,6 +222,42 @@ function canonicalWorkbenchMessage(msg, resolved, { canonicalWorkDir = false } =
   };
 }
 
+// Only the binary protocol can carry a slice. Rebuild legacy and cancel
+// messages from their wire fields so arbitrary JSON cannot bypass quotas.
+function uploadEnvelope(msg) {
+  const { type, agentId, conversationId, requestId, workbenchRoute, workbenchRouteKey,
+    workbenchWorkspaceGeneration, workDir, dirPath, creationId, expectedBindingRevision } = msg;
+  const header = { type, agentId, conversationId, requestId, workbenchRoute, workbenchRouteKey,
+    workbenchWorkspaceGeneration, workDir, dirPath };
+  if (creationId) Object.assign(header, { creationId, expectedBindingRevision });
+  if (msg.uploadChunk) {
+    const { id, name, size, offset, cancel, data } = msg.uploadChunk;
+    if (msg.files || (cancel !== true && !Buffer.isBuffer(data))) return null;
+    header.uploadChunk = cancel === true ? { id, name, size, cancel } : { id, name, size, offset };
+  }
+  if (Buffer.byteLength(JSON.stringify(header)) > 32768) return null;
+  if (header.uploadChunk) {
+    if (!header.uploadChunk.cancel) header.uploadChunk.data = msg.uploadChunk.data;
+  } else if (msg.files !== undefined) {
+    if (!Array.isArray(msg.files) || msg.files.length > 256) return null;
+    let encoded = 0;
+    header.files = [];
+    for (const file of msg.files) {
+      if (typeof file?.name !== 'string' || file.name.length > 255 || typeof file.data !== 'string') return null;
+      encoded += file.data.length;
+      if (encoded > 4 * Math.ceil(32 * 1024 * 1024 / 3) || /[^A-Za-z0-9+/=]/.test(file.data)) return null;
+      header.files.push({ name: file.name, data: file.data });
+    }
+  }
+  return header;
+}
+
+function uploadCost(msg) {
+  if (msg.type !== 'upload_to_dir') return 0;
+  if (msg.uploadChunk) return (msg.uploadChunk.data?.length || 0) + 65536;
+  return 65536 + (msg.files || []).reduce((n, file) => n + file.data.length + 2048, 0);
+}
+
 function timeoutReporter(client, ownerId, response) {
   return async () => {
     if (response && client.authenticated && client.userId === ownerId) await sendToWebClient(client, response);
@@ -256,8 +292,7 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
     publicRequestId: typeof msg.requestId === 'string' ? msg.requestId : null,
     terminalId: msg.terminalId || null,
     allowLegacyCorrelation: !supportsRequestCorrelation,
-    uploadBytes: msg.type === 'upload_to_dir' && Buffer.isBuffer(msg.uploadChunk?.data)
-      ? msg.uploadChunk.data.length + 65536 : 0,
+    uploadBytes: uploadCost(msg),
     onTimeout: timeoutReporter(client, client.userId, workbenchFailureResponse({
       agentId, msg, resolved, error: 'Workbench request timed out',
     })),
@@ -303,7 +338,7 @@ async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, ms
     canonical = { ...canonical, creationReference: true, _creationReferenceProtocol: 1 };
   }
   const outbound = correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical });
-  if (msg.type === 'upload_to_dir' && msg.uploadChunk && (!outbound || agent.ws?.bufferedAmount > 16 * 1024 * 1024)) {
+  if (msg.type === 'upload_to_dir' && (!outbound || (agent.ws?.bufferedAmount || 0) + uploadCost(msg) > 48 * 1024 * 1024)) {
     if (outbound) deleteWorkbenchRequest({ agentId, requestId: outbound._workbenchRequestId });
     await sendToWebClient(client, workbenchFailureResponse({ agentId, msg, resolved, error: 'Upload queue full. Retry later.' }));
     return true;
@@ -618,6 +653,11 @@ export async function handleClientWorkbench(clientId, client, msg, checkAgentAcc
       const fopAgentId = msg.agentId || client.currentAgent;
       if (!fopAgentId) return;
       if (!await checkAgentAccess(fopAgentId)) return;
+      if (msg.type === 'upload_to_dir') {
+        const envelope = uploadEnvelope(msg);
+        if (!envelope) { await denyWorkbenchRoute(client, msg); return; }
+        msg = envelope;
+      }
       const resolved = resolveWorkbenchRequest(client, msg, fopAgentId);
       if (!resolved) {
         await denyWorkbenchRoute(client, msg);

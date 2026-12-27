@@ -109,7 +109,9 @@ function canReserveUpload(clientId, agentId, bytes) {
     if (pending.clientId === clientId) client += pending.uploadBytes;
   }
   const MiB = 1024 * 1024;
-  return client <= 12 * MiB && agent <= 24 * MiB && total <= 96 * MiB;
+  // One compatible JSON upload can be larger than the binary window.
+  const single = Math.min(bytes, 48 * MiB);
+  return client <= Math.max(single, 12 * MiB) && agent <= Math.max(single, 24 * MiB) && total <= 96 * MiB;
 }
 
 export function registerWorkbenchRequest({

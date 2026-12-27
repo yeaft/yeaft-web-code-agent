@@ -26,6 +26,7 @@ import {
 import { sendToServer, flushMessageBuffer } from './buffer.js';
 import { sendAgentMetricsSnapshot } from '../metrics.js';
 import { handleRestartAgent, handleUpgradeAgent } from './upgrade.js';
+import { sendWorkbenchResult } from '../workbench/request-routing.js';
 import { dispatchUpgradeGuardedWork, UPGRADE_ADMISSION_CODE, UPGRADE_ADMISSION_ERROR } from './upgrade-admission.js';
 import { loadMcpServers, updateMcpConfig } from '../mcp.js';
 import { getLlmConfig, updateLlmConfig, getYeaftSettings, updateYeaftSettings, getPluginConfig, updatePluginConfig, getTelemetrySettings, updateTelemetrySettings, getSearchSettings, updateSearchSettings, fetchTavilyUsage } from '../yeaft/config-api.js';
@@ -358,7 +359,10 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
       break;
 
     case 'upload_to_dir':
-      await handleUploadToDir(msg);
+      await dispatchUpgradeGuardedWork(() => handleUploadToDir(msg), () => sendWorkbenchResult(ctx, msg, {
+        type: 'file_op_result', conversationId: msg.conversationId, _requestUserId: msg._requestUserId,
+        operation: 'upload', success: false, error: UPGRADE_ADMISSION_ERROR, errorCode: UPGRADE_ADMISSION_CODE,
+      }));
       break;
 
     case 'update_conversation_settings':

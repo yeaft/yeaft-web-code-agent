@@ -157,6 +157,19 @@ describe('Creation Workbench relay and previews', () => {
     expect(other.ws.send).not.toHaveBeenCalled();
   });
 
+  it('strips cancel extras and rejects legacy writes behind a blocked socket', async () => {
+    agent.capabilities.push('workbench_upload_chunks');
+    const common = { type: 'upload_to_dir', dirPath: workDir, creationId: undefined,
+      workbenchWorkspaceGeneration: workspaceGeneration, workbenchRouteKey: routeKey };
+    await send({ ...common, extra: 'extra', uploadChunk: { id: 'key', cancel: true, data: 'unused' } });
+    expect(frame(agent).uploadChunk).toEqual({ id: 'key', cancel: true });
+    expect(frame(agent).extra).toBeUndefined();
+    agent.ws.bufferedAmount = 48 * 1024 * 1024;
+    await send({ ...common, files: [{ name: 'file', data: 'YQ==' }] });
+    expect(agent.ws.send).toHaveBeenCalledTimes(1);
+    expect(frame(client).error).toContain('queue full');
+  });
+
   it('bounds unacknowledged binary writes and releases capacity on ack', async () => {
     agent.capabilities.push('workbench_upload_chunks');
     const request = { type: 'upload_to_dir', dirPath: workDir, creationId: undefined,

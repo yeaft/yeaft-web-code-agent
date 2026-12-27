@@ -63,15 +63,14 @@ it('only recovers registered partials from a dead process with matching file ide
   await recoverPartials(root);
   const record = JSON.parse(await readFile(marker, 'utf8'));
   expect(await readdir(root)).toContain(`.yeaft-${id}.part`);
-  const kill = vi.spyOn(process, 'kill').mockImplementation(() => { throw Object.assign(new Error(), { code: 'ESRCH' }); });
-  try {
-    await writeFile(marker, JSON.stringify({ ...record, ino: 'other' }));
-    await recoverPartials(root);
-    expect(await readdir(root)).toContain(`.yeaft-${id}.part`);
-    await writeFile(marker, JSON.stringify(record));
-    await recoverPartials(root);
-    expect(await readdir(root)).toEqual(['pending-uploads']);
-  } finally { kill.mockRestore(); }
+  // Simulate a container restart with the same PID and persisted volume.
+  record.processId = 'previous-process';
+  await writeFile(marker, JSON.stringify({ ...record, ino: 'other' }));
+  await recoverPartials(root);
+  expect(await readdir(root)).toContain(`.yeaft-${id}.part`);
+  await writeFile(marker, JSON.stringify(record));
+  await recoverPartials(root);
+  expect(await readdir(root)).toEqual(['pending-uploads']);
 });
 
 it('never accepts arbitrary binary commands or malformed envelopes', () => {
