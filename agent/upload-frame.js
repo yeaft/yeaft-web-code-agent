@@ -3,7 +3,7 @@
  */
 const MAGIC = 0x59554631;
 const HEADER_LIMIT = 64 * 1024;
-export const UPLOAD_SLICE_BYTES = 1024 * 1024;
+export const UPLOAD_SLICE_BYTES = 4 * 1024 * 1024;
 
 export function parseUploadFrame(frame) {
   if (!Buffer.isBuffer(frame) || frame.length < 8 || frame.readUInt32BE() !== MAGIC) return null;

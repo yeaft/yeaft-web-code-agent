@@ -98,6 +98,20 @@ function prune(now = Date.now()) {
   }
 }
 
+// Reservations follow the request map: consumption, timeout, failed send and
+// disconnect all free capacity through the existing deletion paths.
+function canReserveUpload(clientId, agentId, bytes) {
+  let client = bytes, agent = bytes, total = bytes;
+  for (const pending of pendingRequests.values()) {
+    if (!pending.uploadBytes) continue;
+    total += pending.uploadBytes;
+    if (pending.agentId === agentId) agent += pending.uploadBytes;
+    if (pending.clientId === clientId) client += pending.uploadBytes;
+  }
+  const MiB = 1024 * 1024;
+  return client <= 12 * MiB && agent <= 24 * MiB && total <= 96 * MiB;
+}
+
 export function registerWorkbenchRequest({
   agentId,
   clientId,
@@ -117,6 +131,7 @@ export function registerWorkbenchRequest({
   allowLegacyCorrelation = false,
   onTimeout = null,
   onResponse = null,
+  uploadBytes = 0,
 }) {
   if (!agentId || !clientId || !userId || !routeKey || !conversationId
       || !workspaceGeneration || !requestType) return null;
@@ -125,6 +140,7 @@ export function registerWorkbenchRequest({
     : [];
   if (expected.length === 0) return null;
   prune();
+  if (uploadBytes && !canReserveUpload(clientId, agentId, uploadBytes)) return null;
   while (pendingRequests.size >= MAX_PENDING) {
     const oldest = pendingRequests.keys().next().value;
     if (oldest == null) break;
@@ -152,6 +168,7 @@ export function registerWorkbenchRequest({
     allowLegacyCorrelation: allowLegacyCorrelation === true,
     onTimeout,
     onResponse,
+    uploadBytes,
     expiresAt: Date.now() + REQUEST_TTL_MS,
     timeout: null,
   };

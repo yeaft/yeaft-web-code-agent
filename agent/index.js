@@ -9,6 +9,8 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, cpSync, chmodSync, 
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import ctx from './context.js';
+import { shutdownUploads } from './workbench/upload.js';
+import { recoverPartials } from './workbench/upload-recovery.js';
 import {
   getDefaultAgentName,
   getDefaultYeaftDir,
@@ -391,6 +393,7 @@ async function ensureYeaftSkills() {
 // 优雅退出
 function cleanup() {
   stopYeaftStatusRefresh();
+  const uploadsStopped = shutdownUploads();
   return runAfterManagedCliRuntimeCleanup(async () => {
     // 清理所有终端
     for (const [, term] of ctx.terminals) {
@@ -422,6 +425,7 @@ function cleanup() {
       const { stopDailySharedKnowledge } = await import('./yeaft/shared-knowledge/scheduler.js');
       await stopDailySharedKnowledge();
     } catch {}
+    await uploadsStopped;
     try { await shutdownBrowserRuntime(); } catch {}
     if (ctx.ws) ctx.ws.close();
   });
@@ -500,6 +504,7 @@ process.on('SIGTERM', async () => {
     console.warn(`[Agent] models.dev prime failed (will use config/defaults): ${err?.message || err}`);
   }
   ctx.agentCapabilities = await detectCapabilities();
+  void recoverPartials(YEAFT_DIR);
   connect();
   const { startDailySharedKnowledge } = await import('./yeaft/shared-knowledge/scheduler.js');
   startDailySharedKnowledge(YEAFT_DIR);

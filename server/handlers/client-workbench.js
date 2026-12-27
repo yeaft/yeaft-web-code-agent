@@ -222,6 +222,12 @@ function canonicalWorkbenchMessage(msg, resolved, { canonicalWorkDir = false } =
   };
 }
 
+function timeoutReporter(client, ownerId, response) {
+  return async () => {
+    if (response && client.authenticated && client.userId === ownerId) await sendToWebClient(client, response);
+  };
+}
+
 function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical }) {
   if (resolved.legacy) {
     return {
@@ -250,16 +256,11 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
     publicRequestId: typeof msg.requestId === 'string' ? msg.requestId : null,
     terminalId: msg.terminalId || null,
     allowLegacyCorrelation: !supportsRequestCorrelation,
-    onTimeout: async () => {
-      if (!client.authenticated || client.userId !== registration.userId) return;
-      const response = workbenchFailureResponse({
-        agentId,
-        msg,
-        resolved,
-        error: 'Workbench request timed out',
-      });
-      if (response) await sendToWebClient(client, response);
-    },
+    uploadBytes: msg.type === 'upload_to_dir' && Buffer.isBuffer(msg.uploadChunk?.data)
+      ? msg.uploadChunk.data.length + 65536 : 0,
+    onTimeout: timeoutReporter(client, client.userId, workbenchFailureResponse({
+      agentId, msg, resolved, error: 'Workbench request timed out',
+    })),
   };
   const requestId = registerWorkbenchRequest(registration);
   if (!requestId) return null;
@@ -279,6 +280,11 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
 async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical }) {
   const creationScoped = msg.creationId != null && msg.creationId !== '';
   const agent = agents.get(agentId);
+  if (msg.type === 'upload_to_dir' && !resolved.legacy && (msg.uploadChunk || msg.workbenchWorkspaceGeneration)
+    && (msg.workbenchWorkspaceGeneration !== resolved.workspaceGeneration || msg.workbenchRouteKey !== resolved.routeKey)) {
+    await denyWorkbenchRoute(client, msg);
+    return true;
+  }
   if (msg.type === 'upload_to_dir' && msg.uploadChunk && (creationScoped || resolved.legacy || msg.files
     || (msg.uploadChunk.cancel !== true && !Buffer.isBuffer(msg.uploadChunk.data))
     || !agent?.capabilities?.includes('workbench_upload_chunks') || !agentSupportsWorkbenchRequestCorrelation(agent))) {
@@ -297,6 +303,11 @@ async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, ms
     canonical = { ...canonical, creationReference: true, _creationReferenceProtocol: 1 };
   }
   const outbound = correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical });
+  if (msg.type === 'upload_to_dir' && msg.uploadChunk && (!outbound || agent.ws?.bufferedAmount > 16 * 1024 * 1024)) {
+    if (outbound) deleteWorkbenchRequest({ agentId, requestId: outbound._workbenchRequestId });
+    await sendToWebClient(client, workbenchFailureResponse({ agentId, msg, resolved, error: 'Upload queue full. Retry later.' }));
+    return true;
+  }
   if (!outbound) return false;
   if (msg.type === 'read_file' || msg.type === 'video_metadata' || msg.type === 'resolve_file_references') {
     console.log(`[Server] Forwarding ${msg.type} to agent ${agentId}, conv=${canonical.conversationId}${msg.filePath ? `, path=${msg.filePath}` : ''}`);

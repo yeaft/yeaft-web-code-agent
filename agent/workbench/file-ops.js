@@ -1020,7 +1020,7 @@ export async function handleUploadToDir(msg) {
 
   try {
     if (msg.uploadChunk) {
-      const ack = await receiveUpload(msg, workDir, serializeCreationFileAccess);
+      const ack = await receiveUpload(msg, workDir, serializeCreationFileAccess, ctx.CONFIG.yeaftDir);
       return sendWorkbenchResult(ctx, msg, {
         type: 'file_op_result', conversationId, _requestUserId,
         operation: 'upload', success: true, ...ack,

@@ -1247,7 +1247,7 @@ export default {
   'files.queued': '排队中',
   'files.uploadTimeout': '上传确认超时，请先检查目标文件再重试。',
   'files.uploadOffline': '连接中断，请重连后重试。',
-  'files.uploadUpgrade': '上传超过 1 MiB 的文件需要更新 Agent 和 Server。',
+  'files.uploadUpgrade': '上传超过 32 MiB 的文件需要更新 Agent 和 Server。',
   'chatInput.addAttachment': '添加附件',
   'chatInput.moreActions': '更多输入操作',
   'chatInput.uploading': '正在上传…',

@@ -1,5 +1,6 @@
-const CHUNK = 1024 * 1024;
-const MAX_BYTES = 256 * CHUNK;
+const CHUNK = 4 * 1024 * 1024;
+const MAX_BYTES = 256 * 1024 * 1024;
+const LEGACY_MAX = 32 * 1024 * 1024;
 const PREFIX = 'files-upload-';
 
 function encodeLegacyFile(blob) {
@@ -47,10 +48,10 @@ export function createUploads(store, { getEffectiveWorkDir, t, identity, refresh
 
   async function transfer(row) {
     const chunks = store.workbenchUploadSupported && store.agents?.find(agent => agent.id === store.currentAgent)?.capabilities?.includes('workbench_upload_chunks');
-    if (!chunks && row.size > CHUNK) throw new Error(t('files.uploadUpgrade'));
+    if (!chunks && row.size > LEGACY_MAX) throw new Error(t('files.uploadUpgrade'));
     do {
       if (!current(row)) throw new Error(t('files.uploadOffline'));
-      const end = Math.min(row.written + CHUNK, row.size);
+      const end = chunks ? Math.min(row.written + CHUNK, row.size) : row.size;
       const data = chunks ? row.file.slice(row.written, end) : await encodeLegacyFile(row.file);
       if (!current(row)) throw new Error(t('files.uploadOffline'));
       row.committing = end === row.size;
@@ -115,10 +116,14 @@ export function createUploads(store, { getEffectiveWorkDir, t, identity, refresh
     rows.value = rows.value.filter(r => r !== row);
   }
 
+  function cancelQueue() {
+    rows.value.filter(r => r.state === 'queued' || r.state === 'sending').forEach(remove);
+  }
+
   function cleanup() {
     disposed = true;
-    rows.value.forEach(remove);
+    cancelQueue();
     pending?.reject(new Error('Disposed'));
   }
-  return { rows, enqueue, accept, retry, remove, cleanup };
+  return { rows, enqueue, accept, retry, remove, cancelQueue, cleanup };
 }

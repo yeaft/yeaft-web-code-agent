@@ -890,6 +890,10 @@ export default {
       refreshDirectory: dir => tree.loadTreeDirectory(dir),
     });
 
+    Vue.watch(() => [workbenchRouteKey(liveStore.activeSessionRoute), liveStore.effectiveWorkDir], ([key, dir]) => {
+      if (key === props.routeKey && workbenchWorkspaceGeneration(key, dir) !== props.workspaceGeneration) ops.uploads.cancelQueue();
+    }, { flush: 'sync' });
+
     // 5. File tabs (depends on editor, find, preview)
     tabs = createFileTabs(store, {
       normalizePath, getEffectiveWorkDir,

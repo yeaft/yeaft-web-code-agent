@@ -232,7 +232,7 @@ class ExternalFilesServer {
               return;
             }
             if (message.type === 'ping') { this.sendFrame({ type: 'pong', requestId: message.requestId }, socket); return; }
-            if (message.uploadChunk?.offset === 1048576) await this.holdSecond;
+            if (message.uploadChunk?.offset === 4194304) await this.holdSecond;
             const results = await this.dispatch(message);
             if (binary) delete message.uploadChunk.data;
             if (message.type === 'list_directory' && this.holdDirectories.delete(message.dirPath)) {
@@ -490,7 +490,7 @@ test('ordinary Session Files selects, reads and saves outside workDir without mo
 const socketTest = base.extend({ harness: async ({}, use) => useTestServer(new ExternalFilesServer({ webSocket: true }), use) });
 
 socketTest('Files drop reports each confirmed slice, queued files and oversize errors', async ({ page, harness }) => {
-  const count = process.env.LARGE_UPLOAD_TEST ? 200 : 2;
+  const count = process.env.LARGE_UPLOAD_TEST ? 50 : 2;
   socketTest.setTimeout(120000);
   await page.goto(harness.url);
   await expect.poll(() => harness.sockets.length).toBe(1);
@@ -504,15 +504,15 @@ socketTest('Files drop reports each confirmed slice, queued files and oversize e
   const started = Date.now();
   await page.locator('.file-col-tree').evaluate((el, count) => {
     const dataTransfer = new DataTransfer();
-    const block = new Blob([new Uint8Array(1048576).fill(42)]);
+    const block = new Blob([new Uint8Array(4194304).fill(42)]);
     dataTransfer.items.add(new File(Array(count).fill(block), 'first.bin'));
     dataTransfer.items.add(new File([], 'empty.txt'));
-    dataTransfer.items.add(new File(Array(257).fill(block), 'large.bin'));
+    dataTransfer.items.add(new File(Array(65).fill(block), 'large.bin'));
     el.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
   }, count);
   const rows = page.locator('.files-upload');
   try {
-    await expect.poll(() => harness.results.some(r => r.written === 1048576)).toBe(true);
+    await expect.poll(() => harness.results.some(r => r.written === 4194304)).toBe(true);
     await expect(rows.nth(0)).toContainText(`${Math.floor(1000 / count) / 10}%`);
     await expect(rows.nth(1)).toHaveAttribute('data-state', 'queued');
     await expect(rows.nth(2)).toContainText('256 MiB');
@@ -524,9 +524,24 @@ socketTest('Files drop reports each confirmed slice, queued files and oversize e
     size += part.length;
     expect(part.equals(Buffer.alloc(part.length, 42))).toBe(true);
   }
-  expect(size).toBe(count * 1048576);
+  expect(size).toBe(count * 4194304);
   expect(harness.uploadBytes).toBeLessThan(size + (count + 1) * 2048);
   expect(await readFile(join(harness.workDir, 'empty.txt'))).toHaveLength(0);
   expect(harness.requests.filter(r => r.type === 'upload_to_dir')).toHaveLength(count + 1);
   if (process.env.LARGE_UPLOAD_TEST) console.log({ size, frameBytes: harness.uploadBytes, durationMs });
+});
+
+test('legacy Agent accepts a 2 MiB subfolder drop once, without a duplicate at root', async ({ page, harness }) => {
+  await page.goto(harness.url);
+  await openFiles(page);
+  await page.evaluate(() => { window.harness.store.agents[1].capabilities = ['file_editor', 'workbench_session_routes']; });
+  await page.locator('.tree-dir').filter({ hasText: 'first-long-directory' }).evaluate(el => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File([new Uint8Array(2097152).fill(255)], 'legacy.bin'));
+    el.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+  });
+  await expect(page.locator('.files-upload[data-state="done"]')).toHaveCount(1);
+  await page.evaluate(() => window.harness.idle());
+  expect(harness.requests.filter(r => r.type === 'upload_to_dir')).toHaveLength(1);
+  expect((await readFile(join(harness.workDir, 'first-long-directory', 'legacy.bin'))).equals(Buffer.alloc(2097152, 255))).toBe(true);
 });

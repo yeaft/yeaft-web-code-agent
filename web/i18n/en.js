@@ -1281,7 +1281,7 @@ export default {
   'files.queued': 'Queued',
   'files.uploadTimeout': 'Upload confirmation timed out. Check the destination before retrying.',
   'files.uploadOffline': 'Connection lost. Reconnect and retry.',
-  'files.uploadUpgrade': 'Update the Agent and Server to upload files larger than 1 MiB.',
+  'files.uploadUpgrade': 'Update the Agent and Server to upload files larger than 32 MiB.',
   'chatInput.addAttachment': 'Add attachment',
   'chatInput.moreActions': 'More composer actions',
   'chatInput.uploading': 'Uploading...',

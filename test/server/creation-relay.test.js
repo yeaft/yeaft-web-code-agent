@@ -139,11 +139,12 @@ describe('Creation Workbench relay and previews', () => {
   });
 
   it('binds Files upload acks to the authenticated user and original browser, never Creation', async () => {
-    const request = { type: 'upload_to_dir', dirPath: workDir, uploadChunk: { id: 'test', data: Buffer.from([255, 0, 42]) } };
+    const request = { type: 'upload_to_dir', dirPath: workDir, workbenchWorkspaceGeneration: workspaceGeneration, workbenchRouteKey: routeKey, uploadChunk: { id: 'test', data: Buffer.from([255, 0, 42]) } };
     await send({ ...request, creationId: undefined });
     expect(agent.ws.send).not.toHaveBeenCalled();
     agent.capabilities.push('workbench_upload_chunks');
     await send(request);
+    await send({ ...request, creationId: undefined, workbenchWorkspaceGeneration: 'old' });
     expect(agent.ws.send).not.toHaveBeenCalled();
     await send({ ...request, creationId: undefined });
     const outbound = parseUploadFrame(agent.ws.send.mock.calls.at(-1)[0]);
@@ -154,6 +155,23 @@ describe('Creation Workbench relay and previews', () => {
     });
     expect(frame(client)).toMatchObject({ requestId: 'browser-1', written: 123, complete: false });
     expect(other.ws.send).not.toHaveBeenCalled();
+  });
+
+  it('bounds unacknowledged binary writes and releases capacity on ack', async () => {
+    agent.capabilities.push('workbench_upload_chunks');
+    const request = { type: 'upload_to_dir', dirPath: workDir, creationId: undefined,
+      workbenchWorkspaceGeneration: workspaceGeneration, workbenchRouteKey: routeKey,
+      uploadChunk: { id: 'test', data: Buffer.alloc(4194304) } };
+    await send(request);
+    await send(request);
+    await send(request);
+    expect(agent.ws.send).toHaveBeenCalledTimes(2);
+    expect(frame(client).error).toContain('queue full');
+    const sent = parseUploadFrame(agent.ws.send.mock.calls[0][0]);
+    await handleAgentFileTerminal(agentId, agent, { type: 'file_op_result', success: true,
+      _workbenchRequestId: sent._workbenchRequestId, conversationId: sent.conversationId });
+    await send(request);
+    expect(agent.ws.send).toHaveBeenCalledTimes(3);
   });
 
   it.each(['list_directory', 'read_file', 'write_file', 'upload_to_dir'])('stamps the authenticated owner on correlated %s', async type => {

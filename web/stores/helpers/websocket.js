@@ -164,7 +164,7 @@ export function sendWsMessage(store, msg) {
       if (store.serverEncryptionRequired || !store.workbenchUploadSupported) return false;
       const { data, ...uploadChunk } = msg.uploadChunk;
       const header = new TextEncoder().encode(JSON.stringify({ ...msg, uploadChunk }));
-      if (header.length > 32768 || data.size > 1048576) return false;
+      if (header.length > 32768 || data.size > 4 * 1024 * 1024) return false;
       const prefix = new DataView(new ArrayBuffer(8));
       prefix.setUint32(0, 0x59554631); // YUF1, see agent/upload-frame.js
       prefix.setUint32(4, header.length);
