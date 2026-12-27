@@ -195,6 +195,10 @@ export default {
           <div class="vscode-folder-row">
             <span class="vscode-folder-name" :title="treeRootPath || $t('files.notLoaded')">{{ rootFolderName }}</span>
             <div class="vscode-folder-actions" v-if="treeRootPath" @click.stop>
+              <input ref="uploadPicker" type="file" multiple hidden @change="pickUploads" />
+              <button type="button" class="vscode-action-btn" @click="$refs.uploadPicker.click()" :title="$t('files.uploadLimit')" :aria-label="$t('files.uploadLimit')">
+                <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" d="M12 16V3m-6 6 6-6 6 6M4 15v5h16v-5"/></svg>
+              </button>
               <button class="vscode-action-btn" @click="showNewFileDialog('file')" :title="$t('files.newFile')">
                 <svg viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 14h-3v3h-2v-3H8v-2h3v-3h2v3h3v2zm-3-7V3.5L18.5 9H13z"/></svg>
               </button>
@@ -237,6 +241,17 @@ export default {
           </button>
         </div>
         <!-- 操作反馈 -->
+        <div v-if="uploadRows.length" class="files-uploads">
+          <div v-for="row in uploadRows" :key="row.id" class="files-upload" :data-state="row.state">
+            <span class="files-upload-name" :title="row.dir + '/' + row.name">{{ row.name }}</span>
+            <span role="status">{{ row.state === 'queued' ? $t('files.queued') : row.percent + '%' }}</span>
+            <button type="button" v-if="row.state === 'failed' && row.file" class="btn-ghost" @click="retryUpload(row)">{{ $t('common.retry') }}</button>
+            <button type="button" class="btn-ghost" :disabled="row.state === 'sending' && row.committing" @click="removeUpload(row)"
+              :aria-label="$t(row.state === 'sending' || row.state === 'queued' ? 'common.cancel' : 'common.close') + ' ' + row.name">&times;</button>
+            <progress :value="row.percent" max="100" :aria-label="row.name"></progress>
+            <span role="alert" v-if="row.error">{{ row.error }}</span>
+          </div>
+        </div>
         <div v-if="fileOpFeedback" class="file-op-feedback" :class="fileOpFeedback.ok ? 'success' : 'error'">
           {{ fileOpFeedback.message }}
         </div>
@@ -869,7 +884,11 @@ export default {
     });
 
     // 4. File operations
-    const ops = createFileOperations(store, { getEffectiveWorkDir, treePath: treePathRef });
+    const ops = createFileOperations(store, {
+      getEffectiveWorkDir, treePath: treePathRef, t,
+      identity: () => JSON.stringify([props.routeKey, props.workspaceGeneration]),
+      refreshDirectory: dir => tree.loadTreeDirectory(dir),
+    });
 
     // 5. File tabs (depends on editor, find, preview)
     tabs = createFileTabs(store, {
@@ -1430,6 +1449,11 @@ export default {
       openFindBar: find.openFindBar, closeFindBar: find.closeFindBar,
       toggleReplaceBar: find.toggleReplaceBar, replaceOne: find.replaceOne, replaceAll: find.replaceAll,
       selectedPaths: ops.selectedPaths, fileOperating: ops.fileOperating,
+      uploadRows: ops.uploads.rows, retryUpload: ops.uploads.retry, removeUpload: ops.uploads.remove,
+      pickUploads(event) {
+        ops.uploads.enqueue(event.target.files, tree.treeRootPath.value);
+        event.target.value = '';
+      },
       fileOpFeedback: ops.fileOpFeedback,
       newFileDialogVisible: ops.newFileDialogVisible, newFileName: ops.newFileName,
       newFileType: ops.newFileType, newFileInput: ops.newFileInput,

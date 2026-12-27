@@ -271,7 +271,7 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
   return {
     ...canonical,
     _workbenchRequestId: requestId,
-    ...(canonical.creationId || !supportsRequestCorrelation ? { _requestUserId: client.userId } : {}),
+    ...(canonical.creationId || (msg.type === 'upload_to_dir' && msg.uploadChunk) || !supportsRequestCorrelation ? { _requestUserId: client.userId } : {}),
     ...(!supportsRequestCorrelation ? { _requestClientId: clientId } : {}),
   };
 }
@@ -279,6 +279,12 @@ function correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, c
 async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical }) {
   const creationScoped = msg.creationId != null && msg.creationId !== '';
   const agent = agents.get(agentId);
+  if (msg.type === 'upload_to_dir' && msg.uploadChunk && (creationScoped || resolved.legacy || msg.files
+    || (msg.uploadChunk.cancel !== true && !Buffer.isBuffer(msg.uploadChunk.data))
+    || !agent?.capabilities?.includes('workbench_upload_chunks') || !agentSupportsWorkbenchRequestCorrelation(agent))) {
+    await denyWorkbenchRoute(client, msg);
+    return true;
+  }
   if (!canonical || (creationScoped && (resolved.legacy || !agentSupportsCreationWorkbenchFiles(agent)))
     || (msg.type === 'write_file' && msg.referenceWrite === true && (!creationScoped || !agent?.capabilities?.includes('creation_reference_safe_write')))) {
     await denyWorkbenchRoute(client, msg);
@@ -296,7 +302,12 @@ async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, ms
     console.log(`[Server] Forwarding ${msg.type} to agent ${agentId}, conv=${canonical.conversationId}${msg.filePath ? `, path=${msg.filePath}` : ''}`);
   }
   try {
-    if (creationScoped) {
+    if (msg.type === 'upload_to_dir' && msg.uploadChunk) {
+      if (!await sendToAgent(agent, outbound)) {
+        deleteWorkbenchRequest({ agentId, requestId: outbound._workbenchRequestId });
+        await denyWorkbenchRoute(client, msg);
+      }
+    } else if (creationScoped) {
       // Encryption can yield: do not send a scoped request on a replaced connection.
       const sent = await sendToAgent(agent, outbound, {
         shouldSend: () => agents.get(agentId) === agent && agentSupportsCreationWorkbenchFiles(agent),

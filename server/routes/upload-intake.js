@@ -8,7 +8,8 @@ const MULTIPART_OVERHEAD_ALLOWANCE = 64 * 1024;
 const sizeError = () => new multer.MulterError('LIMIT_FILE_SIZE');
 
 const upload = multer({
-  limits: { fileSize: CONFIG.maxFileSize, files: 10, fields: 10, fieldSize: 4096 },
+  // Busboy emits limit on equality. Allow exactly the advertised number of bytes.
+  limits: { fileSize: CONFIG.maxFileSize + 1, files: 10, fields: 10, fieldSize: 4096 },
   storage: {
     _handleFile(req, file, callback) {
       const state = req[intake];

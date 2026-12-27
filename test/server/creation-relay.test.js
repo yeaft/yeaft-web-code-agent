@@ -37,6 +37,7 @@ import { activeSessions, revokedSessions, revokedTokens } from '../../server/aut
 import { issueSessionToken, logout, verifyToken } from '../../server/auth/token.js';
 import { createCreationRelay, getClientRelayId } from '../../server/handlers/client-creation.js';
 import { createCreationBridge } from '../../agent/yeaft/creations/index.js';
+import { parseUploadFrame } from '../../agent/upload-frame.js';
 import { handleClientWorkbench } from '../../server/handlers/client-workbench.js';
 import { __testResetWorkbenchCorrelations, peekWorkbenchRequest } from '../../server/workbench-correlation.js';
 import { resolveAgentAccessError } from '../../server/ws-utils.js';
@@ -135,6 +136,24 @@ describe('Creation Workbench relay and previews', () => {
     state.users.get('alice').role = 'pro';
     state.workbenchSessions.set(JSON.stringify(['user-a', agentId, route.sessionId]), { id: route.sessionId, workDir });
     agent.capabilities.push('workbench_session_routes', 'workbench_request_correlation', 'workbench_video_stream', 'response_image_preview');
+  });
+
+  it('binds Files upload acks to the authenticated user and original browser, never Creation', async () => {
+    const request = { type: 'upload_to_dir', dirPath: workDir, uploadChunk: { id: 'test', data: Buffer.from([255, 0, 42]) } };
+    await send({ ...request, creationId: undefined });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    agent.capabilities.push('workbench_upload_chunks');
+    await send(request);
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    await send({ ...request, creationId: undefined });
+    const outbound = parseUploadFrame(agent.ws.send.mock.calls.at(-1)[0]);
+    expect(outbound).toMatchObject({ _requestUserId: 'user-a', workbenchRouteKey: routeKey, uploadChunk: request.uploadChunk });
+    await handleAgentFileTerminal(agentId, agent, {
+      type: 'file_op_result', operation: 'upload', success: true, written: 123, complete: false,
+      _workbenchRequestId: outbound._workbenchRequestId, conversationId: outbound.conversationId,
+    });
+    expect(frame(client)).toMatchObject({ requestId: 'browser-1', written: 123, complete: false });
+    expect(other.ws.send).not.toHaveBeenCalled();
   });
 
   it.each(['list_directory', 'read_file', 'write_file', 'upload_to_dir'])('stamps the authenticated owner on correlated %s', async type => {

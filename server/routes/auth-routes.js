@@ -32,6 +32,7 @@ export function registerAuthRoutes(app, { requireAuth, checkRateLimit }) {
       passwordResetEnabled: isEmailConfigured(),
       totpEnabled: isTotpEnabled(),
       registrationEnabled: !CONFIG.skipAuth,
+      maxFileSize: CONFIG.maxFileSize,
       aadEnabled,
       ...(aadEnabled && {
         aadClientId: CONFIG.aad.clientId,

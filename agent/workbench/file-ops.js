@@ -7,6 +7,7 @@ import { platform } from 'os';
 import ctx from '../context.js';
 import { resolveAndValidatePath, BINARY_EXTENSIONS, VIDEO_EXTENSIONS } from './utils.js';
 import { hasCreationScope, resolveWorkItemPath, withCreationFiles, withPinnedCreationBinding } from './work-item-path.js';
+import { receiveUpload } from './upload.js';
 import { sendWorkbenchResult } from './request-routing.js';
 
 export const MAX_WORKBENCH_PREVIEW_BYTES = 100 * 1024 * 1024;
@@ -1018,6 +1019,13 @@ export async function handleUploadToDir(msg) {
   const workDir = msg.workDir || conv?.workDir || ctx.CONFIG.workDir;
 
   try {
+    if (msg.uploadChunk) {
+      const ack = await receiveUpload(msg, workDir, serializeCreationFileAccess);
+      return sendWorkbenchResult(ctx, msg, {
+        type: 'file_op_result', conversationId, _requestUserId,
+        operation: 'upload', success: true, ...ack,
+      });
+    }
     if (!files || files.length === 0) throw new Error('No files specified');
 
     const saved = [];

@@ -1,4 +1,5 @@
 import { WebSocket } from 'ws';
+import { encodeUploadFrame } from '../agent/upload-frame.js';
 import { agentRegistryVersion, projectAgentUpgradeVersion } from './agent-registry-version.js';
 import { withoutRetiredCapabilities } from './retired-features.js';
 import { CONFIG } from './config.js';
@@ -66,6 +67,13 @@ export async function sendToAgent(agent, msg, { shouldSend } = {}) {
   const ws = agent?.ws;
   if (ws?.readyState !== WebSocket.OPEN) return false;
 
+  if (msg.type === 'upload_to_dir' && Buffer.isBuffer(msg.uploadChunk?.data)) {
+    if ((!CONFIG.skipAuth && agent.encryptOutbound !== false) || (shouldSend && !shouldSend())) return false;
+    const binary = encodeUploadFrame(msg);
+    if (!binary) return false;
+    ws.send(binary, { compress: false });
+    return true;
+  }
   let frame = msg;
   if (!CONFIG.skipAuth && agent.encryptOutbound !== false) {
     if (!agent.sessionKey) {

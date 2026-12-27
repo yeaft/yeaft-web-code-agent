@@ -1,4 +1,6 @@
 import { test as base, expect } from '@playwright/test';
+import { parseUploadFrame } from '../../../agent/upload-frame.js';
+import { createReadStream } from 'node:fs';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -7,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { useTestServer } from '../../fixtures/test-server.js';
-import { handleCreateFile, handleListDirectory, handleReadFile, handleWriteFile } from '../../../agent/workbench/file-ops.js';
+import { handleUploadToDir, handleCreateFile, handleListDirectory, handleReadFile, handleWriteFile } from '../../../agent/workbench/file-ops.js';
 import { handleFileSearch } from '../../../agent/workbench/file-search.js';
 import { handleGitStatus } from '../../../agent/workbench/git-ops.js';
 import agentContext from '../../../agent/context.js';
@@ -61,7 +63,7 @@ function mountHarness(config) {
       'agent-a\u001fsession-y': { id: 'session-y', agentId: 'agent-a', workDir: config.otherAgentDir },
     },
   });
-  const capabilities = ['file_editor', 'workbench_session_routes'];
+  const capabilities = ['workbench_upload_chunks', 'file_editor', 'workbench_session_routes'];
   Object.assign(store, {
     authenticated: !config.webSocket, connectionState: config.webSocket ? 'disconnected' : 'connected', currentView: 'yeaft',
     // Intentionally disagree with the selected Session owner.
@@ -216,8 +218,10 @@ class ExternalFilesServer {
           this.socketErrors.push('Expected production web socket URL');
         }
         socket.on('error', error => this.socketErrors.push(String(error)));
-        socket.on('message', data => {
-          const message = JSON.parse(data.toString());
+        socket.on('message', (data, binary) => {
+          const message = binary ? parseUploadFrame(data) : JSON.parse(data.toString());
+          if (!message) { this.socketErrors.push('Invalid frame'); return; }
+          if (binary) this.uploadBytes = (this.uploadBytes || 0) + data.length;
           this.socketFrames.push({ connection: this.sockets.indexOf(socket), message });
           const result = this.pending.then(async () => {
             if (message.type === 'client_hello') return; // Handshake stages are controlled by the test.
@@ -228,7 +232,9 @@ class ExternalFilesServer {
               return;
             }
             if (message.type === 'ping') { this.sendFrame({ type: 'pong', requestId: message.requestId }, socket); return; }
+            if (message.uploadChunk?.offset === 1048576) await this.holdSecond;
             const results = await this.dispatch(message);
+            if (binary) delete message.uploadChunk.data;
             if (message.type === 'list_directory' && this.holdDirectories.delete(message.dirPath)) {
               this.heldListings.push({ message, results });
             } else for (const response of results) this.sendFrame(response, socket);
@@ -249,7 +255,7 @@ class ExternalFilesServer {
   }
 
   authenticate() {
-    this.sendFrame({ type: 'auth_result', success: true, acceptPlaintext: true, yeaftSessionInventoryComplete: true });
+    this.sendFrame({ type: 'auth_result', success: true, acceptPlaintext: true, workbenchUploadProtocol: 1, yeaftSessionInventoryComplete: true });
   }
 
   acknowledgeHello(workCenterWorkbenchProtocol = 1) {
@@ -262,20 +268,20 @@ class ExternalFilesServer {
     // synthesized only for the tab-restore test; file/directory replies are real.
     if (message.type === 'restore_file_tabs' && this.restoreFiles) return [{ ...message, type: 'file_tabs_restored', openFiles: this.restoreFiles.map(path => ({ path })), activeIndex: this.restoreIndex || 0 }];
     if (['restore_file_tabs', 'update_file_tabs'].includes(message.type)) return [];
-    const handler = { create_file: handleCreateFile, list_directory: handleListDirectory, read_file: handleReadFile, write_file: handleWriteFile, file_search: handleFileSearch, git_status: handleGitStatus }[message.type];
+    const handler = { upload_to_dir: handleUploadToDir, create_file: handleCreateFile, list_directory: handleListDirectory, read_file: handleReadFile, write_file: handleWriteFile, file_search: handleFileSearch, git_status: handleGitStatus }[message.type];
     if (!handler) throw new Error(`Unexpected bridge request: ${message.type}`);
     const results = [];
     const previous = { sendToServer: agentContext.sendToServer, CONFIG: agentContext.CONFIG };
     try {
       agentContext.CONFIG = { workDir: this.workDir };
       agentContext.sendToServer = result => { results.push(result); return 'sent'; };
-      await handler(message);
+      await handler({ ...message, _requestUserId: 'owner', _workbenchRequestId: 'server-id' });
     } finally { Object.assign(agentContext, previous); }
     this.results.push(...results);
     return results.map(result => {
       // Mimic only Server preview storage, using bytes returned by the real
       // Agent. Never re-read the source or synthesize a successful file reply.
-      const relayed = { ...result, agentId: message.agentId };
+      const relayed = { ...result, agentId: message.agentId, requestId: message.requestId };
       if (result.type === 'file_content' && result.binary && !result.error) {
         const id = `asset-${this.previews.size + 1}`;
         this.previews.set(id, { bytes: Buffer.from(result.content, 'base64'), mimeType: result.mimeType });
@@ -480,3 +486,47 @@ test('ordinary Session Files selects, reads and saves outside workDir without mo
 
 // One real Files -> Agent bytes -> worker -> shared table workflow, across themes
 // and narrow layouts. This is not a mocked sheet_to_html/component harness.
+
+const socketTest = base.extend({ harness: async ({}, use) => useTestServer(new ExternalFilesServer({ webSocket: true }), use) });
+
+socketTest('Files drop reports each confirmed slice, queued files and oversize errors', async ({ page, harness }) => {
+  const count = process.env.LARGE_UPLOAD_TEST ? 200 : 2;
+  socketTest.setTimeout(120000);
+  await page.goto(harness.url);
+  await expect.poll(() => harness.sockets.length).toBe(1);
+  harness.authenticate();
+  harness.acknowledgeHello();
+  await page.waitForFunction(() => window.harness.store.workbenchRouteProtocolSupported);
+  await page.evaluate(() => window.harness.mountFiles());
+  await expect(page.locator('.tree-name').filter({ hasText: /^workspace\.txt$/ })).toBeVisible();
+  let release;
+  harness.holdSecond = new Promise(resolve => { release = resolve; });
+  const started = Date.now();
+  await page.locator('.file-col-tree').evaluate((el, count) => {
+    const dataTransfer = new DataTransfer();
+    const block = new Blob([new Uint8Array(1048576).fill(42)]);
+    dataTransfer.items.add(new File(Array(count).fill(block), 'first.bin'));
+    dataTransfer.items.add(new File([], 'empty.txt'));
+    dataTransfer.items.add(new File(Array(257).fill(block), 'large.bin'));
+    el.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+  }, count);
+  const rows = page.locator('.files-upload');
+  try {
+    await expect.poll(() => harness.results.some(r => r.written === 1048576)).toBe(true);
+    await expect(rows.nth(0)).toContainText(`${Math.floor(1000 / count) / 10}%`);
+    await expect(rows.nth(1)).toHaveAttribute('data-state', 'queued');
+    await expect(rows.nth(2)).toContainText('256 MiB');
+  } finally { release(); }
+  await expect(page.locator('.files-upload[data-state="done"]')).toHaveCount(2, { timeout: 90000 });
+  const durationMs = Date.now() - started;
+  let size = 0;
+  for await (const part of createReadStream(join(harness.workDir, 'first.bin'))) {
+    size += part.length;
+    expect(part.equals(Buffer.alloc(part.length, 42))).toBe(true);
+  }
+  expect(size).toBe(count * 1048576);
+  expect(harness.uploadBytes).toBeLessThan(size + (count + 1) * 2048);
+  expect(await readFile(join(harness.workDir, 'empty.txt'))).toHaveLength(0);
+  expect(harness.requests.filter(r => r.type === 'upload_to_dir')).toHaveLength(count + 1);
+  if (process.env.LARGE_UPLOAD_TEST) console.log({ size, frameBytes: harness.uploadBytes, durationMs });
+});

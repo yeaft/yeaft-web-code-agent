@@ -350,7 +350,7 @@ export async function handleAgentFileTerminal(agentId, agent, rawMsg) {
   if (!terminalTypes.has(msg.type) && !oneShotTypes.has(msg.type)) return false;
 
   if (msg.type === 'file_saved') invalidateParentDirCache(agentId, msg.filePath);
-  if (msg.type === 'file_op_result') clearAgentDirCache(agentId);
+  if (msg.type === 'file_op_result' && msg.complete !== false) clearAgentDirCache(agentId);
   if (msg.type === 'directory_listing' && msg.dirPath && msg.entries && !msg.error) {
     setCachedDir(agentId, msg.dirPath, msg.entries);
   }
