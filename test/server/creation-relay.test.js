@@ -157,6 +157,22 @@ describe('Creation Workbench relay and previews', () => {
     expect(other.ws.send).not.toHaveBeenCalled();
   });
 
+  it('limits concurrent legacy uploads before encryption and releases on socket completion', async () => {
+    delete client.workbenchRouteProtocol;
+    agent.capabilities = [];
+    agent.encryptOutbound = true;
+    agent.sessionKey = new Uint8Array(32);
+    const request = { type: 'upload_to_dir', workbenchRoute: undefined, creationId: undefined,
+      dirPath: workDir, files: [{ name: 'file', data: 'A'.repeat(4194304) }] };
+    await Promise.all([send(request), send(request), send(request)]);
+    expect(agent.ws.send).toHaveBeenCalledTimes(2);
+    expect(frame(client).error).toContain('queue full');
+    agent.ws.send.mock.calls[0][1]();
+    await send(request);
+    expect(agent.ws.send).toHaveBeenCalledTimes(3);
+    for (const [, done] of agent.ws.send.mock.calls) done();
+  });
+
   it('strips cancel extras and rejects legacy writes behind a blocked socket', async () => {
     agent.capabilities.push('workbench_upload_chunks');
     const common = { type: 'upload_to_dir', dirPath: workDir, creationId: undefined,

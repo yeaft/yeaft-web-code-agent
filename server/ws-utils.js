@@ -63,7 +63,7 @@ async function sendWebMessage(client, msg, getPlaintext, options = undefined) {
 // feat-ws-plaintext-negotiation: same shape as sendToWebClient — defaults
 // to plaintext when the agent advertised the `plaintext-ok` capability.
 // Falls back to ciphertext for old agents that haven't.
-export async function sendToAgent(agent, msg, { shouldSend } = {}) {
+export async function sendToAgent(agent, msg, { shouldSend, onWritten } = {}) {
   const ws = agent?.ws;
   if (ws?.readyState !== WebSocket.OPEN) return false;
 
@@ -84,7 +84,8 @@ export async function sendToAgent(agent, msg, { shouldSend } = {}) {
     frame = await encrypt(msg, agent.sessionKey);
   }
   if (agent.ws !== ws || ws.readyState !== WebSocket.OPEN || (typeof shouldSend === 'function' && !shouldSend())) return false;
-  ws.send(JSON.stringify(frame));
+  if (onWritten) ws.send(JSON.stringify(frame), onWritten);
+  else ws.send(JSON.stringify(frame));
   return true;
 }
 

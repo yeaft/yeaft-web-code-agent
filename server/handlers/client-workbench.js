@@ -13,7 +13,7 @@ import {
 import {
   deleteWorkbenchRequest,
   getWorkbenchTerminalOwner,
-  registerWorkbenchRequest,
+  registerWorkbenchRequest, reserveLegacyUpload,
   registerWorkbenchTerminalOwner,
 } from '../workbench-correlation.js';
 
@@ -338,7 +338,11 @@ async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, ms
     canonical = { ...canonical, creationReference: true, _creationReferenceProtocol: 1 };
   }
   const outbound = correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical });
-  if (msg.type === 'upload_to_dir' && (!outbound || (agent.ws?.bufferedAmount || 0) + uploadCost(msg) > 48 * 1024 * 1024)) {
+  const legacyUpload = msg.type === 'upload_to_dir' && resolved.legacy;
+  const release = legacyUpload ? reserveLegacyUpload(clientId, agentId, uploadCost(msg)) : null;
+  if (msg.type === 'upload_to_dir' && (!outbound || (legacyUpload && !release)
+    || (agent.ws?.bufferedAmount || 0) + uploadCost(msg) > 48 * 1024 * 1024)) {
+    release?.();
     if (outbound) deleteWorkbenchRequest({ agentId, requestId: outbound._workbenchRequestId });
     await sendToWebClient(client, workbenchFailureResponse({ agentId, msg, resolved, error: 'Upload queue full. Retry later.' }));
     return true;
@@ -348,7 +352,13 @@ async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, ms
     console.log(`[Server] Forwarding ${msg.type} to agent ${agentId}, conv=${canonical.conversationId}${msg.filePath ? `, path=${msg.filePath}` : ''}`);
   }
   try {
-    if (msg.type === 'upload_to_dir' && msg.uploadChunk) {
+    if (legacyUpload) {
+      const sent = await sendToAgent(agent, outbound, {
+        shouldSend: () => agents.get(agentId) === agent,
+        onWritten: release,
+      });
+      if (!sent) release();
+    } else if (msg.type === 'upload_to_dir' && msg.uploadChunk) {
       if (!await sendToAgent(agent, outbound)) {
         deleteWorkbenchRequest({ agentId, requestId: outbound._workbenchRequestId });
         await denyWorkbenchRoute(client, msg);
@@ -367,6 +377,7 @@ async function forwardCorrelatedWorkbenchRequest({ agentId, clientId, client, ms
     }
     return true;
   } catch (error) {
+    release?.();
     if (outbound._workbenchRequestId) {
       deleteWorkbenchRequest({ agentId, requestId: outbound._workbenchRequestId });
     }
