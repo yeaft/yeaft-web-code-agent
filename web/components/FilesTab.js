@@ -887,6 +887,7 @@ export default {
     // 4. File operations
     const ops = createFileOperations(store, {
       getEffectiveWorkDir, treePath: treePathRef, t,
+      owner: () => Pinia.useAuthStore?.()?.userId,
       transferStore: createRouteBoundWorkbenchStore(liveStore, { ...props }),
       identity: () => JSON.stringify([props.routeKey, props.workspaceGeneration]),
       refreshDirectory: dir => tree.loadTreeDirectory(dir),

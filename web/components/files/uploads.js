@@ -19,9 +19,20 @@ function encodeLegacyFile(blob) {
 export function createUploads(store, refs) {
   // KeepAlive can retain an inactive panel across authentication changes.
   const queue = Vue.shallowRef(createQueue(store, refs));
-  const stop = Vue.watch(() => [store.ws, store.workbenchDirectSupported], () => {
-    queue.value.disconnect();
+  const stop = Vue.watch(() => [store.ws, store.workbenchDirectSupported, refs.owner?.()],
+    ([, , owner], [, , previousOwner]) => {
+    const previous = queue.value;
+    previous.disconnect();
     queue.value = createQueue(store, refs);
+    // Retain local Files only within the same login. Never automatically replay
+    // a write whose final acknowledgement might have been lost.
+    if (owner && owner === previousOwner) {
+      for (const row of previous.rows.value) {
+        if (!row.file || row.scope !== refs.identity()) continue;
+        queue.value.rows.value.push({ ...row, state: 'failed', committing: false,
+          error: row.error || refs.t(row.committing ? 'files.uploadTimeout' : 'files.uploadOffline') });
+      }
+    }
   }, { flush: 'sync' });
   return {
     rows: Vue.computed(() => queue.value.rows.value),
@@ -98,11 +109,11 @@ function createQueue(store, { getEffectiveWorkDir, t, identity, refreshDirectory
       try {
         ack = peer ? await peer.put(store, message, () => current(row)) : await send(message);
       } catch (error) {
-        if (!peer || !current(row) || !error.safeToRelay) throw error;
+        if (!peer || !current(row) || (row.committing && !error.safeToRelay)) throw error;
         // Never replay an ambiguous commit. Retire any partial staging file and
         // start a fresh upload on the authenticated relay, at most once.
         row.committing = false;
-        if (row.written) abandon(row);
+        if (row.written || !error.safeToRelay) abandon(row);
         Object.assign(row, { id: uid(), written: 0, percent: 0, speed: null, started: false });
         return transfer(row, true);
       }

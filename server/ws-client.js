@@ -313,9 +313,15 @@ async function handleWebMessage(clientId, msg) {
   }
 
   // Workbench 权限检查：仅 admin 和 pro 可用（当前所有用户都是 pro 或 admin）
+  // Background peer negotiation must never terminate a streaming chat turn.
+  const accessFailure = message => sendToWebClient(client, msg.type === 'direct_file' ? {
+    type: 'file_op_result', operation: 'direct_file', success: false, error: message,
+    agentId: msg.agentId, requestId: msg.requestId, conversationId: msg.conversationId,
+    workbenchRouteKey: msg.workbenchRouteKey, workbenchWorkspaceGeneration: msg.workbenchWorkspaceGeneration,
+  } : { type: 'error', message });
   if (!CONFIG.skipAuth && WORKBENCH_TYPES.has(msg.type) && client.role !== 'admin' && client.role !== 'pro') {
     console.warn(`[Security] User ${client.userId} (role=${client.role}) denied workbench action: ${msg.type}`);
-    await sendToWebClient(client, { type: 'error', message: 'Permission denied: workbench access requires pro or admin role' });
+    await accessFailure('Permission denied: workbench access requires pro or admin role');
     return;
   }
 
@@ -328,7 +334,7 @@ async function handleWebMessage(clientId, msg) {
     } else {
       console.warn(`[WS] Agent unavailable for user ${client.userId}: ${agentId || '(none)'}`);
     }
-    await sendToWebClient(client, { type: 'error', message: error });
+    await accessFailure(error);
     return false;
   };
 

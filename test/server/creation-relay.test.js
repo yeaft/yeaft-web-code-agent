@@ -144,7 +144,9 @@ describe('Creation Workbench relay and previews', () => {
     await send(request);
     expect(agent.ws.send).not.toHaveBeenCalled();
     agent.capabilities.push('workbench_direct_v1');
-    await send({ ...request, workbenchWorkspaceGeneration: 'old' });
+    await send({ ...request, action: 'offer', workbenchWorkspaceGeneration: 'old' });
+    expect(frame(client)).toMatchObject({ type: 'file_op_result', requestId: 'browser-1', success: false });
+    expect(client.ws.send).toHaveBeenCalledTimes(2);
     await send({ ...request, creationId: 'creation-a' });
     expect(agent.ws.send).not.toHaveBeenCalled();
     await send(request);

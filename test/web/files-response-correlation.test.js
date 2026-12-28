@@ -62,10 +62,10 @@ describe('Files transfer ownership', () => {
     const { createUploads } = await import('../../web/components/files/uploads.js');
     const direct = vi.spyOn(await import('../../web/components/files/direct.js'), 'directFiles').mockReturnValue(null);
     const sent = [];
-    const store = Vue.shallowReactive({ ws: { readyState: 1 }, currentAgent: 'a', workbenchDirectSupported: true,
+    const store = Vue.shallowReactive({ owner: 'alice', ws: { readyState: 1 }, currentAgent: 'a', workbenchDirectSupported: true,
       workbenchUploadSupported: true, agents: [{ id: 'a', capabilities: ['workbench_upload_chunks'] }],
       sendWsMessage: message => sent.push(message) });
-    const queue = createUploads(store, { identity: () => 'route', t: s => s, getEffectiveWorkDir: () => '/root', refreshDirectory() {} });
+    const queue = createUploads(store, { owner: () => store.owner, identity: () => 'route', t: s => s, getEffectiveWorkDir: () => '/root', refreshDirectory() {} });
     const upload = () => queue.enqueue([new File(['a'], 'a.txt')], '/root');
     const ack = async () => {
       await vi.waitFor(() => expect(sent[0]?.uploadChunk.name).toBe('a.txt'));
@@ -102,6 +102,37 @@ describe('Files transfer ownership', () => {
     await writing;
     expect(put).toHaveBeenCalledOnce();
     expect(queue.rows.value[0]).toMatchObject({ state: 'done', transport: 'relay' });
+    queue.cleanup();
+  });
+
+  it('keeps interrupted and queued files for manual retry only within the same login', async () => {
+    const { queue, sent, store } = await setup();
+    const writing = queue.enqueue([new File(['a'], 'a.txt'), new File(['b'], 'b.txt')], '/root');
+    await vi.waitFor(() => expect(sent.length).toBe(1));
+    store.ws = { readyState: 1 };
+    await writing;
+    expect(queue.rows.value.map(r => [r.state, r.error, r.file.name])).toEqual([
+      ['failed', 'files.uploadTimeout', 'a.txt'], ['failed', 'files.uploadOffline', 'b.txt'],
+    ]);
+    expect(sent).toHaveLength(1);
+    store.owner = 'bob';
+    expect(queue.rows.value).toHaveLength(0);
+    queue.cleanup();
+  });
+
+  it('restarts an unacknowledged non-final slice under a fresh id', async () => {
+    const { queue, sent, direct } = await setup();
+    direct.mockReturnValue({ put: async () => { throw new Error('timeout'); } });
+    const size = 4194305;
+    const writing = queue.enqueue([new File([new Uint8Array(size)], 'large')], '/root');
+    await vi.waitFor(() => expect(sent.length).toBe(2));
+    expect(sent[0].uploadChunk.cancel).toBe(true);
+    expect(sent[1].uploadChunk.id).not.toBe(sent[0].uploadChunk.id);
+    queue.accept({ requestId: sent[1].requestId, success: true, complete: false, written: size - 1 });
+    await vi.waitFor(() => expect(sent.length).toBe(3));
+    queue.accept({ requestId: sent[2].requestId, success: true, complete: true, written: size });
+    await writing;
+    expect(queue.rows.value[0].state).toBe('done');
     queue.cleanup();
   });
 

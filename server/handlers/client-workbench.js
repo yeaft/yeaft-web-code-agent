@@ -55,7 +55,7 @@ async function denyWorkbenchRoute(client, msg) {
   // History file-link previews are background requests, not failed chat turns.
   // Their correlated result already terminates the request without polluting
   // the conversation (or stopping an unrelated streaming answer).
-  if (msg?.type === 'resolve_file_references' && response) return;
+  if (response && (msg?.type === 'resolve_file_references' || msg?.type === 'direct_file')) return;
   await sendToWebClient(client, { type: 'error', message: error });
 }
 
