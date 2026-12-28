@@ -32,7 +32,12 @@ function connect(store, pool, agentId, ws) {
   }
   function response({ detail: msg }) {
     if (pending && msg.requestId === pending.requestId && msg.agentId === agentId && msg.type === 'file_op_result') {
-      if (!msg.success) pending.reject(unavailable());
+      if (!msg.success) {
+        const error = unavailable();
+        // Only an explicit Agent rejection proves the write did not commit.
+        error.safeToRelay = msg.operation === 'direct' && msg.error === 'Direct transfer unavailable';
+        pending.reject(error);
+      }
       else { pending.reply = msg; finish(); }
     }
   }
@@ -67,23 +72,33 @@ function connect(store, pool, agentId, ws) {
   // ordered 16 KiB frames can be queued without a single disk/WS round trip.
   function request(route, fields, blob, active = current) {
     const run = tail.then(async () => {
-      if (!current() || !active() || route.ws !== ws || route.currentAgent !== agentId) throw unavailable();
+      if (!current() || !active() || route.ws !== ws || route.currentAgent !== agentId) {
+        throw Object.assign(unavailable(), { safeToRelay: true });
+      }
       touch();
       const ticket = token();
       const requestId = 'files-direct-' + ticket;
-      let timer;
+      let timer, submitted = false;
       const result = new Promise((resolve, reject) => {
         timer = setTimeout(() => reject(unavailable()), fields.action === 'offer' ? 6000 : 30000);
         const commit = () => {
-          if (!current() || !active() || route.ws !== ws || route.currentAgent !== agentId
-            || route.sendWsMessage({ ...fields, type: 'direct_file', peerId, ticket, requestId }) === false) reject(unavailable());
+          if (!current() || !active() || route.ws !== ws || route.currentAgent !== agentId) return reject(unavailable());
+          submitted = true;
+          if (route.sendWsMessage({ ...fields, type: 'direct_file', peerId, ticket, requestId }) === false) {
+            submitted = false;
+            reject(unavailable());
+          }
         };
         pending = { requestId, action: fields.action, ticket, resolve, reject, commit, received: !blob && fields.action === 'offer', used: 0 };
         if (blob) stream(ticket, blob, active).catch(reject);
         else commit();
       });
       try { return await result; }
-      catch (error) { close(); throw error; }
+      catch (error) {
+        if (!submitted || !error.safeToRelay) close();
+        if (!submitted) throw Object.assign(unavailable(), { safeToRelay: true });
+        throw error;
+      }
       finally { clearTimeout(timer); pending = null; if (!disposed) touch(); }
     });
     tail = run.catch(() => {});

@@ -56,3 +56,61 @@ describe('Files response correlation', () => {
     expect(h.openFiles.value[0]).toMatchObject({ loading: true, content: null });
   });
 });
+
+describe('Files transfer ownership', () => {
+  async function setup() {
+    const { createUploads } = await import('../../web/components/files/uploads.js');
+    const direct = vi.spyOn(await import('../../web/components/files/direct.js'), 'directFiles').mockReturnValue(null);
+    const sent = [];
+    const store = Vue.shallowReactive({ ws: { readyState: 1 }, currentAgent: 'a', workbenchDirectSupported: true,
+      workbenchUploadSupported: true, agents: [{ id: 'a', capabilities: ['workbench_upload_chunks'] }],
+      sendWsMessage: message => sent.push(message) });
+    const queue = createUploads(store, { identity: () => 'route', t: s => s, getEffectiveWorkDir: () => '/root', refreshDirectory() {} });
+    const upload = () => queue.enqueue([new File(['a'], 'a.txt')], '/root');
+    const ack = async () => {
+      await vi.waitFor(() => expect(sent[0]?.uploadChunk.name).toBe('a.txt'));
+      queue.accept({ requestId: sent[0].requestId, success: true, complete: true, written: 1 });
+    };
+    return { store, sent, queue, direct, upload, ack };
+  }
+  afterEach(() => vi.restoreAllMocks());
+
+  it('does not cancel the pending relay write when a concurrent download is cancelled', async () => {
+    const { queue, direct, upload, sent, ack } = await setup();
+    const writing = upload();
+    await vi.waitFor(() => expect(sent.length).toBe(1));
+    const read = Promise.withResolvers();
+    direct.mockReturnValue({ get: () => read.promise });
+    const downloading = queue.download('/root/b');
+    await vi.waitFor(() => expect(queue.rows.value.length).toBe(2));
+    queue.remove(queue.rows.value[1]);
+    read.reject(new Error('closed'));
+    await downloading;
+    await ack();
+    await writing;
+    expect(queue.rows.value[0].state).toBe('done');
+    queue.cleanup();
+  });
+
+  it('rebinds a cached Files panel after reconnect and relays an unsubmitted write', async () => {
+    const { queue, store, direct, upload, ack } = await setup();
+    store.ws = { readyState: 1 };
+    const put = vi.fn().mockRejectedValue(Object.assign(new Error('closed'), { safeToRelay: true }));
+    direct.mockReturnValue({ put });
+    const writing = upload();
+    await ack();
+    await writing;
+    expect(put).toHaveBeenCalledOnce();
+    expect(queue.rows.value[0]).toMatchObject({ state: 'done', transport: 'relay' });
+    queue.cleanup();
+  });
+
+  it('never replays a final write with unknown acknowledgement', async () => {
+    const { queue, direct, upload, sent } = await setup();
+    direct.mockReturnValue({ put: async () => { throw new Error('timeout'); } });
+    await upload();
+    expect(sent).toHaveLength(0);
+    expect(queue.rows.value[0].state).toBe('failed');
+    queue.cleanup();
+  });
+});

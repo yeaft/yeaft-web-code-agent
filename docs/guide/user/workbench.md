@@ -41,7 +41,9 @@ Files provides a VS Code-style file tree, editor, and preview surface.
 - create, delete, move, copy, or upload files
 - refresh the tree or choose another folder on the selected Agent
 
-Drop files on a directory or use Upload in the tree header (up to 256 MiB per file with an updated Agent and Server). Files transfer one at a time. Progress counts bytes confirmed by the Agent. Keep the Files tab open. Retry starts that file from the beginning. A completed upload replaces a same-named regular file. Chat attachments have a separate server limit (default 50 MiB per file).
+Drop files on a directory or use Upload in the tree header (up to 256 MiB per file with an updated Agent and Server). Files transfer one at a time. Progress counts bytes confirmed by the Agent. With a direct-capable Server, uploads can continue with the panel closed. Keep the browser tab open. Retry starts that file from the beginning. A completed upload replaces a same-named regular file. Chat attachments have a separate server limit (default 50 MiB per file).
+
+Opening Files in a regular Session attempts a WebRTC connection for uploads and downloads within the workspace. Only file bytes go directly; the Server still authorizes each slice. Sessions share one connection per Agent per browser tab, released after five idle minutes. If unavailable, transfers start on the existing relay with its usual limits. Failed connections cool down for ten minutes. Check the destination before retrying an interrupted upload. Negotiation may expose network addresses to the peer. Set `YEAFT_DIRECT_FILES=0` on the Server or Agent to disable. No external STUN service is used by default; the Agent can specify a trusted `stun:` URL via `YEAFT_DIRECT_STUN`.
 
 In ordinary Sessions, manually selected files can be outside the Session working directory; browsing, editing, and previews use the Agent account’s filesystem permissions and do not change the Session working directory. WorkItem Files remain confined to the WorkItem workspace. Automatic response file/image references still require paths inside the Session workspace.
 

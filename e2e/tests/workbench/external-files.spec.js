@@ -564,6 +564,17 @@ socketTest('Direct Files reuses one peer across remounts and round trips binary 
     return window.harness.mountFiles();
   });
   await expect.poll(() => harness.results.some(r => r.answer), { timeout: 10000 }).toBe(true);
+  // A second Session on the same Agent must reuse this peer, not the first route.
+  const shared = await page.evaluate(async () => {
+    const { directFiles } = await import('/components/files/direct.js');
+    const { createRouteBoundWorkbenchStore } = await import('/utils/workbench-route.js');
+    const route = sessionId => createRouteBoundWorkbenchStore(window.harness.store, {
+      agentId: 'agent-b', sessionId, runtimeProvider: 'yeaft', workDir: '/other',
+    });
+    const first = await directFiles(route('session-y'));
+    return !!first && first === await directFiles(route('session-z'));
+  });
+  expect(shared).toBe(true);
   const size = process.env.LARGE_UPLOAD_TEST ? 200 * 1048576 : 4194311;
   await page.locator('.file-col-tree').evaluate((el, size) => {
     const dataTransfer = new DataTransfer();

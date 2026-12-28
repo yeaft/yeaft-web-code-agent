@@ -16,7 +16,27 @@ function encodeLegacyFile(blob) {
 }
 
 // A single in-flight slice per Files tab bounds encoding memory and websocket backlog.
-export function createUploads(store, { getEffectiveWorkDir, t, identity, refreshDirectory }) {
+export function createUploads(store, refs) {
+  // KeepAlive can retain an inactive panel across authentication changes.
+  const queue = Vue.shallowRef(createQueue(store, refs));
+  const stop = Vue.watch(() => [store.ws, store.workbenchDirectSupported], () => {
+    queue.value.disconnect();
+    queue.value = createQueue(store, refs);
+  }, { flush: 'sync' });
+  return {
+    rows: Vue.computed(() => queue.value.rows.value),
+    enqueue: (...args) => queue.value.enqueue(...args),
+    retry: row => queue.value.retry(row),
+    remove: row => queue.value.remove(row),
+    accept: msg => queue.value.accept(msg),
+    cancelQueue: () => queue.value.cancelQueue(),
+    download: path => queue.value.download(path),
+    prewarm: () => queue.value.prewarm(),
+    cleanup() { stop(); queue.value.cleanup(); },
+  };
+}
+
+function createQueue(store, { getEffectiveWorkDir, t, identity, refreshDirectory }) {
   const socket = store.ws;
   const key = identity();
   const pool = socket && typeof socket === 'object' && store.workbenchDirectSupported
@@ -58,10 +78,10 @@ export function createUploads(store, { getEffectiveWorkDir, t, identity, refresh
     }
   }
 
-  async function transfer(row) {
+  async function transfer(row, relayOnly = false) {
     const chunks = store.workbenchUploadSupported && store.agents?.find(agent => agent.id === store.currentAgent)?.capabilities?.includes('workbench_upload_chunks');
     if (!chunks && row.size > LEGACY_MAX) throw new Error(t('files.uploadUpgrade'));
-    const peer = chunks && await directFiles(store, row.dir);
+    const peer = !relayOnly && chunks && await directFiles(store, row.dir);
     row.transport = peer ? 'direct' : 'relay';
     const start = performance.now();
     do {
@@ -74,7 +94,18 @@ export function createUploads(store, { getEffectiveWorkDir, t, identity, refresh
       const message = chunks
         ? { ...base(row), uploadChunk: { ...metadata(row), offset: row.written, data } }
         : { ...base(row), files: [{ name: row.name, data }] };
-      const ack = peer ? await peer.put(store, message, () => current(row)) : await send(message);
+      let ack;
+      try {
+        ack = peer ? await peer.put(store, message, () => current(row)) : await send(message);
+      } catch (error) {
+        if (!peer || !current(row) || !error.safeToRelay) throw error;
+        // Never replay an ambiguous commit. Retire any partial staging file and
+        // start a fresh upload on the authenticated relay, at most once.
+        row.committing = false;
+        if (row.written) abandon(row);
+        Object.assign(row, { id: uid(), written: 0, percent: 0, speed: null, started: false });
+        return transfer(row, true);
+      }
       row.speed = speed(end, start);
       if (chunks && (ack.written !== end || ack.complete !== row.committing)) throw new Error(t('chatInput.uploadFailed'));
       row.written = end;
@@ -97,7 +128,7 @@ export function createUploads(store, { getEffectiveWorkDir, t, identity, refresh
         } catch (e) {
           if (row.state === 'sending') {
             row.state = 'failed';
-            row.error = e.message;
+            row.error = row.transport === 'direct' ? t('files.uploadTimeout') : e.message;
             abandon(row);
           }
         }
@@ -127,7 +158,7 @@ export function createUploads(store, { getEffectiveWorkDir, t, identity, refresh
     if (row.state === 'sending') {
       if (row.committing) return;
       row.state = 'cancelled';
-      pending?.reject(new Error('Cancelled'));
+      if (!row.path) pending?.reject(new Error('Cancelled'));
       abandon(row);
     }
     rows.value = rows.value.filter(r => r !== row);
@@ -146,9 +177,9 @@ export function createUploads(store, { getEffectiveWorkDir, t, identity, refresh
     const candidate = directFiles(store, path);
     if (!candidate) return false;
     const peer = await candidate;
-    if (!peer || disposed) return disposed;
+    if (!peer || disposed) return disposed || !attached;
     const name = path.split(/[\\/]/).pop();
-    const row = Vue.reactive({ id: uid(), name, state: 'sending', transport: 'direct', percent: 0 });
+    const row = Vue.reactive({ id: uid(), name, path, state: 'sending', transport: 'direct', percent: 0 });
     rows.value.push(row);
     downloads++;
     const active = () => !disposed && row.state === 'sending' && store.ws === socket && key === identity();
@@ -191,7 +222,7 @@ export function createUploads(store, { getEffectiveWorkDir, t, identity, refresh
   function receive(event) { accept(event.detail); }
   function release() {
     if (attached || running || downloads || !pool) return;
-    pool.delete(key);
+    if (pool.get(key) === api) pool.delete(key);
     window.removeEventListener('workbench-message', receive);
     disposed = true;
   }
@@ -203,7 +234,14 @@ export function createUploads(store, { getEffectiveWorkDir, t, identity, refresh
     cancelQueue();
     pending?.reject(new Error('Disposed'));
   }
-  const api = { rows, enqueue, accept, retry, remove, cancelQueue, cleanup, attach, download,
+  function disconnect() {
+    disposed = true;
+    attached = false;
+    pending?.reject(new Error(t('files.uploadOffline')));
+    if (pool?.get(key) === api) pool.delete(key);
+    window.removeEventListener('workbench-message', receive);
+  }
+  const api = { disconnect, rows, enqueue, accept, retry, remove, cancelQueue, cleanup, attach, download,
     prewarm: () => directFiles(store) };
   if (pool) {
     pool.set(key, api);

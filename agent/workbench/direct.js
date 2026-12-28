@@ -10,10 +10,12 @@ import { sendWorkbenchResult } from './request-routing.js';
 // One staging slot per authenticated client. The data channel cannot execute
 // commands: only a separately authorized WS request can consume a slot.
 const peers = new Map();
+const negotiating = new Map();
 const token = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
 function check(ok) { if (!ok) throw new Error('Direct transfer unavailable'); }
 
 export function closeDirect(socket, clientId) {
+  if (negotiating.get(clientId)?.socket === socket) negotiating.delete(clientId);
   const peer = peers.get(clientId);
   if (peer?.socket === socket && peer) peer.close();
 }
@@ -37,9 +39,16 @@ function stage(peer, data) {
 async function negotiate(msg, socket) {
   const { _requestClientId: client, _requestUserId: owner, peerId, offer } = msg;
   check(typeof offer === 'string' && offer.length <= 32768 && !/^m=(?!application )/m.test(offer));
-  const { default: rtc } = await import('@roamhq/wrtc');
-  check(socket === ctx.ws && socket.readyState === 1);
   closeDirect(socket, client);
+  const attempt = { socket };
+  negotiating.set(client, attempt);
+  let rtc;
+  try {
+    rtc = (await import('@roamhq/wrtc')).default;
+    check(negotiating.get(client) === attempt && socket === ctx.ws && socket.readyState === 1);
+  } finally {
+    if (negotiating.get(client) === attempt) negotiating.delete(client);
+  }
   check(peers.size < 12);
   const stun = process.env.YEAFT_DIRECT_STUN;
   const pc = new rtc.RTCPeerConnection({ iceServers: stun?.startsWith('stun:') ? [{ urls: stun }] : [] });
@@ -130,8 +139,8 @@ async function execute(msg, socket) {
     const { id, name, size, offset } = msg;
     const dirPath = await canonicalWorkspaceReadPath(msg.dirPath || '.', msg.workDir);
     check(valid());
-    return await receiveUpload({ ...msg, dirPath, uploadChunk: { id, name, size, offset, data: slot.data } },
-      msg.workDir, serializeCreationFileAccess, ctx.CONFIG.yeaftDir, valid);
+    return await receiveUpload({ ...msg, uploadChunk: { id, name, size, offset, data: slot.data } },
+      msg.workDir, serializeCreationFileAccess, ctx.CONFIG.yeaftDir, valid, dirPath);
   } finally { peer.busy = false; }
 }
 
