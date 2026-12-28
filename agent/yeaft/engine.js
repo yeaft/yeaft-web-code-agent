@@ -92,7 +92,7 @@ import {
   SUB_AGENT_MANAGEMENT_TOOL_NAMES,
   resolveActiveToolNames,
 } from './tools/activation.js';
-import { discoverToolCapabilities } from './tools/discover-tools.js';
+import { discoverToolCapabilities, discoveryHint } from './tools/discover-tools.js';
 import { agentBelongsToScope, getAgentRegistry } from './tools/agent.js';
 import { formatSubAgentModelCatalogNotice } from './sub-agent/selection.js';
 import { createPluginSkillManager } from './plugins.js';
@@ -104,6 +104,7 @@ import {
   buildEntry as buildExecLogEntry,
   argsHashOf,
   buildDuplicateReminder,
+  scriptReuseHint,
 } from './tool-folding/index.js';
 
 /**
@@ -2818,6 +2819,15 @@ export class Engine {
       return next;
     };
     let activeToolNames = syncTurnActiveToolNames();
+    // Freeze the hint: changing its text on activation would invalidate earlier schemas.
+    const deferredBuiltins = (resume?.deferredBuiltins ?? registeredToolNames.filter(name => !activeToolNames.has(name)))
+      .filter(name => CONDITIONAL_BUILTIN_TOOL_NAMES.has(name) && registeredToolNameSet.has(name));
+    const directoryHint = discoveryHint(
+      deferredBuiltins,
+      registeredToolNames.some(name => name.startsWith('mcp__')), this.#config.language,
+    );
+    const toolOrder = resume?.toolOrder ?? new Map();
+    const scriptSamples = resume?.scriptSamples ?? { recent: [], sent: false };
     let { resolvedSkillContent, resolvedSkills, skillResolutionError } = resolveSkillPromptState({
       skillManager: this.#skillManager,
       prompt,
@@ -3472,6 +3482,7 @@ export class Engine {
           deletionGeneration: postCompactState.deletionGeneration, readOnlyToolReuseDisabled,
           queryProgress, subAgentUsage, queryNumber, queryToolCount, completedMutationKeys, queryDuplicateCounts, queryDuplicateSuppressions,
           queryValidationFailures, duplicateReminderAwaitingResponse, discoveredToolNames, stickyActiveToolNames, discoveryTraversals,
+          deferredBuiltins, toolOrder, scriptSamples,
           projectDocLoadedPathHints, projectDocScopes: [...projectDocContext.selectedScopes],
           signedAnthropicPrefix, rolloverSeed, rolloverSummary, rolloverCursor, rolloverCount,
           rolloverUserRequests, successfulRequestsSinceRollover, compactedToolCallIds, deduplicatedToolCallIds,
@@ -3508,6 +3519,14 @@ export class Engine {
         activeToolNames = syncTurnActiveToolNames();
         const toolProtocol = normalizeProtocolName(routedProtocol || requestConfig.adapter);
         toolDefs = this.#getToolDefs(effectiveCollabToolPolicy, activeToolNames, toolProtocol);
+        // Keep only positions, never definitions or grants. Always rebuild from
+        // current policy; a newly activated schema belongs after the old prefix.
+        for (const def of toolDefs) {
+          if (!toolOrder.has(def.name)) toolOrder.set(def.name, toolOrder.size);
+        }
+        toolDefs = toolDefs.map(def => def.name === 'DiscoverTools' && directoryHint
+          ? { ...def, description: def.description + directoryHint } : def)
+          .sort((a, b) => toolOrder.get(a.name) - toolOrder.get(b.name));
         if (explicitLegacyCollaboration && Array.isArray(toolDefs)) {
           toolDefs = toolDefs.map(def => (def.name === 'SessionCollaborate' ? {
             ...def,
@@ -5897,10 +5916,19 @@ export class Engine {
           const language = this.#config.language || 'en';
           const queryText = String(query || '');
           const traversalKey = queryText.trim();
-          const liveTools = currentDiscoverableTools();
           const requestedCursor = Number(cursor);
           const hasCursor = cursor != null && cursor !== '' && Number.isInteger(requestedCursor) && requestedCursor > 0;
           let traversal = hasCursor ? discoveryTraversals.get(traversalKey) : null;
+          // Freeze exclusions per traversal, not per page: activation of page 1
+          // must not shift page 2 or make its cursor appear stale.
+          const excluded = traversal?.excluded ?? activeToolNames;
+          const directory = currentDiscoverableTools();
+          if (!hasCursor && directory.some(tool => excluded.has(tool.name) && tool.name === traversalKey)) {
+            discoveryTraversals.delete(traversalKey);
+            return { query: queryText, tools: [], activated: 0, total: 0, next_cursor: null, omitted_invalid: 0,
+              message: 'That tool is already active. Use its visible schema directly.' };
+          }
+          const liveTools = directory.filter(tool => !excluded.has(tool.name));
           if (hasCursor && (!traversal || !discoveryDirectoryMatches(traversal.candidates, liveTools, language))) {
             discoveryTraversals.delete(traversalKey);
             return {
@@ -5916,7 +5944,7 @@ export class Engine {
           }
           if (!hasCursor) {
             traversal = {
-              candidates: discoveryDirectorySnapshot(liveTools, language),
+              candidates: discoveryDirectorySnapshot(liveTools, language), excluded,
             };
             discoveryTraversals.set(traversalKey, traversal);
           } else {
@@ -5987,6 +6015,7 @@ export class Engine {
       let abortedDuringTools = false;
       /** @type {string[]} */
       const pendingDupReminders = [];
+      let scriptHint = null;
       let terminateAfterDuplicateBatch = false;
       const duplicatePolicyForCall = (toolCall) => {
         const toolDef = this.#toolRegistry
@@ -6522,6 +6551,9 @@ export class Engine {
         }
         if (manualRetry && !readOnlyTool && hasTool && !isError && !skipped
             && !duplicateCallSuppressed && !failureBlock && !needsProjectDocReload) completedMutationKeys.add(duplicateCallKey);
+        if (tc.name === 'Bash' && durationMs != null && !isError && !tc.input?.persistent) {
+          scriptHint ||= scriptReuseHint(scriptSamples, tc.input?.command, this.#config.language);
+        }
         const repeatedResultCallId = queryProgress.observe({
           call: tc, output, isError, readOnly: readOnlyTool,
           executed: !skipped && !duplicateCallSuppressed && !failureBlock && !reusedReadOnlyResult && !readyParallelExecution?.shared && hasTool && !needsProjectDocReload,
@@ -6744,6 +6776,10 @@ export class Engine {
       }
       if (pendingDupReminders.length > 0) duplicateReminderAwaitingResponse = true;
       const progressAction = queryProgress.finishBatch();
+      // A reuse suggestion is not a stalled-loop warning and must not demand a reply.
+      if (scriptHint && !progressAction && !pendingDupReminders.length && !signal?.aborted && !endTurnRequested) {
+        conversationMessages.push({ role: 'user', content: scriptHint });
+      }
       yield queryProgress.snapshot(progressIdentity);
       if (progressAction && !signal?.aborted && !endTurnRequested) {
         const reason = queryProgress.snapshot().reason;

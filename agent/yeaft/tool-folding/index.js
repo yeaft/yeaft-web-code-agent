@@ -30,7 +30,27 @@ export const TOOL_BATCH_SIZE = TOOL_LOOP_REFLECTION_INTERVAL;
 export const TURN_SUMMARY_THRESHOLD = 8;
 export const DUP_TOOL_THRESHOLD = 3;
 
+import { argsHashOf } from './exec-log.js';
 export { ExecLog, buildEntry, argsHashOf } from './exec-log.js';
+
+/** Advisory only: never store command text, replay it or change retry policy.
+ * Compare fixed-size samples across successful calls, not within a single call.
+ * The state belongs to one query, including its in-process resume. */
+export function scriptReuseHint(state, command, language) {
+  if (state.sent || typeof command !== 'string' || command.length < 768) return null;
+  const samples = [0, 256, 512].map(start => argsHashOf(command.slice(start, start + 256)));
+  if (!state.recent.some(previous => samples.filter((hash, i) => previous[i] === hash).length >= 2)) {
+    if (state.recent.length === 8) state.recent.shift();
+    state.recent.push(samples);
+    return null;
+  }
+  state.sent = true;
+  state.recent.length = 0;
+  return language?.startsWith('zh')
+    ? '[系统提示] 多次长命令有重复片段。若还要迭代且允许，复用项目脚本或在交付范围外的私有临时目录写一次参数化脚本。只传变化的参数，保留失败状态；不要重放副作用。'
+    : '[system note] Long commands share code. If iterating further and permitted, reuse a project script or write a parameterized helper once in a private temp directory outside the deliverable. Pass only changes, preserve exit status and never replay side effects.';
+}
+
 export {
   buildReflectionPrompt,
   REFLECTION_TEMPLATE_EN,

@@ -10,6 +10,8 @@
 - `GitRead show` 先通过固定 `rev-parse --verify --end-of-options <revision>^{commit}` 解析唯一 commit，再按 SHA 读取；支持 tag，拒绝范围、tree、blob 等对象。`log` 保留有界范围读取。只有 status 和默认工作区 diff 检查并覆盖内容 filter，log/show/显式 base...head diff 只读对象，不做无意义的 filter 查询。
 - 主 Agent 的 `GitRead` schema 随 Git、diff、review、提交、分支等近期意图激活；未匹配时仍可通过 `DiscoverTools` 获取。reviewer 子 Agent 始终可见已授权的 GitRead，不要求 Bash，也不因使命正文缺少关键词而隐藏；激活不突破 registry/allowlist。`EnterWorktree`／`ExitWorktree` 只随工作树意图或显式发现激活。已激活的部分意图型内置工具在同一 Session、VP、线程和工作目录的存活 Engine 内保持可见；任务、协作、对端与插件仍按现有规则动态激活。
 - `Bash` 与 `ExitWorktree` 的相对工作路径以执行上下文的 `cwd` 为基准，而不是服务进程目录。Bash 失败结果包含解析后的目录；权限、目录隔离和终止确认不因此放宽。
+- 重复构建和压测优先复用现有脚本；任务允许时，可在交付范围外的私有临时目录写一次参数化脚本。引擎只对同一查询中已派发且未报错的非持久 Bash 长命令做有界片段摘要比较，最多在完整工具批次后提示一次。后台启动成功不等于任务成功。不会自动创建脚本、执行旧命令、复用旧退出码或要求额外回复。提示不保证模型采纳。
+- `DiscoverTools` 显示本轮初始、已过策略过滤的按需内置工具名，不列出 MCP 名称。新检索排除已激活项；精确名称首屏默认仅激活目标。纯内置目录有词法命中时，无匹配项留到后续页。需要时按同一查询和 `next_cursor` 继续；翻页沿用首屏排除集，目录变更时按 `restart_required` 重启。新激活的定义排在已有定义之后，每次仍从当前授权目录重建。保持工具数组前缀不是保证整个请求命中服务端缓存。
 - `FileRead` 返回内容 hash 及当前 query 已读取的重叠范围提示。关闭跨 loop 文件内容缓存，始终读取当前内容，不抑制显式复核；提示不是缓存命中承诺，文件修改后旧版本的范围记录失效。
 
 ## 输出预算
