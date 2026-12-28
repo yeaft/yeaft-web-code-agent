@@ -12,6 +12,7 @@ import { useTestServer } from '../../fixtures/test-server.js';
 import { handleUploadToDir, handleCreateFile, handleListDirectory, handleReadFile, handleWriteFile } from '../../../agent/workbench/file-ops.js';
 import { handleFileSearch } from '../../../agent/workbench/file-search.js';
 import { handleGitStatus } from '../../../agent/workbench/git-ops.js';
+import { directRequest } from '../../../agent/workbench/direct.js';
 import agentContext from '../../../agent/context.js';
 
 // Component + Agent integration, not an authenticated Server/owner-relay test.
@@ -127,6 +128,7 @@ function mountHarness(config) {
   app.config.globalProperties.$t = t;
   const root = app.mount('#app');
   window.harness = {
+    unmountFiles() { root.mounted = false; },
     async mountFiles(owner = route) {
       const key = workbenchRouteKey(owner);
       Object.assign(root.routeProps, owner, {
@@ -268,14 +270,15 @@ class ExternalFilesServer {
     // synthesized only for the tab-restore test; file/directory replies are real.
     if (message.type === 'restore_file_tabs' && this.restoreFiles) return [{ ...message, type: 'file_tabs_restored', openFiles: this.restoreFiles.map(path => ({ path })), activeIndex: this.restoreIndex || 0 }];
     if (['restore_file_tabs', 'update_file_tabs'].includes(message.type)) return [];
-    const handler = { upload_to_dir: handleUploadToDir, create_file: handleCreateFile, list_directory: handleListDirectory, read_file: handleReadFile, write_file: handleWriteFile, file_search: handleFileSearch, git_status: handleGitStatus }[message.type];
+    const handler = { direct_file: message => directRequest(message, this.sockets.at(-1)), upload_to_dir: handleUploadToDir, create_file: handleCreateFile, list_directory: handleListDirectory, read_file: handleReadFile, write_file: handleWriteFile, file_search: handleFileSearch, git_status: handleGitStatus }[message.type];
     if (!handler) throw new Error(`Unexpected bridge request: ${message.type}`);
     const results = [];
-    const previous = { sendToServer: agentContext.sendToServer, CONFIG: agentContext.CONFIG };
+    const previous = { ws: agentContext.ws, sendToServer: agentContext.sendToServer, CONFIG: agentContext.CONFIG };
     try {
       agentContext.CONFIG = { workDir: this.workDir };
       agentContext.sendToServer = result => { results.push(result); return 'sent'; };
-      await handler({ ...message, _requestUserId: 'owner', _workbenchRequestId: 'server-id' });
+      agentContext.ws = this.sockets.at(-1);
+      await handler({ ...message, _requestClientId: 'client', _requestUserId: 'owner', _workbenchRequestId: 'server-id' });
     } finally { Object.assign(agentContext, previous); }
     this.results.push(...results);
     return results.map(result => {
@@ -544,4 +547,45 @@ test('legacy Agent accepts a 2 MiB subfolder drop once, without a duplicate at r
   await page.evaluate(() => window.harness.idle());
   expect(harness.requests.filter(r => r.type === 'upload_to_dir')).toHaveLength(1);
   expect((await readFile(join(harness.workDir, 'first-long-directory', 'legacy.bin'))).equals(Buffer.alloc(2097152, 255))).toBe(true);
+});
+
+socketTest('Direct Files reuses one peer across remounts and round trips binary slices', async ({ page, harness }) => {
+  socketTest.skip(!process.env.DIRECT_FILES_TEST, 'Requires optional Agent WebRTC binding');
+  socketTest.setTimeout(150000);
+  await page.goto(harness.url);
+  await expect.poll(() => harness.sockets.length).toBe(1);
+  harness.authenticate();
+  harness.acknowledgeHello();
+  await page.waitForFunction(() => window.harness.store.workbenchRouteProtocolSupported);
+  await page.evaluate(() => {
+    const { store } = window.harness;
+    store.workbenchDirectSupported = true;
+    store.agents[1].capabilities.push('workbench_direct_v1');
+    return window.harness.mountFiles();
+  });
+  await expect.poll(() => harness.results.some(r => r.answer), { timeout: 10000 }).toBe(true);
+  const size = process.env.LARGE_UPLOAD_TEST ? 200 * 1048576 : 4194311;
+  await page.locator('.file-col-tree').evaluate((el, size) => {
+    const dataTransfer = new DataTransfer();
+    const bytes = new Uint8Array(size);
+    for (let i = 0; i < size; i++) bytes[i] = i % 251;
+    dataTransfer.items.add(new File([bytes], 'direct.bin'));
+    el.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+  }, size);
+  await expect.poll(() => harness.results.some(r => r.written === 4194304), { timeout: 15000 }).toBe(true);
+  await page.evaluate(() => window.harness.unmountFiles());
+  await page.evaluate(() => window.harness.mountFiles());
+  await expect.poll(() => harness.results.some(r => r.written === size), { timeout: 60000 }).toBe(true);
+  const bytes = await readFile(join(harness.workDir, 'direct.bin'));
+  expect(bytes.length).toBe(size);
+  expect(bytes.every((v, i) => v === i % 251)).toBe(true);
+  const item = page.locator('.tree-name').filter({ hasText: /^direct\.bin$/ });
+  await item.click({ button: 'right' });
+  const download = page.waitForEvent('download', { timeout: 60000 });
+  await page.locator('.ctx-menu').getByText(/download/i).click();
+  const result = await download;
+  expect((await readFile(await result.path())).equals(bytes)).toBe(true);
+  expect(harness.requests.filter(r => r.action === 'offer')).toHaveLength(1);
+  expect(harness.requests.filter(r => r.action === 'get')).toHaveLength(Math.ceil(size / 4194304));
+  expect(harness.requests.filter(r => r.type === 'upload_to_dir')).toHaveLength(0);
 });

@@ -42,6 +42,11 @@ import { recordPerfTraceEvent } from './perf-trace.js';
 import { markWebHeartbeatPong } from './heartbeat-policy.js';
 
 export function cleanupWorkbenchForDisconnectedClient(clientId) {
+  for (const agent of agents.values()) {
+    if (agent.directClients?.delete(clientId)) {
+      void sendToAgent(agent, { type: 'direct_file_close', clientId }).catch(() => {});
+    }
+  }
   const ownedTerminals = clearWorkbenchCorrelationsForClient(clientId);
   for (const owner of ownedTerminals) {
     const agent = agents.get(owner.agentId);
@@ -169,6 +174,7 @@ export function handleWebConnection(ws, url, req = {}) {
     scheduledTaskReceipts: scheduledTaskReceiptDb.getByUser(userId),
     workbenchRouteProtocol: WORKBENCH_ROUTE_PROTOCOL,
     workbenchUploadProtocol: 1,
+    workbenchDirectProtocol: process.env.YEAFT_DIRECT_FILES === '0' ? 0 : 1,
     browserRuntimeProtocol: BROWSER_RUNTIME_PROTOCOL,
     browserRuntimeSetupProtocol: BROWSER_RUNTIME_SETUP_PROTOCOL,
     browserRuntimeEnabled: CONFIG.browserRuntime.enabled,
@@ -266,7 +272,7 @@ export function handleWebConnection(ws, url, req = {}) {
 const WORKBENCH_TYPES = new Set([
   ...CLIENT_BROWSER_TYPES,
   'terminal_create', 'terminal_input', 'terminal_resize', 'terminal_close',
-  'read_file', 'video_metadata', 'resolve_file_references', 'write_file', 'create_file', 'delete_files', 'move_files', 'copy_files', 'upload_to_dir', 'file_search',
+  'direct_file', 'read_file', 'video_metadata', 'resolve_file_references', 'write_file', 'create_file', 'delete_files', 'move_files', 'copy_files', 'upload_to_dir', 'file_search',
   'git_status', 'git_diff', 'git_add', 'git_reset', 'git_restore', 'git_commit', 'git_push',
   'proxy_update_ports', 'update_file_tabs', 'restore_file_tabs'
 ]);

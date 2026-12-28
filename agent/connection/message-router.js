@@ -6,6 +6,7 @@
  *      style strips on routed message payloads.
  */
 import { renameAgent } from '../service/aliases.js';
+import { directRequest, closeDirect } from '../workbench/direct.js';
 import ctx from '../context.js';
 import { decodeKey } from '../encryption.js';
 import { handleTerminalCreate, handleTerminalInput, handleTerminalResize, handleTerminalClose } from '../terminal.js';
@@ -358,6 +359,15 @@ export async function handleMessage(msg, { socket = ctx.ws } = {}) {
       await handleCopyFiles(msg);
       break;
 
+    case 'direct_file_close':
+      closeDirect(socket, msg.clientId);
+      break;
+    case 'direct_file':
+      if (socket !== ctx.ws) return;
+      await dispatchUpgradeGuardedWork(() => directRequest(msg, socket), () => sendWorkbenchResult(ctx, msg, {
+        type: 'file_op_result', conversationId: msg.conversationId, success: false, error: UPGRADE_ADMISSION_ERROR,
+      }));
+      break;
     case 'upload_to_dir':
       await dispatchUpgradeGuardedWork(() => handleUploadToDir(msg), () => sendWorkbenchResult(ctx, msg, {
         type: 'file_op_result', conversationId: msg.conversationId, _requestUserId: msg._requestUserId,
