@@ -70,15 +70,17 @@ function byteLength(value) {
 
 /**
  * Return one deterministic page from the complete hidden tool directory.
- * Lexical scoring only improves ordering; it never decides reachability.
+ * Scoring may split pages but never removes capabilities. In a built-in-only
+ * directory, defer unrelated entries rather than activating filler schemas.
+ * Preserve normal fuzzy pages for MCP where names may be opaque.
  */
 export function discoverToolCapabilities({
   query,
   candidates = [],
   cursor = 0,
-  maxResults = TOOL_DISCOVERY_MAX_RESULTS,
+  maxResults,
 } = {}) {
-  const boundedMax = Math.max(1, Math.min(Number(maxResults) || TOOL_DISCOVERY_MAX_RESULTS, TOOL_DISCOVERY_MAX_RESULTS));
+  const exact = typeof query === 'string' ? query.trim().toLowerCase() : '';
   const queryTokens = [...new Set(tokens(query))];
   let omittedInvalid = 0;
   const scored = [];
@@ -89,7 +91,7 @@ export function discoverToolCapabilities({
     }
     scored.push({
       tool,
-      score: scoreTool(tool, queryTokens),
+      score: exact && tool.name.toLowerCase() === exact ? Infinity : scoreTool(tool, queryTokens),
     });
   }
   scored.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
@@ -106,9 +108,15 @@ export function discoverToolCapabilities({
     };
   }
   const start = normalizedCursor;
+  const exactTarget = start === 0 && scored[0]?.score === Infinity && scored[1]?.score !== Infinity;
+  const defaultMax = exactTarget ? 1 : TOOL_DISCOVERY_MAX_RESULTS;
+  const boundedMax = Math.max(1, Math.min(Number(maxResults) || defaultMax, TOOL_DISCOVERY_MAX_RESULTS));
+  const splitUnmatched = scored[start]?.score > 0 && !exactTarget
+    && !scored.some(({ tool }) => tool.name.startsWith('mcp__'));
   const tools = [];
   let index = start;
   while (index < scored.length && tools.length < boundedMax) {
+    if (splitUnmatched && scored[index].score === 0) break;
     const tool = scored[index].tool;
     const item = {
       name: tool.name,
@@ -139,15 +147,24 @@ export function discoverToolCapabilities({
   return result;
 }
 
+/** Use only the host/policy-filtered canonical catalog. Never inline MCP names or descriptions. */
+export function discoveryHint(hiddenBuiltins, hasMcp, language) {
+  const names = hiddenBuiltins.join(', ');
+  if (!names) return '';
+  return language?.startsWith('zh')
+    ? `\n初始按需内置工具：${names}。${hasMcp ? '另有 MCP 工具可搜索。' : '无其他隐藏工具。'}`
+    : `\nInitially deferred built-ins: ${names}. ${hasMcp ? 'MCP tools also searchable.' : 'No other hidden tools.'}`;
+}
+
 export default defineTool({
   name: 'DiscoverTools',
   description: {
     en: `Discover registered tools whose full schemas are not currently active.
 
-Use this when the visible tools do not clearly cover the user's request. Search by the user's goal or capability, not by a guessed tool name. The result is a bounded page from the complete hidden tool directory, ordered by likely relevance; lexical similarity affects ordering only and never removes capabilities. If the target is absent, continue with next_cursor until found or the directory is exhausted. If restart_required is true, discard the cursor and restart without one because the registered directory changed. Returned tool schemas become available on the next model loop.`,
+Use only for missing capabilities. Query a known exact name to activate just that tool, otherwise search by goal. Results activate next loop. Ranking never excludes tools: follow next_cursor if needed; on restart_required restart without a cursor.`,
     zh: `发现已注册但当前未激活完整 schema 的工具。
 
-当可见工具不能明确覆盖用户请求时使用。应按用户目标或能力搜索，不要猜工具名。结果是完整隐藏工具目录中的有界分页，并按可能相关性排序；词法相似度只影响顺序，绝不会让能力不可达。如果当前页没有目标，应使用 next_cursor 继续翻页直到找到或目录耗尽。如果 restart_required 为 true，说明注册目录已变化，应丢弃游标并在不带游标的情况下重新开始。返回工具的 schema 会在下一轮模型调用中可用。`,
+仅在缺少能力时使用。已知准确名称可单独激活，否则按目标搜索。返回的工具下一轮可用。排序不排除任何工具；需要时用 next_cursor 翻页，遇 restart_required 丢弃游标重新开始。`,
   },
   parameters: {
     type: 'object',
@@ -169,8 +186,8 @@ Use this when the visible tools do not clearly cover the user's request. Search 
       max_results: {
         type: 'number',
         description: {
-          en: 'Maximum directory entries to activate (default and maximum: 24)',
-          zh: '最多激活的目录项数（默认及上限为 24）',
+          en: 'Page size (default 1 for an exact name on the first page, otherwise 24; max 24)',
+          zh: '每页最多 24 项；首屏精确命中名称时默认 1 项，否则默认 24 项',
         },
       },
     },

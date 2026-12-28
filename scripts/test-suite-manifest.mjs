@@ -46,6 +46,7 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/agent/yeaft/provider-continuity.test.js",
   "test/agent/yeaft/responses-reasoning-and-cli-tools.test.js",
   "test/agent/yeaft/turn-tool-cache-stability.test.js",
+  "test/agent/yeaft/long-task-efficiency.test.js",
   "test/agent/yeaft/provider-tool-input-safety.test.js",
   "test/agent/yeaft/responses-tool-schema.test.js",
   "test/agent/yeaft/responses-websocket.test.js",
