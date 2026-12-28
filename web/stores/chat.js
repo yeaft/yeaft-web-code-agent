@@ -786,6 +786,7 @@ export const useChatStore = defineStore('chat', {
     sessionCollaborationSupported: false,
     idleAgentUpgradeSupported: false,
     workbenchRouteProtocolSupported: null,
+    workbenchDirectSupported: false,
     workbenchUploadSupported: false,
     sessionDiscoverySupported: false,
     creationDocVersionsSupported: false,

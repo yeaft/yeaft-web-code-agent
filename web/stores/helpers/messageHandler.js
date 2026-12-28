@@ -429,6 +429,7 @@ export function handleMessage(store, msg) {
       break;
 
     case 'auth_result':
+      store.workbenchDirectSupported = msg.success === true && msg.workbenchDirectProtocol === 1;
       store.workbenchUploadSupported = msg.success === true && msg.workbenchUploadProtocol === 1 && msg.acceptPlaintext === true;
       store.idleAgentUpgradeSupported = msg.success === true && msg.idleAgentUpgradeProtocol === 1;
       store.yeaftSessionDeleteTurnSupported = msg.success === true && msg.yeaftSessionDeleteTurn === true;

@@ -1277,6 +1277,8 @@ export default {
   'chatInput.upload': 'Upload file',
   'chatInput.uploadLimit': 'Add attachment (up to {limit} each)',
   'chatInput.tooLarge': 'Selection not added. Maximum {limit} per file. Upload larger files in Workbench → Files.',
+  'files.direct': 'Direct',
+  'files.relay': 'Relay',
   'files.uploadLimit': 'Upload files (up to 256 MiB each)',
   'files.queued': 'Queued',
   'files.uploadTimeout': 'Upload confirmation timed out. Check the destination before retrying.',

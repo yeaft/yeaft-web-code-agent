@@ -264,7 +264,8 @@ export function createFileOperations(store, refs) {
     deleteSingleFile(entry, t);
   };
 
-  const downloadFile = entry => {
+  const downloadFile = async entry => {
+    if (entry?.path && await uploads.download(entry.path)) return;
     if (!entry?.path) return;
     const requestId = `file-download-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     pendingDownloads.set(requestId, entry.path);
@@ -371,7 +372,7 @@ export function createFileOperations(store, refs) {
     }
   };
 
-  const uploads = createUploads(store, refs);
+  const uploads = createUploads(refs.transferStore || store, refs);
   const handleExternalFileDrop = uploads.enqueue;
 
   const handleFileOpResult = (msg, loadTreeDirectory, treeRootPath) => {

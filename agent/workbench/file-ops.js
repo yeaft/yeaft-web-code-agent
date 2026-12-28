@@ -61,7 +61,7 @@ async function readCreationReference(handle, fileStat) {
   return buffer;
 }
 
-async function canonicalWorkspaceReadPath(filePath, workDir, errorMessage = 'File is outside the active workspace.') {
+export async function canonicalWorkspaceReadPath(filePath, workDir, errorMessage = 'File is outside the active workspace.') {
   const canonicalRoot = await realpath(resolve(workDir));
   const canonicalFile = await realpath(resolveAndValidatePath(filePath, canonicalRoot));
   const relativePath = relative(canonicalRoot, canonicalFile);

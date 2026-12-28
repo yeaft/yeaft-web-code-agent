@@ -55,7 +55,7 @@ async function denyWorkbenchRoute(client, msg) {
   // History file-link previews are background requests, not failed chat turns.
   // Their correlated result already terminates the request without polluting
   // the conversation (or stopping an unrelated streaming answer).
-  if (msg?.type === 'resolve_file_references' && response) return;
+  if (response && (msg?.type === 'resolve_file_references' || msg?.type === 'direct_file')) return;
   await sendToWebClient(client, { type: 'error', message: error });
 }
 
@@ -87,6 +87,7 @@ const RESPONSE_TYPES = Object.freeze({
   delete_files: ['file_op_result'],
   move_files: ['file_op_result'],
   copy_files: ['file_op_result'],
+  direct_file: ['file_op_result'],
   upload_to_dir: ['file_op_result'],
 });
 
@@ -109,6 +110,7 @@ const TIMEOUT_RESPONSE_TYPES = Object.freeze({
   delete_files: 'file_op_result',
   move_files: 'file_op_result',
   copy_files: 'file_op_result',
+  direct_file: 'file_op_result',
   upload_to_dir: 'file_op_result',
 });
 
@@ -404,6 +406,33 @@ export async function handleClientWorkbench(clientId, client, msg, checkAgentAcc
     msg = { ...msg, creationId };
   }
   switch (msg.type) {
+    case 'direct_file': {
+      // Each slice requires a new, server-authored route. Never accept a peer's
+      // client id, root, operation envelope or correlation id from the wire.
+      const { agentId, requestId, action, peerId, ticket, offset, size, name, id, filePath, dirPath, version, offer } = msg;
+      if (!agentId || !await checkAgentAccess(agentId)) return true;
+      const agent = agents.get(agentId);
+      const resolved = resolveWorkbenchRequest(client, msg, agentId);
+      if (process.env.YEAFT_DIRECT_FILES === '0' || !client.authenticated || !client.userId
+        || !agent?.capabilities?.includes('workbench_direct_v1') || !agentSupportsWorkbenchRequestCorrelation(agent)
+        || !resolved?.workDir || resolved.legacy || resolved.scope !== 'main'
+        || resolved.routeKey !== msg.workbenchRouteKey || resolved.workspaceGeneration !== msg.workbenchWorkspaceGeneration
+        || !['offer', 'put', 'get'].includes(action) || typeof requestId !== 'string' || requestId.length > 100
+        || JSON.stringify(msg).length > 32768 || client.ws?.readyState !== 1) {
+        await denyWorkbenchRoute(client, msg);
+        return true;
+      }
+      const canonical = canonicalWorkbenchMessage({ type: 'direct_file', requestId, action, peerId, ticket,
+        offset, size, name, id, filePath, dirPath, version, offer }, resolved, { canonicalWorkDir: true });
+      const outbound = correlateWorkbenchRequest({ agentId, clientId, client, msg, resolved, canonical });
+      if (!outbound) return true;
+      (agent.directClients ??= new Set()).add(clientId);
+      const sent = await sendToAgent(agent, { ...outbound, _requestClientId: clientId, _requestUserId: client.userId }, {
+        shouldSend: () => agents.get(agentId) === agent && client.ws?.readyState === 1,
+      });
+      if (!sent) deleteWorkbenchRequest({ agentId, requestId: outbound._workbenchRequestId });
+      return true;
+    }
     // Terminal messages (forward to agent)
     case 'terminal_create':
     case 'terminal_input':

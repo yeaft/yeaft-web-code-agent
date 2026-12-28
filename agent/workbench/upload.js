@@ -39,7 +39,7 @@ function decode({ offset, size, data }) {
 }
 
 /** One outstanding write per transfer. Only a fully acknowledged sequence can replace a file. */
-export async function receiveUpload(msg, workDir, serialize, yeaftDir) {
+export async function receiveUpload(msg, workDir, serialize, yeaftDir, authorized = () => true, canonicalDir = null) {
   if (closing || isUpgradeAdmissionClosed()) throw new Error('Agent is shutting down');
   const { id, name, size, offset, cancel } = msg.uploadChunk;
   if (hasCreationScope(msg) || !msg._workbenchRequestId || !msg._requestUserId || !msg.workbenchRouteKey
@@ -62,6 +62,7 @@ export async function receiveUpload(msg, workDir, serialize, yeaftDir) {
     try {
       const directory = await resolveWorkItemPath(msg, msg.dirPath || '.', workDir);
       const parent = await realpath(directory);
+      if (canonicalDir && parent !== canonicalDir) throw new Error('Upload directory changed');
       const dest = join(parent, name);
       if (!job) {
         if (active.size + busy.size > 16) throw new Error('Too many active uploads');
@@ -84,6 +85,7 @@ export async function receiveUpload(msg, workDir, serialize, yeaftDir) {
           if (previous && !previous.isFile()) throw new Error('Not a regular file');
           if (previous) await job.handle.chmod(previous.mode & 0o777);
           await job.handle.close();
+          if (!authorized()) throw new Error('Transfer authorization expired');
           await rename(job.temp, dest);
         });
         active.delete(key);

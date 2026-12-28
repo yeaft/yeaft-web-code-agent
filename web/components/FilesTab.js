@@ -243,11 +243,12 @@ export default {
         <!-- 操作反馈 -->
         <div v-if="uploadRows.length" class="files-uploads">
           <div v-for="row in uploadRows" :key="row.id" class="files-upload" :data-state="row.state">
-            <span class="files-upload-name" :title="row.dir + '/' + row.name">{{ row.name }}</span>
+            <span class="files-upload-name" :title="row.path || row.dir + '/' + row.name">{{ row.name }}</span>
             <span role="status">{{ row.state === 'queued' ? $t('files.queued') : row.percent + '%' }}</span>
             <button type="button" v-if="row.state === 'failed' && row.file" class="btn-ghost" @click="retryUpload(row)">{{ $t('common.retry') }}</button>
             <button type="button" class="btn-ghost" :disabled="row.state === 'sending' && row.committing" @click="removeUpload(row)"
               :aria-label="$t(row.state === 'sending' || row.state === 'queued' ? 'common.cancel' : 'common.close') + ' ' + row.name">&times;</button>
+            <small v-if="row.transport">{{ $t('files.' + row.transport) }} · {{ row.speed || '0' }} MiB/s</small>
             <progress :value="row.percent" max="100" :aria-label="row.name"></progress>
             <span role="alert" v-if="row.error">{{ row.error }}</span>
           </div>
@@ -886,6 +887,8 @@ export default {
     // 4. File operations
     const ops = createFileOperations(store, {
       getEffectiveWorkDir, treePath: treePathRef, t,
+      owner: () => Pinia.useAuthStore?.()?.userId,
+      transferStore: createRouteBoundWorkbenchStore(liveStore, { ...props }),
       identity: () => JSON.stringify([props.routeKey, props.workspaceGeneration]),
       refreshDirectory: dir => tree.loadTreeDirectory(dir),
     });
@@ -1343,6 +1346,7 @@ export default {
 
     // --- Lifecycle ---
     Vue.onMounted(() => {
+      ops.uploads.prewarm();
       window.addEventListener('workbench-message', handleWorkbenchMessage);
       window.addEventListener('workbench-open-file-in-active-view', ws.handleOpenFile);
       window.addEventListener('workbench-select-file-item', handleSelectFileItem);

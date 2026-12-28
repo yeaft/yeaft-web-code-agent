@@ -138,6 +138,25 @@ describe('Creation Workbench relay and previews', () => {
     agent.capabilities.push('workbench_session_routes', 'workbench_request_correlation', 'workbench_video_stream', 'response_image_preview');
   });
 
+  it('authorizes each direct slice against the current Session and binds identity to the socket', async () => {
+    const request = { type: 'direct_file', action: 'get', filePath: workDir + '/a', workDir: '/other',
+      workbenchRouteKey: routeKey, workbenchWorkspaceGeneration: workspaceGeneration, creationId: undefined };
+    await send(request);
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    agent.capabilities.push('workbench_direct_v1');
+    await send({ ...request, action: 'offer', workbenchWorkspaceGeneration: 'old' });
+    expect(frame(client)).toMatchObject({ type: 'file_op_result', requestId: 'browser-1', success: false });
+    expect(client.ws.send).toHaveBeenCalledTimes(2);
+    await send({ ...request, creationId: 'creation-a' });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    await send(request);
+    expect(frame(agent)).toMatchObject({ type: 'direct_file', action: 'get', workDir,
+      _requestClientId: 'client', _requestUserId: 'user-a', _workbenchRequestId: expect.not.stringMatching(/^spoofed$/) });
+    state.workbenchSessions.clear();
+    await send(request);
+    expect(agent.ws.send).toHaveBeenCalledTimes(1);
+  });
+
   it('binds Files upload acks to the authenticated user and original browser, never Creation', async () => {
     const request = { type: 'upload_to_dir', dirPath: workDir, workbenchWorkspaceGeneration: workspaceGeneration, workbenchRouteKey: routeKey, uploadChunk: { id: 'test', data: Buffer.from([255, 0, 42]) } };
     await send({ ...request, creationId: undefined });
