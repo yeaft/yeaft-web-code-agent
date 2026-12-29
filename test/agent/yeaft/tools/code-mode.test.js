@@ -25,13 +25,14 @@ afterEach(() => {
   rmSync(root, { force: true, recursive: true });
 });
 
-async function run(steps, { plugins, signal, more = [], ...params } = {}) {
+async function run(steps, { plugins, signal, more = [], taskManager, coordinator, onEvent, ...params } = {}) {
   const requests = [];
   const adapter = { async *stream(request) {
     requests.push(request);
     const program = [steps, ...more][requests.length - 1];
     if (program) {
-      yield { type: 'tool_call', id: requests.length === 1 ? 'program' : 'program' + requests.length, name: 'CodeMode', input: { steps: program } };
+      const call = Array.isArray(program) ? { name: 'CodeMode', input: { steps: program } } : program;
+      yield { type: 'tool_call', id: requests.length === 1 ? 'program' : 'program' + requests.length, ...call };
       yield { type: 'stop', stopReason: 'tool_use' };
     } else {
       yield { type: 'text_delta', text: 'Done' };
@@ -39,9 +40,13 @@ async function run(steps, { plugins, signal, more = [], ...params } = {}) {
     }
   } };
   const engine = new Engine({ adapter, toolRegistry: registry, trace: new NullTrace(),
-    config: { model: 'gpt-4.1', plugins }, yeaftDir: root });
+    config: { model: 'gpt-4.1', plugins }, yeaftDir: root, taskManager });
+  if (coordinator) engine.setAsyncTaskCoordinator(coordinator);
   const events = [];
-  for await (const event of engine.query({ prompt: 'Run the plan', workDir: root, signal, ...params })) events.push(event);
+  for await (const event of engine.query({ prompt: 'Run the plan', workDir: root, signal, ...params })) {
+    events.push(event);
+    onEvent?.(event, engine);
+  }
   expect(events.filter(e => e.type === 'error')).toEqual([]);
   return { requests, end: events.find(e => e.type === 'tool_end'), events };
 }
@@ -95,6 +100,84 @@ describe('opt-in bounded Code Mode', () => {
     expect((await run([edit, fix])).end.output).toContain('Unknown script');
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toMatch(/^one/);
   }, 15000);
+
+  it('starts expanded scripts without blocking, binds completion to the parent, and consumes it once', async () => {
+    const taskManager = { startShellTask: vi.fn(() => ({ id: 'task_check', status: 'running' })) };
+    const coordinator = { onRegister: vi.fn(), onConsumed: vi.fn() };
+    const background = { op: 'Bash', use_script: 'check', background: true, old_string: 'small', new_string: 'large' };
+    const list = { name: 'ListDir', input: { path: '.' } };
+    const { events, requests } = await run([{ op: 'Bash', command: 'echo small', save_as: 'check' }], {
+      taskManager, coordinator, sessionId: 'session-a', more: [[edit, background], list, list],
+      onEvent(event, engine) {
+        if (event.type === 'tool_end' && event.id === 'program3') writeFileSync(join(root, 'changed.txt'), 'changed');
+        if (event.type !== 'async_task_wait_start') return;
+        expect(engine.notifyAsyncTaskCompleted('task_check', 'CHECK_FAILED exitCode: 7')).toBe(true);
+        expect(engine.notifyAsyncTaskCompleted('task_check', 'DUPLICATE')).toBe(false);
+      },
+    });
+    expect(taskManager.startShellTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      sessionId: 'session-a', cwd: root, command: 'echo large', resultDelivery: 'model_reentry',
+    }));
+    const ends = events.filter(e => e.type === 'tool_end');
+    expect(JSON.parse(ends[1].output).results[1]).toMatchObject({ taskId: 'task_check', status: 'started' });
+    expect(ends[2].output).toContain('a.txt');
+    expect(ends[2].output).not.toContain('changed.txt');
+    expect(ends[3].output).toContain('changed.txt');
+    expect(events.filter(e => e.type === 'tool_result_update')).toEqual([
+      expect.objectContaining({ toolCallId: 'program2', taskId: 'task_check' }),
+    ]);
+    expect(coordinator.onConsumed).toHaveBeenCalledTimes(1);
+    const messages = requests.at(-1).messages.filter(m => String(m.content).includes('CHECK_FAILED'));
+    expect(messages).toHaveLength(1);
+    expect(messages[0].content).toContain('Async task completion for CodeMode:'); // No durable row in this fixture.
+  }, 15000);
+
+  it('fails closed for unverifiable shell rescue without blocking a later human query', async () => {
+    const taskManager = { getTask: vi.fn(() => { throw new Error('unreadable store'); }) };
+    const inboundEnvelope = { taskId: 'task_check', _taskResultSource: { turnId: 'prior', workDir: root },
+      msg: { meta: { injectedBy: 'task_result', taskKind: 'shell', taskId: 'task_check' } } };
+    const call = { name: 'Bash', input: { command: 'echo ok' } };
+    const opts = { taskManager, sessionId: 'session-a', senderVpId: 'owner' };
+    const { end } = await run(call, { ...opts, inboundEnvelope });
+    expect(taskManager.getTask).toHaveBeenCalledWith('session-a', 'task_check', 'owner');
+    expect(end.output).toContain('Cannot verify the original shell task');
+    expect((await run(call, opts)).end.isError).toBe(false);
+  }, 15000);
+
+  it('only nudges once at the slow foreground threshold and never silently detaches', async () => {
+    const taskManager = { startShellTask: vi.fn() };
+    const coordinator = { onRegister: vi.fn() };
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const durations = [14999, 15000, 16000];
+    const original = registry.execute.bind(registry);
+    vi.spyOn(registry, 'execute').mockImplementation(async (name, input, context) => {
+      if (name !== 'Bash') return original(name, input, context);
+      now += durations.shift();
+      return 'ok';
+    });
+    const step = { op: 'Bash', command: 'echo ok', save_as: 'job', background: false };
+    const repeat = [{ op: 'Bash', use_script: 'job' }];
+    const { events } = await run([step], { taskManager, coordinator, more: [repeat, repeat] });
+    const hints = events.filter(e => e.type === 'tool_end').map(e => JSON.parse(e.output).results[0].hint);
+    expect(hints).toEqual([undefined, expect.stringContaining('background:true'), undefined]);
+    expect(taskManager.startShellTask).not.toHaveBeenCalled();
+  });
+
+  it('preflights background support, final position and strict flags before any edits', async () => {
+    const taskManager = { startShellTask: vi.fn() };
+    const coordinator = { onRegister: vi.fn() };
+    const bg = { ...check, background: true };
+    for (const [steps, opts] of [
+      [[edit, bg], { taskManager }], [[edit, bg], { coordinator }],
+      [[edit, bg, { op: 'ViewImage', file_path: 'out.png' }], { taskManager, coordinator }],
+      [[edit, { ...bg, persistent: true }], { taskManager, coordinator }],
+      [[edit, { ...bg, background: 'true' }], { taskManager, coordinator }],
+      [[edit, bg], { taskManager, coordinator, plugins: { tools: ['CodeMode', 'FileEdit'] } }],
+    ]) expect((await run(steps, opts)).end.isError).toBe(true);
+    expect(taskManager.startShellTask).not.toHaveBeenCalled();
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toMatch(/^one/);
+  });
 
   it('rejects unauthorized, ambiguous and malformed script requests before editing', async () => {
     const save = { op: 'Bash', command: 'echo test', save_as: 'example' };
@@ -169,6 +252,11 @@ describe('opt-in bounded Code Mode', () => {
     const schema = registry.getToolDefs().find(t => t.name === 'CodeMode');
     const { codecs, tools } = projectResponsesTools([{ type: 'function', ...schema }]);
     expect(tools[0].parameters.properties.steps.items.anyOf).toHaveLength(5);
+    const script = { op: 'Bash', use_script: 'build', command: null, save_as: null, old_string: null, new_string: null };
+    for (const background of [true, false, null]) {
+      expect(decodeResponsesInput({ steps: [{ ...script, background }] }, codecs.get('CodeMode')).steps[0])
+        .toEqual({ op: 'Bash', use_script: 'build', ...(background !== null && { background }) });
+    }
     const { steps } = decodeResponsesInput({ steps: [{ ...read, contains: 'one' }, { ...read, contains: null }] }, codecs.get('CodeMode'));
     writeFileSync(join(root, 'a.txt'), `one\nsecret-line${'x'.repeat(6000)}`);
     const { end } = await run(steps);

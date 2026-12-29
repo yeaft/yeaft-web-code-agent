@@ -85,6 +85,7 @@ import { approxTokens, computeBudget } from './memory/budget.js';
 import { sessionPeerHistoryText, SESSION_PEER_TRIGGER } from './sessions/session-collaboration.js';
 import { COLLAB_TOOL_POLICY, ToolExecutionTimeoutError, isToolErrorOutput, toolErrorEffect, toolValidationError, localizeVisibleText, normalizeToolOutput, truncateToolResultIfNeeded } from './tools/registry.js';
 import { isChildToolDispatchDenied } from './sub-agent/execution-control.js';
+import { isTerminalTaskStatus, TASK_RESULT_DELIVERY } from './tasks/store.js';
 import {
   BACKGROUND_TASK_TOOL_NAMES,
   CONDITIONAL_BUILTIN_TOOL_NAMES,
@@ -330,16 +331,35 @@ function isReadOnlyTool(engine, name, input) {
   }
 }
 
-function cliTaskMutationKey(engine, name, input) {
+function retryMutationKey(engine, name, input, cwd, hash) {
   name = toolDefinitionFor(engine, name)?.name || name;
   if (name === 'Bash' && input && typeof input === 'object') {
-    // Match CodeMode's implicit foreground defaults and ignore the UI label.
-    const { background, persistent, taskTitle, ...args } = input;
-    if (background !== undefined && background !== false) args.background = background;
-    if (persistent !== undefined && persistent !== false) args.persistent = persistent;
-    input = args;
+    // Switching between direct/expanded Bash or changing delivery options
+    // must not re-run the same command during recovery. Keep normal calls distinct.
+    const dir = typeof input.cwd === 'string' ? input.cwd : '.';
+    hash = argsHashOf({ command: input.command, cwd: resolvePath(cwd, dir) });
   }
-  return `${name}:${argsHashOf(input)}`;
+  return `${name}:${hash ?? argsHashOf(input)}`;
+}
+
+// A Web rescue is a fresh query, not a retry checkpoint. Only carry a
+// negative guard for its own completed shell, never command text or authority.
+function rescuedShellGuard(engine, manager, envelope, sessionId, vpId, workDir) {
+  const meta = envelope?.msg?.meta;
+  if (meta?.injectedBy !== 'task_result' || meta.taskKind !== 'shell') return null;
+  const source = envelope._taskResultSource;
+  const cwd = resolvePath((typeof workDir === 'string' && workDir.trim()) || process.cwd());
+  if (sessionId && vpId && source?.turnId && source.workDir === cwd && meta.taskId && meta.taskId === envelope.taskId) {
+    let task;
+    try { task = manager?.getTask(sessionId, meta.taskId, vpId); } catch { return { unavailable: true }; }
+    if (task?.kind === 'shell' && task.id === meta.taskId && task.sessionId === sessionId && task.ownerVpId === vpId
+        && task.source?.turnId === source.turnId && task.source.workDir === cwd && isTerminalTaskStatus(task.status)
+        && task.resultDelivery === TASK_RESULT_DELIVERY.MODEL_REENTRY && typeof task.runtime?.command === 'string'
+        && typeof task.runtime.cwd === 'string') {
+      return { key: retryMutationKey(engine, 'Bash', task.runtime, cwd) };
+    }
+  }
+  return { unavailable: true };
 }
 
 async function executeWithCliTaskJournal(journal, key, execute) {
@@ -2961,6 +2981,7 @@ export class Engine {
     let queryToolCount = resume?.queryToolCount ?? 0;
     const completedMutationKeys = resume?.completedMutationKeys ?? new Set();
     const priorMutationKeys = resume ? new Set(completedMutationKeys) : null;
+    const rescuedShell = rescuedShellGuard(this, this.#taskManager, inboundEnvelope, runtimeSessionId, senderVpId || this.#vpId, workDir);
     const cliTaskJournal = retryLifecycle.cliTaskMutationJournal;
     const cliTaskPriorKeys = cliTaskJournal?.suppress ? new Set(cliTaskJournal.keys) : null;
     // Duplicate policy is scoped to one user query. Only successful, real
@@ -6207,12 +6228,18 @@ export class Engine {
           && duplicateCallPolicy === 'suppress'
           && successfulDuplicateCount >= DUP_TOOL_THRESHOLD - 1;
         let suppressionCount = queryDuplicateSuppressions.get(duplicateCallKey) || 0;
-        const cliTaskKey = cliTaskJournal ? cliTaskMutationKey(this, tc.name, mutationInput) : null;
-        const completedBeforeRetry = priorMutationKeys?.has(duplicateCallKey) || cliTaskPriorKeys?.has(cliTaskKey);
-        const failureBlock = !readyParallelExecution && !skipped
-          ? (completedBeforeRetry
-            ? 'This exact operation already ran before the request failed. It was not dispatched again. Continue from the existing result or verify the current state.'
-            : queryProgress.blocked(progressCall)) : null;
+        const retryKey = cliTaskJournal || manualRetry || rescuedShell
+          ? retryMutationKey(this, tc.name, mutationInput, toolCtx.cwd, dupHash) : null;
+        let failureBlock = null;
+        if (!readyParallelExecution && !skipped) {
+          if (rescuedShell?.unavailable && retryKey.startsWith('Bash:')) {
+            failureBlock = 'Cannot verify the original shell task. Bash was not dispatched in this recovery turn.';
+          } else if (priorMutationKeys?.has(retryKey) || cliTaskPriorKeys?.has(retryKey) || rescuedShell?.key === retryKey) {
+            failureBlock = 'This exact operation already ran before recovery. It was not dispatched again. Continue from the existing result or verify the current state.';
+          } else {
+            failureBlock = queryProgress.blocked(progressCall);
+          }
+        }
 
         let output;
         let skippedDispatch = false;
@@ -6433,10 +6460,11 @@ export class Engine {
                     execute: (name, input, context) => {
                       const execute = () => this.#toolRegistry.execute(name, input, context);
                       if (isReadOnlyTool(this, name, input)) return execute();
-                      return executeWithCliTaskJournal(cliTaskJournal, cliTaskMutationKey(this, name, input), execute);
+                      return executeWithCliTaskJournal(cliTaskJournal, retryMutationKey(this, name, input, context.cwd), execute);
                     },
                   } : this.#toolRegistry,
                   context: toolContextForCall, allowed: toolAllowedForRequest,
+                  retryKey: call => retryMutationKey(this, call.name, call.input, toolCtx.cwd),
                   progress: queryProgress, checkpoint: pauseCheckpoint, prior: priorMutationKeys,
                   completed: manualRetry ? completedMutationKeys : null,
                   // The parent has no path hints, so it already passed the same
@@ -6448,8 +6476,8 @@ export class Engine {
               if (this.#toolRegistry) {
                 toolErrorOutput = this.#toolRegistry.get(tc.name)?.errorOutput || null;
                 const execute = () => this.#toolRegistry.execute(tc.name, tc.input, callToolCtx);
-                output = await (cliTaskKey && !readOnlyTool
-                  ? executeWithCliTaskJournal(cliTaskJournal, cliTaskKey, execute) : execute());
+                output = await (cliTaskJournal && !readOnlyTool
+                  ? executeWithCliTaskJournal(cliTaskJournal, retryKey, execute) : execute());
               } else {
                 const tool = this.#tools.get(tc.name);
                 toolErrorOutput = tool.errorOutput || null;
@@ -6460,8 +6488,8 @@ export class Engine {
                 // Real production goes through #toolRegistry; the legacy path
                 // is exercised by tests and a few standalone tools. Aligning
                 // both paths keeps `ctx.cwd` semantics consistent.
-                if (cliTaskKey && !readOnlyTool) {
-                  output = await executeWithCliTaskJournal(cliTaskJournal, cliTaskKey,
+                if (cliTaskJournal && !readOnlyTool) {
+                  output = await executeWithCliTaskJournal(cliTaskJournal, retryKey,
                     async () => normalizeToolOutput(await tool.execute(tc.input, callToolCtx)));
                 } else {
                   output = normalizeToolOutput(await tool.execute(tc.input, callToolCtx));
@@ -6571,7 +6599,7 @@ export class Engine {
           );
         }
         if (manualRetry && !readOnlyTool && hasTool && !isError && !skipped
-            && !duplicateCallSuppressed && !failureBlock && !needsProjectDocReload) completedMutationKeys.add(duplicateCallKey);
+            && !duplicateCallSuppressed && !failureBlock && !needsProjectDocReload) completedMutationKeys.add(retryKey);
         if (tc.name === 'Bash' && durationMs != null && !tc.input?.persistent && !childDispatchDenied && !validationError) {
           scriptHint ||= scriptReuseHint(scriptSamples, tc.input?.command, this.#config.language, toolAllowedForRequest({ name: 'CodeMode' }));
         }
