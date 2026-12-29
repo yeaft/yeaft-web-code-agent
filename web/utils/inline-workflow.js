@@ -1,3 +1,4 @@
+import { annotatedDraft, chapterWindows, collectRevisions } from './annotated-draft.js';
 import { newBoard } from './creation-references.js';
 import { textFingerprint } from './creation-fusion.js';
 import { isVoiceAction } from './inline-actions.js';
@@ -215,7 +216,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     state.baseline = content();
     draft.value = { ...span, instruction: '' };
   }
-  function saveComment() {
+  async function saveComment(quick = false) {
     const note = draft.value;
     if (blocked() || busy.value || !note || note.conflict || !safeText(note.instruction)
       || range(note.start, note.end)?.original !== note.original) return;
@@ -224,8 +225,18 @@ export function useInlineWorkflow(props, store, emit, t) {
       status: 'noted', replacement: '', versions: [], feedback: '' });
     stampNotes();
     draft.value = null;
-    void doc.flush().catch(report);
-    if (props.reading) close(); else emit('resume', note.end);
+    const item = notes.value.at(-1);
+    if (quick === true) {
+      if (props.reading) emit('edit-comments');
+      await Vue.nextTick();
+      if (closed || !notes.value.includes(item)) return;
+      locate(item);
+      // run() verifies the board revision before any provider request.
+      await run(item, true);
+    } else {
+      void doc.flush().catch(report);
+      if (props.reading) close(); else emit('resume', note.end);
+    }
   }
   function editComment(item, text) {
     if (item.status === 'running' || text === item.instruction) return;
@@ -422,9 +433,104 @@ export function useInlineWorkflow(props, store, emit, t) {
     show(item);
   }
   let batchItem;
-  function cancelBatch() { stopBatch = true; if (batchItem) stop(batchItem); }
+  const chapterJob = ref(''), savingChapter = ref(false);
+  function cancelBatch() {
+    stopBatch = true;
+    if (chapterJob.value) cancel(chapterJob.value);
+    if (batchItem) stop(batchItem);
+  }
   function stopAll() { cancelBatch(); state.tasks.forEach(stop); notes.value.forEach(stop); }
   const reviewable = computed(() => comments.value.filter(x => runnable(x) && !x.conflict && !locked(x) && !collides(x) && safeText(x.instruction) && !oversize(x)));
+  function captureChapter(items = comments.value) {
+    const draft = annotatedDraft(content(), items, state.board.chapterBrief);
+    if (!draft || blocked() || syncError.value || closed || state.board.commentEdit) throw new Error(t('snapshotInvalid'));
+    return draft;
+  }
+  // A shared request must never expand one note's private source choices to
+  // another note. Custom reference selections stay available for single edits.
+  const restricted = rows => rows.some(x => x.textOnly || x.targetId || Array.isArray(x.refIds));
+  async function reviewContext() {
+    const draft = captureChapter();
+    const textOnly = restricted(comments.value);
+    const valid = () => !closed && !blocked() && !syncError.value && props.chapterSupported && draft.text === content()
+      && restricted(comments.value) === textOnly && JSON.stringify(draft.comments) === JSON.stringify(captureChapter().comments) && draft.brief === (state.board.chapterBrief || '').trim();
+    await Promise.all([doc.verify(), project.verify()]);
+    if (!valid()) throw new Error(t('chapterStale'));
+    // A multi-lens review is not permission to replay a one-shot attachment.
+    const ctx = await resolveContext({ selectedText: draft.text, instruction: draft.brief, action: 'comment', textOnly }, valid, textOnly ? null : new Map());
+    if (ctx.blocked) throw new Error(ctx.blocked);
+    if (!valid()) throw new Error(t('chapterStale'));
+    return { brief: draft.brief, comments: draft.comments, expectedBindingRevision: props.bindingRevision,
+      references: ctx.references, guidance: ctx.guidance };
+  }
+  // A chapter run either publishes one complete set of proposals or none.
+  // Re-check the exact authorized ranges before every request and on return.
+  async function reviseChapter() {
+    if (!props.chapterSupported || busy.value || blocked() || batch.value || !reviewable.value.length) return;
+    const items = [...reviewable.value];
+    let draft;
+    try { draft = captureChapter(items); } catch (error) { notice.value = error.message; return; }
+    const scope = sceneKey();
+    const resolver = referenceResolver.value;
+    const textOnly = restricted(items);
+    const grants = textOnly ? null : resolver?.take();
+    const permission = resolver?.grants();
+    const job = uid();
+    const identity = () => JSON.stringify(items.map(x => [x.start, x.end, x.instruction, x.anchorVersion, x.status, x.feedback, x.textOnly, x.targetId, x.refIds]));
+    const baseline = identity();
+    const valid = () => !closed && !stopBatch && chapterJob.value === job && !blocked() && !busy.value && !syncError.value
+      && props.chapterSupported && scope === sceneKey() && permission === resolver?.grants() && content() === draft.text
+      && (state.board.chapterBrief || '').trim() === draft.brief && identity() === baseline
+      && items.every((item, i) => reviewable.value[i] === item) && items.length === reviewable.value.length;
+    function ensureCurrent() { if (!valid()) throw new Error(t('chapterStale')); }
+    chapterJob.value = job;
+    batch.value = true;
+    stopBatch = false;
+    notice.value = '';
+    try {
+      const windows = chapterWindows(draft);
+      const revisions = new Map();
+      for (const [index, part] of windows.entries()) {
+        await Promise.all([doc.verify(), project.verify()]);
+        ensureCurrent();
+        const args = { selectedText: part.selectedText, instruction: draft.brief, action: 'comment', textOnly };
+        const ctx = await resolveContext(args, valid, textOnly ? null : index === 0 ? grants : new Map());
+        ensureCurrent();
+        if (ctx.blocked) throw new Error(ctx.blocked);
+        const raw = await generate({ ...part, id: job, mode: 'commentReview', instruction: draft.brief,
+          references: ctx.references, guidance: ctx.guidance });
+        ensureCurrent();
+        const edits = collectRevisions(raw, part.comments);
+        if (!edits) throw new Error(t('invalid'));
+        for (const [id, text] of edits) revisions.set(id, text);
+      }
+      await Promise.all([doc.verify(), project.verify()]);
+      ensureCurrent();
+      const changes = items.map((item, i) => ({ index: notes.value.indexOf(item), text: revisions.get(draft.comments[i].id) }));
+      // Publish only after the Agent confirms the whole proposal. A rejected
+      // document or project quota check must leave every note retryable.
+      savingChapter.value = true;
+      const committed = await doc.stage(record => {
+        for (const { index, text } of changes) {
+          const item = record.board.comments[index];
+          item.versions.push({ text, instruction: item.instruction, mode: item.mode, scope, anchorVersion: item.anchorVersion || 0 });
+          Object.assign(item, { scope, replacement: text, status: 'ready', reviewed: false, feedback: '', error: '',
+            resolvedTargetId: null, references: [], guidance: '' });
+        }
+      }).catch(error => {
+        if (!['LIMIT_EXCEEDED', 'INVALID_REQUEST'].includes(error.errorCode)) report(error);
+        throw error;
+      });
+      if (!closed) notice.value = t(committed ? 'chapterDone' : 'chapterStale');
+    } catch (error) {
+      if (!closed && !stopBatch && !syncError.value) notice.value = error.errorCode === 'LIMIT_EXCEEDED'
+        ? t('chapterQuota') : error.message || t('invalid');
+    } finally {
+      savingChapter.value = false;
+      chapterJob.value = '';
+      batch.value = false;
+    }
+  }
   async function processBatch(inSelection = false, byComment = false) {
     if (batch.value) return;
     const span = props.selection;
@@ -588,7 +694,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     await Promise.all([doc.verify(), project.verify()]);
     if (closed || blocked()) throw new Error('STALE');
   }, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
-    commentsOpen, comments, commentHistory, archived, draft, reviewable, oversize, beginComment, saveComment, showComments, resetComment, editComment,
+    captureChapter, reviewContext, chapterJob, savingChapter, reviseChapter, commentsOpen, comments, commentHistory, archived, draft, reviewable, oversize, beginComment, saveComment, showComments, resetComment, editComment,
     syncError, notice, sync, saveSpeaker, selectable, voicesReady, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
     libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, cancelBatch, processBatch, diagnoseEdit,
     restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };

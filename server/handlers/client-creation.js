@@ -32,6 +32,8 @@ const ENHANCED_GENERATE_KEYS = new Set([
 const DURABLE_DOC_VERSION_OPS = new Set(['generate_doc_versions', 'continue_doc_version']);
 const MAX_DURABLE_GRANTS = 4096;
 const DOC_VERSION_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+// Bound the serialized request (including worst-case JSON escaping of valid fields).
+const COMMENT_REVIEW_MAX_PAYLOAD_BYTES = 5 * 1024 * 1024;
 const DOC_VERSION_ALLOWED_KEYS = Object.freeze({
   get_writing_state: new Set(['creationId', 'expectedBindingRevision', 'filePath']),
   set_writing_state: new Set(['creationId', 'expectedBindingRevision', 'filePath', 'revision', 'state']),
@@ -286,10 +288,16 @@ export function createCreationRelay({
         return true;
       }
       const writingJob = op === 'inline_edit' && msg.payload?.writing !== undefined;
-      const needsRole = DOC_VERSION_OPS.has(op) || writingJob;
+      const commentReview = (writingJob && msg.payload.writing?.mode === 'commentReview')
+        || (op === 'review_document' && msg.payload?.authorReview !== undefined);
+      const needsRole = DOC_VERSION_OPS.has(op) || writingJob || commentReview;
       if ((op === 'get_writing_state' || op === 'set_writing_state' || writingJob)
         && !agent.capabilities?.includes('creation_inline_writing')) {
         await reject('unsupported_capability', 'Agent upgrade required for inline writing');
+        return true;
+      }
+      if (commentReview && !agent.capabilities?.includes('creation_comment_review')) {
+        await reject('unsupported_capability', 'Agent upgrade required for comment review');
         return true;
       }
       if (op === 'import_source_folder' && !agent.capabilities?.includes('creation_import_source_folder')) {
@@ -338,14 +346,16 @@ export function createCreationRelay({
             return true;
           }
         }
+      }
+      if (DOC_VERSION_OPS.has(op) || commentReview) {
         let serializedBytes = 0;
         try { serializedBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8'); }
         catch {
           await reject('invalid_request', 'Invalid Creation payload');
           return true;
         }
-        if (serializedBytes > DOC_VERSION_MAX_PAYLOAD_BYTES) {
-          await reject('limit_exceeded', 'Document version payload exceeds the relay size limit');
+        if (serializedBytes > (commentReview ? COMMENT_REVIEW_MAX_PAYLOAD_BYTES : DOC_VERSION_MAX_PAYLOAD_BYTES)) {
+          await reject('limit_exceeded', `${commentReview ? 'Comment review' : 'Document version'} payload exceeds the relay size limit`);
           return true;
         }
         payloadBudgetBytes = serializedBytes;

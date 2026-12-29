@@ -42,7 +42,7 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
     await writeFile(join(dir, 'config.json'), JSON.stringify({ primaryModel: 'test/author', providers: [{ name: 'test',
       protocol: 'openai-responses', apiKey: 'fixture-only', baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, models: ['author'] }] }));
     service = createCreationService({ yeaftDir: dir, emitEvent: async event => {
-      if (event.type.startsWith('inline_edit')) await page.evaluate(e => window.writingEvent(e), event);
+      if (event.type.startsWith('inline_edit') || event.type.startsWith('review_')) await page.evaluate(e => window.writingEvent(e), event);
     } });
     const { workspaceBindingRevision: binding } = service.store.createCreation({ id: 'story', rootDir: story });
     if (project) service.request({ op: 'set_writing_state', payload: { creationId: 'story', filePath: null,
@@ -1105,4 +1105,277 @@ test('inline: combining tasks keeps an explicit speaker, refuses conflicting spe
     await expect(desk).toContainText('Different speakers');
     expect(calls).toHaveLength(1);
   }, { project: voiceScene, answer: 'All right.' });
+});
+
+test('comment margin: follows the source in both modes, keeps colliding cards apart, and collapses', async ({ page }) => {
+  await page.setViewportSize({ width: 1500, height: 780 });
+  const lead = 'Repeated phrase.';
+  const anchor = `${lead} Neighbor phrase.`;
+  const body = `**Repeated phrase.**\n\n${'Intro paragraph.\n\n'.repeat(22)}${anchor}\n\n${'More prose.\n\n'.repeat(25)}`;
+  await writingFixture(page, body, async ({ editor, selectLast, calls }) => {
+    await addComment(page, selectLast, lead, 'On the literal occurrence', true);
+    await addComment(page, selectLast, 'Neighbor phrase.', 'A nearby note', true);
+    const desk = page.locator('.writing-desk');
+    const list = desk.locator('.writing-comment-list');
+    const cards = list.locator('.writing-comment');
+    const editMark = page.locator('.comment-mirror .comment-highlight').first();
+    await expect(list).toHaveClass(/follows-source/);
+    await editor.evaluate(el => {
+      const highlight = el.previousElementSibling.querySelector('.comment-highlight');
+      el.scrollTop += highlight.getBoundingClientRect().top - el.getBoundingClientRect().top - 260;
+    });
+    await expect.poll(async () => Math.abs((await cards.first().boundingBox()).y - (await editMark.boundingBox()).y)).toBeLessThan(5);
+    const [first, second] = await Promise.all([cards.first().boundingBox(), cards.last().boundingBox()]);
+    expect(second.y).toBeGreaterThanOrEqual(first.y + first.height + 6);
+    const editBox = await editMark.boundingBox();
+    await page.mouse.click(editBox.x + 10, editBox.y + 8);
+    await expect(cards.first()).toHaveAttribute('aria-current', 'true');
+
+    await page.getByRole('button', { name: 'Read', exact: true }).click();
+    await expect(page.locator('.canvas-doc-content')).toBeVisible();
+    await expect(editor).toBeHidden();
+    const readerAnchor = page.locator('.canvas-doc-content p').filter({ hasText: anchor });
+    await readerAnchor.evaluate(el => { el.closest('.canvas-doc-scroll').scrollTop = el.offsetTop - 240; });
+    const readerMark = () => page.evaluate(() => {
+      const [range] = CSS.highlights.get('creation-comment') || [];
+      if (!range) return null;
+      const { x, y } = range.getBoundingClientRect();
+      return { x, y, parent: range.startContainer.parentElement.textContent };
+    });
+    await expect.poll(async () => (await readerMark())?.parent).toBe(anchor);
+    await expect.poll(async () => Math.abs((await cards.first().boundingBox()).y - (await readerMark()).y)).toBeLessThan(5);
+    await readerAnchor.evaluate(el => { el.closest('.canvas-doc-scroll').scrollTop += 48; });
+    await expect.poll(async () => Math.abs((await cards.first().boundingBox()).y - (await readerMark()).y)).toBeLessThan(5);
+    const readBox = await readerMark();
+    await page.mouse.click(readBox.x + 10, readBox.y + 8);
+    await expect(cards.first()).toHaveAttribute('aria-current', 'true');
+    await expect.poll(() => page.evaluate(() => [...CSS.highlights.get('creation-comment-active') || []][0]?.toString())).toBe(lead);
+
+    await page.locator('.canvas-comments').click();
+    await expect(desk).toBeHidden();
+    await expect(readerAnchor).toBeVisible();
+    await page.locator('.canvas-comments').click();
+    await expect(desk).toBeVisible();
+    await expect(editor).toBeHidden();
+    await page.locator('.canvas-comments').click();
+    await page.setViewportSize({ width: 320, height: 760 });
+    await page.locator('.canvas-comments').click();
+    await expect(editor).toBeVisible();
+    await expect(list).not.toHaveClass(/follows-source/);
+    await expect(cards).toHaveCount(2);
+    expect(await desk.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    expect(calls).toEqual([]);
+  });
+});
+
+test('annotated turn: explicit snapshot sends full text and open notes once, not via slash commands', async ({ page }) => {
+  const body = 'Start.\r\n' + '正文'.repeat(1200) + ' Again.\r\nAgain. @Ada';
+  await writingFixture(page, body, async ({ selectLast, calls, writes }) => {
+    await addComment(page, selectLast, 'Again.', 'Only second @Lin');
+    await addComment(page, selectLast, 'Start.', 'Private resolved');
+    const desk = page.locator('.writing-desk');
+    await desk.locator('.writing-comment').first().click();
+    await desk.getByRole('button', { name: 'Resolve comment' }).click();
+    await desk.locator('.comment-options summary').click();
+    await desk.getByLabel('Chapter brief').fill('Keep the rhythm');
+    const chat = page.locator('.test-composer');
+    const input = chat.locator('textarea');
+    const chip = chat.locator('.canvas-chip-annotated');
+    await input.fill('Read and revise');
+    const attach = desk.getByRole('button', { name: 'Attach to chat' });
+    await attach.click();
+    await expect(chip).toContainText('Annotated snapshot · 1');
+    await expect(input).toHaveValue('Read and revise');
+    await chip.locator('button').click();
+    await expect(chip).toHaveCount(0);
+    await attach.click();
+    await expect(chip).toBeVisible();
+    await input.fill('/help');
+    await expect(chip).toHaveCount(0);
+    await input.fill('Read and revise');
+    await expect(chip).toHaveCount(1);
+    expect(await page.evaluate(() => window.sessionSends)).toEqual([]);
+    await chat.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(chip).toHaveCount(0);
+    const [message] = await page.evaluate(() => window.sessionSends);
+    expect(message).not.toMatch(/Private resolved|@Lin|@Ada/);
+    expect(message.endsWith('\n\nRead and revise')).toBe(true);
+    const data = JSON.parse(message.split('\n')[1].slice(2));
+    expect(data.brief).toBe('Keep the rhythm');
+    expect(data.segments).toEqual([body.slice(0, body.lastIndexOf('Again.')), { begin: 'C1', comment: 'Only second @Lin' }, 'Again.', { end: 'C1' }, ' @Ada']);
+    expect(calls).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+});
+
+test('annotated turn: save only and save with a quick AI revision have separate consent', async ({ page }) => {
+  await writingFixture(page, `Zero.\n${sentence}`, async ({ selectLast, calls, release, writes }) => {
+    await addComment(page, selectLast, 'Zero.', 'Not part of the quick edit');
+    expect(calls).toHaveLength(0);
+    await selectLast();
+    await page.locator('.inline-comment').click();
+    await page.locator('.comment-form textarea').fill('Only this note');
+    await page.getByRole('button', { name: 'Save & revise with AI' }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).toContain('Only this note');
+    expect(JSON.stringify(calls[0])).not.toContain('Not part of the quick edit');
+    release();
+    await expect(page.locator('.writing-preview mark')).toHaveText(shorter);
+    expect(writes).toHaveLength(0);
+  });
+});
+
+test('annotated turn: chapter revision uses one request and maps reordered edits to exact duplicate spans', async ({ page }) => {
+  const body = 'Same.\r\nMiddle.\r\nSame.';
+  await writingFixture(page, body, async ({ editor, selectLast, calls, release, snapshot, writes }) => {
+    await page.evaluate(() => window.enableChapterReview());
+    await addComment(page, selectLast, 'Same.', 'Soften');
+    await addComment(page, selectLast, 'Middle.', 'Trim');
+    const desk = page.locator('.writing-desk');
+    await desk.locator('.comment-options summary').click();
+    await desk.getByLabel('Chapter brief').fill('One voice');
+    await desk.getByRole('button', { name: /Revise chapter/ }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    const request = JSON.stringify(calls[0]);
+    for (const key of ['One voice', 'Soften', 'Trim', 'Same.', 'Middle.']) expect(request).toContain(key);
+    release();
+    await expect(desk.locator('.writing-comment')).toHaveText([/For review/, /For review/]);
+    expect(snapshot().board.comments.map(x => x.replacement)).toEqual(['Last.', 'Mid.']);
+    expect(writes).toEqual([]);
+    await desk.locator('.writing-comment').last().click();
+    await desk.locator('.writing-accept').click();
+    await expect(editor).toHaveValue('Same.\nMiddle.\nLast.');
+    await expect.poll(() => writes).toEqual(['Same.\r\nMiddle.\r\nLast.']);
+    expect(calls.length).toBe(1);
+  }, { answer: JSON.stringify({ edits: [{ id: 'C2', text: 'Last.' }, { id: 'C1', text: 'Mid.' }] }) });
+});
+
+test('annotated turn: changing the draft during generation discards the entire response', async ({ page }) => {
+  await writingFixture(page, 'First.\nSecond.', async ({ editor, selectLast, calls, release, snapshot }) => {
+    await page.evaluate(() => window.enableChapterReview());
+    await addComment(page, selectLast, 'First.', 'Trim');
+    const desk = page.locator('.writing-desk');
+    await desk.getByRole('button', { name: /Revise chapter/ }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    await editor.fill('First.\nSecond. Third.');
+    release();
+    await expect(desk).toContainText('Results discarded');
+    expect(snapshot().board.comments[0].versions).toEqual([]);
+  }, { answer: JSON.stringify({ edits: [{ id: 'C1', text: 'New.' }] }) });
+});
+
+test('annotated turn: explicit multi-lens opt-in passes author notes without changing the numbered manuscript', async ({ page }) => {
+  await writingFixture(page, 'First.\nSecond.', async ({ selectLast, calls, release }) => {
+    await page.evaluate(() => window.enableChapterReview());
+    await addComment(page, selectLast, 'Second.', 'Adjust the ending');
+    await page.locator('.canvas-review-trigger').click();
+    const panel = page.locator('.canvas-review-panel');
+    const include = panel.getByRole('checkbox', { name: /Include open comments/ });
+    await expect(include).not.toBeChecked();
+    await include.check();
+    await panel.locator('.canvas-review-custom-input').fill('Read as a proofreader');
+    await panel.locator('.canvas-review-custom-input').press('Enter');
+    await expect.poll(() => calls.length).toBeGreaterThan(0);
+    for (const call of calls) {
+      const payload = JSON.stringify(call);
+      expect(payload).toContain('Adjust the ending');
+      expect(payload).toContain('2: Second.');
+    }
+    release();
+  }, { answer: JSON.stringify({ summary: 'fine', annotations: [] }) });
+});
+
+test('annotated turn: chapter request cannot override a note restricted to manuscript text', async ({ page }) => {
+  const project = { schema: 1, prefs: {}, library: { items: [
+    { kind: 'character', id: 'ada', label: 'Ada', facts: [{ text: 'ADA_PRIVATE_DETAIL', knowledge: 'public' }] },
+  ] } };
+  await writingFixture(page, 'Ada waits.\nThe bell rings.', async ({ selectLast, calls, release }) => {
+    await page.evaluate(() => window.enableChapterReview());
+    await addComment(page, selectLast, 'Ada waits.', 'Trim');
+    const desk = page.locator('.writing-desk');
+    await desk.locator('.writing-comment').click();
+    const textOnly = desk.getByLabel('Text only', { exact: true });
+    await textOnly.evaluate(el => el.closest('details').open = true);
+    await textOnly.check();
+    await desk.locator('.writing-bar button').first().click();
+    await desk.getByRole('button', { name: /Revise chapter/ }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).not.toContain('ADA_PRIVATE_DETAIL');
+    release();
+    await expect(desk.locator('.writing-comment')).toContainText('For review');
+  }, { project, answer: JSON.stringify({ edits: [{ id: 'C1', text: 'Ada stays.' }] }) });
+});
+
+for (const large of [false, true]) test(`comment anchors: Markdown heading cannot hide other notes (${large ? 'long' : 'short'})`, async ({ page }) => {
+  const lines = Array.from({ length: 15 }, (_, i) => `Paragraph ${i}${i % 2 ? ':' : '.'}`);
+  const body = ['# Heading', '# Closed #', '  1. First item', '[ref]: https://example.org',
+    '> 1. A quoted item.\n>    Further detail.\nLazy continuation.', 'Use `npm start`', ...lines, large ? 'a'.repeat(260000) : 'Last.'].join('\n\n');
+  await writingFixture(page, body, async ({ selectLast, record, changeOtherTab, editor }) => {
+    await addComment(page, selectLast, '# Heading', 'Title');
+    await expect.poll(() => record().state?.board.comments?.length).toBe(1);
+    const { state, revision } = record();
+    for (const original of ['# Closed #', '1. First item', 'Use `npm start`', ...lines]) {
+      const start = body.indexOf(original);
+      state.board.comments.push({ ...state.board.comments[0], id: original, start, end: start + original.length, original });
+    }
+    changeOtherTab(state, 'README.md', revision);
+    await page.reload();
+    await expect(editor).toBeVisible();
+    await expect(page.locator('.comment-highlight')).toHaveCount(19);
+    await page.getByRole('button', { name: 'Read', exact: true }).click();
+    await expect.poll(() => page.evaluate(() => [...CSS.highlights.get('creation-comment') || []].map(r => r.toString()))).toEqual(['Heading', 'Closed', 'First item', 'Use npm start', ...lines]);
+  });
+});
+
+test('annotated turn: a rejected chapter save publishes neither a suggestion nor success', async ({ page }) => {
+  await writingFixture(page, 'Beginning.', async ({ selectLast, record, changeOtherTab, release, calls, editor }) => {
+    await addComment(page, selectLast, 'Beginning.', 'Shorten.');
+    await expect.poll(() => record().state?.board.comments?.length).toBe(1);
+    const { state, revision } = record();
+    state.board.notes.push({ text: 'x'.repeat(3 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(state)) - 4000) });
+    changeOtherTab(state, 'README.md', revision);
+    await page.reload();
+    await expect(editor).toBeVisible();
+    await page.evaluate(() => window.enableChapterReview());
+    const desk = page.locator('.writing-desk');
+    await page.locator('.canvas-comments').click();
+    await desk.getByRole('button', { name: /Revise chapter/ }).click();
+    release();
+    await expect(desk).toContainText('Writing state too large', { timeout: 10000 });
+    expect(calls).toHaveLength(1);
+    await expect(desk).not.toContainText('Suggestions ready');
+    await expect(desk.locator('.writing-comment')).not.toContainText('For review');
+    expect(record().state.board.comments[0].status).toBe('noted');
+  }, { answer: JSON.stringify({ edits: [{ id: 'C1', text: 'X'.repeat(3000) }] }) });
+});
+
+test('annotated turn: lost chapter ACK stays unconfirmed until retry and never duplicates a candidate', async ({ page }) => {
+  await writingFixture(page, 'Beginning.', async ({ selectLast, record, release, calls }) => {
+    await page.evaluate(() => window.enableChapterReview());
+    await addComment(page, selectLast, 'Beginning.', 'Shorten.');
+    await page.evaluate(() => {
+      const rpc = window.writingRPC;
+      let lost = false;
+      window.writingRPC = async msg => {
+        const reply = await rpc(msg);
+        if (!lost && msg.op === 'set_writing_state' && msg.payload.state.board?.comments?.[0].status === 'ready') {
+          lost = true;
+          return { ok: false, error: 'ACK lost' };
+        }
+        return reply;
+      };
+    });
+    const desk = page.locator('.writing-desk');
+    await desk.getByRole('button', { name: /Revise chapter/ }).click();
+    release();
+    await expect(desk.locator('[role=alert]')).toContainText('ACK lost');
+    await expect(desk.locator('.writing-comment')).not.toContainText('For review');
+    const confirmed = record();
+    expect(confirmed.state.board.comments[0].versions).toHaveLength(1);
+    await desk.getByRole('button', { name: 'Retry sync' }).click();
+    await expect(desk.locator('[role=alert]')).toHaveCount(0);
+    await expect(desk.locator('.writing-comment')).toContainText('For review');
+    expect(record()).toEqual(confirmed);
+    expect(calls).toHaveLength(1);
+  }, { answer: JSON.stringify({ edits: [{ id: 'C1', text: 'Start.' }] }) });
 });

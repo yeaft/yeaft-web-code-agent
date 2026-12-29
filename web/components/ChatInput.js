@@ -84,6 +84,9 @@ export default {
           <span v-else-if="refItem.automatic || refItem.retainedSelection" class="canvas-chip-name">
             {{ $t(refItem.automatic ? 'creation.canvas.selectionContext' : 'creation.canvas.selectionKeptLabel') }} · {{ refItem.fileName }}
           </span>
+          <span v-else-if="refItem.kind === 'annotated'" class="canvas-chip-name">
+            {{ $t('creation.writing.snapshot') }} · {{ refItem.count }} · {{ refItem.fileName }}
+          </span>
           <span v-else-if="refItem.kind === 'version'" class="canvas-chip-name">
             {{ refItem.versionLabel || refItem.versionId }} · {{ refItem.fileName }}
           </span>
@@ -565,7 +568,7 @@ export default {
       const refs = getCanvasContextRefs(key);
       // Editor excerpts do not become arguments to slash commands. Leave the
       // excerpts in the draft for the next message.
-      return inputText.value.trimStart().startsWith('/') ? refs.filter(ref => !isCanvasSelectionRef(ref))
+      return inputText.value.trimStart().startsWith('/') ? refs.filter(ref => !isCanvasSelectionRef(ref) && ref.kind !== 'annotated')
         : [...refs, ...library.refs.value];
     });
     const canvasSelectionNumbers = Vue.computed(() => new Map(
@@ -645,7 +648,7 @@ export default {
       if (sending.value) return false;
       const hasText = !!inputText.value.trim();
       const hasAttachments = attachments.value.length > 0;
-      const hasCanvasRefs = canvasRefs.value.some(ref => !ref.automatic);
+      const hasCanvasRefs = canvasRefs.value.some(ref => !ref.automatic && ref.kind !== 'annotated');
 
       // Custom send mode (e.g. Yeaft page): simplified check — no conversation needed
       if (isCustomSend.value) {

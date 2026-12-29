@@ -340,6 +340,30 @@ describe('Creation WebSocket relay', () => {
     expect(frame(agent)).toMatchObject({ op: 'get_writing_state', ownerId: 'user-a', payload });
   });
 
+  it('relays chapter comment reviews only to capable Agents with an authorized model Session', async () => {
+    agent.capabilities.push('creation_inline_writing');
+    const payload = { creationId: 'book', filePath: 'chapter.md', modelSessionId: 'session_author', selectedText: 'Chapter',
+      writing: { mode: 'commentReview', expectedBindingRevision: 'current', comments: [{ id: 'C1', start: 0, end: 7, instruction: 'Revise' }] } };
+    const req = msg({ op: 'inline_edit', payload });
+    await relay.request(client, req);
+    expect(frame(client)).toMatchObject({ errorCode: 'unsupported_capability' });
+    agent.capabilities.push('creation_comment_review');
+    const basic = { ...browser('user-a'), role: 'free' };
+    await relay.request(basic, req);
+    expect(frame(basic)).toMatchObject({ errorCode: 'forbidden' });
+    state.workbenchSessions.set(JSON.stringify(['user-b', agentId, payload.modelSessionId]), {});
+    await relay.request(client, req);
+    expect(frame(client)).toMatchObject({ errorCode: 'forbidden' });
+    await relay.request(client, { ...req, payload: { ...payload, selectedText: 'x'.repeat(5 * 1024 * 1024) } });
+    expect(frame(client)).toMatchObject({ errorCode: 'limit_exceeded' });
+    expect(agent.ws.send).not.toHaveBeenCalled();
+    state.workbenchSessions.set(JSON.stringify(['user-a', agentId, payload.modelSessionId]), {});
+    await relay.request(client, req);
+    expect(frame(agent)).toMatchObject({ op: 'inline_edit', ownerId: 'user-a', modelSessionId: payload.modelSessionId,
+      targetClientId: getClientRelayId(client), payload: { selectedText: payload.selectedText, writing: payload.writing } });
+    expect(frame(agent).payload).not.toHaveProperty('modelSessionId');
+  });
+
   it.each(['request', 'response', 'event'])('closes a revoked session and blocks Creation %s delivery', async kind => {
     client.authToken = issueSessionToken('alice');
     if (kind === 'response') await relay.request(client, msg());

@@ -204,7 +204,7 @@ async function detectCapabilities() {
   }
   capabilities.push(COSMIC_WEB_INTELLIGENCE_CAPABILITY);
   if (supportsIdleRemoteUpgrade()) capabilities.push(IDLE_REMOTE_UPGRADE_CAPABILITY);
-  if (supportsCreationWorkbenchFiles()) capabilities.push('creation_workbench_files', 'creation_reference_chunks', 'creation_reference_safe_write', 'creation_import_source_folder', 'creation_doc_versions', 'creation_doc_versions_enhanced', 'creation_inline_writing');
+  if (supportsCreationWorkbenchFiles()) capabilities.push('creation_workbench_files', 'creation_reference_chunks', 'creation_reference_safe_write', 'creation_import_source_folder', 'creation_doc_versions', 'creation_doc_versions_enhanced', 'creation_inline_writing', 'creation_comment_review');
   // Scenes added after 'session_scenes' shipped are advertised one by one.
   capabilities.push(...Object.values(SESSION_SCENE_CAPABILITIES));
   const pty = await loadNodePty();
