@@ -165,7 +165,8 @@ describe('long task efficiency', () => {
   it('guides incremental, contract-focused validation without removing dependency checks', () => {
     expect(renderSessionScene('software', 'en')).toMatch(/derive test expectations from the original spec.*validation order/);
     expect(renderSessionScene('software', 'zh')).toContain('不从新实现反推');
-    expect(renderSessionScene('software', 'zh')).toMatch(/校验顺序/);
+    expect(renderSessionScene('software', 'zh')).toMatch(/校验顺序.*来源实体和字段.*联动 DOM.*只读值.*必需依赖与启动命令/);
+    expect(renderSessionScene('software', 'en')).toMatch(/dependent DOM fields by source entity.*read-only values.*required dependencies and launch commands/);
     expect(renderSessionScene('software', 'en')).toContain('standard library');
   });
 });

@@ -148,7 +148,9 @@ describe('CLI and loadConfig modelEffort propagation', () => {
     expect(recovery.forEngine(engine)).toBeUndefined();
   });
 
-  it.each([false, true])('delivers a finite Bash exit in stream-json, but not a persistent exit (persistent=%s)', async (persistent) => {
+  it.each(['Bash', 'persistent', 'CodeMode'])('delivers a finite shell exit in stream-json, but not a persistent exit (%s)', async mode => {
+    const persistent = mode === 'persistent';
+    const codeMode = mode === 'CodeMode';
     const yeaftDir = makeTempDir('yeaft-cli-shell-');
     const workDir = makeTempDir('yeaft-cli-shell-work-');
     writeFileSync(join(workDir, 'shell-fixture.cjs'), `const fs = require('node:fs');
@@ -160,7 +162,8 @@ const timer = setInterval(() => {
 setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
     const input = { command: `${process.platform === 'win32' ? '& ' : ''}"${process.execPath}" shell-fixture.cjs`,
       background: true, ...(persistent ? { persistent: true } : {}) };
-    const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'Bash', arguments: JSON.stringify(input), status: 'completed' };
+    const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: codeMode ? 'CodeMode' : 'Bash',
+      arguments: JSON.stringify(codeMode ? { steps: [{ op: 'Bash', ...input, save_as: 'fixture' }] } : input), status: 'completed' };
     const { baseUrl, requests } = await startMockResponsesServer(count => count === 1 ? [
       { type: 'response.output_item.done', output_index: 0, item },
       { type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [item] } },
@@ -170,7 +173,9 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
     ]);
     writeTestConfig(yeaftDir, baseUrl);
     const run = execFileAsync(process.execPath, [CLI_PATH, '--output-format', 'stream-json', '--skip-mcp',
-      '--skip-skills', '--cwd', workDir, 'Run the background fixture.'], { env: cliEnv(yeaftDir), timeout: 20_000 });
+      '--skip-skills', '--cwd', workDir, 'Run the background fixture.'], {
+      env: { ...cliEnv(yeaftDir), YEAFT_EXPERIMENTAL_CODE_MODE: codeMode ? '1' : '0' }, timeout: 20_000,
+    });
     let pending = '';
     run.child.stdout.setEncoding('utf8');
     run.child.stdout.on('data', chunk => {
@@ -198,6 +203,7 @@ setTimeout(() => { clearInterval(timer); }, 8000).unref();`);
       const resultInput = JSON.stringify(requests[2].body.input);
       expect(resultInput).toContain('exitCode: 0');
       expect(resultInput).toContain('FINISHED SHELL FIXTURE');
+      if (codeMode) expect(resultInput).toContain('CodeMode (call_1)');
     }
     expect(JSON.stringify(requests[1].body.input)).not.toContain('FINISHED SHELL FIXTURE');
   }, 25_000);
@@ -323,13 +329,15 @@ if (mode === 'source' || mode === 'recovery') {
     ];
     const { promise: secondCompleted, resolve: markSecondCompleted } = Promise.withResolvers();
     const { baseUrl, requests } = await startMockResponsesServer(async count => {
-      if (count === 1) return output(count, [code('source', 'before', 'after', 'source'), bash('a', 'A', true), bash('b', 'B', true)]);
+      if (count === 1) return output(count, [code('source', 'before', 'after', 'source'),
+        call('CodeMode', 'a', { steps: [{ op: 'Bash', command: command('A'), save_as: 'first', background: true }] }),
+        bash('b', 'B', true)]);
       if (count === 2) return { error: 'SOURCE_FAILED' };
       if (count === 3) {
         // B becomes eligible for rescue while A's first model request is still in flight.
         writeFileSync(join(workDir, 'release-B'), 'yes');
         await secondCompleted;
-        return output(count, [bash('source_replay', 'source', false), bash('first', 'recovery', false)]);
+        return output(count, [bash('source_replay', 'source', false), bash('task_replay', 'A', false), bash('first', 'recovery', false)]);
       }
       if (count === 5) return output(count, [bash('recovery_replay', 'recovery', false), code('second', 'after', 'wrong', 'source')]);
       return null;
@@ -374,7 +382,7 @@ if (mode === 'source' || mode === 'recovery') {
     expect(requests[0].body.tools.some(tool => tool.name === 'CodeMode')).toBe(true);
     expect(requests.slice(2).every(r => !r.body.tools.some(tool => tool.name === 'CodeMode'))).toBe(true);
     expect(final).toContain('not active for this request');
-    expect(JSON.stringify(requests[3].body.input)).toContain('was not dispatched again');
+    expect(JSON.stringify(requests[3].body.input).match(/was not dispatched again/g)).toHaveLength(2);
     expect(readFileSync(join(workDir, 'effect'), 'utf8')).toBe('source\nrecovery\n');
     expect(readFileSync(join(workDir, 'stage.txt'), 'utf8')).toBe('after\n');
   }, 25_000);

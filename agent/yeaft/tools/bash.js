@@ -244,9 +244,9 @@ const bashTool = defineTool({
   description: {
     en: `Run a non-interactive command in the Agent cwd and shell (see runtime_platform; PowerShell or cmd on Windows). No stdin. Timeout: 2 min default, 10 min max. stdout/stderr separately retain head and tail (256KB each); output limits do not stop commands. For full logs use background tasks.
 - In PowerShell prefer native limits (git log -1) or Select-Object -First N -Wait for finite external commands to avoid stopping upstream early.
-- Prefer absolute paths and installed tools. Combine independent checks, preserve failure status and reuse valid results until relevant state changes.
+- Prefer absolute paths and installed tools. Combine short checks, preserve failure status and reuse valid results until relevant state changes.
 - For repeated builds or benchmarks reuse scripts. If allowed, write one parameterized helper in a private temp directory outside the deliverable. Vary arguments or make small edits, avoid secrets and clean up after the last run.
-- Keep short commands (tens of seconds) and start/check/test/cleanup flows in one foreground call. Check termination and cleanup status before retrying.
+- Keep short dependent checks and start/check/test/cleanup flows foreground. Don't chain slow independent checks or race shared outputs. Check termination and cleanup status before retrying.
 - Use background=true for longer finite jobs or parallel work. When automatic delivery is promised, continue independent work or end your response to wait; don't poll or call WaitTask just to collect results. For dev servers and watchers set both background=true and persistent=true; exits won't wake the model.`,
     zh: `执行 Shell 命令并返回输出。
 
@@ -257,11 +257,11 @@ const bashTool = defineTool({
 - PowerShell 优先用 CLI 自带的输出限制（例如用 git log -1，不接 Select-Object -First 1）。对会自行结束的外部命令必须用管道时，加 -Wait，避免提前结束上游命令。
 - 默认超时 2 分钟（最大 10 分钟）
 - 大输出有界保留首尾（每个流 256KB），不因输出上限终止命令；需要持久完整日志时使用后台任务
-- 优先用绝对路径和已有工具。合并独立检查，保留失败状态；相关状态未变化时复用有效验证结果。
+- 优先用绝对路径和已有工具。合并短检查，保留失败状态；相关状态未变化时复用有效验证结果。
 - 反复构建、压测优先复用已有脚本；允许时可在交付范围外的私有临时目录写一次参数化脚本，只改参数或局部逻辑，保留失败状态，不写密钥，用完清理。
 - 避免交互式命令（不支持 stdin）
 - 短时的“启服 + 探活 + 测试/压测 + 清理”优先在单条前台命令内闭环（按当前 shell 的方式清理），避免拆成后台任务反复轮询日志
-- 预计几十秒内完成的命令用前台。耗时较长或可并行执行的一次性测试、构建、基准测试使用 background=true；如果启动结果标明会自动回传，先做其他独立工作，或结束当前回复等待，不要为收结果调用 WaitTask 或轮询。
+- 短且有依赖的检查用前台，独立慢检查不要串成一条命令，也不要并发写同一产物。耗时较长或可并行执行的一次性测试、构建、基准测试使用 background=true；如果启动结果标明会自动回传，先做其他独立工作，或结束当前回复等待，不要为收结果调用 WaitTask 或轮询。
 - 开发服务器、watcher 等常驻进程同时设置 background=true 和 persistent=true，退出不唤回模型。
 - 前台命令的超时和清理状态会返回给你；由你决定检查、重试、停止或改用后台任务
 - stderr 单独捕获并包含在结果中`
@@ -272,12 +272,12 @@ const bashTool = defineTool({
 In PowerShell prefer CLI-native output limits (e.g. git log -1), or use Select-Object -First N -Wait for finite external commands.
 Put independent read-only tool calls in the same response. Combine related shell checks in one command when no model decision is needed between steps. For verification, run focused assertions for the requested behavior, not just diagnostic prints; preserve exit status and show only useful evidence.
 For repeated builds or benchmarks reuse scripts; if allowed, write a private temporary helper outside the deliverable once, vary arguments, preserve failures and clean up. Never embed secrets.
-Keep short commands (tens of seconds) and start/check/test/cleanup flows in one foreground call. Use background=true for longer finite jobs or concurrent work; when automatic delivery is promised, continue independent work or end your response to wait without polling. Set background=true and persistent=true for dev servers or watchers that must not wake the model. Inspect termination status before retrying.`,
+Keep short dependent checks and start/check/test/cleanup flows foreground. Don't chain slow independent checks or race shared outputs. Use background=true for longer finite jobs or concurrent work; when automatic delivery is promised, continue independent work or end your response to wait without polling. Set background=true and persistent=true for dev servers or watchers that must not wake the model. Inspect termination status before retrying.`,
       zh: `在 Agent 的工作目录用当前 Shell 执行命令（见 runtime_platform；Windows 使用 PowerShell 或 cmd）。不支持 stdin；默认超时 2 分钟、最多 10 分钟；分别保留 stdout/stderr 的头尾。
 PowerShell 优先使用命令自带的输出限制（例如 git log -1）；对会自行结束的外部命令用 Select-Object -First N 时加 -Wait。
 同一轮发出彼此独立的只读工具调用。不需要模型在中间做决定时，把相关 Shell 检查合在一条命令里。验证时用针对用户要求的断言，而不是只打印诊断信息；保留退出状态，只输出有用证据。
 反复构建、压测复用脚本；允许时可在交付范围外的私有临时目录写一次脚本，只改参数，保留失败状态，不写密钥，用完清理。
-几十秒内的短命令和启服、探活、测试、清理闭环用一次前台调用。耗时较长或可并行的一次性任务用 background=true；如果会自动回传结果，先做其他独立工作或结束当前回复等待，不要轮询。开发服务器或 watcher 同时设置 background=true 和 persistent=true，退出不唤回模型；超时后先确认进程清理状态再重试。`,
+短且有依赖的检查和启服、探活、测试、清理闭环用前台。独立慢检查不要串成一条命令，也不要并发写同一产物。耗时较长或可并行的一次性任务用 background=true；如果会自动回传结果，先做其他独立工作或结束当前回复等待，不要轮询。开发服务器或 watcher 同时设置 background=true 和 persistent=true，退出不唤回模型；超时后先确认进程清理状态再重试。`,
     },
   },
   parameters: {

@@ -1,6 +1,5 @@
 import { defineTool } from './types.js';
 import { isToolErrorOutput, toolErrorEffect } from './registry.js';
-import { argsHashOf } from '../tool-folding/index.js';
 import bash from './bash.js';
 import fileRead from './file-read.js';
 import applyPatch from './apply-patch.js';
@@ -14,7 +13,7 @@ const variants = [
   [fileRead, { file_path: string, contains: string }, ['file_path']],
   [fileEdit, { file_path: string, old_string: string, new_string: { type: 'string' } }],
   [applyPatch, { patch: string }],
-  [bash, { command: string, save_as: string, use_script: string, old_string: string, new_string: { type: 'string' } }, []],
+  [bash, { command: string, save_as: string, use_script: string, old_string: string, new_string: { type: 'string' }, background: { type: 'boolean' } }, []],
   [viewImage, { file_path: string }],
 ];
 const instructions = variants.map(([tool, fields, required = Object.keys(fields)]) => ({
@@ -24,7 +23,7 @@ const instructions = variants.map(([tool, fields, required = Object.keys(fields)
 const readPlan = input => Array.isArray(input?.steps) && input.steps.every(step => step?.op === 'FileRead');
 
 // Resolve immutable references before any edit. Permission checks, the retry
-// journal and the Bash executor all see the same expanded foreground command.
+// journal and the Bash executor all see the same expanded command.
 function resolveScript({ command, save_as, use_script, old_string, new_string }, ctx) {
   if ((command != null) === (use_script != null)) throw new Error('Supply command or use_script, not both.');
   if ((old_string != null || new_string != null) && (!use_script || !old_string || new_string == null)) {
@@ -65,14 +64,27 @@ function compile(input, id, ctx) {
     const kind = variants.findIndex(([tool]) => tool.name === step?.op);
     const schema = instructions[kind];
     if (!schema || !schema.required.every(k => Object.hasOwn(step, k)) || !Object.entries(step).every(([k, v]) => {
+      if (!Object.hasOwn(schema.properties, k)) return false;
+      if (schema.properties[k].type === 'boolean') return typeof v === 'boolean';
       bytes += typeof v === 'string' ? Buffer.byteLength(v) : 0;
-      return Object.hasOwn(schema.properties, k) && typeof v === 'string' && !v.includes('\0')
+      return typeof v === 'string' && !v.includes('\0')
         && (!schema.properties[k].minLength || v.length > 0) && bytes <= 65536;
     })) throw new Error(`Invalid fields or program too large at step ${index + 1}.`);
     const { op, contains, ...args } = step;
     const childInput = op === 'Bash' ? resolveScript(args, ctx) : args;
+    if (op === 'Bash' && args.background === true) {
+      if (index !== steps.length - 1) throw new Error('Background Bash must be last. Inspect artifacts after completion.');
+      if (!canDeliver(ctx)) throw new Error('Automatic background delivery unavailable. Use foreground Bash.');
+      childInput.background = true;
+      if (args.save_as || args.use_script) childInput.taskTitle = `CodeMode: ${args.save_as || args.use_script}`;
+    }
     return { tool: variants[kind][0], contains, save: step.save_as, call: { id: `${id}:${index + 1}`, name: op, input: childInput } };
   });
+}
+
+function canDeliver(ctx) {
+  return ctx.canDeliverShellTaskResult === true && typeof ctx.taskManager?.startShellTask === 'function'
+    && typeof ctx.registerAsyncTask === 'function';
 }
 
 function excerpt(output, contains) {
@@ -94,7 +106,7 @@ async function execute(input, ctx) {
     if (scope.registry.get(call.name) !== tool || !scope.allowed(call)) throw new Error(`${call.name} is unavailable.`);
     const block = scope.progress.blocked(call);
     if (block) throw new Error(block);
-    if (scope.prior?.has(`${call.name}:${argsHashOf(call.input)}`)) throw new Error(`${call.name} already ran before retry.`);
+    if (scope.prior?.has(scope.retryKey(call))) throw new Error(`${call.name} already ran before retry.`);
   };
   try {
     const program = compile(input, ctx.currentToolCall().id, ctx);
@@ -105,12 +117,20 @@ async function execute(input, ctx) {
       ctx.signal?.throwIfAborted();
       check(step);
       if (!scope.canContinue(!tool.isReadOnly(call.input))) throw new Error('Batch stopped: review workspace rules and state before proceeding.');
-      let output;
+      let output, taskId;
       let isError = true;
+      const startedAt = performance.now();
       try {
         const child = scope.context(call);
         // A filtered or bounded excerpt is not proof the model saw the entire range.
         if (call.name === 'FileRead') child.fileReadObservations = null;
+        if (call.input.background === true) {
+          // Child ids have no provider/UI row. Bind delivery to the one visible call.
+          child.registerAsyncTask = id => {
+            taskId = id;
+            ctx.registerAsyncTask(id);
+          };
+        }
         // Keep explicitly named text even for a failed build, never its output.
         if (step.save) ctx.turnTools.scripts.set(step.save, { cwd: ctx.cwd, text: call.input.command });
         output = await scope.registry.execute(call.name, call.input, child);
@@ -122,13 +142,23 @@ async function execute(input, ctx) {
         const readOnly = tool.isReadOnly(call.input);
         if (!readOnly && (!isError || toolErrorEffect(output) !== 'none')) errorEffect = 'unknown';
         scope.progress.observe({ call, output, isError, readOnly });
-        if (!readOnly && !isError) scope.completed?.add(`${call.name}:${argsHashOf(call.input)}`);
+        if (!readOnly && !isError) scope.completed?.add(scope.retryKey(call));
       }
       if (call.name === 'ViewImage' && !isError) {
         // Only the final, authenticated ViewImage result can supply binary parts.
         return JSON.stringify({ ...JSON.parse(output), results: [...results, { op: call.name, ok: true }] });
       }
-      results.push({ op: call.name, ok: !isError, ...(step.save && { saved: step.save }), output: excerpt(output, isError ? null : contains) });
+      const result = { op: call.name, ok: !isError, ...(step.save && { saved: step.save }), output: excerpt(output, isError ? null : contains) };
+      if (taskId) Object.assign(result, { taskId, status: 'started' });
+      // Only suggest overlap for future independent checks; never detach a running step.
+      if (call.name === 'Bash' && !call.input.background && step === program.at(-1) && canDeliver(ctx)
+          && performance.now() - startedAt >= 15000 && !ctx.turnTools.backgroundHinted) {
+        ctx.turnTools.backgroundHinted = true;
+        result.hint = ctx.config?.language?.startsWith('zh')
+          ? '下一项独立的一次性检查可在末步 Bash 设置 background:true。有依赖的检查保留前台。'
+          : 'For the next independent finite check, set background:true on the last Bash step. Keep dependent checks in the foreground.';
+      }
+      results.push(result);
       if (isError) return fail(`${call.name} failed at step ${results.length}; remaining steps were not executed.`);
     }
     return JSON.stringify({ results });
@@ -141,11 +171,12 @@ async function execute(input, ctx) {
 export default defineTool({
   name: 'CodeMode',
   description: {
-    en: 'Experimental bounded program, 2–6 steps. Use [FileEdit or ApplyPatch →] foreground Bash [→ ViewImage], or multiple FileRead steps with optional literal line filter contains. Stops on error, no rollback. Each text result capped at 4096 chars. No JS or variable expansion between steps. A single Bash step may also run and save a non-sensitive command (save_as: fresh name, up to 8 per query, retained even on failure), or run use_script instead of command with an optional unique literal old_string/new_string edit. Each runs immediately; never replay side effects.',
-    zh: '实验性受限编排，2–6 步。可先 FileEdit 或 ApplyPatch，再前台 Bash，最后可 ViewImage；或多次 FileRead，用 contains 按字面量筛行。失败即停，不回滚。每步文本最多 4096 字符。不执行 JS，不在步骤间插值。也可单步 Bash 执行并用 save_as 保存非敏感命令（本轮最多 8 个新名称，失败仍保存），或用 use_script 替代 command，可用 old_string/new_string 做一次唯一字面替换。每次立即执行，勿重放副作用。',
+    en: 'Experimental bounded program, 2–6 steps. Use [FileEdit or ApplyPatch →] Bash [→ ViewImage]. For independent finite builds/tests, set background:true on the final Bash step instead of chaining slow checks. Launch is not success; continue independent work or end your response to await automatic results. Keep dependencies foreground. Or use multiple FileRead steps with optional literal line filter contains. Stops on error, no rollback. Each text result capped at 4096 chars. No JS or variable expansion between steps. A single Bash step may also run and save a non-sensitive command (save_as: fresh name, up to 8 per query, retained even on failure), or run use_script instead of command with an optional unique literal old_string/new_string edit. Each runs immediately; never replay side effects.',
+    zh: '实验性受限编排，2–6 步。可先 FileEdit 或 ApplyPatch，再 Bash，最后可 ViewImage。独立的一次性构建或测试用末步 Bash 的 background:true，勿串起多个慢检查。启动不代表成功，继续独立工作或结束回复等待自动回传；有依赖时用前台。或多次 FileRead，用 contains 按字面量筛行。失败即停，不回滚。每步文本最多 4096 字符。不执行 JS，不在步骤间插值。也可单步 Bash 执行并用 save_as 保存非敏感命令（本轮最多 8 个新名称，失败仍保存），或用 use_script 替代 command，可用 old_string/new_string 做一次唯一字面替换。每次立即执行，勿重放副作用。',
   },
   parameters: { type: 'object', properties: { steps: { type: 'array', minItems: 1, maxItems: 6, items: { anyOf: instructions } } }, required: ['steps'] },
   isReadOnly: readPlan,
+  mayMutateWorkspaceAfterReturn: input => input?.steps?.some(step => step?.op === 'Bash' && step.background === true),
   isDestructive: input => !readPlan(input),
   timeoutMs: 0, // Each finite step owns its timeout. Never detach a still-running chain on an outer timer.
   execute,
