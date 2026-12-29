@@ -59,6 +59,7 @@ function correctedEdits(draft, edits) {
 export function fileEditMutationInput(input, turnTools) {
   if (!Array.isArray(input?.edits) || input.edits.length > MAX_EDITS) return input;
   const draft = turnTools?.editDrafts?.get(input.draft_id);
+  if (input.draft_id !== undefined && !draft) return input;
   const edits = draft ? correctedEdits(draft, input.edits) : input.edits;
   if (!edits || !edits.every(edit => edit && typeof edit === 'object')) return input;
   const version = typeof input.expected_version === 'string' ? input.expected_version.toLowerCase() : undefined;
@@ -542,6 +543,12 @@ Set replace_all: true only when every matching occurrence should change. LF and 
       let result;
       let failure;
       let getDraftSource;
+      let fenceKeys;
+      const checkFence = () => {
+        if (fenceKeys?.some(key => turnTools.uncertainFiles?.has(key))) {
+          throw new Error('Pending or uncertain write to this file. Inspect its state and do not retry in this turn.');
+        }
+      };
       try {
         check();
         const requestedParent = dirname(absPath);
@@ -551,6 +558,13 @@ Set replace_all: true only when every matching occurrence should change. LF and 
         const path = join(parent, basename(absPath));
         const entry = await lstat(path, STAT);
         checkEntry(entry);
+        // Unlike a completed mutation key, an uncertain write must not become
+        // repeatable by omitting the version, splitting/reordering edits or
+        // changing path spelling. Fence the file itself through handle close.
+        if (turnTools) {
+          fenceKeys = [digestOf(path), digestOf(`${entry.dev}:${entry.ino}`)];
+          checkFence();
+        }
         const overlay = process.platform === 'linux' && (await statfs(path)).type === OVERLAYFS;
         check();
         file = await open(path, (overlay ? constants.O_RDONLY : constants.O_RDWR) | SAFE_OPEN);
@@ -564,8 +578,13 @@ Set replace_all: true only when every matching occurrence should change. LF and 
         } : undefined;
         result = await editSnapshot({ file, openForCommit, path, absPath, requestedParent, parent, directory, snapshot,
           replacements, batch, target, expectedVersion: expected_version, draft, stop, check, start: () => {
+            checkFence();
             admit();
             attempted = true;
+            if (turnTools) {
+              const fences = turnTools.uncertainFiles ??= new Set();
+              for (const key of fenceKeys) fences.add(key);
+            }
           },
         });
         if (result.matchFailure && canSaveDraft) getDraftSource = () => {
@@ -586,6 +605,11 @@ Set replace_all: true only when every matching occurrence should change. LF and 
         } catch (error) {
           failure = new Error(`${failure ? `${failure.message}. ` : ''}Could not close the file: ${error.message}`);
         }
+      }
+      // Only a confirmed clean close releases this reservation. Otherwise
+      // the next independent user query gets a new set after verification.
+      if (turnTools && attempted && !failure) {
+        for (const key of fenceKeys) turnTools.uncertainFiles.delete(key);
       }
       if (!failure && result.matchFailure) {
         const [error, hint, edit_indices] = result.matchFailure;

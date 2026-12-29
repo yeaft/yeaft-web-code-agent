@@ -96,6 +96,7 @@ export function createCliTaskRecovery({ loadTaskResult } = {}) {
       taskResults: new Map(),
       omittedTasks: 0,
       mutationKeys: new Set(),
+      uncertainFiles: new Set(),
     };
     const snapshot = {
       turnId: null,
@@ -109,7 +110,7 @@ export function createCliTaskRecovery({ loadTaskResult } = {}) {
       for await (const event of engine.query({
         ...options,
         ...(recoveryChain ? { cliTaskRecovery: true } : {}),
-        cliTaskMutationJournal: { keys: chain.mutationKeys, suppress: Boolean(recoveryChain) },
+        cliTaskMutationJournal: { keys: chain.mutationKeys, uncertainFiles: chain.uncertainFiles, suppress: Boolean(recoveryChain) },
       })) {
         if (event.type === 'turn_start') {
           snapshot.turnId ||= event.turnId;

@@ -2731,7 +2731,8 @@ export class Engine {
       : new Set(registeredToolNames);
     const discoveredToolNames = resume?.discoveredToolNames ?? new Set();
     // Never attach temporary programs or edit drafts to a Session, registry or retry checkpoint.
-    const turnTools = {};
+    // Only opaque uncertain-write guards follow automatic recovery, not editable content.
+    const turnTools = { uncertainFiles: retryLifecycle.cliTaskMutationJournal?.uncertainFiles ?? new Set() };
     const previewSearch = process.env.YEAFT_EXPERIMENTAL_TOOL_PREVIEW === '1';
     const discoveryTraversals = resume?.discoveryTraversals ?? new Map();
     const currentDiscoverableTools = () => this.#toolRegistry

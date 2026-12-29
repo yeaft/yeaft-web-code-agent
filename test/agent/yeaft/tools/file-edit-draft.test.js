@@ -4,7 +4,8 @@ import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decodeResponsesInput, encodeResponsesInput, projectResponsesTools } from '../../../../agent/yeaft/llm/responses-tool-schema.js';
-import fileEdit from '../../../../agent/yeaft/tools/file-edit.js';
+import { createHash } from 'node:crypto';
+import fileEdit, { fileEditMutationInput } from '../../../../agent/yeaft/tools/file-edit.js';
 import { ToolRegistry } from '../../../../agent/yeaft/tools/registry.js';
 
 // The schema codec only uses the transport adapter's error class.
@@ -176,6 +177,37 @@ describe('FileEdit turn-scoped draft corrections', () => {
     expect(result).not.toHaveProperty('draft_id');
     expect(await retry(failure)).toMatchObject({ errorEffect: 'none', error: expect.stringContaining('unavailable') });
     expect(read()).toBe(source);
+  });
+
+  it('fences an uncertain real commit across changes to version, order, path, batch shape and recovery', async () => {
+    const a = edit('A', 'AA', { replace_all: true });
+    const b = edit('B', 'BB', { replace_all: true });
+    const failure = await start([a, edit('B', 'BB')]);
+    const originalOpen = open.getMockImplementation();
+    open.mockImplementationOnce(async (...args) => {
+      const file = await originalOpen(...args);
+      const close = file.close.bind(file);
+      vi.spyOn(file, 'close').mockImplementationOnce(async () => {
+        await close();
+        throw new Error('injected close error after successful sync');
+      });
+      return file;
+    });
+    const expected_version = createHash('sha256').update(source).digest('hex').slice(0, 16);
+    expect(await retry(failure, [{ ...b, index: 1 }], { expected_version })).toMatchObject({ errorEffect: 'unknown' });
+    expect(read()).toBe('AA BB BB C\r\n');
+    for (const input of [{ edits: [a, b] }, { edits: [b, a] }, { ...a, file_path: './source.txt' }, { edits: [a] }]) {
+      expect(await run(input)).toMatchObject({ errorEffect: 'none', error: expect.stringMatching(/uncertain/) });
+    }
+    expect(await run(a, { turnTools: { uncertainFiles: turnTools.uncertainFiles } })).toHaveProperty('error');
+    expect(read()).toBe('AA BB BB C\r\n');
+    expect(await run({ ...edit('C', 'D') }, { turnTools: {} })).toHaveProperty('success', true);
+  });
+
+  it('does not equate inaccessible draft corrections with a valid complete batch', () => {
+    const input = { file_path: fileName, edits: initial };
+    const invalid = { ...input, draft_id: 'missing' };
+    expect(fileEditMutationInput(invalid, turnTools)).not.toEqual(fileEditMutationInput(input, turnTools));
   });
 
   it('projects as native Strict fields; omission round-trips for old calls and index zero for retries', async () => {
