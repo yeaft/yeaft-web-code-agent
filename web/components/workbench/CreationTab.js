@@ -823,7 +823,7 @@ export default {
               @update:content="onDocContentUpdate"
               @composition-change="onDocCompositionChange"
               @update:doc-status="onDocStatusChange"
-              @save="saveDoc()"
+              @save="done => saveDoc().finally(done)"
               @reload-from-disk="reloadActiveDocFromDisk"
               @overwrite-disk="overwriteActiveDocOnDisk"
               @verify-unconfirmed-apply="verifyUnconfirmedApplyOnActiveDoc"

@@ -4,6 +4,7 @@ import { getLocale } from '../../utils/i18n.js';
 import InlineActions from './InlineActions.js';
 import InlineDesk from './InlineDesk.js';
 import { useInlineCanvas } from './inline-canvas.js';
+import { hintedChange } from '../../utils/inline-ranges.js';
 import { readCreationResume, writeCreationResume } from '../../utils/creation-resume.js';
 import {
   addCanvasContextRef, addVersionExcerptRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection,
@@ -297,15 +298,21 @@ export function normalizedOffsetToRawOffset(rawContent, normOffset) {
 
 // Textareas expose LF offsets. Splice only the changed span back into the raw
 // document so typing elsewhere cannot rewrite existing CRLF or mixed endings.
-export function spliceEditorInput(raw, value) {
+export function spliceEditorInput(raw, value, hint) {
   if (!raw.includes('\r')) return value;
   const previous = raw.replace(/\r\n?/g, '\n');
   if (previous === value) return raw;
-  let start = 0, end = previous.length, nextEnd = value.length;
-  while (start < end && start < nextEnd && previous[start] === value[start]) start++;
-  while (end > start && nextEnd > start && previous[end - 1] === value[nextEnd - 1]) {
-    end--;
-    nextEnd--;
+  // Use the same verified edit as trackRanges, but in textarea (LF) space.
+  // A longest-prefix guess can delete the wrong line in CRLF/LF duplicates.
+  const change = hintedChange(previous, value, hint);
+  let start = change?.start ?? 0, end = change?.end ?? previous.length;
+  let nextEnd = end + value.length - previous.length;
+  if (!change) {
+    while (start < end && start < nextEnd && previous[start] === value[start]) start++;
+    while (end > start && nextEnd > start && previous[end - 1] === value[nextEnd - 1]) {
+      end--;
+      nextEnd--;
+    }
   }
   const newline = raw.match(/\r\n|[\r\n]/)[0];
   return raw.slice(0, normalizedOffsetToRawOffset(raw, start))
@@ -721,7 +728,7 @@ export default {
 
             <button v-if="writing.supported && !compareStageVisible" type="button" class="canvas-tool-btn canvas-comments" @mousedown.prevent
               :aria-expanded="desk?.open && desk.commentsOpen && !focusWriting" :class="{ active: desk?.open && desk.commentsOpen && !focusWriting }"
-              :disabled="!desk?.ready" :title="$t('creation.writing.comments')" :aria-label="$t('creation.writing.comments')" @click="toggleComments()">
+              :disabled="!desk?.ready && !desk?.syncError" :title="$t('creation.writing.comments')" :aria-label="$t('creation.writing.comments')" @click="toggleComments()">
               <NavigationIcon name="comment" /><span>{{ $t('creation.writing.comments') }}</span>{{ desk?.comments.length || '' }}{{ desk?.syncError ? ' !' : '' }}
             </button>
             <template v-if="writing.supported && docMode === 'edit' && !compareStageVisible">
@@ -1153,7 +1160,7 @@ export default {
             <div v-else class="canvas-doc-editor-wrap" @focusout="rememberDocPosition" @keyup="rememberDocPosition">
               <article v-if="writing.previewTask" class="writing-preview" :style="{fontSize: docFontSize + 'px'}"><span>{{ file.content.slice(0, writing.previewTask.start) }}</span><mark ref="previewMark"><template v-if="desk.preview === 'diff'"><span v-for="(part,i) in writing.changes" :key="i" :class="'writing-' + part.type">{{ part.text }}</span></template><template v-else>{{ desk.preview === 'original' ? writing.previewTask.original : writing.previewTask.replacement }}</template></mark><span>{{ file.content.slice(writing.previewTask.end) }}</span></article>
               <div v-if="writing.highlights.length" aria-hidden="true" ref="commentMirror" class="comment-mirror"
-                :style="{ fontSize: docFontSize + 'px' }"><span v-for="(part, index) in writing.highlights" :key="index" :class="{ 'comment-highlight': part.mark }">{{ part.text }}</span></div>
+                :style="{ fontSize: docFontSize + 'px' }"><span v-for="(part, index) in writing.highlights" :key="index" :class="{ 'comment-highlight': part.mark, 'comment-active': part.active }">{{ part.text }}</span></div>
               <textarea v-show="!writing.previewTask"
                 ref="editorRef"
                 class="canvas-doc-editor"
@@ -1188,7 +1195,7 @@ export default {
             :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :resume-view-key="resumeViewKey"
             :file="file" :file-path="persistedDocKey" :model-session-id="modelSessionId" :route-key="routeKey" :category="category"
             :editor="editorRef" :reading="docMode === 'read'" :selection="writing.target" :markdown-paths="markdownPaths" :disabled="versionApplyInFlight || binaryDocument"
-            @change="writing.publish" @dismiss="writing.dismiss" @resume="writing.resume" @locate="writing.locate" />
+            @change="writing.publish" @save-comment="$emit('save', $event)" @dismiss="writing.dismiss" @resume="writing.resume" @locate="writing.locate" />
 
           <!-- Document Versions & Compare Panel (mutually exclusive with Review) -->
           <PaneResizeHandle v-if="panes.wide && panes.side && !panes.stack" class="canvas-side-resize"
@@ -1910,10 +1917,7 @@ export default {
       isMarkdown.value ? extractHeadings(props.file?.content || '') : []
     ));
 
-    const sanitizedDocHtml = Vue.computed(() => {
-      // Reactive dependency so Markdown re-renders when parent finishes loading workspace previews
-      void props.mediaUrlVersion;
-      const content = props.file?.content;
+    const renderDocument = content => {
       if (binaryDocument.value || typeof content !== 'string' || !content) return '';
       if (isMarkdown.value) {
         let rawHtml = '';
@@ -1935,6 +1939,11 @@ export default {
         .map(block => `<p>${escapeHtml(block).replace(/\r?\n/g, '<br>')}</p>`)
         .join('');
       return sanitizeCreationHtml(paragraphs);
+    };
+    const sanitizedDocHtml = Vue.computed(() => {
+      // Reactive dependency so Markdown re-renders when parent finishes loading workspace previews
+      void props.mediaUrlVersion;
+      return renderDocument(props.file?.content);
     });
 
     const onMarkdownClick = (event) => {
@@ -2443,7 +2452,7 @@ export default {
       },
       set: value => {
         if (!binaryDocument.value) emit('update:content', writing.supported
-          ? spliceEditorInput(props.file.content || '', value) : value);
+          ? spliceEditorInput(props.file.content || '', value, writing.takeInputHint()) : value);
       },
     });
     let composingFile = null;
@@ -2534,17 +2543,40 @@ export default {
       docScrollRef, closeSelectionPopover, onEditorSelectionChange, normalizedOffsetToRawOffset, showCanvasNotice });
     const writing = Vue.reactive(inline);
     const focusWriting = Vue.ref(false);
+    // Verify the source candidate against the actual rendered Range. A single
+    // literal match elsewhere is not evidence (e.g. Rain **falls**. / Rain falls.).
+    // Probe an inert render only on explicit comment creation, not on selection.
+    function matchesReader(span) {
+      const container = readerContentRef.value, selection = window.getSelection();
+      if (!container || !selection?.rangeCount || selection.isCollapsed) return false;
+      const range = selection.getRangeAt(0);
+      if (!container.contains(range.commonAncestorContainer)) return false;
+      const selected = range.toString(), label = selected.trim();
+      if (!label || label !== span.original.replace(/\r\n?/g, '\n')) return false;
+      const prefix = document.createRange();
+      prefix.selectNodeContents(container);
+      prefix.setEnd(range.startContainer, range.startOffset);
+      const offset = prefix.toString().length + selected.length - selected.trimStart().length;
+      const source = props.file.content, text = container.textContent;
+      const marker = '\uE000';
+      if (source.includes(marker) || text.includes(marker)) return false;
+      const probe = document.createElement('template');
+      probe.innerHTML = renderDocument(source.slice(0, span.start) + marker + span.original + marker + source.slice(span.end));
+      return probe.content.textContent === text.slice(0, offset) + marker + label + marker + text.slice(offset + label.length);
+    }
     function addComment() {
       const span = docMode.value === 'read' ? { start: selectionBar.rawStart, end: selectionBar.rawEnd, original: selectionBar.text } : writing.capture();
-      if (!Number.isInteger(span?.start) || !span.original.trim() || props.file.content.slice(span.start, span.end) !== span.original) {
+      if (!Number.isInteger(span?.start) || !span.original.trim() || props.file.content.slice(span.start, span.end) !== span.original
+        || (docMode.value === 'read' && !matchesReader(span))) {
         return showCanvasNotice(t('creation.writing.commentRange'));
       }
       focusWriting.value = false;
+      clearStagedSelection();
       writing.desk?.beginComment(span);
     }
     async function toggleComments(review = false) {
       const desk = writing.desk;
-      if (!desk?.ready) return;
+      if (!desk?.ready && (review || !desk?.syncError)) return;
       if (!review && desk.open && desk.commentsOpen && !focusWriting.value) return desk.close();
       focusWriting.value = false;
       if (review) reviewOpen.value = false;

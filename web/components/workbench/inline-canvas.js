@@ -40,7 +40,8 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
     for (const note of desk.value.comments) {
       if (note.conflict || note.end <= offset || text.slice(note.start, note.end) !== note.original) continue;
       if (offset < note.start) parts.push({ text: normalized(text.slice(offset, note.start)) });
-      parts.push({ text: normalized(text.slice(Math.max(offset, note.start), note.end)), mark: true });
+      parts.push({ text: normalized(text.slice(Math.max(offset, note.start), note.end)), mark: true,
+        active: desk.value.open && desk.value.current === note });
       offset = note.end;
     }
     if (parts.length) parts.push({ text: normalized(text.slice(offset)) + '\u200b' });
@@ -71,12 +72,22 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
     const end = normalizedOffsetToRawOffset(text, editor.selectionEnd);
     return { start, end, original: text.slice(start, end) };
   }
+  let inputHint;
   function beforeInput(e) {
+    inputHint = null;
     if (!desk.value) return;
     const pos = capture();
-    if (pos) desk.value.beforeInput({ ...pos, inputType: e.inputType });
+    if (pos) {
+      inputHint = { start: e.target.selectionStart, end: e.target.selectionEnd, inputType: e.inputType };
+      desk.value.beforeInput({ ...pos, inputType: e.inputType });
+    }
     dismiss();
     target.value = null;
+  }
+  function takeInputHint() {
+    const hint = inputHint;
+    inputHint = null;
+    return hint;
   }
   function dismiss() { cursor.value = false; closeSelectionPopover(); }
   function resume(offset) {
@@ -95,7 +106,9 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
       const pos = normalized(props.file.content.slice(0, item.start)).length;
       editor.focus({ preventScroll: true });
       editor.scrollTop = Math.max(0, caretY(editor, pos) - editor.clientHeight / 3);
-      editor.setSelectionRange(pos, pos + normalized(item.original).length);
+      // A comment has its own highlight. A native selection would trigger
+      // the quick edit toolbar and attach this passage to the chat composer.
+      editor.setSelectionRange(pos, item.kind === 'comment' ? pos : pos + normalized(item.original).length);
       nextTick(dismiss);
     }
   }
@@ -194,5 +207,5 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
     return false;
   }
   return { desk, actions, popup, cursor, key, supported, target, previewTask, previewMark, changes, dismiss, resume,
-    capture, highlights, scrollHighlights, commentMirror, selected, beforeInput, invoke, action, locate, publish, keydown, contextMenu, guard };
+    capture, highlights, scrollHighlights, commentMirror, selected, beforeInput, takeInputHint, invoke, action, locate, publish, keydown, contextMenu, guard };
 }

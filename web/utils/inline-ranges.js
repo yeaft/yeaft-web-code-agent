@@ -20,7 +20,7 @@ function before(a, b) {
   return a.end <= b.start && !overlaps(a, b);
 }
 
-function hintedChange(previous, next, hint) {
+export function hintedChange(previous, next, hint) {
   if (!hint || !Number.isSafeInteger(hint.start) || !Number.isSafeInteger(hint.end) ||
       hint.start < 0 || hint.start > hint.end || hint.end > previous.length) return null;
   let { start, end } = hint;

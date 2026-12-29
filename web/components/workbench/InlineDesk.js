@@ -18,7 +18,7 @@ export default {
     category: String, routeKey: String, resumeViewKey: String, file: Object, disabled: Boolean,
     editor: Object, selection: Object, markdownPaths: Array, workspaceFiles: Array, sourceBusy: Function, reading: Boolean,
   },
-  emits: ['change', 'resume', 'locate', 'dismiss'],
+  emits: ['change', 'resume', 'locate', 'dismiss', 'save-comment'],
   setup(props, { emit }) {
     const tr = key => t(`creation.writing.${key}`);
     const flow = useInlineWorkflow(props, useCreationsStore(), emit, tr);
@@ -27,7 +27,7 @@ export default {
     const queuePaneId = `writing-queue-${Vue.useId()}`;
     const queueSize = Vue.computed(() => Number.isInteger(state.board.queueHeight) ? state.board.queueHeight : queueSplit.defaultSize);
     const queueStyle = Vue.computed(() => paneSplitStyle(queueSize.value, queueSplit));
-    const label = item => item.action === 'comment' ? tr('comment') : inlineActionById(item.action) ? t(`creation.actions.${item.action}`) : item.action;
+    const label = item => item.kind === 'comment' ? tr('comment') : inlineActionById(item.action) ? t(`creation.actions.${item.action}`) : item.action;
     const commentBox = Vue.ref(null);
     Vue.watch(() => [flow.open.value, flow.commentsOpen.value, flow.draft.value, current.value], () => {
       if (flow.open.value && flow.commentsOpen.value && !current.value) Vue.nextTick(() => commentBox.value?.focus());
@@ -61,7 +61,7 @@ export default {
     <PaneResizeHandle v-if="!reading && ready && state.board.open && open" class="writing-queue-resize" horizontal pane="next"
       v-bind="queueSplit" :controls="queuePaneId" :label="tr('title')"
       :model-value="queueSize" @update:model-value="state.board.queueHeight = $event" />
-    <aside v-show="open" :id="queuePaneId" class="writing-desk" :aria-label="tr(commentsOpen ? 'comments' : 'title')" @keydown.esc.stop="close">
+    <aside v-show="open" :id="queuePaneId" class="writing-desk" :inert="busy && !!state.board.commentEdit" :aria-label="tr(commentsOpen ? 'comments' : 'title')" @keydown.esc.stop="close">
       <header class="writing-bar">
         <button v-if="commentsOpen" type="button" class="btn-ghost" @click="showComments"><NavigationIcon :name="current ? 'back' : 'comment'" /> {{ tr('comments') }} · {{ comments.length }}</button>
         <button v-else type="button" class="btn-ghost" @click="show()">{{ tr('title') }} · {{ pending.length }}</button>
@@ -174,7 +174,7 @@ export default {
           </form>
           <template v-if="!reading">
             <div v-if="!draft" class="writing-row">
-              <button v-if="batch" class="btn-secondary" @click="stopAll">{{ tr('cancel') }}</button>
+              <button v-if="batch" class="btn-secondary" @click="cancelBatch">{{ tr('cancel') }}</button>
               <button v-else-if="comments.length" class="btn-primary" :disabled="busy || blocked() || !reviewable.length" @click="processBatch(false, true)">{{ tr('reviewComments') }} · {{ reviewable.length }}</button>
               <button v-if="selection?.original?.trim()" class="btn-ghost" @click="beginComment(selection)">{{ tr('addComment') }}</button>
             </div>
@@ -196,7 +196,7 @@ export default {
         </template>
         <template v-else>
           <div v-if="pending.length" class="writing-row">
-            <button v-if="batch" class="btn-secondary" @click="stopAll">{{ tr('cancel') }}</button>
+            <button v-if="batch" class="btn-secondary" @click="cancelBatch">{{ tr('cancel') }}</button>
             <template v-else>
               <button class="btn-primary" @click="processBatch()">{{ tr(checked.length ? 'selected' : 'all') }}</button>
               <button class="btn-ghost" :disabled="!selection || selection.start === selection.end" @click="processBatch(true)">{{ tr('selection') }}</button>
@@ -217,8 +217,8 @@ export default {
             <button class="btn-ghost" @click="state.locks.splice(i,1)">{{ tr('unlock') }}</button>
           </div>
           <button v-if="state.history.length" class="btn-secondary" :disabled="busy" @click="undo(state.history.at(-1))">{{ tr('undo') }}</button>
-          <details v-if="state.tasks.some(x => x.action !== 'comment')"><summary>{{ tr('history') }}</summary>
-            <div v-for="item in state.tasks.filter(x => x.action !== 'comment' && ['rejected','accepted'].includes(x.status))" :key="item.id">
+          <details v-if="state.tasks.length"><summary>{{ tr('history') }}</summary>
+            <div v-for="item in state.tasks.filter(x => ['rejected','accepted'].includes(x.status))" :key="item.id">
               <strong>{{ tr(item.status) }} · {{ label(item) }}</strong><p>{{ item.instruction }}</p><blockquote>{{ item.replacement || item.diagnosis }}</blockquote>
               <button v-if="item.status === 'rejected'" class="btn-ghost" @click="reanchor(item)">{{ tr('reselect') }}</button>
               <button class="btn-ghost" @click="remove(item)">{{ tr('delete') }}</button>

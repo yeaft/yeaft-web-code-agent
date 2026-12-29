@@ -13,7 +13,7 @@ const sentence = 'The grant was approved on Monday, on Monday.';
 const shorter = 'The grant was approved on Monday.';
 const origin = 'https://inline-author.test';
 const hash = text => createHash('sha256').update(text).digest('hex');
-async function writingFixture(page, body, run, { project, answer = shorter, sources = {} } = {}) {
+async function writingFixture(page, body, run, { project, answer = shorter, sources = {}, beforeWrite } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'creation-author-'));
   const story = join(dir, 'story');
   const calls = [], writes = [], errors = [];
@@ -48,13 +48,13 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
     if (project) service.request({ op: 'set_writing_state', payload: { creationId: 'story', filePath: null,
       expectedBindingRevision: binding, revision: 0, state: project } });
     page.on('pageerror', error => { errors.push(error.message); console.error(error.stack); });
-    await page.exposeFunction('writingRPC', async ({ op, payload }) => {
+    await page.context().exposeFunction('writingRPC', async ({ op, payload }) => {
       try {
         const { modelSessionId, ...args } = payload;
         return { ok: true, data: await service.request({ op, payload: args, meta: { modelSessionId, targetClientId: 'fixture' } }) };
       } catch (error) { return { ok: false, error: error.message, errorCode: error.code }; }
     });
-    await page.route(`${origin}/**`, async route => {
+    await page.context().route(`${origin}/**`, async route => {
       const path = new URL(route.request().url()).pathname;
       if (path === '/') {
         const body = process.env.CREATION_DIST_CSS === '1'
@@ -94,6 +94,7 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
         if (msg.type === 'list_directory') return route.fulfill({ json: { type: 'directory_listing', entries: ['README.md', ...Object.keys(sources)].map(name => ({ type: 'file', name })) } });
         if (msg.type === 'write_file') {
           expect(msg.expectedContentHash).toBe(hash(disk));
+          await beforeWrite?.(msg.content);
           disk = msg.content;
           writes.push(disk);
           mtimeMs += 100;
@@ -113,13 +114,14 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
       el.setSelectionRange(i, i + text.length);
       el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
     }, target);
-    const snapshot = () => service.request({ op: 'get_writing_state', payload: { creationId: 'story', expectedBindingRevision: binding, filePath: 'README.md' } }).state;
+    const record = () => service.request({ op: 'get_writing_state', payload: { creationId: 'story', expectedBindingRevision: binding, filePath: 'README.md' } });
+    const snapshot = () => record().state;
     await expect(editor).toHaveValue(body.replace(/\r\n?/g, '\n'));
     await expect(page.locator('.inline-library')).toBeAttached();
     const changeOtherTab = (state, filePath = 'README.md', revision = 0) => service.request({ op: 'set_writing_state', payload: { creationId: 'story',
       expectedBindingRevision: binding, filePath, revision, state } });
     const libraryState = () => service.request({ op: 'get_writing_state', payload: { creationId: 'story', expectedBindingRevision: binding, filePath: null } }).state?.library;
-    await run({ calls, writes, release, editor, selectLast, snapshot, changeOtherTab, libraryState, archive });
+    await run({ calls, writes, release, editor, selectLast, snapshot, record, changeOtherTab, libraryState, archive });
     expect(errors).toEqual([]);
   } finally {
     release();
@@ -147,14 +149,18 @@ test('comments: annotate duplicate in CRLF, reload, review explicitly, rebase, a
   await writingFixture(page, raw, async ({ editor, selectLast, calls, release, snapshot, writes }) => {
     await addComment(page, selectLast, sentence, 'Cut the repetition. TAG_2');
     await addComment(page, selectLast, 'Keep this.', 'PRIVATE_1', true);
-    await expect.poll(() => snapshot()?.tasks.length).toBe(2);
-    expect(snapshot().tasks[0].start).toBe(raw.lastIndexOf(sentence));
+    await expect.poll(() => snapshot()?.board.comments?.length).toBe(2);
+    expect(snapshot().board.comments[0].start).toBe(raw.lastIndexOf(sentence));
+    expect(snapshot().tasks).toEqual([]);
     expect(writes).toEqual([]);
     await page.reload();
     await expect(page.locator('.comment-highlight')).toHaveText(['Keep this.', sentence]);
     await page.locator('.canvas-comments').click();
     const desk = page.locator('.writing-desk');
     await desk.locator('.writing-comment').first().click();
+    await expect(editor).toBeFocused();
+    expect(await editor.evaluate(el => el.selectionStart === el.selectionEnd)).toBe(true);
+    await expect(page.locator('.writing-popover')).toHaveCount(0);
     await desk.getByRole('button', { name: 'Resolve comment' }).click();
     await expect(desk.locator('.writing-comment')).toHaveCount(1);
     await page.locator('.canvas-review-trigger').click();
@@ -194,7 +200,7 @@ test('comments: reading selection, narrow layout, changed target and re-anchor',
     await page.getByRole('button', { name: 'Add comment' }).click();
     await page.locator('.comment-form textarea').fill('Use present tense.');
     await page.getByRole('button', { name: 'Save comment' }).click();
-    await expect.poll(() => snapshot()?.tasks[0]?.original).toBe('Rain falls.');
+    await expect.poll(() => snapshot()?.board.comments?.[0]?.original).toBe('Rain falls.');
     await expect(page.locator('.canvas-doc-content')).toBeVisible();
     await page.locator('.canvas-comments').click();
     await expect(editor).toBeVisible();
@@ -209,7 +215,136 @@ test('comments: reading selection, narrow layout, changed target and re-anchor',
     await selectLast('Snow falls.');
     await desk.getByRole('button', { name: 'Re-anchor to selection' }).click();
     await expect(page.locator('.comment-highlight')).toHaveText('Snow falls.');
+    await expect.poll(() => snapshot()?.board.comments[0].original).toBe('Snow falls.');
+    // Legacy clients enumerate tasks without checking action, even after re-anchoring.
+    expect(snapshot().tasks).toEqual([]);
     expect(calls).toEqual([]);
+  });
+});
+
+test('comments: formatted prose must not bind to a different literal occurrence', async ({ page }) => {
+  await writingFixture(page, 'Rain **falls**.\n\nRain falls.', async ({ calls, snapshot }) => {
+    await page.getByRole('button', { name: 'Read', exact: true }).click();
+    const select = async n => {
+      await page.locator('.canvas-doc-content p').nth(n).evaluate(p => {
+        const range = document.createRange(); range.selectNodeContents(p);
+        getSelection().removeAllRanges(); getSelection().addRange(range);
+        p.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      });
+      await page.getByRole('button', { name: 'Add comment' }).click();
+    };
+    await select(0);
+    await expect(page.getByText(/Cannot locate the exact passage/)).toBeVisible();
+    await expect(page.locator('.comment-form')).toHaveCount(0);
+    await select(1);
+    await page.locator('.comment-form textarea').fill('Keep this short');
+    await page.getByRole('button', { name: 'Save comment' }).click();
+    await expect.poll(() => snapshot()?.board.comments?.[0]?.start).toBe('Rain **falls**.\n\n'.length);
+    expect(calls).toEqual([]);
+  });
+});
+
+test('comments: deleting a repeated line with mixed endings only orphans the deleted occurrence', async ({ page }) => {
+  await writingFixture(page, 'Same.\r\nSame.\nTail.', async ({ editor, selectLast, calls, writes }) => {
+    const first = () => editor.evaluate(el => {
+      el.focus(); el.setSelectionRange(0, 5); el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    });
+    await addComment(page, first, 'Same.', 'First');
+    await addComment(page, selectLast, 'Same.', 'Second');
+    await editor.evaluate(el => { el.focus(); el.setSelectionRange(0, 6); });
+    await editor.press('Delete');
+    const notes = page.locator('.writing-comment');
+    await expect(notes.filter({ hasText: 'First' })).toContainText('Changed');
+    await expect(notes.filter({ hasText: 'Second' })).toContainText('Open');
+    await expect.poll(() => writes).toEqual(['Same.\nTail.']);
+    expect(calls).toEqual([]);
+  });
+});
+
+test('comments: an older client can round-trip the board but never queues comments or silently moves them', async ({ page }) => {
+  await writingFixture(page, 'Line. Line.', async ({ selectLast, record, changeOtherTab, snapshot, calls }) => {
+    await addComment(page, selectLast, 'Line.', 'PRIVATE');
+    await expect.poll(() => snapshot()?.board.comments?.length).toBe(1);
+    const { state, revision } = record();
+    expect(state.tasks).toEqual([]);
+    expect(JSON.stringify(state.tasks)).not.toContain('PRIVATE');
+    changeOtherTab({ ...state, baseline: 'Line. Line. Line.' }, 'README.md', revision);
+    await page.reload();
+    await page.locator('.canvas-comments').click();
+    const note = page.locator('.writing-comment');
+    await expect(note).toContainText('PRIVATE');
+    await expect(note).toContainText('Changed');
+    expect(calls).toEqual([]);
+  });
+});
+
+test('comments: acceptance and undo cannot get ahead of the manuscript on disk', async ({ page }) => {
+  test.setTimeout(60000); // two additional page boots while holding the respective ACKs
+  const snapshots = [];
+  let readState;
+  await writingFixture(page, sentence, async ({ editor, selectLast, release, snapshot, writes }) => {
+    readState = snapshot;
+    await addComment(page, selectLast, sentence, 'Shorter');
+    release();
+    const desk = page.locator('.writing-desk');
+    await desk.getByRole('button', { name: /Revise from comments/ }).click();
+    await expect(desk.locator('.writing-comment')).toContainText('For review');
+    await desk.locator('.writing-comment').click();
+    await desk.locator('.writing-accept').click();
+    await expect.poll(() => writes, { timeout: 15000 }).toEqual([shorter]);
+    expect(snapshots[0].history).toEqual([]);
+    expect(snapshots[0].board.comments[0].status).toBe('ready');
+    expect(snapshots[0].board.commentEdit.id).toBeTruthy();
+    await expect.poll(() => snapshot()?.board.comments[0].status).toBe('accepted');
+    await page.reload();
+    await page.locator('.canvas-comments').click();
+    await desk.getByRole('button', { name: /Undo/i }).click();
+    await expect.poll(() => writes, { timeout: 15000 }).toEqual([shorter, sentence]);
+    expect(snapshots[1].history).toHaveLength(1);
+    expect(snapshots[1].board.comments[0].status).toBe('accepted');
+    await expect.poll(() => snapshot()?.board.comments[0].status).toBe('noted');
+    await page.reload();
+    await expect(editor).toHaveValue(sentence);
+    await expect(page.locator('.comment-highlight')).toHaveText(sentence);
+  }, { beforeWrite: async () => {
+    const pending = readState();
+    snapshots.push(pending);
+    const observer = await page.context().newPage();
+    try {
+      await observer.goto(page.url());
+      await expect(observer.locator('.canvas-doc-editor')).toHaveValue(pending.baseline);
+      await expect(observer.locator('.writing-desk [role=alert]')).toContainText('Comment edit not confirmed');
+    } finally { await observer.close(); }
+    expect(readState()).toEqual(pending);
+  } });
+});
+
+test('comments: reconcile a saved file if the final sidecar write never arrived', async ({ page }) => {
+  await writingFixture(page, sentence, async ({ selectLast, release, snapshot, writes, editor }) => {
+    await addComment(page, selectLast, sentence, 'Shorter');
+    const desk = page.locator('.writing-desk');
+    release();
+    await desk.getByRole('button', { name: /Revise from comments/ }).click();
+    await expect(desk.locator('.writing-comment')).toContainText('For review', { timeout: 12000 });
+    await desk.locator('.writing-comment').click();
+    await page.evaluate(() => {
+      const forward = window.writingRPC;
+      window.writingRPC = msg => msg.op === 'set_writing_state' && msg.payload.state?.history?.length
+        ? new Promise(() => {}) : forward(msg);
+    });
+    await desk.locator('.writing-accept').click();
+    await expect.poll(() => writes).toEqual([shorter]);
+    expect(snapshot().board.commentEdit).toBeTruthy();
+    // A fresh tab cannot fall back to the first tab's sessionStorage outbox.
+    const other = await page.context().newPage();
+    await other.goto(page.url());
+    await expect(other.locator('.canvas-doc-editor')).toHaveValue(shorter);
+    await other.locator('.canvas-comments').click();
+    await other.locator('.writing-desk').getByRole('button', { name: /Undo/i }).click();
+    await expect(other.locator('.canvas-doc-editor')).toHaveValue(sentence);
+    await expect.poll(() => snapshot()?.board.comments?.[0]?.status).toBe('noted');
+    await other.close();
+    expect(snapshot().history).toHaveLength(0);
   });
 });
 
