@@ -7,7 +7,7 @@
 
 import { matchesSnapshot, readSnapshotBytes } from './file-snapshot.js';
 import { defineTool } from './types.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants, lstatSync, realpathSync } from 'node:fs';
 import { lstat, open, realpath, statfs } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -25,7 +25,45 @@ const STAT = { bigint: true };
 const OVERLAYFS = 0x794c7630;
 const SAFE_OPEN = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const VERSION_PATTERN = /^[0-9a-fA-F]{16}$/;
-const fail = (error, hint, errorEffect = 'none') => JSON.stringify({ errorEffect, error, ...(hint && { hint }) });
+const DRAFT_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const MAX_DRAFTS = 4;
+const MAX_DRAFT_BYTES = 256 * 1024;
+const fail = (error, hint, errorEffect = 'none', extra) => JSON.stringify({ errorEffect, error, ...(hint && { hint }), ...extra });
+
+function saveDraft(turnTools, getSource, edits) {
+  // An owned buffer avoids retaining slices of larger tool arguments.
+  const serialized = Buffer.from(JSON.stringify(edits), 'utf8');
+  if (serialized.length > MAX_DRAFT_BYTES) return undefined;
+  const source = getSource();
+  const drafts = turnTools.editDrafts ??= new Map();
+  if (drafts.size >= MAX_DRAFTS) drafts.delete(drafts.keys().next().value);
+  const id = randomUUID();
+  drafts.set(id, { ...source, edits: serialized });
+  return id;
+}
+
+// Expand only for retry identity and execution. Keep the provider call and
+// its audit input intact; validation and one-shot consumption happen below.
+function correctedEdits(draft, edits) {
+  const replacements = JSON.parse(draft.edits.toString('utf8'));
+  const indexes = new Set();
+  for (const edit of edits) {
+    const index = edit?.index;
+    if (!Number.isInteger(index) || index < 0 || index >= replacements.length || indexes.has(index)) return null;
+    indexes.add(index);
+    replacements[index] = edit;
+  }
+  return replacements;
+}
+
+export function fileEditMutationInput(input, turnTools) {
+  if (!Array.isArray(input?.edits) || input.edits.length > MAX_EDITS) return input;
+  const draft = turnTools?.editDrafts?.get(input.draft_id);
+  const edits = draft ? correctedEdits(draft, input.edits) : input.edits;
+  if (!edits || !edits.every(edit => edit && typeof edit === 'object')) return input;
+  return { file_path: input.file_path, edits: edits.map(({ old_string, new_string, replace_all }) =>
+    ({ old_string, new_string, replace_all: replace_all === true })) };
+}
 
 function* findOccurrences(content, text, { replaceAll, keepCrlfWhole = true, scan }) {
   const splitsCrlf = index => content[index - 1] === '\r' && content[index] === '\n';
@@ -145,14 +183,16 @@ function planEdits(content, edits, batch, target, check) {
   const label = index => batch ? `edits[${index}]: ` : '';
   for (const [index, { old_string, new_string, replace_all = false }] of edits.entries()) {
     const { ranges, ambiguousAt } = findEditRanges(content, old_string, replace_all, normalizedContent, scan);
-    if (ambiguousAt) return { failure: fail(
+    if (ambiguousAt) return { matchFailure: [
       `${label(index)}old_string is not unique in ${target}; first matches start at ${describeMatchStarts(content, ambiguousAt)}.`,
       'Include more exact context from the source evidence you already have. Use FileRead only if that context is missing. Set replace_all: true only if every non-overlapping match should change.',
-    ) };
-    if (!ranges) return { failure: fail(
+      [index],
+    ] };
+    if (!ranges) return { matchFailure: [
       `${label(index)}old_string not found in ${target}.`,
       'Check the exact text and indentation without display prefixes. Read the relevant lines only if your source evidence is stale or incomplete.',
-    ) };
+      [index],
+    ] };
     for (const range of ranges) {
       inserted += new_string.length;
       if (plan.length >= MAX_MATCHES || inserted > MAX_INSERTED) {
@@ -166,10 +206,11 @@ function planEdits(content, edits, batch, target, check) {
   for (let i = 1; i < plan.length; i++) {
     const previous = plan[i - 1];
     const current = plan[i];
-    if (previous.end > current.start) return { failure: fail(
+    if (previous.end > current.start) return { matchFailure: [
       `edits[${previous.index}] and edits[${current.index}] overlap in ${target} at ${describeMatchStarts(content, [current.start])}.`,
       'Combine overlapping changes into one edit or use disjoint old_string ranges from the original file.',
-    ) };
+      [previous.index, current.index],
+    ] };
   }
 
   const formatReplacement = replacementFormatter(content);
@@ -197,6 +238,12 @@ const sameSnapshot = (a, b, ignoreCtime = false) => b?.isFile() && sameNode(a, b
   && a.mtimeNs === b.mtimeNs && (ignoreCtime || a.ctimeNs === b.ctimeNs)
   && a.mode === b.mode && a.uid === b.uid && a.gid === b.gid && a.nlink === b.nlink;
 const changedOnDisk = () => new Error('File or its parent changed during the edit. Check current source before retrying.');
+const digestOf = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function sameParent(requestedParent, parent, directory) {
+  return realpathSync.native(requestedParent) === parent
+    && sameNode(directory, lstatSync(parent, { ...STAT, throwIfNoEntry: false }));
+}
 
 function checkEntry(entry) {
   if (entry.isSymbolicLink()) throw new Error('Cannot edit a symbolic link; specify the intended regular file directly.');
@@ -261,20 +308,20 @@ async function writeBytes(file, bytes, previousLength) {
 
 async function commitEdit({ file, openForCommit, path, requestedParent, parent, directory, entry, bytes, content, check, start }) {
   const current = name => lstatSync(name, { ...STAT, throwIfNoEntry: false });
-  const sameParent = () => realpathSync.native(requestedParent) === parent && sameNode(directory, current(parent));
+  const parentUnchanged = () => sameParent(requestedParent, parent, directory);
   check();
   if (openForCommit) {
     // OverlayFS can copy up a lower-layer file on O_RDWR, advancing ctime
     // without changing its identity or bytes. Allow that drift only across
     // the writable open, against a snapshot taken on a read-only descriptor.
-    if (!sameParent() || !sameSnapshot(entry, current(path))) throw changedOnDisk();
+    if (!parentUnchanged() || !sameSnapshot(entry, current(path))) throw changedOnDisk();
     file = await openForCommit();
   }
   const before = await file.stat(STAT);
   if (!sameSnapshot(entry, before, Boolean(openForCommit)) || !await matchesSnapshot(file, bytes, check)) throw changedOnDisk();
   const after = await file.stat(STAT);
   if (!sameSnapshot(before, after, process.platform === 'win32')
-    || !sameParent() || !sameSnapshot(after, current(path))) throw changedOnDisk();
+    || !parentUnchanged() || !sameSnapshot(after, current(path))) throw changedOnDisk();
 
   // No await from the last path check through write admission. External writers
   // remain uncoordinated, but cannot redirect writes to a replacement inode.
@@ -318,27 +365,33 @@ function withPreflightDeadline(signal, edit) {
 }
 
 async function editSnapshot({ file, openForCommit, path, absPath, requestedParent, parent, directory, snapshot, replacements,
-  batch, target, expectedVersion, stop, check, start }) {
-  const { bytes } = snapshot;
+  batch, target, expectedVersion, draft, stop, check, start }) {
+  const { bytes, entry } = snapshot;
   check();
   // FileRead reports the first 16 hex digits of SHA-256 over UTF-8 text.
   // For valid UTF-8 the original bytes (including any BOM) are identical.
-  if (expectedVersion !== undefined && createHash('sha256').update(bytes).digest('hex').slice(0, 16) !== expectedVersion.toLowerCase()) {
-    return fail(`Observed version of ${target} changed.`, 'Check the current source and rebuild the edit against that snapshot.');
+  let digest;
+  if (draft && (draft.path !== path || !sameNode(draft.directory, directory)
+    || !sameSnapshot(draft.entry, entry) || (digest = digestOf(bytes)) !== draft.digest)) {
+    return { output: fail(`Draft source for ${target} changed.`, 'Check the current source and submit a full edit batch.') };
+  }
+  if (expectedVersion !== undefined && (digest ??= digestOf(bytes)).slice(0, 16) !== expectedVersion.toLowerCase()) {
+    return { output: fail(`Observed version of ${target} changed.`, 'Check the current source and rebuild the edit against that snapshot.') };
   }
   const plan = planEdits(bytes.toString('utf8'), replacements, batch, target, check);
-  if (plan.failure) return plan.failure;
+  if (plan.matchFailure) return { matchFailure: plan.matchFailure, getDigest: () => digest ??= digestOf(bytes) };
+  if (plan.failure) return { output: plan.failure };
   const content = Buffer.from(plan.newContent, 'utf8');
   check();
   await serializeCommit(snapshot.entry, stop, () => commitEdit({
     file, openForCommit, path, requestedParent, parent, directory, entry: snapshot.entry, bytes, content, check, start,
   }));
-  return JSON.stringify({
+  return { output: JSON.stringify({
     success: true,
     path: absPath,
     replacements: plan.replacements,
     message: `Replaced ${plan.replacements} occurrence(s) in ${absPath}`,
-  });
+  }) };
 }
 
 const editProperties = {
@@ -391,10 +444,19 @@ Set replace_all: true only when every matching occurrence should change. LF and 
       edits: {
         type: 'array',
         minItems: 1, maxItems: MAX_EDITS,
-        items: { type: 'object', properties: editProperties, required: ['old_string', 'new_string'] },
+        items: {
+          type: 'object', required: ['old_string', 'new_string'],
+          properties: {
+            ...editProperties,
+            index: {
+              type: 'integer', minimum: 0, maximum: MAX_EDITS - 1,
+              description: { en: 'With draft_id only: zero-based original edit index', zh: '仅用于 draft_id：原 edits 中从 0 开始的索引' },
+            },
+          },
+        },
         description: {
-          en: 'Related edits matched against the same original snapshot; omit top-level old_string/new_string. If present, top-level replace_all must be false and has no effect.',
-          zh: '基于同一原始快照的关联编辑；省略顶层 old_string/new_string。顶层 replace_all 若提供，必须为 false 且不起作用。',
+          en: 'Related edits against the same original snapshot. With draft_id, send only changed entries, each with a distinct index and complete replacement fields; other entries are reused. Omit top-level old_string/new_string; top-level replace_all may only be false.',
+          zh: '基于同一原始快照的关联编辑。使用 draft_id 时，仅发送修改项，每项提供不同的 index 和完整的替换字段；其余项复用。省略顶层 old_string/new_string；顶层 replace_all 若提供，必须为 false。',
         },
       },
       expected_version: {
@@ -405,6 +467,13 @@ Set replace_all: true only when every matching occurrence should change. LF and 
           zh: '可选：FileRead 返回的整文件 observed version（16 位十六进制）；不一致则不写入',
         },
       },
+      draft_id: {
+        type: 'string',
+        description: {
+          en: 'Only after a batch failure returns draft_id: retry on the same file in this turn with indexed corrections in edits. Submit a full batch instead to add/remove/reorder entries or if the draft is stale.',
+          zh: '仅在批量失败返回 draft_id 后使用：在本轮对同一文件重试，并在 edits 中按索引提供修正。增删、重排编辑项或草稿失效时，请提交完整批次。',
+        },
+      },
     },
     required: ['file_path'],
   },
@@ -413,7 +482,7 @@ Set replace_all: true only when every matching occurrence should change. LF and 
   isDestructive: () => false,
   timeoutMs: 0, // The preflight deadline must not race writes already in flight.
   async execute(input, ctx) {
-    const { file_path, edits, expected_version } = input;
+    const { file_path, edits, expected_version, draft_id } = input;
     if (typeof file_path !== 'string' || !file_path) return fail('file_path is required');
     if (expected_version !== undefined && (typeof expected_version !== 'string' || expected_version.length !== 16 || !VERSION_PATTERN.test(expected_version))) {
       return fail('expected_version must be a 16-digit hexadecimal observed version');
@@ -425,12 +494,26 @@ Set replace_all: true only when every matching occurrence should change. LF and 
     }
     if (batch && (!Array.isArray(edits) || edits.length === 0)) return fail('edits must be a non-empty array');
     if (batch && edits.length > MAX_EDITS) return fail(`At most ${MAX_EDITS} edits are allowed`);
-    const replacements = batch ? edits : [input];
+    if (draft_id !== undefined && (!batch || typeof draft_id !== 'string' || draft_id.length !== 36 || !DRAFT_ID_PATTERN.test(draft_id))) {
+      return fail('draft_id requires a valid draft ID and indexed corrections in edits');
+    }
     const target = JSON.stringify(file_path.length > 160 ? `${file_path.slice(0, 160)}…` : file_path);
+    const turnTools = ctx?.turnTools;
+    const drafts = turnTools?.editDrafts;
+    const draft = draft_id === undefined ? undefined : drafts?.get(draft_id);
+    if (draft_id !== undefined && !draft) return fail('Edit draft is unavailable.', 'Check the current source and submit a full edit batch.');
+
+    let replacements = batch ? edits : [input];
+    if (draft) {
+      // No awaits between lookup and consumption: two calls cannot claim one draft.
+      replacements = correctedEdits(draft, edits);
+      if (!replacements) return fail('Each draft correction requires a distinct index of an original edit.');
+    }
     let inputLength = 0;
     for (const [index, edit] of replacements.entries()) {
       const label = batch ? `edits[${index}]: ` : '';
       if (!edit || typeof edit !== 'object' || Array.isArray(edit)) return fail(`${label}expected a replacement object`);
+      if (batch && !draft && edit.index !== undefined) return fail(`${label}index requires draft_id`);
       const { old_string, new_string, replace_all } = edit;
       // Direct callers may bypass schema validation. Empty needles cannot advance the search.
       if (typeof old_string !== 'string' || !old_string.length) return fail(`${label}old_string must be non-empty text`);
@@ -444,12 +527,20 @@ Set replace_all: true only when every matching occurrence should change. LF and 
     }
 
     const absPath = resolve(ctx?.cwd || process.cwd(), file_path);
+    if (draft && draft.absPath !== absPath) return fail('Edit draft belongs to another file.', 'Use the original file_path or submit a full edit batch.');
+    if (draft) drafts.delete(draft_id);
+    // Serialize only bounded, validated replacement fields.
+    const canSaveDraft = batch && turnTools && inputLength <= MAX_DRAFT_BYTES;
+    if (canSaveDraft) {
+      replacements = replacements.map(({ old_string, new_string, replace_all }) => ({ old_string, new_string, replace_all }));
+    }
     return withPreflightDeadline(ctx?.signal, async (stop, check, admit) => {
       let file;
       let writable;
       let attempted = false;
       let result;
       let failure;
+      let getDraftSource;
       try {
         check();
         const requestedParent = dirname(absPath);
@@ -471,11 +562,19 @@ Set replace_all: true only when every matching occurrence should change. LF and 
           return writable;
         } : undefined;
         result = await editSnapshot({ file, openForCommit, path, absPath, requestedParent, parent, directory, snapshot,
-          replacements, batch, target, expectedVersion: expected_version, stop, check, start: () => {
+          replacements, batch, target, expectedVersion: expected_version, draft, stop, check, start: () => {
             admit();
             attempted = true;
           },
         });
+        if (result.matchFailure && canSaveDraft) getDraftSource = () => {
+          check();
+          const digest = result.getDigest();
+          if (!sameParent(requestedParent, parent, directory)
+            || !sameSnapshot(snapshot.entry, lstatSync(path, { ...STAT, throwIfNoEntry: false }))) throw changedOnDisk();
+          check();
+          return { absPath, path, directory, entry: snapshot.entry, digest };
+        };
       } catch (error) {
         failure = error instanceof Error ? error : new Error(String(error));
       }
@@ -487,12 +586,24 @@ Set replace_all: true only when every matching occurrence should change. LF and 
           failure = new Error(`${failure ? `${failure.message}. ` : ''}Could not close the file: ${error.message}`);
         }
       }
+      if (!failure && result.matchFailure) {
+        const [error, hint, edit_indices] = result.matchFailure;
+        try {
+          const nextDraftId = getDraftSource && saveDraft(turnTools, getDraftSource, replacements);
+          if (nextDraftId) return fail(error,
+            `${hint} No changes were written. To retry this batch this turn, send the same file_path, draft_id, and only the corrected edits with their zero-based index and complete replacement fields. Review all retained edits before applying. To add, remove, or reorder edits, submit a full batch instead.`,
+            'none', { draft_id: nextDraftId, edit_indices });
+          return fail(error, hint);
+        } catch (error) {
+          failure = error;
+        }
+      }
       if (failure) return fail(
         !attempted && failure.code === 'ENOENT' ? `File not found: ${absPath}` : `Failed to edit file: ${failure.message ?? failure}`,
         attempted ? 'Inspect the current file before retrying.' : undefined,
         attempted ? 'unknown' : 'none',
       );
-      return result;
+      return result.output;
     });
   },
 });

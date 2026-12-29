@@ -8,13 +8,13 @@ import fileEdit from './file-edit.js';
 import viewImage from './view-image.js';
 
 // A finite instruction set, not a JS sandbox. No interpolation of tool output
-// into subsequent commands, ambient capabilities, recursion or shared state.
+// into subsequent commands, ambient capabilities, recursion or cross-query state.
 const string = { type: 'string', minLength: 1 };
 const variants = [
   [fileRead, { file_path: string, contains: string }, ['file_path']],
   [fileEdit, { file_path: string, old_string: string, new_string: { type: 'string' } }],
   [applyPatch, { patch: string }],
-  [bash, { command: string }],
+  [bash, { command: string, save_as: string, use_script: string, old_string: string, new_string: { type: 'string' } }, []],
   [viewImage, { file_path: string }],
 ];
 const instructions = variants.map(([tool, fields, required = Object.keys(fields)]) => ({
@@ -23,10 +23,39 @@ const instructions = variants.map(([tool, fields, required = Object.keys(fields)
 }));
 const readPlan = input => Array.isArray(input?.steps) && input.steps.every(step => step?.op === 'FileRead');
 
-function compile(input, id) {
+// Resolve immutable references before any edit. Permission checks, the retry
+// journal and the Bash executor all see the same expanded foreground command.
+function resolveScript({ command, save_as, use_script, old_string, new_string }, ctx) {
+  if ((command != null) === (use_script != null)) throw new Error('Supply command or use_script, not both.');
+  if ((old_string != null || new_string != null) && (!use_script || !old_string || new_string == null)) {
+    throw new Error('Literal replacement requires use_script, old_string and new_string.');
+  }
+  if (!save_as && !use_script) return { command };
+  if (!ctx.turnTools) throw new Error('Script storage unavailable.');
+  const scripts = ctx.turnTools.scripts ??= new Map();
+  let expanded = command;
+  if (use_script) {
+    const stored = scripts.get(use_script);
+    if (!stored || stored.cwd !== ctx.cwd) throw new Error('Unknown script in this query and workspace.');
+    expanded = stored.text;
+    if (old_string) {
+      const pos = expanded.indexOf(old_string);
+      if (pos < 0 || expanded.lastIndexOf(old_string) !== pos) throw new Error('Expected exactly one literal match in script.');
+      expanded = expanded.slice(0, pos) + new_string + expanded.slice(pos + old_string.length);
+    }
+  }
+  if (!expanded.trim() || !expanded.isWellFormed() || Buffer.byteLength(expanded) > 65536) throw new Error('Invalid or oversized script.');
+  if (save_as && (!/^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/.test(save_as) || scripts.has(save_as) || scripts.size >= 8)) {
+    throw new Error('Use a fresh script name (letter then letters, numbers, _ or -; max 48 characters, 8 names per query).');
+  }
+  return { command: expanded };
+}
+
+function compile(input, id, ctx) {
   const steps = input?.steps;
-  if (!Array.isArray(steps) || steps.length < 2 || steps.length > 6 || Object.keys(input).length !== 1) {
-    throw new Error('Expected 2–6 steps.');
+  const singleScript = steps?.length === 1 && steps[0]?.op === 'Bash' && (steps[0].save_as || steps[0].use_script);
+  if (!Array.isArray(steps) || (steps.length < 2 && !singleScript) || steps.length > 6 || Object.keys(input).length !== 1) {
+    throw new Error('Expected 2–6 steps, or one Bash step saving or using a script.');
   }
   if (!readPlan(input) && !/^(?:(?:ApplyPatch|FileEdit) )?Bash(?: ViewImage)?$/.test(steps.map(s => s?.op).join(' '))) {
     throw new Error('Expected FileRead steps or [ApplyPatch or FileEdit →] Bash [→ ViewImage].');
@@ -41,7 +70,8 @@ function compile(input, id) {
         && (!schema.properties[k].minLength || v.length > 0) && bytes <= 65536;
     })) throw new Error(`Invalid fields or program too large at step ${index + 1}.`);
     const { op, contains, ...args } = step;
-    return { tool: variants[kind][0], contains, call: { id: `${id}:${index + 1}`, name: op, input: args } };
+    const childInput = op === 'Bash' ? resolveScript(args, ctx) : args;
+    return { tool: variants[kind][0], contains, save: step.save_as, call: { id: `${id}:${index + 1}`, name: op, input: childInput } };
   });
 }
 
@@ -67,7 +97,7 @@ async function execute(input, ctx) {
     if (scope.prior?.has(`${call.name}:${argsHashOf(call.input)}`)) throw new Error(`${call.name} already ran before retry.`);
   };
   try {
-    const program = compile(input, ctx.currentToolCall().id);
+    const program = compile(input, ctx.currentToolCall().id, ctx);
     program.forEach(check); // No writes if a later capability is missing.
     for (const step of program) {
       const { call, tool, contains } = step;
@@ -81,6 +111,8 @@ async function execute(input, ctx) {
         const child = scope.context(call);
         // A filtered or bounded excerpt is not proof the model saw the entire range.
         if (call.name === 'FileRead') child.fileReadObservations = null;
+        // Keep explicitly named text even for a failed build, never its output.
+        if (step.save) ctx.turnTools.scripts.set(step.save, { cwd: ctx.cwd, text: call.input.command });
         output = await scope.registry.execute(call.name, call.input, child);
         isError = isToolErrorOutput(output);
       } catch (error) {
@@ -96,7 +128,7 @@ async function execute(input, ctx) {
         // Only the final, authenticated ViewImage result can supply binary parts.
         return JSON.stringify({ ...JSON.parse(output), results: [...results, { op: call.name, ok: true }] });
       }
-      results.push({ op: call.name, ok: !isError, output: excerpt(output, isError ? null : contains) });
+      results.push({ op: call.name, ok: !isError, ...(step.save && { saved: step.save }), output: excerpt(output, isError ? null : contains) });
       if (isError) return fail(`${call.name} failed at step ${results.length}; remaining steps were not executed.`);
     }
     return JSON.stringify({ results });
@@ -109,10 +141,10 @@ async function execute(input, ctx) {
 export default defineTool({
   name: 'CodeMode',
   description: {
-    en: 'Experimental bounded program, 2–6 steps. Use [FileEdit or ApplyPatch →] foreground Bash [→ ViewImage], or multiple FileRead steps with optional literal line filter contains. Stops on error, no rollback. Each text result capped at 4096 chars. No JS or variable expansion between steps.',
-    zh: '实验性受限编排，2–6 步。可先 FileEdit 或 ApplyPatch，再前台 Bash，最后可 ViewImage；或多次 FileRead，用 contains 按字面量筛行。失败即停，不回滚。每步文本最多 4096 字符。不执行 JS，不在步骤间插值。',
+    en: 'Experimental bounded program, 2–6 steps. Use [FileEdit or ApplyPatch →] foreground Bash [→ ViewImage], or multiple FileRead steps with optional literal line filter contains. Stops on error, no rollback. Each text result capped at 4096 chars. No JS or variable expansion between steps. A single Bash step may also run and save a non-sensitive command (save_as: fresh name, up to 8 per query, retained even on failure), or run use_script instead of command with an optional unique literal old_string/new_string edit. Each runs immediately; never replay side effects.',
+    zh: '实验性受限编排，2–6 步。可先 FileEdit 或 ApplyPatch，再前台 Bash，最后可 ViewImage；或多次 FileRead，用 contains 按字面量筛行。失败即停，不回滚。每步文本最多 4096 字符。不执行 JS，不在步骤间插值。也可单步 Bash 执行并用 save_as 保存非敏感命令（本轮最多 8 个新名称，失败仍保存），或用 use_script 替代 command，可用 old_string/new_string 做一次唯一字面替换。每次立即执行，勿重放副作用。',
   },
-  parameters: { type: 'object', properties: { steps: { type: 'array', minItems: 2, maxItems: 6, items: { anyOf: instructions } } }, required: ['steps'] },
+  parameters: { type: 'object', properties: { steps: { type: 'array', minItems: 1, maxItems: 6, items: { anyOf: instructions } } }, required: ['steps'] },
   isReadOnly: readPlan,
   isDestructive: input => !readPlan(input),
   timeoutMs: 0, // Each finite step owns its timeout. Never detach a still-running chain on an outer timer.

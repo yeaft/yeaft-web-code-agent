@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 import { Engine } from '../../../agent/yeaft/engine.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
@@ -37,6 +37,32 @@ const names = req => req.tools.map(t => t.name);
 const notes = req => req.messages.filter(m => m.role === 'user' && String(m.content).includes('parameterized helper'));
 
 describe('long task efficiency', () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+  it('previews without changing any provider schema, then activates by explicit name', async () => {
+    const { requests, pages } = await run([[find('GitRead', { preview: true })], [find('GitRead')]]);
+    expect(pages[0]).toMatchObject({ activated: 0, preview: true, tools: [{ name: 'GitRead', parameters: [] }] });
+    expect(requests[1].tools).toEqual(requests[0].tools);
+    expect(names(requests[2])).toEqual([...names(requests[0]), 'GitRead']);
+  });
+
+  it('keeps experimental fuzzy pages preview-only, including pagination; exact names still activate', async () => {
+    vi.stubEnv('YEAFT_EXPERIMENTAL_TOOL_PREVIEW', '1');
+    const { requests, pages } = await run([[find('unknown', { max_results: 1 })], [find('unknown', { cursor: 1 })], [find('DiskUsage')]]);
+    expect(pages.map(p => p.activated)).toEqual([0, 0, 1]);
+    expect(requests[2].tools).toEqual(requests[0].tools);
+    expect(names(requests[3]).at(-1)).toBe('DiskUsage');
+  });
+
+  it('can report elapsed query time without a clock command or changing tool results', async () => {
+    vi.stubEnv('YEAFT_EXPERIMENTAL_ELAPSED', '1');
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const extras = [{ ...probe('ClockProbe'), execute: async () => { now += 62000; return 'ok'; } }];
+    const { requests, events } = await run([[{ name: 'ClockProbe', input: {} }], [shell('work')]], { extras });
+    expect(events.find(e => e.type === 'tool_end').output).toBe('ok');
+    expect(requests[2].messages.filter(m => String(m.content).includes('Query elapsed: 62s.'))).toHaveLength(1);
+  });
   it('advertises only permitted conditional built-ins and activates only the exact target by default', async () => {
     const { requests, pages } = await run([[find('GitRead')], [find('GitRead', { cursor: 1 })]]);
     expect(description(requests[0])).toContain('DiskUsage');
@@ -94,7 +120,8 @@ describe('long task efficiency', () => {
   });
 
   it('guides incremental, contract-focused validation without removing dependency checks', () => {
-    expect(renderSessionScene('software', 'en')).toMatch(/validation order/);
+    expect(renderSessionScene('software', 'en')).toMatch(/derive test expectations from the original spec.*validation order/);
+    expect(renderSessionScene('software', 'zh')).toContain('不从新实现反推');
     expect(renderSessionScene('software', 'zh')).toMatch(/校验顺序/);
     expect(renderSessionScene('software', 'en')).toContain('standard library');
   });
