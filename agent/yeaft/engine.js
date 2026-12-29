@@ -92,6 +92,7 @@ import {
   SUB_AGENT_MANAGEMENT_TOOL_NAMES,
   resolveActiveToolNames,
 } from './tools/activation.js';
+import { fileEditMutationInput } from './tools/file-edit.js';
 import { discoverToolCapabilities, discoveryHint } from './tools/discover-tools.js';
 import { agentBelongsToScope, getAgentRegistry } from './tools/agent.js';
 import { formatSubAgentModelCatalogNotice } from './sub-agent/selection.js';
@@ -2362,6 +2363,8 @@ export class Engine {
     // Only the trusted native Session bridge may carry an in-process checkpoint.
     const resume = manualRetry?.state;
     const queryStartedAt = resume?.queryStartedAt ?? Date.now();
+    const elapsedFeedback = process.env.YEAFT_EXPERIMENTAL_ELAPSED === '1' && scenario === 'chat' && !isSubAgent;
+    let lastElapsedMinute = 0;
     const queryProgress = resume?.queryProgress ?? new QueryProgress();
     const progressIdentity = { turnId: queryTurnId, threadId: runtimeThreadId, sessionId: runtimeSessionId, vpId: requestIdentity.vpId };
     const subAgentUsage = retryLifecycle.subAgentUsage;
@@ -2727,10 +2730,16 @@ export class Engine {
         })
       : new Set(registeredToolNames);
     const discoveredToolNames = resume?.discoveredToolNames ?? new Set();
+    // Never attach temporary programs or edit drafts to a Session, registry or retry checkpoint.
+    // Only opaque uncertain-write guards follow automatic recovery, not editable content.
+    const turnTools = { uncertainFiles: retryLifecycle.cliTaskMutationJournal?.uncertainFiles ?? new Set() };
+    const previewSearch = process.env.YEAFT_EXPERIMENTAL_TOOL_PREVIEW === '1';
     const discoveryTraversals = resume?.discoveryTraversals ?? new Map();
     const currentDiscoverableTools = () => this.#toolRegistry
       ? this.#toolRegistry.getAllTools()
-          .filter(tool => registeredToolNameSet.has(tool.name))
+          .filter(tool => registeredToolNameSet.has(tool.name) && this.#toolRegistry.isAllowed(tool.name, {
+            collabToolPolicy: effectiveCollabToolPolicy, plugins: this.#config?.plugins,
+          }))
           .filter(tool => CONDITIONAL_BUILTIN_TOOL_NAMES.has(tool.name) || tool.name.startsWith('mcp__'))
       : [];
     const discoveryDirectorySnapshot = (tools, language) => tools
@@ -3524,8 +3533,9 @@ export class Engine {
         for (const def of toolDefs) {
           if (!toolOrder.has(def.name)) toolOrder.set(def.name, toolOrder.size);
         }
-        toolDefs = toolDefs.map(def => def.name === 'DiscoverTools' && directoryHint
-          ? { ...def, description: def.description + directoryHint } : def)
+        toolDefs = toolDefs.map(def => def.name === 'DiscoverTools' && (directoryHint || previewSearch)
+          ? { ...def, description: def.description + directoryHint + (previewSearch
+              ? (this.#config.language?.startsWith('zh') ? '\n模糊查询默认只预览，按准确名称激活。' : '\nFuzzy searches default to preview. Activate by exact name.') : '') } : def)
           .sort((a, b) => toolOrder.get(a.name) - toolOrder.get(b.name));
         if (explicitLegacyCollaboration && Array.isArray(toolDefs)) {
           toolDefs = toolDefs.map(def => (def.name === 'SessionCollaborate' ? {
@@ -5911,7 +5921,7 @@ export class Engine {
         setCurrentTodos,
         askUser,
         workDir,
-        discoverTools: ({ query, cursor, maxResults } = {}) => {
+        discoverTools: ({ query, cursor, maxResults, preview } = {}) => {
           if (!this.#toolRegistry) return { query: String(query || ''), tools: [], activated: 0 };
           const language = this.#config.language || 'en';
           const queryText = String(query || '');
@@ -5944,12 +5954,13 @@ export class Engine {
           }
           if (!hasCursor) {
             traversal = {
+              preview: preview ?? (previewSearch && !liveTools.some(t => t.name === traversalKey)),
               candidates: discoveryDirectorySnapshot(liveTools, language), excluded,
             };
             discoveryTraversals.set(traversalKey, traversal);
           } else {
             const pendingTraversal = discoveryTraversals.get(traversalKey);
-            if (!pendingTraversal || pendingTraversal.nextCursor !== requestedCursor) {
+            if (!pendingTraversal || pendingTraversal.nextCursor !== requestedCursor || (preview != null && preview !== traversal.preview)) {
               discoveryTraversals.delete(traversalKey);
               return {
                 query: queryText,
@@ -5966,12 +5977,17 @@ export class Engine {
           const result = discoverToolCapabilities({
             query: queryText,
             candidates: traversal.candidates,
+            preview: traversal.preview,
             language,
             cursor,
             maxResults,
           });
           if (result.restart_required || result.next_cursor == null) discoveryTraversals.delete(traversalKey);
           else traversal.nextCursor = result.next_cursor;
+          if (traversal.preview) {
+            return { ...result, activated: 0, preview: true,
+              message: result.message || 'Preview only (first 8 parameter names). To activate, start a new query by exact name with preview=false.' };
+          }
           applyDiscoveredTools(result.tools.map(tool => tool.name));
           return {
             query: queryText,
@@ -6049,6 +6065,7 @@ export class Engine {
         };
         return {
           ...toolCtx,
+          ...(['FileEdit', 'CodeMode', 'Bash'].includes(toolCall.name) ? { turnTools } : {}),
           fileReadObservations,
           publishResponse: canPublishResponse ? presentation => {
             if (signal?.aborted || this.#currentQueryTurnId !== queryTurnId) {
@@ -6178,7 +6195,11 @@ export class Engine {
           || (activeToolBatchBarrier != null && !readyParallelExecution);
         const toolStartTime = readyParallelExecution?.startedAt || Date.now();
 
-        const dupHash = argsHashOf(tc.input);
+        const mutationInput = tc.name === 'FileEdit' ? fileEditMutationInput(tc.input, turnTools) : tc.input;
+        // Resolve once before dispatch: the tool consumes a draft on admission.
+        // Keep the original argument bytes in the provider transcript and UI.
+        const progressCall = mutationInput === tc.input ? tc : { ...tc, input: mutationInput };
+        const dupHash = argsHashOf(mutationInput);
         const duplicateCallKey = `${tc.name}:${dupHash}`;
         const duplicateCallPolicy = duplicatePolicyForCall(tc);
         const successfulDuplicateCount = queryDuplicateCounts.get(duplicateCallKey) || 0;
@@ -6186,12 +6207,12 @@ export class Engine {
           && duplicateCallPolicy === 'suppress'
           && successfulDuplicateCount >= DUP_TOOL_THRESHOLD - 1;
         let suppressionCount = queryDuplicateSuppressions.get(duplicateCallKey) || 0;
-        const cliTaskKey = cliTaskJournal ? cliTaskMutationKey(this, tc.name, tc.input) : null;
+        const cliTaskKey = cliTaskJournal ? cliTaskMutationKey(this, tc.name, mutationInput) : null;
         const completedBeforeRetry = priorMutationKeys?.has(duplicateCallKey) || cliTaskPriorKeys?.has(cliTaskKey);
         const failureBlock = !readyParallelExecution && !skipped
           ? (completedBeforeRetry
             ? 'This exact operation already ran before the request failed. It was not dispatched again. Continue from the existing result or verify the current state.'
-            : queryProgress.blocked(tc)) : null;
+            : queryProgress.blocked(progressCall)) : null;
 
         let output;
         let skippedDispatch = false;
@@ -6551,11 +6572,11 @@ export class Engine {
         }
         if (manualRetry && !readOnlyTool && hasTool && !isError && !skipped
             && !duplicateCallSuppressed && !failureBlock && !needsProjectDocReload) completedMutationKeys.add(duplicateCallKey);
-        if (tc.name === 'Bash' && durationMs != null && !isError && !tc.input?.persistent) {
-          scriptHint ||= scriptReuseHint(scriptSamples, tc.input?.command, this.#config.language);
+        if (tc.name === 'Bash' && durationMs != null && !tc.input?.persistent && !childDispatchDenied && !validationError) {
+          scriptHint ||= scriptReuseHint(scriptSamples, tc.input?.command, this.#config.language, toolAllowedForRequest({ name: 'CodeMode' }));
         }
         const repeatedResultCallId = queryProgress.observe({
-          call: tc, output, isError, readOnly: readOnlyTool,
+          call: progressCall, output, isError, readOnly: readOnlyTool,
           executed: !skipped && !duplicateCallSuppressed && !failureBlock && !reusedReadOnlyResult && !readyParallelExecution?.shared && hasTool && !needsProjectDocReload,
           reused: reusedReadOnlyResult || Boolean(readyParallelExecution?.shared),
           skipped: skipped || needsProjectDocReload,
@@ -6779,6 +6800,14 @@ export class Engine {
       // A reuse suggestion is not a stalled-loop warning and must not demand a reply.
       if (scriptHint && !progressAction && !pendingDupReminders.length && !signal?.aborted && !endTurnRequested) {
         conversationMessages.push({ role: 'user', content: scriptHint });
+      }
+      // Only report observed query time, never infer an external deadline from a prompt.
+      if (elapsedFeedback && !scriptHint && !progressAction && !pendingDupReminders.length && !signal?.aborted && !endTurnRequested) {
+        const seconds = Math.floor((Date.now() - queryStartedAt) / 1000);
+        if (seconds >= (lastElapsedMinute + 1) * 60) {
+          lastElapsedMinute = Math.floor(seconds / 60);
+          conversationMessages.push({ role: 'user', content: '[system note] Query elapsed: ' + seconds + 's.' });
+        }
       }
       yield queryProgress.snapshot(progressIdentity);
       if (progressAction && !signal?.aborted && !endTurnRequested) {

@@ -19,6 +19,7 @@ import {
   wrapInvocationInSystemdUserService,
 } from '../systemd-scope.js';
 import { runProcess } from './process-runner.js';
+import { bashNetworkFailure } from './bash-network-failure.js';
 import { TASK_RESULT_DELIVERY } from '../tasks/store.js';
 
 export { buildShellInvocation, runCommand as runShellCommand };
@@ -449,6 +450,8 @@ PowerShell 优先使用命令自带的输出限制（例如 git log -1）；对�
           ? (terminationConfirmed ? 'timeout_confirmed' : 'timeout_unconfirmed')
           : terminationConfirmed ? 'exit_nonzero' : 'exit_unconfirmed';
         const exitCode = Number.isInteger(result.exitCode) ? result.exitCode : null;
+        const hint = shellFailureHint(command, runtimePlatform, result);
+        const networkFailure = hint ? undefined : bashNetworkFailure(command, result, ctx?.turnTools);
         return JSON.stringify({
           error: result.timedOut
             ? `Command timed out after ${timeout}ms${terminationConfirmed ? '' : '; process-tree termination was not confirmed'}.`
@@ -464,7 +467,8 @@ PowerShell 优先使用命令自带的输出限制（例如 git log -1）；对�
           terminationError: result.terminationError || null,
           cwd,
           output: output || '(no output)',
-          hint: shellFailureHint(command, runtimePlatform, result),
+          hint,
+          ...networkFailure,
           replaySafe: false,
         });
       }

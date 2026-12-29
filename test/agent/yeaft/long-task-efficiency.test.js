@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 import { Engine } from '../../../agent/yeaft/engine.js';
 import { NullTrace } from '../../../agent/yeaft/debug-trace.js';
 import { ToolRegistry } from '../../../agent/yeaft/tools/registry.js';
+import { fileEditMutationInput } from '../../../agent/yeaft/tools/file-edit.js';
 import discovery from '../../../agent/yeaft/tools/discover-tools.js';
 import { renderSessionScene } from '../../../agent/yeaft/sessions/scene-prompts.js';
 
@@ -37,6 +38,74 @@ const names = req => req.tools.map(t => t.name);
 const notes = req => req.messages.filter(m => m.role === 'user' && String(m.content).includes('parameterized helper'));
 
 describe('long task efficiency', () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+  it('never dispatches the full form of a draft after an uncertain write', async () => {
+    const first = { old_string: 'one', new_string: 'two' };
+    const fix = { old_string: 'abc', new_string: 'xyz' };
+    const call = (edits, draft_id) => ({ name: 'FileEdit', input: { file_path: 'source', edits, draft_id } });
+    const execute = vi.fn(async (input, { turnTools }) => {
+      if (!turnTools.editDrafts) {
+        turnTools.editDrafts = new Map([['probe', { edits: Buffer.from(JSON.stringify(input.edits)) }]]);
+        return JSON.stringify({ error: 'ambiguous', draft_id: 'probe', errorEffect: 'none' });
+      }
+      turnTools.editDrafts.delete(input.draft_id);
+      return JSON.stringify({ error: 'write failed', errorEffect: 'unknown' });
+    });
+    const { events } = await run([[call([first, { ...fix, old_string: 'a' }])],
+      [call([{ ...fix, index: 1 }], 'probe')], [call([first, fix])]],
+    { extras: [{ ...probe('FileEdit'), errorOutput: 'json-error-envelope', execute }] });
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(events.filter(e => e.type === 'tool_end').at(-1).output).toContain('NOT executed');
+  });
+
+  it('keeps new explicit snapshot versions distinct in completed mutation keys', () => {
+    const input = { file_path: 'source', edits: [{ old_string: 'a', new_string: 'ab' }] };
+    expect(fileEditMutationInput({ ...input, expected_version: '1111111111111111' }, {}))
+      .not.toEqual(fileEditMutationInput({ ...input, expected_version: '2222222222222222' }, {}));
+  });
+
+  it('does not count fresh draft ids as different failures', async () => {
+    let id = 0;
+    const execute = vi.fn(async () => JSON.stringify({ error: 'ambiguous', draft_id: String(++id), errorEffect: 'none' }));
+    const batches = Array.from({ length: 4 }, () => [{ name: 'FileEdit', input: { file_path: 'x' } }]);
+    const { events } = await run(batches, { extras: [{ ...probe('FileEdit'), errorOutput: 'json-error-envelope', execute }] });
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(events.filter(e => e.type === 'tool_end').at(-1).output).toContain('NOT executed');
+  });
+
+  it('budgets the echoed UTF-8 query before committing activation', async () => {
+    const extras = Array.from({ length: 40 }, (_, i) => ({ ...probe('mcp__test__' + i), mcpServer: 'test', description: '语'.repeat(320) }));
+    const { requests, pages, events } = await run([[find('查'.repeat(500))]], { extras });
+    expect(events.find(e => e.type === 'tool_end').isError).toBe(false);
+    expect(pages[0].activated).toBeGreaterThan(0);
+    expect(names(requests[1])).toEqual(expect.arrayContaining(pages[0].tools.map(t => t.name)));
+  });
+
+  it('previews without changing any provider schema, then activates by explicit name', async () => {
+    const { requests, pages } = await run([[find('GitRead', { preview: true })], [find('GitRead')]]);
+    expect(pages[0]).toMatchObject({ activated: 0, preview: true, tools: [{ name: 'GitRead', parameters: [] }] });
+    expect(requests[1].tools).toEqual(requests[0].tools);
+    expect(names(requests[2])).toEqual([...names(requests[0]), 'GitRead']);
+  });
+
+  it('keeps experimental fuzzy pages preview-only, including pagination; exact names still activate', async () => {
+    vi.stubEnv('YEAFT_EXPERIMENTAL_TOOL_PREVIEW', '1');
+    const { requests, pages } = await run([[find('unknown', { max_results: 1 })], [find('unknown', { cursor: 1 })], [find('DiskUsage')]]);
+    expect(pages.map(p => p.activated)).toEqual([0, 0, 1]);
+    expect(requests[2].tools).toEqual(requests[0].tools);
+    expect(names(requests[3]).at(-1)).toBe('DiskUsage');
+  });
+
+  it('can report elapsed query time without a clock command or changing tool results', async () => {
+    vi.stubEnv('YEAFT_EXPERIMENTAL_ELAPSED', '1');
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const extras = [{ ...probe('ClockProbe'), execute: async () => { now += 62000; return 'ok'; } }];
+    const { requests, events } = await run([[{ name: 'ClockProbe', input: {} }], [shell('work')]], { extras });
+    expect(events.find(e => e.type === 'tool_end').output).toBe('ok');
+    expect(requests[2].messages.filter(m => String(m.content).includes('Query elapsed: 62s.'))).toHaveLength(1);
+  });
   it('advertises only permitted conditional built-ins and activates only the exact target by default', async () => {
     const { requests, pages } = await run([[find('GitRead')], [find('GitRead', { cursor: 1 })]]);
     expect(description(requests[0])).toContain('DiskUsage');
@@ -94,7 +163,8 @@ describe('long task efficiency', () => {
   });
 
   it('guides incremental, contract-focused validation without removing dependency checks', () => {
-    expect(renderSessionScene('software', 'en')).toMatch(/validation order/);
+    expect(renderSessionScene('software', 'en')).toMatch(/derive test expectations from the original spec.*validation order/);
+    expect(renderSessionScene('software', 'zh')).toContain('不从新实现反推');
     expect(renderSessionScene('software', 'zh')).toMatch(/校验顺序/);
     expect(renderSessionScene('software', 'en')).toContain('standard library');
   });

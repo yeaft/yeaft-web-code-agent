@@ -25,12 +25,13 @@ afterEach(() => {
   rmSync(root, { force: true, recursive: true });
 });
 
-async function run(steps, { plugins, signal, ...params } = {}) {
+async function run(steps, { plugins, signal, more = [], ...params } = {}) {
   const requests = [];
   const adapter = { async *stream(request) {
     requests.push(request);
-    if (requests.length === 1) {
-      yield { type: 'tool_call', id: 'program', name: 'CodeMode', input: { steps } };
+    const program = [steps, ...more][requests.length - 1];
+    if (program) {
+      yield { type: 'tool_call', id: requests.length === 1 ? 'program' : 'program' + requests.length, name: 'CodeMode', input: { steps: program } };
       yield { type: 'stop', stopReason: 'tool_use' };
     } else {
       yield { type: 'text_delta', text: 'Done' };
@@ -45,7 +46,64 @@ async function run(steps, { plugins, signal, ...params } = {}) {
   return { requests, end: events.find(e => e.type === 'tool_end'), events };
 }
 
+it('passes a failed ten-edit draft only within its Engine query; a later automatic query cannot replay it', async () => {
+  const path = join(root, 'a.txt');
+  const original = '01234567899';
+  writeFileSync(path, original);
+  const edits = Array.from({ length: 10 }, (_, n) => ({ old_string: String(n), new_string: String.fromCharCode(65 + n) }));
+  let draft, batch = 0;
+  const adapter = { async *stream(request) {
+    batch++;
+    if (batch === 2) draft = JSON.parse(request.messages.find(m => m.role === 'tool').content).draft_id;
+    if ([1, 2, 4].includes(batch)) {
+      const args = batch === 1 ? { edits } : { draft_id: draft, edits: [{ index: 9, old_string: '99', new_string: 'J' }] };
+      yield { type: 'tool_call', id: `edit-${batch}`, name: 'FileEdit', input: { file_path: 'a.txt', ...args } };
+      yield { type: 'stop', stopReason: 'tool_use' };
+    } else {
+      yield { type: 'text_delta', text: 'Done' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+    }
+  } };
+  const engine = new Engine({ adapter, toolRegistry: registry, trace: new NullTrace(),
+    config: { model: 'gpt-4.1' }, yeaftDir: root });
+  const results = [];
+  for (const cliTaskRecovery of [false, true]) {
+    for await (const event of engine.query({ prompt: 'Edit', workDir: root, cliTaskRecovery })) {
+      if (event.type === 'tool_end') results.push(JSON.parse(event.output));
+    }
+    expect(readFileSync(path, 'utf8')).toBe(cliTaskRecovery ? original : 'ABCDEFGHIJ');
+    writeFileSync(path, original);
+  }
+  expect(results[0].draft_id).toBeTruthy();
+  expect(results[1].success).toBe(true);
+  expect(results[2].error).toMatch(/unavailable/);
+});
+
 describe('opt-in bounded Code Mode', () => {
+  it('reuses an explicitly saved failing check with a literal change and journals only expanded Bash calls', async () => {
+    const spy = vi.spyOn(registry, 'execute');
+    const command = 'node -e "process.exit(3)"';
+    const save = { op: 'Bash', command, save_as: 'build' };
+    const fix = { op: 'Bash', use_script: 'build', old_string: 'exit(3)', new_string: 'exit(0)' };
+    const { events } = await run([save], { more: [[fix], [save], [{ ...fix, old_string: 'e' }]] });
+    const ends = events.filter(e => e.type === 'tool_end');
+    expect(ends.map(e => e.isError)).toEqual([true, false, true, true]);
+    expect(JSON.parse(ends[0].output).results[0].saved).toBe('build');
+    expect(spy.mock.calls.filter(([name]) => name === 'Bash').map(([, args]) => args)).toEqual([
+      { command }, { command: command.replace('3', '0') },
+    ]);
+    expect((await run([edit, fix])).end.output).toContain('Unknown script');
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toMatch(/^one/);
+  }, 15000);
+
+  it('rejects unauthorized, ambiguous and malformed script requests before editing', async () => {
+    const save = { op: 'Bash', command: 'echo test', save_as: 'example' };
+    for (const step of [{ ...save, use_script: 'example' }, { ...save, old_string: 'x' }, { ...save, save_as: '../tmp' }]) {
+      expect((await run([edit, step])).end.isError).toBe(true);
+    }
+    expect((await run([save], { plugins: { tools: ['CodeMode'] } })).end.output).toContain('Bash is unavailable');
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toMatch(/^one/);
+  });
   it('is absent by default and cannot run in children or through a bare registry', async () => {
     vi.stubEnv('YEAFT_EXPERIMENTAL_CODE_MODE', undefined);
     expect(createFullRegistry().has('CodeMode')).toBe(false);

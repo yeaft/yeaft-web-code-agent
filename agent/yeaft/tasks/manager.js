@@ -20,6 +20,9 @@ import { getRuntimePlatformInfo } from '../runtime-platform.js';
 const LOG_PREVIEW_BYTES = 4096;
 const SUB_AGENT_LOG_PREVIEW_BYTES = 1024 * 1024;
 const DEFAULT_CANCEL_ESCALATION_MS = 2000;
+export const DEFAULT_TASK_WAIT_MS = 120_000;
+export const MAX_TASK_WAIT_MS = 600_000;
+export const MAX_TASK_WAIT_IDS = 32;
 
 function logPreviewBytesFor(task) {
   return task?.kind === 'sub_agent' ? SUB_AGENT_LOG_PREVIEW_BYTES : LOG_PREVIEW_BYTES;
@@ -103,7 +106,9 @@ export class TaskManager {
 
   #taskForOwner(sessionId, taskId, ownerVpId = null) {
     const task = this.active.get(this.#key(sessionId, taskId)) || this.store.readTask(sessionId, taskId);
-    if (!task) return null;
+    // Store path normalization is not an authorization check: distinct ids can
+    // map to the same path. Verify the persisted identity as well as the owner.
+    if (!task || task.sessionId !== (sessionId || 'default') || task.id !== taskId) return null;
     if (ownerVpId && task.ownerVpId !== ownerVpId) return null;
     return task;
   }
@@ -294,8 +299,10 @@ export class TaskManager {
     this.store.appendEvent(sessionId, { event: 'completed', taskId, status: task.status, exitCode, signal, error, summary });
     this.active.delete(key);
     this.processes.delete(key);
-    this.#emit('completed', task);
+    // Claim the first completion before calling a potentially reentrant sink.
+    // Promise continuations still run after the normal event has been emitted.
     this.#settleWaiters(key, task);
+    this.#emit('completed', task);
     return publicSnapshot(task);
   }
 
@@ -381,25 +388,55 @@ export class TaskManager {
     return this.store.readLog(sessionId, taskId, opts);
   }
 
-  /** Wait for exactly one task without reading its log into memory. */
-  waitForTask(sessionId, taskId, { timeoutMs = 120_000, signal = null, ownerVpId = null } = {}) {
-    const key = this.#key(sessionId, taskId);
-    const initial = this.#taskForOwner(sessionId, taskId, ownerVpId);
-    if (!initial) return Promise.resolve({ ok: false, error: `Unknown task: ${taskId}` });
-    if (isTerminalTaskStatus(initial.status)) {
-      return Promise.resolve({ ok: true, timedOut: false, task: publicSnapshot(initial) });
+  /** Wait for one task snapshot (legacy), or an any_completed signal for a list of IDs. */
+  waitForTask(sessionId, taskId, options = {}) {
+    if (options.mode === 'any_completed') return this.#waitForAnyTask(sessionId, taskId, options);
+    return this.#waitForCompletion(sessionId, [taskId], options, false);
+  }
+
+  #waitForAnyTask(sessionId, taskIds, options) {
+    if (!Array.isArray(taskIds) || taskIds.length < 1 || taskIds.length > MAX_TASK_WAIT_IDS
+        || [...taskIds].some(id => typeof id !== 'string' || !id.trim() || id.length > 128)
+        || new Set(taskIds).size !== taskIds.length) {
+      return Promise.resolve({ ok: false, error: `taskIds must contain 1–${MAX_TASK_WAIT_IDS} distinct, non-empty task IDs (up to 128 characters each)` });
     }
+    return this.#waitForCompletion(sessionId, taskIds, options, true);
+  }
+
+  async #waitForCompletion(sessionId, taskIds, { timeoutMs = DEFAULT_TASK_WAIT_MS, signal = null, ownerVpId = null }, any) {
+    const timeout = Math.max(0, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_TASK_WAIT_MS);
+    const deadline = any ? performance.now() + Math.min(timeout, MAX_TASK_WAIT_MS) : null;
+    const unknown = taskId => ({ ok: false, error: `Unknown task: ${taskId}` });
+    const aborted = () => Object.assign(new Error('Task wait aborted'), { name: 'AbortError' });
+    const completed = task => any
+      ? { ok: true, timedOut: false, taskId: task.id, status: task.status }
+      : { ok: true, timedOut: false, task: publicSnapshot(task) };
+    const timedOut = { ok: true, timedOut: true };
+
+    if (any && signal?.aborted) throw aborted();
+    let firstTerminal = null;
+    // Authorize the entire set before exposing any state or installing waiters.
+    for (const taskId of taskIds) {
+      const task = this.#taskForOwner(sessionId, taskId, ownerVpId);
+      if (!task) return unknown(taskId);
+      if (!firstTerminal && isTerminalTaskStatus(task.status)) firstTerminal = task;
+    }
+    if (any && signal?.aborted) throw aborted();
+    if (firstTerminal) return completed(firstTerminal);
+    if (signal?.aborted) throw aborted();
+    if (any && performance.now() >= deadline) return timedOut;
 
     return new Promise((resolve, reject) => {
       let timer = null;
       let settled = false;
-      const waiters = this.waiters.get(key) || new Set();
-      this.waiters.set(key, waiters);
+      const keys = taskIds.map(taskId => this.#key(sessionId, taskId));
       const cleanup = () => {
-        if (timer) clearTimeout(timer);
+        if (timer !== null) clearTimeout(timer);
+        for (const key of keys) {
+          const waiters = this.waiters.get(key);
+          if (waiters?.delete(onComplete) && waiters.size === 0) this.waiters.delete(key);
+        }
         signal?.removeEventListener?.('abort', onAbort);
-        waiters.delete(onComplete);
-        if (waiters.size === 0 && this.waiters.get(key) === waiters) this.waiters.delete(key);
       };
       const finish = (value, error = null) => {
         if (settled) return;
@@ -408,27 +445,35 @@ export class TaskManager {
         if (error) reject(error);
         else resolve(value);
       };
-      const onComplete = task => finish({ ok: true, timedOut: false, task: publicSnapshot(task) });
-      const onAbort = () => {
-        const error = new Error('Task wait aborted');
-        error.name = 'AbortError';
-        finish(null, error);
-      };
-      waiters.add(onComplete);
-
-      // Register before the second read so completion cannot be missed.
-      const current = this.#taskForOwner(sessionId, taskId, ownerVpId);
-      if (!current) finish({ ok: false, error: `Unknown task: ${taskId}` });
-      else if (isTerminalTaskStatus(current.status)) onComplete(current);
-      else if (signal?.aborted) onAbort();
-      else {
-        signal?.addEventListener?.('abort', onAbort, { once: true });
-        timer = setTimeout(() => {
+      const onComplete = task => finish(any && performance.now() >= deadline ? timedOut : completed(task));
+      const onAbort = () => finish(null, aborted());
+      const onTimeout = () => {
+        if (any) return finish(timedOut);
+        try {
+          const [taskId] = taskIds;
           const latest = this.#taskForOwner(sessionId, taskId, ownerVpId);
-          if (!latest) finish({ ok: false, error: `Unknown task: ${taskId}` });
+          if (!latest) finish(unknown(taskId));
           else finish({ ok: true, timedOut: !isTerminalTaskStatus(latest.status), task: publicSnapshot(latest) });
-        }, Math.max(0, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : 120_000));
-        if (typeof timer.unref === 'function') timer.unref();
+        } catch (error) {
+          finish(null, error);
+        }
+      };
+
+      // Lookup and registration are synchronous with no host callbacks between
+      // them; task completion runs on the same event loop.
+      try {
+        for (const key of keys) {
+          const waiters = this.waiters.get(key) || new Set();
+          waiters.add(onComplete);
+          this.waiters.set(key, waiters);
+        }
+        signal?.addEventListener?.('abort', onAbort, { once: true });
+        if (settled) return;
+        if (signal?.aborted) return onAbort();
+        timer = setTimeout(onTimeout, any ? Math.max(0, Math.ceil(deadline - performance.now())) : timeout);
+        timer.unref?.();
+      } catch (error) {
+        finish(null, error);
       }
     });
   }

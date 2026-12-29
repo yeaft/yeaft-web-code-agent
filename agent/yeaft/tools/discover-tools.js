@@ -79,6 +79,7 @@ export function discoverToolCapabilities({
   candidates = [],
   cursor = 0,
   maxResults,
+  preview = false,
 } = {}) {
   const exact = typeof query === 'string' ? query.trim().toLowerCase() : '';
   const queryTokens = [...new Set(tokens(query))];
@@ -113,6 +114,9 @@ export function discoverToolCapabilities({
   const boundedMax = Math.max(1, Math.min(Number(maxResults) || defaultMax, TOOL_DISCOVERY_MAX_RESULTS));
   const splitUnmatched = scored[start]?.score > 0 && !exactTarget
     && !scored.some(({ tool }) => tool.name.startsWith('mcp__'));
+  // Reserve the encoded query echo plus the fixed activation/message envelope
+  // before committing the cursor or making any capability active.
+  const pageBytes = TOOL_DISCOVERY_MAX_OUTPUT_BYTES - 512 - (preview ? 0 : byteLength({ query }));
   const tools = [];
   let index = start;
   while (index < scored.length && tools.length < boundedMax) {
@@ -120,6 +124,7 @@ export function discoverToolCapabilities({
     const tool = scored[index].tool;
     const item = {
       name: tool.name,
+      ...(preview ? { parameters: Object.keys(tool.parameters?.properties || {}).slice(0, 8).map(k => truncate(k, 40)) } : {}),
       description: truncate(tool.description, TOOL_DISCOVERY_MAX_DESCRIPTION_CHARS),
     };
     const hasMoreAfterItem = index + 1 < scored.length;
@@ -129,7 +134,7 @@ export function discoverToolCapabilities({
       total: scored.length,
       omitted_invalid: omittedInvalid,
     };
-    if (byteLength(tentative) > TOOL_DISCOVERY_MAX_OUTPUT_BYTES) break;
+    if (byteLength(tentative) > pageBytes) break;
     tools.push(item);
     index += 1;
   }
@@ -161,10 +166,10 @@ export default defineTool({
   description: {
     en: `Discover registered tools whose full schemas are not currently active.
 
-Use only for missing capabilities. Query a known exact name to activate just that tool, otherwise search by goal. Results activate next loop. Ranking never excludes tools: follow next_cursor if needed; on restart_required restart without a cursor.`,
+Missing capabilities only. Use preview=true to inspect without activating; omit it and query one exact name to activate next loop. Ranking never excludes tools: follow next_cursor if needed; on restart_required restart without a cursor.`,
     zh: `发现已注册但当前未激活完整 schema 的工具。
 
-仅在缺少能力时使用。已知准确名称可单独激活，否则按目标搜索。返回的工具下一轮可用。排序不排除任何工具；需要时用 next_cursor 翻页，遇 restart_required 丢弃游标重新开始。`,
+仅在缺少能力时使用。只了解能力时用 preview=true，不激活；确定使用时省略它并查询准确名称，下一轮即可用。排序不排除任何工具；需要时用 next_cursor 翻页，遇 restart_required 丢弃游标重新开始。`,
   },
   parameters: {
     type: 'object',
@@ -176,6 +181,7 @@ Use only for missing capabilities. Query a known exact name to activate just tha
           zh: '用于排序完整隐藏目录的用户目标或能力',
         },
       },
+      preview: { type: 'boolean', description: { en: 'List only; no activation', zh: '仅预览，不激活' } },
       cursor: {
         type: 'number',
         description: {
@@ -201,7 +207,11 @@ Use only for missing capabilities. Query a known exact name to activate just tha
     if (typeof ctx?.discoverTools !== 'function') {
       return JSON.stringify({ error: 'Tool discovery is unavailable in this runtime.' });
     }
+    if (query.length > 512 || (input.preview != null && typeof input.preview !== 'boolean')) {
+      return JSON.stringify({ error: 'Use a query of at most 512 characters and an optional boolean preview.' });
+    }
     const result = await ctx.discoverTools({
+      preview: input.preview,
       query,
       cursor: input?.cursor,
       maxResults: input?.max_results,

@@ -1,12 +1,11 @@
 /**
- * wait-task.js — Bounded wait for one Session background task.
+ * wait-task.js — Bounded wait for Session background tasks.
  */
 
 import { defineTool } from './types.js';
 import { isTerminalTaskStatus } from '../tasks/store.js';
+import { DEFAULT_TASK_WAIT_MS, MAX_TASK_WAIT_IDS, MAX_TASK_WAIT_MS } from '../tasks/manager.js';
 
-const DEFAULT_TIMEOUT_MS = 120_000;
-const MAX_TIMEOUT_MS = 600_000;
 // Leave room for JSON escaping and status metadata inside the 32 KiB tool
 // projection. Larger logs remain available through ReadTaskLog.
 const MAX_LOG_BYTES = 4096;
@@ -41,20 +40,22 @@ export function taskWaitResult(result) {
 export default defineTool({
   name: 'WaitTask',
   description: {
-    en: 'Wait for one background task by taskId, up to a bounded timeout. Returns task status plus a bounded log excerpt by default (set include_log=false for status and log metadata only). For builds, installs, tests, or server startup, use a generous bounded timeout (e.g. 15000-60000 ms or omit to use the 120000 ms default) instead of rapid 1-second polling. Use offset for unread output or omit it for the tail. This does not cancel or retry the task; child outcomes still require WaitAgent.',
-    zh: '按 taskId 有界等待一个后台任务。默认在等待后同时返回任务状态和有界日志片段（设为 include_log=false 时仅返回状态和日志引用）。等待构建、安装、测试或服务启动时，请使用较长有界超时（如 15000–60000 ms 或省略使用默认 120000 ms），避免 1 秒短超时高频轮询。用 offset 读取未读输出，省略则取末尾；不会取消或重试任务，子 Agent 结果仍须用 WaitAgent 收集。',
+    en: 'Wait for one background task by taskId (status and a bounded log excerpt by default), or pass taskIds to wait for any one to complete (mode=any_completed). The latter returns only a completion signal (taskId and status) or a timeout, never logs or task results; automatic model delivery is unchanged. For a single task, set include_log=false for status and log metadata only and use offset for unread output. Prefer a generous bounded timeout (e.g. 15000–60000 ms or the 120000 ms default) over rapid polling. Waiting does not stop or retry tasks; child outcomes still require WaitAgent.',
+    zh: '按 taskId 有界等待单个后台任务（默认返回状态和有界日志片段），或传 taskIds 等待任一任务结束（mode=any_completed）。后者仅返回完成信号（taskId 和状态）或超时，不返回日志或任务结果，不改变自动模型投递。单任务模式下，可设 include_log=false 只取状态和日志引用，用 offset 读取未读输出。请使用较长有界超时（如 15000–60000 ms 或默认 120000 ms），避免高频轮询。等待不会取消或重试任务，子 Agent 结果仍须用 WaitAgent 收集。',
   },
   parameters: {
     type: 'object',
     properties: {
-      taskId: { type: 'string', description: { en: 'Task id', zh: '任务 ID' } },
+      taskId: { type: 'string', description: { en: 'Single task ID (mutually exclusive with taskIds)', zh: '单个任务 ID（与 taskIds 互斥）' } },
+      taskIds: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: MAX_TASK_WAIT_IDS,
+        description: { en: 'Distinct IDs in the current Session, for any_completed mode', zh: '当前 Session 内互不相同的任务 ID，用于 any_completed 模式' } },
+      mode: { type: 'string', enum: ['any_completed'], description: { en: 'Optional with taskIds; do not set for a single taskId', zh: '可随 taskIds 提供；使用单个 taskId 时不传' } },
       sessionId: { type: 'string', description: { en: 'Session id (defaults to current Session)', zh: 'Session ID（默认当前 Session）' } },
-      timeout_ms: { type: 'number', description: { en: `Wait timeout in milliseconds (default ${DEFAULT_TIMEOUT_MS}, max ${MAX_TIMEOUT_MS}). Prefer 15000-60000 ms or the default for long-running commands rather than short 1000 ms polling loops.`, zh: `等待超时毫秒数（默认 ${DEFAULT_TIMEOUT_MS}，最大 ${MAX_TIMEOUT_MS}）。长耗时命令优先使用 15000–60000 ms 或默认值，避免 1000 ms 短轮询。` } },
-      include_log: { type: 'boolean', description: { en: 'Return a bounded log excerpt after waiting (default true; set false for status only)', zh: '等待后附带有界日志片段（默认 true；设为 false 仅返回状态）' } },
-      offset: { type: 'integer', minimum: 0, description: { en: 'Last read nextOffset; omit for the log tail', zh: '上次已读的 nextOffset；省略则取日志末尾' } },
-      maxBytes: { type: 'integer', minimum: 1, maximum: MAX_LOG_BYTES, description: { en: `Maximum excerpt bytes (default and max ${MAX_LOG_BYTES}); use ReadTaskLog for more`, zh: `日志片段字节上限（默认及最大 ${MAX_LOG_BYTES}）；更多内容用 ReadTaskLog` } },
+      timeout_ms: { type: 'number', description: { en: `Wait timeout in milliseconds (default ${DEFAULT_TASK_WAIT_MS}, max ${MAX_TASK_WAIT_MS}). Prefer 15000-60000 ms or the default for long-running commands rather than short 1000 ms polling loops.`, zh: `等待超时毫秒数（默认 ${DEFAULT_TASK_WAIT_MS}，最大 ${MAX_TASK_WAIT_MS}）。长耗时命令优先使用 15000–60000 ms 或默认值，避免 1000 ms 短轮询。` } },
+      include_log: { type: 'boolean', description: { en: 'Single task only: return a bounded log excerpt (default true)', zh: '仅单任务：附带有界日志片段（默认 true）' } },
+      offset: { type: 'integer', minimum: 0, description: { en: 'Single task only: last read nextOffset; omit for the tail', zh: '仅单任务：上次已读的 nextOffset；省略则取末尾' } },
+      maxBytes: { type: 'integer', minimum: 1, maximum: MAX_LOG_BYTES, description: { en: `Single task only: maximum excerpt bytes (default and max ${MAX_LOG_BYTES})`, zh: `仅单任务：日志片段字节上限（默认及最大 ${MAX_LOG_BYTES}）` } },
     },
-    required: ['taskId'],
   },
   timeoutMs: 0,
   isConcurrencySafe: () => true,
@@ -63,17 +64,32 @@ export default defineTool({
   duplicateCallPolicy: () => 'allow',
   async execute(input = {}, ctx = {}) {
     if (!ctx.taskManager) return JSON.stringify({ error: 'task manager unavailable' });
-    if (ctx.sessionId && input.sessionId && input.sessionId !== ctx.sessionId) {
+    const any = input.taskIds !== undefined || input.mode !== undefined;
+    const currentSession = ctx.sessionId || (any ? 'default' : null);
+    if (currentSession && input.sessionId && input.sessionId !== currentSession) {
       return JSON.stringify({ error: 'Task access is limited to the current Session', errorEffect: 'none' });
     }
-    if (!input.taskId) return JSON.stringify({ error: 'taskId is required' });
     const sessionId = input.sessionId || ctx.sessionId || 'default';
-    const timeoutMs = Math.min(Math.max(Number.isFinite(input.timeout_ms) ? input.timeout_ms : DEFAULT_TIMEOUT_MS, 0), MAX_TIMEOUT_MS);
-    const result = await ctx.taskManager.waitForTask(sessionId, input.taskId, {
-      timeoutMs,
+    const options = {
+      timeoutMs: Math.min(Math.max(Number.isFinite(input.timeout_ms) ? input.timeout_ms : DEFAULT_TASK_WAIT_MS, 0), MAX_TASK_WAIT_MS),
       signal: ctx.signal || null,
       ownerVpId: ctx.currentVpId || null,
-    });
+    };
+    if (any) {
+      if (input.taskId !== undefined || (input.mode !== undefined && input.mode !== 'any_completed')) {
+        return JSON.stringify({ error: 'Use taskIds with any_completed mode, or taskId by itself', errorEffect: 'none' });
+      }
+      const result = await ctx.taskManager.waitForTask(sessionId, input.taskIds, { ...options, mode: 'any_completed' });
+      if (!result.ok) return JSON.stringify({ error: result.error, errorEffect: 'none' });
+      return JSON.stringify({
+        mode: 'any_completed',
+        timedOut: result.timedOut,
+        ...(result.timedOut ? {} : { taskId: result.taskId, status: result.status }),
+        resultConsumed: false,
+      });
+    }
+    if (!input.taskId) return JSON.stringify({ error: 'taskId is required' });
+    const result = await ctx.taskManager.waitForTask(sessionId, input.taskId, options);
     const response = taskWaitResult(result);
     const includeLog = input.include_log !== false;
     if (includeLog && result?.ok && result.task && !ctx.signal?.aborted) {
