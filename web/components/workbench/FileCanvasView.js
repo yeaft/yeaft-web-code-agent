@@ -1924,13 +1924,13 @@ export default {
       isMarkdown.value ? extractHeadings(props.file?.content || '') : []
     ));
 
-    const renderDocument = (content, resolveMediaUrl = props.resolveMediaUrl, inert = false) => {
+    const renderDocument = (content, resolveMediaUrl = props.resolveMediaUrl, inert = false, tokens = null) => {
       if (binaryDocument.value || typeof content !== 'string' || !content) return '';
       if (isMarkdown.value) {
         let rawHtml = '';
         try {
           if (typeof marked !== 'undefined' && typeof marked.parse === 'function') {
-            rawHtml = marked.parse(content);
+            rawHtml = tokens ? marked.parser(tokens) : marked.parse(content);
           } else {
             rawHtml = `<pre>${escapeHtml(content)}</pre>`;
           }
@@ -1957,7 +1957,7 @@ export default {
       // already rendered for this reader; never dispatch new thumbnail work.
       const previews = new Map(Array.from(reader.querySelectorAll('img[data-workspace-src]'), img =>
         [img.getAttribute('data-workspace-src'), img.getAttribute('src')]));
-      return content => renderDocument(content, path => previews.get(path), true);
+      return (content, tokens) => renderDocument(content, path => previews.get(path), true, tokens);
     };
 
     const onMarkdownClick = (event) => {

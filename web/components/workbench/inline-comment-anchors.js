@@ -51,60 +51,106 @@ export function readerCommentRanges(root, source, comments, renderDocument) {
   if (!delimiter) return result;
   const range = textRanges(root);
   const template = document.createElement('template');
-  // A probe before '# Heading' turns the heading into literal prose. Move
-  // markers inside structural prefixes. Probe ordinary prose separately, so
-  // even an unmappable structural range cannot suppress unrelated highlights.
-  const prose = [], markup = [];
-  const prefix = /^(?: {0,3}(?:#{1,6}|[-+*]|\d+[.)]|>)[ \t]+)/;
-  for (const note of comments) {
-    const { start, end } = note;
-    const lineStart = start === 0 || /[\r\n]/.test(source[start - 1]);
-    const skip = lineStart ? prefix.exec(note.original)?.[0].length || 0 : 0;
-    if (start + skip >= end) continue;
-    if (skip) markup.push({ id: note.id, start: start + skip, end });
-    else if (/^[\p{L}\p{N}]/u.test(note.original) && !/[\r\n]/.test(note.original)
-      && !/[\s*_`~<>|[\]():#]$/u.test(note.original)) prose.push(note);
-    else markup.push(note);
-  }
-  // Never guess by quote alone. Bound the total number of full renders.
-  let budget = source.length <= 250_000 ? 8 : 2;
-  const probe = notes => {
-    if (!notes.length || budget <= 0) return;
-    budget--;
-    const boundaries = notes.flatMap(({ start, end }, i) => [{ at: start, id: i * 2 }, { at: end, id: i * 2 + 1 }]);
-    boundaries.sort((a, b) => a.at - b.at || a.id - b.id);
-    const chunks = [];
-    let previous = 0;
-    for (const { at, id } of boundaries) {
-      chunks.push(source.slice(previous, at), `${delimiter}${id}${delimiter}`);
-      previous = at;
-    }
-    chunks.push(source.slice(previous));
-    template.innerHTML = renderDocument(chunks.join(''));
-    const offsets = new Map();
+  const mark = id => delimiter + id + delimiter;
+  function offsets(html) {
+    template.innerHTML = html;
+    const found = new Map();
     let removed = 0;
-    const clean = template.content.textContent.replace(new RegExp(`${delimiter}(\\d+)${delimiter}`, 'g'), (marker, id, at) => {
+    const clean = template.content.textContent.replace(new RegExp(delimiter + '(\\d+)' + delimiter, 'g'), (marker, id, at) => {
       id = Number(id);
-      offsets.set(id, offsets.has(id) ? null : at - removed);
+      found.set(id, found.has(id) ? null : at - removed);
       removed += marker.length;
       return '';
     });
-    if (clean === text) {
-      notes.forEach((note, i) => {
-        const start = offsets.get(i * 2), end = offsets.get(i * 2 + 1);
-        if (Number.isInteger(start) && end > start) {
-          const mapped = range(start, end);
-          if (mapped) result.set(note.id, mapped);
+    return clean === text ? found : null;
+  }
+
+  // Parse first. Marking raw Markdown alters its grammar (e.g. closing hashes,
+  // indented lists, link definitions). Instrument only literal text tokens in
+  // the disposable parse, never the syntax or the reader DOM. Each leaf has an
+  // independently verified raw interval and rendered interval.
+  if (root.classList.contains('canvas-markdown-body') && globalThis.marked?.lexer) {
+    const normalized = source.replace(/\r\n?/g, '\n');
+    const joins = [...source.matchAll(/\r\n/g)].map(m => m.index + 1);
+    const pos = raw => raw - lowerBound(joins, raw, index => index);
+    const leaves = [];
+    const targets = comments.map(note => ({ start: pos(note.start), end: pos(note.end) })).sort((a, b) => a.start - b.start);
+    let target = 0;
+    function visit(list, raw, start) {
+      // Definitions can disappear from Marked's token list. Locate each raw
+      // token from both ends, in order. Only use unambiguous positions inside
+      // this parent, never search for a rendered quote across the document.
+      let left = 0, right = raw.length;
+      const latest = [];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const chunk = list[i].raw;
+        if (!chunk || right < chunk.length) return;
+        right = raw.lastIndexOf(chunk, right - chunk.length);
+        if (right < 0) return;
+        latest[i] = right;
+      }
+      for (const [i, token] of list.entries()) {
+        const offset = raw.indexOf(token.raw, left);
+        left = offset + token.raw.length;
+        if (offset !== latest[i]) continue;
+        const cursor = start + offset, end = start + left;
+        while (target < targets.length && targets[target].end <= cursor) target++;
+        if (target >= targets.length || targets[target].start >= end) continue;
+        if (token.items || token.tokens) visit(token.items || token.tokens, token.raw, cursor);
+        else if (token.type === 'text' && token.text === token.raw && token.text) {
+          const id = leaves.length * 2;
+          leaves.push({ id, start: cursor, end });
+          token.text = mark(id) + token.text + mark(id + 1);
         }
-      });
-    } else if (notes.length > 1) {
-      const mid = notes.length >>> 1;
-      probe(notes.slice(0, mid));
-      probe(notes.slice(mid));
+      }
     }
-  };
-  probe(prose);
-  probe(markup);
+    let tokens;
+    try {
+      tokens = marked.lexer(normalized);
+      visit(tokens, normalized, 0);
+    } catch { leaves.length = 0; }
+    const rendered = leaves.length && offsets(renderDocument(source, tokens));
+    if (rendered) {
+      const verified = leaves.filter(leaf => {
+        leaf.at = rendered.get(leaf.id);
+        const end = rendered.get(leaf.id + 1);
+        return Number.isInteger(leaf.at) && Number.isInteger(end)
+          && text.slice(leaf.at, end) === normalized.slice(leaf.start, leaf.end);
+      });
+      for (const note of comments) {
+        const start = pos(note.start), end = pos(note.end);
+        const first = verified[lowerBound(verified, start + 1, leaf => leaf.end)];
+        const last = verified[lowerBound(verified, end, leaf => leaf.start) - 1];
+        if (!first || !last || first.start >= end || last.end <= start) continue;
+        const from = first.at + Math.max(0, start - first.start);
+        const to = last.at + Math.min(last.end, end) - last.start;
+        const mapped = range(from, to);
+        if (mapped) result.set(note.id, mapped);
+      }
+    }
+  }
+
+  // Plain text and unusual constructs (entities, tables, code, etc.): allow
+  // one verified fallback. Failure can only affect the unmapped ranges.
+  const pending = comments.filter(note => !result.has(note.id));
+  if (!pending.length) return result;
+  const boundaries = pending.flatMap(({ start, end }, i) => [{ at: start, id: i * 2 }, { at: end, id: i * 2 + 1 }]);
+  boundaries.sort((a, b) => a.at - b.at || a.id - b.id);
+  const chunks = [];
+  let previous = 0;
+  for (const { at, id } of boundaries) {
+    chunks.push(source.slice(previous, at), mark(id));
+    previous = at;
+  }
+  chunks.push(source.slice(previous));
+  const fallback = offsets(renderDocument(chunks.join('')));
+  if (fallback) pending.forEach((note, i) => {
+    const start = fallback.get(i * 2), end = fallback.get(i * 2 + 1);
+    if (Number.isInteger(start) && end > start) {
+      const mapped = range(start, end);
+      if (mapped) result.set(note.id, mapped);
+    }
+  });
   return result;
 }
 
