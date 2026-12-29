@@ -217,6 +217,12 @@ export function useReferenceWorkspace(props, flow, emit) {
   const mentions = computed(() => ({ items: [...library.value.filter(r => !denied.value.has(identity(r.source?.path))), ...available.value] }));
   const grants = () => JSON.stringify([board.value.excluded, cards.value.map(c => [c.id, c.path, c.anchor, c.policy, c.approvedHash, !!c.edit])]);
   flow.referenceResolver.value = { grants, take() { const selected = new Map(once); once.clear(); return selected; },
+    // The manuscript read and its writing metadata are independent requests.
+    // Revalidate a mismatched base with a fresh, binding-scoped disk read.
+    async matchesSaved(text) {
+      const reply = await transport.request(props, { type: 'read_file', filePath: props.filePath });
+      return !reply.error && !reply.truncated && !reply.isBinary && !reply.binary && reply.content === text;
+    },
     collect: (request, selected, references) => collectReferences({ board: board.value, items: flow.library.value.items || [],
       once: selected, request, references, read: path => busy(path) ? null : read(path) }) };
 

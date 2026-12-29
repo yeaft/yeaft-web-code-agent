@@ -4,6 +4,7 @@ import { getLocale } from '../../utils/i18n.js';
 import InlineActions from './InlineActions.js';
 import InlineDesk from './InlineDesk.js';
 import { useInlineCanvas } from './inline-canvas.js';
+import { hintedChange } from '../../utils/inline-ranges.js';
 import { readCreationResume, writeCreationResume } from '../../utils/creation-resume.js';
 import {
   addCanvasContextRef, addVersionExcerptRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection,
@@ -297,15 +298,21 @@ export function normalizedOffsetToRawOffset(rawContent, normOffset) {
 
 // Textareas expose LF offsets. Splice only the changed span back into the raw
 // document so typing elsewhere cannot rewrite existing CRLF or mixed endings.
-export function spliceEditorInput(raw, value) {
+export function spliceEditorInput(raw, value, hint) {
   if (!raw.includes('\r')) return value;
   const previous = raw.replace(/\r\n?/g, '\n');
   if (previous === value) return raw;
-  let start = 0, end = previous.length, nextEnd = value.length;
-  while (start < end && start < nextEnd && previous[start] === value[start]) start++;
-  while (end > start && nextEnd > start && previous[end - 1] === value[nextEnd - 1]) {
-    end--;
-    nextEnd--;
+  // Use the same verified edit as trackRanges, but in textarea (LF) space.
+  // A longest-prefix guess can delete the wrong line in CRLF/LF duplicates.
+  const change = hintedChange(previous, value, hint);
+  let start = change?.start ?? 0, end = change?.end ?? previous.length;
+  let nextEnd = end + value.length - previous.length;
+  if (!change) {
+    while (start < end && start < nextEnd && previous[start] === value[start]) start++;
+    while (end > start && nextEnd > start && previous[end - 1] === value[nextEnd - 1]) {
+      end--;
+      nextEnd--;
+    }
   }
   const newline = raw.match(/\r\n|[\r\n]/)[0];
   return raw.slice(0, normalizedOffsetToRawOffset(raw, start))
@@ -719,6 +726,11 @@ export default {
               >{{ $t('creation.canvas.edit') }}</button>
             </div>
 
+            <button v-if="writing.supported && !compareStageVisible" type="button" class="canvas-tool-btn canvas-comments" @mousedown.prevent
+              :aria-expanded="desk?.open && desk.commentsOpen && !focusWriting" :class="{ active: desk?.open && desk.commentsOpen && !focusWriting }"
+              :disabled="!desk?.ready && !desk?.syncError" :title="$t('creation.writing.comments')" :aria-label="$t('creation.writing.comments')" @click="toggleComments()">
+              <NavigationIcon name="comment" /><span>{{ $t('creation.writing.comments') }}</span>{{ desk?.comments.length || '' }}{{ desk?.syncError ? ' !' : '' }}
+            </button>
             <template v-if="writing.supported && docMode === 'edit' && !compareStageVisible">
               <button type="button" class="canvas-tool-btn reference-toggle" :class="{ active: desk?.state.board.open && !focusWriting }" @mousedown.prevent :disabled="!desk?.ready"
                 :aria-expanded="desk?.state.board.open && !focusWriting" @click="focusWriting && desk.state.board.open ? focusWriting = false : desk.refs.toggle()">
@@ -735,9 +747,9 @@ export default {
               </button>
               <button class="canvas-tool-btn" type="button" @mousedown.prevent @click="writing.invoke()" :disabled="!desk?.ready"
                 :aria-label="$t('creation.writing.insertHint')" :title="$t('creation.writing.insertHint')"><NavigationIcon name="add" /></button>
-              <button class="canvas-tool-btn" :class="{ active: desk?.open && !focusWriting }" type="button" @mousedown.prevent
-                @click="focusWriting && desk.open ? focusWriting = false : desk.open ? desk.close() : desk.show()"
-                :aria-expanded="desk?.open && !focusWriting">{{ $t('creation.writing.title') }} {{ desk?.pending.length || 0 }}{{ desk?.syncError ? ' !' : '' }}</button>
+              <button class="canvas-tool-btn" :class="{ active: desk?.open && !desk.commentsOpen && !focusWriting }" type="button" @mousedown.prevent
+                @click="desk.open && !desk.commentsOpen && !focusWriting ? desk.close() : (focusWriting = false, desk.show())"
+                :aria-expanded="desk?.open && !desk.commentsOpen && !focusWriting">{{ $t('creation.writing.title') }} {{ desk?.pending.length || 0 }}{{ desk?.syncError ? ' !' : '' }}</button>
             </template>
             <button
               v-if="isMarkdown && headings.length > 1 && !compareStageVisible"
@@ -1074,7 +1086,9 @@ export default {
               @copy-selection="copyActiveSelection"
               @send-to-session="onQaSendToSession"
               @multi-model-rewrite="onReadingMultiModelRewrite"
-            />
+            >
+              <template #comment><button v-if="desk?.ready" type="button" class="canvas-inline-preset-btn" @mousedown.prevent @click="addComment">{{ $t('creation.writing.addComment') }}</button></template>
+            </CanvasReadingQaPopover>
 
             <template v-else-if="writing.supported">
               <div v-if="desk?.ready && (activePopoverVisible || writing.cursor) && !writing.previewTask" ref="writingPopup" class="canvas-inline-popover writing-popover"
@@ -1086,6 +1100,8 @@ export default {
                   :after="writing.target ? file.content.slice(writing.target.end, writing.target.end + 500) : ''"
                   :add-speaker="desk.saveSpeaker" :voices-ready="desk.voicesReady" @manage="focusWriting = false; desk.show()"
                   @action="writing.action" @lock="writing.action({level: $event})" @close="writing.resume()">
+                  <button v-if="writing.target?.original?.trim()" type="button" class="btn-ghost inline-comment" @mousedown.prevent @click="addComment"
+                    :title="$t('creation.writing.addComment') + ' (Ctrl+Alt+M)'" :aria-label="$t('creation.writing.addComment')"><NavigationIcon name="comment" />{{ $t('creation.writing.comment') }}</button>
                   <button v-if="copyableSelection" type="button" class="btn-ghost" @mousedown.prevent @click="copyActiveSelection">{{ $t('common.copy') }}</button>
                   <button v-if="canKeepEditorSelection" type="button" class="btn-ghost" @mousedown.prevent @click="quoteActiveSelection">{{ $t('creation.canvas.keepSelection') }}</button>
                 </InlineActions>
@@ -1143,6 +1159,8 @@ export default {
             <!-- Edit mode -->
             <div v-else class="canvas-doc-editor-wrap" @focusout="rememberDocPosition" @keyup="rememberDocPosition">
               <article v-if="writing.previewTask" class="writing-preview" :style="{fontSize: docFontSize + 'px'}"><span>{{ file.content.slice(0, writing.previewTask.start) }}</span><mark ref="previewMark"><template v-if="desk.preview === 'diff'"><span v-for="(part,i) in writing.changes" :key="i" :class="'writing-' + part.type">{{ part.text }}</span></template><template v-else>{{ desk.preview === 'original' ? writing.previewTask.original : writing.previewTask.replacement }}</template></mark><span>{{ file.content.slice(writing.previewTask.end) }}</span></article>
+              <div v-if="writing.highlights.length" aria-hidden="true" ref="commentMirror" class="comment-mirror"
+                :style="{ fontSize: docFontSize + 'px' }"><span v-for="(part, index) in writing.highlights" :key="index" :class="{ 'comment-highlight': part.mark, 'comment-active': part.active }">{{ part.text }}</span></div>
               <textarea v-show="!writing.previewTask"
                 ref="editorRef"
                 class="canvas-doc-editor"
@@ -1150,7 +1168,7 @@ export default {
                 v-model="editableContent"
                 :placeholder="$t('creation.canvas.docPlaceholder')"
                 spellcheck="false"
-                @scroll="rememberDocPosition"
+                @scroll="rememberDocPosition(); writing.scrollHighlights()"
                 @compositionstart="setEditorComposing(true)"
                 @compositionend="setEditorComposing(false)"
                 @change="setEditorComposing(false)"
@@ -1176,8 +1194,8 @@ export default {
             :workspace-files="workspaceFiles" :source-busy="sourceBusy"
             :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :resume-view-key="resumeViewKey"
             :file="file" :file-path="persistedDocKey" :model-session-id="modelSessionId" :route-key="routeKey" :category="category"
-            :editor="editorRef" :selection="writing.target" :markdown-paths="markdownPaths" :disabled="versionApplyInFlight || binaryDocument"
-            @change="writing.publish" @dismiss="writing.dismiss" @resume="writing.resume" @locate="writing.locate" />
+            :editor="editorRef" :reading="docMode === 'read'" :selection="writing.target" :markdown-paths="markdownPaths" :disabled="versionApplyInFlight || binaryDocument"
+            @change="writing.publish" @save-comment="$emit('save', $event)" @dismiss="writing.dismiss" @resume="writing.resume" @locate="writing.locate" />
 
           <!-- Document Versions & Compare Panel (mutually exclusive with Review) -->
           <PaneResizeHandle v-if="panes.wide && panes.side && !panes.stack" class="canvas-side-resize"
@@ -1273,7 +1291,12 @@ export default {
             @jump-to-line="jumpToLine"
             @send-to-session="sendReviewAnnotationsToSession"
             @update:doc-status="$emit('update:doc-status', $event)"
-          />
+          >
+            <template #comments>
+              <button v-if="desk?.ready && desk.comments.length" type="button" class="btn-secondary review-comments" :disabled="desk.busy || desk.batch || desk.blocked()"
+                @click="toggleComments(true)"><NavigationIcon name="comment" /> {{ $t('creation.writing.reviewComments') }} · {{ desk.reviewable.length }}</button>
+            </template>
+          </CanvasReviewPanel>
         </div>
       </template>
 
@@ -1894,10 +1917,7 @@ export default {
       isMarkdown.value ? extractHeadings(props.file?.content || '') : []
     ));
 
-    const sanitizedDocHtml = Vue.computed(() => {
-      // Reactive dependency so Markdown re-renders when parent finishes loading workspace previews
-      void props.mediaUrlVersion;
-      const content = props.file?.content;
+    const renderDocument = content => {
       if (binaryDocument.value || typeof content !== 'string' || !content) return '';
       if (isMarkdown.value) {
         let rawHtml = '';
@@ -1919,6 +1939,11 @@ export default {
         .map(block => `<p>${escapeHtml(block).replace(/\r?\n/g, '<br>')}</p>`)
         .join('');
       return sanitizeCreationHtml(paragraphs);
+    };
+    const sanitizedDocHtml = Vue.computed(() => {
+      // Reactive dependency so Markdown re-renders when parent finishes loading workspace previews
+      void props.mediaUrlVersion;
+      return renderDocument(props.file?.content);
     });
 
     const onMarkdownClick = (event) => {
@@ -2427,7 +2452,7 @@ export default {
       },
       set: value => {
         if (!binaryDocument.value) emit('update:content', writing.supported
-          ? spliceEditorInput(props.file.content || '', value) : value);
+          ? spliceEditorInput(props.file.content || '', value, writing.takeInputHint()) : value);
       },
     });
     let composingFile = null;
@@ -2444,6 +2469,11 @@ export default {
 
     const onEditorKeydown = (event) => {
       if (binaryDocument.value || event.isComposing) return;
+      if (writing.desk?.ready && (event.ctrlKey || event.metaKey) && event.altKey && event.code === 'KeyM') {
+        event.preventDefault();
+        addComment();
+        return;
+      }
       writing.keydown(event);
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault();
@@ -2513,6 +2543,51 @@ export default {
       docScrollRef, closeSelectionPopover, onEditorSelectionChange, normalizedOffsetToRawOffset, showCanvasNotice });
     const writing = Vue.reactive(inline);
     const focusWriting = Vue.ref(false);
+    // Verify the source candidate against the actual rendered Range. A single
+    // literal match elsewhere is not evidence (e.g. Rain **falls**. / Rain falls.).
+    // Probe an inert render only on explicit comment creation, not on selection.
+    function matchesReader(span) {
+      const container = readerContentRef.value, selection = window.getSelection();
+      if (!container || !selection?.rangeCount || selection.isCollapsed) return false;
+      const range = selection.getRangeAt(0);
+      if (!container.contains(range.commonAncestorContainer)) return false;
+      const selected = range.toString(), label = selected.trim();
+      if (!label || label !== span.original.replace(/\r\n?/g, '\n')) return false;
+      const prefix = document.createRange();
+      prefix.selectNodeContents(container);
+      prefix.setEnd(range.startContainer, range.startOffset);
+      const offset = prefix.toString().length + selected.length - selected.trimStart().length;
+      const source = props.file.content, text = container.textContent;
+      const marker = '\uE000';
+      if (source.includes(marker) || text.includes(marker)) return false;
+      const probe = document.createElement('template');
+      probe.innerHTML = renderDocument(source.slice(0, span.start) + marker + span.original + marker + source.slice(span.end));
+      return probe.content.textContent === text.slice(0, offset) + marker + label + marker + text.slice(offset + label.length);
+    }
+    function addComment() {
+      const span = docMode.value === 'read' ? { start: selectionBar.rawStart, end: selectionBar.rawEnd, original: selectionBar.text } : writing.capture();
+      if (!Number.isInteger(span?.start) || !span.original.trim() || props.file.content.slice(span.start, span.end) !== span.original
+        || (docMode.value === 'read' && !matchesReader(span))) {
+        return showCanvasNotice(t('creation.writing.commentRange'));
+      }
+      focusWriting.value = false;
+      clearStagedSelection();
+      writing.desk?.beginComment(span);
+    }
+    async function toggleComments(review = false) {
+      const desk = writing.desk;
+      if (!desk?.ready && (review || !desk?.syncError)) return;
+      if (!review && desk.open && desk.commentsOpen && !focusWriting.value) return desk.close();
+      focusWriting.value = false;
+      if (review) reviewOpen.value = false;
+      if (docMode.value !== 'edit') {
+        setDocMode('edit', { focusEditor: false });
+        await Vue.nextTick();
+      }
+      if (desk !== writing.desk) return;
+      desk.showComments();
+      if (review) void desk.processBatch(false, true);
+    }
     Vue.watch([() => writing.key, docMode], () => { focusWriting.value = false; });
     Vue.watch(() => [inline.desk.value?.open, inline.desk.value?.state?.board?.open], ([queue, board], old) => {
       if ((queue && !old[0]) || (board && !old[1])) focusWriting.value = false;
@@ -2784,8 +2859,8 @@ export default {
     Vue.watch(stackKey, key => { stackSizes.value = readCreationResume(key) || {}; }, { immediate: true });
     const panes = Vue.computed(() => {
       const desk = inline.desk.value;
-      const rail = writing.supported && docMode.value === 'edit' && !compareStageVisible.value
-        && !!(desk?.open || (desk?.ready && desk.state.board.open));
+      const rail = writing.supported && !compareStageVisible.value && (docMode.value === 'edit'
+        ? !!(desk?.open || (desk?.ready && desk.state.board.open)) : !!(desk?.open && desk.commentsOpen && desk.draft));
       const side = reviewOpen.value ? 'review' : showVersionsButton.value && versionsOpen.value ? 'versions' : '';
       const wide = !!props.creationId && canvasWidth.value > 720 && !focusWriting.value && !compareStageVisible.value;
       const available = canvasWidth.value - 340;
@@ -3733,6 +3808,7 @@ export default {
       focusWriting, panes, paneId, resizeSide, resizeStack, stackSplit, writing, desk: inline.desk, actions: inline.actions, writingPopup: inline.popup, previewMark: inline.previewMark,
       selectionBar,
       activePopoverVisible,
+      addComment, toggleComments, commentMirror: inline.commentMirror,
       activePopoverTop,
       activePopoverLeft,
       activePopoverText,

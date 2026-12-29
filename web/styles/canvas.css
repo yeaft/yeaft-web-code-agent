@@ -579,6 +579,7 @@
 
 /* Distraction-free Pages Writing Canvas */
 .canvas-doc-editor-wrap {
+  position: relative;
   max-width: 860px;
   min-height: 100%;
   margin: 0 auto;
@@ -586,7 +587,7 @@
   flex-direction: column;
 }
 
-.canvas-doc-editor {
+.canvas-doc-editor, .comment-mirror {
   width: 100%;
   flex: 1;
   min-height: 60vh;

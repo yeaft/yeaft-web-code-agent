@@ -180,6 +180,7 @@ export default {
           @mousedown.prevent
           @click="$emit('copy-selection')"
         >{{ $t('common.copy') }}</button>
+        <slot name="comment" />
         <button
           v-for="act in quickActions"
           :key="act.id"

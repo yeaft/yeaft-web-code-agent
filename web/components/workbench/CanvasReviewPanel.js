@@ -151,6 +151,7 @@ export default {
 
       <!-- Single Scrollable Body -->
       <div class="canvas-review-body">
+        <slot name="comments" />
         <!-- Lens Configurator -->
         <div v-if="showConfigurator && !isRunning" class="canvas-review-lenses">
           <div class="canvas-review-section-label">{{ tr('creation.review.selectLenses', 'Review lenses') }}</div>
