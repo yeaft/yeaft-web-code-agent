@@ -114,6 +114,9 @@ export function discoverToolCapabilities({
   const boundedMax = Math.max(1, Math.min(Number(maxResults) || defaultMax, TOOL_DISCOVERY_MAX_RESULTS));
   const splitUnmatched = scored[start]?.score > 0 && !exactTarget
     && !scored.some(({ tool }) => tool.name.startsWith('mcp__'));
+  // Reserve the encoded query echo plus the fixed activation/message envelope
+  // before committing the cursor or making any capability active.
+  const pageBytes = TOOL_DISCOVERY_MAX_OUTPUT_BYTES - 512 - (preview ? 0 : byteLength({ query }));
   const tools = [];
   let index = start;
   while (index < scored.length && tools.length < boundedMax) {
@@ -131,7 +134,7 @@ export function discoverToolCapabilities({
       total: scored.length,
       omitted_invalid: omittedInvalid,
     };
-    if (byteLength(tentative) > TOOL_DISCOVERY_MAX_OUTPUT_BYTES - 512) break;
+    if (byteLength(tentative) > pageBytes) break;
     tools.push(item);
     index += 1;
   }

@@ -61,7 +61,8 @@ export function fileEditMutationInput(input, turnTools) {
   const draft = turnTools?.editDrafts?.get(input.draft_id);
   const edits = draft ? correctedEdits(draft, input.edits) : input.edits;
   if (!edits || !edits.every(edit => edit && typeof edit === 'object')) return input;
-  return { file_path: input.file_path, edits: edits.map(({ old_string, new_string, replace_all }) =>
+  const version = typeof input.expected_version === 'string' ? input.expected_version.toLowerCase() : undefined;
+  return { file_path: input.file_path, expected_version: version, edits: edits.map(({ old_string, new_string, replace_all }) =>
     ({ old_string, new_string, replace_all: replace_all === true })) };
 }
 

@@ -29,10 +29,16 @@ function resultHash(output) {
 
 /** Web advice/reuse annotations are not new evidence; raw output stays intact. */
 function observationOutput(call, output) {
-  if (call.name !== 'WebFetch' && call.name !== 'WebSearch') return output;
+  if (call.name !== 'WebFetch' && call.name !== 'WebSearch' && call.name !== 'FileEdit') return output;
   try {
     const value = typeof output === 'string' ? JSON.parse(output.replace(/^Error:\s*/, '')) : output;
     if (!value || typeof value !== 'object' || Array.isArray(value)) return output;
+    if (call.name === 'FileEdit') {
+      // A fresh capability is not new progress. Preserve the actual error,
+      // affected indexes and effect information for the retry fence.
+      const { draft_id, ...evidence } = value;
+      return draft_id ? evidence : output;
+    }
     const { researchGuidance, relatedPriorQuery, convergenceHint, reused, reuseReason,
       priorQuery, priorAuthorizationFailure, hint, ...evidence } = value;
     return evidence;

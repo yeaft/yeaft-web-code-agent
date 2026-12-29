@@ -6195,6 +6195,9 @@ export class Engine {
         const toolStartTime = readyParallelExecution?.startedAt || Date.now();
 
         const mutationInput = tc.name === 'FileEdit' ? fileEditMutationInput(tc.input, turnTools) : tc.input;
+        // Resolve once before dispatch: the tool consumes a draft on admission.
+        // Keep the original argument bytes in the provider transcript and UI.
+        const progressCall = mutationInput === tc.input ? tc : { ...tc, input: mutationInput };
         const dupHash = argsHashOf(mutationInput);
         const duplicateCallKey = `${tc.name}:${dupHash}`;
         const duplicateCallPolicy = duplicatePolicyForCall(tc);
@@ -6208,7 +6211,7 @@ export class Engine {
         const failureBlock = !readyParallelExecution && !skipped
           ? (completedBeforeRetry
             ? 'This exact operation already ran before the request failed. It was not dispatched again. Continue from the existing result or verify the current state.'
-            : queryProgress.blocked(tc)) : null;
+            : queryProgress.blocked(progressCall)) : null;
 
         let output;
         let skippedDispatch = false;
@@ -6572,7 +6575,7 @@ export class Engine {
           scriptHint ||= scriptReuseHint(scriptSamples, tc.input?.command, this.#config.language, toolAllowedForRequest({ name: 'CodeMode' }));
         }
         const repeatedResultCallId = queryProgress.observe({
-          call: tc, output, isError, readOnly: readOnlyTool,
+          call: progressCall, output, isError, readOnly: readOnlyTool,
           executed: !skipped && !duplicateCallSuppressed && !failureBlock && !reusedReadOnlyResult && !readyParallelExecution?.shared && hasTool && !needsProjectDocReload,
           reused: reusedReadOnlyResult || Boolean(readyParallelExecution?.shared),
           skipped: skipped || needsProjectDocReload,
