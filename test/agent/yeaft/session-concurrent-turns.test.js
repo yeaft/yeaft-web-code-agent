@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { setTimeout as realTimeout } from 'node:timers';
-import { mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import bash from '../../../agent/yeaft/tools/bash.js';
+import codeMode from '../../../agent/yeaft/tools/code-mode.js';
 import { fixtureDir } from '../../helpers/fixture-dir.js';
 import { join } from 'node:path';
 import { WebSocketServer } from 'ws';
@@ -807,6 +809,48 @@ it.each(['RPC timeout', 'confirmed nonzero exit'])('does not allow provider retr
   expect(events('vp_turn_end').at(-1).event.reason).toBe('errored');
   expect(events('session_turns').filter(frame => frame.sessionId === sessionId).at(-1).event.retryableTurns).toEqual([]);
 });
+
+it('does not re-dispatch a CodeMode shell through direct Bash during late Web rescue', async () => {
+  const command = `${process.platform === 'win32' ? '& ' : ''}"${process.execPath}" once.cjs`;
+  const requests = [];
+  const { toolRegistry, send, workDir, taskManager, sessionId } = setup({ async *stream(req) {
+    requests.push(structuredClone(req.messages));
+    if (requests.length === 1) {
+      yield { type: 'tool_call', id: 'launch', name: 'CodeMode', input: {
+        steps: [{ op: 'Bash', command, save_as: 'job', background: true }],
+      } };
+    } else if (requests.length === 2) {
+      throw Object.assign(new LLMAuthError('Provider offline', 401), { providerFailure: false });
+    } else if (requests.length === 3) {
+      yield { type: 'tool_call', id: 'repeat', name: 'Bash', input: { command, cwd: './', background: false } };
+    } else {
+      yield { type: 'text_delta', text: 'Task result received.' };
+      yield { type: 'stop', stopReason: 'end_turn' };
+      return;
+    }
+    yield { type: 'stop', stopReason: 'tool_use' };
+  } }, ['omni'], {}, undefined, { enableTasks: true, isolatedWorkspace: true });
+  toolRegistry.registerAll([bash, codeMode]);
+  writeFileSync(join(workDir, 'once.cjs'), `const fs = require('node:fs');
+fs.appendFileSync('effect', 'x');
+const timer = setInterval(() => {
+  if (fs.existsSync('release')) { clearInterval(timer); console.log('WEB_TASK_PROOF'); }
+}, 20);
+setTimeout(() => clearInterval(timer), 12000).unref();`);
+  try {
+    await send('late-root', 'Start a finite check once.');
+    await bridge.__testDrainVpDrivers();
+    expect(events('vp_turn_end').at(-1).event.reason).toBe('errored');
+    expect(taskManager.listActiveTasks(sessionId)).toHaveLength(1);
+  } finally {
+    writeFileSync(join(workDir, 'release'), 'yes');
+  }
+  await vi.waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(3), { timeout: 15000 });
+  await bridge.__testDrainVpDrivers();
+  expect(JSON.stringify(requests[2])).toContain('WEB_TASK_PROOF');
+  expect(readFileSync(join(workDir, 'effect'), 'utf8')).toBe('x');
+  expect(JSON.stringify(requests[3])).toContain('was not dispatched again');
+}, 30000);
 
 it('confirms opted-in Session sends to the requesting tab after VP intake, without waiting for the model', async () => {
   const finish = deferred();

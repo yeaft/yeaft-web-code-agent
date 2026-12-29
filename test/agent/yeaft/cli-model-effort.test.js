@@ -331,7 +331,8 @@ if (mode === 'source' || mode === 'recovery') {
     const { baseUrl, requests } = await startMockResponsesServer(async count => {
       if (count === 1) return output(count, [code('source', 'before', 'after', 'source'),
         call('CodeMode', 'a', { steps: [{ op: 'Bash', command: command('A'), save_as: 'first', background: true }] }),
-        bash('b', 'B', true)]);
+        bash('b', 'B', true),
+        call('Bash', 'not_started', { command: command('recovery'), background: false, persistent: true })]);
       if (count === 2) return { error: 'SOURCE_FAILED' };
       if (count === 3) {
         // B becomes eligible for rescue while A's first model request is still in flight.

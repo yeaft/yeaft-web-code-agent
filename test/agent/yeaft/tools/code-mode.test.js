@@ -31,7 +31,8 @@ async function run(steps, { plugins, signal, more = [], taskManager, coordinator
     requests.push(request);
     const program = [steps, ...more][requests.length - 1];
     if (program) {
-      yield { type: 'tool_call', id: requests.length === 1 ? 'program' : 'program' + requests.length, name: 'CodeMode', input: { steps: program } };
+      const call = Array.isArray(program) ? { name: 'CodeMode', input: { steps: program } } : program;
+      yield { type: 'tool_call', id: requests.length === 1 ? 'program' : 'program' + requests.length, ...call };
       yield { type: 'stop', stopReason: 'tool_use' };
     } else {
       yield { type: 'text_delta', text: 'Done' };
@@ -104,10 +105,11 @@ describe('opt-in bounded Code Mode', () => {
     const taskManager = { startShellTask: vi.fn(() => ({ id: 'task_check', status: 'running' })) };
     const coordinator = { onRegister: vi.fn(), onConsumed: vi.fn() };
     const background = { op: 'Bash', use_script: 'check', background: true, old_string: 'small', new_string: 'large' };
+    const list = { name: 'ListDir', input: { path: '.' } };
     const { events, requests } = await run([{ op: 'Bash', command: 'echo small', save_as: 'check' }], {
-      taskManager, coordinator, sessionId: 'session-a', more: [[edit, background], [read, read], [read, read]],
+      taskManager, coordinator, sessionId: 'session-a', more: [[edit, background], list, list],
       onEvent(event, engine) {
-        if (event.type === 'tool_end' && event.id === 'program3') writeFileSync(join(root, 'a.txt'), 'changed');
+        if (event.type === 'tool_end' && event.id === 'program3') writeFileSync(join(root, 'changed.txt'), 'changed');
         if (event.type !== 'async_task_wait_start') return;
         expect(engine.notifyAsyncTaskCompleted('task_check', 'CHECK_FAILED exitCode: 7')).toBe(true);
         expect(engine.notifyAsyncTaskCompleted('task_check', 'DUPLICATE')).toBe(false);
@@ -118,8 +120,9 @@ describe('opt-in bounded Code Mode', () => {
     }));
     const ends = events.filter(e => e.type === 'tool_end');
     expect(JSON.parse(ends[1].output).results[1]).toMatchObject({ taskId: 'task_check', status: 'started' });
-    expect(ends[2].output).toContain('two');
-    expect(ends[3].output).toContain('changed');
+    expect(ends[2].output).toContain('a.txt');
+    expect(ends[2].output).not.toContain('changed.txt');
+    expect(ends[3].output).toContain('changed.txt');
     expect(events.filter(e => e.type === 'tool_result_update')).toEqual([
       expect.objectContaining({ toolCallId: 'program2', taskId: 'task_check' }),
     ]);
@@ -127,6 +130,18 @@ describe('opt-in bounded Code Mode', () => {
     const messages = requests.at(-1).messages.filter(m => String(m.content).includes('CHECK_FAILED'));
     expect(messages).toHaveLength(1);
     expect(messages[0].content).toContain('Async task completion for CodeMode:'); // No durable row in this fixture.
+  }, 15000);
+
+  it('fails closed for unverifiable shell rescue without blocking a later human query', async () => {
+    const taskManager = { getTask: vi.fn(() => { throw new Error('unreadable store'); }) };
+    const inboundEnvelope = { taskId: 'task_check', _taskResultSource: { turnId: 'prior', workDir: root },
+      msg: { meta: { injectedBy: 'task_result', taskKind: 'shell', taskId: 'task_check' } } };
+    const call = { name: 'Bash', input: { command: 'echo ok' } };
+    const opts = { taskManager, sessionId: 'session-a', senderVpId: 'owner' };
+    const { end } = await run(call, { ...opts, inboundEnvelope });
+    expect(taskManager.getTask).toHaveBeenCalledWith('session-a', 'task_check', 'owner');
+    expect(end.output).toContain('Cannot verify the original shell task');
+    expect((await run(call, opts)).end.isError).toBe(false);
   }, 15000);
 
   it('only nudges once at the slow foreground threshold and never silently detaches', async () => {

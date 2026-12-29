@@ -350,19 +350,23 @@ PowerShell 优先使用命令自带的输出限制（例如 git log -1）；对�
   },
   async execute(input, ctx) {
     const { command, cwd: inputCwd, timeout_ms, background = false, persistent = false, taskTitle } = input;
-    if (!command) throw new Error('command is required');
+    // Only these preflight errors are known to have had no effect. Once a
+    // runner is invoked, even a thrown exception can follow a real launch.
+    const reject = error => JSON.stringify({ error, code: 'invalid_arguments', errorEffect: 'none' });
+    if (typeof command !== 'string' || !command.trim()) return reject('command is required');
+    if (inputCwd != null && typeof inputCwd !== 'string') return reject('cwd must be a string');
     if (typeof background !== 'boolean') {
-      throw new Error('background must be a boolean');
+      return reject('background must be a boolean');
     }
     if (typeof persistent !== 'boolean' || (persistent && !background)) {
-      throw new Error('persistent must be a boolean and requires background=true when enabled');
+      return reject('persistent must be a boolean and requires background=true when enabled');
     }
 
     // Resolve working directory
     const cwd = resolve(ctx?.cwd || process.cwd(), inputCwd || '.');
 
     if (!existsSync(cwd)) {
-      throw new Error(`Working directory does not exist: ${cwd}`);
+      return reject(`Working directory does not exist: ${cwd}`);
     }
 
     // Clamp timeout
@@ -370,8 +374,8 @@ PowerShell 优先使用命令自带的输出限制（例如 git log -1）；对�
     const runtimePlatform = ctx?.runtimePlatform || getRuntimePlatformInfo();
 
     if (background) {
-      if (!ctx?.taskManager) {
-        throw new Error('background tasks are unavailable in this runtime');
+      if (typeof ctx?.taskManager?.startShellTask !== 'function') {
+        return JSON.stringify({ error: 'background tasks are unavailable in this runtime', errorEffect: 'none' });
       }
       ctx.signal?.throwIfAborted();
       try {

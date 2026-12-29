@@ -85,6 +85,7 @@ import { approxTokens, computeBudget } from './memory/budget.js';
 import { sessionPeerHistoryText, SESSION_PEER_TRIGGER } from './sessions/session-collaboration.js';
 import { COLLAB_TOOL_POLICY, ToolExecutionTimeoutError, isToolErrorOutput, toolErrorEffect, toolValidationError, localizeVisibleText, normalizeToolOutput, truncateToolResultIfNeeded } from './tools/registry.js';
 import { isChildToolDispatchDenied } from './sub-agent/execution-control.js';
+import { isTerminalTaskStatus, TASK_RESULT_DELIVERY } from './tasks/store.js';
 import {
   BACKGROUND_TASK_TOOL_NAMES,
   CONDITIONAL_BUILTIN_TOOL_NAMES,
@@ -339,6 +340,26 @@ function retryMutationKey(engine, name, input, cwd, hash) {
     hash = argsHashOf({ command: input.command, cwd: resolvePath(cwd, dir) });
   }
   return `${name}:${hash ?? argsHashOf(input)}`;
+}
+
+// A Web rescue is a fresh query, not a retry checkpoint. Only carry a
+// negative guard for its own completed shell, never command text or authority.
+function rescuedShellGuard(engine, manager, envelope, sessionId, vpId, workDir) {
+  const meta = envelope?.msg?.meta;
+  if (meta?.injectedBy !== 'task_result' || meta.taskKind !== 'shell') return null;
+  const source = envelope._taskResultSource;
+  const cwd = resolvePath((typeof workDir === 'string' && workDir.trim()) || process.cwd());
+  if (sessionId && vpId && source?.turnId && source.workDir === cwd && meta.taskId && meta.taskId === envelope.taskId) {
+    let task;
+    try { task = manager?.getTask(sessionId, meta.taskId, vpId); } catch { return { unavailable: true }; }
+    if (task?.kind === 'shell' && task.id === meta.taskId && task.sessionId === sessionId && task.ownerVpId === vpId
+        && task.source?.turnId === source.turnId && task.source.workDir === cwd && isTerminalTaskStatus(task.status)
+        && task.resultDelivery === TASK_RESULT_DELIVERY.MODEL_REENTRY && typeof task.runtime?.command === 'string'
+        && typeof task.runtime.cwd === 'string') {
+      return { key: retryMutationKey(engine, 'Bash', task.runtime, cwd) };
+    }
+  }
+  return { unavailable: true };
 }
 
 async function executeWithCliTaskJournal(journal, key, execute) {
@@ -2960,6 +2981,7 @@ export class Engine {
     let queryToolCount = resume?.queryToolCount ?? 0;
     const completedMutationKeys = resume?.completedMutationKeys ?? new Set();
     const priorMutationKeys = resume ? new Set(completedMutationKeys) : null;
+    const rescuedShell = rescuedShellGuard(this, this.#taskManager, inboundEnvelope, runtimeSessionId, senderVpId || this.#vpId, workDir);
     const cliTaskJournal = retryLifecycle.cliTaskMutationJournal;
     const cliTaskPriorKeys = cliTaskJournal?.suppress ? new Set(cliTaskJournal.keys) : null;
     // Duplicate policy is scoped to one user query. Only successful, real
@@ -6206,12 +6228,18 @@ export class Engine {
           && duplicateCallPolicy === 'suppress'
           && successfulDuplicateCount >= DUP_TOOL_THRESHOLD - 1;
         let suppressionCount = queryDuplicateSuppressions.get(duplicateCallKey) || 0;
-        const retryKey = cliTaskJournal || manualRetry ? retryMutationKey(this, tc.name, mutationInput, toolCtx.cwd, dupHash) : null;
-        const completedBeforeRetry = priorMutationKeys?.has(retryKey) || cliTaskPriorKeys?.has(retryKey);
-        const failureBlock = !readyParallelExecution && !skipped
-          ? (completedBeforeRetry
-            ? 'This exact operation already ran before the request failed. It was not dispatched again. Continue from the existing result or verify the current state.'
-            : queryProgress.blocked(progressCall)) : null;
+        const retryKey = cliTaskJournal || manualRetry || rescuedShell
+          ? retryMutationKey(this, tc.name, mutationInput, toolCtx.cwd, dupHash) : null;
+        let failureBlock = null;
+        if (!readyParallelExecution && !skipped) {
+          if (rescuedShell?.unavailable && retryKey.startsWith('Bash:')) {
+            failureBlock = 'Cannot verify the original shell task. Bash was not dispatched in this recovery turn.';
+          } else if (priorMutationKeys?.has(retryKey) || cliTaskPriorKeys?.has(retryKey) || rescuedShell?.key === retryKey) {
+            failureBlock = 'This exact operation already ran before recovery. It was not dispatched again. Continue from the existing result or verify the current state.';
+          } else {
+            failureBlock = queryProgress.blocked(progressCall);
+          }
+        }
 
         let output;
         let skippedDispatch = false;
