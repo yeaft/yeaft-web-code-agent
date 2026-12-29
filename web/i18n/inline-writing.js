@@ -1,6 +1,8 @@
 const labels = {
   quickComment: ['保存并让 AI 快改', 'Save & revise with AI'],
   chapterReview: ['按批注统稿', 'Revise chapter'], chapterWorking: ['正在统稿…', 'Revising chapter…'],
+  chapterSaving: ['正在保存建议…', 'Saving suggestions…'],
+  chapterQuota: ['写作存储空间不足，建议未保存。原批注已保留，请腾出空间再试。', 'Writing state too large. Suggestions not saved. Your comments are intact. Free up space and retry.'],
   chapterBrief: ['本章总要求', 'Chapter brief'], chapterHint: ['例如：保持克制，不添加新情节', 'e.g. Keep the tone restrained; add no new events'],
   chapterGuide: ['统稿会发送正文、总要求和待处理批注，生成建议后逐条确认。', 'Send the chapter, brief and eligible comments together. Review edits one at a time.'],
   chapterStale: ['正文或批注已改变，未采用这次结果。', 'Draft or comments changed. Results discarded.'],

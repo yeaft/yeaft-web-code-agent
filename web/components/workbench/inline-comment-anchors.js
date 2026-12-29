@@ -51,10 +51,23 @@ export function readerCommentRanges(root, source, comments, renderDocument) {
   if (!delimiter) return result;
   const range = textRanges(root);
   const template = document.createElement('template');
-  // Verify that probing did not change the visible text. If, for instance, a
-  // marker disrupts block Markdown, retry smaller groups with a fixed budget.
-  // Never guess by quote alone: identical text can occur anywhere in the doc.
-  let budget = source.length <= 250_000 ? 7 : 1;
+  // A probe before '# Heading' turns the heading into literal prose. Move
+  // markers inside structural prefixes. Probe ordinary prose separately, so
+  // even an unmappable structural range cannot suppress unrelated highlights.
+  const prose = [], markup = [];
+  const prefix = /^(?: {0,3}(?:#{1,6}|[-+*]|\d+[.)]|>)[ \t]+)/;
+  for (const note of comments) {
+    const { start, end } = note;
+    const lineStart = start === 0 || /[\r\n]/.test(source[start - 1]);
+    const skip = lineStart ? prefix.exec(note.original)?.[0].length || 0 : 0;
+    if (start + skip >= end) continue;
+    if (skip) markup.push({ id: note.id, start: start + skip, end });
+    else if (/^[\p{L}\p{N}]/u.test(note.original) && !/[\r\n]/.test(note.original)
+      && !/[\s*_`~<>|[\]():#]$/u.test(note.original)) prose.push(note);
+    else markup.push(note);
+  }
+  // Never guess by quote alone. Bound the total number of full renders.
+  let budget = source.length <= 250_000 ? 8 : 2;
   const probe = notes => {
     if (!notes.length || budget <= 0) return;
     budget--;
@@ -90,7 +103,8 @@ export function readerCommentRanges(root, source, comments, renderDocument) {
       probe(notes.slice(mid));
     }
   };
-  probe(comments);
+  probe(prose);
+  probe(markup);
   return result;
 }
 

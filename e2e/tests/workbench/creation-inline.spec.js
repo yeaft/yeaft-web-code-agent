@@ -1305,3 +1305,76 @@ test('annotated turn: chapter request cannot override a note restricted to manus
     await expect(desk.locator('.writing-comment')).toContainText('For review');
   }, { project, answer: JSON.stringify({ edits: [{ id: 'C1', text: 'Ada stays.' }] }) });
 });
+
+for (const large of [false, true]) test(`comment anchors: Markdown heading cannot hide other notes (${large ? 'long' : 'short'})`, async ({ page }) => {
+  const lines = Array.from({ length: 15 }, (_, i) => `Paragraph ${i}.`);
+  const body = ['# Heading', ...lines, large ? 'a'.repeat(260000) : 'Last.'].join('\n\n');
+  await writingFixture(page, body, async ({ selectLast, record, changeOtherTab, editor }) => {
+    await addComment(page, selectLast, '# Heading', 'Title');
+    await expect.poll(() => record().state?.board.comments?.length).toBe(1);
+    const { state, revision } = record();
+    for (const original of lines) {
+      const start = body.indexOf(original);
+      state.board.comments.push({ ...state.board.comments[0], id: original, start, end: start + original.length, original });
+    }
+    changeOtherTab(state, 'README.md', revision);
+    await page.reload();
+    await expect(editor).toBeVisible();
+    await expect(page.locator('.comment-highlight')).toHaveCount(16);
+    await page.getByRole('button', { name: 'Read', exact: true }).click();
+    await expect.poll(() => page.evaluate(() => [...CSS.highlights.get('creation-comment') || []].map(r => r.toString()).filter(t => t.startsWith('Paragraph')))).toEqual(lines);
+  });
+});
+
+test('annotated turn: a rejected chapter save publishes neither a suggestion nor success', async ({ page }) => {
+  await writingFixture(page, 'Beginning.', async ({ selectLast, record, changeOtherTab, release, calls, editor }) => {
+    await addComment(page, selectLast, 'Beginning.', 'Shorten.');
+    await expect.poll(() => record().state?.board.comments?.length).toBe(1);
+    const { state, revision } = record();
+    state.board.notes.push({ text: 'x'.repeat(3 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(state)) - 4000) });
+    changeOtherTab(state, 'README.md', revision);
+    await page.reload();
+    await expect(editor).toBeVisible();
+    await page.evaluate(() => window.enableChapterReview());
+    const desk = page.locator('.writing-desk');
+    await page.locator('.canvas-comments').click();
+    await desk.getByRole('button', { name: /Revise chapter/ }).click();
+    release();
+    await expect(desk).toContainText('Writing state too large', { timeout: 10000 });
+    expect(calls).toHaveLength(1);
+    await expect(desk).not.toContainText('Suggestions ready');
+    await expect(desk.locator('.writing-comment')).not.toContainText('For review');
+    expect(record().state.board.comments[0].status).toBe('noted');
+  }, { answer: JSON.stringify({ edits: [{ id: 'C1', text: 'X'.repeat(3000) }] }) });
+});
+
+test('annotated turn: lost chapter ACK stays unconfirmed until retry and never duplicates a candidate', async ({ page }) => {
+  await writingFixture(page, 'Beginning.', async ({ selectLast, record, release, calls }) => {
+    await page.evaluate(() => window.enableChapterReview());
+    await addComment(page, selectLast, 'Beginning.', 'Shorten.');
+    await page.evaluate(() => {
+      const rpc = window.writingRPC;
+      let lost = false;
+      window.writingRPC = async msg => {
+        const reply = await rpc(msg);
+        if (!lost && msg.op === 'set_writing_state' && msg.payload.state.board?.comments?.[0].status === 'ready') {
+          lost = true;
+          return { ok: false, error: 'ACK lost' };
+        }
+        return reply;
+      };
+    });
+    const desk = page.locator('.writing-desk');
+    await desk.getByRole('button', { name: /Revise chapter/ }).click();
+    release();
+    await expect(desk.locator('[role=alert]')).toContainText('ACK lost');
+    await expect(desk.locator('.writing-comment')).not.toContainText('For review');
+    const confirmed = record();
+    expect(confirmed.state.board.comments[0].versions).toHaveLength(1);
+    await desk.getByRole('button', { name: 'Retry sync' }).click();
+    await expect(desk.locator('[role=alert]')).toHaveCount(0);
+    await expect(desk.locator('.writing-comment')).toContainText('For review');
+    expect(record()).toEqual(confirmed);
+    expect(calls).toHaveLength(1);
+  }, { answer: JSON.stringify({ edits: [{ id: 'C1', text: 'Start.' }] }) });
+});

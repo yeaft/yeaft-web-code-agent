@@ -433,7 +433,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     show(item);
   }
   let batchItem;
-  const chapterJob = ref('');
+  const chapterJob = ref(''), savingChapter = ref(false);
   function cancelBatch() {
     stopBatch = true;
     if (chapterJob.value) cancel(chapterJob.value);
@@ -457,7 +457,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     await Promise.all([doc.verify(), project.verify()]);
     if (!valid()) throw new Error(t('chapterStale'));
     // A multi-lens review is not permission to replay a one-shot attachment.
-    const ctx = await resolveContext({ selectedText: draft.text, instruction: draft.brief, action: 'comment', textOnly }, valid);
+    const ctx = await resolveContext({ selectedText: draft.text, instruction: draft.brief, action: 'comment', textOnly }, valid, textOnly ? null : new Map());
     if (ctx.blocked) throw new Error(ctx.blocked);
     if (!valid()) throw new Error(t('chapterStale'));
     return { brief: draft.brief, comments: draft.comments, expectedBindingRevision: props.bindingRevision,
@@ -506,18 +506,27 @@ export function useInlineWorkflow(props, store, emit, t) {
       }
       await Promise.all([doc.verify(), project.verify()]);
       ensureCurrent();
-      for (const [index, item] of items.entries()) {
-        const text = revisions.get(draft.comments[index].id);
-        // Do not forward a chapter candidate under single-comment provenance.
-        item.versions.push({ text, instruction: item.instruction, mode: item.mode, scope, anchorVersion: item.anchorVersion || 0 });
-        Object.assign(item, { scope, replacement: text, status: 'ready', reviewed: false, feedback: '', error: '',
-          resolvedTargetId: null, references: [], guidance: '' });
-      }
-      await doc.flush().catch(report);
-      if (!closed) notice.value = t('chapterDone');
+      const changes = items.map((item, i) => ({ index: notes.value.indexOf(item), text: revisions.get(draft.comments[i].id) }));
+      // Publish only after the Agent confirms the whole proposal. A rejected
+      // document or project quota check must leave every note retryable.
+      savingChapter.value = true;
+      const committed = await doc.stage(record => {
+        for (const { index, text } of changes) {
+          const item = record.board.comments[index];
+          item.versions.push({ text, instruction: item.instruction, mode: item.mode, scope, anchorVersion: item.anchorVersion || 0 });
+          Object.assign(item, { scope, replacement: text, status: 'ready', reviewed: false, feedback: '', error: '',
+            resolvedTargetId: null, references: [], guidance: '' });
+        }
+      }).catch(error => {
+        if (!['LIMIT_EXCEEDED', 'INVALID_REQUEST'].includes(error.errorCode)) report(error);
+        throw error;
+      });
+      if (!closed) notice.value = t(committed ? 'chapterDone' : 'chapterStale');
     } catch (error) {
-      if (!closed && !stopBatch) notice.value = error.message || t('invalid');
+      if (!closed && !stopBatch && !syncError.value) notice.value = error.errorCode === 'LIMIT_EXCEEDED'
+        ? t('chapterQuota') : error.message || t('invalid');
     } finally {
+      savingChapter.value = false;
       chapterJob.value = '';
       batch.value = false;
     }
@@ -685,7 +694,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     await Promise.all([doc.verify(), project.verify()]);
     if (closed || blocked()) throw new Error('STALE');
   }, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
-    captureChapter, reviewContext, chapterJob, reviseChapter, commentsOpen, comments, commentHistory, archived, draft, reviewable, oversize, beginComment, saveComment, showComments, resetComment, editComment,
+    captureChapter, reviewContext, chapterJob, savingChapter, reviseChapter, commentsOpen, comments, commentHistory, archived, draft, reviewable, oversize, beginComment, saveComment, showComments, resetComment, editComment,
     syncError, notice, sync, saveSpeaker, selectable, voicesReady, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
     libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, cancelBatch, processBatch, diagnoseEdit,
     restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };

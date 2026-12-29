@@ -212,8 +212,8 @@ export default {
           <template v-if="!draft">
             <div class="writing-row">
               <template v-if="batch">
-                <span v-if="chapterJob" role="status">{{ tr('chapterWorking') }}</span>
-                <button class="btn-secondary" @click="cancelBatch">{{ tr('cancel') }}</button>
+                <span v-if="chapterJob" role="status">{{ tr(savingChapter ? 'chapterSaving' : 'chapterWorking') }}</span>
+                <button v-if="!savingChapter" class="btn-secondary" @click="cancelBatch">{{ tr('cancel') }}</button>
               </template>
               <button v-else-if="comments.length" class="btn-primary" :disabled="busy || blocked() || !reviewable.length"
                 :title="tr(chapterSupported ? 'chapterGuide' : 'commentGuide')" @click="reviseComments">{{ tr(chapterSupported ? 'chapterReview' : 'reviewComments') }} · {{ reviewable.length }}</button>
