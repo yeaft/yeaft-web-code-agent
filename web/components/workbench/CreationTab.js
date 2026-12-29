@@ -823,7 +823,7 @@ export default {
               @update:content="onDocContentUpdate"
               @composition-change="onDocCompositionChange"
               @update:doc-status="onDocStatusChange"
-              @save="done => saveDoc().finally(done)"
+              @save="done => saveDoc({ commentEdit: !!done }).finally(done)"
               @reload-from-disk="reloadActiveDocFromDisk"
               @overwrite-disk="overwriteActiveDocOnDisk"
               @verify-unconfirmed-apply="verifyUnconfirmedApplyOnActiveDoc"
@@ -2710,7 +2710,7 @@ export default {
       if (draft.unconfirmedSave && !options?.forceOverwrite && !await recoverUnconfirmedSave(draft, opCtx)) return;
       return writeDoc(draft, opCtx, options);
     };
-    const writeDoc = async (draft, opCtx, { forceOverwrite = false, automatic = false, recoveryAttempted = false } = {}) => {
+    const writeDoc = async (draft, opCtx, { forceOverwrite = false, automatic = false, recoveryAttempted = false, commentEdit = false } = {}) => {
       if (!draft || !isOpCurrent(opCtx)) return;
       if (draft.isBinary || draft.diskChangedToBinary) {
         showFeedback(false, binaryDraftWarning());
@@ -2795,6 +2795,14 @@ export default {
         if (getDraft(opCtx.rootDir, draft.path, opCtx.agentId) !== draft) return;
         draft.unconfirmedSave = { content: submittedContent };
         draft.isDirty = true;
+        // Confirm the exact comment splice while this save still owns the
+        // writer. A later auto-save may already include more author text.
+        if (commentEdit && isOpCurrent(opCtx) && liveStore.connectionState === 'connected') {
+          if (await recoverUnconfirmedSave(draft, opCtx) && draft.savedContent === submittedContent) {
+            if (draft.isDirty) queueAutoSave(draft, opCtx);
+            return;
+          }
+        }
         if (!recoveryAttempted) {
           if (isOpCurrent(opCtx) && liveStore.connectionState === 'connected') queueAutoSave(draft, opCtx);
         } else {

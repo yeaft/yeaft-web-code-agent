@@ -76,10 +76,11 @@ export function useInlineWorkflow(props, store, emit, t) {
   // Legacy clients round-trip the entire board but run every pending task.
   // Never store a private comment (even one awaiting retry) in that queue.
   const notes = computed(() => state.board.comments || []);
+  const commentHistory = computed(() => state.board.commentHistory || []);
   // Older frontends preserve the board verbatim, but do not project comment
   // offsets when replacing the shared baseline. Never trust those offsets.
   const stampNotes = () => {
-    if (notes.value.length) state.board.commentBase = textFingerprint(state.baseline);
+    if (notes.value.length || commentHistory.value.length) state.board.commentBase = textFingerprint(state.baseline);
     else delete state.board.commentBase;
   };
   watch(() => state.baseline, () => { if (ready.value) stampNotes(); }, { flush: 'sync' });
@@ -91,6 +92,7 @@ export function useInlineWorkflow(props, store, emit, t) {
   const current = computed(() => (commentsOpen.value ? notes.value : state.tasks).find(item => item.id === active.value));
   const anchors = () => [...pending.value, ...comments.value, ...archived.value.filter(x => x.status === 'resolved'),
     ...(draft.value ? [draft.value] : []), ...state.locks, ...state.history.flatMap(step => step.inverse),
+    ...commentHistory.value.flatMap(step => step.inverse),
     ...state.board.cards.map(card => card.link).filter(Boolean)];
   const blocked = () => !ready.value || props.disabled || props.file.loading || props.file.diskChangedOnDisk
     || props.file.unconfirmedApply || props.file.bindingMismatch || props.file.versionApplyPaused || props.file.composingCount;
@@ -108,7 +110,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     && (!comment(other) || comment(item) || ['ready', 'running'].includes(other.status)) && !other.conflict && overlaps(item, other));
   const locked = item => item.mode !== 'diagnose' && item.mode !== 'weave'
     && state.locks.some(lock => lock.level === 'fixed' && overlaps(item, lock));
-  let applying = false, hint, closed = false, stopBatch = false;
+  let applying = false, hint, closed = false, stopBatch = false, awaitingSave;
   const beforeInput = info => { hint = info; };
   function update(text) {
     if (applying || !ready.value || typeof text !== 'string') return;
@@ -120,14 +122,35 @@ export function useInlineWorkflow(props, store, emit, t) {
     hint = null;
   }
   watch(content, update, { flush: 'sync' });
+  // A disconnect can outlast the initial confirmation probe. The parent
+  // publishes the exact acknowledged disk snapshot before saving newer typing.
+  watch(() => props.file.savedContent, saved => {
+    if (!awaitingSave || state.board.commentEdit?.id !== awaitingSave.id || saved !== awaitingSave.text) return;
+    awaitingSave = null;
+    try {
+      recoverCommentEdit(false);
+      ready.value = true;
+      syncError.value = '';
+      update(content());
+      void sync();
+    } catch (error) { report(error); }
+  }, { flush: 'sync' });
   async function load(discardLocal = false) {
     try {
       await Promise.all([project.load(discardLocal), doc.load(discardLocal)]);
       if (closed) return;
-      if (notes.value.length && state.board.commentBase !== textFingerprint(state.baseline)) {
+      const hasComments = notes.value.length || commentHistory.value.length;
+      const saved = props.file.savedContent;
+      if (hasComments && state.baseline !== saved && state.baseline !== content()) {
+        const fresh = await referenceResolver.value.matchesSaved(saved);
+        if (closed) return;
+        if (!fresh || props.file.savedContent !== saved) throw new Error(t('commentStale'));
+      }
+      if (hasComments && state.board.commentBase !== textFingerprint(state.baseline)) {
         if (state.board.commentEdit && !discardLocal) throw new Error(t('commentPending'));
         delete state.board.commentEdit;
         for (const item of notes.value) if (item.status !== 'accepted') item.conflict = true;
+        for (const step of commentHistory.value) for (const item of step.inverse) item.conflict = true;
       }
       if (state.board.commentEdit) recoverCommentEdit(discardLocal);
       stampNotes();
@@ -138,7 +161,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     } catch (error) {
       ready.value = false;
       report(error);
-      if (state.board.commentEdit) showComments();
+      if (state.board.commentEdit || notes.value.length || commentHistory.value.length) showComments();
     }
   }
   void load();
@@ -454,7 +477,7 @@ export function useInlineWorkflow(props, store, emit, t) {
   function recoverCommentEdit(discard) {
     const intent = state.board.commentEdit;
     const note = notes.value.find(x => x.id === intent.noteId);
-    const undoStep = intent.undoId && state.history.find(x => x.id === intent.undoId);
+    const undoStep = intent.undoId && commentHistory.value.find(x => x.id === intent.undoId);
     const items = intent.undoId ? undoStep?.inverse : note && [note];
     if (items) {
       let result;
@@ -471,13 +494,16 @@ export function useInlineWorkflow(props, store, emit, t) {
   }
   function finish(items, undoStep, markerTask, result, original, stepId) {
     delete state.board.commentEdit;
-    if (undoStep) state.history.splice(state.history.indexOf(undoStep), 1);
+    const isComment = items.some(comment) || !!undoStep?.commentId;
+    if (isComment) state.board.commentHistory ||= [];
+    const history = isComment ? commentHistory.value : state.history;
+    if (undoStep) history.splice(history.indexOf(undoStep), 1);
     else if (markerTask) state.tasks.splice(state.tasks.indexOf(markerTask), 1);
     else for (const item of items) item.status = 'accepted';
     projectRanges(anchors(), items);
     state.baseline = result.content;
     state.net += count(result.content) - count(original);
-    if (!undoStep) state.history.push({ id: stepId, inverse: result.inverse, label: items.map(x => x.action).join(' · '),
+    if (!undoStep) history.push({ id: stepId, inverse: result.inverse, label: items.map(x => x.action).join(' · '),
       commentId: items.find(comment)?.id, markerTask });
     else if (undoStep.markerTask) {
       const start = undoStep.inverse[0].start;
@@ -500,8 +526,9 @@ export function useInlineWorkflow(props, store, emit, t) {
       await Promise.all([doc.verify(), project.verify()]);
       if (!undoStep && !markerTask && items.some(item => item.scope !== sceneKey() || staleVoice(item) || !collection(item).includes(item)
         || item.status !== 'ready' || collides(item))) throw Object.assign(new Error(), { code: 'scopeChanged' });
+      const history = undoStep?.commentId ? commentHistory.value : state.history;
       if (closed || blocked() || original !== content() || snapshot !== JSON.stringify(items)
-        || (undoStep ? !state.history.includes(undoStep) : items.some(item => !collection(item).some(x => x.id === item.id)))) throw new Error('STALE');
+        || (undoStep ? history.at(-1) !== undoStep : items.some(item => !collection(item).some(x => x.id === item.id)))) throw new Error('STALE');
       const result = applyRanges(original, items, state.locks);
       if (result.content === original) { notice.value = t('unchanged'); return; }
       const stepId = uid();
@@ -529,6 +556,7 @@ export function useInlineWorkflow(props, store, emit, t) {
         await new Promise(resolve => emit('save-comment', resolve));
         if (closed) return; // the next mount will reconcile the durable intent
         if (props.file.savedContent !== result.content) {
+          awaitingSave = { id: stepId, text: result.content };
           ready.value = false;
           report(new Error(t('commentPending')));
           showComments();
@@ -560,7 +588,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     await Promise.all([doc.verify(), project.verify()]);
     if (closed || blocked()) throw new Error('STALE');
   }, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
-    commentsOpen, comments, archived, draft, reviewable, oversize, beginComment, saveComment, showComments, resetComment, editComment,
+    commentsOpen, comments, commentHistory, archived, draft, reviewable, oversize, beginComment, saveComment, showComments, resetComment, editComment,
     syncError, notice, sync, saveSpeaker, selectable, voicesReady, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
     libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, cancelBatch, processBatch, diagnoseEdit,
     restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };

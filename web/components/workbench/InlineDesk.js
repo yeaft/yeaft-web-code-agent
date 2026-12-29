@@ -183,7 +183,7 @@ export default {
               <small>L{{ line(item) }} · {{ tr(item.conflict ? 'conflict' : locked(item) ? 'LOCKED' : collides(item) ? 'overlap' : item.status) }}</small>
               <span class="comment-quote">{{ item.original }}</span><span>{{ item.instruction }}</span>
             </button>
-            <button v-if="state.history.length" class="btn-secondary" :disabled="busy" @click="undo(state.history.at(-1))">{{ tr('undo') }}</button>
+            <button v-if="commentHistory.length" class="btn-secondary" :disabled="busy" @click="undo(commentHistory.at(-1))">{{ tr('undoComment') }}</button>
             <details v-if="archived.length"><summary>{{ tr('resolved') }} · {{ archived.length }}</summary>
               <article v-for="item in archived" :key="item.id">
                 <blockquote class="comment-quote">{{ item.original }}</blockquote><p>{{ item.instruction }}</p>

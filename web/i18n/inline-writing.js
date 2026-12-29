@@ -8,6 +8,8 @@ const labels = {
   resolve: ['解决批注', 'Resolve comment'], resolved: ['已解决', 'Resolved'], reopen: ['重新打开', 'Reopen'],
   noted: ['未处理', 'Open'], unfinishedComment: ['请先保存或取消上一条批注。', 'Save or cancel the previous comment first.'],
   commentRange: ['无法确定原文位置，请在编辑模式重新选择。', 'Cannot locate the exact passage. Select it in Edit mode.'],
+  undoComment: ['撤销上次批注改稿', 'Undo last comment edit'],
+  commentStale: ['正文已在其他窗口更新。请刷新文件，再查看批注。', 'The manuscript changed in another editor. Refresh the file before reviewing comments.'],
   commentPending: ['批注改稿尚未确认写入。请等待正文保存后刷新文件；若已放弃该次改稿，可重新加载同步版本。', 'Comment edit not confirmed. Refresh the file after saving, or load the synced version if that edit was abandoned.'],
   discardCommentEdit: ['请先确认没有其他窗口正在保存。放弃未确认的批注操作，按当前正文重新核对批注？不会写入正文。', 'Check that no other window is saving. Discard the unconfirmed operation and check comments against the current manuscript? This will not write the file.'],
   discardProposal: ['放弃建议', 'Discard suggestion'], commentChanged: ['原文有变，请重新选中对应文字后绑定。', 'The text changed. Select the passage again to re-anchor.'],

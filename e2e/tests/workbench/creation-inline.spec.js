@@ -300,7 +300,8 @@ test('comments: acceptance and undo cannot get ahead of the manuscript on disk',
     await page.locator('.canvas-comments').click();
     await desk.getByRole('button', { name: /Undo/i }).click();
     await expect.poll(() => writes, { timeout: 15000 }).toEqual([shorter, sentence]);
-    expect(snapshots[1].history).toHaveLength(1);
+    expect(snapshots[1].history).toHaveLength(0); // old clients can only undo entries in history
+    expect(snapshots[1].board.commentHistory).toHaveLength(1);
     expect(snapshots[1].board.comments[0].status).toBe('accepted');
     await expect.poll(() => snapshot()?.board.comments[0].status).toBe('noted');
     await page.reload();
@@ -329,7 +330,7 @@ test('comments: reconcile a saved file if the final sidecar write never arrived'
     await desk.locator('.writing-comment').click();
     await page.evaluate(() => {
       const forward = window.writingRPC;
-      window.writingRPC = msg => msg.op === 'set_writing_state' && msg.payload.state?.history?.length
+      window.writingRPC = msg => msg.op === 'set_writing_state' && msg.payload.state?.board?.commentHistory?.length
         ? new Promise(() => {}) : forward(msg);
     });
     await desk.locator('.writing-accept').click();
@@ -346,6 +347,74 @@ test('comments: reconcile a saved file if the final sidecar write never arrived'
     await other.close();
     expect(snapshot().history).toHaveLength(0);
   });
+});
+
+test('comments: stale file read followed by fresh metadata cannot poison Undo; old queue cannot consume it', async ({ page }) => {
+  await writingFixture(page, sentence, async ({ selectLast, release, record, editor }) => {
+    await addComment(page, selectLast, sentence, 'Shorter');
+    release();
+    const desk = page.locator('.writing-desk');
+    await desk.getByRole('button', { name: /Revise from comments/ }).click();
+    await expect(desk.locator('.writing-comment')).toContainText('For review');
+    await desk.locator('.writing-comment').click();
+    await desk.locator('.writing-accept').click();
+    await expect.poll(() => record().state.board.comments[0].status).toBe('accepted');
+    const saved = record();
+    const observer = await page.context().newPage();
+    let stale = true;
+    await observer.route('**/workbench', async route => {
+      if (stale && route.request().postDataJSON().type === 'read_file') {
+        stale = false;
+        return route.fulfill({ json: { type: 'file_content', content: sentence, mtimeMs: 100, size: sentence.length, contentHash: hash(sentence) } });
+      }
+      return route.fallback();
+    });
+    await observer.goto(page.url());
+    await expect(observer.locator('.canvas-doc-editor')).toHaveValue(sentence);
+    await expect(observer.locator('.writing-desk [role=alert]')).toContainText('Refresh the file');
+    await observer.close();
+    expect(record()).toEqual(saved);
+    expect(saved.state.history.at(-1)).toBeUndefined();
+    await desk.getByRole('button', { name: /Undo/i }).click();
+    await expect(editor).toHaveValue(sentence);
+    await expect.poll(() => record().state.board.comments[0].status).toBe('noted');
+  });
+});
+
+test('comments: lost manuscript ACK with newer typing still archives and undoes only the accepted range', async ({ page }) => {
+  await writingFixture(page, sentence, async ({ selectLast, release, snapshot, writes, editor }) => {
+    await addComment(page, selectLast, sentence, 'Shorter');
+    release();
+    const desk = page.locator('.writing-desk');
+    await desk.getByRole('button', { name: /Revise from comments/ }).click();
+    await expect(desk.locator('.writing-comment')).toContainText('For review');
+    await desk.locator('.writing-comment').click();
+    await page.evaluate(() => {
+      const fetchFile = window.fetch;
+      window.fetch = async (url, options) => {
+        if (url !== '/workbench' || JSON.parse(options.body).type !== 'write_file') return fetchFile(url, options);
+        window.fetch = fetchFile;
+        await fetchFile(url, options);
+        const chat = Pinia.useChatStore();
+        chat.connectionState = 'disconnected';
+        await Vue.nextTick();
+        chat.connectionState = 'connected';
+        return new Promise(() => {}); // the committed write's response never reaches the client
+      };
+    });
+    await desk.locator('.writing-accept').click();
+    await expect.poll(() => writes).toEqual([shorter, shorter + ' Tail.']);
+    await expect.poll(() => snapshot()?.board.comments[0].status).toBe('accepted');
+    await page.reload();
+    await page.locator('.canvas-comments').click();
+    await desk.getByRole('button', { name: /Undo/i }).click();
+    await expect(editor).toHaveValue(sentence + ' Tail.');
+    await expect.poll(() => snapshot()?.board.comments[0].status).toBe('noted');
+  }, { beforeWrite: async text => {
+    if (text !== shorter) return;
+    await page.locator('.canvas-doc-editor').press('Control+End');
+    await page.keyboard.insertText(' Tail.');
+  } });
 });
 
 test('comments: ordinary queue excludes notes, comment-only batch isolates instructions, changing a note invalidates its suggestion', async ({page}) => {
