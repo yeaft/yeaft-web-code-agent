@@ -45,6 +45,7 @@ Object.assign(chat, { currentAgent: 'writer', currentView: 'yeaft', yeaftActiveS
     { id: 'model-c', ref: 'provider/model-c', provider: 'provider', label: 'Model C', effortOptions: ['high', 'max'] },
   ] } },
   agents: [{ id: 'writer', online: true, capabilities: ['creation_workbench_files', 'creation_doc_versions', 'creation_doc_versions_enhanced', 'creation_reference_chunks', 'creation_reference_safe_write', ...(window.writingRPC || query.has('writing') ? ['creation_inline_writing'] : [])] }] });
+window.enableChapterReview = () => chat.agents[0].capabilities.push('creation_comment_review');
 window.useReadOnlyReferenceAgent = () => {
   chat.agents[0].capabilities = chat.agents[0].capabilities.filter(key => key !== 'creation_reference_safe_write');
 };
@@ -65,7 +66,7 @@ window.emitEdit = (type, fields) => creations.handleCreationEvent({ agentId: rou
 chat.sendWsMessage = msg => {
   if (msg.type === 'creation_request') {
     if (['inline_edit', 'cancel_ai_job'].includes(msg.op)) window.editRequests.push(msg);
-    if (window.writingRPC && ['get_writing_state','set_writing_state','inline_edit','cancel_ai_job'].includes(msg.op)) {
+    if (window.writingRPC && ['get_writing_state','set_writing_state','inline_edit','review_document','cancel_ai_job'].includes(msg.op)) {
       window.writingRPC(msg).then(reply => creations.handleCreationResponse({ ...msg, type: 'creation_response', ...reply }));
       return true;
     }

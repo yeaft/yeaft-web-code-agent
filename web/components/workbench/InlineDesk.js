@@ -1,3 +1,6 @@
+import { annotatedMarkdown, draftSegments } from '../../utils/annotated-draft.js';
+import { stageAnnotatedDraft } from '../../utils/canvas-context.js';
+import { workbenchRouteKey } from '../../utils/workbench-route.js';
 import { useCreationsStore } from '../../stores/creations.js';
 import { t } from '../../utils/i18n.js';
 import { attachCreationExcerpt } from '../../utils/creation-library-mentions.js';
@@ -8,6 +11,7 @@ import NavigationIcon from '../NavigationIcon.js';
 import ReferencePanel from './ReferencePanel.js';
 import { useReferenceWorkspace } from './reference-workspace.js';
 import InlineLibrary from './InlineLibrary.js';
+import { useCommentLayout } from './inline-comment-layout.js';
 
 const queueSplit = { minSize: 96, minRemaining: 96, defaultSize: 200 };
 
@@ -17,11 +21,13 @@ export default {
     agentId: String, creationId: String, bindingRevision: String, filePath: String, modelSessionId: String,
     category: String, routeKey: String, resumeViewKey: String, file: Object, disabled: Boolean,
     editor: Object, selection: Object, markdownPaths: Array, workspaceFiles: Array, sourceBusy: Function, reading: Boolean,
+    chapterSupported: Boolean, commentSource: Object, followComments: Boolean, activeComment: String,
   },
-  emits: ['change', 'resume', 'locate', 'dismiss', 'save-comment'],
+  emits: ['change', 'resume', 'locate', 'dismiss', 'save-comment', 'edit-comments'],
   setup(props, { emit }) {
     const tr = key => t(`creation.writing.${key}`);
     const flow = useInlineWorkflow(props, useCreationsStore(), emit, tr);
+    const commentLayout = useCommentLayout(props, flow.comments);
     const { state, prefs, current, notice } = flow;
     const refs = useReferenceWorkspace(props, flow, emit);
     const queuePaneId = `writing-queue-${Vue.useId()}`;
@@ -39,12 +45,42 @@ export default {
       notice.value = tr(ok ? 'sent' : 'noComposer');
     };
     const line = item => props.file.content.slice(0, item.start).split(/\r\n|\r|\n/).length;
-    // Export only the live editor value, never the temporary preview DOM or sidecar.
-    const exportDraft = () => {
-      const url = URL.createObjectURL(new Blob([props.file.content], { type: 'text/plain;charset=utf-8' }));
+    const canAttach = Vue.computed(() => !!props.routeKey && props.routeKey === workbenchRouteKey({
+      runtimeProvider: 'yeaft', agentId: props.agentId, sessionId: props.modelSessionId,
+    }));
+    async function attachDraft() {
+      try {
+        const capture = () => {
+          const draft = flow.captureChapter();
+          const filePath = props.file.path || props.filePath;
+          const snapshot = JSON.stringify({ filePath, brief: draft.brief, segments: draftSegments(draft) });
+          return { filePath, snapshot, count: draft.comments.length, fileName: props.file.name,
+            bindingKey: JSON.stringify([props.creationId, props.bindingRevision, props.filePath]) };
+        };
+        const ref = capture();
+        await flow.verify();
+        if (!canAttach.value || capture().snapshot !== ref.snapshot) throw new Error(tr('chapterStale'));
+        notice.value = tr(stageAnnotatedDraft(props.routeKey, ref));
+      } catch (error) { notice.value = error.message; }
+    }
+    const reviseComments = async () => {
+      if (props.reading) emit('edit-comments');
+      await Vue.nextTick();
+      if (props.chapterSupported) return flow.reviseChapter();
+      return flow.processBatch(false, true);
+    };
+    // The ordinary export never reads the sidecar or temporary preview DOM.
+    const exportDraft = (annotated = false) => {
+      let text = props.file.content;
+      if (annotated === true) {
+        try { text = annotatedMarkdown(flow.captureChapter(), tr('chapterBrief')); }
+        catch (error) { notice.value = error.message; return; }
+      }
+      const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
       try {
         const link = document.createElement('a');
         link.download = props.filePath.split(/[\\/]/).at(-1);
+        if (annotated === true) link.download += '.comments.md';
         link.href = url;
         link.click();
       } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
@@ -53,7 +89,7 @@ export default {
       try { await navigator.clipboard.writeText(props.file.content); notice.value = t('common.copied'); }
       catch { notice.value = t('creation.canvas.selectionCopyFailed'); }
     }
-    return { ...flow, refs, tr, label, commentBox, setWritingTarget, delta, exceeds, send, line, exportDraft, copyDraft, queuePaneId, queueSize, queueSplit, queueStyle };
+    return { ...flow, ...commentLayout, canAttach, attachDraft, reviseComments, refs, tr, label, commentBox, setWritingTarget, delta, exceeds, send, line, exportDraft, copyDraft, queuePaneId, queueSize, queueSplit, queueStyle };
   },
   template: `
     <div class="writing-rail" :class="{ 'has-board': !reading && ready && state.board.open, 'has-queue': open, 'pane-split': !reading && ready && state.board.open && open }" :style="queueStyle">
@@ -160,7 +196,7 @@ export default {
           </details>
         </div>
         <template v-else-if="commentsOpen">
-          <form v-if="draft" class="comment-form" @submit.prevent="saveComment">
+          <form v-if="draft" class="comment-form" @submit.prevent="saveComment()">
             <blockquote class="comment-quote">{{ draft.original }}</blockquote>
             <textarea ref="commentBox" v-model="draft.instruction" :aria-label="tr('comment')" rows="3" maxlength="1000" :placeholder="tr('commentHint')"
               @keydown.enter="!$event.isComposing && ($event.ctrlKey || $event.metaKey) && ($event.preventDefault(), saveComment())"></textarea>
@@ -169,20 +205,39 @@ export default {
             </div>
             <div class="writing-row">
               <button class="btn-primary" type="submit" :disabled="busy || blocked() || draft.conflict || !safeText(draft.instruction)">{{ tr('saveComment') }}</button>
+              <button class="btn-secondary" type="button" :disabled="batch || busy || blocked() || draft.conflict || !safeText(draft.instruction) || oversize(draft) || locked(draft) || collides(draft)" @click="saveComment(true)">{{ tr('quickComment') }}</button>
               <button class="btn-ghost" type="button" @click="draft = null; reading && close()">{{ tr('cancel') }}</button>
             </div>
           </form>
-          <template v-if="!reading">
-            <div v-if="!draft" class="writing-row">
-              <button v-if="batch" class="btn-secondary" @click="cancelBatch">{{ tr('cancel') }}</button>
-              <button v-else-if="comments.length" class="btn-primary" :disabled="busy || blocked() || !reviewable.length" @click="processBatch(false, true)">{{ tr('reviewComments') }} · {{ reviewable.length }}</button>
+          <template v-if="!draft">
+            <div class="writing-row">
+              <template v-if="batch">
+                <span v-if="chapterJob" role="status">{{ tr('chapterWorking') }}</span>
+                <button class="btn-secondary" @click="cancelBatch">{{ tr('cancel') }}</button>
+              </template>
+              <button v-else-if="comments.length" class="btn-primary" :disabled="busy || blocked() || !reviewable.length"
+                :title="tr(chapterSupported ? 'chapterGuide' : 'commentGuide')" @click="reviseComments">{{ tr(chapterSupported ? 'chapterReview' : 'reviewComments') }} · {{ reviewable.length }}</button>
+              <button v-if="canAttach && (comments.length || state.board.chapterBrief?.trim())" class="btn-secondary" :disabled="busy || blocked()" @click="attachDraft">{{ tr('attachDraft') }}</button>
               <button v-if="selection?.original?.trim()" class="btn-ghost" @click="beginComment(selection)">{{ tr('addComment') }}</button>
             </div>
-            <small v-if="!draft">{{ tr('commentGuide') }}</small>
-            <button type="button" class="btn-ghost writing-comment" v-for="item of comments" :key="item.id" @click="locate(item)">
-              <small>L{{ line(item) }} · {{ tr(item.conflict ? 'conflict' : locked(item) ? 'LOCKED' : collides(item) ? 'overlap' : item.status) }}</small>
-              <span class="comment-quote">{{ item.original }}</span><span>{{ item.instruction }}</span>
-            </button>
+            <details class="comment-options">
+              <summary>{{ tr('chapterBrief') }}{{ state.board.chapterBrief?.trim() ? ' ✓' : '' }} · {{ tr('exportComments') }}</summary>
+              <textarea v-model="state.board.chapterBrief" rows="3" maxlength="1000" :aria-label="tr('chapterBrief')" :placeholder="tr('chapterHint')" :disabled="batch || busy"></textarea>
+              <div class="writing-row"><button class="btn-secondary" :disabled="busy || blocked()" @click="exportDraft(true)">{{ tr('exportComments') }}</button></div>
+              <small>{{ tr(chapterSupported ? 'chapterGuide' : 'commentGuide') }}</small>
+            </details>
+            <small v-if="!comments.length">{{ tr('commentGuide') }}</small>
+          </template>
+          <div v-if="comments.length" ref="commentList" class="writing-comment-list" :class="{ 'follows-source': followComments && !draft }">
+            <div ref="commentTrack" class="writing-comment-track">
+              <button type="button" class="btn-ghost writing-comment" v-for="item of comments" :key="item.id"
+                :aria-current="item.id === activeComment ? 'true' : undefined" @click="reading ? $emit('locate', item) : locate(item)">
+                <small>L{{ line(item) }} · {{ tr(item.conflict ? 'conflict' : locked(item) ? 'LOCKED' : collides(item) ? 'overlap' : item.status) }}</small>
+                <span class="comment-quote">{{ item.original }}</span><span>{{ item.instruction }}</span>
+              </button>
+            </div>
+          </div>
+          <template v-if="!reading">
             <button v-if="commentHistory.length" class="btn-secondary" :disabled="busy" @click="undo(commentHistory.at(-1))">{{ tr('undoComment') }}</button>
             <details v-if="archived.length"><summary>{{ tr('resolved') }} · {{ archived.length }}</summary>
               <article v-for="item in archived" :key="item.id">

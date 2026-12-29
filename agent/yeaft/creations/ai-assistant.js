@@ -31,6 +31,7 @@ const READING_QA_MAX_HISTORY_ITEM_BYTES = 8 * 1024;
 const REVIEW_TIMEOUT_MS = 90_000;
 const MAX_DOCUMENT_CHARS = 48_000;
 const MAX_SELECTION_BYTES = 32 * 1024;
+const MAX_WRITING_COMMENTS = 100;
 const MAX_WRITING_REFERENCES = 8;
 const MAX_WRITING_REFERENCE_TEXT_BYTES = 32 * 1024;
 const WRITING_BINDING_CONFLICT = 'Creation workspace binding changed; refresh before retrying';
@@ -103,9 +104,56 @@ function writingOptions(input, { creationId, expectedWorkspaceBindingRevision })
     return { id, label, text, source };
   });
   const field = (key, limit) => writingText(input[key] === undefined ? '' : input[key], limit, `writing.${key}`);
+  if (input.mode === 'commentReview') return { mode: input.mode, references, guidance: field('guidance', 4 * 1024) };
   return { mode: input.mode, before: field('before', 8 * 1024), after: field('after', 8 * 1024), references,
     guidance: field('guidance', 4 * 1024), related: field('related', 8 * 1024),
     previous: field('previous', 32 * 1024), feedback: field('feedback', 4 * 1024) };
+}
+
+function commentReviewSegments(selectedText, comments) {
+  if (!Array.isArray(comments) || !comments.length || comments.length > MAX_WRITING_COMMENTS) {
+    fail('INVALID_REQUEST', 'Invalid writing.comments');
+  }
+  const segments = [];
+  const ids = new Set();
+  let cursor = 0;
+  for (const comment of comments) {
+    if (!comment || typeof comment !== 'object' || Array.isArray(comment)) fail('INVALID_REQUEST', 'Invalid writing comment');
+    const { id, start, end, instruction } = comment;
+    if (typeof id !== 'string' || !/^C[1-9][0-9]{0,126}$/.test(id) || ids.has(id)) {
+      fail('INVALID_REQUEST', 'Invalid or duplicate writing comment ID');
+    }
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < cursor || end <= start || end > selectedText.length) {
+      fail('INVALID_REQUEST', 'Invalid or overlapping writing comment range');
+    }
+    // Offsets are UTF-16; rejecting lone surrogates also rejects split pairs.
+    const text = writingText(selectedText.slice(start, end), MAX_SELECTION_BYTES, 'writing comment excerpt');
+    const opinion = writingText(instruction, 4 * 1024, 'writing comment instruction', { required: true });
+    if (cursor < start) segments.push({ text: selectedText.slice(cursor, start) });
+    segments.push({ text, comment: { id, instruction: opinion } });
+    ids.add(id);
+    cursor = end;
+  }
+  if (cursor < selectedText.length) segments.push({ text: selectedText.slice(cursor) });
+  return { segments, ids };
+}
+
+function parseCommentReview(text, expectedIds) {
+  const invalid = () => fail('INVALID_MODEL_RESPONSE', 'Invalid comment review response: expected one safe replacement per comment');
+  let value;
+  try { value = JSON.parse(text); } catch { invalid(); }
+  if (!value || typeof value !== 'object' || !Object.hasOwn(value, 'edits') || Object.keys(value).length !== 1
+    || !Array.isArray(value.edits) || value.edits.length !== expectedIds.size) invalid();
+  const edits = new Map();
+  for (const edit of value.edits) {
+    if (!edit || typeof edit !== 'object' || !Object.hasOwn(edit, 'id') || !Object.hasOwn(edit, 'text')
+      || Object.keys(edit).length !== 2 || !expectedIds.has(edit.id) || edits.has(edit.id)
+      || typeof edit.text !== 'string' || !edit.text.trim() || !edit.text.isWellFormed()
+      || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(edit.text)
+      || Buffer.byteLength(edit.text) > MAX_SELECTION_BYTES) invalid();
+    edits.set(edit.id, edit.text);
+  }
+  return JSON.stringify({ edits: Array.from(expectedIds, id => ({ id, text: edits.get(id) })) });
 }
 
 const optionalText = (value, limit, name, options) => value == null ? undefined : boundedText(value, limit, name, options);
@@ -679,11 +727,13 @@ export function createCreationAiAssistant({
         fail('INVALID_REQUEST', 'Invalid model Session');
       }
       const writing = payload.writing === undefined ? undefined : writingOptions(payload.writing, options);
+      const commentReview = writing?.mode === 'commentReview';
       const selectionOptions = { required: writing?.mode !== 'insert' };
       const selectedText = writing
-        ? writingText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text', selectionOptions)
+        ? writingText(payload.selectedText, commentReview ? MAX_DOCUMENT_BYTES : MAX_SELECTION_BYTES, 'selected text', selectionOptions)
         : boundedText(payload.selectedText, MAX_SELECTION_BYTES, 'selected text', selectionOptions);
       if (writing?.mode === 'insert' && selectedText !== '') fail('INVALID_REQUEST', 'Insert requires an empty selection');
+      const review = commentReview ? commentReviewSegments(selectedText, payload.writing.comments) : undefined;
       // Writing uses only client-curated context. Do not consult fullContent, files or saved references.
       const fullContent = writing ? undefined : optionalText(payload.fullContent, MAX_DOCUMENT_BYTES, 'full content');
       const instruction = optionalText(payload.instruction, 4 * 1024, 'editing instruction');
@@ -693,7 +743,7 @@ export function createCreationAiAssistant({
         fail('INVALID_REQUEST', 'Invalid quick edit preset');
       }
       if (!writing && preset == null && !instruction?.trim()) fail('INVALID_REQUEST', 'An edit preset or instruction is required');
-      const prompts = writing ? buildWritingPrompts({ ...options, preset, instruction, selectedText, writing })
+      const prompts = writing ? buildWritingPrompts({ ...options, preset, instruction, selectedText, writing, segments: review?.segments })
         : buildInlineEditPrompts({ ...options, preset, instruction, selectedText,
           ...inlineContext(fullContent, selectedText, options.lineStart ?? 1) });
       const canApply = !writing || WRITING_MODES[writing.mode].canApply;
@@ -720,14 +770,15 @@ export function createCreationAiAssistant({
           assertWritingBinding();
           const text = await modelText(adapter, modelOptions, prompts, requestSignal, delta => {
             assertWritingBinding();
-            emit('inline_edit_delta', { delta, ...(writing ? { mode: writing.mode } : {}) });
+            // Structured replacements are all-or-nothing; do not publish partial or unvalidated JSON.
+            if (!review) emit('inline_edit_delta', { delta, ...(writing ? { mode: writing.mode } : {}) });
           });
           requestSignal.throwIfAborted();
           assertWritingBinding();
           if (writing && (!text.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(text))) {
             fail('INVALID_RESPONSE', 'Invalid text in writing response');
           }
-          const revisedText = canApply ? unwrapEdit(text, selectedText) : text;
+          const revisedText = review ? parseCommentReview(text, review.ids) : canApply ? unwrapEdit(text, selectedText) : text;
           result = { status: 'completed', originalText: selectedText, revisedText,
             diffHunks: canApply ? diffText(selectedText, revisedText) : [] };
         } catch (error) {
@@ -854,6 +905,26 @@ export function createCreationAiAssistant({
       const snapshot = scope === 'selection' ? createReviewSnapshot(selection, options.lineStart ?? 1, selection.length)
         : createReviewSnapshot(content, 1, MAX_DOCUMENT_CHARS);
       const durable = creationId && filePath && scope === 'document';
+      // Keep line numbers, quotes and the durable hash on the clean manuscript.
+      // Author input is an explicitly opted-in, bounded projection, not another lens.
+      let authorReview;
+      if (payload.authorReview !== undefined) {
+        const input = payload.authorReview;
+        if (!durable || !input || typeof input !== 'object' || !Array.isArray(input.comments)) fail('INVALID_REQUEST', 'Invalid author review');
+        if (snapshot.truncated) fail('LIMIT_EXCEEDED', 'Annotated review requires a complete snapshot (48,000 characters).');
+        const { guidance, references } = writingOptions({ ...input, mode: 'commentReview' }, options);
+        const brief = writingText(input.brief, 4096, 'chapter brief');
+        const comments = [];
+        if (input.comments.length) {
+          const { segments } = commentReviewSegments(content, input.comments);
+          let start = 0;
+          for (const { text, comment } of segments) {
+            if (comment) comments.push({ ...comment, text, start, end: start + text.length });
+            start += text.length;
+          }
+        } else if (!brief.trim()) fail('INVALID_REQUEST', 'Missing author review');
+        authorReview = { brief, comments, guidance, references };
+      }
       const expectedCreation = { expectedIncarnation, expectedRootDir, expectedWorkspaceBindingRevision };
       const attemptToken = durable ? store.beginDocReviewAttempt?.(creationId, filePath, expectedCreation)?.attemptToken : undefined;
       let didCommit = false;
@@ -874,7 +945,7 @@ export function createCreationAiAssistant({
               adapter ??= abortable(overallSignal, () => adapterFactory({ yeaftDir }));
               return adapter;
             });
-            const prompts = buildReviewPrompts({ ...options, lens, scope, numberedText: snapshot.numberedText,
+            const prompts = buildReviewPrompts({ ...options, lens, scope, authorReview, numberedText: snapshot.numberedText,
               lineStart: snapshot.start, lineEnd: snapshot.end });
             const text = await modelText(configured, options, prompts, lensSignal);
             lensSignal.throwIfAborted();

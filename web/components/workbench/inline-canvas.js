@@ -1,6 +1,7 @@
 import { computeInlineDiff } from '../../utils/creation-categories.js';
 import { parseInlineMarker } from '../../utils/inline-actions.js';
 import { t } from '../../utils/i18n.js';
+import { editorCommentRanges, readerCommentRanges, paintReaderComments, rangeTop, hitsComment } from './inline-comment-anchors.js';
 
 const normalized = text => text.replace(/\r\n?/g, '\n');
 // Mirror just the text before the caret. Never use marked-up document content.
@@ -19,8 +20,9 @@ function caretY(editor, offset) {
 }
 
 export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocKey, editorRef, editorSelection,
-  docScrollRef, closeSelectionPopover, onEditorSelectionChange, normalizedOffsetToRawOffset, showCanvasNotice }) {
-  const { ref, computed, nextTick } = Vue;
+  docScrollRef, readerContentRef, sanitizedDocHtml, readerProbe, docFontSize, closeSelectionPopover, clearStagedSelection,
+  onEditorSelectionChange, normalizedOffsetToRawOffset, showCanvasNotice }) {
+  const { ref, computed, shallowRef, nextTick, watch } = Vue;
   const desk = ref(null), actions = ref(null), cursor = ref(false), target = ref(null), previewMark = ref(null);
   const supported = computed(() => Boolean(props.creationId && props.bindingRevision && persistedDocKey.value && !props.file.loading
     && chatStore?.agents?.find(a => a.id === props.agentId)?.capabilities?.includes('creation_inline_writing')));
@@ -33,20 +35,51 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
   // The textarea remains the only input. A non-interactive mirror paints
   // merged ranges behind it; use raw offsets before normalizing CRLF.
   const commentMirror = ref(null);
+  const pickedComment = ref(null);
+  const activeComment = computed(() => desk.value?.open && desk.value.commentsOpen
+    ? (desk.value.current?.id || pickedComment.value) : null);
+  const mappedComments = computed(() => {
+    const text = props.file.content;
+    if (!desk.value?.ready || typeof text !== 'string') return [];
+    return desk.value.comments.filter(note => !note.conflict && Number.isSafeInteger(note.start)
+      && Number.isSafeInteger(note.end) && note.start >= 0 && note.end > note.start && note.end <= text.length
+      && text.slice(note.start, note.end) === note.original);
+  });
   const highlights = computed(() => {
     if (docMode.value !== 'edit' || !desk.value?.ready || previewTask.value) return [];
     const text = props.file.content, parts = [];
+    // A legacy or rebased boundary can fall between a CR and LF. Treat it
+    // like the corresponding newline in the textarea, never as two lines.
+    const chunk = (start, end) => normalized(text.slice(start + Number(text[start - 1] === '\r' && text[start] === '\n'), end));
     let offset = 0;
-    for (const note of desk.value.comments) {
-      if (note.conflict || note.end <= offset || text.slice(note.start, note.end) !== note.original) continue;
-      if (offset < note.start) parts.push({ text: normalized(text.slice(offset, note.start)) });
-      parts.push({ text: normalized(text.slice(Math.max(offset, note.start), note.end)), mark: true,
-        active: desk.value.open && desk.value.current === note });
+    for (const note of mappedComments.value) {
+      if (note.end <= offset) continue;
+      if (offset < note.start) parts.push({ text: chunk(offset, note.start) });
+      parts.push({ text: chunk(Math.max(offset, note.start), note.end), mark: true });
       offset = note.end;
     }
-    if (parts.length) parts.push({ text: normalized(text.slice(offset)) + '\u200b' });
+    if (parts.length) parts.push({ text: chunk(offset) + '\u200b' });
     return parts;
   });
+  const ranges = shallowRef(new Map());
+  watch([commentMirror, readerContentRef, () => docMode.value === 'read' ? sanitizedDocHtml.value : '', mappedComments, highlights], ([mirror, reader, , notes]) => {
+    ranges.value = mirror && notes.length ? editorCommentRanges(mirror, props.file.content, notes)
+      : reader && notes.length ? readerCommentRanges(reader, props.file.content, notes, readerProbe(reader)) : new Map();
+  }, { flush: 'post' });
+  watch([ranges, readerContentRef], ([byId, reader], _, cleanup) => {
+    if (!reader) return;
+    const clear = paintReaderComments('creation-comment', [...byId.values()]);
+    if (clear) cleanup(clear);
+  }, { flush: 'post' });
+  watch([ranges, activeComment], ([byId, id], _, cleanup) => {
+    const range = byId.get(id);
+    if (!range) return;
+    const clear = paintReaderComments('creation-comment-active', [range]);
+    if (clear) cleanup(clear);
+  }, { flush: 'post' });
+  const commentSource = computed(() => ({ scroller: docScrollRef.value, editor: editorRef.value,
+    surface: commentMirror.value || readerContentRef.value, ranges: ranges.value, fontSize: docFontSize.value }));
+  watch(() => desk.value?.open, open => { if (!open) pickedComment.value = null; });
   function scrollHighlights() {
     const mirror = commentMirror.value, editor = editorRef.value;
     if (!mirror || !editor) return;
@@ -61,7 +94,14 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
   }, { flush: 'post' });
   Vue.watch(highlights, scrollHighlights, { flush: 'post' });
   Vue.watch([previewTask, () => desk.value?.preview], () => nextTick(() => previewMark.value?.scrollIntoView?.({ block: 'center' })));
-  Vue.watch([key, docMode], () => { target.value = null; cursor.value = false; desk.value?.close(); });
+  watch(key, () => { pickedComment.value = null; target.value = null; cursor.value = false; desk.value?.close(); });
+  watch(docMode, () => {
+    target.value = null;
+    cursor.value = false;
+    pickedComment.value = null;
+    if (desk.value?.open && desk.value.commentsOpen && !desk.value.draft) desk.value.showComments();
+    else desk.value?.close();
+  });
   // An external reload or an accepted edit can move a caret without beforeinput.
   // Do not reuse the previous offset for a new note, even if its quote repeats.
   Vue.watch(() => props.file.content, () => { target.value = null; }, { flush: 'sync' });
@@ -102,15 +142,48 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
   }
   function locate(item) {
     const editor = editorRef.value;
+    let top = null;
+    if (item.kind === 'comment') {
+      pickedComment.value = item.id;
+      const scroller = docScrollRef.value;
+      top = rangeTop(ranges.value.get(item.id));
+      if (!editor && scroller && top !== null) {
+        const rect = scroller.getBoundingClientRect();
+        if (top < rect.top || top > rect.bottom - 24) scroller.scrollTop += top - rect.top - scroller.clientHeight / 3;
+        dismiss();
+      }
+    }
     if (editor && !item.conflict) {
       const pos = normalized(props.file.content.slice(0, item.start)).length;
       editor.focus({ preventScroll: true });
-      editor.scrollTop = Math.max(0, caretY(editor, pos) - editor.clientHeight / 3);
+      const y = top === null ? caretY(editor, pos) : top - editor.getBoundingClientRect().top + editor.scrollTop;
+      editor.scrollTop = Math.max(0, y - editor.clientHeight / 3);
       // A comment has its own highlight. A native selection would trigger
       // the quick edit toolbar and attach this passage to the chat composer.
       editor.setSelectionRange(pos, item.kind === 'comment' ? pos : pos + normalized(item.original).length);
       nextTick(dismiss);
     }
+  }
+  function clickComment(event) {
+    const controller = desk.value;
+    if (!controller?.ready || controller.draft || controller.busy || previewTask.value || event.defaultPrevented
+      || event.detail !== 1 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    const reading = docMode.value === 'read';
+    if (reading && (window.getSelection()?.isCollapsed === false || event.target.closest('a, button, img, [data-workspace-href]'))) return;
+    const pos = reading ? null : capture();
+    if (!reading && (!pos || pos.start !== pos.end)) return;
+    let picked = null;
+    for (const note of mappedComments.value) {
+      if (!reading && note.start > pos.start) break;
+      if ((!reading && note.end < pos.start) || (picked && note.end - note.start >= picked.end - picked.start)) continue;
+      if (hitsComment(ranges.value.get(note.id), event)) picked = note;
+    }
+    if (!picked) return;
+    clearStagedSelection();
+    if (!controller.open || !controller.commentsOpen || controller.current) controller.showComments();
+    pickedComment.value = picked.id;
+    dismiss();
+    return true;
   }
   // A compact toolbar can expand into a form. Measure the actual popup, not
   // the old toolbar estimate, so focusing a field never scrolls the manuscript.
@@ -207,5 +280,6 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
     return false;
   }
   return { desk, actions, popup, cursor, key, supported, target, previewTask, previewMark, changes, dismiss, resume,
-    capture, highlights, scrollHighlights, commentMirror, selected, beforeInput, takeInputHint, invoke, action, locate, publish, keydown, contextMenu, guard };
+    capture, highlights, scrollHighlights, commentMirror, commentSource, activeComment, clickComment,
+    selected, beforeInput, takeInputHint, invoke, action, locate, publish, keydown, contextMenu, guard };
 }

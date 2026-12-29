@@ -112,6 +112,7 @@ export default {
     isDirty: { type: Boolean, default: false },
     hasDiskConflict: { type: Boolean, default: false },
     applyAnnotationFix: { type: Function, default: null },
+    reviewContext: { type: Function, default: null },
     stageAnnotationsToSession: { type: Function, default: null },
   },
   emits: ['close', 'jump-to-line', 'send-to-session', 'update:doc-status'],
@@ -168,6 +169,9 @@ export default {
             >{{ tr(lens.labelKey, lens.id) }}</button>
           </div>
 
+          <label v-if="reviewContext" class="writing-check">
+            <input type="checkbox" v-model="includeComments" /> {{ $t('creation.writing.includeComments') }}
+          </label>
           <input
             v-model="customPrompt"
             type="text"
@@ -447,6 +451,8 @@ export default {
     let requestSeq = 0;
     const selectedLensIds = Vue.ref([]);
     const customPrompt = Vue.ref('');
+    const includeComments = Vue.ref(false);
+    Vue.watch([() => props.visible, () => props.reviewContext], () => { includeComments.value = false; });
     const showConfigurator = Vue.ref(true);
     const activeJobId = Vue.ref('');
     const activeJobMeta = Vue.ref(null);
@@ -775,7 +781,15 @@ export default {
       const persistThisReview = scope === 'document' && Boolean(capturedCreationId && capturedPersistedDocPath);
 
       try {
+        const context = scope === 'document' && includeComments.value && props.reviewContext;
+        const authorReview = context ? await context() : null;
+        if (token !== requestSeq) return;
+        if (authorReview && (!props.visible || context !== props.reviewContext || !includeComments.value || props.content !== capturedContent)) {
+          throw new Error(tr('creation.writing.chapterStale', 'Manuscript changed.'));
+        }
+        includeComments.value = false;
         const res = await creationsStore.startDocumentReview(capturedAgentId, {
+          ...(authorReview ? { authorReview } : {}),
           ...(persistThisReview ? { creationId: capturedCreationId } : {}),
           category: props.category || 'book',
           ...(persistThisReview
@@ -1065,7 +1079,7 @@ export default {
       tr,
       lenses,
       selectedLensIds,
-      customPrompt,
+      customPrompt, includeComments,
       showConfigurator,
       aiAvailable,
       currentReview,

@@ -154,12 +154,15 @@ function isSafeMarkdownTarget(rawUrl, options) {
   }
 }
 
-function rewriteRelativeMarkdownNodes(cleanHtml, baseFilePath, resolveMediaUrl) {
+function rewriteRelativeMarkdownNodes(cleanHtml, baseFilePath, resolveMediaUrl, inert = false) {
   if (!cleanHtml || typeof DOMParser === 'undefined') return cleanHtml;
-  const doc = new DOMParser().parseFromString(cleanHtml, 'text/html');
-  if (!doc?.body) return cleanHtml;
+  const template = inert ? document.createElement('template') : null;
+  if (template) template.innerHTML = cleanHtml;
+  const doc = template?.content.ownerDocument || new DOMParser().parseFromString(cleanHtml, 'text/html');
+  const body = template?.content || doc?.body;
+  if (!body) return cleanHtml;
 
-  for (const img of Array.from(doc.body.querySelectorAll('img'))) {
+  for (const img of body.querySelectorAll('img')) {
     const rawSrc = img.getAttribute('src') || '';
     if (!isSafeMarkdownTarget(rawSrc)) {
       img.removeAttribute('src');
@@ -184,7 +187,7 @@ function rewriteRelativeMarkdownNodes(cleanHtml, baseFilePath, resolveMediaUrl) 
     }
   }
 
-  for (const link of Array.from(doc.body.querySelectorAll('a'))) {
+  for (const link of body.querySelectorAll('a')) {
     const rawHref = link.getAttribute('href') || '';
     if (!isSafeMarkdownTarget(rawHref, { allowMailto: true })) {
       link.removeAttribute('href');
@@ -198,7 +201,7 @@ function rewriteRelativeMarkdownNodes(cleanHtml, baseFilePath, resolveMediaUrl) 
     link.removeAttribute('rel');
   }
 
-  for (const table of Array.from(doc.body.querySelectorAll('table'))) {
+  for (const table of body.querySelectorAll('table')) {
     if (table.parentElement?.classList?.contains('table-scroll-wrapper')) continue;
     const wrapper = doc.createElement('div');
     wrapper.setAttribute('class', 'table-scroll-wrapper');
@@ -206,7 +209,7 @@ function rewriteRelativeMarkdownNodes(cleanHtml, baseFilePath, resolveMediaUrl) 
     wrapper.appendChild(table);
   }
 
-  return doc.body.innerHTML;
+  return template ? template.innerHTML : body.innerHTML;
 }
 
 function escapeHtml(text) {
@@ -1152,7 +1155,7 @@ export default {
                 :class="{ 'markdown-body': isMarkdown, 'canvas-markdown-body': isMarkdown, 'canvas-txt-content': !isMarkdown }"
                 :style="{ fontSize: docFontSize + 'px' }"
                 v-html="sanitizedDocHtml"
-                @click="onMarkdownClick"
+                @click="onMarkdownClick($event); writing.clickComment($event) && (focusWriting = false)"
               ></div>
             </article>
 
@@ -1160,7 +1163,7 @@ export default {
             <div v-else class="canvas-doc-editor-wrap" @focusout="rememberDocPosition" @keyup="rememberDocPosition">
               <article v-if="writing.previewTask" class="writing-preview" :style="{fontSize: docFontSize + 'px'}"><span>{{ file.content.slice(0, writing.previewTask.start) }}</span><mark ref="previewMark"><template v-if="desk.preview === 'diff'"><span v-for="(part,i) in writing.changes" :key="i" :class="'writing-' + part.type">{{ part.text }}</span></template><template v-else>{{ desk.preview === 'original' ? writing.previewTask.original : writing.previewTask.replacement }}</template></mark><span>{{ file.content.slice(writing.previewTask.end) }}</span></article>
               <div v-if="writing.highlights.length" aria-hidden="true" ref="commentMirror" class="comment-mirror"
-                :style="{ fontSize: docFontSize + 'px' }"><span v-for="(part, index) in writing.highlights" :key="index" :class="{ 'comment-highlight': part.mark, 'comment-active': part.active }">{{ part.text }}</span></div>
+                :style="{ fontSize: docFontSize + 'px' }"><span v-for="(part, index) in writing.highlights" :key="index" :class="{ 'comment-highlight': part.mark }">{{ part.text }}</span></div>
               <textarea v-show="!writing.previewTask"
                 ref="editorRef"
                 class="canvas-doc-editor"
@@ -1178,7 +1181,7 @@ export default {
                 @select="onEditorSelectionChange"
                 @mouseup="onEditorSelectionChange"
                 @keyup="onEditorSelectionChange"
-                @click="captureEditorCaret"
+                @click="captureEditorCaret($event); writing.clickComment($event) && (focusWriting = false)"
                 @blur="captureEditorCaret"
                 :disabled="versionApplyInFlight"
               ></textarea>
@@ -1195,6 +1198,9 @@ export default {
             :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :resume-view-key="resumeViewKey"
             :file="file" :file-path="persistedDocKey" :model-session-id="modelSessionId" :route-key="routeKey" :category="category"
             :editor="editorRef" :reading="docMode === 'read'" :selection="writing.target" :markdown-paths="markdownPaths" :disabled="versionApplyInFlight || binaryDocument"
+            :chapter-supported="chapterSupported" @edit-comments="setDocMode('edit', { focusEditor: false })"
+            :comment-source="writing.commentSource" :active-comment="writing.activeComment"
+            :follow-comments="panes.wide && !panes.stack && writing.commentSource.ranges.size > 0 && (docMode === 'read' || !desk?.state.board.open) && !desk?.draft"
             @change="writing.publish" @save-comment="$emit('save', $event)" @dismiss="writing.dismiss" @resume="writing.resume" @locate="writing.locate" />
 
           <!-- Document Versions & Compare Panel (mutually exclusive with Review) -->
@@ -1280,6 +1286,7 @@ export default {
             :doc-status="normalizedDocStatus"
             :route-key="routeKey"
             :selection="reviewSelection"
+            :review-context="chapterSupported && desk?.ready && (desk.comments.length || desk.state.board.chapterBrief?.trim()) ? desk.reviewContext : null"
             :reopened-annotation="reopenedAnnotation"
             :reopened-annotation-event="reopenedAnnotation"
             :apply-annotation-fix="applyReviewAnnotation"
@@ -1294,7 +1301,7 @@ export default {
           >
             <template #comments>
               <button v-if="desk?.ready && desk.comments.length" type="button" class="btn-secondary review-comments" :disabled="desk.busy || desk.batch || desk.blocked()"
-                @click="toggleComments(true)"><NavigationIcon name="comment" /> {{ $t('creation.writing.reviewComments') }} · {{ desk.reviewable.length }}</button>
+                @click="toggleComments(true)"><NavigationIcon name="comment" /> {{ $t(chapterSupported ? 'creation.writing.chapterReview' : 'creation.writing.reviewComments') }} · {{ desk.reviewable.length }}</button>
             </template>
           </CanvasReviewPanel>
         </div>
@@ -1917,7 +1924,7 @@ export default {
       isMarkdown.value ? extractHeadings(props.file?.content || '') : []
     ));
 
-    const renderDocument = content => {
+    const renderDocument = (content, resolveMediaUrl = props.resolveMediaUrl, inert = false) => {
       if (binaryDocument.value || typeof content !== 'string' || !content) return '';
       if (isMarkdown.value) {
         let rawHtml = '';
@@ -1931,7 +1938,7 @@ export default {
           rawHtml = `<pre>${escapeHtml(content)}</pre>`;
         }
         const cleanHtml = sanitizeCreationHtml(rawHtml);
-        return rewriteRelativeMarkdownNodes(cleanHtml, props.file?.path || '', props.resolveMediaUrl);
+        return rewriteRelativeMarkdownNodes(cleanHtml, props.file?.path || '', resolveMediaUrl, inert);
       }
       // Plain text (.txt): preserve paragraphs and line breaks safely
       const paragraphs = content
@@ -1945,6 +1952,13 @@ export default {
       void props.mediaUrlVersion;
       return renderDocument(props.file?.content);
     });
+    const readerProbe = reader => {
+      // A probe may modify a Markdown URL boundary. Resolve only previews
+      // already rendered for this reader; never dispatch new thumbnail work.
+      const previews = new Map(Array.from(reader.querySelectorAll('img[data-workspace-src]'), img =>
+        [img.getAttribute('data-workspace-src'), img.getAttribute('src')]));
+      return content => renderDocument(content, path => previews.get(path), true);
+    };
 
     const onMarkdownClick = (event) => {
       const target = event?.target?.closest?.('[data-workspace-href], [data-workspace-src]');
@@ -2539,8 +2553,10 @@ export default {
       writing.selected(event);
     };
 
+    const chapterSupported = Vue.computed(() => !!chatStore?.agents?.find(a => a.id === props.agentId)?.capabilities?.includes('creation_comment_review'));
     const inline = useInlineCanvas({ props, emit, chatStore, docMode, persistedDocKey, editorRef, editorSelection,
-      docScrollRef, closeSelectionPopover, onEditorSelectionChange, normalizedOffsetToRawOffset, showCanvasNotice });
+      docScrollRef, readerContentRef, sanitizedDocHtml, readerProbe, docFontSize, closeSelectionPopover, clearStagedSelection,
+      onEditorSelectionChange, normalizedOffsetToRawOffset, showCanvasNotice });
     const writing = Vue.reactive(inline);
     const focusWriting = Vue.ref(false);
     // Verify the source candidate against the actual rendered Range. A single
@@ -2561,7 +2577,7 @@ export default {
       const marker = '\uE000';
       if (source.includes(marker) || text.includes(marker)) return false;
       const probe = document.createElement('template');
-      probe.innerHTML = renderDocument(source.slice(0, span.start) + marker + span.original + marker + source.slice(span.end));
+      probe.innerHTML = readerProbe(container)(source.slice(0, span.start) + marker + span.original + marker + source.slice(span.end));
       return probe.content.textContent === text.slice(0, offset) + marker + label + marker + text.slice(offset + label.length);
     }
     function addComment() {
@@ -2580,13 +2596,15 @@ export default {
       if (!review && desk.open && desk.commentsOpen && !focusWriting.value) return desk.close();
       focusWriting.value = false;
       if (review) reviewOpen.value = false;
-      if (docMode.value !== 'edit') {
+      // Preserve the compact editor management path on small screens. A wide
+      // canvas can reveal the comment rail without leaving the reader.
+      if (docMode.value !== 'edit' && (review || canvasWidth.value <= 720)) {
         setDocMode('edit', { focusEditor: false });
         await Vue.nextTick();
       }
       if (desk !== writing.desk) return;
       desk.showComments();
-      if (review) void desk.processBatch(false, true);
+      if (review) void desk.reviseComments();
     }
     Vue.watch([() => writing.key, docMode], () => { focusWriting.value = false; });
     Vue.watch(() => [inline.desk.value?.open, inline.desk.value?.state?.board?.open], ([queue, board], old) => {
@@ -2860,7 +2878,7 @@ export default {
     const panes = Vue.computed(() => {
       const desk = inline.desk.value;
       const rail = writing.supported && !compareStageVisible.value && (docMode.value === 'edit'
-        ? !!(desk?.open || (desk?.ready && desk.state.board.open)) : !!(desk?.open && desk.commentsOpen && desk.draft));
+        ? !!(desk?.open || (desk?.ready && desk.state.board.open)) : !!(desk?.open && desk.commentsOpen));
       const side = reviewOpen.value ? 'review' : showVersionsButton.value && versionsOpen.value ? 'versions' : '';
       const wide = !!props.creationId && canvasWidth.value > 720 && !focusWriting.value && !compareStageVisible.value;
       const available = canvasWidth.value - 340;
@@ -3808,7 +3826,7 @@ export default {
       focusWriting, panes, paneId, resizeSide, resizeStack, stackSplit, writing, desk: inline.desk, actions: inline.actions, writingPopup: inline.popup, previewMark: inline.previewMark,
       selectionBar,
       activePopoverVisible,
-      addComment, toggleComments, commentMirror: inline.commentMirror,
+      chapterSupported, addComment, toggleComments, commentMirror: inline.commentMirror,
       activePopoverTop,
       activePopoverLeft,
       activePopoverText,

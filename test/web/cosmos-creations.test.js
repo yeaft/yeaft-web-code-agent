@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import * as Vue from 'vue';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { workbenchWorkspaceGeneration } from '../../web/utils/workbench-route.js';
+import { annotatedDraft, annotatedMarkdown, draftSegments, chapterWindows, collectRevisions } from '../../web/utils/annotated-draft.js';
 import { applyRanges, projectRanges, trackRanges } from '../../web/utils/inline-ranges.js';
 import { dialogueSpeaker, resolveInlineLibrary } from '../../web/utils/inline-library.js';
 
@@ -638,6 +639,18 @@ describe('File Canvas and route-scoped composer references', () => {
     context.clearCanvasContextRefs(routeKey);
     context.clearCanvasContextRefs(otherRoute);
     vi.unstubAllGlobals();
+  });
+
+  it('keeps immutable annotated snapshots on their route and preserves a replacement across a late ACK', () => {
+    const data = { filePath: 'a.md', bindingKey: 'a', snapshot: 'first', count: 1 };
+    expect(context.stageAnnotatedDraft(routeKey, data)).toBe('snapshotAdded');
+    const [first] = context.getCanvasContextRefs(routeKey);
+    expect(context.stageAnnotatedDraft(routeKey, { ...data, snapshot: 'new' })).toBe('snapshotAdded');
+    context.removeCanvasContextRefsByIds(routeKey, [first.id]);
+    expect(context.getCanvasContextRefs(routeKey).map(x => x.snapshot)).toEqual(['new']);
+    expect(context.getCanvasContextRefs(otherRoute)).toHaveLength(0);
+    expect(context.stageAnnotatedDraft(routeKey, { ...data, snapshot: 'a'.repeat(256 * 1024 + 1) })).toBe('snapshotLimit');
+    expect(context.getCanvasContextRefs(routeKey)[0].snapshot).toBe('new');
   });
 
   const originalContent = 'First line\nOld passage\nLast line';
@@ -1367,5 +1380,35 @@ describe('Creation reference workspace: resolve from the original, never from di
     expect(refs[1].text).toBe('Topical fact');
     expect(JSON.stringify(refs)).not.toContain('DO_NOT_SEND');
     expect(await collectReferences({...args, request:{textOnly:true}})).toEqual([]);
+  });
+});
+
+describe('Annotated manuscript projection', () => {
+  it('retains crossing anchors and escapes Markdown in a separate annotated export', () => {
+    const text = 'A🐈BC';
+    const rows = [{ start: 0, end: 4, original: 'A🐈B', instruction: '<b>1</b>' },
+      { start: 1, end: 5, original: '🐈BC', instruction: 'second' }];
+    const draft = annotatedDraft(text, rows, 'Brief');
+    expect(draftSegments(draft)).toEqual([{ begin: 'C1', comment: '<b>1</b>' }, 'A', { begin: 'C2', comment: 'second' }, '🐈B', { end: 'C1' }, 'C', { end: 'C2' }]);
+    expect(annotatedMarkdown(draft, 'Note')).toContain('Note: Brief');
+    expect(annotatedMarkdown(draft, 'Note')).not.toContain('<b>');
+    expect(annotatedDraft('B🐈BC', rows)).toBeNull();
+    expect(annotatedDraft(text, [{ ...rows[0], conflict: true }])).toBeNull();
+  });
+  it('chunks only between anchors and rejects incomplete, oversized or duplicate model answers', () => {
+    const text = `Start.\r\n${'🐈'.repeat(70000)}\n# Next\nEnd.`;
+    const rows = ['Start.', 'End.'].map(original => ({ original, start: text.indexOf(original), end: text.indexOf(original) + original.length, instruction: 'Trim' }));
+    const parts = chapterWindows(annotatedDraft(text, rows));
+    expect(parts).toHaveLength(2);
+    parts.forEach(({ selectedText, comments }, i) => {
+      expect(selectedText.isWellFormed()).toBe(true);
+      expect(Buffer.byteLength(selectedText)).toBeLessThanOrEqual(256 * 1024);
+      expect(selectedText.slice(comments[0].start, comments[0].end)).toBe(rows[i].original);
+    });
+    const ids = parts.flatMap(p => p.comments);
+    const item = { id: 'C1', text: 'Valid.' };
+    for (const edits of [[item], [item, item], [item, { id: 'C2', text: 'x'.repeat(32769) }]]) {
+      expect(collectRevisions(JSON.stringify({ edits }), ids)).toBeNull();
+    }
   });
 });

@@ -66,7 +66,14 @@
 }
 .comment-mirror + textarea.canvas-doc-editor { position: relative; background: transparent; }
 .comment-highlight { background: color-mix(in srgb, var(--accent-blue) 17%, transparent); }
-.comment-active { background: color-mix(in srgb, var(--accent-blue) 30%, transparent); box-shadow: inset 0 -2px var(--accent-blue); }
+::highlight(creation-comment) {
+  background-color: color-mix(in srgb, var(--accent-blue) 17%, transparent);
+  text-decoration: underline var(--accent-blue);
+}
+::highlight(creation-comment-active) {
+  background-color: color-mix(in srgb, var(--accent-blue) 30%, transparent);
+  text-decoration: underline var(--accent-blue) 2px;
+}
 .writing-desk .comment-quote {
   display: block;
   padding-inline-start: var(--space-2);
@@ -84,9 +91,29 @@
   gap: var(--space-1);
   grid-template-columns: minmax(0, 1fr);
   overflow-wrap: anywhere;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-main);
+}
+.writing-desk .writing-comment:is(:hover, [aria-current=true]) {
+  border-color: var(--accent-blue);
+  background: color-mix(in srgb, var(--accent-blue) 8%, var(--bg-main));
 }
 .writing-comment .comment-quote { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .writing-comment span:last-child { white-space: pre-wrap; }
+.writing-desk:has(> .follows-source) { display: flex; flex-direction: column; }
+.writing-desk:has(> .follows-source) > :not(.follows-source) { flex-shrink: 0; }
+.writing-comment-list.follows-source {
+  flex: 1 1 0;
+  min-height: 72px;
+  overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding-inline: 3px;
+}
+.follows-source .writing-comment-track { display: flex; flex-direction: column; gap: 8px; }
+.writing-desk .follows-source .writing-comment { margin: var(--comment-before, 0px) 0 0; flex: none; }
 .comment-form .writing-row { justify-content: flex-end; }
 .review-comments { margin-block-end: var(--space-3); }
 .writing-preview { white-space: pre-wrap; line-height: 1.75; overflow-wrap: anywhere; }
