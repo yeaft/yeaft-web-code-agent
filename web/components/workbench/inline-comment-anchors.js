@@ -84,22 +84,29 @@ export function readerCommentRanges(root, source, comments, renderDocument) {
       const latest = [];
       for (let i = list.length - 1; i >= 0; i--) {
         const chunk = list[i].raw;
-        if (!chunk || right < chunk.length) return;
-        right = raw.lastIndexOf(chunk, right - chunk.length);
-        if (right < 0) return;
-        latest[i] = right;
+        // Marked reconstructs some nested blockquotes. A synthesized raw
+        // token may not exist in its parent: skip only that token, keeping
+        // the last known boundary intact for its siblings in both passes.
+        if (!chunk || right < chunk.length) continue;
+        const offset = raw.lastIndexOf(chunk, right - chunk.length);
+        if (offset < 0) continue;
+        latest[i] = right = offset;
       }
       for (const [i, token] of list.entries()) {
+        if (!token.raw) continue;
         const offset = raw.indexOf(token.raw, left);
+        if (offset < 0) continue;
         left = offset + token.raw.length;
         if (offset !== latest[i]) continue;
         const cursor = start + offset, end = start + left;
         while (target < targets.length && targets[target].end <= cursor) target++;
         if (target >= targets.length || targets[target].start >= end) continue;
         if (token.items || token.tokens) visit(token.items || token.tokens, token.raw, cursor);
-        else if (token.type === 'text' && token.text === token.raw && token.text) {
+        else if (token.text && (token.type === 'codespan' || (token.type === 'text' && token.text === token.raw))) {
+          const inner = token.raw.indexOf(token.text);
+          if (inner < 0 || inner !== token.raw.lastIndexOf(token.text)) continue;
           const id = leaves.length * 2;
-          leaves.push({ id, start: cursor, end });
+          leaves.push({ id, start: cursor + inner, end: cursor + inner + token.text.length });
           token.text = mark(id) + token.text + mark(id + 1);
         }
       }

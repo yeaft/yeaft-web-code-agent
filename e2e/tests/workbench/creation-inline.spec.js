@@ -1308,21 +1308,22 @@ test('annotated turn: chapter request cannot override a note restricted to manus
 
 for (const large of [false, true]) test(`comment anchors: Markdown heading cannot hide other notes (${large ? 'long' : 'short'})`, async ({ page }) => {
   const lines = Array.from({ length: 15 }, (_, i) => `Paragraph ${i}${i % 2 ? ':' : '.'}`);
-  const body = ['# Heading', '# Closed #', '  1. First item', '[ref]: https://example.org', ...lines, large ? 'a'.repeat(260000) : 'Last.'].join('\n\n');
+  const body = ['# Heading', '# Closed #', '  1. First item', '[ref]: https://example.org',
+    '> 1. A quoted item.\n>    Further detail.\nLazy continuation.', 'Use `npm start`', ...lines, large ? 'a'.repeat(260000) : 'Last.'].join('\n\n');
   await writingFixture(page, body, async ({ selectLast, record, changeOtherTab, editor }) => {
     await addComment(page, selectLast, '# Heading', 'Title');
     await expect.poll(() => record().state?.board.comments?.length).toBe(1);
     const { state, revision } = record();
-    for (const original of ['# Closed #', '1. First item', ...lines]) {
+    for (const original of ['# Closed #', '1. First item', 'Use `npm start`', ...lines]) {
       const start = body.indexOf(original);
       state.board.comments.push({ ...state.board.comments[0], id: original, start, end: start + original.length, original });
     }
     changeOtherTab(state, 'README.md', revision);
     await page.reload();
     await expect(editor).toBeVisible();
-    await expect(page.locator('.comment-highlight')).toHaveCount(18);
+    await expect(page.locator('.comment-highlight')).toHaveCount(19);
     await page.getByRole('button', { name: 'Read', exact: true }).click();
-    await expect.poll(() => page.evaluate(() => [...CSS.highlights.get('creation-comment') || []].map(r => r.toString()))).toEqual(['Heading', 'Closed', 'First item', ...lines]);
+    await expect.poll(() => page.evaluate(() => [...CSS.highlights.get('creation-comment') || []].map(r => r.toString()))).toEqual(['Heading', 'Closed', 'First item', 'Use npm start', ...lines]);
   });
 });
 
