@@ -131,6 +131,119 @@ async function writingFixture(page, body, run, { project, answer = shorter, sour
   }
 }
 
+async function addComment(page, selectLast, text, note, shortcut = false) {
+  await selectLast(text);
+  if (shortcut) await page.locator('.canvas-doc-editor').press('Control+Alt+m');
+  else await page.locator('.inline-comment').click();
+  const box = page.locator('.comment-form textarea');
+  await expect(box).toBeFocused();
+  await box.fill(note);
+  await box.press('Control+Enter');
+  await expect(box).toHaveCount(0);
+}
+
+test('comments: annotate duplicate in CRLF, reload, review explicitly, rebase, accept and undo', async ({ page }) => {
+  const raw = `${sentence}\r\nKeep this.\r\n${sentence}`;
+  await writingFixture(page, raw, async ({ editor, selectLast, calls, release, snapshot, writes }) => {
+    await addComment(page, selectLast, sentence, 'Cut the repetition. TAG_2');
+    await addComment(page, selectLast, 'Keep this.', 'PRIVATE_1', true);
+    await expect.poll(() => snapshot()?.tasks.length).toBe(2);
+    expect(snapshot().tasks[0].start).toBe(raw.lastIndexOf(sentence));
+    expect(writes).toEqual([]);
+    await page.reload();
+    await expect(page.locator('.comment-highlight')).toHaveText(['Keep this.', sentence]);
+    await page.locator('.canvas-comments').click();
+    const desk = page.locator('.writing-desk');
+    await desk.locator('.writing-comment').first().click();
+    await desk.getByRole('button', { name: 'Resolve comment' }).click();
+    await expect(desk.locator('.writing-comment')).toHaveCount(1);
+    await page.locator('.canvas-review-trigger').click();
+    expect(calls).toEqual([]);
+    await page.locator('.review-comments').click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(JSON.stringify(calls[0])).toContain('TAG_2');
+    expect(JSON.stringify(calls[0])).not.toContain('PRIVATE_1');
+    await editor.press('Control+Home');
+    await page.keyboard.insertText('New.\n');
+    release();
+    await expect(desk.locator('.writing-comment')).toContainText('For review');
+    await desk.locator('.writing-comment').click();
+    await desk.getByRole('button', { name: 'Read in place' }).click();
+    await expect(page.locator('.writing-preview mark')).toHaveText(shorter);
+    await expect(editor).toHaveValue('New.\n' + raw.replaceAll('\r', ''));
+    await desk.locator('.writing-accept').click();
+    await expect(editor).toHaveValue(`New.\n${sentence}\nKeep this.\n${shorter}`);
+    await editor.press('Control+End');
+    await page.keyboard.insertText(' Later.');
+    await desk.getByRole('button', { name: /Undo/i }).click();
+    await expect(editor).toHaveValue('New.\n' + raw.replaceAll('\r', '') + ' Later.');
+    await expect(page.locator('.comment-highlight')).toHaveText(sentence);
+    await expect(desk.locator('.writing-comment')).toContainText('TAG_2');
+  });
+});
+
+test('comments: reading selection, narrow layout, changed target and re-anchor', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 760 });
+  await writingFixture(page, 'Rain falls.\n\nAnother line.', async ({ editor, calls, snapshot, selectLast }) => {
+    await page.getByRole('button', { name: 'Read', exact: true }).click();
+    await page.locator('.canvas-doc-content p').first().evaluate(p => {
+      const r = document.createRange(); r.selectNodeContents(p);
+      getSelection().removeAllRanges(); getSelection().addRange(r);
+      p.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    });
+    await page.getByRole('button', { name: 'Add comment' }).click();
+    await page.locator('.comment-form textarea').fill('Use present tense.');
+    await page.getByRole('button', { name: 'Save comment' }).click();
+    await expect.poll(() => snapshot()?.tasks[0]?.original).toBe('Rain falls.');
+    await expect(page.locator('.canvas-doc-content')).toBeVisible();
+    await page.locator('.canvas-comments').click();
+    await expect(editor).toBeVisible();
+    const desk = page.locator('.writing-desk');
+    expect(await desk.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await selectLast('Rain');
+    await page.keyboard.insertText('Snow');
+    await expect(desk.locator('.writing-comment')).toContainText('Changed');
+    await expect(page.locator('.comment-highlight')).toHaveCount(0);
+    await expect(desk.getByRole('button', { name: /Revise from comments/ })).toBeDisabled();
+    await desk.locator('.writing-comment').click();
+    await selectLast('Snow falls.');
+    await desk.getByRole('button', { name: 'Re-anchor to selection' }).click();
+    await expect(page.locator('.comment-highlight')).toHaveText('Snow falls.');
+    expect(calls).toEqual([]);
+  });
+});
+
+test('comments: ordinary queue excludes notes, comment-only batch isolates instructions, changing a note invalidates its suggestion', async ({page}) => {
+  await writingFixture(page, 'One. Two. Three.', async ({ selectLast, calls, release, editor }) => {
+    await addComment(page, selectLast, 'Two.', 'RULE_B');
+    await addComment(page, selectLast, 'One.', 'RULE_A');
+    const desk = page.locator('.writing-desk');
+    await page.locator('.canvas-tool-btn').filter({ hasText: 'Writing queue' }).click();
+    await expect(desk.locator('.writing-list')).toHaveCount(0);
+    await page.locator('.canvas-comments').click();
+    await desk.getByRole('button', { name: /Revise from comments/ }).click();
+    await expect.poll(() => calls.length).toBe(1);
+    release();
+    await expect.poll(() => calls.length).toBe(2);
+    expect(JSON.stringify(calls[0])).toContain('RULE_A');
+    expect(JSON.stringify(calls[0])).not.toContain('RULE_B');
+    expect(JSON.stringify(calls[1])).toContain('RULE_B');
+    expect(JSON.stringify(calls[1])).not.toContain('RULE_A');
+    await desk.locator('.writing-comment').first().click();
+    await expect(desk.locator('.writing-accept')).toBeEnabled();
+    await desk.getByRole('textbox', { name: 'Comment', exact: true }).fill('NEW_RULE');
+    await expect(desk.locator('.writing-accept')).toHaveCount(0);
+    await desk.getByRole('button', { name: 'Revise from comment', exact: true }).click();
+    await expect.poll(() => calls.length).toBe(3);
+    expect(JSON.stringify(calls[2])).not.toContain('RULE_A');
+    expect(JSON.stringify(calls[2])).toContain('NEW_RULE');
+    await expect(desk.locator('.writing-accept')).toBeEnabled();
+    await desk.getByRole('button', { name: 'Discard suggestion' }).click();
+    await expect(desk.locator('.writing-comment').first()).toContainText('NEW_RULE');
+    await expect(editor).toHaveValue('One. Two. Three.');
+  });
+});
+
 test('inline: real Responses wire, duplicate range rebases, accepts and undoes only AI text', async ({ page }) => {
   const body = `${sentence}\nKeep me\n${sentence}\nTail.`;
   const raw = body.replaceAll('\n', '\r\n');

@@ -7,7 +7,10 @@ import { computeInlineDiff } from './creation-categories.js';
 
 const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const safeText = text => typeof text === 'string' && text.trim() && text.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(text);
-const live = item => !['accepted', 'rejected'].includes(item.status);
+const live = item => !['accepted', 'rejected', 'resolved'].includes(item.status);
+const comment = item => item?.action === 'comment';
+const runnable = item => ['noted', 'pending', 'failed', 'interrupted', 'overlap'].includes(item.status);
+const oversize = item => item.original.length > 8192 && new TextEncoder().encode(item.original).length > 32 * 1024;
 const clean = text => text.replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '');
 const count = text => Array.from(text.replace(/\s/gu, '')).length;
 const voiceScope = item => isVoiceAction(item.action)
@@ -67,9 +70,15 @@ export function useInlineWorkflow(props, store, emit, t) {
     return ctx;
   }
   const { generate, cancel } = writingGenerator(store, props);
-  const pending = computed(() => state.tasks.filter(live));
+  // Comments are tracked ranges, not consent to run the ordinary AI queue.
+  const commentsOpen = ref(false);
+  const comments = computed(() => state.tasks.filter(x => comment(x) && live(x)).sort((a,b) => a.start - b.start));
+  const archived = computed(() => state.tasks.filter(x => comment(x) && !live(x)));
+  const pending = computed(() => state.tasks.filter(x => !comment(x) && live(x)));
+  const draft = ref(null);
   const current = computed(() => state.tasks.find(item => item.id === active.value));
-  const anchors = () => [...pending.value, ...state.locks, ...state.history.flatMap(step => step.inverse),
+  const anchors = () => [...pending.value, ...comments.value, ...archived.value.filter(x => x.status === 'resolved'),
+    ...(draft.value ? [draft.value] : []), ...state.locks, ...state.history.flatMap(step => step.inverse),
     ...state.board.cards.map(card => card.link).filter(Boolean)];
   const blocked = () => !ready.value || props.disabled || props.file.loading || props.file.diskChangedOnDisk
     || props.file.unconfirmedApply || props.file.bindingMismatch || props.file.versionApplyPaused || props.file.composingCount;
@@ -83,7 +92,8 @@ export function useInlineWorkflow(props, store, emit, t) {
     a.download = 'writing-recovery.json';
     try { a.click(); } finally { URL.revokeObjectURL(url); }
   };
-  const collides = item => pending.value.some(other => other.id !== item.id && other.status !== 'paused' && !other.conflict && overlaps(item, other));
+  const collides = item => [...pending.value, ...comments.value].some(other => other.id !== item.id && other.status !== 'paused'
+    && (!comment(other) || comment(item) || ['ready', 'running'].includes(other.status)) && !other.conflict && overlaps(item, other));
   const locked = item => item.mode !== 'diagnose' && item.mode !== 'weave'
     && state.locks.some(lock => lock.level === 'fixed' && overlaps(item, lock));
   let applying = false, hint, closed = false, stopBatch = false;
@@ -112,6 +122,7 @@ export function useInlineWorkflow(props, store, emit, t) {
   async function reload() {
     if (busy.value || !window.confirm(t('confirmReload'))) return;
     stopAll();
+    draft.value = null;
     ready.value = false;
     active.value = preview.value = '';
     checked.value = [];
@@ -141,7 +152,8 @@ export function useInlineWorkflow(props, store, emit, t) {
   const online = () => { if (syncError.value) void sync(); };
   window.addEventListener('online', online);
   Vue.onBeforeUnmount(() => { closed = stopBatch = true; window.removeEventListener('online', online); });
-  function show(item, view = '') {
+  function show(item, view = '', asComments = comment(item)) {
+    commentsOpen.value = asComments;
     active.value = item?.id || '';
     open.value = true;
     preview.value = item?.conflict ? '' : view;
@@ -149,6 +161,34 @@ export function useInlineWorkflow(props, store, emit, t) {
     emit('dismiss');
   }
   function close() { open.value = false; preview.value = ''; }
+  function showComments() { show(null, '', true); }
+  function beginComment(span) {
+    if (blocked() || busy.value || !span?.original?.trim() || range(span.start, span.end)?.original !== span.original) return;
+    showComments();
+    if (draft.value?.instruction.trim()) { notice.value = t('unfinishedComment'); return; }
+    state.baseline = content();
+    draft.value = { ...span, instruction: '' };
+  }
+  function saveComment() {
+    const note = draft.value;
+    if (blocked() || busy.value || !note || note.conflict || !safeText(note.instruction)
+      || range(note.start, note.end)?.original !== note.original) return;
+    state.tasks.push({ ...note, instruction: note.instruction.trim(), action: 'comment', mode: 'replace', id: uid(),
+      status: 'noted', replacement: '', versions: [], feedback: '' });
+    draft.value = null;
+    void doc.flush().catch(report);
+    if (props.reading) close(); else emit('resume', note.end);
+  }
+  function editComment(item, text) {
+    if (item.status === 'running' || text === item.instruction) return;
+    Object.assign(item, { instruction: text, status: 'noted', scope: null, replacement: '', feedback: '', error: '' });
+    preview.value = '';
+  }
+  function resetComment(item, status) {
+    stop(item);
+    Object.assign(item, { status, scope: null, replacement: '', feedback: '', reviewed: false, error: '' });
+    showComments();
+  }
   function locate(item) { show(item); emit('locate', item); }
   function range(start, end) {
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || end > content().length) return null;
@@ -225,7 +265,7 @@ export function useInlineWorkflow(props, store, emit, t) {
   // Share the chapter structure and placement of nearby work, not the other
   // tasks' private instructions, future source material, or model responses.
   function related(item) {
-    const positions = pending.value.filter(x => !x.conflict).sort((a,b) => a.start - b.start);
+    const positions = (comment(item) ? comments : pending).value.filter(x => !x.conflict).sort((a,b) => a.start - b.start);
     const index = positions.indexOf(item);
     const nearby = positions.slice(Math.max(0, index - 8), index + 9).map(x => ({
       offset: x.start, action: /^[a-zA-Z]{1,24}$/.test(x.action) ? x.action : 'custom', scope: x.mode, drafted: x.status === 'ready',
@@ -235,6 +275,7 @@ export function useInlineWorkflow(props, store, emit, t) {
   }
   async function run(item, immediate = false) {
     if (blocked() || busy.value || item.conflict || item.status === 'running') return;
+    if (comment(item) && (!live(item) || !safeText(item.instruction) || oversize(item))) return;
     if (collides(item) || locked(item)) { item.status = 'overlap'; return; }
     // Claim a one-shot only at launch, before project verification can yield.
     const resolver = referenceResolver.value;
@@ -247,7 +288,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     const valid = () => !closed && item.token === token && item.status === 'running';
     try {
       const scope = sceneKey();
-      await project.verify();
+      await Promise.all([project.verify(), comment(item) && doc.verify()]);
       if (!valid()) return;
       if (scope !== sceneKey() || item.conflict || launchedWith !== consent()) throw new Error(t('scopeChanged'));
       if (isVoiceAction(item.action) && !item.textOnly && !voicesReady.value) throw new Error(t('syncError'));
@@ -268,7 +309,7 @@ export function useInlineWorkflow(props, store, emit, t) {
         return;
       }
       const sameContext = item.scope === scope && item.resolvedTargetId === (ctx.targetId || '')
-        && (!isVoiceAction(item.action) || item.versions.at(-1)?.instruction === instruction)
+        && (!(isVoiceAction(item.action) || comment(item)) || item.versions.at(-1)?.instruction === instruction)
         && item.guidance === ctx.guidance && JSON.stringify(item.references) === JSON.stringify(ctx.references);
       const feedback = item.feedback;
       const previous = sameContext ? item.replacement || item.diagnosis || '' : '';
@@ -301,15 +342,18 @@ export function useInlineWorkflow(props, store, emit, t) {
     if (item.status === 'running') { item.status = 'interrupted'; cancel(item.id); }
   }
   function reject(item) {
+    if (comment(item)) return resetComment(item, 'noted');
     stop(item);
     item.status = 'rejected';
     if (active.value === item.id) show();
   }
   function remove(item) {
     stop(item);
-    state.tasks.splice(state.tasks.indexOf(item), 1);
+    const index = state.tasks.indexOf(item);
+    if (index < 0) return;
+    state.tasks.splice(index, 1);
     checked.value = checked.value.filter(id => id !== item.id);
-    show();
+    if (comment(item)) showComments(); else show();
   }
   function combine(item) {
     const group = pending.value.filter(x => overlaps(x, item) && !x.conflict && x.status !== 'paused');
@@ -328,17 +372,20 @@ export function useInlineWorkflow(props, store, emit, t) {
       targetId: isVoiceAction(item.action) ? item.targetId : '', anchorVersion: (item.anchorVersion || 0) + 1 });
     show(item);
   }
-  function stopAll() { stopBatch = true; pending.value.forEach(stop); }
-  async function processBatch(inSelection = false) {
+  function stopAll() { stopBatch = true; state.tasks.forEach(stop); }
+  const reviewable = computed(() => comments.value.filter(x => runnable(x) && !x.conflict && !locked(x) && !collides(x) && safeText(x.instruction) && !oversize(x)));
+  async function processBatch(inSelection = false, byComment = false) {
     if (batch.value) return;
     const span = props.selection;
-    const list = selections().filter(x => !inSelection || (span && x.start >= span.start && x.end <= span.end));
+    const list = byComment ? [...reviewable.value] : selections().filter(x => !inSelection || (span && x.start >= span.start && x.end <= span.end));
+    const consent = x => JSON.stringify([x.instruction, x.anchorVersion, x.targetId, x.textOnly, x.refIds]);
+    const authorized = new Map(list.map(x => [x, consent(x)]));
     batch.value = true;
     stopBatch = false;
     try {
       for (const item of list.sort((a, b) => a.start - b.start)) {
         if (stopBatch) break;
-        if (state.tasks.includes(item) && ['pending','failed','interrupted','overlap'].includes(item.status)) await run(item);
+        if (state.tasks.includes(item) && runnable(item) && consent(item) === authorized.get(item)) await run(item);
       }
     } finally { batch.value = false; }
   }
@@ -350,6 +397,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     void run(item, true);
   }
   function restore(item, version) {
+    if (comment(item) && version.instruction !== item.instruction) { notice.value = t('scopeChanged'); return; }
     if (version.scope !== sceneKey()) { notice.value = t('scopeChanged'); return; }
     if ((version.anchorVersion || 0) !== (item.anchorVersion || 0)) { notice.value = t('BASELINE_CONFLICT'); return; }
     // Historical versions carry the scene but not their resolved references.
@@ -397,7 +445,12 @@ export function useInlineWorkflow(props, store, emit, t) {
         state.tasks.push({ ...undoStep.markerTask, start, end: start, status: 'pending' });
       }
       checked.value = [];
-      show();
+      const restored = undoStep && archived.value.find(x => x.status === 'accepted' && x.id === undoStep.inverse[0]?.id);
+      if (restored) {
+        const start = undoStep.inverse[0].start;
+        Object.assign(restored, { start, end: start + restored.original.length, status: 'noted', scope: null, replacement: '' });
+      }
+      if (restored || items.some(comment)) showComments(); else show();
       notice.value = t(undoStep ? 'undone' : 'applied');
       void sync();
     } catch (error) { notice.value = error.code ? t(error.code) : t('syncError'); }
@@ -418,6 +471,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     await Promise.all([doc.verify(), project.verify()]);
     if (closed || blocked()) throw new Error('STALE');
   }, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
+    commentsOpen, comments, archived, draft, reviewable, oversize, beginComment, saveComment, showComments, resetComment, editComment,
     syncError, notice, sync, saveSpeaker, selectable, voicesReady, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
     libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, stopAll, processBatch, diagnoseEdit,
     restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };
