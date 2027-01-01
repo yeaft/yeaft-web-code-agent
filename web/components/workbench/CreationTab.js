@@ -23,6 +23,8 @@ import FileCanvasView, { binaryDraftWarning } from './FileCanvasView.js';
 import { getLocale } from '../../utils/i18n.js';
 import { addCanvasContextRef } from '../../utils/canvas-context.js';
 import CreationCreateModal from './CreationCreateModal.js';
+import CreationPairWorkspace from './CreationPairWorkspace.js';
+import { referenceType } from './CreationPairTabs.js';
 import FolderPickerDialog from '../FolderPickerDialog.js';
 import NavigationIcon from '../NavigationIcon.js';
 import PaneResizeHandle from '../PaneResizeHandle.js';
@@ -350,7 +352,7 @@ function formatSize(bytes) {
 
 export default {
   name: 'CreationTab',
-  components: { FileCanvasView, CreationCreateModal, FolderPickerDialog, NavigationIcon, PaneResizeHandle, SvgPreview },
+  components: { FileCanvasView, CreationPairWorkspace, CreationCreateModal, FolderPickerDialog, NavigationIcon, PaneResizeHandle, SvgPreview },
   props: {
     routeKey: { type: String, required: true },
     runtimeProvider: { type: String, required: true },
@@ -460,7 +462,7 @@ export default {
       </section>
 
       <!-- ==================== ACTIVE WORKSPACE VIEW ==================== -->
-      <div v-else class="creation-wb-workspace">
+      <div v-else class="creation-wb-workspace" :class="{ 'pair-immersive': pairFocus && activeModality === 'docs' }">
         <!-- Unified 40px Workspace Topbar (Title Switcher + Segmented Tabs + [+]/[···]) -->
         <header class="creation-wb-topbar" :class="{ 'has-media-tabs': showImagesTab || showVideosTab }">
           <button
@@ -746,6 +748,7 @@ export default {
                 :class="{
                   'is-folder': node.type === 'folder',
                   'is-active': node.type === 'file' && activeDocPath === node.path,
+                  'is-pair': node.type === 'file' && pairPath === node.path,
                   'is-dirty': node.type === 'file' && isDocDirty(node.path),
                   'is-status-review': node.type === 'file' && docStatusForRelPath(node.relPath) === 'review',
                   'is-status-final': node.type === 'file' && docStatusForRelPath(node.relPath) === 'final',
@@ -753,7 +756,7 @@ export default {
                 :style="{ paddingLeft: (8 + node.depth * 14) + 'px' }"
                 :title="node.relPath"
                 :draggable="node.type === 'file'" @dragstart="dragReference($event, node)"
-                @click="onDocTreeClick(node)"
+                @click="onDocTreeClick(node)" @contextmenu="pairWorkspace?.menuFor($event, node)"
               >
                 <span v-if="node.type === 'folder'" class="creation-wb-tree-caret" aria-hidden="true">
                   <svg v-if="expandedDocFolders.has(node.relPath)" viewBox="0 0 16 16" width="11" height="11"><path fill="currentColor" d="M3.5 5.5L8 10l4.5-4.5z" /></svg>
@@ -787,7 +790,11 @@ export default {
             :model-value="docTreeWidth" @update:model-value="resizeDocTree" />
 
           <!-- Document Canvas -->
-          <div class="creation-wb-doc-canvas" @dragover="dragOverReference" @drop="dropReference">
+          <CreationPairWorkspace ref="pairWorkspace" :key="workspaceResumeKey" :scope="workspaceResumeKey"
+            :files="docFiles" :writer="activeDocFile" :canvas="writingCanvas" :visible="activeModality === 'docs'"
+            :generation="workspaceGeneration" :is-dirty="isDocDirty" :get-draft="pairDraft"
+            @load="loadPair" @write="openWriter" @read-path="pairPath = $event" @focus="pairFocus = $event"
+            @pin="writingCanvas?.desk?.ready && writingCanvas.desk.refs.pin($event)">
             <FileCanvasView
               v-if="activeDocFile"
               :file="activeDocFile"
@@ -849,7 +856,7 @@ export default {
                 </button>
               </div>
             </div>
-          </div>
+          </CreationPairWorkspace>
         </div>
 
         <!-- ==================== IMAGES PANE ==================== -->
@@ -3907,6 +3914,10 @@ export default {
         return;
       }
       if (!event.defaultPrevented && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        if (activeModality.value === 'docs' && event.target?.closest?.('.pair-side')) {
+          event.preventDefault();
+          return;
+        }
         if (activeModality.value === 'docs' && activeDocFile.value?.isDirty) {
           event.preventDefault();
           void saveDoc();
@@ -3992,24 +4003,42 @@ export default {
       const draft = getDraft(activeRootDir.value, entry.path);
       return Boolean(draft?.isDirty || draft?.saving || draft?.unconfirmedApply || draft?.diskChangedOnDisk);
     };
-    const referenceType = 'application/x-yeaft-creation-reference';
+    const pairWorkspace = Vue.ref(null);
+    const pairPath = Vue.ref('');
+    const pairFocus = Vue.ref(false);
+    const pairDraft = path => {
+      const draft = getDraft(activeRootDir.value, path);
+      return draft && isDraftPinnedToBinding(draft, captureOp()) ? draft : null;
+    };
+    const openWriter = entry => {
+      if (!entry) activeDocPath.value = '';
+      else if (docFiles.value.includes(entry)) onDocTreeClick(entry);
+    };
+    const loadPair = entry => {
+      if (disposed || isDeactivated || entry.path === activeDocPath.value || !docFiles.value.includes(entry)) return;
+      if (isNarrowContainer.value) docTreeOpen.value = false;
+      void openDocFile(entry, { select: false, forceReload: true });
+    };
     const dragReference = (event, node) => {
-      if (node.type !== 'file' || !writingCanvas.value?.desk?.ready) return;
+      if (node.type !== 'file') return;
       event.dataTransfer.setData(referenceType, JSON.stringify([props.workspaceGeneration, node.relPath]));
       event.dataTransfer.effectAllowed = 'copy';
     };
-    const dragOverReference = event => {
-      if (event.dataTransfer?.types.includes(referenceType)) event.preventDefault();
+    // Use the host's own maximize action so the split can use the chat column too.
+    let expandedForPair = false;
+    const restorePairHost = () => {
+      if (expandedForPair && liveStore.workbenchMaximized) liveStore.toggleWorkbenchMaximized?.();
+      expandedForPair = false;
     };
-    const dropReference = event => {
-      const payload = event.dataTransfer?.getData(referenceType);
-      if (!payload) return;
-      event.preventDefault();
-      try {
-        const [generation, path] = JSON.parse(payload);
-        if (generation === props.workspaceGeneration && writingCanvas.value?.desk?.ready) writingCanvas.value.desk.refs.pin(path);
-      } catch { /* Ignore malformed external drops. */ }
-    };
+    Vue.watch([pairFocus, activeModality], ([focus, modality]) => {
+      if (!focus || modality !== 'docs') return restorePairHost();
+      if (!liveStore.workbenchMaximized && !isDeactivated && liveStore.toggleWorkbenchMaximized) {
+        liveStore.toggleWorkbenchMaximized();
+        expandedForPair = true;
+      }
+    });
+    Vue.onBeforeUnmount(restorePairHost);
+    Vue.onDeactivated(restorePairHost);
 
     const activeDocCurrentHash = Vue.computed(() => {
       const draft = activeDocDraft.value;
@@ -4294,7 +4323,7 @@ export default {
       activeSwatchClass,
       activeDocStatus,
       activeModality,
-      docTreeOpen, writingCanvas, sourceBusy, dragReference, dragOverReference, dropReference,
+      docTreeOpen, writingCanvas, sourceBusy, dragReference, pairWorkspace, pairPath, pairFocus, pairDraft, loadPair, openWriter,
       isNarrowContainer, docTreeId, docTreeWidth, resizeDocTree,
       addMenuOpen,
       moreMenuOpen,

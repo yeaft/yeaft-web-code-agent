@@ -1,0 +1,46 @@
+@import './creation-pair-reader.css';
+@import './creation-pair-ai.css';
+
+.pair-shell, .pair-side { display: flex; min-height: 0; min-width: 0; position: relative; }
+.pair-shell { flex: 1; }
+.pair-side { flex: none; flex-direction: column; background: var(--bg-main); border-inline-start: 1px solid var(--border-color); box-sizing: border-box; }
+.pair-flipped { flex-direction: row-reverse; }
+.pair-flipped .pair-side { border-inline: 0 1px; border-inline-end: 1px solid var(--border-color); }
+.pair-stacked { flex-direction: column; }
+.pair-stacked.pair-flipped { flex-direction: column-reverse; }
+.pair-stacked .pair-side { border: 0; }
+.pair-stacked .pair-flip svg { transform: rotate(90deg); }
+.pair-immersive > .creation-wb-topbar,
+.pair-immersive .creation-wb-docs-pane > :is(.creation-wb-doc-tree,.creation-wb-doc-tree-backdrop,.pane-resize-handle),
+.pair-immersive .canvas-doc-tree-toggle, .pair-visible .focus-writing { display: none; }
+.creation-wb-tree-row.is-pair:not(.is-active) { color: var(--accent-blue); }
+.creation-wb-tree-row.is-pair::after { content: ''; width: 8px; height: 10px; border: 1px solid currentColor; border-radius: 2px; flex: none; }
+.pair-tabs, .pair-strip, .pair-tab, .pair-icon { display: flex; align-items: center; }
+.pair-tabs { height: 36px; flex: none; gap: 2px; padding-inline: 5px; color: var(--text-secondary); border-bottom: 1px solid var(--border-color); }
+.pair-strip { flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; gap: 3px; }
+.pair-strip::-webkit-scrollbar { display: none; }
+.pair-tabs button, .pair-menu button, .pair-options button { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; border-radius: var(--radius-sm); }
+.pair-tabs button:focus-visible, .pair-options button:focus-visible, .pair-menu button:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: -2px; }
+.pair-tab { border-radius: var(--radius-sm); flex-shrink: 0; max-width: min(230px, 100%); }
+.pair-tab.current, .pair-tab:hover, .pair-icon:hover, .pair-options button:hover, .pair-menu button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.pair-tab.current { font-weight: 600; }
+.pair-tabs .pair-tab-name { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; padding: 6px 4px 6px 9px; font-size: 12px; text-align: start; }
+.pair-tabs .pair-icon { justify-content: center; gap: 5px; min-width: 27px; height: 27px; padding: 4px; font-size: 12px; flex: none; }
+.pair-icon svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; }
+.pair-tabs .pair-close { min-width: 22px; padding: 3px; color: var(--text-muted); }
+.pair-tabs .pair-close svg { width: 13px; }
+.pair-tabs button:disabled { cursor: default; opacity: .45; }
+.pair-tabs .pair-icon[aria-pressed=true] { color: var(--accent-blue); }
+.pair-message, .pair-notice, .pair-picker { display: flex; gap: 10px; color: var(--text-secondary); font-size: 13px; }
+.pair-message { flex: 1; flex-direction: column; align-items: center; justify-content: center; padding: 16px; text-align: center; overflow-wrap: anywhere; }
+.pair-notice { align-items: center; justify-content: center; padding: 4px; background: var(--bg-hover); }
+.pair-overlay, .pair-drop { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; z-index: 35; }
+.pair-drop { inset: unset; height: 100%; width: 100%; background: color-mix(in srgb, var(--bg-main) 88%, transparent); color: var(--accent-blue); box-shadow: inset 0 0 0 2px var(--accent-blue); pointer-events: none; }
+.pair-picker, .pair-menu { border: 1px solid var(--border-color); background: var(--bg-elevated); box-shadow: var(--shadow-lg); border-radius: var(--radius-md); box-sizing: border-box; }
+.pair-picker { width: min(430px, 94%); max-height: min(480px, 92%); flex-direction: column; padding: 14px; }
+.pair-picker > div:first-child { display: flex; justify-content: space-between; align-items: center; }
+.pair-picker input { width: 100%; box-sizing: border-box; padding: 8px; background: var(--bg-main); color: var(--text-primary); border: 1px solid var(--border-color); border-radius: var(--radius-sm); }
+.pair-options { overflow: auto; }
+.pair-menu { position: absolute; z-index: 41; width: min(216px, 100%); font-size: 13px; color: var(--text-primary); padding: 5px; }
+.pair-options button, .pair-menu button { padding: 8px 10px; display: block; width: 100%; text-align: start; overflow-wrap: anywhere; }
+@container creation-wb (max-width: 1040px) { .pair-toggle span { display: none; } }
