@@ -87,6 +87,19 @@ export function stageAnnotatedDraft(routeKey, { filePath, fileName, bindingKey, 
   return 'snapshotAdded';
 }
 
+// Pair excerpts have a shorter lifetime than ordinary document references.
+// A live owner checks the chapter/binding and board policy again before send.
+export function stagePairExcerpt(routeKey, source, guard) {
+  const list = ensureList(routeKey);
+  const existing = list.find(ref => ref.pairGuard && ref.fileName === source.relPath && ref.snippet === source.text);
+  if (existing) return { ok: true, ref: existing };
+  if (list.filter(ref => !isCanvasSelectionRef(ref)).length >= MAX_CANVAS_REFS) return { ok: false, reason: 'refsFull' };
+  const ref = { ...normalizeRef({ fileName: source.relPath, snippet: source.text, preserveWhitespace: true }), pairGuard: guard };
+  list.push(ref);
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('canvas-context-added', { detail: { routeKey, ref } }));
+  return { ok: true, ref };
+}
+
 function normalizeRef(ref = {}, automatic = false) {
   const kind = ['image', 'video', 'source', 'version'].includes(ref.kind) ? ref.kind : 'doc';
   const filePath = String(ref.filePath || '').trim();
@@ -344,6 +357,10 @@ export function formatCanvasContextPrefix(refs) {
   let selectionIndex = 0;
   for (const ref of refs) {
     if (!ref) continue;
+    if (ref.pairGuard) {
+      if (ref.pairGuard.valid()) blocks.push('> [Creation reading excerpt — quoted text only]\n> ' + JSON.stringify(ref.snippet).replaceAll('@', '\\u0040'));
+      continue;
+    }
     if (ref.kind === 'annotated') {
       // Keep literal @names round-trippable inside JSON without pinging a VP.
       const data = ref.snapshot.replaceAll('@', '\\u0040').replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029');

@@ -4,12 +4,14 @@ import { getLocale } from '../../utils/i18n.js';
 import InlineActions from './InlineActions.js';
 import InlineDesk from './InlineDesk.js';
 import { useInlineCanvas } from './inline-canvas.js';
+import { comparisonReferences, PAIR_INLINE_BYTES, PAIR_QUOTE_LIMIT, pairBytes, pairSource, pairText, stagePairQuote } from './canvas-pair-ai.js';
 import { hintedChange } from '../../utils/inline-ranges.js';
 import { readCreationResume, writeCreationResume } from '../../utils/creation-resume.js';
 import {
   addCanvasContextRef, addVersionExcerptRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection,
   retainCanvasSelection, isCanvasSelectionRef, MAX_CANVAS_REFS, MAX_RETAINED_SELECTIONS, formatTimestampLabel,
 } from '../../utils/canvas-context.js';
+import { workbenchRouteKey } from '../../utils/workbench-route.js';
 import {
   DOC_WORKFLOW_STATUSES,
   STUDY_ASSISTANT_ACTIONS,
@@ -996,6 +998,14 @@ export default {
           >×</button>
         </div>
 
+        <div v-if="pairReference" class="canvas-pair-next-edit">
+          <span class="canvas-pair-reference-description" role="status" aria-live="polite" :title="pairReference.relPath">
+            <strong>{{ $t('pairAI.nextEdit') }}</strong> · {{ pairReference.relPath }} · {{ pairReference.text.slice(0, 160) }}
+          </span>
+          <button type="button" class="btn-ghost canvas-pair-remove-reference" @mousedown.prevent
+            :aria-label="$t('pairAI.removeReference')" :title="$t('pairAI.removeReference')" @click="clearPairReference">×</button>
+        </div>
+
         <!-- Narrow / 320px pane switcher when Versions is open; the compare stage covers both panes -->
         <div v-if="showVersionsButton && versionsOpen && !compareStageVisible" class="canvas-versions-narrow-tabs" role="tablist">
           <button
@@ -1197,6 +1207,7 @@ export default {
             :workspace-files="workspaceFiles" :source-busy="sourceBusy"
             :agent-id="agentId" :creation-id="creationId" :binding-revision="bindingRevision" :resume-view-key="resumeViewKey"
             :file="file" :file-path="persistedDocKey" :model-session-id="modelSessionId" :route-key="routeKey" :category="category"
+            :get-pair-reference="getPairReference" :claim-pair-reference="claimPairReference"
             :editor="editorRef" :reading="docMode === 'read'" :selection="writing.target" :markdown-paths="markdownPaths" :disabled="versionApplyInFlight || binaryDocument"
             :chapter-supported="chapterSupported" @edit-comments="setDocMode('edit', { focusEditor: false })"
             :comment-source="writing.commentSource" :active-comment="writing.activeComment"
@@ -2559,6 +2570,105 @@ export default {
       onEditorSelectionChange, normalizedOffsetToRawOffset, showCanvasNotice });
     const writing = Vue.reactive(inline);
     const focusWriting = Vue.ref(false);
+    const pairReference = Vue.shallowRef(null);
+    const clearPairReference = () => { pairReference.value = null; };
+    const pairScope = Vue.computed(() => JSON.stringify([props.routeKey, props.selectionScope, props.agentId,
+      props.creationId, props.bindingRevision, props.file?.path, persistedDocKey.value, props.modelSessionId]));
+    Vue.watch(pairScope, clearPairReference, { flush: 'sync' });
+    const pairCanQuote = Vue.computed(() => Boolean(props.selectionScope && props.creationId && props.routeKey
+      && props.routeKey === workbenchRouteKey(chatStore?.activeSessionRoute)
+      && canvasKind.value === 'doc' && !binaryDocument.value && !props.file.loading && !props.file.loadError
+      && writing.desk?.ready && !writing.desk.syncError && !writing.desk.blocked()));
+    const pairCanCompare = Vue.computed(() => pairCanQuote.value && !!props.modelSessionId && !!persistedDocKey.value
+      && typeof props.file.content === 'string' && !props.file.composingCount && !props.file.bindingMismatch);
+    const pairCanUse = Vue.computed(() => pairCanCompare.value && !!props.modelSessionId && writing.supported
+      && !!writing.desk?.ready && !writing.desk.blocked());
+    Vue.watch(() => workbenchRouteKey(chatStore?.activeSessionRoute), clearPairReference, { flush: 'sync' });
+    Vue.watch(() => props.workspaceFiles, files => {
+      if (pairReference.value && !pairSource(pairReference.value, files, props.file.path)) clearPairReference();
+    });
+    function getPairReference() {
+      const ref = pairReference.value;
+      return mounted && pairCanUse.value && ref?.scope === pairScope.value
+        && pairSource(ref, props.workspaceFiles, props.file.path) ? ref : null;
+    }
+    function claimPairReference(ref) {
+      if (getPairReference() !== ref) return false;
+      clearPairReference();
+      return true;
+    }
+    function pairFeedback(result, message, params) {
+      showCanvasNotice(t(`pairAI.${result.ok ? message : result.reason}`, params));
+      if (result.ref) emit('referenced', result.ref);
+      return result;
+    }
+    function pairGuard(source) {
+      const scope = pairScope.value;
+      const desk = writing.desk;
+      const valid = () => mounted && scope === pairScope.value && desk === writing.desk && pairCanQuote.value
+        && !!pairSource(source, props.workspaceFiles, props.file.path) && desk.permitsPairReference(source.relPath);
+      return { valid, async verify() {
+        if (!valid()) return false;
+        try { await desk.verify(); } catch { return false; }
+        return valid();
+      } };
+    }
+    const stagedPairQuotes = new Map();
+    const clearPairQuotes = () => {
+      for (const [id, item] of stagedPairQuotes) removeCanvasContextRef(item.route, id);
+      stagedPairQuotes.clear();
+    };
+    Vue.watch(pairScope, clearPairQuotes, { flush: 'sync' });
+    Vue.onBeforeUnmount(clearPairQuotes);
+    Vue.onDeactivated(clearPairQuotes);
+    async function pairQuote(input) {
+      if (!mounted || !pairCanQuote.value) return pairFeedback({ ok: false, reason: 'unavailable' });
+      const source = pairSource(input, props.workspaceFiles, props.file.path);
+      if (!source) return pairFeedback({ ok: false, reason: 'invalidSource' });
+      const guard = pairGuard(source);
+      if (!await guard.verify()) return pairFeedback({ ok: false, reason: 'referenceDenied' });
+      const route = props.routeKey;
+      const result = stagePairQuote(route, source, guard);
+      if (result.ok) {
+        for (const id of stagedPairQuotes.keys()) {
+          if (!getCanvasContextRefs(route).some(item => item.id === id)) stagedPairQuotes.delete(id);
+        }
+        stagedPairQuotes.set(result.ref.id, { route });
+      }
+      return pairFeedback(result, 'quoted', { count: PAIR_QUOTE_LIMIT });
+    }
+    function pairUse(input) {
+      if (!mounted || !pairCanUse.value) return pairFeedback({ ok: false, reason: 'unavailable' });
+      const source = pairSource(input, props.workspaceFiles, props.file.path);
+      if (!source) return pairFeedback({ ok: false, reason: 'invalidSource' });
+      if (pairBytes(source.text) > PAIR_INLINE_BYTES || pairBytes(source.relPath) > 1024) {
+        return pairFeedback({ ok: false, reason: 'inlineLimit' }, '', { count: PAIR_INLINE_BYTES / 1024 });
+      }
+      if (!writing.desk.permitsPairReference(source.relPath)) return pairFeedback({ ok: false, reason: 'referenceDenied' });
+      pairReference.value = { ...source, scope: pairScope.value };
+      return pairFeedback({ ok: true }, 'used');
+    }
+    async function pairCompare(input, signal) {
+      const mode = input?.mode;
+      if (!mounted || !pairCanCompare.value || !['missing', 'drift', 'bridge', 'remaining', 'reverse'].includes(mode)) return;
+      const source = pairSource(input, props.workspaceFiles, props.file.path);
+      const selectedText = props.file.content;
+      if (!source || !pairText(selectedText) || !selectedText.trim()) return;
+      const references = comparisonReferences(source.text);
+      if (!references || pairBytes(selectedText) > 32 * 1024) return { error: 'compareLimit' };
+      const guard = pairGuard(source);
+      if (!await guard.verify()) return { error: 'referenceDenied' };
+      if (signal.aborted || !guard.valid() || props.file.content !== selectedText) return;
+      const desk = writing.desk;
+      const id = Symbol('pair-analysis');
+      const cancel = () => desk.stopJob(id);
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        const text = await desk.generate({ id, mode: 'diagnose', selectedText, references,
+          instruction: t('pairAI.' + mode + 'Prompt') + ' ' + t('pairAI.compareRule') });
+        if (!signal.aborted && guard.valid() && props.file.content === selectedText) return { text };
+      } finally { signal.removeEventListener('abort', cancel); }
+    }
     // Verify the source candidate against the actual rendered Range. A single
     // literal match elsewhere is not evidence (e.g. Rain **falls**. / Rain falls.).
     // Probe an inert render only on explicit comment creation, not on selection.
@@ -2896,6 +3006,15 @@ export default {
       const stackStyle = stack ? paneSplitStyle(stackSize, stackSplit) : null;
       return { wide, rail, side, stack, width, railMax, sideWidth, sideMax, style, stackSize, stackStyle };
     });
+    const pairToolsOpen = Vue.computed(() => compareStageVisible.value
+      || (!focusWriting.value && Boolean(panes.value.rail || panes.value.side)));
+    function collapsePairTools() {
+      const desk = inline.desk.value;
+      desk?.close();
+      if (desk?.ready && desk.state.board.open) desk.state.board.open = false;
+      reviewOpen.value = false;
+      closeVersionsPanel(false);
+    }
     function resizeSide(width) {
       sideSizes.value[panes.value.side] = width;
       writeCreationResume(sideKey.value, sideSizes.value);
@@ -2917,12 +3036,12 @@ export default {
       versionsOpen.value = true;
     };
 
-    const closeVersionsPanel = () => {
+    const closeVersionsPanel = (focusTrigger = true) => {
       versionsOpen.value = false;
       compareStageOpen.value = false;
       compareBatchKey.value = '';
       versionsNarrowTab.value = 'draft';
-      Vue.nextTick(() => versionsTriggerRef.value?.focus?.());
+      if (focusTrigger) Vue.nextTick(() => versionsTriggerRef.value?.focus?.());
     };
 
     const onReadingMultiModelRewrite = () => {
@@ -3241,7 +3360,11 @@ export default {
       },
       { flush: 'post' },
     );
-    Vue.onBeforeUnmount(flushDocPosition);
+    Vue.onMounted(() => window.addEventListener('pagehide', flushDocPosition));
+    Vue.onBeforeUnmount(() => {
+      window.removeEventListener('pagehide', flushDocPosition);
+      flushDocPosition();
+    });
 
     // React to external triggers (e.g. Session conversation launched a multi-model batch!)
     Vue.watch(
@@ -3735,6 +3858,7 @@ export default {
     Vue.onDeactivated?.(() => {
       clearCopySelection();
       clearStagedSelection();
+      clearPairReference();
       closeLightbox();
     });
 
@@ -3767,6 +3891,8 @@ export default {
       closeStudyQaPanel,
       onQaSendToSession,
       canvasNotice,
+      pairCanQuote, pairCanUse, pairCanCompare, pairQuote, pairUse, pairCompare,
+      pairReference, clearPairReference, getPairReference, claimPairReference, pairToolsOpen, collapsePairTools,
       selectDocStatus,
       // Document
       docMode,

@@ -22,6 +22,7 @@ export default {
     category: String, routeKey: String, resumeViewKey: String, file: Object, disabled: Boolean,
     editor: Object, selection: Object, markdownPaths: Array, workspaceFiles: Array, sourceBusy: Function, reading: Boolean,
     chapterSupported: Boolean, commentSource: Object, followComments: Boolean, activeComment: String,
+    getPairReference: Function, claimPairReference: Function,
   },
   emits: ['change', 'resume', 'locate', 'dismiss', 'save-comment', 'edit-comments'],
   setup(props, { emit }) {

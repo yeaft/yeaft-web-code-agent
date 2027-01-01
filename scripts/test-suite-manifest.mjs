@@ -118,6 +118,8 @@ export const CORE_TEST_FILES = Object.freeze([
   "test/web/stores/load-more-yeaft-history.test.js",
   "test/web/stores/websocket-auth-token-race.test.js",
   "test/web/cosmos-creations.test.js",
+  "test/web/creation-pair-ai.test.js",
+  "test/web/creation-pair-reader.test.js",
   "test/web/session-navigation-history.test.js",
   "test/web/brand-icons.test.js"
 ]);
@@ -148,6 +150,7 @@ export const E2E_TEST_FILES = Object.freeze([
   "e2e/tests/ui/cosmos-agent-upgrade.spec.js",
   "e2e/tests/workbench/creation-editing.spec.js",
   "e2e/tests/workbench/creation-inline.spec.js",
+  "e2e/tests/workbench/creation-pair.spec.js",
   "e2e/tests/workbench/external-files.spec.js"
 ]);
 

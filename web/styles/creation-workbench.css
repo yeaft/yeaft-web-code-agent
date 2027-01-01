@@ -1,3 +1,5 @@
+@import './creation-pair.css';
+
 /* ============================================================================
  *  Creation Workbench & CreationCreateModal
  *  100% semantic Yeaft design tokens (Light, Dark, Cosmos drawer, Mobile).
@@ -636,7 +638,7 @@
   overflow: hidden;
 }
 
-:is(.creation-wb-docs-pane, .canvas-doc-layout) > .pane-resize-handle:where(:not(.pane-resize-handle--horizontal)) {
+:is(.creation-wb-docs-pane, .canvas-doc-layout, .pair-shell) > .pane-resize-handle:where(:not(.pane-resize-handle--horizontal)) {
   position: relative;
   z-index: 1;
   flex: 0 0 8px;
@@ -645,7 +647,7 @@
   touch-action: none;
 }
 
-:is(.creation-wb-docs-pane, .canvas-doc-layout) > .pane-resize-handle:where(:not(.pane-resize-handle--horizontal))::after {
+:is(.creation-wb-docs-pane, .canvas-doc-layout, .pair-shell) > .pane-resize-handle:where(:not(.pane-resize-handle--horizontal))::after {
   content: '';
   position: absolute;
   inset: 0;
@@ -656,7 +658,7 @@
   background: var(--border-color);
 }
 
-:is(.creation-wb-docs-pane, .canvas-doc-layout) > .pane-resize-handle:where(:not(.pane-resize-handle--horizontal)):is(:hover, :focus-visible, .is-dragging)::after {
+:is(.creation-wb-docs-pane, .canvas-doc-layout, .pair-shell) > .pane-resize-handle:where(:not(.pane-resize-handle--horizontal)):is(:hover, :focus-visible, .is-dragging)::after {
   height: 100%;
   width: 2px;
   background: var(--accent-blue);

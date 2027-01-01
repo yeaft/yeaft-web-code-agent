@@ -775,6 +775,11 @@ function isWorkCenterReadCurrent(store, fence) {
     && (fence.owner ? isWorkCenterBrowserFenceCurrent(fence.owner) : !currentWorkCenterBrowserOwner());
 }
 
+function pendingSessionConfiguration(store, agentId, sessionId) {
+  const key = yeaftSessionIdentityKey(agentId, sessionId);
+  return store._sessionSceneSwitches?.get(key)?.promise || store._sessionModelSwitchQueue?.get(key);
+}
+
 export const useChatStore = defineStore('chat', {
   state: () => ({
     ws: null,
@@ -3887,6 +3892,13 @@ export const useChatStore = defineStore('chat', {
       return resolveAgentIdForSession(this, sessionId);
     },
 
+    // Permission-bound excerpts must stay in the composer rather than become
+    // plain text waiting for a future model/scene acknowledgement.
+    canDispatchSessionNow(agentId, sessionId) {
+      return !!sessionId && !!agentId && agentId === resolveAgentIdForSession(this, sessionId)
+        && !pendingSessionConfiguration(this, agentId, sessionId);
+    },
+
     /**
      * Send a group-scoped Yeaft chat message. Routes through the agent-side
      * GroupCoordinator which fans out to the target VP(s) or falls back to
@@ -3906,9 +3918,7 @@ export const useChatStore = defineStore('chat', {
       // agent that has no such session on disk → "Session not found".
       const targetAgentId = resolveAgentIdForSession(this, groupId);
       if (!groupId || !targetAgentId) return false;
-      const sessionKey = yeaftSessionIdentityKey(targetAgentId, groupId);
-      const pendingConfig = this._sessionSceneSwitches?.get(sessionKey)?.promise
-        || this._sessionModelSwitchQueue?.get(sessionKey);
+      const pendingConfig = pendingSessionConfiguration(this, targetAgentId, groupId);
       if (pendingConfig) {
         const authGeneration = Number(useAuthStore().authGeneration || 0);
         const connectionGeneration = Number(this.chatHistoryConnectionGeneration || 0);

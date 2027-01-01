@@ -1,11 +1,12 @@
 import { annotatedDraft, chapterWindows, collectRevisions } from './annotated-draft.js';
-import { newBoard } from './creation-references.js';
+import { deniedPaths, identity as referenceIdentity, newBoard } from './creation-references.js';
 import { textFingerprint } from './creation-fusion.js';
 import { isVoiceAction } from './inline-actions.js';
 import { writingRecord } from './inline-state.js';
 import { writingGenerator } from './inline-generation.js';
 import { applyRanges, projectRanges, trackRanges, overlaps } from './inline-ranges.js';
 import { computeInlineDiff } from './creation-categories.js';
+import { t as translate } from './i18n.js';
 
 const uid = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const safeText = text => typeof text === 'string' && text.trim() && text.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(text);
@@ -56,11 +57,26 @@ export function useInlineWorkflow(props, store, emit, t) {
   }, report);
   const state = doc.state;
   const referenceResolver = Vue.shallowRef(null);
-  async function resolveContext(args, valid, grants) {
+  function permitsPairReference(path) {
+    const id = referenceIdentity(path);
+    return !!id && !deniedPaths(state.board).has(id)
+      && !state.board.cards.some(card => card.edit && referenceIdentity(card.path) === id)
+      && !(project.state.library.items || []).some(row => referenceIdentity(row.source?.path) === id
+        || row.facts?.some(fact => referenceIdentity(fact.origin?.path) === id));
+  }
+  async function resolveContext(args, valid, grants, paired) {
     const scope = sceneKey();
     const resolver = referenceResolver.value;
     const permission = resolver?.grants();
     const ctx = await libraryRef.value.resolve(args);
+    if (!ctx.blocked && valid() && paired) {
+      const encoder = new TextEncoder();
+      if (ctx.references.length >= 8 || ctx.references.reduce((size, ref) => size + encoder.encode(ref.text).length,
+        encoder.encode(paired.text).length) > 32 * 1024) throw new Error(translate('pairAI.referenceLimit'));
+      // Reserve room before collecting automatic board references. This is a
+      // literal excerpt selected by the author, not a request to read its file.
+      ctx.references.unshift({ id: 'pair-selection', label: 'Explicit reference excerpt (text only)', source: paired.relPath, text: paired.text });
+    }
     if (!ctx.blocked && valid() && grants) {
       const additional = await resolver.collect(args, grants, ctx.references);
       ctx.references.push(...additional);
@@ -283,7 +299,7 @@ export function useInlineWorkflow(props, store, emit, t) {
       if (!closed) { report(error); show(item); }
     } finally { busy.value = false; }
   }
-  function annotate(spec, start, end) {
+  function annotate(spec, start, end, quick = false) {
     if (blocked() || busy.value) return;
     if (isVoiceAction(spec.action) && !voicesReady.value) return;
     const span = range(start, end);
@@ -299,7 +315,7 @@ export function useInlineWorkflow(props, store, emit, t) {
     emit('dismiss');
     if (spec.queue) { emit('resume', end); return; }
     show(item);
-    void run(item, true);
+    void run(item, true, quick);
   }
   // Accepting an idea follows the same conflict, undo and lock path as an inline suggestion.
   function propose(idea, start, end, queue, instruction) {
@@ -332,10 +348,11 @@ export function useInlineWorkflow(props, store, emit, t) {
     const headings = [...content().slice(0, item.start).matchAll(/^#{1,6}\s+(.+)$/gm)].slice(-3).map(m => m[1].slice(0, 100));
     return JSON.stringify({ headings, offset: item.start, count: positions.length, nearby }).toWellFormed();
   }
-  async function run(item, immediate = false) {
+  async function run(item, immediate = false, quick = false) {
     if (blocked() || busy.value || item.conflict || item.status === 'running') return;
     if (comment(item) && (!live(item) || !safeText(item.instruction) || oversize(item))) return;
     if (collides(item) || locked(item)) { item.status = 'overlap'; return; }
+    const paired = quick && !item.textOnly && item.mode !== 'diagnose' ? props.getPairReference?.() : null;
     // Claim a one-shot only at launch, before project verification can yield.
     const resolver = referenceResolver.value;
     const grants = item.textOnly ? null : resolver?.take();
@@ -359,7 +376,7 @@ export function useInlineWorkflow(props, store, emit, t) {
       const after = clean(project.state.library.scenes?.[props.filePath] ? suffix.split(/[\r\n]/, 1)[0] : suffix);
       const instruction = item.instruction;
       const args = { selectedText: item.original, instruction, before, after, action: item.action, refIds: item.refIds, targetId: item.targetId };
-      const ctx = await resolveContext(item.textOnly ? { ...args, textOnly: true, refIds: [] } : args, valid, grants);
+      const ctx = await resolveContext(item.textOnly ? { ...args, textOnly: true, refIds: [] } : args, valid, grants, paired);
       if (!valid()) return;
       if (launchedWith !== consent()) throw new Error(t('scopeChanged'));
       if (item.conflict) { item.status = 'interrupted'; return; }
@@ -372,6 +389,9 @@ export function useInlineWorkflow(props, store, emit, t) {
         && item.guidance === ctx.guidance && JSON.stringify(item.references) === JSON.stringify(ctx.references);
       const feedback = item.feedback;
       const previous = sameContext ? item.replacement || item.diagnosis || '' : '';
+      if (paired && (!permitsPairReference(paired.relPath) || !props.claimPairReference?.(paired))) {
+        throw new Error(t('scopeChanged'));
+      }
       const result = await generate({ id: item.id, mode: item.mode, selectedText: item.original, instruction,
         before, after, references: ctx.references, guidance: ctx.guidance, related: batch.value && !small ? related(item) : '', previous, feedback });
       if (!valid()) return;
@@ -696,6 +716,6 @@ export function useInlineWorkflow(props, store, emit, t) {
   }, prefs: Vue.toRef(project.state, 'prefs'), library: Vue.toRef(project.state, 'library'), ready, open, current, active, preview,
     captureChapter, reviewContext, chapterJob, savingChapter, reviseChapter, commentsOpen, comments, commentHistory, archived, draft, reviewable, oversize, beginComment, saveComment, showComments, resetComment, editComment,
     syncError, notice, sync, saveSpeaker, selectable, voicesReady, busy, pending, checked, batch, blocked, show, close, locate, annotate, beforeInput,
-    libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, cancelBatch, processBatch, diagnoseEdit,
+    libraryRef, generate, stopJob: cancel, collides, locked, run, stop, reject, remove, combine, cancelBatch, processBatch, diagnoseEdit, permitsPairReference,
     restore, check, commit, undo, acceptAll, reanchor, restoreMarker, convertMarker, recover, reload };
 }

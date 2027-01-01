@@ -78,6 +78,17 @@ Temporary resolution errors are retried up to twice. Unresolved paths in complet
 
 Non-video binary previews and downloads support files up to 100 MiB. Individual preview renderers may have lower parsing limits (for example, Excel preview remains limited to 20 MiB); these do not prevent downloading the original file. Videos use bounded byte-range streaming and are not subject to that whole-file transfer limit. Session-routed preview URLs do not expire when switching Sessions or when the Server evicts its 10-minute byte cache. On a cache miss, the Server reads the file from the original Agent automatically; no manual URL renewal is needed. Treat the URL as an access credential bound to the original user, Agent, Session, and workspace—do not share it publicly. Access is rechecked on every request; an offline Agent, deleted file, archived Session, or changed workspace can prevent access. Refills read the current file at the original path, not a permanent snapshot. Rotating the Server's `JWT_SECRET` invalidates existing URLs. Legacy previews without Session routes still use temporary caching.
 
+## Write side by side in Creation
+
+Open your chapter, then drag a draft from the tree onto the right half of the canvas, right-click **Open alongside**, or use **Side by side** to search. Use **+** in the reading pane for an outline or a previous chapter. The panes scroll independently. Drag the divider, adjust with arrow keys, or double-click to reset. Narrow layouts stack the panes. Swapping sides never switches the save target.
+
+- **Focus** hides the tree and secondary tools. Press Escape to exit. Comments and versions temporarily replace the reader; close them or use Side by side to return.
+- **Progress**: click a paragraph or select text and mark where you stopped writing. Jump back after reading ahead. If the draft changes and the passage is ambiguous, mark it again. The original file stays clean.
+- **Edit or comment** on the reading file by opening it in the writing pane. Select the chapter tab to return. Both views of a file share one draft. Check save status and resolve disk conflicts in the writing pane before leaving.
+- **Resume**: the browser remembers tabs, per-chapter reading groups, positions and typography for this account, Agent and workspace. Clearing browser storage resets preferences, not saved files. Layout recovery is not a backup of unsaved work.
+
+Reading and marking do not call a model. Explicitly quote an excerpt in chat (800 characters) or use it in the next eligible immediate quick edit (8 KiB, cleared on chapter change). Existing reference permissions apply. Choose a comparison action to send both manuscripts (up to 32 KiB each) to the tool-free AI analysis service. Check omissions, changes, continuity, remaining scenes or suggested draft updates. Results appear in the reading pane and clear when you edit or switch documents.
+
 ## Git
 
 Git shows the repository selected for the current Session:

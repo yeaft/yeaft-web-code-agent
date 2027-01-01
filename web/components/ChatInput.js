@@ -568,7 +568,7 @@ export default {
       const refs = getCanvasContextRefs(key);
       // Editor excerpts do not become arguments to slash commands. Leave the
       // excerpts in the draft for the next message.
-      return inputText.value.trimStart().startsWith('/') ? refs.filter(ref => !isCanvasSelectionRef(ref) && ref.kind !== 'annotated')
+      return inputText.value.trimStart().startsWith('/') ? refs.filter(ref => !isCanvasSelectionRef(ref) && !ref.pairGuard && ref.kind !== 'annotated')
         : [...refs, ...library.refs.value];
     });
     const canvasSelectionNumbers = Vue.computed(() => new Map(
@@ -774,7 +774,7 @@ export default {
       }, 150);
     };
 
-    const send = (quickSend = null) => {
+    const send = async (quickSend = null) => {
       if (!canSend.value) return;
       if (connectionHint.value) {
         store.revealConnectionNotice?.();
@@ -792,6 +792,33 @@ export default {
       const snapshotRouteKey = activeRouteKey.value;
       const sentCanvasRefs = canvasRefs.value.slice();
       const snapshotRefIds = sentCanvasRefs.map(r => r.id);
+      const guarded = sentCanvasRefs.filter(ref => ref.pairGuard);
+      if (guarded.length) {
+        const generation = ++sendGeneration;
+        const originalQuote = props.quote;
+        const originalFiles = attachments.value.slice();
+        sending.value = true;
+        let verified;
+        try { verified = await Promise.all(guarded.map(ref => ref.pairGuard.verify())); }
+        finally { if (generation === sendGeneration) sending.value = false; }
+        if (generation !== sendGeneration || activeRouteKey.value !== snapshotRouteKey || !canSend.value || connectionHint.value
+          || originalQuote !== props.quote || originalFiles.length !== attachments.value.length
+          || originalFiles.some((item, i) => item !== attachments.value[i]) || inputText.value.trim() !== trimmed || canvasRefs.value.length !== snapshotRefIds.length
+          || canvasRefs.value.some((ref, i) => ref.id !== snapshotRefIds[i])) return;
+        if (guarded.some((ref, i) => !verified[i] || !ref.pairGuard.valid())) {
+          removeCanvasContextRefsByIds(snapshotRouteKey, guarded.map(ref => ref.id));
+          attachmentQueue.error.value = 'pairAI.sendBlocked';
+          return;
+        }
+        // No await between this check, serialization, and the native send.
+        // If the Session is changing configuration, keep both text and chip.
+        const { agentId, sessionId } = store.activeSessionRoute || {};
+        if (!store.canDispatchSessionNow(agentId, sessionId)) {
+          attachmentQueue.error.value = 'pairAI.waitForConfig';
+          return;
+        }
+        if (attachmentQueue.error.value === 'pairAI.waitForConfig') attachmentQueue.error.value = '';
+      }
       const canvasPrefix = sentCanvasRefs.length > 0 ? formatCanvasContextPrefix(sentCanvasRefs) : '';
       const outgoingText = canvasPrefix
         ? (trimmed ? `${canvasPrefix}\n\n${trimmed}` : canvasPrefix)

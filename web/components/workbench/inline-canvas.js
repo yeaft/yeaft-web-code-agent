@@ -244,7 +244,7 @@ export function useInlineCanvas({ props, emit, chatStore, docMode, persistedDocK
       const end = text.indexOf('\n', pos.end);
       if (!text.slice(start, end < 0 ? text.length : end).trim()) return showCanvasNotice(t('creation.writing.reselect'));
       desk.value.annotate(spec, start, end < 0 ? text.length : end);
-    } else desk.value.annotate(spec, pos.start, pos.end);
+    } else desk.value.annotate(spec, pos.start, pos.end, true);
   }
   function publish({ original, content, file }) {
     if (file === props.file && props.file.content === original && !desk.value.blocked()) {

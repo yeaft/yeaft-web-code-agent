@@ -586,6 +586,28 @@ test('inline: approve a grounded change and preview before updating one Markdown
   }, { answer });
 });
 
+test('Pair: compare complete manuscripts without tools or chat, invalidate the analysis on editing', async ({ page }) => {
+  const sources = { 'plan.md': 'START_PLAN ' + '夜'.repeat(3456) + ' END_PLAN' };
+  await writingFixture(page, sentence, async ({ calls, writes, release, editor }) => {
+    await page.locator('.pair-toggle').click();
+    await page.locator('.pair-options button').filter({ hasText: 'plan.md' }).click();
+    await page.locator('[data-panel="compare"]').click();
+    expect(calls).toHaveLength(0);
+    await page.locator('.pair-reader-comparison button').last().click();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(calls[0].tools || []).toEqual([]);
+    const sent = JSON.stringify(calls[0]);
+    for (const part of [sentence, 'START_PLAN', 'END_PLAN', 'updates to the source']) expect(sent).toContain(part);
+    release();
+    await expect(page.locator('.pair-analysis-result')).toContainText('Repeated weekday');
+    expect(await page.evaluate(() => window.sessionSends)).toEqual([]);
+    await expect(editor).toHaveValue(sentence);
+    expect(writes).toEqual([]);
+    await editor.fill('An updated manuscript.');
+    await expect(page.locator('.pair-analysis-result')).toHaveCount(0);
+  }, { sources, answer: 'Repeated weekday in the last clause.' });
+});
+
 const openRefs = page => page.locator('.reference-toggle').click();
 const pin = (page, path) => page.locator('.ref-add > select').selectOption(path);
 test('reference notes: document persistence, template reuse, queue and explicit preview without sending', async ({page}) => {
