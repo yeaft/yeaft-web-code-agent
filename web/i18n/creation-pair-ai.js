@@ -1,4 +1,5 @@
 export const zhCN = {
+  waitForConfig: '消息未发送。请等会话设置确认后再发送，文字和引用已保留。',
   sendBlocked: '未能确认底本引用权限，已移除引用，消息未发送。',
   unavailable: '当前工作区或章节不支持此操作。',
   invalidSource: '请选择当前工作区参考稿中的有效文本。',
@@ -29,6 +30,7 @@ export const zhCN = {
 };
 
 export const en = {
+  waitForConfig: 'Message not sent. Wait for session settings to settle and retry. Your text and excerpt are still here.',
   sendBlocked: 'Could not verify the reading excerpt. The excerpt was removed and the message was not sent.',
   unavailable: 'This action is not available in the current workspace or chapter.',
   invalidSource: 'Select valid text from a reference in this workspace.',

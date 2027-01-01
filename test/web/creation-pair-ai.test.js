@@ -59,6 +59,10 @@ describe('paired composer attachments', () => {
     expect(refs.map(r => r.text).join('')).toBe(text);
     expect(refs.every(r => r.text.isWellFormed() && Buffer.byteLength(r.text) <= 8192)).toBe(true);
     expect(comparisonReferences(text + 'x')).toBeNull();
+    const terminated = 'x'.repeat(8188) + '🌱\n';
+    const chunks = comparisonReferences(terminated);
+    expect(chunks.map(r => r.text).join('')).toBe(terminated);
+    expect(chunks.every(r => r.text.trim() && Buffer.byteLength(r.text) <= 8192)).toBe(true);
   });
 
   it('has distinct prompts for all five modes in both locales', () => {

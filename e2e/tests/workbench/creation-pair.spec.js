@@ -162,6 +162,32 @@ test('Pair: quote follows only its chapter, checks policy again on send and stay
   expect(errors).toEqual([]);
 });
 
+test('Pair: never queue a serialized quote behind an unconfirmed session setting', async ({ page }) => {
+  const { reader, alongside, row, errors } = await workspace(page);
+  await alongside('底本.md');
+  const input = page.locator('.test-composer textarea');
+  await input.fill('Please explain');
+  await reader.locator('p').first().evaluate(p => { const r = document.createRange(); r.selectNodeContents(p); getSelection().removeAllRanges(); getSelection().addRange(r); });
+  await page.locator('.pair-reader-quote').click();
+  await expect(page.locator('.canvas-chip-doc')).toHaveCount(1);
+  await page.evaluate(async () => {
+    const { yeaftSessionIdentityKey } = await import('/stores/helpers/yeaft-session-identity.js');
+    const chat = window.Pinia.useChatStore();
+    const key = yeaftSessionIdentityKey('writer', 'drafting');
+    const pending = new Promise(resolve => { window.releaseSettings = () => { chat._sessionModelSwitchQueue.delete(key); resolve({ ok: true }); }; });
+    chat._sessionModelSwitchQueue = new Map([[key, pending]]);
+  });
+  await input.press('Enter');
+  await expect(page.locator('.test-composer [role=alert]')).toContainText('Message not sent');
+  await expect(input).toHaveValue('Please explain');
+  await expect(page.locator('.canvas-chip-doc')).toHaveCount(1);
+  await row('后记.md').click();
+  await expect(page.locator('.canvas-chip-doc')).toHaveCount(0);
+  await page.evaluate(() => window.releaseSettings());
+  expect(await page.evaluate(() => window.sessionSends)).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
 test('Pair: narrow screens stack; same file shares the draft; saved paths are not authority', async ({ page }) => {
   const { editor, reader, errors, reads } = await workspace(page, 320);
   await page.locator('.pair-toggle').click();

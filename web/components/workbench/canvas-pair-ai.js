@@ -37,6 +37,15 @@ export function comparisonReferences(text) {
     size += bytes;
     part += point;
   }
+  // A final newline just beyond a chunk boundary is not a valid reference
+  // by itself. Move the previous word's last code point with the trailing space.
+  if (!part.trim() && references.length) {
+    const prev = references.at(-1);
+    const tail = prev.text.match(/\S\s*$/u)?.[0];
+    if (!tail || pairBytes(tail + part) > PAIR_INLINE_BYTES) return null;
+    prev.text = prev.text.slice(0, -tail.length);
+    part = tail + part;
+  }
   if (part) push();
-  return references;
+  return references.every(ref => ref.text.trim()) ? references : null;
 }

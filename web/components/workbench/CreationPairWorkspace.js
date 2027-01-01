@@ -101,7 +101,7 @@ export default {
     const group = Vue.computed(() => state.groups.find(g => g.writer === active.value));
     const readers = Vue.computed(() => resolve(group.value?.tabs || []));
     const current = Vue.computed(() => readers.value.find(f => f.relPath === group.value?.active) || readers.value[0]);
-    const shown = Vue.computed(() => Boolean(active.value && state.split && !props.canvas?.pairToolsOpen));
+    const shown = Vue.computed(() => Boolean(props.visible && active.value && state.split && !props.canvas?.pairToolsOpen));
     const draft = Vue.computed(() => current.value && props.getDraft(current.value.path));
     const canSend = Vue.computed(() => current.value?.path !== props.writer?.path && !draft.value?.loading && !draft.value?.diskChangedOnDisk && !draft.value?.diskChangedToBinary);
     const failure = Vue.computed(() => draft.value?.loadError || (draft.value?.isBinary ? t('files.binaryFile') : ''));

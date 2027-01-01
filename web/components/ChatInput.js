@@ -810,6 +810,14 @@ export default {
           attachmentQueue.error.value = 'pairAI.sendBlocked';
           return;
         }
+        // No await between this check, serialization, and the native send.
+        // If the Session is changing configuration, keep both text and chip.
+        const { agentId, sessionId } = store.activeSessionRoute || {};
+        if (!store.canDispatchSessionNow(agentId, sessionId)) {
+          attachmentQueue.error.value = 'pairAI.waitForConfig';
+          return;
+        }
+        if (attachmentQueue.error.value === 'pairAI.waitForConfig') attachmentQueue.error.value = '';
       }
       const canvasPrefix = sentCanvasRefs.length > 0 ? formatCanvasContextPrefix(sentCanvasRefs) : '';
       const outgoingText = canvasPrefix
