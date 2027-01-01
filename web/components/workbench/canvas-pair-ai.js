@@ -1,4 +1,4 @@
-import { addCanvasContextRef, getCanvasContextRefs, isCanvasSelectionRef, MAX_CANVAS_REFS } from '../../utils/canvas-context.js';
+import { stagePairExcerpt } from '../../utils/canvas-context.js';
 
 export const PAIR_QUOTE_LIMIT = 800;
 export const PAIR_INLINE_BYTES = 8 * 1024;
@@ -17,14 +17,26 @@ export function pairSource(input, files, draftPath) {
   return { path, relPath, text };
 }
 
-export function stagePairQuote(routeKey, source) {
-  const snippet = source.text;
-  if (snippet.length > PAIR_QUOTE_LIMIT) return { ok: false, reason: 'quoteLimit' };
-  const refs = getCanvasContextRefs(routeKey).filter(ref => !isCanvasSelectionRef(ref));
-  if (refs.length >= MAX_CANVAS_REFS && !refs.some(ref => ref.kind === 'doc'
-    && ref.filePath === source.path && ref.snippet === snippet && ref.timestampSec == null)) {
-    return { ok: false, reason: 'refsFull' };
+export function stagePairQuote(routeKey, source, guard) {
+  if (source.text.length > PAIR_QUOTE_LIMIT) return { ok: false, reason: 'quoteLimit' };
+  if (!guard?.valid()) return { ok: false, reason: 'referenceDenied' };
+  return stagePairExcerpt(routeKey, source, guard);
+}
+
+// Creation's tool-free diagnose mode accepts 32 KiB of selection plus 32 KiB
+// of references. Chunk on code point boundaries to meet the 8 KiB/item limit.
+export function comparisonReferences(text) {
+  if (!pairText(text) || !text.trim() || pairBytes(text) > 32 * 1024) return null;
+  const references = [];
+  let part = '', size = 0;
+  const push = () => references.push({ id: 'reading-' + references.length, source: 'reading-pane',
+    label: 'Reference manuscript, part ' + (references.length + 1), text: part });
+  for (const point of text) {
+    const bytes = pairBytes(point);
+    if (size + bytes > PAIR_INLINE_BYTES) { push(); part = ''; size = 0; }
+    size += bytes;
+    part += point;
   }
-  const ref = addCanvasContextRef(routeKey, { filePath: source.path, fileName: source.relPath, snippet, preserveWhitespace: true });
-  return { ok: true, ref };
+  if (part) push();
+  return references;
 }

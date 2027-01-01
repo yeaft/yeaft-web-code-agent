@@ -63,6 +63,7 @@ test('Pair: independent chapter groups, writer save isolation, progress, search,
   await editor.press('Control+s');
   await alongside('骨架.md');
   await expect(reader).toContainText('离别');
+  await expect(page.locator('.pair-notice')).toHaveCount(0);
   await row('后记.md').click();
   await expect(editor).toHaveValue('尾声');
   await expect(reader).toHaveCount(0);
@@ -83,6 +84,7 @@ test('Pair: independent chapter groups, writer save isolation, progress, search,
   await page.reload();
   await expect(editor).toHaveValue(files.get('README.md'));
   await expect(marked).toContainText('母亲给他');
+  await expect.poll(() => page.locator('.pair-reader-scroll').evaluate(el => el.scrollTop)).toBeGreaterThan(700);
   await expect(page.locator('.pair-shell')).toHaveClass(/pair-flipped/);
   await expect(page.locator('.pair-focus')).toHaveAttribute('aria-pressed', 'true');
   await page.locator('.pair-focus').click();
@@ -94,7 +96,7 @@ test('Pair: independent chapter groups, writer save isolation, progress, search,
   expect(errors).toEqual([]);
 });
 
-test('Pair: drag onto the right, select an excerpt or stage a comparison without sending', async ({ page }) => {
+test('Pair: drag onto the right, select an excerpt and use it in a quick edit without sending', async ({ page }) => {
   const { reader, row, editor, errors, writes } = await workspace(page);
   const canvas = page.locator('.creation-wb-doc-canvas');
   await row('底本.md').dragTo(canvas, { targetPosition: { x: (await canvas.boundingBox()).width - 80, y: 190 } });
@@ -103,9 +105,6 @@ test('Pair: drag onto the right, select an excerpt or stage a comparison without
   await select();
   await page.locator('.pair-reader-quote').click();
   await expect(page.locator('.canvas-chip-doc')).toContainText('底本.md');
-  await page.locator('[data-panel="compare"]').click();
-  await page.locator('.pair-reader-comparison button').first().click();
-  await expect(page.locator('.canvas-chip-comparison')).toContainText('底本.md');
   await select();
   await page.locator('.pair-reader-use').click();
   await expect(page.locator('.canvas-pair-next-edit')).toContainText('底本.md');
@@ -116,6 +115,50 @@ test('Pair: drag onto the right, select an excerpt or stage a comparison without
   await expect(page.locator('.canvas-pair-next-edit')).toHaveCount(0);
   await expect(editor).toHaveValue(chapter);
   expect(writes).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test('Pair: quote follows only its chapter, checks policy again on send and stays out of commands', async ({ page }) => {
+  const { reader, row, alongside, errors } = await workspace(page);
+  await alongside('底本.md');
+  const chat = page.locator('.test-composer');
+  const input = chat.locator('textarea');
+  const chip = chat.locator('.canvas-chip-doc');
+  const quote = async () => {
+    await reader.locator('p').first().evaluate(p => { const range = document.createRange(); range.selectNodeContents(p); const s = getSelection(); s.removeAllRanges(); s.addRange(range); });
+    await page.locator('.pair-reader-quote').click();
+  };
+  await quote();
+  await expect(chip).toBeVisible();
+  await row('后记.md').click();
+  await expect(chip).toHaveCount(0);
+  await row('README.md').click();
+  await quote();
+  await expect(chip).toBeVisible();
+  await input.fill('/help');
+  await expect(chip).toHaveCount(0);
+  await input.fill('Explain');
+  await input.press('Enter');
+  await expect.poll(() => page.evaluate(() => window.sessionSends[0])).toContain('十六年的村庄');
+  expect(await page.evaluate(() => window.sessionSends[0])).not.toContain('母亲');
+  await quote();
+  await expect(chip).toBeVisible();
+  await page.locator('.reference-toggle').click();
+  await page.locator('.ref-add > select').selectOption('底本.md');
+  await page.locator('.ref-policy summary').first().click();
+  await page.locator('.ref-policy select').first().selectOption('style');
+  await input.fill('Do not send');
+  await input.press('Enter');
+  await expect(chip).toHaveCount(0);
+  await expect(input).toHaveValue('Do not send');
+  await page.locator('.pair-toggle').click();
+  await page.locator('[data-panel="compare"]').click();
+  await page.locator('.pair-reader-comparison button').first().click();
+  await expect(page.locator('.pair-analysis-result')).toContainText('restricted');
+  await quote();
+  await expect(page.locator('.canvas-undo-toast')).toContainText('restricted');
+  await expect(chip).toHaveCount(0);
+  expect(await page.evaluate(() => [window.sessionSends.length, window.editRequests.length])).toEqual([1, 0]);
   expect(errors).toEqual([]);
 });
 

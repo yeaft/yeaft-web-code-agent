@@ -36,8 +36,8 @@ export default {
             :aria-label="$t('pair.toggle')" :title="$t('pair.toggle')" @click="toggle">
             <svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M10 3v14"/></svg><span>{{ $t('pair.toggle') }}</span>
           </button>
-          <button type="button" class="pair-icon pair-focus" :aria-pressed="state.focus" :title="$t(state.focus ? 'pair.exit' : 'pair.focus')"
-            :aria-label="$t(state.focus ? 'pair.exit' : 'pair.focus')" @click="state.focus = !state.focus">
+          <button v-if="state.split || state.focus" type="button" class="pair-icon pair-focus" :aria-pressed="state.focus" :title="$t(state.focus ? 'pair.exit' : 'pair.focus')"
+            :aria-label="$t(state.focus ? 'pair.exit' : 'pair.focus')" @click="toggleFocus">
             <svg viewBox="0 0 20 20"><path :d="state.focus ? 'M3 7h4V3m6 0v4h4m0 6h-4v4m-6 0v-4H3' : 'M3 7V3h4m6 0h4v4m0 6v4h-4m-6 0H3v-4'"/></svg>
           </button>
         </CreationPairTabs>
@@ -48,7 +48,7 @@ export default {
         :model-value="size" @update:model-value="resize" />
       <section v-if="shown" :id="paneId" class="pair-side" data-pane="read" :style="{ flexBasis: size + 'px' }" :aria-label="$t('pair.read')">
         <CreationPairTabs reader :files="readers" :active="current?.relPath" :is-dirty="isDirty" @choose="read" @close="close($event, true)"
-          @pick="pick('read')" @start="startReader" @open-other="menuFor">
+          @pick="pick('read')" @start="start" @open-other="menuFor">
           <button type="button" class="pair-icon pair-flip" :title="$t('pair.flip')" :aria-label="$t('pair.flip')" @click="state.flipped = !state.flipped">
             <svg viewBox="0 0 20 20"><path d="M3 7h14l-4-4M17 13H3l4 4"/></svg>
           </button>
@@ -59,13 +59,13 @@ export default {
           </button>
         </CreationPairTabs>
         <div v-if="current && failure" class="pair-message" role="alert">{{ failure }} <button type="button" class="btn-secondary" @click="refresh">{{ $t('common.retry') }}</button></div>
-        <template v-else-if="current && typeof draft?.content === 'string'">
+        <template v-else-if="current && draft?.loaded && typeof draft.content === 'string'">
           <div v-if="warning" class="pair-notice" role="status">{{ warning }}
             <button type="button" class="btn-ghost" @click="updated = false" v-if="updated">{{ $t('common.close') }}</button>
           </div>
           <CreationPairReader :key="viewKey" :text="draft.content" :name="current.name" :resume-key="viewKey" :settings-key="keyBase && keyBase + ':type'"
             :can-quote="canvas?.pairCanQuote && canSend" :can-use="canvas?.pairCanUse && canSend" :can-compare="canvas?.pairCanCompare && canSend"
-            @quote="action('pairQuote', $event)" @use="action('pairUse', $event)" @compare="action('pairCompare', draft.content, $event)" @edit="edit" />
+            @quote="action('pairQuote', $event)" @use="action('pairUse', $event)" :compare-files="compareFiles" :writer-text="writer.content" @edit="edit" />
         </template>
         <div v-else-if="current" role="status" class="pair-message">{{ $t('files.loadingFile') }}</div>
         <div v-if="!current && picker !== 'read'" class="pair-message"><button type="button" class="btn-secondary" @click="pick('read')">{{ $t('pair.pick') }}</button>{{ $t('pair.drop') }}</div>
@@ -152,8 +152,15 @@ export default {
     }
     function write(file) { dismiss(); emit('write', file); }
     function edit() {
-      write(current.value);
-      Vue.nextTick(() => props.canvas?.setDocMode?.('edit'));
+      const target = current.value;
+      const chapter = inventory.value.get(active.value);
+      write(target);
+      Vue.nextTick(() => {
+        if (props.writer?.path !== target.path) return;
+        props.canvas?.setDocMode?.('edit');
+        // Keep the chapter in view without replacing a pairing the author already chose.
+        if (chapter && chapter !== target && !current.value) read(chapter);
+      });
     }
     function read(file) {
       dismiss();
@@ -163,6 +170,10 @@ export default {
       if (!group.value) state.groups.push({ writer: active.value, tabs: [], active: '' });
       if (!group.value.tabs.includes(file.relPath)) group.value.tabs.push(file.relPath);
       group.value.active = file.relPath;
+    }
+    function toggleFocus() {
+      if (!state.focus) props.canvas?.collapsePairTools();
+      state.focus = !state.focus;
     }
     function toggle() {
       dismiss();
@@ -175,6 +186,7 @@ export default {
     }
     function close(file, reader) {
       if (!reader && props.isDirty(file.path)) return;
+      if (!reader && writers.value.length === 1) state.focus = false;
       const list = reader ? readers.value : writers.value;
       const index = list.indexOf(file);
       const next = list[index + 1] || list[index - 1];
@@ -186,11 +198,16 @@ export default {
         if (file.relPath === active.value) write(next);
       }
     }
-    function action(method, text, mode) {
+    function compareFiles(mode, signal) {
+      if (!props.visible || !shown.value || !canSend.value || failure.value || !props.canvas?.pairCanCompare) return;
+      const { path, relPath } = current.value;
+      return props.canvas.pairCompare({ path, relPath, text: draft.value.content, mode }, signal);
+    }
+    function action(method, text) {
       const file = current.value;
       if (!props.visible || !shown.value || !file || !text || !canSend.value || failure.value) return;
       if (method !== 'pairUse') state.focus = false;
-      props.canvas?.[method]({ path: file.path, relPath: file.relPath, text, mode });
+      props.canvas?.[method]({ path: file.path, relPath: file.relPath, text });
     }
     function refresh() {
       if (props.visible && shown.value && current.value && current.value.path !== props.writer.path) emit('load', current.value);
@@ -198,21 +215,23 @@ export default {
     Vue.watch(active, path => {
       dismiss();
       if (path && !state.tabs.includes(path)) state.tabs.push(path);
+      if (!path && !state.tabs.length) state.focus = false;
     }, { immediate: true });
     Vue.watch([shown, current, () => props.visible, active], () => {
       updated.value = false;
       emit('read-path', shown.value ? current.value?.path || '' : '');
       refresh();
     }, { immediate: true });
-    Vue.watch(() => draft.value?.baseContentHash, (hash, prev) => {
-      if (prev && hash && hash !== prev && current.value?.path !== props.writer?.path) updated.value = true;
+    Vue.watch([viewKey, () => draft.value?.baseContentHash], ([key, hash], [prevKey, prev]) => {
+      if (key === prevKey && prev && hash && hash !== prev && current.value?.path !== props.writer?.path) updated.value = true;
     });
     Vue.watch(state, () => writeCreationResume(keyBase, state));
-    Vue.watch(() => state.focus, value => emit('focus', value), { immediate: true });
+    Vue.watch(() => state.focus && Boolean(active.value), value => emit('focus', value), { immediate: true });
+    Vue.watch(() => props.visible, visible => { if (!visible) dismiss(); });
 
-    function start(event, file, reader = false) {
+    function start(event, file) {
       event.dataTransfer.effectAllowed = 'copyMove';
-      event.dataTransfer.setData(tabType, JSON.stringify([paneId, file.relPath, reader]));
+      event.dataTransfer.setData(tabType, JSON.stringify([paneId, file.relPath]));
     }
     function destination(event) {
       if (event.target.closest('.writing-rail')) return 'pin';
@@ -246,17 +265,21 @@ export default {
       if (!file) return;
       const dest = destination(event);
       if (dest === 'pin') return emit('pin', file.relPath);
+      if (!active.value) return write(file);
       const reader = dest === 'read';
-      const before = event.target.closest('[data-tab]')?.dataset.tab;
+      const tabElement = event.target.closest('[data-tab]');
+      const before = tabElement?.dataset.tab;
+      const after = tabElement && event.clientX > tabElement.getBoundingClientRect().left + tabElement.offsetWidth / 2;
       if (reader) read(file);
       else write(file);
       const list = reader ? group.value.tabs : state.tabs;
       if (before && before !== file.relPath && list.includes(before)) {
         if (list.includes(file.relPath)) list.splice(list.indexOf(file.relPath), 1);
-        list.splice(list.indexOf(before), 0, file.relPath);
+        list.splice(list.indexOf(before) + Number(after), 0, file.relPath);
       }
     }
     let observer;
+    const onFocus = () => { if (shell.value?.getClientRects().length && !draft.value?.isDirty) refresh(); };
     const outside = event => { if (menu.value && !menuEl.value?.contains(event.target)) menu.value = null; };
     Vue.onMounted(() => {
       if (typeof ResizeObserver !== 'undefined') {
@@ -268,14 +291,16 @@ export default {
         observer.observe(shell.value);
       }
       document.addEventListener('pointerdown', outside);
+      window.addEventListener('focus', onFocus);
     });
     Vue.onBeforeUnmount(() => {
       observer?.disconnect();
       document.removeEventListener('pointerdown', outside);
+      window.removeEventListener('focus', onFocus);
       emit('focus', false);
     });
     return { shell, menuEl, search, paneId, state, keyBase, active, writers, readers, current, draft, canSend, failure, warning, updated,
       viewKey, shown, stacked, size, minimum, remaining, extent, resize, picker, query, matches, pick, choose, dismiss, escape,
-      menu, menuFor, read, write, close, toggle, edit, refresh, action, start, startReader: (e, file) => start(e, file, true), dragOver, drop, hint, hintStyle };
+      menu, menuFor, read, write, close, toggle, toggleFocus, edit, refresh, action, compareFiles, start, dragOver, drop, hint, hintStyle };
   },
 };

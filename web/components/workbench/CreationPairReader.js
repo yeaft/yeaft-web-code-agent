@@ -28,9 +28,9 @@ export default {
     settingsKey: { type: String, required: true },
     canQuote: Boolean,
     canUse: Boolean,
-    canCompare: Boolean,
+    canCompare: Boolean, compareFiles: Function, writerText: String,
   },
-  emits: ['quote', 'use', 'compare', 'edit'],
+  emits: ['quote', 'use', 'edit'],
   setup(props, { emit }) {
     const { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } = Vue;
     const scroll = ref(null), article = ref(null), findInput = ref(null), findButton = ref(null);
@@ -110,7 +110,7 @@ export default {
     function save() {
       clearTimeout(saveTimer);
       if (!scroll.value) return;
-      position = readPosition();
+      if (scroll.value.clientHeight) position = readPosition();
       storageWrite(resumeStorage, { position, mark });
     }
 
@@ -332,7 +332,26 @@ export default {
     }
 
     function togglePanel(panel) { activePanel.value = activePanel.value === panel ? '' : panel; }
-    function compare(kind) { activePanel.value = ''; emit('compare', kind); }
+    const analysis = ref(null);
+    let controller;
+    function resetAnalysis() {
+      controller?.abort();
+      controller = null;
+      analysis.value = null;
+    }
+    watch([() => props.text, () => props.writerText], resetAnalysis, { flush: 'sync' });
+    async function compare(kind) {
+      if (!props.canCompare || controller) return;
+      const job = new AbortController();
+      controller = job;
+      analysis.value = { kind, busy: true };
+      try {
+        const result = await props.compareFiles(kind, job.signal);
+        if (!job.signal.aborted) analysis.value = { kind, text: result?.text, error: result?.error || 'unavailable' };
+      } catch {
+        if (!job.signal.aborted) analysis.value = { kind, error: 'failed' };
+      } finally { if (controller === job) controller = null; }
+    }
 
     function renderDocument() {
       clearHighlight();
@@ -362,6 +381,7 @@ export default {
     });
     watch(() => [props.text, props.name], () => { position = readPosition(); renderDocument(); });
     onBeforeUnmount(() => {
+      resetAnalysis();
       save();
       clearTimeout(searchTimer);
       cancelAnimationFrame(selectionFrame);
@@ -374,7 +394,7 @@ export default {
       hasBlocks, hasStoredMark, markIndex, matchCount, matchIndex, matchLimited, readingStyle,
       fontSize, lineHeight, width, fontSizes, lineHeights, widths, comparisonKinds, setPreference, scheduleSave,
       rememberParagraph, markHere, clearMark, jumpToMark, moveMatch, openFind, closeFind, onKeydown, onFindKeydown, selectHeading,
-      keepSelection, copySelection, sendSelection, togglePanel, compare };
+      keepSelection, copySelection, sendSelection, togglePanel, compare, analysis, resetAnalysis };
   },
   template: `
     <section class="creation-pair-reader" :aria-label="$t('pairReader.reader') + (name ? ': ' + name : '')" @keydown="onKeydown">
@@ -420,7 +440,15 @@ export default {
         </label>
       </div>
       <div v-else-if="activePanel === 'compare'" class="pair-reader-panel pair-reader-comparison" role="group" :aria-label="$t('pairReader.compare')">
-        <button v-for="kind in comparisonKinds" :key="kind" type="button" class="btn-ghost" @click="compare(kind)">{{ $t('pairReader.' + kind) }}</button>
+        <template v-if="!analysis">
+          <p class="pair-reader-muted">{{ $t('pairAI.disclosure') }}</p>
+          <button v-for="kind in comparisonKinds" :key="kind" type="button" class="btn-ghost" :disabled="!canCompare" @click="compare(kind)">{{ $t('pairReader.' + kind) }}</button>
+        </template>
+        <template v-else>
+          <div class="pair-analysis-head"><strong>{{ $t('pairReader.' + analysis.kind) }}</strong>
+            <button type="button" class="btn-ghost" @click="resetAnalysis">{{ $t(analysis.busy ? 'common.cancel' : 'pairAI.back') }}</button></div>
+          <div class="pair-analysis-result" role="status">{{ analysis.busy ? $t('pairAI.running') : analysis.text || $t('pairAI.' + analysis.error) }}</div>
+        </template>
       </div>
       <div v-if="hasStoredMark" class="pair-reader-progress">
         <button v-if="markIndex >= 0" type="button" class="btn-ghost pair-reader-return" @click="jumpToMark">{{ $t('pairReader.returnToMark') }}</button>

@@ -5,14 +5,20 @@
 .pair-shell { flex: 1; }
 .pair-side { flex: none; flex-direction: column; background: var(--bg-main); border-inline-start: 1px solid var(--border-color); box-sizing: border-box; }
 .pair-flipped { flex-direction: row-reverse; }
-.pair-flipped .pair-side { border-inline: 0 1px; border-inline-end: 1px solid var(--border-color); }
+.pair-flipped .pair-side { border-inline-start: 0; border-inline-end: 1px solid var(--border-color); }
 .pair-stacked { flex-direction: column; }
 .pair-stacked.pair-flipped { flex-direction: column-reverse; }
 .pair-stacked .pair-side { border: 0; }
 .pair-stacked .pair-flip svg { transform: rotate(90deg); }
 .pair-immersive > .creation-wb-topbar,
 .pair-immersive .creation-wb-docs-pane > :is(.creation-wb-doc-tree,.creation-wb-doc-tree-backdrop,.pane-resize-handle),
-.pair-immersive .canvas-doc-tree-toggle, .pair-visible .focus-writing { display: none; }
+.pair-immersive .canvas-doc-tree-toggle, .pair-shell .canvas-toolbar-doc-name, .pair-visible .focus-writing, .pair-focused .focus-writing { display: none; }
+/* In focus mode keep the mode switch, save status and file menu, not a second row of tools. */
+.pair-focused :is(.canvas-toolbar-group:not(.canvas-toolbar-right) > :not(.canvas-segmented),
+  .canvas-versions-trigger, .canvas-fuse-trigger, .canvas-review-trigger, .canvas-popover-wrap:has(.canvas-study-trigger)) { display: none; }
+.pair-focused:not(.pair-visible) .canvas-toolbar-group > .canvas-tool-btn.active { display: inline-flex; }
+.pair-focused .canvas-toolbar { gap: var(--space-1); padding: var(--space-1) var(--space-2); }
+.pair-focused .canvas-toolbar-group { gap: var(--space-1); }
 .creation-wb-tree-row.is-pair:not(.is-active) { color: var(--accent-blue); }
 .creation-wb-tree-row.is-pair::after { content: ''; width: 8px; height: 10px; border: 1px solid currentColor; border-radius: 2px; flex: none; }
 .pair-tabs, .pair-strip, .pair-tab, .pair-icon { display: flex; align-items: center; }
@@ -35,7 +41,7 @@
 .pair-message { flex: 1; flex-direction: column; align-items: center; justify-content: center; padding: 16px; text-align: center; overflow-wrap: anywhere; }
 .pair-notice { align-items: center; justify-content: center; padding: 4px; background: var(--bg-hover); }
 .pair-overlay, .pair-drop { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; z-index: 35; }
-.pair-drop { inset: unset; height: 100%; width: 100%; background: color-mix(in srgb, var(--bg-main) 88%, transparent); color: var(--accent-blue); box-shadow: inset 0 0 0 2px var(--accent-blue); pointer-events: none; }
+.pair-drop { inset: auto; height: 100%; width: 100%; background: color-mix(in srgb, var(--bg-main) 88%, transparent); color: var(--accent-blue); box-shadow: inset 0 0 0 2px var(--accent-blue); pointer-events: none; }
 .pair-picker, .pair-menu { border: 1px solid var(--border-color); background: var(--bg-elevated); box-shadow: var(--shadow-lg); border-radius: var(--radius-md); box-sizing: border-box; }
 .pair-picker { width: min(430px, 94%); max-height: min(480px, 92%); flex-direction: column; padding: 14px; }
 .pair-picker > div:first-child { display: flex; justify-content: space-between; align-items: center; }

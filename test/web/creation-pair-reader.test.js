@@ -65,7 +65,7 @@ describe('creation pair reader', () => {
     document.body.append(host);
     function mount() {
       app = Vue.createApp({
-        render: () => Vue.h(CreationPairReader, { text: text.value, name: 'chapter.md', resumeKey: 'unit', settingsKey: 'unit', canCompare: true, onCompare, onEdit }),
+        render: () => Vue.h(CreationPairReader, { text: text.value, name: 'chapter.md', resumeKey: 'unit', settingsKey: 'unit', canCompare: true, compareFiles: onCompare, onEdit }),
       });
       app.config.globalProperties.$t = (key) => en[key.split('.')[1]];
       app.mount(host);
@@ -96,7 +96,7 @@ describe('creation pair reader', () => {
     host.querySelector('[data-panel="compare"]').click();
     await Vue.nextTick();
     host.querySelector('.pair-reader-comparison button:last-child').click();
-    expect(onCompare).toHaveBeenCalledWith('reverse');
+    expect(onCompare).toHaveBeenCalledWith('reverse', expect.anything());
     host.querySelector('.pair-reader-toolbar button:last-child').click();
     expect(onEdit).toHaveBeenCalledWith();
     host.querySelector('.pair-reader-mark').click();

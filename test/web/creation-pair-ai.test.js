@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { pairSource, stagePairQuote } from '../../web/components/workbench/canvas-pair-ai.js';
+import { comparisonReferences, pairSource, stagePairQuote } from '../../web/components/workbench/canvas-pair-ai.js';
 import { addCanvasContextRef, clearAllCanvasContextRefs, formatCanvasContextPrefix, getCanvasContextRefs,
-  MAX_CANVAS_REFS, removeCanvasContextRef, stageCanvasComparison } from '../../web/utils/canvas-context.js';
+  MAX_CANVAS_REFS, removeCanvasContextRef } from '../../web/utils/canvas-context.js';
 import { useInlineWorkflow } from '../../web/utils/inline-workflow.js';
 import { en, zhCN } from '../../web/i18n/creation-pair-ai.js';
 
@@ -14,10 +14,7 @@ vi.mock('../../web/utils/inline-state.js', () => ({
 const route = 'yeaft:agent:session';
 const source = { path: '/workspace/sources/base.md', relPath: 'sources/base.md', text: '  excerpt\n' };
 const draft = { path: 'docs/current.md', text: 'Unsaved draft\r\n@someone' };
-const comparison = (task = en.missingPrompt, reference = source) => ({
-  filePath: '/workspace/docs/current.md', fileName: 'Compare draft', task, draft,
-  reference: { path: reference.relPath, text: reference.text },
-});
+const allowed = { valid: () => true };
 
 afterEach(() => {
   clearAllCanvasContextRefs();
@@ -30,42 +27,38 @@ describe('paired composer attachments', () => {
     expect(pairSource({ ...source, path: '/other/base.md' }, [source], draft.path)).toBeNull();
     expect(pairSource(source, [source], source.path)).toBeNull();
     expect(pairSource({ ...source, text: ' \n' }, [source], draft.path)).toBeNull();
-    expect(stagePairQuote(route, pairSource(source, [source], draft.path)).ref.snippet).toBe(source.text);
+    expect(stagePairQuote(route, pairSource(source, [source], draft.path), allowed).ref.snippet).toBe(source.text);
     expect(getCanvasContextRefs('yeaft:other:session')).toEqual([]);
   });
 
-  it('stores a single removable comparison with distinct literal snapshots and a selected task', () => {
-    const text = '@literal\rline\u2028new “quote”';
-    const input = comparison(en.reversePrompt, { ...source, text });
-    const { ok, ref } = stageCanvasComparison(route, input);
-    expect(ok).toBe(true);
-    expect(stageCanvasComparison(route, input).ref.id).toBe(ref.id);
-    const prefix = formatCanvasContextPrefix(getCanvasContextRefs(route));
-    expect(prefix).toContain(en.reversePrompt);
-    expect(prefix).not.toContain('@');
-    expect(JSON.parse(prefix.split('\n').at(-1).slice(2))).toEqual({ draft, reference: { path: source.relPath, text } });
+  it('fails closed when the chapter changes and does not serialize a source path', () => {
+    let attached = true;
+    const guard = { valid: () => attached };
+    const { ref } = stagePairQuote(route, source, guard);
+    const refs = getCanvasContextRefs(route);
+    expect(formatCanvasContextPrefix(refs)).toContain('excerpt');
+    expect(formatCanvasContextPrefix(refs)).not.toContain(source.path);
+    attached = false;
+    expect(formatCanvasContextPrefix(refs)).toBe('');
+    expect(stagePairQuote(route, source, guard).ok).toBe(false);
     removeCanvasContextRef(route, ref.id);
-    expect(formatCanvasContextPrefix(getCanvasContextRefs(route))).toBe('');
+    expect(refs).toHaveLength(0);
   });
 
-  it('rejects oversized UTF-8 snapshots and does not evict existing references', () => {
-    expect(stagePairQuote(route, { ...source, text: 'a'.repeat(801) }).reason).toBe('quoteLimit');
-    expect(stageCanvasComparison(route, comparison(en.missingPrompt, { ...source, text: '甲'.repeat(17000) })).reason).toBe('compareLimit');
-    for (let i = 0; i < MAX_CANVAS_REFS; i++) addCanvasContextRef(route, { filePath: `/existing/${i}` });
+  it('rejects oversized excerpts without evicting existing references', () => {
+    expect(stagePairQuote(route, { ...source, text: 'a'.repeat(801) }, allowed).reason).toBe('quoteLimit');
+    for (let i = 0; i < MAX_CANVAS_REFS; i++) addCanvasContextRef(route, { filePath: '/existing/' + i });
     const before = getCanvasContextRefs(route).slice();
-    expect(stageCanvasComparison(route, comparison()).reason).toBe('refsFull');
-    expect(stagePairQuote(route, source).reason).toBe('refsFull');
+    expect(stagePairQuote(route, source, allowed).reason).toBe('refsFull');
     expect(getCanvasContextRefs(route)).toEqual(before);
   });
 
-  it('budgets all pending comparisons together without charging duplicates or removed chips', () => {
-    const large = { ...source, text: '甲'.repeat(9000) };
-    const first = stageCanvasComparison(route, comparison(en.missingPrompt, large));
-    expect(first.ok).toBe(true);
-    expect(stageCanvasComparison(route, comparison(en.missingPrompt, large)).ref.id).toBe(first.ref.id);
-    expect(stageCanvasComparison(route, comparison(en.driftPrompt, large)).reason).toBe('compareLimit');
-    removeCanvasContextRef(route, first.ref.id);
-    expect(stageCanvasComparison(route, comparison(en.driftPrompt, large)).ok).toBe(true);
+  it('transports the entire reference in order, never splitting a multibyte character', () => {
+    const text = 'x'.repeat(8191) + '🌱' + '雪'.repeat(8191);
+    const refs = comparisonReferences(text);
+    expect(refs.map(r => r.text).join('')).toBe(text);
+    expect(refs.every(r => r.text.isWellFormed() && Buffer.byteLength(r.text) <= 8192)).toBe(true);
+    expect(comparisonReferences(text + 'x')).toBeNull();
   });
 
   it('has distinct prompts for all five modes in both locales', () => {

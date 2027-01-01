@@ -791,8 +791,8 @@ export default {
 
           <!-- Document Canvas -->
           <CreationPairWorkspace ref="pairWorkspace" :key="workspaceResumeKey" :scope="workspaceResumeKey"
-            :files="docFiles" :writer="activeDocFile" :canvas="writingCanvas" :visible="activeModality === 'docs'"
-            :generation="workspaceGeneration" :is-dirty="isDocDirty" :get-draft="pairDraft"
+            :files="docFiles" :writer="activeDocFile" :canvas="writingCanvas" :visible="activeModality === 'docs' && selectionCopyEnabled"
+            :generation="workspaceResumeKey" :is-dirty="isDocDirty" :get-draft="pairDraft"
             @load="loadPair" @write="openWriter" @read-path="pairPath = $event" @focus="pairFocus = $event"
             @pin="writingCanvas?.desk?.ready && writingCanvas.desk.refs.pin($event)">
             <FileCanvasView
@@ -2673,6 +2673,7 @@ export default {
       if (state === 'connected') {
         resumeAutoSaves();
         if (pendingResume && !isDeactivated) void scanWorkspace();
+        else pairWorkspace.value?.refresh();
         return;
       }
       // Server drops pending reply correlations on socket close. Settle them now
@@ -3707,6 +3708,7 @@ export default {
         const bindingKey = workbenchWorkspaceGeneration(String(bindingRevision || 'legacy'), nextNormRoot);
         workspaceResumeKey.value = creationResumeKey(ctx.ownerId, 'workspace', agentId, resolvedCreation.id, bindingKey);
         pendingResume = readCreationResume(workspaceResumeKey.value);
+        docTreeOpen.value = !isNarrowContainer.value && pendingResume?.treeOpen !== false;
         if (CREATION_MODALITIES.has(pendingResume?.modality)) activeModality.value = pendingResume.modality;
       }
       writeCreationResume(routeResumeKey.value, { creationId: resolvedCreation.id });
@@ -4008,7 +4010,10 @@ export default {
     const pairFocus = Vue.ref(false);
     const pairDraft = path => {
       const draft = getDraft(activeRootDir.value, path);
-      return draft && isDraftPinnedToBinding(draft, captureOp()) ? draft : null;
+      if (draft && !isDraftPinnedToBinding(draft, captureOp())) {
+        return { loadError: tr('creation.versions.bindingChangedDraftPreserved', 'Workspace binding changed; review the draft first.') };
+      }
+      return draft;
     };
     const openWriter = entry => {
       if (!entry) activeDocPath.value = '';
@@ -4021,7 +4026,7 @@ export default {
     };
     const dragReference = (event, node) => {
       if (node.type !== 'file') return;
-      event.dataTransfer.setData(referenceType, JSON.stringify([props.workspaceGeneration, node.relPath]));
+      event.dataTransfer.setData(referenceType, JSON.stringify([workspaceResumeKey.value, node.relPath]));
       event.dataTransfer.effectAllowed = 'copy';
     };
     // Use the host's own maximize action so the split can use the chat column too.
@@ -4030,8 +4035,8 @@ export default {
       if (expandedForPair && liveStore.workbenchMaximized) liveStore.toggleWorkbenchMaximized?.();
       expandedForPair = false;
     };
-    Vue.watch([pairFocus, activeModality], ([focus, modality]) => {
-      if (!focus || modality !== 'docs') return restorePairHost();
+    Vue.watch([pairFocus, activeModality, () => props.selectionCopyEnabled], ([focus, modality, visible]) => {
+      if (!focus || modality !== 'docs' || !visible) return restorePairHost();
       if (!liveStore.workbenchMaximized && !isDeactivated && liveStore.toggleWorkbenchMaximized) {
         liveStore.toggleWorkbenchMaximized();
         expandedForPair = true;
@@ -4171,13 +4176,14 @@ export default {
       );
     }
 
-    Vue.watch([activeModality, activeDocPath, selectedImagePath, selectedVideoPath], () => {
+    Vue.watch([activeModality, activeDocPath, docTreeOpen, selectedImagePath, selectedVideoPath], () => {
       const opCtx = captureOp();
       if (isDeactivated || !isOpCurrent(opCtx) || !workspaceResumeKey.value) return;
       const modality = activeModality.value;
       const mediaPath = modality === 'images' ? selectedImagePath.value : modality === 'videos' ? selectedVideoPath.value : '';
+      const treeOpen = isNarrowContainer.value ? readCreationResume(workspaceResumeKey.value)?.treeOpen : docTreeOpen.value;
       writeCreationResume(workspaceResumeKey.value, {
-        modality,
+        modality, treeOpen,
         docPath: relativePath(activeDocPath.value, opCtx.rootDir) || pendingResume?.docPath || '',
         mediaPath: relativePath(mediaPath, opCtx.rootDir) || (pendingResume?.modality === modality ? pendingResume.mediaPath : ''),
       });
@@ -4215,7 +4221,7 @@ export default {
       const narrow = width <= 900;
       if (narrow !== isNarrowContainer.value) {
         isNarrowContainer.value = narrow;
-        docTreeOpen.value = !narrow;
+        docTreeOpen.value = !narrow && readCreationResume(workspaceResumeKey.value)?.treeOpen !== false;
       }
     };
 
@@ -4265,7 +4271,10 @@ export default {
         const entry = docFiles.value.find(d => d.path === activeDocPath.value);
         if (entry) void openDocFile(entry, { forceReload: true });
       }
-      if (reactivated) resumeAutoSaves();
+      if (reactivated) {
+        resumeAutoSaves();
+        pairWorkspace.value?.refresh();
+      }
     });
 
     Vue.onBeforeUnmount(() => {

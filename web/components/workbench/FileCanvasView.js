@@ -4,13 +4,12 @@ import { getLocale } from '../../utils/i18n.js';
 import InlineActions from './InlineActions.js';
 import InlineDesk from './InlineDesk.js';
 import { useInlineCanvas } from './inline-canvas.js';
-import { PAIR_INLINE_BYTES, PAIR_QUOTE_LIMIT, pairBytes, pairSource, pairText, stagePairQuote } from './canvas-pair-ai.js';
+import { comparisonReferences, PAIR_INLINE_BYTES, PAIR_QUOTE_LIMIT, pairBytes, pairSource, pairText, stagePairQuote } from './canvas-pair-ai.js';
 import { hintedChange } from '../../utils/inline-ranges.js';
 import { readCreationResume, writeCreationResume } from '../../utils/creation-resume.js';
 import {
   addCanvasContextRef, addVersionExcerptRef, getCanvasContextRefs, removeCanvasContextRef, stageCanvasSelection,
   retainCanvasSelection, isCanvasSelectionRef, MAX_CANVAS_REFS, MAX_RETAINED_SELECTIONS, formatTimestampLabel,
-  stageCanvasComparison, MAX_CANVAS_COMPARISON_BYTES,
 } from '../../utils/canvas-context.js';
 import { workbenchRouteKey } from '../../utils/workbench-route.js';
 import {
@@ -2578,8 +2577,9 @@ export default {
     Vue.watch(pairScope, clearPairReference, { flush: 'sync' });
     const pairCanQuote = Vue.computed(() => Boolean(props.selectionScope && props.creationId && props.routeKey
       && props.routeKey === workbenchRouteKey(chatStore?.activeSessionRoute)
-      && canvasKind.value === 'doc' && !binaryDocument.value && !props.file.loading && !props.file.loadError));
-    const pairCanCompare = Vue.computed(() => pairCanQuote.value && !!persistedDocKey.value
+      && canvasKind.value === 'doc' && !binaryDocument.value && !props.file.loading && !props.file.loadError
+      && writing.desk?.ready && !writing.desk.syncError && !writing.desk.blocked()));
+    const pairCanCompare = Vue.computed(() => pairCanQuote.value && !!props.modelSessionId && !!persistedDocKey.value
       && typeof props.file.content === 'string' && !props.file.composingCount && !props.file.bindingMismatch);
     const pairCanUse = Vue.computed(() => pairCanCompare.value && !!props.modelSessionId && writing.supported
       && !!writing.desk?.ready && !writing.desk.blocked());
@@ -2602,11 +2602,40 @@ export default {
       if (result.ref) emit('referenced', result.ref);
       return result;
     }
-    function pairQuote(input) {
+    function pairGuard(source) {
+      const scope = pairScope.value;
+      const desk = writing.desk;
+      const valid = () => mounted && scope === pairScope.value && desk === writing.desk && pairCanQuote.value
+        && !!pairSource(source, props.workspaceFiles, props.file.path) && desk.permitsPairReference(source.relPath);
+      return { valid, async verify() {
+        if (!valid()) return false;
+        try { await desk.verify(); } catch { return false; }
+        return valid();
+      } };
+    }
+    const stagedPairQuotes = new Map();
+    const clearPairQuotes = () => {
+      for (const [id, item] of stagedPairQuotes) removeCanvasContextRef(item.route, id);
+      stagedPairQuotes.clear();
+    };
+    Vue.watch(pairScope, clearPairQuotes, { flush: 'sync' });
+    Vue.onBeforeUnmount(clearPairQuotes);
+    Vue.onDeactivated(clearPairQuotes);
+    async function pairQuote(input) {
       if (!mounted || !pairCanQuote.value) return pairFeedback({ ok: false, reason: 'unavailable' });
       const source = pairSource(input, props.workspaceFiles, props.file.path);
       if (!source) return pairFeedback({ ok: false, reason: 'invalidSource' });
-      return pairFeedback(stagePairQuote(props.routeKey, source), 'quoted', { count: PAIR_QUOTE_LIMIT });
+      const guard = pairGuard(source);
+      if (!await guard.verify()) return pairFeedback({ ok: false, reason: 'referenceDenied' });
+      const route = props.routeKey;
+      const result = stagePairQuote(route, source, guard);
+      if (result.ok) {
+        for (const id of stagedPairQuotes.keys()) {
+          if (!getCanvasContextRefs(route).some(item => item.id === id)) stagedPairQuotes.delete(id);
+        }
+        stagedPairQuotes.set(result.ref.id, { route });
+      }
+      return pairFeedback(result, 'quoted', { count: PAIR_QUOTE_LIMIT });
     }
     function pairUse(input) {
       if (!mounted || !pairCanUse.value) return pairFeedback({ ok: false, reason: 'unavailable' });
@@ -2619,22 +2648,26 @@ export default {
       pairReference.value = { ...source, scope: pairScope.value };
       return pairFeedback({ ok: true }, 'used');
     }
-    function pairCompare(input) {
+    async function pairCompare(input, signal) {
       const mode = input?.mode;
-      if (!mounted || !pairCanCompare.value || !pairText(props.file.content)
-        || !['missing', 'drift', 'bridge', 'remaining', 'reverse'].includes(mode)) {
-        return pairFeedback({ ok: false, reason: 'unavailable' });
-      }
+      if (!mounted || !pairCanCompare.value || !['missing', 'drift', 'bridge', 'remaining', 'reverse'].includes(mode)) return;
       const source = pairSource(input, props.workspaceFiles, props.file.path);
-      if (!source) return pairFeedback({ ok: false, reason: 'invalidSource' });
-      const result = stageCanvasComparison(props.routeKey, {
-        filePath: props.file.path,
-        fileName: `${t(`pairAI.${mode}`)} · ${source.relPath}`,
-        task: `${t(`pairAI.${mode}Prompt`)} ${t('pairAI.compareRule')}`,
-        draft: { path: persistedDocKey.value, text: props.file.content },
-        reference: { path: source.relPath, text: source.text },
-      });
-      return pairFeedback(result, 'queued', { count: MAX_CANVAS_COMPARISON_BYTES / 1024 });
+      const selectedText = props.file.content;
+      if (!source || !pairText(selectedText) || !selectedText.trim()) return;
+      const references = comparisonReferences(source.text);
+      if (!references || pairBytes(selectedText) > 32 * 1024) return { error: 'compareLimit' };
+      const guard = pairGuard(source);
+      if (!await guard.verify()) return { error: 'referenceDenied' };
+      if (signal.aborted || !guard.valid() || props.file.content !== selectedText) return;
+      const desk = writing.desk;
+      const id = Symbol('pair-analysis');
+      const cancel = () => desk.stopJob(id);
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        const text = await desk.generate({ id, mode: 'diagnose', selectedText, references,
+          instruction: t('pairAI.' + mode + 'Prompt') + ' ' + t('pairAI.compareRule') });
+        if (!signal.aborted && guard.valid() && props.file.content === selectedText) return { text };
+      } finally { signal.removeEventListener('abort', cancel); }
     }
     // Verify the source candidate against the actual rendered Range. A single
     // literal match elsewhere is not evidence (e.g. Rain **falls**. / Rain falls.).
@@ -3327,7 +3360,11 @@ export default {
       },
       { flush: 'post' },
     );
-    Vue.onBeforeUnmount(flushDocPosition);
+    Vue.onMounted(() => window.addEventListener('pagehide', flushDocPosition));
+    Vue.onBeforeUnmount(() => {
+      window.removeEventListener('pagehide', flushDocPosition);
+      flushDocPosition();
+    });
 
     // React to external triggers (e.g. Session conversation launched a multi-model batch!)
     Vue.watch(
